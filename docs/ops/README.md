@@ -1322,6 +1322,23 @@ Notes:
   `measured-candidate-<run-id>` 中的二进制，核验 source/target、版本和 SHA256 后部署。
   GNU 测量结果不能替代另行本地交叉构建的 musl 候选；这条路径不发布 release，
   部署仍须满足正式升级或已明确授权的候选例外。
+
+  门禁耗时由三部分组成，且只有第一项是测量本身：`cargo build --release` 构建被测候选约
+  6 分钟，测试 harness 的两轮编译约 11 分钟，128 MiB/no-swap 工作负载约 5.2 分钟；单 job
+  串行执行，因此墙钟时间与步骤累计基本相等。当前总时长约 24 分钟，缓存命中不会显著改变它，
+  因为剩余开销几乎全在候选与 harness 的 release 级编译上。
+  以下三条路径已实测否决，不要重复尝试：
+  - 独立 profile 共享依赖编译行不通：`-C lto` 参与 codegen 指纹，独立 profile 必然重编全部
+    依赖。曾令 `resource-gate` 偏离 `[profile.release]` 的 `panic`，结果 1205 个编译单元中
+    的依赖被完整编译两遍，总编译从 1388s 升到 1405s。
+  - 用环境变量覆盖 `CARGO_PROFILE_RELEASE_LTO` 共享同一 target 目录行不通：覆盖后再次
+    `cargo build` 会重编候选二进制，被测对象不再确定。
+  - 把两个带筛选的 `cargo test --lib` 与 `--test --no-run` 合并成一次调用行不通：合并后
+    该步骤从 6m31s 升到 8m44s，总编译从 1080s 升到 1229s。
+
+  保留当前拆分：候选保有完整 release profile，harness 使用 `resource-gate`（仅 `lto` 与
+  `codegen-units` 与 release 不同）。任何进一步压缩都会改变被测二进制或已证明更慢。
+
   Retained partition mismatches after segment repair drains trigger the same single-authority
   tiered import followed by a fresh deep summary pass; the member cannot enter `ready` while that
   verification remains unresolved.
