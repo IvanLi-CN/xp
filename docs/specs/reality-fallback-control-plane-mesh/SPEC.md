@@ -46,10 +46,12 @@
 - 已准入的 Mesh 响应必须把读 guard 绑定到完整 response body 生命周期；准入期间的成功遥测
   必须复用该 guard，不得再次获取同一写优先读写锁而阻塞 gate transition。body guard 受调用方
   绝对 deadline 约束，并在 EOF、body error、取消或 deadline 时释放；deadline timer 必须独立于
-  下一次 body poll，调用方保留未消费的 response 也不能无限持有 guard。runtime-events 的长驻
-  SSE 是内部例外：3 秒请求预算只约束 Mesh admission 与首字节，签名响应头验证完成后改用固定
-  15 分钟 stream lease；lease 到期关闭当前 SSE，客户端按既有 SSE 重连语义重新建立请求。该
-  lease 不暴露为配置，不改变公开 API、wire protocol 或持久化格式。guard 释放后的遥测只做
+  下一次 body poll，调用方保留未消费的 response 也不能无限持有 guard。普通内部读的请求预算
+  只约束 Mesh admission 与首字节，签名响应头验证完成后由固定 60 秒 body lease 接管；1 MiB 级
+  admin 载荷在公网回落上需要 4–7 秒，若复用同一 deadline 会在 body 中途到期并被解码成
+  `error decoding response body`。runtime-events 的长驻 SSE 继续用 3 秒 admission/首字节加
+  固定 15 分钟 stream lease；lease 到期关闭当前 SSE，客户端按既有 SSE 重连语义重新建立请求。
+  两个 lease 都不暴露为配置，不改变公开 API、wire protocol 或持久化格式。guard 释放后的遥测只做
   原子 epoch/gate 校验，不重新等待该锁，并在对应请求或 stream lease 预算内完成或取消。
   zero-length body 也必须等待实际 EOF；若底层 body 已确认 end-of-stream，则立即完成并释放
   guard，无需额外 poll。Content-Length 或 response headers 不能代替该确认；未知长度和非空
@@ -101,8 +103,9 @@
   不得触发跨路径重试。详细约束见本节与传输和幂等规则。
 - **REQ-GATE**: authoritative gate 下普通 Raft apply 必须保持可推进；首次认证与显式开关
   切换保留 write barrier，准入与状态初始化必须受内部 deadline 约束。
-- **REQ-BODY**: response guard 必须覆盖实际 body 生命周期；普通 body 使用调用方 deadline，
-  runtime-events SSE 使用三秒 admission/首字节及独立十五分钟 lease，终态必须释放 guard。
+- **REQ-BODY**: response guard 必须覆盖实际 body 生命周期；普通内部读使用十秒
+  admission/首字节及独立六十秒 body lease，runtime-events SSE 使用三秒 admission/首字节及
+  独立十五分钟 lease，终态必须释放 guard。
 - **REQ-RESOURCE**: 共享传输、遥测与完成处理必须遵守本文既定的连接、内存和 CPU 上限。
 - **REQ-OPS**: host-managed 与容器的升级必须遵守既有 auth epoch 维护与回滚合同。
 
@@ -196,9 +199,10 @@
 - Mesh 预算为 `min(5s, max(500ms, total/3))`；公网取得剩余预算。
 - Mesh gate admission 消耗同一请求的 Mesh slice；admission deadline 到期表示请求尚未 dispatch，
   只读、Raft 幂等和 durable history 请求仍可用剩余预算走 Public fallback。已签名响应头之后的
-  body deadline 属于权威响应的终止，不得改走 Public 或其他路径重试。runtime-events SSE 的
-  3 秒 slice 在首字节后由固定 15 分钟内部 stream lease 接管；EOF、body error、客户端取消和
-  lease 到期都会释放 guard，客户端重新发起下一次 SSE 请求。
+  body deadline 属于权威响应的终止，不得改走 Public 或其他路径重试。普通内部读在首字节后由
+  固定 60 秒 body lease 接管，足以覆盖 1 MiB 级 admin 载荷在公网回落上的传输；runtime-events
+  SSE 的 3 秒 slice 在首字节后由固定 15 分钟内部 stream lease 接管；EOF、body error、客户端
+  取消和 lease 到期都会释放 guard，客户端重新发起下一次 SSE 请求。
 - 请求 deadline 后的 Public 成功/失败状态清理与其他 deferred completion 共用最多 32 个
   active work 的通道，不得逐请求新增无界等待任务。内部清理的绝对 30 秒期限从调度时起算，
   包含排队和锁等待；持锁后仍需校验到期及探测 token，过期任务不得写状态或清除较新的探测槽。
@@ -439,8 +443,9 @@ capability 与离线状态、源节点路径统计及 stale/unknown、私有 vot
   且不排队 gate writer；持有 read guard 且已有 gate transition writer 时，Mesh admission 在请求
   deadline 内取消并保留未 dispatch 分类，Public fallback 使用剩余预算。
 - finite、erroring、dropped 与 stalled signed response body 均覆盖 guard 的完整生命周期：EOF、
-  error、取消、未继续 poll 和 deadline/stream lease 必须释放 guard；runtime-events SSE 的 3 秒
-  admission 不得截断首字节之后的长驻 body，signed-header body timeout 不得触发 Public fallback。
+  error、取消、未继续 poll 和 deadline/stream lease 必须释放 guard；普通内部读与 runtime-events
+  SSE 的 admission/首字节预算都不得截断首字节之后的 body，signed-header body timeout 不得触发
+  Public fallback。
   未 dispatch 的 half-open probe 必须释放其占位，限时 telemetry 不得跨过请求或 stream lease
   deadline，或把旧 epoch 状态写入新 epoch。
 - 50-peer 15 分钟 workload 中 XP peak anonymous PSS 不超过 18,432 KiB，XP total PSS 与

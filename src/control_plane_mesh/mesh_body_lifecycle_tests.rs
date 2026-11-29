@@ -513,3 +513,82 @@ async fn reenable_preflight_waits_for_snapshot_reservation_before_dispatch() {
     .expect("re-enable preflight should resume after reservation release");
     mesh_task.abort();
 }
+
+/// A one-megabyte admin payload used to fail with `error decoding response body` because the
+/// three-second admission budget also bounded body reception. The leased path must keep the body
+/// readable after that budget expires.
+#[tokio::test(start_paused = true)]
+async fn leased_body_outlives_first_byte_budget() {
+    use futures_util::StreamExt;
+
+    let gate_lock = Arc::new(tokio::sync::RwLock::new(()));
+    let gate_guard = gate_lock.clone().read_owned().await;
+    let chunk = bytes::Bytes::from(vec![b'x'; 64 * 1024]);
+    let body =
+        futures_util::stream::iter((0..16).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
+    let response = reqwest::Response::from(
+        axum::http::Response::builder()
+            .status(reqwest::StatusCode::OK)
+            .body(reqwest::Body::wrap_stream(body))
+            .expect("synthetic response"),
+    );
+    let response = super::reverse::attach_mesh_gate_with_body_lease(
+        response,
+        gate_guard,
+        Instant::now() + crate::http::mesh::PEER_READ_FIRST_BYTE_BUDGET,
+        crate::http::mesh::PEER_READ_BODY_LEASE,
+        None,
+    );
+    let mut body = response.bytes_stream();
+    let mut received = 0usize;
+    // Sixteen chunks at one simulated second each run past the ten-second first-byte budget while
+    // staying inside the sixty-second body lease, which is the shape of a slow public fallback.
+    while let Some(item) = body.next().await {
+        received += item.expect("leased body chunk").len();
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(received, 1024 * 1024, "the whole payload must survive");
+    assert!(
+        gate_lock.clone().try_write_owned().is_ok(),
+        "a completed leased body must release the gate guard"
+    );
+}
+
+/// The body lease still terminates a stalled transfer, so the gate guard cannot be pinned forever.
+#[tokio::test(start_paused = true)]
+async fn leased_body_expires_after_the_body_lease() {
+    use futures_util::StreamExt;
+
+    let gate_lock = Arc::new(tokio::sync::RwLock::new(()));
+    let gate_guard = gate_lock.clone().read_owned().await;
+    let body = futures_util::stream::once(async {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"first"))
+    })
+    .chain(futures_util::stream::pending());
+    let response = reqwest::Response::from(
+        axum::http::Response::builder()
+            .status(reqwest::StatusCode::OK)
+            .body(reqwest::Body::wrap_stream(body))
+            .expect("synthetic response"),
+    );
+    let response = super::reverse::attach_mesh_gate_with_body_lease(
+        response,
+        gate_guard,
+        Instant::now() + crate::http::mesh::PEER_READ_FIRST_BYTE_BUDGET,
+        crate::http::mesh::PEER_READ_BODY_LEASE,
+        None,
+    );
+    let mut body = response.bytes_stream();
+    assert!(body.next().await.expect("first chunk").is_ok());
+    tokio::task::yield_now().await;
+    tokio::time::advance(crate::http::mesh::PEER_READ_BODY_LEASE).await;
+    tokio::task::yield_now().await;
+    assert!(
+        body.next().await.is_none(),
+        "an exhausted body lease closes the stream as EOF"
+    );
+    assert!(
+        gate_lock.clone().try_write_owned().is_ok(),
+        "body lease expiry must release the gate guard"
+    );
+}

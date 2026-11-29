@@ -1,8 +1,6 @@
-use tokio::time::Duration;
-
 use super::{
     AlertItem, AlertsResponse, ApiError, AppState, build_local_alerts,
-    mesh::send_mesh_internal_read,
+    mesh::{self, send_mesh_internal_read},
 };
 
 fn build_resource_alerts(state: &AppState) -> Vec<AlertItem> {
@@ -82,7 +80,7 @@ pub(super) async fn admin_get_alerts_response(
             &client,
             &node,
             "/api/admin/_internal/alerts".to_string(),
-            Duration::from_secs(3),
+            mesh::PEER_READ_FIRST_BYTE_BUDGET,
         )
         .await
         {
