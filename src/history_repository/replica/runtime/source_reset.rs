@@ -57,9 +57,9 @@ impl RepositoryReplicaRuntime {
         stream: &str,
     ) -> Result<SourceStreamResetPreview, RepositoryRuntimeError> {
         let Some(quarantine) = self.snapshot.local_source.quarantined_stream(stream) else {
-            return Err(RepositoryRuntimeError::Storage(format!(
-                "source stream is not quarantined: {stream}"
-            )));
+            return Err(RepositoryRuntimeError::SourceStreamNotQuarantined(
+                stream.to_owned(),
+            ));
         };
         let abandoned_epoch = self
             .snapshot
@@ -78,22 +78,23 @@ impl RepositoryReplicaRuntime {
             .storage
             .source_delivery_journal_stream_usage(stream, next_epoch)
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-        Ok(SourceStreamResetPreview {
+        let mut preview = SourceStreamResetPreview {
             stream: stream.to_owned(),
             abandoned_epoch,
             receiver_watermark: quarantine.receiver_watermark,
             next_epoch,
             journal_pending_segments,
             journal_pending_bytes,
-            fingerprint: stream_reset_fingerprint(
-                self.snapshot.cluster_id.as_deref().unwrap_or_default(),
-                self.snapshot.local_source.node_id().unwrap_or_default(),
-                stream,
-                quarantine,
-                abandoned_epoch,
-                next_epoch,
-            )?,
-        })
+            fingerprint: String::new(),
+        };
+        preview.fingerprint = stream_reset_fingerprint(
+            self.snapshot.cluster_id.as_deref().unwrap_or_default(),
+            self.snapshot.local_source.node_id().unwrap_or_default(),
+            stream,
+            quarantine,
+            &preview,
+        )?;
+        Ok(preview)
     }
 
     /// Apply an operator-confirmed reset: drop every undeliverable row of the abandoned epoch and
@@ -103,18 +104,15 @@ impl RepositoryReplicaRuntime {
         stream: &str,
         expected_fingerprint: &str,
     ) -> Result<SourceStreamResetPreview, RepositoryRuntimeError> {
+        // Re-derive everything under the current state. The fingerprint was produced by an earlier
+        // preview, and a receiver or collector may have moved the quarantine since then: the
+        // comparison below is what fails closed, not the values the caller was shown.
         let preview = self.source_stream_reset_preview(stream)?;
         if preview.fingerprint != expected_fingerprint {
-            return Err(RepositoryRuntimeError::Storage(
-                "source stream reset fingerprint does not match the current state".to_owned(),
-            ));
+            return Err(RepositoryRuntimeError::SourceStreamResetFingerprintMismatch);
         }
         let previous = self.snapshot.local_source.clone();
-        let abandoned_epoch = self
-            .snapshot
-            .local_source
-            .stream_epoch(stream)
-            .max(preview.abandoned_epoch);
+        let abandoned_epoch = preview.abandoned_epoch;
         let stream_state = self
             .snapshot
             .local_source
@@ -149,18 +147,20 @@ impl RepositoryReplicaRuntime {
             self.snapshot.local_source = previous;
             return Err(RepositoryRuntimeError::StateLimitExceeded);
         }
-        if let Err(error) = self
-            .storage
-            .discard_source_delivery_journal_stream(
-                stream,
-                abandoned_epoch,
-                preview.next_epoch,
-                &control_payload,
-            )
-            .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
-        {
+        if let Err(error) = self.storage.discard_source_delivery_journal_stream(
+            stream,
+            abandoned_epoch,
+            preview.next_epoch,
+            preview.journal_pending_segments,
+            preview.journal_pending_bytes,
+            &control_payload,
+        ) {
             self.snapshot.local_source = previous;
-            return Err(error);
+            return Err(if error.is_stream_reset_journal_changed() {
+                RepositoryRuntimeError::SourceStreamResetJournalChanged
+            } else {
+                RepositoryRuntimeError::Storage(error.to_string())
+            });
         }
         Ok(preview)
     }
@@ -171,8 +171,7 @@ fn stream_reset_fingerprint(
     source_node_id: &str,
     stream: &str,
     quarantine: &StreamQuarantine,
-    abandoned_epoch: u64,
-    next_epoch: u64,
+    preview: &SourceStreamResetPreview,
 ) -> Result<String, RepositoryRuntimeError> {
     let bytes = serde_json::to_vec(&serde_json::json!({
         "cluster_id": cluster_id,
@@ -180,8 +179,10 @@ fn stream_reset_fingerprint(
         "stream": stream,
         "quarantined_epoch": quarantine.quarantined_epoch,
         "receiver_watermark": quarantine.receiver_watermark,
-        "next_epoch": next_epoch,
-        "abandoned_epoch": abandoned_epoch,
+        "next_epoch": preview.next_epoch,
+        "abandoned_epoch": preview.abandoned_epoch,
+        "journal_pending_segments": preview.journal_pending_segments,
+        "journal_pending_bytes": preview.journal_pending_bytes,
     }))
     .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
     Ok(hex::encode(Sha256::digest(bytes)))

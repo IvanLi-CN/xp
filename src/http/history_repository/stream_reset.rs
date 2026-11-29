@@ -52,7 +52,7 @@ pub(crate) async fn admin_internal_history_repository_stream_reset(
     let mut runtime = state.repository_replica.lock().await;
     let preview =
         worker::repository_blocking(|| runtime.source_stream_reset_preview(&request.stream))
-            .map_err(stream_reset_error)?;
+            .map_err(repository_error)?;
     let Some(expected) = expected else {
         return Ok(Json(serde_json::json!({
             "preview": preview,
@@ -62,31 +62,11 @@ pub(crate) async fn admin_internal_history_repository_stream_reset(
     let applied = worker::repository_blocking(|| {
         runtime.apply_local_source_stream_reset(&request.stream, expected)
     })
-    .map_err(stream_reset_error)?;
+    .map_err(repository_error)?;
     Ok(Json(serde_json::json!({
         "preview": applied,
         "applied": true,
     })))
-}
-
-fn stream_reset_error(error: RepositoryRuntimeError) -> ApiError {
-    if let RepositoryRuntimeError::Storage(message) = &error {
-        if message.starts_with("source stream is not quarantined") {
-            return ApiError::new(
-                "history_stream_not_quarantined",
-                StatusCode::CONFLICT,
-                message.clone(),
-            );
-        }
-        if message.starts_with("source stream reset fingerprint") {
-            return ApiError::new(
-                "history_stream_reset_fingerprint_mismatch",
-                StatusCode::CONFLICT,
-                message.clone(),
-            );
-        }
-    }
-    repository_error(error)
 }
 
 #[cfg(test)]

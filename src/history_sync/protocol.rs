@@ -885,7 +885,11 @@ impl SegmentReceiver {
         });
         self.quarantined_streams.retain(|key, epoch| {
             !(key.source_node_id == source_node_id
-                && *epoch == source_epoch.saturating_add(1)
+                // A stream reset may have advanced this stream several epochs at once, so every
+                // quarantine entry beyond the abandoned epoch belongs to this reset. Matching only
+                // exactly `source_epoch + 1` left later entries behind, and those made the next
+                // backfill attempt answer `Quarantined` with no way to clear it.
+                && *epoch > source_epoch
                 && matches(&key.stream))
         });
         self.tombstones.retain(|key| {

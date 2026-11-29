@@ -16,6 +16,12 @@ pub(crate) enum RepositoryRuntimeError {
     LegacySegmentCursorIndexPending,
     WriteStopped(HistoryWriteAvailability),
     StateLimitExceeded,
+    /// The requested source stream has no recorded terminal quarantine to abandon.
+    SourceStreamNotQuarantined(String),
+    /// The operator fingerprint does not describe the current reset inputs.
+    SourceStreamResetFingerprintMismatch,
+    /// The abandoned journal contents moved after the preview named them.
+    SourceStreamResetJournalChanged,
 }
 
 impl RepositoryRuntimeError {

@@ -275,6 +275,8 @@
   (`xp-ops xp history-stream-reset`). Preview returns the abandoned epoch, receiver watermark,
   target epoch, the per-stream row statistics that apply will delete, and a fingerprint over
   cluster, source identity, stream, both epochs, the receiver watermark, and those statistics.
+  Apply re-derives the same values inside the delete transaction; if the quarantine identity or
+  the row set moved since the preview it fails closed with a conflict and deletes nothing.
   Apply requires `--apply --yes --expected-fingerprint`, deletes every row of that stream below
   `next_epoch` and writes the new control snapshot in one SQLite transaction, then sets the stream
   epoch override to `next_epoch` with sequence zero and no predecessor hash. Live source streams

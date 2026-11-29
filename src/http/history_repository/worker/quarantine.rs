@@ -22,11 +22,10 @@ pub(super) async fn record_source_stream_quarantines(
                     "history source stream quarantined; run xp-ops xp history-stream-reset"
                 ),
                 Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    error = %error,
-                    stream = %quarantine.stream,
-                    "failed to persist local history source stream quarantine"
-                ),
+                // A quarantine that never reaches durable state keeps the stream capturing and
+                // retrying the same chain, which is the failure this path exists to end. Surface
+                // it instead of logging and continuing.
+                Err(error) => return Err(error),
             }
         }
         Ok::<(), RepositoryRuntimeError>(())

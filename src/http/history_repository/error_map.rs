@@ -32,6 +32,21 @@ pub(crate) fn repository_error(error: RepositoryRuntimeError) -> ApiError {
             StatusCode::CONFLICT,
             "repository repair response changed before completion",
         ),
+        RepositoryRuntimeError::SourceStreamNotQuarantined(stream) => ApiError::new(
+            "history_stream_not_quarantined",
+            StatusCode::CONFLICT,
+            format!("source stream is not quarantined: {stream}"),
+        ),
+        RepositoryRuntimeError::SourceStreamResetFingerprintMismatch => ApiError::new(
+            "history_stream_reset_fingerprint_mismatch",
+            StatusCode::CONFLICT,
+            "source stream reset fingerprint does not match the current state",
+        ),
+        RepositoryRuntimeError::SourceStreamResetJournalChanged => ApiError::new(
+            "history_stream_reset_journal_changed",
+            StatusCode::CONFLICT,
+            "source stream reset journal changed since the preview; preview again",
+        ),
         RepositoryRuntimeError::Storage(error) => ApiError::internal(error),
     }
 }

@@ -29,6 +29,8 @@
   提交要求 `--apply --yes --expected-fingerprint`，在单个 SQLite 事务中删除该流旧 epoch 的
   全部 outbox 行并写入新的控制快照，然后把该流 epoch 设为 `next_epoch`、序号归零、
   前驱 hash 清空。
+  指纹同时绑定待删除行数与字节数；提交在事务内重新核对，预览之后隔离身份或行集合变化
+  则以冲突失败、不删除任何行，而不是删掉另一批不可替代的行。
 - 目标 epoch 取被放弃 epoch + 1 与接收方建议值的较大者，避免控制快照丢失后 epoch 回退。
   被放弃 epoch 取该流本地 epoch 与 quarantine 记录 epoch 的较大者，因此一条流可以连续
   reset 多次而不会重复使用已放弃的 epoch。

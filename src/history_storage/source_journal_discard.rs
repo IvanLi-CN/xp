@@ -72,6 +72,8 @@ impl HistoryStorage {
         stream: &str,
         previous_source_epoch: u64,
         next_source_epoch: u64,
+        expected_segments: usize,
+        expected_bytes: u64,
         control_payload: &[u8],
     ) -> Result<()> {
         let mut backend = self.lock_backend();
@@ -98,6 +100,14 @@ impl HistoryStorage {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .map_err(sqlite_error)?;
+        // The operator approved a preview that named these counts. If the journal moved between
+        // that preview and this transaction, delete nothing and fail closed rather than discard a
+        // different set of the only copy of those records.
+        if usize::try_from(segments).unwrap_or(usize::MAX) != expected_segments
+            || u64::try_from(bytes).unwrap_or_default() != expected_bytes
+        {
+            return Err(HistoryStorageError(STREAM_RESET_JOURNAL_CHANGED.to_owned()));
+        }
         transaction
             .execute(
                 "DELETE FROM source_delivery_journal

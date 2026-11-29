@@ -578,25 +578,38 @@ impl RepositoryReplicaRuntime {
         if !self.storage.is_sqlite() {
             return Ok(true);
         }
+        // A quarantined stream's rows never leave the journal until an operator reset, so they must
+        // not keep a stale in-memory window alive: that window suppresses rebuilding the bounded
+        // page for every stream that could still drain.
+        let quarantined = self
+            .snapshot
+            .local_source
+            .quarantined_streams
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let excluded = |stream: &str| quarantined.iter().any(|name| name == stream);
         let had_pending_window = self
             .snapshot
             .local_source
             .streams
-            .values()
-            .any(|stream| !stream.pending.is_empty());
+            .iter()
+            .any(|(stream, state)| !state.pending.is_empty() && !excluded(stream));
         let pending_window_segments = self
             .snapshot
             .local_source
             .streams
-            .values()
-            .map(|stream| stream.pending.len())
+            .iter()
+            .filter(|(stream, _)| !excluded(stream))
+            .map(|(_, state)| state.pending.len())
             .sum::<usize>();
         let pending_window_wire_bytes = self
             .snapshot
             .local_source
             .streams
-            .values()
-            .flat_map(|stream| stream.pending.iter())
+            .iter()
+            .filter(|(stream, _)| !excluded(stream))
+            .flat_map(|(_, state)| state.pending.iter())
             .map(|segment| segment.wire.len())
             .sum::<usize>();
         let legacy_rows = self
@@ -664,6 +677,21 @@ impl RepositoryReplicaRuntime {
             .into_iter()
             .chain(std::iter::once("tombstone".to_owned()))
             .collect::<Vec<_>>();
+        // Quarantined streams are terminal: their rows stay durable but must never occupy the
+        // replay window or a delivery page, otherwise every page fails on the same stream again.
+        // Apply the exclusion before the head budget is spent, so a terminal stream cannot shrink
+        // the page available to the streams that can still drain.
+        let quarantined = self
+            .snapshot
+            .local_source
+            .quarantined_streams
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let stream_names = stream_names
+            .into_iter()
+            .filter(|stream| !quarantined.iter().any(|name| name == stream))
+            .collect::<Vec<_>>();
         let stream_heads = self
             .storage
             .source_delivery_journal_stream_heads(&stream_names, max_segments, max_wire_bytes)
@@ -674,30 +702,13 @@ impl RepositoryReplicaRuntime {
             .source_delivery_journal_page_with_budget(
                 max_segments.saturating_sub(stream_heads.len()),
                 max_wire_bytes.saturating_sub(head_wire_bytes),
-                &self
-                    .snapshot
-                    .local_source
-                    .quarantined_streams
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                &quarantined,
             )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
         {
             SourceDeliveryJournalPage::Ready(rows) => (rows, false),
             SourceDeliveryJournalPage::Repairing => (Vec::new(), true),
         };
-        // A quarantined stream is terminal: its rows stay durable but must never occupy the replay
-        // window or a delivery page, otherwise every page fails on the same stream again.
-        let quarantined = &self.snapshot.local_source.quarantined_streams;
-        let stream_heads = stream_heads
-            .into_iter()
-            .filter(|row| !quarantined.contains_key(&row.stream))
-            .collect::<Vec<_>>();
-        let rows = rows
-            .into_iter()
-            .filter(|row| !quarantined.contains_key(&row.stream))
-            .collect::<Vec<_>>();
         if order_repairing {
             return Ok(false);
         }

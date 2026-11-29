@@ -516,3 +516,169 @@ fn a_lagging_collector_accepts_the_reset_epoch_as_a_declared_forward_loss() {
             && gap.reason.as_deref() == Some("source_retention_expired")
     }));
 }
+
+#[test]
+fn apply_rejects_a_quarantine_moved_after_the_preview() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![runtime_record(b"runtime:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue runtime");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+    let preview = runtime
+        .source_stream_reset_preview("runtime")
+        .expect("preview");
+
+    // A collector replays the same conflict at a later receiver watermark while the operator
+    // still holds the earlier fingerprint.
+    let mut advanced = quarantine("runtime", epoch);
+    advanced.receiver_watermark = 9;
+    advanced.next_epoch = epoch.saturating_add(5);
+    runtime
+        .record_local_source_stream_quarantine(&advanced)
+        .expect("record advanced quarantine");
+
+    let error = runtime
+        .apply_local_source_stream_reset("runtime", &preview.fingerprint)
+        .expect_err("the previewed identity no longer matches");
+    assert!(matches!(
+        error,
+        RepositoryRuntimeError::SourceStreamResetFingerprintMismatch
+    ));
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        1,
+        "a mismatched reset must not discard the abandoned rows"
+    );
+}
+
+#[test]
+fn resetting_a_stream_that_is_not_quarantined_is_a_typed_conflict() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let runtime = load(temporary.path());
+
+    let error = runtime
+        .source_stream_reset_preview("runtime")
+        .expect_err("an unquarantined stream has nothing to abandon");
+    assert!(matches!(
+        error,
+        RepositoryRuntimeError::SourceStreamNotQuarantined(ref stream) if stream == "runtime"
+    ));
+}
+
+#[test]
+fn a_quarantined_stream_does_not_hold_the_replay_page_of_the_others() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![
+                runtime_record(b"runtime:first"),
+                traffic_record(b"traffic:first"),
+            ],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue both streams");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+
+    let page = runtime.local_source_pending_segments_page();
+    assert!(
+        page.iter().any(|segment| {
+            SignedSegment::from_wire(&segment.wire)
+                .expect("decode")
+                .canonical()
+                .first_cursor()
+                .stream()
+                == "traffic"
+        }),
+        "the quarantined stream must not starve the surviving stream"
+    );
+    assert!(
+        page.iter().all(|segment| {
+            SignedSegment::from_wire(&segment.wire)
+                .expect("decode")
+                .canonical()
+                .first_cursor()
+                .stream()
+                != "runtime"
+        }),
+        "the quarantined stream must stay out of the page"
+    );
+}
+#[test]
+fn preview_fingerprint_refuses_a_journal_that_moved_after_the_preview() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![runtime_record(b"runtime:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue runtime");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+    let preview = runtime
+        .source_stream_reset_preview("runtime")
+        .expect("preview");
+    assert_eq!(preview.journal_pending_segments, 1);
+
+    // The durable row set the operator was shown changes. The fingerprint binds those counts, so
+    // the stale preview must be refused before anything is deleted.
+    runtime
+        .storage
+        .discard_source_delivery_journal_stream(
+            "runtime",
+            epoch,
+            preview.next_epoch,
+            preview.journal_pending_segments,
+            preview.journal_pending_bytes,
+            b"{}",
+        )
+        .expect("remove the previewed row");
+    let error = runtime
+        .apply_local_source_stream_reset("runtime", &preview.fingerprint)
+        .expect_err("the previewed rows no longer exist");
+    assert!(
+        matches!(
+            error,
+            RepositoryRuntimeError::SourceStreamResetFingerprintMismatch
+        ),
+        "a moved journal must not be accepted as the approved delete, got {error:?}"
+    );
+}

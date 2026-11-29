@@ -109,6 +109,17 @@ impl HistorySource {
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryStorageError(String);
 
+impl HistoryStorageError {
+    /// Whether this error means the previewed journal contents moved before the delete ran. The
+    /// reset path maps it to a retryable conflict instead of an internal failure.
+    pub(crate) fn is_stream_reset_journal_changed(&self) -> bool {
+        self.0.contains(STREAM_RESET_JOURNAL_CHANGED)
+    }
+}
+
+pub(crate) const STREAM_RESET_JOURNAL_CHANGED: &str =
+    "source stream reset journal contents changed since the preview";
+
 const REPOSITORY_HISTORY_EXPORT_LEASE_SECONDS: u64 = 15 * 60;
 const MAX_ACTIVE_REPOSITORY_HISTORY_EXPORTS: usize = 4;
 

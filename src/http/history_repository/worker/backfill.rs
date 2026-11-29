@@ -791,9 +791,14 @@ async fn receive_peer_backfill_page(
         );
     }
     if let Err(error) = receive_result {
+        // Both variants describe the same terminal fork: `ForkDetected` on first detection and
+        // `Quarantined` once the stream is already marked. A backfill stream that only handled the
+        // first would keep retrying the same page forever with no operator entry point.
         if matches!(
             error,
-            RepositoryRuntimeError::Protocol(ProtocolError::ForkDetected { .. })
+            RepositoryRuntimeError::Protocol(
+                ProtocolError::ForkDetected { .. } | ProtocolError::Quarantined { .. }
+            )
         ) {
             state
                 .repository_replica

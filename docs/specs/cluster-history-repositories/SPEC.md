@@ -237,6 +237,8 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
 - 解除隔离只能通过本机签名命令 `xp-ops xp history-stream-reset`：
   预览返回被放弃 epoch、接收水位、目标 epoch、待删除行统计和指纹；
   提交要求 `--apply --yes --expected-fingerprint`。
+  指纹绑定集群、源节点、流、被放弃 epoch、目标 epoch、接收水位与待删除行统计；
+  预览之后隔离身份或 outbox 行集合发生变化，提交必须以冲突失败且不删除任何行。
   提交在同一个 SQLite 事务中删除该流旧 epoch 的全部 outbox 行并写入新的控制快照，
   把该流的 epoch 设为 `next_epoch`、序号归零、前驱 hash 清空，同时清除本地隔离标记。
   预览的待删除行统计只覆盖该流被放弃 epoch 的行，就是提交实际删除的数量。
