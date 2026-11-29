@@ -3786,10 +3786,8 @@ async fn missing_online_ip_list_with_nonzero_online_count_marks_ip_usage_unavail
         .unwrap();
 
     let store_guard = store.lock().await;
-    assert_eq!(
-        store_guard.latest_inbound_ip_usage_minute(),
-        Some(floor_minute(now))
-    );
+    // An unavailable minute is not a sampled minute: the watermark stays put.
+    assert_eq!(store_guard.latest_inbound_ip_usage_minute(), None);
     assert!(store_guard.inbound_ip_usage().online_stats_unavailable);
     assert!(
         !store_guard
@@ -3885,3 +3883,5 @@ async fn invalid_stats_values_do_not_corrupt_usage() {
 
     let _ = shutdown.send(());
 }
+
+mod native;

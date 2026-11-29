@@ -146,12 +146,7 @@ pub fn build_snapshot(
         }
         let meta: crate::protocol::VlessRealityVisionTcpEndpointMeta =
             serde_json::from_value(endpoint.meta.clone())?;
-        if !is_native_endpoint(endpoint, native_runtime_enabled)
-            || !matches!(
-                meta.transport,
-                crate::protocol::VlessRealityTransport::Xhttp
-            )
-        {
+        if !serves_native_endpoint(endpoint, native_runtime_enabled) {
             continue;
         }
         let reality_tls_target = if meta.managed_default {
@@ -350,6 +345,26 @@ pub(crate) fn is_native_endpoint(endpoint: &crate::domain::Endpoint, selected: b
                     .get("transport")
                     .and_then(|value| value.as_str())
                     == Some("xhttp")))
+}
+
+/// Whether the native data plane can serve this endpoint at all.
+///
+/// Traffic sampling and Proxy Snapshot construction share this predicate so a
+/// membership is never counted from a plane that structurally cannot serve it.
+pub(crate) fn serves_native_endpoint(
+    endpoint: &crate::domain::Endpoint,
+    native_selected: bool,
+) -> bool {
+    use crate::{domain::EndpointKind, protocol::VlessRealityTransport};
+    if endpoint.kind != EndpointKind::VlessRealityVisionTcp
+        || !is_native_endpoint(endpoint, native_selected)
+    {
+        return false;
+    }
+    serde_json::from_value::<crate::protocol::VlessRealityVisionTcpEndpointMeta>(
+        endpoint.meta.clone(),
+    )
+    .is_ok_and(|meta| matches!(meta.transport, VlessRealityTransport::Xhttp))
 }
 
 pub(crate) fn runtime_state_allows_proxy() -> bool {

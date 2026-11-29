@@ -9,13 +9,15 @@ use crate::{
     cycle::{CycleTimeZone, CycleWindowError, current_cycle_window_at},
     domain::{NodeQuotaReset, UserPriorityTier},
     inbound_ip_usage::floor_minute,
-    ip_geo_db::{IpGeoSource, SharedGeoResolver},
+    ip_geo_db::SharedGeoResolver,
     quota_policy,
     reconcile::ReconcileHandle,
     state::{JsonSnapshotStore, membership_key, membership_xray_email},
     tcp_connection_history::{persist_connections_minute, sample_connections_minute},
     xray,
 };
+
+mod ip_usage;
 
 const P1_CARRY_DAYS: u32 = 7;
 const P2_CARRY_DAYS: u32 = 2;
@@ -71,6 +73,8 @@ struct MembershipQuotaSnapshot {
     endpoint_id: String,
     node_id: String,
     endpoint_tag: Option<String>,
+    /// Whether the selected Traffic Source can report this membership's counters.
+    served: bool,
     node_quota_limit_bytes: u64,
     quota_reset_policy: QuotaResetPolicy,
     cycle_tz: CycleTimeZone,
@@ -147,13 +151,39 @@ async fn run_quota_tick_at_with_geo(
     reconcile: &ReconcileHandle,
     geo_resolver: &SharedGeoResolver,
 ) -> anyhow::Result<()> {
-    let (local_node_id, snapshots): (String, Vec<MembershipQuotaSnapshot>) = {
+    let selection = match crate::traffic_source::resolve(config) {
+        Ok(selection) => selection,
+        Err(sampling) => {
+            warn!(
+                source = sampling.source.as_str(),
+                detail = sampling.detail.as_deref().unwrap_or_default(),
+                "quota tick: ingress runtime is unreadable; usage is not advanced"
+            );
+            return Ok(());
+        }
+    };
+    run_quota_tick_at_with_source(now, config, store, reconcile, geo_resolver, &selection).await
+}
+
+async fn run_quota_tick_at_with_source(
+    now: DateTime<Utc>,
+    config: &Config,
+    store: &Arc<Mutex<JsonSnapshotStore>>,
+    reconcile: &ReconcileHandle,
+    geo_resolver: &SharedGeoResolver,
+    selection: &crate::traffic_source::TrafficSourceSelection,
+) -> anyhow::Result<()> {
+    let (local_node_id, snapshots, local_membership_keys): (
+        String,
+        Vec<MembershipQuotaSnapshot>,
+        std::collections::BTreeSet<String>,
+    ) = {
         let store = store.lock().await;
         let Some(local_node_id) = crate::reconcile::resolve_local_node_id(config, &store) else {
             warn!(
                 node_name = %config.node_name,
                 api_base_url = %config.api_base_url,
-                "quota tick: local node_id not found; skipping xray calls"
+                "quota tick: local node_id not found; skipping usage sampling"
             );
             return Ok(());
         };
@@ -182,6 +212,8 @@ async fn run_quota_tick_at_with_geo(
                 }
             };
 
+        let native_selected = crate::native_proxy_supervisor::runtime_state_allows_proxy();
+        let mut local_membership_keys = std::collections::BTreeSet::new();
         let mut out = Vec::new();
         for membership in store
             .state()
@@ -189,18 +221,32 @@ async fn run_quota_tick_at_with_geo(
             .iter()
             .filter(|m| m.node_id == local_node_id)
         {
+            let key = membership_key(&membership.user_id, &membership.endpoint_id);
+            local_membership_keys.insert(key.clone());
             if membership.user_id == crate::endpoint_probe::PROBE_USER_ID {
                 continue;
             }
             let Some(endpoint) = endpoints_by_id.get(&membership.endpoint_id) else {
                 continue;
             };
+            // A source can only account for memberships it structurally serves. A
+            // membership outside its domain has no counter, which is not the same
+            // as zero traffic.
+            let served = match selection.source {
+                crate::traffic_source::TrafficSource::Xray => {
+                    !crate::native_proxy_supervisor::is_native_endpoint(endpoint, native_selected)
+                }
+                crate::traffic_source::TrafficSource::XpProxy => {
+                    crate::native_proxy_supervisor::serves_native_endpoint(endpoint, true)
+                }
+            };
             out.push(MembershipQuotaSnapshot {
-                membership_key: membership_key(&membership.user_id, &membership.endpoint_id),
+                membership_key: key,
                 user_id: membership.user_id.clone(),
                 endpoint_id: membership.endpoint_id.clone(),
                 node_id: local_node_id.clone(),
                 endpoint_tag: Some(endpoint.tag.clone()),
+                served,
                 node_quota_limit_bytes,
                 quota_reset_policy,
                 cycle_tz,
@@ -208,16 +254,18 @@ async fn run_quota_tick_at_with_geo(
             });
         }
 
-        (local_node_id, out)
+        (local_node_id, out, local_membership_keys)
     };
 
     let sample_minute = floor_minute(now);
-    let should_collect_minute = {
+    let (collect_tcp_minute, collect_ip_minute) = {
         let store = store.lock().await;
-        store.latest_inbound_ip_usage_minute() != Some(sample_minute)
-            || store.latest_tcp_connection_usage_minute() != Some(sample_minute)
+        (
+            store.latest_tcp_connection_usage_minute() != Some(sample_minute),
+            store.latest_inbound_ip_usage_minute() != Some(sample_minute),
+        )
     };
-    if should_collect_minute {
+    if collect_tcp_minute {
         let tcp_endpoint_samples = {
             let store = store.lock().await;
             store
@@ -265,188 +313,112 @@ async fn run_quota_tick_at_with_geo(
             }
         }
         drop(store_guard);
+    }
 
-        if !snapshots.is_empty() {
-            let mut online_samples = Vec::new();
-            let mut online_stats_unavailable = false;
-            let mut minute_client = match xray::connect(config.xray_api_addr).await {
-                Ok(client) => Some(client),
-                Err(err) => {
-                    warn!(%err, "quota tick: xray connect failed for online ip usage sampling");
-                    None
-                }
-            };
-
-            if let Some(client) = minute_client.as_mut() {
-                for snapshot in &snapshots {
-                    let email = membership_xray_email(&snapshot.user_id, &snapshot.endpoint_id);
-                    let empty_sample = || crate::inbound_ip_usage::InboundIpMinuteSample {
-                        membership_key: snapshot.membership_key.clone(),
-                        user_id: snapshot.user_id.clone(),
-                        node_id: snapshot.node_id.clone(),
-                        endpoint_id: snapshot.endpoint_id.clone(),
-                        endpoint_tag: snapshot.endpoint_tag.clone().unwrap_or_default(),
-                        ips: Vec::new(),
-                    };
-
-                    match client.get_user_online_ip_list(&email).await {
-                        Ok(ips) => {
-                            online_samples.push(crate::inbound_ip_usage::InboundIpMinuteSample {
-                                membership_key: snapshot.membership_key.clone(),
-                                user_id: snapshot.user_id.clone(),
-                                node_id: snapshot.node_id.clone(),
-                                endpoint_id: snapshot.endpoint_id.clone(),
-                                endpoint_tag: snapshot.endpoint_tag.clone().unwrap_or_default(),
-                                ips: ips.into_iter().collect(),
-                            })
-                        }
-                        Err(status) if status.code() == tonic::Code::Unimplemented => {
-                            online_stats_unavailable = true;
-                            warn!(membership_key = %snapshot.membership_key, %status, "quota tick: xray online stats are unavailable");
-                            break;
-                        }
-                        Err(status) if xray::is_not_found(&status) => {
-                            match client.get_user_online_count(&email).await {
-                                Ok(Some(0)) => online_samples.push(empty_sample()),
-                                Ok(Some(count)) => {
-                                    online_stats_unavailable = true;
-                                    warn!(membership_key = %snapshot.membership_key, online_count = count, "quota tick: xray online ip list missing while online count is non-zero");
-                                    break;
-                                }
-                                Ok(None) => online_samples.push(empty_sample()),
-                                Err(count_status)
-                                    if count_status.code() == tonic::Code::Unimplemented =>
-                                {
-                                    online_stats_unavailable = true;
-                                    warn!(membership_key = %snapshot.membership_key, status = %count_status, "quota tick: xray online stats are unavailable");
-                                    break;
-                                }
-                                Err(count_status) => {
-                                    warn!(membership_key = %snapshot.membership_key, status = %count_status, "quota tick: xray get_user_online_count failed after missing online ip list");
-                                    online_samples.push(empty_sample());
-                                }
-                            }
-                        }
-                        Err(status) => {
-                            warn!(membership_key = %snapshot.membership_key, %status, "quota tick: xray get_user_online_ip_list failed");
-                            online_samples.push(empty_sample());
-                        }
-                    }
-                }
-            } else {
-                online_stats_unavailable = true;
-            }
-
-            let lookup_candidates = if online_stats_unavailable
-                || geo_resolver.ip_geo_source() == IpGeoSource::Missing
-            {
-                Vec::new()
-            } else {
-                let store_guard = store.lock().await;
-                store_guard
-                    .collect_inbound_ip_usage_lookup_candidates(sample_minute, &online_samples)
-            };
-            if !lookup_candidates.is_empty() {
-                geo_resolver.enqueue_pending_ips(&lookup_candidates).await;
-            }
-            if geo_resolver.ip_geo_source() != IpGeoSource::Missing
-                && geo_resolver.has_pending_ips().await
-                && let Some(prime_guard) = geo_resolver.begin_prime()
-            {
-                let store = store.clone();
-                let geo_resolver = geo_resolver.clone();
-                let task = tokio::spawn(async move {
-                    let _prime_guard = prime_guard;
-                    let candidates = geo_resolver.drain_pending_ips().await;
-                    if candidates.is_empty() {
-                        return;
-                    }
-                    if let Err(err) = geo_resolver.prime_ips(candidates.clone()).await {
-                        warn!(%err, "quota tick: country.is lookup failed");
-                    }
-
-                    let mut store = store.lock().await;
-                    if let Err(err) = store.maybe_update_inbound_ip_usage(|usage| {
-                        usage.backfill_geo_for_ips(&candidates, &geo_resolver)
-                    }) {
-                        warn!(%err, "quota tick: failed to backfill inbound ip usage geo");
-                    }
-                    let unresolved = store
-                        .inbound_ip_usage()
-                        .collect_missing_geo_for_ips(&candidates);
-                    drop(store);
-                    if !unresolved.is_empty() {
-                        geo_resolver.enqueue_pending_ips(&unresolved).await;
-                    }
-                });
-                let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
-            }
-
-            let mut store_guard = store.lock().await;
-            if let Err(err) = store_guard.record_inbound_ip_usage_samples(
-                sample_minute,
-                online_stats_unavailable,
-                if online_stats_unavailable {
-                    &[]
-                } else {
-                    &online_samples
-                },
-                geo_resolver,
-                geo_resolver.ip_geo_source() != IpGeoSource::Missing,
-            ) {
-                warn!(%err, "quota tick: failed to persist inbound ip usage snapshot");
-            }
-        }
+    if collect_ip_minute && snapshots.iter().any(|snapshot| snapshot.served) {
+        ip_usage::sample_online_ip_usage(
+            store,
+            geo_resolver,
+            config,
+            &snapshots,
+            selection,
+            sample_minute,
+        )
+        .await;
     }
 
     if snapshots.is_empty() {
         return Ok(());
     }
 
-    let mut client = match xray::connect(config.xray_api_addr).await {
-        Ok(client) => client,
-        Err(err) => {
-            warn!(%err, "quota tick skip: xray connect failed");
-            return Ok(());
+    let memberships = snapshots
+        .iter()
+        .filter(|snapshot| snapshot.served)
+        .map(|snapshot| crate::traffic_source::LocalMembership {
+            membership_key: snapshot.membership_key.clone(),
+            user_id: snapshot.user_id.clone(),
+            endpoint_id: snapshot.endpoint_id.clone(),
+            is_probe: false,
+        })
+        .collect::<Vec<_>>();
+    let mut totals_by_key = std::collections::BTreeMap::new();
+    match crate::traffic_source::collect_with(selection, &memberships).await {
+        Ok(sample) => {
+            for totals in sample.totals {
+                totals_by_key.insert(
+                    totals.membership_key,
+                    (totals.uplink_total, totals.downlink_total),
+                );
+            }
         }
-    };
+        Err(sampling) => {
+            // Only a readable source can move usage or last_seen_at. Pacing and
+            // cycle rollover still run below from the durable usage state.
+            warn!(
+                source = sampling.source.as_str(),
+                state = ?sampling.state,
+                detail = sampling.detail.as_deref().unwrap_or_default(),
+                "quota tick: traffic sample unavailable; usage is not advanced"
+            );
+        }
+    }
 
-    let mut ticks = Vec::new();
-    for snapshot in snapshots.clone() {
-        match update_membership_usage_once(now, store, &mut client, snapshot).await {
-            Ok(tick) => ticks.push(tick),
+    let mut used_by_key = std::collections::BTreeMap::new();
+    for snapshot in &snapshots {
+        let Some((uplink_total, downlink_total)) = totals_by_key.get(&snapshot.membership_key)
+        else {
+            continue;
+        };
+        match update_membership_usage_once(now, store, snapshot, *uplink_total, *downlink_total)
+            .await
+        {
+            Ok(used_bytes) => {
+                used_by_key.insert(snapshot.membership_key.clone(), used_bytes);
+            }
             Err(err) => warn!(%err, "quota tick: membership processing failed"),
+        }
+    }
+    {
+        // Memberships whose counter was not readable keep their durable usage; the
+        // missing counter is never applied as a zero delta.
+        let store = store.lock().await;
+        for snapshot in &snapshots {
+            used_by_key
+                .entry(snapshot.membership_key.clone())
+                .or_insert_with(|| {
+                    store
+                        .get_membership_usage(&snapshot.membership_key)
+                        .map(|usage| usage.used_bytes)
+                        .unwrap_or(0)
+                });
         }
     }
 
     let mut by_user: std::collections::BTreeMap<String, Vec<MembershipUsageTick>> =
         std::collections::BTreeMap::new();
-    for tick in ticks {
+    for snapshot in &snapshots {
+        let used_bytes = used_by_key
+            .get(&snapshot.membership_key)
+            .copied()
+            .unwrap_or(0);
         by_user
-            .entry(tick.snapshot.user_id.clone())
+            .entry(snapshot.user_id.clone())
             .or_default()
-            .push(tick);
+            .push(MembershipUsageTick {
+                snapshot: snapshot.clone(),
+                used_bytes,
+            });
     }
 
-    let Some(node_id) = by_user
-        .values()
-        .next()
-        .and_then(|g| g.first())
-        .map(|t| t.snapshot.node_id.clone())
-    else {
-        return Ok(());
+    let enforcement = QuotaEnforcementContext {
+        source: selection.source,
+        xray_api_addr: config.xray_api_addr,
+        quota_auto_unban: config.quota_auto_unban,
+        node_id: &local_node_id,
+        local_membership_keys: &local_membership_keys,
     };
-
-    if let Err(err) = enforce_shared_node_quota_node(
-        now,
-        store,
-        reconcile,
-        &mut client,
-        config.quota_auto_unban,
-        &node_id,
-        &by_user,
-    )
-    .await
+    if let Err(err) =
+        enforce_shared_node_quota_node(now, store, reconcile, &enforcement, &by_user).await
     {
         warn!(%err, "quota tick: shared node quota enforcement failed");
     }
@@ -457,9 +429,10 @@ async fn run_quota_tick_at_with_geo(
 async fn update_membership_usage_once(
     now: DateTime<Utc>,
     store: &Arc<Mutex<JsonSnapshotStore>>,
-    client: &mut xray::XrayClient,
-    snapshot: MembershipQuotaSnapshot,
-) -> anyhow::Result<MembershipUsageTick> {
+    snapshot: &MembershipQuotaSnapshot,
+    uplink_total: u64,
+    downlink_total: u64,
+) -> anyhow::Result<u64> {
     let (cycle_start_at, cycle_end_at) = match snapshot.quota_reset_policy {
         QuotaResetPolicy::Monthly => {
             let (cycle_start, cycle_end) =
@@ -473,52 +446,43 @@ async fn update_membership_usage_once(
         ),
     };
 
-    let email = membership_xray_email(&snapshot.user_id, &snapshot.endpoint_id);
-    let (uplink_total, downlink_total) = match client.get_user_traffic_totals(&email).await {
-        Ok(v) => v,
-        Err(status) => {
-            warn!(
-                membership_key = snapshot.membership_key,
-                %status,
-                "quota tick: xray get_user_traffic_totals failed"
-            );
-            return Err(anyhow::anyhow!(
-                "xray get_user_traffic_totals failed for membership_key={}: {status}",
-                snapshot.membership_key
-            ));
-        }
-    };
-
     let seen_at = now.to_rfc3339();
 
-    let used_bytes = {
-        let mut store = store.lock().await;
-        let snapshot_usage = store.apply_membership_usage_sample(
-            &snapshot.membership_key,
-            cycle_start_at.clone(),
-            cycle_end_at.clone(),
-            uplink_total,
-            downlink_total,
-            seen_at,
-        )?;
-        snapshot_usage.used_bytes
-    };
+    let mut store = store.lock().await;
+    let snapshot_usage = store.apply_membership_usage_sample(
+        &snapshot.membership_key,
+        cycle_start_at,
+        cycle_end_at,
+        uplink_total,
+        downlink_total,
+        seen_at,
+    )?;
+    Ok(snapshot_usage.used_bytes)
+}
 
-    Ok(MembershipUsageTick {
-        snapshot,
-        used_bytes,
-    })
+#[derive(Clone, Copy)]
+struct QuotaEnforcementContext<'a> {
+    source: crate::traffic_source::TrafficSource,
+    xray_api_addr: std::net::SocketAddr,
+    quota_auto_unban: bool,
+    node_id: &'a str,
+    local_membership_keys: &'a std::collections::BTreeSet<String>,
 }
 
 async fn enforce_shared_node_quota_node(
     now: DateTime<Utc>,
     store: &Arc<Mutex<JsonSnapshotStore>>,
     reconcile: &ReconcileHandle,
-    client: &mut xray::XrayClient,
-    quota_auto_unban: bool,
-    node_id: &str,
+    context: &QuotaEnforcementContext<'_>,
     by_user: &std::collections::BTreeMap<String, Vec<MembershipUsageTick>>,
 ) -> anyhow::Result<()> {
+    let QuotaEnforcementContext {
+        source,
+        xray_api_addr,
+        quota_auto_unban,
+        node_id,
+        local_membership_keys,
+    } = *context;
     let Some(first) = by_user.values().next().and_then(|g| g.first()) else {
         return Ok(());
     };
@@ -534,15 +498,13 @@ async fn enforce_shared_node_quota_node(
         let (_remove_ops, changed) = store
             .update_usage(|usage| {
                 let mut changed = false;
-                for group in by_user.values() {
-                    for tick in group {
-                        if let Some(u) = usage.memberships.get_mut(&tick.snapshot.membership_key)
-                            && u.quota_banned
-                        {
-                            u.quota_banned = false;
-                            u.quota_banned_at = None;
-                            changed = true;
-                        }
+                for key in local_membership_keys {
+                    if let Some(u) = usage.memberships.get_mut(key)
+                        && u.quota_banned
+                    {
+                        u.quota_banned = false;
+                        u.quota_banned_at = None;
+                        changed = true;
                     }
                 }
 
@@ -701,16 +663,13 @@ async fn enforce_shared_node_quota_node(
 
                 // Auto-unban on cycle rollover.
                 if quota_auto_unban {
-                    for group in by_user.values() {
-                        for tick in group {
-                            if let Some(u) =
-                                usage.memberships.get_mut(&tick.snapshot.membership_key)
-                                && u.quota_banned
-                            {
-                                u.quota_banned = false;
-                                u.quota_banned_at = None;
-                                changed = true;
-                            }
+                    for key in local_membership_keys {
+                        if let Some(u) = usage.memberships.get_mut(key)
+                            && u.quota_banned
+                        {
+                            u.quota_banned = false;
+                            u.quota_banned_at = None;
+                            changed = true;
                         }
                     }
                 }
@@ -1066,6 +1025,18 @@ async fn enforce_shared_node_quota_node(
     }
     drop(store);
 
+    // A native node has no Xray inbound to alter; reconcile owns that ban through
+    // the published snapshot. Only Xray endpoints use this lower-latency fanout.
+    if remove_ops.is_empty() || source != crate::traffic_source::TrafficSource::Xray {
+        return Ok(());
+    }
+    let mut client = match xray::connect(xray_api_addr).await {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(%err, "quota tick: xray connect failed; reconcile will apply the removal");
+            return Ok(());
+        }
+    };
     for (tag, email) in remove_ops {
         use crate::xray::proto::xray::app::proxyman::command::AlterInboundRequest;
         let op = crate::xray::builder::build_remove_user_operation(&email);

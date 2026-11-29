@@ -433,7 +433,9 @@ async fn handle_vless(
     let credentials = traffic::parse_credentials(&users);
     let user_id = xp_proxy_core::authorized_user(&request, &credentials)
         .ok_or_else(|| anyhow::anyhow!("unauthorized VLESS user"))?;
-    let scope = traffic.for_credential(user_id, &endpoint_id);
+    let scope = traffic
+        .admit(user_id, &endpoint_id)
+        .ok_or_else(|| anyhow::anyhow!("VLESS membership is not active"))?;
     let mut outbound =
         dial::connect_tcp(request.destination.0.as_str(), request.destination.1).await?;
     inbound.write_all(&[0, 0]).await?;

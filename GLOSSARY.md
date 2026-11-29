@@ -397,6 +397,17 @@ report per-**Membership** counters at all. It describes whether the source answe
 **Traffic Scope** covers every **Membership**.
 _Avoid_: Zero traffic, empty result, error flag
 
+**Quota Ban**:
+A node-local **Membership** state written by that node's quota worker when the user exhausts the
+shared node quota in the current cycle. It is not cluster state; cycle rollover or auto-unban
+clears it.
+_Avoid_: Disabled user, global ban, Raft entitlement
+
+**Effective Membership**:
+A **Membership** that is not under a **Quota Ban**; this is the set a node's data plane is
+authorized to accept.
+_Avoid_: Enabled grant, active user
+
 **Ingress Runtime**:
 The single node-local choice of which data plane implementation, Xray or `xp-proxy`, serves that
 node's ingress. It is persisted on the node and never derived from cluster state.

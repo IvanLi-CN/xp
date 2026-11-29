@@ -407,3 +407,34 @@ fn build_window_view_deduplicates_unique_ip_counts_and_merges_segments() {
     assert_eq!(lane.segments[0].start_minute, "2026-03-08T10:11:00+00:00");
     assert_eq!(lane.segments[0].end_minute, "2026-03-08T10:13:00+00:00");
 }
+
+#[test]
+fn unavailable_minute_keeps_the_last_sampled_watermark() {
+    let mut usage = PersistedInboundIpUsage::default();
+    let resolver = TestGeoLookup;
+    let minute0 = chrono::DateTime::parse_from_rfc3339("2026-03-08T10:11:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let minute1 = minute0 + Duration::minutes(1);
+    let minute2 = minute1 + Duration::minutes(1);
+
+    usage.record_minute_samples(minute0, false, &[], &resolver, true);
+    assert_eq!(usage.latest_minute_dt(), Some(minute0));
+
+    usage.record_minute_samples(minute1, true, &[], &resolver, true);
+    assert_eq!(usage.latest_minute_dt(), Some(minute0));
+    assert!(usage.online_stats_unavailable);
+
+    usage.record_minute_samples(
+        minute2,
+        false,
+        &[sample("u1::e1", "u1", "n1", "e1", "ep-1", &["203.0.113.7"])],
+        &resolver,
+        true,
+    );
+    assert_eq!(usage.latest_minute_dt(), Some(minute2));
+    assert!(!usage.online_stats_unavailable);
+    let record = &usage.memberships["u1::e1"].ips["203.0.113.7"];
+    assert!(get_bit(&record.bitmap, MINUTES_WINDOW - 1));
+    assert!(!get_bit(&record.bitmap, MINUTES_WINDOW - 2));
+}

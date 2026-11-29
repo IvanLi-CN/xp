@@ -4,12 +4,15 @@
 //! session belongs to a membership that the active snapshot names, the same byte is
 //! also added to that membership's counter, which XP samples for Node/User traffic.
 //!
-//! Attribution deliberately stays fail-open: a credential that authenticates but is
-//! not covered by the active snapshot's membership set still relays traffic, it just
-//! counts toward the process total only. Authorization scope is unchanged by this
-//! module.
+//! A snapshot that names memberships also names its authorization scope: a
+//! credential outside that set is rejected, which is how a quota ban reaches the
+//! data plane. Legacy snapshots without membership identity stay fail-open and
+//! count such traffic toward the process total only.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use uuid::Uuid;
 use xp_proxy_core::{
@@ -24,6 +27,12 @@ pub(crate) type Membership = (String, String);
 pub(crate) struct TrafficContext {
     global: Arc<TrafficCounter>,
     registry: Arc<MembershipTrafficRegistry>,
+    /// Whether the active snapshot declares its membership set.
+    ///
+    /// A snapshot written before membership identity existed keeps the legacy
+    /// uuid-only authorization rule. Once membership identity is present, the
+    /// snapshot's membership set is the authorization set.
+    membership_admission: AtomicBool,
 }
 
 impl TrafficContext {
@@ -31,6 +40,7 @@ impl TrafficContext {
         Self {
             global: Arc::new(TrafficCounter::default()),
             registry: Arc::new(MembershipTrafficRegistry::default()),
+            membership_admission: AtomicBool::new(false),
         }
     }
 
@@ -41,6 +51,8 @@ impl TrafficContext {
     /// Aligns membership counters with the active generation's membership set.
     pub(crate) fn sync_memberships(&self, memberships: &[Membership]) {
         self.registry.sync(memberships);
+        self.membership_admission
+            .store(!memberships.is_empty(), Ordering::Release);
     }
 
     pub(crate) fn membership_stats(&self) -> Vec<MembershipTrafficStats> {
@@ -68,6 +80,22 @@ impl TrafficContext {
             global: self.global.clone(),
             membership,
         }
+    }
+
+    /// Authorization scope for an authenticated credential.
+    ///
+    /// When the active snapshot declares memberships, an unknown
+    /// `(user, endpoint)` pair is rejected: quota bans are expressed by omitting
+    /// the membership from the snapshot. Legacy snapshots without membership
+    /// identity keep the historical uuid-only rule and report the relay as
+    /// unattributed.
+    pub(crate) fn admit(&self, user_id: &str, endpoint_id: &str) -> Option<TrafficScope> {
+        if self.membership_admission.load(Ordering::Acquire)
+            && self.registry.get(user_id, endpoint_id).is_none()
+        {
+            return None;
+        }
+        Some(self.for_credential(user_id, endpoint_id))
     }
 }
 
@@ -205,5 +233,42 @@ mod tests {
         // A removed member now relays as unattributed instead of resurrecting a row.
         context.for_credential("user-b", "endpoint-a").add_uplink(1);
         assert_eq!(context.membership_stats().len(), 1);
+    }
+
+    /// A membership omitted by XP must not be able to authenticate: this is how a
+    /// quota ban reaches the native data plane.
+    #[test]
+    fn admission_requires_an_active_membership() {
+        let context = context_with(&[("user-a", "endpoint-a")]);
+
+        assert!(context.admit("user-a", "endpoint-a").is_some());
+        assert!(context.admit("user-a", "endpoint-b").is_none());
+        assert!(context.admit("user-b", "endpoint-a").is_none());
+    }
+
+    /// A snapshot written by an older XP carries no membership identity; it must
+    /// keep relaying under the uuid-only rule instead of rejecting every user.
+    #[test]
+    fn legacy_snapshot_keeps_uuid_only_admission() {
+        let context = TrafficContext::fresh();
+
+        let scope = context
+            .admit("user-a", "endpoint-a")
+            .expect("legacy admission");
+        scope.add_uplink(5);
+
+        assert_eq!(context.global().snapshot().uplink_bytes, 5);
+        assert!(context.membership_stats().is_empty());
+    }
+
+    /// Activation is the ban boundary: a dropped membership stops being admitted
+    /// while the user's surviving membership keeps working.
+    #[test]
+    fn activation_drops_admission_for_removed_memberships_only() {
+        let context = context_with(&[("user-a", "endpoint-a"), ("user-a", "endpoint-b")]);
+        context.sync_memberships(&[("user-a".to_string(), "endpoint-b".to_string())]);
+
+        assert!(context.admit("user-a", "endpoint-a").is_none());
+        assert!(context.admit("user-a", "endpoint-b").is_some());
     }
 }

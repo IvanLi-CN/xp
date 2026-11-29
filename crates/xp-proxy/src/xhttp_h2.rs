@@ -114,7 +114,9 @@ async fn open_stream(
     let credentials = crate::traffic::parse_credentials(&users);
     let user_id = xp_proxy_core::authorized_user(&vless, &credentials)
         .ok_or_else(|| anyhow!("unauthorized VLESS user"))?;
-    let scope = traffic.for_credential(user_id, &endpoint_id);
+    let scope = traffic
+        .admit(user_id, &endpoint_id)
+        .ok_or_else(|| anyhow!("VLESS membership is not active"))?;
     let permit = session
         .lock()
         .map_err(|_| anyhow!("XMUX session lock poisoned"))?
