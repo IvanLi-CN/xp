@@ -1327,7 +1327,7 @@ Notes:
   6 分钟，测试 harness 的两轮编译约 11 分钟，128 MiB/no-swap 工作负载约 5.2 分钟；单 job
   串行执行，因此墙钟时间与步骤累计基本相等。当前总时长约 24 分钟，缓存命中不会显著改变它，
   因为剩余开销几乎全在候选与 harness 的 release 级编译上。
-  以下三条路径已实测否决，不要重复尝试：
+  以下四条路径已实测否决，不要重复尝试：
   - 独立 profile 共享依赖编译行不通：`-C lto` 参与 codegen 指纹，独立 profile 必然重编全部
     依赖。曾令 `resource-gate` 偏离 `[profile.release]` 的 `panic`，结果 1205 个编译单元中
     的依赖被完整编译两遍，总编译从 1388s 升到 1405s。
@@ -1335,7 +1335,12 @@ Notes:
     `cargo build` 会重编候选二进制，被测对象不再确定。
   - 把两个带筛选的 `cargo test --lib` 与 `--test --no-run` 合并成一次调用行不通：合并后
     该步骤从 6m31s 升到 8m44s，总编译从 1080s 升到 1229s。
+  - 把 e2e harness 也改用 `release` 以复用候选的编译单元行不通：`--test` 引入 `--lib`
+    不含的 dev-dependencies，依赖解析图不同，该阶段仍重编 365 个单元，并且额外支付 fat LTO
+    链接，从 6m31s 升到 7m56s，总编译从 1077s 升到 1275s。
 
+  三次编译的构成固定如下，任一阶段互相都不共享单元：候选 403 个单元、`--lib` harness
+  442 个、e2e harness 360 个。
   保留当前拆分：候选保有完整 release profile，harness 使用 `resource-gate`（仅 `lto` 与
   `codegen-units` 与 release 不同）。任何进一步压缩都会改变被测二进制或已证明更慢。
 
