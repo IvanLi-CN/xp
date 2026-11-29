@@ -4,6 +4,7 @@ use super::super::{
 };
 use super::backpressure_gap_stream;
 use crate::history_sync::StreamQuarantine;
+use crate::state::history_repository::replica::is_resettable_source_stream;
 use sha2::{Digest as _, Sha256};
 
 impl RepositoryReplicaRuntime {
@@ -19,7 +20,7 @@ impl RepositoryReplicaRuntime {
         // Only a known durable stream may become terminal. A Ready member answers with the identity
         // from its own receiver state, but a malformed or hostile reply must not grow the bounded
         // control snapshot with arbitrary keys.
-        if !is_quarantinable_stream(&quarantine.stream) {
+        if !is_resettable_source_stream(&quarantine.stream) {
             return Ok(false);
         }
         if self
@@ -184,17 +185,4 @@ fn stream_reset_fingerprint(
     }))
     .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
     Ok(hex::encode(Sha256::digest(bytes)))
-}
-
-/// Streams that may become terminal through a collector quarantine. Backfill streams carry a
-/// separate handoff contract and must not be reset here.
-fn is_quarantinable_stream(stream: &str) -> bool {
-    if stream.is_empty() || stream.contains("-backfill-") {
-        return false;
-    }
-    super::KNOWN_SCHEMAS
-        .iter()
-        .filter_map(|(schema, _)| super::source_stream_for_schema(schema))
-        .chain(std::iter::once("tombstone"))
-        .any(|candidate| candidate == stream)
 }

@@ -653,7 +653,7 @@ impl RepositoryReplicaRuntime {
             .chain(
                 super::KNOWN_SCHEMAS
                     .iter()
-                    .filter_map(|(schema, _)| super::stream_for_schema(schema))
+                    .filter_map(|(schema, _)| super::source_stream_for_schema(schema))
                     .map(ToOwned::to_owned),
             )
             .collect::<BTreeSet<_>>();

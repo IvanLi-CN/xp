@@ -351,7 +351,7 @@ impl RepositoryReplicaRuntime {
             let stream = if record.is_tombstone() {
                 "tombstone"
             } else {
-                stream_for_schema(schema_id).ok_or_else(|| {
+                source_stream_for_schema(schema_id).ok_or_else(|| {
                     RepositoryRuntimeError::Storage(format!(
                         "history source schema has no independent stream: {schema_id}"
                     ))
@@ -948,24 +948,6 @@ impl RepositoryReplicaRuntime {
 
 fn backpressure_gap_stream(key: &str) -> &str {
     key.split_once('\0').map_or(key, |(stream, _)| stream)
-}
-
-fn stream_for_schema(schema_id: &str) -> Option<&'static str> {
-    Some(match schema_id {
-        "runtime.v1" => "runtime",
-        "path_health.v1" => "path_health",
-        "traffic.v1" => "traffic",
-        "connections.v1" => "connections",
-        "ip_usage.v1" => "ip_usage",
-        crate::uptime_monitor::UPTIME_HISTORY_SCHEMA => {
-            crate::uptime_monitor::UPTIME_HISTORY_STREAM
-        }
-        crate::resource_monitoring::RESOURCE_HISTORY_SCHEMA => {
-            crate::resource_monitoring::RESOURCE_HISTORY_STREAM
-        }
-        "tombstone.v1" => "tombstone",
-        _ => return None,
-    })
 }
 
 fn stream_for_wire(wire: &[u8]) -> String {

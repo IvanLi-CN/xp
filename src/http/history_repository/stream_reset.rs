@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::history_repository::replica::is_resettable_source_stream;
 
 pub(crate) fn routes() -> axum::Router {
     use axum::routing::post;
@@ -86,22 +87,6 @@ fn stream_reset_error(error: RepositoryRuntimeError) -> ApiError {
         }
     }
     repository_error(error)
-}
-
-/// Resettable streams are the durable source streams plus the tombstone stream. Backfill streams
-/// carry a separate handoff contract and must not be reset here.
-fn is_resettable_source_stream(stream: &str) -> bool {
-    const STREAMS: [&str; 8] = [
-        "runtime",
-        "path_health",
-        "traffic",
-        "connections",
-        "ip_usage",
-        "tombstone",
-        crate::uptime_monitor::UPTIME_HISTORY_STREAM,
-        crate::resource_monitoring::RESOURCE_HISTORY_STREAM,
-    ];
-    STREAMS.contains(&stream)
 }
 
 #[cfg(test)]
