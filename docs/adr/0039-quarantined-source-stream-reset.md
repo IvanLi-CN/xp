@@ -29,9 +29,14 @@
   提交要求 `--apply --yes --expected-fingerprint`，在单个 SQLite 事务中删除该流旧 epoch 的
   全部 outbox 行并写入新的控制快照，然后把该流 epoch 设为 `next_epoch`、序号归零、
   前驱 hash 清空。
-- 目标 epoch 取接收方建议值与本地 epoch + 1 的较大者，避免控制快照丢失后 epoch 回退。
-  接收方仍只接受严格 `+1`、序号 0、无前驱 hash 的新链，接受时清除隔离并记录一条
-  `stream_fork_reset` 永久 gap。
+- 目标 epoch 取被放弃 epoch + 1 与接收方建议值的较大者，避免控制快照丢失后 epoch 回退。
+  被放弃 epoch 取该流本地 epoch 与 quarantine 记录 epoch 的较大者，因此一条流可以连续
+  reset 多次而不会重复使用已放弃的 epoch。
+- 接收方接受新 epoch 的条件是序号 0、无前驱 hash 的完整签名新链；满足该形状时允许前跳，
+  按「已声明损失」记一条永久 gap。原因：源端可能对多个收集器先后 reset，落后一个 epoch 的
+  收集器必须能收敛；`EpochGap` 不是隔离类错误，若要求严格 `+1`，该收集器会永久重试且没有
+  任何 reset 入口可用。保留原严格 `+1` 的只有 retained-anchor 交接路径，它不属于分代恢复。
+  接受时清除隔离，并记录 `stream_fork_reset` 永久 gap 覆盖被放弃的旧 epoch 后缀。
 - 已提交的旧 epoch 记录保留可查；恢复不删除、不改写接收方历史，也不改变源身份、成员或
   删除意图。
 

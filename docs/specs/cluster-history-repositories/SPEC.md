@@ -674,6 +674,8 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
 - [ADR 0030](../../adr/0030-recoverable-history-deletion-fanout.md)
 - [ADR 0034](../../adr/0034-explicit-source-prefix-loss-recovery.md)
 - [ADR 0037](../../adr/0037-separate-query-window-from-stored-metadata.md)
+- [ADR 0039](../../adr/0039-quarantined-source-stream-reset.md)
+- [ADR 0040](../../adr/0040-single-source-stream-table.md)
 
 ## Recovery cluster preflight
 
