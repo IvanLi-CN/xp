@@ -273,14 +273,17 @@
   as evidence. `source_delivery.state` becomes `stream_quarantined` and lists the same identities.
   Recovery is an explicit local signed `POST /_internal/history-repository/stream-reset`
   (`xp-ops xp history-stream-reset`). Preview returns the abandoned epoch, receiver watermark,
-  target epoch, journal row statistics, and a fingerprint over cluster, source identity, stream,
-  both epochs, and the receiver watermark. Apply requires `--apply --yes --expected-fingerprint`,
-  deletes every old-epoch row for that stream and writes the new control snapshot in one SQLite
-  transaction, then sets the stream epoch override to `next_epoch` with sequence zero and no
-  predecessor hash. Only live source streams are accepted; tombstone and backfill streams keep
-  their own recovery paths. The receiver accepts the fresh chain only as an exact `+1` epoch with
-  sequence zero and no predecessor hash, clears the quarantine, and records one permanent
-  `stream_fork_reset` gap instead of the retention-expiry reason. Old-epoch records remain
+  target epoch, the per-stream row statistics that apply will delete, and a fingerprint over
+  cluster, source identity, stream, both epochs, the receiver watermark, and those statistics.
+  Apply requires `--apply --yes --expected-fingerprint`, deletes every row of that stream below
+  `next_epoch` and writes the new control snapshot in one SQLite transaction, then sets the stream
+  epoch override to `next_epoch` with sequence zero and no predecessor hash. Live source streams
+  and `tombstone` are accepted; resetting `tombstone` also clears the durable marker mapping so the
+  next capture re-emits every deletion intent in the new epoch. Backfill streams keep their own
+  handoff path. The receiver accepts a fresh chain at sequence zero with no predecessor hash,
+  clears the quarantine, and records one permanent `stream_fork_reset` gap instead of the
+  retention-expiry reason. A collector that missed an intermediate epoch accepts the forward jump
+  the same way; the retained-anchor handoff keeps its strict single step. Old-epoch records remain
   readable; recovery never rewrites or deletes them.
   A replayed wire whose exact SHA-256 segment ID is already durable and whose complete cursor range
   is at or below the receiver watermark gets an idempotent acknowledgement even while the retained

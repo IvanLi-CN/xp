@@ -594,10 +594,15 @@ impl SegmentReceiver {
         if let Some(progress) = self.streams.get(&stream_key) {
             if first.source_epoch > progress.epoch {
                 let expected_epoch = progress.epoch.saturating_add(1);
-                if first.source_epoch != expected_epoch
-                    || first.sequence != 0
-                    || segment.canonical.previous_segment_hash.is_some()
-                {
+                let fresh_chain =
+                    first.sequence == 0 && segment.canonical.previous_segment_hash.is_none();
+                // A source may abandon several epochs at once after an operator reset, and a
+                // collector that missed an intermediate epoch must still converge. A fresh signed
+                // chain is the only shape that can legally start a new epoch, so a forward jump is
+                // accepted as a declared loss instead of retrying forever. The retained-anchor
+                // handoff keeps the strict single step.
+                let forward_jump_allowed = fresh_chain && !self.retained_anchor_mode;
+                if !fresh_chain || (!forward_jump_allowed && first.source_epoch != expected_epoch) {
                     return Err(ProtocolError::EpochGap {
                         expected: expected_epoch,
                         actual: first.source_epoch,

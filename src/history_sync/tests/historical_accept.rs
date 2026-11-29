@@ -165,7 +165,7 @@ fn historical_accept_checks_authentication_and_chain_before_deletion_decisions()
             build(
                 "cluster-a",
                 Cursor::new("node-a", 9, "runtime", 0).unwrap(),
-                None,
+                previous,
             ),
             ProtocolError::EpochGap {
                 expected: 8,

@@ -354,3 +354,165 @@ fn batch_receiver_keeps_the_quarantine_after_rollback_and_restart() {
     assert_eq!(quarantined[0].stream, "runtime");
     assert_eq!(quarantined[0].next_epoch, 8);
 }
+
+#[test]
+fn stale_or_unknown_quarantine_reports_do_not_arm_a_stream() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![runtime_record(b"runtime:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue runtime");
+    let epoch = runtime.snapshot.local_source.epoch();
+    assert!(
+        runtime
+            .record_local_source_stream_quarantine(&quarantine("runtime-backfill-node-b", epoch))
+            .expect("backfill report is ignored")
+            == false,
+        "a backfill stream keeps its own handoff path"
+    );
+    assert!(
+        runtime
+            .record_local_source_stream_quarantine(&quarantine("not-a-stream", epoch))
+            .expect("unknown report is ignored")
+            == false,
+        "an unknown stream name must not grow the control snapshot"
+    );
+    assert!(runtime.local_source_quarantined_streams().is_empty());
+
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+    let preview = runtime
+        .source_stream_reset_preview("runtime")
+        .expect("preview");
+    runtime
+        .apply_local_source_stream_reset("runtime", &preview.fingerprint)
+        .expect("apply reset");
+    assert!(runtime.local_source_quarantined_streams().is_empty());
+
+    assert!(
+        runtime
+            .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+            .expect("stale report is ignored")
+            == false,
+        "a lagging collector replaying the abandoned epoch must not re-arm the stream"
+    );
+    assert!(runtime.local_source_quarantined_streams().is_empty());
+    assert_eq!(
+        runtime.local_source_next_sequence("runtime"),
+        Some(0),
+        "the reset stream keeps capturing at its new epoch"
+    );
+}
+
+#[test]
+fn reset_preview_counts_only_the_rows_below_the_target_epoch() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity.clone(),
+            &signing_key,
+            vec![
+                runtime_record(b"runtime:first"),
+                traffic_record(b"traffic:first"),
+            ],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue both streams");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+
+    let preview = runtime
+        .source_stream_reset_preview("runtime")
+        .expect("preview");
+    assert_eq!(preview.abandoned_epoch, epoch);
+    assert_eq!(preview.next_epoch, epoch + 1);
+    assert_eq!(
+        preview.journal_pending_segments, 1,
+        "the preview must count only the abandoned stream, not the whole journal"
+    );
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        2
+    );
+
+    runtime
+        .apply_local_source_stream_reset("runtime", &preview.fingerprint)
+        .expect("apply reset");
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        1,
+        "only the abandoned stream's rows are deleted"
+    );
+    assert!(
+        !runtime
+            .local_source_quarantined_streams()
+            .contains("traffic"),
+        "an unrelated stream keeps its capture and quarantine state"
+    );
+}
+
+#[test]
+fn a_lagging_collector_accepts_the_reset_epoch_as_a_declared_forward_loss() {
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut lagging = load(temporary.path());
+
+    let first = source_segment(&signing_key, 7, "runtime", 0, None, b"first");
+    lagging
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &first,
+            100,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect("accept epoch 7");
+
+    // The operator reset twice against a different collector: this one never saw epoch 8.
+    let jumped = source_segment(&signing_key, 9, "runtime", 0, None, b"after-two-resets");
+    lagging
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &jumped,
+            101,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect("a fresh signed chain is a declared loss, not a retry loop");
+    assert!(lagging.snapshot.gaps.iter().any(|gap| {
+        gap.stream == "runtime"
+            && gap.permanent
+            && gap.source_epoch == 7
+            && gap.reason.as_deref() == Some("source_retention_expired")
+    }));
+}

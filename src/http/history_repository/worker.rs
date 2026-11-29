@@ -329,7 +329,11 @@ async fn publish_local_history_segment(
     let mut source_batch = if capture_paused {
         SourceRecordBatch::empty()
     } else {
-        source_records(state, now).await?
+        let quarantined = repository_op(&state.repository_replica, |runtime| {
+            runtime.local_source_quarantined_streams()
+        })
+        .await;
+        source_records(state, now, &quarantined).await?
     };
     let (segments, gaps) = {
         let mut runtime = state.repository_replica.lock().await;

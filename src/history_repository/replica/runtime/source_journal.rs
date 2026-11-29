@@ -453,11 +453,12 @@ impl RepositoryReplicaRuntime {
             .streams
             .iter()
             .collect::<Vec<_>>();
+        let quarantined = &self.snapshot.local_source.quarantined_streams;
         let tombstone = streams
             .iter()
             .find(|(stream, _)| stream.as_str() == "tombstone")
-            .copied();
-        let quarantined = &self.snapshot.local_source.quarantined_streams;
+            .copied()
+            .filter(|(stream, _)| !quarantined.contains_key(stream.as_str()));
         let mut live_streams = streams
             .drain(..)
             .filter(|(stream, _)| {
@@ -549,55 +550,15 @@ impl RepositoryReplicaRuntime {
             .contains_key(stream)
     }
 
-    pub(crate) fn source_delivery_capture_paused(&self) -> Result<bool, RepositoryRuntimeError> {
-        if !self.storage.is_sqlite() {
-            return Ok(false);
-        }
-        let summary = self
-            .storage
-            .source_delivery_journal_summary()
-            .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-        let at_suspend_threshold = summary.pending_segments.saturating_mul(100)
-            >= crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_SEGMENTS.saturating_mul(
-                usize::try_from(
-                    crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_SUSPEND_PERCENT,
-                )
-                .unwrap_or(80),
-            )
-            || summary.pending_bytes.saturating_mul(100)
-                >= crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_BYTES.saturating_mul(
-                    u64::try_from(
-                        crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_SUSPEND_PERCENT,
-                    )
-                    .unwrap_or(80),
-                );
-        if summary.capacity_suspended || at_suspend_threshold {
-            return Ok(true);
-        }
-        let available = self
-            .storage
-            .available_bytes()
-            .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-        Ok(available < 256 * 1024 * 1024)
-    }
-
-    pub(super) fn ensure_source_delivery_capacity(
-        &self,
-        defer_journal: bool,
-    ) -> Result<(), RepositoryRuntimeError> {
-        if defer_journal || !self.storage.is_sqlite() {
-            return Ok(());
-        }
-        if self
-            .storage
-            .source_delivery_journal_capacity_suspended()
-            .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
-        {
-            return Err(RepositoryRuntimeError::Storage(
-                "source delivery journal capacity guard".to_owned(),
-            ));
-        }
-        Ok(())
+    /// Streams a collector rejected permanently. Capture must skip their producer rows without
+    /// consuming the local buffers that still hold the only copy of those observations.
+    pub(crate) fn local_source_quarantined_streams(&self) -> BTreeSet<String> {
+        self.snapshot
+            .local_source
+            .quarantined_streams
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn hydrate_source_delivery_journal(

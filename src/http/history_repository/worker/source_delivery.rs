@@ -319,6 +319,11 @@ where
                     .extend(indices.iter().map(|&index| segments[index].clone()));
             }
             Ok(Err(RepositoryDirectError::SequenceRejected(_))) if live => {}
+            Ok(Err(RepositoryDirectError::StreamQuarantined(quarantine))) => {
+                result.delivery_succeeded = false;
+                result.delivery_outcome = "response_error";
+                result.quarantined_streams.push(quarantine);
+            }
             _ => break,
         }
     }

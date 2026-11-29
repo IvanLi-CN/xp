@@ -23,6 +23,22 @@ function timestamp(value?: number): string {
 	return value ? new Date(value * 1000).toLocaleString() : "pending";
 }
 
+/// A node that collects its own history can report the same stream from both the receiver and the
+/// source side. Key by identity so the panel never renders one quarantine twice.
+function quarantinedStreams(runtime?: HistoryRepositoryRuntime) {
+	const merged = [
+		...(runtime?.quarantined_streams ?? []),
+		...(runtime?.source_delivery?.quarantined_streams ?? []),
+	];
+	return Array.from(
+		new Map(
+			merged.map(
+				(entry) => [`${entry.source_node_id}:${entry.stream}`, entry] as const,
+			),
+		).values(),
+	);
+}
+
 function lifecycleVariant(lifecycle: HistoryRepositoryMember["lifecycle"]) {
 	if (lifecycle === "ready") return "success" as const;
 	if (lifecycle === "syncing") return "warning" as const;
@@ -167,10 +183,7 @@ export function RepositoryMemberStatus(props: {
 							<div className="min-w-0 sm:col-span-2">
 								<dt className="text-muted-foreground">Quarantined streams</dt>
 								<dd className="space-y-1">
-									{[
-										...(runtime.quarantined_streams ?? []),
-										...(runtime.source_delivery?.quarantined_streams ?? []),
-									].map((entry) => (
+									{quarantinedStreams(runtime).map((entry) => (
 										<p key={`${entry.source_node_id}:${entry.stream}`}>
 											<span className="font-mono">{entry.stream}</span> from{" "}
 											{entry.source_node_id} · epoch {entry.quarantined_epoch} →{" "}

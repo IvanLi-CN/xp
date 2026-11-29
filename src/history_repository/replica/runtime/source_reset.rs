@@ -16,6 +16,12 @@ impl RepositoryReplicaRuntime {
         if quarantine.source_node_id != self.snapshot.local_source.node_id().unwrap_or_default() {
             return Ok(false);
         }
+        // Only a known durable stream may become terminal. A Ready member answers with the identity
+        // from its own receiver state, but a malformed or hostile reply must not grow the bounded
+        // control snapshot with arbitrary keys.
+        if !is_quarantinable_stream(&quarantine.stream) {
+            return Ok(false);
+        }
         if self
             .snapshot
             .local_source
@@ -25,11 +31,23 @@ impl RepositoryReplicaRuntime {
         {
             return Ok(false);
         }
+        // A lagging collector can replay the conflict an earlier reset already abandoned. Compare
+        // against the stream's own epoch: the quarantine entry itself is gone after a reset, so
+        // re-arming the old epoch would halt capture for data that no longer exists.
+        if quarantine.quarantined_epoch
+            < self.snapshot.local_source.stream_epoch(&quarantine.stream)
+        {
+            return Ok(false);
+        }
+        let previous = self.snapshot.local_source.clone();
         self.snapshot
             .local_source
             .quarantined_streams
             .insert(quarantine.stream.clone(), quarantine.clone());
-        self.persist_control_state()?;
+        if let Err(error) = self.persist_control_state() {
+            self.snapshot.local_source = previous;
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -42,30 +60,37 @@ impl RepositoryReplicaRuntime {
                 "source stream is not quarantined: {stream}"
             )));
         };
-        let summary = self
+        let abandoned_epoch = self
+            .snapshot
+            .local_source
+            .stream_epoch(stream)
+            .max(quarantine.quarantined_epoch);
+        // The receiver accepts a reset only as the exact epoch it asked for. Never jump past it:
+        // another collector that is one epoch behind would answer `EpochGap` forever, and that
+        // error is not a quarantine, so no reset entry point would accept it.
+        let next_epoch = abandoned_epoch
+            .checked_add(1)
+            .filter(|epoch| *epoch <= i64::MAX as u64)
+            .ok_or(RepositoryRuntimeError::StateLimitExceeded)?
+            .max(quarantine.next_epoch);
+        let (journal_pending_segments, journal_pending_bytes) = self
             .storage
-            .source_delivery_journal_summary()
+            .source_delivery_journal_stream_usage(stream, next_epoch)
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         Ok(SourceStreamResetPreview {
             stream: stream.to_owned(),
-            abandoned_epoch: quarantine.quarantined_epoch,
+            abandoned_epoch,
             receiver_watermark: quarantine.receiver_watermark,
-            // The collector's quarantine names the epoch it will accept. Never regress below the
-            // local epoch: a lost snapshot may already have advanced it past the collector.
-            next_epoch: self
-                .snapshot
-                .local_source
-                .stream_epoch(stream)
-                .saturating_add(1)
-                .max(quarantine.next_epoch),
-            journal_pending_segments: summary.pending_segments,
-            journal_pending_bytes: summary.pending_bytes,
+            next_epoch,
+            journal_pending_segments,
+            journal_pending_bytes,
             fingerprint: stream_reset_fingerprint(
                 self.snapshot.cluster_id.as_deref().unwrap_or_default(),
                 self.snapshot.local_source.node_id().unwrap_or_default(),
                 stream,
                 quarantine,
-                self.snapshot.local_source.stream_epoch(stream),
+                abandoned_epoch,
+                next_epoch,
             )?,
         })
     }
@@ -84,6 +109,11 @@ impl RepositoryReplicaRuntime {
             ));
         }
         let previous = self.snapshot.local_source.clone();
+        let abandoned_epoch = self
+            .snapshot
+            .local_source
+            .stream_epoch(stream)
+            .max(preview.abandoned_epoch);
         let stream_state = self
             .snapshot
             .local_source
@@ -120,7 +150,12 @@ impl RepositoryReplicaRuntime {
         }
         if let Err(error) = self
             .storage
-            .discard_source_delivery_journal_stream(stream, &control_payload)
+            .discard_source_delivery_journal_stream(
+                stream,
+                abandoned_epoch,
+                preview.next_epoch,
+                &control_payload,
+            )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
         {
             self.snapshot.local_source = previous;
@@ -135,7 +170,8 @@ fn stream_reset_fingerprint(
     source_node_id: &str,
     stream: &str,
     quarantine: &StreamQuarantine,
-    current_epoch: u64,
+    abandoned_epoch: u64,
+    next_epoch: u64,
 ) -> Result<String, RepositoryRuntimeError> {
     let bytes = serde_json::to_vec(&serde_json::json!({
         "cluster_id": cluster_id,
@@ -143,9 +179,22 @@ fn stream_reset_fingerprint(
         "stream": stream,
         "quarantined_epoch": quarantine.quarantined_epoch,
         "receiver_watermark": quarantine.receiver_watermark,
-        "next_epoch": quarantine.next_epoch,
-        "current_epoch": current_epoch,
+        "next_epoch": next_epoch,
+        "abandoned_epoch": abandoned_epoch,
     }))
     .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
     Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+/// Streams that may become terminal through a collector quarantine. Backfill streams carry a
+/// separate handoff contract and must not be reset here.
+fn is_quarantinable_stream(stream: &str) -> bool {
+    if stream.is_empty() || stream.contains("-backfill-") {
+        return false;
+    }
+    super::KNOWN_SCHEMAS
+        .iter()
+        .filter_map(|(schema, _)| super::source_stream_for_schema(schema))
+        .chain(std::iter::once("tombstone"))
+        .any(|candidate| candidate == stream)
 }

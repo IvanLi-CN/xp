@@ -8,6 +8,8 @@ use crate::state::{
 use crate::history_sync::StreamQuarantine;
 
 use super::*;
+#[path = "source_capacity.rs"]
+mod source_capacity;
 #[path = "source_journal.rs"]
 mod source_journal;
 #[path = "source_reset.rs"]

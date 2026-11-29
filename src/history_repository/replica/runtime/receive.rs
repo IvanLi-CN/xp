@@ -385,7 +385,9 @@ impl RepositoryReplicaRuntime {
                     self.restore(&previous_receiver, previous_snapshot.clone())?;
                     if let ProtocolError::SequenceGap { expected, actual } = error {
                         self.record_sequence_gap(segment.canonical(), expected, actual);
-                    } else if records_gap {
+                    } else if records_gap && quarantine.is_none() {
+                        // A fork is reported as one terminal quarantine: repeating it must not
+                        // append a fresh permanent gap on every delivery cycle.
                         self.record_gap(segment.canonical(), true);
                     }
                     if let Some(quarantine) = &quarantine {
@@ -396,7 +398,7 @@ impl RepositoryReplicaRuntime {
                 } else {
                     if let ProtocolError::SequenceGap { expected, actual } = error {
                         self.record_sequence_gap(segment.canonical(), expected, actual);
-                    } else if records_gap {
+                    } else if records_gap && quarantine.is_none() {
                         self.record_gap(segment.canonical(), true);
                     }
                     if let Some(quarantine) = &quarantine {
