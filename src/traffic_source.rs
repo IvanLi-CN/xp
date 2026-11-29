@@ -121,6 +121,17 @@ pub struct LocalMembership {
     pub is_probe: bool,
 }
 
+impl LocalMembership {
+    pub fn new(user_id: &str, endpoint_id: &str) -> Self {
+        Self {
+            membership_key: membership_key(user_id, endpoint_id),
+            user_id: user_id.to_owned(),
+            endpoint_id: endpoint_id.to_owned(),
+            is_probe: user_id == crate::endpoint_probe::PROBE_USER_ID,
+        }
+    }
+}
+
 /// Collects this node's memberships from the control-plane state.
 pub fn local_memberships(store: &JsonSnapshotStore, local_node_id: &str) -> Vec<LocalMembership> {
     let mut memberships = store
@@ -128,12 +139,7 @@ pub fn local_memberships(store: &JsonSnapshotStore, local_node_id: &str) -> Vec<
         .node_user_endpoint_memberships
         .iter()
         .filter(|membership| membership.node_id == local_node_id)
-        .map(|membership| LocalMembership {
-            membership_key: membership_key(&membership.user_id, &membership.endpoint_id),
-            user_id: membership.user_id.clone(),
-            endpoint_id: membership.endpoint_id.clone(),
-            is_probe: membership.user_id == crate::endpoint_probe::PROBE_USER_ID,
-        })
+        .map(|membership| LocalMembership::new(&membership.user_id, &membership.endpoint_id))
         .collect::<Vec<_>>();
     memberships.sort_by(|left, right| left.membership_key.cmp(&right.membership_key));
     memberships

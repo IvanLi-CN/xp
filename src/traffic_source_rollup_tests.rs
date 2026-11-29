@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn runtime() -> LocalNodeRuntimeSnapshot {
     LocalNodeRuntimeSnapshot {
-        node_id: "node-a".to_owned(),
+        node_id: xp_test_fixtures::label_node_a().to_owned(),
         summary: NodeRuntimeSummary {
             status: RuntimeSummaryStatus::Up,
             updated_at: xp_test_fixtures::timestamp_at20260520_t000000_z().to_owned(),
@@ -47,13 +47,16 @@ async fn unsupported_sampling_records_state_without_writing_zero_buckets() {
     handle
         .record_traffic_sample_with_status(
             now,
-            "node-a",
+            xp_test_fixtures::label_node_a(),
             TrafficSample::degraded(sampling(SamplingState::Unsupported, TrafficSource::XpProxy)),
             runtime(),
         )
         .await;
 
-    let snapshot = handle.snapshot("node-a").await.unwrap();
+    let snapshot = handle
+        .snapshot(xp_test_fixtures::label_node_a())
+        .await
+        .unwrap();
     assert_eq!(snapshot.sampling.unwrap().state, SamplingState::Unsupported);
     let rollup = snapshot.traffic.unwrap();
     assert!(rollup.five_minute.is_empty());
@@ -72,7 +75,7 @@ async fn degraded_sampling_keeps_previous_real_buckets() {
         handle
             .record_local_sample(
                 at.parse().unwrap(),
-                "node-a",
+                xp_test_fixtures::label_node_a(),
                 Some(vec![totals("membership-a", up, down)]),
                 runtime(),
             )
@@ -81,13 +84,18 @@ async fn degraded_sampling_keeps_previous_real_buckets() {
     handle
         .record_traffic_sample_with_status(
             "2026-05-20T00:10:00Z".parse().unwrap(),
-            "node-a",
+            xp_test_fixtures::label_node_a(),
             TrafficSample::degraded(sampling(SamplingState::Unavailable, TrafficSource::Xray)),
             runtime(),
         )
         .await;
 
-    let rollup = handle.snapshot("node-a").await.unwrap().traffic.unwrap();
+    let rollup = handle
+        .snapshot(xp_test_fixtures::label_node_a())
+        .await
+        .unwrap()
+        .traffic
+        .unwrap();
     assert_eq!(rollup.five_minute.len(), 2);
     assert_eq!(rollup.five_minute[1].uplink_bytes, Some(60));
     assert_eq!(
@@ -107,14 +115,18 @@ async fn report_is_partial_and_null_when_sampling_is_unsupported() {
     handle
         .record_traffic_sample_with_status(
             now,
-            "node-a",
+            xp_test_fixtures::label_node_a(),
             TrafficSample::degraded(sampling(SamplingState::Unsupported, TrafficSource::XpProxy)),
             runtime(),
         )
         .await;
 
     let report = handle
-        .node_traffic_report("node-a", TrafficWindow::Hours24, now)
+        .node_traffic_report(
+            xp_test_fixtures::label_node_a(),
+            TrafficWindow::Hours24,
+            now,
+        )
         .await
         .unwrap();
     assert!(report.partial);
@@ -158,7 +170,7 @@ async fn switching_traffic_source_resets_baseline_once() {
     handle
         .record_traffic_sample_with_status(
             "2026-05-20T00:00:00Z".parse().unwrap(),
-            "node-a",
+            xp_test_fixtures::label_node_a(),
             sample(TrafficSource::Xray, 100, 300),
             runtime(),
         )
@@ -166,7 +178,7 @@ async fn switching_traffic_source_resets_baseline_once() {
     handle
         .record_traffic_sample_with_status(
             "2026-05-20T00:05:00Z".parse().unwrap(),
-            "node-a",
+            xp_test_fixtures::label_node_a(),
             // Counters restart from zero on the new data plane.
             sample(TrafficSource::XpProxy, 0, 0),
             runtime(),
@@ -174,7 +186,7 @@ async fn switching_traffic_source_resets_baseline_once() {
         .await;
 
     let bucket = handle
-        .snapshot("node-a")
+        .snapshot(xp_test_fixtures::label_node_a())
         .await
         .unwrap()
         .traffic

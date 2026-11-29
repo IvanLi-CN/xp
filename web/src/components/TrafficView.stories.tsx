@@ -1,6 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react";
 import { expect, within } from "@storybook/test";
-import { useState } from "react";
 import { fixtureCatalog } from "../fixture-policy/catalog";
 
 import type {
@@ -84,17 +83,6 @@ const meta = {
 		window: "24h" as const,
 		report: makeReport("24h"),
 		onWindowChange: () => {},
-	},
-	render: function Render(args) {
-		const [window, setWindow] = useState(args.window);
-		return (
-			<TrafficView
-				{...args}
-				window={window}
-				report={window === "24h" ? makeReport("24h") : makeReport("31d")}
-				onWindowChange={setWindow}
-			/>
-		);
 	},
 } satisfies Meta<typeof TrafficView>;
 

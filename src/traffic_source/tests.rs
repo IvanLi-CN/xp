@@ -1,13 +1,25 @@
 use super::*;
 use crate::config::Config;
 
-fn membership(user_id: &str, endpoint_id: &str) -> LocalMembership {
-    LocalMembership {
-        membership_key: crate::state::membership_key(user_id, endpoint_id),
-        user_id: user_id.to_string(),
-        endpoint_id: endpoint_id.to_string(),
-        is_probe: user_id == crate::endpoint_probe::PROBE_USER_ID,
-    }
+fn membership() -> LocalMembership {
+    LocalMembership::new(
+        xp_test_fixtures::primary_user_id(),
+        xp_test_fixtures::primary_endpoint_id(),
+    )
+}
+
+fn second_membership() -> LocalMembership {
+    LocalMembership::new(
+        xp_test_fixtures::secondary_user_id(),
+        xp_test_fixtures::secondary_endpoint_id(),
+    )
+}
+
+fn probe_membership() -> LocalMembership {
+    LocalMembership::new(
+        crate::endpoint_probe::PROBE_USER_ID,
+        xp_test_fixtures::primary_endpoint_id(),
+    )
 }
 
 fn test_config(xray_api_addr: &str) -> Config {
@@ -24,18 +36,14 @@ fn test_config(xray_api_addr: &str) -> Config {
 
 #[test]
 fn joins_reported_counters_onto_memberships() {
-    let memberships = vec![
-        membership("user-a", "endpoint-a"),
-        membership("user-b", "endpoint-b"),
-    ];
-    let stats = vec![xp_proxy_core::MembershipTrafficStats {
-        user_id: "user-a".into(),
-        endpoint_id: "endpoint-a".into(),
+    let reported = xp_proxy_core::MembershipTrafficStats {
+        user_id: xp_test_fixtures::primary_user_id().to_owned(),
+        endpoint_id: xp_test_fixtures::primary_endpoint_id().to_owned(),
         uplink_total: 10,
         downlink_total: 20,
-    }];
+    };
 
-    let totals = totals_for_memberships(&memberships, &stats);
+    let totals = totals_for_memberships(&[membership(), second_membership()], &[reported]);
 
     assert_eq!(totals.len(), 2);
     assert_eq!(totals[0].uplink_total, 10);
@@ -47,40 +55,34 @@ fn joins_reported_counters_onto_memberships() {
 
 #[test]
 fn unknown_proxy_counters_never_invent_traffic() {
-    let memberships = vec![membership("user-a", "endpoint-a")];
-    let stats = vec![xp_proxy_core::MembershipTrafficStats {
-        user_id: "user-deleted".into(),
-        endpoint_id: "endpoint-a".into(),
+    // Same endpoint as the live membership, but a user this node does not serve.
+    let unknown = xp_proxy_core::MembershipTrafficStats {
+        user_id: xp_test_fixtures::secondary_user_id().to_owned(),
+        endpoint_id: xp_test_fixtures::primary_endpoint_id().to_owned(),
         uplink_total: 900,
         downlink_total: 900,
-    }];
+    };
 
-    let totals = totals_for_memberships(&memberships, &stats);
+    let totals = totals_for_memberships(&[membership()], &[unknown]);
 
     assert_eq!(totals.len(), 1);
     assert_eq!(totals[0].uplink_total, 0);
-    assert_eq!(totals[0].user_id.as_deref(), Some("user-a"));
+    assert_eq!(
+        totals[0].user_id.as_deref(),
+        Some(xp_test_fixtures::primary_user_id())
+    );
 }
 
 #[test]
 fn probe_membership_keeps_node_totals_without_a_user_identity() {
-    let memberships = vec![LocalMembership {
-        membership_key: crate::state::membership_key(
-            crate::endpoint_probe::PROBE_USER_ID,
-            "endpoint-a",
-        ),
-        user_id: crate::endpoint_probe::PROBE_USER_ID.to_string(),
-        endpoint_id: "endpoint-a".to_string(),
-        is_probe: true,
-    }];
-    let stats = vec![xp_proxy_core::MembershipTrafficStats {
-        user_id: crate::endpoint_probe::PROBE_USER_ID.into(),
-        endpoint_id: "endpoint-a".into(),
+    let reported = xp_proxy_core::MembershipTrafficStats {
+        user_id: crate::endpoint_probe::PROBE_USER_ID.to_owned(),
+        endpoint_id: xp_test_fixtures::primary_endpoint_id().to_owned(),
         uplink_total: 7,
         downlink_total: 9,
-    }];
+    };
 
-    let totals = totals_for_memberships(&memberships, &stats);
+    let totals = totals_for_memberships(&[probe_membership()], &[reported]);
 
     assert_eq!(totals[0].uplink_total, 7);
     assert!(totals[0].is_probe);
@@ -89,29 +91,33 @@ fn probe_membership_keeps_node_totals_without_a_user_identity() {
 
 #[test]
 fn two_endpoints_of_one_user_stay_separate_rows() {
-    let memberships = vec![
-        membership("user-a", "endpoint-a"),
-        membership("user-a", "endpoint-b"),
-    ];
-    let stats = vec![
-        xp_proxy_core::MembershipTrafficStats {
-            user_id: "user-a".into(),
-            endpoint_id: "endpoint-a".into(),
-            uplink_total: 1,
-            downlink_total: 0,
-        },
-        xp_proxy_core::MembershipTrafficStats {
-            user_id: "user-a".into(),
-            endpoint_id: "endpoint-b".into(),
-            uplink_total: 2,
-            downlink_total: 0,
-        },
-    ];
+    let shared_user_other_endpoint = LocalMembership::new(
+        xp_test_fixtures::primary_user_id(),
+        xp_test_fixtures::secondary_endpoint_id(),
+    );
+    let primary = xp_proxy_core::MembershipTrafficStats {
+        user_id: xp_test_fixtures::primary_user_id().to_owned(),
+        endpoint_id: xp_test_fixtures::primary_endpoint_id().to_owned(),
+        uplink_total: 1,
+        downlink_total: 0,
+    };
+    let secondary = xp_proxy_core::MembershipTrafficStats {
+        user_id: xp_test_fixtures::primary_user_id().to_owned(),
+        endpoint_id: xp_test_fixtures::secondary_endpoint_id().to_owned(),
+        uplink_total: 2,
+        downlink_total: 0,
+    };
 
-    let totals = totals_for_memberships(&memberships, &stats);
+    let totals = totals_for_memberships(
+        &[membership(), shared_user_other_endpoint],
+        &[primary, secondary],
+    );
 
     assert_eq!(totals[0].uplink_total, 1);
     assert_eq!(totals[1].uplink_total, 2);
+    // One user on two endpoints must never collapse into one row.
+    assert_eq!(totals[0].user_id, totals[1].user_id);
+    assert_ne!(totals[0].membership_key, totals[1].membership_key);
 }
 
 #[tokio::test]
@@ -129,7 +135,7 @@ async fn empty_membership_set_is_an_active_sample_with_no_totals() {
 async fn unreachable_xray_reports_unavailable_without_totals() {
     let config = test_config("127.0.0.1:1");
 
-    let sampling = collect(&config, &[membership("user-a", "endpoint-a")])
+    let sampling = collect(&config, &[membership()])
         .await
         .expect_err("closed port cannot produce a sample");
 
