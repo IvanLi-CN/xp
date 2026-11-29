@@ -29,7 +29,7 @@ fn source_delivery_detects_unloaded_tail_when_stream_totals_match() {
     ]);
     assert!(
         storage
-            .source_delivery_journal_has_unloaded_tail(&loaded_by_stream)
+            .source_delivery_journal_has_unloaded_tail(&loaded_by_stream, &[])
             .expect("detect per-stream durable tail"),
         "an unloaded traffic row must be detected even when aggregate counts match"
     );

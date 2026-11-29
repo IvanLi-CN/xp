@@ -44,6 +44,7 @@ pub(super) struct RemoteSourceDelivery {
     pub(super) delivered_segments:
         Vec<crate::state::history_repository::replica::RepositoryReplicaSegment>,
     pub(super) tombstone_acknowledgements: Vec<RepositoryTombstoneAcknowledgement>,
+    pub(super) quarantined_streams: Vec<crate::history_sync::StreamQuarantine>,
 }
 
 pub(super) async fn deliver_remote_source_segments(
@@ -135,6 +136,7 @@ where
         delivery_outcome: "success",
         delivered_segments: Vec::new(),
         tombstone_acknowledgements: Vec::new(),
+        quarantined_streams: Vec::new(),
     };
     let mut fallback_batch_index = None;
     for (batch_index, (requests, batch_segments)) in batches.iter().enumerate() {
@@ -162,6 +164,17 @@ where
             }
             Err(RepositoryDirectError::Unsupported(_)) => {
                 fallback_batch_index = Some(batch_index);
+                break;
+            }
+            Err(RepositoryDirectError::StreamQuarantined(quarantine)) => {
+                result.attempted_segments = result
+                    .attempted_segments
+                    .saturating_add(batch_segments.len() as u64);
+                result.delivery_succeeded = false;
+                result.delivery_outcome = "response_error";
+                result.quarantined_streams.push(quarantine);
+                // The next cycle excludes the quarantined stream, so unrelated streams in this page
+                // drain without waiting for an operator decision.
                 break;
             }
             Err(RepositoryDirectError::SequenceRejected(_)) if gaps.is_empty() => {
@@ -218,6 +231,12 @@ where
                         result.delivery_outcome = "response_error";
                         break;
                     }
+                    Err(RepositoryDirectError::StreamQuarantined(quarantine)) => {
+                        result.delivery_succeeded = false;
+                        result.delivery_outcome = "response_error";
+                        result.quarantined_streams.push(quarantine);
+                        break;
+                    }
                     Err(error) => {
                         result.delivery_succeeded = false;
                         result.delivery_outcome = source_delivery_error_outcome(&error);
@@ -244,6 +263,7 @@ fn source_delivery_error_outcome(error: &RepositoryDirectError) -> &'static str 
         RepositoryDirectError::RepairResponseChanged => "response_changed",
         RepositoryDirectError::Application(_)
         | RepositoryDirectError::SequenceRejected(_)
+        | RepositoryDirectError::StreamQuarantined(_)
         | RepositoryDirectError::Unsupported(_) => "response_error",
     }
 }

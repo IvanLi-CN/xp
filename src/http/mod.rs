@@ -1167,6 +1167,7 @@ pub fn build_router_with_mesh_telemetry(
         )
         .merge(history_repository::original_source::routes())
         .merge(history_repository::prefix_recovery::routes())
+        .merge(history_repository::stream_reset::routes())
         .route(
             "/_internal/history-repository/recovery",
             post(history_repository::recovery::admin_internal_history_repository_recovery),

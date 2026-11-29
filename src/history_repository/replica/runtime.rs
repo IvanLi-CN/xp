@@ -58,7 +58,7 @@ pub(crate) use receive::{PendingRepositoryMutation, source_stream_for_schema};
 pub(crate) use repair_batch::{
     RepositoryRepairBatch, RepositoryReplicaSegment, RepositoryRetainedStreamBoundary,
 };
-pub(crate) use status::RepositoryRuntimeStatus;
+pub(crate) use status::{RepositoryRuntimeStatus, SourceStreamResetPreview};
 pub(crate) use sync::RepositoryReplicaGap;
 
 const MAX_RUNTIME_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -603,8 +603,14 @@ impl RepositoryReplicaRuntime {
             crate::state::history_storage::HistoryStorageMode::Sqlite => "sqlite",
             crate::state::history_storage::HistoryStorageMode::DegradedJson => "degraded_json",
         };
+        let quarantined_streams = self
+            .receiver
+            .as_ref()
+            .map(|receiver| receiver.quarantined_streams())
+            .unwrap_or_default();
         let status = RepositoryRuntimeStatus {
             storage_mode: storage_mode.to_owned(),
+            quarantined_streams,
             capacity: self.snapshot.capacity.clone(),
             record_count: if self.uses_sqlite_history() {
                 self.storage
@@ -890,6 +896,9 @@ mod retention_integrity_tests;
 #[cfg(test)]
 #[path = "runtime/retention_tests.rs"]
 mod retention_tests;
+#[cfg(test)]
+#[path = "runtime/source_stream_quarantine_tests.rs"]
+mod source_stream_quarantine_tests;
 #[cfg(test)]
 #[path = "runtime/sqlite_order_tests.rs"]
 mod sqlite_order_tests;

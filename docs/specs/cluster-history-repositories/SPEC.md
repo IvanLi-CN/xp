@@ -223,6 +223,29 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
   anchor 都将该 stream 标记为 `hash_chain_verified=false`；后续段仍必须按 sequence 和
   predecessor hash 连续到达。普通 source delivery 与 anti-entropy 接收路径不得接受无本地
   predecessor 的非零首段。
+- fork 检测必须按 `(source_node_id, stream)` 返回可操作的终端结果，而不是无限重试。
+  接收方在首次 fork 时持久化 `next_epoch`、被隔离 epoch 和接收水位；该状态跨重启保留，
+  并在 `/api/admin/history-repository` 的 `quarantined_streams` 中可见。重复冲突不得再次
+  写入 gap 账本或产生新状态。业务错误码固定为 409 `history_stream_quarantined`，
+  `details.quarantine` 携带 `source_node_id`、`stream`、`quarantined_epoch`、
+  `receiver_watermark`、`next_epoch`。
+- 源端收到该结果后只隔离对应的流：停止采集新记录、把该流从投递页与 replay 窗口中排除、
+  保留未 ACK 行作为证据。其他流、tombstone 和真实 ACK 语义不变。
+  `source_delivery.state` 报告 `stream_quarantined` 并列出同样的流标识。
+  源端不得删除、改写或伪 ACK 被隔离流的未确认行，也不得自动推进 epoch。
+- 解除隔离只能通过本机签名命令 `xp-ops xp history-stream-reset`：
+  预览返回被放弃 epoch、接收水位、目标 epoch、待删除行统计和指纹；
+  提交要求 `--apply --yes --expected-fingerprint`。
+  提交在同一个 SQLite 事务中删除该流旧 epoch 的全部 outbox 行并写入新的控制快照，
+  把该流的 epoch 设为 `next_epoch`、序号归零、前驱 hash 清空，同时清除本地隔离标记。
+  该操作接受 `runtime`、`traffic`、`path_health`、`connections`、`ip_usage`、
+  uptime、resource 与 `tombstone`；重置 `tombstone` 必须同时清空持久 marker 映射，
+  使下一次采集在新的 tombstone epoch 重新发出全部删除意图。
+  `*-backfill-*` 与未知流名必须使用各自的交接恢复入口。
+- 接收方接受隔离流的新 epoch 时必须是严格 `+1`、序号 0、无前驱 hash 的完整新链，
+  同时清除隔离并记录一条 `stream_fork_reset` 永久 gap 覆盖被放弃的旧 epoch 后缀。
+  已提交的旧 epoch 记录保持可查，不因恢复删除或改写。
+  历史继续报告 `partial`；该 gap 表示已声明损失，不是待修复告警。
 - 若重放 wire 的 SHA-256 segment ID 已经在接收仓库持久化，且其完整 cursor range 已落在当前
   continuous watermark 内，接收方必须返回幂等 ACK，即使该 stream 的 retained anchor 仍未验证；
   这条路径不重新应用 payload，且在 runtime 重启后仍必须成立。相同序号但不同 segment ID

@@ -550,6 +550,19 @@ systemd、OpenRC、Docker/Compose 共用实现。无 xp.env 的容器必须指�
 - Existing and later tombstones govern evidence copies; only real ACK drains the source journal.
 - Historical loss stays partial. No source identity, epoch or repository membership changes.
 
+- A source stream rejected by a collector as a fork is terminal for that `(source, stream)`.
+  The receiver persists the quarantined epoch, its watermark and `next_epoch`, keeps that state
+  across batch rollback and restart, and reports it in `quarantined_streams`; the batch endpoint
+  answers `409 history_stream_quarantined` once per stream, not with a growing gap ledger.
+  The source records the same identity, stops capturing that stream, excludes its rows from replay
+  and delivery pages, and keeps the unacknowledged rows as evidence. Only the local signed
+  `xp-ops xp history-stream-reset` (`--apply --yes --expected-fingerprint`) may abandon them: one
+  SQLite transaction deletes that stream's old-epoch rows, writes the new control snapshot, and
+  continues the stream at the receiver-suggested epoch with sequence zero and no predecessor hash.
+  The receiver accepts exactly one epoch step with a fresh chain, clears the quarantine and records
+  one permanent `stream_fork_reset` gap; it never deletes or rewrites old-epoch records. A
+  tombstone reset also clears the durable marker mapping so the next capture re-emits every
+  deletion intent in the new epoch; `*-backfill-*` streams keep their own handoff path.
 - A persisted prefix recovery ledger requires XP 3.47.9 or newer.
   Host upgrades reject older targets before downloads; rollback verifies the actual XP backup.
   An incompatible or unverifiable backup preserves installed binaries, transaction backups,

@@ -1,3 +1,5 @@
+mod quarantine;
+use quarantine::record_source_stream_quarantines;
 mod repair_progress;
 use repair_progress::remove_delivered_repair_segment_ids;
 mod acknowledgements;
@@ -492,6 +494,7 @@ async fn publish_local_history_segment(
     let mut tombstone_acknowledgements = Vec::new();
     let mut delivered_segments = Vec::new();
     let mut delivered_local_segments = false;
+    let mut quarantined_streams = Vec::new();
     if segments.is_empty() {
         delivery_succeeded = if let Some(selected_peer) = selected_peer {
             super::gaps::deliver_source_gaps(state, selected_peer, identity.clone(), gaps.clone())
@@ -517,6 +520,68 @@ async fn publish_local_history_segment(
             Err(error) => {
                 delivery_succeeded = false;
                 delivery_outcome = "storage_error";
+                // A rejected fork names the epoch the receiver will accept next. Adopting it
+                // restarts every stream at sequence 0 on the chain the receiver actually holds, so
+                // capture keeps running without an operator; this is the recovery the local
+                // delivery path already relies on. Only when adoption cannot apply does the
+                // conflict stay terminal and wait for `xp-ops xp history-stream-reset`.
+                let rejected_epoch = match error.downcast_ref::<RepositoryRuntimeError>() {
+                    Some(RepositoryRuntimeError::Protocol(
+                        crate::history_sync::ProtocolError::ForkDetected { quarantine },
+                    )) => Some(quarantine.next_epoch()),
+                    _ => None,
+                };
+                let adopted = match rejected_epoch {
+                    Some(next_epoch) => {
+                        let mut runtime = state.repository_replica.lock().await;
+                        match repository_blocking(|| {
+                            runtime.adopt_rejected_source_epoch(next_epoch)
+                        }) {
+                            Ok(adopted) => {
+                                if adopted {
+                                    tracing::warn!(
+                                        repository = selected_repository_id,
+                                        next_epoch,
+                                        "history source adopted the epoch named by a fork rejection"
+                                    );
+                                }
+                                adopted
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    repository = selected_repository_id,
+                                    next_epoch,
+                                    error = %error,
+                                    "history source could not adopt the epoch named by a fork rejection"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    None => false,
+                };
+                // An adopted stream is not terminal: adoption drops the superseded tail and capture
+                // restarts on the accepted chain. Only the conflicts adoption cannot resolve are
+                // recorded as quarantines awaiting an explicit reset.
+                let local_quarantines = if adopted {
+                    Vec::new()
+                } else {
+                    error
+                        .downcast_ref::<RepositoryRuntimeError>()
+                        .and_then(RepositoryRuntimeError::stream_quarantine)
+                        .cloned()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                };
+                record_source_stream_quarantines(
+                    state,
+                    &selected_repository_id,
+                    &local_quarantines,
+                )
+                .await;
+                if !local_quarantines.is_empty() {
+                    delivery_outcome = "response_error";
+                }
                 if let Some(RepositoryRuntimeError::Protocol(
                     crate::history_sync::ProtocolError::SequenceGap { expected, actual },
                 )) = error.downcast_ref::<RepositoryRuntimeError>()
@@ -548,37 +613,13 @@ async fn publish_local_history_segment(
                         );
                     }
                 }
-                // A rejected fork names the epoch the receiver will accept next. Without
-                // consuming it the source retries the same rejected segments forever, the
-                // source delivery journal never drains, and every downstream consumer that
-                // feeds off that journal (resource history, uptime, TCP) stalls behind a full
-                // queue. Adopt the named epoch and drop the superseded tail so capture can
-                // resume on the chain the receiver actually holds.
-                if let Some(RepositoryRuntimeError::Protocol(
-                    crate::history_sync::ProtocolError::ForkDetected { next_epoch },
-                )) = error.downcast_ref::<RepositoryRuntimeError>()
-                {
-                    let mut runtime = state.repository_replica.lock().await;
-                    match repository_blocking(|| runtime.adopt_rejected_source_epoch(*next_epoch)) {
-                        Ok(true) => tracing::warn!(
-                            repository = selected_repository_id,
-                            next_epoch,
-                            "history source adopted the epoch named by a fork rejection"
-                        ),
-                        Ok(false) => {}
-                        Err(error) => tracing::warn!(
-                            repository = selected_repository_id,
-                            next_epoch,
-                            error = %error,
-                            "history source could not adopt the epoch named by a fork rejection"
-                        ),
-                    }
+                if delivery_outcome == "storage_error" {
+                    tracing::warn!(
+                        repository = selected_repository_id,
+                        error = %error,
+                        "local history source segments remain queued for retry"
+                    );
                 }
-                tracing::warn!(
-                    repository = selected_repository_id,
-                    error = %error,
-                    "local history source segments remain queued for retry"
-                );
             }
         }
     } else {
@@ -596,7 +637,9 @@ async fn publish_local_history_segment(
         delivery_outcome = remote_delivery.delivery_outcome;
         delivered_segments = remote_delivery.delivered_segments;
         tombstone_acknowledgements = remote_delivery.tombstone_acknowledgements;
+        quarantined_streams = remote_delivery.quarantined_streams;
     }
+    record_source_stream_quarantines(state, &selected_repository_id, &quarantined_streams).await?;
     let acknowledged_segments = if delivered_local_segments {
         segments.as_slice()
     } else {

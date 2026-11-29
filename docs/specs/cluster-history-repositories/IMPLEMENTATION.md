@@ -262,6 +262,26 @@
   Each completed response clears only its own identity; strict contiguous sequence/hash links apply
   after that stream is anchored and on ordinary source delivery and anti-entropy, so the relaxed
   boundary cannot bypass live fork protection.
+  A fork on `(source_node_id, stream)` is terminal, not retryable. The receiver persists the
+  quarantined epoch, watermark, and `next_epoch` in the segment receiver checkpoint, keeps it
+  across batch rollback and restart, and reports it through `quarantined_streams` on the runtime
+  status. The batch endpoint returns `409 history_stream_quarantined` with the same identity in
+  `details.quarantine`; it does not add another gap entry on repeats.
+  The sender classifies that code separately from gap/hash rejections, persists a per-stream
+  quarantine in `LocalSourceState`, stops capturing new records for the stream, excludes its rows
+  from the replay window, journal page, and unloaded-tail check, and keeps the unacknowledged rows
+  as evidence. `source_delivery.state` becomes `stream_quarantined` and lists the same identities.
+  Recovery is an explicit local signed `POST /_internal/history-repository/stream-reset`
+  (`xp-ops xp history-stream-reset`). Preview returns the abandoned epoch, receiver watermark,
+  target epoch, journal row statistics, and a fingerprint over cluster, source identity, stream,
+  both epochs, and the receiver watermark. Apply requires `--apply --yes --expected-fingerprint`,
+  deletes every old-epoch row for that stream and writes the new control snapshot in one SQLite
+  transaction, then sets the stream epoch override to `next_epoch` with sequence zero and no
+  predecessor hash. Only live source streams are accepted; tombstone and backfill streams keep
+  their own recovery paths. The receiver accepts the fresh chain only as an exact `+1` epoch with
+  sequence zero and no predecessor hash, clears the quarantine, and records one permanent
+  `stream_fork_reset` gap instead of the retention-expiry reason. Old-epoch records remain
+  readable; recovery never rewrites or deletes them.
   A replayed wire whose exact SHA-256 segment ID is already durable and whose complete cursor range
   is at or below the receiver watermark gets an idempotent acknowledgement even while the retained
   anchor remains unverified; the payload is not applied again, including after runtime restart, and

@@ -10,7 +10,7 @@ impl RepositoryReplicaRuntime {
         }
         match self
             .storage
-            .source_delivery_journal_page_with_budget(32, 1024 * 1024)
+            .source_delivery_journal_page_with_budget(32, 1024 * 1024, &[])
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
         {
             SourceDeliveryJournalPage::Ready(rows) => Ok(rows

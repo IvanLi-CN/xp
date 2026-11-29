@@ -1,0 +1,356 @@
+use super::*;
+use crate::state::history_repository::{
+    HistoryStorage,
+    identity::{Ed25519PublicKey, RepositoryNodeId, RepositoryNodeIdentity, X25519PublicKey},
+    replica::RepositoryReplicaSegment,
+};
+use ed25519_dalek::SigningKey;
+
+fn identity() -> RepositoryNodeIdentity {
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    RepositoryNodeIdentity::new(
+        RepositoryNodeId::try_from("node-a".to_owned()).expect("node id"),
+        Ed25519PublicKey::from_bytes(signing_key.verifying_key().to_bytes()).expect("signing key"),
+        X25519PublicKey::from_bytes([12; 32]).expect("relay key"),
+    )
+    .expect("identity")
+}
+
+fn load(path: &std::path::Path) -> RepositoryReplicaRuntime {
+    RepositoryReplicaRuntime::load(HistoryStorage::open(path)).expect("runtime")
+}
+
+fn runtime_record(key: &[u8]) -> SyncRecord {
+    SyncRecord::new(
+        "node-a",
+        "node-a",
+        "runtime.v1",
+        1,
+        key.to_vec(),
+        b"sample".to_vec(),
+        false,
+    )
+}
+
+fn traffic_record(key: &[u8]) -> SyncRecord {
+    SyncRecord::new(
+        "node-a",
+        "node-a",
+        "traffic.v1",
+        1,
+        key.to_vec(),
+        b"sample".to_vec(),
+        false,
+    )
+}
+
+fn quarantine(stream: &str, epoch: u64) -> crate::history_sync::StreamQuarantine {
+    crate::history_sync::StreamQuarantine {
+        source_node_id: "node-a".to_owned(),
+        stream: stream.to_owned(),
+        quarantined_epoch: epoch,
+        receiver_watermark: 0,
+        next_epoch: epoch.saturating_add(1),
+    }
+}
+
+/// Rebuild the signed wire the source would emit for one stream at its current cursor.
+fn source_segment(
+    signing_key: &SigningKey,
+    epoch: u64,
+    stream: &str,
+    sequence: u64,
+    previous: Option<[u8; 32]>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let schema = if stream == "traffic" {
+        "traffic.v1"
+    } else {
+        "runtime.v1"
+    };
+    CanonicalSegment::new(
+        "cluster-a",
+        Cursor::new("node-a", epoch, stream, sequence).expect("cursor"),
+        vec![SyncRecord::new(
+            "node-a",
+            "node-a",
+            schema,
+            1,
+            payload.to_vec(),
+            b"sample".to_vec(),
+            false,
+        )],
+        previous,
+        100,
+        100,
+    )
+    .expect("segment")
+    .sign(signing_key)
+    .expect("signed")
+    .wire_bytes()
+    .expect("wire")
+}
+
+#[test]
+fn quarantine_stops_capture_and_excludes_pending_rows_for_that_stream() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity.clone(),
+            &signing_key,
+            vec![runtime_record(b"runtime:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue runtime");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![
+                runtime_record(b"runtime:second"),
+                traffic_record(b"traffic:first"),
+            ],
+            101,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue after quarantine");
+
+    assert_eq!(
+        runtime.local_source_next_sequence("runtime"),
+        Some(1),
+        "quarantined stream must not capture new records"
+    );
+    assert_eq!(runtime.local_source_next_sequence("traffic"), Some(1));
+    assert_eq!(runtime.local_source_next_sequence("traffic"), Some(1));
+
+    let page = runtime.local_source_pending_segments_page();
+    assert!(
+        page.iter().all(|segment| {
+            let cursor = SignedSegment::from_wire(&segment.wire)
+                .expect("decode")
+                .canonical()
+                .first_cursor()
+                .stream()
+                .to_owned();
+            cursor != "runtime"
+        }),
+        "a quarantined stream must not be selected for delivery"
+    );
+    assert!(page.iter().any(|segment| {
+        SignedSegment::from_wire(&segment.wire)
+            .expect("decode")
+            .canonical()
+            .first_cursor()
+            .stream()
+            == "traffic"
+    }));
+}
+
+#[test]
+fn quarantined_stream_reset_requires_the_previewed_fingerprint() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity.clone(),
+            &signing_key,
+            vec![runtime_record(b"runtime:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue runtime");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+
+    let preview = runtime
+        .source_stream_reset_preview("runtime")
+        .expect("preview");
+    assert_eq!(preview.abandoned_epoch, epoch);
+    assert_eq!(preview.next_epoch, epoch + 1);
+    assert_eq!(preview.journal_pending_segments, 1);
+
+    assert!(
+        runtime
+            .apply_local_source_stream_reset("runtime", "not-the-fingerprint")
+            .is_err(),
+        "a stale or guessed fingerprint must not delete the abandoned rows"
+    );
+    assert!(runtime.local_source_stream_quarantined("runtime"));
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        1
+    );
+
+    runtime
+        .apply_local_source_stream_reset("runtime", &preview.fingerprint)
+        .expect("apply reset");
+    assert!(!runtime.local_source_stream_quarantined("runtime"));
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        0,
+        "the abandoned epoch rows must be dropped"
+    );
+
+    let queued = runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![runtime_record(b"runtime:after-reset")],
+            102,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue after reset");
+    let canonical = SignedSegment::from_wire(&queued[0].wire)
+        .expect("decode")
+        .canonical()
+        .clone();
+    assert_eq!(canonical.first_cursor().source_epoch(), epoch + 1);
+    assert_eq!(canonical.first_cursor().sequence(), 0);
+    assert_eq!(canonical.previous_segment_hash(), None);
+}
+
+#[test]
+fn receiver_accepts_the_reset_epoch_and_records_a_fork_reset_gap() {
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut collector = load(temporary.path());
+
+    let first = source_segment(&signing_key, 7, "runtime", 0, None, b"first");
+    collector
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &first,
+            100,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect("accept first epoch");
+
+    let fork = source_segment(&signing_key, 7, "runtime", 0, None, b"conflicting");
+    let error = collector
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &fork,
+            101,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect_err("a conflicting chain is a fork");
+    let quarantine = error.stream_quarantine().expect("structured quarantine");
+    assert_eq!(quarantine.stream, "runtime");
+    assert_eq!(quarantine.quarantined_epoch, 7);
+    assert_eq!(quarantine.next_epoch, 8);
+    assert!(
+        collector
+            .receiver
+            .as_ref()
+            .expect("receiver")
+            .is_quarantined(&Cursor::new("node-a", 7, "runtime", 0).expect("cursor"))
+    );
+
+    let reset = source_segment(&signing_key, 8, "runtime", 0, None, b"after-reset");
+    collector
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &reset,
+            102,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect("accept the reset epoch");
+    assert!(
+        !collector
+            .receiver
+            .as_ref()
+            .expect("receiver")
+            .is_quarantined(&Cursor::new("node-a", 8, "runtime", 0).expect("cursor"))
+    );
+    assert!(collector.snapshot.gaps.iter().any(|gap| {
+        gap.stream == "runtime"
+            && gap.permanent
+            && gap.reason.as_deref() == Some("stream_fork_reset")
+    }));
+}
+
+#[test]
+fn batch_receiver_keeps_the_quarantine_after_rollback_and_restart() {
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let directory = temporary.path().to_path_buf();
+    let mut collector = load(&directory);
+
+    let first = source_segment(&signing_key, 7, "runtime", 0, None, b"first");
+    collector
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &first,
+            100,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect("accept first epoch");
+
+    let fork = source_segment(&signing_key, 7, "runtime", 0, None, b"conflicting");
+    let traffic = source_segment(&signing_key, 7, "traffic", 0, None, b"traffic");
+    let segments = [&fork, &traffic]
+        .into_iter()
+        .map(|wire| RepositoryReplicaSegment {
+            identity: source_identity.clone(),
+            wire: wire.clone(),
+        })
+        .collect::<Vec<_>>();
+    collector
+        .receive_wire_batch_from_repository_with_gaps(
+            "cluster-a",
+            &segments,
+            &[],
+            101,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect_err("the batch rolls back on the fork");
+    drop(collector);
+
+    let restored = load(&directory);
+    let quarantined = restored
+        .receiver
+        .as_ref()
+        .expect("receiver")
+        .quarantined_streams();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(quarantined[0].stream, "runtime");
+    assert_eq!(quarantined[0].next_epoch, 8);
+}

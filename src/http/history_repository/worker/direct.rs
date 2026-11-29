@@ -113,6 +113,7 @@ pub(crate) enum RepositoryDirectError {
     Transport(anyhow::Error),
     Application(anyhow::Error),
     SequenceRejected(anyhow::Error),
+    StreamQuarantined(crate::history_sync::StreamQuarantine),
     Unsupported(anyhow::Error),
     RepairResponseChanged,
 }
@@ -134,6 +135,14 @@ impl std::fmt::Display for RepositoryDirectError {
             | Self::Application(error)
             | Self::SequenceRejected(error)
             | Self::Unsupported(error) => error.fmt(formatter),
+            Self::StreamQuarantined(quarantine) => write!(
+                formatter,
+                "repository peer quarantined source stream {}/{} at epoch {} (watermark {})",
+                quarantine.source_node_id,
+                quarantine.stream,
+                quarantine.quarantined_epoch,
+                quarantine.receiver_watermark
+            ),
             Self::RepairResponseChanged => REPAIR_RESPONSE_CHANGED_MESSAGE.fmt(formatter),
         }
     }
@@ -306,6 +315,16 @@ async fn send_repository_request_on_path_body(
             .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
         if is_repair_response_changed_error(code, &detail) {
             return Err(RepositoryDirectError::RepairResponseChanged);
+        }
+        if code == Some("history_stream_quarantined") {
+            let quarantine = parsed_error
+                .as_ref()
+                .and_then(|error| error.get("details"))
+                .and_then(|details| details.get("quarantine"))
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
+            if let Some(quarantine) = quarantine {
+                return Err(RepositoryDirectError::StreamQuarantined(quarantine));
+            }
         }
         if is_source_sequence_rejection(status.as_u16(), code, &detail) {
             return Err(RepositoryDirectError::SequenceRejected(anyhow::anyhow!(

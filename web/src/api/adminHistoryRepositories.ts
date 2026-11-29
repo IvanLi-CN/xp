@@ -81,6 +81,14 @@ const DeliveryScopeSchema = z.object({
 	last_completed_window: DeliveryWindowSchema.nullable().optional(),
 });
 
+export const QuarantinedStreamSchema = z.object({
+	source_node_id: z.string(),
+	stream: z.string(),
+	quarantined_epoch: z.number(),
+	receiver_watermark: z.number(),
+	next_epoch: z.number(),
+});
+
 export const HistoryRepositoryRuntimeSchema = z.object({
 	storage_mode: z.enum(["sqlite", "sqlite_degraded", "degraded_json"]),
 	capacity: HistoryRepositoryCapacitySchema,
@@ -124,6 +132,7 @@ export const HistoryRepositoryRuntimeSchema = z.object({
 				"source_storage_guard",
 				"journal_capacity_guard",
 				"journal_unavailable",
+				"stream_quarantined",
 			]),
 			pending_segments: z.number(),
 			pending_bytes: z.number(),
@@ -131,8 +140,10 @@ export const HistoryRepositoryRuntimeSchema = z.object({
 			oldest_pending_age_seconds: z.number().nullable().optional(),
 			last_acknowledged_at: z.number().nullable().optional(),
 			last_delivery_path: z.string().nullable().optional(),
+			quarantined_streams: z.array(QuarantinedStreamSchema).optional(),
 		})
 		.optional(),
+	quarantined_streams: z.array(QuarantinedStreamSchema).optional(),
 	summary_repairs: z
 		.record(z.string(), SummaryRepairDiagnosticSchema)
 		.optional(),

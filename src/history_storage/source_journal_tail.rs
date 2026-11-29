@@ -3,9 +3,12 @@ use std::collections::BTreeMap;
 use super::*;
 
 impl HistoryStorage {
+    /// `excluded_streams` are terminal streams whose durable rows must not keep asking for a
+    /// hydration that will never load them.
     pub(crate) fn source_delivery_journal_has_unloaded_tail(
         &self,
         pending_by_stream: &BTreeMap<String, usize>,
+        excluded_streams: &[String],
     ) -> Result<bool> {
         let mut backend = self.lock_backend();
         let Some(connection) = sqlite_connection(&mut backend)? else {
@@ -27,6 +30,7 @@ impl HistoryStorage {
             .map_err(sqlite_error)?;
         Ok(durable_by_stream
             .into_iter()
+            .filter(|(stream, _)| !excluded_streams.iter().any(|excluded| excluded == stream))
             .any(|(stream, durable_count)| {
                 let loaded_count = pending_by_stream.get(&stream).copied().unwrap_or_default();
                 i64::try_from(loaded_count)

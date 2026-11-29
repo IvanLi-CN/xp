@@ -5,9 +5,13 @@ use crate::state::{
     history_repository::replica::RepositoryReplicaGap, history_storage::SourceDeliveryJournalRow,
 };
 
+use crate::history_sync::StreamQuarantine;
+
 use super::*;
 #[path = "source_journal.rs"]
 mod source_journal;
+#[path = "source_reset.rs"]
+mod source_reset;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct LocalSourceState {
@@ -37,6 +41,10 @@ pub(super) struct LocalSourceState {
     /// cannot be reconstructed from the affected schema's live cursor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     deletion_marker_keys: BTreeMap<String, ReplicaRecordKey>,
+    /// Streams a collector rejected permanently. They keep their unacknowledged rows and stop
+    /// capturing new records until an explicit local reset starts a new stream epoch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quarantined_streams: BTreeMap<String, StreamQuarantine>,
 }
 struct LocalSourceQueueOptions<'a> {
     ready_repositories: &'a [String],
@@ -66,6 +74,17 @@ impl LocalSourceState {
     pub(super) fn epoch(&self) -> u64 {
         self.epoch
     }
+    /// The epoch a stream emits. A quarantined stream may be reset to its own later epoch.
+    pub(super) fn stream_epoch(&self, stream: &str) -> u64 {
+        self.streams
+            .get(stream)
+            .map(|state| state.epoch)
+            .filter(|epoch| *epoch != 0)
+            .unwrap_or(self.epoch)
+    }
+    pub(super) fn quarantined_stream(&self, stream: &str) -> Option<&StreamQuarantine> {
+        self.quarantined_streams.get(stream)
+    }
     pub(super) fn node_id(&self) -> Option<&str> {
         (!self.node_id.is_empty()).then_some(self.node_id.as_str())
     }
@@ -84,6 +103,9 @@ impl LocalSourceState {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LocalSourceStreamState {
+    /// Explicit stream epoch. Zero keeps following the node-wide source epoch.
+    #[serde(default)]
+    epoch: u64,
     #[serde(default)]
     next_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +114,15 @@ struct LocalSourceStreamState {
     pending: VecDeque<StoredSegment>,
     #[serde(default)]
     backpressured_records: u64,
+}
+impl LocalSourceStreamState {
+    fn epoch_or(&self, node_epoch: u64) -> u64 {
+        if self.epoch == 0 {
+            node_epoch
+        } else {
+            self.epoch
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LocalSourceGap {
@@ -141,6 +172,11 @@ impl RepositoryReplicaRuntime {
     pub(crate) fn set_local_source_epoch(&mut self, epoch: u64, node_id: &str) {
         self.snapshot.local_source.epoch = epoch;
         self.snapshot.local_source.node_id = node_id.to_owned();
+        // A new source identity/generation supersedes every per-stream epoch and quarantine.
+        for state in self.snapshot.local_source.streams.values_mut() {
+            state.epoch = 0;
+        }
+        self.snapshot.local_source.quarantined_streams.clear();
     }
 
     pub(crate) fn history_truncated(&self) -> bool {
@@ -319,6 +355,16 @@ impl RepositoryReplicaRuntime {
                     ))
                 })?
             };
+            // A quarantined stream is terminal until the operator resets its epoch. Capturing more
+            // rows for it would only fill the outbox with records no collector can accept.
+            if self
+                .snapshot
+                .local_source
+                .quarantined_streams
+                .contains_key(stream)
+            {
+                continue;
+            }
             records_by_stream.entry(stream).or_default().push(record);
         }
         if records_by_stream.is_empty() {
@@ -401,7 +447,7 @@ impl RepositoryReplicaRuntime {
                         .ok_or(RepositoryRuntimeError::StateLimitExceeded)?;
                     let cursor = ReplicaCursor::new(
                         identity.node_id().as_str(),
-                        self.snapshot.local_source.epoch,
+                        self.snapshot.local_source.stream_epoch("tombstone"),
                         "tombstone",
                         sequence,
                     )?;
@@ -453,7 +499,7 @@ impl RepositoryReplicaRuntime {
                 while start < records.len() {
                     let first_cursor = Cursor::new(
                         identity.node_id().as_str(),
-                        self.snapshot.local_source.epoch,
+                        stream_state.epoch_or(self.snapshot.local_source.epoch),
                         stream,
                         stream_state.next_sequence,
                     )?;
@@ -842,7 +888,7 @@ impl RepositoryReplicaRuntime {
         last_sequence: u64,
         now_unix_seconds: u64,
     ) {
-        let epoch = self.snapshot.local_source.epoch;
+        let epoch = self.snapshot.local_source.stream_epoch(stream);
         let contiguous_key = self
             .snapshot
             .local_source
@@ -881,7 +927,9 @@ impl RepositoryReplicaRuntime {
         last_sequence: u64,
         now_unix_seconds: u64,
     ) -> Result<(), RepositoryRuntimeError> {
-        if source_epoch != self.snapshot.local_source.epoch || first_sequence > last_sequence {
+        if source_epoch != self.snapshot.local_source.stream_epoch(stream)
+            || first_sequence > last_sequence
+        {
             return Err(RepositoryRuntimeError::Storage(
                 "local source sequence gap identity is invalid".to_owned(),
             ));

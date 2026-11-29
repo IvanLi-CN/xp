@@ -103,6 +103,7 @@ pub fn preflight(paths: &Paths, command: &Option<Command>) -> Result<(), ExitErr
         Command::Xp(
             XpCommand::HistoryRepositoryRecover(_)
             | XpCommand::HistoryRepositoryQuota(_)
+            | XpCommand::HistoryStreamReset(_)
             | XpCommand::HistoryOriginalSource(_)
             | XpCommand::HistoryOriginalImport(_)
             | XpCommand::HistoryPrefixRecovery(_),

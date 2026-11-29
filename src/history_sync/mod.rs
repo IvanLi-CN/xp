@@ -24,8 +24,8 @@ pub(crate) use path::{
 pub(crate) use protocol::{
     Acceptance, Acknowledgement, CanonicalSegment, Cursor, CursorAvailability, CursorGap,
     EncodedResponse, MAX_RESPONSE_WIRE_BYTES, PayloadEncoding, ProtocolError, SchemaCatalog,
-    SegmentReceiver, SegmentReceiverCheckpoint, SignedSegment, SyncRecord, cursor_availability,
-    prioritize_tombstones,
+    SegmentReceiver, SegmentReceiverCheckpoint, SignedSegment, StreamQuarantine, SyncRecord,
+    cursor_availability, prioritize_tombstones,
 };
 #[allow(unused_imports)]
 pub(crate) use relay::{

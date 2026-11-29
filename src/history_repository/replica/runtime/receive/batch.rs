@@ -139,6 +139,9 @@ impl RepositoryReplicaRuntime {
                 Err(error) => {
                     self.restore(&previous_receiver, previous_snapshot.clone())?;
                     self.tombstones = TombstoneLedger::from_checkpoint(previous_tombstones)?;
+                    if let Some(quarantine) = error.stream_quarantine().cloned() {
+                        self.persist_stream_quarantine(&quarantine)?;
+                    }
                     // Batch application is atomic. The caller must retry the same durable
                     // segment set through the normal single-page path when a batch fails;
                     // writing a fallback segment here would report failure after a partial

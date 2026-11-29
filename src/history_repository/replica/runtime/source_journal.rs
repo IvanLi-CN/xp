@@ -15,15 +15,25 @@ mod source_journal_ack;
 
 impl LocalSourceState {
     pub(crate) fn rotate_after_repository_rebuild(&mut self) -> Result<(), RepositoryRuntimeError> {
-        if self.epoch != 0 {
-            if self.epoch >= i64::MAX as u64 {
+        // A per-stream reset may already have advanced one stream past the node epoch. The next
+        // global epoch must stay above every stream epoch, or that stream would move backwards.
+        let highest_stream_epoch = self
+            .streams
+            .values()
+            .map(|state| state.epoch)
+            .max()
+            .unwrap_or_default();
+        let next_epoch = self.epoch.max(highest_stream_epoch);
+        if next_epoch != 0 {
+            if next_epoch >= i64::MAX as u64 {
                 return Err(RepositoryRuntimeError::Storage(
                     "source epoch exhausted".to_owned(),
                 ));
             }
-            self.epoch += 1;
+            self.epoch = next_epoch + 1;
         }
         self.streams.clear();
+        self.quarantined_streams.clear();
         self.backpressure_gaps.clear();
         self.backpressure_gap_cursor = None;
         self.replay_window_cursor = None;
@@ -113,7 +123,16 @@ impl RepositoryReplicaRuntime {
             .map(|(stream, state)| (stream.clone(), state.pending.len()))
             .collect::<BTreeMap<_, _>>();
         self.storage
-            .source_delivery_journal_has_unloaded_tail(&pending_by_stream)
+            .source_delivery_journal_has_unloaded_tail(
+                &pending_by_stream,
+                &self
+                    .snapshot
+                    .local_source
+                    .quarantined_streams
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
     }
 
@@ -438,9 +457,12 @@ impl RepositoryReplicaRuntime {
             .iter()
             .find(|(stream, _)| stream.as_str() == "tombstone")
             .copied();
+        let quarantined = &self.snapshot.local_source.quarantined_streams;
         let mut live_streams = streams
             .drain(..)
-            .filter(|(stream, _)| stream.as_str() != "tombstone")
+            .filter(|(stream, _)| {
+                stream.as_str() != "tombstone" && !quarantined.contains_key(stream.as_str())
+            })
             .collect::<Vec<_>>();
         live_streams.sort_by_key(|(stream, _)| *stream);
         let start = self
@@ -516,6 +538,15 @@ impl RepositoryReplicaRuntime {
         if self.storage.is_sqlite() {
             self.snapshot.local_source.clear_pending();
         }
+    }
+
+    /// Whether a remote collector permanently rejected a source stream. Quarantined streams must
+    /// not be selected for delivery until the operator resets them.
+    pub(crate) fn local_source_stream_quarantined(&self, stream: &str) -> bool {
+        self.snapshot
+            .local_source
+            .quarantined_streams
+            .contains_key(stream)
     }
 
     pub(crate) fn source_delivery_capture_paused(&self) -> Result<bool, RepositoryRuntimeError> {
@@ -682,12 +713,30 @@ impl RepositoryReplicaRuntime {
             .source_delivery_journal_page_with_budget(
                 max_segments.saturating_sub(stream_heads.len()),
                 max_wire_bytes.saturating_sub(head_wire_bytes),
+                &self
+                    .snapshot
+                    .local_source
+                    .quarantined_streams
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
             )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
         {
             SourceDeliveryJournalPage::Ready(rows) => (rows, false),
             SourceDeliveryJournalPage::Repairing => (Vec::new(), true),
         };
+        // A quarantined stream is terminal: its rows stay durable but must never occupy the replay
+        // window or a delivery page, otherwise every page fails on the same stream again.
+        let quarantined = &self.snapshot.local_source.quarantined_streams;
+        let stream_heads = stream_heads
+            .into_iter()
+            .filter(|row| !quarantined.contains_key(&row.stream))
+            .collect::<Vec<_>>();
+        let rows = rows
+            .into_iter()
+            .filter(|row| !quarantined.contains_key(&row.stream))
+            .collect::<Vec<_>>();
         if order_repairing {
             return Ok(false);
         }
@@ -827,6 +876,13 @@ impl RepositoryReplicaRuntime {
                 )
             })
         });
+        let quarantined_streams = self
+            .snapshot
+            .local_source
+            .quarantined_streams
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
         let state = if storage_degraded || !self.storage.is_sqlite() {
             "journal_unavailable"
         } else if filesystem_available_bytes < 256 * 1024 * 1024 {
@@ -835,6 +891,8 @@ impl RepositoryReplicaRuntime {
             "journal_capacity_guard"
         } else if summary.order_repairing {
             "journal_order_repairing"
+        } else if !quarantined_streams.is_empty() {
+            "stream_quarantined"
         } else if summary.pending_segments == 0 {
             "idle"
         } else {
@@ -844,6 +902,7 @@ impl RepositoryReplicaRuntime {
             state: state.to_owned(),
             pending_segments: summary.pending_segments,
             pending_bytes: summary.pending_bytes,
+            quarantined_streams,
             oldest_pending_cursor,
             oldest_pending_age_seconds,
             last_acknowledged_at: summary.last_acknowledged_at,

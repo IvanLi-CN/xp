@@ -1,8 +1,5 @@
 mod response;
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fmt,
-};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use prost::Message as _;
@@ -12,10 +9,16 @@ use sha2::{Digest as _, Sha256};
 use super::{encoding, proto};
 use crate::state::history_repository::identity::RepositoryNodeIdentity;
 mod checkpoint;
+mod error;
+mod gap;
+mod quarantine;
 mod replay;
 mod retained_anchor;
 mod segment;
 pub(crate) use checkpoint::SegmentReceiverCheckpoint;
+pub(crate) use error::ProtocolError;
+pub(crate) use gap::{CursorAvailability, CursorGap, cursor_availability};
+pub(crate) use quarantine::StreamQuarantine;
 
 pub(crate) const MAX_RECORDS_PER_SEGMENT: usize = 1_000;
 pub(crate) const MAX_CANONICAL_SEGMENT_BYTES: usize = 192 * 1024;
@@ -495,44 +498,6 @@ impl Acknowledgement {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CursorGap {
-    requested: Cursor,
-    earliest_available: Cursor,
-}
-impl CursorGap {
-    pub(crate) fn requested(&self) -> &Cursor {
-        &self.requested
-    }
-
-    pub(crate) fn earliest_available(&self) -> &Cursor {
-        &self.earliest_available
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CursorAvailability {
-    Available,
-    Expired(CursorGap),
-}
-pub(crate) fn cursor_availability(
-    requested: Cursor,
-    earliest_available: Cursor,
-) -> Result<CursorAvailability, ProtocolError> {
-    if requested.stream_key() != earliest_available.stream_key() {
-        return Err(ProtocolError::CursorIdentityMismatch);
-    }
-    if requested.source_epoch < earliest_available.source_epoch
-        || (requested.source_epoch == earliest_available.source_epoch
-            && requested.sequence < earliest_available.sequence)
-    {
-        Ok(CursorAvailability::Expired(CursorGap {
-            requested,
-            earliest_available,
-        }))
-    } else {
-        Ok(CursorAvailability::Available)
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Acceptance {
     Accepted {
         acknowledgement: Acknowledgement,
@@ -675,7 +640,16 @@ impl SegmentReceiver {
                         });
                     }
                     if self.quarantined_streams.contains_key(&stream_key) {
-                        return Err(ProtocolError::Quarantined);
+                        let next_epoch = self
+                            .quarantined_streams
+                            .get(&stream_key)
+                            .copied()
+                            .unwrap_or_else(|| progress.epoch.saturating_add(1));
+                        return Err(ProtocolError::Quarantined {
+                            quarantine: StreamQuarantine::from_progress(
+                                first, progress, next_epoch,
+                            ),
+                        });
                     }
                     let next_epoch =
                         progress
@@ -691,12 +665,21 @@ impl SegmentReceiver {
                         0,
                     )?;
                     self.quarantined_streams.insert(stream_key, next_epoch);
-                    return Err(ProtocolError::ForkDetected { next_epoch });
+                    return Err(ProtocolError::ForkDetected {
+                        quarantine: StreamQuarantine::from_progress(first, progress, next_epoch),
+                    });
                 }
                 if self.quarantined_streams.contains_key(&stream_key)
                     && !replay::is_quarantined_continuation(progress, segment, first)?
                 {
-                    return Err(ProtocolError::Quarantined);
+                    let next_epoch = self
+                        .quarantined_streams
+                        .get(&stream_key)
+                        .copied()
+                        .unwrap_or_else(|| progress.epoch.saturating_add(1));
+                    return Err(ProtocolError::Quarantined {
+                        quarantine: StreamQuarantine::from_progress(first, progress, next_epoch),
+                    });
                 }
                 let expected = progress
                     .last_sequence
@@ -844,6 +827,31 @@ impl SegmentReceiver {
     pub(crate) fn is_quarantined(&self, cursor: &Cursor) -> bool {
         self.quarantined_streams.contains_key(&cursor.stream_key())
     }
+    pub(crate) fn quarantined_streams(&self) -> Vec<StreamQuarantine> {
+        self.quarantined_streams
+            .iter()
+            .filter_map(|(key, next_epoch)| {
+                let progress = self.streams.get(key)?;
+                Some(StreamQuarantine {
+                    source_node_id: key.source_node_id.clone(),
+                    stream: key.stream.clone(),
+                    quarantined_epoch: progress.epoch,
+                    receiver_watermark: progress.last_sequence,
+                    next_epoch: *next_epoch,
+                })
+            })
+            .collect()
+    }
+    /// Restore a terminal per-stream quarantine after a rolled-back receive attempt.
+    pub(crate) fn restore_quarantine(&mut self, quarantine: &StreamQuarantine) {
+        self.quarantined_streams.insert(
+            StreamKey {
+                source_node_id: quarantine.source_node_id.clone(),
+                stream: quarantine.stream.clone(),
+            },
+            quarantine.next_epoch,
+        );
+    }
     pub(crate) fn continuous_watermark(
         &self,
         cursor: &Cursor,
@@ -945,41 +953,6 @@ impl StreamProgress {
         cursor.with_sequence(self.last_sequence)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProtocolError {
-    InvalidSegment(&'static str),
-    SegmentRecordLimit { actual: usize },
-    SegmentCanonicalLimit { actual: usize },
-    SegmentDurationLimit,
-    ResponseCanonicalLimit { actual: usize },
-    WireLimit { actual: usize },
-    CompressionFailed,
-    CompressionExpansionLimit,
-    InvalidWire,
-    NonCanonicalWire,
-    InvalidSignature,
-    InvalidSigningKey,
-    SourceIdentityMismatch,
-    ClusterMismatch,
-    UnknownSchemaBacklogFull,
-    CursorIdentityMismatch,
-    SequenceGap { expected: u64, actual: u64 },
-    EpochGap { expected: u64, actual: u64 },
-    HashChainMismatch,
-    ForkDetected { next_epoch: u64 },
-    Quarantined,
-    PermanentGap,
-    ResurrectionPrevented,
-    CheckpointLimit,
-    EncodingDecision,
-}
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "history sync protocol error: {self:?}")
-    }
-}
-impl std::error::Error for ProtocolError {}
-
 fn hash_records(records: &[SyncRecord]) -> [u8; 32] {
     let mut hash = Sha256::new();
     for record in records {

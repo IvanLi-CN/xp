@@ -7,6 +7,9 @@ use super::*;
 #[path = "source_journal_write.rs"]
 mod source_journal_write;
 
+#[path = "source_journal_discard.rs"]
+mod source_journal_discard;
+
 #[path = "source_journal_exact.rs"]
 mod source_journal_exact;
 
@@ -503,6 +506,7 @@ impl HistoryStorage {
         self.source_delivery_journal_page_with_budget(
             limit,
             SOURCE_DELIVERY_JOURNAL_PAGE_MAX_WIRE_BYTES,
+            &[],
         )
     }
 
@@ -510,6 +514,7 @@ impl HistoryStorage {
         &self,
         limit: usize,
         max_wire_bytes: usize,
+        excluded_streams: &[String],
     ) -> Result<SourceDeliveryJournalPage> {
         let mut backend = self.lock_backend();
         let Some(connection) = sqlite_connection(&mut backend)? else {
@@ -531,19 +536,30 @@ impl HistoryStorage {
         if limit == 0 || max_wire_bytes == 0 {
             return Ok(SourceDeliveryJournalPage::Ready(Vec::new()));
         }
+        let exclusion = source_journal_discard::excluded_stream_clause(excluded_streams, 2);
+        let mut bindings = Vec::with_capacity(excluded_streams.len() + 1);
+        bindings.push(rusqlite::types::Value::Integer(
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ));
+        bindings.extend(
+            excluded_streams
+                .iter()
+                .map(|stream| rusqlite::types::Value::Text(stream.clone())),
+        );
         let mut statement = connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT id, length(wire)
                  FROM source_delivery_journal
+                 WHERE 1 = 1 {exclusion}
                  ORDER BY (stream = 'tombstone') DESC, source_node_id, source_epoch,
                           stream, first_sequence, created_at, id
-                 LIMIT ?1",
-            )
+                 LIMIT ?1"
+            ))
             .map_err(sqlite_error)?;
         let mut ids = Vec::new();
         let mut wire_bytes = 0_usize;
         let mut rows = statement
-            .query([i64::try_from(limit).unwrap_or(i64::MAX)])
+            .query(rusqlite::params_from_iter(bindings.iter()))
             .map_err(sqlite_error)?;
         while let Some(row) = rows.next().map_err(sqlite_error)? {
             let id = row.get::<_, String>(0).map_err(sqlite_error)?;

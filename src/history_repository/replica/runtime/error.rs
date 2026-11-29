@@ -18,6 +18,15 @@ pub(crate) enum RepositoryRuntimeError {
     StateLimitExceeded,
 }
 
+impl RepositoryRuntimeError {
+    pub(crate) fn stream_quarantine(&self) -> Option<&crate::history_sync::StreamQuarantine> {
+        match self {
+            Self::Protocol(error) => error.stream_quarantine(),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn backfill_target_stream(
     tombstone_stream: &str,
     target_stream: &str,

@@ -220,6 +220,8 @@ pub enum XpCommand {
     MembershipOperation(MembershipOperationCommand),
     HistoryRepositoryRecover(XpHistoryRepositoryRecoverArgs),
     HistoryRepositoryQuota(XpHistoryRepositoryQuotaArgs),
+    /// Abandon a quarantined source stream and resume it at a new epoch.
+    HistoryStreamReset(XpHistoryStreamResetArgs),
     /// Preview or acknowledge an original outbox page after verified collector storage.
     HistoryOriginalSource(XpHistoryOriginalArgs),
     /// Import unchanged signed history from an absent source identity.
@@ -587,6 +589,26 @@ pub struct XpHistoryRepositoryQuotaArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct XpHistoryStreamResetArgs {
+    /// Existing local XP data directory (required for containers without xp.env).
+    #[arg(long, value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+    #[arg(long, default_value = "http://127.0.0.1:62416")]
+    pub api_base_url: String,
+    /// Live source stream name (for example `runtime` or `traffic`).
+    #[arg(long, value_name = "STREAM")]
+    pub stream: String,
+    /// Drop the abandoned epoch and resume the stream. Omit for a read-only preview.
+    #[arg(long)]
+    pub apply: bool,
+    #[arg(long)]
+    pub yes: bool,
+    /// Fingerprint returned by the preview; required to apply.
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub expected_fingerprint: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct DeployArgs {
     #[arg(long, value_name = "PATH")]
     pub xp_bin: Option<PathBuf>,
@@ -934,6 +956,9 @@ pub async fn run() -> i32 {
             XpCommand::HistoryPrefixRecovery(args) => super::history_prefix::run(paths, args).await,
             XpCommand::HistoryRepositoryQuota(args) => {
                 history_quota::cmd_xp_history_repository_quota(paths, args).await
+            }
+            XpCommand::HistoryStreamReset(args) => {
+                super::history_stream::cmd_xp_history_stream_reset(paths, args).await
             }
             XpCommand::RecoverSingleNode(args) => raft_recovery::run(paths, args).await,
         },
