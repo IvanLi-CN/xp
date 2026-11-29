@@ -360,3 +360,19 @@ IPv6 验收需要当前候选的四种入站/目标地址族组合、真实 Xray
 控制操作与响应状态快照在同一转换锁内完成，响应写入前释放该锁，避免慢读客户端阻塞其他连接的 Stop/Drain。
 
 回归测试先填满 Unix socket 响应缓冲，再验证独立连接的 Stop；保留旧实现超时、修复后通过及 Linux musl 实测证据。
+
+## Membership admission 与 quota
+
+`TrafficContext::sync_memberships` 在 generation 激活时同时裁剪计数器键，并记录该 snapshot
+是否声明 membership。`TrafficContext::admit` 在声明 membership 时要求
+`(user_id, endpoint_id)` 属于 active 集合，否则拒绝连接；没有 membership 身份的旧 snapshot
+回退 uuid-only，并把流量记为未归属。
+
+`native_proxy_supervisor::serves_native_endpoint` 由 Proxy Snapshot 构造与 quota 采样共用，
+保证“该 native 数据面能服务哪些端点”只有一个判定。quota 封禁通过从 snapshot 省略
+membership 表达，不向 proxy 传递原因。
+
+覆盖：`admission_requires_an_active_membership`、
+`legacy_snapshot_keeps_uuid_only_admission`、
+`activation_drops_admission_for_removed_memberships_only`、
+`effective_memberships_drop_quota_banned_pairs_only`。

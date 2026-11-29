@@ -1492,7 +1492,7 @@ fn record_inbound_ip_usage_samples_persists_minute_and_warning_state() {
         store
             .record_inbound_ip_usage_samples(
                 minute,
-                true,
+                false,
                 &[crate::inbound_ip_usage::InboundIpMinuteSample {
                     membership_key: membership_key.clone(),
                     user_id: user.user_id,
@@ -1504,6 +1504,11 @@ fn record_inbound_ip_usage_samples_persists_minute_and_warning_state() {
                 &resolver,
                 true,
             )
+            .unwrap();
+        // An unavailable minute records the warning without advancing the watermark.
+        let next = minute + chrono::Duration::minutes(1);
+        store
+            .record_inbound_ip_usage_samples(next, true, &[], &resolver, true)
             .unwrap();
         (membership_key, minute.to_rfc3339())
     };

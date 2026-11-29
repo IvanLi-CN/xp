@@ -355,10 +355,6 @@
     "max_line_length": 142,
     "source_lines": 10015
   },
-  "src/inbound_ip_usage.rs": {
-    "long_line_count": 1,
-    "max_line_length": 125
-  },
   "src/control_plane_mesh.rs": {
     "source_lines": 1192
   },
