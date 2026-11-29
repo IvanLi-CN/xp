@@ -125,6 +125,61 @@ export const TooltipPreview: Story = {
 	},
 };
 
+export const SamplingUnsupported: Story = {
+	args: {
+		report: {
+			...makeReport("24h"),
+			sampling: {
+				state: "unsupported",
+				source: "xp_proxy",
+				detail:
+					"installed xp-proxy does not report per-membership traffic counters",
+			},
+			current: makeReport("24h").current.map((point) => ({
+				...point,
+				uplink_bytes: null,
+				downlink_bytes: null,
+				total_bytes: null,
+				complete: false,
+			})),
+			reference: [],
+			partial: true,
+		},
+	},
+	play: async ({ canvasElement }) => {
+		await expect(
+			within(canvasElement).getByText("Traffic sampling is unsupported here"),
+		).toBeVisible();
+	},
+};
+
+export const SamplingUnavailable: Story = {
+	args: {
+		report: {
+			...makeReport("24h"),
+			sampling: {
+				state: "unavailable",
+				source: "xray",
+				detail: "xray stats are unreachable: connection refused",
+			},
+			current: makeReport("24h").current.map((point) => ({
+				...point,
+				uplink_bytes: null,
+				downlink_bytes: null,
+				total_bytes: null,
+				complete: false,
+			})),
+			reference: [],
+			partial: true,
+		},
+	},
+	play: async ({ canvasElement }) => {
+		await expect(
+			within(canvasElement).getByText("Traffic sampling is unavailable"),
+		).toBeVisible();
+	},
+};
+
 export const Empty: Story = {
 	args: {
 		report: {

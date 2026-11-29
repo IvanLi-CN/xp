@@ -15,19 +15,20 @@ use tokio::{
     sync::mpsc,
 };
 
+use xp_proxy_core::XmuxSettings;
 use xp_proxy_core::control::UserSnapshot;
-use xp_proxy_core::vless::{VlessRequestError, decode_request, is_authorized};
+use xp_proxy_core::vless::{VlessRequestError, decode_request};
 use xp_proxy_core::xhttp::{StreamOneSession, StreamPermit};
-use xp_proxy_core::{TrafficCounter, XmuxSettings};
 
 type ResponseBody = BoxBody<Bytes, Infallible>;
 
 pub async fn serve<S>(
     stream: S,
     users: Vec<UserSnapshot>,
+    endpoint_id: String,
     path: String,
     xmux: XmuxSettings,
-    traffic: Arc<TrafficCounter>,
+    traffic: Arc<crate::traffic::TrafficContext>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -40,6 +41,7 @@ where
         handle_request(
             request,
             users.clone(),
+            endpoint_id.clone(),
             path.clone(),
             session.clone(),
             traffic.clone(),
@@ -57,9 +59,10 @@ where
 async fn handle_request(
     request: Request<Incoming>,
     users: Vec<UserSnapshot>,
+    endpoint_id: String,
     path: String,
     session: Arc<Mutex<StreamOneSession>>,
-    traffic: Arc<TrafficCounter>,
+    traffic: Arc<crate::traffic::TrafficContext>,
 ) -> Result<Response<ResponseBody>, Infallible> {
     let request_path = request.uri().path();
     let configured_path = path.trim_end_matches('/');
@@ -71,7 +74,7 @@ async fn handle_request(
     if !valid_path {
         return Ok(simple_response(StatusCode::NOT_FOUND, "path not found"));
     }
-    let response = match open_stream(request, users, session, traffic).await {
+    let response = match open_stream(request, users, endpoint_id, session, traffic).await {
         Ok(response) => response,
         Err(error) => simple_response(StatusCode::BAD_REQUEST, &error.to_string()),
     };
@@ -81,8 +84,9 @@ async fn handle_request(
 async fn open_stream(
     request: Request<Incoming>,
     users: Vec<UserSnapshot>,
+    endpoint_id: String,
     session: Arc<Mutex<StreamOneSession>>,
-    traffic: Arc<TrafficCounter>,
+    traffic: Arc<crate::traffic::TrafficContext>,
 ) -> Result<Response<ResponseBody>> {
     if request.method() != hyper::Method::POST {
         return Err(anyhow!("XHTTP stream-one requires POST"));
@@ -107,13 +111,10 @@ async fn open_stream(
             Err(error) => return Err(anyhow!(error)),
         }
     };
-    let allowed = users
-        .iter()
-        .filter_map(|user| uuid::Uuid::parse_str(&user.uuid).ok())
-        .collect::<Vec<_>>();
-    if !is_authorized(&vless, &allowed) {
-        return Err(anyhow!("unauthorized VLESS user"));
-    }
+    let credentials = crate::traffic::parse_credentials(&users);
+    let user_id = xp_proxy_core::authorized_user(&vless, &credentials)
+        .ok_or_else(|| anyhow!("unauthorized VLESS user"))?;
+    let scope = traffic.for_credential(user_id, &endpoint_id);
     let permit = session
         .lock()
         .map_err(|_| anyhow!("XMUX session lock poisoned"))?
@@ -126,14 +127,14 @@ async fn open_stream(
     let extra = &buffered[consumed..];
     if !extra.is_empty() {
         outbound.write_all(extra).await?;
-        traffic.add_uplink(extra.len() as u64);
+        scope.add_uplink(extra.len() as u64);
     }
     let (sender, receiver) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
     sender
         .send(Ok(Frame::data(Bytes::from_static(&[0, 0]))))
         .await
         .map_err(|_| anyhow!("HTTP/2 response stream closed"))?;
-    tokio::spawn(relay_body(body, outbound, sender, traffic, permit));
+    tokio::spawn(relay_body(body, outbound, sender, scope, permit));
     let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
     let body = StreamBody::new(stream).boxed();
     Ok(Response::builder()
@@ -162,7 +163,7 @@ async fn relay_body(
     mut body: Incoming,
     outbound: TcpStream,
     sender: mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
-    traffic: Arc<TrafficCounter>,
+    traffic: crate::traffic::TrafficScope,
     _permit: SessionPermit,
 ) {
     let (mut read_in, mut write_out) = outbound.into_split();
@@ -240,15 +241,17 @@ mod tests {
         let user = uuid::Uuid::new_v4();
         let users = vec![UserSnapshot {
             uuid: user.to_string(),
+            user_id: String::new(),
         }];
         tokio::spawn(async move {
             let (stream, _) = proxy_listener.accept().await.unwrap();
             serve(
                 stream,
                 users,
+                "endpoint-a".into(),
                 "/xp-xhttp".into(),
                 XmuxSettings::default(),
-                Arc::new(TrafficCounter::default()),
+                Arc::new(crate::traffic::TrafficContext::fresh()),
             )
             .await
             .unwrap();
@@ -324,10 +327,12 @@ mod tests {
                     request,
                     vec![UserSnapshot {
                         uuid: user.to_string(),
+                        user_id: String::new(),
                     }],
+                    "endpoint-a".into(),
                     "/xp-xhttp".into(),
                     server_session.clone(),
-                    Arc::new(TrafficCounter::default()),
+                    Arc::new(crate::traffic::TrafficContext::fresh()),
                 )
             });
             let _ = http2::Builder::new(TokioExecutor::new())

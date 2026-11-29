@@ -33,10 +33,22 @@ Traffic responses use UTC RFC3339 timestamps and return current and immediately 
   ],
   "reference": [],
   "partial": false,
+  "sampling": {
+    "state": "active|unavailable|unsupported",
+    "source": "xray|xp_proxy",
+    "detail": "string|null"
+  },
   "warnings": [],
   "last_sample_at": "RFC3339|null"
 }
 ```
+
+`sampling` is optional: it is absent on nodes that have never attempted a sample and on backends
+that predate it, and a client treats absent as `active`. `sampling.state=active` means the node's
+Traffic Source answered; `unavailable` means the source exists but could not be read now;
+`unsupported` means that source cannot report per-membership counters at all. Any non-`active` state
+implies `partial=true` and null points — a zero `total_bytes` with `complete=true` must never be
+produced from a failed sample.
 
 `current` and `reference` always contain aligned points for the requested window (`288` five-minute points for `24h`, `31` daily points for `31d`). Missing points omit or return `null` byte fields and set `complete=false`; clients must render a gap and must not fill, interpolate, or carry forward values. `partial=true` is returned when either window, the summary, or a remote node is incomplete.
 

@@ -281,10 +281,7 @@ mod tests {
         net::TcpListener,
         time::{Duration, timeout},
     };
-    use xp_proxy_core::{
-        TrafficCounter,
-        control::{ListenerSnapshot, RealitySnapshot, UserSnapshot, XmuxSnapshot},
-    };
+    use xp_proxy_core::control::{ListenerSnapshot, RealitySnapshot, UserSnapshot, XmuxSnapshot};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn released_slots_wake_all_waiters_before_their_first_notification_poll() {
@@ -428,6 +425,7 @@ mod tests {
             let user = uuid::Uuid::new_v4();
             let snapshot = ListenerSnapshot {
                 bind: remote.to_string(),
+                endpoint_id: String::new(),
                 path: "/xp-xhttp".into(),
                 xmux: XmuxSnapshot::default(),
                 fallbacks: vec![],
@@ -451,9 +449,10 @@ mod tests {
                             tcp,
                             vec![UserSnapshot {
                                 uuid: user.to_string(),
+                                user_id: String::new(),
                             }],
                             snapshot,
-                            Arc::new(TrafficCounter::default()),
+                            Arc::new(crate::traffic::TrafficContext::fresh()),
                         )
                         .await
                         .unwrap();

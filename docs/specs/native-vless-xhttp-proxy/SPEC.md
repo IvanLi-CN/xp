@@ -239,6 +239,14 @@ XP 在快照中写入 `managed_tls_fallback_ready`，状态响应只报告已激
 - **REQ-RESOURCE:** native data plane 必须在 Compatibility Baseline 与部署资源预算内运行；
   listener、H2 stream、XMUX、fallback、日志和 status 必须有界，不能用无界 task、连接池或
   request body 读取掩盖内存/FD 增长。
+- **REQ-MEMBERSHIP-TRAFFIC:** `xp-proxy` 按 **Membership**（`user_id` + `endpoint_id`）累计上下行字节，
+  并通过 control socket 的 `TrafficStats` operation 返回。计数只在授权成功后归属；fallback、
+  未授权、canary 与 self-test 流量只进进程总量，不进任何 membership。计数器键集合跟随 active
+  generation：激活时创建新 member、丢弃消失的 member，存活的 member 保留累计值。
+  `Status` 响应以 `traffic_stats_v1` 声明该能力，且仅在 active snapshot 携带完整 membership
+  身份（每个 user 有 `user_id`、每个 listener 有 `endpoint_id`）时为 `true`；旧 XP 发布的
+  snapshot 缺字段时该能力必须为 `false`，不得静默返回空计数冒充"零流量"。
+  新增字段与 operation 均为 additive，`CONTROL_PROTOCOL_VERSION` 保持 v2。
 - **REQ-OBSERVABILITY:** system status、service status 和 control status 必须区分
   `installed`、`process_ready`、`snapshot_ready`、`active_ingress`、`draining`、`failed` 和
   `outcome_unknown`，并显示当前 owner 与 generation。
@@ -313,6 +321,8 @@ Rust outbound -> Mihomo-compatible server
 - **VER-GENERATION** covers: REQ-GENERATION, REQ-GENERATION-ROLLBACK.
   XP 重启/代理重启/重复请求/显式 rollback 的顺序与冲突处理。
 - **VER-CONTROL** covers: REQ-CONTROL, REQ-IDEMPOTENCY, REQ-LIFECYCLE, REQ-STATUS. framing、版本错误、unknown outcome、结构化错误和 status 一致性。
+- **VER-MEMBERSHIP-TRAFFIC** covers: REQ-MEMBERSHIP-TRAFFIC. 分桶隔离、授权前后归属、
+  fallback 不入表、generation 激活时的创建/保留/裁剪、旧 snapshot 缺身份时能力位为 `false`。
 - **VER-OWNER** covers: REQ-LISTENER, REQ-SINGLE-OWNER, REQ-SWITCH-TO-NATIVE, REQ-SWITCH-TO-XRAY. 相同端口绝不双绑；两方向 handoff 的端口释放和失败收敛。
 - **VER-ROLLBACK** covers: REQ-ROLLBACK-ORDER, REQ-NO-AUTO-FAILBACK. bind 失败、self-test 失败、进程崩溃、旧版本恢复失败时均无隐式跨 owner 切换。
 - **VER-PROTOCOL** covers: REQ-VLESS, REQ-REALITY, REQ-XHTTP, REQ-XMUX. Rust 与 Xray/Mihomo 双向 payload、stream-one、复用和重连。

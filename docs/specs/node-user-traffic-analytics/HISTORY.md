@@ -21,6 +21,11 @@
   与 TCP 都通过 320px 真实 pointer-hover 验证，避免 ECharts 外层 confine 无法约束内部内容。
 - 2026-07-30: TCP tooltip 与 Traffic 对齐启用 ECharts `confine`；响应式内容宽度不替代
   tooltip 的定位约束。
+- 2026-11-29: 采样来源不再写死 Xray（issue #518）。节点按 Ingress Runtime 选择 Traffic
+  Source：`xp-proxy` 经 control socket 上报按 membership 累计值。采样状态（active /
+  unavailable / unsupported）随记录持久化并在 API 暴露，采不到时不再产出零值桶。
+  baseline 记录来源，切换 runtime 只重置一次并报一条 `traffic source changed`。
+  见 ADR 0039。
 
 ## Key Reasons / Replacements
 

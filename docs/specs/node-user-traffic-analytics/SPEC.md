@@ -59,7 +59,11 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 
 ### Core flows
 
-- 本地采样读取当前节点 membership 的 Xray uplink/downlink 累计值，计算非负 delta，同时更新节点和用户-节点 rollup。
+- 本地采样按节点的 **Ingress Runtime** 选择 **Traffic Source**：`xray` 读 Xray stats，
+  `xp-proxy` 读 control socket 的按 membership 累计值；两者都给出同一 shape 的
+  membership 累计 up/down，随后统一计算非负 delta 并更新节点与用户-节点 rollup。
+- 每次采样把 **Sampling State**（`active` / `unavailable` / `unsupported`）与来源一起持久化，
+  并通过 traffic API 暴露；旧节点没有该字段时按 `active` 解释。
 - Node Traffic 默认 24h；User Traffic 默认聚合全部节点，可切换单节点；用户和节点范围选择共享并持久化。
 - 主图是圆角阶梯面积图，当前总量有填充，参考总量固定以虚线展示；tooltip 展示上下行与总量。31d 当前日有不同背景，前方有竖向虚线。
 - Traffic hover 使用随 UiPrefs resolved theme 更新的 tooltip surface 与虚线 axis
@@ -69,6 +73,10 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 ### Edge cases / errors
 
 - Xray 不可达或某 membership 采样失败时，受影响桶断线并显示 partial/warning；恢复后的跨缺口 delta 不被伪装成某个连续桶。
+- Traffic Source 无法读取时**不得**写入零值桶，也不得推进 `last_sample_at`；窗口保持 null 点、
+  `partial=true`，并通过 `sampling.state` 区分临时不可读与结构上不支持。
+- 节点切换 Ingress Runtime 后两条计数器链不可相加：baseline 记录来源，来源变化时重置 baseline
+  并只产生一条 `traffic source changed` warning，不产生逐 membership 的 counter-reset 噪声。
 - counter 变小只重置 baseline，不产生负流量。
 - panel fan-out 有不可达节点时返回可用节点数据、`partial=true`、`unreachable_nodes` 和最近成功采样时间。
 
@@ -91,7 +99,11 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 
 ## 验收标准（Acceptance Criteria）
 
-- Given 节点有可用 Xray stats，When 五分钟采样完成，Then 节点与用户-节点上/下行 rollup 同时更新且总量等于两者之和。
+- Given 节点有可用的 Traffic Source，When 五分钟采样完成，Then 节点与用户-节点上/下行 rollup 同时更新且总量等于两者之和。
+- Given 节点 Ingress Runtime 为 `xp-proxy` 且 `xp-proxy` 上报按 membership 计数，When 采样完成，
+  Then 节点与用户-节点 rollup 与 Xray 路径同源同形。
+- Given `xp-proxy` 未声明按 membership 计数能力，When 采样发生，Then report 返回
+  `sampling.state=unsupported`、窗口为 null 点、`partial=true`，且不出现 `Some(0)` 桶。
 - Given 页面选择 24h 或 31d，When 页面加载或切换窗口，Then 当前与此前等长窗口按 UTC 对齐显示，缺失桶断线。
 - Given 用户跨多个节点，When User Traffic 使用 All nodes，Then summary 和图表聚合所有可达节点并报告 partial 节点。
 - Given 数据超过保留窗口，When 新采样或加载发生，Then 五分钟数据不超过 49 小时、daily 不超过 90 天。
@@ -226,7 +238,10 @@ Storybook覆盖=通过
 ## 风险 / 开放问题 / 假设（Risks, Open Questions, Assumptions）
 
 - 风险：JSON rollup 在高用户数节点上会增加本地写入与 fan-out payload；必须保留窗口上限并验证文件大小。
-- 假设：Xray 用户 traffic stats 是唯一业务流量来源；quota reset 的真实时区不改变 UTC 图表桶口径。
+- 假设：一个节点的业务流量只由一个 Ingress Runtime 提供，因此单节点序列不会混合两个计数器链；
+  quota reset 的真实时区不改变 UTC 图表桶口径。
+- 范围外：quota 用量采样与封禁过滤仍只覆盖 Xray（#531）；`xp-proxy` 节点上的 SS2022
+  membership 归属语义（#532）与 SS2022 可达性（#527）均为独立 issue。
 
 ## 参考（References）
 

@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use crate::metrics::TrafficSnapshot;
+use crate::metrics::{MembershipTrafficStats, TrafficSnapshot};
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 
@@ -33,6 +33,10 @@ pub struct ProxySnapshot {
     pub generation: u64,
     pub listeners: Vec<ListenerSnapshot>,
     pub users: Vec<UserSnapshot>,
+    /// Membership identity per listening endpoint. Absent in snapshots written by XP
+    /// builds that predate per-membership traffic accounting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memberships: Vec<MembershipRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_ready: Option<bool>,
 }
@@ -42,6 +46,9 @@ pub struct ListenerSnapshot {
     pub bind: String,
     pub path: String,
     pub reality: RealitySnapshot,
+    /// Endpoint this listener serves. Empty in snapshots written by older XP builds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_tls_target: Option<std::net::SocketAddr>,
     #[serde(default)]
@@ -125,6 +132,16 @@ impl RealitySnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSnapshot {
     pub uuid: String,
+    /// XP user identity behind this credential. Empty in snapshots written by older
+    /// XP builds, which makes per-membership accounting unavailable.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipRef {
+    pub user_id: String,
+    pub endpoint_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +161,7 @@ pub enum ControlOperation {
     Stop,
     Rollback { generation: u64 },
     Status,
+    TrafficStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +175,12 @@ pub struct ControlResponse {
     pub metrics: Option<TrafficSnapshot>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reality_tls_fallback_v1: bool,
+    /// Advertises that this data plane can report per-membership traffic counters
+    /// for its active generation. Only set on `Status` responses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub traffic_stats_v1: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub membership_stats: Vec<MembershipTrafficStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_ready: Option<bool>,
 }
@@ -500,7 +524,57 @@ impl ProxySnapshot {
             uuid::Uuid::parse_str(&user.uuid)
                 .map_err(|_| format!("invalid VLESS UUID: {}", user.uuid))?;
         }
+        // Membership identity is optional as a whole (older XP builds omit it), but a
+        // snapshot that carries it must stay internally consistent: every membership
+        // must name a published user and a published listener endpoint.
+        if !self.memberships.is_empty() {
+            let endpoints = self
+                .listeners
+                .iter()
+                .map(|listener| listener.endpoint_id.as_str())
+                .filter(|endpoint_id| !endpoint_id.is_empty())
+                .collect::<std::collections::BTreeSet<_>>();
+            let users = self
+                .users
+                .iter()
+                .map(|user| user.user_id.as_str())
+                .filter(|user_id| !user_id.is_empty())
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut seen = std::collections::BTreeSet::new();
+            for membership in &self.memberships {
+                if !endpoints.contains(membership.endpoint_id.as_str()) {
+                    return Err(format!(
+                        "membership names an unpublished endpoint: {}",
+                        membership.endpoint_id
+                    ));
+                }
+                if !users.contains(membership.user_id.as_str()) {
+                    return Err(format!(
+                        "membership names an unpublished user: {}",
+                        membership.user_id
+                    ));
+                }
+                if !seen.insert((membership.user_id.as_str(), membership.endpoint_id.as_str())) {
+                    return Err(format!(
+                        "duplicate membership: {}::{}",
+                        membership.user_id, membership.endpoint_id
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Whether this snapshot carries enough identity to attribute traffic per
+    /// membership. XP publishes this for every native build that supports traffic
+    /// analysis; older XP builds leave the identity fields empty.
+    pub fn has_membership_identity(&self) -> bool {
+        !self.memberships.is_empty()
+            && self
+                .listeners
+                .iter()
+                .all(|listener| !listener.endpoint_id.is_empty())
+            && self.users.iter().all(|user| !user.user_id.is_empty())
     }
 }
 
@@ -513,11 +587,77 @@ mod tests {
         let snapshot = ProxySnapshot {
             protocol_version: CONTROL_PROTOCOL_VERSION,
             generation: 0,
+            memberships: Vec::new(),
             listeners: vec![],
             users: vec![],
             managed_tls_fallback_ready: None,
         };
         assert!(snapshot.validate().is_err());
+    }
+
+    #[test]
+    fn snapshot_written_by_an_older_xp_decodes_without_membership_identity() {
+        // A snapshot persisted by a build that predates per-membership accounting must
+        // still decode and validate; otherwise upgrading xp-proxy would crash-loop on
+        // the existing last-successful-snapshot.json.
+        let legacy = serde_json::json!({
+            "protocol_version": CONTROL_PROTOCOL_VERSION,
+            "generation": 7,
+            "listeners": [{
+                "bind": "0.0.0.0:443",
+                "path": "/xp-xhttp",
+                "reality": {
+                    "dest": "127.0.0.1:443",
+                    "server_names": ["example.test"],
+                    "short_ids": ["0123456789abcdef"],
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                }
+            }],
+            "users": [{ "uuid": uuid::Uuid::nil().to_string() }]
+        });
+        let snapshot: ProxySnapshot = serde_json::from_value(legacy).unwrap();
+        snapshot.validate().unwrap();
+        assert!(!snapshot.has_membership_identity());
+        assert!(snapshot.listeners[0].endpoint_id.is_empty());
+        assert!(snapshot.users[0].user_id.is_empty());
+        assert!(snapshot.memberships.is_empty());
+    }
+
+    #[test]
+    fn snapshot_identity_must_be_internally_consistent() {
+        let mut current = snapshot(1);
+        current.listeners[0].endpoint_id = "endpoint-a".into();
+        current.users[0].user_id = "user-a".into();
+        current.memberships = vec![MembershipRef {
+            user_id: "user-a".into(),
+            endpoint_id: "endpoint-a".into(),
+        }];
+        assert!(current.validate().is_ok());
+        assert!(current.has_membership_identity());
+
+        let mut unknown_user = current.clone();
+        unknown_user.memberships[0].user_id = "user-zz".into();
+        assert!(unknown_user.validate().is_err());
+
+        let mut unknown_endpoint = current.clone();
+        unknown_endpoint.memberships[0].endpoint_id = "endpoint-zz".into();
+        assert!(unknown_endpoint.validate().is_err());
+
+        let mut duplicated = current.clone();
+        duplicated.memberships.push(current.memberships[0].clone());
+        assert!(duplicated.validate().is_err());
+    }
+
+    #[test]
+    fn membership_identity_is_false_when_a_user_has_no_identity() {
+        let mut current = snapshot(1);
+        current.listeners[0].endpoint_id = "endpoint-a".into();
+        current.memberships = vec![MembershipRef {
+            user_id: "user-a".into(),
+            endpoint_id: "endpoint-a".into(),
+        }];
+        // users[0].user_id stays empty.
+        assert!(!current.has_membership_identity());
     }
 
     #[test]
@@ -558,6 +698,7 @@ mod tests {
             managed_tls_fallback_ready: None,
             listeners: vec![ListenerSnapshot {
                 bind: "127.0.0.1:443".into(),
+                endpoint_id: String::new(),
                 path: "/xp-xhttp".into(),
                 reality: RealitySnapshot {
                     dest: "127.0.0.1:443".into(),
@@ -571,7 +712,9 @@ mod tests {
             }],
             users: vec![UserSnapshot {
                 uuid: uuid::Uuid::nil().to_string(),
+                user_id: String::new(),
             }],
+            memberships: Vec::new(),
         }
     }
 

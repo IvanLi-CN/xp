@@ -6,12 +6,15 @@ use tokio::{
 };
 use uuid::Uuid;
 use xp_proxy_core::{
-    CONTROL_PROTOCOL_VERSION, FallbackSnapshot, ListenerSnapshot, ProxySnapshot, RealitySnapshot,
-    UserSnapshot, XmuxSnapshot,
+    CONTROL_PROTOCOL_VERSION, FallbackSnapshot, ListenerSnapshot, MembershipRef, ProxySnapshot,
+    RealitySnapshot, UserSnapshot, XmuxSnapshot,
     control::{ControlOperation, ControlRequest, ControlResponse, decode_frame, encode_frame},
 };
 
 static GENERATION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Injectable bounds for one control-socket round trip.
+const STATS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub async fn publish_snapshot(
     socket: &std::path::Path,
@@ -100,7 +103,8 @@ pub fn build_snapshot(
     let mut listeners = Vec::new();
     let mut endpoint_ids = BTreeMap::new();
     let mut managed_tls_fallback_ready = true;
-    let native_runtime_enabled = native_proxy_enabled();
+    // One gate for the process-level native switch: publish and read must agree on it.
+    let native_runtime_enabled = crate::ingress_runtime::native_enabled();
     for endpoint in endpoints
         .iter()
         .filter(|endpoint| endpoint.node_id == local_node_id)
@@ -152,6 +156,7 @@ pub fn build_snapshot(
             .unwrap_or_default();
         listeners.push(ListenerSnapshot {
             bind: format!("0.0.0.0:{}", endpoint.port),
+            endpoint_id: endpoint.endpoint_id.clone(),
             path: crate::protocol::VLESS_XHTTP_PATH.to_string(),
             reality_tls_target,
             reality: RealitySnapshot {
@@ -166,6 +171,7 @@ pub fn build_snapshot(
         endpoint_ids.insert(endpoint.endpoint_id.clone(), ());
     }
     let mut snapshot_users = Vec::new();
+    let mut snapshot_memberships = Vec::new();
     for membership in memberships.iter().filter(|membership| {
         membership.node_id == local_node_id && endpoint_ids.contains_key(&membership.endpoint_id)
     }) {
@@ -181,14 +187,22 @@ pub fn build_snapshot(
             .iter()
             .any(|item: &UserSnapshot| item.uuid == uuid)
         {
-            snapshot_users.push(UserSnapshot { uuid });
+            snapshot_users.push(UserSnapshot {
+                uuid,
+                user_id: membership.user_id.clone(),
+            });
         }
+        snapshot_memberships.push(MembershipRef {
+            user_id: membership.user_id.clone(),
+            endpoint_id: membership.endpoint_id.clone(),
+        });
     }
     let snapshot = ProxySnapshot {
         protocol_version: CONTROL_PROTOCOL_VERSION,
         generation: 1,
         listeners,
         users: snapshot_users,
+        memberships: snapshot_memberships,
         managed_tls_fallback_ready: Some(managed_tls_fallback_ready),
     };
     snapshot
@@ -250,9 +264,9 @@ pub async fn publish_reconciled_snapshot(
     if !runtime_state_allows_proxy() {
         return;
     }
-    let socket = env::var_os("XP_NATIVE_PROXY_CONTROL_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/xp/xp-proxy.sock"));
+    // One helper for both publish and read: a divergent default would silently make
+    // XP write snapshots and sample counters on a path the packaged service never binds.
+    let socket = crate::ingress_runtime::control_socket_path();
     match build_snapshot(
         local_node_id,
         endpoints,
@@ -300,33 +314,8 @@ pub(crate) fn is_native_endpoint(endpoint: &crate::domain::Endpoint, selected: b
                     == Some("xhttp")))
 }
 
-fn native_proxy_enabled() -> bool {
-    env::var("XP_NATIVE_PROXY_ENABLED")
-        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
-}
-
 pub(crate) fn runtime_state_allows_proxy() -> bool {
-    if !native_proxy_enabled() {
-        return false;
-    }
-    let path = env::var_os("XP_RUNTIME_STATE_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/xp/runtime.json"));
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    runtime_state_allows_proxy_value(&value)
-}
-
-fn runtime_state_allows_proxy_value(value: &serde_json::Value) -> bool {
-    value.get("runtime").and_then(serde_json::Value::as_str) == Some("xp-proxy")
-        && matches!(
-            value.get("state").and_then(serde_json::Value::as_str),
-            Some("active") | Some("switching")
-        )
+    crate::ingress_runtime::allows_native_proxy()
 }
 
 async fn send_request(
@@ -345,6 +334,92 @@ async fn send_request(
     let mut frame = header.to_vec();
     frame.extend_from_slice(&body);
     decode_frame(&frame).map_err(anyhow::Error::msg)
+}
+
+/// Reads per-membership traffic counters from the native proxy.
+///
+/// Returns `Err` with a [`crate::traffic_source::TrafficSampling`] describing why the
+/// read was not possible: `unsupported` when the installed proxy cannot report
+/// counters at all, `unavailable` when this particular read failed.
+pub async fn read_membership_stats(
+    socket: &std::path::Path,
+) -> Result<Vec<xp_proxy_core::MembershipTrafficStats>, crate::traffic_source::TrafficSampling> {
+    enum ReadError {
+        Unsupported(&'static str),
+        Unavailable(anyhow::Error),
+    }
+
+    use crate::traffic_source::{TrafficSampling, TrafficSource};
+
+    let read = async {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .map_err(|error| ReadError::Unavailable(error.into()))?;
+        let status = send_request(
+            &mut stream,
+            ControlRequest {
+                protocol_version: CONTROL_PROTOCOL_VERSION,
+                request_id: Uuid::new_v4().to_string(),
+                generation: 0,
+                operation: ControlOperation::Status,
+            },
+        )
+        .await
+        .map_err(ReadError::Unavailable)?;
+        if status.protocol_version != CONTROL_PROTOCOL_VERSION {
+            return Err(ReadError::Unavailable(anyhow::anyhow!(
+                "native proxy reported an unsupported protocol version"
+            )));
+        }
+        if let Some(error) = status.error {
+            return Err(ReadError::Unavailable(anyhow::anyhow!(
+                "native proxy rejected the status request: {error}"
+            )));
+        }
+        if !status.traffic_stats_v1 {
+            // Not transient: this proxy cannot attribute traffic per membership for
+            // its active generation, so retrying cannot help.
+            return Err(ReadError::Unsupported(
+                "installed xp-proxy does not report per-membership traffic counters",
+            ));
+        }
+        let stats = send_request(
+            &mut stream,
+            ControlRequest {
+                protocol_version: CONTROL_PROTOCOL_VERSION,
+                request_id: Uuid::new_v4().to_string(),
+                generation: 0,
+                operation: ControlOperation::TrafficStats,
+            },
+        )
+        .await
+        .map_err(ReadError::Unavailable)?;
+        if stats.protocol_version != CONTROL_PROTOCOL_VERSION {
+            return Err(ReadError::Unavailable(anyhow::anyhow!(
+                "native proxy reported an unsupported protocol version"
+            )));
+        }
+        if let Some(error) = stats.error {
+            return Err(ReadError::Unavailable(anyhow::anyhow!(
+                "native proxy traffic stats failed: {error}"
+            )));
+        }
+        Ok(stats.membership_stats)
+    };
+    match tokio::time::timeout(STATS_REQUEST_TIMEOUT, read).await {
+        Ok(Ok(stats)) => Ok(stats),
+        Ok(Err(ReadError::Unsupported(detail))) => {
+            Err(TrafficSampling::unsupported(TrafficSource::XpProxy, detail))
+        }
+        Ok(Err(ReadError::Unavailable(error))) => Err(TrafficSampling::unavailable(
+            TrafficSource::XpProxy,
+            format!("native proxy traffic stats failed: {error}"),
+        )),
+        Err(_) => Err(TrafficSampling::unavailable(
+            TrafficSource::XpProxy,
+            "native proxy did not answer the traffic stats request in time".to_string(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +467,8 @@ mod tests {
                     error: None,
                     metrics: None,
                     reality_tls_fallback_v1: false,
+                    traffic_stats_v1: false,
+                    membership_stats: Vec::new(),
                     managed_tls_fallback_ready: None,
                 };
                 stream
@@ -602,25 +679,155 @@ mod tests {
         );
         assert_eq!(snapshot.users.len(), 1);
         assert!(uuid::Uuid::parse_str(&snapshot.users[0].uuid).is_ok());
+        assert_eq!(
+            snapshot.listeners[0].endpoint_id,
+            xp_test_fixtures::primary_endpoint_id()
+        );
+        assert_eq!(
+            snapshot.users[0].user_id,
+            xp_test_fixtures::primary_user_id()
+        );
+        // Membership identity is what lets xp-proxy attribute counters; a snapshot
+        // without it must never claim the traffic_stats capability.
+        assert!(snapshot.has_membership_identity());
+        assert_eq!(snapshot.memberships.len(), 1);
+        assert_eq!(
+            snapshot.memberships[0].endpoint_id,
+            xp_test_fixtures::primary_endpoint_id()
+        );
     }
 
-    #[test]
-    fn native_runtime_gate_allows_startup_switching_state() {
-        assert!(runtime_state_allows_proxy_value(&serde_json::json!({
-            "runtime": "xp-proxy",
-            "state": "switching"
-        })));
-        assert!(runtime_state_allows_proxy_value(&serde_json::json!({
-            "runtime": "xp-proxy",
-            "state": "active"
-        })));
-        assert!(!runtime_state_allows_proxy_value(&serde_json::json!({
-            "runtime": "xp-proxy",
-            "state": "failed"
-        })));
-        assert!(!runtime_state_allows_proxy_value(&serde_json::json!({
-            "runtime": "xray",
-            "state": "switching"
-        })));
+    #[tokio::test]
+    async fn reads_membership_stats_and_reports_unsupported_capability() {
+        use xp_proxy_core::control::GenerationState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("xp-proxy.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        // A proxy that predates per-membership counters still answers status.
+        let proxy = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_frame(&mut stream).await;
+            write_frame(
+                &mut stream,
+                &ControlResponse {
+                    protocol_version: CONTROL_PROTOCOL_VERSION,
+                    request_id: "status".into(),
+                    generation: 1,
+                    state: GenerationState::Active,
+                    error: None,
+                    metrics: None,
+                    reality_tls_fallback_v1: false,
+                    traffic_stats_v1: false,
+                    membership_stats: Vec::new(),
+                    managed_tls_fallback_ready: None,
+                },
+            )
+            .await;
+        });
+        let sampling = read_membership_stats(&socket)
+            .await
+            .expect_err("a proxy without the capability cannot be read");
+        proxy.await.unwrap();
+        assert_eq!(
+            sampling.state,
+            crate::traffic_source::SamplingState::Unsupported
+        );
+        assert_eq!(
+            sampling.source,
+            crate::traffic_source::TrafficSource::XpProxy
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_membership_stats_reports_unavailable_when_the_socket_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sampling = read_membership_stats(&dir.path().join("missing.sock"))
+            .await
+            .expect_err("no socket means no sample");
+        assert_eq!(
+            sampling.state,
+            crate::traffic_source::SamplingState::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_membership_stats_from_a_capable_proxy() {
+        use xp_proxy_core::MembershipTrafficStats;
+        use xp_proxy_core::control::GenerationState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("xp-proxy.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let stats = vec![MembershipTrafficStats {
+            user_id: "user-a".into(),
+            endpoint_id: "endpoint-a".into(),
+            uplink_total: 11,
+            downlink_total: 22,
+        }];
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Status advertises the capability.
+            read_frame(&mut stream).await;
+            write_frame(
+                &mut stream,
+                &ControlResponse {
+                    protocol_version: CONTROL_PROTOCOL_VERSION,
+                    request_id: "status".into(),
+                    generation: 1,
+                    state: GenerationState::Active,
+                    error: None,
+                    metrics: None,
+                    reality_tls_fallback_v1: false,
+                    traffic_stats_v1: true,
+                    membership_stats: Vec::new(),
+                    managed_tls_fallback_ready: None,
+                },
+            )
+            .await;
+            // Then the stats request returns the counters.
+            read_frame(&mut stream).await;
+            write_frame(
+                &mut stream,
+                &ControlResponse {
+                    protocol_version: CONTROL_PROTOCOL_VERSION,
+                    request_id: "stats".into(),
+                    generation: 1,
+                    state: GenerationState::Active,
+                    error: None,
+                    metrics: None,
+                    reality_tls_fallback_v1: false,
+                    traffic_stats_v1: false,
+                    membership_stats: stats,
+                    managed_tls_fallback_ready: None,
+                },
+            )
+            .await;
+        });
+
+        let read = read_membership_stats(&socket).await.expect("capable proxy");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].uplink_total, 11);
+        assert_eq!(read[0].downlink_total, 22);
+        server.await.unwrap();
+    }
+
+    async fn read_frame(stream: &mut UnixStream) -> ControlRequest {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(header) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        let mut frame = header.to_vec();
+        frame.extend_from_slice(&body);
+        decode_frame(&frame).unwrap()
+    }
+
+    async fn write_frame(stream: &mut UnixStream, response: &ControlResponse) {
+        stream
+            .write_all(&encode_frame(response).unwrap())
+            .await
+            .unwrap();
     }
 }

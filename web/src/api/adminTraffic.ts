@@ -27,6 +27,13 @@ export const TrafficSummarySchema = z.object({
 	tracking_since: z.string().nullable().optional(),
 });
 
+export const TrafficSamplingSchema = z.object({
+	state: z.enum(["active", "unavailable", "unsupported"]),
+	source: z.enum(["xray", "xp_proxy"]),
+	detail: z.string().nullable().optional(),
+});
+export type TrafficSampling = z.infer<typeof TrafficSamplingSchema>;
+
 export const TrafficReportSchema = z.object({
 	window: TrafficWindowSchema,
 	window_start_at: z.string(),
@@ -36,6 +43,8 @@ export const TrafficReportSchema = z.object({
 	current: z.array(TrafficSeriesPointSchema),
 	reference: z.array(TrafficSeriesPointSchema).nullable().optional(),
 	partial: z.boolean(),
+	/** Absent on nodes that have never attempted a sample, and on older backends. */
+	sampling: TrafficSamplingSchema.optional(),
 	last_sample_at: z.string().nullable().optional(),
 	warnings: z.array(z.string()),
 });

@@ -11,6 +11,9 @@
 ## Coverage / rollout summary
 
 - Backend sampling, retention, lifecycle cleanup, mirror/fan-out APIs and schema v2 are implemented.
+- Sampling now selects a Traffic Source from the node's Ingress Runtime (`xray` stats or
+  `xp-proxy` per-membership counters over the control socket) and persists the Sampling State, so a
+  failed source yields gaps plus an explicit `sampling` object instead of zero buckets.
 - Node/User Traffic tabs share `TrafficView`; UTC range preference and fixed previous-period comparison are covered by Storybook stories.
 - Gap and partial states are covered by the same Storybook stories.
 - Traffic and TCP now share an ECharts SVG palette hook, themed tooltip surface,

@@ -192,6 +192,10 @@ export function TrafficView({
 	tooltipPreviewIndex = null,
 }: TrafficViewProps) {
 	const palette = useEChartsThemePalette();
+	const samplingState = report.sampling?.state ?? "active";
+	const noData =
+		report.current.every((point) => point.total_bytes == null) &&
+		(report.reference?.every((point) => point.total_bytes == null) ?? true);
 	const currentDayIndex = report.current.findIndex(
 		(point) => point.is_current_day,
 	);
@@ -360,10 +364,20 @@ export function TrafficView({
 				</div>
 			) : null}
 			<div className="rounded-xl border border-border/70 bg-card p-2 sm:p-4">
-				{!isWindowPending &&
-				report.current.every((point) => point.total_bytes == null) &&
-				(report.reference?.every((point) => point.total_bytes == null) ??
-					true) ? (
+				{!isWindowPending && samplingState !== "active" && noData ? (
+					<PageState
+						variant="empty"
+						title={
+							samplingState === "unsupported"
+								? "Traffic sampling is unsupported here"
+								: "Traffic sampling is unavailable"
+						}
+						description={
+							report.sampling?.detail ??
+							"Traffic history resumes once the node can report membership counters."
+						}
+					/>
+				) : !isWindowPending && noData ? (
 					<PageState
 						variant="empty"
 						title="No traffic samples yet"

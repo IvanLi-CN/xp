@@ -1394,7 +1394,16 @@ gap all fail the complete-history claim and must remain in the acceptance report
   does not rewrite signed history, cursors or hashes. Do not remove `history.sqlite3`, replace
   repository members or alter ordinary-node retention configuration for this repair.
 - `inbound_ip_usage.json` is a local-only high-frequency store for inbound IP presence (7-day retention, 1-minute bitmap window, Geo cache). It is **not** replicated via raft.
-- `node_history_cache.json` stores local node history and Traffic analytics. Traffic sampling runs on UTC five-minute boundaries and writes the same Xray counter delta to node and real-user rollups. It retains at most 588 five-minute buckets (49 hours) and 90 UTC daily buckets; hourly rollups are not stored. Endpoint probe traffic is included in node totals but is never exposed as a normal user.
+- `node_history_cache.json` stores local node history and Traffic analytics. Traffic sampling runs on
+  UTC five-minute boundaries and writes one counter delta to node and real-user rollups. The counter
+  source follows the node's ingress runtime: an `xray` node reads Xray per-user stats, an
+  `xp-proxy` node reads per-membership counters from the proxy's control socket. A node runs exactly
+  one ingress runtime, so a single series never mixes both chains; switching runtime resets the
+  baselines once and is reported as `traffic source changed`. It retains at most 588 five-minute
+  buckets (49 hours) and 90 UTC daily buckets; hourly rollups are not stored. Endpoint probe traffic
+  is included in node totals but is never exposed as a normal user. Each record also stores the last
+  sampling state (`active` / `unavailable` / `unsupported`) so the API can explain an empty window
+  instead of rendering it as zero traffic.
 - Missing samples, first tracking, and counter resets remain partial and are surfaced as warnings; operators must not treat gaps as zero traffic. Deleting a user clears its stored history, deleting a node clears its node and user-node history, and removed memberships expire naturally with the retention windows. These node-data retention semantics are unchanged by the repository storage-medium migration.
 - `service_runtime.json` stores local runtime status/event history used by `/api/admin/nodes/*/runtime` views (7-day window, local node only).
 - `ddns_state.json` stores local Cloudflare DDNS reconcile state (last synced IPs, record ids, error state, fast-mode window). It is **not** replicated via raft.

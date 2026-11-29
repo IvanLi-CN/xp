@@ -664,6 +664,7 @@ async fn remove_node_cleanup_stays_recoverable_until_runtime_and_history_cleanup
             chrono::Utc::now(),
             &target_node_id,
             NodeHistorySnapshot {
+                sampling: None,
                 node_id: target_node_id.clone(),
                 last_synced_at: None,
                 last_sync_error: None,

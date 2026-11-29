@@ -13,12 +13,12 @@ use tokio::{
     time::{Duration, timeout},
 };
 use xp_proxy_core::{
-    CONTROL_PROTOCOL_VERSION, GenerationManager, ProxySnapshot, TrafficCounter,
+    CONTROL_PROTOCOL_VERSION, GenerationManager, ProxySnapshot,
     control::{ControlOperation, ControlRequest, ControlResponse, decode_frame, encode_frame},
     fallback::FallbackTarget,
     reality::authenticate_client_hello_with_policy,
     tls_hello::parse_client_hello,
-    vless::{decode_request, is_authorized},
+    vless::decode_request,
 };
 
 mod dial;
@@ -30,6 +30,7 @@ mod outbound;
 mod outbound_tests;
 mod reality_stream;
 mod reality_tls;
+mod traffic;
 mod xhttp_h2;
 
 #[derive(Debug, Parser)]
@@ -144,7 +145,7 @@ async fn main() -> Result<()> {
     std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
     let manager =
         GenerationManager::new_with_persistence(&args.state_file).map_err(anyhow::Error::msg)?;
-    let traffic = Arc::new(TrafficCounter::default());
+    let traffic = Arc::new(traffic::TrafficContext::fresh());
     let listener_runtime = Arc::new(ListenerRuntime::default());
     if let Some(path) = args.snapshot {
         let snapshot: ProxySnapshot = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -200,20 +201,28 @@ async fn handle_connection(
     stream: TcpStream,
     users: Vec<xp_proxy_core::control::UserSnapshot>,
     listener: xp_proxy_core::control::ListenerSnapshot,
-    traffic: Arc<TrafficCounter>,
+    traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
     let (size, probe) = peek_probe(&stream).await?;
     if size == 4 && &probe == b"PRI " {
-        return xhttp_h2::serve(stream, users, listener.path, listener.xmux.into(), traffic).await;
+        return xhttp_h2::serve(
+            stream,
+            users,
+            listener.endpoint_id,
+            listener.path,
+            listener.xmux.into(),
+            traffic,
+        )
+        .await;
     }
     if size >= 1 && probe[0] == 0x16 {
         return handle_tls_or_fallback(stream, users, listener, traffic).await;
     }
     if size >= 1 && is_http_request_byte(probe[0]) {
-        return handle_raw_fallback(stream, listener, traffic).await;
+        return handle_raw_fallback(stream, listener, &traffic).await;
     }
-    handle_vless(stream, users, traffic).await
+    handle_vless(stream, users, listener.endpoint_id, traffic).await
 }
 
 async fn peek_probe(stream: &TcpStream) -> Result<(usize, [u8; 4])> {
@@ -242,7 +251,7 @@ fn is_http_request_byte(byte: u8) -> bool {
 async fn handle_raw_fallback(
     inbound: TcpStream,
     listener: xp_proxy_core::control::ListenerSnapshot,
-    traffic: Arc<TrafficCounter>,
+    traffic: &traffic::TrafficContext,
 ) -> Result<()> {
     let fallback = listener
         .fallbacks
@@ -258,13 +267,13 @@ async fn handle_raw_fallback(
         anyhow::bail!("fallback authority is not allowlisted");
     }
     let outbound = dial::connect_authority(&target.authority).await?;
-    relay_tcp(inbound, outbound, traffic).await
+    relay_tcp(inbound, outbound, traffic.unattributed()).await
 }
 
 async fn relay_tcp(
     inbound: TcpStream,
     outbound: TcpStream,
-    traffic: Arc<TrafficCounter>,
+    traffic: traffic::TrafficScope,
 ) -> Result<()> {
     let (mut ri, mut wi) = inbound.into_split();
     let (mut ro, mut wo) = outbound.into_split();
@@ -287,10 +296,11 @@ async fn handle_tls_or_fallback(
     mut inbound: TcpStream,
     users: Vec<xp_proxy_core::control::UserSnapshot>,
     listener: xp_proxy_core::control::ListenerSnapshot,
-    traffic: Arc<TrafficCounter>,
+    traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
     let (hello, buffered_extra) = read_tls_client_hello(&mut inbound).await?;
     let reality = listener.reality;
+    let endpoint_id = listener.endpoint_id.clone();
     let private_key = reality.private_key_bytes().map_err(anyhow::Error::msg)?;
     let short_ids = reality.short_id_bytes().map_err(anyhow::Error::msg)?;
     let parsed = parse_client_hello(&hello);
@@ -320,7 +330,15 @@ async fn handle_tls_or_fallback(
             });
         let tls = reality_tls::accept(hello, buffered_extra, inbound, &authenticated, server_name)
             .await?;
-        return xhttp_h2::serve(tls, users, listener.path, listener.xmux.into(), traffic).await;
+        return xhttp_h2::serve(
+            tls,
+            users,
+            endpoint_id,
+            listener.path,
+            listener.xmux.into(),
+            traffic,
+        )
+        .await;
     }
     let mut outbound = if let Some(target) = listener.reality_tls_target {
         if parsed.is_err() {
@@ -349,27 +367,28 @@ async fn handle_tls_or_fallback(
         }
         dial::connect_authority(&target.authority).await?
     };
+    let scope = traffic.unattributed();
     outbound.write_all(&hello).await?;
-    traffic.add_uplink(hello.len() as u64);
+    scope.add_uplink(hello.len() as u64);
     if !buffered_extra.is_empty() {
         outbound.write_all(&buffered_extra).await?;
-        traffic.add_uplink(buffered_extra.len() as u64);
+        scope.add_uplink(buffered_extra.len() as u64);
     }
     if listener.reality_tls_target.is_some() {
         let (uplink, downlink) = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await?;
-        traffic.add_uplink(uplink);
-        traffic.add_downlink(downlink);
+        scope.add_uplink(uplink);
+        scope.add_downlink(downlink);
         return Ok(());
     }
     let (mut ri, mut wi) = inbound.into_split();
     let (mut ro, mut wo) = outbound.into_split();
-    let uplink_counter = traffic.clone();
+    let uplink_counter = scope.clone();
     let uplink = async move {
         let bytes = tokio::io::copy(&mut ri, &mut wo).await?;
         uplink_counter.add_uplink(bytes);
         Ok::<u64, std::io::Error>(bytes)
     };
-    let downlink_counter = traffic;
+    let downlink_counter = scope;
     let downlink = async move {
         let bytes = tokio::io::copy(&mut ro, &mut wi).await?;
         downlink_counter.add_downlink(bytes);
@@ -407,28 +426,26 @@ fn split_tls_client_hello(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 async fn handle_vless(
     mut inbound: TcpStream,
     users: Vec<xp_proxy_core::control::UserSnapshot>,
-    traffic: Arc<TrafficCounter>,
+    endpoint_id: String,
+    traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
     let (header, request, consumed) = read_vless_request(&mut inbound).await?;
-    let allowed = users
-        .iter()
-        .filter_map(|user| uuid::Uuid::parse_str(&user.uuid).ok())
-        .collect::<Vec<_>>();
-    if !is_authorized(&request, &allowed) {
-        anyhow::bail!("unauthorized VLESS user");
-    }
+    let credentials = traffic::parse_credentials(&users);
+    let user_id = xp_proxy_core::authorized_user(&request, &credentials)
+        .ok_or_else(|| anyhow::anyhow!("unauthorized VLESS user"))?;
+    let scope = traffic.for_credential(user_id, &endpoint_id);
     let mut outbound =
         dial::connect_tcp(request.destination.0.as_str(), request.destination.1).await?;
     inbound.write_all(&[0, 0]).await?;
     if consumed < header.len() {
         let payload = &header[consumed..];
         outbound.write_all(payload).await?;
-        traffic.add_uplink(payload.len() as u64);
+        scope.add_uplink(payload.len() as u64);
     }
     let (mut ri, mut wi) = inbound.into_split();
     let (mut ro, mut wo) = outbound.into_split();
-    let uplink_counter = traffic.clone();
-    let downlink_counter = traffic;
+    let uplink_counter = scope.clone();
+    let downlink_counter = scope;
     let uplink = async move {
         let bytes = tokio::io::copy(&mut ri, &mut wo).await?;
         uplink_counter.add_uplink(bytes);
@@ -470,9 +487,17 @@ async fn start_snapshot_listeners(
     snapshot: ProxySnapshot,
     manager: GenerationManager,
     runtime: Arc<ListenerRuntime>,
-    traffic: Arc<TrafficCounter>,
+    traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
     // Complete every bind before exposing any part of the new generation.
+    // Membership counters follow the generation that owns the listeners.
+    traffic.sync_memberships(
+        &snapshot
+            .memberships
+            .iter()
+            .map(|membership| (membership.user_id.clone(), membership.endpoint_id.clone()))
+            .collect::<Vec<_>>(),
+    );
     let mut staged = Vec::new();
     for listener in snapshot.listeners {
         let bind = listener.bind.parse::<std::net::SocketAddr>()?;
@@ -540,7 +565,7 @@ async fn start_snapshot_listeners(
 async fn activate_prepared(
     manager: &GenerationManager,
     runtime: &Arc<ListenerRuntime>,
-    traffic: &Arc<TrafficCounter>,
+    traffic: &Arc<traffic::TrafficContext>,
 ) -> Result<u64> {
     let snapshot = manager
         .prepared_snapshot()
@@ -557,7 +582,7 @@ async fn replace_listeners(
     snapshot: ProxySnapshot,
     manager: &GenerationManager,
     runtime: &Arc<ListenerRuntime>,
-    traffic: &Arc<TrafficCounter>,
+    traffic: &Arc<traffic::TrafficContext>,
     commit: impl FnOnce() -> Result<u64, String>,
 ) -> Result<u64> {
     let previous = manager.active_snapshot();
@@ -598,7 +623,7 @@ async fn handle_control(
     mut stream: UnixStream,
     manager: GenerationManager,
     listener_runtime: Arc<ListenerRuntime>,
-    traffic: Arc<TrafficCounter>,
+    traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
     loop {
         let mut header = [0u8; 4];
@@ -620,6 +645,7 @@ async fn handle_control(
         let transition = listener_runtime.transition.lock().await;
         let (_, active) = manager.state();
         let is_status = matches!(&request.operation, ControlOperation::Status);
+        let is_traffic_stats = matches!(&request.operation, ControlOperation::TrafficStats);
         let result = match request.operation {
             ControlOperation::Prepare { snapshot } => {
                 let generation = snapshot.generation;
@@ -651,17 +677,29 @@ async fn handle_control(
                 }
             }
             ControlOperation::Status => Ok(active.unwrap_or(request.generation)),
+            ControlOperation::TrafficStats => Ok(active.unwrap_or(request.generation)),
         };
         let error = result.as_ref().err().map(ToString::to_string);
         let (state, generation) = manager.state();
+        // Capability is a property of the active generation, not of this build: a
+        // snapshot written by an older XP cannot attribute traffic per membership.
+        let membership_identity_ready = manager
+            .active_snapshot()
+            .is_some_and(|snapshot| snapshot.has_membership_identity());
         let response = ControlResponse {
             protocol_version: request.protocol_version,
             request_id: request.request_id,
             generation: generation.or(result.ok()).unwrap_or(request.generation),
             state,
             error,
-            metrics: Some(traffic.snapshot()),
+            metrics: Some(traffic.global().snapshot()),
             reality_tls_fallback_v1: is_status,
+            traffic_stats_v1: is_status && membership_identity_ready,
+            membership_stats: if is_traffic_stats && membership_identity_ready {
+                traffic.membership_stats()
+            } else {
+                Vec::new()
+            },
             managed_tls_fallback_ready: if is_status {
                 manager.active_managed_tls_fallback_ready()
             } else {
@@ -709,6 +747,7 @@ mod tests {
             let user = uuid::Uuid::new_v4();
             let snapshot = ListenerSnapshot {
                 bind: address.to_string(),
+                endpoint_id: String::new(),
                 path: "/xp-xhttp".into(),
                 xmux: XmuxSnapshot::default(),
                 fallbacks: vec![],
@@ -726,9 +765,10 @@ mod tests {
                     tcp,
                     vec![UserSnapshot {
                         uuid: user.to_string(),
+                        user_id: String::new(),
                     }],
                     snapshot,
-                    Arc::new(TrafficCounter::default()),
+                    Arc::new(traffic::TrafficContext::fresh()),
                 )
                 .await
                 .unwrap();

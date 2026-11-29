@@ -16,6 +16,7 @@ impl PersistedNodeHistoryRecord {
             daily_component_status: self.daily_component_status.values().cloned().collect(),
             component_status_events: self.component_status_events.clone(),
             traffic: Some(self.traffic_rollup.clone()),
+            sampling: self.sampling.clone(),
             user_traffic_users: Vec::new(),
         }
     }
