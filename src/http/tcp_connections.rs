@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    ApiError, AppState, InternalSignatureAuth, history_repository, send_mesh_internal_read,
+    ApiError, AppState, InternalSignatureAuth, history_repository, mesh, send_mesh_internal_read,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,7 +637,7 @@ pub(super) async fn admin_get_node_tcp_connections(
             "/api/admin/_internal/nodes/tcp-connections/local?window={}",
             window.as_str()
         ),
-        std::time::Duration::from_secs(3),
+        mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
     .await?;
 
