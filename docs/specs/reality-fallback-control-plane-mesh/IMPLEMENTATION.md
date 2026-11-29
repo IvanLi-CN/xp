@@ -95,8 +95,11 @@ probe, reconcile, or dynamically install Native Reverse; existing topology is re
   not queue the write-preferring barrier; only first authenticated initialization and explicit Mesh
   switch changes take the write side. Reconcile also skips the write side when the authoritative
   value is already unchanged, regardless of an unrelated state-generation advance. Mesh admission
-  and response-body guards use the caller's absolute deadline; runtime-events SSE keeps the
-  three-second admission/first-byte budget but uses a fixed internal fifteen-minute body lease.
+  and response-body guards use the caller's absolute deadline. Ordinary internal reads spend that
+  deadline on admission and the first byte only, then continue under a fixed sixty-second body
+  lease: a one-megabyte admin payload needs four to seven seconds across the signed public
+  fallback, and reusing one deadline for the body truncated it into a decode error. Runtime-events
+  SSE keeps the three-second admission/first-byte budget with a fixed fifteen-minute body lease.
   An independent body timer releases an unconsumed response guard; lease expiry actively cancels
   the upstream stream even if its consumer stops polling. Ordinary bounded bodies retain their
   deadline timer without the streaming cancellation driver. Terminal body states
