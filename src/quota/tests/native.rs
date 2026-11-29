@@ -110,10 +110,10 @@ async fn native_quota_fixture(limit_bytes: u64) -> NativeQuotaFixture {
     let (config, store) = test_store_init(tmp.path(), "127.0.0.1:1".parse().unwrap(), true);
     let (user_id, endpoint_id, unserved_membership): (String, String, String) = {
         let mut store = store.lock().await;
-        let node_id = store.list_nodes()[0].node_id.clone();
+        let node_id = xp_test_fixtures::identifier_ulid_d().to_owned();
         store
             .upsert_node(Node {
-                node_id: node_id.clone(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_owned(),
                 node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
                 access_host: xp_test_fixtures::label_empty().to_owned(),
                 api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
