@@ -87,3 +87,77 @@ describe("buildTrafficTooltipHtml", () => {
 		expect(tooltip).not.toContain("min-width");
 	});
 });
+
+describe("empty states", () => {
+	const emptyPoints = (value: number) =>
+		Array.from({ length: 2 }, (_, index) => ({
+			start_at: fixtureCatalog.timestamp.baseline(),
+			end_at: fixtureCatalog.timestamp.t20260729T185500(),
+			uplink_bytes: null,
+			downlink_bytes: null,
+			total_bytes: null,
+			complete: false,
+			is_current_day: index === 1 && value === 1,
+		}));
+
+	const degraded = (sampling: TrafficReport["sampling"]): TrafficReport => ({
+		...report,
+		sampling,
+		partial: true,
+		current: emptyPoints(0),
+		reference: emptyPoints(1),
+	});
+
+	it("explains an unsupported runtime instead of claiming there is no traffic", () => {
+		render(
+			<TrafficView
+				report={degraded({
+					state: "unsupported",
+					source: "xp_proxy",
+					detail: "installed xp-proxy does not report counters",
+				})}
+				window="24h"
+				onWindowChange={vi.fn()}
+			/>,
+		);
+
+		expect(
+			screen.getByText("Traffic sampling is unsupported here"),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText("installed xp-proxy does not report counters"),
+		).toBeInTheDocument();
+		expect(screen.queryByText("No traffic samples yet")).toBeNull();
+	});
+
+	it("distinguishes a temporarily unreadable source", () => {
+		render(
+			<TrafficView
+				report={degraded({
+					state: "unavailable",
+					source: "xray",
+					detail: "xray stats are unreachable",
+				})}
+				window="24h"
+				onWindowChange={vi.fn()}
+			/>,
+		);
+
+		expect(
+			screen.getByText("Traffic sampling is unavailable"),
+		).toBeInTheDocument();
+		expect(screen.queryByText("No traffic samples yet")).toBeNull();
+	});
+
+	it("keeps the plain empty state for an active source without data", () => {
+		render(
+			<TrafficView
+				report={degraded({ state: "active", source: "xray" })}
+				window="24h"
+				onWindowChange={vi.fn()}
+			/>,
+		);
+
+		expect(screen.getByText("No traffic samples yet")).toBeInTheDocument();
+	});
+});

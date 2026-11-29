@@ -1,6 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react";
 import { expect, within } from "@storybook/test";
-import { useState } from "react";
 import { fixtureCatalog } from "../fixture-policy/catalog";
 
 import type {
@@ -85,17 +84,6 @@ const meta = {
 		report: makeReport("24h"),
 		onWindowChange: () => {},
 	},
-	render: function Render(args) {
-		const [window, setWindow] = useState(args.window);
-		return (
-			<TrafficView
-				{...args}
-				window={window}
-				report={window === "24h" ? makeReport("24h") : makeReport("31d")}
-				onWindowChange={setWindow}
-			/>
-		);
-	},
 } satisfies Meta<typeof TrafficView>;
 
 export default meta;
@@ -121,6 +109,61 @@ export const TooltipPreview: Story = {
 	play: async ({ canvasElement }) => {
 		await expect(
 			within(canvasElement).getByTestId("traffic-tooltip-preview"),
+		).toBeVisible();
+	},
+};
+
+export const SamplingUnsupported: Story = {
+	args: {
+		report: {
+			...makeReport("24h"),
+			sampling: {
+				state: "unsupported",
+				source: "xp_proxy",
+				detail:
+					"installed xp-proxy does not report per-membership traffic counters",
+			},
+			current: makeReport("24h").current.map((point) => ({
+				...point,
+				uplink_bytes: null,
+				downlink_bytes: null,
+				total_bytes: null,
+				complete: false,
+			})),
+			reference: [],
+			partial: true,
+		},
+	},
+	play: async ({ canvasElement }) => {
+		await expect(
+			within(canvasElement).getByText("Traffic sampling is unsupported here"),
+		).toBeVisible();
+	},
+};
+
+export const SamplingUnavailable: Story = {
+	args: {
+		report: {
+			...makeReport("24h"),
+			sampling: {
+				state: "unavailable",
+				source: "xray",
+				detail: "xray stats are unreachable: connection refused",
+			},
+			current: makeReport("24h").current.map((point) => ({
+				...point,
+				uplink_bytes: null,
+				downlink_bytes: null,
+				total_bytes: null,
+				complete: false,
+			})),
+			reference: [],
+			partial: true,
+		},
+	},
+	play: async ({ canvasElement }) => {
+		await expect(
+			within(canvasElement).getByText("Traffic sampling is unavailable"),
 		).toBeVisible();
 	},
 };

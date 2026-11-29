@@ -351,6 +351,8 @@ mod tests {
             error: None,
             metrics: None,
             reality_tls_fallback_v1: true,
+            traffic_stats_v1: false,
+            membership_stats: Vec::new(),
             managed_tls_fallback_ready: Some(false),
         };
         assert!(!active_snapshot_ready(&response));

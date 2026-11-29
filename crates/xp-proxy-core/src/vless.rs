@@ -14,6 +14,17 @@ pub fn is_authorized(request: &VlessRequest, users: &[Uuid]) -> bool {
     users.iter().any(|user| user == &request.user)
 }
 
+/// Resolves the authorized user for a request.
+///
+/// Authorization is by credential only; membership attribution happens later from
+/// the listener's endpoint, so a user of another endpoint keeps working here.
+pub fn authorized_user<'a, T>(request: &VlessRequest, users: &'a [(Uuid, T)]) -> Option<&'a T> {
+    users
+        .iter()
+        .find(|(uuid, _)| *uuid == request.user)
+        .map(|(_, user)| user)
+}
+
 pub fn encode_tcp_request(
     user: Uuid,
     destination: (&str, u16),
@@ -162,5 +173,21 @@ mod tests {
         let (request, used) = decode_request(&encoded).unwrap();
         assert_eq!(request.destination, ("2001:db8::1".into(), 443));
         assert_eq!(used, encoded.len());
+    }
+
+    #[test]
+    fn authorized_user_returns_the_matching_identity() {
+        let user = Uuid::from_u128(7);
+        let mut input = vec![0];
+        input.extend_from_slice(user.as_bytes());
+        input.extend_from_slice(&[0, 1, 0x01, 0xbb, 2, 11]);
+        input.extend_from_slice(b"example.com");
+        let (request, _) = decode_request(&input).unwrap();
+
+        let users = vec![(Uuid::from_u128(1), "user-a"), (user, "user-b")];
+        assert_eq!(authorized_user(&request, &users), Some(&"user-b"));
+
+        let unknown = vec![(Uuid::from_u128(1), "user-a")];
+        assert_eq!(authorized_user(&request, &unknown), None);
     }
 }

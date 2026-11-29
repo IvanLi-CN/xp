@@ -6,6 +6,9 @@ set -euo pipefail
 # upgrade fixtures and therefore runs as one serial binary.
 test_manifest=$(mktemp)
 trap 'rm -f "$test_manifest" "$test_manifest.executables"' EXIT
+# The membership-traffic E2E drives two real processes; `xp-proxy` is a separate crate
+# that this package's tests cannot obtain through CARGO_BIN_EXE_*.
+cargo build --locked -p xp-proxy --bin xp-proxy
 cargo test --tests --no-run --message-format=json > "$test_manifest"
 
 test_status=0

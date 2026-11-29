@@ -340,10 +340,36 @@ A complete, versioned description of the listener, user, protocol, fallback and 
 that XP authoritatively publishes to the local data plane.
 _Avoid_: Partial config patch, local proxy cache
 
+**Membership**:
+The association that grants one user access through one endpoint on one node. Credentials, quota
+accounting and **Traffic Sample** attribution all share this unit.
+_Avoid_: Subscription, access grant, user list entry
+
+**Traffic Sample**:
+One observation of every current **Membership**'s cumulative uplink and downlink byte counters on a
+node. Its value comes from a **Traffic Source**, never from the query window that later reads it.
+_Avoid_: Traffic row, usage record, metrics scrape
+
+**Traffic Source**:
+The data plane implementation a **Traffic Sample** is read from, either Xray or `xp-proxy`. Samples
+from two sources are never summed into one series.
+_Avoid_: Stats backend, metrics endpoint
+
+**Sampling State**:
+Whether the current **Traffic Source** can produce a valid **Traffic Sample**: active when it can,
+unavailable when the source exists but cannot be read now, and unsupported when that source cannot
+report per-**Membership** counters at all.
+_Avoid_: Zero traffic, empty result, error flag
+
+**Ingress Runtime**:
+The single node-local choice of which data plane implementation, Xray or `xp-proxy`, serves that
+node's ingress. It is persisted on the node and never derived from cluster state.
+_Avoid_: Endpoint owner, installed binary, cluster runtime
+
 **Ingress Owner**:
-The explicit data-plane choice for an endpoint: `xray` or `native`. It is independent from the
-transport choice such as `xhttp`, and exactly one owner may hold an endpoint port at a time.
-_Avoid_: Installed binary, active process
+The data plane implementation an endpoint resolves to, derived from the node's **Ingress Runtime**
+and that endpoint's transport. Exactly one owner may hold an endpoint port at a time.
+_Avoid_: Runtime selection, per-endpoint mode, active process
 
 **Generation**:
 The durable XP ordering value attached to a Proxy Snapshot. It lets XP and `xp-proxy` distinguish

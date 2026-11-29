@@ -23,7 +23,7 @@ async fn slow_control_reader_does_not_block_another_connections_stop() {
     assert!(filled > 0);
     let manager = GenerationManager::default();
     let runtime = Arc::new(ListenerRuntime::default());
-    let traffic = Arc::new(TrafficCounter::default());
+    let traffic = Arc::new(traffic::TrafficContext::fresh());
     let stalled = tokio::spawn(handle_control(
         blocked,
         manager.clone(),
@@ -68,6 +68,7 @@ async fn slow_control_reader_does_not_block_another_connections_stop() {
 fn listener_snapshot(bind: SocketAddr) -> ListenerSnapshot {
     ListenerSnapshot {
         bind: bind.to_string(),
+        endpoint_id: String::new(),
         path: "/xp-xhttp".into(),
         reality: RealitySnapshot {
             dest: "127.0.0.1:1".into(),
@@ -127,9 +128,10 @@ async fn transfer(raw: bool, ingress: &str, destination: &str) {
                     stream,
                     vec![UserSnapshot {
                         uuid: user.to_string(),
+                        user_id: String::new(),
                     }],
                     snapshot,
-                    Arc::new(TrafficCounter::default()),
+                    Arc::new(traffic::TrafficContext::fresh()),
                 )
                 .await
                 .unwrap();
@@ -212,13 +214,15 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
         drop(reservation);
         let manager = GenerationManager::default();
         let runtime = Arc::new(ListenerRuntime::default());
-        let traffic = Arc::new(TrafficCounter::default());
+        let traffic = Arc::new(traffic::TrafficContext::fresh());
         let snapshot = ProxySnapshot {
             protocol_version: CONTROL_PROTOCOL_VERSION,
             generation: 1,
             managed_tls_fallback_ready: None,
+            memberships: Vec::new(),
             users: vec![UserSnapshot {
                 uuid: uuid::Uuid::new_v4().to_string(),
+                user_id: String::new(),
             }],
             listeners: vec![listener_snapshot(SocketAddr::from(([0, 0, 0, 0], port)))],
         };

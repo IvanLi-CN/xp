@@ -25,9 +25,7 @@ use crate::{
     state::{
         JsonSnapshotStore,
         history_repository::{HistoryStorage, NODE_HISTORY_KEY},
-        membership_xray_email,
     },
-    xray,
 };
 
 #[cfg(test)]
@@ -36,6 +34,9 @@ mod deletion_intent_tests;
 
 #[path = "node_history_deletion_export.rs"]
 mod deletion_export;
+#[path = "node_history_routing.rs"]
+mod routing;
+pub(crate) use routing::worst_sampling;
 #[path = "node_history_deletions.rs"]
 mod deletions;
 #[path = "node_history_remote.rs"]
@@ -96,6 +97,9 @@ pub struct NodeHistorySnapshot {
     pub component_status_events: Vec<NodeHistoryComponentStatusEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic: Option<NodeTrafficRollupSnapshot>,
+    /// Outcome of the most recent sampling attempt on the owning node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<crate::traffic_source::TrafficSampling>,
     /// Bounded user ID index mirrored with node history for post-membership queries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_traffic_users: Vec<String>,
@@ -219,6 +223,10 @@ pub struct TrafficReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<Vec<TrafficSeriesPoint>>,
     pub partial: bool,
+    /// Where the window's counters came from, and whether that source could be read.
+    /// Absent when the node has never attempted a sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<crate::traffic_source::TrafficSampling>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_sample_at: Option<String>,
     #[serde(default)]
@@ -263,6 +271,37 @@ pub struct NodeTrafficSample {
     pub user_cycles: BTreeMap<String, TrafficCycleContext>,
 }
 
+/// One sampling attempt for a node.
+///
+/// `sample` is `Some` only while the Traffic Source could actually answer. A degraded
+/// attempt still records its Sampling State so the API can say why the window is
+/// empty, but it never writes buckets: an unsampled window must stay a gap instead of
+/// becoming a zero.
+#[derive(Debug, Clone)]
+pub struct TrafficSample {
+    pub sampling: crate::traffic_source::TrafficSampling,
+    pub sample: Option<NodeTrafficSample>,
+}
+
+impl TrafficSample {
+    pub fn collected(
+        sampling: crate::traffic_source::TrafficSampling,
+        sample: NodeTrafficSample,
+    ) -> Self {
+        Self {
+            sampling,
+            sample: Some(sample),
+        }
+    }
+
+    pub fn degraded(sampling: crate::traffic_source::TrafficSampling) -> Self {
+        Self {
+            sampling,
+            sample: None,
+        }
+    }
+}
+
 struct UserTrafficDelta {
     uplink: u64,
     downlink: u64,
@@ -294,6 +333,11 @@ struct TrafficBaseline {
     uplink_total: u64,
     downlink_total: u64,
     updated_at: String,
+    /// Which data plane produced `uplink_total`/`downlink_total`. Baselines are not
+    /// comparable across sources, so a change resets the baseline instead of
+    /// reporting a per-membership counter reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<crate::traffic_source::TrafficSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -313,6 +357,9 @@ struct PersistedNodeHistoryRecord {
     traffic_baselines: BTreeMap<String, TrafficBaseline>,
     #[serde(default)]
     traffic_rollup: NodeTrafficRollupSnapshot,
+    /// Outcome of the most recent sampling attempt, including a degraded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampling: Option<crate::traffic_source::TrafficSampling>,
     #[serde(default)]
     user_traffic: BTreeMap<String, PersistedUserTrafficRecord>,
     #[serde(default)]
@@ -346,6 +393,7 @@ impl PersistedNodeHistoryRecord {
             component_status_events: Vec::new(),
             traffic_baselines: BTreeMap::new(),
             traffic_rollup: NodeTrafficRollupSnapshot::default(),
+            sampling: None,
             user_traffic: BTreeMap::new(),
             user_traffic_users: BTreeSet::new(),
         }
@@ -362,6 +410,7 @@ impl PersistedNodeHistoryRecord {
             daily_component_status: self.daily_component_status.values().cloned().collect(),
             component_status_events: self.component_status_events.clone(),
             traffic: Some(self.traffic_rollup.clone()),
+            sampling: self.sampling.clone(),
             user_traffic_users: user_traffic_users.into_iter().collect(),
         }
     }
@@ -524,7 +573,19 @@ impl NodeHistoryHandle {
             cycle: None,
             user_cycles: BTreeMap::new(),
         });
-        self.record_local_sample_with_status(now, node_id, sample, runtime)
+        let sample = match sample {
+            Some(sample) => TrafficSample::collected(
+                crate::traffic_source::TrafficSampling::active(
+                    crate::traffic_source::TrafficSource::Xray,
+                ),
+                sample,
+            ),
+            None => TrafficSample::degraded(crate::traffic_source::TrafficSampling::unavailable(
+                crate::traffic_source::TrafficSource::Xray,
+                "traffic totals were not provided",
+            )),
+        };
+        self.record_traffic_sample_with_status(now, node_id, sample, runtime)
             .await;
     }
 
@@ -533,6 +594,31 @@ impl NodeHistoryHandle {
         now: DateTime<Utc>,
         node_id: &str,
         sample: Option<NodeTrafficSample>,
+        runtime: LocalNodeRuntimeSnapshot,
+    ) {
+        // Preserve the pre-existing contract for callers that only have an optional
+        // sample: missing totals mean the source could not be read.
+        let sample = match sample {
+            Some(sample) => TrafficSample::collected(
+                crate::traffic_source::TrafficSampling::active(
+                    crate::traffic_source::TrafficSource::Xray,
+                ),
+                sample,
+            ),
+            None => TrafficSample::degraded(crate::traffic_source::TrafficSampling::unavailable(
+                crate::traffic_source::TrafficSource::Xray,
+                "traffic totals were not provided",
+            )),
+        };
+        self.record_traffic_sample_with_status(now, node_id, sample, runtime)
+            .await;
+    }
+
+    pub async fn record_traffic_sample_with_status(
+        &self,
+        now: DateTime<Utc>,
+        node_id: &str,
+        sample: TrafficSample,
         runtime: LocalNodeRuntimeSnapshot,
     ) {
         {
@@ -547,9 +633,16 @@ impl NodeHistoryHandle {
                 .or_insert_with(|| PersistedNodeHistoryRecord::empty(node_id.to_string()));
             record.last_synced_at = Some(rfc3339(now));
             record.last_sync_error = None;
+            record.sampling = Some(sample.sampling.clone());
 
-            if let Some(sample) = sample {
-                record_traffic_sample(record, now, sample, &deleted_users);
+            if let Some(totals) = sample.sample {
+                record_traffic_sample_from(
+                    record,
+                    now,
+                    totals,
+                    &deleted_users,
+                    sample.sampling.source,
+                );
             }
             record_daily_components(record, now, runtime);
             record.prune(now);
@@ -592,6 +685,7 @@ impl NodeHistoryHandle {
             if let Some(traffic) = snapshot.traffic {
                 record.traffic_rollup = traffic;
             }
+            record.sampling = snapshot.sampling;
             record.prune(now);
             state.nodes.insert(node_id.to_string(), record);
         }
@@ -606,7 +700,12 @@ impl NodeHistoryHandle {
     ) -> Option<TrafficReport> {
         let state = self.inner.read().await;
         let record = state.nodes.get(node_id)?;
-        Some(build_traffic_report(&record.traffic_rollup, window, now))
+        Some(build_traffic_report(
+            &record.traffic_rollup,
+            record.sampling.as_ref(),
+            window,
+            now,
+        ))
     }
 
     pub async fn user_traffic_report(
@@ -630,7 +729,21 @@ impl NodeHistoryHandle {
             return None;
         }
         let aggregate = aggregate_user_records(&selected);
-        Some(build_traffic_report(&aggregate, window, now))
+        // User traffic aggregates nodes; report the worst Sampling State among the
+        // node records that contributed, so a partially unreadable fleet is visible.
+        let sampling = worst_sampling(
+            state
+                .nodes
+                .values()
+                .filter(|record| node_id.is_none_or(|id| id == record.node_id))
+                .filter_map(|record| record.sampling.as_ref()),
+        );
+        Some(build_traffic_report(
+            &aggregate,
+            sampling.as_ref(),
+            window,
+            now,
+        ))
     }
 
     pub async fn user_traffic_node_ids(&self, user_id: &str) -> BTreeSet<String> {
@@ -714,11 +827,12 @@ impl TrafficWindow {
     }
 }
 
-fn record_traffic_sample(
+fn record_traffic_sample_from(
     record: &mut PersistedNodeHistoryRecord,
     now: DateTime<Utc>,
     sample: NodeTrafficSample,
     deleted_users: &BTreeSet<String>,
+    source: crate::traffic_source::TrafficSource,
 ) {
     let now_str = rfc3339(now);
     let bucket_start = floor_five_minute(now) - ChronoDuration::seconds(TRAFFIC_ROLLUP_BUCKET_SECS);
@@ -733,6 +847,7 @@ fn record_traffic_sample(
 
     let mut user_deltas = BTreeMap::<String, UserTrafficDelta>::new();
     let mut saw_new_baseline = false;
+    let mut saw_source_change = false;
     for user_id in &sample.unavailable_users {
         if deleted_users.contains(user_id) {
             continue;
@@ -755,6 +870,16 @@ fn record_traffic_sample(
             user_deltas.entry(user_id.clone()).or_default();
         }
         let previous = record.traffic_baselines.get(&totals.membership_key);
+        // A baseline from another data plane describes a different counter chain. It is
+        // not a counter reset and must not become a per-membership warning storm: the
+        // whole node switched source once.
+        let source_changed = previous
+            .and_then(|previous| previous.source)
+            .is_some_and(|previous_source| previous_source != source);
+        let previous = previous.filter(|_| !source_changed);
+        if source_changed {
+            saw_source_change = true;
+        }
         let previous_sample_at =
             previous.and_then(|previous| previous.updated_at.parse::<DateTime<Utc>>().ok());
         let previous_is_contiguous =
@@ -784,6 +909,10 @@ fn record_traffic_sample(
                 entry.downlink = entry.downlink.saturating_add(downlink);
                 entry.known = true;
             }
+        } else if source_changed {
+            // The node switched data plane: this bucket has no comparable delta, and
+            // exactly one node-level warning already reports why.
+            complete = false;
         } else if previous.is_none() {
             complete = false;
             saw_new_baseline = true;
@@ -850,12 +979,19 @@ fn record_traffic_sample(
                 uplink_total: totals.uplink_total,
                 downlink_total: totals.downlink_total,
                 updated_at: now_str.clone(),
+                source: Some(source),
             },
         );
     }
 
     if saw_new_baseline {
         warnings.push("traffic tracking started; first sample has no delta".to_string());
+    }
+    if saw_source_change {
+        warnings.push(format!(
+            "traffic source changed to {}; baselines reset",
+            source.as_str()
+        ));
     }
 
     let node_complete = complete && node_known;
@@ -1307,11 +1443,12 @@ fn add_required(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 
 fn build_traffic_report(
     rollup: &NodeTrafficRollupSnapshot,
+    sampling: Option<&crate::traffic_source::TrafficSampling>,
     window: TrafficWindow,
     now: DateTime<Utc>,
 ) -> TrafficReport {
     let latest_sample = floor_five_minute(now);
-    let (window_start, window_end, current, reference) = match window {
+    let (window_start, window_end, current, mut reference) = match window {
         TrafficWindow::Hours24 => {
             let end = latest_sample;
             let start = end - ChronoDuration::seconds(288 * TRAFFIC_ROLLUP_BUCKET_SECS);
@@ -1406,9 +1543,35 @@ fn build_traffic_report(
         point.total_bytes = None;
         point.complete = false;
     }
+    let mut sampling = sampling.cloned();
+    // A degraded source explains the empty window; it must never be reported as a
+    // zero-traffic window with complete points.
+    if let Some(status) = sampling.as_mut()
+        && !status.is_active()
+    {
+        summary.complete = false;
+        warnings.push(format!(
+            "traffic sampling {} for {}: {}",
+            match status.state {
+                crate::traffic_source::SamplingState::Unavailable => "unavailable",
+                crate::traffic_source::SamplingState::Unsupported => "unsupported",
+                crate::traffic_source::SamplingState::Active => "active",
+            },
+            status.source.as_str(),
+            status.detail.as_deref().unwrap_or("no detail")
+        ));
+        for point in current.iter_mut().chain(reference.iter_mut()) {
+            point.uplink_bytes = None;
+            point.downlink_bytes = None;
+            point.total_bytes = None;
+            point.complete = false;
+        }
+    }
+    let degraded = sampling.as_ref().is_some_and(|status| !status.is_active());
     warnings.sort();
     warnings.dedup();
-    let partial = !summary.complete
+    let partial = degraded
+        || !summary.complete
         || current
             .iter()
             .any(|point| point.uplink_bytes.is_none() || !point.complete)
@@ -1424,6 +1587,7 @@ fn build_traffic_report(
         current,
         reference: Some(reference),
         partial,
+        sampling,
         last_sample_at: rollup.last_sample_at.clone(),
         warnings,
     }
@@ -1611,7 +1775,7 @@ pub fn merge_traffic_reports(
     now: DateTime<Utc>,
 ) -> TrafficReport {
     if reports.is_empty() {
-        return build_traffic_report(&NodeTrafficRollupSnapshot::default(), window, now);
+        return build_traffic_report(&NodeTrafficRollupSnapshot::default(), None, window, now);
     }
     let first = &reports[0];
     let window_end = reports
@@ -1724,9 +1888,14 @@ pub fn merge_traffic_reports(
     }) {
         warnings.push("sampling gap in reference window".to_string());
     }
+    // Nodes may legally run different ingress runtimes, so the merged report keeps
+    // the worst state but never claims a single source.
+    let sampling = worst_sampling(reports.iter().filter_map(|report| report.sampling.as_ref()));
+    let degraded = sampling.as_ref().is_some_and(|status| !status.is_active());
     warnings.sort();
     warnings.dedup();
-    let partial = !summary.complete
+    let partial = degraded
+        || !summary.complete
         || current
             .iter()
             .any(|point| point.uplink_bytes.is_none() || !point.complete)
@@ -1744,6 +1913,7 @@ pub fn merge_traffic_reports(
         current,
         reference,
         partial,
+        sampling,
         last_sample_at: reports
             .iter()
             .filter_map(|report| report.last_sample_at.clone())
@@ -1814,30 +1984,16 @@ pub fn spawn_node_history_local_worker(
             let now = Utc::now();
             let bucket_start =
                 floor_five_minute(now) - ChronoDuration::seconds(TRAFFIC_ROLLUP_BUCKET_SECS);
-            let collection = collect_local_traffic_totals(&config, &store, &local_node_id).await;
-            let (node, users) = {
-                let store = store.lock().await;
-                (store.get_node(&local_node_id), store.list_users())
-            };
-            let sample = collection.map(|collection| NodeTrafficSample {
-                totals: collection.totals,
-                unavailable_users: collection.unavailable_users,
-                complete: collection.complete,
-                warnings: collection.warnings,
-                cycle: node
-                    .as_ref()
-                    .and_then(|node| traffic_cycle_for_node(node, bucket_start)),
-                user_cycles: users
-                    .iter()
-                    .filter_map(|user| {
-                        traffic_cycle_for_user(user, bucket_start)
-                            .map(|cycle| (user.user_id.clone(), cycle))
-                    })
-                    .collect(),
-            });
+            let sample = routing::collect_local_traffic_sample(
+                &config,
+                &store,
+                &local_node_id,
+                bucket_start,
+            )
+            .await;
             let runtime_snapshot = runtime.snapshot(MAX_EVENTS_PER_NODE).await;
             history
-                .record_local_sample_with_status(now, &local_node_id, sample, runtime_snapshot)
+                .record_traffic_sample_with_status(now, &local_node_id, sample, runtime_snapshot)
                 .await;
         }
     })
@@ -1908,83 +2064,10 @@ pub fn spawn_node_history_deletion_recovery_worker(
     })
 }
 
-struct TrafficCollection {
-    totals: Vec<NodeTrafficTotals>,
-    unavailable_users: BTreeSet<String>,
-    complete: bool,
-    warnings: Vec<String>,
-}
-
-async fn collect_local_traffic_totals(
-    config: &Config,
-    store: &Arc<Mutex<JsonSnapshotStore>>,
-    local_node_id: &str,
-) -> Option<TrafficCollection> {
-    let memberships = {
-        let store = store.lock().await;
-        store
-            .state()
-            .node_user_endpoint_memberships
-            .iter()
-            .filter(|membership| membership.node_id == local_node_id)
-            .map(|membership| {
-                (
-                    membership_xray_email(&membership.user_id, &membership.endpoint_id),
-                    membership.user_id.clone(),
-                    membership.user_id == crate::endpoint_probe::PROBE_USER_ID,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    if memberships.is_empty() {
-        return Some(TrafficCollection {
-            totals: Vec::new(),
-            unavailable_users: BTreeSet::new(),
-            complete: true,
-            warnings: Vec::new(),
-        });
-    }
-
-    let mut client = match xray::connect(config.xray_api_addr).await {
-        Ok(client) => client,
-        Err(err) => {
-            warn!(%err, "node history traffic sample skipped: xray connect failed");
-            return None;
-        }
-    };
-
-    let mut out = Vec::new();
-    let mut unavailable_users = BTreeSet::new();
-    let mut warnings = Vec::new();
-    for (email, user_id, is_probe) in memberships.iter() {
-        match client.get_user_traffic_totals(email).await {
-            Ok((uplink, downlink)) => {
-                out.push(NodeTrafficTotals {
-                    membership_key: email.clone(),
-                    user_id: (!*is_probe).then(|| user_id.clone()),
-                    is_probe: *is_probe,
-                    uplink_total: uplink,
-                    downlink_total: downlink,
-                });
-            }
-            Err(err) => {
-                if !*is_probe {
-                    unavailable_users.insert(user_id.clone());
-                }
-                warnings.push(format!("traffic sample unavailable for {email}: {err}"));
-                warn!(email, %err, "node history traffic stat skipped");
-            }
-        }
-    }
-    Some(TrafficCollection {
-        complete: warnings.is_empty(),
-        totals: out,
-        unavailable_users,
-        warnings,
-    })
-}
-
-fn traffic_cycle_for_node(node: &Node, now: DateTime<Utc>) -> Option<TrafficCycleContext> {
+pub(crate) fn traffic_cycle_for_node(
+    node: &Node,
+    now: DateTime<Utc>,
+) -> Option<TrafficCycleContext> {
     match node.quota_reset {
         NodeQuotaReset::Unlimited { .. } => {
             let start = (now.date_naive() - chrono::Days::new(29))
@@ -2016,7 +2099,10 @@ fn traffic_cycle_for_node(node: &Node, now: DateTime<Utc>) -> Option<TrafficCycl
     }
 }
 
-fn traffic_cycle_for_user(user: &User, now: DateTime<Utc>) -> Option<TrafficCycleContext> {
+pub(crate) fn traffic_cycle_for_user(
+    user: &User,
+    now: DateTime<Utc>,
+) -> Option<TrafficCycleContext> {
     match user.quota_reset {
         UserQuotaReset::Unlimited { .. } => {
             let start = (now.date_naive() - chrono::Days::new(29))
@@ -2262,6 +2348,7 @@ mod tests {
             current,
             reference: None,
             partial: false,
+            sampling: None,
             last_sample_at: Some(xp_test_fixtures::timestamp_at20260520_t000000_z().to_owned()),
             warnings: Vec::new(),
         }
@@ -2850,6 +2937,7 @@ mod tests {
                     daily_component_status: Vec::new(),
                     component_status_events: Vec::new(),
                     traffic: Some(NodeTrafficRollupSnapshot::default()),
+                    sampling: None,
                     user_traffic_users: vec!["user-a".to_string()],
                 },
             )
@@ -3108,6 +3196,7 @@ mod tests {
                 last_sample_at: Some(xp_test_fixtures::timestamp_at20260520_t115500_z().to_owned()),
                 ..NodeTrafficRollupSnapshot::default()
             },
+            None,
             TrafficWindow::Days31,
             latest,
         );
@@ -3203,6 +3292,7 @@ mod tests {
                     daily_component_status: Vec::new(),
                     component_status_events: Vec::new(),
                     traffic: Some(NodeTrafficRollupSnapshot::default()),
+                    sampling: None,
                     user_traffic_users: Vec::new(),
                 },
             )

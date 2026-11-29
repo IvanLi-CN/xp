@@ -12,9 +12,12 @@ pub mod xhttp;
 
 pub use control::{
     CONTROL_PROTOCOL_VERSION, ControlOperation, ControlRequest, ControlResponse, FallbackSnapshot,
-    GenerationManager, GenerationState, ListenerSnapshot, ProxySnapshot, RealitySnapshot,
-    UserSnapshot, XmuxSnapshot,
+    GenerationManager, GenerationState, ListenerSnapshot, MembershipRef, ProxySnapshot,
+    RealitySnapshot, UserSnapshot, XmuxSnapshot,
 };
-pub use metrics::{TrafficCounter, TrafficSnapshot};
+pub use metrics::{
+    MembershipTrafficCounter, MembershipTrafficRegistry, MembershipTrafficStats, TrafficCounter,
+    TrafficSnapshot,
+};
 pub use transport::{RealityConfig, XhttpConfig, XmuxSettings};
-pub use vless::{VlessRequest, VlessRequestError};
+pub use vless::{VlessRequest, VlessRequestError, authorized_user};

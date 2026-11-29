@@ -515,6 +515,7 @@ async fn initial_backfill_exports_historical_data_from_an_authenticated_peer() {
                 daily_component_status: Vec::new(),
                 component_status_events: Vec::new(),
                 traffic: None,
+                sampling: None,
                 user_traffic_users: Vec::new(),
             },
         )
