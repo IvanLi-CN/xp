@@ -28,7 +28,7 @@ use tokio::{
 mod api_error;
 mod embedded_ui;
 mod endpoint_requests;
-mod mesh;
+pub(crate) mod mesh;
 mod mihomo_import_api;
 mod mihomo_resource_route;
 mod node_delete;
@@ -2769,7 +2769,7 @@ async fn admin_get_node_runtime(
         &client,
         &node,
         format!("/api/admin/_internal/nodes/runtime/local?events_limit={event_limit}"),
-        Duration::from_secs(3),
+        mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
     .await?;
 
@@ -2934,7 +2934,7 @@ async fn admin_get_user_traffic(
                     "/api/admin/_internal/users/{request_user_id}/traffic/local?window={}",
                     window.as_str()
                 ),
-                Duration::from_secs(3),
+                mesh::PEER_READ_FIRST_BYTE_BUDGET,
             )
             .await;
             let Ok(response) = response else {
@@ -3291,7 +3291,7 @@ async fn admin_get_node_ip_usage(
             "/api/admin/_internal/nodes/ip-usage/local?window={}",
             window.as_str()
         ),
-        Duration::from_secs(3),
+        mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
     .await?;
 
@@ -3450,7 +3450,7 @@ async fn admin_get_user_ip_usage(
                 "/api/admin/_internal/users/{user_id}/ip-usage/local?window={}",
                 window.as_str()
             ),
-            Duration::from_secs(3),
+            mesh::PEER_READ_FIRST_BYTE_BUDGET,
         )
         .await
         {
@@ -3579,7 +3579,7 @@ async fn forward_remote_node_runtime_events(
         &client,
         &node,
         "/api/admin/_internal/nodes/runtime/local/events".to_string(),
-        Duration::from_secs(3),
+        mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
     .await
     {
@@ -4605,7 +4605,7 @@ async fn admin_get_node_mihomo_resource_policy(
         &state.mesh_client.clone(),
         &node,
         "/api/admin/_internal/nodes/mihomo-resource-policy/local".to_string(),
-        Duration::from_secs(3),
+        mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
     .await
     .map_err(|_| {
@@ -5649,7 +5649,7 @@ async fn admin_get_endpoint_probe_run_status(
                 &client,
                 &node,
                 format!("/api/admin/_internal/endpoint-probe/runs/{run_id}"),
-                Duration::from_secs(3),
+                mesh::PEER_READ_FIRST_BYTE_BUDGET,
             )
             .await
             {
@@ -5875,7 +5875,7 @@ async fn forward_remote_endpoint_probe_run_events(
         &client,
         &node,
         format!("/api/admin/_internal/endpoint-probe/runs/{run_id}/events"),
-        Duration::from_secs(3),
+        mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
     .await
     {
@@ -7609,7 +7609,7 @@ async fn admin_list_user_quota_summaries(
             &client,
             &node,
             "/api/admin/_internal/users/quota-summaries".to_string(),
-            Duration::from_secs(3),
+            mesh::PEER_READ_FIRST_BYTE_BUDGET,
         )
         .await
         {
@@ -7862,7 +7862,7 @@ async fn admin_get_user_node_quota_status(
             &client,
             &node,
             format!("/api/admin/_internal/users/{user_id}/node-quotas/status"),
-            Duration::from_secs(3),
+            mesh::PEER_READ_FIRST_BYTE_BUDGET,
         )
         .await
         {

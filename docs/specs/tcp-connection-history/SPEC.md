@@ -171,7 +171,10 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   接收节点不得用自己的版本代广告。30d/90d 只看 Repository capability，不受目标节点版本影响。
 - `GET /api/admin/_internal/nodes/tcp-connections/local` 只接受 24h/7d；长期窗口返回 `400`，
   且必须同时返回旧形状字段，供旧版 admin 路由解析。
-- 长期仓库查询使用仓库历史预算，不复用 3 秒 peer 读超时。
+- 长期仓库查询使用仓库历史预算，不复用普通 peer 读的首字节预算。
+- 24h/7d 的 peer 读只为 admission 与首字节消耗该预算；签名响应头验证后由独立 60 秒 body
+  lease 接管。1 MiB 级 `tcp-connections` 响应在公网回落上需要 4–7 秒，不得因 body 读取被
+  同一 deadline 截断而返回 `error decoding response body`。
 - 查询参数：`window=24h|7d|30d|90d`、`resolution=auto|1m|5m|daily`、可重复 `class`、
   可重复 `endpoint_id`、`subjects_limit`（默认 20，最大 100）。
 - `auto` 映射：24h → 1m、7d → 5m、30d/90d → daily；显式分辨率不得细于保留层。

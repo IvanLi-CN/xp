@@ -28,7 +28,11 @@ pub(super) use preflight::{admin_internal_mesh_preflight, run_mesh_enable_prefli
 pub(super) use probes::{
     admin_run_mesh_probes, spawn_mesh_probe_worker, spawn_mesh_public_probe_worker,
 };
-pub(super) use stream_request::{send_mesh_internal_request_raw, send_mesh_internal_stream_read};
+pub(crate) use stream_request::{PEER_READ_BODY_LEASE, PEER_READ_FIRST_BYTE_BUDGET};
+pub(super) use stream_request::{
+    send_mesh_internal_request_raw, send_mesh_internal_request_raw_with_body_lease,
+    send_mesh_internal_stream_read,
+};
 #[derive(Debug, Clone, Serialize)]
 struct AdminMeshStatusResponse {
     generated_at: String,
@@ -1303,7 +1307,10 @@ pub(super) async fn send_mesh_internal_read(
     path_and_query: String,
     budget: Duration,
 ) -> Result<reqwest::Response, ApiError> {
-    send_mesh_internal_request(
+    // The caller's budget bounds admission and the first byte only. Without the lease the same
+    // deadline also capped body reception, which truncated healthy multi-megabyte admin payloads
+    // into `error decoding response body`.
+    send_mesh_internal_request_raw_with_body_lease(
         state,
         client,
         node,
@@ -1314,8 +1321,10 @@ pub(super) async fn send_mesh_internal_read(
         budget,
         true,
         crate::id::new_ulid_string(),
+        Some(PEER_READ_BODY_LEASE),
     )
-    .await
+    .await?
+    .map_err(|error| ApiError::gateway_timeout(error.to_string()))
 }
 
 pub(super) async fn send_mesh_internal_resource_read(

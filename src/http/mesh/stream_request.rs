@@ -2,6 +2,20 @@ use super::*;
 
 const RUNTIME_EVENTS_STREAM_LEASE: Duration = Duration::from_secs(15 * 60);
 
+/// Admission and first-byte budget for ordinary peer reads.
+///
+/// This used to be three seconds and also bounded body reception. A signed public fallback
+/// transfer of a one megabyte admin payload needs four to seven seconds, so the deadline expired
+/// mid-body and `response.json()` reported `error decoding response body` on healthy peers.
+pub(crate) const PEER_READ_FIRST_BYTE_BUDGET: Duration = Duration::from_secs(10);
+
+/// Response-body lease for ordinary peer reads, counted from the first byte.
+///
+/// Far below the fifteen-minute runtime-events lease: a bounded admin payload must not pin the
+/// Mesh gate read guard for the length of a stream, yet sixty seconds still covers a one megabyte
+/// transfer over a slow public fallback with a wide margin.
+pub(crate) const PEER_READ_BODY_LEASE: Duration = Duration::from_secs(60);
+
 pub(crate) async fn send_mesh_internal_stream_read(
     state: &AppState,
     client: &MeshAwareHttpClient,
@@ -56,7 +70,7 @@ pub(crate) async fn send_mesh_internal_request_raw(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_mesh_internal_request_raw_with_body_lease(
+pub(crate) async fn send_mesh_internal_request_raw_with_body_lease(
     state: &AppState,
     client: &MeshAwareHttpClient,
     node: &Node,
