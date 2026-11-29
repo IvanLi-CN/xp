@@ -92,17 +92,45 @@ pub async fn publish_snapshot(
     Ok(())
 }
 
+const MANAGED_TLS_FALLBACK_REASON_LIMIT: usize = 512;
+
+/// Startup-level availability of the local VLESS HTTPS canary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedTlsFallback {
+    Ready(std::net::SocketAddr),
+    Unavailable(String),
+}
+
+fn bounded_reason(reason: &str) -> String {
+    if reason.len() <= MANAGED_TLS_FALLBACK_REASON_LIMIT {
+        return reason.to_string();
+    }
+    let mut end = MANAGED_TLS_FALLBACK_REASON_LIMIT;
+    while end > 0 && !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_string()
+}
+
 pub fn build_snapshot(
     local_node_id: &str,
     endpoints: &[crate::domain::Endpoint],
     users: &BTreeMap<String, crate::domain::User>,
     memberships: &[crate::state::NodeUserEndpointMembership],
     cluster_ca_key_pem: &str,
-    canary_bind: Option<std::net::SocketAddr>,
+    canary: Option<&ManagedTlsFallback>,
 ) -> anyhow::Result<ProxySnapshot> {
     let mut listeners = Vec::new();
     let mut endpoint_ids = BTreeMap::new();
     let mut managed_tls_fallback_ready = true;
+    let canary_bind = match canary {
+        Some(ManagedTlsFallback::Ready(bind)) => Some(*bind),
+        _ => None,
+    };
+    let canary_reason = match canary {
+        Some(ManagedTlsFallback::Unavailable(reason)) => Some(bounded_reason(reason)),
+        _ => None,
+    };
     // One gate for the process-level native switch: publish and read must agree on it.
     let native_runtime_enabled = crate::ingress_runtime::native_enabled();
     for endpoint in endpoints
@@ -204,6 +232,11 @@ pub fn build_snapshot(
         users: snapshot_users,
         memberships: snapshot_memberships,
         managed_tls_fallback_ready: Some(managed_tls_fallback_ready),
+        managed_tls_fallback_reason: if managed_tls_fallback_ready {
+            None
+        } else {
+            canary_reason
+        },
     };
     snapshot
         .validate_reality_tls_targets()
@@ -259,7 +292,7 @@ pub async fn publish_reconciled_snapshot(
     users: &BTreeMap<String, crate::domain::User>,
     memberships: &[crate::state::NodeUserEndpointMembership],
     cluster_ca_key_pem: &str,
-    canary_bind: Option<std::net::SocketAddr>,
+    canary: Option<&ManagedTlsFallback>,
 ) {
     if !runtime_state_allows_proxy() {
         return;
@@ -273,7 +306,7 @@ pub async fn publish_reconciled_snapshot(
         users,
         memberships,
         cluster_ca_key_pem,
-        canary_bind,
+        canary,
     ) {
         Ok(mut snapshot) => {
             match next_persistent_generation() {
@@ -470,6 +503,7 @@ mod tests {
                     traffic_stats_v1: false,
                     membership_stats: Vec::new(),
                     managed_tls_fallback_ready: None,
+                    managed_tls_fallback_reason: None,
                 };
                 stream
                     .write_all(&encode_frame(&response).unwrap())
@@ -539,6 +573,7 @@ mod tests {
         );
         assert!(snapshot.listeners[0].fallbacks.is_empty());
         assert_eq!(snapshot.managed_tls_fallback_ready, Some(true));
+        assert_eq!(snapshot.managed_tls_fallback_reason, None);
         assert_eq!(
             managed_snapshot(None, true)
                 .unwrap()
@@ -564,6 +599,47 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_canary_reports_a_bounded_reason() {
+        let snapshot = managed_snapshot_with_canary(
+            Some(&ManagedTlsFallback::Unavailable(
+                "cloudflare token missing".into(),
+            )),
+            true,
+        )
+        .unwrap();
+        assert_eq!(snapshot.managed_tls_fallback_ready, Some(false));
+        assert_eq!(
+            snapshot.managed_tls_fallback_reason.as_deref(),
+            Some("cloudflare token missing")
+        );
+
+        let snapshot = managed_snapshot_with_canary(
+            Some(&ManagedTlsFallback::Unavailable("x".repeat(600))),
+            true,
+        )
+        .unwrap();
+        assert_eq!(snapshot.managed_tls_fallback_reason.unwrap().len(), 512);
+    }
+
+    #[test]
+    fn canary_outcome_maps_to_capability() {
+        let bind = "127.0.0.1:39043".parse().unwrap();
+        let handle = std::thread::spawn(|| {});
+        assert_eq!(
+            managed_tls_fallback(Ok(Some(handle)), bind).0,
+            ManagedTlsFallback::Ready(bind)
+        );
+        assert!(matches!(
+            managed_tls_fallback(Ok(None), bind).0,
+            ManagedTlsFallback::Unavailable(reason) if reason.contains("access host")
+        ));
+        assert!(matches!(
+            managed_tls_fallback(Err(anyhow::anyhow!("acme down")), bind).0,
+            ManagedTlsFallback::Unavailable(reason) if reason.contains("acme down")
+        ));
+    }
+
+    #[test]
     fn managed_tls_target_mismatch_rejects_the_snapshot() {
         let error = managed_snapshot(Some(false), true).unwrap_err();
         assert!(
@@ -580,6 +656,22 @@ mod tests {
 
     fn managed_snapshot(
         canary_matches_dest: Option<bool>,
+        managed_default: bool,
+    ) -> anyhow::Result<ProxySnapshot> {
+        let reality = xp_test_fixtures::endpoint_reality();
+        let canary = canary_matches_dest.map(|matches_dest| {
+            let mut address: std::net::SocketAddr =
+                reality["dest"].as_str().unwrap().parse().unwrap();
+            if !matches_dest {
+                address.set_port(address.port() ^ 1);
+            }
+            ManagedTlsFallback::Ready(address)
+        });
+        managed_snapshot_with_canary(canary.as_ref(), managed_default)
+    }
+
+    fn managed_snapshot_with_canary(
+        canary: Option<&ManagedTlsFallback>,
         managed_default: bool,
     ) -> anyhow::Result<ProxySnapshot> {
         let reality = xp_test_fixtures::endpoint_reality();
@@ -605,14 +697,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             "cluster-key",
-            canary_matches_dest.map(|matches_dest| {
-                let mut address: std::net::SocketAddr =
-                    reality["dest"].as_str().unwrap().parse().unwrap();
-                if !matches_dest {
-                    address.set_port(address.port() ^ 1);
-                }
-                address
-            }),
+            canary,
         )
     }
 
@@ -722,6 +807,7 @@ mod tests {
                     traffic_stats_v1: false,
                     membership_stats: Vec::new(),
                     managed_tls_fallback_ready: None,
+                    managed_tls_fallback_reason: None,
                 },
             )
             .await;
@@ -784,6 +870,7 @@ mod tests {
                     traffic_stats_v1: true,
                     membership_stats: Vec::new(),
                     managed_tls_fallback_ready: None,
+                    managed_tls_fallback_reason: None,
                 },
             )
             .await;
@@ -802,6 +889,7 @@ mod tests {
                     traffic_stats_v1: false,
                     membership_stats: stats,
                     managed_tls_fallback_ready: None,
+                    managed_tls_fallback_reason: None,
                 },
             )
             .await;
@@ -830,4 +918,38 @@ mod tests {
             .await
             .unwrap();
     }
+}
+
+/// Maps the startup canary outcome to the managed TLS fallback capability.
+pub fn managed_tls_fallback(
+    result: anyhow::Result<Option<std::thread::JoinHandle<()>>>,
+    bind: std::net::SocketAddr,
+) -> (
+    crate::native_proxy_supervisor::ManagedTlsFallback,
+    Option<std::thread::JoinHandle<()>>,
+) {
+    match result {
+        Ok(Some(handle)) => (
+            crate::native_proxy_supervisor::ManagedTlsFallback::Ready(bind),
+            Some(handle),
+        ),
+        Ok(None) => (
+            crate::native_proxy_supervisor::ManagedTlsFallback::Unavailable(
+                "vless https canary disabled: access host is not configured".into(),
+            ),
+            None,
+        ),
+        Err(err) => (
+            crate::native_proxy_supervisor::ManagedTlsFallback::Unavailable(format!(
+                "vless https canary preparation failed: {err}"
+            )),
+            None,
+        ),
+    }
+}
+
+pub fn disabled_managed_tls_fallback() -> crate::native_proxy_supervisor::ManagedTlsFallback {
+    crate::native_proxy_supervisor::ManagedTlsFallback::Unavailable(
+        "vless https canary disabled for the current managed-default intent".into(),
+    )
 }

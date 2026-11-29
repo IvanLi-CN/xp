@@ -2,7 +2,8 @@ use crate::ops::cli::ExitError;
 use crate::ops::paths::Paths;
 use crate::ops::runtime_activation::{
     start_xp_proxy_service, start_xp_service, start_xray_service, stop_xp_proxy_service,
-    stop_xp_service, stop_xray_service, wait_for_xp_proxy_snapshot, xp_proxy_service_installed,
+    stop_xp_service, stop_xray_service, wait_for_xp_proxy_snapshot,
+    warn_if_managed_tls_fallback_degraded, xp_proxy_service_installed,
 };
 use crate::ops::util::write_string_if_changed;
 use serde::{Deserialize, Serialize};
@@ -416,8 +417,11 @@ fn switch_runtime(paths: &Paths, target: RuntimeTarget) -> Result<(), ExitError>
     if target == RuntimeTarget::XpProxy && !wait_for_xp_proxy_snapshot(paths) {
         return Err(ExitError::new(
             7,
-            "service_error: xp-proxy snapshot or managed HTTPS fallback not ready after switch",
+            "service_error: xp-proxy active snapshot not ready after switch",
         ));
+    }
+    if target == RuntimeTarget::XpProxy {
+        warn_if_managed_tls_fallback_degraded(paths);
     }
     Ok(())
 }

@@ -197,11 +197,17 @@ XP 必须在同一 control v2 连接的 `Status` 响应中确认 `reality_tls_fa
 才发送含该目标的 `Prepare` 请求。旧 snapshot 仍可读取。
 若托管回落目标无效或与本机 canary 不符，XP 记录冲突并拒绝发布新快照。旧代次继续生效。
 
-XP 在快照中写入 `managed_tls_fallback_ready`，状态响应只报告已激活代次的值。
+XP 在快照中写入 `managed_tls_fallback_ready` 与 `managed_tls_fallback_reason`，状态响应只
+报告已激活代次的值。
 
 没有托管端点时回落视为就绪。任一托管 XHTTP 端点缺少有效目标时，回落未就绪。
+回落未就绪时，`managed_tls_fallback_reason`（≤512 字节）说明 access host
+未配置、canary 证书不可用或 canary 启动失败等具体原因；该字段只用于诊断，旧 proxy 可省略。
 
-切换或升级须确认快照已激活且回落已就绪。回滚仅允许旧版本省略字段，明确未就绪仍失败。
+`managed_tls_fallback_ready` 是节点能力上报，不是激活 readiness。激活 readiness 只由
+active generation（listener 已绑定并激活）决定；deploy、runtime switch、upgrade 与
+rollback 使用同一谓词。回落未就绪不得单独使这些操作失败或触发回滚，但必须作为降级
+状态记录并上报。
 
 - **REQ-VLESS:** 入站和出站只承诺 TCP stream 与 `encryption: none` VLESS；用户认证失败、
   framing 错误或非法 destination 必须 fail closed。
@@ -228,8 +234,10 @@ XP 在快照中写入 `managed_tls_fallback_ready`，状态响应只报告已激
   backup、停止/drain、替换、ready、diagnostics、cleanup 和 rollback 合同。升级前不得留下
   旧 proxy 监听；升级后只有所有运行时 ready 且 XP 已重新确认 snapshot 才能报告成功。
 - **REQ-UPGRADE-ROLLBACK:** rollback 必须恢复 XP、Xray、cloudflared 和 xp-proxy 的匹配版本及
-  service assets；旧 native runtime 或 snapshot 无法 ready 时保留 endpoint stopped，并遵守
-  既有 `rollback_failed`、事务 backup 和 `cleanup_incomplete` 保护。
+  service assets；旧 native runtime 或 snapshot 无法 ready 时保留 endpoint stopped/failed，
+  并遵守既有 `rollback_failed`、事务 backup 和 `cleanup_incomplete` 保护。恢复的 proxy 服务
+  ready 但 active generation 未建立时，进程保持运行并报告最后一次 Status，不得使节点停留为
+  全部服务 inactive。
 - **REQ-CONTAINER-BOUNDARY:** Docker/Compose 在没有等价的独立 service、snapshot persistence、
   owner handoff、upgrade/rollback 和 readiness evidence 前不得宣称 native capability；容器
   继续运行当前受支持的 Xray data plane。

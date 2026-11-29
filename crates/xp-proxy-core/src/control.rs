@@ -39,6 +39,8 @@ pub struct ProxySnapshot {
     pub memberships: Vec<MembershipRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_tls_fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +185,8 @@ pub struct ControlResponse {
     pub membership_stats: Vec<MembershipTrafficStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_tls_fallback_reason: Option<String>,
 }
 
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
@@ -337,6 +341,15 @@ impl GenerationManager {
             .active
             .as_ref()
             .and_then(|snapshot| snapshot.managed_tls_fallback_ready)
+    }
+
+    pub fn active_managed_tls_fallback_reason(&self) -> Option<String> {
+        self.inner
+            .read()
+            .expect("generation lock poisoned")
+            .active
+            .as_ref()
+            .and_then(|snapshot| snapshot.managed_tls_fallback_reason.clone())
     }
 
     pub fn prepared_snapshot(&self) -> Option<ProxySnapshot> {
@@ -591,6 +604,7 @@ mod tests {
             listeners: vec![],
             users: vec![],
             managed_tls_fallback_ready: None,
+            managed_tls_fallback_reason: None,
         };
         assert!(snapshot.validate().is_err());
     }
@@ -683,12 +697,19 @@ mod tests {
 
         let mut replacement = snapshot(2);
         replacement.managed_tls_fallback_ready = Some(false);
+        replacement.managed_tls_fallback_reason = Some("canary unavailable".into());
         manager.prepare(replacement).unwrap();
         assert_eq!(manager.active_managed_tls_fallback_ready(), Some(true));
+        assert_eq!(manager.active_managed_tls_fallback_reason(), None);
         manager.activate().unwrap();
         assert_eq!(manager.active_managed_tls_fallback_ready(), Some(false));
+        assert_eq!(
+            manager.active_managed_tls_fallback_reason().as_deref(),
+            Some("canary unavailable")
+        );
         manager.rollback(2).unwrap();
         assert_eq!(manager.active_managed_tls_fallback_ready(), Some(true));
+        assert_eq!(manager.active_managed_tls_fallback_reason(), None);
     }
 
     fn snapshot(generation: u64) -> ProxySnapshot {
@@ -696,6 +717,7 @@ mod tests {
             protocol_version: CONTROL_PROTOCOL_VERSION,
             generation,
             managed_tls_fallback_ready: None,
+            managed_tls_fallback_reason: None,
             listeners: vec![ListenerSnapshot {
                 bind: "127.0.0.1:443".into(),
                 endpoint_id: String::new(),

@@ -47,6 +47,9 @@
 - Managed VLESS HTTPS canary certificates use Cloudflare DNS-01. Propagation checks query
   Cloudflare and Google over DoH; supported nodes require outbound HTTPS to those resolvers, but
   do not require direct authority access on UDP/TCP port 53.
+  A missing or unprepared canary is reported as a degraded managed TLS fallback
+  (`managed_tls_fallback_ready=false` plus a bounded reason) and must never gate deploy,
+  runtime switch, upgrade or rollback; those confirm the active native generation instead.
 - Managed-default VLESS/REALITY endpoints also provide the control-plane Mesh ingress: signed
   `health-v2` and `mesh-v2` traffic is routed by the canary only to fixed local XP loopback paths;
   public `/generate_204` and authority-based camouflage remain separate. All outbound Mesh users
@@ -432,6 +435,10 @@
   cloudflared, then start `xp` only after both runtime services are ready. A rollback follows the
   same order; if the prior runtime pair cannot be confirmed ready, it restores the XP binary but
   leaves XP stopped rather than starting it into an unknown runtime state.
+  Native readiness is the active generation, not the optional managed TLS fallback. An
+  unavailable fallback is only reported as degraded; if a restored snapshot never becomes
+  active, both services stay running and the upgrade reports `rollback_failed` with the last
+  control status instead of stopping the node.
 - A successful service restart requires the selected systemd or OpenRC manager to report the
   service ready after restart; OpenRC must report ready twice successively. Managed OpenRC runtime
   activation is `stop -> exact stopped twice -> start -> ready twice`; `stopping` and unknown

@@ -97,6 +97,9 @@ TLS 分片读取仅在完整 record 到齐后消费缓冲，取消不会丢失�
 - **Generation：** snapshot generation 已进入持久状态文件，并在 control protocol v2
   中按 active generation 单调检查；同一 prepared payload 可幂等重放，冲突 payload 或
   不同 generation 会被拒绝。
+- **Fallback 状态：** snapshot 记录 `managed_tls_fallback_ready`；未就绪时 Status 同时返回
+  有界的 `managed_tls_fallback_reason`。该值只描述本机 canary 可用性，不参与
+  deploy/switch/upgrade/rollback 的 activation 判定。
 - **状态机：** `GenerationManager` 已持久化最近成功 snapshot，支持 prepare、activate、
   drain、stop、rollback 和结构化状态；重启只恢复诊断 snapshot，不自动恢复对外 listener。
 - **Listener：** `xp-proxy` 在 activate、stop 和 rollback 前等待旧 listener task 移除并
@@ -229,10 +232,11 @@ TLS 分片读取仅在完整 record 到齐后消费缓冲，取消不会丢失�
    再启动 XP，由 XP 重放 snapshot 并重新确认 owner/generation。
 5. 任一 runtime、snapshot、owner 或 readiness 失败，都按现有 rollback contract 恢复
    匹配二进制和 service asset。恢复的 proxy 不能 ready 时，endpoint 保持 stopped；
-   不能用新 Xray 抢占 native 端口。
+   不能用新 Xray 抢占 native 端口。恢复后服务已 ready 但 native snapshot 未 active 时，
+   保持 `xp` 与 `xp-proxy` 运行，并报告 `rollback_failed` 及最后一次 control Status。
 6. 只有服务 readiness、snapshot active、owner 一致和事务备份清理全部完成，
    才能报告升级成功。`rollback_failed` 与 `cleanup_incomplete: committed_upgrade`
-   语义保持不变。
+   语义保持不变。`managed_tls_fallback_ready=false` 只记录降级原因，不影响成功判定。
 
 ## 分阶段交付
 

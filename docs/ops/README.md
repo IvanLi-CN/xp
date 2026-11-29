@@ -376,7 +376,8 @@ Notes:
   activated by a deploy or an explicit `xp-ops runtime switch`.
 - With `--enable-services`, deploy enables the selected ingress runtime and `xp` at boot,
   disables the other ingress runtime, starts the selected runtime, starts `xp`, and waits
-  for the xp-proxy snapshot/managed HTTPS fallback readiness before reporting success.
+  for an active `xp-proxy` generation before reporting success. Managed HTTPS fallback
+  availability is reported as a degraded capability, not treated as activation readiness.
   The runtime state is `switching` during that window and only becomes `active` after
   readiness. A failed activation stops `xp` and both ingress runtimes, disables both
   ingress boot entries, records a failed runtime state and exits non-zero; deploy never
@@ -420,6 +421,12 @@ Contract:
   only rewrites that ingress to the loopback canary semantics after the canary itself is ready. If
   canary preparation fails, the old ingress stays untouched while
   `vless_https_canary_status.last_error` explains the blocker.
+- When the canary is unavailable on a managed-default node, the native snapshot reports
+  `managed_tls_fallback_ready=false` with a bounded `managed_tls_fallback_reason`. This degrades
+  the managed HTTPS fallback and the control-plane Mesh ingress, but deploy, runtime switch,
+  upgrade and rollback all gate on the active generation, so the node remains upgradeable and
+  recoverable. Provide the token file through `XP_VLESS_CANARY_CLOUDFLARE_TOKEN_FILE`, or restore
+  a valid cached certificate, to clear the degraded state on the next XP start.
 - This does not move the admin UI / cluster API onto the VLESS port.
 - Mihomo relay groups prefer `https://<access_host[:managed_vless_port]>/generate_204`, then fall back to `api_base_url + /api/health`, then `https://www.gstatic.com/generate_204`.
 - Legacy `XP_RELAY_PROBE_*` variables are removed; startup/sync now fails fast if they are still present.
@@ -1530,6 +1537,9 @@ Current rollout semantics:
   reported as a completed upgrade.
 - During static config rewrite, `xp-ops upgrade` preserves the authoritative `XP_XRAY_API_ADDR` binding for the `api` inbound and removes the retired legacy control-plane proxy inbound when present.
 - If runtime installation, configuration reconciliation, or either service restart fails, `xp-ops upgrade` restores the previous runtime pair and `xp`; Xray config and a self-upgraded `xp-ops` are also restored when applicable. XP starts again only after the restored runtime pair is confirmed ready. If that confirmation fails, XP remains stopped and the upgrade reports `rollback_failed` for explicit operator recovery.
+  Snapshot activation is a separate condition: when the restored runtime pair is ready but the
+  native snapshot never becomes active, both services stay running and the upgrade reports
+  `rollback_failed` with the last observed control status.
 
 Useful flags:
 

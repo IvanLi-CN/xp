@@ -2,7 +2,9 @@ use crate::ops::cli::ExitError;
 use crate::ops::paths::Paths;
 use crate::ops::platform::InitSystem;
 use crate::ops::runtime::RuntimeTarget;
-use crate::ops::runtime_activation::wait_for_xp_proxy_snapshot;
+use crate::ops::runtime_activation::{
+    wait_for_xp_proxy_snapshot, warn_if_managed_tls_fallback_degraded,
+};
 use crate::ops::runtime_boot::{
     BootStep, boot_enablement_steps, ingress_service_name, other_ingress_installed, run_boot_step,
 };
@@ -111,10 +113,13 @@ pub(super) async fn enable_and_start_services(
     if target == RuntimeTarget::XpProxy && !wait_for_xp_proxy_snapshot(paths) {
         return Err(ExitError::new(
             6,
-            "service_failed: xp-proxy snapshot or managed HTTPS fallback not ready",
+            "service_failed: xp-proxy active snapshot not ready",
         ));
     }
 
+    if target == RuntimeTarget::XpProxy {
+        warn_if_managed_tls_fallback_degraded(paths);
+    }
     Ok(())
 }
 

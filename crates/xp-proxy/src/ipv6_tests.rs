@@ -219,6 +219,7 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
             protocol_version: CONTROL_PROTOCOL_VERSION,
             generation: 1,
             managed_tls_fallback_ready: None,
+            managed_tls_fallback_reason: None,
             memberships: Vec::new(),
             users: vec![UserSnapshot {
                 uuid: uuid::Uuid::new_v4().to_string(),
