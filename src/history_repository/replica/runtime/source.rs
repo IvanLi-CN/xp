@@ -226,6 +226,41 @@ impl RepositoryReplicaRuntime {
             &["local".to_owned()],
         )
     }
+    /// Adopt the epoch a receiver named when it rejected this source's chain.
+    ///
+    /// `ForkDetected { next_epoch }` is an instruction, not just an error: the receiver already
+    /// quarantined the stream and will accept records from `next_epoch` at sequence 0. Ignoring
+    /// it makes every retry re-send the rejected chain, so the source delivery journal fills and
+    /// never drains. Returns `true` when the epoch actually moved.
+    pub(crate) fn adopt_rejected_source_epoch(
+        &mut self,
+        next_epoch: u64,
+    ) -> Result<bool, RepositoryRuntimeError> {
+        if next_epoch == 0 || next_epoch <= self.snapshot.local_source.epoch {
+            return Ok(false);
+        }
+        let previous_snapshot = self.snapshot.clone();
+        self.snapshot.local_source.epoch = next_epoch;
+        // A new epoch starts a fresh sequence chain, so every stream restarts at 0 and the
+        // superseded pending window is no longer deliverable under the old chain.
+        for stream in self.snapshot.local_source.streams.values_mut() {
+            stream.next_sequence = 0;
+            stream.pending.clear();
+            stream.backpressured_records = 0;
+        }
+        let bytes = serde_json::to_vec(&self.snapshot_for_persistence())
+            .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+        if bytes.len() > MAX_RUNTIME_STATE_BYTES {
+            self.snapshot = previous_snapshot;
+            return Err(RepositoryRuntimeError::StateLimitExceeded);
+        }
+        if let Err(error) = self.storage.write(REPOSITORY_REPLICA_KEY, &bytes) {
+            self.snapshot = previous_snapshot;
+            return Err(RepositoryRuntimeError::Storage(error.to_string()));
+        }
+        Ok(true)
+    }
+
     pub(crate) fn queue_local_source_segments_for_repositories(
         &mut self,
         cluster_id: &str,

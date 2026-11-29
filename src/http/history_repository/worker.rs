@@ -548,6 +548,32 @@ async fn publish_local_history_segment(
                         );
                     }
                 }
+                // A rejected fork names the epoch the receiver will accept next. Without
+                // consuming it the source retries the same rejected segments forever, the
+                // source delivery journal never drains, and every downstream consumer that
+                // feeds off that journal (resource history, uptime, TCP) stalls behind a full
+                // queue. Adopt the named epoch and drop the superseded tail so capture can
+                // resume on the chain the receiver actually holds.
+                if let Some(RepositoryRuntimeError::Protocol(
+                    crate::history_sync::ProtocolError::ForkDetected { next_epoch },
+                )) = error.downcast_ref::<RepositoryRuntimeError>()
+                {
+                    let mut runtime = state.repository_replica.lock().await;
+                    match repository_blocking(|| runtime.adopt_rejected_source_epoch(*next_epoch)) {
+                        Ok(true) => tracing::warn!(
+                            repository = selected_repository_id,
+                            next_epoch,
+                            "history source adopted the epoch named by a fork rejection"
+                        ),
+                        Ok(false) => {}
+                        Err(error) => tracing::warn!(
+                            repository = selected_repository_id,
+                            next_epoch,
+                            error = %error,
+                            "history source could not adopt the epoch named by a fork rejection"
+                        ),
+                    }
+                }
                 tracing::warn!(
                     repository = selected_repository_id,
                     error = %error,

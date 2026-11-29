@@ -698,6 +698,9 @@ impl ResourceMonitorHandle {
             (snapshot, rollup, alert_actions)
         };
         if let Some(rollup) = rollup {
+            // The local rollup table is what the panel reads; the journal is only a ship queue.
+            // A saturated journal must not mark capture suspended, because doing so left every
+            // chart permanently empty even though local history kept accumulating.
             let save_result = self.store.lock().map_err(|_| ()).and_then(|mut store| {
                 store
                     .is_persistent()
@@ -705,6 +708,8 @@ impl ResourceMonitorHandle {
                     .ok_or(())
                     .and_then(|()| store.save_rollup(&rollup).map_err(|_| ()))
             });
+            // A journal that is still full after shedding means the local store itself is
+            // unhealthy, so let that keep the suspended marker.
             if save_result.is_err() {
                 let mut state = self.inner.write().await;
                 let was_suspended = state

@@ -129,25 +129,7 @@ impl ResourceStore {
              VALUES (?1, ?2, 0)",
             params![rollup.bucket_start_unix_seconds, history_payload],
         )?;
-        let pending = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0)\n\
-             FROM resource_history_pending WHERE enqueued = 0",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        let pending_gaps = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0)\n\
-             FROM resource_history_gap_pending WHERE enqueued = 0",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        if pending.0.saturating_add(pending_gaps.0) > MAX_RESOURCE_JOURNAL_ITEMS as i64
-            || pending.1.saturating_add(pending_gaps.1) > MAX_RESOURCE_JOURNAL_BYTES as i64
-        {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "resource_history_journal_full".to_string(),
-            ));
-        }
+        shed_excess_journal(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -337,25 +319,7 @@ impl ResourceStore {
             "INSERT INTO resource_history_gap_pending (payload, enqueued) VALUES (?1, 0)",
             params![&payload],
         )?;
-        let pending = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0)
-             FROM resource_history_pending WHERE enqueued = 0",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        let pending_gaps = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0)
-             FROM resource_history_gap_pending WHERE enqueued = 0",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        if pending.0.saturating_add(pending_gaps.0) > MAX_RESOURCE_JOURNAL_ITEMS as i64
-            || pending.1.saturating_add(pending_gaps.1) > MAX_RESOURCE_JOURNAL_BYTES as i64
-        {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "resource_history_journal_full".to_string(),
-            ));
-        }
+        shed_excess_journal(&tx)?;
         tx.execute(
             "DELETE FROM resource_gaps WHERE id NOT IN (\n\
              SELECT id FROM resource_gaps ORDER BY id DESC LIMIT ?1\n\
@@ -595,4 +559,130 @@ mod tests {
         assert_eq!(points[0].value, Some(15.0));
         assert_eq!(points[1].value, Some(40.0));
     }
+    /// A saturated journal must keep capturing instead of refusing the newest minute.
+    ///
+    /// Refusing the write used to mark capture suspended, and a suspended capture never recovers
+    /// on its own: every panel chart stayed empty until an operator intervened, even though the
+    /// local store was healthy the whole time.
+    #[test]
+    fn saturated_journal_sheds_oldest_and_keeps_newest() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = ResourceStore::open(directory.path()).unwrap();
+        let make_rollup = |bucket: i64| ResourceRollup {
+            node_id: xp_test_fixtures::primary_node_id().to_owned(),
+            bucket_start_unix_seconds: bucket,
+            expected_samples: 4,
+            captured_samples: 4,
+            capability: Capability::Supported,
+            values: [(
+                "domain.cpu_busy_percent".to_string(),
+                RollupValue {
+                    min: Some(1.0),
+                    mean: Some(2.0),
+                    max: Some(3.0),
+                    last: Some(2.0),
+                    counter_delta: None,
+                    capability: Capability::Supported,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        // Fill the journal past its item budget. Every write must succeed: a full queue drops
+        // its oldest entry instead of rejecting the newest minute.
+        let total = MAX_RESOURCE_JOURNAL_ITEMS as i64 + 5;
+        for bucket in 0..total {
+            store
+                .save_rollup(&make_rollup(bucket * 60))
+                .expect("a full journal must not reject the write");
+        }
+        let pending_rows: i64 = store
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM resource_history_pending WHERE enqueued = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            pending_rows <= MAX_RESOURCE_JOURNAL_ITEMS as i64,
+            "the journal must stay within its item budget, got {pending_rows}"
+        );
+        let newest: i64 = store
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT MAX(bucket) FROM resource_history_pending WHERE enqueued = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            newest,
+            (total - 1) * 60,
+            "the newest bucket must survive shedding"
+        );
+        let oldest: i64 = store
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT MIN(bucket) FROM resource_history_pending WHERE enqueued = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(oldest > 0, "the oldest buckets must be the ones dropped");
+    }
+}
+
+/// Drop the oldest undelivered journal entries until the queue fits its budget.
+///
+/// A full journal must not stop local capture: the queue only exists to ship history to a
+/// repository, so the oldest undelivered entries are the least valuable. Dropping them keeps the
+/// newest history flowing and keeps the panel alive, where rejecting the write stopped capture
+/// entirely and left every chart permanently empty until an operator intervened.
+fn shed_excess_journal(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let (mut items, mut bytes): (i64, i64) = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM resource_history_pending WHERE enqueued = 0)
+                + (SELECT COUNT(*) FROM resource_history_gap_pending WHERE enqueued = 0),
+                (SELECT COALESCE(SUM(length(payload)), 0) FROM resource_history_pending
+                  WHERE enqueued = 0)
+                + (SELECT COALESCE(SUM(length(payload)), 0) FROM resource_history_gap_pending
+                  WHERE enqueued = 0)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    while items > MAX_RESOURCE_JOURNAL_ITEMS as i64 || bytes > MAX_RESOURCE_JOURNAL_BYTES as i64 {
+        let dropped = tx.execute(
+            "DELETE FROM resource_history_pending WHERE bucket = (
+                SELECT bucket FROM resource_history_pending
+                WHERE enqueued = 0 ORDER BY bucket ASC LIMIT 1
+            )",
+            [],
+        )?;
+        if dropped > 0 {
+            items = items.saturating_sub(1);
+            bytes = bytes.saturating_sub(RESOURCE_MINUTE_PAYLOAD_LIMIT as i64);
+            continue;
+        }
+        let dropped_gap = tx.execute(
+            "DELETE FROM resource_history_gap_pending WHERE id = (
+                SELECT id FROM resource_history_gap_pending
+                WHERE enqueued = 0 ORDER BY id ASC LIMIT 1
+            )",
+            [],
+        )?;
+        if dropped_gap == 0 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "resource_history_journal_full".to_string(),
+            ));
+        }
+        items = items.saturating_sub(1);
+        bytes = bytes.saturating_sub(RESOURCE_MINUTE_PAYLOAD_LIMIT as i64);
+    }
+    Ok(())
 }
