@@ -27,7 +27,7 @@ async fn quota_fixture_xray(
         let node_id = xp_test_fixtures::identifier_ulid_d().to_owned();
         store
             .upsert_node(Node {
-                node_id: node_id.clone(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_owned(),
                 node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
                 access_host: xp_test_fixtures::label_empty().to_owned(),
                 api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
