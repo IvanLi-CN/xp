@@ -581,25 +581,28 @@ async fn excluded_membership_reentry_after_gap_does_not_overcount() {
         "endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted"
             .to_string();
 
-    let counted = |up: u64, down: u64| {
+    let both = |up: u64, down: u64, ss_up: u64, ss_down: u64| {
         collected_sample(
-            vec![user_totals("membership-a", user, up, down)],
+            vec![
+                user_totals("membership-a", user, up, down),
+                user_totals("membership-b", user, ss_up, ss_down),
+            ],
             Vec::new(),
         )
     };
-    let excluded = || {
-        collected_sample(
-            vec![excluded_totals("membership-b", user)],
-            vec![warning.clone()],
-        )
-    };
     for (at, sample) in [
-        ("2026-05-20T00:00:00Z", counted(100, 200)),
-        ("2026-05-20T00:05:00Z", counted(160, 260)),
-        ("2026-05-20T00:10:00Z", excluded()),
-        // Rejoining the scope one bucket later must not diff against the pre-gap
-        // baseline: the missing bucket stays unknown instead of becoming a large delta.
-        ("2026-05-20T00:15:00Z", counted(280, 380)),
+        ("2026-05-20T00:00:00Z", both(100, 200, 50, 50)),
+        (
+            "2026-05-20T00:05:00Z",
+            collected_sample(
+                vec![
+                    user_totals("membership-a", user, 160, 260),
+                    excluded_totals("membership-b", user),
+                ],
+                vec![warning.clone()],
+            ),
+        ),
+        ("2026-05-20T00:10:00Z", both(220, 320, 150, 150)),
     ] {
         handle
             .record_traffic_sample_with_status(at.parse().unwrap(), node, sample, runtime())
@@ -610,14 +613,16 @@ async fn excluded_membership_reentry_after_gap_does_not_overcount() {
         .node_traffic_report(
             node,
             TrafficWindow::Hours24,
-            "2026-05-20T00:15:00Z".parse().unwrap(),
+            "2026-05-20T00:10:00Z".parse().unwrap(),
         )
         .await
         .unwrap();
+    // The excluded bucket is skipped, so the re-entry cannot diff against the old
+    // baseline and invent traffic moved while the membership was uncounted.
     let reentry = report
         .current
         .iter()
-        .find(|point| point.start_at == "2026-05-20T00:10:00Z")
+        .find(|point| point.start_at == "2026-05-20T00:05:00Z")
         .unwrap();
     assert_eq!(reentry.uplink_bytes, None);
     assert_eq!(reentry.downlink_bytes, None);
@@ -626,6 +631,6 @@ async fn excluded_membership_reentry_after_gap_does_not_overcount() {
         report
             .warnings
             .iter()
-            .any(|warning| warning.contains("sampling gap"))
+            .any(|warning| warning.contains("membership-b") && warning.contains("gap"))
     );
 }
