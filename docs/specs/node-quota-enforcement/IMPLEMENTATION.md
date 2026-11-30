@@ -9,12 +9,14 @@
 - REQ-SOURCE: `src/traffic_source.rs` 的 `resolve` / `collect_with`；quota tick 每轮解析一次并复用。
 - REQ-DOMAIN: `serves_native_endpoint` 与 quota tick 共用；按源过滤 membership。
 - REQ-MISSING: 仅对有 counter 的 membership 调用 `apply_membership_usage_sample`，其余读取持久化用量。
-- REQ-CYCLE: 每轮基于持久化用量执行 pacing/rollover/unban，采样失败也继续。
+- REQ-CYCLE: 每轮基于持久化用量执行 pacing/rollover/unban，采样失败也继续；
+  cycle 切换把所有本地 membership 的 `used_bytes` 归零，旧周期用量不进入新 delta。
 - REQ-BAN-LOCAL: `src/quota.rs` 写入 `quota_banned`，变化时 `request_full`。
 - REQ-BAN-XRAY: Xray 源且存在 remove 操作时 `alter_inbound`；失败保留本地封禁。
-- REQ-BAN-NATIVE: `src/reconcile/effective.rs` 过滤 Proxy Snapshot 输入。
+- REQ-BAN-NATIVE: `src/reconcile/effective.rs` 过滤 Proxy Snapshot 输入，启动发布同样过滤。
 - REQ-ADMISSION-COMPAT: `crates/xp-proxy/src/traffic.rs` 的 `admit` 与 legacy 回退。
-- REQ-IP-USAGE: `src/inbound_ip_usage.rs` 的不可用水位；在线 IP 只走 Xray 路径。
+- REQ-IP-USAGE: `src/inbound_ip_usage.rs` 的不可用水位；在线 IP 只走 Xray 路径，native
+  节点即使没有 served membership 也写 `online_stats_unavailable`。
 - REQ-VISIBILITY: 复用 Traffic analytics 的 `Sampling State`，无新增 API/UI。
 - REQ-COMPAT: 旧 proxy `unsupported` 降级；旧 XP snapshot uuid-only 授权。
 
@@ -24,9 +26,14 @@
 - 关键用例：`native_runtime_samples_usage_and_bans_from_the_control_socket`、
   `unavailable_native_source_does_not_advance_usage_or_ip_minute`、
   `cycle_rollover_unbans_without_a_readable_counter_source`、
-  `effective_memberships_drop_quota_banned_pairs_only`、
+  `cycle_rollover_does_not_charge_previous_cycle_usage_of_an_unserved_membership`、
+  `a_user_with_two_served_memberships_is_charged_once_per_tick`、
+  `reconcile::effective::tests::drops_quota_banned_pairs_only`、
+  `store_filter_drops_quota_banned_pair`、
   `admission_requires_an_active_membership`、
   `legacy_snapshot_keeps_uuid_only_admission`、
+  `vless_listener_rejects_a_banned_membership_before_dialing`、
+  `native_node_without_a_served_membership_still_marks_online_stats_unavailable`、
   `unavailable_minute_keeps_the_last_sampled_watermark`。
 - `cargo fmt`、`cargo clippy -- -D warnings`。
 

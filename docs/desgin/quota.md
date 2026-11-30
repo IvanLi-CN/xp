@@ -76,7 +76,9 @@
   Proxy Snapshot 的 **Effective Membership** 中省略该成员下发。两者都不新增第二条
   desired-state 通道。
 - 新连接在下一次 reconcile 激活后立即被拒绝；既有会话允许自然结束。
-- 采样源不可用时仍执行周期滚动、日额度与自动解封，只是不推进用量增量。
+- 采样源不可用时仍执行周期滚动、日额度与自动解封，只是不推进用量增量。周期切换会把本节点
+  每个 **Membership** 的 `used_bytes` 归零；切换 tick 没有 fresh sample 的成员不会把上一周期
+  用量带进新周期的首个 `delta`。
 
 ## 6. 周期切换与自动解封
 
@@ -84,7 +86,9 @@
 
 1. 重置该节点的 pacing 状态与日额度。
 2. 若开启自动解封，清除该节点所有 membership 的 **Quota Ban**。
-3. 不依赖计数器可读性；采样恢复后的 replay 只影响日额度与消费，不延迟解封。
+3. 把所有本地 membership 的 `used_bytes` 归零并更新其 cycle 字段，保留 `last_uplink_total` /
+   `last_downlink_total` 作为下次采样的 baseline。
+4. 不依赖计数器可读性；采样恢复后的 replay 只影响日额度与消费，不延迟解封。
 
 ## 7. 与集群一致性的关系
 

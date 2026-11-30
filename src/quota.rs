@@ -315,7 +315,12 @@ async fn run_quota_tick_at_with_source(
         drop(store_guard);
     }
 
-    if collect_ip_minute && snapshots.iter().any(|snapshot| snapshot.served) {
+    // A native runtime has no online-IP source at all; record that state even when
+    // no membership is served. Xray only samples when it has a served membership.
+    if collect_ip_minute
+        && (selection.source == crate::traffic_source::TrafficSource::XpProxy
+            || snapshots.iter().any(|snapshot| snapshot.served))
+    {
         ip_usage::sample_online_ip_usage(
             store,
             geo_resolver,
@@ -648,6 +653,20 @@ async fn enforce_shared_node_quota_node(
 
             let cycle_changed = node_pacing.cycle_start_at != cycle_start_at
                 || node_pacing.cycle_end_at != cycle_end_at;
+
+            // A durable usage sample from an older cycle must not be charged to the
+            // new cycle's first delta. This also covers a node whose pacing entry was
+            // recreated after quota was temporarily disabled.
+            for key in local_membership_keys {
+                if let Some(u) = usage.memberships.get_mut(key)
+                    && (u.cycle_start_at != cycle_start_at || u.cycle_end_at != cycle_end_at)
+                {
+                    u.used_bytes = 0;
+                    u.cycle_start_at = cycle_start_at.clone();
+                    u.cycle_end_at = cycle_end_at.clone();
+                }
+            }
+
             if cycle_changed {
                 node_pacing.cycle_start_at = cycle_start_at.clone();
                 node_pacing.cycle_end_at = cycle_end_at.clone();

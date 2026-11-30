@@ -38,6 +38,8 @@ struct RecordingState {
     stats: BTreeMap<String, i64>,
     stats_calls: Vec<String>,
     online_stats_behavior: OnlineStatsBehavior,
+    /// Prefix of stat names that fail even when present in `stats`.
+    failing_stat_prefix: Option<String>,
 }
 
 #[derive(Debug)]
@@ -208,6 +210,11 @@ impl StatsService for RecordingStats {
         let req = request.into_inner();
         let mut state = self.state.lock().await;
         state.stats_calls.push(req.name.clone());
+        if let Some(prefix) = state.failing_stat_prefix.as_deref()
+            && req.name.starts_with(prefix)
+        {
+            return Err(tonic::Status::internal("injected stats error"));
+        }
         let value = state
             .stats
             .get(&req.name)
@@ -3885,3 +3892,4 @@ async fn invalid_stats_values_do_not_corrupt_usage() {
 }
 
 mod native;
+mod xray_partial;

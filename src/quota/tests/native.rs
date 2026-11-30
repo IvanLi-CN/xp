@@ -99,6 +99,7 @@ struct NativeQuotaFixture {
     tmp: tempfile::TempDir,
     config: Config,
     store: Arc<Mutex<JsonSnapshotStore>>,
+    node_id: String,
     membership: String,
     unserved_membership: String,
     user_id: String,
@@ -108,7 +109,7 @@ struct NativeQuotaFixture {
 async fn native_quota_fixture(limit_bytes: u64) -> NativeQuotaFixture {
     let tmp = tempfile::tempdir().unwrap();
     let (config, store) = test_store_init(tmp.path(), "127.0.0.1:1".parse().unwrap(), true);
-    let (user_id, endpoint_id, unserved_membership): (String, String, String) = {
+    let (node_id, user_id, endpoint_id, unserved_membership): (String, String, String, String) = {
         let mut store = store.lock().await;
         let node_id = xp_test_fixtures::identifier_ulid_d().to_owned();
         store
@@ -143,7 +144,7 @@ async fn native_quota_fixture(limit_bytes: u64) -> NativeQuotaFixture {
         // user's node quota and receive the same ban.
         let unserved = store
             .create_endpoint(
-                node_id,
+                node_id.clone(),
                 EndpointKind::Ss2022_2022Blake3Aes128Gcm,
                 8388,
                 serde_json::json!({}),
@@ -157,6 +158,7 @@ async fn native_quota_fixture(limit_bytes: u64) -> NativeQuotaFixture {
         .unwrap();
         store.save().unwrap();
         (
+            node_id,
             user.user_id.clone(),
             endpoint.endpoint_id,
             membership_key(&user.user_id, &unserved.endpoint_id),
@@ -167,6 +169,7 @@ async fn native_quota_fixture(limit_bytes: u64) -> NativeQuotaFixture {
         tmp,
         config,
         store,
+        node_id,
         membership,
         unserved_membership,
         user_id,
@@ -326,6 +329,45 @@ async fn unavailable_native_source_does_not_advance_usage_or_ip_minute() {
 }
 
 #[tokio::test]
+async fn native_node_without_a_served_membership_still_marks_online_stats_unavailable() {
+    let fixture = native_quota_fixture(1024 * 1024 * 1024).await;
+    let native_endpoint_id = {
+        let store = fixture.store.lock().await;
+        store
+            .state()
+            .endpoints
+            .values()
+            .find(|endpoint| {
+                endpoint.node_id == fixture.node_id
+                    && endpoint.kind == EndpointKind::VlessRealityVisionTcp
+            })
+            .map(|endpoint| endpoint.endpoint_id.clone())
+            .expect("native fixture has a VLESS endpoint")
+    };
+    {
+        let mut store = fixture.store.lock().await;
+        store.delete_endpoint(&native_endpoint_id).unwrap();
+    }
+    let geo = SharedGeoResolver::new(&fixture.config);
+    let reconcile = ReconcileHandle::noop();
+
+    run_quota_tick_at_with_source(
+        test_time("2026-02-10T00:00:00Z"),
+        &fixture.config,
+        &fixture.store,
+        &reconcile,
+        &geo,
+        &native_selection(&fixture, fixture.tmp.path().join("missing.sock")),
+    )
+    .await
+    .unwrap();
+
+    let store = fixture.store.lock().await;
+    assert!(store.inbound_ip_usage().online_stats_unavailable);
+    assert_eq!(store.latest_inbound_ip_usage_minute(), None);
+}
+
+#[tokio::test]
 async fn cycle_rollover_unbans_without_a_readable_counter_source() {
     let fixture = native_quota_fixture(1024 * 1024 * 1024).await;
     let stats = Arc::new(Mutex::new(vec![xp_proxy_core::MembershipTrafficStats {
@@ -372,6 +414,154 @@ async fn cycle_rollover_unbans_without_a_readable_counter_source() {
         assert!(!usage.quota_banned);
         assert_eq!(usage.quota_banned_at, None);
     }
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn cycle_rollover_does_not_charge_previous_cycle_usage_of_an_unserved_membership() {
+    let fixture = native_quota_fixture(1024 * 1024 * 1024).await;
+    let stats = Arc::new(Mutex::new(vec![xp_proxy_core::MembershipTrafficStats {
+        user_id: fixture.user_id.clone(),
+        endpoint_id: fixture.endpoint_id.clone(),
+        uplink_total: 0,
+        downlink_total: 0,
+    }]));
+    let (socket, shutdown) = start_native_control_socket(fixture.tmp.path(), stats).await;
+    let geo = SharedGeoResolver::new(&fixture.config);
+    let reconcile = ReconcileHandle::noop();
+
+    // The SS2022 membership is not served by the native plane, so its usage can
+    // only come from the previous cycle's durable state.
+    {
+        let mut store = fixture.store.lock().await;
+        store
+            .set_quota_banned(
+                &fixture.unserved_membership,
+                "2026-02-10T00:00:00Z".to_string(),
+            )
+            .unwrap();
+        store
+            .update_usage(|usage| {
+                usage
+                    .memberships
+                    .get_mut(&fixture.unserved_membership)
+                    .unwrap()
+                    .used_bytes = 512 * 1024 * 1024;
+            })
+            .unwrap();
+    }
+
+    run_quota_tick_at_with_source(
+        test_time("2026-02-10T00:00:00Z"),
+        &fixture.config,
+        &fixture.store,
+        &reconcile,
+        &geo,
+        &native_selection(&fixture, socket),
+    )
+    .await
+    .unwrap();
+    {
+        let store = fixture.store.lock().await;
+        assert!(
+            store
+                .get_membership_usage(&fixture.unserved_membership)
+                .unwrap()
+                .quota_banned
+        );
+    }
+
+    // New cycle: the unserved membership still has no counter, and its old
+    // usage must not be charged against the fresh bank.
+    run_quota_tick_at_with_source(
+        test_time("2026-03-01T00:00:00Z"),
+        &fixture.config,
+        &fixture.store,
+        &reconcile,
+        &geo,
+        &native_selection(&fixture, fixture.tmp.path().join("missing.sock")),
+    )
+    .await
+    .unwrap();
+    {
+        let store = fixture.store.lock().await;
+        let usage = store
+            .get_membership_usage(&fixture.unserved_membership)
+            .unwrap();
+        assert_eq!(usage.used_bytes, 0);
+        assert!(!usage.quota_banned);
+    }
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn a_user_with_two_served_memberships_is_charged_once_per_tick() {
+    let fixture = native_quota_fixture(1024 * 1024 * 1024).await;
+    let second_endpoint_id = {
+        let mut store = fixture.store.lock().await;
+        let endpoint = store
+            .create_endpoint(
+                fixture.node_id.clone(),
+                EndpointKind::VlessRealityVisionTcp,
+                8443,
+                serde_json::json!({"reality": xp_test_fixtures::endpoint_reality()}),
+            )
+            .unwrap();
+        DesiredStateCommand::EnsureMembership {
+            user_id: fixture.user_id.clone(),
+            endpoint_id: endpoint.endpoint_id.clone(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        store.save().unwrap();
+        endpoint.endpoint_id
+    };
+    let stats = Arc::new(Mutex::new(vec![
+        xp_proxy_core::MembershipTrafficStats {
+            user_id: fixture.user_id.clone(),
+            endpoint_id: fixture.endpoint_id.clone(),
+            uplink_total: 300,
+            downlink_total: 0,
+        },
+        xp_proxy_core::MembershipTrafficStats {
+            user_id: fixture.user_id.clone(),
+            endpoint_id: second_endpoint_id.clone(),
+            uplink_total: 200,
+            downlink_total: 0,
+        },
+    ]));
+    let (socket, shutdown) = start_native_control_socket(fixture.tmp.path(), stats).await;
+    let geo = SharedGeoResolver::new(&fixture.config);
+    let reconcile = ReconcileHandle::noop();
+
+    run_quota_tick_at_with_source(
+        test_time("2026-02-10T00:00:00Z"),
+        &fixture.config,
+        &fixture.store,
+        &reconcile,
+        &geo,
+        &native_selection(&fixture, socket),
+    )
+    .await
+    .unwrap();
+
+    let (pacing, first, second) = {
+        let store = fixture.store.lock().await;
+        (
+            store
+                .get_user_node_pacing(&fixture.user_id, &fixture.node_id)
+                .unwrap(),
+            store.get_membership_usage(&fixture.membership).unwrap(),
+            store
+                .get_membership_usage(&membership_key(&fixture.user_id, &second_endpoint_id))
+                .unwrap(),
+        )
+    };
+    assert_eq!(first.used_bytes, 300);
+    assert_eq!(second.used_bytes, 200);
+    assert_eq!(pacing.last_total_used_bytes, 500);
 
     let _ = shutdown.send(());
 }
