@@ -1800,8 +1800,12 @@ pub fn merge_traffic_reports(
                 downlink = None;
                 continue;
             };
-            if !point.complete {
-                complete = false;
+            // Bytes and completeness are orthogonal: a present value with
+            // complete=false is a Traffic Lower Bound and must still be summed.
+            // Only an absent value makes the merged bucket unknown.
+            let known = point.uplink_bytes.is_some() && point.downlink_bytes.is_some();
+            complete &= point.complete && known;
+            if !known {
                 uplink = None;
                 downlink = None;
                 continue;
@@ -2247,6 +2251,9 @@ fn date_key(at: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[path = "node_history_merge_tests.rs"]
+    mod merge_tests;
     use crate::node_runtime::{
         ComponentRuntimeStatus, NodeRuntimeEvent, NodeRuntimeSummary, RuntimeSummaryStatus,
     };
@@ -3437,112 +3444,6 @@ mod tests {
                 .current
                 .iter()
                 .any(|point| point.uplink_bytes.is_none())
-        );
-    }
-
-    #[test]
-    fn merged_reports_align_by_timestamp_and_preserve_missing_node_values() {
-        let first = report_with_current_points(
-            "2026-05-20T00:10:00Z",
-            vec![
-                traffic_point(
-                    "2026-05-20T00:00:00Z".to_string(),
-                    "2026-05-20T00:05:00Z".to_string(),
-                    Some(100),
-                    Some(1),
-                    true,
-                    false,
-                ),
-                traffic_point(
-                    "2026-05-20T00:05:00Z".to_string(),
-                    "2026-05-20T00:10:00Z".to_string(),
-                    Some(10),
-                    Some(1),
-                    true,
-                    false,
-                ),
-            ],
-        );
-        let second = report_with_current_points(
-            "2026-05-20T00:15:00Z",
-            vec![
-                traffic_point(
-                    "2026-05-20T00:05:00Z".to_string(),
-                    "2026-05-20T00:10:00Z".to_string(),
-                    Some(20),
-                    Some(2),
-                    true,
-                    false,
-                ),
-                traffic_point(
-                    "2026-05-20T00:10:00Z".to_string(),
-                    "2026-05-20T00:15:00Z".to_string(),
-                    Some(30),
-                    Some(3),
-                    true,
-                    false,
-                ),
-            ],
-        );
-
-        let merged = merge_traffic_reports(
-            &[first, second],
-            TrafficWindow::Hours24,
-            "2026-05-20T00:15:00Z".parse().unwrap(),
-        );
-        let at_five = merged
-            .current
-            .iter()
-            .find(|point| point.start_at == "2026-05-20T00:05:00Z")
-            .unwrap();
-        let at_ten = merged
-            .current
-            .iter()
-            .find(|point| point.start_at == "2026-05-20T00:10:00Z")
-            .unwrap();
-        assert_eq!(at_five.uplink_bytes, Some(30));
-        assert_eq!(at_ten.uplink_bytes, None);
-        assert!(merged.partial);
-    }
-
-    #[test]
-    fn merged_reports_do_not_sum_incompatible_quota_cycles() {
-        let mut first = report_with_current_points("2026-05-20T00:10:00Z", Vec::new());
-        first.summary.mode = "cycle".to_string();
-        first.summary.cycle_start_at =
-            Some(xp_test_fixtures::timestamp_at20260501_t000000_z().to_owned());
-        first.summary.cycle_end_at =
-            Some(xp_test_fixtures::timestamp_at20260601_t000000_z().to_owned());
-        first.summary.uplink_bytes = xp_test_fixtures::number_value100();
-        first.summary.downlink_bytes = xp_test_fixtures::number_value200();
-        first.summary.total_bytes = xp_test_fixtures::number_value300();
-
-        let mut second = report_with_current_points("2026-05-20T00:10:00Z", Vec::new());
-        second.summary.mode = "cycle".to_string();
-        second.summary.cycle_start_at =
-            Some(xp_test_fixtures::timestamp_at20260515_t000000_z().to_owned());
-        second.summary.cycle_end_at =
-            Some(xp_test_fixtures::timestamp_at20260615_t000000_z().to_owned());
-        second.summary.uplink_bytes = xp_test_fixtures::number_value40();
-        second.summary.downlink_bytes = xp_test_fixtures::number_value50();
-        second.summary.total_bytes = xp_test_fixtures::number_value900();
-
-        let merged = merge_traffic_reports(
-            &[first, second],
-            TrafficWindow::Hours24,
-            "2026-05-20T00:10:00Z".parse().unwrap(),
-        );
-
-        assert_eq!(merged.summary.uplink_bytes, 0);
-        assert_eq!(merged.summary.downlink_bytes, 0);
-        assert_eq!(merged.summary.total_bytes, 0);
-        assert!(!merged.summary.complete);
-        assert!(merged.summary.cycle_start_at.is_none());
-        assert!(
-            merged
-                .warnings
-                .iter()
-                .any(|warning| warning == "traffic summaries span different quota cycles")
         );
     }
 

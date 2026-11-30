@@ -54,34 +54,36 @@ pub(crate) async fn collect_local_traffic_sample(
 
     match traffic_source::collect(config, &memberships).await {
         Ok(collected) => {
-            let complete = collected.is_complete();
-            TrafficSample::collected(
-                collected.sampling.clone(),
-                cycles(NodeTrafficSample {
-                    totals: collected
-                        .totals
-                        .into_iter()
-                        .map(|totals| NodeTrafficTotals {
-                            membership_key: totals.membership_key,
-                            user_id: totals.user_id,
-                            is_probe: totals.is_probe,
-                            uplink_total: totals.uplink_total,
-                            downlink_total: totals.downlink_total,
-                            scope_excluded: totals.scope_excluded,
-                        })
-                        .collect(),
-                    unavailable_users: collected.unavailable_users,
-                    complete,
-                    warnings: collected.warnings,
-                    cycle: None,
-                    user_cycles: BTreeMap::new(),
-                }),
-            )
+            let sampling = collected.sampling.clone();
+            TrafficSample::collected(sampling, cycles(node_sample_from(collected)))
         }
         Err(sampling) => TrafficSample::degraded(sampling),
     }
 }
 
+/// Shapes a collected sample for the rollup without dropping scope provenance.
+fn node_sample_from(collected: traffic_source::TrafficSample) -> NodeTrafficSample {
+    let complete = collected.is_complete();
+    NodeTrafficSample {
+        totals: collected
+            .totals
+            .into_iter()
+            .map(|totals| NodeTrafficTotals {
+                membership_key: totals.membership_key,
+                user_id: totals.user_id,
+                is_probe: totals.is_probe,
+                uplink_total: totals.uplink_total,
+                downlink_total: totals.downlink_total,
+                scope_excluded: totals.scope_excluded,
+            })
+            .collect(),
+        unavailable_users: collected.unavailable_users,
+        complete,
+        warnings: collected.warnings,
+        cycle: None,
+        user_cycles: BTreeMap::new(),
+    }
+}
 /// Picks the most degraded Sampling State so a fleet-wide view never hides a node
 /// that cannot report traffic.
 pub(crate) fn worst_sampling<'a>(
@@ -96,4 +98,45 @@ pub(crate) fn worst_sampling<'a>(
     statuses
         .max_by_key(|status| severity(status.state))
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::traffic_source::{MembershipTotals, TrafficSampling, TrafficSource};
+
+    fn totals(key: &str, user_id: &str, scope_excluded: bool) -> MembershipTotals {
+        MembershipTotals {
+            membership_key: key.to_string(),
+            user_id: Some(user_id.to_string()),
+            is_probe: false,
+            uplink_total: 0,
+            downlink_total: 0,
+            scope_excluded,
+        }
+    }
+
+    #[test]
+    fn shaping_keeps_scope_exclusion_and_sample_completeness() {
+        let sample = traffic_source::TrafficSample {
+            sampling: TrafficSampling::active(TrafficSource::XpProxy),
+            totals: vec![
+                totals("user-a::endpoint-vless", "user-a", false),
+                totals("user-a::endpoint-ss", "user-a", true),
+            ],
+            unavailable_users: BTreeSet::new(),
+            warnings: vec![
+                "endpoint endpoint-ss is outside the xp-proxy traffic scope".to_string(),
+            ],
+        };
+
+        let shaped = node_sample_from(sample);
+
+        assert!(!shaped.complete);
+        assert!(!shaped.totals[0].scope_excluded);
+        assert!(shaped.totals[1].scope_excluded);
+        assert_eq!(shaped.totals[1].membership_key, "user-a::endpoint-ss");
+    }
 }

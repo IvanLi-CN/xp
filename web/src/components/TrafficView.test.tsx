@@ -153,7 +153,13 @@ describe("empty states", () => {
 		const lowerBound: TrafficReport = {
 			...report,
 			partial: true,
-			summary: { ...report.summary, complete: false },
+			summary: {
+				...report.summary,
+				uplink_bytes: 1024 * 1024,
+				downlink_bytes: 1024 * 1024,
+				total_bytes: 2 * 1024 * 1024,
+				complete: false,
+			},
 			current: report.current.map((point) => ({ ...point, complete: false })),
 			reference: report.reference?.map((point) => ({
 				...point,
@@ -161,6 +167,8 @@ describe("empty states", () => {
 			})),
 			warnings: [
 				"endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted",
+				"endpoint ss-2 is outside the xp-proxy traffic scope; 1 membership is not counted",
+				"endpoint ss-3 is outside the xp-proxy traffic scope; 1 membership is not counted",
 			],
 		};
 
@@ -174,6 +182,10 @@ describe("empty states", () => {
 		expect(
 			screen.getByText(/outside the xp-proxy traffic scope/),
 		).toBeInTheDocument();
+		// Values stay visible on an incomplete point; only the banner marks the lower bound.
+		expect(screen.getAllByText("2 MiB").length).toBeGreaterThan(0);
+		// The third warning is summarized rather than silently dropped.
+		expect(screen.getByText(/\+1 more/)).toBeInTheDocument();
 	});
 
 	it("keeps the plain empty state for an active source without data", () => {

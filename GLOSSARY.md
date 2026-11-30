@@ -378,8 +378,10 @@ data plane itself. It is not inferred from endpoint kind, reachability or subscr
 _Avoid_: Coverage (Repository), supported endpoints, sampling state
 
 **Uncounted Membership**:
-A current **Membership** outside its node's **Traffic Source**'s **Traffic Scope**. Its bytes are
-not known to traffic analytics; it is not a zero-traffic membership.
+A current **Membership** outside its node's **Traffic Source**'s **Traffic Scope** when that source
+answered its sample. Its bytes are not known to traffic analytics; it is not a zero-traffic
+membership. A source that could not answer (`unavailable` / `unsupported`) produces unknown values,
+not lower bounds.
 _Avoid_: Unsupported membership, zero-traffic membership
 
 **Traffic Lower Bound**:

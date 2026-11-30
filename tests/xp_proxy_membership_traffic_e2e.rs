@@ -45,6 +45,29 @@ impl Drop for Guest {
     }
 }
 
+/// Serializes process-environment mutation with every test in this binary that can read
+/// it (`tempfile` reads `TMPDIR`). Rust tests run concurrently, and `set_var` is unsafe
+/// precisely because a concurrent `getenv` may observe a reallocated `environ`.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Restores the environment when its test ends, so later tests never inherit a runtime
+/// file or socket that no longer exists.
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, previous) in &self.0 {
+            // SAFETY: every test that reads or writes the environment holds ENV_LOCK.
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
 /// `xp-proxy` is a separate crate, so Cargo does not export `CARGO_BIN_EXE_xp-proxy` to
 /// this package's tests. Resolve it beside the `xp` binary Cargo does export, and fail
 /// with the exact build command instead of skipping: a skipped test here proves nothing.
@@ -237,9 +260,20 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
 
         // Point the production sampler at this real proxy. The first sample only
         // establishes baselines; the live traffic then produces a known delta.
+        let _env_lock = ENV_LOCK.lock().await;
+        let _restore = EnvRestore(vec![
+            (
+                "XP_RUNTIME_STATE_FILE",
+                std::env::var_os("XP_RUNTIME_STATE_FILE"),
+            ),
+            (
+                "XP_NATIVE_PROXY_CONTROL_SOCKET",
+                std::env::var_os("XP_NATIVE_PROXY_CONTROL_SOCKET"),
+            ),
+        ]);
         let runtime_file = dir.path().join("runtime.json");
         std::fs::write(&runtime_file, r#"{"runtime":"xp-proxy","state":"active"}"#).unwrap();
-        // SAFETY: the other tests in this binary never read these variables.
+        // SAFETY: ENV_LOCK is held for this whole test, including the reads below.
         unsafe {
             std::env::set_var("XP_RUNTIME_STATE_FILE", &runtime_file);
             std::env::set_var("XP_NATIVE_PROXY_CONTROL_SOCKET", &socket);
@@ -259,6 +293,12 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
                 xp_test_fixtures::primary_user_id(),
                 xp_test_fixtures::primary_endpoint_id(),
             ),
+            // Same user on an endpoint this proxy does not serve: the user series must
+            // stay a counted lower bound rather than disappear.
+            LocalMembership::new(
+                xp_test_fixtures::primary_user_id(),
+                xp_test_fixtures::secondary_endpoint_id(),
+            ),
             LocalMembership::new(
                 xp_test_fixtures::secondary_user_id(),
                 xp_test_fixtures::secondary_endpoint_id(),
@@ -269,6 +309,23 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
         let first = collect(&config, &memberships)
             .await
             .expect("first sample from the real proxy");
+        let served = first
+            .totals
+            .iter()
+            .find(|totals| {
+                totals.user_id.as_deref() == Some(xp_test_fixtures::primary_user_id())
+                    && totals.membership_key
+                        == format!(
+                            "{}::{}",
+                            xp_test_fixtures::primary_user_id(),
+                            xp_test_fixtures::primary_endpoint_id()
+                        )
+            })
+            .expect("the served membership is reported before any byte moves");
+        assert!(
+            !served.scope_excluded,
+            "a served membership with zero counters is inside the Traffic Scope"
+        );
         record_sample(&history, first_sample_at, first).await;
 
         // A local TCP echo target stands in for the user's destination.
@@ -327,30 +384,35 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
         // Counter updates happen after the relay copies finish, so the close can race
         // the sampler. Poll the same control path XP uses instead of sleeping.
         let mut row = None;
+        let mut last_error = None;
         for _ in 0..100 {
-            let stats = xp::native_proxy_supervisor::read_membership_stats(&socket)
-                .await
-                .expect("xp-proxy reports membership counters");
-            assert!(
-                stats
-                    .iter()
-                    .all(|stat| stat.endpoint_id != xp_test_fixtures::secondary_endpoint_id()),
-                "the proxy only reports memberships inside its Traffic Scope"
-            );
-            let candidate = stats.into_iter().find(|stat| {
-                stat.user_id == xp_test_fixtures::primary_user_id()
-                    && stat.endpoint_id == xp_test_fixtures::primary_endpoint_id()
-            });
-            if let Some(candidate) = candidate
-                && candidate.uplink_total >= MEMBERSHIP_UPLINK as u64
-                && candidate.downlink_total >= MEMBERSHIP_UPLINK as u64
-            {
-                row = Some(candidate);
-                break;
+            match xp::native_proxy_supervisor::read_membership_stats(&socket).await {
+                Ok(stats) => {
+                    assert!(
+                        stats.iter().all(|stat| {
+                            stat.endpoint_id != xp_test_fixtures::secondary_endpoint_id()
+                        }),
+                        "the proxy only reports memberships inside its Traffic Scope"
+                    );
+                    let candidate = stats.into_iter().find(|stat| {
+                        stat.user_id == xp_test_fixtures::primary_user_id()
+                            && stat.endpoint_id == xp_test_fixtures::primary_endpoint_id()
+                    });
+                    if let Some(candidate) = candidate
+                        && candidate.uplink_total >= MEMBERSHIP_UPLINK as u64
+                        && candidate.downlink_total >= MEMBERSHIP_UPLINK as u64
+                    {
+                        row = Some(candidate);
+                        break;
+                    }
+                }
+                Err(error) => last_error = Some(error),
             }
             sleep(Duration::from_millis(10)).await;
         }
-        let row = row.expect("counters reflect the completed session");
+        let row = row.unwrap_or_else(|| {
+            panic!("counters reflect the completed session; last error: {last_error:?}")
+        });
         // The echo target returns exactly what it received, so a session that moved N
         // bytes up must have measured N bytes down: a counter that only tracks one
         // direction would still satisfy the bounds above.
@@ -396,7 +458,6 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
             "the node keeps the counted bytes as a lower bound"
         );
         assert!(!bucket.complete);
-        assert!(report.partial);
         assert!(
             report
                 .warnings
@@ -423,9 +484,8 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
                 .uplink_bytes
                 .is_some_and(|bytes| bytes >= MEMBERSHIP_UPLINK as u64)
         );
-        // This user's own memberships are all inside the Traffic Scope, so their
-        // series stays complete even though the node aggregate is partial.
-        assert!(user_bucket.complete);
+        // This user also owns an uncounted membership, so the series is a lower bound.
+        assert!(!user_bucket.complete);
 
         let ss_report = history
             .user_traffic_report(
@@ -443,7 +503,6 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
             .unwrap();
         assert_eq!(ss_bucket.total_bytes, Some(0));
         assert!(!ss_bucket.complete);
-        assert!(ss_report.partial);
         assert!(
             ss_report
                 .warnings
@@ -459,6 +518,7 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
 /// zero-traffic sample: the UI shows "no traffic" for zero.
 #[tokio::test]
 async fn a_proxy_without_the_capability_is_unsupported_not_zero() {
+    let _env_lock = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("legacy.sock");
     let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();

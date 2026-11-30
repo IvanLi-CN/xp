@@ -76,6 +76,8 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 - 桶的字节值与 `complete` 正交：`null` 表示未知；`Some + complete=false` 表示已计数部分的
   下界。`Sampling State` 仍描述 source 能否回答，不描述 scope 是否完整。
 - Node Traffic 默认 24h；User Traffic 默认聚合全部节点，可切换单节点；用户和节点范围选择共享并持久化。
+- 用户 All nodes 跨节点合并只把“某节点缺少该桶值”的点置 null；`Some + complete=false` 的
+  **Traffic Lower Bound** 继续参与求和，合并点保持 `complete=false`、report 保持 `partial=true`。
 - 主图是圆角阶梯面积图，当前总量有填充，参考总量固定以虚线展示；tooltip 展示上下行与总量。31d 当前日有不同背景，前方有竖向虚线。
 - Traffic hover 使用随 UiPrefs resolved theme 更新的 tooltip surface 与虚线 axis
   pointer；当前与参考静态序列在 hover 前后均保持可见，移动端 tooltip 必须限制在
@@ -132,6 +134,8 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
   节点唯一的 Traffic Source 取值，不混合来源。
 - Given 页面选择 24h 或 31d，When 页面加载或切换窗口，Then 当前与此前等长窗口按 UTC 对齐显示，缺失桶断线。
 - Given 用户跨多个节点，When User Traffic 使用 All nodes，Then summary 和图表聚合所有可达节点并报告 partial 节点。
+- Given 某节点对用户的桶是 lower bound、另一节点同桶有完整值，When 用户查询 All nodes，
+  Then 合并点保留已计数字节求和且 `complete=false`，不因其中一个点不完整而置 null。
 - Given 数据超过保留窗口，When 新采样或加载发生，Then 五分钟数据不超过 49 小时、daily 不超过 90 天。
 - Given quota reset 周期或 counter reset 变化，When 下一次采样完成，Then 累加器重新建立窗口且不产生负值。
 - Given 管理员在 Traffic 图表 hover，When 深色或浅色主题的 tooltip 打开，Then
@@ -143,8 +147,8 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 ### Testing
 
 - Rust unit/HTTP tests 覆盖 delta、裁剪、schema 兼容、周期、fan-out 和清理。
-- Rust tests 覆盖 Traffic Scope join（0 值成员、未计数成员）、lower-bound rollup、用户全部未计数
-  与历史不回填。
+- Rust tests 覆盖 Traffic Scope join（0 值成员、未计数成员）、lower-bound rollup（5m / 31d daily /
+  cycle）、同一用户混合 counted 与 uncounted、跨节点合并保留下界、用户全部未计数与历史不回填。
 - Web Vitest 覆盖 schema、Tab、范围记忆、节点筛选、partial/error/empty/offline 与 tooltip 内容。
 - Storybook `play` 覆盖 24h/31d、参考线、当前日分隔、用户节点筛选和确定性
   tooltip preview；Playwright 覆盖深浅主题的真实 pointer hover、SVG 路径稳定性和

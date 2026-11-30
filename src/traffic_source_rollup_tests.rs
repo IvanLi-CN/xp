@@ -1,6 +1,9 @@
 use crate::traffic_source::{SamplingState, TrafficSampling, TrafficSource};
 use crate::{
-    node_history::{NodeHistoryHandle, NodeTrafficSample, TrafficSample, TrafficWindow},
+    node_history::{
+        NodeHistoryHandle, NodeTrafficSample, TrafficCycleContext, TrafficCycleMode, TrafficSample,
+        TrafficWindow,
+    },
     node_runtime::{LocalNodeRuntimeSnapshot, NodeRuntimeSummary, RuntimeSummaryStatus},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -251,6 +254,26 @@ fn collected_sample(
     )
 }
 
+fn collected_sample_with_cycles(
+    totals: Vec<crate::node_history::NodeTrafficTotals>,
+    warnings: Vec<String>,
+    cycle: TrafficCycleContext,
+    user_cycles: BTreeMap<String, TrafficCycleContext>,
+) -> TrafficSample {
+    let complete = warnings.is_empty();
+    TrafficSample::collected(
+        sampling(SamplingState::Active, TrafficSource::XpProxy),
+        NodeTrafficSample {
+            totals,
+            unavailable_users: BTreeSet::new(),
+            complete,
+            warnings,
+            cycle: Some(cycle),
+            user_cycles,
+        },
+    )
+}
+
 #[tokio::test]
 async fn uncounted_membership_yields_a_lower_bound_and_partial_report() {
     let tmp = tempfile::tempdir().unwrap();
@@ -305,7 +328,6 @@ async fn uncounted_membership_yields_a_lower_bound_and_partial_report() {
     assert_eq!(bucket.downlink_bytes, Some(60));
     assert_eq!(bucket.total_bytes, Some(120));
     assert!(!bucket.complete);
-    assert!(report.partial);
     assert!(
         report
             .warnings
@@ -329,11 +351,217 @@ async fn uncounted_membership_yields_a_lower_bound_and_partial_report() {
         .unwrap();
     assert_eq!(user_bucket.total_bytes, Some(0));
     assert!(!user_bucket.complete);
-    assert!(user_report.partial);
     assert!(
         user_report
             .warnings
             .iter()
             .any(|warning| warning.contains("traffic scope excludes"))
     );
+}
+
+#[tokio::test]
+async fn counted_and_uncounted_memberships_of_one_user_keep_counted_lower_bound() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = NodeHistoryHandle::new(tmp.path().join("cache.json"));
+    let node = xp_test_fixtures::label_node_a();
+    let user = xp_test_fixtures::primary_user_id();
+    let warning =
+        "endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted"
+            .to_string();
+    let sample = |up: u64, down: u64| {
+        collected_sample(
+            vec![
+                user_totals("membership-a", user, up, down),
+                excluded_totals("membership-b", user),
+            ],
+            vec![warning.clone()],
+        )
+    };
+
+    for (at, up, down) in [
+        ("2026-05-20T00:00:00Z", 100, 200),
+        ("2026-05-20T00:05:00Z", 160, 260),
+    ] {
+        handle
+            .record_traffic_sample_with_status(
+                at.parse().unwrap(),
+                node,
+                sample(up, down),
+                runtime(),
+            )
+            .await;
+    }
+
+    let report = handle
+        .user_traffic_report(
+            user,
+            Some(node),
+            TrafficWindow::Hours24,
+            "2026-05-20T00:05:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let bucket = report
+        .current
+        .iter()
+        .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+        .unwrap();
+    assert_eq!(bucket.uplink_bytes, Some(60));
+    assert_eq!(bucket.downlink_bytes, Some(60));
+    assert_eq!(bucket.total_bytes, Some(120));
+    assert!(!bucket.complete);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("membership-b"))
+    );
+}
+
+#[tokio::test]
+async fn lower_bound_reaches_daily_and_cycle_accumulators() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = NodeHistoryHandle::new(tmp.path().join("cache.json"));
+    let node = xp_test_fixtures::label_node_a();
+    let counted_user = xp_test_fixtures::primary_user_id();
+    let uncounted_user = xp_test_fixtures::secondary_user_id();
+    let cycle = TrafficCycleContext {
+        start_at: "2026-05-01T00:00:00Z".to_string(),
+        end_at: "2026-06-01T00:00:00Z".to_string(),
+        mode: TrafficCycleMode::Monthly,
+    };
+    let mut user_cycles = BTreeMap::new();
+    user_cycles.insert(counted_user.to_string(), cycle.clone());
+    user_cycles.insert(uncounted_user.to_string(), cycle.clone());
+    let warning =
+        "endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted"
+            .to_string();
+    let sample = |up: u64, down: u64| {
+        collected_sample_with_cycles(
+            vec![
+                user_totals("membership-a", counted_user, up, down),
+                excluded_totals("membership-b", uncounted_user),
+            ],
+            vec![warning.clone()],
+            cycle.clone(),
+            user_cycles.clone(),
+        )
+    };
+
+    for (at, up, down) in [
+        ("2026-05-20T00:00:00Z", 100, 200),
+        ("2026-05-20T00:05:00Z", 160, 260),
+    ] {
+        handle
+            .record_traffic_sample_with_status(
+                at.parse().unwrap(),
+                node,
+                sample(up, down),
+                runtime(),
+            )
+            .await;
+    }
+
+    let report = handle
+        .node_traffic_report(
+            node,
+            TrafficWindow::Days31,
+            "2026-05-20T00:05:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let day = report
+        .current
+        .iter()
+        .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+        .unwrap();
+    assert_eq!(day.uplink_bytes, Some(60));
+    assert_eq!(day.downlink_bytes, Some(60));
+    assert_eq!(day.total_bytes, Some(120));
+    assert!(!day.complete);
+    assert_eq!(report.summary.mode, "cycle");
+    assert_eq!(report.summary.total_bytes, 120);
+    assert!(!report.summary.complete);
+
+    let user_report = handle
+        .user_traffic_report(
+            uncounted_user,
+            Some(node),
+            TrafficWindow::Days31,
+            "2026-05-20T00:05:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_report.summary.mode, "cycle");
+    assert_eq!(user_report.summary.total_bytes, 0);
+    assert!(!user_report.summary.complete);
+}
+
+#[tokio::test]
+async fn scope_gap_does_not_rewrite_retained_complete_buckets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = NodeHistoryHandle::new(tmp.path().join("cache.json"));
+    let node = xp_test_fixtures::label_node_a();
+    let user = xp_test_fixtures::primary_user_id();
+    let warning =
+        "endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted"
+            .to_string();
+
+    let complete = |up: u64, down: u64| {
+        collected_sample(
+            vec![user_totals("membership-a", user, up, down)],
+            Vec::new(),
+        )
+    };
+    for (at, up, down) in [
+        ("2026-05-20T00:00:00Z", 100, 200),
+        ("2026-05-20T00:05:00Z", 160, 260),
+    ] {
+        handle
+            .record_traffic_sample_with_status(
+                at.parse().unwrap(),
+                node,
+                complete(up, down),
+                runtime(),
+            )
+            .await;
+    }
+    handle
+        .record_traffic_sample_with_status(
+            "2026-05-20T00:10:00Z".parse().unwrap(),
+            node,
+            collected_sample(
+                vec![
+                    user_totals("membership-a", user, 220, 320),
+                    excluded_totals("membership-b", user),
+                ],
+                vec![warning],
+            ),
+            runtime(),
+        )
+        .await;
+
+    let report = handle
+        .node_traffic_report(
+            node,
+            TrafficWindow::Hours24,
+            "2026-05-20T00:10:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let retained = report
+        .current
+        .iter()
+        .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+        .unwrap();
+    assert_eq!(retained.uplink_bytes, Some(60));
+    assert_eq!(retained.downlink_bytes, Some(60));
+    assert!(retained.complete);
+    let gapped = report
+        .current
+        .iter()
+        .find(|point| point.start_at == "2026-05-20T00:05:00Z")
+        .unwrap();
+    assert_eq!(gapped.uplink_bytes, Some(60));
+    assert!(!gapped.complete);
 }

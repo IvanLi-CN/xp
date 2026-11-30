@@ -362,6 +362,9 @@ export function TrafficView({
 			{report.warnings.length > 0 ? (
 				<div className="text-xs text-muted-foreground">
 					{report.warnings.slice(0, 2).join(" · ")}
+					{report.warnings.length > 2
+						? ` · +${report.warnings.length - 2} more`
+						: ""}
 				</div>
 			) : null}
 			<div className="rounded-xl border border-border/70 bg-card p-2 sm:p-4">

@@ -205,6 +205,16 @@ mod tests {
         assert_eq!(stats.len(), 2);
         assert!(stats.iter().all(|stat| stat.uplink_total == 0));
         assert!(stats.iter().all(|stat| stat.downlink_total == 0));
+        assert!(
+            stats
+                .iter()
+                .any(|stat| { stat.user_id == "user-a" && stat.endpoint_id == "endpoint-a" })
+        );
+        assert!(
+            stats
+                .iter()
+                .any(|stat| { stat.user_id == "user-b" && stat.endpoint_id == "endpoint-b" })
+        );
     }
 
     #[test]
