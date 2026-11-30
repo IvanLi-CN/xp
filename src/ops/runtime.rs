@@ -1,8 +1,8 @@
 use crate::ops::cli::ExitError;
 use crate::ops::paths::Paths;
 use crate::ops::runtime_activation::{
-    start_xp_proxy_service, start_xp_service, start_xray_service, stop_xp_proxy_service,
-    stop_xp_service, stop_xray_service, wait_for_xp_proxy_snapshot,
+    preflight_xp_proxy_protocol, start_xp_proxy_service, start_xp_service, start_xray_service,
+    stop_xp_proxy_service, stop_xp_service, stop_xray_service, wait_for_xp_proxy_snapshot,
     warn_if_managed_tls_fallback_degraded, xp_proxy_service_installed,
 };
 use crate::ops::util::write_string_if_changed;
@@ -301,7 +301,7 @@ fn runtime_status_view(paths: &Paths) -> Result<RuntimeStatusView, ExitError> {
     )
 }
 
-pub fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result<(), ExitError> {
+pub async fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result<(), ExitError> {
     let target = target_from_arg(args.to);
     let state = read_state_file(&paths)?;
     let deploy_selection = crate::ops::runtime_selection::load_deploy_selection(&paths)?;
@@ -337,6 +337,12 @@ pub fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result<(), E
             target.as_str()
         );
         return Ok(());
+    }
+    // A proxy that is already running must speak this build's control protocol before the
+    // activation window opens; otherwise the switch would stop a working data plane and then
+    // fail readiness against a snapshot it could never activate. Runtime state stays untouched.
+    if target == RuntimeTarget::XpProxy {
+        preflight_xp_proxy_protocol(&paths)?;
     }
     save_state(
         &paths,
@@ -475,7 +481,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(persisted_state_runtime(&paths).unwrap(), None);
-        assert!(paths.etc_xp_runtime_state().exists() == false);
+        assert!(!paths.etc_xp_runtime_state().exists());
         assert_eq!(
             legacy_or_persisted_runtime(&paths).unwrap(),
             RuntimeTarget::XpProxy
@@ -512,8 +518,8 @@ mod tests {
         assert!(!expects_native_snapshot(&paths));
     }
 
-    #[test]
-    fn switch_persists_active_state_and_drops_the_deploy_selection() {
+    #[tokio::test]
+    async fn switch_persists_active_state_and_drops_the_deploy_selection() {
         let dir = tempdir().unwrap();
         let paths = Paths::new(dir.path().to_path_buf());
         crate::ops::runtime_selection::persist_deploy_selection(&paths, RuntimeTarget::XpProxy)
@@ -527,6 +533,7 @@ mod tests {
                 dry_run: false,
             },
         )
+        .await
         .unwrap();
 
         let state = read_state_file(&paths).unwrap().expect("state file");
@@ -538,8 +545,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn switch_to_the_persisted_deploy_selection_is_not_a_noop() {
+    #[tokio::test]
+    async fn switch_to_the_persisted_deploy_selection_is_not_a_noop() {
         let dir = tempdir().unwrap();
         let paths = Paths::new(dir.path().to_path_buf());
         fs::create_dir_all(paths.systemd_unit_dir()).unwrap();
@@ -559,6 +566,7 @@ mod tests {
                 dry_run: false,
             },
         )
+        .await
         .unwrap();
 
         let state = read_state_file(&paths).unwrap().expect("state file");
@@ -566,8 +574,8 @@ mod tests {
         assert_eq!(state.state, RuntimeStateKind::Active);
     }
 
-    #[test]
-    fn switch_requires_confirmation_without_yes() {
+    #[tokio::test]
+    async fn switch_requires_confirmation_without_yes() {
         let dir = tempdir().unwrap();
         let paths = Paths::new(dir.path().to_path_buf());
         let error = cmd_runtime_switch(
@@ -578,12 +586,13 @@ mod tests {
                 dry_run: false,
             },
         )
+        .await
         .expect_err("a switch must require --yes");
         assert!(error.message.starts_with("confirmation_required:"));
     }
 
-    #[test]
-    fn legacy_node_switch_to_xray_stays_a_noop() {
+    #[tokio::test]
+    async fn legacy_node_switch_to_xray_stays_a_noop() {
         let dir = tempdir().unwrap();
         let paths = Paths::new(dir.path().to_path_buf());
 
@@ -595,8 +604,110 @@ mod tests {
                 dry_run: false,
             },
         )
+        .await
         .unwrap();
 
         assert!(read_state_file(&paths).unwrap().is_none());
+    }
+
+    fn serve_one_status_proxy(
+        socket: std::path::PathBuf,
+        protocol_version: u16,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{Read, Write};
+        use xp_proxy_core::control::{
+            ControlRequest, ControlResponse, GenerationState, encode_frame,
+        };
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut body = vec![0; u32::from_be_bytes(header) as usize];
+            stream.read_exact(&mut body).unwrap();
+            let request: ControlRequest = serde_json::from_slice(&body).unwrap();
+            let response = ControlResponse {
+                protocol_version,
+                request_id: request.request_id,
+                generation: 3,
+                state: GenerationState::Active,
+                error: None,
+                metrics: None,
+                reality_tls_fallback_v1: true,
+                traffic_stats_v1: false,
+                membership_stats: Vec::new(),
+                self_test_skipped: Vec::new(),
+                managed_tls_fallback_ready: None,
+                managed_tls_fallback_reason: None,
+            };
+            stream.write_all(&encode_frame(&response).unwrap()).unwrap();
+        })
+    }
+
+    #[tokio::test]
+    async fn switch_refuses_a_proxy_with_a_foreign_control_protocol() {
+        let dir = tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        crate::ops::runtime_selection::persist_deploy_selection(&paths, RuntimeTarget::Xray)
+            .unwrap();
+        let socket = paths.map_abs(std::path::Path::new("/run/xp-proxy/xp-proxy.sock"));
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let server = serve_one_status_proxy(socket, 2);
+
+        let error = cmd_runtime_switch(
+            paths.clone(),
+            RuntimeSwitchArgs {
+                to: RuntimeTargetArg::XpProxy,
+                yes: true,
+                dry_run: false,
+            },
+        )
+        .await
+        .expect_err("a foreign protocol must block the switch");
+        server.join().unwrap();
+
+        assert_eq!(error.code, 7);
+        assert!(error.message.starts_with("runtime_protocol_mismatch:"));
+        assert!(error.message.contains("v2"), "{}", error.message);
+        assert!(error.message.contains("v3"), "{}", error.message);
+        // Nothing was stopped and no runtime state was written.
+        assert!(read_state_file(&paths).unwrap().is_none());
+        assert_eq!(
+            crate::ops::runtime_selection::load_deploy_selection(&paths).unwrap(),
+            Some(RuntimeTarget::Xray)
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_proceeds_when_the_running_proxy_speaks_the_current_protocol() {
+        let dir = tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        crate::ops::runtime_selection::persist_deploy_selection(&paths, RuntimeTarget::Xray)
+            .unwrap();
+        fs::create_dir_all(paths.systemd_unit_dir()).unwrap();
+        fs::write(
+            paths.systemd_unit_dir().join("xp-proxy.service"),
+            "[Service]\n",
+        )
+        .unwrap();
+        let socket = paths.map_abs(std::path::Path::new("/run/xp-proxy/xp-proxy.sock"));
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let server = serve_one_status_proxy(socket, xp_proxy_core::CONTROL_PROTOCOL_VERSION);
+
+        cmd_runtime_switch(
+            paths.clone(),
+            RuntimeSwitchArgs {
+                to: RuntimeTargetArg::XpProxy,
+                yes: true,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        let state = read_state_file(&paths).unwrap().expect("state file");
+        assert_eq!(state.runtime, RuntimeTarget::XpProxy);
+        assert_eq!(state.state, RuntimeStateKind::Active);
     }
 }

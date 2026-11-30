@@ -9,7 +9,7 @@
 //! counts toward the process total only. Authorization scope is unchanged by this
 //! module.
 
-use std::sync::Arc;
+use std::{collections::HashSet, net::SocketAddr, sync::Arc};
 
 use uuid::Uuid;
 use xp_proxy_core::{
@@ -24,6 +24,9 @@ pub(crate) type Membership = (String, String);
 pub(crate) struct TrafficContext {
     global: Arc<TrafficCounter>,
     registry: Arc<MembershipTrafficRegistry>,
+    /// Loopback peers opened by the activation self-test. Their bytes stay out of
+    /// every membership counter.
+    self_tests: std::sync::Mutex<HashSet<SocketAddr>>,
 }
 
 impl TrafficContext {
@@ -31,6 +34,7 @@ impl TrafficContext {
         Self {
             global: Arc::new(TrafficCounter::default()),
             registry: Arc::new(MembershipTrafficRegistry::default()),
+            self_tests: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -68,6 +72,46 @@ impl TrafficContext {
             global: self.global.clone(),
             membership,
         }
+    }
+
+    /// Scope for an authenticated SS2022 session.
+    ///
+    /// The activation self-test authenticates with a real member credential but is
+    /// not user traffic: the server sees its exact loopback peer and keeps those
+    /// bytes in the process total only.
+    pub(crate) fn for_ss2022(
+        &self,
+        user_id: &str,
+        endpoint_id: &str,
+        peer: Option<SocketAddr>,
+    ) -> TrafficScope {
+        if peer.is_some_and(|peer| self.is_self_test_peer(peer)) {
+            return self.unattributed();
+        }
+        self.for_credential(user_id, endpoint_id)
+    }
+
+    fn is_self_test_peer(&self, peer: SocketAddr) -> bool {
+        self.self_tests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&peer)
+    }
+
+    /// Marks the local address of a self-test connection before it sends its first
+    /// SS2022 byte, so the accept handler can attribute it once the handshake ends.
+    pub(crate) fn begin_self_test(&self, peer: SocketAddr) {
+        self.self_tests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(peer);
+    }
+
+    pub(crate) fn end_self_test(&self, peer: SocketAddr) {
+        self.self_tests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&peer);
     }
 }
 

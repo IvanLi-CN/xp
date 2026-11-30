@@ -1,3 +1,4 @@
+use crate::ops::cli::ExitError;
 use crate::ops::paths::Paths;
 use crate::ops::util::is_test_root;
 use std::io::{Read, Write};
@@ -88,6 +89,63 @@ pub(super) fn probe_xp_proxy_status(paths: &Paths) -> Option<ControlResponse> {
     proxy_status(&paths.map_abs(Path::new("/run/xp-proxy/xp-proxy.sock")))
 }
 
+/// Protocol-version gate for a runtime switch or deploy that is about to stop `xp-proxy`.
+///
+/// A proxy that is already up must speak this build's control protocol before the activation
+/// window opens; otherwise the switch would stop a working data plane and then fail ready checks
+/// against a foreign snapshot. A proxy that is not running is skipped, because activation
+/// validates the generation it starts.
+pub(super) fn preflight_xp_proxy_protocol(paths: &Paths) -> Result<(), ExitError> {
+    let socket = paths.map_abs(Path::new("/run/xp-proxy/xp-proxy.sock"));
+    if service_commands_are_disabled(paths) {
+        // No init system to ask. An answering control socket is the only evidence that a proxy
+        // is running; its status then has to match this build.
+        return match read_proxy_status(&socket) {
+            Some(response) => ensure_proxy_protocol_compatible(Some(response)),
+            None => Ok(()),
+        };
+    }
+    if !xp_proxy_service_running(paths) {
+        return Ok(());
+    }
+    ensure_proxy_protocol_compatible(read_proxy_status(&socket))
+}
+
+/// Declared protocol-version contract shared by switch and deploy.
+fn ensure_proxy_protocol_compatible(response: Option<ControlResponse>) -> Result<(), ExitError> {
+    let required = CONTROL_PROTOCOL_VERSION;
+    match response {
+        Some(response) if response.protocol_version == required && response.error.is_none() => {
+            Ok(())
+        }
+        Some(response) => Err(ExitError::new(
+            7,
+            format!(
+                "runtime_protocol_mismatch: xp-proxy control protocol v{} (error={:?}), \
+                 xp-ops requires v{required}",
+                response.protocol_version, response.error
+            ),
+        )),
+        None => Err(ExitError::new(
+            7,
+            format!(
+                "runtime_protocol_mismatch: xp-proxy did not answer with control protocol \
+                 v{required}; the installed proxy speaks an unsupported version"
+            ),
+        )),
+    }
+}
+
+fn xp_proxy_service_running(paths: &Paths) -> bool {
+    if service_commands_are_disabled(paths) {
+        return false;
+    }
+    if command_succeeds("systemctl", &["is-active", "--quiet", "xp-proxy.service"]) {
+        return true;
+    }
+    openrc_service_state("xp-proxy") == OpenrcServiceState::Started
+}
+
 pub(super) fn warn_if_managed_tls_fallback_degraded(paths: &Paths) {
     if let Some(response) = probe_xp_proxy_status(paths) {
         warn_on_degraded_managed_tls_fallback(&response);
@@ -111,6 +169,14 @@ fn wait_for_proxy_status(paths: &Paths, ready: impl Fn(&ControlResponse) -> bool
 }
 
 fn proxy_status(socket: &Path) -> Option<ControlResponse> {
+    read_proxy_status(socket).filter(|response| {
+        response.protocol_version == CONTROL_PROTOCOL_VERSION && response.error.is_none()
+    })
+}
+
+/// Raw `Status` response, including a foreign protocol version or an error, so callers can
+/// report what the installed proxy actually speaks.
+fn read_proxy_status(socket: &Path) -> Option<ControlResponse> {
     fn probe(socket: &Path) -> anyhow::Result<Option<ControlResponse>> {
         let mut stream = UnixStream::connect(socket)?;
         let timeout = Some(SERVICE_READY_POLL_INTERVAL);
@@ -132,10 +198,7 @@ fn proxy_status(socket: &Path) -> Option<ControlResponse> {
         let mut body = vec![0; len];
         stream.read_exact(&mut body)?;
         let response: ControlResponse = serde_json::from_slice(&body)?;
-        Ok((response.protocol_version == request.protocol_version
-            && response.request_id == request.request_id
-            && response.error.is_none())
-        .then_some(response))
+        Ok((response.request_id == request.request_id).then_some(response))
     }
     probe(socket).ok().flatten()
 }
@@ -365,6 +428,7 @@ mod tests {
             reality_tls_fallback_v1: true,
             traffic_stats_v1: false,
             membership_stats: Vec::new(),
+            self_test_skipped: Vec::new(),
             managed_tls_fallback_ready: Some(false),
             managed_tls_fallback_reason: Some("canary unavailable".into()),
         };

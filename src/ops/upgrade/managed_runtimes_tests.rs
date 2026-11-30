@@ -28,6 +28,7 @@ fn rollback_snapshot_error_reports_the_last_status() {
             reality_tls_fallback_v1: true,
             traffic_stats_v1: false,
             membership_stats: Vec::new(),
+            self_test_skipped: Vec::new(),
             managed_tls_fallback_ready: Some(false),
             managed_tls_fallback_reason: Some("canary unavailable".into()),
         };

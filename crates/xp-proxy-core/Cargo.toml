@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes = "0.8"
+blake3 = "1"
 base64 = "0.22"
 hex = "0.4"
 bytes = "1"
@@ -14,9 +16,12 @@ hmac = "0.12"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+shadowsocks-crypto = { version = "0.6", default-features = false, features = ["v2"] }
 thiserror = "2"
+tokio = { version = "1", features = ["io-util"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+shadowsocks = { version = "1.24", default-features = false, features = ["aead-cipher-2022"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }

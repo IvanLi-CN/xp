@@ -1,14 +1,16 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
 use crate::metrics::{MembershipTrafficStats, TrafficSnapshot};
+use crate::ss2022::{METHOD_2022_BLAKE3_AES_128_GCM, decode_psk_b64};
 
-pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
+pub const CONTROL_PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,34 +35,55 @@ pub struct ProxySnapshot {
     pub generation: u64,
     pub listeners: Vec<ListenerSnapshot>,
     pub users: Vec<UserSnapshot>,
-    /// Membership identity per listening endpoint. Absent in snapshots written by XP
-    /// builds that predate per-membership traffic accounting.
+    /// Membership identity per listening endpoint; absent in older snapshots.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memberships: Vec<MembershipRef>,
-    /// Capability report for the managed TLS fallback. Optional so snapshots from
-    /// older XP builds stay readable; absent means the publisher cannot report it.
+    /// Managed TLS fallback capability; absent when the publisher cannot report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_ready: Option<bool>,
     /// Diagnostic reason paired with `managed_tls_fallback_ready = Some(false)`.
-    /// Additive and omitted when ready, so older proxies ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_reason: Option<String>,
 }
 
+/// One listener; `protocol` selects the accept path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListenerSnapshot {
-    pub bind: String,
-    pub path: String,
-    pub reality: RealitySnapshot,
-    /// Endpoint this listener serves. Empty in snapshots written by older XP builds.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub endpoint_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reality_tls_target: Option<std::net::SocketAddr>,
-    #[serde(default)]
-    pub xmux: XmuxSnapshot,
-    #[serde(default)]
-    pub fallbacks: Vec<FallbackSnapshot>,
+#[serde(tag = "protocol", rename_all = "snake_case")]
+pub enum ListenerSnapshot {
+    VlessXhttp {
+        bind: String,
+        /// Endpoint this listener serves. Empty in snapshots written by older XP builds.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        endpoint_id: String,
+        path: String,
+        reality: RealitySnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reality_tls_target: Option<std::net::SocketAddr>,
+        #[serde(default)]
+        xmux: XmuxSnapshot,
+        #[serde(default)]
+        fallbacks: Vec<FallbackSnapshot>,
+    },
+    Ss2022 {
+        bind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        endpoint_id: String,
+        method: String,
+        server_psk_b64: String,
+    },
+}
+
+impl ListenerSnapshot {
+    pub fn bind(&self) -> &str {
+        match self {
+            Self::VlessXhttp { bind, .. } | Self::Ss2022 { bind, .. } => bind,
+        }
+    }
+    pub fn endpoint_id(&self) -> &str {
+        match self {
+            Self::VlessXhttp { endpoint_id, .. } | Self::Ss2022 { endpoint_id, .. } => endpoint_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +165,9 @@ pub struct UserSnapshot {
     /// XP builds, which makes per-membership accounting unavailable.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_id: String,
+    /// SS2022 user PSK. Only users that authorize an SS2022 endpoint need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss2022_psk_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +219,10 @@ pub struct ControlResponse {
     /// See `ProxySnapshot::managed_tls_fallback_reason`; only set on `Status` responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_reason: Option<String>,
+    /// SS2022 listener endpoint ids whose activation self-test was bind-only because the
+    /// listener has no members. Only set on `Status` responses; never carries credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_test_skipped: Vec<String>,
 }
 
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
@@ -221,6 +251,8 @@ pub fn decode_frame<T: for<'de> Deserialize<'de>>(frame: &[u8]) -> Result<T, Str
 pub struct GenerationManager {
     inner: Arc<RwLock<GenerationInner>>,
     persistence_path: Option<Arc<PathBuf>>,
+    /// Bounded warning for a persisted snapshot that was ignored at startup.
+    persisted_snapshot_warning: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -242,21 +274,14 @@ impl GenerationManager {
     }
 
     fn with_persistence(path: Option<PathBuf>) -> Result<Self, String> {
-        let last_successful = path
-            .as_deref()
-            .filter(|path| path.exists())
-            .map(|path| -> Result<ProxySnapshot, String> {
-                let snapshot: ProxySnapshot = serde_json::from_slice(
-                    &fs::read(path).map_err(|error| format!("read persisted snapshot: {error}"))?,
-                )
-                .map_err(|error| format!("decode persisted snapshot: {error}"))?;
-                snapshot.validate()?;
-                Ok(snapshot)
-            })
-            .transpose()?;
+        let (last_successful, persisted_snapshot_warning) = match path.as_deref() {
+            Some(path) => load_persisted_snapshot(path),
+            None => (None, None),
+        };
         Self {
             inner: Arc::new(RwLock::new(GenerationInner::default())),
             persistence_path: path.map(Arc::new),
+            persisted_snapshot_warning,
         }
         .with_last_successful(last_successful)
     }
@@ -388,6 +413,13 @@ impl GenerationManager {
             .clone()
     }
 
+    /// Bounded startup warning describing a persisted snapshot that was ignored.
+    /// A missing, unreadable, undecodable or unvalidatable file is diagnostic state,
+    /// never a reason to refuse to serve.
+    pub fn persisted_snapshot_warning(&self) -> Option<&str> {
+        self.persisted_snapshot_warning.as_deref()
+    }
+
     pub fn previous_snapshot(&self) -> Option<ProxySnapshot> {
         self.inner
             .read()
@@ -477,6 +509,51 @@ fn persist_snapshot(path: &Path, snapshot: &ProxySnapshot) -> Result<(), String>
     fs::rename(&temporary, path).map_err(|error| format!("commit persisted snapshot: {error}"))
 }
 
+/// Bound on the startup warning retained for a rejected persisted snapshot.
+const PERSISTED_SNAPSHOT_WARNING_LIMIT: usize = 240;
+
+/// Loads the diagnostic persisted snapshot. It is never required to serve, so every
+/// read, decode or validate failure degrades to no last-successful snapshot plus a
+/// bounded startup warning; the file itself stays untouched for the next persist.
+fn load_persisted_snapshot(path: &Path) -> (Option<ProxySnapshot>, Option<String>) {
+    match fs::read(path) {
+        Ok(bytes) => match parse_persisted_snapshot(&bytes) {
+            Ok(snapshot) => (Some(snapshot), None),
+            Err(error) => (
+                None,
+                Some(bounded_warning(format!(
+                    "persisted snapshot ignored: {error}"
+                ))),
+            ),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(error) => (
+            None,
+            Some(bounded_warning(format!(
+                "persisted snapshot ignored: read persisted snapshot: {error}"
+            ))),
+        ),
+    }
+}
+
+fn parse_persisted_snapshot(bytes: &[u8]) -> Result<ProxySnapshot, String> {
+    let snapshot: ProxySnapshot = serde_json::from_slice(bytes)
+        .map_err(|error| format!("decode persisted snapshot: {error}"))?;
+    snapshot.validate()?;
+    Ok(snapshot)
+}
+
+fn bounded_warning(warning: String) -> String {
+    if warning.chars().count() <= PERSISTED_SNAPSHOT_WARNING_LIMIT {
+        return warning;
+    }
+    let mut warning = warning
+        .chars()
+        .take(PERSISTED_SNAPSHOT_WARNING_LIMIT)
+        .collect::<String>();
+    warning.push_str("...");
+    warning
+}
 impl Default for GenerationManager {
     fn default() -> Self {
         Self::new()
@@ -486,13 +563,21 @@ impl Default for GenerationManager {
 impl ProxySnapshot {
     pub fn validate_reality_tls_targets(&self) -> Result<(), String> {
         for listener in &self.listeners {
-            if let Some(target) = listener.reality_tls_target
+            let ListenerSnapshot::VlessXhttp {
+                reality,
+                reality_tls_target,
+                ..
+            } = listener
+            else {
+                continue;
+            };
+            if let Some(target) = reality_tls_target
                 && (!target.ip().is_loopback()
                     || target.port() == 0
-                    || listener.reality.dest.parse::<std::net::SocketAddr>().ok() != Some(target)
+                    || reality.dest.parse::<std::net::SocketAddr>().ok() != Some(*target)
                     || self.listeners.iter().any(|ingress| {
                         ingress
-                            .bind
+                            .bind()
                             .parse::<std::net::SocketAddr>()
                             .is_ok_and(|bind| bind.port() == target.port())
                     }))
@@ -502,7 +587,6 @@ impl ProxySnapshot {
         }
         Ok(())
     }
-
     pub fn validate(&self) -> Result<(), String> {
         if self.protocol_version != CONTROL_PROTOCOL_VERSION {
             return Err(format!(
@@ -514,398 +598,172 @@ impl ProxySnapshot {
             return Err("generation must be non-zero".into());
         }
         self.validate_reality_tls_targets()?;
+        let mut binds = BTreeSet::new();
         for listener in &self.listeners {
-            if listener.bind.parse::<std::net::SocketAddr>().is_err() {
-                return Err(format!("invalid listener bind: {}", listener.bind));
+            if listener.bind().parse::<std::net::SocketAddr>().is_err() {
+                return Err(format!("invalid listener bind: {}", listener.bind()));
             }
-            if !listener.path.starts_with('/') {
+            if !binds.insert(listener.bind()) {
+                return Err(format!("duplicate listener bind: {}", listener.bind()));
+            }
+            match listener {
+                ListenerSnapshot::VlessXhttp {
+                    path,
+                    reality,
+                    xmux,
+                    fallbacks,
+                    ..
+                } => {
+                    if !path.starts_with('/') {
+                        return Err(format!("listener path must start with '/': {path}"));
+                    }
+                    if xmux.h_keep_alive_period < -1 {
+                        return Err("XMUX h_keep_alive_period must be -1 or non-negative".into());
+                    }
+                    if reality.server_names.is_empty() || reality.short_ids.is_empty() {
+                        return Err("REALITY server_names and short_ids must not be empty".into());
+                    }
+                    if reality.short_ids.iter().any(|short_id| {
+                        short_id.len() != 16
+                            || !short_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }) {
+                        return Err("REALITY short_id must be 16 hexadecimal characters".into());
+                    }
+                    reality.private_key_bytes()?;
+                    reality.short_id_bytes()?;
+                    reality.validate_dest()?;
+                    for fallback in fallbacks {
+                        let target = crate::fallback::FallbackTarget::parse(&fallback.target)?;
+                        let authorities = fallback
+                            .authorities
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>();
+                        if !target.is_allowed(&authorities) {
+                            return Err(format!(
+                                "fallback target authority is not allowlisted: {}",
+                                target.authority
+                            ));
+                        }
+                    }
+                }
+                ListenerSnapshot::Ss2022 {
+                    endpoint_id,
+                    method,
+                    server_psk_b64,
+                    ..
+                } => {
+                    if endpoint_id.is_empty() {
+                        return Err("SS2022 listener requires an endpoint_id".into());
+                    }
+                    if method != METHOD_2022_BLAKE3_AES_128_GCM {
+                        return Err(format!("unsupported SS2022 method: {method}"));
+                    }
+                    decode_psk_b64(server_psk_b64)?;
+                }
+            }
+        }
+        // Membership identity is optional as a whole (older XP builds omit it). A snapshot
+        // without it must still carry a VLESS UUID per user, because VLESS authorization is
+        // snapshot-wide. A snapshot that carries memberships instead scopes credentials to
+        // the listener each membership names: a VLESS UUID exactly for VLESS members and an
+        // SS2022 user PSK exactly for SS2022 members. Publishing either credential beyond
+        // those memberships is what would widen authorization.
+        if self.memberships.is_empty() {
+            for user in &self.users {
+                uuid::Uuid::parse_str(&user.uuid)
+                    .map_err(|_| format!("invalid VLESS UUID: {}", user.uuid))?;
+            }
+            return Ok(());
+        }
+        // Every membership must name a published user and a published listener endpoint.
+        let endpoints = self
+            .listeners
+            .iter()
+            .map(ListenerSnapshot::endpoint_id)
+            .filter(|endpoint_id| !endpoint_id.is_empty())
+            .collect::<BTreeSet<_>>();
+        let users = self
+            .users
+            .iter()
+            .map(|user| user.user_id.as_str())
+            .filter(|user_id| !user_id.is_empty())
+            .collect::<BTreeSet<_>>();
+        let ss_endpoints = self
+            .listeners
+            .iter()
+            .filter(|listener| matches!(listener, ListenerSnapshot::Ss2022 { .. }))
+            .map(ListenerSnapshot::endpoint_id)
+            .collect::<BTreeSet<_>>();
+        let vless_endpoints = self
+            .listeners
+            .iter()
+            .filter(|listener| matches!(listener, ListenerSnapshot::VlessXhttp { .. }))
+            .map(ListenerSnapshot::endpoint_id)
+            .filter(|endpoint_id| !endpoint_id.is_empty())
+            .collect::<BTreeSet<_>>();
+        let mut seen = BTreeSet::new();
+        let mut vless_users = BTreeSet::new();
+        for membership in &self.memberships {
+            if !endpoints.contains(membership.endpoint_id.as_str()) {
                 return Err(format!(
-                    "listener path must start with '/': {}",
-                    listener.path
+                    "membership names an unpublished endpoint: {}",
+                    membership.endpoint_id
                 ));
             }
-            if listener.xmux.h_keep_alive_period < -1 {
-                return Err("XMUX h_keep_alive_period must be -1 or non-negative".into());
+            if !users.contains(membership.user_id.as_str()) {
+                return Err(format!(
+                    "membership names an unpublished user: {}",
+                    membership.user_id
+                ));
             }
-            if listener.reality.server_names.is_empty() || listener.reality.short_ids.is_empty() {
-                return Err("REALITY server_names and short_ids must not be empty".into());
-            }
-            if listener.reality.short_ids.iter().any(|short_id| {
-                short_id.len() != 16 || !short_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }) {
-                return Err("REALITY short_id must be 16 hexadecimal characters".into());
-            }
-            listener.reality.private_key_bytes()?;
-            listener.reality.short_id_bytes()?;
-            listener.reality.validate_dest()?;
-            for fallback in &listener.fallbacks {
-                let target = crate::fallback::FallbackTarget::parse(&fallback.target)?;
-                let authorities = fallback
-                    .authorities
+            if ss_endpoints.contains(membership.endpoint_id.as_str()) {
+                let psk = self
+                    .users
                     .iter()
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>();
-                if !target.is_allowed(&authorities) {
-                    return Err(format!(
-                        "fallback target authority is not allowlisted: {}",
-                        target.authority
-                    ));
-                }
+                    .find(|user| user.user_id == membership.user_id)
+                    .and_then(|user| user.ss2022_psk_b64.as_deref())
+                    .ok_or_else(|| {
+                        format!("SS2022 membership has no user PSK: {}", membership.user_id)
+                    })?;
+                decode_psk_b64(psk)?;
+            }
+            if vless_endpoints.contains(membership.endpoint_id.as_str()) {
+                vless_users.insert(membership.user_id.as_str());
+            }
+            if !seen.insert((membership.user_id.as_str(), membership.endpoint_id.as_str())) {
+                return Err(format!(
+                    "duplicate membership: {}::{}",
+                    membership.user_id, membership.endpoint_id
+                ));
             }
         }
         for user in &self.users {
+            if user.uuid.is_empty() {
+                if vless_users.contains(user.user_id.as_str()) {
+                    return Err(format!(
+                        "VLESS membership requires a user UUID: {}",
+                        user.user_id
+                    ));
+                }
+                continue;
+            }
             uuid::Uuid::parse_str(&user.uuid)
                 .map_err(|_| format!("invalid VLESS UUID: {}", user.uuid))?;
         }
-        // Membership identity is optional as a whole (older XP builds omit it), but a
-        // snapshot that carries it must stay internally consistent: every membership
-        // must name a published user and a published listener endpoint.
-        if !self.memberships.is_empty() {
-            let endpoints = self
-                .listeners
-                .iter()
-                .map(|listener| listener.endpoint_id.as_str())
-                .filter(|endpoint_id| !endpoint_id.is_empty())
-                .collect::<std::collections::BTreeSet<_>>();
-            let users = self
-                .users
-                .iter()
-                .map(|user| user.user_id.as_str())
-                .filter(|user_id| !user_id.is_empty())
-                .collect::<std::collections::BTreeSet<_>>();
-            let mut seen = std::collections::BTreeSet::new();
-            for membership in &self.memberships {
-                if !endpoints.contains(membership.endpoint_id.as_str()) {
-                    return Err(format!(
-                        "membership names an unpublished endpoint: {}",
-                        membership.endpoint_id
-                    ));
-                }
-                if !users.contains(membership.user_id.as_str()) {
-                    return Err(format!(
-                        "membership names an unpublished user: {}",
-                        membership.user_id
-                    ));
-                }
-                if !seen.insert((membership.user_id.as_str(), membership.endpoint_id.as_str())) {
-                    return Err(format!(
-                        "duplicate membership: {}::{}",
-                        membership.user_id, membership.endpoint_id
-                    ));
-                }
-            }
-        }
         Ok(())
     }
-
-    /// Whether this snapshot carries enough identity to attribute traffic per
-    /// membership. XP publishes this for every native build that supports traffic
-    /// analysis; older XP builds leave the identity fields empty.
+    /// Whether every listener/user carries membership identity.
     pub fn has_membership_identity(&self) -> bool {
         !self.memberships.is_empty()
             && self
                 .listeners
                 .iter()
-                .all(|listener| !listener.endpoint_id.is_empty())
+                .all(|listener| !listener.endpoint_id().is_empty())
             && self.users.iter().all(|user| !user.user_id.is_empty())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_validation_rejects_invalid_generation() {
-        let snapshot = ProxySnapshot {
-            protocol_version: CONTROL_PROTOCOL_VERSION,
-            generation: 0,
-            memberships: Vec::new(),
-            listeners: vec![],
-            users: vec![],
-            managed_tls_fallback_ready: None,
-            managed_tls_fallback_reason: None,
-        };
-        assert!(snapshot.validate().is_err());
-    }
-
-    #[test]
-    fn snapshot_written_by_an_older_xp_decodes_without_membership_identity() {
-        // A snapshot persisted by a build that predates per-membership accounting must
-        // still decode and validate; otherwise upgrading xp-proxy would crash-loop on
-        // the existing last-successful-snapshot.json.
-        let legacy = serde_json::json!({
-            "protocol_version": CONTROL_PROTOCOL_VERSION,
-            "generation": 7,
-            "listeners": [{
-                "bind": "0.0.0.0:443",
-                "path": "/xp-xhttp",
-                "reality": {
-                    "dest": "127.0.0.1:443",
-                    "server_names": ["example.test"],
-                    "short_ids": ["0123456789abcdef"],
-                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                }
-            }],
-            "users": [{ "uuid": uuid::Uuid::nil().to_string() }]
-        });
-        let snapshot: ProxySnapshot = serde_json::from_value(legacy).unwrap();
-        snapshot.validate().unwrap();
-        assert!(!snapshot.has_membership_identity());
-        assert!(snapshot.listeners[0].endpoint_id.is_empty());
-        assert!(snapshot.users[0].user_id.is_empty());
-        assert!(snapshot.memberships.is_empty());
-    }
-
-    #[test]
-    fn snapshot_identity_must_be_internally_consistent() {
-        let mut current = snapshot(1);
-        current.listeners[0].endpoint_id = "endpoint-a".into();
-        current.users[0].user_id = "user-a".into();
-        current.memberships = vec![MembershipRef {
-            user_id: "user-a".into(),
-            endpoint_id: "endpoint-a".into(),
-        }];
-        assert!(current.validate().is_ok());
-        assert!(current.has_membership_identity());
-
-        let mut unknown_user = current.clone();
-        unknown_user.memberships[0].user_id = "user-zz".into();
-        assert!(unknown_user.validate().is_err());
-
-        let mut unknown_endpoint = current.clone();
-        unknown_endpoint.memberships[0].endpoint_id = "endpoint-zz".into();
-        assert!(unknown_endpoint.validate().is_err());
-
-        let mut duplicated = current.clone();
-        duplicated.memberships.push(current.memberships[0].clone());
-        assert!(duplicated.validate().is_err());
-    }
-
-    #[test]
-    fn membership_identity_is_false_when_a_user_has_no_identity() {
-        let mut current = snapshot(1);
-        current.listeners[0].endpoint_id = "endpoint-a".into();
-        current.memberships = vec![MembershipRef {
-            user_id: "user-a".into(),
-            endpoint_id: "endpoint-a".into(),
-        }];
-        // users[0].user_id stays empty.
-        assert!(!current.has_membership_identity());
-    }
-
-    #[test]
-    fn status_control_request_roundtrips_over_wire_format() {
-        let request = ControlRequest {
-            protocol_version: CONTROL_PROTOCOL_VERSION,
-            request_id: "status-test".into(),
-            generation: 1,
-            operation: ControlOperation::Status,
-        };
-        let decoded: ControlRequest = decode_frame(&encode_frame(&request).unwrap()).unwrap();
-        assert_eq!(decoded, request);
-    }
-
-    #[test]
-    fn fallback_readiness_changes_only_when_generation_is_activated() {
-        let manager = GenerationManager::new();
-        let mut current = snapshot(1);
-        current.managed_tls_fallback_ready = Some(true);
-        manager.prepare(current).unwrap();
-        assert_eq!(manager.active_managed_tls_fallback_ready(), None);
-        manager.activate().unwrap();
-
-        let mut replacement = snapshot(2);
-        replacement.managed_tls_fallback_ready = Some(false);
-        replacement.managed_tls_fallback_reason = Some("canary unavailable".into());
-        manager.prepare(replacement).unwrap();
-        assert_eq!(manager.active_managed_tls_fallback_ready(), Some(true));
-        assert_eq!(manager.active_managed_tls_fallback_reason(), None);
-        manager.activate().unwrap();
-        assert_eq!(manager.active_managed_tls_fallback_ready(), Some(false));
-        assert_eq!(
-            manager.active_managed_tls_fallback_reason().as_deref(),
-            Some("canary unavailable")
-        );
-        manager.rollback(2).unwrap();
-        assert_eq!(manager.active_managed_tls_fallback_ready(), Some(true));
-        assert_eq!(manager.active_managed_tls_fallback_reason(), None);
-    }
-
-    #[test]
-    fn fallback_reason_is_additive_for_previous_control_readers() {
-        // A previous proxy derives no fields from these; only decoding must succeed.
-        #[allow(dead_code)]
-        #[derive(serde::Deserialize)]
-        struct PreviousProxySnapshot {
-            protocol_version: u16,
-            generation: u64,
-            listeners: Vec<ListenerSnapshot>,
-            users: Vec<UserSnapshot>,
-            #[serde(default)]
-            memberships: Vec<MembershipRef>,
-            #[serde(default)]
-            managed_tls_fallback_ready: Option<bool>,
-        }
-
-        #[allow(dead_code)]
-        #[derive(serde::Deserialize)]
-        struct PreviousControlResponse {
-            protocol_version: u16,
-            request_id: String,
-            generation: u64,
-            state: GenerationState,
-            error: Option<String>,
-            #[serde(default)]
-            metrics: Option<TrafficSnapshot>,
-            #[serde(default)]
-            reality_tls_fallback_v1: bool,
-            #[serde(default)]
-            traffic_stats_v1: bool,
-            #[serde(default)]
-            membership_stats: Vec<MembershipTrafficStats>,
-            #[serde(default)]
-            managed_tls_fallback_ready: Option<bool>,
-        }
-
-        let mut current = snapshot(3);
-        current.managed_tls_fallback_ready = Some(false);
-        current.managed_tls_fallback_reason = Some("canary unavailable".into());
-
-        let wire = serde_json::to_value(&current).unwrap();
-        assert!(wire.get("managed_tls_fallback_reason").is_some());
-        let previous: PreviousProxySnapshot = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(previous.managed_tls_fallback_ready, Some(false));
-
-        let mut previous_wire = wire;
-        previous_wire
-            .as_object_mut()
-            .unwrap()
-            .remove("managed_tls_fallback_reason");
-        let decoded: ProxySnapshot = serde_json::from_value(previous_wire).unwrap();
-        assert_eq!(decoded.managed_tls_fallback_reason, None);
-
-        let response = ControlResponse {
-            protocol_version: CONTROL_PROTOCOL_VERSION,
-            request_id: "status-test".into(),
-            generation: 3,
-            state: GenerationState::Active,
-            error: None,
-            metrics: None,
-            reality_tls_fallback_v1: true,
-            traffic_stats_v1: false,
-            membership_stats: Vec::new(),
-            managed_tls_fallback_ready: Some(false),
-            managed_tls_fallback_reason: Some("canary unavailable".into()),
-        };
-        let wire = serde_json::to_value(&response).unwrap();
-        let previous: PreviousControlResponse = serde_json::from_value(wire).unwrap();
-        assert_eq!(previous.managed_tls_fallback_ready, Some(false));
-    }
-
-    fn snapshot(generation: u64) -> ProxySnapshot {
-        ProxySnapshot {
-            protocol_version: CONTROL_PROTOCOL_VERSION,
-            generation,
-            managed_tls_fallback_ready: None,
-            managed_tls_fallback_reason: None,
-            listeners: vec![ListenerSnapshot {
-                bind: "127.0.0.1:443".into(),
-                endpoint_id: String::new(),
-                path: "/xp-xhttp".into(),
-                reality: RealitySnapshot {
-                    dest: "127.0.0.1:443".into(),
-                    server_names: vec!["example.test".into()],
-                    short_ids: vec!["0123456789abcdef".into()],
-                    private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                },
-                xmux: XmuxSnapshot::default(),
-                fallbacks: Vec::new(),
-                reality_tls_target: None,
-            }],
-            users: vec![UserSnapshot {
-                uuid: uuid::Uuid::nil().to_string(),
-                user_id: String::new(),
-            }],
-            memberships: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn managed_reality_target_requires_matching_nonconflicting_loopback() {
-        for (dest, target, valid) in [
-            ("127.0.0.1:39043", "127.0.0.1:39043", true),
-            ("[::1]:39043", "[::1]:39043", true),
-            ("0.0.0.0:39043", "0.0.0.0:39043", false),
-            ("192.0.2.1:39043", "192.0.2.1:39043", false),
-            ("127.0.0.1:443", "127.0.0.1:443", false),
-            ("127.0.0.1:0", "127.0.0.1:0", false),
-            ("127.0.0.1:39043", "127.0.0.1:39044", false),
-        ] {
-            let mut snapshot = snapshot(1);
-            snapshot.listeners[0].reality.dest = dest.into();
-            snapshot.listeners[0].reality_tls_target = Some(target.parse().unwrap());
-            assert_eq!(snapshot.validate().is_ok(), valid, "{dest} -> {target}");
-        }
-    }
-
-    #[test]
-    fn failed_prepare_preserves_active_generation() {
-        let manager = GenerationManager::new();
-        manager.prepare(snapshot(1)).unwrap();
-        manager.activate().unwrap();
-        assert!(manager.prepare(snapshot(1)).is_err());
-        assert_eq!(manager.state(), (GenerationState::Active, Some(1)));
-    }
-
-    #[test]
-    fn rollback_restores_previous_generation_and_persists_it() {
-        let directory = std::env::temp_dir().join(format!("xp-proxy-{}", uuid::Uuid::new_v4()));
-        let path = directory.join("snapshot.json");
-        let manager = GenerationManager::new_with_persistence(&path).unwrap();
-        manager.prepare(snapshot(1)).unwrap();
-        manager.activate().unwrap();
-        manager.prepare(snapshot(2)).unwrap();
-        manager.activate().unwrap();
-        assert_eq!(manager.rollback(2).unwrap(), 1);
-        assert_eq!(manager.state(), (GenerationState::Active, Some(1)));
-        let restarted = GenerationManager::new_with_persistence(&path).unwrap();
-        assert_eq!(restarted.last_successful_snapshot().unwrap().generation, 1);
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn persistence_restores_diagnostics_without_reactivating_snapshot() {
-        let directory = std::env::temp_dir().join(format!("xp-proxy-{}", uuid::Uuid::new_v4()));
-        let path = directory.join("last-successful-snapshot.json");
-        let manager = GenerationManager::new_with_persistence(&path).unwrap();
-        manager.prepare(snapshot(7)).unwrap();
-        manager.activate().unwrap();
-        assert_eq!(manager.state(), (GenerationState::Active, Some(7)));
-
-        let restarted = GenerationManager::new_with_persistence(&path).unwrap();
-        assert_eq!(restarted.state(), (GenerationState::Idle, None));
-        assert_eq!(restarted.last_successful_snapshot().unwrap().generation, 7);
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn snapshot_validation_rejects_malformed_reality_key() {
-        let mut invalid = snapshot(1);
-        invalid.listeners[0].reality.private_key = "key".into();
-        assert!(invalid.validate().is_err());
-    }
-
-    #[test]
-    fn reality_snapshot_decodes_runtime_key_material() {
-        let snapshot = snapshot(1);
-        assert_eq!(
-            snapshot.listeners[0].reality.private_key_bytes().unwrap(),
-            [0; 32]
-        );
-        assert_eq!(
-            snapshot.listeners[0].reality.short_id_bytes().unwrap(),
-            vec![[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]]
-        );
-    }
-}
+#[path = "control_tests.rs"]
+mod control_tests;

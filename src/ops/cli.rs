@@ -981,7 +981,7 @@ pub async fn run() -> i32 {
             MihomoCommand::Redact(args) => mihomo::cmd_mihomo_redact(paths, args).await,
         },
         Some(Command::Runtime(cmd)) => match cmd {
-            RuntimeCommand::Switch(args) => runtime::cmd_runtime_switch(paths, args),
+            RuntimeCommand::Switch(args) => runtime::cmd_runtime_switch(paths, args).await,
             RuntimeCommand::Status(args) => runtime::cmd_runtime_status(paths, args),
         },
         Some(Command::Status(args)) => status::cmd_status(paths, args).await,

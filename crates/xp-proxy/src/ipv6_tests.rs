@@ -66,7 +66,7 @@ async fn slow_control_reader_does_not_block_another_connections_stop() {
 }
 
 fn listener_snapshot(bind: SocketAddr) -> ListenerSnapshot {
-    ListenerSnapshot {
+    ListenerSnapshot::VlessXhttp {
         bind: bind.to_string(),
         endpoint_id: String::new(),
         path: "/xp-xhttp".into(),
@@ -129,6 +129,7 @@ async fn transfer(raw: bool, ingress: &str, destination: &str) {
                     vec![UserSnapshot {
                         uuid: user.to_string(),
                         user_id: String::new(),
+                        ss2022_psk_b64: None,
                     }],
                     snapshot,
                     Arc::new(traffic::TrafficContext::fresh()),
@@ -224,6 +225,7 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
             users: vec![UserSnapshot {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 user_id: String::new(),
+                ss2022_psk_b64: None,
             }],
             listeners: vec![listener_snapshot(SocketAddr::from(([0, 0, 0, 0], port)))],
         };
