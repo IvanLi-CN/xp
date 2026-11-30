@@ -3,7 +3,7 @@
 - 2026-11-29：修复无 Cloudflare API token 的 `xp-proxy` 节点升级/回滚被托管 TLS 回落
   readiness 永久卡住的问题。激活门统一为 active generation；`managed_tls_fallback_ready`
   降级为能力上报并新增有界 `managed_tls_fallback_reason`；恢复后 snapshot 未 active 时
-  保持服务运行。见 [issue #539](https://github.com/IvanLi-CN/xp/issues/539)。
+  保持服务运行。见 [issue #539][i539] / [PR #541][pr541]。
 
 - 2026-11-24：修正性能门禁 A/A 误报。轻量改为 3 轮轮转采样，每个场景取逐轮配对比值的
   中位数判定，`upload@8` 每轮重复三次；90%/+5ms 阈值与人工豁免语义不变，轻量设计预算
@@ -57,3 +57,6 @@
 保留独立进程、control protocol v2、显式 runtime switch 和唯一端口 owner 合同；本任务不执行生产发布或节点网络变更。
 
 PR #492 的并发审查发现控制响应写入持有全局转换锁；修复为先取得响应快照、再释放锁执行 I/O，并通过响应背压下的独立 Stop 回归。
+
+[i539]: https://github.com/IvanLi-CN/xp/issues/539
+[pr541]: https://github.com/IvanLi-CN/xp/pull/541

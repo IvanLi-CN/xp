@@ -37,8 +37,12 @@ pub struct ProxySnapshot {
     /// builds that predate per-membership traffic accounting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memberships: Vec<MembershipRef>,
+    /// Capability report for the managed TLS fallback. Optional so snapshots from
+    /// older XP builds stay readable; absent means the publisher cannot report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_ready: Option<bool>,
+    /// Diagnostic reason paired with `managed_tls_fallback_ready = Some(false)`.
+    /// Additive and omitted when ready, so older proxies ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_reason: Option<String>,
 }
@@ -183,8 +187,10 @@ pub struct ControlResponse {
     pub traffic_stats_v1: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub membership_stats: Vec<MembershipTrafficStats>,
+    /// Capability report for the active generation's managed TLS fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_ready: Option<bool>,
+    /// See `ProxySnapshot::managed_tls_fallback_reason`; only set on `Status` responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_reason: Option<String>,
 }
@@ -350,6 +356,20 @@ impl GenerationManager {
             .active
             .as_ref()
             .and_then(|snapshot| snapshot.managed_tls_fallback_reason.clone())
+    }
+
+    /// Reads readiness and reason from one active generation under one lock.
+    pub fn active_managed_tls_fallback(&self) -> Option<(bool, Option<String>)> {
+        self.inner
+            .read()
+            .expect("generation lock poisoned")
+            .active
+            .as_ref()
+            .and_then(|snapshot| {
+                snapshot
+                    .managed_tls_fallback_ready
+                    .map(|ready| (ready, snapshot.managed_tls_fallback_reason.clone()))
+            })
     }
 
     pub fn prepared_snapshot(&self) -> Option<ProxySnapshot> {
@@ -710,6 +730,74 @@ mod tests {
         manager.rollback(2).unwrap();
         assert_eq!(manager.active_managed_tls_fallback_ready(), Some(true));
         assert_eq!(manager.active_managed_tls_fallback_reason(), None);
+    }
+
+    #[test]
+    fn fallback_reason_is_additive_for_previous_control_readers() {
+        #[derive(serde::Deserialize)]
+        struct PreviousProxySnapshot {
+            protocol_version: u16,
+            generation: u64,
+            listeners: Vec<ListenerSnapshot>,
+            users: Vec<UserSnapshot>,
+            #[serde(default)]
+            memberships: Vec<MembershipRef>,
+            #[serde(default)]
+            managed_tls_fallback_ready: Option<bool>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct PreviousControlResponse {
+            protocol_version: u16,
+            request_id: String,
+            generation: u64,
+            state: GenerationState,
+            error: Option<String>,
+            #[serde(default)]
+            metrics: Option<TrafficSnapshot>,
+            #[serde(default)]
+            reality_tls_fallback_v1: bool,
+            #[serde(default)]
+            traffic_stats_v1: bool,
+            #[serde(default)]
+            membership_stats: Vec<MembershipTrafficStats>,
+            #[serde(default)]
+            managed_tls_fallback_ready: Option<bool>,
+        }
+
+        let mut current = snapshot(3);
+        current.managed_tls_fallback_ready = Some(false);
+        current.managed_tls_fallback_reason = Some("canary unavailable".into());
+
+        let wire = serde_json::to_value(&current).unwrap();
+        assert!(wire.get("managed_tls_fallback_reason").is_some());
+        let previous: PreviousProxySnapshot = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(previous.managed_tls_fallback_ready, Some(false));
+
+        let mut previous_wire = wire;
+        previous_wire
+            .as_object_mut()
+            .unwrap()
+            .remove("managed_tls_fallback_reason");
+        let decoded: ProxySnapshot = serde_json::from_value(previous_wire).unwrap();
+        assert_eq!(decoded.managed_tls_fallback_reason, None);
+
+        let response = ControlResponse {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            request_id: "status-test".into(),
+            generation: 3,
+            state: GenerationState::Active,
+            error: None,
+            metrics: None,
+            reality_tls_fallback_v1: true,
+            traffic_stats_v1: false,
+            membership_stats: Vec::new(),
+            managed_tls_fallback_ready: Some(false),
+            managed_tls_fallback_reason: Some("canary unavailable".into()),
+        };
+        let wire = serde_json::to_value(&response).unwrap();
+        let previous: PreviousControlResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(previous.managed_tls_fallback_ready, Some(false));
     }
 
     fn snapshot(generation: u64) -> ProxySnapshot {

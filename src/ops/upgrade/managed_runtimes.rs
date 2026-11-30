@@ -77,6 +77,8 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             error.message
         ))
     })?;
+    // Warn about the currently running proxy before replacing its binary; the
+    // post-activation probe below reports the state of the new generation.
     if target == RuntimeTarget::XpProxy {
         warn_if_managed_tls_fallback_degraded(paths);
     }
@@ -223,6 +225,10 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             restart_xp,
         )
         .expect_err("runtime failure helper must return an error"));
+    }
+    // Re-probe after activation: an older proxy did not report the reason.
+    if target == RuntimeTarget::XpProxy {
+        warn_if_managed_tls_fallback_degraded(paths);
     }
     Ok(backups)
 }
@@ -740,11 +746,18 @@ pub(super) async fn rollback_complete_phase_binaries(
             "rollback_failed: start xp after restored runtime activation failed",
         ));
     }
-    if target == RuntimeTarget::XpProxy && !wait_for_xp_proxy_snapshot(paths) {
-        return Err(rollback_snapshot_error(paths));
+    if target == RuntimeTarget::XpProxy {
+        if !wait_for_xp_proxy_snapshot(paths) {
+            return Err(rollback_snapshot_error(paths));
+        }
+        warn_if_managed_tls_fallback_degraded(paths);
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "managed_runtimes_tests.rs"]
+mod extra_tests;
 
 #[cfg(test)]
 mod tests {

@@ -97,9 +97,10 @@ TLS 分片读取仅在完整 record 到齐后消费缓冲，取消不会丢失�
 - **Generation：** snapshot generation 已进入持久状态文件，并在 control protocol v2
   中按 active generation 单调检查；同一 prepared payload 可幂等重放，冲突 payload 或
   不同 generation 会被拒绝。
-- **Fallback 状态：** snapshot 记录 `managed_tls_fallback_ready`；未就绪时 Status 同时返回
-  有界的 `managed_tls_fallback_reason`。该值只描述本机 canary 可用性，不参与
-  deploy/switch/upgrade/rollback 的 activation 判定。
+- **Fallback 状态：** snapshot 记录 `managed_tls_fallback_ready` 与未就绪时的有界
+  `managed_tls_fallback_reason`；Status 在同一代次上返回这两个值。该值只描述本机 canary
+  可用性，不参与 deploy/switch/upgrade/rollback 的 activation 判定；旧 proxy 可忽略新增
+  字段。
 - **状态机：** `GenerationManager` 已持久化最近成功 snapshot，支持 prepare、activate、
   drain、stop、rollback 和结构化状态；重启只恢复诊断 snapshot，不自动恢复对外 listener。
 - **Listener：** `xp-proxy` 在 activate、stop 和 rollback 前等待旧 listener task 移除并

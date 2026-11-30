@@ -17,7 +17,9 @@ upgrade 和 rollback 当作激活门的一部分。该值在 XP 启动时由 can
    generation（listener 已绑定并激活）。deploy、runtime switch、upgrade 和 rollback
    使用同一个谓词。
 2. `managed_tls_fallback_ready` 降级为能力上报；未就绪时附带 ≤512 字节的
-   `managed_tls_fallback_reason`，只用于诊断。该值不得单独使激活操作失败或触发回滚。
+   `managed_tls_fallback_reason`（控制字符替换，截断带省略号），只用于诊断。该值不得单独
+   使激活操作失败或触发回滚。字段为 additive 可选：旧 proxy 忽略它，新 XP 读取旧 snapshot
+   时缺失视为未知，因此不 bump `CONTROL_PROTOCOL_VERSION`。
 3. 恢复后的 runtime pair 服务已 ready、但 native snapshot 未 active 时，保持 `xp` 与
    `xp-proxy` 运行，报告 `rollback_failed` 与最后一次 control Status；不得仅因该条件
    使节点停留在全部服务 inactive。

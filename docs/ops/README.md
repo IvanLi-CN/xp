@@ -425,8 +425,11 @@ Contract:
   `managed_tls_fallback_ready=false` with a bounded `managed_tls_fallback_reason`. This degrades
   the managed HTTPS fallback and the control-plane Mesh ingress, but deploy, runtime switch,
   upgrade and rollback all gate on the active generation, so the node remains upgradeable and
-  recoverable. Provide the token file through `XP_VLESS_CANARY_CLOUDFLARE_TOKEN_FILE`, or restore
-  a valid cached certificate, to clear the degraded state on the next XP start.
+  recoverable. Upgrade and rollback print a `managed_tls_fallback_degraded` warning before
+  replacing binaries and again after activation; a node whose previous proxy predates the field
+  reports no reason until the new generation is active. Provide the token file through
+  `XP_VLESS_CANARY_CLOUDFLARE_TOKEN_FILE`, or restore a valid cached certificate, to clear the
+  degraded state on the next XP start.
 - This does not move the admin UI / cluster API onto the VLESS port.
 - Mihomo relay groups prefer `https://<access_host[:managed_vless_port]>/generate_204`, then fall back to `api_base_url + /api/health`, then `https://www.gstatic.com/generate_204`.
 - Legacy `XP_RELAY_PROBE_*` variables are removed; startup/sync now fails fast if they are still present.

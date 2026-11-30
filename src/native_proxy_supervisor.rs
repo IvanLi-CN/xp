@@ -102,14 +102,18 @@ pub enum ManagedTlsFallback {
 }
 
 fn bounded_reason(reason: &str) -> String {
-    if reason.len() <= MANAGED_TLS_FALLBACK_REASON_LIMIT {
-        return reason.to_string();
+    let sanitized = reason
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>();
+    if sanitized.len() <= MANAGED_TLS_FALLBACK_REASON_LIMIT {
+        return sanitized;
     }
-    let mut end = MANAGED_TLS_FALLBACK_REASON_LIMIT;
-    while end > 0 && !reason.is_char_boundary(end) {
+    let mut end = MANAGED_TLS_FALLBACK_REASON_LIMIT - '…'.len_utf8();
+    while end > 0 && !sanitized.is_char_boundary(end) {
         end -= 1;
     }
-    reason[..end].to_string()
+    format!("{}…", &sanitized[..end])
 }
 
 pub fn build_snapshot(
@@ -235,7 +239,8 @@ pub fn build_snapshot(
         managed_tls_fallback_reason: if managed_tls_fallback_ready {
             None
         } else {
-            canary_reason
+            // The reason is always published together with its `false` capability.
+            Some(canary_reason.unwrap_or_else(|| "managed tls fallback is not ready".to_string()))
         },
     };
     snapshot
@@ -574,12 +579,9 @@ mod tests {
         assert!(snapshot.listeners[0].fallbacks.is_empty());
         assert_eq!(snapshot.managed_tls_fallback_ready, Some(true));
         assert_eq!(snapshot.managed_tls_fallback_reason, None);
-        assert_eq!(
-            managed_snapshot(None, true)
-                .unwrap()
-                .managed_tls_fallback_ready,
-            Some(false)
-        );
+        let unavailable = managed_snapshot(None, true).unwrap();
+        assert_eq!(unavailable.managed_tls_fallback_ready, Some(false));
+        assert!(unavailable.managed_tls_fallback_reason.is_some());
         assert_eq!(
             managed_snapshot(None, false)
                 .unwrap()
@@ -618,7 +620,21 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(snapshot.managed_tls_fallback_reason.unwrap().len(), 512);
+        let truncated = snapshot.managed_tls_fallback_reason.unwrap();
+        assert_eq!(truncated.len(), 512);
+        assert!(truncated.ends_with('…'));
+
+        let snapshot = managed_snapshot_with_canary(
+            Some(&ManagedTlsFallback::Unavailable(
+                "acme failed\nforged log line".into(),
+            )),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.managed_tls_fallback_reason.as_deref(),
+            Some("acme failed forged log line")
+        );
     }
 
     #[test]
@@ -629,10 +645,12 @@ mod tests {
             managed_tls_fallback(Ok(Some(handle)), bind).0,
             ManagedTlsFallback::Ready(bind)
         );
-        assert!(matches!(
+        assert_eq!(
             managed_tls_fallback(Ok(None), bind).0,
-            ManagedTlsFallback::Unavailable(reason) if reason.contains("access host")
-        ));
+            ManagedTlsFallback::Unavailable(
+                "vless https canary disabled: access host is not configured".into()
+            )
+        );
         assert!(matches!(
             managed_tls_fallback(Err(anyhow::anyhow!("acme down")), bind).0,
             ManagedTlsFallback::Unavailable(reason) if reason.contains("acme down")

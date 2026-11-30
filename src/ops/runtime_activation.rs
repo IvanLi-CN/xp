@@ -89,20 +89,9 @@ pub(super) fn probe_xp_proxy_status(paths: &Paths) -> Option<ControlResponse> {
 }
 
 pub(super) fn warn_if_managed_tls_fallback_degraded(paths: &Paths) {
-    let Some(response) = probe_xp_proxy_status(paths) else {
-        return;
-    };
-    if response.managed_tls_fallback_ready != Some(false) {
-        return;
+    if let Some(response) = probe_xp_proxy_status(paths) {
+        warn_on_degraded_managed_tls_fallback(&response);
     }
-    let reason = response
-        .managed_tls_fallback_reason
-        .as_deref()
-        .unwrap_or("reason unavailable");
-    eprintln!(
-        "managed_tls_fallback_degraded: {reason}; provide XP_VLESS_CANARY_CLOUDFLARE_TOKEN_FILE \
-         or restore a valid cached certificate"
-    );
 }
 
 fn snapshot_is_active(response: &ControlResponse) -> bool {
@@ -149,6 +138,20 @@ fn proxy_status(socket: &Path) -> Option<ControlResponse> {
         .then_some(response))
     }
     probe(socket).ok().flatten()
+}
+
+fn warn_on_degraded_managed_tls_fallback(response: &ControlResponse) {
+    if response.managed_tls_fallback_ready != Some(false) {
+        return;
+    }
+    let reason = response
+        .managed_tls_fallback_reason
+        .as_deref()
+        .unwrap_or("reason unavailable");
+    eprintln!(
+        "managed_tls_fallback_degraded: {reason}; provide XP_VLESS_CANARY_CLOUDFLARE_TOKEN_FILE \
+         or restore a valid cached certificate"
+    );
 }
 
 pub fn stop_xp_proxy_service(paths: &Paths) -> bool {

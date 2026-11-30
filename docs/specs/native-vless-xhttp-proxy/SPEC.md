@@ -201,8 +201,9 @@ XP 在快照中写入 `managed_tls_fallback_ready` 与 `managed_tls_fallback_rea
 报告已激活代次的值。
 
 没有托管端点时回落视为就绪。任一托管 XHTTP 端点缺少有效目标时，回落未就绪。
-回落未就绪时，`managed_tls_fallback_reason`（≤512 字节）说明 access host
-未配置、canary 证书不可用或 canary 启动失败等具体原因；该字段只用于诊断，旧 proxy 可省略。
+回落未就绪时，`managed_tls_fallback_reason`（≤512 字节，控制字符被替换）说明 access host
+未配置、canary 证书不可用或 canary 启动失败等具体原因；该字段只用于诊断，旧 proxy 可
+忽略，新 XP 读取旧 snapshot 时缺失即视为未知。
 
 `managed_tls_fallback_ready` 是节点能力上报，不是激活 readiness。激活 readiness 只由
 active generation（listener 已绑定并激活）决定；deploy、runtime switch、upgrade 与
