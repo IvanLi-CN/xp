@@ -77,7 +77,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Mihomo mirror          | active     | unverified     | [Spec][54] | -          |               |
 | Mihomo import          | active     | complete       | [Spec][56] | -          | Pasted nodes  |
 | Native VLESS XHTTP     | active     | design locked  | [Spec][57] | -          | Host gate     |
-| Native SS2022          | active     | complete       | [Spec][61] | -          |               |
+| Native SS2022          | active     | unverified     | [Spec][61] | -          | pending       |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md

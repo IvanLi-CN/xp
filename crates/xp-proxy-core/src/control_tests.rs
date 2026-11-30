@@ -414,3 +414,14 @@ fn vless_membership_still_requires_a_parseable_uuid() {
     current.users[0].uuid = uuid::Uuid::nil().to_string();
     assert!(current.validate().is_ok());
 }
+
+#[test]
+fn persisted_snapshot_warning_is_truncated_with_a_marker() {
+    let warning = bounded_warning("x".repeat(500));
+    assert!(warning.contains("..."), "missing marker: {warning}");
+    assert!(
+        warning.chars().count() <= PERSISTED_SNAPSHOT_WARNING_LIMIT + 3,
+        "warning must stay bounded: {}",
+        warning.chars().count()
+    );
+}

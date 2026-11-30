@@ -95,20 +95,44 @@ pub(super) fn probe_xp_proxy_status(paths: &Paths) -> Option<ControlResponse> {
 /// window opens; otherwise the switch would stop a working data plane and then fail ready checks
 /// against a foreign snapshot. A proxy that is not running is skipped, because activation
 /// validates the generation it starts.
+///
+/// A live proxy polls its status until the activation window expires instead of trusting one
+/// probe: a healthy v3 proxy holds its control-transition lock through activation (including the
+/// SS2022 loopback self-test), so a single probe can land while the socket accepts but does not
+/// answer yet.
 pub(super) fn preflight_xp_proxy_protocol(paths: &Paths) -> Result<(), ExitError> {
     let socket = paths.map_abs(Path::new("/run/xp-proxy/xp-proxy.sock"));
     if service_commands_are_disabled(paths) {
-        // No init system to ask. An answering control socket is the only evidence that a proxy
-        // is running; its status then has to match this build.
-        return match read_proxy_status(&socket) {
-            Some(response) => ensure_proxy_protocol_compatible(Some(response)),
-            None => Ok(()),
-        };
+        // No init system to ask. A control socket path is the only evidence that a proxy is
+        // running, and then one probe decides: a silent socket is reported as a proxy that did
+        // not answer rather than as a healthy one.
+        if !socket.exists() {
+            return Ok(());
+        }
+        return ensure_proxy_protocol_compatible(read_proxy_status(&socket));
     }
     if !xp_proxy_service_running(paths) {
         return Ok(());
     }
-    ensure_proxy_protocol_compatible(read_proxy_status(&socket))
+    poll_proxy_protocol_until_ready(&socket)
+}
+
+/// Polls a running proxy's status until it answers this build's protocol or the window expires.
+///
+/// The last observation is what gets reported, so an expiry after a foreign-version answer names
+/// that version while an expiry without any answer reports that the proxy did not answer.
+fn poll_proxy_protocol_until_ready(socket: &Path) -> Result<(), ExitError> {
+    let deadline = Instant::now() + service_ready_timeout();
+    loop {
+        let response = read_proxy_status(socket);
+        if ensure_proxy_protocol_compatible(response.clone()).is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return ensure_proxy_protocol_compatible(response);
+        }
+        thread::sleep(SERVICE_READY_POLL_INTERVAL);
+    }
 }
 
 /// Declared protocol-version contract shared by switch and deploy.

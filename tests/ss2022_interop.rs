@@ -16,17 +16,26 @@
 #[path = "support/ss2022_harness.rs"]
 mod harness;
 
-use std::{net::SocketAddr, process::Command, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    process::Command,
+    time::Duration,
+};
 
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::TcpListener,
+    net::{TcpListener, TcpStream, UdpSocket},
     time::timeout,
+};
+
+use xp_proxy_core::ss2022::{
+    ClientConfig, ReplayCache, ServerConfig, ServerUser, SsAddress, connect_tcp,
+    decode_udp_request, decode_udp_response_with_control, encode_udp_request,
 };
 
 use harness::{
     ENDPOINT_ID, ProxyFixture, REPLY_WAIT, assert_reference_tcp_rejected, password, psk_b64,
-    reference_tcp_roundtrip, reference_udp_roundtrip, snapshot_v3, spawn_tcp_echo, spawn_udp_echo,
+    psk_bytes, reference_tcp_roundtrip, snapshot_v3, spawn_tcp_echo, spawn_udp_echo,
 };
 
 const HTTP_BODY: &str = "xp-ss2022-interop-ok";
@@ -138,6 +147,211 @@ fn assert_mihomo_version(binary: &str) {
     );
 }
 
+fn native_client(server_psk_b64: &str, user_psk_b64: &str) -> ClientConfig {
+    ClientConfig {
+        server_psk: psk_bytes(server_psk_b64),
+        user_psk: psk_bytes(user_psk_b64),
+    }
+}
+
+/// TCP echo through our own SS2022 client against the reference Xray server.
+async fn native_tcp_roundtrip(
+    server: SocketAddr,
+    client: &ClientConfig,
+    target: SocketAddr,
+    payload: &[u8],
+) -> Result<(), String> {
+    let stream = TcpStream::connect(server)
+        .await
+        .map_err(|error| format!("connect the reference Xray server: {error}"))?;
+    let mut session = connect_tcp(stream, client, &SsAddress::Ip(target))
+        .await
+        .map_err(|error| format!("native SS2022 handshake: {error}"))?;
+    let first = payload.len().min(1024);
+    session
+        .write_all(&payload[..first])
+        .await
+        .map_err(|error| format!("write the first native chunk: {error}"))?;
+    session
+        .write_all(&payload[first..])
+        .await
+        .map_err(|error| format!("write the remaining native payload: {error}"))?;
+    session
+        .flush()
+        .await
+        .map_err(|error| format!("flush the native payload: {error}"))?;
+    let mut echo = vec![0u8; payload.len()];
+    session
+        .read_exact(&mut echo)
+        .await
+        .map_err(|error| format!("read the native echo: {error}"))?;
+    assert_eq!(echo, payload, "native client echo differs");
+    session
+        .shutdown()
+        .await
+        .map_err(|error| format!("shut down the native session: {error}"))?;
+    Ok(())
+}
+
+/// One UDP echo through our own SS2022 client against the reference Xray server.
+async fn native_udp_roundtrip(
+    server: SocketAddr,
+    client: &ClientConfig,
+    target: SocketAddr,
+    payload: &[u8],
+) -> Result<(), String> {
+    let socket = UdpSocket::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| format!("bind the native UDP client: {error}"))?;
+    let request = encode_udp_request(client, &SsAddress::Ip(target), payload)
+        .map_err(|error| format!("encode the native UDP request: {error}"))?;
+    let mut probe = request.clone();
+    let decoded = decode_udp_request(
+        &ServerConfig {
+            server_psk: client.server_psk,
+            users: vec![ServerUser {
+                user_id: "native-client".to_string(),
+                psk: client.user_psk,
+            }],
+        },
+        &ReplayCache::new(8, Duration::from_secs(1)),
+        &mut probe,
+    )
+    .map_err(|error| format!("decode the locally encoded UDP request: {error}"))?;
+    socket
+        .send_to(&request, server)
+        .await
+        .map_err(|error| format!("send the native UDP request: {error}"))?;
+    let mut buffer = vec![0u8; 65_535];
+    let (length, _) = socket
+        .recv_from(&mut buffer)
+        .await
+        .map_err(|error| format!("receive the native UDP response: {error}"))?;
+    let (_address, echo, control) = decode_udp_response_with_control(client, &mut buffer[..length])
+        .map_err(|error| format!("decode the native UDP response: {error}"))?;
+    if control.client_session_id != decoded.client_session_id {
+        return Err(format!(
+            "native UDP response echoed session {} instead of {}",
+            control.client_session_id, decoded.client_session_id
+        ));
+    }
+    if echo != payload {
+        return Err(format!("native UDP echo differs ({} bytes)", echo.len()));
+    }
+    Ok(())
+}
+
+/// One SOCKS5 UDP-associate roundtrip through a reference client's SOCKS inbound.
+///
+/// The control connection carries the association and must stay open for the
+/// lifetime of the exchange, so it stays in scope until the reply is decoded.
+async fn socks5_udp_roundtrip(
+    socks_port: u16,
+    target: SocketAddr,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let SocketAddr::V4(target) = target else {
+        return Err("the SOCKS5 UDP helper only encodes IPv4 targets".to_string());
+    };
+    let mut control = TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .map_err(|error| format!("connect the SOCKS5 inbound: {error}"))?;
+    control
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|error| format!("write the SOCKS5 greeting: {error}"))?;
+    let mut method = [0u8; 2];
+    control
+        .read_exact(&mut method)
+        .await
+        .map_err(|error| format!("read the SOCKS5 method: {error}"))?;
+    if method != [0x05, 0x00] {
+        return Err(format!("SOCKS5 inbound chose {method:02x?}, want no-auth"));
+    }
+    control
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .map_err(|error| format!("request the SOCKS5 UDP association: {error}"))?;
+    let mut reply = [0u8; 4];
+    control
+        .read_exact(&mut reply)
+        .await
+        .map_err(|error| format!("read the SOCKS5 UDP association reply: {error}"))?;
+    if reply[..2] != [0x05, 0x00] {
+        return Err(format!("SOCKS5 UDP associate failed: {reply:02x?}"));
+    }
+    if reply[3] != 0x01 {
+        return Err(format!(
+            "SOCKS5 UDP associate bound address family {:#04x}",
+            reply[3]
+        ));
+    }
+    let mut bound_ip = [0u8; 4];
+    control
+        .read_exact(&mut bound_ip)
+        .await
+        .map_err(|error| format!("read the SOCKS5 UDP bound address: {error}"))?;
+    let mut bound_port = [0u8; 2];
+    control
+        .read_exact(&mut bound_port)
+        .await
+        .map_err(|error| format!("read the SOCKS5 UDP bound port: {error}"))?;
+    let bound_ip = Ipv4Addr::from(bound_ip);
+    let relay = SocketAddr::from((
+        if bound_ip.is_unspecified() {
+            Ipv4Addr::LOCALHOST
+        } else {
+            bound_ip
+        },
+        u16::from_be_bytes(bound_port),
+    ));
+
+    let socket = UdpSocket::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| format!("bind the SOCKS5 UDP client: {error}"))?;
+    let mut frame = vec![0x00, 0x00, 0x00, 0x01];
+    frame.extend_from_slice(&target.ip().octets());
+    frame.extend_from_slice(&target.port().to_be_bytes());
+    frame.extend_from_slice(payload);
+    socket
+        .send_to(&frame, relay)
+        .await
+        .map_err(|error| format!("send the SOCKS5 UDP datagram: {error}"))?;
+    let mut response = vec![0u8; 65_535];
+    let (length, _) = socket
+        .recv_from(&mut response)
+        .await
+        .map_err(|error| format!("receive the SOCKS5 UDP reply: {error}"))?;
+    if length < 4 {
+        return Err("truncated SOCKS5 UDP reply".to_string());
+    }
+    if response[..2] != [0x00, 0x00] {
+        return Err("SOCKS5 UDP reply has non-zero reserved bytes".to_string());
+    }
+    if response[2] != 0 {
+        return Err("fragmented SOCKS5 UDP replies are unsupported".to_string());
+    }
+    let header_len = match response[3] {
+        0x01 => 10,
+        0x04 => 22,
+        0x03 => {
+            if length < 5 {
+                return Err("truncated SOCKS5 UDP domain reply".to_string());
+            }
+            4 + 1 + response[4] as usize + 2
+        }
+        atyp => {
+            return Err(format!(
+                "unsupported SOCKS5 UDP reply address type {atyp:#04x}"
+            ));
+        }
+    };
+    if length < header_len {
+        return Err("truncated SOCKS5 UDP reply".to_string());
+    }
+    Ok(response[header_len..length].to_vec())
+}
+
 #[tokio::test]
 #[ignore = "requires the interop peers; run via scripts/e2e/run-ss2022-interop.sh"]
 async fn xray_client_reaches_the_native_listener() {
@@ -151,6 +365,18 @@ async fn xray_client_reaches_the_native_listener() {
         .expect("Xray client request");
     assert_eq!(body, HTTP_BODY);
     echo.abort();
+
+    let (udp_target, udp_echo) = spawn_udp_echo().await;
+    let udp_payload = b"xray socks5 udp echo through the native listener";
+    let reply = timeout(
+        REPLY_WAIT * 2,
+        socks5_udp_roundtrip(env_u16("XP_E2E_XRAY_CLIENT_SOCKS"), udp_target, udp_payload),
+    )
+    .await
+    .expect("Xray SOCKS5 UDP roundtrip timed out")
+    .expect("Xray SOCKS5 UDP roundtrip");
+    assert_eq!(reply, udp_payload);
+    udp_echo.abort();
 }
 
 #[tokio::test]
@@ -167,6 +393,18 @@ async fn mihomo_subscription_entry_reaches_the_native_listener() {
         .expect("Mihomo request");
     assert_eq!(body, HTTP_BODY);
     echo.abort();
+
+    let (udp_target, udp_echo) = spawn_udp_echo().await;
+    let udp_payload = b"mihomo socks5 udp echo through the native listener";
+    let reply = timeout(
+        REPLY_WAIT * 2,
+        socks5_udp_roundtrip(env_u16("XP_E2E_MIHOMO_MIXED_PORT"), udp_target, udp_payload),
+    )
+    .await
+    .expect("Mihomo SOCKS5 UDP roundtrip timed out")
+    .expect("Mihomo SOCKS5 UDP roundtrip");
+    assert_eq!(reply, udp_payload);
+    udp_echo.abort();
 }
 
 #[tokio::test]
@@ -189,14 +427,16 @@ async fn xray_client_with_wrong_credentials_cannot_escape() {
 async fn our_client_reaches_the_reference_xray_server_tcp_and_udp() {
     let _lock = PEER_LOCK.lock().await;
     let server = SocketAddr::from(([127, 0, 0, 1], env_u16("XP_E2E_XRAY_SS_SERVER_PORT")));
-    let user_psk = env_string("XP_E2E_SS_USER1_PSK");
-    let candidate = password(&env_string("XP_E2E_SS_SERVER_PSK"), &user_psk);
+    let client = native_client(
+        &env_string("XP_E2E_SS_SERVER_PSK"),
+        &env_string("XP_E2E_SS_USER1_PSK"),
+    );
 
     let (tcp_target, tcp_echo) = spawn_tcp_echo();
     let payload = vec![0x7Eu8; 256 * 1024];
     timeout(
         REPLY_WAIT * 2,
-        reference_tcp_roundtrip(server, &candidate, tcp_target, &payload),
+        native_tcp_roundtrip(server, &client, tcp_target, &payload),
     )
     .await
     .expect("Xray SS TCP roundtrip timed out")
@@ -206,7 +446,7 @@ async fn our_client_reaches_the_reference_xray_server_tcp_and_udp() {
     let (udp_target, udp_echo) = spawn_udp_echo().await;
     timeout(
         REPLY_WAIT,
-        reference_udp_roundtrip(server, &candidate, udp_target, b"xray ss2022 udp echo"),
+        native_udp_roundtrip(server, &client, udp_target, b"xray ss2022 udp echo"),
     )
     .await
     .expect("Xray SS UDP roundtrip timed out")

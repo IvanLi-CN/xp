@@ -616,7 +616,8 @@ mod tests {
     ) -> std::thread::JoinHandle<()> {
         use std::io::{Read, Write};
         use xp_proxy_core::control::{
-            ControlRequest, ControlResponse, GenerationState, encode_frame,
+            CONTROL_PROTOCOL_VERSION, ControlRequest, ControlResponse, GenerationState,
+            encode_frame,
         };
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || {
@@ -626,6 +627,11 @@ mod tests {
             let mut body = vec![0; u32::from_be_bytes(header) as usize];
             stream.read_exact(&mut body).unwrap();
             let request: ControlRequest = serde_json::from_slice(&body).unwrap();
+            // A real proxy speaking another protocol version reads the request and closes
+            // without replying; only this build answers with a status frame.
+            if protocol_version != CONTROL_PROTOCOL_VERSION {
+                return;
+            }
             let response = ControlResponse {
                 protocol_version,
                 request_id: request.request_id,
@@ -668,7 +674,11 @@ mod tests {
 
         assert_eq!(error.code, 7);
         assert!(error.message.starts_with("runtime_protocol_mismatch:"));
-        assert!(error.message.contains("v2"), "{}", error.message);
+        assert!(
+            error.message.contains("did not answer"),
+            "{}",
+            error.message
+        );
         assert!(error.message.contains("v3"), "{}", error.message);
         // Nothing was stopped and no runtime state was written.
         assert!(read_state_file(&paths).unwrap().is_none());

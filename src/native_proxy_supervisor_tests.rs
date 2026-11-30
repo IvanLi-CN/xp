@@ -495,14 +495,17 @@ fn one_user_entry_carries_only_the_credentials_its_memberships_need() {
     let ss = ss_endpoint("ss", 8443, xp_test_fixtures::endpoint_ss_meta().clone());
     let member_both = snapshot_user(xp_test_fixtures::primary_user_id(), 3);
     let member_ss_only = snapshot_user(xp_test_fixtures::secondary_user_id(), 5);
+    let member_vless_only = snapshot_user("vless-only-user", 7);
     let users = BTreeMap::from([
         (member_both.user_id.clone(), member_both),
         (member_ss_only.user_id.clone(), member_ss_only),
+        (member_vless_only.user_id.clone(), member_vless_only),
     ]);
     let memberships = vec![
         membership(xp_test_fixtures::primary_user_id(), "vless"),
         membership(xp_test_fixtures::primary_user_id(), "ss"),
         membership(xp_test_fixtures::secondary_user_id(), "ss"),
+        membership("vless-only-user", "vless"),
     ];
     let snapshot = build_snapshot_with_enabled(
         xp_test_fixtures::primary_node_id(),
@@ -515,22 +518,46 @@ fn one_user_entry_carries_only_the_credentials_its_memberships_need() {
     )
     .unwrap();
 
-    assert_eq!(snapshot.users.len(), 2, "one entry per user_id");
-    assert_eq!(snapshot.memberships.len(), 3);
+    assert_eq!(snapshot.users.len(), 3, "one entry per user_id");
+    assert_eq!(snapshot.memberships.len(), 4);
     let both = snapshot
         .users
         .iter()
         .find(|user| user.user_id == xp_test_fixtures::primary_user_id())
         .unwrap();
     assert!(uuid::Uuid::parse_str(&both.uuid).is_ok());
-    assert!(both.ss2022_psk_b64.is_some());
+    let both_psk = crate::credentials::derive_ss2022_user_psk_b64(
+        "cluster-key",
+        xp_test_fixtures::primary_user_id(),
+        3,
+    )
+    .unwrap();
+    assert_eq!(both.ss2022_psk_b64.as_deref(), Some(both_psk.as_str()));
     let ss_only = snapshot
         .users
         .iter()
         .find(|user| user.user_id == xp_test_fixtures::secondary_user_id())
         .unwrap();
     assert!(ss_only.uuid.is_empty());
-    assert!(ss_only.ss2022_psk_b64.is_some());
+    let ss_only_psk = crate::credentials::derive_ss2022_user_psk_b64(
+        "cluster-key",
+        xp_test_fixtures::secondary_user_id(),
+        5,
+    )
+    .unwrap();
+    assert_eq!(
+        ss_only.ss2022_psk_b64.as_deref(),
+        Some(ss_only_psk.as_str())
+    );
+    // Each user's PSK comes from that user's own credential epoch, never a shared constant.
+    assert_ne!(both_psk, ss_only_psk);
+    let vless_only = snapshot
+        .users
+        .iter()
+        .find(|user| user.user_id == "vless-only-user")
+        .unwrap();
+    assert!(uuid::Uuid::parse_str(&vless_only.uuid).is_ok());
+    assert_eq!(vless_only.ss2022_psk_b64, None);
 }
 
 #[test]

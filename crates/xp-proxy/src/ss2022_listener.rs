@@ -25,10 +25,9 @@ use tokio::{
 use xp_proxy_core::{
     GenerationManager, MembershipRef, UserSnapshot,
     ss2022::{
-        ClientConfig, METHOD_2022_BLAKE3_AES_128_GCM, PSK_LEN, REPLAY_CAPACITY, REPLAY_TTL_SECS,
-        ReplayCache, ServerConfig, ServerUser, SsAddress, UdpResponseControl, UserIndex,
-        accept_tcp_with_index, connect_tcp, decode_psk_b64, decode_udp_request_with_index,
-        encode_udp_response, random_u64,
+        ClientConfig, METHOD_2022_BLAKE3_AES_128_GCM, PSK_LEN, ReplayCache, ServerConfig,
+        ServerUser, SsAddress, UdpResponseControl, UserIndex, accept_tcp_with_index, connect_tcp,
+        decode_psk_b64, decode_udp_request_with_index, encode_udp_response, random_u64,
     },
 };
 
@@ -119,7 +118,8 @@ pub(crate) struct SsServer {
     cfg: ServerConfig,
     index: UserIndex,
     user_psks: HashMap<String, [u8; PSK_LEN]>,
-    replay: ReplayCache,
+    /// Shared across generations of the same bind so the 60 s replay window holds.
+    replay: Arc<ReplayCache>,
     last_error: Mutex<Option<Instant>>,
 }
 
@@ -135,6 +135,7 @@ impl SsServer {
         server_psk_b64: &str,
         users: &[UserSnapshot],
         memberships: &[MembershipRef],
+        replay: Arc<ReplayCache>,
     ) -> Result<Self, String> {
         if method != METHOD_2022_BLAKE3_AES_128_GCM {
             return Err(format!("unsupported SS2022 method: {method}"));
@@ -194,7 +195,7 @@ impl SsServer {
             cfg,
             index,
             user_psks,
-            replay: ReplayCache::new(REPLAY_CAPACITY, Duration::from_secs(REPLAY_TTL_SECS)),
+            replay,
             last_error: Mutex::new(None),
         })
     }
@@ -365,6 +366,7 @@ pub(crate) async fn serve(
     server: Arc<SsServer>,
     traffic: Arc<TrafficContext>,
     stop: Arc<Notify>,
+    manager: GenerationManager,
 ) {
     // The UDP path runs in its own task: association setup must never delay accepts.
     let udp_task = tokio::spawn(serve_udp(udp, server.clone(), traffic.clone()));
@@ -373,6 +375,16 @@ pub(crate) async fn serve(
             _ = stop.notified() => break,
             accepted = tcp.accept() => match accepted {
                 Ok((stream, _)) => {
+                    // A drained or stopped generation answers no new handshake; the
+                    // self-test runs while the generation is still Prepared/Active.
+                    if matches!(
+                        manager.state().0,
+                        xp_proxy_core::control::GenerationState::Draining
+                            | xp_proxy_core::control::GenerationState::Stopped
+                    ) {
+                        drop(stream);
+                        continue;
+                    }
                     let server = server.clone();
                     let traffic = traffic.clone();
                     tokio::spawn(serve_tcp(stream, server, traffic));
@@ -393,6 +405,8 @@ async fn serve_udp(udp: UdpSocket, server: Arc<SsServer>, traffic: Arc<TrafficCo
     let udp = Arc::new(udp);
     let mut relay = UdpRelay::new(UDP_SESSION_IDLE);
     let (ready, mut associations) = mpsc::channel::<AssociationOutcome>(UDP_READY_CAPACITY);
+    // Readers report their session id when they exit so its association is released.
+    let (exits, mut exited) = mpsc::unbounded_channel::<u64>();
     let mut setups = JoinSet::new();
     let mut buffer = vec![0u8; MAX_DATAGRAM];
     loop {
@@ -410,10 +424,15 @@ async fn serve_udp(udp: UdpSocket, server: Arc<SsServer>, traffic: Arc<TrafficCo
                 Err(error) => server.note_failure(&format!("udp receive: {error}")),
             },
             prepared = associations.recv() => match prepared {
-                Some(outcome) => relay.accept_outcome(outcome, &server, &udp),
+                Some(outcome) => relay.accept_outcome(outcome, &server, &udp, &exits),
                 // Only reached when this task's own sender is gone.
                 None => return,
             },
+            exit = exited.recv() => {
+                if let Some(client_session_id) = exit {
+                    relay.remove_session(client_session_id);
+                }
+            }
         }
     }
 }
@@ -583,7 +602,9 @@ impl UdpRelay {
         if self.pending.contains_key(&client_session_id) {
             return None;
         }
-        self.start_pending(client_session_id);
+        if !self.start_pending(client_session_id) {
+            return None;
+        }
         Some(AssociationSetup {
             client_session_id,
             target: request.target,
@@ -595,17 +616,14 @@ impl UdpRelay {
         })
     }
 
-    fn start_pending(&mut self, id: u64) {
-        if self.pending.len() >= UDP_PENDING_LIMIT
-            && let Some(oldest) = self
-                .pending
-                .iter()
-                .min_by_key(|(_, started)| **started)
-                .map(|(id, _)| *id)
-        {
-            self.pending.remove(&oldest);
+    /// Claims one pending slot. At the hard bound the datagram is dropped: evicting a
+    /// live entry would let its later outcome insert behind a newer association.
+    fn start_pending(&mut self, id: u64) -> bool {
+        if self.pending.len() >= UDP_PENDING_LIMIT {
+            return false;
         }
         self.pending.insert(id, Instant::now());
+        true
     }
 
     /// Inserts one fully prepared association. This is the only place a session enters
@@ -615,6 +633,7 @@ impl UdpRelay {
         outcome: AssociationOutcome,
         server: &Arc<SsServer>,
         listener: &Arc<UdpSocket>,
+        exits: &mpsc::UnboundedSender<u64>,
     ) {
         let prepared = match outcome {
             AssociationOutcome::Ready(prepared) => prepared,
@@ -623,7 +642,11 @@ impl UdpRelay {
                 return;
             }
         };
-        self.pending.remove(&prepared.client_session_id);
+        // Only an outcome that still owns its pending slot may become a session; a
+        // late result for a dropped or swept entry is discarded entirely.
+        if self.pending.remove(&prepared.client_session_id).is_none() {
+            return;
+        }
         self.remove_session(prepared.client_session_id);
         self.evict_oldest_session();
         let server_session_id = match random_u64() {
@@ -643,6 +666,7 @@ impl UdpRelay {
             server_session_id,
             user_psk: prepared.user_psk,
             scope: prepared.scope.clone(),
+            exits: exits.clone(),
         });
         self.sessions.insert(
             prepared.client_session_id,
@@ -679,6 +703,11 @@ impl UdpRelay {
     pub(crate) fn session_count(&self) -> usize {
         self.sessions.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
 }
 
 impl Drop for UdpRelay {
@@ -700,6 +729,13 @@ pub(crate) struct AssociationSetup {
     user_psk: [u8; PSK_LEN],
     scope: TrafficScope,
     payload: Vec<u8>,
+}
+
+#[cfg(test)]
+impl AssociationSetup {
+    pub(crate) fn client_session_id(&self) -> u64 {
+        self.client_session_id
+    }
 }
 
 /// A fully prepared association handed back to the listener's UDP task.
@@ -785,6 +821,8 @@ struct ReaderRequest {
     server_session_id: u64,
     user_psk: [u8; PSK_LEN],
     scope: TrafficScope,
+    /// Reports this session when the reader exits, so its association is released.
+    exits: mpsc::UnboundedSender<u64>,
 }
 
 fn spawn_reader(request: ReaderRequest) -> JoinHandle<()> {
@@ -793,12 +831,11 @@ fn spawn_reader(request: ReaderRequest) -> JoinHandle<()> {
         let mut output = Vec::with_capacity(MAX_DATAGRAM + 256);
         let mut packet_id = 0u64;
         loop {
-            let Ok(length) = request.upstream.recv(&mut buffer).await else {
-                return;
+            let length = match request.upstream.recv(&mut buffer).await {
+                // A zero-length datagram is a valid reply and is answered as such.
+                Ok(length) => length,
+                Err(_) => break,
             };
-            if length == 0 {
-                return;
-            }
             packet_id = packet_id.wrapping_add(1);
             output.clear();
             let control = UdpResponseControl {
@@ -824,10 +861,11 @@ fn spawn_reader(request: ReaderRequest) -> JoinHandle<()> {
                 .await
                 .is_err()
             {
-                return;
+                break;
             }
             request.scope.add_downlink(length as u64);
         }
+        let _ = request.exits.send(request.client_session_id);
     })
 }
 

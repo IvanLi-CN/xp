@@ -31,13 +31,14 @@
 
 验收命令与观察结果：
 
-- `cargo test -p xp-proxy-core` → 71 passed。
-- `cargo test -p xp-proxy` → 48 passed。
-- `cargo test -p xp --lib` → 2243 passed，4 ignored。
+- `cargo test -p xp-proxy-core` → 77 passed。
+- `cargo test -p xp-proxy` → 54 passed。
+- `cargo test -p xp --lib` → 2254 passed，4 ignored。
 - `cargo build -p xp-proxy && cargo test --test ss2022_e2e -- --ignored --test-threads=1`
-  → 9 passed。
+  → 10 passed。
 - 互操作（L2）：以 `XP_E2E_XRAY_BIN=<Xray 26.3.27 macos-arm64 binary>` 运行
-  `scripts/e2e/run-ss2022-interop.sh` → L1/L3 suite 9 passed；L2 suite 5 passed：
+  `scripts/e2e/run-ss2022-interop.sh` → L1/L3 suite 10 passed；L2 suite 5 passed（Xray 客户端、
+  Mihomo 订阅入口与原生客户端到参考 Xray 服务端均为 TCP + UDP）：
   `xray_client_reaches_the_native_listener`、
   `mihomo_subscription_entry_reaches_the_native_listener`、
   `our_client_reaches_the_reference_xray_server_tcp_and_udp`、
@@ -52,8 +53,10 @@
 
 ## Coverage / rollout summary
 
-- control protocol v3 把 `xp` 与 `xp-proxy` 绑定为同版本对：升级与回滚在既有
-  managed-runtime 阶段同时替换两者，混合版本对不会激活任何快照。
+- control protocol v3 把 `xp` 与 `xp-proxy` 绑定为同版本对：混合版本对不会激活新快照，但
+  `xp-ops upgrade` 先安装并重启 `xp`、之后才替换托管运行时，旧 proxy 在窗口内仍以旧
+  generation 服务，而新 `xp` 读其状态会被拒，per-membership 采样中断。升级与回滚不存在跨两个
+  二进制的原子事务；运维必须把停止 proxy 与替换/恢复两个二进制视为同一步骤。
 - `xp-ops runtime switch` 与 `deploy --runtime xp-proxy` 在停止任何服务前探测运行中的
   proxy；协议不匹配以 `runtime_protocol_mismatch` 失败，且不改变 runtime 状态。
 - 容器保持 Xray-only；runtime 选择始终是节点本地事实，不进入 Raft；订阅渲染与端点元数据
@@ -64,8 +67,12 @@
 ## Remaining Gaps
 
 - 用 native 客户端替换 `endpoint_probe` 的 SS 探测（独立后续事项，复用本主题模块）。
-- 向 `shadowsocks-rust` 上游提出 `user_key()` 与服务端 UDP payload API，以最终删除自研
-  EIH 与分帧。
+- 向 `shadowsocks-rust` 上游请求 `ProxyServerStream` 级别的公开认证用户访问器（`user_key()`
+  本身已公开，但流不暴露它）与服务端分帧/UDP payload API，以最终删除自研 EIH 与分帧。
+- OUTSTANDING：成对的 v2↔v3 升级与回滚证据（REQ-SS2022-052、AC-6）尚未产生，本次变更没有
+  执行配对的 v2↔v3 运行；当前只有 v2/v3 快照与状态响应拒绝的代码路径与单测。
+- 已知限制：`credential_epoch` 轮换只影响新握手与新的 UDP association；已建立的 SS TCP 会话
+  继续转发，直到客户端或目标端关闭。
 - VLESS 侧 per-endpoint membership 授权与激活自检的对齐另行跟踪；当前 SS 路径更严格。
 - XP 在每个 reconcile tick（默认 30 秒）都会用新 generation 重新发布快照（既有行为，非本主题
   引入），会重建 listener 并重置 SS UDP association。发布去重/复用属于独立的控制面事项。

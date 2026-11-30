@@ -23,7 +23,7 @@ pub use metrics::{
 pub use ss2022::{
     ClientConfig, ReplayCache, ServerConfig, ServerUser, Ss2022Error, SsAddress, UdpRequest,
     UdpResponseControl, accept_tcp, connect_tcp, decode_udp_request, decode_udp_response,
-    encode_udp_request, encode_udp_response,
+    decode_udp_response_with_control, encode_udp_request, encode_udp_response,
 };
 pub use transport::{RealityConfig, XhttpConfig, XmuxSettings};
 pub use vless::{VlessRequest, VlessRequestError, authorized_user};

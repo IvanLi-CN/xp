@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
@@ -13,13 +13,14 @@ use tokio::{
     time::{Duration, timeout},
 };
 use xp_proxy_core::{
-    CONTROL_PROTOCOL_VERSION, GenerationManager, ProxySnapshot,
+    CONTROL_PROTOCOL_VERSION, GenerationManager, ProxySnapshot, ReplayCache,
     control::{
         ControlOperation, ControlRequest, ControlResponse, FallbackSnapshot, ListenerSnapshot,
         RealitySnapshot, XmuxSnapshot, decode_frame, encode_frame,
     },
     fallback::FallbackTarget,
     reality::authenticate_client_hello_with_policy,
+    ss2022::{REPLAY_CAPACITY, REPLAY_TTL_SECS},
     tls_hello::parse_client_hello,
     vless::decode_request,
 };
@@ -77,6 +78,8 @@ struct OutboundConfig {
 #[derive(Default)]
 struct ListenerRuntime {
     bound: Mutex<HashMap<std::net::SocketAddr, Arc<Notify>>>,
+    /// One replay cache per TCP bind, kept across generations so the SS2022 window holds.
+    replay: Mutex<BTreeMap<std::net::SocketAddr, Arc<ReplayCache>>>,
     transition: tokio::sync::Mutex<()>,
     self_test_skipped: ss2022_listener::SelfTestSkips,
 }
@@ -96,6 +99,27 @@ impl ListenerRuntime {
             .lock()
             .expect("listener runtime lock poisoned")
             .remove(&bind)
+    }
+
+    fn replay_cache(&self, bind: std::net::SocketAddr) -> Arc<ReplayCache> {
+        let mut replay = self.replay.lock().expect("listener runtime lock poisoned");
+        replay
+            .entry(bind)
+            .or_insert_with(|| {
+                Arc::new(ReplayCache::new(
+                    REPLAY_CAPACITY,
+                    Duration::from_secs(REPLAY_TTL_SECS),
+                ))
+            })
+            .clone()
+    }
+
+    /// Drops replay state for binds the committed generation no longer serves.
+    fn prune_replay(&self, keep: &HashSet<std::net::SocketAddr>) {
+        self.replay
+            .lock()
+            .expect("listener runtime lock poisoned")
+            .retain(|bind, _| keep.contains(bind));
     }
 
     async fn stop_all(&self) -> bool {
@@ -548,7 +572,10 @@ async fn read_vless_request(
 /// One staged bind. An SS2022 listener also owns a UDP socket and an immutable
 /// per-generation credential set; a VLESS listener keeps today's byte-peek dispatch.
 enum ListenerKind {
-    Vless,
+    Vless {
+        listener: Box<ListenerSnapshot>,
+        users: Vec<xp_proxy_core::control::UserSnapshot>,
+    },
     Ss2022 {
         server: Arc<ss2022_listener::SsServer>,
         udp: tokio::net::UdpSocket,
@@ -575,7 +602,10 @@ async fn start_snapshot_listeners(
         let bind = listener.bind().parse::<std::net::SocketAddr>()?;
         let tcp = listen::bind(bind)?;
         let kind = match listener {
-            ListenerSnapshot::VlessXhttp { .. } => ListenerKind::Vless,
+            ListenerSnapshot::VlessXhttp { .. } => ListenerKind::Vless {
+                listener: Box::new(listener.clone()),
+                users: snapshot.users.clone(),
+            },
             ListenerSnapshot::Ss2022 {
                 endpoint_id,
                 method,
@@ -588,6 +618,7 @@ async fn start_snapshot_listeners(
                     server_psk_b64,
                     &snapshot.users,
                     &snapshot.memberships,
+                    runtime.replay_cache(bind),
                 )
                 .map_err(anyhow::Error::msg)?;
                 let udp = listen::bind_udp(bind)
@@ -615,7 +646,7 @@ async fn start_snapshot_listeners(
         let runtime = runtime.clone();
         let traffic = traffic.clone();
         match kind {
-            ListenerKind::Vless => {
+            ListenerKind::Vless { listener, users } => {
                 let manager = manager.clone();
                 tokio::spawn(async move {
                     loop {
@@ -626,9 +657,7 @@ async fn start_snapshot_listeners(
                         let Ok((stream, _)) = accepted else {
                             break;
                         };
-                        let Some(active) = manager.active_snapshot() else {
-                            continue;
-                        };
+                        // A drained or stopped generation answers no new connection.
                         if matches!(
                             manager.state().0,
                             xp_proxy_core::control::GenerationState::Draining
@@ -636,15 +665,10 @@ async fn start_snapshot_listeners(
                         ) {
                             continue;
                         }
-                        let Some(listener) = active
-                            .listeners
-                            .iter()
-                            .find(|candidate| candidate.bind() == bind.to_string())
-                            .cloned()
-                        else {
-                            continue;
-                        };
-                        let users = active.users;
+                        // The staged candidate owns these values, so a same-bind protocol
+                        // swap can never route another protocol's snapshot here.
+                        let listener = (*listener).clone();
+                        let users = users.clone();
                         let traffic = traffic.clone();
                         tokio::spawn(async move {
                             if let Err(error) =
@@ -663,8 +687,9 @@ async fn start_snapshot_listeners(
             ListenerKind::Ss2022 { server, udp } => {
                 let loopback = ss2022_listener::loopback_address(tcp.local_addr()?);
                 self_tests.push((server.clone(), loopback));
+                let manager = manager.clone();
                 tokio::spawn(async move {
-                    ss2022_listener::serve(tcp, udp, server, traffic, stop).await;
+                    ss2022_listener::serve(tcp, udp, server, traffic, stop, manager).await;
                     let _ = runtime.stop_token(bind);
                 });
             }
@@ -732,6 +757,11 @@ async fn replace_listeners(
     commit: impl FnOnce() -> Result<u64, String>,
 ) -> Result<u64> {
     let previous = manager.active_snapshot();
+    let keep = snapshot
+        .listeners
+        .iter()
+        .filter_map(|listener| listener.bind().parse::<std::net::SocketAddr>().ok())
+        .collect::<HashSet<_>>();
     if !runtime.stop_all().await {
         manager.stop();
         anyhow::bail!("active listeners did not release before activation");
@@ -761,6 +791,10 @@ async fn replace_listeners(
                 "candidate activation failed; previous listener recovery failed: {error}"
             );
         }
+    } else {
+        // Only a committed generation may retire replay state: a failed candidate
+        // must not reset the window of the generation it left serving.
+        runtime.prune_replay(&keep);
     }
     result
 }

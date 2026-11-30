@@ -28,7 +28,8 @@ const CLIENT_SOCKET_TYPE: u8 = 0;
 const SERVER_SOCKET_TYPE: u8 = 1;
 const BLOCK_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
-const MIN_ADDRESS_LEN: usize = 7;
+/// Smallest serialized address: ATYP + length byte + one-character domain + port.
+const MIN_ADDRESS_LEN: usize = 5;
 
 fn aes128(key: &[u8; PSK_LEN]) -> Result<Aes128, Ss2022Error> {
     Aes128::new_from_slice(key).map_err(|_| Ss2022Error::InvalidMethod)
@@ -240,14 +241,23 @@ pub fn decode_udp_response(
     cfg: &ClientConfig,
     packet: &mut [u8],
 ) -> Result<(SsAddress, Vec<u8>), Ss2022Error> {
-    decode_udp_response_at(cfg, packet, random::now_secs())
+    let (target, payload, _) = decode_udp_response_with_control(cfg, packet)?;
+    Ok((target, payload))
 }
 
-fn decode_udp_response_at(
+/// Decode one server datagram and keep the identifiers the client needs to match it.
+pub fn decode_udp_response_with_control(
+    cfg: &ClientConfig,
+    packet: &mut [u8],
+) -> Result<(SsAddress, Vec<u8>, UdpResponseControl), Ss2022Error> {
+    decode_udp_response_with_control_at(cfg, packet, random::now_secs())
+}
+
+fn decode_udp_response_with_control_at(
     cfg: &ClientConfig,
     packet: &mut [u8],
     now: u64,
-) -> Result<(SsAddress, Vec<u8>), Ss2022Error> {
+) -> Result<(SsAddress, Vec<u8>, UdpResponseControl), Ss2022Error> {
     let minimum = BLOCK_LEN + 1 + 8 + 8 + 2 + TAG_LEN + MIN_ADDRESS_LEN;
     if packet.len() < minimum {
         return Err(Ss2022Error::PacketTooShort);
@@ -256,8 +266,9 @@ fn decode_udp_response_at(
     session_block.copy_from_slice(&packet[..BLOCK_LEN]);
     ecb_decrypt(&cfg.user_psk, &mut session_block)?;
     packet[..BLOCK_LEN].copy_from_slice(&session_block);
-    let session_id = be_u64(&session_block[..8])?;
-    let cipher = UdpCipher::new(METHOD, &cfg.user_psk, session_id);
+    let server_session_id = be_u64(&session_block[..8])?;
+    let packet_id = be_u64(&session_block[8..BLOCK_LEN])?;
+    let cipher = UdpCipher::new(METHOD, &cfg.user_psk, server_session_id);
     let nonce = nonce_from(&session_block);
     if !cipher.decrypt_packet(&nonce, &mut packet[BLOCK_LEN..]) {
         return Err(Ss2022Error::DecryptData);
@@ -275,7 +286,7 @@ fn decode_udp_response_at(
     if !random::timestamp_valid(timestamp, now) {
         return Err(Ss2022Error::InvalidTimestamp);
     }
-    codec::get_u64(data, &mut pos)?;
+    let client_session_id = codec::get_u64(data, &mut pos)?;
     let padding = codec::get_u16(data, &mut pos)? as usize;
     pos = pos
         .checked_add(padding)
@@ -285,7 +296,15 @@ fn decode_udp_response_at(
     }
     let (target, consumed) = SsAddress::read_from(&data[pos..])?;
     pos += consumed;
-    Ok((target, data[pos..].to_vec()))
+    Ok((
+        target,
+        data[pos..].to_vec(),
+        UdpResponseControl {
+            server_session_id,
+            packet_id,
+            client_session_id,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -357,6 +376,50 @@ mod tests {
         assert_eq!(be_u64(&packet[..8]).unwrap(), control.server_session_id);
         assert_eq!(be_u64(&packet[8..16]).unwrap(), control.packet_id);
         assert_eq!(be_u64(&packet[25..33]).unwrap(), control.client_session_id);
+    }
+
+    #[test]
+    fn udp_shortest_domain_request_roundtrips() {
+        let target = SsAddress::Domain("a".into(), 53);
+        let mut packet = encode_udp_request(&client(), &target, b"x").unwrap();
+        let request = decode_udp_request(&server(), &cache(), &mut packet).unwrap();
+        assert_eq!(request.target, target);
+        assert_eq!(request.payload, b"x");
+    }
+
+    #[test]
+    fn udp_response_with_shortest_domain_decodes() {
+        let target = SsAddress::Domain("a".into(), 1);
+        let control = UdpResponseControl {
+            server_session_id: 5,
+            packet_id: 6,
+            client_session_id: 7,
+        };
+        let mut packet = Vec::new();
+        encode_udp_response(&USER_PSK, &target, &control, b"", &mut packet).unwrap();
+        let (decoded, payload) = decode_udp_response(&client(), &mut packet).unwrap();
+        assert_eq!(decoded, target);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn udp_response_control_echoes_the_request_session() {
+        let target = domain();
+        let mut request_packet = encode_udp_request(&client(), &target, b"ping").unwrap();
+        let request = decode_udp_request(&server(), &cache(), &mut request_packet).unwrap();
+        let control = UdpResponseControl {
+            server_session_id: 42,
+            packet_id: 1,
+            client_session_id: request.client_session_id,
+        };
+        let mut response = Vec::new();
+        encode_udp_response(&USER_PSK, &target, &control, b"pong", &mut response).unwrap();
+        let (decoded_target, payload, decoded_control) =
+            decode_udp_response_with_control(&client(), &mut response).unwrap();
+        assert_eq!(decoded_target, target);
+        assert_eq!(payload, b"pong");
+        assert_eq!(decoded_control, control);
+        assert_eq!(decoded_control.client_session_id, request.client_session_id);
     }
 
     #[test]

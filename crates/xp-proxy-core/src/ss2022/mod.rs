@@ -21,7 +21,7 @@ pub use replay::ReplayCache;
 pub use tcp::{TcpClientSession, TcpServerSession, accept_tcp, accept_tcp_with_index, connect_tcp};
 pub use udp::{
     UdpRequest, UdpResponseControl, decode_udp_request, decode_udp_request_with_index,
-    decode_udp_response, encode_udp_request, encode_udp_response,
+    decode_udp_response, decode_udp_response_with_control, encode_udp_request, encode_udp_response,
 };
 pub use users::UserIndex;
 

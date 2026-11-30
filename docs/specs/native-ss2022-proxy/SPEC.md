@@ -130,15 +130,17 @@
 - generation 语义 MUST 保持不变：任何快照变化（含 `credential_epoch` 轮换）都以整份快照替换
   listener，不存在按用户热更新。
 - Inputs：新的完整快照。
-- Outputs：旧 generation drain 后释放端口，新 generation 绑定；轮换导致既有 SS 连接关闭，这一点
-  必须写入实现与运维文档。
+- Outputs：旧 generation 释放监听端口，新 generation 绑定；轮换只作用于新握手与新的 UDP
+  association，已建立的 SS TCP 会话继续转发到客户端或目标端关闭为止，这一点必须写入实现与
+  运维文档。
 
 ### 安全与资源
 
 #### REQ-SS2022-020
 
 - TCP 与 UDP MUST 做 salt 重放防护：60 秒窗口（时间戳容差的 2 倍）、命中即拒、每 listener 有界
-  缓存（上限 8192 条）、溢出淘汰最旧并计数告警。
+  的 FIFO + TTL 缓存（上限 8192 条），超出容量时淘汰最旧条目不阻塞请求；淘汰与重复计数只作为
+  诊断量保留，尚未对外透出为告警。
 - Inputs：同一 salt 的重复请求、洪泛请求。
 - Outputs：重复 salt 被拒；缓存占用有界且计入节点内存预算，不因洪泛无限增长。
 
@@ -210,10 +212,13 @@
 
 #### REQ-SS2022-052
 
-- `xp` 与 `xp-proxy` MUST 在同一升级事务内替换与回滚；协议 v3 只允许与同版本对成对存在，
-  持久化快照跨版本 MUST 被拒绝并报错。
+- `xp` 与 `xp-proxy` MUST 作为同版本对替换与回滚；协议 v3 只允许与同版本对成对存在，
+  持久化快照与状态响应跨版本 MUST 被拒绝并报错。
 - Inputs：升级、回滚、崩溃重启。
-- Outputs：不存在"新 XP + 旧代理"或反向组合服务 SS 端点的窗口；回滚证据覆盖 v2 与 v3。
+- Outputs：混合版本对不激活新快照；但旧 proxy 可能继续以旧 generation 服务，而新 `xp` 读其
+  状态会被拒，per-membership 采样随之中断。升级与回滚不存在跨两个二进制的原子事务；运维
+  MUST 把停止 proxy 与替换或恢复两个二进制视为同一步骤。v2 与 v3 的升级/回滚证据见
+  VER-SS2022-052。
 
 #### REQ-SS2022-053
 
@@ -258,10 +263,19 @@ xp-proxy-core client -> Xray SS inbound           (参考实现作为服务端)
 xp-proxy-core client -> xp-proxy SS listener      (自检与回归)
 ```
 
-每条路径覆盖 TCP 小包/大包、UDP echo、并发会话、长连接与重连、错误 iPSK、错误 uPSK、非成员
-uPSK、重放 salt、非法 method、超长 payload 与明文 HTTP 探测。`#527` 的原始建议（存在 SS 端点时
-拒绝切换并逐条列出端点）被本主题取代：协议本身可服务后该守卫不再有意义，保留的前置检查只针对协议
-版本不匹配。
+各层覆盖范围不同，不能互相替代：
+
+- L1（`tests/ss2022_e2e.rs`，参考 crate 客户端 → 原生 listener）：TCP 大包与分块流式 echo、
+  UDP echo、配额封禁后的 membership 移除 fail-closed、错误 server PSK/未知用户/非成员静默
+  拒绝、抓包握手重放、伪装成其它协议前缀的 salt，以及明文 HTTP 与 TLS 探测零响应。
+- L2（`tests/ss2022_interop.rs`）：Xray 作为客户端经 SOCKS5 完成原生 listener 的 TCP 与 UDP
+  往返，Mihomo 经真实订阅产物同样完成 TCP 与 UDP 往返，原生客户端到参考 Xray 服务端完成 TCP
+  与 UDP 往返，另有错误凭据的 Xray 客户端与未知用户的参考服务端两个 TCP 负例。
+- L3（同一 e2e 文件中的 `xp_published_snapshot_attributes_traffic_through_the_native_proxy`）：
+  `xp` 发布真实快照、真实流量经过后，per-membership 计数可见。
+
+`#527` 的原始建议（存在 SS 端点时拒绝切换并逐条列出端点）被本主题取代：协议本身可服务后该
+守卫不再有意义，保留的前置检查只针对协议版本不匹配。
 
 ## Verification
 
@@ -293,8 +307,10 @@ uPSK、重放 salt、非法 method、超长 payload 与明文 HTTP 探测。`#52
   Method: 归属推导矩阵与切换前置探针。
   Pass: 推导正确，版本不匹配在切换前失败。
 - **VER-SS2022-052** covers: REQ-SS2022-052, REQ-SS2022-053.
-  Method: 升级/回滚的 v2 与 v3 快照拒绝、文档同步检查。
-  Pass: 不存在混版本服务窗口，文档一致。
+  Method: v2/v3 快照与状态响应拒绝、切换/部署前置探针、文档同步检查。
+  Pass: 协议版本不匹配的 proxy 在切换/部署停止服务前被拒绝；已运行的混合版本对不会激活新快照，
+  但旧 generation 可继续服务而 per-membership 采样中断。成对的 v2↔v3 升级与回滚证据尚未
+  产生，在 `./IMPLEMENTATION.md` 的 Remaining Gaps 中记为 OUTSTANDING。
 - **VER-SS2022-060** covers: REQ-SS2022-060, REQ-SS2022-061, REQ-SS2022-062.
   Method: L1/L2/L3 三层证据与双向参考实现。
   Pass: 基线版本绑定，负例全覆盖。
@@ -322,7 +338,7 @@ uPSK、重放 salt、非法 method、超长 payload 与明文 HTTP 探测。`#52
   `shadowsocks` crate 客户端做协议向量、并要求参考实现双向互连。
 - EIH 身份查找若实现为线性试探会放大单连接开销并引入时序差异。缓解：REQ-SS2022-002 的 O(1)
   哈希查找与负例测试。
-- 重放缓存可能被洪泛撑爆。缓解：有界 LRU、淘汰最旧并告警、纳入内存预算。
+- 重放缓存可能被洪泛撑爆。缓解：有界 FIFO + TTL 缓存、淘汰最旧条目、纳入内存预算。
 - 协议版本升到 3 后，半升级或手工替换二进制会让整份快照不可用。缓解：成对升级回滚合同 + 切换
   前置探针 + 显式错误。
 - 范围蔓延：自检客户端可能被误当通用客户端。缓解：REQ-SS2022-031 的边界与"无新增入口"验收。

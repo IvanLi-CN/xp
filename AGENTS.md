@@ -45,17 +45,23 @@
   (`2022-blake3-aes-128-gcm`, TCP and UDP) from the native data plane. Containers remain Xray-only
   and must not advertise native capability. Runtime selection stays node-local and never enters
   Raft; subscription rendering and endpoint metadata are semantically identical on both runtimes.
-- Native control protocol v3 is a hard boundary: `xp` and `xp-proxy` are replaced and rolled back
-  as a same-version pair, and neither accepts the other version's snapshot or status. Host-managed
-  `xp-ops upgrade` and rollback cover both binaries inside the existing managed-runtime phase.
+- Native control protocol v3 is a hard boundary: neither `xp` nor `xp-proxy` accepts the other
+  version's snapshot or status, so both must be replaced and rolled back as a same-version pair.
+  Host-managed `xp-ops upgrade` installs and restarts `xp` first, then replaces the managed
+  runtime, so a running old proxy keeps its generation and listeners while the new `xp` rejects
+  its status response and per-membership sampling stops until both binaries match. A partially
+  replaced pair is therefore an unsampled ingress, not a stopped one. The upgrade transaction is
+  not atomic across the two binaries: operators must treat stopping the proxy and replacing or
+  restoring both binaries as one step, including a rollback to v2.
 - `xp-ops runtime switch --to xp-proxy` and `xp-ops deploy --runtime xp-proxy` probe a running
   proxy's control protocol before stopping any service. A mismatch fails with
   `runtime_protocol_mismatch` and leaves runtime state untouched; there is no
   `--accept-unsupported-endpoints` escape.
 - SS2022 authorization is fail-closed per endpoint membership, and traffic is attributed to
-  `(user_id, endpoint_id)` exactly like VLESS. Each SS listener runs a loopback self-test at
-  activation, replay protection holds a 60-second window with a bounded per-listener cache, and
-  malformed or unauthenticated input receives no response bytes.
+  `(user_id, endpoint_id)` exactly like VLESS. Each SS listener with at least one authorized
+  member runs a loopback self-test at activation; a zero-member bind-only listener skips it and
+  reports `Status.self_test_skipped`. Replay protection holds a 60-second window with a bounded
+  per-listener cache, and malformed or unauthenticated input receives no response bytes.
 - Endpoint probing still uses a spawned Xray client for SS and VLESS traffic. Replacing it with the
   native client is a separate follow-up and not a deployment requirement.
 - Managed runtime memory defaults are part of every deployment path: Xray uses

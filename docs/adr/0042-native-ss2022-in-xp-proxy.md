@@ -8,19 +8,23 @@ thin client inside `xp-proxy-core`, reusing only the audited cipher primitives f
 the EIH multi-user path, address headers, framing, and replay cache ourselves. The control
 protocol bumps to v3 and carries per-listener protocol tags.
 
-The reason this is not "just use the `shadowsocks` crate" is attribution: its public server
-stream accepts a `ServerUserManager` but never exposes which user authenticated
-(`DecryptedReader::user_key` sits behind a private field), so an SS session could not be
-charged to a `(user_id, endpoint_id)` membership. `xp` samples those counters as its only
-quota and traffic source for `xp-proxy` nodes (`#518`), so losing them would silently
-recreate the class of bug `#518` fixed.
+The reason this is not "just use the `shadowsocks` crate" is attribution: `ProxyServerStream`
+accepts a `ServerUserManager` but exposes no authenticated-user accessor (`CryptoStream`
+surfaces only `method()`, and neither type hands out the wrapped `DecryptedReader`, whose
+`user_key` itself is public), so an SS session could not be charged to a
+`(user_id, endpoint_id)` membership. The server's AEAD-2022 TCP framing and UDP payload
+helpers also live in private `aead_2022` modules, so adopting the crate's server stream would
+still require assembling the record layer. `xp` samples those counters as its only quota and
+traffic source for `xp-proxy` nodes (`#518`), so losing them would silently recreate the class
+of bug `#518` fixed.
 
 ## Considered options
 
 - Depend on `shadowsocks` 1.24's `ProxyServerStream` with `ServerUserManager`: rejected
-  because the authenticated user identity is not exposed; per-membership traffic and
-  fail-closed membership authorization become impossible, and its server-side UDP payload
-  functions are private (`relay/udprelay/aead_2022` is a private module).
+  because no public stream accessor exposes the authenticated user, so per-membership traffic
+  and fail-closed membership authorization become impossible, while the record layer would
+  still have to be assembled by hand because the server framing and UDP payload helpers are
+  private (`relay/tcprelay/aead_2022` and `relay/udprelay/aead_2022` are private modules).
 - Vendor or fork `shadowsocks-rust` to add a user-key accessor: rejected because a maintained
   fork of a crypto stack is a supply-chain and review burden worse than owning roughly 600
   lines of framing over unchanged primitives.
@@ -43,11 +47,13 @@ recreate the class of bug `#518` fixed.
 - SS authorization is fail-closed per endpoint membership, which is stricter than the current
   VLESS path that authorizes against the snapshot-wide user list; the VLESS gap is tracked
   separately rather than copied.
-- Activation gains a per-listener loopback self-test, which needs a minimal in-core SS
-  client. That client stays in-process (no SOCKS, no DNS, no control operation, no mesh use)
-  and is not a general-purpose proxy.
+- Activation gains a per-listener loopback self-test driven by a minimal in-core SS client; a
+  zero-member bind-only listener skips it and reports `Status.self_test_skipped`. That client
+  stays in-process (no SOCKS, no DNS, no control operation, no mesh use) and is not a
+  general-purpose proxy.
 - Per-listener replay caches need a bounded memory budget; the reference implementation's
   unbounded expiry cache cannot be copied.
 - Follow-ups that reuse this work rather than being required here: replacing
-  `endpoint_probe`'s spawned-Xray SS probe, and an upstream issue requesting `user_key()`
-  plus server UDP payload exposure so the hand-written EIH and framing can later be dropped.
+  `endpoint_probe`'s spawned-Xray SS probe, and an upstream issue requesting a public
+  authenticated-user accessor on `ProxyServerStream` plus server framing/UDP payload exposure
+  so the hand-written EIH and framing can later be dropped.

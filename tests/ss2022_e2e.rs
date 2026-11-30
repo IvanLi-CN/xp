@@ -19,10 +19,17 @@
 #[path = "support/ss2022_harness.rs"]
 mod harness;
 
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use tokio::{
-    io::AsyncWriteExt as _,
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf},
     net::TcpStream,
     time::{sleep, timeout},
 };
@@ -32,7 +39,10 @@ use xp::{
     protocol::{Ss2022EndpointMeta, ss2022_password},
     state::NodeUserEndpointMembership,
 };
-use xp_proxy_core::{ListenerSnapshot, ss2022::ClientConfig};
+use xp_proxy_core::{
+    ListenerSnapshot,
+    ss2022::{ClientConfig, SsAddress, connect_tcp},
+};
 
 use harness::{
     ENDPOINT_ID, ProxyFixture, REPLY_WAIT, assert_no_response, assert_reference_tcp_rejected,
@@ -376,23 +386,91 @@ async fn wrong_server_psk_unknown_user_and_non_member_are_rejected_silently() {
 #[ignore = "requires xp-proxy; run via scripts/e2e/run-ss2022-interop.sh"]
 async fn captured_handshake_replay_is_rejected() {
     let fixture = l1_fixture().await;
-    let (target, echo) = spawn_tcp_echo();
-    let handshake = captured_handshake(&fixture.user1_client(), target).await;
-
-    let mut first = TcpStream::connect(fixture.proxy.addr())
+    let (target, greeting) = spawn_greeting_target();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let stream = TcpStream::connect(fixture.proxy.addr())
         .await
-        .expect("connect for the captured handshake");
-    first
-        .write_all(&handshake)
+        .expect("connect for the first authenticated session");
+    let mut first = timeout(
+        REPLY_WAIT,
+        connect_tcp(
+            RecordingStream::new(stream, Arc::clone(&recorded)),
+            &fixture.user1_client(),
+            &SsAddress::Ip(target),
+        ),
+    )
+    .await
+    .expect("the first authenticated session timed out")
+    .expect("the first handshake is accepted");
+    // Reading the plaintext greeting proves the first handshake was processed and
+    // accepted (the server dialed the target) before the replay probe is sent, with
+    // no arbitrary sleep in between.
+    let mut greeting_bytes = vec![0u8; "ss2022-routing-ok".len()];
+    timeout(REPLY_WAIT, first.read_exact(&mut greeting_bytes))
         .await
-        .expect("send the captured handshake");
-    first.flush().await.expect("flush captured handshake");
-    // The replay entry is inserted while the server processes the header.
-    sleep(Duration::from_millis(200)).await;
+        .expect("the first session was not routed before the replay probe")
+        .expect("read the greeting target response");
+    assert_eq!(greeting_bytes, b"ss2022-routing-ok");
     drop(first);
 
+    let handshake = recorded.lock().expect("handshake recording lock").clone();
+    assert!(
+        !handshake.is_empty(),
+        "the first session's handshake bytes must be recorded"
+    );
     assert_no_response(fixture.proxy.addr(), &handshake).await;
-    echo.abort();
+    greeting.abort();
+}
+
+/// Wraps a stream and records every byte the SS2022 client writes into it, so the
+/// live handshake can be replayed verbatim after the server accepted it.
+struct RecordingStream<S> {
+    inner: S,
+    written: Arc<Mutex<Vec<u8>>>,
+}
+
+impl<S> RecordingStream<S> {
+    fn new(inner: S, written: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self { inner, written }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for RecordingStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for RecordingStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                this.written
+                    .lock()
+                    .expect("handshake recording lock")
+                    .extend_from_slice(&buf[..written]);
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 #[tokio::test]

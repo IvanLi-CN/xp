@@ -98,9 +98,11 @@ Host-managed 节点选择 `xp-proxy` runtime 时，托管默认与自定义 SS20
 改变；容器节点上的 SS2022 端点继续由 Xray 服务。
 
 Native control protocol 为 v3，`xp` 与 `xp-proxy` 是成对二进制：v3 proxy 拒绝 v2 快照，v2 proxy
-也拒绝 v3 快照与状态响应。`xp-ops upgrade` 在既有托管运行时阶段同时替换两者，回滚同样恢复成对的
-上一版二进制。只替换其中一个二进制时该节点无法激活快照，也不再有 native 入口，因此回滚到 v2
-版本必须同时恢复两个二进制。
+也拒绝 v3 快照与状态响应。`xp-ops upgrade` 先安装并重启 `xp`，再在托管运行时阶段替换
+`xp-proxy`；因此在两者匹配之前，仍在运行的旧 proxy 会继续以旧 generation 和已绑定端口服务，而新
+`xp` 读其状态响应得到协议版本不匹配，per-membership 采样随之中断。只替换其中一个二进制不代表
+native 入口消失，而是形成“未采样但仍可服务”的入口。升级与回滚不存在跨两个二进制的原子事务；
+运维必须把停止 proxy 与替换或恢复两个二进制放在同一步骤内完成，回滚到 v2 版本也一样。
 
 `xp-ops runtime switch --to xp-proxy` 与 `xp-ops deploy --runtime xp-proxy` 在停止任何服务前探测
 正在运行的 proxy 控制协议。版本不匹配时命令以 `runtime_protocol_mismatch` 失败，runtime 状态与
@@ -108,10 +110,12 @@ Native control protocol 为 v3，`xp` 与 `xp-proxy` 是成对二进制：v3 pro
 跳过开关。
 
 SS2022 授权按端点 membership fail-closed：认证成功但不是该端点成员的用户握手被拒，不会退化为
-节点级用户列表。会话流量以 `(user_id, endpoint_id)` 计入既有 membership 计数与配额路径。每个 SS
-listener 激活时用授权用户对本机端口做一次 loopback 自检，失败则整次激活失败并保留旧 generation；
-重放防护窗口为 60 秒、每个 listener 有界缓存；未认证、畸形或探测性输入不返回任何字节。
-`credential_epoch` 轮换以整份快照替换 listener，既有 SS 连接会因此关闭。
+节点级用户列表。会话流量以 `(user_id, endpoint_id)` 计入既有 membership 计数与配额路径。有授权
+成员的 SS listener 激活时用授权用户对本机端口做一次 loopback 自检，失败则整次激活失败并保留旧
+generation；零成员 bind-only listener 跳过自检并在 `Status.self_test_skipped` 中列出。重放防护
+窗口为 60 秒、每个 listener 有界缓存；未认证、畸形或探测性输入不返回任何字节。
+`credential_epoch` 轮换以整份快照替换 listener：新握手与新 UDP association 使用新 generation，
+但已建立的 SS TCP 会话不中断，会继续转发到客户端或目标端关闭为止。
 
 端点可达性探测仍使用临时 Xray 客户端，native SS2022 不改变探测实现。
 
@@ -1569,9 +1573,12 @@ Current rollout semantics:
   (selected runtime enabled, other runtime disabled). A failed switch stops both ingress services,
   disables both ingress boot entries and records a failed state; it never silently changes owner.
   `xp-ops upgrade` preserves the persisted runtime and only reconciles boot enablement.
-- Native control protocol v3 binds `xp` and `xp-proxy` into one same-version pair. The
-  managed-runtime phase replaces both and rollback restores both; a rollback to a v2 release must
-  restore the matching `xp-proxy` too, because a mixed pair cannot activate a snapshot.
+- Native control protocol v3 binds `xp` and `xp-proxy` into one same-version pair. `xp-ops upgrade`
+  installs and restarts `xp` first and replaces the managed runtime afterwards, so a running old
+  proxy keeps serving its old generation and listeners while the new `xp` rejects its status
+  response and per-membership sampling stops. A partial replacement is an unsampled ingress, not a
+  stopped one: stopping the proxy and replacing or restoring both binaries belong to the same step,
+  including a rollback to a v2 release.
 - Deferring the `xp-ops` replacement prevents a self-update from ending the locked release phase before the service binaries and managed runtimes are updated.
 - A service restart is accepted only after systemd reports the unit active or OpenRC reports the
   service started on two successive checks. OpenRC stop is likewise accepted only after two exact

@@ -292,11 +292,27 @@ impl ProxyFixture {
                 );
             }
             if tokio::net::UnixStream::connect(&self.socket).await.is_ok() {
-                let response = self.control(ControlOperation::Status).await;
-                if response.error.is_none() && matches!(response.state, GenerationState::Active) {
-                    return;
+                match self.control(ControlOperation::Status).await {
+                    Ok(response) => {
+                        if response.error.is_none()
+                            && matches!(response.state, GenerationState::Active)
+                        {
+                            return;
+                        }
+                        last = Some(response);
+                    }
+                    Err(error) => {
+                        let exit = self
+                            .guest
+                            .peek_exit()
+                            .map(|status| format!("exited with {status}"))
+                            .unwrap_or_else(|| "is still running".to_string());
+                        panic!(
+                            "xp-proxy activation probe failed ({error}); the proxy {exit}: {}",
+                            self.guest.diagnostics()
+                        );
+                    }
                 }
-                last = Some(response);
             }
             sleep(Duration::from_millis(20)).await;
         }
@@ -308,43 +324,57 @@ impl ProxyFixture {
     }
 
     /// Sends one control operation and returns the decoded response.
-    pub async fn control(&self, operation: ControlOperation) -> ControlResponse {
+    ///
+    /// A hung proxy or a half-written frame surfaces as an error instead of a
+    /// panic, so [`Self::wait_for_active`] can report the child's own diagnostics.
+    pub async fn control(&self, operation: ControlOperation) -> Result<ControlResponse, String> {
         let request = ControlRequest {
             protocol_version: CONTROL_PROTOCOL_VERSION,
             request_id: "ss2022-e2e".to_string(),
             generation: 0,
             operation,
         };
-        let mut stream = tokio::net::UnixStream::connect(&self.socket)
+        let exchange = async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| format!("connect control socket: {error}"))?;
+            stream
+                .write_all(&encode_frame(&request).expect("encode control request"))
+                .await
+                .map_err(|error| format!("write control request: {error}"))?;
+            let mut header = [0u8; 4];
+            stream
+                .read_exact(&mut header)
+                .await
+                .map_err(|error| format!("read control response length: {error}"))?;
+            let length = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; length];
+            stream
+                .read_exact(&mut body)
+                .await
+                .map_err(|error| format!("read control response body: {error}"))?;
+            let mut frame = header.to_vec();
+            frame.extend_from_slice(&body);
+            decode_frame(&frame).map_err(|error| format!("decode control response: {error}"))
+        };
+        tokio::time::timeout(STARTUP_WAIT, exchange)
             .await
-            .expect("connect control socket");
-        stream
-            .write_all(&encode_frame(&request).expect("encode control request"))
-            .await
-            .expect("write control request");
-        let mut header = [0u8; 4];
-        stream
-            .read_exact(&mut header)
-            .await
-            .expect("read control response length");
-        let length = u32::from_be_bytes(header) as usize;
-        let mut body = vec![0u8; length];
-        stream
-            .read_exact(&mut body)
-            .await
-            .expect("read control response body");
-        let mut frame = header.to_vec();
-        frame.extend_from_slice(&body);
-        decode_frame(&frame).expect("decode control response")
+            .map_err(|_| format!("control operation timed out after {STARTUP_WAIT:?}"))?
     }
 
-    pub async fn status(&self) -> ControlResponse {
+    pub async fn status(&self) -> Result<ControlResponse, String> {
         self.control(ControlOperation::Status).await
     }
 
     /// Per-membership counters from the control socket's `TrafficStats` operation.
     pub async fn traffic_stats(&self) -> Vec<MembershipTrafficStats> {
-        let response = self.control(ControlOperation::TrafficStats).await;
+        let response = match self.control(ControlOperation::TrafficStats).await {
+            Ok(response) => response,
+            Err(error) => panic!(
+                "traffic stats request failed: {error}; stderr: {}",
+                self.diagnostics()
+            ),
+        };
         assert!(
             response.error.is_none(),
             "traffic stats request failed: {:?}",

@@ -89,6 +89,36 @@ finally:
 PY
 }
 
+# Fails when one allocated port is no longer free for both the TCP and UDP half
+# of the listener that will bind it.
+port_free() {
+  python3 - "$1" <<'PY'
+import socket
+import sys
+
+port = int(sys.argv[1])
+for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+    probe = socket.socket(socket.AF_INET, kind)
+    try:
+        probe.bind(("127.0.0.1", port))
+    except OSError:
+        sys.exit(1)
+    finally:
+        probe.close()
+PY
+}
+
+recheck_ports() {
+  for port in "$XP_E2E_SS_PORT" "$XP_E2E_XRAY_SS_SERVER_PORT" \
+    "$XP_E2E_XRAY_CLIENT_SOCKS" "$XP_E2E_XRAY_CLIENT_BAD_SOCKS" \
+    "$XP_E2E_MIHOMO_MIXED_PORT"; do
+    if ! port_free "$port"; then
+      echo "allocated port 127.0.0.1:$port is no longer free for TCP and UDP" >&2
+      exit 1
+    fi
+  done
+}
+
 wait_for_port() {
   name="$1"
   port="$2"
@@ -143,7 +173,7 @@ cleanup() {
       tail -n 40 "$log" >&2
     done
     if [ "$XP_E2E_COMPOSE_STARTED" -eq 1 ]; then
-      compose logs --no-color || true
+      compose logs --no-color >"$WORKDIR/xray-compose.log" 2>&1 || true
     fi
     if [ -n "${XP_E2E_SS2022_LOG_DIR:-}" ]; then
       mkdir -p "$XP_E2E_SS2022_LOG_DIR"
@@ -190,6 +220,7 @@ export XP_E2E_SS_SERVER_PSK XP_E2E_SS_USER1_PSK XP_E2E_SS_USER2_PSK
 export XP_E2E_SS_PASSWORD XP_E2E_XRAY_CLIENT_BAD_PASSWORD
 
 echo "rendering peer configuration..."
+recheck_ports
 render "$ASSETS_DIR/xray-server.json" "$WORKDIR/xray-server.json"
 render "$ASSETS_DIR/xray-client.json" "$WORKDIR/xray-client.json"
 render "$ASSETS_DIR/xray-client.json" "$WORKDIR/xray-client-bad.json" \
@@ -305,6 +336,7 @@ fi
 export XP_E2E_MIHOMO_BIN
 
 echo "starting reference peers (${XRAY_MODE})..."
+recheck_ports
 if [ "$XRAY_MODE" = local ]; then
   "$XP_E2E_XRAY_BIN" run -c "$WORKDIR/xray-server.json" \
     >"$WORKDIR/xray-server.log" 2>&1 &

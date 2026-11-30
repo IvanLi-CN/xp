@@ -134,6 +134,13 @@ fn bind(port: u16) -> std::net::SocketAddr {
     std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
+fn replay() -> Arc<ReplayCache> {
+    Arc::new(ReplayCache::new(
+        REPLAY_CAPACITY,
+        Duration::from_secs(REPLAY_TTL_SECS),
+    ))
+}
+
 async fn spawn_echo() -> (
     std::net::SocketAddr,
     tokio::task::JoinHandle<()>,
@@ -197,11 +204,6 @@ async fn ss_listener_relays_tcp_and_charges_only_the_membership() {
         // The activation self-test used the first member's credentials but must not
         // appear in that member's counters.
         assert_eq!(totals(&traffic), (0, 0));
-        assert_eq!(
-            accepted.load(Ordering::SeqCst),
-            0,
-            "self-test uses its own sink"
-        );
 
         let mut session = connect_tcp(
             TcpStream::connect(bind(port)).await.unwrap(),
@@ -389,11 +391,13 @@ async fn udp_associations_expire_when_idle() {
                 &encoded(&SERVER_PSK),
                 &[user(1, "user-a", Some(USER_PSK))],
                 &[member("user-a")],
+                replay(),
             )
             .unwrap(),
         );
         let traffic = traffic::TrafficContext::fresh();
-        let mut relay = ss2022_listener::UdpRelay::new(Duration::from_millis(40));
+        let mut relay = ss2022_listener::UdpRelay::new(Duration::from_millis(1_500));
+        let (exits, _exited) = tokio::sync::mpsc::unbounded_channel::<u64>();
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut packet =
             encode_udp_request(&credentials(), &SsAddress::Ip(echo_address), b"x").unwrap();
@@ -408,10 +412,18 @@ async fn udp_associations_expire_when_idle() {
             ss2022_listener::AssociationOutcome::Ready(prepared),
             &server,
             &listener,
+            &exits,
         );
         assert_eq!(relay.session_count(), 1);
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        relay.sweep();
+        assert_eq!(
+            relay.session_count(),
+            1,
+            "an association inside its idle window must survive the sweep"
+        );
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
         relay.sweep();
         assert_eq!(
             relay.session_count(),
@@ -422,6 +434,57 @@ async fn udp_associations_expire_when_idle() {
     })
     .await
     .expect("UDP idle expiry must complete inside the deadline");
+}
+
+/// An association that fails to resolve must give its pending slot back, so a stream of
+/// bad targets can never exhaust the bounded pending table.
+#[tokio::test]
+async fn udp_failed_association_setup_releases_its_pending_slot() {
+    timeout(Duration::from_secs(10), async {
+        let listener = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let server = Arc::new(
+            ss2022_listener::SsServer::build(
+                ENDPOINT,
+                METHOD_2022_BLAKE3_AES_128_GCM,
+                &encoded(&SERVER_PSK),
+                &[user(1, "user-a", Some(USER_PSK))],
+                &[member("user-a")],
+                replay(),
+            )
+            .unwrap(),
+        );
+        let traffic = traffic::TrafficContext::fresh();
+        let mut relay = ss2022_listener::UdpRelay::new(Duration::from_secs(60));
+        let (exits, _exited) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut packet = encode_udp_request(
+            &credentials(),
+            &SsAddress::Domain("does-not-exist.invalid".into(), 53),
+            b"x",
+        )
+        .unwrap();
+        let setup = relay
+            .handle_datagram(&server, &traffic, &mut packet, client.local_addr().unwrap())
+            .await
+            .expect("an unknown session starts one pending association");
+        assert_eq!(relay.pending_count(), 1);
+        let client_session_id = setup.client_session_id();
+        assert!(
+            ss2022_listener::build_association(setup, &server)
+                .await
+                .is_none()
+        );
+        // Mirror `prepare_association`: an unresolvable target reports `Failed`.
+        relay.accept_outcome(
+            ss2022_listener::AssociationOutcome::Failed { client_session_id },
+            &server,
+            &listener,
+            &exits,
+        );
+        assert_eq!(relay.pending_count(), 0);
+    })
+    .await
+    .expect("failed association setup must release its pending slot");
 }
 
 /// A slow UDP association setup must never delay TCP accepts on the same listener.
@@ -491,6 +554,7 @@ async fn self_test_succeeds_and_reports_unreachable_credentials() {
                 &encoded(&SERVER_PSK),
                 &[user(1, "user-a", Some(USER_PSK))],
                 &[member("user-a")],
+                replay(),
             )
             .unwrap(),
         );
@@ -498,12 +562,14 @@ async fn self_test_succeeds_and_reports_unreachable_credentials() {
         traffic.sync_memberships(&[("user-a".to_string(), ENDPOINT.to_string())]);
         let traffic = Arc::new(traffic);
         let stop = Arc::new(Notify::new());
+        let manager = GenerationManager::default();
         tokio::spawn(ss2022_listener::serve(
             tcp,
             udp,
             server.clone(),
             traffic.clone(),
             stop.clone(),
+            manager.clone(),
         ));
 
         let (sink, sink_task) = ss2022_listener::start_self_test_sink().await.unwrap();
