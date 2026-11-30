@@ -780,3 +780,96 @@ fn hydration_ignores_quarantined_rows_when_it_rebuilds_the_window() {
         "the quarantined stream must stay out of the rebuilt window, got {streams:?}"
     );
 }
+
+#[test]
+fn quarantine_and_acknowledgement_commit_together_or_not_at_all() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    let segments = runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![traffic_record(b"traffic:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue traffic");
+    let epoch = runtime.snapshot.local_source.epoch();
+
+    // The worker applies the quarantine in memory first, then acknowledges the delivered page.
+    assert!(runtime.apply_local_source_stream_quarantine_in_memory(&quarantine("traffic", epoch)));
+    runtime
+        .acknowledge_local_source_segments_via_without_hydrating_with_metrics(
+            &segments,
+            101,
+            "local",
+            crate::state::history_storage::SourceDeliveryAttempt {
+                now_unix_seconds: 101,
+                attempts: 1,
+                successes: 1,
+                outcome: "response_error",
+                target_repository_id: Some("repo-a".to_owned()),
+            },
+        )
+        .expect("acknowledge");
+
+    // Both halves durably land in one commit: the stream becomes terminal and the page leaves the
+    // outbox.
+    let reloaded = load(temporary.path());
+    assert!(
+        reloaded.local_source_stream_quarantined("traffic"),
+        "the quarantine must survive the restart"
+    );
+    assert_eq!(
+        reloaded
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        0,
+        "the acknowledged page must not be replayed"
+    );
+}
+
+#[test]
+fn an_in_memory_quarantine_is_not_durable_until_a_round_commits_it() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![traffic_record(b"traffic:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue traffic");
+    let epoch = runtime.snapshot.local_source.epoch();
+    assert!(runtime.apply_local_source_stream_quarantine_in_memory(&quarantine("traffic", epoch)));
+
+    // Applying in memory deliberately does not write. Until a round commits it together with an
+    // acknowledgement, a crash must not resurrect a terminal state the node never stored.
+    let crashed = load(temporary.path());
+    assert!(
+        !crashed.local_source_stream_quarantined("traffic"),
+        "an uncommitted quarantine must not survive a restart"
+    );
+
+    // The persistence entry point is what makes it durable on a round with nothing to acknowledge.
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("traffic", epoch))
+        .expect("persist quarantine");
+    let restored = load(temporary.path());
+    assert!(
+        restored.local_source_stream_quarantined("traffic"),
+        "the persisted quarantine must survive a restart"
+    );
+}

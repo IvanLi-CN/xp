@@ -14,14 +14,46 @@ impl RepositoryReplicaRuntime {
         &mut self,
         quarantine: &StreamQuarantine,
     ) -> Result<bool, RepositoryRuntimeError> {
-        if quarantine.source_node_id != self.snapshot.local_source.node_id().unwrap_or_default() {
+        let previous = self.snapshot.local_source.clone();
+        let newly_applied = self.apply_local_source_stream_quarantine_in_memory(quarantine);
+        let already_held = self
+            .snapshot
+            .local_source
+            .quarantined_streams
+            .get(&quarantine.stream)
+            .is_some_and(|existing| *existing == *quarantine);
+        // An identical entry may exist only in memory: the delivery loop applies it in memory and
+        // then relies on this call to make it durable when the round had nothing to acknowledge.
+        // Skip the write only when the state is genuinely unchanged and already durable, which the
+        // caller cannot distinguish -- so persist whenever an entry is held.
+        if !newly_applied && !already_held {
             return Ok(false);
+        }
+        if let Err(error) = self.persist_control_state() {
+            self.snapshot.local_source = previous;
+            return Err(error);
+        }
+        Ok(newly_applied)
+    }
+
+    /// Apply a terminal stream conflict to the in-memory control state without persisting it.
+    ///
+    /// The delivery loop uses this so a quarantine can ride the acknowledgement transaction that
+    /// already writes the control snapshot: the stream becomes terminal and the delivered segments
+    /// leave the journal together, instead of a failed quarantine write costing a whole round of
+    /// already-accepted delivery.
+    pub(crate) fn apply_local_source_stream_quarantine_in_memory(
+        &mut self,
+        quarantine: &StreamQuarantine,
+    ) -> bool {
+        if quarantine.source_node_id != self.snapshot.local_source.node_id().unwrap_or_default() {
+            return false;
         }
         // Only a known durable stream may become terminal. A Ready member answers with the identity
         // from its own receiver state, but a malformed or hostile reply must not grow the bounded
         // control snapshot with arbitrary keys.
         if !is_resettable_source_stream(&quarantine.stream) {
-            return Ok(false);
+            return false;
         }
         if self
             .snapshot
@@ -30,7 +62,7 @@ impl RepositoryReplicaRuntime {
             .get(&quarantine.stream)
             .is_some_and(|existing| *existing == *quarantine)
         {
-            return Ok(false);
+            return false;
         }
         // A lagging collector can replay the conflict an earlier reset already abandoned. Compare
         // against the stream's own epoch: the quarantine entry itself is gone after a reset, so
@@ -38,9 +70,8 @@ impl RepositoryReplicaRuntime {
         if quarantine.quarantined_epoch
             < self.snapshot.local_source.stream_epoch(&quarantine.stream)
         {
-            return Ok(false);
+            return false;
         }
-        let previous = self.snapshot.local_source.clone();
         self.snapshot
             .local_source
             .quarantined_streams
@@ -55,11 +86,7 @@ impl RepositoryReplicaRuntime {
         {
             state.pending.clear();
         }
-        if let Err(error) = self.persist_control_state() {
-            self.snapshot.local_source = previous;
-            return Err(error);
-        }
-        Ok(true)
+        true
     }
 
     pub(crate) fn source_stream_reset_preview(

@@ -1,5 +1,5 @@
 mod quarantine;
-use quarantine::record_source_stream_quarantines;
+use quarantine::{acknowledge_with_quarantines, record_source_stream_quarantines};
 mod repair_progress;
 use repair_progress::remove_delivered_repair_segment_ids;
 mod acknowledgements;
@@ -643,34 +643,21 @@ async fn publish_local_history_segment(
         tombstone_acknowledgements = remote_delivery.tombstone_acknowledgements;
         quarantined_streams = remote_delivery.quarantined_streams;
     }
-    record_source_stream_quarantines(state, &selected_repository_id, &quarantined_streams).await;
     let acknowledged_segments = if delivered_local_segments {
         segments.as_slice()
     } else {
         delivered_segments.as_slice()
     };
-    if !acknowledged_segments.is_empty() {
-        let delivery_path = if selected_repository_id == state.cluster.node_id {
-            "local"
-        } else {
-            "direct"
-        };
-        let mut runtime = state.repository_replica.lock().await;
-        repository_blocking(|| {
-            runtime.acknowledge_local_source_segments_via_without_hydrating_with_metrics(
-                acknowledged_segments,
-                now,
-                delivery_path,
-                SourceDeliveryAttempt {
-                    now_unix_seconds: now,
-                    attempts: attempted_segments,
-                    successes: u64::try_from(acknowledged_segments.len()).unwrap_or(u64::MAX),
-                    outcome: delivery_outcome,
-                    target_repository_id: Some(selected_repository_id.clone()),
-                },
-            )
-        })?;
-    }
+    acknowledge_with_quarantines(
+        state,
+        &selected_repository_id,
+        acknowledged_segments,
+        &mut quarantined_streams,
+        now,
+        attempted_segments,
+        delivery_outcome,
+    )
+    .await?;
     if acknowledged_segments.is_empty() && attempted_segments > 0 {
         let mut runtime = state.repository_replica.lock().await;
         repository_blocking(|| {
