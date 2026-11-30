@@ -615,7 +615,7 @@ def main():
                                     "--control-socket",
                                     args.output / "control.sock",
                                     "--state-file",
-                                    args.output / "state.json",
+                                    args.output / f"state-{name}.json",
                                     "--snapshot",
                                     (
                                         candidate_snapshot
