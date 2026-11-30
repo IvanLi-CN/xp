@@ -6,7 +6,16 @@ import json
 from pathlib import Path
 import subprocess
 import urllib.request
-from benchmark import Processes, configs, port, ready, PUBLIC, SHORT, UUID
+from benchmark import (
+    Processes,
+    configs,
+    control_protocol,
+    port,
+    ready,
+    PUBLIC,
+    SHORT,
+    UUID,
+)
 
 
 def main():
@@ -32,8 +41,9 @@ def main():
             ["python3", Path(__file__).with_name("tls_origin.py"), "--port", fallback, "--directory", args.output],
         )
         ready(fallback, camouflage)
+        protocol = control_protocol(args.xp, args.output)
         server, client, snapshot, outbound = configs(
-            args.output, origin_port, remote, local, fallback
+            args.output, origin_port, remote, local, fallback, protocol
         )
         # Disposable fixture identities only. Retain the exact mirrored record
         # boundaries when diagnosing a stalled native -> Xray handshake.
