@@ -47,9 +47,9 @@ mod tests {
 
     fn endpoint(meta: serde_json::Value) -> crate::domain::Endpoint {
         crate::domain::Endpoint {
-            endpoint_id: "ss-endpoint".into(),
+            endpoint_id: xp_test_fixtures::primary_endpoint_id().into(),
             node_id: xp_test_fixtures::primary_node_id().into(),
-            tag: "ss-endpoint".into(),
+            tag: xp_test_fixtures::primary_endpoint_tag().into(),
             kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
             port: 8443,
             meta,
@@ -74,37 +74,34 @@ mod tests {
             panic!("expected an Ss2022 listener");
         };
         assert_eq!(bind, "0.0.0.0:8443");
-        assert_eq!(endpoint_id, "ss-endpoint");
+        assert_eq!(endpoint_id, xp_test_fixtures::primary_endpoint_id());
         assert_eq!(method, "2022-blake3-aes-128-gcm");
         assert_eq!(server_psk_b64, xp_test_fixtures::endpoint_server_psk_b64());
     }
 
     #[test]
     fn rejects_malformed_ss2022_metadata() {
-        let server_psk = xp_test_fixtures::endpoint_server_psk_b64();
+        let mut unsupported = xp_test_fixtures::endpoint_ss_meta().clone();
+        unsupported["method"] = serde_json::json!("2022-blake3-chacha20-poly1305");
+        let mut invalid_psk = xp_test_fixtures::endpoint_ss_meta().clone();
+        invalid_psk["server_psk_b64"] = serde_json::json!("not-base64");
+        let mut missing_psk = xp_test_fixtures::endpoint_ss_meta().clone();
+        missing_psk
+            .as_object_mut()
+            .expect("fixture SS metadata is an object")
+            .remove("server_psk_b64");
         for (meta, expected) in [
-            (
-                serde_json::json!({
-                    "method": "2022-blake3-chacha20-poly1305",
-                    "server_psk_b64": server_psk
-                }),
-                "declares unsupported method",
-            ),
-            (
-                serde_json::json!({
-                    "method": "2022-blake3-aes-128-gcm",
-                    "server_psk_b64": "not-base64"
-                }),
-                "has an invalid server PSK",
-            ),
-            (
-                serde_json::json!({ "server_psk_b64": server_psk }),
-                "has invalid metadata",
-            ),
+            (unsupported, "declares unsupported method"),
+            (invalid_psk, "has an invalid server PSK"),
+            (missing_psk, "has invalid metadata"),
         ] {
             let error = build_error(meta).to_string();
+            let endpoint = format!(
+                "ss2022 endpoint {}",
+                xp_test_fixtures::primary_endpoint_id()
+            );
             assert!(
-                error.contains("ss2022 endpoint ss-endpoint") && error.contains(expected),
+                error.contains(&endpoint) && error.contains(expected),
                 "unexpected error: {error}"
             );
         }

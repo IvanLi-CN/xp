@@ -524,19 +524,19 @@ async fn plain_http_and_tls_probes_receive_no_response() {
 async fn xp_published_snapshot_attributes_traffic_through_the_native_proxy() {
     let _env = EnvGuard::set("XP_NATIVE_PROXY_ENABLED", "1");
     let port = free_ss_port().await;
-    let endpoint_id = "ss2022-native-e2e";
     let user_id = xp_test_fixtures::primary_user_id();
     let node_id = xp_test_fixtures::primary_node_id();
     let endpoint = Endpoint {
-        endpoint_id: endpoint_id.to_string(),
-        node_id: node_id.to_string(),
-        tag: "ss2022-native-e2e".to_string(),
+        endpoint_id: xp_test_fixtures::subscription_endpoint_e4().to_string(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
+        tag: xp_test_fixtures::endpoint_tag_fixture161().to_string(),
         kind: EndpointKind::Ss2022_2022Blake3Aes128Gcm,
         port,
         meta: xp_test_fixtures::endpoint_ss_meta().clone(),
     };
+    let endpoint_id = endpoint.endpoint_id.as_str();
     let user = User {
-        user_id: user_id.to_string(),
+        user_id: xp_test_fixtures::primary_user_id().to_string(),
         display_name: "ss2022-native-e2e".to_string(),
         subscription_token: xp_test_fixtures::primary_token().to_string(),
         credential_epoch: 1,
@@ -544,9 +544,9 @@ async fn xp_published_snapshot_attributes_traffic_through_the_native_proxy() {
         quota_reset: UserQuotaReset::default(),
     };
     let membership = NodeUserEndpointMembership {
-        user_id: user_id.to_string(),
-        node_id: node_id.to_string(),
-        endpoint_id: endpoint_id.to_string(),
+        user_id: user.user_id.clone(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
+        endpoint_id: endpoint.endpoint_id.clone(),
     };
     let users = BTreeMap::from([(user.user_id.clone(), user)]);
     let snapshot = xp::native_proxy_supervisor::build_snapshot(

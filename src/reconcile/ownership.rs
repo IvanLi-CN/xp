@@ -90,7 +90,8 @@ impl XrayLocalWork {
 mod tests {
     use super::*;
 
-    fn endpoint(endpoint_id: &str, kind: super::super::EndpointKind) -> Endpoint {
+    fn ss_only_endpoint() -> Endpoint {
+        let kind = super::super::EndpointKind::Ss2022_2022Blake3Aes128Gcm;
         let meta = match kind {
             super::super::EndpointKind::VlessRealityVisionTcp => serde_json::json!({
                 "reality": xp_test_fixtures::endpoint_reality(),
@@ -105,9 +106,9 @@ mod tests {
             }
         };
         Endpoint {
-            endpoint_id: endpoint_id.into(),
+            endpoint_id: xp_test_fixtures::primary_endpoint_id().into(),
             node_id: xp_test_fixtures::primary_node_id().into(),
-            tag: format!("tag-{endpoint_id}"),
+            tag: xp_test_fixtures::primary_endpoint_tag().into(),
             kind,
             port: 443,
             meta,
@@ -115,10 +116,7 @@ mod tests {
     }
 
     fn ss_only_node() -> Vec<Endpoint> {
-        vec![endpoint(
-            "ss-endpoint",
-            super::super::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
-        )]
+        vec![ss_only_endpoint()]
     }
 
     fn required(work: &XrayLocalWork) -> bool {
@@ -145,11 +143,16 @@ mod tests {
             .map(|e| (e.tag.clone(), e.clone()))
             .collect::<BTreeMap<_, _>>();
         let mut pending = PendingBatch::default();
-        pending.rebuild_inbounds.insert("ss-endpoint".into());
-        pending.remove_inbounds.insert("tag-ss-endpoint".into());
         pending
-            .remove_users
-            .insert(("tag-ss-endpoint".into(), "user@ss".into()));
+            .rebuild_inbounds
+            .insert(xp_test_fixtures::primary_endpoint_id().into());
+        pending
+            .remove_inbounds
+            .insert(xp_test_fixtures::primary_endpoint_tag().into());
+        pending.remove_users.insert((
+            xp_test_fixtures::primary_endpoint_tag().into(),
+            "user@ss".into(),
+        ));
         let work = XrayLocalWork::for_local_node(
             &by_id,
             &by_tag,
@@ -175,7 +178,9 @@ mod tests {
             .map(|e| (e.tag.clone(), e.clone()))
             .collect::<BTreeMap<_, _>>();
         let mut pending = PendingBatch::default();
-        pending.rebuild_inbounds.insert("ss-endpoint".into());
+        pending
+            .rebuild_inbounds
+            .insert(xp_test_fixtures::primary_endpoint_id().into());
         let work = XrayLocalWork::for_local_node(
             &by_id,
             &by_tag,
@@ -187,7 +192,10 @@ mod tests {
         assert!(work.rebuilds);
         assert!(required(&work));
         let ids = local_xray_endpoints(&endpoints, xp_test_fixtures::primary_node_id(), false);
-        assert_eq!(ids.all, BTreeSet::from(["ss-endpoint".to_string()]));
+        assert_eq!(
+            ids.all,
+            BTreeSet::from([xp_test_fixtures::primary_endpoint_id().to_string()])
+        );
         assert!(ids.vless.is_empty());
     }
 

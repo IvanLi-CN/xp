@@ -370,60 +370,80 @@ fn snapshot_user(user_id: &str, credential_epoch: u32) -> User {
     }
 }
 
-fn ss_endpoint(endpoint_id: &str, port: u16, meta: serde_json::Value) -> Endpoint {
+fn ss_endpoint(port: u16) -> Endpoint {
     Endpoint {
-        endpoint_id: endpoint_id.into(),
+        endpoint_id: xp_test_fixtures::primary_endpoint_id().into(),
         node_id: xp_test_fixtures::primary_node_id().into(),
-        tag: format!("ss-{endpoint_id}"),
+        tag: xp_test_fixtures::primary_endpoint_tag().into(),
         kind: EndpointKind::Ss2022_2022Blake3Aes128Gcm,
         port,
-        meta,
+        meta: xp_test_fixtures::endpoint_ss_meta().clone(),
     }
 }
 
-fn vless_endpoint(endpoint_id: &str, owner: &str, transport: &str, port: u16) -> Endpoint {
+fn vless_meta(owner: &str, transport: &str) -> serde_json::Value {
+    serde_json::json!({
+        "reality": xp_test_fixtures::endpoint_reality(),
+        "reality_keys": xp_test_fixtures::endpoint_reality_keys(),
+        "short_ids": xp_test_fixtures::endpoint_short_ids(),
+        "active_short_id": xp_test_fixtures::endpoint_active_short_id(),
+        "transport": transport,
+        "ingress_owner": owner
+    })
+}
+
+fn vless_xhttp_endpoint(owner: &str, port: u16) -> Endpoint {
     Endpoint {
-        endpoint_id: endpoint_id.into(),
+        endpoint_id: xp_test_fixtures::secondary_endpoint_id().into(),
         node_id: xp_test_fixtures::primary_node_id().into(),
-        tag: format!("vless-{endpoint_id}"),
+        tag: xp_test_fixtures::secondary_endpoint_tag().into(),
         kind: EndpointKind::VlessRealityVisionTcp,
         port,
-        meta: serde_json::json!({
-            "reality": xp_test_fixtures::endpoint_reality(),
-            "reality_keys": xp_test_fixtures::endpoint_reality_keys(),
-            "short_ids": xp_test_fixtures::endpoint_short_ids(),
-            "active_short_id": xp_test_fixtures::endpoint_active_short_id(),
-            "transport": transport,
-            "ingress_owner": owner
-        }),
+        meta: vless_meta(owner, "xhttp"),
     }
 }
 
-fn membership(user_id: &str, endpoint_id: &str) -> NodeUserEndpointMembership {
-    NodeUserEndpointMembership {
-        user_id: user_id.into(),
+fn vless_native_xhttp_endpoint(port: u16) -> Endpoint {
+    Endpoint {
+        endpoint_id: xp_test_fixtures::tertiary_endpoint_id().into(),
         node_id: xp_test_fixtures::primary_node_id().into(),
-        endpoint_id: endpoint_id.into(),
+        tag: xp_test_fixtures::tertiary_endpoint_tag().into(),
+        kind: EndpointKind::VlessRealityVisionTcp,
+        port,
+        meta: vless_meta("native", "xhttp"),
+    }
+}
+
+fn vless_vision_endpoint(port: u16) -> Endpoint {
+    Endpoint {
+        endpoint_id: xp_test_fixtures::endpoint_id_fixture68().into(),
+        node_id: xp_test_fixtures::primary_node_id().into(),
+        tag: xp_test_fixtures::endpoint_tag_fixture64().into(),
+        kind: EndpointKind::VlessRealityVisionTcp,
+        port,
+        meta: vless_meta("xray", "vision_tcp"),
+    }
+}
+
+fn membership(user: &User, endpoint: &Endpoint) -> NodeUserEndpointMembership {
+    NodeUserEndpointMembership {
+        user_id: user.user_id.clone(),
+        node_id: xp_test_fixtures::primary_node_id().into(),
+        endpoint_id: endpoint.endpoint_id.clone(),
     }
 }
 
 #[test]
 fn builds_an_ss2022_listener_and_scopes_its_credentials() {
-    let endpoint = ss_endpoint(
-        "ss-endpoint",
-        8443,
-        xp_test_fixtures::endpoint_ss_meta().clone(),
-    );
+    let endpoint = ss_endpoint(8443);
     let user = snapshot_user(xp_test_fixtures::primary_user_id(), 3);
+    let memberships = [membership(&user, &endpoint)];
     let users = BTreeMap::from([(user.user_id.clone(), user)]);
     let snapshot = build_snapshot_with_enabled(
         xp_test_fixtures::primary_node_id(),
         &[endpoint],
         &users,
-        &[membership(
-            xp_test_fixtures::primary_user_id(),
-            "ss-endpoint",
-        )],
+        &memberships,
         "cluster-key",
         None,
         true,
@@ -442,7 +462,7 @@ fn builds_an_ss2022_listener_and_scopes_its_credentials() {
         panic!("an SS2022 endpoint must build an Ss2022 listener");
     };
     assert_eq!(bind, "0.0.0.0:8443");
-    assert_eq!(endpoint_id, "ss-endpoint");
+    assert_eq!(endpoint_id, xp_test_fixtures::primary_endpoint_id());
     assert_eq!(method, "2022-blake3-aes-128-gcm");
     assert_eq!(server_psk_b64, xp_test_fixtures::endpoint_server_psk_b64());
 
@@ -466,19 +486,23 @@ fn builds_an_ss2022_listener_and_scopes_its_credentials() {
     );
     assert!(snapshot.has_membership_identity());
     assert_eq!(snapshot.memberships.len(), 1);
-    assert_eq!(snapshot.memberships[0].endpoint_id, "ss-endpoint");
+    assert_eq!(
+        snapshot.memberships[0].endpoint_id,
+        xp_test_fixtures::primary_endpoint_id()
+    );
 }
 
 #[test]
 fn an_xray_runtime_builds_no_native_listener() {
-    let ss = ss_endpoint("ss", 8443, xp_test_fixtures::endpoint_ss_meta().clone());
+    let ss = ss_endpoint(8443);
     let user = snapshot_user(xp_test_fixtures::primary_user_id(), 3);
+    let memberships = [membership(&user, &ss)];
     let users = BTreeMap::from([(user.user_id.clone(), user)]);
     let snapshot = build_snapshot_with_enabled(
         xp_test_fixtures::primary_node_id(),
         &[ss],
         &users,
-        &[membership(xp_test_fixtures::primary_user_id(), "ss")],
+        &memberships,
         "cluster-key",
         None,
         false,
@@ -491,22 +515,22 @@ fn an_xray_runtime_builds_no_native_listener() {
 
 #[test]
 fn one_user_entry_carries_only_the_credentials_its_memberships_need() {
-    let vless = vless_endpoint("vless", "native", "xhttp", 443);
-    let ss = ss_endpoint("ss", 8443, xp_test_fixtures::endpoint_ss_meta().clone());
+    let vless = vless_xhttp_endpoint("native", 443);
+    let ss = ss_endpoint(8443);
     let member_both = snapshot_user(xp_test_fixtures::primary_user_id(), 3);
     let member_ss_only = snapshot_user(xp_test_fixtures::secondary_user_id(), 5);
-    let member_vless_only = snapshot_user("vless-only-user", 7);
+    let member_vless_only = snapshot_user(xp_test_fixtures::tertiary_user_id(), 7);
+    let memberships = vec![
+        membership(&member_both, &vless),
+        membership(&member_both, &ss),
+        membership(&member_ss_only, &ss),
+        membership(&member_vless_only, &vless),
+    ];
     let users = BTreeMap::from([
         (member_both.user_id.clone(), member_both),
         (member_ss_only.user_id.clone(), member_ss_only),
         (member_vless_only.user_id.clone(), member_vless_only),
     ]);
-    let memberships = vec![
-        membership(xp_test_fixtures::primary_user_id(), "vless"),
-        membership(xp_test_fixtures::primary_user_id(), "ss"),
-        membership(xp_test_fixtures::secondary_user_id(), "ss"),
-        membership("vless-only-user", "vless"),
-    ];
     let snapshot = build_snapshot_with_enabled(
         xp_test_fixtures::primary_node_id(),
         &[vless, ss],
@@ -554,7 +578,7 @@ fn one_user_entry_carries_only_the_credentials_its_memberships_need() {
     let vless_only = snapshot
         .users
         .iter()
-        .find(|user| user.user_id == "vless-only-user")
+        .find(|user| user.user_id == xp_test_fixtures::tertiary_user_id())
         .unwrap();
     assert!(uuid::Uuid::parse_str(&vless_only.uuid).is_ok());
     assert_eq!(vless_only.ss2022_psk_b64, None);
@@ -562,10 +586,10 @@ fn one_user_entry_carries_only_the_credentials_its_memberships_need() {
 
 #[test]
 fn ownership_matrix_drives_snapshot_build() {
-    let vless_xhttp_xray = vless_endpoint("vless-xhttp", "xray", "xhttp", 443);
-    let vless_xhttp_native = vless_endpoint("vless-legacy", "native", "xhttp", 444);
-    let vless_vision = vless_endpoint("vless-vision", "xray", "vision_tcp", 445);
-    let ss = ss_endpoint("ss", 8443, xp_test_fixtures::endpoint_ss_meta().clone());
+    let vless_xhttp_xray = vless_xhttp_endpoint("xray", 443);
+    let vless_xhttp_native = vless_native_xhttp_endpoint(444);
+    let vless_vision = vless_vision_endpoint(445);
+    let ss = ss_endpoint(8443);
     let endpoints = [&vless_xhttp_xray, &vless_xhttp_native, &vless_vision, &ss];
     for (selected, expected) in [
         (false, [false, true, false, false]),
