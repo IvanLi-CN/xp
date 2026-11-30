@@ -2,6 +2,18 @@ import { throwIfNotOk } from "./backendError";
 
 export const READ_REQUEST_TIMEOUT_MS = 8_000;
 
+/**
+ * Timeout for a read whose payload grows with the monitored window.
+ *
+ * The TCP connection history answers a 24h window with roughly two megabytes when the queried
+ * node is reachable only over a slow public fallback; a healthy transfer measured in production
+ * took sixteen to forty-three seconds. The ordinary eight-second read bound would abort it, so the
+ * panel showed a timeout over cached data even after the server granted the request enough time.
+ * The value stays above the server's ninety-second peer read budget: a shorter client bound would
+ * abort requests the server is still working on.
+ */
+export const LARGE_READ_REQUEST_TIMEOUT_MS = 100_000;
+
 export class ApiRequestTimeoutError extends Error {
 	readonly timeoutMs: number;
 

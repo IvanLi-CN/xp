@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { AdminNodeSchema } from "./adminNodes";
-import { fetchJsonWithTimeout } from "./request";
+import { LARGE_READ_REQUEST_TIMEOUT_MS, fetchJsonWithTimeout } from "./request";
 
 export const AdminTcpConnectionUsageWindowSchema = z.enum([
 	"24h",
@@ -190,5 +190,6 @@ export async function fetchAdminNodeTcpConnections(
 			signal,
 		},
 		(value) => AdminNodeTcpConnectionsResponseSchema.parse(value),
+		LARGE_READ_REQUEST_TIMEOUT_MS,
 	);
 }
