@@ -394,9 +394,13 @@ async fn large_deletion_backlog_is_captured_in_bounded_pages() {
         .unwrap();
     drop(storage);
     let state = fixture::app_state(directory.path());
-    let batch = super::super::super::super::source_records::source_records(&state, 100)
-        .await
-        .unwrap();
+    let batch = super::super::super::super::source_records::source_records(
+        &state,
+        100,
+        &std::collections::BTreeSet::new(),
+    )
+    .await
+    .unwrap();
     assert!(
         batch.deletion_markers.len() <= 128,
         "capture must remain bounded for a large backlog"

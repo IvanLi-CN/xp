@@ -177,3 +177,20 @@ repair 的源端保留边界证明。
 - 分页继续使用 `(observed_start, source_node_id, source_epoch, stream, sequence)` 对外顺序。
   复用既有 `repository_history_records_query` 并调整 ORDER BY 可省一个索引，但会改变已发布合同，
   且 `OFFSET 4096` 实测仅 12 ms，收益不足。
+
+## 仓库隔离历史流后的显式恢复
+
+- 生产仓库 `101` 持续出现 `ForkDetected` 重试：日志每 10 秒重复、source outbox 永不排空、
+  coverage 停止推进 30 小时以上，而仓库侧仍保留跨数月的 permanent gap。
+- 根因不是传输失败。接收方在 `ForkDetected` 时只写入 quarantine 并拒绝该流，`next_epoch`
+  没有任何推进路径；源端 epoch 由确定性哈希导出，因此同一条冲突链会被永久重放。
+  批量接收路径还会在 rollback 中丢弃刚写入的 quarantine，使重复尝试始终只能观察到首次 fork。
+- 修复分两段。第一段把 fork 变成可操作的终端状态：协议错误携带源身份、流、被隔离 epoch 与
+  接收水位；仓库持久化并暴露该状态，HTTP 返回 409 `history_stream_quarantined`；
+  源端按流隔离，停止采集并排除该流的投递页，其他流继续排空。
+- 第二段提供唯一的解除入口：本机签名的 `xp-ops xp history-stream-reset` 预览并提交，
+  在单个 SQLite 事务中删除该流旧 epoch 的 outbox 行、写入新的控制快照并推进该流 epoch。
+  仓库接受严格 `+1`、序号 0、无前驱 hash 的新链，清除隔离并记录 `stream_fork_reset`
+  永久 gap。已提交的旧 epoch 记录不会被删除或改写。
+- 拒绝的备选：把 quarantine 改成自动免隔离会放宽 fork 防护；删除仓库旧 epoch 记录会
+  丢失唯一可核验的副本；整源 epoch 轮转会为每条流写入永久 gap。

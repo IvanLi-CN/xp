@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::history_sync::StreamQuarantine;
 use crate::state::history_repository::control::RepositoryCapacity;
 use crate::state::history_storage::RepositoryDeliveryMetrics;
 
@@ -9,6 +10,10 @@ pub(crate) struct SourceDeliveryStatus {
     pub(super) state: String,
     pub(super) pending_segments: usize,
     pub(super) pending_bytes: u64,
+    /// Source streams whose chain a collector rejected permanently. Only an explicit
+    /// `history-stream-reset` on this node can resume them at a new epoch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) quarantined_streams: Vec<StreamQuarantine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) oldest_pending_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,6 +66,7 @@ impl Default for SourceDeliveryStatus {
             state: "idle".to_owned(),
             pending_segments: 0,
             pending_bytes: 0,
+            quarantined_streams: Vec::new(),
             oldest_pending_cursor: None,
             oldest_pending_age_seconds: None,
             last_acknowledged_at: None,
@@ -72,6 +78,9 @@ impl Default for SourceDeliveryStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RepositoryRuntimeStatus {
     pub(super) storage_mode: String,
+    /// Streams this node still holds in a terminal per-stream quarantine as a collector.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) quarantined_streams: Vec<StreamQuarantine>,
     pub(super) capacity: RepositoryCapacity,
     pub(super) record_count: usize,
     pub(super) segment_count: usize,
@@ -94,4 +103,16 @@ impl RepositoryRuntimeStatus {
     pub(crate) fn capacity(&self) -> &RepositoryCapacity {
         &self.capacity
     }
+}
+
+/// Operator-facing plan for an explicit terminal source stream reset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SourceStreamResetPreview {
+    pub(crate) stream: String,
+    pub(crate) abandoned_epoch: u64,
+    pub(crate) receiver_watermark: u64,
+    pub(crate) next_epoch: u64,
+    pub(crate) journal_pending_segments: usize,
+    pub(crate) journal_pending_bytes: u64,
+    pub(crate) fingerprint: String,
 }

@@ -497,3 +497,38 @@ fn failed_sqlite_control_write_reports_read_only_degradation() {
         "sqlite_degraded"
     );
 }
+
+#[test]
+fn a_repository_rebuild_keeps_source_quarantines_and_their_abandoned_epoch() {
+    let mut state = LocalSourceState {
+        epoch: 7,
+        quarantined_streams: BTreeMap::from([(
+            "traffic".to_owned(),
+            crate::history_sync::StreamQuarantine {
+                source_node_id: xp_test_fixtures::node_id_fixture17().to_owned(),
+                stream: "traffic".to_owned(),
+                quarantined_epoch: 7,
+                receiver_watermark: 3,
+                next_epoch: 8,
+            },
+        )]),
+        ..LocalSourceState::default()
+    };
+    state
+        .rotate_after_repository_rebuild()
+        .expect("rotate source epoch");
+
+    // A rebuild clears repository history but not the source outbox, so the terminal stream must
+    // survive; otherwise its still-queued rows are re-delivered and the collector's pre-rotation
+    // rejection can never re-arm the entry.
+    assert!(
+        state.quarantined_streams.contains_key("traffic"),
+        "a rebuild must not clear a source quarantine"
+    );
+    assert_eq!(
+        state.stream_epoch("traffic"),
+        7,
+        "the quarantined stream must keep the epoch its rows were signed at"
+    );
+    assert_eq!(state.epoch, 8, "the node epoch still rotates forward");
+}

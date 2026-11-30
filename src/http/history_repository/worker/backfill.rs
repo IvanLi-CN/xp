@@ -791,9 +791,14 @@ async fn receive_peer_backfill_page(
         );
     }
     if let Err(error) = receive_result {
+        // Both variants describe the same terminal fork: `ForkDetected` on first detection and
+        // `Quarantined` once the stream is already marked. A backfill stream that only handled the
+        // first would keep retrying the same page forever with no operator entry point.
         if matches!(
             error,
-            RepositoryRuntimeError::Protocol(ProtocolError::ForkDetected { .. })
+            RepositoryRuntimeError::Protocol(
+                ProtocolError::ForkDetected { .. } | ProtocolError::Quarantined { .. }
+            )
         ) {
             state
                 .repository_replica
@@ -814,22 +819,10 @@ async fn receive_peer_backfill_page(
     }
     Ok(PeerBackfillPageOutcome::Imported)
 }
-pub(crate) fn source_stream_for_schema(schema_id: &str) -> Option<&'static str> {
-    Some(match schema_id {
-        "runtime.v1" => "runtime",
-        "path_health.v1" => "path_health",
-        "traffic.v1" => "traffic",
-        "connections.v1" => "connections",
-        "ip_usage.v1" => "ip_usage",
-        crate::resource_monitoring::RESOURCE_HISTORY_SCHEMA => {
-            crate::resource_monitoring::RESOURCE_HISTORY_STREAM
-        }
-        crate::tcp_connection_history::TCP_CONNECTION_HISTORY_SCHEMA => {
-            crate::tcp_connection_history::TCP_CONNECTION_HISTORY_STREAM
-        }
-        _ => return None,
-    })
-}
+/// Peer backfill names derive from the same schema table as live delivery. Reuse the receiver's
+/// definition so a newly registered source stream cannot be resettable without also being
+/// backfillable, or vice versa.
+pub(crate) use crate::state::history_repository::replica::source_stream_for_schema;
 pub(crate) fn peer_backfill_stream_for_schema(
     schema_id: &str,
     peer_node_id: &str,

@@ -23,6 +23,22 @@ function timestamp(value?: number): string {
 	return value ? new Date(value * 1000).toLocaleString() : "pending";
 }
 
+/// A node that collects its own history can report the same stream from both the receiver and the
+/// source side. Key by identity so the panel never renders one quarantine twice.
+function quarantinedStreams(runtime?: HistoryRepositoryRuntime) {
+	const merged = [
+		...(runtime?.quarantined_streams ?? []),
+		...(runtime?.source_delivery?.quarantined_streams ?? []),
+	];
+	return Array.from(
+		new Map(
+			merged.map(
+				(entry) => [`${entry.source_node_id}:${entry.stream}`, entry] as const,
+			),
+		).values(),
+	);
+}
+
 function lifecycleVariant(lifecycle: HistoryRepositoryMember["lifecycle"]) {
 	if (lifecycle === "ready") return "success" as const;
 	if (lifecycle === "syncing") return "warning" as const;
@@ -50,6 +66,9 @@ function runtimeAvailability(runtime?: HistoryRepositoryRuntime): string {
 	}
 	if (runtime.source_delivery?.state === "journal_order_repairing") {
 		return "source journal order repair";
+	}
+	if (runtime.source_delivery?.state === "stream_quarantined") {
+		return "source stream quarantined";
 	}
 	if (runtime.source_delivery?.state === "backlogged") {
 		return "source backlog";
@@ -146,7 +165,8 @@ export function RepositoryMemberStatus(props: {
 						</div>
 						{runtime?.source_delivery?.state === "backlogged" ||
 						runtime?.source_delivery?.state === "journal_order_repairing" ||
-						runtime?.source_delivery?.state === "journal_capacity_guard" ? (
+						runtime?.source_delivery?.state === "journal_capacity_guard" ||
+						runtime?.source_delivery?.state === "stream_quarantined" ? (
 							<div className="min-w-0 sm:col-span-2">
 								<dt className="text-muted-foreground">Source backlog</dt>
 								<dd>
@@ -155,6 +175,31 @@ export function RepositoryMemberStatus(props: {
 									{runtime.source_delivery.oldest_pending_cursor
 										? ` · from ${runtime.source_delivery.oldest_pending_cursor}`
 										: ""}
+								</dd>
+							</div>
+						) : null}
+						{runtime?.quarantined_streams?.length ||
+						runtime?.source_delivery?.quarantined_streams?.length ? (
+							<div className="min-w-0 sm:col-span-2">
+								<dt className="text-muted-foreground">Quarantined streams</dt>
+								<dd className="space-y-1">
+									{quarantinedStreams(runtime).map((entry) => (
+										<p key={`${entry.source_node_id}:${entry.stream}`}>
+											<span className="font-mono">{entry.stream}</span> from{" "}
+											{entry.source_node_id} · epoch {entry.quarantined_epoch} →{" "}
+											{entry.next_epoch}
+											{entry.receiver_watermark !== undefined
+												? ` · watermark ${entry.receiver_watermark}`
+												: ""}
+										</p>
+									))}
+									<p className="text-muted-foreground">
+										Run{" "}
+										<span className="font-mono">
+											xp-ops xp history-stream-reset
+										</span>{" "}
+										on the source node to resume.
+									</p>
 								</dd>
 							</div>
 						) : null}

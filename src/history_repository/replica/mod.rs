@@ -6,6 +6,7 @@ mod anti_entropy;
 mod rendezvous;
 mod retention;
 mod runtime;
+mod source_streams;
 
 #[allow(unused_imports)]
 pub(crate) use anti_entropy::*;
@@ -15,6 +16,8 @@ pub(crate) use rendezvous::*;
 pub(crate) use retention::*;
 #[allow(unused_imports)]
 pub(crate) use runtime::*;
+#[allow(unused_imports)]
+pub(crate) use source_streams::*;
 
 #[cfg(test)]
 mod tests;

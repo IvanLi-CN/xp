@@ -133,6 +133,7 @@ impl SourceRecordBatch {
 pub(super) async fn source_records(
     state: &AppState,
     now: u64,
+    quarantined_streams: &std::collections::BTreeSet<String>,
 ) -> anyhow::Result<SourceRecordBatch> {
     let runtime = state.node_runtime.snapshot(50).await;
     let history = state.node_history.snapshot(&state.cluster.node_id).await;
@@ -148,10 +149,32 @@ pub(super) async fn source_records(
         .node_history
         .repository_deletion_capture_page(&state.cluster.node_id, &state.cluster.cluster_id)
         .await?;
-    let pending_uptime_observations = state.uptime.pending(512).await?;
-    let pending_uptime_capture_gaps = state.uptime.pending_capture_gaps(512).await?;
-    let pending_resource_rollups = state.resource_monitoring.pending_rollups(64);
-    let pending_resource_gaps = state.resource_monitoring.pending_gaps(64);
+    // A quarantined producer stream keeps its pending rows in the local buffer: they are the only
+    // copy, and marking them enqueued would delete the evidence the reset is supposed to abandon.
+    let uptime_quarantined =
+        quarantined_streams.contains(crate::uptime_monitor::UPTIME_HISTORY_STREAM);
+    let resource_quarantined =
+        quarantined_streams.contains(crate::resource_monitoring::RESOURCE_HISTORY_STREAM);
+    let pending_uptime_observations = if uptime_quarantined {
+        Vec::new()
+    } else {
+        state.uptime.pending(512).await?
+    };
+    let pending_uptime_capture_gaps = if uptime_quarantined {
+        Vec::new()
+    } else {
+        state.uptime.pending_capture_gaps(512).await?
+    };
+    let pending_resource_rollups = if resource_quarantined {
+        Vec::new()
+    } else {
+        state.resource_monitoring.pending_rollups(64)
+    };
+    let pending_resource_gaps = if resource_quarantined {
+        Vec::new()
+    } else {
+        state.resource_monitoring.pending_gaps(64)
+    };
     let (inbound_ip, connections) = {
         let store = state.store.lock().await;
         let inbound_ip = serde_json::json!({

@@ -2202,6 +2202,61 @@ systemd、OpenRC、Docker/Compose 共用实现。无 xp.env 的容器必须指�
 
 容器镜像替换同样不得覆盖为不支持此账本的版本。
 
+## 普通源历史流被仓库隔离后的恢复
+
+仓库在 `source_node_id` + `stream` 上检测到 fork 时，会返回一次 `history_stream_quarantined`
+并持久化该流的终端隔离状态。源节点随之停止采集和投递该流，保留未 ACK 行作为证据，
+`source_delivery.state` 变为 `stream_quarantined`，并列出 `quarantined_streams`。
+
+症状与判定：
+
+- 节点日志只出现一次 `history source stream quarantined`，不再每 5 秒重试同一条流。
+- 其余流与 tombstone 正常排空；只有被隔离的流停止推进。
+- 仓库侧查询对该流报告 `partial`，并在 `quarantined_streams` 中给出被放弃的 epoch 与接收水位。
+- 这不是传输失败。重复等待或重启 XP 都不会改变该状态。
+
+先在**源节点**预览：
+
+```bash
+sudo xp-ops xp history-stream-reset --stream runtime
+```
+
+预览返回 `abandoned_epoch`、`receiver_watermark`、`next_epoch`、
+`journal_pending_segments`、`journal_pending_bytes` 与 `fingerprint`。
+这两项统计只覆盖该流被放弃 epoch 的行，就是本次提交实际会删除的数量。
+支持普通历史流与 `tombstone`;重置 `tombstone` 会同时清空持久 marker 映射，让下一次采集
+在新的 tombstone epoch 重新发出全部删除意图。`*-backfill-*` 与未知流名必须走各自的交接恢复入口。
+
+确认放弃该流旧 epoch 的未 ACK 行后提交：
+
+```bash
+sudo xp-ops xp history-stream-reset --stream runtime \
+  --apply --yes --expected-fingerprint FINGERPRINT
+```
+
+提交在同一个 SQLite 事务中删除该流全部旧 epoch 的 outbox 行、写入新的控制快照，
+并把该流的 epoch 提升为 `next_epoch`、序号归零、前驱 hash 清空。
+
+随后该流以新的 epoch 从序号 0 重新采集；仓库接受这条新链，记录一条
+`stream_fork_reset` 永久 gap，并清除隔离状态。旧 epoch 已提交的记录仍保留在仓库中可查，
+不删除、不改写。
+
+注意：
+
+- 该命令只影响本机 outbox 中的一条流，不改变源身份、epoch 分配器、删除意图或仓库成员。
+- 指纹绑定集群、源节点、流、被放弃 epoch、接收水位、目标 epoch 与待删除行统计；
+  预览之后若隔离身份或待删行集合发生变化，提交会以冲突失败且不删除任何行，
+  因此状态变化后必须重新预览。
+- 一个流被隔离期间不影响其他流排空；若全部流都被隔离，源端状态为
+  `stream_quarantined`，不会退化成永久重试。
+- 多仓库部署中若某个收集器落后一个 epoch，它会对新链返回 `EpochGap`；
+  接收方接受带签名的全新链作为已声明的前跳损失，不会永久重试同一批段。
+- 历史仍会因 `stream_fork_reset` gap 报告 `partial`；这是已声明的损失，不是待修复告警。
+- systemd、OpenRC、Docker/Compose 共用实现。无 `xp.env` 的容器必须指定
+  `--data-dir /var/lib/xp/data`。
+- 若源节点同时是仓库，隔离状态也会出现在其 `/api/admin/history-repository` 的
+  `quarantined_streams` 中。
+
 ### 项目内 XP 运维 Skill
 
 `skills/xp-infra/` 是运维 Skill 的唯一维护来源，与 XP 使用相同版本和源码 SHA。

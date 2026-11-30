@@ -7,6 +7,7 @@ mod expiry;
 mod local_backfill_wire;
 #[path = "receive/local_history_backfill.rs"]
 mod local_history_backfill;
+mod quarantine;
 mod repair;
 mod stale_recovery;
 mod types;
@@ -62,6 +63,7 @@ impl RepositoryReplicaRuntime {
                         ProtocolError::SequenceGap { .. }
                             | ProtocolError::EpochGap { .. }
                             | ProtocolError::ForkDetected { .. }
+                            | ProtocolError::Quarantined { .. }
                     )
                 ) {
                     self.snapshot = previous_snapshot;
@@ -177,6 +179,7 @@ impl RepositoryReplicaRuntime {
                         ProtocolError::SequenceGap { .. }
                             | ProtocolError::EpochGap { .. }
                             | ProtocolError::ForkDetected { .. }
+                            | ProtocolError::Quarantined { .. }
                     )
                 ) {
                     self.snapshot = previous_snapshot;
@@ -319,6 +322,13 @@ impl RepositoryReplicaRuntime {
         } else {
             None
         };
+        // A quarantined stream that returns on a fresh chain is an operator-approved reset, not a
+        // retention expiry. Record the loss with the correct reason before acceptance clears it.
+        let quarantined_rotation = self
+            .receiver
+            .as_ref()
+            .expect("receiver initialized")
+            .is_quarantined(first_cursor);
         let acceptance = if let Some(acceptance) = persisted_acceptance {
             Ok(acceptance)
         } else if let Some(acceptance) = local_source_replay_acceptance {
@@ -364,6 +374,7 @@ impl RepositoryReplicaRuntime {
         let acceptance = match acceptance {
             Ok(acceptance) => acceptance,
             Err(error) => {
+                let quarantine = error.stream_quarantine().cloned();
                 let records_gap = matches!(
                     error,
                     ProtocolError::SequenceGap { .. }
@@ -374,24 +385,33 @@ impl RepositoryReplicaRuntime {
                     self.restore(&previous_receiver, previous_snapshot.clone())?;
                     if let ProtocolError::SequenceGap { expected, actual } = error {
                         self.record_sequence_gap(segment.canonical(), expected, actual);
-                    } else if records_gap {
+                    } else if records_gap && quarantine.is_none() {
+                        // A fork is reported as one terminal quarantine: repeating it must not
+                        // append a fresh permanent gap on every delivery cycle.
                         self.record_gap(segment.canonical(), true);
                     }
-                    if records_gap && mutation_sink.is_none() {
-                        self.persist_control_state()?;
+                    if records_gap || quarantine.is_some() {
+                        self.persist_failure_evidence(
+                            quarantine.as_ref(),
+                            mutation_sink.is_none(),
+                        )?;
                     }
                 } else {
                     if let ProtocolError::SequenceGap { expected, actual } = error {
                         self.record_sequence_gap(segment.canonical(), expected, actual);
-                    } else if records_gap {
+                    } else if records_gap && quarantine.is_none() {
                         self.record_gap(segment.canonical(), true);
                     }
-                    if (records_gap || expired_tombstones) && mutation_sink.is_none() {
-                        self.persist_or_restore_with_mutation(
-                            &previous_receiver,
-                            &previous_snapshot,
-                            mutation,
-                        )?;
+                    if mutation_sink.is_none() {
+                        if quarantine.is_some() {
+                            self.persist_failure_evidence(quarantine.as_ref(), true)?;
+                        } else if records_gap || expired_tombstones {
+                            self.persist_or_restore_with_mutation(
+                                &previous_receiver,
+                                &previous_snapshot,
+                                mutation,
+                            )?;
+                        }
                     }
                 }
                 return Err(error.into());
@@ -437,7 +457,15 @@ impl RepositoryReplicaRuntime {
         }
 
         if let Some(gap) = acceptance.gap() {
-            self.record_epoch_rotation_gap(gap, segment.canonical().opened_at_unix_seconds());
+            self.record_epoch_rotation_gap(
+                gap,
+                segment.canonical().opened_at_unix_seconds(),
+                if quarantined_rotation {
+                    "stream_fork_reset"
+                } else {
+                    "source_retention_expired"
+                },
+            );
         }
         let tombstone_acknowledgements = match self.append_known_records(
             segment.canonical(),

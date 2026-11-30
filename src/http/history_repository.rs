@@ -37,6 +37,7 @@ const MAX_HISTORY_SYNC_BASE64_BYTES: usize = MAX_RESPONSE_WIRE_BYTES.div_ceil(3)
 const MAX_REPAIR_REQUEST_IDS: usize = 64;
 const REPOSITORY_ED25519_KEY_CONTEXT: &[u8] = b"xp-history-repository-ed25519-v1\0";
 const REPOSITORY_X25519_KEY_CONTEXT: &[u8] = b"xp-history-repository-x25519-v1\0";
+mod error_map;
 pub(super) mod gaps;
 mod initial_backfill_query;
 pub(crate) mod original_repair;
@@ -45,6 +46,8 @@ pub(crate) mod prefix_recovery;
 pub(crate) mod quota;
 pub(crate) mod recovery;
 pub(crate) mod recovery_preflight;
+pub(crate) mod stream_reset;
+pub(crate) use error_map::repository_error;
 mod worker;
 use initial_backfill_query::RepositoryInitialBackfillQuery;
 pub(crate) use worker::spawn_repository_replica_worker;
@@ -1000,32 +1003,6 @@ pub(crate) async fn local_repository_runtime_status(
     .await
     .map_err(|error| ApiError::internal(format!("repository status task failed: {error}")))?
     .map_err(repository_error)
-}
-
-fn repository_error(error: RepositoryRuntimeError) -> ApiError {
-    match error {
-        RepositoryRuntimeError::Query(error) => ApiError::invalid_request(error.to_string()),
-        RepositoryRuntimeError::WriteStopped(_) => {
-            ApiError::conflict("repository history writes are temporarily stopped")
-        }
-        RepositoryRuntimeError::Protocol(error) => ApiError::invalid_request(error.to_string()),
-        RepositoryRuntimeError::Replica(error) => ApiError::invalid_request(error.to_string()),
-        RepositoryRuntimeError::ClusterBindingMismatch => {
-            ApiError::unauthorized("repository cluster binding does not match")
-        }
-        RepositoryRuntimeError::LegacySegmentCursorIndexPending => {
-            ApiError::conflict("repository segment cursor migration is in progress")
-        }
-        RepositoryRuntimeError::StateLimitExceeded => {
-            ApiError::conflict("repository history capacity is exhausted")
-        }
-        RepositoryRuntimeError::RepairResponseChanged => ApiError::new(
-            "repository_repair_response_changed",
-            StatusCode::CONFLICT,
-            "repository repair response changed before completion",
-        ),
-        RepositoryRuntimeError::Storage(error) => ApiError::internal(error),
-    }
 }
 
 async fn ensure_ready_repository_sender(

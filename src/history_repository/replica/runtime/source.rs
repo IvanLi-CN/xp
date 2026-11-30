@@ -5,102 +5,19 @@ use crate::state::{
     history_repository::replica::RepositoryReplicaGap, history_storage::SourceDeliveryJournalRow,
 };
 
+use crate::history_sync::StreamQuarantine;
+
 use super::*;
+#[path = "source_capacity.rs"]
+mod source_capacity;
 #[path = "source_journal.rs"]
 mod source_journal;
+#[path = "source_reset.rs"]
+mod source_reset;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct LocalSourceState {
-    #[serde(default)]
-    epoch: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    node_id: String,
-    #[serde(default)]
-    streams: BTreeMap<String, LocalSourceStreamState>,
-    #[serde(default)]
-    last_dynamic_relay_attempt_unix_seconds: Option<u64>,
-    #[serde(default)]
-    primary_failure_cycles: u8,
-    #[serde(default)]
-    standby_success_cycles: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    primary_failure_repository_id: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    backpressure_gaps: BTreeMap<String, LocalSourceGap>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    backpressure_gap_cursor: Option<String>,
-    #[serde(skip)]
-    replay_window_cursor: Option<String>,
-    #[serde(skip)]
-    deletion_marker_scan_cursor: Option<String>,
-    /// Durable marker-to-cursor mapping. Tombstones use their own stream, so their sequence
-    /// cannot be reconstructed from the affected schema's live cursor.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    deletion_marker_keys: BTreeMap<String, ReplicaRecordKey>,
-}
-struct LocalSourceQueueOptions<'a> {
-    ready_repositories: &'a [String],
-    _max_pending_segments_per_stream: usize,
-    persist: bool,
-    defer_journal: bool,
-}
-impl LocalSourceState {
-    pub(super) fn stream_checkpoint(&self, stream: &str) -> Option<(u64, Option<[u8; 32]>)> {
-        self.streams
-            .get(stream)
-            .map(|state| (state.next_sequence, state.previous_segment_hash))
-    }
-
-    pub(super) fn has_never_emitted_tombstones(&self) -> bool {
-        self.streams
-            .get("tombstone")
-            .is_none_or(|state| state.next_sequence == 0 && state.previous_segment_hash.is_none())
-            && self.deletion_marker_keys.is_empty()
-            && !self.backpressure_gaps.contains_key("tombstone")
-    }
-
-    pub(super) fn has_tombstone_backpressure_gap(&self) -> bool {
-        self.backpressure_gaps.contains_key("tombstone")
-    }
-
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-    pub(super) fn node_id(&self) -> Option<&str> {
-        (!self.node_id.is_empty()).then_some(self.node_id.as_str())
-    }
-    fn clear_pending(&mut self) {
-        for stream in self.streams.values_mut() {
-            stream.pending.clear();
-        }
-    }
-
-    pub(super) fn pending_segment_by_id(&self, segment_id: &str) -> Option<&StoredSegment> {
-        self.streams
-            .values()
-            .flat_map(|stream| stream.pending.iter())
-            .find(|segment| segment.id == segment_id)
-    }
-}
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct LocalSourceStreamState {
-    #[serde(default)]
-    next_sequence: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_segment_hash: Option<[u8; 32]>,
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
-    pending: VecDeque<StoredSegment>,
-    #[serde(default)]
-    backpressured_records: u64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LocalSourceGap {
-    source_epoch: u64,
-    first_sequence: u64,
-    last_sequence: u64,
-    start_unix_seconds: u64,
-    end_unix_seconds: u64,
-}
+#[path = "source_state.rs"]
+mod source_state;
+pub(crate) use source_state::*;
 impl RepositoryReplicaRuntime {
     pub(super) fn validate_existing_tombstone_receiver(
         &self,
@@ -141,6 +58,11 @@ impl RepositoryReplicaRuntime {
     pub(crate) fn set_local_source_epoch(&mut self, epoch: u64, node_id: &str) {
         self.snapshot.local_source.epoch = epoch;
         self.snapshot.local_source.node_id = node_id.to_owned();
+        // A new source identity/generation supersedes every per-stream epoch and quarantine.
+        for state in self.snapshot.local_source.streams.values_mut() {
+            state.epoch = 0;
+        }
+        self.snapshot.local_source.quarantined_streams.clear();
     }
 
     pub(crate) fn history_truncated(&self) -> bool {
@@ -313,12 +235,22 @@ impl RepositoryReplicaRuntime {
             let stream = if record.is_tombstone() {
                 "tombstone"
             } else {
-                stream_for_schema(schema_id).ok_or_else(|| {
+                source_stream_for_schema(schema_id).ok_or_else(|| {
                     RepositoryRuntimeError::Storage(format!(
                         "history source schema has no independent stream: {schema_id}"
                     ))
                 })?
             };
+            // A quarantined stream is terminal until the operator resets its epoch. Capturing more
+            // rows for it would only fill the outbox with records no collector can accept.
+            if self
+                .snapshot
+                .local_source
+                .quarantined_streams
+                .contains_key(stream)
+            {
+                continue;
+            }
             records_by_stream.entry(stream).or_default().push(record);
         }
         if records_by_stream.is_empty() {
@@ -401,7 +333,7 @@ impl RepositoryReplicaRuntime {
                         .ok_or(RepositoryRuntimeError::StateLimitExceeded)?;
                     let cursor = ReplicaCursor::new(
                         identity.node_id().as_str(),
-                        self.snapshot.local_source.epoch,
+                        self.snapshot.local_source.stream_epoch("tombstone"),
                         "tombstone",
                         sequence,
                     )?;
@@ -453,7 +385,7 @@ impl RepositoryReplicaRuntime {
                 while start < records.len() {
                     let first_cursor = Cursor::new(
                         identity.node_id().as_str(),
-                        self.snapshot.local_source.epoch,
+                        stream_state.epoch_or(self.snapshot.local_source.epoch),
                         stream,
                         stream_state.next_sequence,
                     )?;
@@ -738,7 +670,11 @@ impl RepositoryReplicaRuntime {
             .filter(|(id, key)| {
                 (local.node_id.is_empty() || local.node_id == source_node_id)
                     && key.source_node_id() == source_node_id
-                    && key.source_epoch() <= local.epoch
+                    // A tombstone stream reset advances that stream's own epoch without moving the
+                    // node epoch, so compare against the stream epoch the markers were signed at.
+                    // Using the node epoch would skip every mapping created after the reset and let
+                    // the bounded control snapshot grow until persistence is refused.
+                    && key.source_epoch() <= local.stream_epoch("tombstone")
                     && key.stream() == "tombstone"
                     && marker_mapping_generation(id, key)
                         .is_some_and(|version| version <= snapshot_version)
@@ -842,7 +778,7 @@ impl RepositoryReplicaRuntime {
         last_sequence: u64,
         now_unix_seconds: u64,
     ) {
-        let epoch = self.snapshot.local_source.epoch;
+        let epoch = self.snapshot.local_source.stream_epoch(stream);
         let contiguous_key = self
             .snapshot
             .local_source
@@ -881,7 +817,9 @@ impl RepositoryReplicaRuntime {
         last_sequence: u64,
         now_unix_seconds: u64,
     ) -> Result<(), RepositoryRuntimeError> {
-        if source_epoch != self.snapshot.local_source.epoch || first_sequence > last_sequence {
+        if source_epoch != self.snapshot.local_source.stream_epoch(stream)
+            || first_sequence > last_sequence
+        {
             return Err(RepositoryRuntimeError::Storage(
                 "local source sequence gap identity is invalid".to_owned(),
             ));
@@ -898,24 +836,6 @@ impl RepositoryReplicaRuntime {
 
 fn backpressure_gap_stream(key: &str) -> &str {
     key.split_once('\0').map_or(key, |(stream, _)| stream)
-}
-
-fn stream_for_schema(schema_id: &str) -> Option<&'static str> {
-    Some(match schema_id {
-        "runtime.v1" => "runtime",
-        "path_health.v1" => "path_health",
-        "traffic.v1" => "traffic",
-        "connections.v1" => "connections",
-        "ip_usage.v1" => "ip_usage",
-        crate::uptime_monitor::UPTIME_HISTORY_SCHEMA => {
-            crate::uptime_monitor::UPTIME_HISTORY_STREAM
-        }
-        crate::resource_monitoring::RESOURCE_HISTORY_SCHEMA => {
-            crate::resource_monitoring::RESOURCE_HISTORY_STREAM
-        }
-        "tombstone.v1" => "tombstone",
-        _ => return None,
-    })
 }
 
 fn stream_for_wire(wire: &[u8]) -> String {

@@ -256,3 +256,37 @@ fn repository_retention_is_tiered_without_changing_ordinary_node_windows() {
     );
     assert!(retention.repository_only());
 }
+
+#[test]
+fn resettable_source_streams_are_exactly_the_known_schema_streams_plus_tombstone() {
+    use super::{KNOWN_SCHEMAS, is_resettable_source_stream, source_stream_for_schema};
+
+    for (schema, _) in KNOWN_SCHEMAS {
+        // A tombstone record keeps the schema of the record it deletes, so `tombstone.v1` carries
+        // no independent stream of its own. Every other registered schema must map to one, and
+        // that stream must stay resettable.
+        let Some(stream) = source_stream_for_schema(schema) else {
+            assert_eq!(schema, "tombstone.v1");
+            continue;
+        };
+        assert!(
+            is_resettable_source_stream(stream),
+            "{schema} maps to {stream}, which must stay resettable"
+        );
+    }
+    assert!(is_resettable_source_stream("tombstone"));
+
+    for rejected in [
+        "",
+        "traffic-backfill-node-a",
+        "tombstone-backfill-node-a",
+        "resource_metrics-v1-backfill-node-a",
+        "runtime.v1",
+        "unknown",
+    ] {
+        assert!(
+            !is_resettable_source_stream(rejected),
+            "{rejected} must not be resettable"
+        );
+    }
+}

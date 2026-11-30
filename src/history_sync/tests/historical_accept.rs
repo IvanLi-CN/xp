@@ -165,7 +165,7 @@ fn historical_accept_checks_authentication_and_chain_before_deletion_decisions()
             build(
                 "cluster-a",
                 Cursor::new("node-a", 9, "runtime", 0).unwrap(),
-                None,
+                previous,
             ),
             ProtocolError::EpochGap {
                 expected: 8,
@@ -230,7 +230,15 @@ fn historical_accept_keeps_fork_quarantine_across_checkpoint_restore() {
     let fork = signed_segment(&key, 1, vec![record(b"changed", false)], previous);
     assert_eq!(
         receiver.accept_historical(&fork, &source, |_, _| true),
-        Err(ProtocolError::ForkDetected { next_epoch: 8 })
+        Err(ProtocolError::ForkDetected {
+            quarantine: StreamQuarantine {
+                source_node_id: "node-a".to_owned(),
+                stream: "runtime".to_owned(),
+                quarantined_epoch: 7,
+                receiver_watermark: 1,
+                next_epoch: 8,
+            },
+        })
     );
     let receiver = SegmentReceiver::from_checkpoint(
         "cluster-a",

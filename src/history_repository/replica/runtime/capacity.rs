@@ -136,6 +136,7 @@ impl RepositoryReplicaRuntime {
         &mut self,
         gap: &CursorGap,
         earliest_observed_unix_seconds: u64,
+        reason: &str,
     ) {
         if self.snapshot.gaps.len() == 64 {
             self.snapshot.history_truncated = true;
@@ -150,7 +151,7 @@ impl RepositoryReplicaRuntime {
             start_unix_seconds: 0,
             end_unix_seconds: earliest_observed_unix_seconds.saturating_sub(1),
             permanent: true,
-            reason: Some("source_retention_expired".to_owned()),
+            reason: Some(reason.to_owned()),
         });
     }
 

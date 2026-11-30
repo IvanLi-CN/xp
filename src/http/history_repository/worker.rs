@@ -1,3 +1,5 @@
+mod quarantine;
+use quarantine::{acknowledge_with_quarantines, recover_rejected_fork};
 mod repair_progress;
 use repair_progress::remove_delivered_repair_segment_ids;
 mod acknowledgements;
@@ -327,7 +329,11 @@ async fn publish_local_history_segment(
     let mut source_batch = if capture_paused {
         SourceRecordBatch::empty()
     } else {
-        source_records(state, now).await?
+        let quarantined = repository_op(&state.repository_replica, |runtime| {
+            runtime.local_source_quarantined_streams()
+        })
+        .await;
+        source_records(state, now, &quarantined).await?
     };
     let (segments, gaps) = {
         let mut runtime = state.repository_replica.lock().await;
@@ -492,6 +498,7 @@ async fn publish_local_history_segment(
     let mut tombstone_acknowledgements = Vec::new();
     let mut delivered_segments = Vec::new();
     let mut delivered_local_segments = false;
+    let mut quarantined_streams = Vec::new();
     if segments.is_empty() {
         delivery_succeeded = if let Some(selected_peer) = selected_peer {
             super::gaps::deliver_source_gaps(state, selected_peer, identity.clone(), gaps.clone())
@@ -517,6 +524,11 @@ async fn publish_local_history_segment(
             Err(error) => {
                 delivery_succeeded = false;
                 delivery_outcome = "storage_error";
+                let local_quarantines =
+                    recover_rejected_fork(state, &selected_repository_id, &error).await;
+                if !local_quarantines.is_empty() {
+                    delivery_outcome = "response_error";
+                }
                 if let Some(RepositoryRuntimeError::Protocol(
                     crate::history_sync::ProtocolError::SequenceGap { expected, actual },
                 )) = error.downcast_ref::<RepositoryRuntimeError>()
@@ -548,37 +560,13 @@ async fn publish_local_history_segment(
                         );
                     }
                 }
-                // A rejected fork names the epoch the receiver will accept next. Without
-                // consuming it the source retries the same rejected segments forever, the
-                // source delivery journal never drains, and every downstream consumer that
-                // feeds off that journal (resource history, uptime, TCP) stalls behind a full
-                // queue. Adopt the named epoch and drop the superseded tail so capture can
-                // resume on the chain the receiver actually holds.
-                if let Some(RepositoryRuntimeError::Protocol(
-                    crate::history_sync::ProtocolError::ForkDetected { next_epoch },
-                )) = error.downcast_ref::<RepositoryRuntimeError>()
-                {
-                    let mut runtime = state.repository_replica.lock().await;
-                    match repository_blocking(|| runtime.adopt_rejected_source_epoch(*next_epoch)) {
-                        Ok(true) => tracing::warn!(
-                            repository = selected_repository_id,
-                            next_epoch,
-                            "history source adopted the epoch named by a fork rejection"
-                        ),
-                        Ok(false) => {}
-                        Err(error) => tracing::warn!(
-                            repository = selected_repository_id,
-                            next_epoch,
-                            error = %error,
-                            "history source could not adopt the epoch named by a fork rejection"
-                        ),
-                    }
+                if delivery_outcome == "storage_error" {
+                    tracing::warn!(
+                        repository = selected_repository_id,
+                        error = %error,
+                        "local history source segments remain queued for retry"
+                    );
                 }
-                tracing::warn!(
-                    repository = selected_repository_id,
-                    error = %error,
-                    "local history source segments remain queued for retry"
-                );
             }
         }
     } else {
@@ -596,34 +584,23 @@ async fn publish_local_history_segment(
         delivery_outcome = remote_delivery.delivery_outcome;
         delivered_segments = remote_delivery.delivered_segments;
         tombstone_acknowledgements = remote_delivery.tombstone_acknowledgements;
+        quarantined_streams = remote_delivery.quarantined_streams;
     }
     let acknowledged_segments = if delivered_local_segments {
         segments.as_slice()
     } else {
         delivered_segments.as_slice()
     };
-    if !acknowledged_segments.is_empty() {
-        let delivery_path = if selected_repository_id == state.cluster.node_id {
-            "local"
-        } else {
-            "direct"
-        };
-        let mut runtime = state.repository_replica.lock().await;
-        repository_blocking(|| {
-            runtime.acknowledge_local_source_segments_via_without_hydrating_with_metrics(
-                acknowledged_segments,
-                now,
-                delivery_path,
-                SourceDeliveryAttempt {
-                    now_unix_seconds: now,
-                    attempts: attempted_segments,
-                    successes: u64::try_from(acknowledged_segments.len()).unwrap_or(u64::MAX),
-                    outcome: delivery_outcome,
-                    target_repository_id: Some(selected_repository_id.clone()),
-                },
-            )
-        })?;
-    }
+    acknowledge_with_quarantines(
+        state,
+        &selected_repository_id,
+        acknowledged_segments,
+        &mut quarantined_streams,
+        now,
+        attempted_segments,
+        delivery_outcome,
+    )
+    .await?;
     if acknowledged_segments.is_empty() && attempted_segments > 0 {
         let mut runtime = state.repository_replica.lock().await;
         repository_blocking(|| {

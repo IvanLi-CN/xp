@@ -9,7 +9,7 @@ use crate::state::history_repository::identity::{
 
 use super::{
     Acceptance, CanonicalSegment, Cursor, CursorAvailability, ProtocolError, SchemaCatalog,
-    SegmentReceiver, SyncRecord, cursor_availability,
+    SegmentReceiver, StreamQuarantine, SyncRecord, cursor_availability,
 };
 use super::{
     DirectPath, DirectPathHealth, DynamicRelay, EncodedResponse, PathDecision, PathSelector,
@@ -18,6 +18,17 @@ use super::{
 
 fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&[7; 32])
+}
+
+fn assert_stream_fork(result: Result<Acceptance, ProtocolError>, watermark: u64) {
+    match result {
+        Err(ProtocolError::ForkDetected { quarantine }) => {
+            assert_eq!(quarantine.receiver_watermark, watermark);
+            assert_eq!(quarantine.next_epoch, 8);
+            assert_eq!(quarantine.stream, "runtime");
+        }
+        other => panic!("expected a stream fork, got {other:?}"),
+    }
 }
 
 fn cursor(sequence: u64) -> Cursor {
@@ -387,10 +398,7 @@ fn receiver_replays_an_initial_backfill_page_after_checkpoint_restart() {
     ));
 
     let fork = signed_segment(&key, 3, vec![record(b"fork", false)], Some([42; 32]));
-    assert_eq!(
-        receiver.accept(&fork, &identity),
-        Err(ProtocolError::ForkDetected { next_epoch: 8 })
-    );
+    assert_stream_fork(receiver.accept(&fork, &identity), 66);
 }
 
 #[test]
@@ -489,10 +497,7 @@ fn receiver_verifies_signatures_hash_chain_and_isolates_valid_forks() {
         Err(ProtocolError::HashChainMismatch)
     );
     let valid_fork = signed_segment(&key, 0, vec![record(b"different", false)], None);
-    assert_eq!(
-        receiver.accept(&valid_fork, &identity),
-        Err(ProtocolError::ForkDetected { next_epoch: 8 })
-    );
+    assert_stream_fork(receiver.accept(&valid_fork, &identity), 0);
     assert!(receiver.is_quarantined(valid_fork.canonical().first_cursor()));
     assert!(matches!(
         receiver.accept(&first, &identity),
@@ -549,10 +554,7 @@ fn receiver_accepts_a_complete_stale_replay_after_a_stream_was_quarantined() {
     receiver.accept(&third, &identity).expect("third segment");
 
     let fork = signed_segment(&key, 2, vec![record(b"fork", false)], Some([7; 32]));
-    assert_eq!(
-        receiver.accept(&fork, &identity),
-        Err(ProtocolError::ForkDetected { next_epoch: 8 })
-    );
+    assert_stream_fork(receiver.accept(&fork, &identity), 2);
     assert!(receiver.is_quarantined(fork.canonical().first_cursor()));
 
     let checkpoint = receiver.checkpoint().expect("quarantined checkpoint");

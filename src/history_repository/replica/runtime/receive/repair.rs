@@ -48,6 +48,7 @@ impl RepositoryReplicaRuntime {
                         ProtocolError::SequenceGap { .. }
                             | ProtocolError::EpochGap { .. }
                             | ProtocolError::ForkDetected { .. }
+                            | ProtocolError::Quarantined { .. }
                     )
                 ) {
                     self.snapshot = previous_snapshot;

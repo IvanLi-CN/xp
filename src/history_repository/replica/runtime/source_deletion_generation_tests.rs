@@ -571,3 +571,88 @@ async fn orphan_scan_recovers_older_epoch_but_preserves_a_future_epoch() {
         );
     }
 }
+
+#[tokio::test]
+async fn post_reset_tombstone_markers_remain_reclaimable() {
+    let directory = tempfile::tempdir().unwrap();
+    let history = NodeHistoryHandle::new(directory.path().join("node_history_cache.json"));
+    let (version, markers) = history.repository_deletion_snapshot("local").await.unwrap();
+    let key = signing_key();
+    let mut source = load(directory.path());
+    source
+        .queue_local_source_segments(
+            "cluster-a",
+            identity(&key),
+            &key,
+            &[SyncRecord::new(
+                "node-a",
+                "node-a",
+                "traffic.v1",
+                1,
+                b"node-history:user:retired:".to_vec(),
+                serde_json::json!({"deletion_generation": 0})
+                    .to_string()
+                    .into_bytes(),
+                true,
+            )],
+            100,
+        )
+        .unwrap();
+    let original_epoch = source.snapshot.local_source.epoch();
+    source
+        .record_local_source_stream_quarantine(&crate::history_sync::StreamQuarantine {
+            source_node_id: "node-a".to_owned(),
+            stream: "tombstone".to_owned(),
+            quarantined_epoch: original_epoch,
+            receiver_watermark: 0,
+            next_epoch: original_epoch + 1,
+        })
+        .unwrap();
+    let preview = source
+        .source_stream_reset_preview("tombstone")
+        .expect("preview");
+    source
+        .apply_local_source_stream_reset("tombstone", &preview.fingerprint)
+        .expect("apply reset");
+    let reset_epoch = source.snapshot.local_source.stream_epoch("tombstone");
+    assert!(
+        reset_epoch > original_epoch,
+        "the reset must advance the tombstone stream epoch"
+    );
+
+    // A mapping created at the post-reset epoch is an orphan once its intent retires. The reclaimer
+    // must compare against the stream epoch; the node epoch never moved, so comparing against it
+    // would skip this mapping forever and grow the bounded control snapshot.
+    source
+        .queue_local_source_segments(
+            "cluster-a",
+            identity(&key),
+            &key,
+            &[SyncRecord::new(
+                "node-a",
+                "node-a",
+                "traffic.v1",
+                1,
+                b"node-history:user:later:".to_vec(),
+                serde_json::json!({"deletion_generation": 0})
+                    .to_string()
+                    .into_bytes(),
+                true,
+            )],
+            101,
+        )
+        .unwrap();
+    let queued = source.snapshot.local_source.deletion_marker_keys.len();
+    assert!(queued > 0, "the tombstone mapping must be recorded");
+
+    // Reclaim against an empty live intent set at the current version.
+    for _ in 0..4 {
+        source
+            .reconcile_local_source_tombstones("node-a", &markers, version)
+            .unwrap();
+    }
+    assert!(
+        source.snapshot.local_source.deletion_marker_keys.is_empty(),
+        "post-reset mappings must stay reclaimable"
+    );
+}
