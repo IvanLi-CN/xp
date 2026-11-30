@@ -34,8 +34,11 @@ mod deletion_intent_tests;
 
 #[path = "node_history_deletion_export.rs"]
 mod deletion_export;
+#[path = "node_history_points.rs"]
+mod points;
 #[path = "node_history_routing.rs"]
 mod routing;
+pub(crate) use points::{traffic_point, traffic_point_from_daily, traffic_point_from_five_minute};
 pub(crate) use routing::worst_sampling;
 #[path = "node_history_deletions.rs"]
 mod deletions;
@@ -307,6 +310,7 @@ struct UserTrafficDelta {
     downlink: u64,
     known: bool,
     complete: bool,
+    values_known: bool,
     warnings: Vec<String>,
     gap_dates: BTreeSet<String>,
 }
@@ -318,6 +322,7 @@ impl Default for UserTrafficDelta {
             downlink: 0,
             known: false,
             complete: true,
+            values_known: true,
             warnings: Vec::new(),
             gap_dates: BTreeSet::new(),
         }
@@ -802,6 +807,8 @@ pub struct NodeTrafficTotals {
     pub is_probe: bool,
     pub uplink_total: u64,
     pub downlink_total: u64,
+    /// Not in the source's Traffic Scope; its counters are not traffic.
+    pub scope_excluded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -841,6 +848,7 @@ fn record_traffic_sample_from(
     let mut node_down = 0u64;
     let mut node_known =
         sample.totals.is_empty() && sample.unavailable_users.is_empty() && sample.complete;
+    let mut node_values_known = true;
     let mut warnings = sample.warnings.clone();
     let mut complete = sample.complete;
     let mut gap_dates = BTreeSet::new();
@@ -854,6 +862,8 @@ fn record_traffic_sample_from(
         }
         let entry = user_deltas.entry(user_id.clone()).or_default();
         entry.complete = false;
+        entry.values_known = false;
+        node_values_known = false;
         entry
             .warnings
             .push("traffic sample unavailable for user".to_string());
@@ -868,6 +878,21 @@ fn record_traffic_sample_from(
             && !deleted_user
         {
             user_deltas.entry(user_id.clone()).or_default();
+        }
+        if totals.scope_excluded {
+            complete = false;
+            if let Some(user_id) = totals.user_id.as_ref()
+                && !totals.is_probe
+                && !deleted_user
+            {
+                let entry = user_deltas.entry(user_id.clone()).or_default();
+                entry.complete = false;
+                entry.warnings.push(format!(
+                    "traffic scope excludes {}; bucket is a lower bound",
+                    totals.membership_key
+                ));
+            }
+            continue;
         }
         let previous = record.traffic_baselines.get(&totals.membership_key);
         // A baseline from another data plane describes a different counter chain. It is
@@ -913,8 +938,16 @@ fn record_traffic_sample_from(
             // The node switched data plane: this bucket has no comparable delta, and
             // exactly one node-level warning already reports why.
             complete = false;
+            node_values_known = false;
+            if let Some(user_id) = totals.user_id.as_ref()
+                && !totals.is_probe
+                && !deleted_user
+            {
+                user_deltas.entry(user_id.clone()).or_default().values_known = false;
+            }
         } else if previous.is_none() {
             complete = false;
+            node_values_known = false;
             saw_new_baseline = true;
             if let Some(user_id) = totals.user_id.as_ref()
                 && !totals.is_probe
@@ -922,6 +955,7 @@ fn record_traffic_sample_from(
             {
                 let entry = user_deltas.entry(user_id.clone()).or_default();
                 entry.complete = false;
+                entry.values_known = false;
                 entry.warnings.push(format!(
                     "traffic tracking started; first sample has no delta for {}",
                     totals.membership_key
@@ -929,6 +963,7 @@ fn record_traffic_sample_from(
             }
         } else if !previous_is_contiguous {
             complete = false;
+            node_values_known = false;
             if let Some(previous_sample_at) = previous_sample_at {
                 let previous_date = date_key(previous_sample_at);
                 gap_dates.insert(previous_date.clone());
@@ -950,6 +985,7 @@ fn record_traffic_sample_from(
             {
                 let entry = user_deltas.entry(user_id.clone()).or_default();
                 entry.complete = false;
+                entry.values_known = false;
                 entry.warnings.push(format!(
                     "sampling gap for {}; recovered bucket has no delta",
                     totals.membership_key
@@ -957,6 +993,7 @@ fn record_traffic_sample_from(
             }
         } else if previous.is_some() {
             complete = false;
+            node_values_known = false;
             warnings.push(format!(
                 "counter reset or decreased for {}",
                 totals.membership_key
@@ -967,6 +1004,7 @@ fn record_traffic_sample_from(
             {
                 let entry = user_deltas.entry(user_id.clone()).or_default();
                 entry.complete = false;
+                entry.values_known = false;
                 entry.warnings.push(format!(
                     "counter reset or decreased for {}",
                     totals.membership_key
@@ -994,12 +1032,12 @@ fn record_traffic_sample_from(
         ));
     }
 
-    let node_complete = complete && node_known;
+    let node_complete = complete && node_known && node_values_known;
     let node_bucket = NodeTrafficBucket {
         start_at: rfc3339(bucket_start),
         end_at: rfc3339(bucket_end),
-        uplink_bytes: node_complete.then_some(node_up),
-        downlink_bytes: node_complete.then_some(node_down),
+        uplink_bytes: node_values_known.then_some(node_up),
+        downlink_bytes: node_values_known.then_some(node_down),
         complete: node_complete,
         warnings: warnings.clone(),
     };
@@ -1008,8 +1046,8 @@ fn record_traffic_sample_from(
     update_daily_rollup(
         &mut record.traffic_rollup.daily,
         bucket_start,
-        node_complete.then_some(node_up),
-        node_complete.then_some(node_down),
+        node_values_known.then_some(node_up),
+        node_values_known.then_some(node_down),
         node_complete,
         warnings.clone(),
     );
@@ -1024,8 +1062,8 @@ fn record_traffic_sample_from(
     update_cycle_accumulator(
         &mut record.traffic_rollup.cycle,
         sample.cycle.as_ref(),
-        node_complete.then_some(node_up),
-        node_complete.then_some(node_down),
+        node_values_known.then_some(node_up),
+        node_values_known.then_some(node_down),
         node_complete,
         &warnings,
         &now_str,
@@ -1035,11 +1073,12 @@ fn record_traffic_sample_from(
         let user = record.user_traffic.entry(user_id.clone()).or_default();
         user.membership_active = true;
         let user_complete = delta.complete && delta.known;
+        let user_values_known = delta.values_known;
         let user_bucket = NodeTrafficBucket {
             start_at: rfc3339(bucket_start),
             end_at: rfc3339(bucket_end),
-            uplink_bytes: user_complete.then_some(delta.uplink),
-            downlink_bytes: user_complete.then_some(delta.downlink),
+            uplink_bytes: user_values_known.then_some(delta.uplink),
+            downlink_bytes: user_values_known.then_some(delta.downlink),
             complete: user_complete,
             warnings: delta.warnings.clone(),
         };
@@ -1048,8 +1087,8 @@ fn record_traffic_sample_from(
         update_daily_rollup(
             &mut user.daily,
             bucket_start,
-            user_complete.then_some(delta.uplink),
-            user_complete.then_some(delta.downlink),
+            user_values_known.then_some(delta.uplink),
+            user_values_known.then_some(delta.downlink),
             user_complete,
             delta.warnings.clone(),
         );
@@ -1063,8 +1102,8 @@ fn record_traffic_sample_from(
         update_cycle_accumulator(
             &mut user.cycle,
             sample.user_cycles.get(user_id),
-            user_complete.then_some(delta.uplink),
-            user_complete.then_some(delta.downlink),
+            user_values_known.then_some(delta.uplink),
+            user_values_known.then_some(delta.downlink),
             user_complete,
             &delta.warnings,
             &now_str,
@@ -1182,14 +1221,21 @@ fn update_daily_rollup(
         });
         buckets.last_mut().expect("daily bucket was just inserted")
     };
-    if complete && entry.complete {
-        if let Some(value) = uplink {
-            entry.uplink_bytes = Some(entry.uplink_bytes.unwrap_or(0).saturating_add(value));
-        }
-        if let Some(value) = downlink {
-            entry.downlink_bytes = Some(entry.downlink_bytes.unwrap_or(0).saturating_add(value));
-        }
-    } else {
+    let values_known = uplink.is_some() && downlink.is_some();
+    if values_known && (entry.complete || entry.uplink_bytes.is_some()) {
+        entry.uplink_bytes = Some(
+            entry
+                .uplink_bytes
+                .unwrap_or(0)
+                .saturating_add(uplink.unwrap_or(0)),
+        );
+        entry.downlink_bytes = Some(
+            entry
+                .downlink_bytes
+                .unwrap_or(0)
+                .saturating_add(downlink.unwrap_or(0)),
+        );
+    } else if !values_known {
         entry.uplink_bytes = None;
         entry.downlink_bytes = None;
     }
@@ -1590,65 +1636,6 @@ fn build_traffic_report(
         sampling,
         last_sample_at: rollup.last_sample_at.clone(),
         warnings,
-    }
-}
-
-fn traffic_point_from_five_minute(
-    bucket: Option<&NodeTrafficBucket>,
-    start: DateTime<Utc>,
-    is_current_day: bool,
-) -> TrafficSeriesPoint {
-    let end = start + ChronoDuration::seconds(TRAFFIC_ROLLUP_BUCKET_SECS);
-    let complete_bucket = bucket.filter(|bucket| bucket.complete);
-    traffic_point(
-        rfc3339(start),
-        rfc3339(end),
-        complete_bucket.and_then(|bucket| bucket.uplink_bytes),
-        complete_bucket.and_then(|bucket| bucket.downlink_bytes),
-        complete_bucket.is_some(),
-        is_current_day,
-    )
-}
-
-fn traffic_point_from_daily(
-    bucket: Option<&NodeTrafficDailyBucket>,
-    date: chrono::NaiveDate,
-    is_current_day: bool,
-) -> TrafficSeriesPoint {
-    let start = date.and_hms_opt(0, 0, 0).unwrap().and_utc();
-    let end = (date + chrono::Days::new(1))
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
-    let complete_bucket = bucket.filter(|bucket| bucket.complete);
-    traffic_point(
-        rfc3339(start),
-        rfc3339(end),
-        complete_bucket.and_then(|bucket| bucket.uplink_bytes),
-        complete_bucket.and_then(|bucket| bucket.downlink_bytes),
-        complete_bucket.is_some(),
-        is_current_day,
-    )
-}
-
-fn traffic_point(
-    start_at: String,
-    end_at: String,
-    uplink_bytes: Option<u64>,
-    downlink_bytes: Option<u64>,
-    complete: bool,
-    is_current_day: bool,
-) -> TrafficSeriesPoint {
-    TrafficSeriesPoint {
-        start_at,
-        end_at,
-        total_bytes: uplink_bytes
-            .zip(downlink_bytes)
-            .map(|(up, down)| up.saturating_add(down)),
-        uplink_bytes,
-        downlink_bytes,
-        complete,
-        is_current_day,
     }
 }
 
@@ -2308,6 +2295,7 @@ mod tests {
             is_probe: false,
             uplink_total,
             downlink_total,
+            scope_excluded: false,
         }
     }
 
@@ -2323,6 +2311,7 @@ mod tests {
             is_probe: false,
             uplink_total,
             downlink_total,
+            scope_excluded: false,
         }
     }
 

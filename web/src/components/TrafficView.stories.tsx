@@ -100,6 +100,49 @@ export const SamplingGap: Story = {
 	args: { report: makeReport("24h", true) },
 };
 
+export const ScopeLowerBound: Story = {
+	decorators: [
+		(Story) => (
+			<div
+				data-visual-evidence-surface
+				className="min-h-screen bg-background p-6"
+			>
+				<div data-visual-evidence-target>
+					<Story />
+				</div>
+			</div>
+		),
+	],
+	args: {
+		report: (() => {
+			const report = makeReport("24h");
+			return {
+				...report,
+				summary: { ...report.summary, complete: false },
+				current: report.current.map((point) => ({
+					...point,
+					complete: false,
+				})),
+				reference: report.reference?.map((point) => ({
+					...point,
+					complete: false,
+				})),
+				partial: true,
+				warnings: [
+					"endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted",
+				],
+			};
+		})(),
+	},
+	play: async ({ canvasElement }) => {
+		await expect(
+			within(canvasElement).getByText(
+				/incomplete scopes report lower-bound totals/,
+			),
+		).toBeVisible();
+	},
+};
+
 export const LoadingLatest: Story = {
 	args: { isWindowPending: true },
 };

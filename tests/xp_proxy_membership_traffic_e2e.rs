@@ -12,15 +12,21 @@ use std::{
     time::Duration,
 };
 
+use chrono::{DateTime, SecondsFormat, Utc};
+use clap::Parser;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::{Instant, sleep, timeout},
 };
 use xp::{
+    config::Cli,
     domain::{Endpoint, EndpointKind, User, UserPriorityTier, UserQuotaReset},
+    node_history::{NodeHistoryHandle, NodeTrafficSample, TrafficSample, TrafficWindow},
+    node_runtime::{LocalNodeRuntimeSnapshot, NodeRuntimeSummary, RuntimeSummaryStatus},
     protocol::VlessRealityTransport,
     state::NodeUserEndpointMembership,
+    traffic_source::{LocalMembership, collect},
 };
 
 const CLUSTER_CA_KEY: &str = "xp-e2e-cluster-key";
@@ -91,6 +97,54 @@ fn membership() -> NodeUserEndpointMembership {
         node_id: xp_test_fixtures::primary_node_id().into(),
         endpoint_id: xp_test_fixtures::primary_endpoint_id().into(),
     }
+}
+
+fn runtime(node_id: &str, now: DateTime<Utc>) -> LocalNodeRuntimeSnapshot {
+    LocalNodeRuntimeSnapshot {
+        node_id: node_id.to_owned(),
+        summary: NodeRuntimeSummary {
+            status: RuntimeSummaryStatus::Up,
+            updated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        },
+        components: Vec::new(),
+        recent_slots: Vec::new(),
+        events: Vec::new(),
+    }
+}
+
+async fn record_sample(
+    handle: &NodeHistoryHandle,
+    now: DateTime<Utc>,
+    sample: xp::traffic_source::TrafficSample,
+) {
+    let complete = sample.is_complete();
+    let node_sample = NodeTrafficSample {
+        totals: sample
+            .totals
+            .into_iter()
+            .map(|totals| xp::node_history::NodeTrafficTotals {
+                membership_key: totals.membership_key,
+                user_id: totals.user_id,
+                is_probe: totals.is_probe,
+                uplink_total: totals.uplink_total,
+                downlink_total: totals.downlink_total,
+                scope_excluded: totals.scope_excluded,
+            })
+            .collect(),
+        unavailable_users: sample.unavailable_users,
+        complete,
+        warnings: sample.warnings,
+        cycle: None,
+        user_cycles: std::collections::BTreeMap::new(),
+    };
+    handle
+        .record_traffic_sample_with_status(
+            now,
+            xp_test_fixtures::primary_node_id(),
+            TrafficSample::collected(sample.sampling, node_sample),
+            runtime(xp_test_fixtures::primary_node_id(), now),
+        )
+        .await;
 }
 
 /// Starts the real `xp-proxy` binary on a private control socket and returns the socket
@@ -181,6 +235,42 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
             sleep(Duration::from_millis(50)).await;
         }
 
+        // Point the production sampler at this real proxy. The first sample only
+        // establishes baselines; the live traffic then produces a known delta.
+        let runtime_file = dir.path().join("runtime.json");
+        std::fs::write(&runtime_file, r#"{"runtime":"xp-proxy","state":"active"}"#).unwrap();
+        // SAFETY: the other tests in this binary never read these variables.
+        unsafe {
+            std::env::set_var("XP_RUNTIME_STATE_FILE", &runtime_file);
+            std::env::set_var("XP_NATIVE_PROXY_CONTROL_SOCKET", &socket);
+        }
+        let config = Cli::try_parse_from([
+            "xp",
+            "--xray-api-addr",
+            "127.0.0.1:1",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap()
+        .config;
+        let history = NodeHistoryHandle::from_config(&config);
+        let memberships = vec![
+            LocalMembership::new(
+                xp_test_fixtures::primary_user_id(),
+                xp_test_fixtures::primary_endpoint_id(),
+            ),
+            LocalMembership::new(
+                xp_test_fixtures::secondary_user_id(),
+                xp_test_fixtures::secondary_endpoint_id(),
+            ),
+        ];
+        let first_sample_at = "2026-05-20T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let second_sample_at = "2026-05-20T00:05:00Z".parse::<DateTime<Utc>>().unwrap();
+        let first = collect(&config, &memberships)
+            .await
+            .expect("first sample from the real proxy");
+        record_sample(&history, first_sample_at, first).await;
+
         // A local TCP echo target stands in for the user's destination.
         let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo.local_addr().unwrap();
@@ -234,36 +324,132 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
         drop(stream);
         echo_task.abort();
 
-        // Read the counters through the same code XP's sampler uses.
-        let stats = xp::native_proxy_supervisor::read_membership_stats(&socket)
-            .await
-            .expect("xp-proxy reports membership counters");
-        let row = stats
-            .iter()
-            .find(|stat| {
+        // Counter updates happen after the relay copies finish, so the close can race
+        // the sampler. Poll the same control path XP uses instead of sleeping.
+        let mut row = None;
+        for _ in 0..100 {
+            let stats = xp::native_proxy_supervisor::read_membership_stats(&socket)
+                .await
+                .expect("xp-proxy reports membership counters");
+            assert!(
+                stats
+                    .iter()
+                    .all(|stat| stat.endpoint_id != xp_test_fixtures::secondary_endpoint_id()),
+                "the proxy only reports memberships inside its Traffic Scope"
+            );
+            let candidate = stats.into_iter().find(|stat| {
                 stat.user_id == xp_test_fixtures::primary_user_id()
                     && stat.endpoint_id == xp_test_fixtures::primary_endpoint_id()
-            })
-            .expect("the membership that carried traffic is reported");
-        assert!(
-            row.uplink_total >= MEMBERSHIP_UPLINK as u64,
-            "uplink must account for the bytes the session sent, got {}",
-            row.uplink_total
-        );
-        assert!(
-            row.uplink_total >= MEMBERSHIP_UPLINK as u64,
-            "uplink must account for the bytes the session sent, got {}",
-            row.uplink_total
-        );
-        assert!(
-            row.downlink_total >= MEMBERSHIP_UPLINK as u64,
-            "downlink must account for the echoed bytes, got {}",
-            row.downlink_total
-        );
+            });
+            if let Some(candidate) = candidate
+                && candidate.uplink_total >= MEMBERSHIP_UPLINK as u64
+                && candidate.downlink_total >= MEMBERSHIP_UPLINK as u64
+            {
+                row = Some(candidate);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let row = row.expect("counters reflect the completed session");
         // The echo target returns exactly what it received, so a session that moved N
         // bytes up must have measured N bytes down: a counter that only tracks one
         // direction would still satisfy the bounds above.
         assert_eq!(row.downlink_total, row.uplink_total);
+
+        let sample = collect(&config, &memberships)
+            .await
+            .expect("second sample from the real proxy");
+        let ss_membership = sample
+            .totals
+            .iter()
+            .find(|totals| totals.user_id.as_deref() == Some(xp_test_fixtures::secondary_user_id()))
+            .expect("the SS2022 membership stays visible");
+        assert!(ss_membership.scope_excluded);
+        assert_eq!(ss_membership.uplink_total, 0);
+        assert!(!sample.is_complete());
+        assert!(
+            sample
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(xp_test_fixtures::secondary_endpoint_id())),
+            "the scope gap names the uncounted endpoint"
+        );
+        record_sample(&history, second_sample_at, sample).await;
+
+        let report = history
+            .node_traffic_report(
+                xp_test_fixtures::primary_node_id(),
+                TrafficWindow::Hours24,
+                second_sample_at,
+            )
+            .await
+            .unwrap();
+        let bucket = report
+            .current
+            .iter()
+            .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+            .unwrap();
+        assert!(
+            bucket
+                .uplink_bytes
+                .is_some_and(|bytes| bytes >= MEMBERSHIP_UPLINK as u64),
+            "the node keeps the counted bytes as a lower bound"
+        );
+        assert!(!bucket.complete);
+        assert!(report.partial);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(xp_test_fixtures::secondary_endpoint_id()))
+        );
+
+        let user_report = history
+            .user_traffic_report(
+                xp_test_fixtures::primary_user_id(),
+                Some(xp_test_fixtures::primary_node_id()),
+                TrafficWindow::Hours24,
+                second_sample_at,
+            )
+            .await
+            .unwrap();
+        let user_bucket = user_report
+            .current
+            .iter()
+            .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+            .unwrap();
+        assert!(
+            user_bucket
+                .uplink_bytes
+                .is_some_and(|bytes| bytes >= MEMBERSHIP_UPLINK as u64)
+        );
+        // This user's own memberships are all inside the Traffic Scope, so their
+        // series stays complete even though the node aggregate is partial.
+        assert!(user_bucket.complete);
+
+        let ss_report = history
+            .user_traffic_report(
+                xp_test_fixtures::secondary_user_id(),
+                Some(xp_test_fixtures::primary_node_id()),
+                TrafficWindow::Hours24,
+                second_sample_at,
+            )
+            .await
+            .unwrap();
+        let ss_bucket = ss_report
+            .current
+            .iter()
+            .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+            .unwrap();
+        assert_eq!(ss_bucket.total_bytes, Some(0));
+        assert!(!ss_bucket.complete);
+        assert!(ss_report.partial);
+        assert!(
+            ss_report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("traffic scope excludes"))
+        );
     })
     .await
     .expect("end-to-end membership traffic");

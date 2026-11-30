@@ -149,6 +149,33 @@ describe("empty states", () => {
 		expect(screen.queryByText("No traffic samples yet")).toBeNull();
 	});
 
+	it("explains partial lower-bound totals without hiding the warning", () => {
+		const lowerBound: TrafficReport = {
+			...report,
+			partial: true,
+			summary: { ...report.summary, complete: false },
+			current: report.current.map((point) => ({ ...point, complete: false })),
+			reference: report.reference?.map((point) => ({
+				...point,
+				complete: false,
+			})),
+			warnings: [
+				"endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted",
+			],
+		};
+
+		render(
+			<TrafficView report={lowerBound} window="24h" onWindowChange={vi.fn()} />,
+		);
+
+		expect(
+			screen.getByText(/incomplete scopes report lower-bound totals/),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(/outside the xp-proxy traffic scope/),
+		).toBeInTheDocument();
+	});
+
 	it("keeps the plain empty state for an active source without data", () => {
 		render(
 			<TrafficView

@@ -67,6 +67,7 @@ pub(crate) async fn collect_local_traffic_sample(
                             is_probe: totals.is_probe,
                             uplink_total: totals.uplink_total,
                             downlink_total: totals.downlink_total,
+                            scope_excluded: totals.scope_excluded,
                         })
                         .collect(),
                     unavailable_users: collected.unavailable_users,

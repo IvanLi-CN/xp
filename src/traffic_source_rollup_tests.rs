@@ -33,6 +33,7 @@ fn totals(membership_key: &str, up: u64, down: u64) -> crate::node_history::Node
         is_probe: false,
         uplink_total: up,
         downlink_total: down,
+        scope_excluded: false,
     }
 }
 
@@ -203,4 +204,136 @@ async fn switching_traffic_source_resets_baseline_once() {
             .any(|w| w.contains("traffic source changed"))
     );
     assert!(!bucket.warnings.iter().any(|w| w.contains("counter reset")));
+}
+
+fn user_totals(
+    membership_key: &str,
+    user_id: &str,
+    up: u64,
+    down: u64,
+) -> crate::node_history::NodeTrafficTotals {
+    crate::node_history::NodeTrafficTotals {
+        membership_key: membership_key.to_string(),
+        user_id: Some(user_id.to_string()),
+        is_probe: false,
+        uplink_total: up,
+        downlink_total: down,
+        scope_excluded: false,
+    }
+}
+
+fn excluded_totals(membership_key: &str, user_id: &str) -> crate::node_history::NodeTrafficTotals {
+    crate::node_history::NodeTrafficTotals {
+        membership_key: membership_key.to_string(),
+        user_id: Some(user_id.to_string()),
+        is_probe: false,
+        uplink_total: 0,
+        downlink_total: 0,
+        scope_excluded: true,
+    }
+}
+
+fn collected_sample(
+    totals: Vec<crate::node_history::NodeTrafficTotals>,
+    warnings: Vec<String>,
+) -> TrafficSample {
+    let complete = warnings.is_empty();
+    TrafficSample::collected(
+        sampling(SamplingState::Active, TrafficSource::XpProxy),
+        NodeTrafficSample {
+            totals,
+            unavailable_users: BTreeSet::new(),
+            complete,
+            warnings,
+            cycle: None,
+            user_cycles: BTreeMap::new(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn uncounted_membership_yields_a_lower_bound_and_partial_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = NodeHistoryHandle::new(tmp.path().join("cache.json"));
+    let node = xp_test_fixtures::label_node_a();
+    let counted_user = xp_test_fixtures::primary_user_id();
+    let uncounted_user = xp_test_fixtures::secondary_user_id();
+    let scope_warning =
+        "endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted"
+            .to_string();
+    let sample = |up: u64, down: u64| {
+        collected_sample(
+            vec![
+                user_totals("membership-a", counted_user, up, down),
+                excluded_totals("membership-b", uncounted_user),
+            ],
+            vec![scope_warning.clone()],
+        )
+    };
+
+    handle
+        .record_traffic_sample_with_status(
+            "2026-05-20T00:00:00Z".parse().unwrap(),
+            node,
+            sample(100, 200),
+            runtime(),
+        )
+        .await;
+    handle
+        .record_traffic_sample_with_status(
+            "2026-05-20T00:05:00Z".parse().unwrap(),
+            node,
+            sample(160, 260),
+            runtime(),
+        )
+        .await;
+
+    let report = handle
+        .node_traffic_report(
+            node,
+            TrafficWindow::Hours24,
+            "2026-05-20T00:05:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let bucket = report
+        .current
+        .iter()
+        .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+        .unwrap();
+    assert_eq!(bucket.uplink_bytes, Some(60));
+    assert_eq!(bucket.downlink_bytes, Some(60));
+    assert_eq!(bucket.total_bytes, Some(120));
+    assert!(!bucket.complete);
+    assert!(report.partial);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("traffic scope"))
+    );
+
+    let user_report = handle
+        .user_traffic_report(
+            uncounted_user,
+            Some(node),
+            TrafficWindow::Hours24,
+            "2026-05-20T00:05:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let user_bucket = user_report
+        .current
+        .iter()
+        .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+        .unwrap();
+    assert_eq!(user_bucket.total_bytes, Some(0));
+    assert!(!user_bucket.complete);
+    assert!(user_report.partial);
+    assert!(
+        user_report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("traffic scope excludes"))
+    );
 }

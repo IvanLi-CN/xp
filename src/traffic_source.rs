@@ -6,7 +6,7 @@
 //! node's Ingress Runtime and never inferred from which endpoint happens to answer:
 //! mixing two counter chains into one series would silently fabricate traffic.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tracing::warn;
 
@@ -93,6 +93,9 @@ pub struct MembershipTotals {
     pub is_probe: bool,
     pub uplink_total: u64,
     pub downlink_total: u64,
+    /// This membership is outside the source's Traffic Scope; its counters are not
+    /// meaningful and must not become a zero-traffic bucket.
+    pub scope_excluded: bool,
 }
 
 /// The result of one sampling attempt.
@@ -197,6 +200,7 @@ async fn collect_xray(
                 is_probe: membership.is_probe,
                 uplink_total: uplink,
                 downlink_total: downlink,
+                scope_excluded: false,
             }),
             Err(error) => {
                 if !membership.is_probe {
@@ -234,23 +238,24 @@ async fn collect_xp_proxy(
         Err(error) => return Err(error),
     };
 
-    Ok(TrafficSample {
-        sampling: TrafficSampling::active(TrafficSource::XpProxy),
-        totals: totals_for_memberships(memberships, &stats),
-        unavailable_users: BTreeSet::new(),
-        warnings: Vec::new(),
-    })
+    Ok(xp_proxy_sample(join_membership_stats(memberships, &stats)))
+}
+
+/// The result of joining a Traffic Source's counters onto this node's memberships.
+pub struct MembershipJoin {
+    pub totals: Vec<MembershipTotals>,
+    /// Endpoint id -> number of memberships the source does not count.
+    pub uncounted_endpoints: BTreeMap<String, usize>,
 }
 
 /// Joins proxy-reported counters onto this node's memberships.
 ///
-/// A membership the proxy does not track has no traffic yet: its counter is genuinely
-/// zero, not unknown. Unknown counters are ignored, so a stale snapshot cannot invent
-/// traffic for a deleted membership.
-pub fn totals_for_memberships(
+/// The proxy names every membership it serves, even before a byte moves, so presence in
+/// `stats` means "counted" (zero included) and absence means "outside the Traffic Scope".
+pub fn join_membership_stats(
     memberships: &[LocalMembership],
     stats: &[xp_proxy_core::MembershipTrafficStats],
-) -> Vec<MembershipTotals> {
+) -> MembershipJoin {
     let by_member = stats
         .iter()
         .map(|stat| {
@@ -260,22 +265,51 @@ pub fn totals_for_memberships(
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    memberships
+    let mut totals = Vec::with_capacity(memberships.len());
+    let mut uncounted_endpoints = BTreeMap::<String, usize>::new();
+    for membership in memberships {
+        let reported = by_member
+            .get(&(membership.user_id.as_str(), membership.endpoint_id.as_str()))
+            .copied();
+        if reported.is_none() {
+            *uncounted_endpoints
+                .entry(membership.endpoint_id.clone())
+                .or_insert(0) += 1;
+        }
+        let (uplink_total, downlink_total) = reported.unwrap_or((0, 0));
+        totals.push(MembershipTotals {
+            membership_key: membership.membership_key.clone(),
+            user_id: (!membership.is_probe).then(|| membership.user_id.clone()),
+            is_probe: membership.is_probe,
+            uplink_total,
+            downlink_total,
+            scope_excluded: reported.is_none(),
+        });
+    }
+    MembershipJoin {
+        totals,
+        uncounted_endpoints,
+    }
+}
+
+fn xp_proxy_sample(join: MembershipJoin) -> TrafficSample {
+    let warnings = join
+        .uncounted_endpoints
         .iter()
-        .map(|membership| {
-            let (uplink_total, downlink_total) = by_member
-                .get(&(membership.user_id.as_str(), membership.endpoint_id.as_str()))
-                .copied()
-                .unwrap_or((0, 0));
-            MembershipTotals {
-                membership_key: membership.membership_key.clone(),
-                user_id: (!membership.is_probe).then(|| membership.user_id.clone()),
-                is_probe: membership.is_probe,
-                uplink_total,
-                downlink_total,
-            }
+        .map(|(endpoint_id, count)| {
+            format!(
+                "endpoint {endpoint_id} is outside the xp-proxy traffic scope; \
+                 {count} membership{} not counted",
+                if *count == 1 { " is" } else { "s are" }
+            )
         })
-        .collect()
+        .collect();
+    TrafficSample {
+        sampling: TrafficSampling::active(TrafficSource::XpProxy),
+        totals: join.totals,
+        unavailable_users: BTreeSet::new(),
+        warnings,
+    }
 }
 
 fn empty_sample(source: TrafficSource) -> TrafficSample {

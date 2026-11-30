@@ -4,7 +4,9 @@
 
 ## Related ADRs
 
-None
+- [0040: Traffic Scope 由数据面计数器集合声明](../../adr/0040-traffic-scope-is-the-source-counter-set.md)
+- [0041: Traffic Scope 缺口使用 lower bound 而不是
+  gap](../../adr/0041-traffic-scope-gaps-are-lower-bounds.md)
 
 ## 背景 / 问题陈述
 
@@ -16,7 +18,7 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 
 ### Goals
 
-- 同一份 Xray membership counter delta 同时形成节点、用户-节点、daily 与短期细粒度统计。
+- 同一份 Traffic Source membership counter delta 同时形成节点、用户-节点、daily 与短期细粒度统计。
 - Node/User details 提供一致的 Traffic Tab、当前周期总览、24h/31d 趋势和前一等长窗口参考线。
 - 数据最多保留 49 小时五分钟 rollup 与 90 天 UTC daily rollup；缺失数据保持可见的不完整语义。
 
@@ -47,6 +49,10 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 - 节点聚合包含 endpoint probe；用户 API 只返回真实用户，并按用户自身 quota reset 汇总。
 - 24h 返回最近 288 个五分钟桶及此前 288 个参考桶；31d 返回 30 个完整日加当前日及此前 31 日参考桶。
 - 采样缺失、首次跟踪、counter reset、周期变化必须设置 partial/tracking/warning 信息；图表缺失点为 null，不填零或插值。
+- Traffic Source 的计数器集合定义该节点的 **Traffic Scope**；不在集合内的当前 membership 是
+  **Uncounted Membership**，不得按真零计入节点或用户总量。
+- 桶的字节值与完整性正交：`null` 表示未知（采样失败），`Some + complete=false` 表示
+  **Traffic Lower Bound**（Traffic Scope 不完整）；scope 缺口不得置 null。
 - 节点周期按节点实际 reset；用户周期按用户自身 reset；unlimited 使用最近 30 个 UTC 日期槽。
 - 节点与用户删除清理对应历史；membership 移除后的历史保留至自然过期。
 
@@ -64,6 +70,11 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
   membership 累计 up/down，随后统一计算非负 delta 并更新节点与用户-节点 rollup。
 - 每次采样把 **Sampling State**（`active` / `unavailable` / `unsupported`）与来源一起持久化，
   并通过 traffic API 暴露；旧节点没有该字段时按 `active` 解释。
+- Traffic Scope 由数据面的计数器集合声明；`xp-proxy` 为每个被服务的 membership 预建计数器，
+  包括从未连接的 0 字节成员。scope 外的 membership 不作为真零参与 delta，按 endpoint 聚合 warning，
+  并以 **Traffic Lower Bound** 更新节点与用户桶。
+- 桶的字节值与 `complete` 正交：`null` 表示未知；`Some + complete=false` 表示已计数部分的
+  下界。`Sampling State` 仍描述 source 能否回答，不描述 scope 是否完整。
 - Node Traffic 默认 24h；User Traffic 默认聚合全部节点，可切换单节点；用户和节点范围选择共享并持久化。
 - 主图是圆角阶梯面积图，当前总量有填充，参考总量固定以虚线展示；tooltip 展示上下行与总量。31d 当前日有不同背景，前方有竖向虚线。
 - Traffic hover 使用随 UiPrefs resolved theme 更新的 tooltip surface 与虚线 axis
@@ -75,6 +86,13 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 - Xray 不可达或某 membership 采样失败时，受影响桶断线并显示 partial/warning；恢复后的跨缺口 delta 不被伪装成某个连续桶。
 - Traffic Source 无法读取时**不得**写入零值桶，也不得推进 `last_sample_at`；窗口保持 null 点、
   `partial=true`，并通过 `sampling.state` 区分临时不可读与结构上不支持。
+- 存在 **Uncounted Membership**（如 `xp-proxy` 节点上的 SS2022）时，节点与用户桶返回已计数
+  部分的求和，`complete=false`、`partial=true`，并按 endpoint 产生 warning；该 membership
+  不作为独立的真零 totals 条目，也不把 `sampling.state` 降级。
+- 用户在该节点的全部 membership 都未计数时，用户桶为 `Some(0)` + `complete=false`；同时拥有
+  已计数与未计数 membership 时，只对已计数部分求下界。
+- VLESS membership 在 Traffic Scope 内但没有流量时仍为真零（`Some(0)` + `complete=true`）。
+- scope 缺口不回填已保留的历史桶；升级后只有新采样体现该缺口。
 - 节点切换 Ingress Runtime 后两条计数器链不可相加：baseline 记录来源，来源变化时重置 baseline
   并只产生一条 `traffic source changed` warning，不产生逐 membership 的 counter-reset 噪声。
 - counter 变小只重置 baseline，不产生负流量。
@@ -104,6 +122,14 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
   Then 节点与用户-节点 rollup 与 Xray 路径同源同形。
 - Given `xp-proxy` 未声明按 membership 计数能力，When 采样发生，Then report 返回
   `sampling.state=unsupported`、窗口为 null 点、`partial=true`，且不出现 `Some(0)` 桶。
+- Given 节点 runtime 为 `xp-proxy` 且存在 SS2022 membership，When 采样完成，Then 该
+  membership 不产生 `complete=true` 的零桶，report `partial=true` 且 warning 指向未计数 endpoint。
+- Given 用户跨多个节点，When 某节点存在未计数 membership，Then 该节点的用户桶是已计数部分的
+  Traffic Lower Bound（全部未计数时为 `Some(0)`），`complete=false` 且 `partial=true`。
+- Given VLESS membership 在 `xp-proxy` 的 Traffic Scope 内但没有流量，When 采样完成，Then
+  仍为真零且 `complete=true`。
+- Given 节点同时存在 SS2022 与 VLESS membership，When 采样完成，Then 两类 series 都只从该
+  节点唯一的 Traffic Source 取值，不混合来源。
 - Given 页面选择 24h 或 31d，When 页面加载或切换窗口，Then 当前与此前等长窗口按 UTC 对齐显示，缺失桶断线。
 - Given 用户跨多个节点，When User Traffic 使用 All nodes，Then summary 和图表聚合所有可达节点并报告 partial 节点。
 - Given 数据超过保留窗口，When 新采样或加载发生，Then 五分钟数据不超过 49 小时、daily 不超过 90 天。
@@ -117,6 +143,8 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 ### Testing
 
 - Rust unit/HTTP tests 覆盖 delta、裁剪、schema 兼容、周期、fan-out 和清理。
+- Rust tests 覆盖 Traffic Scope join（0 值成员、未计数成员）、lower-bound rollup、用户全部未计数
+  与历史不回填。
 - Web Vitest 覆盖 schema、Tab、范围记忆、节点筛选、partial/error/empty/offline 与 tooltip 内容。
 - Storybook `play` 覆盖 24h/31d、参考线、当前日分隔、用户节点筛选和确定性
   tooltip preview；Playwright 覆盖深浅主题的真实 pointer hover、SVG 路径稳定性和
@@ -230,6 +258,24 @@ Storybook覆盖=通过
 
 ![User traffic window transition light](./assets/user-traffic-window-transition-light.png)
 
+- source_type=storybook_canvas
+  target_program=mock-only
+  capture_scope=element
+  requested_viewport=393x1100
+  viewport_strategy=browser-resize-fallback
+  （仓库未启用 Storybook viewport addon）
+  margin_policy=require_margin
+  evidence_surface=component
+  surface_selector=[data-visual-evidence-surface]
+  target_selector=[data-visual-evidence-target]
+  sensitive_exclusion=N/A
+  submission_gate=approved
+  story_id_or_title=Components/TrafficView/ScopeLowerBound
+  state=active xp-proxy scope gap with lower-bound values
+  evidence_note=验证未计数 endpoint 只让报告变为 partial，不清空已计数部分；banner、endpoint warning 与 lower-bound 曲线同时可见。
+
+![Traffic scope lower bound](./assets/traffic-scope-lower-bound.png)
+
 ## Related PRs
 
 - #200 (https://github.com/IvanLi-CN/xp/pull/200)
@@ -240,8 +286,9 @@ Storybook覆盖=通过
 - 风险：JSON rollup 在高用户数节点上会增加本地写入与 fan-out payload；必须保留窗口上限并验证文件大小。
 - 假设：一个节点的业务流量只由一个 Ingress Runtime 提供，因此单节点序列不会混合两个计数器链；
   quota reset 的真实时区不改变 UTC 图表桶口径。
-- 范围外：quota 用量采样与封禁过滤仍只覆盖 Xray（#531）；`xp-proxy` 节点上的 SS2022
-  membership 归属语义（#532）与 SS2022 可达性（#527）均为独立 issue。
+- 风险：存在 Uncounted Membership 的节点会长期 `partial`；这是让计数缺口可见的刻意代价。
+- 范围外：quota 用量采样与封禁过滤仍只覆盖 Xray（#531）；SS2022 在 native runtime 上是否
+  可服务（#527）是独立 issue。
 
 ## 参考（References）
 

@@ -355,7 +355,8 @@ export function TrafficView({
 			</div>
 			{report.partial ? (
 				<Alert tone="warning" className={"py-2"}>
-					Traffic data is partial. Missing samples remain gaps in the chart.
+					Traffic data is partial. Missing samples remain gaps; incomplete
+					scopes report lower-bound totals.
 				</Alert>
 			) : null}
 			{report.warnings.length > 0 ? (
