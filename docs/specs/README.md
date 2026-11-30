@@ -76,6 +76,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Mihomo mirror          | active     | unverified     | [Spec][54] | -          |              |
 | Mihomo import          | active     | complete       | [Spec][56] | -          | Pasted nodes |
 | Native VLESS XHTTP     | active     | design locked  | [Spec][57] | -          | Host gate    |
+| Native SS2022          | active     | complete       | [Spec][60] | -          |              |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md
@@ -136,5 +137,6 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 [57]: native-vless-xhttp-proxy/SPEC.md
 [58]: raft-leader-transfer/SPEC.md
 [59]: tcp-connection-history/SPEC.md
+[60]: native-ss2022-proxy/SPEC.md
 
 | XP 运维 Skill | active | 项目内维护与 runtime 审计 | [SPEC](xp-infra-skill/SPEC.md) | - |

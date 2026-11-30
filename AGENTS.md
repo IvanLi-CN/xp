@@ -32,6 +32,23 @@
   init-system boot enablement exclusive to the selected runtime, and a failed activation must
   never silently fall back to the other runtime. Containers stay Xray-only.
 - Host-managed upgrades must not be treated as a compatibility afterthought for container-only features. If a managed-default VLESS / Mihomo relay / canary behavior is shipped, the expected host-managed upgrade path must be explicit and tested.
+- Host-managed `xp-proxy` nodes serve managed-default and custom SS2022 endpoints
+  (`2022-blake3-aes-128-gcm`, TCP and UDP) from the native data plane. Containers remain Xray-only
+  and must not advertise native capability. Runtime selection stays node-local and never enters
+  Raft; subscription rendering and endpoint metadata are semantically identical on both runtimes.
+- Native control protocol v3 is a hard boundary: `xp` and `xp-proxy` are replaced and rolled back
+  as a same-version pair, and neither accepts the other version's snapshot or status. Host-managed
+  `xp-ops upgrade` and rollback cover both binaries inside the existing managed-runtime phase.
+- `xp-ops runtime switch --to xp-proxy` and `xp-ops deploy --runtime xp-proxy` probe a running
+  proxy's control protocol before stopping any service. A mismatch fails with
+  `runtime_protocol_mismatch` and leaves runtime state untouched; there is no
+  `--accept-unsupported-endpoints` escape.
+- SS2022 authorization is fail-closed per endpoint membership, and traffic is attributed to
+  `(user_id, endpoint_id)` exactly like VLESS. Each SS listener runs a loopback self-test at
+  activation, replay protection holds a 60-second window with a bounded per-listener cache, and
+  malformed or unauthenticated input receives no response bytes.
+- Endpoint probing still uses a spawned Xray client for SS and VLESS traffic. Replacing it with the
+  native client is a separate follow-up and not a deployment requirement.
 - Managed runtime memory defaults are part of every deployment path: Xray uses
   `GOMEMLIMIT=48MiB`, `GOGC=100`, and level-0 `bufferSize=0`; cloudflared uses
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and `TUNNEL_MANAGEMENT_DIAGNOSTICS=false`.

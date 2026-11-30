@@ -10,11 +10,21 @@
   `scripts/e2e/docker-compose.xray.yml` 的默认 image tag。
 - Mihomo：`v1.19.29`，证据来源是
   `scripts/e2e/install-mihomo-v1.19.29.sh`。
-- Native protocol：TCP VLESS + REALITY + XHTTP `stream-one`，证据来源是主题
+- Native VLESS protocol：TCP VLESS + REALITY + XHTTP `stream-one`，证据来源是主题
   SPEC 与 golden snapshot。
 
 未明确写入版本、平台、镜像 digest/asset checksum 和测试产物 identity 的运行，
 不能成为 release compatibility evidence。
+
+## 控制协议版本
+
+native control protocol 为 v3。`ListenerSnapshot` 是带协议标签的联合体：`vless_xhttp` 分支
+保留 REALITY、path、fallbacks 与 XMUX 字段，`ss2022` 分支只表达 bind、endpoint_id、method
+与 server PSK。v2 与 v3 互不接受对方的快照或状态响应，`xp` 与 `xp-proxy` 必须成对部署。
+
+上述 Compatibility Baseline 不因协议升版改变。SS2022 的方法、EIH、TCP/UDP 线格式与参考实现
+互操作证据由 [native SS2022 主题](../native-ss2022-proxy/SPEC.md) 定义，并与本矩阵使用同一
+锁定基线和候选 SHA；本文件不预先声明尚未运行的 SS2022 互操作结果。
 
 ## 互操作矩阵
 
@@ -108,7 +118,8 @@ Linux 故障使用 `scripts/testbox/native-ip-faults.py`，只在临时 mount/ne
 `canary_upstream` 留空。普通 HTTPS 在 HTTP/1.1 和 HTTP/2 下均须返回 canary 的证书；
 `/generate_204` 须返回 204，签名 Mesh 须通过，未授权请求须拒绝。
 记录 canary 不可达、错误 SNI 和畸形 TLS 的表现。无需复制 Xray 认证前拨号行为。
-新旧 control v2 组合须覆盖能力缺失时拒绝发布及旧快照可读。
+跨 control 协议版本（v2/v3）须覆盖双方拒绝发布和拒绝激活；能力缺失时仍须拒绝发布要求
+该能力的新 snapshot。
 
 在隔离环境中运行以下探针，使用同一候选构建的两个 Rust 程序及锁定的 Xray 资产。探针生成临时证书和集群身份，并使用 XP 自己发布的快照。
 

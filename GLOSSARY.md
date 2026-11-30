@@ -404,7 +404,8 @@ _Avoid_: Endpoint owner, installed binary, cluster runtime
 
 **Ingress Owner**:
 The data plane implementation an endpoint resolves to, derived from the node's **Ingress Runtime**
-and that endpoint's transport. Exactly one owner may hold an endpoint port at a time.
+and that endpoint's protocol (its kind and, where applicable, its transport). Exactly one owner
+may hold an endpoint port at a time.
 _Avoid_: Runtime selection, per-endpoint mode, active process
 
 **Generation**:
@@ -427,9 +428,15 @@ The bounded lifecycle period during which a data plane stops accepting new sessi
 sessions finish or are closed at the confirmed deadline.
 _Avoid_: Immediate stop, automatic failback
 
+**Listener Self-test**:
+A data-plane-owned authenticated roundtrip against a listener at activation time, using a real
+client identity and a loopback-only target, so that a bound port proves it speaks its protocol.
+_Avoid_: Health probe, port-open check, external probe target
+
 **Usable Ingress Point**:
 An endpoint with explicit native owner, verified node capability, current active generation, all
-listeners bound, self-test passed, and proof that no other runtime owns the same port.
+listeners bound, listener self-test passed where the protocol defines one, and proof that no other
+runtime owns the same port.
 _Avoid_: Binary present, service process alive
 
 **Compatibility Baseline**:
