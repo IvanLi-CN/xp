@@ -509,9 +509,9 @@ async fn a_user_with_two_served_memberships_is_charged_once_per_tick() {
                 serde_json::json!({"reality": xp_test_fixtures::endpoint_reality()}),
             )
             .unwrap();
-        DesiredStateCommand::EnsureMembership {
+        DesiredStateCommand::ReplaceUserAccess {
             user_id: fixture.user_id.clone(),
-            endpoint_id: endpoint.endpoint_id.clone(),
+            endpoint_ids: vec![fixture.endpoint_id.clone(), endpoint.endpoint_id.clone()],
         }
         .apply(store.state_mut())
         .unwrap();

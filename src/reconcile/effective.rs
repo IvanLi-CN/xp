@@ -58,9 +58,9 @@ mod tests {
         let mut store = crate::state::JsonSnapshotStore::load_or_init(StoreInit {
             data_dir: tmp.path().to_path_buf(),
             bootstrap_node_id: None,
-            bootstrap_node_name: "node".to_string(),
-            bootstrap_access_host: "node.example".to_string(),
-            bootstrap_api_base_url: "https://node.example".to_string(),
+            bootstrap_node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
+            bootstrap_access_host: xp_test_fixtures::label_empty().to_owned(),
+            bootstrap_api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
         })
         .unwrap();
         if banned {
