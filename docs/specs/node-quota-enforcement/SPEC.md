@@ -51,6 +51,8 @@
   `apply_membership_usage_sample`。
 - **REQ-CYCLE:** 用量推进与周期推进解耦。即使本轮采样不可用，周期滚动、日额度重算、policy
   reconcile 与自动解封仍必须基于持久化 `used_bytes` 继续执行；跨周期解封不得等待采样恢复。
+  周期切换必须把所有本地 **Membership** 的 `used_bytes` 归零并更新 cycle 字段；没有 fresh
+  sample 的成员不得把上一周期用量计入新周期的首个 `delta`。
 - **REQ-BAN-LOCAL:** 超限时写入节点本地 **Quota Ban**，并触发一次 full reconcile。封禁按
   user-node 粒度作用于该用户在本节点的所有 **Membership**，包括当前源不可服务的成员；
   封禁状态不进入 Raft。
@@ -116,13 +118,18 @@
   control socket 增量、二次采样只计 delta、超限封禁与 full reconcile。
 - **VER-MISSING:** `unavailable_native_source_does_not_advance_usage_or_ip_minute` 覆盖
   `used_bytes` / `last_seen_at` 不前进，以及 IP 分钟水位不前进。
-- **VER-CYCLE:** `cycle_rollover_unbans_without_a_readable_counter_source` 覆盖采样不可用时的
-  跨周期自动解封。
-- **VER-BAN:** `effective_memberships_drop_quota_banned_pairs_only` 覆盖 native 快照过滤；
+- **VER-CYCLE:** `cycle_rollover_unbans_without_a_readable_counter_source` 与
+  `cycle_rollover_does_not_charge_previous_cycle_usage_of_an_unserved_membership` 覆盖采样
+  不可用及非 served membership 的跨周期自动解封与归零。
+- **VER-BAN:** `reconcile::effective::tests::drops_quota_banned_pairs_only` 与
+  `store_filter_drops_quota_banned_pair` 覆盖 native 快照过滤（含启动发布）；
   `admission_requires_an_active_membership`、`legacy_snapshot_keeps_uuid_only_admission`、
-  `activation_drops_admission_for_removed_memberships_only` 覆盖 native 授权边界。
-- **VER-IP:** `unavailable_minute_keeps_the_last_sampled_watermark` 与 quota tick 的
-  `missing_online_ip_list_with_nonzero_online_count_marks_ip_usage_unavailable` 覆盖缺口语义。
+  `activation_drops_admission_for_removed_memberships_only` 与
+  `vless_listener_rejects_a_banned_membership_before_dialing` 覆盖 native 授权边界。
+- **VER-IP:** `unavailable_minute_keeps_the_last_sampled_watermark`、quota tick 的
+  `missing_online_ip_list_with_nonzero_online_count_marks_ip_usage_unavailable` 与
+  `native_node_without_a_served_membership_still_marks_online_stats_unavailable` 覆盖缺口
+  与 native 无 served membership 的不可用状态。
 - **VER-SWITCH:** host-managed 节点按 [IMPLEMENTATION.md](./IMPLEMENTATION.md) 的切换清单
   验证封禁跨 runtime 生效。
 

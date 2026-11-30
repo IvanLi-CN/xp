@@ -33,11 +33,13 @@
   never silently fall back to the other runtime. Containers stay Xray-only.
 - Quota usage is sampled only from the selected Ingress Runtime's Traffic Source. A missing
   counter is never applied as a zero delta; cycle rollover and auto-unban continue while the
-  source is unreadable. Quota bans stay node-local: Xray applies them per inbound, while the
-  native data plane expresses them by omitting the membership from the Proxy Snapshot, and
-  `xp-proxy` authorizes only named `(user_id, endpoint_id)` memberships. Online IP usage is
-  Xray-only; an unreadable source freezes the minute watermark instead of recording zero-IP
-  minutes. See `docs/specs/node-quota-enforcement/SPEC.md`.
+  source is unreadable; a membership's previous-cycle usage is zeroed at the boundary so it is
+  never charged to the new cycle. Quota bans stay node-local: Xray applies them per inbound,
+  while the native data plane expresses them by omitting the membership from the Proxy
+  Snapshot, and `xp-proxy` authorizes only named `(user_id, endpoint_id)` memberships (legacy
+  snapshots without `memberships` keep uuid-only admission). Online IP usage is Xray-only; an
+  unreadable or native source freezes the minute watermark and reports unavailable instead of
+  recording zero-IP minutes. See `docs/specs/node-quota-enforcement/SPEC.md`.
 - Host-managed upgrades must not be treated as a compatibility afterthought for container-only features. If a managed-default VLESS / Mihomo relay / canary behavior is shipped, the expected host-managed upgrade path must be explicit and tested.
 - Managed runtime memory defaults are part of every deployment path: Xray uses
   `GOMEMLIMIT=48MiB`, `GOGC=100`, and level-0 `bufferSize=0`; cloudflared uses

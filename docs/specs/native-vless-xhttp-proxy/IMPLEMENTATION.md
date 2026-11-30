@@ -375,4 +375,4 @@ membership 表达，不向 proxy 传递原因。
 覆盖：`admission_requires_an_active_membership`、
 `legacy_snapshot_keeps_uuid_only_admission`、
 `activation_drops_admission_for_removed_memberships_only`、
-`effective_memberships_drop_quota_banned_pairs_only`。
+`reconcile::effective::tests::drops_quota_banned_pairs_only`。

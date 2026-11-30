@@ -844,4 +844,35 @@ mod tests {
         assert!(!is_http_request_byte(1));
         assert!(!is_http_request_byte(b'Z'));
     }
+
+    #[tokio::test]
+    async fn vless_listener_rejects_a_banned_membership_before_dialing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let user = uuid::Uuid::new_v4();
+        let users = vec![xp_proxy_core::control::UserSnapshot {
+            uuid: user.to_string(),
+            user_id: "user-a".into(),
+        }];
+        let traffic = Arc::new(traffic::TrafficContext::fresh());
+        traffic.sync_memberships(&[("user-a".to_string(), "endpoint-a".to_string())]);
+
+        let request =
+            xp_proxy_core::vless::encode_tcp_request(user, ("127.0.0.1", 9), &[]).unwrap();
+        client.write_all(&request).await.unwrap();
+
+        let error = handle_vless(server, users, "endpoint-b".into(), traffic.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("membership is not active"),
+            "unexpected error: {error}"
+        );
+        let stats = traffic.membership_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].uplink_total + stats[0].downlink_total, 0);
+    }
 }

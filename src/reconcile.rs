@@ -29,10 +29,10 @@ use tokio::{
 use tracing::{debug, warn};
 mod effective;
 mod handle;
-use effective::effective_memberships;
 mod mesh_gate;
 mod node;
 mod reverse;
+pub use effective::effective_memberships_for_store;
 const MIGRATION_MARKER_VLESS_USER_ENCRYPTION_NONE: &str = "migrations/vless_user_encryption_none";
 const MIGRATION_MARKER_VLESS_REALITY_TYPE_TCP: &str = "migrations/vless_reality_type_tcp";
 const MIGRATION_MARKER_REMOVE_GRANTS_HARD_CUT_V10: &str = "migrations/remove_grants_hard_cut_v10";
@@ -640,7 +640,7 @@ async fn reconcile_once_with_runtime(
             &local_node_id,
             &snapshot.endpoints,
             &snapshot.users_by_id,
-            &effective_memberships(
+            &effective::effective_memberships(
                 &snapshot.memberships,
                 &snapshot.quota_banned_membership_keys,
             ),
