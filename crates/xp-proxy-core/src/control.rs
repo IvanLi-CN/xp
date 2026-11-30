@@ -734,6 +734,8 @@ mod tests {
 
     #[test]
     fn fallback_reason_is_additive_for_previous_control_readers() {
+        // A previous proxy derives no fields from these; only decoding must succeed.
+        #[allow(dead_code)]
         #[derive(serde::Deserialize)]
         struct PreviousProxySnapshot {
             protocol_version: u16,
@@ -746,6 +748,7 @@ mod tests {
             managed_tls_fallback_ready: Option<bool>,
         }
 
+        #[allow(dead_code)]
         #[derive(serde::Deserialize)]
         struct PreviousControlResponse {
             protocol_version: u16,
