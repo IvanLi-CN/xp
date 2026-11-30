@@ -502,11 +502,10 @@ fn failed_sqlite_control_write_reports_read_only_degradation() {
 fn a_repository_rebuild_keeps_source_quarantines_and_their_abandoned_epoch() {
     let mut state = LocalSourceState {
         epoch: 7,
-        node_id: "node-a".to_owned(),
         quarantined_streams: BTreeMap::from([(
             "traffic".to_owned(),
             crate::history_sync::StreamQuarantine {
-                source_node_id: "node-a".to_owned(),
+                source_node_id: xp_test_fixtures::node_id_fixture17().to_owned(),
                 stream: "traffic".to_owned(),
                 quarantined_epoch: 7,
                 receiver_watermark: 3,

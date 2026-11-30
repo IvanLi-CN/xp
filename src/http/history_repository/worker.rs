@@ -1,5 +1,5 @@
 mod quarantine;
-use quarantine::{acknowledge_with_quarantines, record_source_stream_quarantines};
+use quarantine::{acknowledge_with_quarantines, recover_rejected_fork};
 mod repair_progress;
 use repair_progress::remove_delivered_repair_segment_ids;
 mod acknowledgements;
@@ -524,65 +524,8 @@ async fn publish_local_history_segment(
             Err(error) => {
                 delivery_succeeded = false;
                 delivery_outcome = "storage_error";
-                // A rejected fork names the epoch the receiver will accept next. Adopting it
-                // restarts every stream at sequence 0 on the chain the receiver actually holds, so
-                // capture keeps running without an operator; this is the recovery the local
-                // delivery path already relies on. Only when adoption cannot apply does the
-                // conflict stay terminal and wait for `xp-ops xp history-stream-reset`.
-                let rejected_epoch = match error.downcast_ref::<RepositoryRuntimeError>() {
-                    Some(RepositoryRuntimeError::Protocol(
-                        crate::history_sync::ProtocolError::ForkDetected { quarantine },
-                    )) => Some(quarantine.next_epoch()),
-                    _ => None,
-                };
-                let adopted = match rejected_epoch {
-                    Some(next_epoch) => {
-                        let mut runtime = state.repository_replica.lock().await;
-                        match repository_blocking(|| {
-                            runtime.adopt_rejected_source_epoch(next_epoch)
-                        }) {
-                            Ok(adopted) => {
-                                if adopted {
-                                    tracing::warn!(
-                                        repository = selected_repository_id,
-                                        next_epoch,
-                                        "history source adopted the epoch named by a fork rejection"
-                                    );
-                                }
-                                adopted
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    repository = selected_repository_id,
-                                    next_epoch,
-                                    error = %error,
-                                    "history source could not adopt the epoch named by a fork rejection"
-                                );
-                                false
-                            }
-                        }
-                    }
-                    None => false,
-                };
-                // An adopted stream is not terminal: adoption drops the superseded tail and capture
-                // restarts on the accepted chain. Only the conflicts adoption cannot resolve are
-                // recorded as quarantines awaiting an explicit reset.
-                let local_quarantines = if adopted {
-                    Vec::new()
-                } else {
-                    error
-                        .downcast_ref::<RepositoryRuntimeError>()
-                        .and_then(RepositoryRuntimeError::stream_quarantine)
-                        .cloned()
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                };
-                record_source_stream_quarantines(
-                    state,
-                    &selected_repository_id,
-                    &local_quarantines,
-                )
-                .await;
+                let local_quarantines =
+                    recover_rejected_fork(state, &selected_repository_id, &error).await;
                 if !local_quarantines.is_empty() {
                     delivery_outcome = "response_error";
                 }

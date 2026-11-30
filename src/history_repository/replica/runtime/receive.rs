@@ -390,16 +390,11 @@ impl RepositoryReplicaRuntime {
                         // append a fresh permanent gap on every delivery cycle.
                         self.record_gap(segment.canonical(), true);
                     }
-                    // Inside a batch the caller owns control-state persistence: this path restored
-                    // the receiver to the segment before, but the snapshot is the batch start, so
-                    // writing here would publish a watermark covering records that still live only
-                    // in the uncommitted mutation.
-                    if mutation_sink.is_none() {
-                        if let Some(quarantine) = &quarantine {
-                            self.persist_stream_quarantine(quarantine)?;
-                        } else if records_gap {
-                            self.persist_control_state()?;
-                        }
+                    if records_gap || quarantine.is_some() {
+                        self.persist_failure_evidence(
+                            quarantine.as_ref(),
+                            mutation_sink.is_none(),
+                        )?;
                     }
                 } else {
                     if let ProtocolError::SequenceGap { expected, actual } = error {
@@ -408,8 +403,8 @@ impl RepositoryReplicaRuntime {
                         self.record_gap(segment.canonical(), true);
                     }
                     if mutation_sink.is_none() {
-                        if let Some(quarantine) = &quarantine {
-                            self.persist_stream_quarantine(quarantine)?;
+                        if quarantine.is_some() {
+                            self.persist_failure_evidence(quarantine.as_ref(), true)?;
                         } else if records_gap || expired_tombstones {
                             self.persist_or_restore_with_mutation(
                                 &previous_receiver,

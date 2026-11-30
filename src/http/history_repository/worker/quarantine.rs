@@ -99,3 +99,56 @@ pub(super) async fn acknowledge_with_quarantines(
     record_source_stream_quarantines(state, selected_repository_id, quarantined_streams).await;
     Ok(())
 }
+
+/// Recover from a fork the local collector rejected.
+///
+/// Adopting the epoch the receiver named restarts every stream at sequence 0 on the chain the
+/// receiver actually holds, so capture keeps running without an operator. Only a conflict adoption
+/// cannot resolve stays terminal: those are recorded as quarantines and returned, so the caller can
+/// report the round as a rejection and wait for `xp-ops xp history-stream-reset`.
+pub(super) async fn recover_rejected_fork(
+    state: &AppState,
+    selected_repository_id: &str,
+    error: &anyhow::Error,
+) -> Vec<crate::history_sync::StreamQuarantine> {
+    let quarantine = error
+        .downcast_ref::<RepositoryRuntimeError>()
+        .and_then(RepositoryRuntimeError::stream_quarantine)
+        .cloned();
+    let Some(quarantine) = quarantine else {
+        return Vec::new();
+    };
+    let adopted = {
+        let mut runtime = state.repository_replica.lock().await;
+        let next_epoch = quarantine.next_epoch();
+        match repository_blocking(|| runtime.adopt_rejected_source_epoch(next_epoch)) {
+            Ok(adopted) => {
+                if adopted {
+                    tracing::warn!(
+                        repository = selected_repository_id,
+                        next_epoch,
+                        "history source adopted the epoch named by a fork rejection"
+                    );
+                }
+                adopted
+            }
+            Err(error) => {
+                tracing::warn!(
+                    repository = selected_repository_id,
+                    next_epoch,
+                    error = %error,
+                    "history source could not adopt a rejected fork epoch"
+                );
+                false
+            }
+        }
+    };
+    // An adopted stream is not terminal: adoption drops the superseded tail and capture restarts on
+    // the accepted chain. Only what adoption could not resolve awaits an explicit reset.
+    if adopted {
+        return Vec::new();
+    }
+    let quarantines = vec![quarantine];
+    record_source_stream_quarantines(state, selected_repository_id, &quarantines).await;
+    quarantines
+}
