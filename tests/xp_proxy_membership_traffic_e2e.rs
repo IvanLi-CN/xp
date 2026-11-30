@@ -306,13 +306,12 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
         ];
         let first_sample_at = "2026-05-20T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let second_sample_at = "2026-05-20T00:05:00Z".parse::<DateTime<Utc>>().unwrap();
-        let first = collect(&config, &memberships)
-            .await
-            .expect("first sample from the real proxy");
-        let served = first
-            .totals
-            .iter()
-            .find(|totals| {
+        let mut first = None;
+        for _ in 0..100 {
+            let sample = collect(&config, &memberships)
+                .await
+                .expect("first sample from the real proxy");
+            let served = sample.totals.iter().any(|totals| {
                 totals.user_id.as_deref() == Some(xp_test_fixtures::primary_user_id())
                     && totals.membership_key
                         == format!(
@@ -320,11 +319,16 @@ async fn xp_proxy_node_reports_per_membership_traffic_end_to_end() {
                             xp_test_fixtures::primary_user_id(),
                             xp_test_fixtures::primary_endpoint_id()
                         )
-            })
-            .expect("the served membership is reported before any byte moves");
-        assert!(
-            !served.scope_excluded,
-            "a served membership with zero counters is inside the Traffic Scope"
+                    && !totals.scope_excluded
+            });
+            if served {
+                first = Some(sample);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let first = first.expect(
+            "a served membership with zero counters is inside the Traffic Scope after activation",
         );
         record_sample(&history, first_sample_at, first).await;
 

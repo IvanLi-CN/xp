@@ -150,6 +150,9 @@ export const ScopeLowerBound: Story = {
 				/incomplete scopes report lower-bound totals/,
 			),
 		).toBeVisible();
+		await expect(
+			within(canvasElement).getByText(/outside the xp-proxy traffic scope/),
+		).toBeVisible();
 	},
 };
 

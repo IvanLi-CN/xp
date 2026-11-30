@@ -160,7 +160,17 @@ describe("empty states", () => {
 				total_bytes: 2 * 1024 * 1024,
 				complete: false,
 			},
-			current: report.current.map((point) => ({ ...point, complete: false })),
+			current: report.current.map((point, index) =>
+				index === 0
+					? {
+							...point,
+							uplink_bytes: 3 * 1024 * 1024,
+							downlink_bytes: 0,
+							total_bytes: 3 * 1024 * 1024,
+							complete: false,
+						}
+					: { ...point, complete: false },
+			),
 			reference: report.reference?.map((point) => ({
 				...point,
 				complete: false,
@@ -184,8 +194,16 @@ describe("empty states", () => {
 		).toBeInTheDocument();
 		// Values stay visible on an incomplete point; only the banner marks the lower bound.
 		expect(screen.getAllByText("2 MiB").length).toBeGreaterThan(0);
-		// The third warning is summarized rather than silently dropped.
+		// The chart series still carries the lower-bound value, not just the summary card.
+		expect(
+			buildTrafficTooltipHtml(lowerBound, "24h", tooltipPalette, 0),
+		).toContain("total 3 MiB");
+		// The third warning is summarized rather than silently dropped, and the full
+		// list stays reachable through the element title.
 		expect(screen.getByText(/\+1 more/)).toBeInTheDocument();
+		expect(
+			screen.getByText(/outside the xp-proxy traffic scope/),
+		).toHaveAttribute("title", expect.stringContaining("ss-3"));
 	});
 
 	it("keeps the plain empty state for an active source without data", () => {

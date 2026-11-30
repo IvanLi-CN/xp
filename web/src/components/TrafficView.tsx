@@ -360,7 +360,10 @@ export function TrafficView({
 				</Alert>
 			) : null}
 			{report.warnings.length > 0 ? (
-				<div className="text-xs text-muted-foreground">
+				<div
+					className="text-xs text-muted-foreground"
+					title={report.warnings.join("\n")}
+				>
 					{report.warnings.slice(0, 2).join(" · ")}
 					{report.warnings.length > 2
 						? ` · +${report.warnings.length - 2} more`

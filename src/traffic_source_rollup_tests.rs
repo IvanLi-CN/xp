@@ -328,6 +328,7 @@ async fn uncounted_membership_yields_a_lower_bound_and_partial_report() {
     assert_eq!(bucket.downlink_bytes, Some(60));
     assert_eq!(bucket.total_bytes, Some(120));
     assert!(!bucket.complete);
+    assert!(!report.summary.complete);
     assert!(
         report
             .warnings
@@ -351,6 +352,7 @@ async fn uncounted_membership_yields_a_lower_bound_and_partial_report() {
         .unwrap();
     assert_eq!(user_bucket.total_bytes, Some(0));
     assert!(!user_bucket.complete);
+    assert!(!user_report.summary.complete);
     assert!(
         user_report
             .warnings
@@ -448,9 +450,12 @@ async fn lower_bound_reaches_daily_and_cycle_accumulators() {
         )
     };
 
+    // The third sample proves the daily/cycle accumulator keeps adding while the
+    // bucket is already incomplete, which is the normal case for a scope-gap node.
     for (at, up, down) in [
         ("2026-05-20T00:00:00Z", 100, 200),
         ("2026-05-20T00:05:00Z", 160, 260),
+        ("2026-05-20T00:10:00Z", 220, 320),
     ] {
         handle
             .record_traffic_sample_with_status(
@@ -466,7 +471,7 @@ async fn lower_bound_reaches_daily_and_cycle_accumulators() {
         .node_traffic_report(
             node,
             TrafficWindow::Days31,
-            "2026-05-20T00:05:00Z".parse().unwrap(),
+            "2026-05-20T00:10:00Z".parse().unwrap(),
         )
         .await
         .unwrap();
@@ -475,12 +480,12 @@ async fn lower_bound_reaches_daily_and_cycle_accumulators() {
         .iter()
         .find(|point| point.start_at == "2026-05-20T00:00:00Z")
         .unwrap();
-    assert_eq!(day.uplink_bytes, Some(60));
-    assert_eq!(day.downlink_bytes, Some(60));
-    assert_eq!(day.total_bytes, Some(120));
+    assert_eq!(day.uplink_bytes, Some(120));
+    assert_eq!(day.downlink_bytes, Some(120));
+    assert_eq!(day.total_bytes, Some(240));
     assert!(!day.complete);
     assert_eq!(report.summary.mode, "cycle");
-    assert_eq!(report.summary.total_bytes, 120);
+    assert_eq!(report.summary.total_bytes, 240);
     assert!(!report.summary.complete);
 
     let user_report = handle
@@ -488,7 +493,7 @@ async fn lower_bound_reaches_daily_and_cycle_accumulators() {
             uncounted_user,
             Some(node),
             TrafficWindow::Days31,
-            "2026-05-20T00:05:00Z".parse().unwrap(),
+            "2026-05-20T00:10:00Z".parse().unwrap(),
         )
         .await
         .unwrap();
@@ -564,4 +569,63 @@ async fn scope_gap_does_not_rewrite_retained_complete_buckets() {
         .unwrap();
     assert_eq!(gapped.uplink_bytes, Some(60));
     assert!(!gapped.complete);
+}
+
+#[tokio::test]
+async fn excluded_membership_reentry_after_gap_does_not_overcount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let handle = NodeHistoryHandle::new(tmp.path().join("cache.json"));
+    let node = xp_test_fixtures::label_node_a();
+    let user = xp_test_fixtures::primary_user_id();
+    let warning =
+        "endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted"
+            .to_string();
+
+    let counted = |up: u64, down: u64| {
+        collected_sample(
+            vec![user_totals("membership-a", user, up, down)],
+            Vec::new(),
+        )
+    };
+    let excluded = || {
+        collected_sample(
+            vec![excluded_totals("membership-b", user)],
+            vec![warning.clone()],
+        )
+    };
+    for (at, sample) in [
+        ("2026-05-20T00:00:00Z", counted(100, 200)),
+        ("2026-05-20T00:05:00Z", counted(160, 260)),
+        ("2026-05-20T00:10:00Z", excluded()),
+        // Rejoining the scope one bucket later must not diff against the pre-gap
+        // baseline: the missing bucket stays unknown instead of becoming a large delta.
+        ("2026-05-20T00:15:00Z", counted(280, 380)),
+    ] {
+        handle
+            .record_traffic_sample_with_status(at.parse().unwrap(), node, sample, runtime())
+            .await;
+    }
+
+    let report = handle
+        .node_traffic_report(
+            node,
+            TrafficWindow::Hours24,
+            "2026-05-20T00:15:00Z".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    let reentry = report
+        .current
+        .iter()
+        .find(|point| point.start_at == "2026-05-20T00:10:00Z")
+        .unwrap();
+    assert_eq!(reentry.uplink_bytes, None);
+    assert_eq!(reentry.downlink_bytes, None);
+    assert!(!reentry.complete);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("sampling gap"))
+    );
 }
