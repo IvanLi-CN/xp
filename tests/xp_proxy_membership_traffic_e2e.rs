@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -122,12 +122,12 @@ fn membership() -> NodeUserEndpointMembership {
     }
 }
 
-fn runtime(node_id: &str, now: DateTime<Utc>) -> LocalNodeRuntimeSnapshot {
+fn runtime() -> LocalNodeRuntimeSnapshot {
     LocalNodeRuntimeSnapshot {
-        node_id: node_id.to_owned(),
+        node_id: xp_test_fixtures::primary_node_id().to_owned(),
         summary: NodeRuntimeSummary {
             status: RuntimeSummaryStatus::Up,
-            updated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+            updated_at: xp_test_fixtures::timestamp_at20260520_t000000_z().to_owned(),
         },
         components: Vec::new(),
         recent_slots: Vec::new(),
@@ -165,7 +165,7 @@ async fn record_sample(
             now,
             xp_test_fixtures::primary_node_id(),
             TrafficSample::collected(sample.sampling, node_sample),
-            runtime(xp_test_fixtures::primary_node_id(), now),
+            runtime(),
         )
         .await;
 }

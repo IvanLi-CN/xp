@@ -428,8 +428,8 @@ async fn lower_bound_reaches_daily_and_cycle_accumulators() {
     let counted_user = xp_test_fixtures::primary_user_id();
     let uncounted_user = xp_test_fixtures::secondary_user_id();
     let cycle = TrafficCycleContext {
-        start_at: "2026-05-01T00:00:00Z".to_string(),
-        end_at: "2026-06-01T00:00:00Z".to_string(),
+        start_at: xp_test_fixtures::timestamp_at20260501_t000000_z().to_owned(),
+        end_at: xp_test_fixtures::timestamp_at20260601_t000000_z().to_owned(),
         mode: TrafficCycleMode::Monthly,
     };
     let mut user_cycles = BTreeMap::new();
