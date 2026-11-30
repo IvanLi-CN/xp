@@ -100,6 +100,62 @@ export const SamplingGap: Story = {
 	args: { report: makeReport("24h", true) },
 };
 
+export const ScopeLowerBound: Story = {
+	decorators: [
+		(Story) => (
+			<div
+				data-visual-evidence-surface
+				className="min-h-screen bg-background p-6"
+			>
+				<div data-visual-evidence-target>
+					<Story />
+				</div>
+			</div>
+		),
+	],
+	args: {
+		report: (() => {
+			const report = makeReport("24h");
+			return {
+				...report,
+				summary: { ...report.summary, complete: false },
+				// Mix counted buckets, lower-bound buckets and one true gap, as a real
+				// node with an uncounted endpoint produces.
+				current: report.current.map((point, index) =>
+					index === 5
+						? {
+								...point,
+								uplink_bytes: null,
+								downlink_bytes: null,
+								total_bytes: null,
+								complete: false,
+							}
+						: index % 3 === 0
+							? point
+							: { ...point, complete: false },
+				),
+				reference: report.reference?.map((point, index) =>
+					index % 3 === 0 ? point : { ...point, complete: false },
+				),
+				partial: true,
+				warnings: [
+					"endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted",
+				],
+			};
+		})(),
+	},
+	play: async ({ canvasElement }) => {
+		await expect(
+			within(canvasElement).getByText(
+				/incomplete scopes report lower-bound totals/,
+			),
+		).toBeVisible();
+		await expect(
+			within(canvasElement).getByText(/outside the xp-proxy traffic scope/),
+		).toBeVisible();
+	},
+};
+
 export const LoadingLatest: Story = {
 	args: { isWindowPending: true },
 };

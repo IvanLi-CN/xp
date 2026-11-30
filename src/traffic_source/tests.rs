@@ -43,14 +43,19 @@ fn joins_reported_counters_onto_memberships() {
         downlink_total: 20,
     };
 
-    let totals = totals_for_memberships(&[membership(), second_membership()], &[reported]);
+    let join = join_membership_stats(&[membership(), second_membership()], &[reported]);
 
-    assert_eq!(totals.len(), 2);
-    assert_eq!(totals[0].uplink_total, 10);
-    assert_eq!(totals[0].downlink_total, 20);
-    // An untracked membership has no traffic yet: zero, not unknown.
-    assert_eq!(totals[1].uplink_total, 0);
-    assert_eq!(totals[1].downlink_total, 0);
+    assert_eq!(join.totals.len(), 2);
+    assert_eq!(join.totals[0].uplink_total, 10);
+    assert_eq!(join.totals[0].downlink_total, 20);
+    assert!(!join.totals[0].scope_excluded);
+    // Absence from the proxy counter set means the source does not count it.
+    assert!(join.totals[1].scope_excluded);
+    assert_eq!(
+        join.uncounted_endpoints
+            .get(xp_test_fixtures::secondary_endpoint_id()),
+        Some(&1)
+    );
 }
 
 #[test]
@@ -63,13 +68,19 @@ fn unknown_proxy_counters_never_invent_traffic() {
         downlink_total: 900,
     };
 
-    let totals = totals_for_memberships(&[membership()], &[unknown]);
+    let join = join_membership_stats(&[membership()], &[unknown]);
 
-    assert_eq!(totals.len(), 1);
-    assert_eq!(totals[0].uplink_total, 0);
+    assert_eq!(join.totals.len(), 1);
+    assert_eq!(join.totals[0].uplink_total, 0);
+    assert!(join.totals[0].scope_excluded);
     assert_eq!(
-        totals[0].user_id.as_deref(),
+        join.totals[0].user_id.as_deref(),
         Some(xp_test_fixtures::primary_user_id())
+    );
+    assert_eq!(
+        join.uncounted_endpoints
+            .get(xp_test_fixtures::primary_endpoint_id()),
+        Some(&1)
     );
 }
 
@@ -82,11 +93,12 @@ fn probe_membership_keeps_node_totals_without_a_user_identity() {
         downlink_total: 9,
     };
 
-    let totals = totals_for_memberships(&[probe_membership()], &[reported]);
+    let join = join_membership_stats(&[probe_membership()], &[reported]);
 
-    assert_eq!(totals[0].uplink_total, 7);
-    assert!(totals[0].is_probe);
-    assert_eq!(totals[0].user_id, None);
+    assert_eq!(join.totals[0].uplink_total, 7);
+    assert!(join.totals[0].is_probe);
+    assert!(!join.totals[0].scope_excluded);
+    assert_eq!(join.totals[0].user_id, None);
 }
 
 #[test]
@@ -108,16 +120,53 @@ fn two_endpoints_of_one_user_stay_separate_rows() {
         downlink_total: 0,
     };
 
-    let totals = totals_for_memberships(
+    let join = join_membership_stats(
         &[membership(), shared_user_other_endpoint],
         &[primary, secondary],
     );
 
-    assert_eq!(totals[0].uplink_total, 1);
-    assert_eq!(totals[1].uplink_total, 2);
+    assert_eq!(join.totals[0].uplink_total, 1);
+    assert_eq!(join.totals[1].uplink_total, 2);
     // One user on two endpoints must never collapse into one row.
-    assert_eq!(totals[0].user_id, totals[1].user_id);
-    assert_ne!(totals[0].membership_key, totals[1].membership_key);
+    assert_eq!(join.totals[0].user_id, join.totals[1].user_id);
+    assert_ne!(join.totals[0].membership_key, join.totals[1].membership_key);
+    assert!(join.uncounted_endpoints.is_empty());
+}
+
+#[test]
+fn served_membership_with_zero_counters_stays_in_scope() {
+    let zero = xp_proxy_core::MembershipTrafficStats {
+        user_id: xp_test_fixtures::primary_user_id().to_owned(),
+        endpoint_id: xp_test_fixtures::primary_endpoint_id().to_owned(),
+        uplink_total: 0,
+        downlink_total: 0,
+    };
+
+    let join = join_membership_stats(&[membership()], &[zero]);
+
+    assert_eq!(join.totals.len(), 1);
+    assert!(!join.totals[0].scope_excluded);
+    assert!(join.uncounted_endpoints.is_empty());
+    assert!(xp_proxy_sample(join).is_complete());
+}
+
+#[test]
+fn uncounted_memberships_warn_per_endpoint_and_make_sample_incomplete() {
+    let same_endpoint = LocalMembership::new(
+        xp_test_fixtures::secondary_user_id(),
+        xp_test_fixtures::primary_endpoint_id(),
+    );
+
+    let sample = xp_proxy_sample(join_membership_stats(&[membership(), same_endpoint], &[]));
+
+    assert!(!sample.is_complete());
+    assert_eq!(sample.warnings.len(), 1);
+    assert!(
+        sample.warnings[0].contains("2 memberships are not counted"),
+        "{}",
+        sample.warnings[0]
+    );
+    assert!(sample.totals.iter().all(|totals| totals.scope_excluded));
 }
 
 #[tokio::test]

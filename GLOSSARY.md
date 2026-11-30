@@ -362,8 +362,9 @@ accounting and **Traffic Sample** attribution all share this unit.
 _Avoid_: Subscription, access grant, user list entry
 
 **Traffic Sample**:
-One observation of every current **Membership**'s cumulative uplink and downlink byte counters on a
-node. Its value comes from a **Traffic Source**, never from the query window that later reads it.
+One observation of the cumulative uplink and downlink byte counters of the **Memberships** in its
+**Traffic Source**'s **Traffic Scope** on a node. Its value comes from a **Traffic Source**, never
+from the query window that later reads it.
 _Avoid_: Traffic row, usage record, metrics scrape
 
 **Traffic Source**:
@@ -371,10 +372,29 @@ The data plane implementation a **Traffic Sample** is read from, either Xray or 
 from two sources are never summed into one series.
 _Avoid_: Stats backend, metrics endpoint
 
+**Traffic Scope**:
+The set of **Memberships** a **Traffic Source** can attribute byte counters to, as declared by the
+data plane itself. It is not inferred from endpoint kind, reachability or subscription state.
+_Avoid_: Coverage (Repository), supported endpoints, sampling state
+
+**Uncounted Membership**:
+A current **Membership** outside its node's **Traffic Source**'s **Traffic Scope** when that source
+answered its sample. Its bytes are not known to traffic analytics; it is not a zero-traffic
+membership. A source that could not answer (`unavailable` / `unsupported`) produces unknown values,
+not lower bounds.
+_Avoid_: Unsupported membership, zero-traffic membership
+
+**Traffic Lower Bound**:
+A node or user traffic total that sums only the **Memberships** in the current **Traffic Scope**
+while an **Uncounted Membership** exists. It is incomplete, and it is never reported as a complete
+zero.
+_Avoid_: Partial sample, estimated traffic
+
 **Sampling State**:
 Whether the current **Traffic Source** can produce a valid **Traffic Sample**: active when it can,
 unavailable when the source exists but cannot be read now, and unsupported when that source cannot
-report per-**Membership** counters at all.
+report per-**Membership** counters at all. It describes whether the source answered, not whether its
+**Traffic Scope** covers every **Membership**.
 _Avoid_: Zero traffic, empty result, error flag
 
 **Ingress Runtime**:

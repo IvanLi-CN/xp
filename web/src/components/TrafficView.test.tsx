@@ -149,6 +149,62 @@ describe("empty states", () => {
 		expect(screen.queryByText("No traffic samples yet")).toBeNull();
 	});
 
+	it("explains partial lower-bound totals without hiding the warning", () => {
+		const lowerBound: TrafficReport = {
+			...report,
+			partial: true,
+			summary: {
+				...report.summary,
+				uplink_bytes: fixtureCatalog.number.value1(),
+				downlink_bytes: fixtureCatalog.number.value1(),
+				total_bytes: fixtureCatalog.number.value2(),
+				complete: false,
+			},
+			current: report.current.map((point, index) =>
+				index === 0
+					? {
+							...point,
+							uplink_bytes: fixtureCatalog.number.value3(),
+							downlink_bytes: fixtureCatalog.number.value0(),
+							total_bytes: fixtureCatalog.number.value3(),
+							complete: false,
+						}
+					: { ...point, complete: false },
+			),
+			reference: report.reference?.map((point) => ({
+				...point,
+				complete: false,
+			})),
+			warnings: [
+				"endpoint ss-1 is outside the xp-proxy traffic scope; 1 membership is not counted",
+				"endpoint ss-2 is outside the xp-proxy traffic scope; 1 membership is not counted",
+				"endpoint ss-3 is outside the xp-proxy traffic scope; 1 membership is not counted",
+			],
+		};
+
+		render(
+			<TrafficView report={lowerBound} window="24h" onWindowChange={vi.fn()} />,
+		);
+
+		expect(
+			screen.getByText(/incomplete scopes report lower-bound totals/),
+		).toBeInTheDocument();
+		expect(
+			screen.getByText(/outside the xp-proxy traffic scope/),
+		).toBeInTheDocument();
+		// The chart series still carries the lower-bound value: a dropped point would
+		// render "down -" like the null reference point.
+		expect(
+			buildTrafficTooltipHtml(lowerBound, "24h", tooltipPalette, 0),
+		).toContain("down 0");
+		// The third warning is summarized rather than silently dropped, and the full
+		// list stays reachable through the element title.
+		expect(screen.getByText(/\+1 more/)).toBeInTheDocument();
+		expect(
+			screen.getByText(/outside the xp-proxy traffic scope/),
+		).toHaveAttribute("title", expect.stringContaining("ss-3"));
+	});
+
 	it("keeps the plain empty state for an active source without data", () => {
 		render(
 			<TrafficView

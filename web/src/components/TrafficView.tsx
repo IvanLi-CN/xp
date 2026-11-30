@@ -355,12 +355,19 @@ export function TrafficView({
 			</div>
 			{report.partial ? (
 				<Alert tone="warning" className={"py-2"}>
-					Traffic data is partial. Missing samples remain gaps in the chart.
+					Traffic data is partial. Missing samples remain gaps; incomplete
+					scopes report lower-bound totals.
 				</Alert>
 			) : null}
 			{report.warnings.length > 0 ? (
-				<div className="text-xs text-muted-foreground">
+				<div
+					className="text-xs text-muted-foreground"
+					title={report.warnings.join("\n")}
+				>
 					{report.warnings.slice(0, 2).join(" · ")}
+					{report.warnings.length > 2
+						? ` · +${report.warnings.length - 2} more`
+						: ""}
 				</div>
 			) : null}
 			<div className="rounded-xl border border-border/70 bg-card p-2 sm:p-4">

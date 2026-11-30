@@ -190,6 +190,34 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_names_every_served_membership_including_zero() {
+        // XP treats the snapshot set as the Traffic Scope: a served membership with no
+        // traffic yet must still appear, otherwise absence would be indistinguishable
+        // from an endpoint this data plane does not serve.
+        let registry = MembershipTrafficRegistry::default();
+        registry.sync(&[
+            ("user-a".to_string(), "endpoint-a".to_string()),
+            ("user-b".to_string(), "endpoint-b".to_string()),
+        ]);
+
+        let stats = registry.snapshot();
+
+        assert_eq!(stats.len(), 2);
+        assert!(stats.iter().all(|stat| stat.uplink_total == 0));
+        assert!(stats.iter().all(|stat| stat.downlink_total == 0));
+        assert!(
+            stats
+                .iter()
+                .any(|stat| { stat.user_id == "user-a" && stat.endpoint_id == "endpoint-a" })
+        );
+        assert!(
+            stats
+                .iter()
+                .any(|stat| { stat.user_id == "user-b" && stat.endpoint_id == "endpoint-b" })
+        );
+    }
+
+    #[test]
     fn sync_drops_absent_memberships_only() {
         let registry = MembershipTrafficRegistry::default();
         registry.sync(&[

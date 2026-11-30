@@ -26,6 +26,10 @@
   unavailable / unsupported）随记录持久化并在 API 暴露，采不到时不再产出零值桶。
   baseline 记录来源，切换 runtime 只重置一次并报一条 `traffic source changed`。
   见 ADR 0039。
+- 2026-11-29: Traffic Sample 的范围改由数据面声明的 Traffic Scope 决定（issue #532）。
+  `xp-proxy` 未覆盖的 SS2022 membership 不再产生 `complete=true` 的零桶；scope 缺口以已计数
+  下界、`partial=true` 和按 endpoint 聚合的 warning 呈现，Sampling State 保持 `active`。
+  历史桶不回填。见 ADR 0040 / 0041。
 
 ## Key Reasons / Replacements
 

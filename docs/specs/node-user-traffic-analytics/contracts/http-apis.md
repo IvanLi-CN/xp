@@ -50,7 +50,29 @@ Traffic Source answered; `unavailable` means the source exists but could not be 
 implies `partial=true` and null points — a zero `total_bytes` with `complete=true` must never be
 produced from a failed sample.
 
-`current` and `reference` always contain aligned points for the requested window (`288` five-minute points for `24h`, `31` daily points for `31d`). Missing points omit or return `null` byte fields and set `complete=false`; clients must render a gap and must not fill, interpolate, or carry forward values. `partial=true` is returned when either window, the summary, or a remote node is incomplete.
+`sampling.state` describes whether the Traffic Source answered, not whether its **Traffic Scope**
+covers every membership. A source may be `active` while one or more memberships are outside its
+scope (for example SS2022 memberships on an `xp-proxy` runtime). Those memberships are not zero
+traffic; the report is partial and carries an endpoint-scoped warning.
+
+`current` and `reference` always contain aligned points for the requested window (`288` five-minute
+points for `24h`, `31` daily points for `31d`). A `null` byte field means the value is unknown for
+that bucket: a missing sample, an unreadable source, the first tracked sample, a sampling gap, a
+counter reset, or a Traffic Source change. Clients must render a gap and must not fill, interpolate,
+or carry forward values. A point may instead carry byte fields together with `complete=false` when
+the Traffic Source answered but its Traffic Scope excludes one or more memberships. Those bytes are
+a **Traffic Lower Bound**: clients must render the value and surface `partial` plus the
+corresponding warnings, and must not present it as a complete total. `partial=true` is returned when
+either window, the summary, or a remote node is incomplete.
+
+Cross-node user aggregation sums lower-bound points; it only turns a merged bucket into `null` when
+a contributing node has no value for that bucket, never merely because that bucket is incomplete.
+The merged bucket stays `complete=false` and the report stays `partial=true`.
+
+Scope-gap warnings are recorded with each bucket, so a historical window explains its own
+partiality. A node bucket carries one warning per uncounted endpoint, aggregated by membership
+count and naming only the endpoint. A user bucket additionally names each uncounted membership key,
+which is the `{user_id}::{endpoint_id}` identity of that user's own uncounted membership.
 
 The node response wraps the common shape as `{ "node": {...}, "traffic": {...} }`. The user response wraps it as `{ "user": {"user_id", "display_name"}, "traffic": {...}, "nodes": [{"node_id", "node_name"}], "partial": bool, "unreachable_nodes": [] }`.
 

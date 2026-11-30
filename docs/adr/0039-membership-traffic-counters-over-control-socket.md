@@ -55,5 +55,6 @@ Xray desired state。两件事共用"按 membership 读累计值"这一个能力
 - 未升级的 `xp-proxy` 在 traffic report 中显式 `unsupported`，不再伪装成"没有流量"。
 - quota 用量采样与封禁过滤仍只覆盖 Xray，需要独立的后续变更（#531）；在那之前，`xp-proxy`
   节点的配额不会被计量，也不会被封禁。
-- `xp-proxy` runtime 不服务 SS2022 端点（#527），因此这类端点在 native 节点上没有可归属流量；
-  当前实现把"proxy 未上报"当作真零，这条静默路径需要独立处理（#532）。
+- `xp-proxy` runtime 不服务 SS2022 端点（#527），因此这类端点在 native 节点上没有可归属流量。
+  “proxy 未上报即真零”的旧假设已由 ADR 0040（Traffic Scope 由计数器集合声明）与 ADR 0041
+  （scope 缺口使用 lower bound）取代（#532）；本 ADR 其余决定继续有效。
