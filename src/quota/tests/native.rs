@@ -82,6 +82,7 @@ async fn start_native_control_socket(
                                 traffic_stats_v1: true,
                                 membership_stats,
                                 managed_tls_fallback_ready: None,
+                                managed_tls_fallback_reason: None,
                             };
                             if write_control_response(&mut stream, &response).await.is_err() {
                                 break;
