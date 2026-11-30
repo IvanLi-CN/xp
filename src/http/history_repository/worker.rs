@@ -643,7 +643,7 @@ async fn publish_local_history_segment(
         tombstone_acknowledgements = remote_delivery.tombstone_acknowledgements;
         quarantined_streams = remote_delivery.quarantined_streams;
     }
-    record_source_stream_quarantines(state, &selected_repository_id, &quarantined_streams).await?;
+    record_source_stream_quarantines(state, &selected_repository_id, &quarantined_streams).await;
     let acknowledged_segments = if delivered_local_segments {
         segments.as_slice()
     } else {

@@ -5,9 +5,9 @@ pub(super) async fn record_source_stream_quarantines(
     state: &AppState,
     selected_repository_id: &str,
     quarantines: &[crate::history_sync::StreamQuarantine],
-) -> anyhow::Result<()> {
+) -> () {
     if quarantines.is_empty() {
-        return Ok(());
+        return;
     }
     let mut runtime = state.repository_replica.lock().await;
     repository_blocking(|| {
@@ -23,12 +23,16 @@ pub(super) async fn record_source_stream_quarantines(
                 ),
                 Ok(false) => {}
                 // A quarantine that never reaches durable state keeps the stream capturing and
-                // retrying the same chain, which is the failure this path exists to end. Surface
-                // it instead of logging and continuing.
-                Err(error) => return Err(error),
+                // retrying the same chain, which is the failure this path exists to end. Report it
+                // loudly, but do not abort the round: every stream that already delivered must
+                // still be acknowledged, or the next cycle replays work that already succeeded.
+                Err(error) => tracing::error!(
+                    repository = selected_repository_id,
+                    stream = %quarantine.stream,
+                    error = %error,
+                    "failed to persist local history source stream quarantine"
+                ),
             }
         }
-        Ok::<(), RepositoryRuntimeError>(())
-    })?;
-    Ok(())
+    });
 }

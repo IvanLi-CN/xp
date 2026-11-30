@@ -45,6 +45,16 @@ impl RepositoryReplicaRuntime {
             .local_source
             .quarantined_streams
             .insert(quarantine.stream.clone(), quarantine.clone());
+        // The wires are already durable. Dropping the in-memory copy keeps a terminal stream from
+        // occupying the bounded replay window that the streams which can still drain need.
+        if let Some(state) = self
+            .snapshot
+            .local_source
+            .streams
+            .get_mut(&quarantine.stream)
+        {
+            state.pending.clear();
+        }
         if let Err(error) = self.persist_control_state() {
             self.snapshot.local_source = previous;
             return Err(error);

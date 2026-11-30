@@ -50,6 +50,28 @@ fn is_source_sequence_rejection(status: u16, code: Option<&str>, detail: &str) -
             || detail == "history sync protocol error: HashChainMismatch")
 }
 
+/// Classify a `history_stream_quarantined` response. Without the structured identity the sender
+/// cannot tell which stream is terminal, and treating the reply as a generic application rejection
+/// would hand it to a path that considers application errors restartable, resuming the very retry
+/// loop this classification exists to end.
+fn stream_quarantined_error(
+    parsed_error: Option<&serde_json::Value>,
+    detail: &str,
+) -> RepositoryDirectError {
+    parsed_error
+        .and_then(|error| error.get("details"))
+        .and_then(|details| details.get("quarantine"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .map_or_else(
+            || {
+                RepositoryDirectError::Application(anyhow::anyhow!(
+                    "repository peer quarantined a source stream without its identity: {detail}"
+                ))
+            },
+            RepositoryDirectError::StreamQuarantined,
+        )
+}
+
 async fn read_bounded_body(
     mut response: reqwest::Response,
     max_bytes: usize,
@@ -317,14 +339,7 @@ async fn send_repository_request_on_path_body(
             return Err(RepositoryDirectError::RepairResponseChanged);
         }
         if code == Some("history_stream_quarantined") {
-            let quarantine = parsed_error
-                .as_ref()
-                .and_then(|error| error.get("details"))
-                .and_then(|details| details.get("quarantine"))
-                .and_then(|value| serde_json::from_value(value.clone()).ok());
-            if let Some(quarantine) = quarantine {
-                return Err(RepositoryDirectError::StreamQuarantined(quarantine));
-            }
+            return Err(stream_quarantined_error(parsed_error.as_ref(), &detail));
         }
         if is_source_sequence_rejection(status.as_u16(), code, &detail) {
             return Err(RepositoryDirectError::SequenceRejected(anyhow::anyhow!(
@@ -360,6 +375,7 @@ mod tests {
         MAX_IN_FLIGHT_REPOSITORY_REQUESTS, MAX_REPAIR_RESPONSE_BODY_BYTES,
         REPAIR_RESPONSE_CHANGED_CODE, REPAIR_RESPONSE_CHANGED_MESSAGE, RepositoryDirectError,
         is_repair_response_changed_error, read_bounded_body, repository_request_limiter,
+        stream_quarantined_error,
     };
     use crate::control_plane_mesh::PeerDirectPath;
     use std::time::Duration;
@@ -399,6 +415,43 @@ mod tests {
                 Some("invalid_request"),
                 detail
             ));
+        }
+    }
+
+    #[test]
+    fn quarantine_error_keeps_the_stream_identity_and_fails_closed_without_it() {
+        // The caller hands over the already-unwrapped `error` object.
+        let identified = serde_json::json!({
+            "code": "history_stream_quarantined",
+            "details": {
+                "quarantine": {
+                    "source_node_id": "node-a",
+                    "stream": "runtime",
+                    "quarantined_epoch": 7,
+                    "receiver_watermark": 2,
+                    "next_epoch": 8,
+                }
+            }
+        });
+        match stream_quarantined_error(Some(&identified), "quarantined") {
+            RepositoryDirectError::StreamQuarantined(quarantine) => {
+                assert_eq!(quarantine.stream, "runtime");
+                assert_eq!(quarantine.next_epoch, 8);
+            }
+            other => panic!("expected a structured quarantine, got {other:?}"),
+        }
+
+        // A peer that reports the code without the identity must not be mistaken for a restorable
+        // application rejection.
+        let unidentified = serde_json::json!({
+            "code": "history_stream_quarantined",
+            "message": "no identity"
+        });
+        match stream_quarantined_error(Some(&unidentified), "no identity") {
+            RepositoryDirectError::Application(error) => {
+                assert!(error.to_string().contains("without its identity"));
+            }
+            other => panic!("expected an explicit failure, got {other:?}"),
         }
     }
 

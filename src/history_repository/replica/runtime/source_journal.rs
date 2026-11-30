@@ -616,8 +616,12 @@ impl RepositoryReplicaRuntime {
             .snapshot
             .local_source
             .streams
-            .values()
-            .flat_map(|stream| stream.pending.iter())
+            .iter()
+            // A quarantined stream's rows are already durable and can never be delivered, so
+            // re-inserting them only spends the journal's capacity guard on data that will never
+            // leave. Keep them out of the hydration sweep.
+            .filter(|(stream, _)| !excluded(stream))
+            .flat_map(|(_, state)| state.pending.iter())
             .map(|segment| SourceDeliveryJournalRow {
                 id: segment.id.clone(),
                 stream: super::stream_for_wire(&segment.wire),

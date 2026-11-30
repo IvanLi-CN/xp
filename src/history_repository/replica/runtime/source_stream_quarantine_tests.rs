@@ -682,3 +682,101 @@ fn preview_fingerprint_refuses_a_journal_that_moved_after_the_preview() {
         "a moved journal must not be accepted as the approved delete, got {error:?}"
     );
 }
+
+#[test]
+fn quarantine_releases_the_in_memory_window_without_losing_the_durable_rows() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![runtime_record(b"runtime:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue runtime");
+    let durable_before = runtime
+        .storage
+        .source_delivery_journal_summary()
+        .expect("summary")
+        .pending_segments;
+    assert_eq!(durable_before, 1);
+
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+
+    // The terminal stream must stop occupying the bounded replay window...
+    assert!(
+        runtime.local_source_pending_segments_page().is_empty(),
+        "a quarantined stream must not be selected for delivery"
+    );
+    // ...while its evidence stays in the journal for the operator reset to abandon.
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        durable_before,
+        "quarantine must keep the unacknowledged rows as evidence"
+    );
+}
+
+#[test]
+fn hydration_ignores_quarantined_rows_when_it_rebuilds_the_window() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![
+                runtime_record(b"runtime:first"),
+                traffic_record(b"traffic:first"),
+            ],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue both streams");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .record_local_source_stream_quarantine(&quarantine("runtime", epoch))
+        .expect("record quarantine");
+
+    runtime.clear_local_source_pending_window();
+    runtime
+        .hydrate_source_delivery_journal()
+        .expect("hydrate from the durable journal");
+
+    let page = runtime.local_source_pending_segments_page();
+    let streams = page
+        .iter()
+        .map(|segment| {
+            SignedSegment::from_wire(&segment.wire)
+                .expect("decode")
+                .canonical()
+                .first_cursor()
+                .stream()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        streams.iter().any(|stream| stream == "traffic"),
+        "the surviving stream must reload, got {streams:?}"
+    );
+    assert!(
+        !streams.iter().any(|stream| stream == "runtime"),
+        "the quarantined stream must stay out of the rebuilt window, got {streams:?}"
+    );
+}
