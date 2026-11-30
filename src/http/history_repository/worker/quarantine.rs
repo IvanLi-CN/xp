@@ -69,30 +69,21 @@ pub(super) async fn acknowledge_with_quarantines(
         };
         let mut runtime = state.repository_replica.lock().await;
         let committed = repository_blocking(|| {
-            // Apply the quarantine in memory first: the acknowledgement below writes the control
-            // snapshot in the same transaction, so the stream turns terminal and the accepted
-            // segments leave the journal atomically. A separate quarantine write could succeed
-            // while the ACK failed, or fail while the ACK had already committed.
-            let mut committed = Vec::new();
-            for quarantine in quarantined_streams.iter() {
-                if runtime.apply_local_source_stream_quarantine_in_memory(quarantine) {
-                    committed.push(quarantine.stream.clone());
-                }
-            }
-            runtime
-                .acknowledge_local_source_segments_via_without_hydrating_with_metrics(
-                    acknowledged_segments,
-                    now,
-                    delivery_path,
-                    crate::state::history_storage::SourceDeliveryAttempt {
-                        now_unix_seconds: now,
-                        attempts: attempted_segments,
-                        successes: u64::try_from(acknowledged_segments.len()).unwrap_or(u64::MAX),
-                        outcome: delivery_outcome,
-                        target_repository_id: Some(selected_repository_id.to_owned()),
-                    },
-                )
-                .map(|()| committed)
+            // The quarantines ride the acknowledgement transaction, so a stream turns terminal in
+            // the same commit that drops the segments the collector accepted.
+            runtime.acknowledge_with_stream_quarantines(
+                acknowledged_segments,
+                quarantined_streams,
+                now,
+                delivery_path,
+                crate::state::history_storage::SourceDeliveryAttempt {
+                    now_unix_seconds: now,
+                    attempts: attempted_segments,
+                    successes: u64::try_from(acknowledged_segments.len()).unwrap_or(u64::MAX),
+                    outcome: delivery_outcome,
+                    target_repository_id: Some(selected_repository_id.to_owned()),
+                },
+            )
         })?;
         if !committed.is_empty() {
             // The acknowledgement transaction carried these entries; nothing left to persist.

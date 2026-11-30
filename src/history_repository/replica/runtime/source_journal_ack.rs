@@ -5,6 +5,41 @@ use crate::state::history_storage::SourceDeliveryAttempt;
 use super::*;
 
 impl RepositoryReplicaRuntime {
+    /// Acknowledge a delivered page together with the terminal stream conflicts that page carried.
+    ///
+    /// The quarantines are applied to the control snapshot inside the acknowledgement transaction,
+    /// so a stream becomes terminal in the same commit that drops the segments the collector
+    /// accepted. If the acknowledgement fails, the pre-existing local source state is restored:
+    /// the inner rollback snapshots state *after* these entries were applied, so it would otherwise
+    /// leave a terminal stream that no commit ever wrote.
+    pub(crate) fn acknowledge_with_stream_quarantines(
+        &mut self,
+        delivered_segments: &[RepositoryReplicaSegment],
+        quarantines: &[crate::history_sync::StreamQuarantine],
+        acknowledged_at_unix_seconds: u64,
+        delivery_path: &str,
+        attempt: SourceDeliveryAttempt,
+    ) -> Result<Vec<String>, RepositoryRuntimeError> {
+        let previous_local_source = self.snapshot.local_source.clone();
+        let applied = quarantines
+            .iter()
+            .filter(|quarantine| self.apply_local_source_stream_quarantine_in_memory(quarantine))
+            .map(|quarantine| quarantine.stream.clone())
+            .collect::<Vec<_>>();
+        if let Err(error) = self
+            .acknowledge_local_source_segments_via_without_hydrating_with_metrics(
+                delivered_segments,
+                acknowledged_at_unix_seconds,
+                delivery_path,
+                attempt,
+            )
+        {
+            self.snapshot.local_source = previous_local_source;
+            return Err(error);
+        }
+        Ok(applied)
+    }
+
     pub(crate) fn acknowledge_original_source_page(
         &mut self,
         page: &[RepositoryReplicaSegment],

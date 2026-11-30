@@ -29,6 +29,8 @@ impl RepositoryReplicaRuntime {
         if !newly_applied && !already_held {
             return Ok(false);
         }
+        // A terminal stream leaves the delivery page, so a long quarantine does not reach here on
+        // every cycle: only a round whose collector answered with a conflict does.
         if let Err(error) = self.persist_control_state() {
             self.snapshot.local_source = previous;
             return Err(error);
