@@ -4,17 +4,29 @@ const RUNTIME_EVENTS_STREAM_LEASE: Duration = Duration::from_secs(15 * 60);
 
 /// Admission and first-byte budget for ordinary peer reads.
 ///
-/// This used to be three seconds and also bounded body reception. A signed public fallback
-/// transfer of a one megabyte admin payload needs four to seven seconds, so the deadline expired
-/// mid-body and `response.json()` reported `error decoding response body` on healthy peers.
-pub(crate) const PEER_READ_FIRST_BYTE_BUDGET: Duration = Duration::from_secs(10);
+/// This bounds how long the caller waits for the first byte, not how long the body may take. It
+/// must exceed the per-route attempt budget that `mesh_attempt_budget` derives from it, otherwise
+/// every route is cut off before it can deliver a first byte on a slow public fallback.
+///
+/// Node egress bandwidth is not uniform: a retired or throttled peer can receive at roughly
+/// 60 KiB/s, and the twenty-four hour TCP connection history is about 2 MiB, so a healthy
+/// transfer legitimately needs half a minute. Ninety seconds covers three route attempts of
+/// thirty seconds each and still fails fast against a genuinely unreachable peer.
+pub(crate) const PEER_READ_FIRST_BYTE_BUDGET: Duration = Duration::from_secs(90);
 
 /// Response-body lease for ordinary peer reads, counted from the first byte.
 ///
-/// Far below the fifteen-minute runtime-events lease: a bounded admin payload must not pin the
-/// Mesh gate read guard for the length of a stream, yet sixty seconds still covers a one megabyte
-/// transfer over a slow public fallback with a wide margin.
-pub(crate) const PEER_READ_BODY_LEASE: Duration = Duration::from_secs(60);
+/// Far below the fifteen-minute runtime-events lease, yet long enough that a two megabyte admin
+/// payload arriving at sixty kilobytes per second finishes instead of being severed mid-body.
+/// The lease still bounds how long one response may pin the Mesh gate read guard.
+pub(crate) const PEER_READ_BODY_LEASE: Duration = Duration::from_secs(180);
+
+/// Admission budget for a peer event stream.
+///
+/// A stream sends its first event as soon as the peer accepts, so this stays short: an
+/// unreachable peer must surface a stream error quickly instead of holding the subscriber for the
+/// ninety seconds an ordinary bounded payload read is allowed.
+pub(crate) const PEER_STREAM_FIRST_BYTE_BUDGET: Duration = Duration::from_secs(10);
 
 pub(crate) async fn send_mesh_internal_stream_read(
     state: &AppState,

@@ -2,7 +2,9 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicU64;
 
+mod budget;
 mod validation;
+pub(super) use budget::mesh_attempt_budget;
 
 pub(super) fn endpoint_fingerprint(
     endpoint: &Endpoint,
@@ -19,11 +21,6 @@ pub(super) fn endpoint_fingerprint(
         endpoint_transport.unwrap_or(""),
         metadata_digest
     )
-}
-
-pub(super) fn mesh_attempt_budget(total: Duration) -> Duration {
-    let third = total / 3;
-    third.clamp(Duration::from_millis(500), Duration::from_secs(5))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -997,3 +994,7 @@ mod tests {
 #[cfg(test)]
 #[path = "circuit_race_tests.rs"]
 mod race_tests;
+
+#[cfg(test)]
+#[path = "circuit_budget_tests.rs"]
+mod budget_tests;

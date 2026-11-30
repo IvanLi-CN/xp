@@ -3579,7 +3579,7 @@ async fn forward_remote_node_runtime_events(
         &client,
         &node,
         "/api/admin/_internal/nodes/runtime/local/events".to_string(),
-        mesh::PEER_READ_FIRST_BYTE_BUDGET,
+        mesh::PEER_STREAM_FIRST_BYTE_BUDGET,
     )
     .await
     {
@@ -5875,7 +5875,7 @@ async fn forward_remote_endpoint_probe_run_events(
         &client,
         &node,
         format!("/api/admin/_internal/endpoint-probe/runs/{run_id}/events"),
-        mesh::PEER_READ_FIRST_BYTE_BUDGET,
+        mesh::PEER_STREAM_FIRST_BYTE_BUDGET,
     )
     .await
     {
