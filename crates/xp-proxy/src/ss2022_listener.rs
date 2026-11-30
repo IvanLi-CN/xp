@@ -439,7 +439,10 @@ async fn serve_tcp(stream: TcpStream, server: Arc<SsServer>, traffic: Arc<Traffi
             return;
         }
     };
-    let scope = traffic.for_ss2022(session.user_id(), &server.endpoint_id, peer);
+    let Some(scope) = traffic.for_ss2022(session.user_id(), &server.endpoint_id, peer) else {
+        server.note_failure("ss2022 membership denied");
+        return;
+    };
     let outbound = match connect_target(session.target()).await {
         Ok(outbound) => outbound,
         Err(error) => {
@@ -553,7 +556,7 @@ impl UdpRelay {
         };
         let client_session_id = request.client_session_id;
         let user_psk = server.user_psk(&request.user_id)?;
-        let scope = traffic.for_ss2022(&request.user_id, &server.endpoint_id, Some(peer));
+        let scope = traffic.for_ss2022(&request.user_id, &server.endpoint_id, Some(peer))?;
         let stale = self
             .sessions
             .get(&client_session_id)

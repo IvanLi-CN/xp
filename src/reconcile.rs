@@ -27,11 +27,13 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 use tracing::{debug, warn};
+mod effective;
 mod handle;
 mod mesh_gate;
 mod node;
 mod ownership;
 mod reverse;
+pub use effective::effective_memberships_for_store;
 const MIGRATION_MARKER_VLESS_USER_ENCRYPTION_NONE: &str = "migrations/vless_user_encryption_none";
 const MIGRATION_MARKER_VLESS_REALITY_TYPE_TCP: &str = "migrations/vless_reality_type_tcp";
 const MIGRATION_MARKER_REMOVE_GRANTS_HARD_CUT_V10: &str = "migrations/remove_grants_hard_cut_v10";
@@ -385,7 +387,6 @@ struct Snapshot {
     quota_banned_membership_keys: BTreeSet<String>,
     endpoint_users_applied: BTreeMap<String, BTreeSet<String>>,
     /// Users whose `credential_epoch` differs from the locally applied epoch.
-    ///
     /// Keyed by `user_id`, value is the target epoch.
     users_needing_credential_refresh: BTreeMap<String, u32>,
 }
@@ -396,6 +397,7 @@ struct ReconcileOutcome {
     endpoint_users_applied: BTreeMap<String, BTreeSet<String>>,
     reverse_restart_required: bool,
 }
+
 fn endpoint_kind_key(kind: &EndpointKind) -> &'static str {
     match kind {
         EndpointKind::VlessRealityVisionTcp => "vless_reality_vision_tcp",
@@ -644,7 +646,10 @@ async fn reconcile_once_with_runtime(
             &local_node_id,
             &snapshot.endpoints,
             &snapshot.users_by_id,
-            &snapshot.memberships,
+            &effective::effective_memberships(
+                &snapshot.memberships,
+                &snapshot.quota_banned_membership_keys,
+            ),
             cluster_ca_key_pem,
             Some(canary),
         )

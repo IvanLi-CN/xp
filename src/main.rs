@@ -759,6 +759,8 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
             .iter()
             .cloned()
             .collect();
+        let memberships =
+            xp::reconcile::effective_memberships_for_store(&store_guard, &memberships);
         (store_guard.list_endpoints(), users, memberships)
     };
     xp::native_proxy_supervisor::publish_reconciled_snapshot(

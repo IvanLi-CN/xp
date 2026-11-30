@@ -26,7 +26,8 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 
 - 不采集 membership 之外的系统网络流量、协议开销、mesh control-plane 或 canary 流量。
 - 不保存 hourly rollup、往期周期快照、外部 TSDB、导出或 endpoint/membership 级 UI。
-- 不修改 quota enforcement、IP usage 或 TCP connections 语义。
+- 不修改 quota 分配算法、IP usage 或 TCP connections 语义；quota 的采样与封禁合同见
+  [node-quota-enforcement](../node-quota-enforcement/SPEC.md)，两者共用同一个 **Traffic Source**。
 
 ## 范围（Scope）
 

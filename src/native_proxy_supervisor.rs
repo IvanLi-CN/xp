@@ -434,6 +434,29 @@ pub(crate) fn is_native_endpoint(endpoint: &crate::domain::Endpoint, selected: b
     }
 }
 
+/// Whether the native data plane can serve this endpoint at all.
+///
+/// Traffic sampling and Proxy Snapshot construction share this predicate so a
+/// membership is never counted from a plane that structurally cannot serve it.
+pub(crate) fn serves_native_endpoint(
+    endpoint: &crate::domain::Endpoint,
+    native_selected: bool,
+) -> bool {
+    use crate::{domain::EndpointKind, protocol::VlessRealityTransport};
+    if !is_native_endpoint(endpoint, native_selected) {
+        return false;
+    }
+    match endpoint.kind {
+        // VLESS is only native when its transport is the served XHTTP one.
+        EndpointKind::VlessRealityVisionTcp => serde_json::from_value::<
+            crate::protocol::VlessRealityVisionTcpEndpointMeta,
+        >(endpoint.meta.clone())
+        .is_ok_and(|meta| matches!(meta.transport, VlessRealityTransport::Xhttp)),
+        // SS2022 has no transport dimension: ownership is the whole capability.
+        EndpointKind::Ss2022_2022Blake3Aes128Gcm => true,
+    }
+}
+
 pub(crate) fn runtime_state_allows_proxy() -> bool {
     crate::ingress_runtime::allows_native_proxy()
 }

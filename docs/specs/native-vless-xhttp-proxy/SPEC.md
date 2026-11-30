@@ -7,6 +7,7 @@
 ## Related ADRs
 
 - [ADR 0031：Rust 原生 VLESS XHTTP 数据面](../../adr/0031-native-vless-xhttp-data-plane.md)
+- [ADR 0040：配额跟随 Ingress Runtime](../../adr/0040-quota-enforcement-follows-the-ingress-runtime.md)
 
 ## Context and Scope
 
@@ -115,6 +116,10 @@ metadata 缺少该字段仍保持 Xray；`transport: xhttp` 本身不启用 nati
   endpoint marker 不得阻止已授权的节点切换，也不得由普通 Web/API 更新静默改变节点 runtime。
 - **REQ-INGRESS-READY:** 对外 usable 的判定必须满足本文件的六项条件；任何一项未知或
   失败都报告 not-ready/failed，并保持端口唯一 owner。
+- **REQ-NO-ONLINE-IP:** `xp-proxy` 不提供 per-membership online IP list/count。native runtime
+  的 Inbound IP Usage 只能表现为 `unsupported` / `unavailable`，XP 不得把“无数据”合成为
+  零 IP 分钟。新增该能力必须走 `REQ-FUTURE-CAPABILITY`，使用独立 capability、协议字段与
+  fixture。
 
 ### TCP 地址族与 wildcard
 
@@ -137,6 +142,11 @@ metadata 缺少该字段仍保持 Xray；`transport: xhttp` 本身不启用 nati
 - **REQ-SNAPSHOT:** XP 发送完整、原子的、带 schema version 的 Proxy Snapshot。prepare、
   activate、drain、stop 和 rollback 都必须以 snapshot/generation 作为边界；`xp-proxy`
   不得接受只包含局部 listener 或用户增量的生产请求。
+- **REQ-EFFECTIVE-MEMBERSHIP:** Proxy Snapshot 的 `memberships` 是节点当刻的 **Effective
+  Membership** 全集。XP 对 **Quota Ban** 的唯一表达是从 `memberships` 与 `users` 中省略该
+  成员；`xp-proxy` 不读取 quota 状态，也不从缺失推断原因。首次激活、常规 reconcile、
+  封禁/解封和 credential epoch 变化必须使用同一过滤。用户在其他 endpoint 仍有有效
+  membership 时其 UUID 保留，授权按 `(user_id, endpoint_id)` 判定。
 - **REQ-EMPTY-SNAPSHOT:** 没有 native endpoint 时允许 XP 发送零 listener 的完整 snapshot，
   用于释放旧 listener 并声明 native idle；零 listener 不得被报告为 active ingress。
 - **REQ-GENERATION:** generation 必须是 XP 管理的、按节点单调递增且持久化的 sequence，
@@ -154,6 +164,9 @@ metadata 缺少该字段仍保持 Xray；`transport: xhttp` 本身不启用 nati
 - **REQ-CONTROL:** control protocol 必须版本化，并在每个 request/response 中绑定
   `protocol_version`、`request_id`、snapshot/generation 和结构化 error。协议版本、snapshot
   schema version 和 generation 是不同概念，不能互相替代。
+- **REQ-MEMBERSHIP-ADMISSION:** UUID 有效是准入的必要条件，不是充分条件。active snapshot
+  声明 membership 时，连接还必须匹配 `(user_id, endpoint_id)`。没有 membership 身份的旧
+  snapshot 保持 uuid-only 准入，并将流量记为未归属。该语义不改变 `CONTROL_PROTOCOL_VERSION`。
 - **REQ-IDEMPOTENCY:** 对相同 request identity 和 snapshot digest 的重试必须可判定为同一
   次操作；超时后 XP 必须先通过 status 查询结果，再决定重试或回滚。未知结果不能直接当作
   failed 并发布另一份 snapshot。
@@ -252,6 +265,8 @@ rollback 使用同一谓词。回落未就绪不得单独使这些操作失败�
   并通过 control socket 的 `TrafficStats` operation 返回。计数只在授权成功后归属；fallback、
   未授权、canary 与 self-test 流量只进进程总量，不进任何 membership。计数器键集合跟随 active
   generation：激活时创建新 member、丢弃消失的 member，存活的 member 保留累计值。
+  该计数器是 native 的唯一用量来源，traffic analytics 与 quota 共同消费；`xp-proxy` 不为
+  quota 维护第二条计量路径。
   `Status` 响应以 `traffic_stats_v1` 声明该能力，且仅在 active snapshot 携带完整 membership
   身份（每个 user 有 `user_id`、每个 listener 有 `endpoint_id`）时为 `true`；旧 XP 发布的
   snapshot 缺字段时该能力必须为 `false`，不得静默返回空计数冒充"零流量"。
@@ -332,6 +347,10 @@ Rust outbound -> Mihomo-compatible server
 - **VER-CONTROL** covers: REQ-CONTROL, REQ-IDEMPOTENCY, REQ-LIFECYCLE, REQ-STATUS. framing、版本错误、unknown outcome、结构化错误和 status 一致性。
 - **VER-MEMBERSHIP-TRAFFIC** covers: REQ-MEMBERSHIP-TRAFFIC. 分桶隔离、授权前后归属、
   fallback 不入表、generation 激活时的创建/保留/裁剪、旧 snapshot 缺身份时能力位为 `false`。
+  同一计数器同时服务 analytics 与 quota，不出现第二条 native 计量路径。
+- **VER-MEMBERSHIP-ADMISSION** covers: REQ-EFFECTIVE-MEMBERSHIP, REQ-MEMBERSHIP-ADMISSION,
+  REQ-NO-ONLINE-IP. 封禁成员从 snapshot 消失、同一 user 的其他成员不受影响、首次发布已应用
+  quota 过滤、旧 snapshot 的 uuid-only 回退，以及缺失 online IP 能力时不报零。
 - **VER-OWNER** covers: REQ-LISTENER, REQ-SINGLE-OWNER, REQ-SWITCH-TO-NATIVE, REQ-SWITCH-TO-XRAY. 相同端口绝不双绑；两方向 handoff 的端口释放和失败收敛。
 - **VER-ROLLBACK** covers: REQ-ROLLBACK-ORDER, REQ-NO-AUTO-FAILBACK. bind 失败、self-test 失败、进程崩溃、旧版本恢复失败时均无隐式跨 owner 切换。
 - **VER-PROTOCOL** covers: REQ-VLESS, REQ-REALITY, REQ-XHTTP, REQ-XMUX. Rust 与 Xray/Mihomo 双向 payload、stream-one、复用和重连。

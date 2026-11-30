@@ -6,7 +6,11 @@
 //! node's Ingress Runtime and never inferred from which endpoint happens to answer:
 //! mixing two counter chains into one series would silently fabricate traffic.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::PathBuf,
+};
 
 use tracing::warn;
 
@@ -23,6 +27,17 @@ use crate::{
 pub enum TrafficSource {
     Xray,
     XpProxy,
+}
+
+/// One node's resolved Traffic Source.
+///
+/// Resolution happens once per sample so one tick never mixes two counter chains,
+/// and tests can inject a source without mutating process environment variables.
+#[derive(Debug, Clone)]
+pub struct TrafficSourceSelection {
+    pub source: TrafficSource,
+    pub xray_api_addr: SocketAddr,
+    pub control_socket: PathBuf,
 }
 
 impl TrafficSource {
@@ -148,11 +163,8 @@ pub fn local_memberships(store: &JsonSnapshotStore, local_node_id: &str) -> Vec<
     memberships
 }
 
-/// Reads one Traffic Sample for `memberships` from the selected ingress runtime.
-pub async fn collect(
-    config: &Config,
-    memberships: &[LocalMembership],
-) -> Result<TrafficSample, TrafficSampling> {
+/// Resolves the node's current Traffic Source.
+pub fn resolve(config: &Config) -> Result<TrafficSourceSelection, TrafficSampling> {
     let source = match ingress_runtime::selected() {
         Ok(source) => source,
         Err(error) => {
@@ -164,20 +176,44 @@ pub async fn collect(
             ));
         }
     };
-    match source {
-        IngressRuntime::Xray => collect_xray(config, memberships).await,
-        IngressRuntime::XpProxy => collect_xp_proxy(memberships).await,
+    Ok(TrafficSourceSelection {
+        source: match source {
+            IngressRuntime::Xray => TrafficSource::Xray,
+            IngressRuntime::XpProxy => TrafficSource::XpProxy,
+        },
+        xray_api_addr: config.xray_api_addr,
+        control_socket: ingress_runtime::control_socket_path(),
+    })
+}
+
+/// Reads one Traffic Sample for `memberships` from the selected ingress runtime.
+pub async fn collect(
+    config: &Config,
+    memberships: &[LocalMembership],
+) -> Result<TrafficSample, TrafficSampling> {
+    let selection = resolve(config)?;
+    collect_with(&selection, memberships).await
+}
+
+/// Reads one Traffic Sample from an already resolved source.
+pub async fn collect_with(
+    selection: &TrafficSourceSelection,
+    memberships: &[LocalMembership],
+) -> Result<TrafficSample, TrafficSampling> {
+    match selection.source {
+        TrafficSource::Xray => collect_xray(selection.xray_api_addr, memberships).await,
+        TrafficSource::XpProxy => collect_xp_proxy(&selection.control_socket, memberships).await,
     }
 }
 
 async fn collect_xray(
-    config: &Config,
+    xray_api_addr: SocketAddr,
     memberships: &[LocalMembership],
 ) -> Result<TrafficSample, TrafficSampling> {
     if memberships.is_empty() {
         return Ok(empty_sample(TrafficSource::Xray));
     }
-    let mut client = match xray::connect(config.xray_api_addr).await {
+    let mut client = match xray::connect(xray_api_addr).await {
         Ok(client) => client,
         Err(error) => {
             warn!(%error, "traffic sample skipped: xray connect failed");
@@ -227,13 +263,13 @@ async fn collect_xray(
 }
 
 async fn collect_xp_proxy(
+    socket: &std::path::Path,
     memberships: &[LocalMembership],
 ) -> Result<TrafficSample, TrafficSampling> {
     if memberships.is_empty() {
         return Ok(empty_sample(TrafficSource::XpProxy));
     }
-    let socket = ingress_runtime::control_socket_path();
-    let stats = match crate::native_proxy_supervisor::read_membership_stats(&socket).await {
+    let stats = match crate::native_proxy_supervisor::read_membership_stats(socket).await {
         Ok(stats) => stats,
         Err(error) => return Err(error),
     };

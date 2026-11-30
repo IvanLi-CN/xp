@@ -31,6 +31,15 @@
   `xp-ops runtime switch --to <target> --yes`. Deploy, runtime switch, and upgrade must keep
   init-system boot enablement exclusive to the selected runtime, and a failed activation must
   never silently fall back to the other runtime. Containers stay Xray-only.
+- Quota usage is sampled only from the selected Ingress Runtime's Traffic Source. A missing
+  counter is never applied as a zero delta; cycle rollover and auto-unban continue while the
+  source is unreadable; a membership's previous-cycle usage is zeroed at the boundary so it is
+  never charged to the new cycle. Quota bans stay node-local: Xray applies them per inbound,
+  while the native data plane expresses them by omitting the membership from the Proxy
+  Snapshot, and `xp-proxy` authorizes only named `(user_id, endpoint_id)` memberships (legacy
+  snapshots without `memberships` keep uuid-only admission). Online IP usage is Xray-only; an
+  unreadable or native source freezes the minute watermark and reports unavailable instead of
+  recording zero-IP minutes. See `docs/specs/node-quota-enforcement/SPEC.md`.
 - Host-managed upgrades must not be treated as a compatibility afterthought for container-only features. If a managed-default VLESS / Mihomo relay / canary behavior is shipped, the expected host-managed upgrade path must be explicit and tested.
 - Host-managed `xp-proxy` nodes serve managed-default and custom SS2022 endpoints
   (`2022-blake3-aes-128-gcm`, TCP and UDP) from the native data plane. Containers remain Xray-only

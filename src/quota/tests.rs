@@ -38,6 +38,8 @@ struct RecordingState {
     stats: BTreeMap<String, i64>,
     stats_calls: Vec<String>,
     online_stats_behavior: OnlineStatsBehavior,
+    /// Prefix of stat names that fail even when present in `stats`.
+    failing_stat_prefix: Option<String>,
 }
 
 #[derive(Debug)]
@@ -208,6 +210,11 @@ impl StatsService for RecordingStats {
         let req = request.into_inner();
         let mut state = self.state.lock().await;
         state.stats_calls.push(req.name.clone());
+        if let Some(prefix) = state.failing_stat_prefix.as_deref()
+            && req.name.starts_with(prefix)
+        {
+            return Err(tonic::Status::internal("injected stats error"));
+        }
         let value = state
             .stats
             .get(&req.name)
@@ -3786,10 +3793,8 @@ async fn missing_online_ip_list_with_nonzero_online_count_marks_ip_usage_unavail
         .unwrap();
 
     let store_guard = store.lock().await;
-    assert_eq!(
-        store_guard.latest_inbound_ip_usage_minute(),
-        Some(floor_minute(now))
-    );
+    // An unavailable minute is not a sampled minute: the watermark stays put.
+    assert_eq!(store_guard.latest_inbound_ip_usage_minute(), None);
     assert!(store_guard.inbound_ip_usage().online_stats_unavailable);
     assert!(
         !store_guard
@@ -3885,3 +3890,6 @@ async fn invalid_stats_values_do_not_corrupt_usage() {
 
     let _ = shutdown.send(());
 }
+
+mod native;
+mod xray_partial;

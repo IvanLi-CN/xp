@@ -7,6 +7,9 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Duration, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 
+mod warnings;
+pub use warnings::{InboundIpUsageWarning, build_warnings};
+
 pub const INBOUND_IP_USAGE_SCHEMA_VERSION: u32 = 1;
 pub const MINUTES_WINDOW: usize = 7 * 24 * 60;
 const BITMAP_BYTES: usize = MINUTES_WINDOW.div_ceil(8);
@@ -127,12 +130,6 @@ pub struct InboundIpMinuteSample {
     pub endpoint_id: String,
     pub endpoint_tag: String,
     pub ips: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InboundIpUsageWarning {
-    pub code: String,
-    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -439,6 +436,11 @@ impl PersistedInboundIpUsage {
             changed = true;
         }
 
+        // Unreadable minutes are not sampled minutes; the next success shifts the gap.
+        if online_stats_unavailable {
+            return changed;
+        }
+
         changed |= self.advance_to_minute(minute);
 
         let mut known_geo_by_ip = if allow_geo_reuse {
@@ -680,17 +682,6 @@ pub fn build_window_view(
         timeline,
         ips,
     }
-}
-
-pub fn build_warnings(online_stats_unavailable: bool) -> Vec<InboundIpUsageWarning> {
-    let mut warnings = Vec::new();
-    if online_stats_unavailable {
-        warnings.push(InboundIpUsageWarning {
-            code: "online_stats_unavailable".to_string(),
-            message: "Xray online IP stats are unavailable; enable statsUserOnline to collect inbound IP usage.".to_string(),
-        });
-    }
-    warnings
 }
 
 pub fn floor_minute(now: DateTime<Utc>) -> DateTime<Utc> {

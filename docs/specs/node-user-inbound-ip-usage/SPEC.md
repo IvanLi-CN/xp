@@ -60,6 +60,8 @@ None
 - IP 列表必须返回 `ip`、`minutes`、`endpoint_tags`、`region`、`operator`、`last_seen_at`，并按 `minutes desc` 排序。
 - 首次见到新公网 IP 时必须尝试调用 `country.is` Hosted API 补全地区与运营商，并将结果持久化缓存到 `inbound_ip_usage.json`；调用失败时不阻断采集/API。
 - 当 Xray online stats 不可用时，collector/API 必须返回 warning，不得把它误判为“当前没有在线 IP”。
+- 不可用时不得推进 `latest_minute`：恢复后的第一次成功采样按真实分钟差跨过缺口，缺口不得写成零分钟。
+- native runtime 没有 online IP 能力：`online_stats_unavailable=true`，窗口停在上次成功采样的分钟。
 - membership / user / endpoint 删除，以及 snapshot install 后，必须清理对应 stale IP 历史。
 
 ### SHOULD
