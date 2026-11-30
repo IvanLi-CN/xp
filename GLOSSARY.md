@@ -340,6 +340,22 @@ A complete, versioned description of the listener, user, protocol, fallback and 
 that XP authoritatively publishes to the local data plane.
 _Avoid_: Partial config patch, local proxy cache
 
+**Managed TLS Fallback**:
+The loopback HTTPS path a managed-default XHTTP endpoint uses to terminate unauthenticated TLS
+and serve `/generate_204`, signed control-plane Mesh ingress, and camouflage routing.
+_Avoid_: REALITY dest, canary upstream, proxy fallback
+
+**VLESS HTTPS Canary**:
+The XP-owned loopback TLS server that implements the Managed TLS Fallback and owns its
+certificate for the node's access host.
+_Avoid_: Managed endpoint, upstream server
+
+**Activation Readiness**:
+The condition a runtime establishes through its own activation: an active Proxy Snapshot
+generation with its listeners bound. It excludes capabilities derived from external inputs,
+such as a Managed TLS Fallback certificate.
+_Avoid_: Service ready, fallback ready, healthy node
+
 **Membership**:
 The association that grants one user access through one endpoint on one node. Credentials, quota
 accounting and **Traffic Sample** attribution all share this unit.

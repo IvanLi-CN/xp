@@ -307,6 +307,7 @@ async fn a_proxy_without_the_capability_is_unsupported_not_zero() {
                 traffic_stats_v1: false,
                 membership_stats: Vec::new(),
                 managed_tls_fallback_ready: None,
+                managed_tls_fallback_reason: None,
             };
             stream
                 .write_all(&encode_frame(&response).unwrap())

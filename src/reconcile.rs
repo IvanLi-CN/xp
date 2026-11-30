@@ -95,7 +95,7 @@ pub struct ReconcileHandle {
     mesh_state_applied: Arc<AtomicBool>,
     mesh_gate_authoritative: Arc<AtomicBool>,
     snapshot_installing: Arc<AtomicBool>,
-    managed_canary_bind: Arc<std::sync::OnceLock<Option<std::net::SocketAddr>>>,
+    managed_canary: Arc<std::sync::OnceLock<crate::native_proxy_supervisor::ManagedTlsFallback>>,
     mesh_gate_lock: Arc<RwLock<()>>,
     mesh_epoch_barrier: Arc<RwLock<()>>,
 }
@@ -108,8 +108,11 @@ impl Drop for SnapshotInstallAdmission {
     }
 }
 impl ReconcileHandle {
-    pub fn initialize_managed_canary(&self, bind: Option<std::net::SocketAddr>) {
-        let _ = self.managed_canary_bind.set(bind);
+    pub fn initialize_managed_canary(
+        &self,
+        canary: crate::native_proxy_supervisor::ManagedTlsFallback,
+    ) {
+        let _ = self.managed_canary.set(canary);
     }
 
     pub fn request(&self, req: ReconcileRequest) {
@@ -272,7 +275,7 @@ fn spawn_reconciler_with_options<R: RngCore + Send + 'static>(
         mesh_state_applied: Arc::new(AtomicBool::new(false)),
         mesh_gate_authoritative: Arc::new(AtomicBool::new(false)),
         snapshot_installing: Arc::new(AtomicBool::new(false)),
-        managed_canary_bind: Arc::default(),
+        managed_canary: Arc::default(),
         mesh_gate_lock: Arc::new(RwLock::new(())),
         mesh_epoch_barrier: Arc::new(RwLock::new(())),
     };
@@ -630,14 +633,14 @@ async fn reconcile_once_with_runtime(
         && crate::reverse_mesh::NATIVE_REVERSE_ENABLED;
     // Native ingress is independent of the legacy Xray data plane. Publish first so a stopped
     // Xray cannot prevent xp-proxy from receiving the desired snapshot during a runtime handoff.
-    if let Some(canary_bind) = restart_handle.managed_canary_bind.get() {
+    if let Some(canary) = restart_handle.managed_canary.get() {
         crate::native_proxy_supervisor::publish_reconciled_snapshot(
             &local_node_id,
             &snapshot.endpoints,
             &snapshot.users_by_id,
             &snapshot.memberships,
             cluster_ca_key_pem,
-            *canary_bind,
+            Some(canary),
         )
         .await;
     }

@@ -593,7 +593,7 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
             config.vless_canary_bind,
             &managed_default_state,
         )?;
-    let vless_https_canary_task = if matches!(
+    let (managed_canary, vless_https_canary_task) = if matches!(
         managed_default_intent.vless,
         xp::managed_default_endpoints::ManagedDefaultEndpointIntent::Manage { .. }
             | xp::managed_default_endpoints::ManagedDefaultEndpointIntent::Preserve { .. }
@@ -632,16 +632,16 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
             managed_default_intent.vless =
                 xp::managed_default_endpoints::ManagedDefaultEndpointIntent::Skip;
         }
-        match canary_result {
-            Ok(Some(handle)) => Some(handle),
-            Ok(None) | Err(_) => None,
-        }
+        xp::native_proxy_supervisor::managed_tls_fallback(canary_result, config.vless_canary_bind)
     } else {
         xp::vless_https_canary::persist_disabled_status(
             &config.data_dir,
             config.vless_canary_bind,
         )?;
-        None
+        (
+            xp::native_proxy_supervisor::disabled_managed_tls_fallback(),
+            None,
+        )
     };
 
     let raft_facade: Arc<dyn xp::raft::app::RaftFacade> =
@@ -699,11 +699,8 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
             store.clone(),
             raft_facade.clone(),
         )?;
-    let managed_canary_bind = vless_https_canary_task
-        .is_some()
-        .then_some(config.vless_canary_bind);
     let _vless_https_canary_task = vless_https_canary_task;
-    reconcile.initialize_managed_canary(managed_canary_bind);
+    reconcile.initialize_managed_canary(managed_canary.clone());
     let membership_guard_cleanup = xp::raft_membership_guard::MembershipRemovalCleanup {
         local_raft_node_id: raft_id,
         local_node_id: cluster.node_id.clone(),
@@ -770,7 +767,7 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
         &startup_native_snapshot.1,
         &startup_native_snapshot.2,
         &startup_ca_key,
-        managed_canary_bind,
+        Some(&managed_canary),
     )
     .await;
     // Ensure the first reconcile runs after Raft/store startup. This is required for native

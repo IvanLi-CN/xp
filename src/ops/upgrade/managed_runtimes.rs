@@ -4,10 +4,10 @@ use super::*;
 use crate::ops::init::{backfill_low_memory_runtime_defaults, write_static_xray_config};
 use crate::ops::runtime::{RuntimeTarget, expects_native_snapshot, upgrade_runtime_target};
 use crate::ops::runtime_activation::{
-    reload_systemd_units, restart_cloudflared_service, service_commands_are_disabled,
-    start_xp_proxy_service, start_xp_service, stop_xp_proxy_service, stop_xp_service,
-    stop_xray_service_named, wait_for_restored_xp_proxy_snapshot, wait_for_xp_proxy_snapshot,
-    xp_proxy_service_installed,
+    probe_xp_proxy_status, reload_systemd_units, restart_cloudflared_service,
+    service_commands_are_disabled, start_xp_proxy_service, start_xp_service, stop_xp_proxy_service,
+    stop_xp_service, stop_xray_service_named, wait_for_xp_proxy_snapshot,
+    warn_if_managed_tls_fallback_degraded, xp_proxy_service_installed,
 };
 use crate::ops::runtime_boot::reconcile_runtime_boot;
 use crate::ops::upgrade_artifacts::managed_cloudflared_dest;
@@ -77,6 +77,11 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             error.message
         ))
     })?;
+    // Warn about the currently running proxy before replacing its binary; the
+    // post-activation probe below reports the state of the new generation.
+    if target == RuntimeTarget::XpProxy {
+        warn_if_managed_tls_fallback_degraded(paths);
+    }
     let backups = match upgrade_managed_runtime_binaries(paths, release, checksums, platform).await
     {
         Ok(backups) => backups,
@@ -197,7 +202,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
     } else if !start_xp_service(paths) {
         Some("service_error: start xp after managed runtime activation failed")
     } else if target == RuntimeTarget::XpProxy && !wait_for_xp_proxy_snapshot(paths) {
-        Some("service_error: xp-proxy snapshot or managed HTTPS fallback not ready")
+        Some("service_error: xp-proxy active snapshot not ready")
     } else {
         None
     };
@@ -221,6 +226,10 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
         )
         .expect_err("runtime failure helper must return an error"));
     }
+    // Re-probe after activation: an older proxy did not report the reason.
+    if target == RuntimeTarget::XpProxy {
+        warn_if_managed_tls_fallback_degraded(paths);
+    }
     Ok(backups)
 }
 
@@ -237,6 +246,20 @@ fn confirm_xp_stopped_for_rollback(
         "stop xp before runtime rollback failed; xp-proxy stop could not be confirmed"
     };
     Err(unrestored_transaction_backup_error(detail))
+}
+
+fn rollback_snapshot_error(paths: &Paths) -> ExitError {
+    let detail = match probe_xp_proxy_status(paths) {
+        Some(response) => format!(
+            " (state={:?}, generation={}, managed_tls_fallback_ready={:?})",
+            response.state, response.generation, response.managed_tls_fallback_ready
+        ),
+        None => " (control socket unavailable)".to_string(),
+    };
+    ExitError::new(
+        8,
+        format!("rollback_failed: restored xp-proxy snapshot did not become active{detail}"),
+    )
 }
 
 fn finish_runtime_failure(
@@ -260,15 +283,10 @@ fn finish_runtime_failure(
     } else {
         Err(error)
     };
-    if restart_xp && expects_native_snapshot(paths) && !wait_for_restored_xp_proxy_snapshot(paths) {
-        let _ = stop_xp_service(paths);
-        let _ = stop_xp_proxy_service(paths);
+    if restart_xp && expects_native_snapshot(paths) && !wait_for_xp_proxy_snapshot(paths) {
         return Err(retain_original_error(
             outcome.expect_err("runtime failure helper must return an error"),
-            Err(ExitError::new(
-                8,
-                "rollback_failed: restored xp-proxy snapshot did not become active",
-            )),
+            Err(rollback_snapshot_error(paths)),
         ));
     }
     outcome
@@ -728,16 +746,18 @@ pub(super) async fn rollback_complete_phase_binaries(
             "rollback_failed: start xp after restored runtime activation failed",
         ));
     }
-    if target == RuntimeTarget::XpProxy && !wait_for_restored_xp_proxy_snapshot(paths) {
-        let _ = stop_xp_service(paths);
-        let _ = stop_xp_proxy_service(paths);
-        return Err(ExitError::new(
-            8,
-            "rollback_failed: restored xp-proxy snapshot did not become active",
-        ));
+    if target == RuntimeTarget::XpProxy {
+        if !wait_for_xp_proxy_snapshot(paths) {
+            return Err(rollback_snapshot_error(paths));
+        }
+        warn_if_managed_tls_fallback_degraded(paths);
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "managed_runtimes_tests.rs"]
+mod extra_tests;
 
 #[cfg(test)]
 mod tests {

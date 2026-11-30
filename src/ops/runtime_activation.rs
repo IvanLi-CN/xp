@@ -81,23 +81,21 @@ pub fn start_xp_proxy_service(paths: &Paths) -> bool {
 }
 
 pub(super) fn wait_for_xp_proxy_snapshot(paths: &Paths) -> bool {
-    service_commands_are_disabled(paths) || wait_for_proxy_status(paths, active_snapshot_ready)
+    service_commands_are_disabled(paths) || wait_for_proxy_status(paths, snapshot_is_active)
 }
 
-pub(super) fn wait_for_restored_xp_proxy_snapshot(paths: &Paths) -> bool {
-    // A previous release may not report managed fallback readiness.
-    service_commands_are_disabled(paths)
-        || wait_for_proxy_status(paths, |response| {
-            snapshot_is_active(response) && response.managed_tls_fallback_ready != Some(false)
-        })
+pub(super) fn probe_xp_proxy_status(paths: &Paths) -> Option<ControlResponse> {
+    proxy_status(&paths.map_abs(Path::new("/run/xp-proxy/xp-proxy.sock")))
+}
+
+pub(super) fn warn_if_managed_tls_fallback_degraded(paths: &Paths) {
+    if let Some(response) = probe_xp_proxy_status(paths) {
+        warn_on_degraded_managed_tls_fallback(&response);
+    }
 }
 
 fn snapshot_is_active(response: &ControlResponse) -> bool {
     response.state == GenerationState::Active && response.generation > 0
-}
-
-fn active_snapshot_ready(response: &ControlResponse) -> bool {
-    snapshot_is_active(response) && response.managed_tls_fallback_ready == Some(true)
 }
 
 fn wait_for_proxy_status(paths: &Paths, ready: impl Fn(&ControlResponse) -> bool) -> bool {
@@ -140,6 +138,20 @@ fn proxy_status(socket: &Path) -> Option<ControlResponse> {
         .then_some(response))
     }
     probe(socket).ok().flatten()
+}
+
+fn warn_on_degraded_managed_tls_fallback(response: &ControlResponse) {
+    if response.managed_tls_fallback_ready != Some(false) {
+        return;
+    }
+    let reason = response
+        .managed_tls_fallback_reason
+        .as_deref()
+        .unwrap_or("reason unavailable");
+    eprintln!(
+        "managed_tls_fallback_degraded: {reason}; provide XP_VLESS_CANARY_CLOUDFLARE_TOKEN_FILE \
+         or restore a valid cached certificate"
+    );
 }
 
 pub fn stop_xp_proxy_service(paths: &Paths) -> bool {
@@ -342,7 +354,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activation_requires_fallback_readiness_from_the_active_generation() {
+    fn activation_ignores_fallback_capability() {
         let mut response = ControlResponse {
             protocol_version: CONTROL_PROTOCOL_VERSION,
             request_id: "test".into(),
@@ -354,14 +366,18 @@ mod tests {
             traffic_stats_v1: false,
             membership_stats: Vec::new(),
             managed_tls_fallback_ready: Some(false),
+            managed_tls_fallback_reason: Some("canary unavailable".into()),
         };
-        assert!(!active_snapshot_ready(&response));
+        assert!(snapshot_is_active(&response));
         response.managed_tls_fallback_ready = None;
-        assert!(!active_snapshot_ready(&response));
+        assert!(snapshot_is_active(&response));
         response.managed_tls_fallback_ready = Some(true);
-        assert!(active_snapshot_ready(&response));
+        assert!(snapshot_is_active(&response));
         response.state = GenerationState::Ready;
-        assert!(!active_snapshot_ready(&response));
+        assert!(!snapshot_is_active(&response));
+        response.state = GenerationState::Active;
+        response.generation = 0;
+        assert!(!snapshot_is_active(&response));
     }
 
     #[test]

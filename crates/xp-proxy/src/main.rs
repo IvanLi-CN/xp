@@ -686,6 +686,10 @@ async fn handle_control(
         let membership_identity_ready = manager
             .active_snapshot()
             .is_some_and(|snapshot| snapshot.has_membership_identity());
+        // Read under the transition lock so both fields describe one generation.
+        let managed_tls_fallback = is_status
+            .then(|| manager.active_managed_tls_fallback())
+            .flatten();
         let response = ControlResponse {
             protocol_version: request.protocol_version,
             request_id: request.request_id,
@@ -700,11 +704,8 @@ async fn handle_control(
             } else {
                 Vec::new()
             },
-            managed_tls_fallback_ready: if is_status {
-                manager.active_managed_tls_fallback_ready()
-            } else {
-                None
-            },
+            managed_tls_fallback_ready: managed_tls_fallback.as_ref().map(|(ready, _)| *ready),
+            managed_tls_fallback_reason: managed_tls_fallback.and_then(|(_, reason)| reason),
         };
         // The response snapshot is serialized with the operation, but a slow
         // reader must not hold the shared state-transition lock during I/O.

@@ -368,7 +368,7 @@ pub async fn cmd_deploy(paths: Paths, mut args: DeployArgs) -> Result<(), ExitEr
                 }
             );
             if plan.runtime_selection.target == crate::ops::runtime::RuntimeTarget::XpProxy {
-                eprintln!("  - wait for the xp-proxy snapshot / managed HTTPS fallback readiness");
+                eprintln!("  - wait for the xp-proxy active snapshot");
             }
             if plan.join_token_present || cluster_metadata_exists(&paths) {
                 eprintln!("  - verify public api_base_url/health returns HTTP 200 after join");
