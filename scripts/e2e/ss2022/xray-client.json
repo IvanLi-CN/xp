@@ -1,0 +1,29 @@
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": ${XP_E2E_XRAY_CLIENT_SOCKS},
+      "protocol": "socks",
+      "settings": { "auth": "noauth", "udp": true }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "ss2022-out",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": ${XP_E2E_SS_PORT},
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "${XP_E2E_SS_PASSWORD}"
+          }
+        ]
+      }
+    },
+    { "tag": "block", "protocol": "blackhole", "settings": {} }
+  ]
+}

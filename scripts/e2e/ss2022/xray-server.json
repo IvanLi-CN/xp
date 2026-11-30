@@ -1,0 +1,21 @@
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "ss2022-server",
+      "listen": "127.0.0.1",
+      "port": ${XP_E2E_XRAY_SS_SERVER_PORT},
+      "protocol": "shadowsocks",
+      "settings": {
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "${XP_E2E_SS_SERVER_PSK}",
+        "network": "tcp,udp",
+        "clients": [
+          { "password": "${XP_E2E_SS_USER1_PSK}" },
+          { "password": "${XP_E2E_SS_USER2_PSK}" }
+        ]
+      }
+    }
+  ],
+  "outbounds": [{ "tag": "direct", "protocol": "freedom", "settings": {} }]
+}

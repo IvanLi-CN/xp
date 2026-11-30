@@ -1,0 +1,23 @@
+name: xray-ss2022-e2e
+
+services:
+  xray-server:
+    image: ghcr.io/xtls/xray-core:${XRAY_DOCKER_TAG:-26.3.27}
+    command: ["run", "-c", "/etc/xray/config.json"]
+    network_mode: host
+    volumes:
+      - "${XP_E2E_XRAY_SERVER_CONFIG}:/etc/xray/config.json:ro"
+
+  xray-client:
+    image: ghcr.io/xtls/xray-core:${XRAY_DOCKER_TAG:-26.3.27}
+    command: ["run", "-c", "/etc/xray/config.json"]
+    network_mode: host
+    volumes:
+      - "${XP_E2E_XRAY_CLIENT_CONFIG}:/etc/xray/config.json:ro"
+
+  xray-client-bad:
+    image: ghcr.io/xtls/xray-core:${XRAY_DOCKER_TAG:-26.3.27}
+    command: ["run", "-c", "/etc/xray/config.json"]
+    network_mode: host
+    volumes:
+      - "${XP_E2E_XRAY_CLIENT_BAD_CONFIG}:/etc/xray/config.json:ro"

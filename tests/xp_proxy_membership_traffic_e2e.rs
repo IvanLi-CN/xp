@@ -556,6 +556,7 @@ async fn a_proxy_without_the_capability_is_unsupported_not_zero() {
                 reality_tls_fallback_v1: false,
                 traffic_stats_v1: false,
                 membership_stats: Vec::new(),
+                self_test_skipped: Vec::new(),
                 managed_tls_fallback_ready: None,
                 managed_tls_fallback_reason: None,
             };
