@@ -786,7 +786,11 @@ impl RepositoryReplicaRuntime {
             .filter(|(id, key)| {
                 (local.node_id.is_empty() || local.node_id == source_node_id)
                     && key.source_node_id() == source_node_id
-                    && key.source_epoch() <= local.epoch
+                    // A tombstone stream reset advances that stream's own epoch without moving the
+                    // node epoch, so compare against the stream epoch the markers were signed at.
+                    // Using the node epoch would skip every mapping created after the reset and let
+                    // the bounded control snapshot grow until persistence is refused.
+                    && key.source_epoch() <= local.stream_epoch("tombstone")
                     && key.stream() == "tombstone"
                     && marker_mapping_generation(id, key)
                         .is_some_and(|version| version <= snapshot_version)

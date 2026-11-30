@@ -6,7 +6,7 @@ use crate::state::history_repository::{
 };
 use ed25519_dalek::SigningKey;
 
-fn identity() -> RepositoryNodeIdentity {
+pub(super) fn identity() -> RepositoryNodeIdentity {
     let signing_key = SigningKey::from_bytes(&[11; 32]);
     RepositoryNodeIdentity::new(
         RepositoryNodeId::try_from("node-a".to_owned()).expect("node id"),
@@ -16,11 +16,11 @@ fn identity() -> RepositoryNodeIdentity {
     .expect("identity")
 }
 
-fn load(path: &std::path::Path) -> RepositoryReplicaRuntime {
+pub(super) fn load(path: &std::path::Path) -> RepositoryReplicaRuntime {
     RepositoryReplicaRuntime::load(HistoryStorage::open(path)).expect("runtime")
 }
 
-fn runtime_record(key: &[u8]) -> SyncRecord {
+pub(super) fn runtime_record(key: &[u8]) -> SyncRecord {
     SyncRecord::new(
         "node-a",
         "node-a",
@@ -32,7 +32,7 @@ fn runtime_record(key: &[u8]) -> SyncRecord {
     )
 }
 
-fn traffic_record(key: &[u8]) -> SyncRecord {
+pub(super) fn traffic_record(key: &[u8]) -> SyncRecord {
     SyncRecord::new(
         "node-a",
         "node-a",
@@ -44,7 +44,7 @@ fn traffic_record(key: &[u8]) -> SyncRecord {
     )
 }
 
-fn quarantine(stream: &str, epoch: u64) -> crate::history_sync::StreamQuarantine {
+pub(super) fn quarantine(stream: &str, epoch: u64) -> crate::history_sync::StreamQuarantine {
     crate::history_sync::StreamQuarantine {
         source_node_id: "node-a".to_owned(),
         stream: stream.to_owned(),
@@ -55,7 +55,7 @@ fn quarantine(stream: &str, epoch: u64) -> crate::history_sync::StreamQuarantine
 }
 
 /// Rebuild the signed wire the source would emit for one stream at its current cursor.
-fn source_segment(
+pub(super) fn source_segment(
     signing_key: &SigningKey,
     epoch: u64,
     stream: &str,
@@ -871,5 +871,77 @@ fn an_in_memory_quarantine_is_not_durable_until_a_round_commits_it() {
     assert!(
         restored.local_source_stream_quarantined("traffic"),
         "the persisted quarantine must survive a restart"
+    );
+}
+
+#[test]
+fn a_failed_batch_never_publishes_a_watermark_ahead_of_committed_records() {
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let directory = temporary.path().to_path_buf();
+    let mut collector = load(&directory);
+
+    // A good segment lands first, then a forked one rolls the whole batch back.
+    let first = source_segment(&signing_key, 7, "traffic", 0, None, b"first");
+    collector
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &first,
+            100,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect("accept the first segment");
+
+    let good = source_segment(&signing_key, 7, "runtime", 0, None, b"runtime-first");
+    collector
+        .receive_wire_from_repository(
+            "cluster-a",
+            &source_identity,
+            &good,
+            101,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect("accept runtime");
+
+    // Now a batch whose second segment forks: the batch must roll back entirely, including the
+    // first segment's accepted records, so nothing may claim that progress was made.
+    let traffic_next = source_segment(&signing_key, 7, "traffic", 1, None, b"traffic-second");
+    let runtime_fork = source_segment(&signing_key, 7, "runtime", 0, None, b"runtime-conflict");
+    let segments = [&traffic_next, &runtime_fork]
+        .into_iter()
+        .map(|wire| RepositoryReplicaSegment {
+            identity: source_identity.clone(),
+            wire: wire.clone(),
+        })
+        .collect::<Vec<_>>();
+    collector
+        .receive_wire_batch_from_repository_with_gaps(
+            "cluster-a",
+            &segments,
+            &[],
+            102,
+            &["repo-a".to_owned()],
+            "repo-a",
+        )
+        .expect_err("the batch rejects the fork");
+
+    // Traffic must still be exactly where it was before the failed batch: no phantom progress and
+    // no lost record from the rolled-back first segment.
+    let reloaded = load(&directory);
+    let traffic = reloaded
+        .receiver
+        .as_ref()
+        .expect("receiver")
+        .continuous_watermark(&Cursor::new("node-a", 7, "traffic", 0).expect("cursor"))
+        .expect("watermark")
+        .expect("traffic is anchored");
+    assert_eq!(
+        traffic.sequence(),
+        0,
+        "the rolled-back batch must not advance traffic"
     );
 }

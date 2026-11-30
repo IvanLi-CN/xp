@@ -897,8 +897,11 @@ mod retention_integrity_tests;
 #[path = "runtime/retention_tests.rs"]
 mod retention_tests;
 #[cfg(test)]
+#[path = "runtime/source_stream_quarantine_backend_tests.rs"]
+mod source_stream_quarantine_backend_tests;
+#[cfg(test)]
 #[path = "runtime/source_stream_quarantine_tests.rs"]
-mod source_stream_quarantine_tests;
+pub(super) mod source_stream_quarantine_tests;
 #[cfg(test)]
 #[path = "runtime/sqlite_order_tests.rs"]
 mod sqlite_order_tests;

@@ -78,13 +78,15 @@ impl RepositoryReplicaRuntime {
             .local_source
             .quarantined_streams
             .insert(quarantine.stream.clone(), quarantine.clone());
-        // The wires are already durable. Dropping the in-memory copy keeps a terminal stream from
-        // occupying the bounded replay window that the streams which can still drain need.
-        if let Some(state) = self
-            .snapshot
-            .local_source
-            .streams
-            .get_mut(&quarantine.stream)
+        // With SQLite the wires are already durable, so dropping the in-memory copy keeps a
+        // terminal stream from occupying the bounded replay window the other streams need. Without
+        // SQLite that window *is* the journal: the only copy an operator reset can abandon.
+        if self.storage.is_sqlite()
+            && let Some(state) = self
+                .snapshot
+                .local_source
+                .streams
+                .get_mut(&quarantine.stream)
         {
             state.pending.clear();
         }
@@ -113,10 +115,32 @@ impl RepositoryReplicaRuntime {
             .filter(|epoch| *epoch <= i64::MAX as u64)
             .ok_or(RepositoryRuntimeError::StateLimitExceeded)?
             .max(quarantine.next_epoch);
-        let (journal_pending_segments, journal_pending_bytes) = self
-            .storage
-            .source_delivery_journal_stream_usage(stream, next_epoch)
-            .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+        let (journal_pending_segments, journal_pending_bytes) = if self.storage.is_sqlite() {
+            self.storage
+                .source_delivery_journal_stream_usage(stream, next_epoch)
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
+        } else {
+            // Without SQLite the deferred in-memory window is the journal, and those wires are the
+            // only copy. Report exactly what apply is about to drop, so the operator approves the
+            // same loss the SQLite path would describe.
+            let pending = self
+                .snapshot
+                .local_source
+                .streams
+                .get(stream)
+                .map(|state| {
+                    let (front, back) = state.pending.as_slices();
+                    front.iter().chain(back).collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (
+                pending.len(),
+                pending
+                    .iter()
+                    .map(|segment| u64::try_from(segment.wire.len()).unwrap_or(u64::MAX))
+                    .fold(0_u64, u64::saturating_add),
+            )
+        };
         let mut preview = SourceStreamResetPreview {
             stream: stream.to_owned(),
             abandoned_epoch,
@@ -186,22 +210,43 @@ impl RepositoryReplicaRuntime {
             self.snapshot.local_source = previous;
             return Err(RepositoryRuntimeError::StateLimitExceeded);
         }
-        if let Err(error) = self.storage.discard_source_delivery_journal_stream(
-            stream,
-            abandoned_epoch,
-            preview.next_epoch,
-            preview.journal_pending_segments,
-            preview.journal_pending_bytes,
-            &control_payload,
-        ) {
+        // The JSON backend keeps the journal inside the control snapshot, so writing that snapshot
+        // is the whole transaction; only SQLite has rows to delete alongside it.
+        let result = if self.source_journal_is_in_memory() {
+            self.storage
+                .write(
+                    crate::state::history_storage::REPOSITORY_REPLICA_KEY,
+                    &control_payload,
+                )
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
+        } else {
+            self.storage
+                .discard_source_delivery_journal_stream(
+                    stream,
+                    abandoned_epoch,
+                    preview.next_epoch,
+                    preview.journal_pending_segments,
+                    preview.journal_pending_bytes,
+                    &control_payload,
+                )
+                .map_err(|error| {
+                    if error.is_stream_reset_journal_changed() {
+                        RepositoryRuntimeError::SourceStreamResetJournalChanged
+                    } else {
+                        RepositoryRuntimeError::Storage(error.to_string())
+                    }
+                })
+        };
+        if let Err(error) = result {
             self.snapshot.local_source = previous;
-            return Err(if error.is_stream_reset_journal_changed() {
-                RepositoryRuntimeError::SourceStreamResetJournalChanged
-            } else {
-                RepositoryRuntimeError::Storage(error.to_string())
-            });
+            return Err(error);
         }
         Ok(preview)
+    }
+
+    /// Whether this node keeps source journal rows only in the control snapshot.
+    fn source_journal_is_in_memory(&self) -> bool {
+        !self.storage.is_sqlite()
     }
 }
 

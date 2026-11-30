@@ -33,7 +33,22 @@ impl LocalSourceState {
             self.epoch = next_epoch + 1;
         }
         self.streams.clear();
-        self.quarantined_streams.clear();
+        // Quarantines survive a repository rebuild. The rebuild clears the repository's history,
+        // not the source delivery journal, so the abandoned stream's rows are still queued.
+        // Dropping the entry would re-expose them, and the collector's rejection carries the
+        // pre-rotation epoch, which the advanced stream epoch then refuses to re-arm -- an endless
+        // retry of the same conflict. Only an operator reset or an epoch change ends quarantines.
+        // Keep each quarantined stream's epoch too: without it `stream_epoch` falls back to the
+        // rotated node epoch and the reset preview would name the wrong abandoned generation.
+        for (stream, quarantine) in &self.quarantined_streams {
+            self.streams.insert(
+                stream.clone(),
+                LocalSourceStreamState {
+                    epoch: quarantine.quarantined_epoch,
+                    ..LocalSourceStreamState::default()
+                },
+            );
+        }
         self.backpressure_gaps.clear();
         self.backpressure_gap_cursor = None;
         self.replay_window_cursor = None;
@@ -863,12 +878,16 @@ impl RepositoryReplicaRuntime {
             "journal_unavailable"
         } else if filesystem_available_bytes < 256 * 1024 * 1024 {
             "source_storage_guard"
-        } else if summary.capacity_suspended {
-            "journal_capacity_guard"
         } else if summary.order_repairing {
             "journal_order_repairing"
         } else if !quarantined_streams.is_empty() {
+            // Report the terminal state before the capacity guard: quarantined rows are excluded
+            // from admission precisely so they cannot pause capture, yet they can still hold the
+            // journal above the passive threshold. Leading with the guard would hide the one state
+            // the operator has to act on.
             "stream_quarantined"
+        } else if summary.capacity_suspended {
+            "journal_capacity_guard"
         } else if summary.pending_segments == 0 {
             "idle"
         } else {
