@@ -484,7 +484,7 @@
   "src/reconcile.rs": {
     "long_line_count": 5,
     "max_line_length": 125,
-    "source_lines": 1291
+    "source_lines": 1295
   },
   "src/reconcile/tests.rs": {
     "long_line_count": 8,
