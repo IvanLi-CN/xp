@@ -67,28 +67,26 @@ fn merged_reports_align_by_timestamp_and_preserve_missing_node_values() {
 
 #[test]
 fn merged_reports_sum_lower_bound_points_instead_of_null() {
-    let lower = report_with_current_points(
-        "2026-05-20T00:10:00Z",
-        vec![traffic_point(
-            "2026-05-20T00:00:00Z".to_string(),
-            "2026-05-20T00:05:00Z".to_string(),
-            Some(0),
-            Some(0),
-            false,
-            false,
-        )],
-    );
-    let counted = report_with_current_points(
-        "2026-05-20T00:10:00Z",
-        vec![traffic_point(
-            "2026-05-20T00:00:00Z".to_string(),
-            "2026-05-20T00:05:00Z".to_string(),
-            Some(100),
-            Some(20),
-            true,
-            false,
-        )],
-    );
+    let window_end: DateTime<Utc> = "2026-05-20T00:10:00Z".parse().unwrap();
+    let start = window_end - ChronoDuration::hours(24);
+    let points = |lower: Option<usize>| {
+        (0..288)
+            .map(|index| {
+                let bucket_start = start + ChronoDuration::minutes(5 * index as i64);
+                let value = if lower == Some(index) { 0 } else { 100 };
+                traffic_point(
+                    rfc3339(bucket_start),
+                    rfc3339(bucket_start + ChronoDuration::minutes(5)),
+                    Some(value),
+                    Some(value),
+                    lower != Some(index),
+                    false,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let lower = report_with_current_points("2026-05-20T00:10:00Z", points(Some(0)));
+    let counted = report_with_current_points("2026-05-20T00:10:00Z", points(None));
 
     let merged = merge_traffic_reports(
         &[lower, counted],
@@ -98,13 +96,20 @@ fn merged_reports_sum_lower_bound_points_instead_of_null() {
     let bucket = merged
         .current
         .iter()
-        .find(|point| point.start_at == "2026-05-20T00:00:00Z")
+        .find(|point| point.start_at == rfc3339(start))
         .unwrap();
     assert_eq!(bucket.uplink_bytes, Some(100));
-    assert_eq!(bucket.downlink_bytes, Some(20));
-    assert_eq!(bucket.total_bytes, Some(120));
+    assert_eq!(bucket.downlink_bytes, Some(100));
+    assert_eq!(bucket.total_bytes, Some(200));
     assert!(!bucket.complete);
     assert!(merged.partial);
+    // A lower bound is incomplete, not a gap: the gap warning must not fire.
+    assert!(
+        !merged
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("sampling gap"))
+    );
 }
 
 #[test]

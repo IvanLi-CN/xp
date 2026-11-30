@@ -1866,17 +1866,16 @@ pub fn merge_traffic_reports(
     if !summaries_compatible {
         warnings.push("traffic summaries span different quota cycles".to_string());
     }
-    if current
-        .iter()
-        .any(|point| point.uplink_bytes.is_none() || !point.complete)
-    {
-        warnings.push("sampling gap in current window".to_string());
-    }
-    if reference.as_ref().is_some_and(|points| {
+    // A lower-bound point is incomplete but has a value; only an absent value is a gap.
+    let has_gap = |points: &[TrafficSeriesPoint]| {
         points
             .iter()
-            .any(|point| point.uplink_bytes.is_none() || !point.complete)
-    }) {
+            .any(|point| point.uplink_bytes.is_none() || point.downlink_bytes.is_none())
+    };
+    if has_gap(&current) {
+        warnings.push("sampling gap in current window".to_string());
+    }
+    if reference.as_ref().is_some_and(|points| has_gap(points)) {
         warnings.push("sampling gap in reference window".to_string());
     }
     // Nodes may legally run different ingress runtimes, so the merged report keeps
