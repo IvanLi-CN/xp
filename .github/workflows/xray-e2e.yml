@@ -111,3 +111,66 @@ jobs:
               rc-service testbox-net start
               python3 /probe.py openrc /fixture
             '
+
+  # L2 interop for the native SS2022 data plane: Xray 26.3.27 as client and as
+  # server, Mihomo v1.19.29 with the exact subscription-shaped proxy entry. Runs
+  # the same script described in its header; failures upload every peer log.
+  ss2022-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: setup rust
+        uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+
+      - name: setup bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: .bun-version
+
+      - name: build embedded web assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd web
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: login ghcr (retry)
+        shell: bash
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          for attempt in {1..6}; do
+            if echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin; then
+              exit 0
+            fi
+
+            echo "docker login ghcr.io failed (attempt ${attempt}/6)" >&2
+            sleep $((attempt * 5))
+          done
+
+          echo "docker login ghcr.io failed after retries" >&2
+          exit 1
+
+      - name: ss2022 interop
+        env:
+          XRAY_DOCKER_TAG: 26.3.27
+          XP_E2E_SS2022_LOG_DIR: ${{ runner.temp }}/ss2022-interop-logs
+        run: scripts/e2e/run-ss2022-interop.sh
+
+      - name: upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ss2022-interop-logs
+          path: ${{ runner.temp }}/ss2022-interop-logs
+          if-no-files-found: ignore

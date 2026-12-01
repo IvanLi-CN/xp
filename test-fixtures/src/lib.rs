@@ -341,6 +341,10 @@ pub fn secondary_user_id() -> &'static str {
     &catalog().identifiers.user_secondary
 }
 
+pub fn tertiary_user_id() -> &'static str {
+    &catalog().identifiers.user_tertiary
+}
+
 pub fn primary_cluster_id() -> &'static str {
     &catalog().identifiers.cluster_primary
 }

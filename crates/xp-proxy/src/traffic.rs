@@ -9,9 +9,13 @@
 //! data plane. Legacy snapshots without membership identity stay fail-open and
 //! count such traffic toward the process total only.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use uuid::Uuid;
@@ -33,6 +37,9 @@ pub(crate) struct TrafficContext {
     /// uuid-only authorization rule. Once membership identity is present, the
     /// snapshot's membership set is the authorization set.
     membership_admission: AtomicBool,
+    /// Loopback peers opened by the activation self-test. Their bytes stay out of
+    /// every membership counter.
+    self_tests: std::sync::Mutex<HashSet<SocketAddr>>,
 }
 
 impl TrafficContext {
@@ -41,6 +48,7 @@ impl TrafficContext {
             global: Arc::new(TrafficCounter::default()),
             registry: Arc::new(MembershipTrafficRegistry::default()),
             membership_admission: AtomicBool::new(false),
+            self_tests: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -96,6 +104,47 @@ impl TrafficContext {
             return None;
         }
         Some(self.for_credential(user_id, endpoint_id))
+    }
+
+    /// Scope for an authenticated SS2022 session.
+    ///
+    /// The activation self-test authenticates with a real member credential but is
+    /// not user traffic: the server sees its exact loopback peer and keeps those
+    /// bytes in the process total only. Otherwise SS2022 uses the same
+    /// membership-admission rule as VLESS.
+    pub(crate) fn for_ss2022(
+        &self,
+        user_id: &str,
+        endpoint_id: &str,
+        peer: Option<SocketAddr>,
+    ) -> Option<TrafficScope> {
+        if peer.is_some_and(|peer| self.is_self_test_peer(peer)) {
+            return Some(self.unattributed());
+        }
+        self.admit(user_id, endpoint_id)
+    }
+
+    fn is_self_test_peer(&self, peer: SocketAddr) -> bool {
+        self.self_tests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&peer)
+    }
+
+    /// Marks the local address of a self-test connection before it sends its first
+    /// SS2022 byte, so the accept handler can attribute it once the handshake ends.
+    pub(crate) fn begin_self_test(&self, peer: SocketAddr) {
+        self.self_tests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(peer);
+    }
+
+    pub(crate) fn end_self_test(&self, peer: SocketAddr) {
+        self.self_tests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&peer);
     }
 }
 

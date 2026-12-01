@@ -81,6 +81,7 @@ async fn start_native_control_socket(
                                 reality_tls_fallback_v1: false,
                                 traffic_stats_v1: true,
                                 membership_stats,
+                                self_test_skipped: Vec::new(),
                                 managed_tls_fallback_ready: None,
                                 managed_tls_fallback_reason: None,
                             };
@@ -141,14 +142,19 @@ async fn native_quota_fixture(limit_bytes: u64) -> NativeQuotaFixture {
                 serde_json::json!({"reality": xp_test_fixtures::endpoint_reality()}),
             )
             .unwrap();
-        // SS2022 is not served by the native data plane; it must still share the
-        // user's node quota and receive the same ban.
+        // A Vision/TCP VLESS endpoint owned by Xray is structurally unserved by the
+        // native data plane; it must still share the user's node quota and receive
+        // the same ban.
         let unserved = store
             .create_endpoint(
                 node_id.clone(),
-                EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                EndpointKind::VlessRealityVisionTcp,
                 8388,
-                serde_json::json!({}),
+                serde_json::json!({
+                    "reality": xp_test_fixtures::endpoint_reality(),
+                    "transport": "vision_tcp",
+                    "ingress_owner": "xray",
+                }),
             )
             .unwrap();
         DesiredStateCommand::ReplaceUserAccess {
@@ -260,7 +266,7 @@ async fn native_runtime_samples_usage_and_bans_from_the_control_socket() {
         let store = fixture.store.lock().await;
         let usage = store.get_membership_usage(&fixture.membership).unwrap();
         assert!(usage.quota_banned);
-        // The unserved SS2022 membership shares the ban but never receives a
+        // The unserved Vision/TCP membership shares the ban but never receives a
         // fabricated native counter.
         let unserved = store
             .get_membership_usage(&fixture.unserved_membership)
@@ -332,22 +338,9 @@ async fn unavailable_native_source_does_not_advance_usage_or_ip_minute() {
 #[tokio::test]
 async fn native_node_without_a_served_membership_still_marks_online_stats_unavailable() {
     let fixture = native_quota_fixture(1024 * 1024 * 1024).await;
-    let native_endpoint_id = {
-        let store = fixture.store.lock().await;
-        store
-            .state()
-            .endpoints
-            .values()
-            .find(|endpoint| {
-                endpoint.node_id == fixture.node_id
-                    && endpoint.kind == EndpointKind::VlessRealityVisionTcp
-            })
-            .map(|endpoint| endpoint.endpoint_id.clone())
-            .expect("native fixture has a VLESS endpoint")
-    };
     {
         let mut store = fixture.store.lock().await;
-        store.delete_endpoint(&native_endpoint_id).unwrap();
+        store.delete_endpoint(&fixture.endpoint_id).unwrap();
     }
     let geo = SharedGeoResolver::new(&fixture.config);
     let reconcile = ReconcileHandle::noop();
@@ -432,8 +425,8 @@ async fn cycle_rollover_does_not_charge_previous_cycle_usage_of_an_unserved_memb
     let geo = SharedGeoResolver::new(&fixture.config);
     let reconcile = ReconcileHandle::noop();
 
-    // The SS2022 membership is not served by the native plane, so its usage can
-    // only come from the previous cycle's durable state.
+    // The Vision/TCP membership is not served by the native plane, so its usage
+    // can only come from the previous cycle's durable state.
     {
         let mut store = fixture.store.lock().await;
         store

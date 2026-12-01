@@ -173,7 +173,7 @@ class Processes:
                 process.wait()
 
 
-def configs(directory, origin, remote, local, fallback):
+def configs(directory, origin, remote, local, fallback, protocol_version=3):
     def write(name, value):
         path = directory / f"{name}.json"
         path.write_text(json.dumps(value))
@@ -249,24 +249,8 @@ def configs(directory, origin, remote, local, fallback):
         ),
     )
     snapshot = write(
-        "snapshot",
-        dict(
-            protocol_version=2,
-            generation=1,
-            users=[dict(uuid=UUID)],
-            listeners=[
-                dict(
-                    bind=f"127.0.0.1:{remote}",
-                    path="/xp-xhttp",
-                    reality=dict(
-                        dest=f"127.0.0.1:{fallback}",
-                        server_names=["test.local"],
-                        short_ids=[SHORT],
-                        private_key=KEY,
-                    ),
-                )
-            ],
-        ),
+        f"snapshot-v{protocol_version}",
+        snapshot_body(protocol_version, remote, fallback),
     )
     outbound = write(
         "outbound",
@@ -292,6 +276,54 @@ def scenarios(rows):
         sorted({r["concurrency"] for r in rows}),
         ("latency", "upload", "download"),
     )
+
+
+def snapshot_body(protocol_version, remote, fallback):
+    """Control snapshot in the wire shape `protocol_version` expects."""
+    reality = dict(
+        dest=f"127.0.0.1:{fallback}",
+        server_names=["test.local"],
+        short_ids=[SHORT],
+        private_key=KEY,
+    )
+    if protocol_version == 3:
+        listener = dict(
+            protocol="vless_xhttp",
+            bind=f"127.0.0.1:{remote}",
+            path="/xp-xhttp",
+            reality=reality,
+        )
+    else:
+        listener = dict(
+            bind=f"127.0.0.1:{remote}",
+            path="/xp-xhttp",
+            reality=reality,
+        )
+    return dict(
+        protocol_version=protocol_version,
+        generation=1,
+        users=[dict(uuid=UUID)],
+        listeners=[listener],
+    )
+
+
+def control_protocol(binary, directory):
+    """Newest control protocol both this binary and the fixture can speak.
+
+    The perf workflow runs the candidate scripts against a baseline binary built from
+    an older commit, so the snapshot wire shape cannot be assumed: probe the binary's
+    own `--validate-snapshot` before any measurement starts.
+    """
+    probe = directory / "control-protocol-probe.json"
+    for version in (3, 2):
+        probe.write_text(json.dumps(snapshot_body(version, 1, 1)))
+        completed = subprocess.run(
+            [str(binary), "--validate-snapshot", str(probe)],
+            capture_output=True,
+        )
+        if completed.returncode == 0:
+            return version
+    raise RuntimeError(f"{binary} rejects both control protocol v3 and v2 snapshots")
 
 
 def group(rows, direction, concurrency, workload):
@@ -542,8 +574,13 @@ def main():
                 timeout=3,
             )
         )
-        server, client, snapshot, outbound = configs(
-            args.output, origin_port, remote, local, fallback
+        candidate_protocol = control_protocol(args.candidate / "xp-proxy", args.output)
+        baseline_protocol = control_protocol(args.baseline / "xp-proxy", args.output)
+        server, client, candidate_snapshot, outbound = configs(
+            args.output, origin_port, remote, local, fallback, candidate_protocol
+        )
+        _, _, baseline_snapshot, _ = configs(
+            args.output, origin_port, remote, local, fallback, baseline_protocol
         )
         for workload in ("latency", "upload", "download"):
             direct.append(
@@ -578,9 +615,13 @@ def main():
                                     "--control-socket",
                                     args.output / "control.sock",
                                     "--state-file",
-                                    args.output / "state.json",
+                                    args.output / f"state-{name}.json",
                                     "--snapshot",
-                                    snapshot,
+                                    (
+                                        candidate_snapshot
+                                        if name == "candidate"
+                                        else baseline_snapshot
+                                    ),
                                 ]
                             )
                             subject = group.start(f"{name}-{direction}", command)

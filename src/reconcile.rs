@@ -31,6 +31,7 @@ mod effective;
 mod handle;
 mod mesh_gate;
 mod node;
+mod ownership;
 mod reverse;
 pub use effective::effective_memberships_for_store;
 const MIGRATION_MARKER_VLESS_USER_ENCRYPTION_NONE: &str = "migrations/vless_user_encryption_none";
@@ -469,11 +470,14 @@ async fn reconcile_once_with_runtime(
     if pending.reset_reverse_tombstones {
         reverse_reconciler.reset_after_restart();
     }
+    // One ownership predicate for snapshot build and Xray reconcile: an endpoint the native
+    // data plane owns must never be handed to Xray, and vice versa.
+    let native_runtime_selected = crate::native_proxy_supervisor::runtime_state_allows_proxy();
     let (
         local_node_id,
-        local_endpoint_ids,
+        local_xray_endpoint_ids,
         snapshot,
-        local_vless_endpoint_ids,
+        local_xray_vless_endpoint_ids,
         desired_hash_by_endpoint_id,
         cluster_mesh_enabled,
         mesh_state_generation,
@@ -525,11 +529,10 @@ async fn reconcile_once_with_runtime(
             .filter(|e| e.node_id == local_node_id)
             .map(|e| e.endpoint_id.clone())
             .collect::<BTreeSet<_>>();
-        let local_vless_endpoint_ids = endpoints
-            .iter()
-            .filter(|e| e.node_id == local_node_id && e.kind == EndpointKind::VlessRealityVisionTcp)
-            .map(|e| e.endpoint_id.clone())
-            .collect::<BTreeSet<_>>();
+        let ownership::LocalXrayEndpoints {
+            all: local_xray_endpoint_ids,
+            vless: local_xray_vless_endpoint_ids,
+        } = ownership::local_xray_endpoints(&endpoints, &local_node_id, native_runtime_selected);
         let memberships: Vec<NodeUserEndpointMembership> = store
             .state()
             .node_user_endpoint_memberships
@@ -571,11 +574,12 @@ async fn reconcile_once_with_runtime(
         let desired_hash_by_endpoint_id = endpoints
             .iter()
             .filter(|e| e.node_id == local_node_id)
+            .filter(|e| !is_native_endpoint(e, native_runtime_selected))
             .filter_map(|e| desired_inbound_hash(e).map(|h| (e.endpoint_id.clone(), h)))
             .collect::<BTreeMap<_, _>>();
         (
             local_node_id,
-            local_endpoint_ids,
+            local_xray_endpoint_ids,
             Snapshot {
                 nodes,
                 endpoints,
@@ -589,7 +593,7 @@ async fn reconcile_once_with_runtime(
                 endpoint_users_applied,
                 users_needing_credential_refresh,
             },
-            local_vless_endpoint_ids,
+            local_xray_vless_endpoint_ids,
             desired_hash_by_endpoint_id,
             mesh_enabled_state,
             mesh_state_generation,
@@ -608,11 +612,13 @@ async fn reconcile_once_with_runtime(
     let migration_marker_remove_grants_path = config
         .data_dir
         .join(MIGRATION_MARKER_REMOVE_GRANTS_HARD_CUT_V10);
-    let should_force_rebuild_vless_inbounds = !local_vless_endpoint_ids.is_empty()
+    // These one-time markers describe Xray inbound config, so a native-owned endpoint must not
+    // hold them open.
+    let should_force_rebuild_vless_inbounds = !local_xray_vless_endpoint_ids.is_empty()
         && (!migration_marker_user_encryption_path.exists()
             || !migration_marker_reality_type_path.exists());
     let should_force_rebuild_remove_grants =
-        !local_endpoint_ids.is_empty() && !migration_marker_remove_grants_path.exists();
+        !local_xray_endpoint_ids.is_empty() && !migration_marker_remove_grants_path.exists();
 
     let mut forced_rebuild_inbounds = BTreeSet::new();
     for (endpoint_id, desired_hash) in desired_hash_by_endpoint_id.iter() {
@@ -625,10 +631,10 @@ async fn reconcile_once_with_runtime(
         }
     }
     if should_force_rebuild_vless_inbounds {
-        forced_rebuild_inbounds.extend(local_vless_endpoint_ids.clone());
+        forced_rebuild_inbounds.extend(local_xray_vless_endpoint_ids.clone());
     }
     if should_force_rebuild_remove_grants {
-        forced_rebuild_inbounds.extend(local_endpoint_ids.clone());
+        forced_rebuild_inbounds.extend(local_xray_endpoint_ids.clone());
     }
     let reverse_mesh_enabled = config.reverse_mesh_enabled
         && cluster_mesh_enabled
@@ -747,7 +753,7 @@ async fn reconcile_once_with_runtime(
         && should_force_rebuild_vless_inbounds
         && outcome
             .as_ref()
-            .is_ok_and(|o| local_vless_endpoint_ids.is_subset(&o.rebuilt_inbounds))
+            .is_ok_and(|o| local_xray_vless_endpoint_ids.is_subset(&o.rebuilt_inbounds))
     {
         for marker_path in [
             &migration_marker_user_encryption_path,
@@ -764,7 +770,7 @@ async fn reconcile_once_with_runtime(
         && should_force_rebuild_remove_grants
         && outcome
             .as_ref()
-            .is_ok_and(|o| local_endpoint_ids.is_subset(&o.rebuilt_inbounds))
+            .is_ok_and(|o| local_xray_endpoint_ids.is_subset(&o.rebuilt_inbounds))
     {
         best_effort_write_marker(&migration_marker_remove_grants_path);
     }
@@ -829,26 +835,18 @@ async fn reconcile_snapshot(
         ))
     };
 
-    let has_local_endpoints = endpoints_by_id.values().any(|e| e.node_id == local_node_id);
-    let has_local_rebuilds = pending.rebuild_inbounds.iter().any(|endpoint_id| {
-        endpoints_by_id
-            .get(endpoint_id)
-            .is_some_and(|e| e.node_id == local_node_id)
-    });
-    let has_local_remove_inbounds = pending
-        .remove_inbounds
-        .iter()
-        .any(|tag| match endpoint_by_tag.get(tag) {
-            None => true,
-            Some(e) => e.node_id == local_node_id,
-        });
-    let has_local_remove_users = pending
-        .remove_users
-        .iter()
-        .any(|(tag, _)| match endpoint_by_tag.get(tag) {
-            None => true,
-            Some(e) => e.node_id == local_node_id,
-        });
+    // Ownership is one predicate: only endpoints Xray owns may trigger an Xray connection.
+    // A native node whose remaining endpoints are all native-owned must not dial Xray at all.
+    let native_runtime_selected = crate::native_proxy_supervisor::runtime_state_allows_proxy();
+    let is_native_endpoint =
+        |endpoint: &Endpoint| is_native_endpoint(endpoint, native_runtime_selected);
+    let xray_work = ownership::XrayLocalWork::for_local_node(
+        &endpoints_by_id,
+        &endpoint_by_tag,
+        local_node_id,
+        pending,
+        native_runtime_selected,
+    );
 
     let reverse_desired = reverse::desired(
         restart_handle,
@@ -868,10 +866,10 @@ async fn reconcile_snapshot(
         || !reverse_desired.inbound_user_operations.is_empty();
 
     if !reverse::xray_reconciliation_required(
-        has_local_endpoints,
-        has_local_rebuilds,
-        has_local_remove_inbounds,
-        has_local_remove_users,
+        xray_work.endpoints,
+        xray_work.rebuilds,
+        xray_work.remove_inbounds,
+        xray_work.remove_users,
         has_reverse_desired,
         reverse_reconciler.has_managed_state(),
         reverse_mesh_enabled,
@@ -893,10 +891,6 @@ async fn reconcile_snapshot(
         .keys()
         .map(|user_id| (user_id.clone(), true))
         .collect();
-
-    let native_runtime_selected = crate::native_proxy_supervisor::runtime_state_allows_proxy();
-    let is_native_endpoint =
-        |endpoint: &Endpoint| is_native_endpoint(endpoint, native_runtime_selected);
 
     // 1) Explicit requests first.
     for (tag, email) in pending.remove_users.iter() {

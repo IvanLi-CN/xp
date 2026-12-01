@@ -41,6 +41,29 @@
   unreadable or native source freezes the minute watermark and reports unavailable instead of
   recording zero-IP minutes. See `docs/specs/node-quota-enforcement/SPEC.md`.
 - Host-managed upgrades must not be treated as a compatibility afterthought for container-only features. If a managed-default VLESS / Mihomo relay / canary behavior is shipped, the expected host-managed upgrade path must be explicit and tested.
+- Host-managed `xp-proxy` nodes serve managed-default and custom SS2022 endpoints
+  (`2022-blake3-aes-128-gcm`, TCP and UDP) from the native data plane. Containers remain Xray-only
+  and must not advertise native capability. Runtime selection stays node-local and never enters
+  Raft; subscription rendering and endpoint metadata are semantically identical on both runtimes.
+- Native control protocol v3 is a hard boundary: neither `xp` nor `xp-proxy` accepts the other
+  version's snapshot or status, so both must be replaced and rolled back as a same-version pair.
+  Host-managed `xp-ops upgrade` installs and restarts `xp` first, then replaces the managed
+  runtime, so a running old proxy keeps its generation and listeners while the new `xp` rejects
+  its status response and per-membership sampling stops until both binaries match. A partially
+  replaced pair is therefore an unsampled ingress, not a stopped one. The upgrade transaction is
+  not atomic across the two binaries: operators must treat stopping the proxy and replacing or
+  restoring both binaries as one step, including a rollback to v2.
+- `xp-ops runtime switch --to xp-proxy` and `xp-ops deploy --runtime xp-proxy` probe a running
+  proxy's control protocol before stopping any service. A mismatch fails with
+  `runtime_protocol_mismatch` and leaves runtime state untouched; there is no
+  `--accept-unsupported-endpoints` escape.
+- SS2022 authorization is fail-closed per endpoint membership, and traffic is attributed to
+  `(user_id, endpoint_id)` exactly like VLESS. Each SS listener with at least one authorized
+  member runs a loopback self-test at activation; a zero-member bind-only listener skips it and
+  reports `Status.self_test_skipped`. Replay protection holds a 60-second window with a bounded
+  per-listener cache, and malformed or unauthenticated input receives no response bytes.
+- Endpoint probing still uses a spawned Xray client for SS and VLESS traffic. Replacing it with the
+  native client is a separate follow-up and not a deployment requirement.
 - Managed runtime memory defaults are part of every deployment path: Xray uses
   `GOMEMLIMIT=48MiB`, `GOGC=100`, and level-0 `bufferSize=0`; cloudflared uses
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and `TUNNEL_MANAGEMENT_DIAGNOSTICS=false`.

@@ -17,7 +17,16 @@ import time
 import urllib.request
 from pathlib import Path
 
-from benchmark import Processes, configs, port, digest, PUBLIC, SHORT, UUID
+from benchmark import (
+    Processes,
+    configs,
+    control_protocol,
+    digest,
+    port,
+    PUBLIC,
+    SHORT,
+    UUID,
+)
 
 
 def authority(host, number):
@@ -118,7 +127,10 @@ def run_case(args, root, transport, destination, direction):
         camouflage = group.start("fallback", ["python3", Path(__file__).with_name("tls_origin.py"),
                                              "--port", fallback, "--directory", directory])
         ready("127.0.0.1", fallback, camouflage)
-        xserver, xclient, snapshot, outbound = configs(directory, server.server_address[1], remote, local, fallback)
+        protocol = control_protocol(args.xp, directory)
+        xserver, xclient, snapshot, outbound = configs(
+            directory, server.server_address[1], remote, local, fallback, protocol
+        )
         def edit(path, callback):
             value = json.loads(path.read_text())
             callback(value)

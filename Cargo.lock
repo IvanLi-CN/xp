@@ -5996,8 +5996,10 @@ dependencies = [
 name = "xp-proxy-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "hex",
  "hkdf",
@@ -6006,6 +6008,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shadowsocks",
+ "shadowsocks-crypto",
  "thiserror 2.0.18",
  "tokio",
  "uuid",

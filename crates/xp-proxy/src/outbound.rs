@@ -423,7 +423,7 @@ mod tests {
             let encode =
                 |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
             let user = uuid::Uuid::new_v4();
-            let snapshot = ListenerSnapshot {
+            let snapshot = ListenerSnapshot::VlessXhttp {
                 bind: remote.to_string(),
                 endpoint_id: String::new(),
                 path: "/xp-xhttp".into(),
@@ -450,6 +450,7 @@ mod tests {
                             vec![UserSnapshot {
                                 uuid: user.to_string(),
                                 user_id: String::new(),
+                                ss2022_psk_b64: None,
                             }],
                             snapshot,
                             Arc::new(crate::traffic::TrafficContext::fresh()),

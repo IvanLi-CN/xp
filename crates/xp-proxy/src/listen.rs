@@ -1,7 +1,7 @@
 //! TCP wildcard semantics shared by snapshot and standalone outbound listeners.
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{io, net::SocketAddr};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 /// XP's IPv4 unspecified address denotes an automatic, dual-stack wildcard.
 /// Explicit addresses retain their family and interface scope.
@@ -46,6 +46,53 @@ fn bind_socket(address: SocketAddr, only_v6: bool) -> io::Result<TcpListener> {
         address.is_ipv6() && !only_v6
     );
     Ok(listener)
+}
+
+/// UDP counterpart of [`bind`].
+///
+/// The automatic IPv4 wildcard becomes one dual-stack IPv6 socket, so a single UDP
+/// port serves both address families exactly like the TCP listener it shares a bind
+/// with. Everything else keeps the configured family and scope.
+pub fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    let automatic = address.is_ipv4() && address.ip().is_unspecified();
+    if automatic {
+        let dual = SocketAddr::from(([0u16; 8], address.port()));
+        match bind_udp_socket(dual, false) {
+            Ok(socket) => {
+                eprintln!(
+                    "udp_listener_automatic configured={address} local={}",
+                    socket.local_addr()?
+                );
+                return Ok(socket);
+            }
+            Err(error) if ipv6_unavailable(&error) => {
+                eprintln!("udp_listener_ipv6_unavailable error={error}; using IPv4 wildcard");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    bind_udp_socket(address, address.is_ipv6())
+}
+
+fn bind_udp_socket(address: SocketAddr, only_v6: bool) -> io::Result<UdpSocket> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    if address.is_ipv6() {
+        socket.set_only_v6(only_v6)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    let socket = UdpSocket::from_std(socket.into())?;
+    eprintln!(
+        "udp_listener_bound address={address} local={} dual_stack={}",
+        socket.local_addr()?,
+        address.is_ipv6() && !only_v6
+    );
+    Ok(socket)
 }
 
 fn ipv6_unavailable(error: &io::Error) -> bool {

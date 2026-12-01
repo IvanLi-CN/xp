@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
@@ -13,10 +13,14 @@ use tokio::{
     time::{Duration, timeout},
 };
 use xp_proxy_core::{
-    CONTROL_PROTOCOL_VERSION, GenerationManager, ProxySnapshot,
-    control::{ControlOperation, ControlRequest, ControlResponse, decode_frame, encode_frame},
+    CONTROL_PROTOCOL_VERSION, GenerationManager, ProxySnapshot, ReplayCache,
+    control::{
+        ControlOperation, ControlRequest, ControlResponse, FallbackSnapshot, ListenerSnapshot,
+        RealitySnapshot, XmuxSnapshot, decode_frame, encode_frame,
+    },
     fallback::FallbackTarget,
     reality::authenticate_client_hello_with_policy,
+    ss2022::{REPLAY_CAPACITY, REPLAY_TTL_SECS},
     tls_hello::parse_client_hello,
     vless::decode_request,
 };
@@ -30,6 +34,9 @@ mod outbound;
 mod outbound_tests;
 mod reality_stream;
 mod reality_tls;
+mod ss2022_listener;
+#[cfg(test)]
+mod ss2022_tests;
 mod traffic;
 mod xhttp_h2;
 
@@ -71,7 +78,10 @@ struct OutboundConfig {
 #[derive(Default)]
 struct ListenerRuntime {
     bound: Mutex<HashMap<std::net::SocketAddr, Arc<Notify>>>,
+    /// One replay cache per TCP bind, kept across generations so the SS2022 window holds.
+    replay: Mutex<BTreeMap<std::net::SocketAddr, Arc<ReplayCache>>>,
     transition: tokio::sync::Mutex<()>,
+    self_test_skipped: ss2022_listener::SelfTestSkips,
 }
 
 impl ListenerRuntime {
@@ -89,6 +99,27 @@ impl ListenerRuntime {
             .lock()
             .expect("listener runtime lock poisoned")
             .remove(&bind)
+    }
+
+    fn replay_cache(&self, bind: std::net::SocketAddr) -> Arc<ReplayCache> {
+        let mut replay = self.replay.lock().expect("listener runtime lock poisoned");
+        replay
+            .entry(bind)
+            .or_insert_with(|| {
+                Arc::new(ReplayCache::new(
+                    REPLAY_CAPACITY,
+                    Duration::from_secs(REPLAY_TTL_SECS),
+                ))
+            })
+            .clone()
+    }
+
+    /// Drops replay state for binds the committed generation no longer serves.
+    fn prune_replay(&self, keep: &HashSet<std::net::SocketAddr>) {
+        self.replay
+            .lock()
+            .expect("listener runtime lock poisoned")
+            .retain(|bind, _| keep.contains(bind));
     }
 
     async fn stop_all(&self) -> bool {
@@ -145,20 +176,15 @@ async fn main() -> Result<()> {
     std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o660))?;
     let manager =
         GenerationManager::new_with_persistence(&args.state_file).map_err(anyhow::Error::msg)?;
+    ss2022_listener::log_persisted_snapshot_warning(&manager);
     let traffic = Arc::new(traffic::TrafficContext::fresh());
     let listener_runtime = Arc::new(ListenerRuntime::default());
     if let Some(path) = args.snapshot {
         let snapshot: ProxySnapshot = serde_json::from_slice(&std::fs::read(path)?)?;
         manager.prepare(snapshot).map_err(anyhow::Error::msg)?;
-        manager.activate().map_err(anyhow::Error::msg)?;
-        let active = manager.active_snapshot().expect("activated snapshot");
-        start_snapshot_listeners(
-            active,
-            manager.clone(),
-            listener_runtime.clone(),
-            traffic.clone(),
-        )
-        .await?;
+        // Bind, self-test and only then commit: a failed candidate must never become
+        // the active generation.
+        activate_prepared(&manager, &listener_runtime, &traffic).await?;
     }
     loop {
         tokio::select! {
@@ -200,9 +226,13 @@ async fn run_outbound(config: OutboundConfig) -> Result<()> {
 async fn handle_connection(
     stream: TcpStream,
     users: Vec<xp_proxy_core::control::UserSnapshot>,
-    listener: xp_proxy_core::control::ListenerSnapshot,
+    listener: ListenerSnapshot,
     traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
+    let Some(listener) = VlessListener::from_snapshot(listener) else {
+        // An SS2022 listener owns its accept task and never peeks at the first byte.
+        anyhow::bail!("SS2022 listener cannot use the VLESS dispatch path");
+    };
     stream.set_nodelay(true)?;
     let (size, probe) = peek_probe(&stream).await?;
     if size == 4 && &probe == b"PRI " {
@@ -220,9 +250,44 @@ async fn handle_connection(
         return handle_tls_or_fallback(stream, users, listener, traffic).await;
     }
     if size >= 1 && is_http_request_byte(probe[0]) {
-        return handle_raw_fallback(stream, listener, &traffic).await;
+        return handle_raw_fallback(stream, &listener, &traffic).await;
     }
     handle_vless(stream, users, listener.endpoint_id, traffic).await
+}
+
+/// VLESS listener fields after the protocol tag has been resolved.
+struct VlessListener {
+    endpoint_id: String,
+    path: String,
+    xmux: XmuxSnapshot,
+    reality: RealitySnapshot,
+    reality_tls_target: Option<std::net::SocketAddr>,
+    fallbacks: Vec<FallbackSnapshot>,
+}
+
+impl VlessListener {
+    fn from_snapshot(snapshot: ListenerSnapshot) -> Option<Self> {
+        let ListenerSnapshot::VlessXhttp {
+            endpoint_id,
+            path,
+            xmux,
+            reality,
+            reality_tls_target,
+            fallbacks,
+            ..
+        } = snapshot
+        else {
+            return None;
+        };
+        Some(Self {
+            endpoint_id,
+            path,
+            xmux,
+            reality,
+            reality_tls_target,
+            fallbacks,
+        })
+    }
 }
 
 async fn peek_probe(stream: &TcpStream) -> Result<(usize, [u8; 4])> {
@@ -250,7 +315,7 @@ fn is_http_request_byte(byte: u8) -> bool {
 
 async fn handle_raw_fallback(
     inbound: TcpStream,
-    listener: xp_proxy_core::control::ListenerSnapshot,
+    listener: &VlessListener,
     traffic: &traffic::TrafficContext,
 ) -> Result<()> {
     let fallback = listener
@@ -275,16 +340,35 @@ async fn relay_tcp(
     outbound: TcpStream,
     traffic: traffic::TrafficScope,
 ) -> Result<()> {
-    let (mut ri, mut wi) = inbound.into_split();
-    let (mut ro, mut wo) = outbound.into_split();
+    relay_duplex(inbound, outbound, traffic).await
+}
+
+/// Relays bytes both ways between any two duplex streams.
+///
+/// The generic form exists so an authenticated `TcpServerSession<TcpStream>` and a plain
+/// target stream share exactly one accounting path with the VLESS relay.
+pub(crate) async fn relay_duplex<I, O>(
+    inbound: I,
+    outbound: O,
+    traffic: traffic::TrafficScope,
+) -> Result<()>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    O: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut ri, mut wi) = tokio::io::split(inbound);
+    let (mut ro, mut wo) = tokio::io::split(outbound);
     let uplink_counter = traffic.clone();
     let uplink = async move {
         let bytes = tokio::io::copy(&mut ri, &mut wo).await?;
+        // Propagate the write-direction EOF instead of leaving the peer waiting.
+        wo.shutdown().await?;
         uplink_counter.add_uplink(bytes);
         Ok::<u64, std::io::Error>(bytes)
     };
     let downlink = async move {
         let bytes = tokio::io::copy(&mut ro, &mut wi).await?;
+        wi.shutdown().await?;
         traffic.add_downlink(bytes);
         Ok::<u64, std::io::Error>(bytes)
     };
@@ -295,7 +379,7 @@ async fn relay_tcp(
 async fn handle_tls_or_fallback(
     mut inbound: TcpStream,
     users: Vec<xp_proxy_core::control::UserSnapshot>,
-    listener: xp_proxy_core::control::ListenerSnapshot,
+    listener: VlessListener,
     traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
     let (hello, buffered_extra) = read_tls_client_hello(&mut inbound).await?;
@@ -485,6 +569,19 @@ async fn read_vless_request(
     }
 }
 
+/// One staged bind. An SS2022 listener also owns a UDP socket and an immutable
+/// per-generation credential set; a VLESS listener keeps today's byte-peek dispatch.
+enum ListenerKind {
+    Vless {
+        listener: Box<ListenerSnapshot>,
+        users: Vec<xp_proxy_core::control::UserSnapshot>,
+    },
+    Ss2022 {
+        server: Arc<ss2022_listener::SsServer>,
+        udp: tokio::net::UdpSocket,
+    },
+}
+
 async fn start_snapshot_listeners(
     snapshot: ProxySnapshot,
     manager: GenerationManager,
@@ -500,13 +597,42 @@ async fn start_snapshot_listeners(
             .map(|membership| (membership.user_id.clone(), membership.endpoint_id.clone()))
             .collect::<Vec<_>>(),
     );
-    let mut staged = Vec::new();
-    for listener in snapshot.listeners {
-        let bind = listener.bind.parse::<std::net::SocketAddr>()?;
+    let mut staged = Vec::with_capacity(snapshot.listeners.len());
+    for listener in &snapshot.listeners {
+        let bind = listener.bind().parse::<std::net::SocketAddr>()?;
         let tcp = listen::bind(bind)?;
-        staged.push((bind, tcp));
+        let kind = match listener {
+            ListenerSnapshot::VlessXhttp { .. } => ListenerKind::Vless {
+                listener: Box::new(listener.clone()),
+                users: snapshot.users.clone(),
+            },
+            ListenerSnapshot::Ss2022 {
+                endpoint_id,
+                method,
+                server_psk_b64,
+                ..
+            } => {
+                let server = ss2022_listener::SsServer::build(
+                    endpoint_id,
+                    method,
+                    server_psk_b64,
+                    &snapshot.users,
+                    &snapshot.memberships,
+                    runtime.replay_cache(bind),
+                )
+                .map_err(anyhow::Error::msg)?;
+                let udp = listen::bind_udp(bind)
+                    .with_context(|| format!("SS2022 UDP bind failed: {bind}"))?;
+                ListenerKind::Ss2022 {
+                    server: Arc::new(server),
+                    udp,
+                }
+            }
+        };
+        staged.push((bind, tcp, kind));
     }
-    for (bind, tcp) in staged {
+    let mut self_tests = Vec::new();
+    for (bind, tcp, kind) in staged {
         if !runtime.register(bind) {
             anyhow::bail!("listener already registered: {bind}");
         }
@@ -517,50 +643,93 @@ async fn start_snapshot_listeners(
             .get(&bind)
             .cloned()
             .expect("listener token registered before bind");
-        let manager = manager.clone();
         let runtime = runtime.clone();
         let traffic = traffic.clone();
-        tokio::spawn(async move {
-            loop {
-                let accepted = tokio::select! {
-                    _ = stop.notified() => break,
-                    accepted = tcp.accept() => accepted,
-                };
-                let Ok((stream, _)) = accepted else {
-                    break;
-                };
-                let Some(active) = manager.active_snapshot() else {
-                    continue;
-                };
-                if matches!(
-                    manager.state().0,
-                    xp_proxy_core::control::GenerationState::Draining
-                        | xp_proxy_core::control::GenerationState::Stopped
-                ) {
-                    continue;
-                }
-                let Some(listener) = active
-                    .listeners
-                    .iter()
-                    .find(|candidate| candidate.bind == bind.to_string())
-                    .cloned()
-                else {
-                    continue;
-                };
-                let users = active.users;
-                let traffic = traffic.clone();
+        match kind {
+            ListenerKind::Vless { listener, users } => {
+                let manager = manager.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, users, listener, traffic).await {
-                        eprintln!("proxy connection failed: {error:#}");
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = stop.notified() => break,
+                            accepted = tcp.accept() => accepted,
+                        };
+                        let Ok((stream, _)) = accepted else {
+                            break;
+                        };
+                        // A drained or stopped generation answers no new connection.
+                        if matches!(
+                            manager.state().0,
+                            xp_proxy_core::control::GenerationState::Draining
+                                | xp_proxy_core::control::GenerationState::Stopped
+                        ) {
+                            continue;
+                        }
+                        // The staged candidate owns these values, so a same-bind protocol
+                        // swap can never route another protocol's snapshot here.
+                        let listener = (*listener).clone();
+                        let users = users.clone();
+                        let traffic = traffic.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                handle_connection(stream, users, listener, traffic).await
+                            {
+                                eprintln!("proxy connection failed: {error:#}");
+                            }
+                        });
                     }
+                    // Publish release only after the socket is closed, not just after
+                    // the accept loop exits. Activation may immediately rebind it.
+                    drop(tcp);
+                    let _ = runtime.stop_token(bind);
                 });
             }
-            // Publish release only after the socket is closed, not just after
-            // the accept loop exits. Activation may immediately rebind it.
-            drop(tcp);
-            let _ = runtime.stop_token(bind);
-        });
+            ListenerKind::Ss2022 { server, udp } => {
+                let loopback = ss2022_listener::loopback_address(tcp.local_addr()?);
+                self_tests.push((server.clone(), loopback));
+                let manager = manager.clone();
+                tokio::spawn(async move {
+                    ss2022_listener::serve(tcp, udp, server, traffic, stop, manager).await;
+                    let _ = runtime.stop_token(bind);
+                });
+            }
+        }
     }
+    // Bound, listening and reachable through its own handshake before any generation
+    // commits. A failure here drops every candidate socket and keeps the old one live.
+    let mut runnable = Vec::new();
+    let mut self_test_skipped = Vec::new();
+    for (server, loopback) in self_tests {
+        if server.has_members() {
+            runnable.push((server, loopback));
+        } else {
+            let endpoint = server.endpoint();
+            eprintln!("ss2022_self_test endpoint={} skipped=no_members", endpoint);
+            self_test_skipped.extend(ss2022_listener::self_test_skip(endpoint));
+        }
+    }
+    if !runnable.is_empty() {
+        let (sink, sink_task) = match ss2022_listener::start_self_test_sink().await {
+            Ok(sink) => sink,
+            Err(error) => {
+                let _ = runtime.stop_all().await;
+                anyhow::bail!("SS2022 activation self-test sink failed: {error}");
+            }
+        };
+        let mut failure = None;
+        for (server, loopback) in runnable {
+            if let Err(error) = server.self_test(loopback, sink, &traffic).await {
+                failure = Some(error);
+                break;
+            }
+        }
+        sink_task.abort();
+        if let Some(error) = failure {
+            let _ = runtime.stop_all().await;
+            anyhow::bail!("SS2022 activation self-test failed: {error}");
+        }
+    }
+    runtime.self_test_skipped.reset(self_test_skipped);
     Ok(())
 }
 
@@ -588,6 +757,11 @@ async fn replace_listeners(
     commit: impl FnOnce() -> Result<u64, String>,
 ) -> Result<u64> {
     let previous = manager.active_snapshot();
+    let keep = snapshot
+        .listeners
+        .iter()
+        .filter_map(|listener| listener.bind().parse::<std::net::SocketAddr>().ok())
+        .collect::<HashSet<_>>();
     if !runtime.stop_all().await {
         manager.stop();
         anyhow::bail!("active listeners did not release before activation");
@@ -617,6 +791,10 @@ async fn replace_listeners(
                 "candidate activation failed; previous listener recovery failed: {error}"
             );
         }
+    } else {
+        // Only a committed generation may retire replay state: a failed candidate
+        // must not reset the window of the generation it left serving.
+        runtime.prune_replay(&keep);
     }
     result
 }
@@ -708,6 +886,11 @@ async fn handle_control(
             },
             managed_tls_fallback_ready: managed_tls_fallback.as_ref().map(|(ready, _)| *ready),
             managed_tls_fallback_reason: managed_tls_fallback.and_then(|(_, reason)| reason),
+            self_test_skipped: if is_status {
+                listener_runtime.self_test_skipped.endpoint_ids()
+            } else {
+                Vec::new()
+            },
         };
         // The response snapshot is serialized with the operation, but a slow
         // reader must not hold the shared state-transition lock during I/O.
@@ -717,162 +900,5 @@ async fn handle_control(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use x25519_dalek::{PublicKey, StaticSecret};
-    use xp_proxy_core::reality::{RealityClientHelloConfig, build_client_hello};
-
-    #[tokio::test]
-    async fn outbound_returns_receive_window_for_repeated_and_large_responses() {
-        use base64::Engine;
-        use xp_proxy_core::control::{
-            ListenerSnapshot, RealitySnapshot, UserSnapshot, XmuxSnapshot,
-        };
-        timeout(Duration::from_secs(5), async {
-            let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let origin = echo.local_addr().unwrap();
-            let echo_task = tokio::spawn(async move {
-                let (mut tcp, _) = echo.accept().await.unwrap();
-                tcp.set_nodelay(true).unwrap();
-                for _ in 0..80 {
-                    let mut data = [0; 1024];
-                    tcp.read_exact(&mut data).await.unwrap();
-                    tcp.write_all(&data).await.unwrap();
-                }
-                tcp.write_all(&vec![77; 128 * 1024]).await.unwrap();
-            });
-            let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = remote.local_addr().unwrap();
-            let private = [9; 32];
-            let public = PublicKey::from(&StaticSecret::from(private));
-            let encode =
-                |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-            let user = uuid::Uuid::new_v4();
-            let snapshot = ListenerSnapshot {
-                bind: address.to_string(),
-                endpoint_id: String::new(),
-                path: "/xp-xhttp".into(),
-                xmux: XmuxSnapshot::default(),
-                fallbacks: vec![],
-                reality_tls_target: None,
-                reality: RealitySnapshot {
-                    dest: "127.0.0.1:1".into(),
-                    server_names: vec!["example.test".into()],
-                    short_ids: vec!["aaaaaaaaaaaaaaaa".into()],
-                    private_key: encode(&private),
-                },
-            };
-            let server = tokio::spawn(async move {
-                let (tcp, _) = remote.accept().await.unwrap();
-                handle_connection(
-                    tcp,
-                    vec![UserSnapshot {
-                        uuid: user.to_string(),
-                        user_id: String::new(),
-                    }],
-                    snapshot,
-                    Arc::new(traffic::TrafficContext::fresh()),
-                )
-                .await
-                .unwrap();
-            });
-            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut client = TcpStream::connect(local.local_addr().unwrap())
-                .await
-                .unwrap();
-            client.set_nodelay(true).unwrap();
-            let (tcp, _) = local.accept().await.unwrap();
-            let config = OutboundConfig {
-                listen: local.local_addr().unwrap(),
-                remote: address,
-                server_name: "example.test".into(),
-                server_public_key: encode(public.as_bytes()),
-                short_id: "aaaaaaaaaaaaaaaa".into(),
-                private_key: encode(&[7; 32]),
-                path: "/xp-xhttp".into(),
-                uuid: user,
-                destination_host: origin.ip().to_string(),
-                destination_port: origin.port(),
-                xmux: xp_proxy_core::XmuxSettings::default(),
-            };
-            let pool = Arc::new(outbound::Pool::new(config).unwrap());
-            let relay = tokio::spawn(async move { pool.relay(tcp).await });
-            for i in 0..80 {
-                let data = [i as u8; 1024];
-                client.write_all(&data).await.unwrap();
-                let mut received = [0; 1024];
-                client.read_exact(&mut received).await.unwrap();
-                assert_eq!(received, data);
-            }
-            let mut bulk = vec![0; 128 * 1024];
-            client.read_exact(&mut bulk).await.unwrap();
-            assert_eq!(bulk, vec![77; 128 * 1024]);
-            client.shutdown().await.unwrap();
-            relay.await.unwrap().unwrap();
-            echo_task.await.unwrap();
-            server.abort();
-        })
-        .await
-        .expect("outbound must release receive window beyond 65535 bytes");
-    }
-
-    #[test]
-    fn split_client_hello_preserves_buffered_tail() {
-        let server_private = [9u8; 32];
-        let config = RealityClientHelloConfig {
-            server_name: "origin.example".into(),
-            server_public_key: PublicKey::from(&StaticSecret::from(server_private)).to_bytes(),
-            short_id: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            unix_seconds: 1_700_000_000,
-            version: [1, 8, 0, 0],
-            alpn: vec!["h2".into()],
-        };
-        let (hello, _) = build_client_hello(&config, [7u8; 32], [3u8; 32], [4u8; 16]).unwrap();
-        let tail = b"buffered application bytes";
-        let mut input = hello.clone();
-        input.extend_from_slice(tail);
-        let (parsed, buffered) = split_tls_client_hello(&input).unwrap();
-        assert_eq!(parsed, hello);
-        assert_eq!(buffered, tail);
-    }
-
-    #[test]
-    fn recognizes_http_methods_without_treating_vless_as_fallback() {
-        assert!(is_http_request_byte(b'G'));
-        assert!(is_http_request_byte(b'P'));
-        assert!(is_http_request_byte(b'C'));
-        assert!(!is_http_request_byte(1));
-        assert!(!is_http_request_byte(b'Z'));
-    }
-
-    #[tokio::test]
-    async fn vless_listener_rejects_a_banned_membership_before_dialing() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(address).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
-
-        let user = uuid::Uuid::new_v4();
-        let users = vec![xp_proxy_core::control::UserSnapshot {
-            uuid: user.to_string(),
-            user_id: "user-a".into(),
-        }];
-        let traffic = Arc::new(traffic::TrafficContext::fresh());
-        traffic.sync_memberships(&[("user-a".to_string(), "endpoint-a".to_string())]);
-
-        let request =
-            xp_proxy_core::vless::encode_tcp_request(user, ("127.0.0.1", 9), &[]).unwrap();
-        client.write_all(&request).await.unwrap();
-
-        let error = handle_vless(server, users, "endpoint-b".into(), traffic.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("membership is not active"),
-            "unexpected error: {error}"
-        );
-        let stats = traffic.membership_stats();
-        assert_eq!(stats.len(), 1);
-        assert_eq!(stats[0].uplink_total + stats[0].downlink_total, 0);
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;

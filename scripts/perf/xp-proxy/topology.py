@@ -9,7 +9,7 @@ from pathlib import Path
 import socket
 import struct
 import time
-from benchmark import Processes, configs, port, ready
+from benchmark import Processes, configs, control_protocol, port, ready
 
 
 def transports(remote):
@@ -121,7 +121,10 @@ async def scenario(args, program, clients, mixed, directory):
             '--directory', directory,
         ])
         await asyncio.to_thread(ready, fallback, p)
-        server, _, snapshot, _ = configs(directory, targets[0], remote, port(), fallback)
+        protocol = control_protocol(args.xp, directory) if program == 'xp-proxy' else 3
+        server, _, snapshot, _ = configs(
+            directory, targets[0], remote, port(), fallback, protocol
+        )
         command = ([args.xray, 'run', '-config', server] if program == 'Xray' else [
             args.xp, '--control-socket', directory / 'control.sock',
             '--state-file', directory / 'state.json', '--snapshot', snapshot,

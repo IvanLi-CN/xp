@@ -1,0 +1,16 @@
+mixed-port: ${XP_E2E_MIHOMO_MIXED_PORT}
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: false
+find-process-mode: "off"
+proxies:
+  - name: xp-ss2022-interop
+    type: ss
+    server: 127.0.0.1
+    port: ${XP_E2E_SS_PORT}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "${XP_E2E_SS_PASSWORD}"
+    udp: true
+rules:
+  - MATCH,xp-ss2022-interop

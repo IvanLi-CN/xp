@@ -93,6 +93,20 @@ rule:
           - inside:
               stopBy: end
               pattern: NodeUserEndpointMembership { $$$ }
+    # Published membership identity derived from the test's own fixture endpoint.
+    - not:
+        all:
+          - has:
+              field: field
+              regex: '^(user_id|endpoint_id)$'
+          - has:
+              field: value
+              any:
+                - pattern: user_id.clone()
+                - pattern: endpoint_id.clone()
+          - inside:
+              stopBy: end
+              pattern: MembershipRef { $$$ }
     - not:
         all:
           - has:
