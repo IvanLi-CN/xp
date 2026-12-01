@@ -1579,6 +1579,11 @@ Current rollout semantics:
   response and per-membership sampling stops. A partial replacement is an unsampled ingress, not a
   stopped one: stopping the proxy and replacing or restoring both binaries belong to the same step,
   including a rollback to a v2 release.
+- `xp-ops upgrade` now downloads and verifies the target release's `xp-ops` before any service
+  stop or binary replacement and reads its `status --json` control protocol. If the target speaks
+  a different control protocol, the command fails with `pair_cutover_required` and prints the
+  verified target driver path. Run that driver's `upgrade --version VERSION` to perform the pair
+  cutover; the installed driver must never attempt the protocol-changing transaction itself.
 - Deferring the `xp-ops` replacement prevents a self-update from ending the locked release phase before the service binaries and managed runtimes are updated.
 - A service restart is accepted only after systemd reports the unit active or OpenRC reports the
   service started on two successive checks. OpenRC stop is likewise accepted only after two exact

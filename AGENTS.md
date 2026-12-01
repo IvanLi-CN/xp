@@ -53,6 +53,9 @@
   replaced pair is therefore an unsampled ingress, not a stopped one. The upgrade transaction is
   not atomic across the two binaries: operators must treat stopping the proxy and replacing or
   restoring both binaries as one step, including a rollback to v2.
+- `xp-ops upgrade` verifies the target release's `xp-ops` control protocol before any service
+  stop or binary replacement. A mismatch fails with `pair_cutover_required` and points at the
+  checksum-verified target driver, which must perform the pair upgrade itself.
 - `xp-ops runtime switch --to xp-proxy` and `xp-ops deploy --runtime xp-proxy` probe a running
   proxy's control protocol before stopping any service. A mismatch fails with
   `runtime_protocol_mismatch` and leaves runtime state untouched; there is no
