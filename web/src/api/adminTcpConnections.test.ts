@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import { fixtureCatalog } from "../fixture-policy/catalog";
-import { AdminNodeTcpConnectionsResponseSchema } from "./adminTcpConnections";
+import {
+	AdminNodeTcpConnectionsResponseSchema,
+	AdminNodeTcpConnectionsWireSchema,
+	normalizeTcpConnectionsReport,
+} from "./adminTcpConnections";
 
 describe("admin TCP connection schemas", () => {
 	it("accepts node TCP connection usage payload", () => {
@@ -46,5 +50,183 @@ describe("admin TCP connection schemas", () => {
 
 		expect(parsed.per_endpoint_series[0]?.series).toHaveLength(2);
 		expect(parsed.endpoints[0]?.port).toBe(443);
+	});
+});
+
+function wireNode() {
+	return {
+		node_id: fixtureCatalog.identifier.nodePrimary(),
+		node_name: fixtureCatalog.identifier.nodeNamePrimary(),
+		api_base_url: fixtureCatalog.url.primaryApi(),
+		access_host: fixtureCatalog.host.primary(),
+		quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+		quota_reset: fixtureCatalog.quota.reset(),
+	};
+}
+
+describe("compact TCP connection decoding", () => {
+	it("expands columnar series into the legacy point model", () => {
+		const report = normalizeTcpConnectionsReport(
+			AdminNodeTcpConnectionsWireSchema.parse({
+				node: wireNode(),
+				window: "7d",
+				window_start: "2026-11-30T02:35:00Z",
+				window_end: "2026-11-30T02:45:00Z",
+				warnings: [],
+				endpoints: [],
+				per_endpoint_series: [
+					{
+						endpoint_id: fixtureCatalog.identifier.endpointPrimary(),
+						endpoint_tag: fixtureCatalog.identifier.endpointTagPrimary(),
+						port: fixtureCatalog.endpoint.port443(),
+						start: 0,
+						count: [2, 3],
+					},
+				],
+				series_encoding: "compact",
+				series_grid: { step_seconds: 300 },
+				truncated_buckets: [1],
+				partial_buckets: [{ index: 2, reason: "partial_read" }],
+				total: {
+					approximate: false,
+					at: [0, 1, 2],
+					max: [9, 10, 11],
+					min: [1, 2, 3],
+					avg: [4.5, 5.5, 6.5],
+					actual: [5, 4, 5],
+					expected: [5, 4, 5],
+				},
+				classes: [
+					{
+						class: "inbound",
+						approximate: false,
+						at: [0, 2],
+						max: [7, 8],
+						min: [1, 2],
+						avg: [3, 4],
+						actual: [5, 5],
+						expected: 5,
+					},
+				],
+				subjects: [],
+			}),
+		);
+
+		expect(report.total?.points).toEqual([
+			{
+				bucket_start: "2026-11-30T02:35:00.000Z",
+				min: 1,
+				avg: 4.5,
+				max: 9,
+				samples_expected: 5,
+				samples_actual: 5,
+				truncated: false,
+				partial: false,
+			},
+			{
+				bucket_start: "2026-11-30T02:40:00.000Z",
+				min: 2,
+				avg: 5.5,
+				max: 10,
+				samples_expected: 4,
+				samples_actual: 4,
+				truncated: true,
+				partial: false,
+			},
+			{
+				bucket_start: "2026-11-30T02:45:00.000Z",
+				min: 3,
+				avg: 6.5,
+				max: 11,
+				samples_expected: 5,
+				samples_actual: 5,
+				truncated: false,
+				partial: true,
+			},
+		]);
+		expect(report.classes?.[0]?.points.map((point) => point.max)).toEqual([
+			7, 8,
+		]);
+		expect(report.per_endpoint_series[0]?.series).toEqual([
+			{ minute: "2026-11-30T02:35:00.000Z", count: 2 },
+			{ minute: "2026-11-30T02:40:00.000Z", count: 3 },
+		]);
+		expect(report.truncated_buckets).toEqual(["2026-11-30T02:40:00.000Z"]);
+		expect(report.partial_buckets).toEqual([
+			{ bucket_start: "2026-11-30T02:45:00.000Z", reason: "partial_read" },
+		]);
+	});
+
+	it("derives the one-minute columns the compact shape omits", () => {
+		const report = normalizeTcpConnectionsReport(
+			AdminNodeTcpConnectionsWireSchema.parse({
+				node: wireNode(),
+				window: "24h",
+				window_start: "2026-11-30T02:39:00Z",
+				window_end: "2026-11-30T02:40:00Z",
+				warnings: [],
+				endpoints: [],
+				per_endpoint_series: [],
+				series_encoding: "compact",
+				series_grid: { step_seconds: 60 },
+				total: {
+					approximate: false,
+					at: [0, 1],
+					max: [9, 0],
+				},
+				classes: [],
+				subjects: [],
+			}),
+		);
+
+		expect(report.total?.points[0]).toMatchObject({
+			min: 9,
+			avg: 9,
+			max: 9,
+			samples_expected: 1,
+			samples_actual: 1,
+		});
+	});
+
+	it("leaves legacy payloads untouched", () => {
+		const legacy = AdminNodeTcpConnectionsResponseSchema.parse({
+			node: wireNode(),
+			window: "24h",
+			window_start: fixtureCatalog.timestamp.baseline(),
+			window_end: fixtureCatalog.timestamp.recent(),
+			warnings: [],
+			endpoints: [],
+			per_endpoint_series: [
+				{
+					endpoint_id: fixtureCatalog.identifier.endpointPrimary(),
+					endpoint_tag: fixtureCatalog.identifier.endpointTagPrimary(),
+					port: fixtureCatalog.endpoint.port443(),
+					series: [{ minute: fixtureCatalog.timestamp.baseline(), count: 2 }],
+				},
+			],
+			total: {
+				approximate: false,
+				points: [
+					{
+						bucket_start: fixtureCatalog.timestamp.baseline(),
+						min: 1,
+						avg: 2,
+						max: 3,
+						samples_expected: 1,
+						samples_actual: 1,
+						truncated: false,
+						partial: false,
+					},
+				],
+			},
+			classes: [],
+			subjects: [],
+		});
+
+		expect(
+			normalizeTcpConnectionsReport(
+				AdminNodeTcpConnectionsWireSchema.parse(legacy),
+			),
+		).toEqual(legacy);
 	});
 });

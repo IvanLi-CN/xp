@@ -36,6 +36,10 @@ capability：桶网格只发一次，每条 series 用稀疏 `at[]` 索引加平
 5m 桶。24h/7d fan-out 同时补上 `resolution`/`class`/`endpoint_id`/`subjects_limit`/`series`
 的转发，此前远端视图会静默忽略过滤。该测量来自 64 KiB subject 页限尚未强制的构建。
 
+实现已落地：`series=compact` 由与 legacy 相同的 `HistorySnapshot` 生成，`series` 只接受
+`compact`，其他值返回 `400`；24h/7d fan-out 转发全部查询参数并把目标 payload 原样透传。
+同一输入的夹具实测：24h 从 2,317,362 B 降到 106,358 B，7d/5m 从 3,243,869 B 降到 349,326 B。
+
 压缩与 peer 预算重标定不在本变更内：`tower-http` 仍未启用响应压缩，#543 提高的是所有 peer
 读共享的预算（首字节 90 秒、body lease 180 秒），需在 compact 落地后按实测重新标定。
 上一节所述的首字节 10 秒 / body lease 60 秒与 1.0 MiB 体积已被 #543 与本次测量取代。

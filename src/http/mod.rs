@@ -41,6 +41,8 @@ mod resource_mesh_error;
 mod resource_monitoring;
 mod stale_learner_retirement;
 mod status_events;
+mod tcp_connection_compact;
+mod tcp_connection_peer;
 mod tcp_connections;
 mod unreachable_voter_eviction;
 use crate::{

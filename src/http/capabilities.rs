@@ -79,6 +79,7 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "admin.mesh-transport-reuse",
         "admin.reality-domains",
         "admin.node-probes",
+        super::tcp_connection_compact::COMPACT_CAPABILITY,
         "admin.traffic-usage",
         "admin.mihomo-tools",
         "admin.mihomo-subscription-import",

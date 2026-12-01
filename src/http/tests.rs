@@ -46,6 +46,7 @@ mod resource_error;
 mod stale_learner_retirement;
 #[path = "tests/status_events.rs"]
 mod status_events;
+mod tcp_connections_compact;
 #[path = "tests/unreachable_voter_eviction.rs"]
 mod unreachable_voter_eviction;
 mod vless_xhttp;
