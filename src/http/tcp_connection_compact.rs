@@ -327,7 +327,7 @@ mod tests {
             window,
             resolution,
             deleted: &deleted,
-            node_id: "node-1",
+            node_id: xp_test_fixtures::identifier_ulid_d(),
             endpoint_filter: &[],
             subjects_limit: 20,
             reasons: Vec::new(),

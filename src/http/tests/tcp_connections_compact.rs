@@ -5,23 +5,39 @@ use pretty_assertions::assert_eq;
 async fn tcp_connections_compact_projection_uses_the_shared_grid() {
     let tmp = tempfile::tempdir().unwrap();
     let (app, store) = app_with(&tmp, ReconcileHandle::noop());
-    let (node_id, endpoint_id, endpoint_tag) = {
+    let node_id = xp_test_fixtures::identifier_ulid_d().to_owned();
+    let endpoint_id = xp_test_fixtures::endpoint_id_fixture584().to_owned();
+    let endpoint_tag = xp_test_fixtures::endpoint_tag_fixture585().to_owned();
+    {
         let mut store = store.lock().await;
-        let node_id = store
-            .state()
-            .nodes
-            .keys()
-            .next()
-            .cloned()
-            .expect("bootstrap node");
-        let endpoint = store
-            .create_endpoint(
-                node_id.clone(),
-                EndpointKind::Ss2022_2022Blake3Aes128Gcm,
-                8388,
-                json!({}),
-            )
-            .unwrap();
+        let node = Node {
+            node_id: xp_test_fixtures::identifier_ulid_d().to_owned(),
+            node_name: xp_test_fixtures::label_tcp_node().to_owned(),
+            access_host: xp_test_fixtures::label_empty().to_owned(),
+            api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
+            quota_limit_bytes: 0,
+            quota_reset: NodeQuotaReset::default(),
+        };
+        DesiredStateCommand::UpsertNode {
+            node,
+            join_session: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        let endpoint = crate::domain::Endpoint {
+            endpoint_id: xp_test_fixtures::endpoint_id_fixture584().to_owned(),
+            node_id: xp_test_fixtures::identifier_ulid_d().to_owned(),
+            tag: xp_test_fixtures::endpoint_tag_fixture585().to_owned(),
+            kind: EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+            port: 8388,
+            meta: json!({}),
+        };
+        DesiredStateCommand::UpsertEndpoint {
+            endpoint,
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
         let minute = crate::tcp_connection_usage::floor_minute(chrono::Utc::now())
             - chrono::Duration::minutes(1);
         store
@@ -30,16 +46,15 @@ async fn tcp_connections_compact_projection_uses_the_shared_grid() {
                 true,
                 None,
                 &[crate::tcp_connection_usage::TcpConnectionMinuteSample {
-                    node_id: node_id.clone(),
-                    endpoint_id: endpoint.endpoint_id.clone(),
-                    endpoint_tag: endpoint.tag.clone(),
-                    port: endpoint.port,
+                    node_id: xp_test_fixtures::identifier_ulid_d().to_owned(),
+                    endpoint_id: xp_test_fixtures::endpoint_id_fixture584().to_owned(),
+                    endpoint_tag: xp_test_fixtures::endpoint_tag_fixture585().to_owned(),
+                    port: 8388,
                     count: 2,
                 }],
             )
             .unwrap();
-        (node_id, endpoint.endpoint_id, endpoint.tag)
-    };
+    }
 
     let res = app
         .clone()

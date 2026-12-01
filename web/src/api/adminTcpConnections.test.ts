@@ -64,14 +64,18 @@ function wireNode() {
 	};
 }
 
+const windowStartMs = Date.parse(fixtureCatalog.timestamp.baseline());
+const compactMinute = (stepSeconds: number, index: number) =>
+	new Date(windowStartMs + stepSeconds * 1000 * index).toISOString();
+
 describe("compact TCP connection decoding", () => {
 	it("expands columnar series into the legacy point model", () => {
 		const report = normalizeTcpConnectionsReport(
 			AdminNodeTcpConnectionsWireSchema.parse({
 				node: wireNode(),
 				window: "7d",
-				window_start: "2026-11-30T02:35:00Z",
-				window_end: "2026-11-30T02:45:00Z",
+				window_start: fixtureCatalog.timestamp.baseline(),
+				window_end: fixtureCatalog.timestamp.recent(),
 				warnings: [],
 				endpoints: [],
 				per_endpoint_series: [
@@ -114,7 +118,7 @@ describe("compact TCP connection decoding", () => {
 
 		expect(report.total?.points).toEqual([
 			{
-				bucket_start: "2026-11-30T02:35:00.000Z",
+				bucket_start: compactMinute(300, 0),
 				min: 1,
 				avg: 4.5,
 				max: 9,
@@ -124,7 +128,7 @@ describe("compact TCP connection decoding", () => {
 				partial: false,
 			},
 			{
-				bucket_start: "2026-11-30T02:40:00.000Z",
+				bucket_start: compactMinute(300, 1),
 				min: 2,
 				avg: 5.5,
 				max: 10,
@@ -134,7 +138,7 @@ describe("compact TCP connection decoding", () => {
 				partial: false,
 			},
 			{
-				bucket_start: "2026-11-30T02:45:00.000Z",
+				bucket_start: compactMinute(300, 2),
 				min: 3,
 				avg: 6.5,
 				max: 11,
@@ -147,13 +151,15 @@ describe("compact TCP connection decoding", () => {
 		expect(report.classes?.[0]?.points.map((point) => point.max)).toEqual([
 			7, 8,
 		]);
-		expect(report.per_endpoint_series[0]?.series).toEqual([
-			{ minute: "2026-11-30T02:35:00.000Z", count: 2 },
-			{ minute: "2026-11-30T02:40:00.000Z", count: 3 },
+		const endpointSeries = report.per_endpoint_series[0]?.series ?? [];
+		expect(endpointSeries.map((point) => point.count)).toEqual([2, 3]);
+		expect(endpointSeries.map((point) => point.minute)).toEqual([
+			compactMinute(300, 0),
+			compactMinute(300, 1),
 		]);
-		expect(report.truncated_buckets).toEqual(["2026-11-30T02:40:00.000Z"]);
+		expect(report.truncated_buckets).toEqual([compactMinute(300, 1)]);
 		expect(report.partial_buckets).toEqual([
-			{ bucket_start: "2026-11-30T02:45:00.000Z", reason: "partial_read" },
+			{ bucket_start: compactMinute(300, 2), reason: "partial_read" },
 		]);
 	});
 
@@ -162,8 +168,8 @@ describe("compact TCP connection decoding", () => {
 			AdminNodeTcpConnectionsWireSchema.parse({
 				node: wireNode(),
 				window: "24h",
-				window_start: "2026-11-30T02:39:00Z",
-				window_end: "2026-11-30T02:40:00Z",
+				window_start: fixtureCatalog.timestamp.baseline(),
+				window_end: fixtureCatalog.timestamp.recent(),
 				warnings: [],
 				endpoints: [],
 				per_endpoint_series: [],
