@@ -292,11 +292,12 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
   和 `in_progress`；诊断字段 additive/defaulted，旧快照和旧 peer 缺失时按默认值读取。每次
   response、gap、watermark 和 checkpoint 的成功提交仍必须保持原子；诊断写入失败必须报告
   `storage_error` 并保留原 pending checkpoint，不能把 repair 误报为完成。
-  这些可观测诊断随控制快照的合并持久化边界落盘，崩溃可丢失最近一次未刷新的诊断，但不得
-  丢失 pending checkpoint 或原子提交的数据；实际刷新失败仍须报告 `storage_error` 并保留原
-  pending checkpoint，不能把 repair 误报为完成。
+  纯 attempt/result 诊断随控制快照的合并持久化边界落盘，崩溃可丢失最近一次未刷新的诊断；
+  携带 backfill checkpoint、gap 或 history_truncated 的 transition 与诊断同事务立即提交，
+  不得丢失 pending checkpoint 或原子提交的数据；实际刷新失败仍须报告 `storage_error` 并保留
+  原 pending checkpoint，不能把 repair 误报为完成。
 - deep verification 的 retained partition summary 使用控制快照中的持久缓存，并由后台按
-  SQLite keyset 有界重建；重建每页最多 2048 行，五秒维护 worker 在本地两秒片内最多推进
+  SQLite keyset 有界重建；重建每页最多 2048 行，五秒复制 worker 在本地两秒片内最多推进
   16 页，查询与追赶路径每次一页；缓存快照只在既有合并持久化边界写入。缓存未完成时 summary
   保持 segment/gap 可用并返回
   `partitions_included=false`，不得读取或反序列化 payload 来响应 summary，也不得因此把
@@ -511,9 +512,11 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
   无效聚合元信息不得被误判为未变化；原始行可合法地持久化空聚合范围。
 - 控制快照按持久化紧迫性分级：采集进度、接收水位、tombstone、gap 和回填游标必须与其行
   同事务立即提交；维护游标与投递可观测状态必须按固定五分钟边界合并提交，崩溃只重放幂等
-  维护。ACK 只删除 journal 行并更新持久投递状态，不得按页重写控制快照；有界重放窗口由
+  维护。collector 故障切换计数在真实状态变化时立即提交，稳定态不写；序号块完成位在清空
+  最后脏块的页面立即提交，不等合并边界。ACK 只删除 journal 行并更新持久投递状态，不得按
+  页重写控制快照；携带终端流隔离或原始来源身份绑定的 ACK 例外，相应控制变更随同一次事务提交。有界重放窗口由
   hydration 重建。待投递头部状态查询只读取匹配投递顺序索引的游标列，不读取或反序列化
-  wire；仅旧格式空游标行允许一次有界 wire 回落。分区摘要重建每页 2048 行；五秒维护 worker
+  wire；仅旧格式空游标行允许一次有界 wire 回落。分区摘要重建每页 2048 行；五秒复制 worker
   在本地两秒片内最多推进 16 页，查询与追赶路径每次一页；其控制快照同样走合并边界。
 - legacy relay payload 仅保留接收边界的 wire 兼容性；repository worker 不构造、不发送
   relay 请求，也不得把公网传输失败误报为数据已持久化。

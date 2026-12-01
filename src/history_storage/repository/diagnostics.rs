@@ -181,7 +181,7 @@ impl HistoryStorage {
         segment_closed_at_unix_seconds: u64,
     ) -> Result<RepositoryCommitOutcome> {
         let diagnostic = self.begin_diagnostic(
-            HistoryStorageDiagnosticOperation::RetentionReplaceAndPrune,
+            HistoryStorageDiagnosticOperation::RetentionSegmentPrune,
             "history_storage.retention",
         );
         let mut backend = self.lock_backend();

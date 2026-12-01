@@ -38,7 +38,7 @@ impl RepositoryReplicaRuntime {
                 delivered_segments,
                 acknowledged_at_unix_seconds,
                 delivery_path,
-                attempt,
+                Some(attempt),
             )
         };
         if let Err(error) = result {
@@ -69,7 +69,7 @@ impl RepositoryReplicaRuntime {
             self.snapshot.local_source.node_id = identity.node_id().as_str().to_owned();
         }
         if let Err(error) =
-            self.acknowledge_local_source_segments_via_without_hydrating(page, at, path)
+            self.acknowledge_local_source_segments_with_control(page, at, path, None)
         {
             self.snapshot = previous;
             return Err(error);
@@ -163,7 +163,7 @@ impl RepositoryReplicaRuntime {
         delivered_segments: &[RepositoryReplicaSegment],
         acknowledged_at_unix_seconds: u64,
         delivery_path: &str,
-        attempt: SourceDeliveryAttempt,
+        attempt: Option<SourceDeliveryAttempt>,
     ) -> Result<(), RepositoryRuntimeError> {
         let delivered_wires = delivered_segments
             .iter()
@@ -174,7 +174,7 @@ impl RepositoryReplicaRuntime {
             Some(acknowledged_at_unix_seconds),
             Some(delivery_path),
             false,
-            Some(attempt),
+            attempt,
             true,
         )
     }
@@ -340,12 +340,10 @@ impl RepositoryReplicaRuntime {
                 if control_payload.is_some() {
                     self.control_dirty = false;
                     self.control_flushed_at = Instant::now();
-                } else if let Err(error) = self.persist_control_state_lazy() {
-                    // The ACK transaction already committed and dropped these rows. Restoring
-                    // the pre-ACK snapshot would re-add them to the in-memory window and let
-                    // hydration insert acknowledged rows back into the journal.
-                    self.mark_delivery_metrics_dirty();
-                    return Err(error);
+                } else {
+                    // The ACK is durable. A control write here could fail after the commit,
+                    // and callers roll back on any error; leave it to the maintenance flush.
+                    self.control_dirty = true;
                 }
                 self.mark_delivery_metrics_dirty();
             }

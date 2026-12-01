@@ -1066,7 +1066,8 @@ Notes:
   and delivery observability coalesce to a five-minute boundary; an unchanged retention page
   writes no history rows and still prunes expired repair-cache segments (only the periodic
   coalesced flush rewrites control state), and delivery ACKs do not
-  rewrite the control snapshot per page. A terminal stream quarantine rides the ACK transaction.
+  rewrite the control snapshot per page. A terminal stream quarantine or original-source
+  identity binding rides the ACK transaction.
   Pending-head status reads indexed cursor columns; a legacy head with an empty cursor may read
   its signed wire once. The source-delivery outbox is additionally
   bounded at 128 MiB or 20,000 segments; at 80% either limit source capture pauses with durable
@@ -1335,7 +1336,7 @@ Notes:
   accepts the signed historical row; live source delivery remains limited to current pinned
   members. Do not remove the retained row or recreate the retired node to unblock catch-up.
   Deep verification partition data is rebuilt separately from the durable SQLite rows in bounded
-  keyset pages of up to 2048 rows. The five-second maintenance worker drains up to 16 pages
+  keyset pages of up to 2048 rows. The five-second replication worker drains up to 16 pages
   inside a local two-second slice, while query and catch-up paths advance one page. Rebuild
   progress is written on the coalesced five-minute control-state boundary, so an abrupt restart
   replays only bounded cache work. During that rebuild, `partitions_included=false` is expected: segment IDs, gaps, and

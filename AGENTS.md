@@ -144,10 +144,11 @@
   whose expiry probe is empty writes no history rows and leaves the sweep cursor to the next
   coalesced flush; it still prunes expired repair-cache segments. Delivery ACKs delete journal rows
   and update the durable journal state without rewriting the control snapshot per page; hydration
-  reconstructs the bounded replay window, while a terminal stream quarantine rides the ACK
-  transaction. Pending-head status reads indexed cursor columns only; a legacy head with an empty
+  reconstructs the bounded replay window, while a terminal stream quarantine or original-source
+  identity binding rides the ACK transaction. Pending-head status reads indexed cursor columns
+  only; a legacy head with an empty
   cursor may read its signed wire once. Partition-summary rebuild advances 2048-row pages; the
-  five-second maintenance worker drains up to 16 pages inside a local two-second slice, while
+  five-second replication worker drains up to 16 pages inside a local two-second slice, while
   query and catch-up paths advance one page, and the control snapshot follows the same flush.
 
   Linux/glibc XP startup caps allocator arenas at two before creating Tokio workers unless

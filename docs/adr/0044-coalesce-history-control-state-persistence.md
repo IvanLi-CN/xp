@@ -14,9 +14,12 @@ Control state is now committed by urgency rather than uniformly:
 
 - Capture progress, receive watermarks, tombstones, gaps and backfill checkpoints commit in the
   same transaction as their rows, so crash recovery never loses delivered or accepted data.
-- Maintenance cursors (retention sweep, sequence-block and partition-summary rebuild, legacy
-  migration, summary repair diagnostics, relay observability, deep-verification checks) coalesce
-  to a five-minute control-state boundary. A crash replays only bounded idempotent work.
+- Maintenance cursors (retention sweep, sequence-block rebuild progress, partition-summary
+  rebuild, legacy migration, summary repair diagnostics, relay observability,
+  deep-verification checks) coalesce to a five-minute control-state boundary. A crash replays
+  only bounded idempotent work. Sequence-summary completion is the exception: the page that
+  clears the last dirty block writes the flag immediately, so continuous writes cannot starve
+  v3 publication.
 - Repository-collector failover hysteresis still commits on a real state transition, because a
   restart must not silently forget that a primary failed; the steady state writes nothing.
 - An unchanged retention page writes no history rows and does not refresh the partition-summary
@@ -25,10 +28,11 @@ Control state is now committed by urgency rather than uniformly:
 - A delivery ACK deletes journal rows and updates the persisted delivery state in one transaction;
   it no longer rewrites the control snapshot per page, and the bounded in-memory replay window is
   rebuilt from SQLite instead of being serialized into the snapshot. A terminal stream quarantine
-  still rides that transaction so the accepted segments and the terminal decision commit together.
+  or original-source identity binding still rides that transaction so the accepted segments and
+  the control change commit together.
 - Pending-head status reads only the columns of the source-delivery stream index, so status does
   not re-expand the snapshot; a legacy head with an empty cursor falls back to its wire once.
-- Partition summaries rebuild in pages of up to 2048 keyset rows; the five-second maintenance
+- Partition summaries rebuild in pages of up to 2048 keyset rows; the five-second replication
   worker drains up to 16 pages inside a local two-second slice, while query and catch-up paths
   advance one page. Ordered appends still update a completed cache incrementally.
 
@@ -50,9 +54,10 @@ Control state is now committed by urgency rather than uniformly:
 
 ## Consequences
 
-- Control snapshot writes drop to one bounded commit per five minutes plus critical commits and
-  quarantines, while the maintenance worker advances at most 16 pages of 2048 rows per tick
-  (a query or catch-up path advances one). The metadata written is still the same format, and
+- Control snapshot writes drop to one bounded commit per five minutes plus critical commits,
+  quarantines, and sequence-summary completion pages, while the replication worker advances at
+  most 16 pages of 2048 rows per tick (a query or catch-up path advances one). The metadata
+  written is still the same format, and
   every existing atomic data path keeps its transaction, so a running older binary can read the
   state and a rollback does not require a migration. The trade-off is a bounded window in which
   maintenance progress and delivery observability are newer in memory than on disk; a crash

@@ -90,6 +90,7 @@ fn a_successful_acknowledgement_persists_the_quarantine_with_the_dropped_rows() 
     let signing_key = SigningKey::from_bytes(&[11; 32]);
     let source_identity = identity();
     let mut runtime = load(temporary.path());
+    runtime.control_persist_interval_override = Some(std::time::Duration::from_secs(3_600));
 
     let segments = runtime
         .queue_local_source_segments_for_repositories(
@@ -118,6 +119,23 @@ fn a_successful_acknowledgement_persists_the_quarantine_with_the_dropped_rows() 
         )
         .expect("acknowledge quarantined page");
     assert!(runtime.local_source_stream_quarantined("traffic"));
+    // A duplicate page whose rows are already gone must still commit a new terminal decision.
+    runtime
+        .acknowledge_with_stream_quarantines(
+            &segments,
+            &[quarantine("runtime", epoch)],
+            102,
+            "local",
+            crate::state::history_storage::SourceDeliveryAttempt {
+                now_unix_seconds: 102,
+                attempts: 1,
+                successes: 1,
+                outcome: "success",
+                target_repository_id: Some("repo-a".to_owned()),
+            },
+        )
+        .expect("acknowledge duplicate page with a new quarantine");
+    assert!(runtime.local_source_stream_quarantined("runtime"));
     drop(runtime);
 
     // The terminal decision and the dropped segments must commit together; a restart may not
@@ -126,6 +144,10 @@ fn a_successful_acknowledgement_persists_the_quarantine_with_the_dropped_rows() 
     assert!(
         reloaded.local_source_stream_quarantined("traffic"),
         "the quarantine must survive restart with the acknowledged rows"
+    );
+    assert!(
+        reloaded.local_source_stream_quarantined("runtime"),
+        "a duplicate page with no remaining rows must still commit the new quarantine"
     );
     assert_eq!(
         reloaded

@@ -100,7 +100,9 @@ impl RepositoryReplicaRuntime {
             update.error_code,
             update.retry_after,
         );
-        if let Err(error) = self.persist_control_state_lazy() {
+        // The transition closures also move backfill checkpoints, gaps and history truncation;
+        // those must commit with the diagnostic instead of waiting for the coalesced boundary.
+        if let Err(error) = self.persist_control_state() {
             self.snapshot = previous_snapshot;
             return Err(error);
         }

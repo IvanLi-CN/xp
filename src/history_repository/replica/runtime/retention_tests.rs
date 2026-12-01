@@ -46,6 +46,13 @@ fn coalesced_control_state_defers_until_the_flush_boundary() {
         .flush_control_state_if_due()
         .expect("flush coalesced state");
     assert_eq!(persisted_timestamp(&runtime), Some(100));
+    runtime
+        .record_replication_completed(
+            101,
+            crate::state::history_repository::replica::ReplicaWork::AntiEntropy,
+        )
+        .expect("record due coalesced completion");
+    assert_eq!(persisted_timestamp(&runtime), Some(101));
 }
 
 #[test]

@@ -336,6 +336,11 @@ fn sqlite_deep_summary_rebuilds_partition_cache() {
     runtime.snapshot.partition_summaries_complete = false;
 
     runtime
+        .prepare_for_replication(100)
+        .expect("query path advances one page");
+    assert!(!runtime.snapshot.partition_summaries_complete);
+    assert_eq!(runtime.snapshot.partition_summaries[0].record_count, 2_048);
+    runtime
         .prepare_for_replication_with_rebuild_pages(100, 16)
         .expect("rebuild partition summaries within the maintenance tick");
     assert!(runtime.snapshot.partition_summaries_complete);
