@@ -1029,12 +1029,12 @@ Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供�
 - `series=compact` 时响应回显 `series_encoding="compact"`，`total` / `classes` / `subjects`
   与 `per_endpoint_series` 改为列式：`series_grid.step_seconds`、每条 series 的 `at[]` 索引与
   平行值数组；1m 只发 `max`，5m/daily 发 `min`/`max`/`avg`/`actual`，`per_endpoint_series`
-  发 `at[]` / `count[]`（桶内取 `max`）；`truncated_buckets` / `partial_buckets` 改用网格索引。
+  发 `start` / `count[]`（桶内取 `max`）；`truncated_buckets` / `partial_buckets` 改用网格索引。
   桶步长取解析后的分辨率：24h 默认 60 秒（显式 `5m`/`daily` 为 300/86,400 秒），7d 默认
   300 秒，`resolution=1m` 在 7d 下按 5m 处理。语义与等价规则见
   [`tcp-connection-history`](../specs/tcp-connection-history/SPEC.md) 的「响应 wire encoding」。
-  目标节点或仓库不支持该参数时忽略它并返回旧形状，不回显 `series_encoding`；客户端根据该
-  字段是否存在选择解码器。
+  目标节点是不认识该参数的旧版本时忽略它并返回旧形状，不回显 `series_encoding`；30d/90d 由
+  组装响应的节点决定；客户端根据该字段是否存在选择解码器。
 - `endpoints` 为 `{endpoint_id, endpoint_tag, port}` 元数据；新 `subjects` 通过 `endpoint_id`
   关联标签与端口。
 - `warnings` 保持旧代码 `unsupported_platform` / `socket_read_failed`；新原因写 `reasons`。

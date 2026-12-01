@@ -494,6 +494,7 @@ _Avoid_: Average session, connection total
 
 **Connection Bucket**:
 One fixed-resolution time slot of a connection series. Every Connection Rollup belongs to
-exactly one bucket, and a bucket that no sample falls into is absent from a rollup series
-rather than reported as zero.
+exactly one bucket. A bucket that no sample falls into is absent from a total/class/subject
+rollup series rather than reported as zero; dense per-endpoint count series still carry zero
+buckets.
 _Avoid_: Data point, sample slot

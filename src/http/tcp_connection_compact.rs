@@ -511,6 +511,20 @@ mod tests {
     }
 
     #[test]
+    fn daily_projection_uses_day_buckets() {
+        let series = window_series(2, 1440, 4, 2);
+        let snapshot = snapshot(&series, HistoryWindow::Days30, Some(Resolution::Daily));
+        let compact = compact_history(&snapshot, 86_400);
+        assert_eq!(compact.series_grid.step_seconds, 86_400);
+        assert_eq!(compact.total.columns.at, vec![0, 1]);
+        assert_eq!(
+            compact.total.columns.expected,
+            Some(CompactExpected::Uniform(1440))
+        );
+        assert_eq!(compact.classes.len(), 4);
+    }
+
+    #[test]
     fn compact_json_keeps_the_wire_contract() {
         let series = five_minute_series();
         let snapshot = snapshot(&series, HistoryWindow::Days7, Some(Resolution::FiveMinute));

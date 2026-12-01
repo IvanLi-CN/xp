@@ -764,7 +764,8 @@ pub(super) async fn admin_get_node_tcp_connections(
             });
             (report, snapshot)
         };
-        return Ok(admin_tcp_response(node, report, snapshot, compact));
+        // The local fallback must not claim a shape the target could not produce.
+        return Ok(admin_tcp_response(node, report, snapshot, false));
     }
 
     if !response.status().is_success() {

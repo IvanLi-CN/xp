@@ -358,7 +358,7 @@ capability 声明可用时，同一语义模型改为列式投影：
   `window_end`、`gaps` 仍是 RFC3339 字符串。
 - `per_endpoint_series` 是唯一的稠密 compact series：
   `{endpoint_id, endpoint_tag, port, start, count[]}`；`start` 是首个桶的网格索引，`count[]`
-  连续覆盖该 endpoint 的窗口并包含计数为 0 的分钟；`window_start` 之前的桶被裁剪，网格末端
+  连续覆盖该 endpoint 的窗口并包含计数为 0 的桶；`window_start` 之前的桶被裁剪，网格末端
   之后不再延伸；30d/90d 仍为空数组。
 - 响应回显 `series_encoding: "compact"`；旧服务器忽略未知参数并返回旧形状，客户端据此选择
   解码器。

@@ -81,8 +81,30 @@ async fn tcp_connections_compact_projection_uses_the_shared_grid() {
         .expect("compact endpoint series");
     assert_eq!(series["endpoint_tag"], endpoint_tag);
     assert!(series.get("series").is_none());
-    assert!(series["count"].is_array());
-    assert!(series["start"].is_u64());
+    let counts = series["count"].as_array().expect("count");
+    assert_eq!(counts.last(), Some(&json!(2)));
+    assert_eq!(
+        counts
+            .iter()
+            .filter(|value| value.as_u64().unwrap_or_default() != 0)
+            .count(),
+        1
+    );
+    assert_eq!(series["start"], 0);
+    assert_eq!(json["total"]["at"], json!([]));
+
+    let res = app
+        .clone()
+        .oneshot(req_authed(
+            "GET",
+            &format!("/api/admin/nodes/{node_id}/tcp-connections?window=24h"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let legacy = body_json(res).await;
+    assert!(legacy.get("series_encoding").is_none());
+    assert!(legacy["total"]["points"].is_array());
 
     let res = app
         .oneshot(req_authed(

@@ -13,7 +13,8 @@ The endpoint keeps its legacy shape byte-identical unless the request asks for
 `series=compact`, which is gated by `admin.node-tcp-connections-compact-v1`. In that projection
 buckets live in one grid (`window_start` plus `step_seconds`), and each series carries sparse
 `at[]` indices with parallel columns: 1m emits only `max`, while 5m/daily emit
-`min`/`max`/`avg`/`actual` and `expected` when it is not uniform. In the compact projection,
+`min`/`max`/`avg`/`actual`, plus `expected` as a scalar when uniform and as a parallel array
+otherwise. In the compact projection,
 `per_endpoint_series` honors the resolved resolution and folds each bucket to its `max`; the
 legacy shape keeps its per-minute zero fill. Equality is defined by decoding both shapes into
 one bucket model, not by JSON bytes.

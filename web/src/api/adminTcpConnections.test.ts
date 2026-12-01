@@ -194,6 +194,114 @@ describe("compact TCP connection decoding", () => {
 		});
 	});
 
+	it("detects the compact shape from its markers alone", () => {
+		const report = normalizeTcpConnectionsReport(
+			AdminNodeTcpConnectionsWireSchema.parse({
+				node: wireNode(),
+				window: "24h",
+				window_start: fixtureCatalog.timestamp.baseline(),
+				window_end: fixtureCatalog.timestamp.recent(),
+				warnings: [],
+				endpoints: [],
+				per_endpoint_series: [],
+				total: { approximate: false, at: [0], max: [4] },
+				classes: [],
+				subjects: [],
+			}),
+		);
+
+		expect(report.total?.points).toEqual([
+			{
+				bucket_start: compactMinute(60, 0),
+				min: 4,
+				avg: 4,
+				max: 4,
+				samples_expected: 1,
+				samples_actual: 1,
+				truncated: false,
+				partial: false,
+			},
+		]);
+	});
+
+	it("falls back to the resolved resolution without a grid", () => {
+		const report = normalizeTcpConnectionsReport(
+			AdminNodeTcpConnectionsWireSchema.parse({
+				node: wireNode(),
+				window: "7d",
+				window_start: fixtureCatalog.timestamp.baseline(),
+				window_end: fixtureCatalog.timestamp.recent(),
+				warnings: [],
+				endpoints: [],
+				per_endpoint_series: [],
+				resolution: "5m",
+				series_encoding: "compact",
+				total: { approximate: false, at: [0, 1], max: [1, 2] },
+				classes: [],
+				subjects: [],
+			}),
+		);
+
+		expect(report.total?.points.map((point) => point.bucket_start)).toEqual([
+			compactMinute(300, 0),
+			compactMinute(300, 1),
+		]);
+	});
+
+	it("places endpoint buckets after a non-zero grid start", () => {
+		const report = normalizeTcpConnectionsReport(
+			AdminNodeTcpConnectionsWireSchema.parse({
+				node: wireNode(),
+				window: "7d",
+				window_start: fixtureCatalog.timestamp.baseline(),
+				window_end: fixtureCatalog.timestamp.recent(),
+				warnings: [],
+				endpoints: [],
+				per_endpoint_series: [
+					{
+						endpoint_id: fixtureCatalog.identifier.endpointPrimary(),
+						endpoint_tag: fixtureCatalog.identifier.endpointTagPrimary(),
+						port: fixtureCatalog.endpoint.port443(),
+						start: 3,
+						count: [5, 6],
+					},
+				],
+				series_encoding: "compact",
+				series_grid: { step_seconds: 300 },
+				total: { approximate: false, at: [], max: [] },
+				classes: [],
+				subjects: [],
+			}),
+		);
+
+		expect(
+			report.per_endpoint_series[0]?.series.map((point) => point.minute),
+		).toEqual([compactMinute(300, 3), compactMinute(300, 4)]);
+	});
+
+	it("treats empty bucket lists as empty sets", () => {
+		const report = normalizeTcpConnectionsReport(
+			AdminNodeTcpConnectionsWireSchema.parse({
+				node: wireNode(),
+				window: "24h",
+				window_start: fixtureCatalog.timestamp.baseline(),
+				window_end: fixtureCatalog.timestamp.recent(),
+				warnings: [],
+				endpoints: [],
+				per_endpoint_series: [],
+				series_encoding: "compact",
+				truncated_buckets: [],
+				partial_buckets: [],
+				total: { approximate: false, at: [], max: [] },
+				classes: [],
+				subjects: [],
+			}),
+		);
+
+		expect(report.truncated_buckets).toEqual([]);
+		expect(report.partial_buckets).toEqual([]);
+	});
+
 	it("leaves legacy payloads untouched", () => {
 		const legacy = AdminNodeTcpConnectionsResponseSchema.parse({
 			node: wireNode(),

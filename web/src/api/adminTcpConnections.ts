@@ -227,7 +227,9 @@ const COMPACT_ONE_MINUTE_SECONDS = 60;
 function isNumberArray(
 	value: string[] | number[] | undefined,
 ): value is number[] {
-	return Array.isArray(value) && typeof value[0] === "number";
+	return (
+		Array.isArray(value) && (value.length === 0 || typeof value[0] === "number")
+	);
 }
 
 function bucketIso(originMs: number, index: number, stepMs: number): string {
@@ -292,8 +294,17 @@ export function normalizeTcpConnectionsReport(
 		return wire as AdminNodeTcpConnectionsResponse;
 	}
 	const originMs = Date.parse(wire.window_start);
-	const stepMs =
-		(wire.series_grid?.step_seconds ?? COMPACT_ONE_MINUTE_SECONDS) * 1000;
+	if (!Number.isFinite(originMs)) {
+		throw new Error(`invalid compact window_start: ${wire.window_start}`);
+	}
+	const stepSeconds =
+		wire.series_grid?.step_seconds ??
+		(wire.resolution === "daily"
+			? 86_400
+			: wire.resolution === "5m"
+				? 300
+				: COMPACT_ONE_MINUTE_SECONDS);
+	const stepMs = stepSeconds * 1000;
 	const truncatedIndices = isNumberArray(wire.truncated_buckets)
 		? wire.truncated_buckets
 		: [];

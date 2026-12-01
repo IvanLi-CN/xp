@@ -432,9 +432,17 @@ export function TcpConnectionUsageView({
 	const chartLineColor = palette.primary;
 	const tooltipPalette = palette.tooltip;
 	const compactTimeAxis = shouldCompactTimeAxis();
+	const bucketUnit =
+		report.resolution === "daily"
+			? "day"
+			: report.resolution === "5m"
+				? "5 minutes"
+				: "minute";
+	const latestLabel = bucketUnit === "minute" ? "current" : "latest";
 	const chartAriaLabel = hasSelection
-		? `TCP connections per minute chart, current ${currentCount} connections, peak ${peakCount}, ${selectedEndpoints.length} endpoints selected`
-		: "TCP connections per minute chart";
+		? `TCP connections per ${bucketUnit} chart, ${latestLabel} ${currentCount} ` +
+			`connections, peak ${peakCount}, ${selectedEndpoints.length} endpoints selected`
+		: `TCP connections per ${bucketUnit} chart`;
 
 	function selectAllEndpoints() {
 		setSelectedEndpointIds(computeDefaultSelection(report.endpoints));
@@ -675,7 +683,9 @@ export function TcpConnectionUsageView({
 			<div className="space-y-4 border-t border-border/70 pt-4">
 				<div className="flex flex-wrap items-start justify-between gap-3">
 					<div className="space-y-1">
-						<p className="text-lg font-semibold">Connections per minute</p>
+						<p className="text-lg font-semibold">
+							Connections per {bucketUnit}
+						</p>
 						<p className="text-sm text-muted-foreground">
 							Combined across selected endpoints. Shared sessions are not
 							deduplicated.
@@ -692,7 +702,7 @@ export function TcpConnectionUsageView({
 							<span className="font-semibold text-foreground">
 								{currentCount}
 							</span>
-							current
+							{latestLabel}
 						</Badge>
 						<Badge variant="ghost" size="sm" className="font-normal">
 							<span className="font-semibold text-foreground">{peakCount}</span>
