@@ -13,6 +13,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod download;
 use download::{download_to_path, upgrade_http_client};
+mod control_cutover;
 mod failure;
 mod history_compatibility;
 mod inputs;
@@ -321,6 +322,7 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
             );
         }
         eprintln!("would download checksums: {CHECKSUMS_ASSET_NAME}");
+        eprintln!("would verify target xp-ops control protocol: {xp_ops_asset_name}");
         eprintln!("would download asset: {xp_asset_name}");
         eprintln!("would install to: {}", xp_dest.display());
         eprintln!("would backup old binary to: {}", xp_backup.display());
@@ -382,6 +384,18 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
             ));
         }
     };
+
+    if let Err(error) =
+        control_cutover::ensure_target_driver(&paths, &release, &checksums, platform).await
+    {
+        return Err(record_early_upgrade_failure(
+            &paths,
+            &args.data_dir,
+            &release.tag_name,
+            &checksums,
+            error,
+        ));
+    }
 
     if args.allow_internal_auth_v2_cutover
         && let Err(error) = crate::internal_auth_epoch::write_cutover_marker(&args.data_dir)

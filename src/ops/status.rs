@@ -23,6 +23,7 @@ pub async fn cmd_status(paths: Paths, args: StatusArgs) -> Result<(), ExitError>
 
     if args.json {
         let out = StatusJson {
+            control_protocol_version: xp_proxy_core::control::CONTROL_PROTOCOL_VERSION,
             xp,
             cloudflared,
             xray,
@@ -68,6 +69,7 @@ pub async fn cmd_status(paths: Paths, args: StatusArgs) -> Result<(), ExitError>
 
 #[derive(Debug, Serialize)]
 struct StatusJson {
+    control_protocol_version: u16,
     xp: BinInfo,
     cloudflared: BinInfo,
     xray: BinInfo,
