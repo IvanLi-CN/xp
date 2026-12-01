@@ -13,6 +13,9 @@ mod source_journal_discard;
 #[path = "source_journal_exact.rs"]
 mod source_journal_exact;
 
+#[path = "source_journal_stream_heads.rs"]
+mod source_journal_stream_heads;
+
 #[cfg(test)]
 #[path = "tests/source_journal_exact_tests.rs"]
 mod source_journal_exact_tests;
@@ -253,11 +256,23 @@ pub(crate) struct SourceDeliveryJournalRow {
 pub(crate) struct SourceDeliveryJournalSummary {
     pub(crate) pending_segments: usize,
     pub(crate) pending_bytes: u64,
-    pub(crate) oldest: Option<SourceDeliveryJournalRow>,
+    pub(crate) oldest: Option<SourceDeliveryJournalOldest>,
     pub(crate) last_acknowledged_at: Option<u64>,
     pub(crate) last_delivery_path: Option<String>,
     pub(crate) order_repairing: bool,
     pub(crate) capacity_suspended: bool,
+}
+
+/// The pending head only needs its age and cursor. The signed wire and node identity are not
+/// needed here; reading the multi-megabyte wire column on every status probe was pure IO
+/// amplification.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceDeliveryJournalOldest {
+    /// Retained for callers and tests that identify the exact pending head.
+    #[allow(dead_code)]
+    pub(crate) id: String,
+    pub(crate) closed_at_unix_seconds: u64,
+    pub(crate) cursor: String,
 }
 
 #[derive(Debug)]
@@ -447,25 +462,73 @@ impl HistoryStorage {
             .map_err(sqlite_error)?;
         state_diagnostic.finish();
         let order_repairing = state.4 == 0;
-        let oldest = if order_repairing {
+        let oldest = if order_repairing || state.0 == 0 {
             None
         } else {
             let oldest_diagnostic = self.begin_diagnostic(
                 HistoryStorageDiagnosticOperation::SourceDeliveryJournalOldest,
                 caller_class,
             );
-            let oldest = connection
+            let head = connection
                 .query_row(
-                    "SELECT id, stream, closed_at, identity, wire
+                    "SELECT id, stream, closed_at, source_node_id, source_epoch, first_sequence
                      FROM source_delivery_journal
                      ORDER BY (stream = 'tombstone') DESC, source_node_id, source_epoch,
                               stream, first_sequence, created_at, id
                      LIMIT 1",
                     [],
-                    source_delivery_journal_row,
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(sqlite_error)?;
+            let oldest = match head {
+                None => None,
+                Some((id, stream, closed_at, source_node_id, source_epoch, first_sequence)) => {
+                    let cursor = if source_node_id.is_empty() {
+                        // Rows written before the ordering columns were backfilled still need
+                        // their signed wire to recover the cursor. This bounded fallback is
+                        // only reached for such a legacy head, not for the steady state.
+                        let wire = connection
+                            .query_row(
+                                "SELECT wire FROM source_delivery_journal WHERE id = ?1",
+                                [&id],
+                                |row| row.get::<_, Vec<u8>>(0),
+                            )
+                            .optional()
+                            .map_err(sqlite_error)?;
+                        wire.and_then(|wire| {
+                            SignedSegment::from_wire(&wire).ok().map(|segment| {
+                                let cursor = segment.canonical().first_cursor();
+                                format!(
+                                    "{}/{}/{}/{}",
+                                    cursor.source_node_id(),
+                                    cursor.source_epoch(),
+                                    cursor.stream(),
+                                    cursor.sequence()
+                                )
+                            })
+                        })
+                    } else {
+                        Some(format!(
+                            "{source_node_id}/{source_epoch}/{stream}/{first_sequence}"
+                        ))
+                    };
+                    cursor.map(|cursor| SourceDeliveryJournalOldest {
+                        id,
+                        closed_at_unix_seconds: u64::try_from(closed_at).unwrap_or(u64::MAX),
+                        cursor,
+                    })
+                }
+            };
             oldest_diagnostic.finish();
             oldest
         };
@@ -590,93 +653,6 @@ impl HistoryStorage {
             );
         }
         Ok(SourceDeliveryJournalPage::Ready(page))
-    }
-
-    pub(crate) fn source_delivery_journal_stream_heads(
-        &self,
-        streams: &[String],
-        limit: usize,
-        max_wire_bytes: usize,
-    ) -> Result<Vec<SourceDeliveryJournalRow>> {
-        let mut backend = self.lock_backend();
-        let Some(connection) = sqlite_connection(&mut backend)? else {
-            return Ok(Vec::new());
-        };
-        if limit == 0 || max_wire_bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let transaction = connection.transaction().map_err(sqlite_error)?;
-        let replay_cursor = transaction
-            .query_row(
-                "SELECT replay_stream_cursor
-                 FROM source_delivery_journal_state
-                 WHERE singleton = 1",
-                [],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .map_err(sqlite_error)?;
-        let mut live_streams = streams
-            .iter()
-            .filter(|stream| stream.as_str() != "tombstone")
-            .cloned()
-            .collect::<Vec<_>>();
-        live_streams.sort();
-        live_streams.dedup();
-        let start = replay_cursor
-            .as_deref()
-            .and_then(|cursor| live_streams.iter().position(|stream| stream == cursor))
-            .map_or(0, |index| (index + 1) % live_streams.len().max(1));
-        let mut ordered_streams = Vec::with_capacity(live_streams.len() + 1);
-        if streams.iter().any(|stream| stream == "tombstone") {
-            ordered_streams.push("tombstone".to_owned());
-        }
-        ordered_streams.extend(
-            (0..live_streams.len())
-                .map(|offset| live_streams[(start + offset) % live_streams.len()].clone()),
-        );
-
-        let mut head_ids = Vec::with_capacity(ordered_streams.len().min(limit));
-        let mut wire_bytes = 0_usize;
-        for stream in ordered_streams.iter().take(limit) {
-            let head = transaction
-                .query_row(
-                    "SELECT id, length(wire)
-                     FROM source_delivery_journal
-                     WHERE stream = ?1
-                     ORDER BY source_node_id, source_epoch, first_sequence,
-                              created_at, id
-                     LIMIT 1",
-                    [stream],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()
-                .map_err(sqlite_error)?;
-            let Some((id, wire_len)) = head else {
-                continue;
-            };
-            let wire_len = usize::try_from(wire_len)
-                .map_err(|_| HistoryStorageError("negative journal wire length".to_owned()))?;
-            if wire_len > max_wire_bytes.saturating_sub(wire_bytes) {
-                continue;
-            }
-            wire_bytes = wire_bytes.saturating_add(wire_len);
-            head_ids.push(id);
-        }
-        let mut heads = Vec::with_capacity(head_ids.len());
-        for id in head_ids {
-            heads.push(
-                transaction
-                    .query_row(
-                        "SELECT id, stream, closed_at, identity, wire
-                         FROM source_delivery_journal WHERE id = ?1",
-                        [id],
-                        source_delivery_journal_row,
-                    )
-                    .map_err(sqlite_error)?,
-            );
-        }
-        transaction.commit().map_err(sqlite_error)?;
-        Ok(heads)
     }
 
     pub(crate) fn repair_source_delivery_journal_order_page(
@@ -896,14 +872,17 @@ impl HistoryStorage {
         )
     }
 
-    pub(crate) fn acknowledge_source_delivery_journal_with_cursor_and_control_and_metrics(
+    /// Acknowledge a delivered journal page and persist the control snapshot in the same
+    /// transaction. Used where an in-memory terminal decision (a stream quarantine) must not be
+    /// durable only through a later coalesced flush.
+    pub(crate) fn acknowledge_source_delivery_journal_with_control_and_metrics(
         &self,
         ids: &[String],
         acknowledged_at_unix_seconds: Option<u64>,
         delivery_path: Option<&str>,
         replay_stream_cursor: Option<&str>,
         control_payload: &[u8],
-        attempt: super::metrics::SourceDeliveryAttempt,
+        attempt: Option<super::metrics::SourceDeliveryAttempt>,
     ) -> Result<()> {
         self.acknowledge_source_delivery_journal_inner(
             ids,
@@ -911,7 +890,28 @@ impl HistoryStorage {
             delivery_path,
             replay_stream_cursor,
             Some(control_payload),
-            Some(attempt),
+            attempt,
+        )
+    }
+
+    /// Acknowledge a delivered journal page without rewriting the control snapshot. The ACK
+    /// removes durable rows and updates the journal state row; the runtime's in-memory replay
+    /// window is reconstructed from the journal on restart, so a maintenance flush is enough.
+    pub(crate) fn acknowledge_source_delivery_journal_with_cursor_and_optional_metrics(
+        &self,
+        ids: &[String],
+        acknowledged_at_unix_seconds: Option<u64>,
+        delivery_path: Option<&str>,
+        replay_stream_cursor: Option<&str>,
+        attempt: Option<super::metrics::SourceDeliveryAttempt>,
+    ) -> Result<()> {
+        self.acknowledge_source_delivery_journal_inner(
+            ids,
+            acknowledged_at_unix_seconds,
+            delivery_path,
+            replay_stream_cursor,
+            None,
+            attempt,
         )
     }
 

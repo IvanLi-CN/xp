@@ -96,7 +96,7 @@ impl RepositoryReplicaRuntime {
                 metadata_changed = true;
             }
             if metadata_changed {
-                self.persist_control_state()?;
+                self.persist_control_state_lazy()?;
             }
         }
         if !self.uses_sqlite_history() || self.snapshot.sequence_summary_blocks_complete {
@@ -125,7 +125,7 @@ impl RepositoryReplicaRuntime {
                 .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
             self.snapshot.sequence_summary_migration_cursor = cursor;
             self.snapshot.sequence_summary_migration_complete = complete;
-            self.persist_control_state()?;
+            self.persist_control_state_lazy()?;
             return Ok(false);
         }
         let dirty = self
@@ -166,7 +166,11 @@ impl RepositoryReplicaRuntime {
             .repository_history_dirty_sequence_summary_blocks(1)
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
             .is_empty();
-        self.persist_control_state()?;
+        if self.snapshot.sequence_summary_blocks_complete {
+            self.persist_control_state()?;
+        } else {
+            self.persist_control_state_lazy()?;
+        }
         Ok(self.snapshot.sequence_summary_blocks_complete)
     }
 

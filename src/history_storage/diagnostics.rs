@@ -141,7 +141,8 @@ impl HistoryStorageDiagnosticOperation {
                 "FROM source_delivery_journal_state WHERE singleton = 1"
             ),
             Self::SourceDeliveryJournalOldest => concat!(
-                "SELECT id, stream, closed_at, identity, wire FROM source_delivery_journal ",
+                "SELECT id, stream, closed_at, source_node_id, source_epoch, first_sequence ",
+                "FROM source_delivery_journal ",
                 "ORDER BY (stream = 'tombstone') DESC, source_node_id, source_epoch, ",
                 "stream, first_sequence, created_at, id LIMIT 1"
             ),

@@ -535,7 +535,7 @@ impl RepositoryReplicaRuntime {
             self.snapshot
                 .local_source
                 .last_dynamic_relay_attempt_unix_seconds = Some(now_unix_seconds);
-            self.persist_control_state()?;
+            self.persist_control_state_lazy()?;
         }
         Ok(due)
     }
@@ -693,7 +693,7 @@ impl RepositoryReplicaRuntime {
         for id in obsolete.keys() {
             self.snapshot.local_source.deletion_marker_keys.remove(id);
         }
-        if let Err(error) = self.persist_control_state() {
+        if let Err(error) = self.persist_control_state_lazy() {
             self.snapshot
                 .local_source
                 .deletion_marker_keys
@@ -728,6 +728,16 @@ impl RepositoryReplicaRuntime {
         selected_repository_id: &str,
         succeeded: bool,
     ) -> Result<(), RepositoryRuntimeError> {
+        // Failover hysteresis must survive a restart, so a real transition commits immediately.
+        // The steady state (primary success with cleared counters) writes nothing.
+        let previous = (
+            self.snapshot
+                .local_source
+                .primary_failure_repository_id
+                .clone(),
+            self.snapshot.local_source.primary_failure_cycles,
+            self.snapshot.local_source.standby_success_cycles,
+        );
         if self
             .snapshot
             .local_source
@@ -755,9 +765,7 @@ impl RepositoryReplicaRuntime {
                 self.snapshot.local_source.primary_failure_cycles = 0;
                 self.snapshot.local_source.standby_success_cycles = 0;
             }
-            return self.persist_control_state();
-        }
-        if succeeded {
+        } else if succeeded {
             self.snapshot.local_source.primary_failure_cycles = 0;
             self.snapshot.local_source.standby_success_cycles = 0;
         } else {
@@ -768,7 +776,14 @@ impl RepositoryReplicaRuntime {
                 .primary_failure_cycles
                 .saturating_add(1);
         }
-        self.persist_control_state()
+        let changed = previous.0 != self.snapshot.local_source.primary_failure_repository_id
+            || previous.1 != self.snapshot.local_source.primary_failure_cycles
+            || previous.2 != self.snapshot.local_source.standby_success_cycles;
+        if changed {
+            self.persist_control_state()
+        } else {
+            Ok(())
+        }
     }
 
     fn record_local_source_backpressure_gap(

@@ -52,10 +52,36 @@ impl RepositoryReplicaRuntime {
         &mut self,
         now_unix_seconds: u64,
     ) -> Result<(), RepositoryRuntimeError> {
+        // Query and catch-up paths advance at most one rebuild page; the five-second maintenance
+        // worker drains a bounded slice instead (see `prepare_for_replication_with_rebuild_pages`).
+        self.prepare_for_replication_with_rebuild_pages(now_unix_seconds, 1)
+    }
+
+    pub(crate) fn prepare_for_replication_with_rebuild_pages(
+        &mut self,
+        now_unix_seconds: u64,
+        rebuild_pages: usize,
+    ) -> Result<(), RepositoryRuntimeError> {
         if self.derived_maintenance_deferred() {
             return Ok(());
         }
-        self.advance_partition_summary_rebuild_page()?;
+        // Advance bounded pages inside a local two-second slice, while the coalesced control
+        // snapshot keeps the progress write off the hot path. A page that cannot advance (for
+        // example a malformed payload) stops the slice instead of re-reading the same rows.
+        let rebuild_started = std::time::Instant::now();
+        let mut last_cursor = self.snapshot.partition_summary_cursor.clone();
+        for _ in 0..rebuild_pages.min(16) {
+            if rebuild_started.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            if self.advance_partition_summary_rebuild_page()? {
+                break;
+            }
+            if self.snapshot.partition_summary_cursor == last_cursor {
+                break;
+            }
+            last_cursor = self.snapshot.partition_summary_cursor.clone();
+        }
         self.advance_sequence_summary_block_rebuild_slice(1)?;
         self.rebuild_if_stale(now_unix_seconds)?;
         self.prune_retention(now_unix_seconds)

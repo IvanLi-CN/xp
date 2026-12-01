@@ -18,6 +18,16 @@ pub(super) fn spawn(state: AppState) {
 }
 
 pub(super) async fn run_maintenance_cycle(state: &AppState) {
+    // Coalesced maintenance and delivery observability progress is flushed on the same five
+    // second cadence for every node, including source-only runtimes that never reach the
+    // repository maintenance below. Critical state keeps persisting from its own commit path.
+    let replica = state.repository_replica.clone();
+    let flushed =
+        tokio::task::spawn_blocking(move || replica.blocking_lock().flush_control_state_if_due())
+            .await;
+    if let Ok(Err(error)) = flushed {
+        tracing::warn!(%error, "history control state flush deferred");
+    }
     let local_is_repository = {
         let store = state.store.lock().await;
         store

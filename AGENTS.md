@@ -137,6 +137,19 @@
   64 pages after ordinary commits and 512 pages after each payload migration page. A zero budget
   performs no work; it never enables SQLite's unbounded zero-budget behavior.
 
+  History control state is persisted by urgency. Capture progress, receiver checkpoints,
+  tombstones, gaps and backfill cursors commit immediately with their rows. Maintenance cursors
+  and delivery observability are coalesced to a bounded five-minute flush; a crash replays only
+  idempotent maintenance. A retention page whose rows and aggregate metadata are unchanged and
+  whose expiry probe is empty writes no history rows and leaves the sweep cursor to the next
+  coalesced flush; it still prunes expired repair-cache segments. Delivery ACKs delete journal rows
+  and update the durable journal state without rewriting the control snapshot per page; hydration
+  reconstructs the bounded replay window, while a terminal stream quarantine rides the ACK
+  transaction. Pending-head status reads indexed cursor columns only; a legacy head with an empty
+  cursor may read its signed wire once. Partition-summary rebuild advances 2048-row pages; the
+  five-second maintenance worker drains up to 16 pages inside a local two-second slice, while
+  query and catch-up paths advance one page, and the control snapshot follows the same flush.
+
   Linux/glibc XP startup caps allocator arenas at two before creating Tokio workers unless
   the operator supplies MALLOC_ARENA_MAX. musl and other allocators retain their native behavior.
 
@@ -177,6 +190,11 @@
   primary without changing the outbox or source epoch. Old metadata is rebuilt
   in place; predecessor rollback cannot consume v3-prefixed digests. Permanent gaps keep
   queries partial and replica convergence false even after retained-data verification.
+  Deep-verification retained partition summaries rebuild in bounded 2048-row SQLite keyset pages;
+  the maintenance worker drains up to 16 pages inside a local two-second slice, while query and
+  catch-up paths advance one page. The cached snapshot is written on the coalesced control-state
+  boundary, and a summary whose cache is not rebuilt returns
+  `partitions_included=false` without reading payloads.
   Prefix tombstones block matching subject, observer, schema and key prefixes across sources and
   epochs; exact tombstones protect the affected target and backfill streams. Repository transactions
   apply deletions after record upserts so a batch cannot resurrect a record it also deletes.

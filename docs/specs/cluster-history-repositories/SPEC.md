@@ -292,8 +292,13 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
   和 `in_progress`；诊断字段 additive/defaulted，旧快照和旧 peer 缺失时按默认值读取。每次
   response、gap、watermark 和 checkpoint 的成功提交仍必须保持原子；诊断写入失败必须报告
   `storage_error` 并保留原 pending checkpoint，不能把 repair 误报为完成。
+  这些可观测诊断随控制快照的合并持久化边界落盘，崩溃可丢失最近一次未刷新的诊断，但不得
+  丢失 pending checkpoint 或原子提交的数据；实际刷新失败仍须报告 `storage_error` 并保留原
+  pending checkpoint，不能把 repair 误报为完成。
 - deep verification 的 retained partition summary 使用控制快照中的持久缓存，并由后台按
-  SQLite keyset 有界重建；缓存未完成时 summary 保持 segment/gap 可用并返回
+  SQLite keyset 有界重建；重建每页最多 2048 行，五秒维护 worker 在本地两秒片内最多推进
+  16 页，查询与追赶路径每次一页；缓存快照只在既有合并持久化边界写入。缓存未完成时 summary
+  保持 segment/gap 可用并返回
   `partitions_included=false`，不得读取或反序列化 payload 来响应 summary，也不得因此把
   peer 判定为 deep-verification 成功。缓存完成后才恢复原有 partition JSON；有序新记录可增量
   更新，迟到记录、tombstone 或 retention 改写会使缓存失效并从磁盘重新建立，不删除或改写历史行。
@@ -500,9 +505,16 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
 - 序号块每页最多重建 16 块；最后一页提交后在 worker 锁内立即持久化完成位，不等待空闲 tick。
 - dirty block 或迁移未完成时不发布完整摘要；后续写入使受影响块失效，重启保留已提交进度。
 - 仓库磁盘达到护栏时停止历史写入但不影响 Raft、join、配置、代理或升级。
-- Retention 对内容及聚合元信息均未变化的有界页面不得删除并重写历史行或重置分区摘要；
-  游标持久化、过期删除及旧行元信息回填仍须执行，实际过期删除必须使摘要失效。
+- Retention 对内容及聚合元信息均未变化的有界页面不得删除并重写历史行、重置分区摘要，
+  该页不写历史行，只清理过期修复缓存段；扫描游标只在既有合并持久化边界写入，崩溃后从最后持久化位置重放
+  有界扫描。过期删除及旧行元信息回填仍须执行，实际过期删除必须使摘要失效。
   无效聚合元信息不得被误判为未变化；原始行可合法地持久化空聚合范围。
+- 控制快照按持久化紧迫性分级：采集进度、接收水位、tombstone、gap 和回填游标必须与其行
+  同事务立即提交；维护游标与投递可观测状态必须按固定五分钟边界合并提交，崩溃只重放幂等
+  维护。ACK 只删除 journal 行并更新持久投递状态，不得按页重写控制快照；有界重放窗口由
+  hydration 重建。待投递头部状态查询只读取匹配投递顺序索引的游标列，不读取或反序列化
+  wire；仅旧格式空游标行允许一次有界 wire 回落。分区摘要重建每页 2048 行；五秒维护 worker
+  在本地两秒片内最多推进 16 页，查询与追赶路径每次一页；其控制快照同样走合并边界。
 - legacy relay payload 仅保留接收边界的 wire 兼容性；repository worker 不构造、不发送
   relay 请求，也不得把公网传输失败误报为数据已持久化。
 - 仓库过期超过 tombstone horizon 时不得继续宣称 converged。存在未确认的旧格式本地页时，

@@ -7,7 +7,7 @@ mod storage_source;
 // Initial source backfill is complete before this maintenance path runs. Keep the page bounded
 // like retention compaction, while avoiding a 32-row page that turns a large existing repository
 // into an unnecessarily long serialized rebuild.
-const PARTITION_SUMMARY_REBUILD_PAGE_SIZE: usize = 256;
+const PARTITION_SUMMARY_REBUILD_PAGE_SIZE: usize = 2_048;
 
 impl RepositoryReplicaRuntime {
     pub(crate) fn set_repository_quota_bytes(
@@ -167,7 +167,7 @@ impl RepositoryReplicaRuntime {
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         let Some(last_row) = rows.last() else {
             self.snapshot.partition_summaries_complete = true;
-            self.persist_control_state()?;
+            self.persist_control_state_lazy()?;
             tracing::info!(
                 elapsed_ms = started_at.elapsed().as_millis() as u64,
                 "history partition summary rebuild completed"
@@ -194,7 +194,7 @@ impl RepositoryReplicaRuntime {
         super::sync::accumulate_record_partitions(&mut summaries, records.iter())?;
         self.snapshot.partition_summaries = summaries.into_values().collect();
         self.snapshot.partition_summary_cursor = Some(last_cursor);
-        self.persist_control_state()?;
+        self.persist_control_state_lazy()?;
         tracing::info!(
             rows = row_count,
             page_size = PARTITION_SUMMARY_REBUILD_PAGE_SIZE,
@@ -226,7 +226,7 @@ impl RepositoryReplicaRuntime {
         let Some(last_id) = rows.last().map(|row| row.id.clone()) else {
             self.snapshot.legacy_segment_cursor_index_after_id = None;
             self.snapshot.legacy_segment_cursor_index_complete = true;
-            self.persist_control_state()?;
+            self.persist_control_state_lazy()?;
             return Ok(true);
         };
         let segments = rows
@@ -241,7 +241,7 @@ impl RepositoryReplicaRuntime {
             .upsert_repository_history_segments(&indexed_rows)
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         self.snapshot.legacy_segment_cursor_index_after_id = Some(last_id);
-        self.persist_control_state()?;
+        self.persist_control_state_lazy()?;
         Ok(false)
     }
 
@@ -760,6 +760,22 @@ impl RepositoryReplicaRuntime {
                 .storage
                 .repository_history_has_expired_records(record_expiry_cutoff)
                 .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+        // Nothing in this page changes: the raw rows are already in their retained form and no
+        // expired row exists. Advancing the in-memory sweep cursor and deferring the control
+        // snapshot removes a full multi-megabyte SQLite transaction per page; a restart simply
+        // replays the bounded sweep from the last persisted cursor.
+        if unchanged && !has_expired {
+            let outcome = self
+                .storage
+                .prune_expired_repository_history_segments(repair_cache_cutoff)
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+            self.storage_degraded |= outcome.maintenance_degraded;
+            self.snapshot.retention_compaction_cursor = next_retention_cursor;
+            self.snapshot.retention_compaction_continuation = next_retention_continuation;
+            self.persist_control_state_lazy()?;
+            diagnostic.finish();
+            return Ok(());
+        }
         let previous_snapshot = self.snapshot.clone();
         if !unchanged || has_expired {
             self.reset_partition_summary_cache();

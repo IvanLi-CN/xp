@@ -162,7 +162,7 @@ async fn replicate_ready_repositories(state: &AppState) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut runtime = state.repository_replica.lock().await;
-    repository_blocking(|| runtime.prepare_for_replication(now))?;
+    repository_blocking(|| runtime.prepare_for_replication_with_rebuild_pages(now, 16))?;
     drop(runtime);
     let (work, tombstone_acknowledgements) = {
         let mut runtime = state.repository_replica.lock().await;

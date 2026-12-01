@@ -230,7 +230,8 @@ The instrumented boundaries are:
 - tiered backfill page execution, export lease refresh/finish/session checks, received-at cutoff,
   and both watermark reads;
 - retention expiry probes, compaction pages, export leases, and replacement/prune maintenance.
-- source-delivery journal summary reads used by runtime status.
+- source-delivery journal summary reads used by runtime status; the head probe reads only the
+  stream index cursor columns, with one wire fallback for a legacy head whose cursor is empty.
 
 Runtime status reads exact record and segment counts from the singleton
 `repository_history_counts` row. Insert/delete triggers update that row in the same transaction as
