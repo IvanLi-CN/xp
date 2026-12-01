@@ -217,8 +217,9 @@
 - Inputs：升级、回滚、崩溃重启。
 - Outputs：混合版本对不激活新快照；但旧 proxy 可能继续以旧 generation 服务，而新 `xp` 读其
   状态会被拒，per-membership 采样随之中断。升级与回滚不存在跨两个二进制的原子事务；运维
-  MUST 把停止 proxy 与替换或恢复两个二进制视为同一步骤。v2 与 v3 的升级/回滚证据见
-  VER-SS2022-052。
+  MUST 把停止 proxy 与替换或恢复两个二进制视为同一步骤。`xp-ops upgrade` 在任何服务停止或
+  二进制替换前校验目标 `xp-ops` 的 control protocol；不一致时 MUST 以 `pair_cutover_required`
+  失败并由目标驱动完成成对升级。v2 与 v3 的升级/回滚证据见 VER-SS2022-052。
 
 #### REQ-SS2022-053
 
@@ -307,7 +308,7 @@ xp-proxy-core client -> xp-proxy SS listener      (自检与回归)
   Method: 归属推导矩阵与切换前置探针。
   Pass: 推导正确，版本不匹配在切换前失败。
 - **VER-SS2022-052** covers: REQ-SS2022-052, REQ-SS2022-053.
-  Method: v2/v3 快照与状态响应拒绝、切换/部署前置探针、文档同步检查。
+  Method: v2/v3 快照与状态响应拒绝、切换/部署前置探针、目标驱动 cutover 门禁、文档同步检查。
   Pass: 协议版本不匹配的 proxy 在切换/部署停止服务前被拒绝；已运行的混合版本对不会激活新快照，
   但旧 generation 可继续服务而 per-membership 采样中断。成对的 v2↔v3 升级与回滚证据尚未
   产生，在 `./IMPLEMENTATION.md` 的 Remaining Gaps 中记为 OUTSTANDING。

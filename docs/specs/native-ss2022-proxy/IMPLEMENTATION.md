@@ -69,8 +69,12 @@
 - 用 native 客户端替换 `endpoint_probe` 的 SS 探测（独立后续事项，复用本主题模块）。
 - 向 `shadowsocks-rust` 上游请求 `ProxyServerStream` 级别的公开认证用户访问器（`user_key()`
   本身已公开，但流不暴露它）与服务端分帧/UDP payload API，以最终删除自研 EIH 与分帧。
-- OUTSTANDING：成对的 v2↔v3 升级与回滚证据（REQ-SS2022-052、AC-6）尚未产生，本次变更没有
-  执行配对的 v2↔v3 运行；当前只有 v2/v3 快照与状态响应拒绝的代码路径与单测。
+- `xp-ops upgrade` 已在任何服务停止或二进制替换前下载并校验目标 `xp-ops`，通过
+  `status --json` 的 control protocol 字段探测目标协议；不一致时以 `pair_cutover_required` 失败并指向
+  目标驱动。跨协议的成对升级由目标驱动执行，不再由旧驱动进入服务阶段。
+- OUTSTANDING：成对的 v2↔v3 升级与回滚验收证据（REQ-SS2022-052、AC-6）仍待生成；当前只有
+  快照/状态响应拒绝、cutover 门禁与单测。回滚在代理无法激活快照时同时恢复 `xp` 的加固仍
+  由 #548 跟踪。
 - 已知限制：`credential_epoch` 轮换只影响新握手与新的 UDP association；已建立的 SS TCP 会话
   继续转发，直到客户端或目标端关闭。
 - VLESS 侧 per-endpoint membership 授权与激活自检的对齐另行跟踪；当前 SS 路径更严格。
