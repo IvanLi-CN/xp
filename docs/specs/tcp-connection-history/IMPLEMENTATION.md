@@ -21,13 +21,23 @@
   `deleted_subjects` 与旧字段兼容；旧目标节点降级为 `unsupported` + `target_node_unsupported`。
 - 已实现：24h/7d 旧目标节点归一化为 `quality=unsupported` + `target_node_unsupported`；
   30d/90d 无可用 Repository 时返回 `partial` + `repository_unsupported`。
+- 已实现：`series=compact` 列式投影（`series_grid`、稀疏 `at[]` 列、`series_encoding` 回显）、
+  `per_endpoint_series` 按解析分辨率归并取桶内 `max`、24h/7d fan-out 全参数转发与
+  `admin.node-tcp-connections-compact-v1` capability。两种形状由同一 `HistorySnapshot` 序列化，
+  legacy 响应保持逐字节不变。
+- 待实现：`subjects` 的 64 KiB 单页上限与 `subjects_next_cursor`；当前只按 `subjects_limit`
+  截断，cursor 恒为 null。
 
 ## Frontend
 
 - 已实现：`All connections` 全站 total + 类别堆叠图，展示 current/peak/quality/resolution。
 - 已实现：旧 Web/旧响应形状兼容读取（full-site 字段 optional，缺失时回退旧 inbound 视图）。
 - 已实现：truncated / partial / deleted_subjects / subjects_omitted / subjects_truncated 状态提示。
-- 待实现：30d/90d 窗口按钮与 outbound_other UID tooltip 细分。
+- 待实现：outbound_other UID tooltip 细分。
+- 已实现：compact 解码器把 `at[]` 列与 `start` / `count[]` 还原为既有 point 模型；legacy
+  响应原样透传，旧节点仍按旧形状渲染。
+- 待实现：`LARGE_READ_REQUEST_TIMEOUT_MS` 只能在所有可达的 24h/7d 目标都声明 compact 之后
+  删除；在此之前新 Web 仍可能收到旧形状的大响应，普通 8 秒读会重新超时。
 
 ## Coverage
 
@@ -52,9 +62,9 @@
 
 ## Recorded Delivery State
 
-- Status: complete
+- Status: complete — compact projection shipped (known gap: 64 KiB subject page limit)
 - Created: 2026-11-25
-- Last: 2026-11-26
+- Last: 2026-12-01
 
 ## 实现里程碑（Milestones / Delivery checklist）
 

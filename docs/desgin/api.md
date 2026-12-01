@@ -967,8 +967,9 @@ Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供�
 `GET /api/admin/nodes/{node_id}/tcp-connections?window=24h|7d|30d|90d`
 
 可选参数：`resolution=auto|1m|5m|daily`、可重复 `class`、可重复 `endpoint_id`、
-`subjects_limit`。24h/7d 走目标节点本地；30d/90d 查询支持
-`history.node-tcp-connections.v1` 的 ready Repository。
+`subjects_limit`、`series=compact`。24h/7d 走目标节点本地；30d/90d 查询支持
+`history.node-tcp-connections.v1` 的 ready Repository。24h/7d 的 `window` 与上述全部参数必须原样
+转发给目标节点的 local 路由，否则跨节点视图的过滤会静默失效。
 
 下方 JSON 仅为 24h/7d 旧兼容子集。响应同时保留 `warnings`、`endpoints`、
 `per_endpoint_series` 与完整 `node`，并新增 `total`、`classes`、`subjects`、`quality`、
@@ -1023,7 +1024,17 @@ Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供�
 
 说明：
 
-- `per_endpoint_series` 为每个 endpoint 的逐分钟 TCP 连接数，不做跨 endpoint 去重。
+- `per_endpoint_series` 为每个 endpoint 的连接数桶，不做跨 endpoint 去重。不带
+  `series=compact` 时保持现有逐分钟形状（未观测分钟补零），逐字节不变。
+- `series=compact` 时响应回显 `series_encoding="compact"`，`total` / `classes` / `subjects`
+  与 `per_endpoint_series` 改为列式：`series_grid.step_seconds`、每条 series 的 `at[]` 索引与
+  平行值数组；1m 只发 `max`，5m/daily 发 `min`/`max`/`avg`/`actual`，`per_endpoint_series`
+  发 `start` / `count[]`（桶内取 `max`）；`truncated_buckets` / `partial_buckets` 改用网格索引。
+  桶步长取解析后的分辨率：24h 默认 60 秒（显式 `5m`/`daily` 为 300/86,400 秒），7d 默认
+  300 秒，`resolution=1m` 在 7d 下按 5m 处理。语义与等价规则见
+  [`tcp-connection-history`](../specs/tcp-connection-history/SPEC.md) 的「响应 wire encoding」。
+  目标节点是不认识该参数的旧版本时忽略它并返回旧形状，不回显 `series_encoding`；30d/90d 由
+  组装响应的节点决定；客户端根据该字段是否存在选择解码器。
 - `endpoints` 为 `{endpoint_id, endpoint_tag, port}` 元数据；新 `subjects` 通过 `endpoint_id`
   关联标签与端口。
 - `warnings` 保持旧代码 `unsupported_platform` / `socket_read_failed`；新原因写 `reasons`。
@@ -1048,4 +1059,6 @@ Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供�
 
 仅供节点间 fan-out 聚合使用，要求 internal signature：
 
-- `GET /api/admin/_internal/nodes/tcp-connections/local?window=24h|7d`
+- `GET /api/admin/_internal/nodes/tcp-connections/local`：只接受 24h/7d；除 `window` 外还必须
+  接受 `resolution`、可重复 `class` / `endpoint_id`、`subjects_limit` 与 `series`，并原样生效。
+  fan-out 不得丢弃调用方的任何查询参数。

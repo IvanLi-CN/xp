@@ -25,3 +25,22 @@
 现在普通内部读的预算只约束 admission 与首字节（10 秒），签名响应头验证后由独立 60 秒 body
 lease 接管。验收时在受管节点上确认非本机节点的 `TCP connections` 标签页返回完整历史；
 具体节点标识与桶数只保留在仓库外的私人运维记录中。
+
+## 响应体积与列式编码（#546）
+
+24h/1m 响应实测（生产节点）2.10 MB / 9–21 秒，7d/5m 1.57 MB / 12.6 秒；`subjects` 占 48%，面板
+只读 `point.max`。新增 `series=compact` 列式投影与 `admin.node-tcp-connections-compact-v1`
+capability：桶网格只发一次，每条 series 用稀疏 `at[]` 索引加平行值列，1m 只发 `max`；默认
+旧形状逐字节不变（含 `per_endpoint_series` 的逐分钟补零）。compact 形状下
+`per_endpoint_series` 按分辨率归并取桶内 `max`，7d 每端点由 10,080 个分钟点降为约 2,016 个
+5m 桶。24h/7d fan-out 同时补上 `resolution`/`class`/`endpoint_id`/`subjects_limit`/`series`
+的转发，此前远端视图会静默忽略过滤。该测量来自 64 KiB subject 页限尚未强制的构建。
+
+实现已落地：`series=compact` 由与 legacy 相同的 `HistorySnapshot` 生成，`series` 只接受
+`compact`，其他值返回 `400`；24h/7d fan-out 转发全部查询参数并把目标 payload 原样透传。
+同一夹具（13 条稠密 series，比生产节点更重）实测：24h 从 2,317,362 B 降到 106,358 B，
+7d/5m 从 3,243,869 B 降到 349,326 B；生产节点的 legacy 体积见本节首段。
+
+压缩与 peer 预算重标定不在本变更内：`tower-http` 仍未启用响应压缩，#543 提高的是所有 peer
+读共享的预算（首字节 90 秒、body lease 180 秒），需在 compact 落地后按实测重新标定。
+上一节所述的首字节 10 秒 / body lease 60 秒与 1.0 MiB 体积已被 #543 与本次测量取代。

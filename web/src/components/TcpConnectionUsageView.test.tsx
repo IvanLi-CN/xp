@@ -107,6 +107,19 @@ describe("<TcpConnectionUsageView />", () => {
 		expect(screen.getByText("Connections per minute")).toBeInTheDocument();
 	});
 
+	it("labels the bucket unit from the resolved resolution", () => {
+		render(
+			<TcpConnectionUsageView
+				window="7d"
+				onWindowChange={vi.fn()}
+				report={{ ...baseReport, resolution: "5m" }}
+			/>,
+		);
+
+		expect(screen.getByText("Connections per 5 minutes")).toBeInTheDocument();
+		expect(screen.getAllByText("latest")).toHaveLength(1);
+	});
+
 	it("aggregates selected endpoints and updates summary cards", () => {
 		render(
 			<TcpConnectionUsageView

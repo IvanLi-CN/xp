@@ -6,14 +6,15 @@ use serde::{Deserialize, Serialize};
 use axum::{
     Extension, Json,
     extract::{Path, Query},
+    response::{IntoResponse, Response},
 };
 
 use crate::{
     domain::Node,
     state::{DeletedEndpointRegistry, JsonSnapshotStore},
     tcp_connection_history::{
-        ConnectionClass, Point, PointSeries, Resolution, filter_deleted_subjects,
-        parse_daily_payload, series_from_daily_payloads,
+        ConnectionClass, Point, PointSeries, Resolution, parse_daily_payload,
+        series_from_daily_payloads,
     },
     tcp_connection_usage::{
         TcpConnectionEndpointView, TcpConnectionUsageEndpointOption,
@@ -22,6 +23,11 @@ use crate::{
     },
 };
 
+use super::tcp_connection_compact::{
+    CompactEndpointSeries, CompactHistoryView, compact_endpoint_series, compact_history,
+    step_seconds as compact_step_seconds,
+};
+use super::tcp_connection_peer::{forward_peer_payload, peer_local_query};
 use super::{
     ApiError, AppState, InternalSignatureAuth, history_repository, mesh, send_mesh_internal_read,
 };
@@ -206,7 +212,38 @@ pub(super) struct HistoryRequest<'a> {
     pub(super) gaps: Vec<GapView>,
 }
 
-pub(super) fn build_history_view(request: HistoryRequest<'_>) -> ConnectionHistoryView {
+pub(super) struct SnapshotSeries {
+    pub(super) class: String,
+    pub(super) approximate: bool,
+    pub(super) points: Vec<Point>,
+}
+
+pub(super) struct SnapshotSubject {
+    pub(super) class: String,
+    pub(super) subject: String,
+    pub(super) points: Vec<Point>,
+}
+
+pub(super) struct HistorySnapshot {
+    pub(super) window: String,
+    pub(super) resolution: String,
+    pub(super) window_start: DateTime<Utc>,
+    pub(super) window_end: DateTime<Utc>,
+    pub(super) quality: String,
+    pub(super) reasons: Vec<String>,
+    pub(super) gaps: Vec<GapView>,
+    pub(super) deleted_subjects: Vec<DeletedSubject>,
+    pub(super) subjects_truncated: bool,
+    pub(super) subjects_omitted: bool,
+    pub(super) watermark: Option<String>,
+    pub(super) total: Vec<Point>,
+    pub(super) classes: Vec<SnapshotSeries>,
+    pub(super) subjects: Vec<SnapshotSubject>,
+}
+
+/// Shared semantic model of one response. Both the legacy point shape and the compact columnar
+/// shape serialize this same snapshot, so they cannot drift apart.
+pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnapshot {
     let HistoryRequest {
         series,
         window,
@@ -232,57 +269,48 @@ pub(super) fn build_history_view(request: HistoryRequest<'_>) -> ConnectionHisto
         .map(String::as_str)
         .collect::<Vec<_>>();
     let matches_filter = |subject: &str| filter.is_empty() || filter.contains(&subject);
+    let blocked = deleted_by_class(deleted, node_id);
 
-    let total_points = series.total.iter().map(point_view).collect::<Vec<_>>();
     let classes = series
         .classes
         .iter()
-        .map(|(class, points)| ClassSeriesView {
+        .map(|(class, points)| SnapshotSeries {
             class: class.as_str().to_string(),
             approximate: class_approximate(resolution),
-            points: points.iter().map(point_view).collect(),
+            points: points.clone(),
         })
         .collect::<Vec<_>>();
 
-    let mut visible = series.clone();
-    filter_deleted_subjects(&mut visible, &deleted_by_class(deleted, node_id));
     let mut subjects = Vec::new();
-    for ((class, subject), points) in &visible.subjects {
+    for ((class, subject), points) in &series.subjects {
+        if blocked
+            .get(class)
+            .is_some_and(|removed| removed.iter().any(|item| item == subject))
+        {
+            continue;
+        }
         if *class == ConnectionClass::Inbound && !matches_filter(subject) {
             continue;
         }
-        subjects.push(SubjectSeriesView {
+        subjects.push(SnapshotSubject {
             class: class.as_str().to_string(),
             subject: subject.clone(),
-            approximate: false,
-            points: points.iter().map(point_view).collect(),
+            points: points.clone(),
         });
     }
     let subjects_truncated = subjects.len() > subjects_limit;
     subjects.truncate(subjects_limit);
 
-    let truncated_buckets = total_points
-        .iter()
-        .filter(|point| point.truncated)
-        .map(|point| point.bucket_start.clone())
-        .collect::<Vec<_>>();
-    let partial_buckets = total_points
-        .iter()
-        .filter(|point| point.partial)
-        .map(|point| PartialBucket {
-            bucket_start: point.bucket_start.clone(),
-            reason: "partial_read".to_string(),
-        })
-        .collect::<Vec<_>>();
-
     let mut reasons = reasons;
     if !deleted_subjects.is_empty() && !reasons.iter().any(|item| item == "endpoint_deleted") {
         reasons.push("endpoint_deleted".to_string());
     }
+    let truncated = series.total.iter().any(|point| point.truncated);
+    let partial = series.total.iter().any(|point| point.partial);
     let quality = if reasons.iter().any(|item| item == "unsupported") {
         "unsupported"
-    } else if !truncated_buckets.is_empty()
-        || !partial_buckets.is_empty()
+    } else if truncated
+        || partial
         || series.total.is_empty()
         || reasons.iter().any(|item| {
             matches!(
@@ -304,44 +332,97 @@ pub(super) fn build_history_view(request: HistoryRequest<'_>) -> ConnectionHisto
         .total
         .last()
         .map(|point| point.bucket_start.to_rfc3339());
+    let now = crate::tcp_connection_history::floor_minute(Utc::now());
+    let window_start = series
+        .total
+        .first()
+        .map(|point| point.bucket_start)
+        .unwrap_or_else(|| now - window.duration() + Duration::minutes(1));
+    let window_end = series
+        .total
+        .last()
+        .map(|point| point.bucket_start)
+        .unwrap_or(now);
 
-    ConnectionHistoryView {
+    HistorySnapshot {
         window: window.as_str().to_string(),
-        window_start: series
-            .total
-            .first()
-            .map(|point| point.bucket_start)
-            .unwrap_or_else(|| {
-                crate::tcp_connection_history::floor_minute(Utc::now()) - window.duration()
-                    + Duration::minutes(1)
-            })
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        window_end: series
-            .total
-            .last()
-            .map(|point| point.bucket_start)
-            .unwrap_or_else(|| crate::tcp_connection_history::floor_minute(Utc::now()))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         resolution: resolution
             .map(|value| value.as_str().to_string())
             .unwrap_or_else(|| "1m".to_string()),
+        window_start,
+        window_end,
         quality: quality.to_string(),
         reasons,
-        truncated: !truncated_buckets.is_empty(),
-        truncated_buckets,
-        partial_buckets,
+        gaps,
         deleted_subjects,
         subjects_truncated,
         subjects_omitted: false,
-        subjects_next_cursor: None,
         watermark,
-        gaps,
+        total: series.total.clone(),
+        classes,
+        subjects,
+    }
+}
+
+/// Legacy response shape. Byte-for-byte identical to the pre-compact contract.
+pub(super) fn legacy_view(snapshot: &HistorySnapshot) -> ConnectionHistoryView {
+    let total_points = snapshot.total.iter().map(point_view).collect::<Vec<_>>();
+    let truncated_buckets = total_points
+        .iter()
+        .filter(|point| point.truncated)
+        .map(|point| point.bucket_start.clone())
+        .collect::<Vec<_>>();
+    let partial_buckets = total_points
+        .iter()
+        .filter(|point| point.partial)
+        .map(|point| PartialBucket {
+            bucket_start: point.bucket_start.clone(),
+            reason: "partial_read".to_string(),
+        })
+        .collect::<Vec<_>>();
+    ConnectionHistoryView {
+        window: snapshot.window.clone(),
+        window_start: snapshot
+            .window_start
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        window_end: snapshot
+            .window_end
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        resolution: snapshot.resolution.clone(),
+        quality: snapshot.quality.clone(),
+        reasons: snapshot.reasons.clone(),
+        truncated: !truncated_buckets.is_empty(),
+        truncated_buckets,
+        partial_buckets,
+        deleted_subjects: snapshot.deleted_subjects.clone(),
+        subjects_truncated: snapshot.subjects_truncated,
+        subjects_omitted: snapshot.subjects_omitted,
+        subjects_next_cursor: None,
+        watermark: snapshot.watermark.clone(),
+        gaps: snapshot.gaps.clone(),
         total: SeriesView {
             approximate: false,
             points: total_points,
         },
-        classes,
-        subjects,
+        classes: snapshot
+            .classes
+            .iter()
+            .map(|series| ClassSeriesView {
+                class: series.class.clone(),
+                approximate: series.approximate,
+                points: series.points.iter().map(point_view).collect(),
+            })
+            .collect(),
+        subjects: snapshot
+            .subjects
+            .iter()
+            .map(|series| SubjectSeriesView {
+                class: series.class.clone(),
+                subject: series.subject.clone(),
+                approximate: false,
+                points: series.points.iter().map(point_view).collect(),
+            })
+            .collect(),
     }
 }
 
@@ -406,7 +487,7 @@ pub(super) struct LocalHistoryRequest<'a> {
     pub(super) deleted: &'a DeletedEndpointRegistry,
 }
 
-pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> ConnectionHistoryView {
+pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> HistorySnapshot {
     let LocalHistoryRequest {
         data_dir,
         node_id,
@@ -431,7 +512,7 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Conne
         }
     };
     let series = class_filter(&series, classes);
-    let mut view = build_history_view(HistoryRequest {
+    build_history_snapshot(HistoryRequest {
         series: &series,
         window,
         resolution: resolved,
@@ -441,9 +522,7 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Conne
         subjects_limit,
         reasons: Vec::new(),
         gaps: Vec::new(),
-    });
-    view.window = window.as_str().to_string();
-    view
+    })
 }
 
 pub(super) fn build_tcp_connection_endpoint_views(
@@ -502,16 +581,37 @@ pub(super) fn build_local_node_tcp_connections_report(
 
 pub(super) fn admin_tcp_response(
     node: Node,
-    _window: HistoryWindow,
     report: TcpConnectionUsageWindowView,
-    history: ConnectionHistoryView,
-) -> AdminNodeTcpConnectionsResponse {
-    AdminNodeTcpConnectionsResponse {
-        node,
-        warnings: report.warnings,
-        endpoints: report.endpoints,
-        per_endpoint_series: report.per_endpoint_series,
-        history,
+    snapshot: HistorySnapshot,
+    compact: bool,
+) -> Response {
+    if compact {
+        let step_seconds = compact_step_seconds(&snapshot.resolution);
+        let per_endpoint_series = compact_endpoint_series(
+            &report.per_endpoint_series,
+            snapshot.window_start,
+            snapshot.window_end,
+            step_seconds,
+        );
+        let history = compact_history(&snapshot, step_seconds);
+        Json(AdminNodeTcpConnectionsCompactResponse {
+            node,
+            warnings: report.warnings,
+            endpoints: report.endpoints,
+            per_endpoint_series,
+            history,
+        })
+        .into_response()
+    } else {
+        let history = legacy_view(&snapshot);
+        Json(AdminNodeTcpConnectionsResponse {
+            node,
+            warnings: report.warnings,
+            endpoints: report.endpoints,
+            per_endpoint_series: report.per_endpoint_series,
+            history,
+        })
+        .into_response()
     }
 }
 
@@ -519,7 +619,7 @@ pub(super) async fn admin_internal_get_local_node_tcp_connections(
     Extension(state): Extension<AppState>,
     internal: Option<Extension<InternalSignatureAuth>>,
     Query(query): Query<TcpConnectionUsageQuery>,
-) -> Result<Json<AdminInternalNodeTcpConnectionsLocalResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     if internal.is_none() {
         return Err(ApiError::unauthorized("internal auth required"));
     }
@@ -534,6 +634,7 @@ pub(super) async fn admin_internal_get_local_node_tcp_connections(
         .map_err(ApiError::invalid_request)?;
     validate_connection_classes(&query.class)?;
     let subjects_limit = query.subjects_limit.unwrap_or(20).min(100);
+    let compact = parse_series(query.series.as_deref())?;
     let node = {
         let store = state.store.lock().await;
         store.get_node(&state.cluster.node_id).ok_or_else(|| {
@@ -542,10 +643,10 @@ pub(super) async fn admin_internal_get_local_node_tcp_connections(
     };
     let legacy_window = TcpConnectionUsageWindow::parse(query.window.as_deref())
         .map_err(ApiError::invalid_request)?;
-    let (report, history) = {
+    let (report, snapshot) = {
         let store = state.store.lock().await;
         let report = build_local_node_tcp_connections_report(&store, &node.node_id, legacy_window);
-        let history = build_local_tcp_history(LocalHistoryRequest {
+        let snapshot = build_local_tcp_history(LocalHistoryRequest {
             data_dir: &state.config.data_dir,
             node_id: &node.node_id,
             window,
@@ -555,28 +656,23 @@ pub(super) async fn admin_internal_get_local_node_tcp_connections(
             subjects_limit,
             deleted: &store.state().deleted_endpoints,
         });
-        (report, history)
+        (report, snapshot)
     };
-    Ok(Json(AdminInternalNodeTcpConnectionsLocalResponse {
-        node,
-        warnings: report.warnings,
-        endpoints: report.endpoints,
-        per_endpoint_series: report.per_endpoint_series,
-        history,
-    }))
+    Ok(admin_tcp_response(node, report, snapshot, compact))
 }
 
 pub(super) async fn admin_get_node_tcp_connections(
     Extension(state): Extension<AppState>,
     Path(node_id): Path<String>,
     Query(query): Query<TcpConnectionUsageQuery>,
-) -> Result<Json<AdminNodeTcpConnectionsResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let window =
         HistoryWindow::parse(query.window.as_deref()).map_err(ApiError::invalid_request)?;
     let resolution = RequestedResolution::parse(query.resolution.as_deref())
         .map_err(ApiError::invalid_request)?;
     validate_connection_classes(&query.class)?;
     let subjects_limit = query.subjects_limit.unwrap_or(20).min(100);
+    let compact = parse_series(query.series.as_deref())?;
     let node = {
         let store = state.store.lock().await;
         store
@@ -591,9 +687,12 @@ pub(super) async fn admin_get_node_tcp_connections(
             node,
             window,
             resolution,
-            &query.class,
-            &query.endpoint_id,
-            subjects_limit,
+            RepositoryHistoryParams {
+                classes: &query.class,
+                endpoint_filter: &query.endpoint_id,
+                subjects_limit,
+                compact,
+            },
         )
         .await;
     }
@@ -601,11 +700,11 @@ pub(super) async fn admin_get_node_tcp_connections(
     let legacy_window = TcpConnectionUsageWindow::parse(query.window.as_deref())
         .map_err(ApiError::invalid_request)?;
     if node.node_id == state.cluster.node_id {
-        let (report, history) = {
+        let (report, snapshot) = {
             let store = state.store.lock().await;
             let report =
                 build_local_node_tcp_connections_report(&store, &node.node_id, legacy_window);
-            let history = build_local_tcp_history(LocalHistoryRequest {
+            let snapshot = build_local_tcp_history(LocalHistoryRequest {
                 data_dir: &state.config.data_dir,
                 node_id: &node.node_id,
                 window,
@@ -615,9 +714,9 @@ pub(super) async fn admin_get_node_tcp_connections(
                 subjects_limit,
                 deleted: &store.state().deleted_endpoints,
             });
-            (report, history)
+            (report, snapshot)
         };
-        return Ok(Json(admin_tcp_response(node, window, report, history)));
+        return Ok(admin_tcp_response(node, report, snapshot, compact));
     }
 
     let base = node.api_base_url.trim_end_matches('/');
@@ -633,17 +732,14 @@ pub(super) async fn admin_get_node_tcp_connections(
         &state,
         &client,
         &node,
-        format!(
-            "/api/admin/_internal/nodes/tcp-connections/local?window={}",
-            window.as_str()
-        ),
+        peer_local_query(window, &query, subjects_limit, compact),
         mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
     .await?;
 
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         // An older target node has no new history fields; degrade instead of fabricating them.
-        let (report, history) = {
+        let (report, snapshot) = {
             let store = state.store.lock().await;
             let report = TcpConnectionUsageWindowView {
                 window_start: String::new(),
@@ -652,7 +748,7 @@ pub(super) async fn admin_get_node_tcp_connections(
                 endpoints: Vec::new(),
                 per_endpoint_series: Vec::new(),
             };
-            let history = build_history_view(HistoryRequest {
+            let snapshot = build_history_snapshot(HistoryRequest {
                 series: &crate::tcp_connection_history::PointSeries::default(),
                 window,
                 resolution: resolution.resolve(window),
@@ -666,9 +762,10 @@ pub(super) async fn admin_get_node_tcp_connections(
                 ],
                 gaps: Vec::new(),
             });
-            (report, history)
+            (report, snapshot)
         };
-        return Ok(Json(admin_tcp_response(node, window, report, history)));
+        // The local fallback must not claim a shape the target could not produce.
+        return Ok(admin_tcp_response(node, report, snapshot, false));
     }
 
     if !response.status().is_success() {
@@ -678,17 +775,9 @@ pub(super) async fn admin_get_node_tcp_connections(
         )));
     }
 
-    let remote = response
-        .json::<AdminInternalNodeTcpConnectionsLocalResponse>()
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(AdminNodeTcpConnectionsResponse {
-        node: remote.node,
-        warnings: remote.warnings,
-        endpoints: remote.endpoints,
-        per_endpoint_series: remote.per_endpoint_series,
-        history: remote.history,
-    }))
+    // The target already applied every filter and picked its own shape, so forward the payload
+    // untouched instead of decoding and re-serializing up to two megabytes.
+    forward_peer_payload(response)
 }
 
 pub(super) fn validate_connection_classes(classes: &[String]) -> Result<(), ApiError> {
@@ -702,15 +791,38 @@ pub(super) fn validate_connection_classes(classes: &[String]) -> Result<(), ApiE
     Ok(())
 }
 
+/// `series` is a closed set: the compact projection or the default legacy shape.
+pub(super) fn parse_series(raw: Option<&str>) -> Result<bool, ApiError> {
+    match raw {
+        None => Ok(false),
+        Some("compact") => Ok(true),
+        Some(other) => Err(ApiError::invalid_request(format!(
+            "invalid series, expected compact: {other}"
+        ))),
+    }
+}
+
+/// Filters and shape selected by the caller, forwarded into the repository query.
+pub(super) struct RepositoryHistoryParams<'a> {
+    pub(super) classes: &'a [String],
+    pub(super) endpoint_filter: &'a [String],
+    pub(super) subjects_limit: usize,
+    pub(super) compact: bool,
+}
+
 pub(super) async fn admin_get_node_tcp_connections_from_repository(
     state: &AppState,
     node: Node,
     window: HistoryWindow,
     resolution: RequestedResolution,
-    classes: &[String],
-    endpoint_filter: &[String],
-    subjects_limit: usize,
-) -> Result<Json<AdminNodeTcpConnectionsResponse>, ApiError> {
+    params: RepositoryHistoryParams<'_>,
+) -> Result<Response, ApiError> {
+    let RepositoryHistoryParams {
+        classes,
+        endpoint_filter,
+        subjects_limit,
+        compact,
+    } = params;
     let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
     let start = now.saturating_sub(window.duration().num_seconds().max(0) as u64);
     let mut payloads = Vec::new();
@@ -775,7 +887,7 @@ pub(super) async fn admin_get_node_tcp_connections_from_repository(
     let (series, subjects_omitted) = repository_series(&payloads);
     let series = class_filter(&series, classes);
     let store = state.store.lock().await;
-    let mut history = build_history_view(HistoryRequest {
+    let mut snapshot = build_history_snapshot(HistoryRequest {
         series: &series,
         window,
         resolution: resolution.resolve(window),
@@ -786,7 +898,7 @@ pub(super) async fn admin_get_node_tcp_connections_from_repository(
         reasons,
         gaps,
     });
-    history.subjects_omitted = subjects_omitted;
+    snapshot.subjects_omitted = subjects_omitted;
     let endpoints = build_tcp_connection_endpoint_views(&store, &node.node_id)
         .into_iter()
         .filter(|endpoint| {
@@ -803,32 +915,37 @@ pub(super) async fn admin_get_node_tcp_connections_from_repository(
         .collect::<Vec<_>>();
     drop(store);
 
-    Ok(Json(admin_tcp_response(
+    Ok(admin_tcp_response(
         node,
-        window,
         TcpConnectionUsageWindowView {
-            window_start: history.window_start.clone(),
-            window_end: history.window_end.clone(),
+            window_start: snapshot
+                .window_start
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            window_end: snapshot
+                .window_end
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             warnings: Vec::new(),
             endpoints,
             per_endpoint_series: Vec::new(),
         },
-        history,
-    )))
+        snapshot,
+        compact,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct TcpConnectionUsageQuery {
-    window: Option<String>,
-    resolution: Option<String>,
+    pub(super) window: Option<String>,
+    pub(super) resolution: Option<String>,
     #[serde(default)]
-    class: Vec<String>,
+    pub(super) class: Vec<String>,
     #[serde(default)]
-    endpoint_id: Vec<String>,
-    subjects_limit: Option<usize>,
+    pub(super) endpoint_id: Vec<String>,
+    pub(super) subjects_limit: Option<usize>,
+    pub(super) series: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(super) struct AdminNodeTcpConnectionsResponse {
     node: Node,
     warnings: Vec<TcpConnectionUsageWarning>,
@@ -838,12 +955,12 @@ pub(super) struct AdminNodeTcpConnectionsResponse {
     history: ConnectionHistoryView,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct AdminInternalNodeTcpConnectionsLocalResponse {
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct AdminNodeTcpConnectionsCompactResponse {
     node: Node,
     warnings: Vec<TcpConnectionUsageWarning>,
     endpoints: Vec<TcpConnectionUsageEndpointOption>,
-    per_endpoint_series: Vec<TcpConnectionUsageEndpointSeries>,
+    per_endpoint_series: Vec<CompactEndpointSeries>,
     #[serde(flatten)]
-    history: ConnectionHistoryView,
+    history: CompactHistoryView,
 }
