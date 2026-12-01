@@ -489,5 +489,11 @@ inbound, control plane, ingress-runtime UID, remaining UID.
 _Avoid_: API call, internal session
 
 **Connection Rollup**:
-The min/avg/max/sample-count aggregate of connection samples inside a time bucket.
+The min/avg/max/sample-count aggregate of connection samples inside one Connection Bucket.
 _Avoid_: Average session, connection total
+
+**Connection Bucket**:
+One fixed-resolution time slot of a connection series. Every Connection Rollup belongs to
+exactly one bucket, and a bucket that no sample falls into is absent from a rollup series
+rather than reported as zero.
+_Avoid_: Data point, sample slot
