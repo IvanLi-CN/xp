@@ -39,12 +39,16 @@
 - Continuous-write tests verify v3 publication after commit and across the page limit.
 
 - Consumed recovery generations resume the existing summary checkpoint without re-arming a
-  generation or changing the source epoch. Every bounded repair attempt persists additive
+  generation or changing the source epoch. Every bounded repair attempt records additive
   `summary_repairs` diagnostics in the existing control snapshot, including pending count/cursors,
   attempt and progress timestamps, a stable result category, error code and retry deadline.
   Transport failures, changed response identities, explicit unavailable IDs, no-progress responses
   and storage failures remain distinguishable after restart; a no-progress response keeps its
   pending IDs for the next tick.
+  Pure attempt/result diagnostics are written on the coalesced control-state boundary, while a
+  transition that moves a backfill checkpoint, gap or `history_truncated` commits immediately;
+  a crash may drop the most recent unflushed diagnostic but never the pending checkpoint or an
+  atomic data commit.
 - A repair response that contains retained segments but cannot fit one segment under the 256 KiB
   wire budget fails closed as a storage error before any checkpoint or ACK change. A response that
   explicitly marks IDs unavailable removes only those IDs in the same checkpoint transaction.
@@ -299,8 +303,11 @@
   unknown segment, or non-advancing response remains rejected. A completed bounded response does
   not consume another stream's allowance before its page drains.
 - Deep-verification partition summaries are persisted in the replica control snapshot and rebuilt
-  from SQLite in bounded keyset pages. Until the rebuild reaches the end of the row set, a summary
-  returns segment and gap metadata with `partitions_included=false`; this keeps catch-up available
+  from SQLite in bounded keyset pages of up to 2048 rows; the five-second replication worker
+  drains up to 16 pages inside a local two-second slice, while query and catch-up paths advance
+  one page. Their control snapshot is written on the coalesced boundary. Until the rebuild reaches
+  the end of the row set, a summary returns segment and gap metadata with
+  `partitions_included=false`; this keeps catch-up available
   without making an HTTP request deserialize the retained payload window. The worker does not mark
   daily deep verification successful for such a response. Ordered appends update a completed cache;
   late rows, tombstone deletion, and retention replacement reset it for another bounded rebuild.
@@ -434,10 +441,18 @@
   daily deep verification scheduling, preserve gaps/forks/unknown schemas/tombstones across
   restart, retain source segment repair state, transform older repository history into aggregates,
   anonymize IP identifiers after seven days, and select the healthiest most complete ready response.
-  An unchanged bounded retention page skips row replacement and partition-summary invalidation
-  while preserving the cursor snapshot, expiration deletes, and legacy aggregate-metadata backfill.
+  An unchanged bounded retention page skips row replacement and partition-summary invalidation,
+  writes no history rows, and still prunes expired repair-cache segments; the sweep cursor is
+  persisted by the next control-state commit (the page does not trigger its own write), while
+  expiration deletes and legacy aggregate-metadata backfill still run.
   Actual expiration still invalidates the summary. Invalid aggregate metadata is rewritten during
   compaction. Query completeness and aggregate payload interpretation remain unchanged.
+- History control state commits by urgency: capture, receive, tombstone, gap and backfill state
+  commits with its rows, while maintenance cursors and delivery observability coalesce to a
+  five-minute boundary. A delivery ACK deletes journal rows and updates the delivery state
+  without rewriting the full snapshot, while a terminal stream quarantine or original-source
+  identity binding rides the same ACK transaction. Pending-head status reads indexed cursor
+  columns; a legacy head with an empty cursor keeps one wire fallback.
 - The proxy configuration, proxy client, proxy listener, proxy status, compatibility path, and
   history synchronization relay path are not used by the repository worker. Legacy relay payload
   types remain wire-compatible for the receive boundary, but normal source delivery and

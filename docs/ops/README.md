@@ -1061,7 +1061,16 @@ Notes:
 - `history.sqlite3` is the local repository replica database. SQLite uses WAL and bounded
   checkpoints with incremental page release; XP never runs an unbounded `VACUUM` in the service
   path. Persistent low disk space or a repository quota stops new history writes while Raft and
-  normal control-plane operations remain available. The source-delivery outbox is additionally
+  normal control-plane operations remain available. History control state is committed by urgency:
+  capture/receive/tombstone/gap/backfill progress commits with its rows, while maintenance cursors
+  and delivery observability coalesce to a five-minute boundary; an unchanged retention page whose
+  expiry probe is empty writes no history rows and still prunes expired repair-cache segments
+  (the page does not trigger its own write; the next control-state commit persists it), and
+  delivery ACKs do not rewrite
+  the control snapshot per page. A terminal stream quarantine or original-source
+  identity binding rides the ACK transaction.
+  Pending-head status reads indexed cursor columns; a legacy head with an empty cursor may read
+  its signed wire once. The source-delivery outbox is additionally
   bounded at 128 MiB or 20,000 segments; at 80% either limit source capture pauses with durable
   `journal_capacity_guard`, retaining every unacknowledged row and resuming oldest-first once both
   limits are below 60%. Each replay page is capped at 256 segments and 1 MiB of wire data. Operators
@@ -1328,7 +1337,10 @@ Notes:
   accepts the signed historical row; live source delivery remains limited to current pinned
   members. Do not remove the retained row or recreate the retired node to unblock catch-up.
   Deep verification partition data is rebuilt separately from the durable SQLite rows in bounded
-  keyset pages. During that rebuild, `partitions_included=false` is expected: segment IDs, gaps, and
+  keyset pages of up to 2048 rows. The five-second replication worker drains up to 16 pages
+  inside a local two-second slice, while query and catch-up paths advance one page. Rebuild
+  progress is written on the coalesced five-minute control-state boundary, so an abrupt restart
+  replays only bounded cache work. During that rebuild, `partitions_included=false` is expected: segment IDs, gaps, and
   ordinary catch-up still proceed, but the worker must not close the daily deep-verification window.
   Wait for the serving repository's normal maintenance/retry cycles until the cache reports the
   partitions again; an omitted partition list is not an empty history and must not trigger a reset.

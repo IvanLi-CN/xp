@@ -206,7 +206,7 @@ pub(super) fn acknowledge_source_delivery_journal_inner(
             )
             .map_err(sqlite_error)?;
     }
-    if deleted_any && let Some(control_payload) = control_payload {
+    if let Some(control_payload) = control_payload {
         super::write_snapshot(&transaction, REPOSITORY_REPLICA_KEY, control_payload)?;
     }
     transaction.commit().map_err(sqlite_error)?;

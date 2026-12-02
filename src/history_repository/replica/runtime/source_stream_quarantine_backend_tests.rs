@@ -85,6 +85,99 @@ fn a_quarantined_stream_reports_its_terminal_state_ahead_of_a_capacity_guard() {
 }
 
 #[test]
+fn a_successful_acknowledgement_persists_the_quarantine_with_the_dropped_rows() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = identity();
+    let mut runtime = load(temporary.path());
+    runtime.control_persist_interval_override = Some(std::time::Duration::from_secs(3_600));
+
+    let segments = runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![traffic_record(b"traffic:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue traffic");
+    let epoch = runtime.snapshot.local_source.epoch();
+    runtime
+        .acknowledge_with_stream_quarantines(
+            &segments,
+            &[quarantine("traffic", epoch)],
+            101,
+            "local",
+            crate::state::history_storage::SourceDeliveryAttempt {
+                now_unix_seconds: 101,
+                attempts: 1,
+                successes: 1,
+                outcome: "success",
+                target_repository_id: Some("repo-a".to_owned()),
+            },
+        )
+        .expect("acknowledge quarantined page");
+    assert!(runtime.local_source_stream_quarantined("traffic"));
+    drop(runtime);
+
+    // The row-deleting ACK must make the quarantine durable by itself.
+    let mut runtime = load(temporary.path());
+    assert!(
+        runtime.local_source_stream_quarantined("traffic"),
+        "the dropped rows and the quarantine must commit together"
+    );
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        0
+    );
+    runtime.control_persist_interval_override = Some(std::time::Duration::from_secs(3_600));
+    let epoch = runtime.snapshot.local_source.epoch();
+    // A duplicate page whose rows are already gone must still commit a new terminal decision.
+    runtime
+        .acknowledge_with_stream_quarantines(
+            &segments,
+            &[quarantine("runtime", epoch)],
+            102,
+            "local",
+            crate::state::history_storage::SourceDeliveryAttempt {
+                now_unix_seconds: 102,
+                attempts: 1,
+                successes: 1,
+                outcome: "success",
+                target_repository_id: Some("repo-a".to_owned()),
+            },
+        )
+        .expect("acknowledge duplicate page with a new quarantine");
+    assert!(runtime.local_source_stream_quarantined("runtime"));
+    drop(runtime);
+
+    // The terminal decision and the dropped segments must commit together; a restart may not
+    // resume capture for a stream the collector already rejected as forked.
+    let reloaded = load(temporary.path());
+    assert!(
+        reloaded.local_source_stream_quarantined("traffic"),
+        "the quarantine must survive restart with the acknowledged rows"
+    );
+    assert!(
+        reloaded.local_source_stream_quarantined("runtime"),
+        "a duplicate page with no remaining rows must still commit the new quarantine"
+    );
+    assert_eq!(
+        reloaded
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        0
+    );
+}
+
+#[test]
 fn a_failed_acknowledgement_rolls_back_the_quarantine_it_applied() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let signing_key = SigningKey::from_bytes(&[11; 32]);

@@ -800,11 +800,11 @@ fn quarantine_and_acknowledgement_commit_together_or_not_at_all() {
         .expect("queue traffic");
     let epoch = runtime.snapshot.local_source.epoch();
 
-    // The worker applies the quarantine in memory first, then acknowledges the delivered page.
-    assert!(runtime.apply_local_source_stream_quarantine_in_memory(&quarantine("traffic", epoch)));
-    runtime
-        .acknowledge_local_source_segments_via_without_hydrating_with_metrics(
+    // The worker carries the terminal decision into the acknowledgement transaction.
+    let applied = runtime
+        .acknowledge_with_stream_quarantines(
             &segments,
+            &[quarantine("traffic", epoch)],
             101,
             "local",
             crate::state::history_storage::SourceDeliveryAttempt {
@@ -816,6 +816,7 @@ fn quarantine_and_acknowledgement_commit_together_or_not_at_all() {
             },
         )
         .expect("acknowledge");
+    assert_eq!(applied, vec!["traffic".to_owned()]);
 
     // Both halves durably land in one commit: the stream becomes terminal and the page leaves the
     // outbox.

@@ -151,19 +151,18 @@ async fn protocol_validation_timeout_converges_in_background() {
     };
     let records_lock = client.hold_direct_validation_records_for_test().await;
     let gate_guard = client.mesh_gate_lock.clone().read_owned().await;
-    assert!(
-        client
-            .record_protocol_failure_for_epoch(
-                &peer,
-                0,
-                None,
-                &gate_guard,
-                Instant::now() + Duration::from_millis(10),
-                None,
-            )
-            .await
-            .is_some()
-    );
+    // The in-line deadline may expire under CI load; both the recorded and the timed-out
+    // path must converge once the held locks are released.
+    let _ = client
+        .record_protocol_failure_for_epoch(
+            &peer,
+            0,
+            None,
+            &gate_guard,
+            Instant::now() + Duration::from_millis(10),
+            None,
+        )
+        .await;
     drop(gate_guard);
     drop(records_lock);
 

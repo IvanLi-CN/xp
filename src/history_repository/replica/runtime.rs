@@ -61,6 +61,47 @@ pub(crate) use repair_batch::{
 pub(crate) use status::{RepositoryRuntimeStatus, SourceStreamResetPreview};
 pub(crate) use sync::RepositoryReplicaGap;
 
+/// Non-critical control state (maintenance cursors and delivery observability) is coalesced so
+/// a large repository does not rewrite the whole snapshot on every worker tick. Critical
+/// commits (capture, receive, tombstones, gaps and backfill checkpoints) still persist
+/// immediately, and a crash only replays bounded idempotent maintenance work.
+#[cfg(not(test))]
+const CONTROL_PERSIST_INTERVAL: Duration = Duration::from_secs(300);
+/// Tests observe every bounded maintenance step through the durable store, so the coalescing
+/// window collapses to zero there; production still coalesces maintenance and observability.
+#[cfg(test)]
+const CONTROL_PERSIST_INTERVAL: Duration = Duration::ZERO;
+
+impl RepositoryReplicaRuntime {
+    /// Persist non-critical control state on the bounded coalescing interval. Callers that
+    /// change durability-critical state must keep using [`Self::persist_control_state`].
+    pub(super) fn persist_control_state_lazy(&mut self) -> Result<(), RepositoryRuntimeError> {
+        self.control_dirty = true;
+        if self.control_flushed_at.elapsed() >= self.control_persist_interval() {
+            return self.persist_control_state();
+        }
+        Ok(())
+    }
+
+    /// Flush maintenance/observability progress after its coalescing window.
+    pub(crate) fn flush_control_state_if_due(&mut self) -> Result<(), RepositoryRuntimeError> {
+        if self.control_dirty
+            && self.control_flushed_at.elapsed() >= self.control_persist_interval()
+        {
+            return self.persist_control_state();
+        }
+        Ok(())
+    }
+
+    fn control_persist_interval(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(interval) = self.control_persist_interval_override {
+            return interval;
+        }
+        CONTROL_PERSIST_INTERVAL
+    }
+}
+
 const MAX_RUNTIME_STATE_BYTES: usize = 16 * 1024 * 1024;
 // A continuation is persisted in the 16 MiB control snapshot. Keep its bounded per-bucket
 // aggregate state comfortably below that limit even when source records approach their payload
@@ -482,6 +523,10 @@ pub(crate) struct RepositoryReplicaRuntime {
     delivery_metrics_dirty: bool,
     delivery_metrics_refreshed_at: Instant,
     scheduling: scheduling::RepositorySchedulingState,
+    control_dirty: bool,
+    control_flushed_at: Instant,
+    #[cfg(test)]
+    control_persist_interval_override: Option<Duration>,
     #[cfg(test)]
     capacity_override: Option<(u64, u64)>,
 }
@@ -525,6 +570,10 @@ impl RepositoryReplicaRuntime {
             delivery_metrics_dirty: true,
             delivery_metrics_refreshed_at: Instant::now(),
             scheduling: scheduling::RepositorySchedulingState::default(),
+            control_dirty: false,
+            control_flushed_at: Instant::now(),
+            #[cfg(test)]
+            control_persist_interval_override: None,
             #[cfg(test)]
             capacity_override: None,
         };
@@ -565,6 +614,10 @@ impl RepositoryReplicaRuntime {
             delivery_metrics_dirty: false,
             delivery_metrics_refreshed_at: Instant::now(),
             scheduling: scheduling::RepositorySchedulingState::default(),
+            control_dirty: false,
+            control_flushed_at: Instant::now(),
+            #[cfg(test)]
+            control_persist_interval_override: None,
             #[cfg(test)]
             capacity_override: None,
         }
@@ -764,7 +817,7 @@ impl RepositoryReplicaRuntime {
             .is_none_or(|last| now_unix_seconds.saturating_sub(last) >= 60 * 60 + jitter_seconds);
         if due {
             self.snapshot.last_dynamic_relay_attempt_unix_seconds = Some(now_unix_seconds);
-            self.persist_control_state()?;
+            self.persist_control_state_lazy()?;
         }
         Ok(due)
     }

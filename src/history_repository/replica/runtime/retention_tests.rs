@@ -10,9 +10,107 @@ use crate::{
             HistoryWriteAvailability,
         },
         query::Completeness,
+        replica::ReplicaWork,
     },
 };
 use ed25519_dalek::SigningKey;
+
+#[test]
+fn coalesced_control_state_defers_until_the_flush_boundary() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut runtime = load(temporary.path());
+    runtime.control_persist_interval_override = Some(std::time::Duration::from_secs(3_600));
+    runtime
+        .record_replication_completed(100, ReplicaWork::AntiEntropy)
+        .expect("record coalesced completion");
+    let persisted_timestamp = |runtime: &RepositoryReplicaRuntime| -> Option<u64> {
+        runtime
+            .storage
+            .read(crate::state::history_storage::REPOSITORY_REPLICA_KEY)
+            .expect("read control state")
+            .and_then(|bytes| {
+                serde_json::from_slice::<RepositoryReplicaSnapshot>(&bytes)
+                    .expect("decode control state")
+                    .last_anti_entropy_unix_seconds
+            })
+    };
+    assert_eq!(
+        persisted_timestamp(&runtime),
+        None,
+        "deferred maintenance write"
+    );
+    runtime
+        .flush_control_state_if_due()
+        .expect("flush before boundary");
+    assert_eq!(persisted_timestamp(&runtime), None);
+    runtime.control_persist_interval_override = Some(std::time::Duration::ZERO);
+    runtime
+        .flush_control_state_if_due()
+        .expect("flush coalesced state");
+    assert_eq!(persisted_timestamp(&runtime), Some(100));
+    runtime
+        .record_replication_completed(101, ReplicaWork::AntiEntropy)
+        .expect("record due coalesced completion");
+    assert_eq!(persisted_timestamp(&runtime), Some(101));
+}
+
+#[test]
+fn sqlite_partition_summary_rebuild_advances_in_bounded_pages() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut runtime = load(temporary.path());
+    runtime
+        .migrate_history_to_sqlite()
+        .expect("enable SQLite history");
+    let rows = (0..2_049_u64)
+        .map(|sequence| {
+            StoredRecord {
+                observed_at_unix_seconds: 10_000 + sequence,
+                received_at_unix_seconds: 10_000 + sequence,
+                source_node_id: "node-a".to_owned(),
+                source_epoch: 7,
+                stream: "runtime".to_owned(),
+                sequence,
+                subject_node_id: "subject-a".to_owned(),
+                observer_node_id: "node-a".to_owned(),
+                schema_id: "runtime.v1".to_owned(),
+                schema_version: 1,
+                record_key: sequence.to_be_bytes().to_vec(),
+                payload: b"sample".to_vec(),
+                tombstone: false,
+            }
+            .sqlite_row()
+            .expect("SQLite row")
+        })
+        .collect::<Vec<_>>();
+    runtime
+        .storage
+        .upsert_repository_history_records(&rows)
+        .expect("seed history");
+    runtime.reset_partition_summary_cache();
+    assert!(
+        !runtime
+            .advance_partition_summary_rebuild_page()
+            .expect("first page")
+    );
+    assert!(runtime.snapshot.partition_summary_cursor.is_some());
+    assert_eq!(runtime.snapshot.partition_summaries.len(), 1);
+    assert_eq!(runtime.snapshot.partition_summaries[0].record_count, 2_048);
+    assert_eq!(runtime.snapshot.partition_summaries[0].last_sequence, 2_047);
+    assert!(
+        !runtime
+            .advance_partition_summary_rebuild_page()
+            .expect("boundary page")
+    );
+    assert!(!runtime.snapshot.partition_summaries_complete);
+    assert_eq!(runtime.snapshot.partition_summaries[0].record_count, 2_049);
+    assert_eq!(runtime.snapshot.partition_summaries[0].last_sequence, 2_048);
+    assert!(
+        runtime
+            .advance_partition_summary_rebuild_page()
+            .expect("completion")
+    );
+    assert!(runtime.snapshot.partition_summaries_complete);
+}
 
 #[test]
 fn sqlite_retention_keeps_unchanged_aggregate_row() {

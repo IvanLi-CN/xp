@@ -26,14 +26,22 @@ impl RepositoryReplicaRuntime {
             .filter(|quarantine| self.apply_local_source_stream_quarantine_in_memory(quarantine))
             .map(|quarantine| quarantine.stream.clone())
             .collect::<Vec<_>>();
-        if let Err(error) = self
-            .acknowledge_local_source_segments_via_without_hydrating_with_metrics(
+        let result = if applied.is_empty() {
+            self.acknowledge_local_source_segments_via_without_hydrating_with_metrics(
                 delivered_segments,
                 acknowledged_at_unix_seconds,
                 delivery_path,
                 attempt,
             )
-        {
+        } else {
+            self.acknowledge_local_source_segments_with_control(
+                delivered_segments,
+                acknowledged_at_unix_seconds,
+                delivery_path,
+                Some(attempt),
+            )
+        };
+        if let Err(error) = result {
             self.snapshot.local_source = previous_local_source;
             return Err(error);
         }
@@ -61,7 +69,7 @@ impl RepositoryReplicaRuntime {
             self.snapshot.local_source.node_id = identity.node_id().as_str().to_owned();
         }
         if let Err(error) =
-            self.acknowledge_local_source_segments_via_without_hydrating(page, at, path)
+            self.acknowledge_local_source_segments_with_control(page, at, path, None)
         {
             self.snapshot = previous;
             return Err(error);
@@ -130,6 +138,7 @@ impl RepositoryReplicaRuntime {
             Some(delivery_path),
             false,
             Some(attempt),
+            false,
         )
     }
 
@@ -145,6 +154,28 @@ impl RepositoryReplicaRuntime {
             delivery_path,
             true,
             None,
+            false,
+        )
+    }
+
+    fn acknowledge_local_source_segments_with_control(
+        &mut self,
+        delivered_segments: &[RepositoryReplicaSegment],
+        acknowledged_at_unix_seconds: u64,
+        delivery_path: &str,
+        attempt: Option<SourceDeliveryAttempt>,
+    ) -> Result<(), RepositoryRuntimeError> {
+        let delivered_wires = delivered_segments
+            .iter()
+            .map(|segment| segment.wire.as_slice())
+            .collect::<Vec<_>>();
+        self.acknowledge_local_source_wires_inner(
+            &delivered_wires,
+            Some(acknowledged_at_unix_seconds),
+            Some(delivery_path),
+            false,
+            attempt,
+            true,
         )
     }
 
@@ -161,6 +192,7 @@ impl RepositoryReplicaRuntime {
             delivery_path,
             hydrate_after_ack,
             None,
+            false,
         )
     }
 
@@ -171,6 +203,7 @@ impl RepositoryReplicaRuntime {
         delivery_path: Option<&str>,
         hydrate_after_ack: bool,
         source_attempt: Option<SourceDeliveryAttempt>,
+        ride_control_state: bool,
     ) -> Result<(), RepositoryRuntimeError> {
         let delivered_wires = delivered_segments
             .iter()
@@ -182,6 +215,7 @@ impl RepositoryReplicaRuntime {
             delivery_path,
             hydrate_after_ack,
             source_attempt,
+            ride_control_state,
         )
     }
 
@@ -192,6 +226,7 @@ impl RepositoryReplicaRuntime {
         delivery_path: Option<&str>,
         hydrate_after_ack: bool,
         source_attempt: Option<SourceDeliveryAttempt>,
+        ride_control_state: bool,
     ) -> Result<(), RepositoryRuntimeError> {
         if delivered_wires.is_empty() {
             return Ok(());
@@ -241,7 +276,7 @@ impl RepositoryReplicaRuntime {
                 .map(|wire| hex::encode(Sha256::digest(wire)))
                 .collect::<Vec<_>>();
             if hydrate_after_ack {
-                if let Err(error) = self.persist_control_state() {
+                if let Err(error) = self.persist_control_state_lazy() {
                     self.snapshot = previous_snapshot;
                     return Err(error);
                 }
@@ -260,38 +295,55 @@ impl RepositoryReplicaRuntime {
                 }
                 self.mark_delivery_metrics_dirty();
             } else {
-                self.snapshot.tombstones = self.tombstones.checkpoint();
-                let control_payload = serde_json::to_vec(&self.snapshot_for_persistence())
-                    .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-                if control_payload.len() > super::MAX_RUNTIME_STATE_BYTES {
-                    self.snapshot = previous_snapshot;
-                    return Err(RepositoryRuntimeError::StateLimitExceeded);
-                }
-                let result = if let Some(attempt) = source_attempt {
-                    self.storage
-                        .acknowledge_source_delivery_journal_with_cursor_and_control_and_metrics(
-                            &ids,
-                            acknowledged_at_unix_seconds,
-                            delivery_path,
-                            replay_stream_cursor.as_deref(),
-                            &control_payload,
-                            attempt,
-                        )
+                // The journal rows and state row are the durable ACK record. The in-memory
+                // replay window is reconstructed by hydration, so this page does not rewrite
+                // the full control snapshot unless a terminal decision rides it.
+                let control_payload = if ride_control_state {
+                    self.snapshot.tombstones = self.tombstones.checkpoint();
+                    let payload = serde_json::to_vec(&self.snapshot_for_persistence())
+                        .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+                    if payload.len() > super::MAX_RUNTIME_STATE_BYTES {
+                        self.snapshot = previous_snapshot;
+                        return Err(RepositoryRuntimeError::StateLimitExceeded);
+                    }
+                    Some(payload)
                 } else {
-                    self.storage
-                        .acknowledge_source_delivery_journal_with_cursor_and_control(
+                    None
+                };
+                let result = match control_payload.as_deref() {
+                    Some(payload) => self
+                        .storage
+                        .acknowledge_source_delivery_journal_with_control_and_metrics(
                             &ids,
                             acknowledged_at_unix_seconds,
                             delivery_path,
                             replay_stream_cursor.as_deref(),
-                            &control_payload,
-                        )
+                            payload,
+                            source_attempt,
+                        ),
+                    None => self
+                        .storage
+                        .acknowledge_source_delivery_journal_with_cursor_and_optional_metrics(
+                            &ids,
+                            acknowledged_at_unix_seconds,
+                            delivery_path,
+                            replay_stream_cursor.as_deref(),
+                            source_attempt,
+                        ),
                 };
                 if let Err(error) =
                     result.map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
                 {
                     self.snapshot = previous_snapshot;
                     return Err(error);
+                }
+                if control_payload.is_some() {
+                    self.control_dirty = false;
+                    self.control_flushed_at = Instant::now();
+                } else {
+                    // The ACK is durable. A control write here could fail after the commit,
+                    // and callers roll back on any error; leave it to the maintenance flush.
+                    self.control_dirty = true;
                 }
                 self.mark_delivery_metrics_dirty();
             }

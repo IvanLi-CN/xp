@@ -67,6 +67,7 @@ pub(crate) enum HistoryStorageDiagnosticOperation {
     RetentionCompactionPage,
     RetentionExpiredRecordProbe,
     RetentionReplaceAndPrune,
+    RetentionSegmentPrune,
 }
 
 impl HistoryStorageDiagnosticOperation {
@@ -103,6 +104,7 @@ impl HistoryStorageDiagnosticOperation {
             Self::RetentionCompactionPage => "retention.compaction_page",
             Self::RetentionExpiredRecordProbe => "retention.expired_record_probe",
             Self::RetentionReplaceAndPrune => "retention.replace_and_prune",
+            Self::RetentionSegmentPrune => "retention.segment_prune",
         }
     }
 
@@ -141,7 +143,8 @@ impl HistoryStorageDiagnosticOperation {
                 "FROM source_delivery_journal_state WHERE singleton = 1"
             ),
             Self::SourceDeliveryJournalOldest => concat!(
-                "SELECT id, stream, closed_at, identity, wire FROM source_delivery_journal ",
+                "SELECT id, stream, closed_at, source_node_id, source_epoch, first_sequence ",
+                "FROM source_delivery_journal ",
                 "ORDER BY (stream = 'tombstone') DESC, source_node_id, source_epoch, ",
                 "stream, first_sequence, created_at, id LIMIT 1"
             ),
@@ -214,6 +217,10 @@ impl HistoryStorageDiagnosticOperation {
                 "transaction: replace repository history rows; DELETE expired records; ",
                 "DELETE expired segments; UPDATE history_snapshots; SQLite maintenance"
             ),
+            Self::RetentionSegmentPrune => concat!(
+                "transaction: UPDATE repository history segment revisions; ",
+                "DELETE expired repository history segments"
+            ),
         }
     }
 
@@ -230,6 +237,7 @@ impl HistoryStorageDiagnosticOperation {
                 | Self::RetentionActiveExport
                 | Self::RetentionPrune
                 | Self::RetentionReplaceAndPrune
+                | Self::RetentionSegmentPrune
         )
     }
 }

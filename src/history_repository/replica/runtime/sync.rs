@@ -111,7 +111,7 @@ impl RepositoryReplicaRuntime {
             self.snapshot.last_deep_verification_unix_seconds = Some(now_unix_seconds);
             self.snapshot.deep_verified_peer_ids.clear();
         }
-        self.persist_control_state()
+        self.persist_control_state_lazy()
     }
 
     pub(crate) fn reconcile_ready_repositories(
@@ -123,7 +123,7 @@ impl RepositoryReplicaRuntime {
         self.snapshot
             .relay_segment_cursors
             .retain(|repository_id, _| ready_repositories.contains(repository_id));
-        self.persist_control_state()
+        self.persist_control_state_lazy()
     }
 
     pub(crate) fn tombstone_acknowledgement_page(
@@ -189,7 +189,7 @@ impl RepositoryReplicaRuntime {
         self.snapshot
             .deep_verified_peer_ids
             .retain(|repository_id| peers.binary_search(repository_id).is_ok());
-        self.persist_control_state()?;
+        self.persist_control_state_lazy()?;
         Ok(selected)
     }
 
@@ -224,7 +224,7 @@ impl RepositoryReplicaRuntime {
             .deep_verified_peer_ids
             .insert(peer_repository_id.to_owned());
         let complete = required.is_subset(&self.snapshot.deep_verified_peer_ids);
-        self.persist_control_state()?;
+        self.persist_control_state_lazy()?;
         Ok(complete)
     }
 
@@ -237,6 +237,7 @@ impl RepositoryReplicaRuntime {
             .deep_verified_peer_ids
             .remove(peer_repository_id)
         {
+            // An invalidation is not replayable; keep the removal eager.
             self.persist_control_state()?;
         }
         Ok(())
@@ -279,8 +280,15 @@ impl RepositoryReplicaRuntime {
         let mut selector =
             CollectorSelector::from_failure_cycles(self.snapshot.collector_failure_cycles.clone());
         selector.record_primary_cycle(source_node_id, succeeded)?;
-        self.snapshot.collector_failure_cycles = selector.failure_cycles().clone();
-        self.persist_control_state()
+        let previous = std::mem::replace(
+            &mut self.snapshot.collector_failure_cycles,
+            selector.failure_cycles().clone(),
+        );
+        if previous != self.snapshot.collector_failure_cycles {
+            self.persist_control_state()
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn record_stale_collection_cycles(
@@ -683,7 +691,7 @@ impl RepositoryReplicaRuntime {
             self.snapshot
                 .relay_segment_cursors
                 .remove(target_repository_id);
-            return self.persist_control_state();
+            return self.persist_control_state_lazy();
         };
         if !self
             .snapshot
@@ -697,7 +705,7 @@ impl RepositoryReplicaRuntime {
             target_repository_id.to_owned(),
             RelaySegmentCursor::NextSegmentId(next_segment_id.to_owned()),
         );
-        self.persist_control_state()
+        self.persist_control_state_lazy()
     }
     pub(crate) fn merge_replica_gaps(
         &mut self,
@@ -762,6 +770,8 @@ impl RepositoryReplicaRuntime {
             }
             return Err(RepositoryRuntimeError::Storage(error.to_string()));
         }
+        self.control_dirty = false;
+        self.control_flushed_at = std::time::Instant::now();
         Ok(())
     }
     fn retained_partition_summaries(

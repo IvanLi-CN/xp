@@ -855,18 +855,7 @@ impl RepositoryReplicaRuntime {
             .oldest
             .as_ref()
             .map(|row| now_unix_seconds.saturating_sub(row.closed_at_unix_seconds));
-        let oldest_pending_cursor = summary.oldest.as_ref().and_then(|row| {
-            SignedSegment::from_wire(&row.wire).ok().map(|segment| {
-                let cursor = segment.canonical().first_cursor();
-                format!(
-                    "{}/{}/{}/{}",
-                    cursor.source_node_id(),
-                    cursor.source_epoch(),
-                    cursor.stream(),
-                    cursor.sequence()
-                )
-            })
-        });
+        let oldest_pending_cursor = summary.oldest.as_ref().and_then(|row| row.cursor.clone());
         let quarantined_streams = self
             .snapshot
             .local_source

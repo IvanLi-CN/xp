@@ -72,7 +72,7 @@ pub(crate) struct RepositoryHistoryRecordRow {
     pub(crate) payload: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RepositoryHistoryCompactionCursor {
     pub(crate) observed_start_unix_seconds: u64,
     pub(crate) source_node_id: String,
