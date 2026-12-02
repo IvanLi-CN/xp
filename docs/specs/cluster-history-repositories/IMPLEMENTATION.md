@@ -305,7 +305,9 @@
 - Deep-verification partition summaries are persisted in the replica control snapshot and rebuilt
   from SQLite in bounded keyset pages of up to 2048 rows; the five-second replication worker
   drains up to 16 pages inside a local two-second slice, while query and catch-up paths advance
-  one page. Their control snapshot is written on the coalesced boundary. Until the rebuild reaches
+  one page. A retention backlog pauses the rebuild until the sweep catches up, so changed pages
+  cannot restart it repeatedly. Their control snapshot is written on the coalesced boundary.
+  Until the rebuild reaches
   the end of the row set, a summary returns segment and gap metadata with
   `partitions_included=false`; this keeps catch-up available
   without making an HTTP request deserialize the retained payload window. The worker does not mark

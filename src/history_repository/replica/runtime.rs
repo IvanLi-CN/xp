@@ -525,6 +525,7 @@ pub(crate) struct RepositoryReplicaRuntime {
     scheduling: scheduling::RepositorySchedulingState,
     control_dirty: bool,
     control_flushed_at: Instant,
+    retention_backlog_active: bool,
     #[cfg(test)]
     control_persist_interval_override: Option<Duration>,
     #[cfg(test)]
@@ -572,6 +573,7 @@ impl RepositoryReplicaRuntime {
             scheduling: scheduling::RepositorySchedulingState::default(),
             control_dirty: false,
             control_flushed_at: Instant::now(),
+            retention_backlog_active: false,
             #[cfg(test)]
             control_persist_interval_override: None,
             #[cfg(test)]
@@ -616,6 +618,7 @@ impl RepositoryReplicaRuntime {
             scheduling: scheduling::RepositorySchedulingState::default(),
             control_dirty: false,
             control_flushed_at: Instant::now(),
+            retention_backlog_active: false,
             #[cfg(test)]
             control_persist_interval_override: None,
             #[cfg(test)]
@@ -943,6 +946,9 @@ mod repair_selection_tests;
 #[cfg(test)]
 #[path = "runtime/repair_tests.rs"]
 mod repair_tests;
+#[cfg(test)]
+#[path = "runtime/retention_backlog_tests.rs"]
+mod retention_backlog_tests;
 #[cfg(test)]
 #[path = "runtime/retention_integrity_tests.rs"]
 mod retention_integrity_tests;

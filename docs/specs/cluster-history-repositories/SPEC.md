@@ -299,7 +299,8 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
   重试，不能把 repair 误报为完成。
 - deep verification 的 retained partition summary 使用控制快照中的持久缓存，并由后台按
   SQLite keyset 有界重建；重建每页最多 2048 行，五秒复制 worker 在本地两秒片内最多推进
-  16 页，查询与追赶路径每次一页；缓存快照只在既有合并持久化边界写入。缓存未完成时 summary
+  16 页，查询与追赶路径每次一页；缓存快照只在既有合并持久化边界写入。存在 retention backlog
+  时暂停重建，retention 收敛后再从持久游标继续，避免变更页反复清空进度。缓存未完成时 summary
   保持 segment/gap 可用并返回
   `partitions_included=false`，不得读取或反序列化 payload 来响应 summary，也不得因此把
   peer 判定为 deep-verification 成功。缓存完成后才恢复原有 partition JSON；有序新记录可增量

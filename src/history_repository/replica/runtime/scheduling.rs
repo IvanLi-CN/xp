@@ -68,19 +68,24 @@ impl RepositoryReplicaRuntime {
         // Advance bounded pages inside a local two-second slice, while the coalesced control
         // snapshot keeps the progress write off the hot path. A page that cannot advance (for
         // example a malformed payload) stops the slice instead of re-reading the same rows.
-        let rebuild_started = std::time::Instant::now();
-        let mut last_cursor = self.snapshot.partition_summary_cursor.clone();
-        for _ in 0..rebuild_pages.min(16) {
-            if rebuild_started.elapsed() >= Duration::from_secs(2) {
-                break;
+        // A retention backlog rewrites retained rows and invalidates the summary cache; rebuilding
+        // while it drains would restart from the durable cursor on every changed page. Let
+        // retention catch up first, then rebuild the cache once.
+        if !self.retention_backlog_active {
+            let rebuild_started = std::time::Instant::now();
+            let mut last_cursor = self.snapshot.partition_summary_cursor.clone();
+            for _ in 0..rebuild_pages.min(16) {
+                if rebuild_started.elapsed() >= Duration::from_secs(2) {
+                    break;
+                }
+                if self.advance_partition_summary_rebuild_page()? {
+                    break;
+                }
+                if self.snapshot.partition_summary_cursor == last_cursor {
+                    break;
+                }
+                last_cursor = self.snapshot.partition_summary_cursor.clone();
             }
-            if self.advance_partition_summary_rebuild_page()? {
-                break;
-            }
-            if self.snapshot.partition_summary_cursor == last_cursor {
-                break;
-            }
-            last_cursor = self.snapshot.partition_summary_cursor.clone();
         }
         self.advance_sequence_summary_block_rebuild_slice(1)?;
         self.rebuild_if_stale(now_unix_seconds)?;
