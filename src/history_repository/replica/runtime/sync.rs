@@ -237,7 +237,8 @@ impl RepositoryReplicaRuntime {
             .deep_verified_peer_ids
             .remove(peer_repository_id)
         {
-            self.persist_control_state_lazy()?;
+            // An invalidation is not replayable; keep the removal eager.
+            self.persist_control_state()?;
         }
         Ok(())
     }

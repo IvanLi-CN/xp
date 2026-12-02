@@ -10,6 +10,7 @@ use crate::{
             HistoryWriteAvailability,
         },
         query::Completeness,
+        replica::ReplicaWork,
     },
 };
 use ed25519_dalek::SigningKey;
@@ -20,10 +21,7 @@ fn coalesced_control_state_defers_until_the_flush_boundary() {
     let mut runtime = load(temporary.path());
     runtime.control_persist_interval_override = Some(std::time::Duration::from_secs(3_600));
     runtime
-        .record_replication_completed(
-            100,
-            crate::state::history_repository::replica::ReplicaWork::AntiEntropy,
-        )
+        .record_replication_completed(100, ReplicaWork::AntiEntropy)
         .expect("record coalesced completion");
     let persisted_timestamp = |runtime: &RepositoryReplicaRuntime| -> Option<u64> {
         runtime
@@ -39,18 +37,19 @@ fn coalesced_control_state_defers_until_the_flush_boundary() {
     assert_eq!(
         persisted_timestamp(&runtime),
         None,
-        "the coalescing window must defer the maintenance write"
+        "deferred maintenance write"
     );
+    runtime
+        .flush_control_state_if_due()
+        .expect("flush before boundary");
+    assert_eq!(persisted_timestamp(&runtime), None);
     runtime.control_persist_interval_override = Some(std::time::Duration::ZERO);
     runtime
         .flush_control_state_if_due()
         .expect("flush coalesced state");
     assert_eq!(persisted_timestamp(&runtime), Some(100));
     runtime
-        .record_replication_completed(
-            101,
-            crate::state::history_repository::replica::ReplicaWork::AntiEntropy,
-        )
+        .record_replication_completed(101, ReplicaWork::AntiEntropy)
         .expect("record due coalesced completion");
     assert_eq!(persisted_timestamp(&runtime), Some(101));
 }

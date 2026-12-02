@@ -1063,10 +1063,10 @@ Notes:
   path. Persistent low disk space or a repository quota stops new history writes while Raft and
   normal control-plane operations remain available. History control state is committed by urgency:
   capture/receive/tombstone/gap/backfill progress commits with its rows, while maintenance cursors
-  and delivery observability coalesce to a five-minute boundary; an unchanged retention page
-  writes no history rows and still prunes expired repair-cache segments (only the periodic
-  coalesced flush rewrites control state), and delivery ACKs do not
-  rewrite the control snapshot per page. A terminal stream quarantine or original-source
+  and delivery observability coalesce to a five-minute boundary; an unchanged retention page whose
+  expiry probe is empty writes no history rows and still prunes expired repair-cache segments
+  (only the periodic coalesced flush rewrites control state), and delivery ACKs do not rewrite
+  the control snapshot per page. A terminal stream quarantine or original-source
   identity binding rides the ACK transaction.
   Pending-head status reads indexed cursor columns; a legacy head with an empty cursor may read
   its signed wire once. The source-delivery outbox is additionally

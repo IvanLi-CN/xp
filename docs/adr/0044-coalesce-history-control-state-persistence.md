@@ -22,9 +22,9 @@ Control state is now committed by urgency rather than uniformly:
   v3 publication.
 - Repository-collector failover hysteresis still commits on a real state transition, because a
   restart must not silently forget that a primary failed; the steady state writes nothing.
-- An unchanged retention page writes no history rows and does not refresh the partition-summary
-  fingerprint; it still prunes expired repair-cache segments, while the sweep cursor and
-  control state follow the next coalesced flush.
+- An unchanged retention page whose expiry probe is empty writes no history rows and does not
+  refresh the partition-summary fingerprint; it still prunes expired repair-cache segments,
+  while the sweep cursor and control state follow the next coalesced flush.
 - A delivery ACK deletes journal rows and updates the persisted delivery state in one transaction;
   it no longer rewrites the control snapshot per page, and the bounded in-memory replay window is
   rebuilt from SQLite instead of being serialized into the snapshot. A terminal stream quarantine

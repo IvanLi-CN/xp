@@ -311,7 +311,7 @@ fn sqlite_deep_summary_rebuilds_partition_cache() {
     let mut runtime = load(temporary.path());
     runtime.snapshot.external_history = true;
     runtime.snapshot.legacy_segment_cursor_index_complete = true;
-    let rows = (0..2_049_u64)
+    let rows = (0..6_145_u64)
         .map(|sequence| StoredRecord {
             observed_at_unix_seconds: 10 + sequence,
             received_at_unix_seconds: 10 + sequence,
@@ -349,7 +349,7 @@ fn sqlite_deep_summary_rebuilds_partition_cache() {
         .replication_summary_after(None, true)
         .expect("summary with rebuilt partitions");
     assert!(summary.partitions_included);
-    assert_eq!(summary.partitions[0].record_count, 2_049);
+    assert_eq!(summary.partitions[0].record_count, 6_145);
 }
 
 #[test]

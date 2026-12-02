@@ -449,10 +449,10 @@
   compaction. Query completeness and aggregate payload interpretation remain unchanged.
 - History control state commits by urgency: capture, receive, tombstone, gap and backfill state
   commits with its rows, while maintenance cursors and delivery observability coalesce to a
-  five-minute boundary. A delivery ACK writes journal rows and state without rewriting the full
-  snapshot, while a terminal stream quarantine or original-source identity binding rides the
-  same ACK transaction. Pending-head
-  status reads indexed cursor columns; a legacy head with an empty cursor keeps one wire fallback.
+  five-minute boundary. A delivery ACK deletes journal rows and updates the delivery state
+  without rewriting the full snapshot, while a terminal stream quarantine or original-source
+  identity binding rides the same ACK transaction. Pending-head status reads indexed cursor
+  columns; a legacy head with an empty cursor keeps one wire fallback.
 - The proxy configuration, proxy client, proxy listener, proxy status, compatibility path, and
   history synchronization relay path are not used by the repository worker. Legacy relay payload
   types remain wire-compatible for the receive boundary, but normal source delivery and

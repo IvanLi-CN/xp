@@ -119,6 +119,24 @@ fn a_successful_acknowledgement_persists_the_quarantine_with_the_dropped_rows() 
         )
         .expect("acknowledge quarantined page");
     assert!(runtime.local_source_stream_quarantined("traffic"));
+    drop(runtime);
+
+    // The row-deleting ACK must make the quarantine durable by itself.
+    let mut runtime = load(temporary.path());
+    assert!(
+        runtime.local_source_stream_quarantined("traffic"),
+        "the dropped rows and the quarantine must commit together"
+    );
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary")
+            .pending_segments,
+        0
+    );
+    runtime.control_persist_interval_override = Some(std::time::Duration::from_secs(3_600));
+    let epoch = runtime.snapshot.local_source.epoch();
     // A duplicate page whose rows are already gone must still commit a new terminal decision.
     runtime
         .acknowledge_with_stream_quarantines(
