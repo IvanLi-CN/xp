@@ -4,7 +4,27 @@ use std::{
     path::Path,
 };
 
-use super::PersistedTelemetry;
+use chrono::{DateTime, Duration, Utc};
+
+use super::{MAX_BUCKETS, PersistedTelemetry, timestamp};
+
+/// Drops peers whose newest bucket is outside the retained one-minute series. Their data would
+/// already be excluded by `buckets_for_last_24_hours`, and leaving them in place made the
+/// persisted snapshot grow with every historical node identity and be rewritten in full on each
+/// sample flush.
+pub(super) fn prune_peers_outside_retention(
+    persisted: &mut PersistedTelemetry,
+    now: DateTime<Utc>,
+) {
+    let cutoff = timestamp(now - Duration::minutes(MAX_BUCKETS as i64));
+    persisted.peers.retain(|_, peer| {
+        peer.buckets
+            .iter()
+            .map(|bucket| bucket.minute.as_str())
+            .max()
+            .is_none_or(|newest| newest >= cutoff.as_str())
+    });
+}
 
 pub(super) fn persist(path: &Path, state: &PersistedTelemetry) -> anyhow::Result<()> {
     let parent = path.parent().expect("mesh telemetry path has a parent");
@@ -87,3 +107,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "pruning_tests.rs"]
+mod pruning_tests;

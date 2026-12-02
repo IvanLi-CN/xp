@@ -515,6 +515,8 @@ never triggers a second path attempt. The local node keeps 24 hours of one-minut
 last 200 global transitions in `${XP_DATA_DIR}/mesh/telemetry.json`; inspect them with
 `GET /api/admin/mesh/status` or the Web **System status** page. `POST /api/admin/mesh/probes`
 accepts only current remote member IDs.
+Peers whose newest bucket falls outside the retained 24-hour window are dropped from the
+persisted file instead of accumulating historical node identities.
 
 Direct protocol/authentication failures are isolated and never silently downgraded. Public
 transport failures and unsigned/invalid acknowledgements use a separate peer-local circuit with

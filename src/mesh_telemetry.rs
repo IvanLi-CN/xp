@@ -31,7 +31,7 @@ mod persistence;
 mod reverse;
 mod transport;
 mod writes;
-use persistence::persist;
+use persistence::{persist, prune_peers_outside_retention};
 pub use reverse::ReverseRelayTelemetrySample;
 use transport::MeshConnectionTrackers;
 pub(crate) use transport::{MeshConnectionFingerprint, MeshTransportObservation};
@@ -245,7 +245,8 @@ pub struct MeshTelemetryHandle {
 impl MeshTelemetryHandle {
     pub fn load(data_dir: &Path) -> anyhow::Result<Self> {
         let path = data_dir.join("mesh").join("telemetry.json");
-        let state = load_persisted_telemetry(&path, data_dir)?;
+        let mut state = load_persisted_telemetry(&path, data_dir)?;
+        prune_peers_outside_retention(&mut state, Utc::now());
         Ok(Self {
             path: Arc::new(path),
             state: Arc::new(Mutex::new(TelemetryState {
@@ -659,6 +660,7 @@ impl MeshTelemetryHandle {
     }
 
     fn persist_locked(&self, state: &mut TelemetryState, now: Instant) -> anyhow::Result<()> {
+        prune_peers_outside_retention(&mut state.persisted, Utc::now());
         if let Err(error) = persist(&self.path, &state.persisted) {
             state.dirty = true;
             state.retry_persist = true;
