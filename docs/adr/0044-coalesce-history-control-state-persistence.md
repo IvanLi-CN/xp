@@ -36,6 +36,9 @@ Control state is now committed by urgency rather than uniformly:
 - Partition summaries rebuild in pages of up to 2048 keyset rows; the five-second replication
   worker drains up to 16 pages inside a local two-second slice, while query and catch-up paths
   advance one page. Ordered appends still update a completed cache incrementally.
+- A retention backlog pauses the partition-summary rebuild. Changed retention pages invalidate
+  the cache, so rebuilding concurrently would restart from the durable cursor on every changed
+  page; the cache stays unfilled until retention catches up.
 
 ## Considered options
 

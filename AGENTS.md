@@ -192,8 +192,9 @@
   in place; predecessor rollback cannot consume v3-prefixed digests. Permanent gaps keep
   queries partial and replica convergence false even after retained-data verification.
   Deep-verification retained partition summaries rebuild under the same 2048-row page and
-  16-page worker slice limits stated above. The cached snapshot is written on the coalesced
-  control-state boundary, and a summary whose cache is not rebuilt returns
+  16-page worker slice limits stated above. A retention backlog pauses the rebuild until
+  retention catches up, so changed pages cannot restart it repeatedly. The cached snapshot is
+  written on the coalesced control-state boundary, and a summary whose cache is not rebuilt returns
   `partitions_included=false` without reading payloads.
   Prefix tombstones block matching subject, observer, schema and key prefixes across sources and
   epochs; exact tombstones protect the affected target and backfill streams. Repository transactions

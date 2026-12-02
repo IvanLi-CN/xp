@@ -596,6 +596,7 @@ impl RepositoryReplicaRuntime {
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
         {
             diagnostic.finish();
+            self.retention_backlog_active = true;
             return Ok(());
         }
         let policy = super::super::RepositoryRetentionPolicy::default();
@@ -620,6 +621,7 @@ impl RepositoryReplicaRuntime {
         if fetched_rows.is_empty() {
             self.snapshot.retention_compaction_cursor = None;
             self.snapshot.retention_compaction_continuation = None;
+            self.retention_backlog_active = false;
             let control_payload = serde_json::to_vec(&self.snapshot_for_persistence())
                 .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
             let outcome = self
@@ -647,6 +649,7 @@ impl RepositoryReplicaRuntime {
                     "history retention deferred after malformed row"
                 );
                 diagnostic.finish();
+                self.retention_backlog_active = true;
                 return Ok(());
             }
         };
@@ -685,6 +688,7 @@ impl RepositoryReplicaRuntime {
             // later history rather than creating a partial aggregate or loading an unbounded
             // bucket into memory.
             diagnostic.finish();
+            self.retention_backlog_active = false;
             return Ok(());
         }
         let continuation = self.snapshot.retention_compaction_continuation.clone();
@@ -772,6 +776,7 @@ impl RepositoryReplicaRuntime {
             self.storage_degraded |= outcome.maintenance_degraded;
             self.snapshot.retention_compaction_cursor = next_retention_cursor;
             self.snapshot.retention_compaction_continuation = next_retention_continuation;
+            self.retention_backlog_active = has_more;
             self.persist_control_state_lazy()?;
             diagnostic.finish();
             return Ok(());
@@ -803,6 +808,7 @@ impl RepositoryReplicaRuntime {
         match result {
             Ok(outcome) => {
                 self.storage_degraded |= outcome.maintenance_degraded;
+                self.retention_backlog_active = has_more;
                 diagnostic.finish();
                 tracing::info!(
                     fetched_rows = fetched_row_count,
@@ -815,6 +821,7 @@ impl RepositoryReplicaRuntime {
             }
             Err(error) => {
                 self.snapshot = previous_snapshot;
+                self.retention_backlog_active = true;
                 self.finish_storage_write::<(), _>(Err(error))
             }
         }
