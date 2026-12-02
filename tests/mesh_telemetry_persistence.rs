@@ -5,6 +5,7 @@ use std::{
     fs,
 };
 
+use chrono::{Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use xp::mesh_telemetry::{
     BreakerState, MeshPeerTelemetry, MeshTelemetryBucket, MeshTelemetryEvent, MeshTelemetryHandle,
@@ -68,6 +69,7 @@ struct LegacySnapshot {
 }
 
 fn seed_snapshot(data_dir: &std::path::Path) -> LegacySnapshot {
+    let now = Utc::now();
     let snapshot = LegacySnapshot {
         schema_version: 1,
         revision: 0,
@@ -79,7 +81,8 @@ fn seed_snapshot(data_dir: &std::path::Path) -> LegacySnapshot {
                     peer_name: peer_id.clone(),
                     buckets: (0..15)
                         .map(|minute| MeshTelemetryBucket {
-                            minute: format!("2026-09-01T00:{minute:02}:00Z"),
+                            minute: (now - Duration::minutes((14 - minute) as i64))
+                                .to_rfc3339_opts(SecondsFormat::Secs, true),
                             mesh_success: 1,
                             latency_samples_ms: vec![42; 64],
                             ..Default::default()
@@ -102,10 +105,13 @@ fn seed_snapshot(data_dir: &std::path::Path) -> LegacySnapshot {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn large_snapshot_update_has_bounded_extra_allocations_and_legacy_bytes() {
+async fn large_snapshot_update_appends_a_bounded_delta() {
     let temp = tempfile::tempdir().unwrap();
-    let mut expected = seed_snapshot(temp.path());
+    seed_snapshot(temp.path());
     let telemetry = MeshTelemetryHandle::load(temp.path()).unwrap();
+    let snapshot_path = temp.path().join("mesh/telemetry.json");
+    let journal_path = temp.path().join("mesh/telemetry.journal.jsonl");
+    let snapshot_before = fs::read(&snapshot_path).unwrap();
 
     ALLOCATIONS.set(Some(Allocations::default()));
     let result = telemetry
@@ -114,10 +120,12 @@ async fn large_snapshot_update_has_bounded_extra_allocations_and_legacy_bytes() 
     let observed = ALLOCATIONS.replace(None).unwrap();
     result.unwrap();
 
-    expected.revision = 1;
-    expected.peers.get_mut("peer-00").unwrap().breaker = Some(BreakerState::Open);
-    let bytes = fs::read(temp.path().join("mesh/telemetry.json")).unwrap();
-    assert_eq!(bytes, serde_json::to_vec_pretty(&expected).unwrap());
+    assert_eq!(
+        fs::read(&snapshot_path).unwrap(),
+        snapshot_before,
+        "an incremental flush must not rewrite the snapshot"
+    );
+    assert!(fs::metadata(&journal_path).unwrap().len() > 0);
     let restored = MeshTelemetryHandle::load(temp.path())
         .unwrap()
         .snapshot()
@@ -125,22 +133,31 @@ async fn large_snapshot_update_has_bounded_extra_allocations_and_legacy_bytes() 
     assert_eq!(restored.revision, 1);
     assert_eq!(restored.peers.len(), 50);
     assert_eq!(restored.peers[0].buckets.len(), 15);
-    eprintln!("snapshot_bytes={} allocations={observed:?}", bytes.len());
+    assert_eq!(
+        restored
+            .peers
+            .iter()
+            .find(|peer| peer.peer_id == "peer-00")
+            .unwrap()
+            .breaker,
+        Some(BreakerState::Open)
+    );
+    eprintln!("allocations={observed:?}");
     assert!(
         observed.largest <= 32 * 1024 && observed.total <= 64 * 1024,
-        "writing a large snapshot must use bounded additional memory: {observed:?}"
+        "appending a delta for a large snapshot must use bounded additional memory: {observed:?}"
     );
 }
 
 #[tokio::test]
-async fn failed_replacement_preserves_durable_snapshot_and_retries_latest_state() {
+async fn failed_journal_append_preserves_snapshot_and_retries_latest_state() {
     let temp = tempfile::tempdir().unwrap();
-    let mut expected = seed_snapshot(temp.path());
+    seed_snapshot(temp.path());
     let durable_path = temp.path().join("mesh/telemetry.json");
     let prior_bytes = fs::read(&durable_path).unwrap();
     let telemetry = MeshTelemetryHandle::load(temp.path()).unwrap();
-    let temporary_path = temp.path().join("mesh/telemetry.json.tmp");
-    fs::create_dir(&temporary_path).unwrap();
+    let journal_path = temp.path().join("mesh/telemetry.journal.jsonl");
+    fs::create_dir(&journal_path).unwrap();
 
     assert!(
         telemetry
@@ -149,6 +166,7 @@ async fn failed_replacement_preserves_durable_snapshot_and_retries_latest_state(
             .is_err()
     );
     assert_eq!(fs::read(&durable_path).unwrap(), prior_bytes);
+    fs::remove_dir(&journal_path).unwrap();
     let prior = MeshTelemetryHandle::load(temp.path())
         .unwrap()
         .snapshot()
@@ -156,21 +174,27 @@ async fn failed_replacement_preserves_durable_snapshot_and_retries_latest_state(
     assert_eq!(prior.revision, 0);
     assert_eq!(prior.peers[0].breaker, None);
 
-    fs::remove_dir(&temporary_path).unwrap();
     telemetry
         .set_breaker("peer-00", BreakerState::HalfOpen, None)
         .await
         .unwrap();
-    expected.revision = 2;
-    expected.peers.get_mut("peer-00").unwrap().breaker = Some(BreakerState::HalfOpen);
     assert_eq!(
         fs::read(&durable_path).unwrap(),
-        serde_json::to_vec_pretty(&expected).unwrap()
+        prior_bytes,
+        "the snapshot stays untouched until compaction"
     );
     let recovered = MeshTelemetryHandle::load(temp.path())
         .unwrap()
         .snapshot()
         .await;
     assert_eq!(recovered.revision, 2);
-    assert_eq!(recovered.peers[0].breaker, Some(BreakerState::HalfOpen));
+    assert_eq!(
+        recovered
+            .peers
+            .iter()
+            .find(|peer| peer.peer_id == "peer-00")
+            .unwrap()
+            .breaker,
+        Some(BreakerState::HalfOpen)
+    );
 }

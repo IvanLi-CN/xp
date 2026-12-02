@@ -34,6 +34,7 @@ pub(super) async fn collect_mesh_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration, SecondsFormat, Utc};
     use std::collections::BTreeSet;
 
     #[tokio::test]
@@ -42,6 +43,10 @@ mod tests {
         let mesh_dir = temp.path().join("mesh");
         std::fs::create_dir(&mesh_dir).unwrap();
         let mut peers = serde_json::Map::new();
+        let now = Utc::now();
+        let minute = |offset: i64| {
+            (now - Duration::minutes(offset)).to_rfc3339_opts(SecondsFormat::Secs, true)
+        };
         for index in 0..20 {
             let id = format!("peer-{index:02}");
             peers.insert(
@@ -49,8 +54,8 @@ mod tests {
                 serde_json::json!({
                     "peer_id": id,
                     "buckets": [
-                        {"minute": "2026-01-01T00:00:00Z"},
-                        {"minute": "2026-01-01T00:01:00Z"}
+                        {"minute": minute(1)},
+                        {"minute": minute(2)}
                     ]
                 }),
             );
