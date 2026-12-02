@@ -1,7 +1,7 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -11,8 +11,9 @@ use tracing::warn;
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use super::{
-    MAX_BUCKETS, MAX_EVENTS, MeshPeerTelemetry, MeshTelemetryBucket, MeshTelemetryEvent,
-    PersistedTelemetry,
+    BreakerState, DirectConnectivity, MAX_BUCKETS, MAX_EVENTS, MeshActiveRoute, MeshPeerReason,
+    MeshPeerTelemetry, MeshTelemetryBucket, MeshTelemetryEvent, MeshTransportProtocol,
+    PersistedTelemetry, PublicFallbackHealth, TelemetryPath,
 };
 
 /// Compact once the appended deltas exceed this many bytes. A compaction rewrites the snapshot
@@ -24,7 +25,7 @@ pub(super) struct TelemetryDelta {
     schema_version: u32,
     revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    peers: Vec<MeshPeerTelemetry>,
+    peers: Vec<PeerMetadata>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     buckets: Vec<BucketDelta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -35,6 +36,83 @@ pub(super) struct TelemetryDelta {
 pub(super) struct BucketDelta {
     peer_id: String,
     bucket: MeshTelemetryBucket,
+}
+
+/// Peer fields excluding the 24-hour bucket series. Journals never clone the bucket payload.
+#[derive(Serialize, Deserialize)]
+pub(super) struct PeerMetadata {
+    peer_id: String,
+    peer_name: String,
+    #[serde(default)]
+    last_path: Option<TelemetryPath>,
+    #[serde(default)]
+    direct_connectivity: DirectConnectivity,
+    #[serde(default)]
+    public_fallback_health: PublicFallbackHealth,
+    #[serde(default)]
+    active_route: Option<MeshActiveRoute>,
+    #[serde(default)]
+    last_sample_at: Option<String>,
+    #[serde(default)]
+    last_mesh_target: Option<String>,
+    #[serde(default)]
+    last_transition_at: Option<String>,
+    #[serde(default)]
+    breaker: Option<BreakerState>,
+    #[serde(default)]
+    public_breaker: Option<BreakerState>,
+    #[serde(default)]
+    last_mesh_reason: Option<MeshPeerReason>,
+    #[serde(default)]
+    last_mesh_protocol: Option<MeshTransportProtocol>,
+    #[serde(default)]
+    connection_generation: u64,
+    #[serde(default)]
+    current_connection_requests: u64,
+    #[serde(default)]
+    last_connection_started_at: Option<String>,
+}
+
+impl PeerMetadata {
+    fn from_peer(peer: &MeshPeerTelemetry) -> Self {
+        Self {
+            peer_id: peer.peer_id.clone(),
+            peer_name: peer.peer_name.clone(),
+            last_path: peer.last_path,
+            direct_connectivity: peer.direct_connectivity,
+            public_fallback_health: peer.public_fallback_health,
+            active_route: peer.active_route.clone(),
+            last_sample_at: peer.last_sample_at.clone(),
+            last_mesh_target: peer.last_mesh_target.clone(),
+            last_transition_at: peer.last_transition_at.clone(),
+            breaker: peer.breaker,
+            public_breaker: peer.public_breaker,
+            last_mesh_reason: peer.last_mesh_reason,
+            last_mesh_protocol: peer.last_mesh_protocol,
+            connection_generation: peer.connection_generation,
+            current_connection_requests: peer.current_connection_requests,
+            last_connection_started_at: peer.last_connection_started_at.clone(),
+        }
+    }
+
+    fn apply(self, peer: &mut MeshPeerTelemetry) {
+        peer.peer_id = self.peer_id;
+        peer.peer_name = self.peer_name;
+        peer.last_path = self.last_path;
+        peer.direct_connectivity = self.direct_connectivity;
+        peer.public_fallback_health = self.public_fallback_health;
+        peer.active_route = self.active_route;
+        peer.last_sample_at = self.last_sample_at;
+        peer.last_mesh_target = self.last_mesh_target;
+        peer.last_transition_at = self.last_transition_at;
+        peer.breaker = self.breaker;
+        peer.public_breaker = self.public_breaker;
+        peer.last_mesh_reason = self.last_mesh_reason;
+        peer.last_mesh_protocol = self.last_mesh_protocol;
+        peer.connection_generation = self.connection_generation;
+        peer.current_connection_requests = self.current_connection_requests;
+        peer.last_connection_started_at = self.last_connection_started_at;
+    }
 }
 
 fn journal_path(snapshot: &Path) -> PathBuf {
@@ -70,13 +148,15 @@ pub(super) fn append_changes(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_vec(&delta)?;
-    line.push(b'\n');
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)?;
-    file.write_all(&line)?;
+    let mut writer = BufWriter::with_capacity(8 * 1024, file);
+    serde_json::to_writer(&mut writer, &delta)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    let file = writer.into_inner().map_err(|error| error.into_error())?;
     file.sync_data()?;
     let len = file.metadata()?.len();
     drop(file);
@@ -90,12 +170,14 @@ pub(super) fn apply_delta(persisted: &mut PersistedTelemetry, delta: TelemetryDe
         match persisted.peers.get_mut(&metadata.peer_id) {
             Some(peer) => {
                 let buckets = std::mem::take(&mut peer.buckets);
-                *peer = metadata;
+                metadata.apply(peer);
                 peer.buckets = buckets;
             }
             None => {
-                let peer_id = metadata.peer_id.clone();
-                persisted.peers.insert(peer_id, metadata);
+                let mut peer = MeshPeerTelemetry::default();
+                metadata.apply(&mut peer);
+                let peer_id = peer.peer_id.clone();
+                persisted.peers.insert(peer_id, peer);
             }
         }
     }
@@ -191,29 +273,36 @@ pub(super) fn compact_if_large(snapshot: &Path, persisted: &PersistedTelemetry) 
 }
 
 fn build_delta(persisted: &PersistedTelemetry, last: &PersistedTelemetry) -> TelemetryDelta {
-    let mut peers = Vec::new();
+    let mut peers = Vec::with_capacity(persisted.peers.len());
     let mut buckets = Vec::new();
     for (peer_id, peer) in &persisted.peers {
-        let mut metadata = peer.clone();
-        metadata.buckets = VecDeque::new();
-        peers.push(metadata);
-        let last_buckets = last
-            .peers
-            .get(peer_id)
-            .map(|seen| {
-                seen.buckets
-                    .iter()
-                    .map(|bucket| (bucket.minute.as_str(), bucket))
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
+        peers.push(PeerMetadata::from_peer(peer));
+        let last_peer = last.peers.get(peer_id);
+        let last_len = last_peer.map_or(0, |seen| seen.buckets.len());
+        let mut last_index = 0;
         for bucket in &peer.buckets {
-            if last_buckets.get(bucket.minute.as_str()) != Some(&bucket) {
-                buckets.push(BucketDelta {
-                    peer_id: peer_id.clone(),
-                    bucket: bucket.clone(),
-                });
+            if let Some(last_peer) = last_peer {
+                // Both series are minute-sorted, so one forward walk finds every match.
+                while last_index < last_len
+                    && last_peer
+                        .buckets
+                        .get(last_index)
+                        .is_some_and(|seen| seen.minute < bucket.minute)
+                {
+                    last_index += 1;
+                }
+                if last_peer
+                    .buckets
+                    .get(last_index)
+                    .is_some_and(|seen| seen.minute == bucket.minute && seen == bucket)
+                {
+                    continue;
+                }
             }
+            buckets.push(BucketDelta {
+                peer_id: peer_id.clone(),
+                bucket: bucket.clone(),
+            });
         }
     }
     let events = persisted
