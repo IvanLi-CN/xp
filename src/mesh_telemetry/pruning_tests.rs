@@ -29,7 +29,7 @@ async fn persistence_drops_peers_outside_the_bucket_retention_window() {
             MeshTelemetrySample {
                 path: TelemetryPath::Mesh,
                 success: true,
-                latency_ms: None,
+                latency_ms: Some(xp_test_fixtures::number_value42()),
                 fallback: false,
                 updates_active_path: true,
                 transport: None,

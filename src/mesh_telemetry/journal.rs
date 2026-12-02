@@ -338,6 +338,22 @@ pub(super) fn push_event(events: &mut VecDeque<MeshTelemetryEvent>, event: MeshT
 }
 
 #[cfg(test)]
+fn retained_test_buckets(now: DateTime<Utc>) -> VecDeque<MeshTelemetryBucket> {
+    (0..MAX_BUCKETS)
+        .map(|offset| {
+            let mut bucket = MeshTelemetryBucket {
+                minute: xp_test_fixtures::recent_timestamp().to_owned(),
+                mesh_success: 1,
+                ..Default::default()
+            };
+            bucket.minute =
+                timestamp(now - chrono::Duration::minutes((MAX_BUCKETS - 1 - offset) as i64));
+            bucket
+        })
+        .collect()
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::*;
     use std::fs;
@@ -346,7 +362,7 @@ mod tests {
         MeshTelemetrySample {
             path: TelemetryPath::Mesh,
             success: true,
-            latency_ms: Some(1),
+            latency_ms: Some(xp_test_fixtures::number_value42()),
             fallback: false,
             updates_active_path: true,
             transport: None,
@@ -365,15 +381,7 @@ mod tests {
                 MeshPeerTelemetry {
                     peer_id: "peer-a".to_string(),
                     peer_name: "alpha".to_string(),
-                    buckets: (0..MAX_BUCKETS)
-                        .map(|offset| MeshTelemetryBucket {
-                            minute: timestamp(
-                                now - Duration::minutes((MAX_BUCKETS - 1 - offset) as i64),
-                            ),
-                            mesh_success: 1,
-                            ..Default::default()
-                        })
-                        .collect(),
+                    buckets: super::retained_test_buckets(now),
                     ..Default::default()
                 },
             );
