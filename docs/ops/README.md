@@ -517,6 +517,9 @@ last 200 global transitions in `${XP_DATA_DIR}/mesh/telemetry.json`; inspect the
 accepts only current remote member IDs.
 Peers whose newest bucket falls outside the retained 24-hour window are dropped from the
 persisted file instead of accumulating historical node identities.
+Incremental changes are appended to `mesh/telemetry.journal.jsonl`; the snapshot is rewritten
+only when that journal reaches 1 MiB, so steady-state writes stay proportional to the changed
+telemetry instead of the full snapshot.
 
 Direct protocol/authentication failures are isolated and never silently downgraded. Public
 transport failures and unsigned/invalid acknowledgements use a separate peer-local circuit with

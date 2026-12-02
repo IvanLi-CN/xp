@@ -27,10 +27,12 @@ const MAX_HISTORY_SOURCE_LATENCY_SAMPLES: usize = 64;
 const SAMPLE_PERSIST_INTERVAL: StdDuration = StdDuration::from_secs(5);
 
 mod history;
+mod journal;
 mod persistence;
 mod reverse;
 mod transport;
 mod writes;
+use journal::{push_event, timestamp};
 use persistence::{persist, prune_peers_outside_retention};
 pub use reverse::ReverseRelayTelemetrySample;
 use transport::MeshConnectionTrackers;
@@ -125,7 +127,7 @@ pub enum MeshPeerReason {
     FallbackActive,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshTelemetryEvent {
     pub at: String,
     pub peer_id: String,
@@ -133,7 +135,7 @@ pub struct MeshTelemetryEvent {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeshTelemetryBucket {
     pub minute: String,
@@ -186,6 +188,7 @@ struct PersistedTelemetry {
 
 struct TelemetryState {
     persisted: PersistedTelemetry,
+    last_persisted: PersistedTelemetry,
     dirty: bool,
     sample_dirty: bool,
     retry_persist: bool,
@@ -246,11 +249,15 @@ impl MeshTelemetryHandle {
     pub fn load(data_dir: &Path) -> anyhow::Result<Self> {
         let path = data_dir.join("mesh").join("telemetry.json");
         let mut state = load_persisted_telemetry(&path, data_dir)?;
+        journal::replay(&path, &mut state)?;
         prune_peers_outside_retention(&mut state, Utc::now());
+        journal::compact_if_large(&path, &state);
+        let last_persisted = state.clone();
         Ok(Self {
             path: Arc::new(path),
             state: Arc::new(Mutex::new(TelemetryState {
                 persisted: state,
+                last_persisted,
                 dirty: false,
                 sample_dirty: false,
                 retry_persist: false,
@@ -661,7 +668,9 @@ impl MeshTelemetryHandle {
 
     fn persist_locked(&self, state: &mut TelemetryState, now: Instant) -> anyhow::Result<()> {
         prune_peers_outside_retention(&mut state.persisted, Utc::now());
-        if let Err(error) = persist(&self.path, &state.persisted) {
+        if let Err(error) =
+            journal::persist_changes(&self.path, &state.persisted, &mut state.last_persisted)
+        {
             state.dirty = true;
             state.retry_persist = true;
             return Err(error);
@@ -946,13 +955,6 @@ pub fn end_to_end_counts(bucket: &MeshTelemetryBucket) -> (u32, u32) {
     (success, failure)
 }
 
-fn push_event(events: &mut VecDeque<MeshTelemetryEvent>, event: MeshTelemetryEvent) {
-    events.push_back(event);
-    while events.len() > MAX_EVENTS {
-        events.pop_front();
-    }
-}
-
 fn percentile(values: &mut [u32], fraction: f64) -> Option<u32> {
     if values.is_empty() {
         return None;
@@ -960,10 +962,6 @@ fn percentile(values: &mut [u32], fraction: f64) -> Option<u32> {
     values.sort_unstable();
     let index = ((values.len() - 1) as f64 * fraction).ceil() as usize;
     values.get(index).copied()
-}
-
-fn timestamp(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 fn load_persisted_telemetry(path: &Path, data_dir: &Path) -> anyhow::Result<PersistedTelemetry> {
