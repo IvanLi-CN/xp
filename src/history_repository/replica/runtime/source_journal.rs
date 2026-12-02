@@ -448,7 +448,7 @@ impl RepositoryReplicaRuntime {
         }
         if let Some(key) = committed_key {
             self.snapshot.local_source.backpressure_gap_cursor = Some(key);
-            self.persist_control_state_lazy()?;
+            self.persist_control_state()?;
         }
         Ok(())
     }
@@ -855,7 +855,7 @@ impl RepositoryReplicaRuntime {
             .oldest
             .as_ref()
             .map(|row| now_unix_seconds.saturating_sub(row.closed_at_unix_seconds));
-        let oldest_pending_cursor = summary.oldest.as_ref().map(|row| row.cursor.clone());
+        let oldest_pending_cursor = summary.oldest.as_ref().and_then(|row| row.cursor.clone());
         let quarantined_streams = self
             .snapshot
             .local_source

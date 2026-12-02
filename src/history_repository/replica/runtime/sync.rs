@@ -154,7 +154,7 @@ impl RepositoryReplicaRuntime {
     ) -> Result<(), RepositoryRuntimeError> {
         let previous_snapshot = self.snapshot.clone();
         self.snapshot.tombstone_acknowledgement_cursor = next_cursor.cloned();
-        if let Err(error) = self.persist_control_state_lazy() {
+        if let Err(error) = self.persist_control_state() {
             self.snapshot = previous_snapshot;
             return Err(error);
         }

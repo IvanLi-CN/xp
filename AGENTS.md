@@ -191,10 +191,9 @@
   primary without changing the outbox or source epoch. Old metadata is rebuilt
   in place; predecessor rollback cannot consume v3-prefixed digests. Permanent gaps keep
   queries partial and replica convergence false even after retained-data verification.
-  Deep-verification retained partition summaries rebuild in bounded 2048-row SQLite keyset pages;
-  the maintenance worker drains up to 16 pages inside a local two-second slice, while query and
-  catch-up paths advance one page. The cached snapshot is written on the coalesced control-state
-  boundary, and a summary whose cache is not rebuilt returns
+  Deep-verification retained partition summaries rebuild under the same 2048-row page and
+  16-page worker slice limits stated above. The cached snapshot is written on the coalesced
+  control-state boundary, and a summary whose cache is not rebuilt returns
   `partitions_included=false` without reading payloads.
   Prefix tombstones block matching subject, observer, schema and key prefixes across sources and
   epochs; exact tombstones protect the affected target and backfill streams. Repository transactions

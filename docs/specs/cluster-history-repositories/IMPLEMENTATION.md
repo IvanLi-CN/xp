@@ -443,8 +443,8 @@
   anonymize IP identifiers after seven days, and select the healthiest most complete ready response.
   An unchanged bounded retention page skips row replacement and partition-summary invalidation,
   writes no history rows, and still prunes expired repair-cache segments; the sweep cursor is
-  deferred to the coalesced control-state boundary (only that periodic snapshot write rewrites
-  the control state), while expiration deletes and legacy aggregate-metadata backfill still run.
+  persisted by the next control-state commit (the page does not trigger its own write), while
+  expiration deletes and legacy aggregate-metadata backfill still run.
   Actual expiration still invalidates the summary. Invalid aggregate metadata is rewritten during
   compaction. Query completeness and aggregate payload interpretation remain unchanged.
 - History control state commits by urgency: capture, receive, tombstone, gap and backfill state

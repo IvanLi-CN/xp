@@ -19,12 +19,13 @@ Control state is now committed by urgency rather than uniformly:
   deep-verification checks) coalesce to a five-minute control-state boundary. A crash replays
   only bounded idempotent work. Sequence-summary completion is the exception: the page that
   clears the last dirty block writes the flag immediately, so continuous writes cannot starve
-  v3 publication.
+  v3 publication. A deep-verification membership removal is also eager: a lost invalidation
+  would reload the peer as verified instead of re-deriving it.
 - Repository-collector failover hysteresis still commits on a real state transition, because a
   restart must not silently forget that a primary failed; the steady state writes nothing.
 - An unchanged retention page whose expiry probe is empty writes no history rows and does not
   refresh the partition-summary fingerprint; it still prunes expired repair-cache segments,
-  while the sweep cursor and control state follow the next coalesced flush.
+  while the sweep cursor is persisted by the next control-state commit.
 - A delivery ACK deletes journal rows and updates the persisted delivery state in one transaction;
   it no longer rewrites the control snapshot per page, and the bounded in-memory replay window is
   rebuilt from SQLite instead of being serialized into the snapshot. A terminal stream quarantine

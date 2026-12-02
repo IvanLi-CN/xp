@@ -272,7 +272,7 @@ pub(crate) struct SourceDeliveryJournalOldest {
     #[allow(dead_code)]
     pub(crate) id: String,
     pub(crate) closed_at_unix_seconds: u64,
-    pub(crate) cursor: String,
+    pub(crate) cursor: Option<String>,
 }
 
 #[derive(Debug)]
@@ -522,7 +522,7 @@ impl HistoryStorage {
                             "{source_node_id}/{source_epoch}/{stream}/{first_sequence}"
                         ))
                     };
-                    cursor.map(|cursor| SourceDeliveryJournalOldest {
+                    Some(SourceDeliveryJournalOldest {
                         id,
                         closed_at_unix_seconds: u64::try_from(closed_at).unwrap_or(u64::MAX),
                         cursor,
