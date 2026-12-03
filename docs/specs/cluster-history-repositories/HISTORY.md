@@ -4,6 +4,13 @@
 
 ## Decision Trace
 
+- 生产 v3.52.5 观测显示 retention cursor 落后约 30 天，约 21 页/24h 低于当前
+  ~60k rows/day 的新增量，backlog 单调增长；分区摘要又在每次 retention 改写后
+  全量失效，启动时的进程内 backlog flag 为 false，导致重建与 retention 并发并反复
+  从空缓存开始。修复为：retention 由专用五秒 worker 每本地两秒片最多推进 8 页，
+  每页同时受 1024 行与 decoded payload 8 MiB 限制，且不被 historical ingest 或
+  source backfill 门禁；分区重建 barrier 由持久 retention cursor 在启动时重建，
+  cursor 清空后才从空缓存一次重建。runtime status 暴露 backlog/lag/partition 完成位。
 - 生产 v3.52.3 观测到一个 `runtime` summary 块解压后约 108.8 MB，旧路径每块
   0.86–1.16 s 的 `serde_json::Value` 全量解析与重序列化占满维护预算；活跃尾块反复
   标脏，按 source 字典序选择又让后续块长期饥饿。摘要改为 dirty/append_only 语义：

@@ -1,6 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::MissedTickBehavior;
+
+use crate::state::history_repository::replica::RepositoryRuntimeError;
 
 use super::super::super::AppState;
 
@@ -45,6 +47,46 @@ pub(super) async fn run_maintenance_cycle(state: &AppState) {
         return;
     }
 
+    // Retention owns its own five-second page budget. It must not be gated by historical ingest
+    // or source backfill: a repository behind its retention cutoff otherwise rewrites the same
+    // partition cache forever. Each page is byte-bounded and yields the replica lock between
+    // pages so live delivery keeps its turn.
+    let retention_started = std::time::Instant::now();
+    for _ in 0..8 {
+        if retention_started.elapsed() >= Duration::from_secs(2) {
+            break;
+        }
+        let replica = state.repository_replica.clone();
+        let now_unix_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let result =
+            tokio::task::spawn_blocking(move || -> Result<bool, RepositoryRuntimeError> {
+                let mut runtime = replica.blocking_lock();
+                let before = runtime.retention_cursor_token();
+                if before.is_none() {
+                    return Ok(false);
+                }
+                runtime.prune_retention(now_unix_seconds)?;
+                Ok(runtime.retention_cursor_token() != before)
+            })
+            .await;
+        match result {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => break,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "history retention worker deferred");
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "history retention worker failed");
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+
     // Initial source backfill is the only path that can close a historical hole. It is
     // write-heavy and uses the same replica mutex; defer derived summary rebuilds until
     // the source baseline is complete so metadata maintenance cannot starve convergence.
@@ -57,14 +99,15 @@ pub(super) async fn run_maintenance_cycle(state: &AppState) {
             break;
         }
         let replica = state.repository_replica.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let mut runtime = replica.blocking_lock();
-            if runtime.derived_maintenance_deferred() {
-                return Ok(true);
-            }
-            runtime.advance_sequence_summary_block_rebuild_slice(1)
-        })
-        .await;
+        let result =
+            tokio::task::spawn_blocking(move || -> Result<bool, RepositoryRuntimeError> {
+                let mut runtime = replica.blocking_lock();
+                if runtime.derived_maintenance_deferred() {
+                    return Ok(true);
+                }
+                runtime.advance_sequence_summary_block_rebuild_slice(1)
+            })
+            .await;
         match result {
             Ok(Ok(true)) => break,
             Ok(Ok(false)) => {}

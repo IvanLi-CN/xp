@@ -91,6 +91,12 @@ pub(crate) struct RepositoryRuntimeStatus {
     pub(super) sequence_summary_blocks_dirty: usize,
     #[serde(default)]
     pub(super) sequence_summary_blocks_complete: bool,
+    #[serde(default)]
+    pub(super) retention_backlog_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retention_cursor_lag_seconds: Option<u64>,
+    #[serde(default)]
+    pub(super) partition_summaries_complete: bool,
     pub(super) history_truncated: bool,
     pub(super) last_verified_unix_seconds: Option<u64>,
     pub(super) last_anti_entropy_unix_seconds: Option<u64>,

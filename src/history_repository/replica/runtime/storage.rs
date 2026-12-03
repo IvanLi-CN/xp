@@ -8,6 +8,9 @@ mod storage_source;
 // like retention compaction, while avoiding a 32-row page that turns a large existing repository
 // into an unnecessarily long serialized rebuild.
 const PARTITION_SUMMARY_REBUILD_PAGE_SIZE: usize = 2_048;
+// A retention page must be bounded by decoded memory/CPU as well as row count. Large runtime
+// payloads otherwise turn one 1024-row page into a 100 MB JSON parse.
+const RETENTION_COMPACTION_BYTES: usize = 8 * 1024 * 1024;
 
 impl RepositoryReplicaRuntime {
     pub(crate) fn set_repository_quota_bytes(
@@ -608,13 +611,14 @@ impl RepositoryReplicaRuntime {
             .retention_compaction_cursor
             .as_ref()
             .map(RepositoryHistoryCompactionCursor::from);
-        let fetched_rows = self
+        let (fetched_rows, byte_truncated) = self
             .storage
-            .repository_history_records_for_compaction(
+            .repository_history_records_for_compaction_bounded(
                 cutoff,
                 after.as_ref(),
                 RETENTION_COMPACTION_PAGE_SIZE
                     .saturating_add(RETENTION_COMPACTION_BUCKET_LOOKAHEAD),
+                RETENTION_COMPACTION_BYTES,
             )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         let fetched_row_count = fetched_rows.len();
@@ -653,8 +657,10 @@ impl RepositoryReplicaRuntime {
                 return Ok(());
             }
         };
-        let mut has_more = rows.len()
-            == RETENTION_COMPACTION_PAGE_SIZE.saturating_add(RETENTION_COMPACTION_BUCKET_LOOKAHEAD);
+        let mut has_more = byte_truncated
+            || rows.len()
+                == RETENTION_COMPACTION_PAGE_SIZE
+                    .saturating_add(RETENTION_COMPACTION_BUCKET_LOOKAHEAD);
         if rows.len() > RETENTION_COMPACTION_PAGE_SIZE {
             let page_boundary = rows
                 .last()
@@ -686,9 +692,10 @@ impl RepositoryReplicaRuntime {
         if rows.is_empty() {
             // No closed bucket fits in this bounded lookahead. Retain the cursor and wait for
             // later history rather than creating a partial aggregate or loading an unbounded
-            // bucket into memory.
+            // bucket into memory. The cursor still points at expired rows, so keep the
+            // partition-summary barrier closed until retention actually drains.
             diagnostic.finish();
-            self.retention_backlog_active = false;
+            self.retention_backlog_active = self.snapshot.retention_compaction_cursor.is_some();
             return Ok(());
         }
         let continuation = self.snapshot.retention_compaction_continuation.clone();
