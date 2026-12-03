@@ -783,7 +783,7 @@ async fn replicate_peer(
                 format!(
                     concat!(
                         "/api/admin/_internal/history-repository/summary?",
-                        "summary_version=3&deep_verification={}"
+                        "summary_version=3&deep_verification={}&sequence_blocks=all"
                     ),
                     work.is_deep_verification()
                 )

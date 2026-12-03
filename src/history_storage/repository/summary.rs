@@ -24,6 +24,36 @@ pub(in crate::state::history_storage) fn ensure_sequence_summary_digest_version(
     Ok(())
 }
 
+pub(in crate::state::history_storage) fn ensure_sequence_summary_rebuild_columns(
+    connection: &Connection,
+) -> Result<()> {
+    let mut statement = connection
+        .prepare("PRAGMA table_info(repository_history_sequence_summary_blocks)")
+        .map_err(sqlite_error)?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(sqlite_error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    for (name, definition) in [
+        ("dirty_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("append_only", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !columns.iter().any(|column| column == name) {
+            connection
+                .execute(
+                    &format!(
+                        "ALTER TABLE repository_history_sequence_summary_blocks
+                         ADD COLUMN {name} {definition}"
+                    ),
+                    [],
+                )
+                .map_err(sqlite_error)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepositoryHistorySequenceSummaryBlock {
     pub(crate) source_node_id: String,
@@ -127,10 +157,11 @@ impl HistoryStorage {
                 .execute(
                     "INSERT INTO repository_history_sequence_summary_blocks
                        (source_node_id, source_epoch, stream, block_index, first_sequence,
-                        last_sequence, record_count, digest, dirty)
-                     VALUES (?1, ?2, ?3, ?4, 0, 0, 0, zeroblob(32), 1)
+                        last_sequence, record_count, digest, dirty, dirty_at, append_only)
+                     VALUES (?1, ?2, ?3, ?4, 0, 0, 0, zeroblob(32), 1, unixepoch(), 0)
                      ON CONFLICT(source_node_id, source_epoch, stream, block_index)
-                     DO UPDATE SET dirty = 1",
+                     DO UPDATE SET dirty = 1, append_only = 0,
+                       dirty_at = CASE WHEN dirty = 0 THEN unixepoch() ELSE dirty_at END",
                     params![
                         source_node_id,
                         durable_i64(*source_epoch, "summary seed source epoch")?,
@@ -150,12 +181,40 @@ impl HistoryStorage {
         };
         connection
             .execute(
-                "UPDATE repository_history_sequence_summary_blocks SET dirty = 1
-                  WHERE dirty = 0 AND digest_version = 3 AND length(digest) = 33",
+                "UPDATE repository_history_sequence_summary_blocks
+                SET dirty = 1, append_only = 0,
+                    dirty_at = CASE WHEN dirty = 0 THEN unixepoch() ELSE dirty_at END
+                  WHERE (dirty = 0 OR append_only != 0)
+                    AND digest_version = 3 AND length(digest) = 33",
                 [],
             )
             .map_err(sqlite_error)?;
         Ok(())
+    }
+
+    pub(crate) fn repository_history_sequence_summary_block_counts(
+        &self,
+    ) -> Result<(usize, usize)> {
+        let mut backend = self.lock_backend();
+        let Some(connection) = sqlite_connection(&mut backend)? else {
+            return Ok((0, 0));
+        };
+        connection
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE
+                            WHEN dirty != 0 OR digest_version != 3 OR length(digest) != 33
+                            THEN 1 ELSE 0 END), 0)
+                   FROM repository_history_sequence_summary_blocks",
+                [],
+                |row| {
+                    Ok((
+                        usize::try_from(row.get::<_, i64>(0)?).unwrap_or(usize::MAX),
+                        usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX),
+                    ))
+                },
+            )
+            .map_err(sqlite_error)
     }
 
     pub(crate) fn repository_history_dirty_sequence_summary_blocks(
@@ -170,8 +229,8 @@ impl HistoryStorage {
             .prepare(
                 "SELECT source_node_id, source_epoch, stream, block_index
                    FROM repository_history_sequence_summary_blocks
-                  WHERE dirty = 1 OR digest_version != 3 OR length(digest) != 33
-                  ORDER BY source_node_id, source_epoch, stream, block_index
+                  WHERE dirty != 0 OR digest_version != 3 OR length(digest) != 33
+                  ORDER BY dirty_at, source_node_id, source_epoch, stream, block_index
                   LIMIT ?1",
             )
             .map_err(sqlite_error)?;
@@ -205,6 +264,58 @@ impl HistoryStorage {
         let first = block_index.saturating_mul(4096);
         let last = first.saturating_add(4095);
         let transaction = connection.transaction().map_err(sqlite_error)?;
+        let existing = transaction
+            .query_row(
+                "SELECT first_sequence, last_sequence, record_count, digest, dirty,
+                        append_only, digest_version
+                   FROM repository_history_sequence_summary_blocks
+                  WHERE source_node_id = ?1 AND source_epoch = ?2 AND stream = ?3
+                    AND block_index = ?4",
+                params![source_node_id, source_epoch_i64, stream, block_index_i64],
+                |row| {
+                    Ok((
+                        checked_u64(row.get::<_, i64>(0)?, 0)?,
+                        checked_u64(row.get::<_, i64>(1)?, 1)?,
+                        checked_u64(row.get::<_, i64>(2)?, 2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sqlite_error)?;
+        let mut root = [0u8; 32];
+        let mut first_sequence = None;
+        let mut last_sequence = None;
+        let mut record_count = 0u64;
+        let mut scan_after = first;
+        let mut append_rebuild = false;
+        match existing {
+            Some((
+                stored_first,
+                stored_last,
+                stored_count,
+                digest,
+                dirty,
+                stored_append_only,
+                digest_version,
+            )) if dirty == 1
+                && stored_append_only == 1
+                && digest_version == 3
+                && digest.len() == 33
+                && (first..last).contains(&stored_last) =>
+            {
+                append_rebuild = true;
+                root.copy_from_slice(&digest[1..]);
+                first_sequence = Some(stored_first);
+                last_sequence = Some(stored_last);
+                record_count = stored_count;
+                scan_after = stored_last.saturating_add(1);
+            }
+            _ => {}
+        }
         let mut statement = transaction
             .prepare(
                 "SELECT source_node_id, source_epoch, stream, sequence, subject_node_id,
@@ -215,6 +326,7 @@ impl HistoryStorage {
                   WHERE is_tombstone = 0
                     AND source_node_id = ?1 AND source_epoch = ?2 AND stream = ?3
                     AND sequence BETWEEN ?4 AND ?5
+                    AND sequence >= ?6
                   ORDER BY sequence",
             )
             .map_err(sqlite_error)?;
@@ -224,16 +336,15 @@ impl HistoryStorage {
                 source_epoch_i64,
                 stream,
                 durable_i64(first, "summary block first")?,
-                durable_i64(last, "summary block last")?
+                durable_i64(last, "summary block last")?,
+                durable_i64(scan_after, "summary block scan after")?
             ])
             .map_err(sqlite_error)?;
-        let mut root = [0u8; 32];
-        let mut first_sequence = None;
-        let mut last_sequence = None;
-        let mut record_count = 0u64;
+        let mut scanned = 0usize;
         while let Some(row) = rows.next().map_err(sqlite_error)? {
             let sequence = checked_u64(row.get::<_, i64>(3).map_err(sqlite_error)?, 3)
                 .map_err(sqlite_error)?;
+            scanned = scanned.saturating_add(1);
             if !(first..=last).contains(&sequence)
                 || last_sequence.is_some_and(|previous| sequence <= previous)
             {
@@ -308,6 +419,19 @@ impl HistoryStorage {
         }
         drop(rows);
         drop(statement);
+        if append_rebuild && scanned == 0 {
+            transaction
+                .execute(
+                    "UPDATE repository_history_sequence_summary_blocks
+                        SET dirty = 0, append_only = 0
+                      WHERE source_node_id = ?1 AND source_epoch = ?2 AND stream = ?3
+                        AND block_index = ?4 AND digest_version = 3 AND length(digest) = 33",
+                    params![source_node_id, source_epoch_i64, stream, block_index_i64],
+                )
+                .map_err(sqlite_error)?;
+            transaction.commit().map_err(sqlite_error)?;
+            return Ok(());
+        }
         if record_count == 0 {
             transaction
                 .execute(
@@ -322,12 +446,12 @@ impl HistoryStorage {
                 .execute(
                     "INSERT INTO repository_history_sequence_summary_blocks
                        (source_node_id, source_epoch, stream, block_index, first_sequence,
-                        last_sequence, record_count, digest, dirty, digest_version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 3)
+                        last_sequence, record_count, digest, dirty, append_only, digest_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, 3)
                      ON CONFLICT(source_node_id, source_epoch, stream, block_index)
                      DO UPDATE SET first_sequence = excluded.first_sequence,
                        last_sequence = excluded.last_sequence, record_count = excluded.record_count,
-                       digest = excluded.digest, dirty = 0, digest_version = 3",
+                       digest = excluded.digest, dirty = 0, append_only = 0, digest_version = 3",
                     params![
                         source_node_id,
                         source_epoch_i64,
@@ -533,29 +657,45 @@ fn canonical_sequence_summary_payload(
     stream: &str,
     sequence: u64,
 ) -> Vec<u8> {
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
-        return payload.to_vec();
-    };
-    let Some(object) = value.as_object_mut() else {
+    // The wrapper contains a large nested payload (tens to hundreds of KiB for runtime rows).
+    // Parse only the top-level keys and keep every nested value as raw JSON: the previous
+    // `Value` path rebuilt the whole tree, which dominated rebuild CPU. A `BTreeMap` still
+    // sorts the keys, and raw values preserve the exact bytes produced by the writer, so the
+    // canonical output is byte-identical to the predecessor implementation.
+    let Ok(mut object) = serde_json::from_slice::<
+        std::collections::BTreeMap<&str, &serde_json::value::RawValue>,
+    >(payload) else {
         return payload.to_vec();
     };
     let identity_matches = object
         .get("source_node_id")
-        .and_then(serde_json::Value::as_str)
-        == Some(source_node_id)
+        .is_some_and(|value| raw_json_str_eq(value, source_node_id))
         && object
             .get("source_epoch")
-            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| raw_json_u64(value))
             == Some(source_epoch)
-        && object.get("stream").and_then(serde_json::Value::as_str) == Some(stream)
-        && object.get("sequence").and_then(serde_json::Value::as_u64) == Some(sequence)
+        && object
+            .get("stream")
+            .is_some_and(|value| raw_json_str_eq(value, stream))
+        && object.get("sequence").and_then(|value| raw_json_u64(value)) == Some(sequence)
         && object.contains_key("received_at_unix_seconds")
         && object.contains_key("payload");
     if !identity_matches {
         return payload.to_vec();
     }
     object.remove("received_at_unix_seconds");
-    serde_json::to_vec(&value).unwrap_or_else(|_| payload.to_vec())
+    serde_json::to_vec(&object).unwrap_or_else(|_| payload.to_vec())
+}
+
+fn raw_json_str_eq(value: &serde_json::value::RawValue, expected: &str) -> bool {
+    match serde_json::from_str::<&str>(value.get()) {
+        Ok(borrowed) => borrowed == expected,
+        Err(_) => serde_json::from_str::<String>(value.get()).is_ok_and(|owned| owned == expected),
+    }
+}
+
+fn raw_json_u64(value: &serde_json::value::RawValue) -> Option<u64> {
+    serde_json::from_str::<u64>(value.get()).ok()
 }
 
 fn hash_optional_u64(hasher: &mut sha2::Sha256, value: Option<u64>) {
@@ -583,4 +723,105 @@ fn checked_u32(value: i64, column: usize) -> rusqlite::Result<u32> {
             "summary integer is out of range".into(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canonical_value_path(
+        payload: &[u8],
+        source_node_id: &str,
+        source_epoch: u64,
+        stream: &str,
+        sequence: u64,
+    ) -> Vec<u8> {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return payload.to_vec();
+        };
+        let Some(object) = value.as_object_mut() else {
+            return payload.to_vec();
+        };
+        let identity_matches = object
+            .get("source_node_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(source_node_id)
+            && object
+                .get("source_epoch")
+                .and_then(serde_json::Value::as_u64)
+                == Some(source_epoch)
+            && object.get("stream").and_then(serde_json::Value::as_str) == Some(stream)
+            && object.get("sequence").and_then(serde_json::Value::as_u64) == Some(sequence)
+            && object.contains_key("received_at_unix_seconds")
+            && object.contains_key("payload");
+        if !identity_matches {
+            return payload.to_vec();
+        }
+        object.remove("received_at_unix_seconds");
+        serde_json::to_vec(&value).unwrap_or_else(|_| payload.to_vec())
+    }
+
+    fn wrapper(extra: &str) -> Vec<u8> {
+        format!(
+            "{{\"observed_at_unix_seconds\":10,\"received_at_unix_seconds\":11,\
+             \"source_node_id\":\"source\",\"source_epoch\":1,\"stream\":\"runtime\",\
+             \"sequence\":1,\"subject_node_id\":\"subject\",\"observer_node_id\":\"observer\",\
+             \"schema_id\":\"schema.v1\",\"schema_version\":1,\"record_key\":[107,101,121],\
+             \"payload\":[1,2,3,4,5,6,7,8,9,10],\"tombstone\":false{}}}",
+            extra
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn canonical_payload_fast_path_is_byte_identical_to_value_path() {
+        let cases = vec![
+            wrapper(""),
+            wrapper(",\"extra\":[2,1]"),
+            concat!(
+                r#"{"source_node_id":"source","source_node_id":"source","#,
+                r#""source_epoch":1,"stream":"runtime","sequence":1,"#,
+                r#""received_at_unix_seconds":11,"payload":[1,2,3]}"#,
+            )
+            .as_bytes()
+            .to_vec(),
+        ];
+        for payload in cases {
+            assert_eq!(
+                canonical_sequence_summary_payload(&payload, "source", 1, "runtime", 1),
+                canonical_value_path(&payload, "source", 1, "runtime", 1)
+            );
+        }
+        let escaped = concat!(
+            r#"{"observed_at_unix_seconds":10,"received_at_unix_seconds":11,"#,
+            r#""source_node_id":"sour\"ce","source_epoch":1,"#,
+            r#""stream":"run\\time","sequence":1,"subject_node_id":"subject","#,
+            r#""observer_node_id":"observer","schema_id":"schema.v1","#,
+            r#""schema_version":1,"record_key":[107,101,121],"payload":[1,2,3],"#,
+            r#""tombstone":false}"#,
+        )
+        .as_bytes();
+        assert_eq!(
+            canonical_sequence_summary_payload(escaped, "sour\"ce", 1, "run\\time", 1),
+            canonical_value_path(escaped, "sour\"ce", 1, "run\\time", 1)
+        );
+    }
+
+    #[test]
+    fn canonical_payload_fast_path_retains_non_matching_bytes() {
+        let cases = vec![
+            b"not json".to_vec(),
+            b"[1,2,3]".to_vec(),
+            wrapper("")
+                .into_iter()
+                .map(|byte| if byte == b'1' { b'2' } else { byte })
+                .collect(),
+        ];
+        for payload in cases {
+            assert_eq!(
+                canonical_sequence_summary_payload(&payload, "source", 99, "runtime", 1),
+                canonical_value_path(&payload, "source", 99, "runtime", 1)
+            );
+        }
+    }
 }

@@ -311,11 +311,28 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
   and bounded; inserts, late rows, tombstones, retention deletes, and restart invalidate only
   affected blocks without rewinding the migration cursor. A five-second blocking worker seeds at
   most 4096 keys or rebuilds at most 16 blocks per tick, independently of network replication.
+  Dirty metadata distinguishes an append-only tail (`dirty=1`, `append_only=1`) from a full
+  rebuild (`dirty=1`, `append_only=0`). An append rebuild resumes the committed digest and hashes
+  only records after `last_sequence`; any update, delete, tombstone, late insert, missing v3
+  digest, predecessor row without `append_only`, or restart ambiguity forces a full block rebuild.
+  Startup recreates the trigger bodies; predecessor rows default `append_only=0` and therefore
+  cannot be mistaken for an append. Dirty blocks are served oldest-first by first-dirty time;
+  second-resolution ties fall back to source/stream/block order. A rebuilt tail that is written
+  again returns to the back of the queue, so an active source cannot starve the rest of the
+  repository.
   The v3 digest excludes replica-local arrival time and is published only after its metadata
-  transaction commits. Existing v2 metadata is rebuilt in place using an additive format marker.
+  transaction commits. Canonical payload normalization parses only the top-level wrapper keys and
+  keeps nested values as raw JSON; its output is byte-identical to the predecessor `Value` path,
+  so the digest revision does not change. Existing v2 metadata is rebuilt in place using an
+  additive format marker.
   Requests explicitly opt into `summary_version=3`; absent/older/unknown requests receive v1
-  partition summaries, and v2 digests are never compared with v3. Retained-data deep verification
-  may complete with permanent gaps, but `history_truncated`, query `partial`, and
+  partition summaries, and v2 digests are never compared with v3. Sequence blocks are included
+  only for explicit deep-verification requests. New clients request the larger page with
+  `sequence_blocks=all`; without it, a page above 1024 blocks preserves the predecessor v1
+  fallback. The page is bounded at 4096 blocks, and the sender enforces the 2 MiB direct-response
+  budget by dropping the block page and retrying the summary as v1; a summary that still exceeds
+  the budget is rejected instead of sent oversized. Retained-data deep verification may complete
+  with permanent gaps, but `history_truncated`, query `partial`, and
   `replica_converged=false` remain unchanged. Unknown remote formats cannot complete verification.
 - An armed, unconsumed recovery whose requested anchor expires may refresh a bounded repair page.
   Still-retained pending IDs are preserved before adding current missing IDs (at most 64 total).

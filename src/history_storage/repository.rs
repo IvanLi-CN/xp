@@ -21,7 +21,9 @@ use query_sql::{
 #[cfg(test)]
 pub(crate) use segments::segment_phase_sql;
 pub(crate) use summary::RepositoryHistorySequenceSummaryBlock;
-pub(super) use summary::ensure_sequence_summary_digest_version;
+pub(super) use summary::{
+    ensure_sequence_summary_digest_version, ensure_sequence_summary_rebuild_columns,
+};
 
 /// Four independent single-aggregate seeks, one per boundary column.
 ///

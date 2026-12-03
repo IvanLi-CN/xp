@@ -190,10 +190,16 @@ fn sequence_summary_block_rebuild_is_incremental_and_tombstone_safe() {
     drop(storage);
     let connection = rusqlite::Connection::open(temporary.path().join("history.sqlite3")).unwrap();
     connection
-        .execute(
-            "ALTER TABLE repository_history_sequence_summary_blocks
-        DROP COLUMN digest_version",
-            [],
+        .execute_batch(
+            "DROP TRIGGER repository_history_sequence_summary_insert;
+             DROP TRIGGER repository_history_sequence_summary_update;
+             DROP TRIGGER repository_history_sequence_summary_delete;
+             ALTER TABLE repository_history_sequence_summary_blocks
+               DROP COLUMN digest_version;
+             ALTER TABLE repository_history_sequence_summary_blocks
+               DROP COLUMN dirty_at;
+             ALTER TABLE repository_history_sequence_summary_blocks
+               DROP COLUMN append_only;",
         )
         .unwrap();
     connection
@@ -328,4 +334,190 @@ fn sequence_summary_block_rebuild_is_incremental_and_tombstone_safe() {
             .unwrap()
             .is_empty()
     );
+}
+
+fn summary_row(sequence: u64, payload: &[u8]) -> RepositoryHistoryRecordRow {
+    RepositoryHistoryRecordRow {
+        source_node_id: "source".to_owned(),
+        source_epoch: 1,
+        stream: "runtime".to_owned(),
+        sequence,
+        subject_node_id: "subject".to_owned(),
+        observer_node_id: "observer".to_owned(),
+        schema_id: "runtime.v1".to_owned(),
+        schema_version: 1,
+        record_key: sequence.to_be_bytes().to_vec(),
+        tombstone: false,
+        observed_start_unix_seconds: sequence,
+        observed_end_unix_seconds: sequence,
+        received_at_unix_seconds: 11,
+        aggregate_complete: Some(true),
+        aggregate_start_unix_seconds: Some(sequence),
+        aggregate_end_unix_seconds: Some(sequence),
+        payload: payload.to_vec(),
+    }
+}
+
+fn rebuild_first_block(storage: &HistoryStorage) {
+    storage
+        .rebuild_repository_history_sequence_summary_block("source", 1, "runtime", 0)
+        .unwrap();
+}
+
+fn first_digest(storage: &HistoryStorage) -> Vec<u8> {
+    storage
+        .repository_history_sequence_summary_blocks()
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("one summary block")
+        .digest
+        .to_vec()
+}
+
+#[test]
+fn incremental_append_digest_equals_full_rebuild() {
+    let incremental = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    let incremental = HistoryStorage::open(incremental.path());
+    incremental
+        .upsert_repository_history_records(&[summary_row(1, b"first")])
+        .unwrap();
+    rebuild_first_block(&incremental);
+    incremental
+        .upsert_repository_history_records(&[summary_row(2, b"second")])
+        .unwrap();
+    rebuild_first_block(&incremental);
+
+    let full = HistoryStorage::open(full.path());
+    full.upsert_repository_history_records(&[summary_row(1, b"first"), summary_row(2, b"second")])
+        .unwrap();
+    rebuild_first_block(&full);
+
+    assert_eq!(first_digest(&incremental), first_digest(&full));
+}
+
+#[test]
+fn in_place_update_forces_full_rebuild_digest() {
+    let incremental = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    let incremental = HistoryStorage::open(incremental.path());
+    incremental
+        .upsert_repository_history_records(&[summary_row(1, b"before")])
+        .unwrap();
+    rebuild_first_block(&incremental);
+    incremental
+        .upsert_repository_history_records(&[summary_row(1, b"after")])
+        .unwrap();
+    rebuild_first_block(&incremental);
+
+    let full = HistoryStorage::open(full.path());
+    full.upsert_repository_history_records(&[summary_row(1, b"after")])
+        .unwrap();
+    rebuild_first_block(&full);
+
+    assert_eq!(first_digest(&incremental), first_digest(&full));
+}
+
+#[test]
+fn late_insert_forces_full_rebuild_digest() {
+    let incremental = tempfile::tempdir().unwrap();
+    let full = tempfile::tempdir().unwrap();
+    let incremental = HistoryStorage::open(incremental.path());
+    incremental
+        .upsert_repository_history_records(&[summary_row(10, b"later")])
+        .unwrap();
+    rebuild_first_block(&incremental);
+    incremental
+        .upsert_repository_history_records(&[summary_row(5, b"earlier")])
+        .unwrap();
+    rebuild_first_block(&incremental);
+
+    let full = HistoryStorage::open(full.path());
+    full.upsert_repository_history_records(&[
+        summary_row(5, b"earlier"),
+        summary_row(10, b"later"),
+    ])
+    .unwrap();
+    rebuild_first_block(&full);
+
+    assert_eq!(first_digest(&incremental), first_digest(&full));
+}
+
+#[test]
+fn dirty_blocks_are_served_oldest_first_across_sources() {
+    let temporary = tempfile::tempdir().unwrap();
+    let storage = HistoryStorage::open(temporary.path());
+    for source in ["source-a", "source-b"] {
+        let mut row = summary_row(1, b"first");
+        row.source_node_id = source.to_owned();
+        storage.upsert_repository_history_records(&[row]).unwrap();
+        storage
+            .rebuild_repository_history_sequence_summary_block(source, 1, "runtime", 0)
+            .unwrap();
+    }
+    for source in ["source-a", "source-b"] {
+        let mut row = summary_row(2, b"second");
+        row.source_node_id = source.to_owned();
+        storage.upsert_repository_history_records(&[row]).unwrap();
+    }
+    drop(storage);
+
+    let connection = rusqlite::Connection::open(temporary.path().join("history.sqlite3")).unwrap();
+    connection
+        .execute(
+            "UPDATE repository_history_sequence_summary_blocks SET dirty_at = 100
+              WHERE source_node_id = 'source-a'",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE repository_history_sequence_summary_blocks SET dirty_at = 50
+              WHERE source_node_id = 'source-b'",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    let storage = HistoryStorage::open(temporary.path());
+    let dirty = storage
+        .repository_history_dirty_sequence_summary_blocks(1)
+        .unwrap();
+    assert_eq!(dirty[0].0, "source-b");
+}
+
+#[test]
+fn dirty_flags_remain_readable_by_predecessor_binaries() {
+    let temporary = tempfile::tempdir().unwrap();
+    let storage = HistoryStorage::open(temporary.path());
+    storage
+        .upsert_repository_history_records(&[summary_row(1, b"first")])
+        .unwrap();
+    rebuild_first_block(&storage);
+
+    storage
+        .upsert_repository_history_records(&[summary_row(2, b"second")])
+        .unwrap();
+    let connection = rusqlite::Connection::open(temporary.path().join("history.sqlite3")).unwrap();
+    let (dirty, append_only): (i64, i64) = connection
+        .query_row(
+            "SELECT dirty, append_only FROM repository_history_sequence_summary_blocks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((dirty, append_only), (1, 1));
+
+    storage
+        .upsert_repository_history_records(&[summary_row(1, b"updated")])
+        .unwrap();
+    let (dirty, append_only): (i64, i64) = connection
+        .query_row(
+            "SELECT dirty, append_only FROM repository_history_sequence_summary_blocks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((dirty, append_only), (1, 0));
 }

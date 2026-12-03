@@ -77,12 +77,26 @@
 - SQLite repositories maintain 4096-sequence summary-block metadata with dirty-block triggers and
   bounded rebuild pages. Record upserts, tombstones, retention deletes, and restart invalidate
   affected blocks without resetting migration. A five-second blocking worker advances bounded
-  pages. Canonical v3 hashes exclude local receive time; existing serialized record wrappers are
-  normalized during bounded rebuild after identity validation, while arbitrary legacy payloads
-  retain their original bytes. A version column and prefix rebuild old metadata in place. The
-  canonical payload revision is persisted in the control snapshot and marks predecessor v3
-  blocks dirty once, so an upgrade cannot publish stale pre-normalization digests. Explicit v3
-  query negotiation preserves the v1 path for older peers.
+  pages. `dirty=1, append_only=1` is an append-only tail; `append_only=0` is a full rebuild
+  required by an update, delete, tombstone, late insert, or unknown predecessor state. An append
+  rebuild resumes the committed digest and scans only records above the stored `last_sequence`;
+  every ambiguous transition falls back to a full scan. Startup recreates the trigger bodies;
+  predecessor rows default `append_only=0`, so they rebuild fully. Dirty selection is
+  oldest-first by `dirty_at`; second-resolution ties fall back to source/stream/block order, so a
+  re-dirtied active tail moves behind untouched blocks instead of monopolizing the worker.
+  Canonical v3 hashes exclude local receive time; existing serialized record wrappers are
+  normalized during bounded rebuild after identity validation, while arbitrary
+  legacy payloads retain their original bytes. The fast canonical path parses top-level keys and
+  raw values without rebuilding the nested payload tree; its output is byte-identical to the
+  predecessor `Value` path, so the digest revision stays unchanged. A version column and prefix
+  rebuild old metadata in place. The canonical payload revision is persisted in the control
+  snapshot and marks predecessor v3 blocks dirty once, so an upgrade cannot publish stale
+  pre-normalization digests. Explicit v3 query negotiation preserves the v1 path for older peers;
+  new clients opt into the larger page with `sequence_blocks=all`, while absent opt-in keeps the
+  1024-block predecessor fallback. The page is bounded at 4096 blocks, and the sender enforces the
+  2 MiB direct-response budget by dropping the block page and retrying as v1; a summary that still
+  exceeds the budget is rejected instead of sent oversized. The runtime status exposes total/dirty
+  block counts and the completion flag.
   Retained verification with permanent gaps never sets complete-history convergence. Source pages
   preserve tombstone-first ordering; retained-gap evidence for a later anchor is merged from the
   first request before the ordered page applies, so the later matching segment can advance its

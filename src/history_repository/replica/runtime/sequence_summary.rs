@@ -1,6 +1,12 @@
 use super::{RepositoryReplicaRuntime, RepositoryRuntimeError};
 
-pub(crate) const MAX_SEQUENCE_SUMMARY_BLOCKS: usize = 1024;
+/// Upper bound for one v3 summary response. Blocks are only included for explicit
+/// deep-verification requests, and a repository with dozens of minute streams can legitimately
+/// retain a few thousand 4096-sequence blocks inside the three-day window. The previous 1024
+/// bound made v3 publication unreachable, so the metadata was rebuilt forever without ever being
+/// served. Keep the bound below the 2 MiB direct-response limit: a block is roughly 300–400 bytes
+/// of JSON because its hash is serialized as 32 numbers.
+pub(crate) const MAX_SEQUENCE_SUMMARY_BLOCKS: usize = 4096;
 const CANONICAL_PAYLOAD_DIGEST_REVISION: u8 = 1;
 
 #[cfg(test)]
