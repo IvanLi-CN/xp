@@ -575,7 +575,7 @@ fn apply_component_update(
         return true;
     };
 
-    let should_persist = previous != next;
+    let should_persist = persisted_component_changed(&previous, &next);
     if previous.status != next.status {
         events.push(NodeRuntimeEvent {
             event_id: new_ulid_string(),
@@ -626,6 +626,27 @@ fn apply_component_update(
     }
 
     should_persist
+}
+
+/// Probe timestamps move on every health check. Persisting them rewrites the full runtime file
+/// without changing any durable state, so only meaningful component changes reach disk.
+fn persisted_component_changed(
+    previous: &ComponentRuntimeStatus,
+    next: &ComponentRuntimeStatus,
+) -> bool {
+    previous.component != next.component
+        || previous.status != next.status
+        || previous.last_fail_at != next.last_fail_at
+        || previous.down_since != next.down_since
+        || previous.consecutive_failures != next.consecutive_failures
+        || previous.recoveries_observed != next.recoveries_observed
+        || previous.restart_attempts != next.restart_attempts
+        || previous.last_restart_at != next.last_restart_at
+        || previous.last_restart_fail_at != next.last_restart_fail_at
+        || previous.last_error != next.last_error
+        || previous.current_ipv4 != next.current_ipv4
+        || previous.current_ipv6 != next.current_ipv6
+        || previous.fast_mode_until != next.fast_mode_until
 }
 
 fn map_xray_component(snapshot: XrayHealthSnapshot) -> ComponentRuntimeStatus {
@@ -780,10 +801,46 @@ fn persist_runtime(path: &PathBuf, payload: &PersistedRuntime) -> Result<(), Str
 }
 
 #[cfg(test)]
+fn test_runtime_component(
+    status: RuntimeStatus,
+    last_ok_at: &'static str,
+) -> ComponentRuntimeStatus {
+    ComponentRuntimeStatus {
+        component: RuntimeComponent::Xray,
+        status,
+        last_ok_at: Some(last_ok_at.to_owned()),
+        last_fail_at: Some(xp_test_fixtures::earlier_timestamp().to_owned()),
+        down_since: Some(xp_test_fixtures::earlier_timestamp().to_owned()),
+        consecutive_failures: 0,
+        recoveries_observed: 0,
+        restart_attempts: 0,
+        last_restart_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
+        last_restart_fail_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
+        last_sync_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
+        current_ipv4: None,
+        current_ipv6: None,
+        fast_mode_until: None,
+        last_error: None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     use tempfile::tempdir;
+
+    #[test]
+    fn probe_timestamps_do_not_require_runtime_persistence() {
+        let previous =
+            test_runtime_component(RuntimeStatus::Up, xp_test_fixtures::earlier_timestamp());
+        let heartbeat_only =
+            test_runtime_component(RuntimeStatus::Up, xp_test_fixtures::later_timestamp());
+        assert!(!persisted_component_changed(&previous, &heartbeat_only));
+        let changed =
+            test_runtime_component(RuntimeStatus::Down, xp_test_fixtures::later_timestamp());
+        assert!(persisted_component_changed(&previous, &changed));
+    }
 
     #[test]
     fn summary_rules_are_stable() {

@@ -102,12 +102,20 @@ struct StoreReport {
     db_pages: u32,
 }
 
+#[derive(Default, Serialize)]
+struct FileReport {
+    changes: u64,
+    size_bytes: u64,
+    growth_bytes: u64,
+}
+
 #[derive(Serialize)]
 struct WriteReport {
     schema_version: u32,
     generated_at_unix_ms: i64,
     window_seconds: u64,
     stores: BTreeMap<String, StoreReport>,
+    files: BTreeMap<String, FileReport>,
 }
 
 fn write_report(data_dir: &Path, report: &WriteReport) -> anyhow::Result<()> {
@@ -128,6 +136,9 @@ pub(crate) fn spawn(data_dir: PathBuf) {
     tokio::spawn(async move {
         let mut previous: BTreeMap<PathBuf, WalIndex> = BTreeMap::new();
         let mut pending: BTreeMap<String, PendingWrite> = BTreeMap::new();
+        let mut previous_files: BTreeMap<&'static str, (std::time::SystemTime, u64)> =
+            BTreeMap::new();
+        let mut pending_files: BTreeMap<String, FileReport> = BTreeMap::new();
         let mut ticker = tokio::time::interval(SAMPLE_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ticks = 0u32;
@@ -172,7 +183,32 @@ pub(crate) fn spawn(data_dir: PathBuf) {
                     .saturating_add(frames.saturating_add(backfilled).saturating_mul(page_size));
                 entry.db_pages = current.n_page;
             }
-            if !ticks.is_multiple_of(REPORT_EVERY_TICKS) || pending.is_empty() {
+            for (relative, name) in [
+                ("service_runtime.json", "service_runtime"),
+                ("raft/wal/log.json", "raft_log"),
+            ] {
+                let Ok(metadata) = fs::metadata(data_dir.join(relative)) else {
+                    continue;
+                };
+                let Ok(modified) = metadata.modified() else {
+                    continue;
+                };
+                let size = metadata.len();
+                if let Some((previous_modified, previous_size)) =
+                    previous_files.insert(relative, (modified, size))
+                    && previous_modified != modified
+                {
+                    let entry = pending_files.entry(name.to_owned()).or_default();
+                    entry.changes = entry.changes.saturating_add(1);
+                    entry.size_bytes = size;
+                    entry.growth_bytes = entry
+                        .growth_bytes
+                        .saturating_add(size.saturating_sub(previous_size));
+                }
+            }
+            if !ticks.is_multiple_of(REPORT_EVERY_TICKS)
+                || (pending.is_empty() && pending_files.is_empty())
+            {
                 continue;
             }
             let stores = pending
@@ -192,10 +228,11 @@ pub(crate) fn spawn(data_dir: PathBuf) {
                 })
                 .collect();
             let report = WriteReport {
-                schema_version: 1,
+                schema_version: 2,
                 generated_at_unix_ms: chrono::Utc::now().timestamp_millis(),
                 window_seconds: SAMPLE_INTERVAL.as_secs() * u64::from(REPORT_EVERY_TICKS),
                 stores,
+                files: std::mem::take(&mut pending_files),
             };
             for (store, value) in &report.stores {
                 info!(
@@ -262,15 +299,16 @@ mod tests {
             },
         );
         let report = WriteReport {
-            schema_version: 1,
+            schema_version: 2,
             generated_at_unix_ms: 1,
             window_seconds: 30,
             stores,
+            files: BTreeMap::new(),
         };
         write_report(directory.path(), &report).unwrap();
         let body = fs::read(directory.path().join(DIAGNOSTICS_FILE)).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         assert_eq!(
             value["stores"]["history.sqlite3"]["bytes_backfilled"],
             16_384

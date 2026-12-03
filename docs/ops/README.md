@@ -992,10 +992,11 @@ Operational notes:
 - Socket read failures surface as warnings in the admin UI and do not interrupt the quota worker main flow.
 - Preserve `tcp_connections.sqlite3` with the other data files on upgrade; the legacy JSON mirror
   remains inbound-only.
-- Set `XP_SQLITE_WRITE_DIAGNOSTICS=1` to log one `sqlite write diagnostics` line per minute per
+- Set `XP_SQLITE_WRITE_DIAGNOSTICS=1` to log one `sqlite write diagnostics` line per 30 seconds per
   WAL database and publish `${XP_DATA_DIR}/sqlite-write-diagnostics.json` with appended and
-  checkpoint-backfilled byte counts per store. The probe only reads the `-shm` WAL-index header;
-  unset it after attribution.
+  checkpoint-backfilled byte counts per SQLite store, plus rewrite counts for
+  `service_runtime.json` and `raft/wal/log.json`. The probe only reads the `-shm` WAL-index header
+  and file metadata; unset it after attribution.
 
 Quick checks on a node:
 

@@ -134,8 +134,8 @@
   A busy replica withholds only its optional ready-summary capability.
 
   Bounded incremental vacuum drains every returned SQLite row to completion, reclaiming up to
-  64 pages after ordinary commits and 512 pages after each payload migration page. A zero budget
-  performs no work; it never enables SQLite's unbounded zero-budget behavior.
+  64 pages after ordinary commits when free pages exist, and 512 pages after each payload migration
+  page. A zero budget performs no work; it never enables SQLite's unbounded zero-budget behavior.
 
   History control state is persisted by urgency. Capture progress, receiver checkpoints,
   tombstones, gaps and backfill cursors commit immediately with their rows. Maintenance cursors
