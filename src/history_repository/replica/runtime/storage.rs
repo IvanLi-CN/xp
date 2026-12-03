@@ -589,6 +589,12 @@ impl RepositoryReplicaRuntime {
         &mut self,
         now_unix_seconds: u64,
     ) -> Result<(), RepositoryRuntimeError> {
+        let policy = super::super::RepositoryRetentionPolicy::default();
+        let cutoff = now_unix_seconds.saturating_sub(policy.minute_retention_seconds());
+        if !self.retention_maintenance_pending(now_unix_seconds) {
+            self.retention_backlog_active = false;
+            return Ok(());
+        }
         let diagnostic = self.storage.begin_diagnostic(
             HistoryStorageDiagnosticOperation::RetentionPrune,
             "history_repository.retention",
@@ -602,8 +608,16 @@ impl RepositoryReplicaRuntime {
             self.retention_backlog_active = true;
             return Ok(());
         }
-        let policy = super::super::RepositoryRetentionPolicy::default();
-        let cutoff = now_unix_seconds.saturating_sub(policy.minute_retention_seconds());
+        if self.snapshot.retention.late_dirty
+            && self.snapshot.retention.sweep_generation != self.snapshot.retention.late_generation
+        {
+            // A late historical segment can belong to a bucket that the current forward
+            // sweep has already compacted. Restart this sweep so the bucket sees every row.
+            self.snapshot.retention.sweep_generation = self.snapshot.retention.late_generation;
+            self.snapshot.retention_compaction_cursor = None;
+            self.snapshot.retention_compaction_continuation = None;
+        }
+        self.retention_backlog_active = true;
         let repair_cache_cutoff =
             now_unix_seconds.saturating_sub(policy.repair_cache_retention_seconds());
         let after = self
@@ -623,9 +637,19 @@ impl RepositoryReplicaRuntime {
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         let fetched_row_count = fetched_rows.len();
         if fetched_rows.is_empty() {
+            self.snapshot.retention.completed_until = cutoff;
+            self.snapshot.retention.next_pass_unix_seconds =
+                now_unix_seconds.saturating_add(super::scheduling::RETENTION_PASS_INTERVAL_SECONDS);
             self.snapshot.retention_compaction_cursor = None;
             self.snapshot.retention_compaction_continuation = None;
-            self.retention_backlog_active = false;
+            let follow_up_sweep = self.snapshot.retention.late_dirty
+                && self.snapshot.retention.sweep_generation
+                    != self.snapshot.retention.late_generation;
+            if !follow_up_sweep {
+                self.snapshot.retention.late_dirty = false;
+                self.snapshot.retention.sweep_generation = 0;
+            }
+            self.retention_backlog_active = follow_up_sweep;
             let control_payload = serde_json::to_vec(&self.snapshot_for_persistence())
                 .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
             let outcome = self
@@ -695,7 +719,8 @@ impl RepositoryReplicaRuntime {
             // bucket into memory. The cursor still points at expired rows, so keep the
             // partition-summary barrier closed until retention actually drains.
             diagnostic.finish();
-            self.retention_backlog_active = self.snapshot.retention_compaction_cursor.is_some();
+            self.retention_backlog_active = self.snapshot.retention_compaction_cursor.is_some()
+                || self.snapshot.retention.late_dirty;
             return Ok(());
         }
         let continuation = self.snapshot.retention_compaction_continuation.clone();
@@ -735,11 +760,7 @@ impl RepositoryReplicaRuntime {
             retained.sort_unstable();
             removed == retained
         };
-        let next_retention_cursor = if !has_more && rows.len() < RETENTION_COMPACTION_PAGE_SIZE {
-            None
-        } else {
-            rows.last().map(RetentionCompactionCursor::from)
-        };
+        let next_retention_cursor = rows.last().map(RetentionCompactionCursor::from);
         let next_retention_continuation = if should_continue {
             let boundary = rows
                 .last()
@@ -783,7 +804,7 @@ impl RepositoryReplicaRuntime {
             self.storage_degraded |= outcome.maintenance_degraded;
             self.snapshot.retention_compaction_cursor = next_retention_cursor;
             self.snapshot.retention_compaction_continuation = next_retention_continuation;
-            self.retention_backlog_active = has_more;
+            self.retention_backlog_active = has_more || self.snapshot.retention.late_dirty;
             self.persist_control_state_lazy()?;
             diagnostic.finish();
             return Ok(());
@@ -815,7 +836,7 @@ impl RepositoryReplicaRuntime {
         match result {
             Ok(outcome) => {
                 self.storage_degraded |= outcome.maintenance_degraded;
-                self.retention_backlog_active = has_more;
+                self.retention_backlog_active = has_more || self.snapshot.retention.late_dirty;
                 diagnostic.finish();
                 tracing::info!(
                     fetched_rows = fetched_row_count,

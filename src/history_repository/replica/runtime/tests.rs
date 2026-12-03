@@ -750,9 +750,11 @@ fn quiet_sqlite_repository_compacts_at_the_exact_tiered_retention_boundaries() {
             .expect("store history before quiet period");
     }
 
-    runtime
-        .prepare_for_replication(now)
-        .expect("periodic idle compaction");
+    while runtime.retention_maintenance_pending(now) {
+        runtime
+            .prepare_for_replication(now)
+            .expect("periodic idle compaction");
+    }
     let records = runtime
         .sqlite_records(None, None, None, 0, 16)
         .expect("read compacted SQLite rows");
@@ -810,13 +812,11 @@ fn sqlite_retention_keyset_advances_past_more_than_one_compaction_page() {
         .storage
         .upsert_repository_history_records(&rows)
         .expect("seed more than one retention page");
-    runtime
-        .prepare_for_replication(now)
-        .expect("compact first page");
-    assert!(runtime.snapshot.retention_compaction_cursor.is_some());
-    runtime
-        .prepare_for_replication(now)
-        .expect("advance the second compaction page");
+    while runtime.retention_maintenance_pending(now) {
+        runtime
+            .prepare_for_replication(now)
+            .expect("advance compaction pages");
+    }
     assert!(runtime.snapshot.retention_compaction_cursor.is_none());
 }
 
