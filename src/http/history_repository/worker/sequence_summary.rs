@@ -64,12 +64,12 @@ pub(super) async fn run_maintenance_cycle(state: &AppState) {
         let result =
             tokio::task::spawn_blocking(move || -> Result<bool, RepositoryRuntimeError> {
                 let mut runtime = replica.blocking_lock();
-                let before = runtime.retention_cursor_token();
-                if before.is_none() {
+                if !runtime.retention_maintenance_pending(now_unix_seconds) {
                     return Ok(false);
                 }
+                let before = runtime.retention_progress_token();
                 runtime.prune_retention(now_unix_seconds)?;
-                Ok(runtime.retention_cursor_token() != before)
+                Ok(runtime.retention_progress_token() != before)
             })
             .await;
         match result {

@@ -14,7 +14,6 @@ use crate::{
     },
 };
 use ed25519_dalek::SigningKey;
-
 #[test]
 fn coalesced_control_state_defers_until_the_flush_boundary() {
     let temporary = tempfile::tempdir().expect("temporary directory");
@@ -145,7 +144,6 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
         .storage
         .upsert_repository_history_records(&[row.clone()])
         .expect("seed history");
-
     runtime
         .prepare_for_replication(now)
         .expect("compact history");
@@ -167,7 +165,6 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("compacted row");
-
     runtime.reset_partition_summary_cache();
     while !runtime
         .advance_partition_summary_rebuild_page()
@@ -177,7 +174,6 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
         .snapshot
         .deep_verified_peer_ids
         .insert("repository-peer".to_owned());
-
     runtime
         .prepare_for_replication(now)
         .expect("repeat retention pass");
@@ -203,16 +199,20 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
         before.0, after.0,
         "unchanged aggregate must not be rewritten"
     );
-
     connection
         .execute(
             "UPDATE repository_history_records SET aggregate_complete = NULL WHERE sequence = 1",
             [],
         )
         .expect("simulate a legacy aggregate row");
-    runtime
-        .prepare_for_replication(now)
-        .expect("backfill aggregate metadata");
+    runtime.snapshot.retention.completed_until = 0;
+    runtime.snapshot.retention.late_dirty = true;
+    runtime.snapshot.retention.late_generation += 1;
+    while runtime.retention_maintenance_pending(now) {
+        runtime
+            .prepare_for_replication(now)
+            .expect("backfill aggregate metadata");
+    }
     let (backfilled_rowid, complete, canonical_start, _canonical_end): (
         i64,
         Option<bool>,
@@ -228,7 +228,6 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
         .expect("backfilled row");
     assert_ne!(after.0, backfilled_rowid);
     assert_eq!(complete, Some(true));
-
     connection
         .execute(
             "UPDATE repository_history_records SET aggregate_complete = -1,
@@ -236,11 +235,14 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
             [],
         )
         .expect("simulate malformed aggregate metadata");
-    runtime.snapshot.retention_compaction_cursor = None;
-    runtime.snapshot.retention_compaction_continuation = None;
-    runtime
-        .prepare_for_replication(now)
-        .expect("repair malformed aggregate metadata");
+    runtime.snapshot.retention.completed_until = 0;
+    runtime.snapshot.retention.late_dirty = true;
+    runtime.snapshot.retention.late_generation += 1;
+    while runtime.retention_maintenance_pending(now) {
+        runtime
+            .prepare_for_replication(now)
+            .expect("repair malformed aggregate metadata");
+    }
     let (complete, start): (Option<i64>, Option<i64>) = connection
         .query_row(
             "SELECT aggregate_complete, aggregate_start
@@ -251,7 +253,6 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
         .expect("repaired row");
     assert_eq!(complete, Some(1));
     assert_eq!(start, canonical_start);
-
     connection
         .execute(
             "UPDATE repository_history_records SET aggregate_complete = 'invalid',
@@ -259,11 +260,14 @@ fn sqlite_retention_keeps_unchanged_aggregate_row() {
             [],
         )
         .expect("simulate noninteger aggregate metadata");
-    runtime.snapshot.retention_compaction_cursor = None;
-    runtime.snapshot.retention_compaction_continuation = None;
-    runtime
-        .prepare_for_replication(now)
-        .expect("repair noninteger aggregate metadata");
+    runtime.snapshot.retention.completed_until = 0;
+    runtime.snapshot.retention.late_dirty = true;
+    runtime.snapshot.retention.late_generation += 1;
+    while runtime.retention_maintenance_pending(now) {
+        runtime
+            .prepare_for_replication(now)
+            .expect("repair noninteger aggregate metadata");
+    }
     let repaired_complete: Option<i64> = connection
         .query_row(
             "SELECT aggregate_complete FROM repository_history_records WHERE sequence = 1",
@@ -310,7 +314,6 @@ fn sqlite_retention_progresses_for_mixed_buckets_sharing_a_dense_timestamp() {
         .storage
         .upsert_repository_history_records(&rows)
         .expect("seed mixed dense buckets");
-
     for _ in 0..4 {
         runtime
             .prepare_for_replication(now)
@@ -370,7 +373,6 @@ fn sqlite_retention_preserves_interleaved_subject_buckets_across_pages() {
         .storage
         .upsert_repository_history_records(&rows)
         .expect("seed interleaved buckets");
-
     runtime
         .prepare_for_replication(now)
         .expect("start interleaved compaction");
@@ -474,7 +476,7 @@ fn sqlite_retention_restarts_after_post_commit_maintenance_failure_without_dupli
 }
 
 #[test]
-fn late_history_record_discards_an_unfinished_sqlite_compaction_continuation() {
+fn late_history_record_marks_a_follow_up_sweep_without_discarding_forward_progress() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let policy = super::super::RepositoryRetentionPolicy::default();
     let observed_at = 10_000_u64;
@@ -530,9 +532,11 @@ fn late_history_record_discards_an_unfinished_sqlite_compaction_continuation() {
         observed_at,
     )
     .expect("late segment");
-    runtime.reopen_retention_compaction_for_late_record(&late_segment);
-    assert!(runtime.snapshot.retention_compaction_cursor.is_none());
-    assert!(runtime.snapshot.retention_compaction_continuation.is_none());
+    runtime.reopen_retention_compaction_for_late_record(&late_segment, now);
+    assert!(runtime.snapshot.retention_compaction_cursor.is_some());
+    assert!(runtime.snapshot.retention_compaction_continuation.is_some());
+    assert!(runtime.snapshot.retention.late_dirty);
+    assert_eq!(runtime.snapshot.retention.late_generation, 1);
 }
 
 #[test]

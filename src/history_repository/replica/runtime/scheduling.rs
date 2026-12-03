@@ -1,5 +1,10 @@
 use super::*;
 
+pub(crate) const RETENTION_PASS_INTERVAL_SECONDS: u64 = 15 * 60;
+
+pub(crate) type RetentionCursorKey = (u64, String, u64, String, u64);
+pub(crate) type RetentionProgressToken = (Option<RetentionCursorKey>, bool, u64, u64, u64);
+
 #[derive(Default)]
 pub(super) struct RepositorySchedulingState {
     pub(super) historical_ingest_at: Option<Instant>,
@@ -72,7 +77,7 @@ impl RepositoryReplicaRuntime {
         // while it drains would restart from the durable cursor on every changed page. Let
         // retention catch up first, then rebuild the cache once. The cursor is durable, so a
         // restart cannot clear the barrier merely by losing process-local state.
-        if self.snapshot.retention_compaction_cursor.is_some() {
+        if self.retention_maintenance_pending(now_unix_seconds) {
             self.retention_backlog_active = true;
         }
         if !self.retention_backlog_active {
@@ -96,23 +101,36 @@ impl RepositoryReplicaRuntime {
         self.prune_retention(now_unix_seconds)
     }
 
-    pub(crate) fn retention_backlog_pending(&self) -> bool {
-        self.snapshot.retention_compaction_cursor.is_some() || self.retention_backlog_active
+    pub(crate) fn retention_maintenance_pending(&self, now_unix_seconds: u64) -> bool {
+        let policy = super::super::RepositoryRetentionPolicy::default();
+        let cutoff = now_unix_seconds.saturating_sub(policy.minute_retention_seconds());
+        let due = cutoff > self.snapshot.retention.completed_until
+            && now_unix_seconds >= self.snapshot.retention.next_pass_unix_seconds;
+        self.snapshot.retention_compaction_cursor.is_some()
+            || self.snapshot.retention.late_dirty
+            || due
     }
 
-    pub(crate) fn retention_cursor_token(&self) -> Option<(u64, String, u64, String, u64)> {
-        self.snapshot
-            .retention_compaction_cursor
-            .as_ref()
-            .map(|cursor| {
-                (
-                    cursor.observed_start_unix_seconds,
-                    cursor.source_node_id.clone(),
-                    cursor.source_epoch,
-                    cursor.stream.clone(),
-                    cursor.sequence,
-                )
-            })
+    pub(crate) fn retention_progress_token(&self) -> RetentionProgressToken {
+        let cursor = |cursor: &RetentionCompactionCursor| {
+            (
+                cursor.observed_start_unix_seconds,
+                cursor.source_node_id.clone(),
+                cursor.source_epoch,
+                cursor.stream.clone(),
+                cursor.sequence,
+            )
+        };
+        (
+            self.snapshot
+                .retention_compaction_cursor
+                .as_ref()
+                .map(cursor),
+            self.snapshot.retention.late_dirty,
+            self.snapshot.retention.late_generation,
+            self.snapshot.retention.sweep_generation,
+            self.snapshot.retention.completed_until,
+        )
     }
 
     pub(crate) fn derived_maintenance_deferred(&mut self) -> bool {

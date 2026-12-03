@@ -40,12 +40,10 @@ mod prefix_recovery;
 mod prefix_recovery_tests;
 mod source_metrics;
 pub(crate) use prefix_recovery::{PrefixRecoveryBundle, PrefixRecoveryPlan};
+mod retention_reopen;
+mod retention_state;
 mod status;
 mod summary_repair;
-use status::SourceDeliveryStatus;
-pub(crate) use status::{SummaryRepairDiagnostic, SummaryRepairResult};
-pub(crate) use summary_repair::SummaryRepairDiagnosticUpdate;
-
 pub(crate) use backfill::{
     RepositoryTieredBackfillRecord, tiered_backfill_record_bytes, validate_tiered_backfill_cursor,
 };
@@ -58,9 +56,11 @@ pub(crate) use receive::{PendingRepositoryMutation, source_stream_for_schema};
 pub(crate) use repair_batch::{
     RepositoryRepairBatch, RepositoryReplicaSegment, RepositoryRetainedStreamBoundary,
 };
+use status::SourceDeliveryStatus;
 pub(crate) use status::{RepositoryRuntimeStatus, SourceStreamResetPreview};
+pub(crate) use status::{SummaryRepairDiagnostic, SummaryRepairResult};
+pub(crate) use summary_repair::SummaryRepairDiagnosticUpdate;
 pub(crate) use sync::RepositoryReplicaGap;
-
 /// Non-critical control state (maintenance cursors and delivery observability) is coalesced so
 /// a large repository does not rewrite the whole snapshot on every worker tick. Critical
 /// commits (capture, receive, tombstones, gaps and backfill checkpoints) still persist
@@ -346,6 +346,8 @@ pub(crate) struct RepositoryReplicaSnapshot {
     #[serde(default)]
     retention_compaction_continuation: Option<RetentionCompactionContinuation>,
     #[serde(default)]
+    retention: retention_state::RetentionSweepState,
+    #[serde(default)]
     partition_summaries: Vec<RepositoryPartitionSummary>,
     #[serde(default)]
     partition_summary_cursor: Option<RepositoryHistoryCompactionCursor>,
@@ -364,7 +366,6 @@ pub(crate) struct RepositoryReplicaSnapshot {
     #[serde(default)]
     sequence_summary_migration_complete: bool,
 }
-
 impl Default for RepositoryReplicaSnapshot {
     fn default() -> Self {
         Self {
@@ -401,6 +402,7 @@ impl Default for RepositoryReplicaSnapshot {
             summary_repair_diagnostics: BTreeMap::new(),
             retention_compaction_cursor: None,
             retention_compaction_continuation: None,
+            retention: retention_state::RetentionSweepState::default(),
             partition_summaries: Vec::new(),
             partition_summary_cursor: None,
             partition_summaries_complete: false,
@@ -672,7 +674,7 @@ impl RepositoryReplicaRuntime {
             } else {
                 (0, 0)
             };
-        let retention_backlog_active = self.retention_backlog_pending();
+        let retention_backlog_active = self.retention_maintenance_pending(now_unix_seconds);
         let retention_cursor_lag_seconds = self
             .snapshot
             .retention_compaction_cursor

@@ -493,7 +493,7 @@ impl RepositoryReplicaRuntime {
         // A forward keyset cursor must survive continuous ingestion. New rows at or before the
         // completed cursor are handled by a bounded restart below; newer rows are reached by the
         // current pass without starving the rest of the retained window.
-        self.reopen_retention_compaction_for_late_record(segment.canonical());
+        self.reopen_retention_compaction_for_late_record(segment.canonical(), now_unix_seconds);
         self.snapshot.last_verified_unix_seconds = Some(now_unix_seconds);
         if let Some(sink) = mutation_sink {
             sink.records.append(&mut mutation.records);
@@ -743,34 +743,6 @@ impl RepositoryReplicaRuntime {
             }
         }
         self.snapshot.gaps = remaining;
-    }
-
-    pub(super) fn reopen_retention_compaction_for_late_record(
-        &mut self,
-        segment: &crate::history_sync::CanonicalSegment,
-    ) {
-        let Some(cursor) = self.snapshot.retention_compaction_cursor.as_ref() else {
-            return;
-        };
-        let first = segment.first_cursor();
-        let incoming = (
-            segment.opened_at_unix_seconds(),
-            first.source_node_id(),
-            first.source_epoch(),
-            first.stream(),
-            first.sequence(),
-        );
-        let completed = (
-            cursor.observed_start_unix_seconds,
-            cursor.source_node_id.as_str(),
-            cursor.source_epoch,
-            cursor.stream.as_str(),
-            cursor.sequence,
-        );
-        if incoming <= completed {
-            self.snapshot.retention_compaction_cursor = None;
-            self.snapshot.retention_compaction_continuation = None;
-        }
     }
 
     pub(super) fn delete_records_for_tombstone(
