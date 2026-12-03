@@ -66,7 +66,7 @@ const SQLITE_FILE: &str = "history.sqlite3";
 const SQLITE_STAGING_FILE: &str = "history.sqlite3.migrating";
 const JSON_FALLBACK_FILE: &str = "history.sqlite3.json-fallback";
 const BACKUP_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const CHECKPOINT_PAGES: u32 = 64;
+const CHECKPOINT_PAGES: u32 = 256;
 const RETAINED_JOURNAL_BYTES: i64 = 1024 * 1024;
 const VACUUM_PAGES: u32 = 64;
 const SEQUENCE_SUMMARY_SCHEMA: &str = include_str!("sequence_summary_schema.sql");
@@ -800,11 +800,14 @@ fn delete_repository_history_for_tombstone(
 }
 
 fn maintain_sqlite(connection: &Connection) -> Result<()> {
-    // Both operations are page-bounded and avoid a blocking full checkpoint or VACUUM.
-    connection
-        .pragma_update(None, "wal_autocheckpoint", CHECKPOINT_PAGES)
+    // Checkpoint configuration is installed once at startup. Running the pragma and vacuum on
+    // every small commit rewrites pages even when there is nothing to reclaim.
+    let free_pages: u32 = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
         .map_err(sqlite_error)?;
-    incremental_vacuum(connection, VACUUM_PAGES)?;
+    if free_pages > 0 {
+        incremental_vacuum(connection, VACUUM_PAGES)?;
+    }
     Ok(())
 }
 

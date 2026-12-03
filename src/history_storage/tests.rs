@@ -404,7 +404,7 @@ fn configures_wal_bounded_checkpoint_and_incremental_vacuum() {
 
     assert_eq!(journal_mode, "wal");
     assert_eq!(auto_vacuum, 2);
-    assert_eq!(auto_checkpoint, 64);
+    assert_eq!(auto_checkpoint, 256);
     assert_eq!(cache_size, -1024);
     assert!(pages_after_shrink <= pages_before_shrink);
     assert!(free_pages < 64);
