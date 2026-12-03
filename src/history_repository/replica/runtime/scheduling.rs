@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) const RETENTION_PASS_INTERVAL_SECONDS: u64 = 15 * 60;
+pub(crate) const RETENTION_PASS_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 
 pub(crate) type RetentionCursorKey = (u64, String, u64, String, u64);
 pub(crate) type RetentionProgressToken = (Option<RetentionCursorKey>, bool, u64, u64, u64);
