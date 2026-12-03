@@ -993,8 +993,9 @@ Operational notes:
 - Preserve `tcp_connections.sqlite3` with the other data files on upgrade; the legacy JSON mirror
   remains inbound-only.
 - Set `XP_SQLITE_WRITE_DIAGNOSTICS=1` to log one `sqlite write diagnostics` line per minute per
-  WAL database with appended and checkpoint-backfilled byte counts. The probe only reads the
-  `-shm` WAL-index header; unset it after attribution.
+  WAL database and publish `${XP_DATA_DIR}/sqlite-write-diagnostics.json` with appended and
+  checkpoint-backfilled byte counts per store. The probe only reads the `-shm` WAL-index header;
+  unset it after attribution.
 
 Quick checks on a node:
 
