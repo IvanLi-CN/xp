@@ -70,7 +70,11 @@ impl RepositoryReplicaRuntime {
         // example a malformed payload) stops the slice instead of re-reading the same rows.
         // A retention backlog rewrites retained rows and invalidates the summary cache; rebuilding
         // while it drains would restart from the durable cursor on every changed page. Let
-        // retention catch up first, then rebuild the cache once.
+        // retention catch up first, then rebuild the cache once. The cursor is durable, so a
+        // restart cannot clear the barrier merely by losing process-local state.
+        if self.snapshot.retention_compaction_cursor.is_some() {
+            self.retention_backlog_active = true;
+        }
         if !self.retention_backlog_active {
             let rebuild_started = std::time::Instant::now();
             let mut last_cursor = self.snapshot.partition_summary_cursor.clone();
@@ -90,6 +94,25 @@ impl RepositoryReplicaRuntime {
         self.advance_sequence_summary_block_rebuild_slice(1)?;
         self.rebuild_if_stale(now_unix_seconds)?;
         self.prune_retention(now_unix_seconds)
+    }
+
+    pub(crate) fn retention_backlog_pending(&self) -> bool {
+        self.snapshot.retention_compaction_cursor.is_some() || self.retention_backlog_active
+    }
+
+    pub(crate) fn retention_cursor_token(&self) -> Option<(u64, String, u64, String, u64)> {
+        self.snapshot
+            .retention_compaction_cursor
+            .as_ref()
+            .map(|cursor| {
+                (
+                    cursor.observed_start_unix_seconds,
+                    cursor.source_node_id.clone(),
+                    cursor.source_epoch,
+                    cursor.stream.clone(),
+                    cursor.sequence,
+                )
+            })
     }
 
     pub(crate) fn derived_maintenance_deferred(&mut self) -> bool {

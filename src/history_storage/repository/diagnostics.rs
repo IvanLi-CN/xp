@@ -209,12 +209,13 @@ impl HistoryStorage {
         })
     }
 
-    pub(crate) fn repository_history_records_for_compaction(
+    pub(crate) fn repository_history_records_for_compaction_bounded(
         &self,
         end_unix_seconds: u64,
         after: Option<&RepositoryHistoryCompactionCursor>,
         limit: usize,
-    ) -> Result<Vec<RepositoryHistoryRecordRow>> {
+        max_payload_bytes: usize,
+    ) -> Result<(Vec<RepositoryHistoryRecordRow>, bool)> {
         let diagnostic = self.begin_diagnostic(
             HistoryStorageDiagnosticOperation::RetentionCompactionPage,
             "history_storage.retention",
@@ -222,7 +223,7 @@ impl HistoryStorage {
         let mut backend = self.lock_backend();
         let Some(connection) = sqlite_connection(&mut backend)? else {
             diagnostic.finish_with_count(0);
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let after = after.cloned().unwrap_or(RepositoryHistoryCompactionCursor {
             observed_start_unix_seconds: 0,
@@ -285,11 +286,21 @@ impl HistoryStorage {
                 },
             )
             .map_err(sqlite_error)?;
-        let rows = rows
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        diagnostic.finish_with_count(rows.len());
-        Ok(rows)
+        let mut selected = Vec::new();
+        let mut payload_bytes = 0usize;
+        let mut truncated = false;
+        for row in rows {
+            let row = row.map_err(sqlite_error)?;
+            let next = payload_bytes.saturating_add(row.payload.len());
+            if !selected.is_empty() && next > max_payload_bytes {
+                truncated = true;
+                break;
+            }
+            payload_bytes = next;
+            selected.push(row);
+        }
+        diagnostic.finish_with_count(selected.len());
+        Ok((selected, truncated))
     }
 
     /// Bounded keyset export of the retained canonical representation. This is used only by a

@@ -300,7 +300,10 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
 - deep verification 的 retained partition summary 使用控制快照中的持久缓存，并由后台按
   SQLite keyset 有界重建；重建每页最多 2048 行，五秒复制 worker 在本地两秒片内最多推进
   16 页，查询与追赶路径每次一页；缓存快照只在既有合并持久化边界写入。存在 retention backlog
-  时暂停重建，retention 收敛后再从持久游标继续，避免变更页反复清空进度。缓存未完成时 summary
+  时暂停重建；backlog 由持久 `retention_compaction_cursor` 在启动时重新建立，不能因进程内状态
+  丢失而让分区重建与 retention 并发。专用五秒 worker 每本地两秒片最多处理 8 个 retention 页，
+  每页同时受 1024 行与 decoded payload 8 MiB 限制，且不被 historical ingest 或 source backfill
+  门禁。cursor 清空后才从空缓存一次重建分区摘要，避免变更页反复清空进度。缓存未完成时 summary
   保持 segment/gap 可用并返回
   `partitions_included=false`，不得读取或反序列化 payload 来响应 summary，也不得因此把
   peer 判定为 deep-verification 成功。缓存完成后才恢复原有 partition JSON；有序新记录可增量
@@ -535,6 +538,8 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
   同事务立即提交；维护游标与投递可观测状态必须按固定五分钟边界合并提交，崩溃只重放幂等
   维护。collector 故障切换计数在真实状态变化时立即提交，稳定态不写；序号块完成位在清空
   最后脏块的页面立即提交，不等合并边界；deep-verification 失效移除同样立即提交，不可重放。
+  retention 页的持久 cursor、continuation 和分区缓存失效按同一合并边界提交；页内容与行事务
+  先提交，崩溃只会重放幂等 retention。
   ACK 只删除 journal 行并更新持久投递状态，不得按
   页重写控制快照；携带终端流隔离或原始来源身份绑定的 ACK 例外，相应控制变更随同一次事务提交。有界重放窗口由
   hydration 重建。待投递头部状态查询只读取匹配投递顺序索引的游标列，不读取或反序列化

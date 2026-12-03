@@ -672,6 +672,13 @@ impl RepositoryReplicaRuntime {
             } else {
                 (0, 0)
             };
+        let retention_backlog_active = self.retention_backlog_pending();
+        let retention_cursor_lag_seconds = self
+            .snapshot
+            .retention_compaction_cursor
+            .as_ref()
+            .map(|cursor| now_unix_seconds.saturating_sub(cursor.observed_start_unix_seconds));
+        let partition_summaries_complete = self.snapshot.partition_summaries_complete;
         let status = RepositoryRuntimeStatus {
             storage_mode: storage_mode.to_owned(),
             quarantined_streams,
@@ -694,6 +701,9 @@ impl RepositoryReplicaRuntime {
             sequence_summary_blocks_total,
             sequence_summary_blocks_dirty,
             sequence_summary_blocks_complete: self.snapshot.sequence_summary_blocks_complete,
+            retention_backlog_active,
+            retention_cursor_lag_seconds,
+            partition_summaries_complete,
             history_truncated: self.snapshot.history_truncated,
             last_verified_unix_seconds: self.snapshot.last_verified_unix_seconds,
             last_anti_entropy_unix_seconds: self.snapshot.last_anti_entropy_unix_seconds,
