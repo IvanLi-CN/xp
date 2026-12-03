@@ -8,6 +8,7 @@ mod node_history_latency_tests;
 mod payload_encoding_tests;
 mod query_plan_tests;
 mod retention_page_tests;
+mod receiver_stream_split_tests;
 #[path = "segment_index_tests.rs"]
 mod segment_index_tests;
 #[path = "source_scoped_summary_tests.rs"]

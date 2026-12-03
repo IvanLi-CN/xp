@@ -28,6 +28,7 @@ mod metrics;
 mod metrics_migration;
 mod node_history_guard;
 mod payload_codec;
+mod receiver_streams;
 mod repository;
 mod source_journal;
 mod source_journal_ack;
@@ -523,7 +524,9 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
         .execute_batch(SEQUENCE_SUMMARY_TRIGGERS)
         .map_err(sqlite_error)?;
     counts::ensure_repository_history_counts(connection)?;
-    metrics::ensure_repository_delivery_metrics(connection)
+    metrics::ensure_repository_delivery_metrics(connection)?;
+    receiver_streams::ensure_schema(connection)?;
+    receiver_streams::migrate(connection)
 }
 
 fn ensure_repository_history_segment_columns(connection: &Connection) -> Result<()> {
@@ -651,14 +654,15 @@ fn repository_history_record_row(
 }
 
 fn read_sqlite(connection: &Connection, key: &str) -> Result<Option<Vec<u8>>> {
-    connection
+    let payload = connection
         .query_row(
             "SELECT payload FROM history_snapshots WHERE key = ?1",
             [key],
-            |row| row.get(0),
+            |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()
-        .map_err(sqlite_error)
+        .map_err(sqlite_error)?;
+    receiver_streams::merge_if_replica(connection, key, payload)
 }
 
 fn write_sqlite(connection: &mut Connection, key: &str, payload: &[u8]) -> Result<()> {
@@ -674,6 +678,8 @@ fn write_snapshot(
     key: &str,
     payload: &[u8],
 ) -> Result<()> {
+    let split = receiver_streams::split_if_replica(transaction, key, payload)?;
+    let payload = split.as_deref().unwrap_or(payload);
     transaction
         .execute(
             "

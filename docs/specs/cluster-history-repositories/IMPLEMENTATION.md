@@ -117,6 +117,13 @@
   and replication workers run bounded 5-second ticks; each source tick has at most sixteen local
   working pages under the 1 MiB wire budget, and local receiver commits use four segments with a
   50ms yield. The remote protocol retains its 256-segment/1 MiB page bound.
+- Repository control snapshots store receiver stream states in `repository_receiver_streams` keyed
+  by source/stream; commits upsert only changed streams, delete removed ones, and merge rows back
+  on read in their recorded order. The one-time split runs atomically with the snapshot rewrite at
+  startup. A pre-split binary fails to deserialize a split replica snapshot with state. `xp-ops`
+  restores binaries only and never backs up `${XP_DATA_DIR}`, so take a consistent `history.sqlite3`
+  copy with its `-wal`/`-shm` before an upgrade that can split the database, and restore it before
+  downgrading.
 - If the first consumed-generation retry recorded a non-permanent sequence gap, a later
   `history_truncated=true` response can prove that exact range is permanently expired. The receiver
   promotes only that previously observed range, accepts the anchor atomically, and continues the

@@ -1622,6 +1622,12 @@ Useful flags:
 - `--prerelease` (only with `--version latest`) selects the newest prerelease instead of stable.
 - `--repo <owner/repo>` (or `XP_OPS_GITHUB_REPO=<owner/repo>`) overrides the default source repo.
 
+On a history repository, `xp-ops upgrade` replaces binaries and never copies `${XP_DATA_DIR}`.
+Before crossing a release that splits receiver stream state into `repository_receiver_streams`,
+take a consistent `history.sqlite3` copy including `-wal`/`-shm` (SQLite backup or a stopped-node
+copy). An automatic rollback restores the old binary only, which fails closed on a split database;
+restore that copy before downgrading.
+
 UI notes:
 
 - The Web UI header shows the current `xp` version (clickable) and can check whether a newer stable GitHub Release exists. Automatic focus checks may use the node's short-lived latest-release cache; the popover's manual Check bypasses that cache.
