@@ -13,12 +13,13 @@ use crate::{
     state::history_repository::replica::RepositoryRuntimeError,
 };
 
+use super::super::MAX_REPOSITORY_DIRECT_RESPONSE_BYTES;
 use super::{AppState, REPOSITORY_REQUEST_BUDGET};
 
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 // Direct repair responses serialize bounded segment wires as JSON arrays, so allow envelope
 // overhead while keeping the receiver's allocation finite.
-const MAX_REPAIR_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REPAIR_RESPONSE_BODY_BYTES: usize = MAX_REPOSITORY_DIRECT_RESPONSE_BYTES;
 const REPAIR_RESPONSE_CHANGED_CODE: &str = "repository_repair_response_changed";
 const REPAIR_RESPONSE_CHANGED_MESSAGE: &str =
     "repository repair response changed before completion";

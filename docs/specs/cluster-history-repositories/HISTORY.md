@@ -4,6 +4,14 @@
 
 ## Decision Trace
 
+- 生产 v3.52.3 观测到一个 `runtime` summary 块解压后约 108.8 MB，旧路径每块
+  0.86–1.16 s 的 `serde_json::Value` 全量解析与重序列化占满维护预算；活跃尾块反复
+  标脏，按 source 字典序选择又让后续块长期饥饿。摘要改为 dirty/append_only 语义：
+  尾块从已提交 digest 续算，更新、删除、tombstone、迟到插入和 predecessor 行强制整块
+  重建；dirty 按首次标脏时间最老优先。canonical 顶层 `RawValue` 路径与旧路径逐字节
+  相同。v3 页仍以 `dirty=1` 对旧二进制可见，deep verification 由新客户端以
+  `sequence_blocks=all` 显式启用 4096 块页，旧客户端保留 1024 块 v1 回退，2 MiB
+  direct-response 预算由发送端回退/拒绝强制执行。
 - 生产观测显示大仓库的维护页与 source 投递状态每次提交都重写整份控制快照：仓库节点
   11 小时写入 304 GB（单次约 20.75 MiB），源节点每次 ACK/状态更新约 1.7 MiB，而同期净数据
   只有 KB/s 级。控制状态改为按持久化紧迫性分级：采集进度、接收水位、tombstone、gap 和回填

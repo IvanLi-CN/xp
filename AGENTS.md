@@ -190,10 +190,14 @@
   `append_only=1` resumes the committed digest over only newer records; `append_only=0` forces a
   full rebuild after an update, delete, tombstone, late insert, or predecessor ambiguity. Startup
   recreates the trigger bodies; predecessor rows default `append_only=0`, so they rebuild fully.
-  Dirty blocks are served oldest-first by first-dirty time, so an active tail cannot starve later
-  sources. Canonical payload normalization keeps nested values raw and is byte-identical to the
-  predecessor path. Sequence blocks are included only for explicit deep-verification requests and
-  are bounded at 4096 blocks to stay below the 2 MiB direct-response limit. Ready local source
+  Dirty blocks are served oldest-first by first-dirty time; second-resolution ties fall back to
+  source order, so an active tail cannot starve later sources. Canonical payload normalization
+  keeps nested values raw and is byte-identical to the predecessor path. Sequence blocks are
+  included only for explicit deep-verification requests. New clients opt in with
+  `sequence_blocks=all`; without it, a page above 1024 blocks keeps the predecessor v1 fallback.
+  The page is bounded at 4096 blocks and the sender enforces the 2 MiB direct-response budget by
+  falling back to v1, rejecting a summary that still exceeds the budget instead of sending it.
+  Ready local source
   standbys remain eligible; a failed standby returns the next cycle to the registered public HTTPS
   primary without changing the outbox or source epoch. Old metadata is rebuilt
   in place; predecessor rollback cannot consume v3-prefixed digests. Permanent gaps keep

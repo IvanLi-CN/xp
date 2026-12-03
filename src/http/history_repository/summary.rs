@@ -34,9 +34,30 @@ pub(super) fn apply_legacy_block_limit(summary: &mut RepositoryReplicaSummary, a
     summary.partitions_included &= !summary.partitions.is_empty();
 }
 
+/// Serialize a summary and enforce the receiver's direct-response bound. If the v3 block page is
+/// the part that overflows, drop it and fall back to the predecessor v1 shape before retrying.
+pub(super) fn encode_summary_with_budget(
+    summary: &mut RepositoryReplicaSummary,
+    max_bytes: usize,
+) -> serde_json::Result<Option<Vec<u8>>> {
+    let mut payload = serde_json::to_vec(summary)?;
+    if payload.len() <= max_bytes {
+        return Ok(Some(payload));
+    }
+    if summary.sequence_blocks.is_empty() {
+        return Ok(None);
+    }
+    summary.sequence_blocks.clear();
+    summary.summary_version = 1;
+    summary.partitions_included &= !summary.partitions.is_empty();
+    payload = serde_json::to_vec(summary)?;
+    Ok((payload.len() <= max_bytes).then_some(payload))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::history_repository::MAX_REPOSITORY_DIRECT_RESPONSE_BYTES;
     use crate::state::history_repository::replica::RepositorySequenceBlockSummary;
 
     fn block(index: u64) -> RepositorySequenceBlockSummary {
@@ -83,5 +104,27 @@ mod tests {
         apply_legacy_block_limit(&mut opted_in, true);
         assert_eq!(opted_in.sequence_blocks.len(), 1025);
         assert_eq!(opted_in.summary_version, 3);
+    }
+
+    #[test]
+    fn oversized_block_page_falls_back_before_the_wire_bound() {
+        let mut large = summary(4096);
+        for block in &mut large.sequence_blocks {
+            block.source_node_id = "n".repeat(500);
+        }
+        let encoded = encode_summary_with_budget(&mut large, MAX_REPOSITORY_DIRECT_RESPONSE_BYTES)
+            .unwrap()
+            .expect("v1 fallback fits");
+        assert!(encoded.len() <= MAX_REPOSITORY_DIRECT_RESPONSE_BYTES);
+        assert!(large.sequence_blocks.is_empty());
+        assert_eq!(large.summary_version, 1);
+
+        let mut normal = summary(1100);
+        let encoded = encode_summary_with_budget(&mut normal, MAX_REPOSITORY_DIRECT_RESPONSE_BYTES)
+            .unwrap()
+            .expect("normal block page fits");
+        assert_eq!(normal.sequence_blocks.len(), 1100);
+        assert_eq!(normal.summary_version, 3);
+        assert!(encoded.len() <= MAX_REPOSITORY_DIRECT_RESPONSE_BYTES);
     }
 }

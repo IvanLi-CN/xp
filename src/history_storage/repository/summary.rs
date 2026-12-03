@@ -669,13 +669,14 @@ fn canonical_sequence_summary_payload(
     };
     let identity_matches = object
         .get("source_node_id")
-        .and_then(|value| raw_json_str(value))
-        == Some(source_node_id)
+        .is_some_and(|value| raw_json_str_eq(value, source_node_id))
         && object
             .get("source_epoch")
             .and_then(|value| raw_json_u64(value))
             == Some(source_epoch)
-        && object.get("stream").and_then(|value| raw_json_str(value)) == Some(stream)
+        && object
+            .get("stream")
+            .is_some_and(|value| raw_json_str_eq(value, stream))
         && object.get("sequence").and_then(|value| raw_json_u64(value)) == Some(sequence)
         && object.contains_key("received_at_unix_seconds")
         && object.contains_key("payload");
@@ -686,8 +687,11 @@ fn canonical_sequence_summary_payload(
     serde_json::to_vec(&object).unwrap_or_else(|_| payload.to_vec())
 }
 
-fn raw_json_str(value: &serde_json::value::RawValue) -> Option<&str> {
-    serde_json::from_str::<&str>(value.get()).ok()
+fn raw_json_str_eq(value: &serde_json::value::RawValue, expected: &str) -> bool {
+    match serde_json::from_str::<&str>(value.get()) {
+        Ok(borrowed) => borrowed == expected,
+        Err(_) => serde_json::from_str::<String>(value.get()).is_ok_and(|owned| owned == expected),
+    }
 }
 
 fn raw_json_u64(value: &serde_json::value::RawValue) -> Option<u64> {
@@ -788,6 +792,19 @@ mod tests {
                 canonical_value_path(&payload, "source", 1, "runtime", 1)
             );
         }
+        let escaped = concat!(
+            r#"{"observed_at_unix_seconds":10,"received_at_unix_seconds":11,"#,
+            r#""source_node_id":"sour\"ce","source_epoch":1,"#,
+            r#""stream":"run\\time","sequence":1,"subject_node_id":"subject","#,
+            r#""observer_node_id":"observer","schema_id":"schema.v1","#,
+            r#""schema_version":1,"record_key":[107,101,121],"payload":[1,2,3],"#,
+            r#""tombstone":false}"#,
+        )
+        .as_bytes();
+        assert_eq!(
+            canonical_sequence_summary_payload(escaped, "sour\"ce", 1, "run\\time", 1),
+            canonical_value_path(escaped, "sour\"ce", 1, "run\\time", 1)
+        );
     }
 
     #[test]

@@ -33,6 +33,9 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use summary::RepositorySummaryQuery;
 use x25519_dalek::{PublicKey as X25519DalekPublicKey, StaticSecret};
+/// Receiver-side bound for one direct repository request body. The summary handler enforces this
+/// before sending a v3 block page; the client applies the same bound while reading.
+pub(super) const MAX_REPOSITORY_DIRECT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HISTORY_SYNC_BASE64_BYTES: usize = MAX_RESPONSE_WIRE_BYTES.div_ceil(3) * 4;
 const MAX_REPAIR_REQUEST_IDS: usize = 64;
 const REPOSITORY_ED25519_KEY_CONTEXT: &[u8] = b"xp-history-repository-ed25519-v1\0";
@@ -387,8 +390,16 @@ pub(super) async fn admin_internal_history_repository_summary(
         query.sequence_blocks.as_deref() == Some("all"),
     );
     // Encode while the permit is held; Axum's Json response defers serialization until body poll.
-    let payload = serde_json::to_vec(&summary)
-        .map_err(|error| ApiError::internal(format!("serialize repository summary: {error}")))?;
+    let Some(payload) =
+        summary::encode_summary_with_budget(&mut summary, MAX_REPOSITORY_DIRECT_RESPONSE_BYTES)
+            .map_err(|error| {
+                ApiError::internal(format!("serialize repository summary: {error}"))
+            })?
+    else {
+        return Err(ApiError::internal(
+            "repository summary exceeds the direct-response budget",
+        ));
+    };
     let response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
