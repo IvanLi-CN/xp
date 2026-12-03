@@ -35,6 +35,22 @@ export const NodeRuntimeSummarySchema = z.object({
 	updated_at: z.string(),
 });
 
+export const IngressRuntimeSnapshotSchema = z.object({
+	runtime: z.string(),
+	status: RuntimeStatusSchema,
+	last_ok_at: z.string().nullable().optional(),
+	last_fail_at: z.string().nullable().optional(),
+	down_since: z.string().nullable().optional(),
+	consecutive_failures: z.number(),
+	generation: z.number().nullable().optional(),
+	generation_state: z.string().nullable().optional(),
+	last_error: z.string().nullable().optional(),
+});
+
+export type IngressRuntimeSnapshot = z.infer<
+	typeof IngressRuntimeSnapshotSchema
+>;
+
 export const NodeRuntimeComponentSchema = z.object({
 	component: RuntimeComponentSchema,
 	status: RuntimeStatusSchema,
@@ -82,6 +98,7 @@ export const AdminNodeRuntimeListItemSchema = z.object({
 	access_host: z.string(),
 	summary: NodeRuntimeSummarySchema,
 	components: z.array(NodeRuntimeComponentSchema),
+	ingress_runtime: IngressRuntimeSnapshotSchema.nullable().optional(),
 	recent_slots: z.array(NodeRuntimeHistorySlotSchema),
 });
 
@@ -104,6 +121,7 @@ export const AdminNodeRuntimeDetailResponseSchema = z.object({
 	node: AdminNodeSchema,
 	summary: NodeRuntimeSummarySchema,
 	components: z.array(NodeRuntimeComponentSchema),
+	ingress_runtime: IngressRuntimeSnapshotSchema.nullable().optional(),
 	recent_slots: z.array(NodeRuntimeHistorySlotSchema),
 	events: z.array(NodeRuntimeEventSchema),
 });
@@ -131,6 +149,7 @@ const NodeRuntimeSseSnapshotSchema = z.object({
 	node_id: z.string(),
 	summary: NodeRuntimeSummarySchema,
 	components: z.array(NodeRuntimeComponentSchema),
+	ingress_runtime: IngressRuntimeSnapshotSchema.nullable().optional(),
 	recent_slots: z.array(NodeRuntimeHistorySlotSchema),
 	events: z.array(NodeRuntimeEventSchema),
 });

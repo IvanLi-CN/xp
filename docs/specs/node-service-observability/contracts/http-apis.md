@@ -76,8 +76,8 @@ Response:
       "summary": "up|degraded|down|unknown",
       "components": [
         {
-          "component": "xp|xray|cloudflared",
-          "status": "disabled|up|down|unknown",
+          "component": "xp|xray|cloudflared|ddns",
+          "status": "disabled|up|degraded|down|unknown",
           "checked_at": "RFC3339",
           "down_since": "RFC3339|null",
           "consecutive_failures": 0,
@@ -86,6 +86,17 @@ Response:
           "last_restart_failed_at": "RFC3339|null"
         }
       ],
+      "ingress_runtime": {
+        "runtime": "xray|xp-proxy",
+        "status": "disabled|up|degraded|down|unknown",
+        "last_ok_at": "RFC3339|null",
+        "last_fail_at": "RFC3339|null",
+        "down_since": "RFC3339|null",
+        "consecutive_failures": 0,
+        "generation": 0|null,
+        "generation_state": "string|null",
+        "last_error": "string|null"
+      },
       "recent_slots": [
         {
           "slot_start": "RFC3339",
@@ -109,6 +120,7 @@ Response:
   "node_id": "01J...",
   "summary": "up|degraded|down|unknown",
   "components": [],
+  "ingress_runtime": null,
   "recent_slots": [],
   "events": []
 }

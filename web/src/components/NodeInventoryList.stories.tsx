@@ -183,6 +183,54 @@ const sampleNodes: AdminNodeRuntimeListItem[] = [
 	},
 ];
 
+const nativeIngressNode: AdminNodeRuntimeListItem = {
+	node_id: fixtureCatalog.nodeId.fixture229(),
+	node_name: fixtureCatalog.nodeName.fixture280(),
+	api_base_url: fixtureCatalog.service.fixture281(),
+	access_host: fixtureCatalog.host.fixture282(),
+	summary: {
+		status: "up",
+		updated_at: fixtureCatalog.timestamp.t20260303T120000(),
+	},
+	components: [
+		{
+			component: "xp",
+			status: "up",
+			consecutive_failures: 0,
+			recoveries_observed: 4,
+			restart_attempts: 0,
+		},
+		{
+			component: "xray",
+			status: "down",
+			consecutive_failures: 5,
+			recoveries_observed: 0,
+			restart_attempts: 0,
+		},
+	],
+	ingress_runtime: {
+		runtime: "xp-proxy",
+		status: "up",
+		consecutive_failures: 0,
+		generation: 12,
+		generation_state: "active",
+	},
+	recent_slots: buildRecentSlots([
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+		"up",
+	]),
+};
+
 const meta: Meta<typeof NodeInventoryList> = {
 	title: "Components/NodeInventoryList",
 	component: NodeInventoryList,
@@ -224,6 +272,29 @@ export const DesktopTable: Story = {
 		await expect(
 			canvas.getAllByRole("link", { name: "Open on node" }),
 		).toHaveLength(2);
+	},
+};
+
+export const NativeIngress: Story = {
+	decorators: [
+		(Story) => (
+			<div
+				className="w-[960px] max-w-full bg-background p-6 text-foreground"
+				data-visual-evidence-surface
+			>
+				<div data-visual-evidence-target>
+					<Story />
+				</div>
+			</div>
+		),
+	],
+	args: {
+		items: [nativeIngressNode],
+	},
+	play: async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(canvas.getByTitle("xp-proxy:up")).toBeInTheDocument();
+		await expect(canvas.queryByTitle("xray:down")).toBeNull();
 	},
 };
 

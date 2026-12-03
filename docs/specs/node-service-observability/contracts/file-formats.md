@@ -10,6 +10,17 @@
     "summary": "up|degraded|down|unknown",
     "components": []
   },
+  "ingress_runtime": {
+    "runtime": "xray|xp-proxy",
+    "status": "disabled|up|degraded|down|unknown",
+    "last_ok_at": "RFC3339|null",
+    "last_fail_at": "RFC3339|null",
+    "down_since": "RFC3339|null",
+    "consecutive_failures": 0,
+    "generation": 0|null,
+    "generation_state": "string|null",
+    "last_error": "string|null"
+  },
   "recent_slots": [],
   "events": []
 }
@@ -20,6 +31,9 @@
 - `recent_slots` 仅保留最近 336 个（7d/30min）。
 - `events` 仅保留最近 7 天。
 - 文件写入需原子化，坏文件启动时应回退为空状态并记录告警。
+- `ingress_runtime` 记录当前启用的入口实现。xp-proxy 节点上的 Xray 只以 `disabled`
+  出现在 `components` 中且不计入摘要；xray 节点不报告 `xp-proxy` 组件。旧版本读取到
+  缺失的 `ingress_runtime` 时必须继续按既有 `components` 工作，不得因未知字段失败。
 
 ## `${XP_DATA_DIR}/ddns_state.json`
 

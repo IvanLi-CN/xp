@@ -2,10 +2,7 @@ import { Alert } from "@/components/ui/alert";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import type {
-	AdminNodeRuntimeListItem,
-	NodeRuntimeComponent,
-} from "../api/adminNodeRuntime";
+import type { AdminNodeRuntimeListItem } from "../api/adminNodeRuntime";
 import { buildNodePageHref } from "../utils/navigation";
 import { Button } from "./Button";
 import { Icon } from "./Icon";
@@ -15,7 +12,7 @@ import { badgeClass } from "./ui-helpers";
 const BADGE_GAP_PX = 4;
 export const LIST_LAYOUT_BREAKPOINT_PX = 768;
 
-type ProblematicComponent = Pick<NodeRuntimeComponent, "component" | "status">;
+type ProblematicComponent = { component: string; status: string };
 
 export type NodeInventoryListProps = {
 	items: AdminNodeRuntimeListItem[];
@@ -31,6 +28,8 @@ function componentBadgeClass(status: string): string {
 			return badgeClass("success", "sm");
 		case "down":
 			return badgeClass("error", "sm");
+		case "degraded":
+			return badgeClass("warning", "sm");
 		case "unknown":
 			return badgeClass("warning", "sm");
 		case "disabled":
@@ -51,6 +50,26 @@ function historySlotClass(status: string): string {
 		default:
 			return "bg-border";
 	}
+}
+
+function runtimeBadges(node: AdminNodeRuntimeListItem): ProblematicComponent[] {
+	const ingress = node.ingress_runtime;
+	const failingComponents = node.components
+		.filter(
+			(component) =>
+				component.status === "down" || component.status === "unknown",
+		)
+		.map((component) => ({
+			component: component.component,
+			status: component.status,
+		}));
+	if (ingress && ingress.runtime !== "xray") {
+		return [
+			{ component: ingress.runtime, status: ingress.status },
+			...failingComponents.filter((item) => item.component !== "xray"),
+		];
+	}
+	return failingComponents;
 }
 
 function overflowBadgeClass(problematic: ProblematicComponent[]): string {
@@ -438,11 +457,7 @@ export function NodeInventoryList({
 												Components
 											</p>
 											<ProblematicComponentsField
-												problematic={node.components.filter(
-													(component) =>
-														component.status === "down" ||
-														component.status === "unknown",
-												)}
+												problematic={runtimeBadges(node)}
 											/>
 										</div>
 										<div className="space-y-1">
@@ -507,11 +522,7 @@ export function NodeInventoryList({
 										<div className="space-y-3">
 											<div className="max-w-full truncate whitespace-nowrap">
 												<ProblematicComponentsField
-													problematic={node.components.filter(
-														(component) =>
-															component.status === "down" ||
-															component.status === "unknown",
-													)}
+													problematic={runtimeBadges(node)}
 												/>
 											</div>
 											{renderHistorySlots(node)}

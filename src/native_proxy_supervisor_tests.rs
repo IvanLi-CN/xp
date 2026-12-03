@@ -98,6 +98,49 @@ async fn publishes_prepare_and_activate_over_control_socket() {
 }
 
 #[tokio::test]
+async fn probes_active_status_over_control_socket() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("proxy.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        let length = u32::from_be_bytes(header) as usize;
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let mut frame = header.to_vec();
+        frame.extend_from_slice(&body);
+        let request: ControlRequest = decode_frame(&frame).unwrap();
+        assert!(matches!(request.operation, ControlOperation::Status));
+        let response = ControlResponse {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            request_id: request.request_id,
+            generation: 9,
+            state: GenerationState::Active,
+            error: None,
+            metrics: None,
+            reality_tls_fallback_v1: false,
+            traffic_stats_v1: false,
+            membership_stats: Vec::new(),
+            self_test_skipped: Vec::new(),
+            managed_tls_fallback_ready: None,
+            managed_tls_fallback_reason: None,
+        };
+        stream
+            .write_all(&encode_frame(&response).unwrap())
+            .await
+            .unwrap();
+    });
+
+    let response = probe_status(&socket).await.unwrap();
+    assert_eq!(response.state, GenerationState::Active);
+    assert_eq!(response.generation, 9);
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn legacy_proxy_never_receives_the_new_snapshot() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("proxy.sock");

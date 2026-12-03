@@ -30,6 +30,8 @@ mod follower_draft;
 mod history_recovery_preflight;
 #[path = "tests/history_repository.rs"]
 mod history_repository;
+#[path = "tests/ingress_runtime.rs"]
+mod ingress_runtime;
 mod managed_vless_create;
 #[path = "tests/mihomo_external_resource.rs"]
 mod mihomo_external_resource;
@@ -358,42 +360,14 @@ fn build_app_with_cluster_store_and_raft(
     )
 }
 
-#[tokio::test]
-async fn health_is_200_and_includes_xray_fields() {
-    let tmp = TempDir::new().unwrap();
-    let app = app(&tmp);
-
-    let res = app
-        .clone()
-        .oneshot(req("GET", "/api/health"))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-
-    let body = body_json(res).await;
-    assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("ok"));
-
-    let xray = body.get("xray").expect("missing xray field");
-    assert!(xray.get("status").is_some());
-    assert!(xray.get("last_ok_at").is_some());
-    assert!(xray.get("last_fail_at").is_some());
-    assert!(xray.get("down_since").is_some());
-    assert!(xray.get("consecutive_failures").is_some());
-    assert!(xray.get("recoveries_observed").is_some());
-    assert!(xray.get("restart_attempts").is_some());
-    assert!(xray.get("restart_backoff_secs").is_some());
-    assert!(xray.get("automatic_restart_enabled").is_some());
-
-    let cloudflared = body.get("cloudflared").expect("missing cloudflared field");
-    assert!(cloudflared.get("status").is_some());
-    assert!(cloudflared.get("last_ok_at").is_some());
-    assert!(cloudflared.get("last_fail_at").is_some());
-    assert!(cloudflared.get("down_since").is_some());
-    assert!(cloudflared.get("consecutive_failures").is_some());
-    assert!(cloudflared.get("recoveries_observed").is_some());
-    assert!(cloudflared.get("restart_attempts").is_some());
-    assert!(cloudflared.get("restart_backoff_secs").is_some());
-    assert!(cloudflared.get("automatic_restart_enabled").is_some());
+fn valid_ingress_runtime(value: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        value.get("runtime").and_then(Value::as_str),
+        Some("xray" | "xp-proxy")
+    ) && matches!(
+        value.get("status").and_then(Value::as_str),
+        Some("disabled" | "up" | "degraded" | "down" | "unknown")
+    )
 }
 
 #[tokio::test]
@@ -2521,6 +2495,11 @@ async fn node_runtime_detail_contains_components_slots_and_events() {
         components
             .iter()
             .any(|item| item["component"] == "cloudflared")
+    );
+    assert!(
+        body.get("ingress_runtime")
+            .and_then(Value::as_object)
+            .is_some_and(valid_ingress_runtime)
     );
     assert_eq!(
         body["recent_slots"].as_array().map(|x| x.len()),

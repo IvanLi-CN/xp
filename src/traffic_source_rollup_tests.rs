@@ -16,6 +16,7 @@ fn runtime() -> LocalNodeRuntimeSnapshot {
             updated_at: xp_test_fixtures::timestamp_at20260520_t000000_z().to_owned(),
         },
         components: Vec::new(),
+        ingress_runtime: None,
         recent_slots: Vec::new(),
         events: Vec::new(),
     }

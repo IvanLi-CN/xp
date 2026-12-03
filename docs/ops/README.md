@@ -271,8 +271,9 @@ identity or protected rollback workflow.
 Host-managed mode assumptions:
 
 - `xp` runs as a local HTTP admin/API server and binds loopback by default (`127.0.0.1:62416`).
-- `xray` runs locally and exposes its gRPC API on loopback by default (`127.0.0.1:10085`).
-- `xp` talks to `xray` via gRPC at `XP_XRAY_API_ADDR`.
+- Exactly one ingress runtime is active. On an `xray` node it exposes its gRPC API on loopback by
+  default (`127.0.0.1:10085`), and `xp` talks to it via gRPC at `XP_XRAY_API_ADDR`. On an
+  `xp-proxy` node Xray is stopped, so that gRPC endpoint is intentionally unavailable.
 - `xp` uses managed VLESS/REALITY and the peer `api_base_url` public origin as the control-plane
   paths for health, Raft, Admin fan-out and SSE. Vision/TCP and XHTTP managed-default endpoints
   both support Direct Mesh; XHTTP uses its Reality fallback for signed HTTP/2 control-plane
@@ -330,10 +331,20 @@ Host-managed mode assumptions:
   inbound and its routing rules. This is removal-only migration cleanup: it has no configuration
   input, client, metric, route, fallback or compatibility behavior, and the removed artifacts are
   not recreated.
-- `xp` periodically probes `xray` and exposes status via `GET /api/health` (`xray.*` fields). On `down -> up`, `xp` requests a full reconcile.
-- `xray` is supervised by the init system (systemd/OpenRC). `xp` does not spawn `xray`, but it can request a restart through the init system (requires a minimal permission policy installed by `xp-ops`).
+- `xp` probes the selected ingress runtime and exposes it through `GET /api/health`
+  (`ingress_runtime`) and the runtime API. On an `xp-proxy` node the unselected Xray component is
+  `disabled`, never `down`, and does not affect the node summary; an `xray` node does not report
+  an `xp-proxy` component at all. On Xray `down -> up`, `xp` requests a full reconcile; `xp-proxy`
+  health is read from its control socket and its lifecycle remains owned by the init system.
+- The selected ingress runtime is supervised by the init system (systemd/OpenRC). `xp` does not
+  spawn either ingress process; on Xray nodes it can request a restart through the init system
+  (requires a minimal permission policy installed by `xp-ops`). No equivalent XP restart authority
+  exists for `xp-proxy`.
 - `xp` also tracks `cloudflared` when `XP_CLOUDFLARED_MONITOR_MODE!=none`. `XP_CLOUDFLARED_RESTART_MODE` separately controls whether `xp` may actively request a Tunnel restart; host-managed OpenRC defaults should monitor cloudflared but leave active restarts disabled.
-- `xp` records runtime status transitions/restart outcomes to `${XP_DATA_DIR}/service_runtime.json` for the Web runtime pages.
+- `xp` records enabled-component and selected-ingress status to
+  `${XP_DATA_DIR}/service_runtime.json` for the Web runtime pages. Disabled components remain
+  visible as `disabled` with cleared failure telemetry and never count as failures; the selected
+  ingress is reported through `ingress_runtime`.
 - When `XP_CLOUDFLARE_DDNS_ENABLED=true`, `xp` also reconciles `XP_ACCESS_HOST` against Cloudflare DNS (`A` / `AAAA`) and stores local DDNS state in `${XP_DATA_DIR}/ddns_state.json`.
 - `xp` can also run a loopback-only VLESS HTTPS canary (`XP_VLESS_CANARY_BIND`, default `127.0.0.1:39043`). xp-managed VLESS/REALITY endpoints send unauthenticated HTTPS fallback traffic to this canary and expose its runtime / certificate state through `GET /api/health` and `GET /api/admin/config`.
 

@@ -14,6 +14,12 @@ use tokio::{
 };
 use tracing::warn;
 
+#[path = "node_runtime_ingress.rs"]
+mod ingress;
+
+pub use ingress::{IngressRuntimeSnapshot, NativeProxyHealthSnapshot};
+use ingress::{NativeProxyProbe, disable_component_status, persisted_ingress_changed};
+
 use crate::{
     cloudflared_supervisor::{
         CloudflaredHealthHandle, CloudflaredHealthSnapshot, CloudflaredStatus,
@@ -21,6 +27,7 @@ use crate::{
     config::Config,
     ddns::{DdnsHealthHandle, DdnsStatus, DdnsStatusSnapshot},
     id::new_ulid_string,
+    ingress_runtime::IngressRuntime,
     xray_supervisor::{XrayHealthHandle, XrayHealthSnapshot, XrayStatus},
 };
 
@@ -154,6 +161,7 @@ pub struct LocalNodeRuntimeSnapshot {
     pub node_id: String,
     pub summary: NodeRuntimeSummary,
     pub components: Vec<ComponentRuntimeStatus>,
+    pub ingress_runtime: Option<IngressRuntimeSnapshot>,
     pub recent_slots: Vec<NodeRuntimeHistorySlot>,
     pub events: Vec<NodeRuntimeEvent>,
 }
@@ -163,6 +171,8 @@ struct PersistedRuntime {
     schema_version: u32,
     node_id: String,
     components: Vec<ComponentRuntimeStatus>,
+    #[serde(default)]
+    ingress_runtime: Option<IngressRuntimeSnapshot>,
     slots: Vec<NodeRuntimeHistorySlot>,
     events: Vec<NodeRuntimeEvent>,
 }
@@ -172,12 +182,19 @@ struct NodeRuntimeState {
     node_id: String,
     summary: NodeRuntimeSummary,
     components: BTreeMap<RuntimeComponent, ComponentRuntimeStatus>,
+    ingress_runtime: IngressRuntime,
+    ingress_status: IngressRuntimeSnapshot,
     slot_statuses: BTreeMap<String, RuntimeSummaryStatus>,
     events: VecDeque<NodeRuntimeEvent>,
 }
 
 impl NodeRuntimeState {
-    fn new(node_id: String, cloudflared_enabled: bool, ddns_enabled: bool) -> Self {
+    fn new(
+        node_id: String,
+        cloudflared_enabled: bool,
+        ddns_enabled: bool,
+        ingress_runtime: IngressRuntime,
+    ) -> Self {
         let now = Utc::now();
         let now_str = rfc3339(now);
         let mut components = BTreeMap::new();
@@ -205,7 +222,11 @@ impl NodeRuntimeState {
             RuntimeComponent::Xray,
             ComponentRuntimeStatus {
                 component: RuntimeComponent::Xray,
-                status: RuntimeStatus::Unknown,
+                status: if ingress_runtime == IngressRuntime::Xray {
+                    RuntimeStatus::Unknown
+                } else {
+                    RuntimeStatus::Disabled
+                },
                 last_ok_at: None,
                 last_fail_at: None,
                 down_since: None,
@@ -270,7 +291,15 @@ impl NodeRuntimeState {
             },
         );
 
-        let summary_status = compute_summary(components.values().map(|item| item.status));
+        let ingress_status = IngressRuntimeSnapshot::new(ingress_runtime);
+        let mut summary_statuses = components
+            .values()
+            .map(|item| item.status)
+            .collect::<Vec<_>>();
+        if ingress_runtime == IngressRuntime::XpProxy {
+            summary_statuses.push(ingress_status.status);
+        }
+        let summary_status = compute_summary(summary_statuses);
 
         Self {
             node_id,
@@ -279,6 +308,8 @@ impl NodeRuntimeState {
                 updated_at: now_str,
             },
             components,
+            ingress_runtime,
+            ingress_status,
             slot_statuses: BTreeMap::new(),
             events: VecDeque::new(),
         }
@@ -288,16 +319,28 @@ impl NodeRuntimeState {
         persisted: PersistedRuntime,
         cloudflared_enabled: bool,
         ddns_enabled: bool,
+        ingress_runtime: IngressRuntime,
         now: DateTime<Utc>,
     ) -> Option<Self> {
         if persisted.schema_version != RUNTIME_SCHEMA_VERSION {
             return None;
         }
 
-        let mut state = Self::new(persisted.node_id, cloudflared_enabled, ddns_enabled);
+        let mut state = Self::new(
+            persisted.node_id,
+            cloudflared_enabled,
+            ddns_enabled,
+            ingress_runtime,
+        );
         for component in persisted.components {
             state.components.insert(component.component, component);
         }
+        if let Some(ingress) = persisted.ingress_runtime
+            && ingress.runtime == ingress_runtime.as_str()
+        {
+            state.ingress_status = ingress;
+        }
+        state.normalize_ingress_status();
         for slot in persisted.slots {
             state.slot_statuses.insert(slot.slot_start, slot.status);
         }
@@ -314,6 +357,7 @@ impl NodeRuntimeState {
             schema_version: RUNTIME_SCHEMA_VERSION,
             node_id: self.node_id.clone(),
             components: self.components.values().cloned().collect(),
+            ingress_runtime: Some(self.ingress_status.clone()),
             slots: self
                 .slot_statuses
                 .iter()
@@ -327,13 +371,46 @@ impl NodeRuntimeState {
     }
 
     fn recompute_summary(&mut self, now: DateTime<Utc>) -> bool {
-        let next = compute_summary(self.components.values().map(|item| item.status));
+        let mut statuses = self
+            .components
+            .values()
+            .map(|item| item.status)
+            .collect::<Vec<_>>();
+        if self.ingress_runtime == IngressRuntime::XpProxy {
+            statuses.push(self.ingress_status.status);
+        }
+        let next = compute_summary(statuses);
         if self.summary.status != next {
             self.summary.status = next;
             self.summary.updated_at = rfc3339(now);
             return true;
         }
         false
+    }
+
+    fn normalize_ingress_status(&mut self) {
+        match self.ingress_runtime {
+            IngressRuntime::Xray => {
+                if let Some(xray) = self.components.get_mut(&RuntimeComponent::Xray)
+                    && xray.status == RuntimeStatus::Disabled
+                {
+                    disable_component_status(xray);
+                    xray.status = RuntimeStatus::Unknown;
+                }
+                if let Some(xray) = self.components.get(&RuntimeComponent::Xray) {
+                    self.ingress_status =
+                        IngressRuntimeSnapshot::from_component(self.ingress_runtime, xray);
+                }
+            }
+            IngressRuntime::XpProxy => {
+                if let Some(xray) = self.components.get_mut(&RuntimeComponent::Xray) {
+                    disable_component_status(xray);
+                }
+                if self.ingress_status.runtime != self.ingress_runtime.as_str() {
+                    self.ingress_status = IngressRuntimeSnapshot::new(self.ingress_runtime);
+                }
+            }
+        }
     }
 
     fn record_slot(&mut self, now: DateTime<Utc>) -> bool {
@@ -406,11 +483,16 @@ impl NodeRuntimeHandle {
     pub fn from_config(config: &Config, node_id: String) -> Self {
         let cloudflared_enabled = config.cloudflared_monitoring_enabled();
         let ddns_enabled = config.cloudflare_ddns_enabled;
+        let ingress_runtime = crate::ingress_runtime::selected().unwrap_or_else(|error| {
+            warn!(%error, "read ingress runtime state; assuming legacy xray for runtime status");
+            IngressRuntime::Xray
+        });
         Self::new(
             config.data_dir.join("service_runtime.json"),
             node_id,
             cloudflared_enabled,
             ddns_enabled,
+            ingress_runtime,
         )
     }
 
@@ -419,12 +501,21 @@ impl NodeRuntimeHandle {
         node_id: String,
         cloudflared_enabled: bool,
         ddns_enabled: bool,
+        ingress_runtime: IngressRuntime,
     ) -> Self {
         let now = Utc::now();
         let (events_tx, _) = broadcast::channel::<NodeRuntimeEvent>(512);
 
-        let state = load_persisted_state(&persistence_path, cloudflared_enabled, ddns_enabled, now)
-            .unwrap_or_else(|| NodeRuntimeState::new(node_id, cloudflared_enabled, ddns_enabled));
+        let state = load_persisted_state(
+            &persistence_path,
+            cloudflared_enabled,
+            ddns_enabled,
+            ingress_runtime,
+            now,
+        )
+        .unwrap_or_else(|| {
+            NodeRuntimeState::new(node_id, cloudflared_enabled, ddns_enabled, ingress_runtime)
+        });
 
         let mut state = state;
         if let Some(ddns) = state.components.get_mut(&RuntimeComponent::Ddns) {
@@ -436,6 +527,7 @@ impl NodeRuntimeHandle {
                 ddns.status
             };
         }
+        state.normalize_ingress_status();
 
         Self {
             inner: Arc::new(RwLock::new(state)),
@@ -451,9 +543,18 @@ impl NodeRuntimeHandle {
             node_id: state.node_id.clone(),
             summary: state.summary.clone(),
             components: state.components.values().cloned().collect(),
+            ingress_runtime: Some(state.ingress_status.clone()),
             recent_slots: state.recent_slots(now),
             events: state.events.iter().take(event_limit).cloned().collect(),
         }
+    }
+
+    pub async fn ingress_runtime(&self) -> IngressRuntime {
+        self.inner.read().await.ingress_runtime
+    }
+
+    pub async fn ingress_snapshot(&self) -> Option<IngressRuntimeSnapshot> {
+        Some(self.inner.read().await.ingress_status.clone())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<NodeRuntimeEvent> {
@@ -466,6 +567,7 @@ impl NodeRuntimeHandle {
         xray: XrayHealthSnapshot,
         cloudflared: CloudflaredHealthSnapshot,
         ddns: DdnsStatusSnapshot,
+        native_proxy: Option<NativeProxyHealthSnapshot>,
     ) {
         let xray_component = map_xray_component(xray);
         let cloudflared_component = map_cloudflared_component(cloudflared);
@@ -477,8 +579,37 @@ impl NodeRuntimeHandle {
         {
             let mut state = self.inner.write().await;
 
-            should_persist |=
-                apply_component_update(&mut state, xray_component, now, &mut events_to_emit);
+            if state.ingress_runtime == IngressRuntime::Xray {
+                should_persist |=
+                    apply_component_update(&mut state, xray_component, now, &mut events_to_emit);
+                if let Some(xray) = state.components.get(&RuntimeComponent::Xray) {
+                    state.ingress_status =
+                        IngressRuntimeSnapshot::from_component(state.ingress_runtime, xray);
+                }
+            } else {
+                if let Some(xray) = state.components.get_mut(&RuntimeComponent::Xray)
+                    && disable_component_status(xray)
+                {
+                    should_persist = true;
+                }
+                if let Some(native) = native_proxy {
+                    let next = IngressRuntimeSnapshot {
+                        runtime: state.ingress_runtime.as_str().to_string(),
+                        status: native.status,
+                        last_ok_at: native.last_ok_at.map(rfc3339),
+                        last_fail_at: native.last_fail_at.map(rfc3339),
+                        down_since: native.down_since.map(rfc3339),
+                        consecutive_failures: native.consecutive_failures,
+                        generation: native.generation,
+                        generation_state: native.generation_state,
+                        last_error: native.last_error,
+                    };
+                    if state.ingress_status != next {
+                        should_persist |= persisted_ingress_changed(&state.ingress_status, &next);
+                        state.ingress_status = next;
+                    }
+                }
+            }
             should_persist |=
                 apply_component_update(&mut state, cloudflared_component, now, &mut events_to_emit);
             should_persist |=
@@ -522,8 +653,15 @@ impl NodeRuntimeHandle {
         node_id: String,
         cloudflared_enabled: bool,
         ddns_enabled: bool,
+        ingress_runtime: IngressRuntime,
     ) -> Self {
-        Self::new(path, node_id, cloudflared_enabled, ddns_enabled)
+        Self::new(
+            path,
+            node_id,
+            cloudflared_enabled,
+            ddns_enabled,
+            ingress_runtime,
+        )
     }
 }
 
@@ -538,6 +676,9 @@ pub fn spawn_node_runtime_monitor(
     let runtime_clone = runtime.clone();
 
     let task = tokio::spawn(async move {
+        let native_socket = crate::ingress_runtime::control_socket_path();
+        let mut native_proxy_probe = NativeProxyProbe::default();
+        let native_fails_before_down = config.xray_health_fails_before_down as u32;
         let interval_secs = std::cmp::max(
             1,
             std::cmp::min(
@@ -554,8 +695,17 @@ pub fn spawn_node_runtime_monitor(
             let xray = xray_health.snapshot().await;
             let cloudflared = cloudflared_health.snapshot().await;
             let ddns = ddns_health.snapshot().await;
+            let native_proxy = if runtime_clone.ingress_runtime().await == IngressRuntime::XpProxy {
+                Some(
+                    native_proxy_probe
+                        .observe(&native_socket, native_fails_before_down, now)
+                        .await,
+                )
+            } else {
+                None
+            };
             runtime_clone
-                .apply_probe_snapshots(now, xray, cloudflared, ddns)
+                .apply_probe_snapshots(now, xray, cloudflared, ddns, native_proxy)
                 .await;
         }
     });
@@ -781,11 +931,18 @@ fn load_persisted_state(
     path: &PathBuf,
     cloudflared_enabled: bool,
     ddns_enabled: bool,
+    ingress_runtime: IngressRuntime,
     now: DateTime<Utc>,
 ) -> Option<NodeRuntimeState> {
     let raw = fs::read(path).ok()?;
     let parsed = serde_json::from_slice::<PersistedRuntime>(&raw).ok()?;
-    NodeRuntimeState::load_from(parsed, cloudflared_enabled, ddns_enabled, now)
+    NodeRuntimeState::load_from(
+        parsed,
+        cloudflared_enabled,
+        ddns_enabled,
+        ingress_runtime,
+        now,
+    )
 }
 
 fn persist_runtime(path: &PathBuf, payload: &PersistedRuntime) -> Result<(), String> {
@@ -801,156 +958,5 @@ fn persist_runtime(path: &PathBuf, payload: &PersistedRuntime) -> Result<(), Str
 }
 
 #[cfg(test)]
-fn test_runtime_component(
-    status: RuntimeStatus,
-    last_ok_at: &'static str,
-) -> ComponentRuntimeStatus {
-    ComponentRuntimeStatus {
-        component: RuntimeComponent::Xray,
-        status,
-        last_ok_at: Some(last_ok_at.to_owned()),
-        last_fail_at: Some(xp_test_fixtures::earlier_timestamp().to_owned()),
-        down_since: Some(xp_test_fixtures::earlier_timestamp().to_owned()),
-        consecutive_failures: 0,
-        recoveries_observed: 0,
-        restart_attempts: 0,
-        last_restart_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
-        last_restart_fail_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
-        last_sync_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
-        current_ipv4: None,
-        current_ipv6: None,
-        fast_mode_until: None,
-        last_error: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use tempfile::tempdir;
-
-    #[test]
-    fn probe_timestamps_do_not_require_runtime_persistence() {
-        let previous =
-            test_runtime_component(RuntimeStatus::Up, xp_test_fixtures::earlier_timestamp());
-        let heartbeat_only =
-            test_runtime_component(RuntimeStatus::Up, xp_test_fixtures::later_timestamp());
-        assert!(!persisted_component_changed(&previous, &heartbeat_only));
-        let changed =
-            test_runtime_component(RuntimeStatus::Down, xp_test_fixtures::later_timestamp());
-        assert!(persisted_component_changed(&previous, &changed));
-    }
-
-    #[test]
-    fn summary_rules_are_stable() {
-        assert_eq!(
-            compute_summary([RuntimeStatus::Up, RuntimeStatus::Up]),
-            RuntimeSummaryStatus::Up
-        );
-        assert_eq!(
-            compute_summary([RuntimeStatus::Down, RuntimeStatus::Down]),
-            RuntimeSummaryStatus::Down
-        );
-        assert_eq!(
-            compute_summary([RuntimeStatus::Up, RuntimeStatus::Down]),
-            RuntimeSummaryStatus::Degraded
-        );
-        assert_eq!(
-            compute_summary([RuntimeStatus::Unknown, RuntimeStatus::Up]),
-            RuntimeSummaryStatus::Unknown
-        );
-        assert_eq!(
-            compute_summary([RuntimeStatus::Degraded, RuntimeStatus::Up]),
-            RuntimeSummaryStatus::Degraded
-        );
-        assert_eq!(
-            compute_summary([RuntimeStatus::Disabled]),
-            RuntimeSummaryStatus::Unknown
-        );
-    }
-
-    #[tokio::test]
-    async fn status_transition_and_restart_events_are_recorded() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("service_runtime.json");
-        let handle = NodeRuntimeHandle::test_new(path, "node-1".to_string(), true, true);
-
-        let mut xray = XrayHealthSnapshot {
-            status: XrayStatus::Up,
-            ..XrayHealthSnapshot::default()
-        };
-        let cloudflared = CloudflaredHealthSnapshot {
-            status: CloudflaredStatus::Up,
-            ..CloudflaredHealthSnapshot::default()
-        };
-
-        handle
-            .apply_probe_snapshots(
-                Utc::now(),
-                xray.clone(),
-                cloudflared.clone(),
-                DdnsStatusSnapshot::unknown(),
-            )
-            .await;
-
-        xray.status = XrayStatus::Down;
-        xray.restart_attempts = 1;
-        xray.last_restart_at = Some(xp_test_fixtures::baseline_timestamp().parse().unwrap());
-        handle
-            .apply_probe_snapshots(
-                Utc::now(),
-                xray.clone(),
-                cloudflared.clone(),
-                DdnsStatusSnapshot::unknown(),
-            )
-            .await;
-
-        let snapshot = handle.snapshot(20).await;
-        assert!(
-            snapshot
-                .events
-                .iter()
-                .any(|event| event.kind == NodeRuntimeEventKind::StatusChanged
-                    && event.component == RuntimeComponent::Xray)
-        );
-        assert!(
-            snapshot
-                .events
-                .iter()
-                .any(|event| event.kind == NodeRuntimeEventKind::RestartRequested
-                    && event.component == RuntimeComponent::Xray)
-        );
-        assert_eq!(snapshot.recent_slots.len(), SLOT_WINDOW);
-    }
-
-    #[tokio::test]
-    async fn persisted_state_is_restored() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("service_runtime.json");
-
-        let handle = NodeRuntimeHandle::test_new(path.clone(), "node-1".to_string(), false, false);
-        handle
-            .apply_probe_snapshots(
-                Utc::now(),
-                XrayHealthSnapshot {
-                    status: XrayStatus::Down,
-                    ..XrayHealthSnapshot::default()
-                },
-                CloudflaredHealthSnapshot {
-                    status: CloudflaredStatus::Disabled,
-                    ..CloudflaredHealthSnapshot::default()
-                },
-                DdnsStatusSnapshot::disabled(),
-            )
-            .await;
-
-        let before = handle.snapshot(10).await;
-        assert!(!before.events.is_empty());
-
-        let restored = NodeRuntimeHandle::test_new(path, "node-1".to_string(), false, false);
-        let after = restored.snapshot(10).await;
-        assert!(!after.events.is_empty());
-        assert_eq!(after.node_id, "node-1");
-    }
-}
+#[path = "node_runtime_tests.rs"]
+mod tests;

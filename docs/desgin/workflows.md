@@ -1,6 +1,6 @@
 # xp · 操作流程与一致性约束（MVP）
 
-本文件描述：管理员在任意节点操作时，`xp` 如何把“期望状态”一致地落到各节点 `xray` 的运行态，并在配额超限时自动封禁。
+本文件描述：管理员在任意节点操作时，`xp` 如何把“期望状态”一致地落到各节点当前 ingress runtime 的运行态，并在配额超限时自动封禁。
 
 ## 1. 全局一致性：什么必须一致？
 
@@ -13,8 +13,10 @@
 以下数据属于“运行态/高频数据”，默认不进 Raft（避免日志膨胀）：
 
 - 每个 Grant 的累计用量（本机持久化即可）
-- 节点健康、探活时间、`xray` 在线状态等
-- 节点服务运行态历史（`xp/xray/cloudflared` 状态槽位与关键事件，保存在本机 `${XP_DATA_DIR}/service_runtime.json`）
+- 节点健康、探活时间、当前 ingress runtime 在线状态等
+- 节点服务运行态历史（`xp`、当前 ingress runtime、启用的 `cloudflared`/`ddns`
+  状态槽位与关键事件，保存在本机 `${XP_DATA_DIR}/service_runtime.json`；
+  ingress 实时健康通过 `ingress_runtime` 字段提供，不产生组件事件）
 
 ## 2. 关键不变量（Invariants）
 
@@ -130,12 +132,16 @@
 
 ## 6.1 节点服务运行态采集与事件
 
-本节点维护三类组件状态：`xp`、`xray`、`cloudflared`。
+本节点维护 `xp`、`cloudflared`、`ddns` 与实际启用的 ingress runtime 状态。xp-proxy
+节点上的 Xray 组件只报告 `disabled`，不得作为错误计入摘要；xray 节点不为未选中的
+xp-proxy 创建组件记录，实际入口由 `ingress_runtime` 表示。
 
 - 采集：
   - `xp`：进程存活即 `up`。
-  - `xray`：沿用现有 gRPC 探活与重启请求统计。
+  - `xray`：仅在 xray runtime 下沿用现有 gRPC 探活与重启请求统计；xp-proxy runtime 下标为 `disabled`。
+  - `xp-proxy`：仅在 xp-proxy runtime 下通过 control socket 读取 generation/state，并计入节点摘要。
   - `cloudflared`：通过 init system (`systemctl is-active`/`rc-service status`) 探活；达到阈值后按配置请求重启。
+  - `ddns`：按现有 Cloudflare DNS 协调状态采集；未启用时保持 `disabled`。
 - 聚合：
   - 按 30 分钟槽位维护 7 天窗口（共 336 槽）；
   - 计算节点摘要状态：`up|degraded|down|unknown`。

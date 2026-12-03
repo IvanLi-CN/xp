@@ -88,9 +88,9 @@ use crate::{
         UserTrafficNodeOption, merge_traffic_reports,
     },
     node_runtime::{
-        ComponentRuntimeStatus, LocalNodeRuntimeSnapshot, NodeRuntimeEvent, NodeRuntimeHandle,
-        NodeRuntimeHistorySlot, NodeRuntimeSummary, RuntimeComponent, RuntimeStatus,
-        RuntimeSummaryStatus,
+        ComponentRuntimeStatus, IngressRuntimeSnapshot, LocalNodeRuntimeSnapshot, NodeRuntimeEvent,
+        NodeRuntimeHandle, NodeRuntimeHistorySlot, NodeRuntimeSummary, RuntimeComponent,
+        RuntimeStatus, RuntimeSummaryStatus,
     },
     protocol::{
         RealityServerNamesSource, VlessRealityVisionTcpEndpointMeta, normalize_accepted_authorities,
@@ -114,7 +114,7 @@ use crate::{
         UpgradeJobStatus, UpgradeStartError, UpgradeSupport, read_reconciled_status, start_upgrade,
         support_status,
     },
-    xray_supervisor::{XrayHealthHandle, XrayStatus},
+    xray_supervisor::{XrayHealthHandle, XrayHealthSnapshot, XrayStatus},
 };
 use mesh::{
     MeshCapabilityProbeResponse, admin_get_mesh_status, admin_internal_mesh_health,
@@ -1732,27 +1732,17 @@ pub(super) async fn authorize_admin_token(
 async fn health(Extension(state): Extension<AppState>) -> Json<serde_json::Value> {
     let snap = state.xray_health.snapshot().await;
     let cloudflared = state.cloudflared_health.snapshot().await;
+    let ingress_runtime = state.node_runtime.ingress_snapshot().await;
+    let xray_disabled = ingress_runtime
+        .as_ref()
+        .is_some_and(|ingress| ingress.runtime == "xp-proxy");
     let vless_https_canary = crate::vless_https_canary::load_status(
         &state.config.data_dir,
         state.config.vless_canary_bind,
     );
     Json(json!({
         "status": "ok",
-        "xray": {
-            "status": snap.status.as_str(),
-            "last_ok_at": snap.last_ok_at.map(|t| t.to_rfc3339()),
-            "last_fail_at": snap.last_fail_at.map(|t| t.to_rfc3339()),
-            "down_since": snap.down_since.map(|t| t.to_rfc3339()),
-            "consecutive_failures": snap.consecutive_failures,
-            "recoveries_observed": snap.recoveries_observed,
-            "restart_attempts": snap.restart_attempts,
-            "last_restart_at": snap.last_restart_at.map(|t| t.to_rfc3339()),
-            "last_restart_fail_at": snap.last_restart_fail_at.map(|t| t.to_rfc3339()),
-            "next_restart_at": snap.next_restart_at.map(|t| t.to_rfc3339()),
-            "restart_backoff_secs": snap.restart_backoff_secs,
-            "restart_backoff_attempts": snap.restart_backoff_attempts,
-            "automatic_restart_enabled": snap.automatic_restart_enabled,
-        },
+        "xray": health_xray_json(&snap, xray_disabled),
         "cloudflared": {
             "status": cloudflared.status.as_str(),
             "last_ok_at": cloudflared.last_ok_at.map(|t| t.to_rfc3339()),
@@ -1768,8 +1758,61 @@ async fn health(Extension(state): Extension<AppState>) -> Json<serde_json::Value
             "restart_backoff_attempts": cloudflared.restart_backoff_attempts,
             "automatic_restart_enabled": cloudflared.automatic_restart_enabled,
         },
+        "ingress_runtime": ingress_runtime,
         "vless_https_canary": vless_https_canary
     }))
+}
+
+fn health_xray_json(snapshot: &XrayHealthSnapshot, disabled: bool) -> serde_json::Value {
+    let last_ok_at = if disabled {
+        None
+    } else {
+        snapshot.last_ok_at.map(|t| t.to_rfc3339())
+    };
+    let last_fail_at = if disabled {
+        None
+    } else {
+        snapshot.last_fail_at.map(|t| t.to_rfc3339())
+    };
+    let down_since = if disabled {
+        None
+    } else {
+        snapshot.down_since.map(|t| t.to_rfc3339())
+    };
+    let last_restart_at = if disabled {
+        None
+    } else {
+        snapshot.last_restart_at.map(|t| t.to_rfc3339())
+    };
+    let last_restart_fail_at = if disabled {
+        None
+    } else {
+        snapshot.last_restart_fail_at.map(|t| t.to_rfc3339())
+    };
+    let next_restart_at = if disabled {
+        None
+    } else {
+        snapshot.next_restart_at.map(|t| t.to_rfc3339())
+    };
+    json!({
+        "status": if disabled {
+            "disabled"
+        } else {
+            snapshot.status.as_str()
+        },
+        "last_ok_at": last_ok_at,
+        "last_fail_at": last_fail_at,
+        "down_since": down_since,
+        "consecutive_failures": if disabled { 0 } else { snapshot.consecutive_failures },
+        "recoveries_observed": if disabled { 0 } else { snapshot.recoveries_observed },
+        "restart_attempts": if disabled { 0 } else { snapshot.restart_attempts },
+        "last_restart_at": last_restart_at,
+        "last_restart_fail_at": last_restart_fail_at,
+        "next_restart_at": next_restart_at,
+        "restart_backoff_secs": if disabled { 0 } else { snapshot.restart_backoff_secs },
+        "restart_backoff_attempts": if disabled { 0 } else { snapshot.restart_backoff_attempts },
+        "automatic_restart_enabled": !disabled && snapshot.automatic_restart_enabled,
+    })
 }
 
 fn raft_metrics(state: &AppState) -> openraft::RaftMetrics<RaftNodeId, RaftNodeMeta> {
@@ -2389,6 +2432,7 @@ struct AdminNodeRuntimeListItem {
     access_host: String,
     summary: NodeRuntimeSummary,
     components: Vec<ComponentRuntimeStatus>,
+    ingress_runtime: Option<IngressRuntimeSnapshot>,
     recent_slots: Vec<NodeRuntimeHistorySlot>,
 }
 
@@ -2404,6 +2448,7 @@ struct AdminNodeRuntimeDetailResponse {
     node: Node,
     summary: NodeRuntimeSummary,
     components: Vec<ComponentRuntimeStatus>,
+    ingress_runtime: Option<IngressRuntimeSnapshot>,
     recent_slots: Vec<NodeRuntimeHistorySlot>,
     events: Vec<NodeRuntimeEvent>,
 }
@@ -2452,6 +2497,7 @@ struct AdminInternalNodeRuntimeLocalResponse {
     node_id: String,
     summary: NodeRuntimeSummary,
     components: Vec<ComponentRuntimeStatus>,
+    ingress_runtime: Option<IngressRuntimeSnapshot>,
     recent_slots: Vec<NodeRuntimeHistorySlot>,
     events: Vec<NodeRuntimeEvent>,
 }
@@ -2462,6 +2508,7 @@ impl From<LocalNodeRuntimeSnapshot> for AdminInternalNodeRuntimeLocalResponse {
             node_id: value.node_id,
             summary: value.summary,
             components: value.components,
+            ingress_runtime: value.ingress_runtime,
             recent_slots: value.recent_slots,
             events: value.events,
         }
@@ -2630,6 +2677,7 @@ fn node_runtime_list_item_from_snapshot(
         access_host: node.access_host.clone(),
         summary: snapshot.summary,
         components: snapshot.components,
+        ingress_runtime: snapshot.ingress_runtime,
         recent_slots: snapshot.recent_slots,
     }
 }
@@ -2645,6 +2693,7 @@ fn node_runtime_list_item_unreachable(node: &Node) -> AdminNodeRuntimeListItem {
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         },
         components: runtime_components_unknown(),
+        ingress_runtime: None,
         recent_slots: runtime_slots_unknown(),
     }
 }
@@ -2657,6 +2706,7 @@ fn node_runtime_detail_from_snapshot(
         node,
         summary: snapshot.summary,
         components: snapshot.components,
+        ingress_runtime: snapshot.ingress_runtime,
         recent_slots: snapshot.recent_slots,
         events: snapshot.events,
     }

@@ -40,7 +40,7 @@
 {
   "status": "ok",
   "xray": {
-    "status": "unknown|up|down",
+    "status": "disabled|unknown|up|down",
     "last_ok_at": "RFC3339|null",
     "last_fail_at": "RFC3339|null",
     "down_since": "RFC3339|null",
@@ -53,6 +53,17 @@
     "restart_backoff_secs": 0,
     "restart_backoff_attempts": 0,
     "automatic_restart_enabled": false
+  },
+  "ingress_runtime": {
+    "runtime": "xray|xp-proxy",
+    "status": "disabled|up|degraded|down|unknown",
+    "last_ok_at": "RFC3339|null",
+    "last_fail_at": "RFC3339|null",
+    "down_since": "RFC3339|null",
+    "consecutive_failures": 0,
+    "generation": 0|null,
+    "generation_state": "string|null",
+    "last_error": "string|null"
   },
   "cloudflared": {
     "status": "disabled|unknown|up|down",
@@ -81,6 +92,10 @@
 ```
 
 `restart_*` 字段描述 `xp` 通过 init system 请求恢复的状态；字段缺失不应用于判断存活，监控应优先看 `status` / `consecutive_failures` / `next_restart_at`。
+
+`ingress_runtime` 是增量字段，描述当前选中的入口实现。xp-proxy 节点上的 `xray`
+组件必须为 `disabled` 且不得计入摘要；xray 节点不报告 `xp-proxy` 组件，只通过
+`ingress_runtime.runtime=xray` 说明当前入口。节点摘要只计入已启用组件。
 
 `vless_https_canary` 是增量字段：用于 VLESS/REALITY HTTPS canary（`GET /generate_204`）的运行态可观测信息。它描述的是 xp 进程内 loopback TLS canary，而不是额外公网监听器。即使证书获取失败，`/api/health` 仍保持服务存活语义。
 
@@ -288,8 +303,8 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
       },
       "components": [
         {
-          "component": "xp|xray|cloudflared",
-          "status": "disabled|up|down|unknown",
+          "component": "xp|xray|cloudflared|ddns",
+          "status": "disabled|up|degraded|down|unknown",
           "last_ok_at": "RFC3339|null",
           "last_fail_at": "RFC3339|null",
           "down_since": "RFC3339|null",
@@ -300,6 +315,17 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
           "last_restart_fail_at": "RFC3339|null"
         }
       ],
+      "ingress_runtime": {
+        "runtime": "xray|xp-proxy",
+        "status": "disabled|up|degraded|down|unknown",
+        "last_ok_at": "RFC3339|null",
+        "last_fail_at": "RFC3339|null",
+        "down_since": "RFC3339|null",
+        "consecutive_failures": 0,
+        "generation": 0|null,
+        "generation_state": "string|null",
+        "last_error": "string|null"
+      },
       "recent_slots": [
         {
           "slot_start": "RFC3339",
@@ -329,6 +355,7 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
   },
   "summary": { "status": "up|degraded|down|unknown", "updated_at": "RFC3339" },
   "components": [],
+  "ingress_runtime": null,
   "recent_slots": [],
   "events": [
     {

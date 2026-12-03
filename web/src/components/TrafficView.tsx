@@ -302,7 +302,8 @@ export function TrafficView({
 				<div>
 					{showTitle ? <h2 className="xp-card-title">Traffic</h2> : null}
 					<p className="text-sm text-muted-foreground">
-						Actual uplink and downlink bytes from Xray membership counters.
+						Actual uplink and downlink bytes from the selected ingress
+						membership counters.
 					</p>
 				</div>
 				<div className="flex flex-wrap items-center gap-2">

@@ -39,6 +39,7 @@ import type { AdminTcpConnectionUsageWindow } from "../api/adminTcpConnections";
 import { useApiCapability } from "../api/useApiCompatibility";
 import { Button } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { IngressRuntimeCard } from "../components/IngressRuntimeCard";
 import { IpUsageView } from "../components/IpUsageView";
 import {
 	ModuleTabsLayout,
@@ -590,6 +591,8 @@ export function NodeDetailsPage() {
 							...prev,
 							summary: message.data.summary,
 							components: message.data.components,
+							ingress_runtime:
+								message.data.ingress_runtime ?? prev.ingress_runtime,
 							recent_slots: message.data.recent_slots,
 							events: message.data.events,
 						};
@@ -624,10 +627,11 @@ export function NodeDetailsPage() {
 		};
 	}, [adminToken, canReadRuntime, nodeId, runtimeQuery.refetch]);
 	useEffect(() => {
-		if (!canReadRuntime || runtimeSseConnected || runtimeQuery.isError) return;
+		if (!canReadRuntime || runtimeQuery.isError) return;
+		const intervalMs = runtimeSseConnected ? 30000 : 10000;
 		const timer = window.setInterval(() => {
 			void runtimeQuery.refetch();
-		}, 10000);
+		}, intervalMs);
 		return () => window.clearInterval(timer);
 	}, [
 		canReadRuntime,
@@ -987,8 +991,9 @@ export function NodeDetailsPage() {
 							<div className="flex items-center justify-between gap-3">
 								<div>
 									<p className="text-sm text-muted-foreground">
-										Live status of xp/xray/cloudflared/ddns with 7-day history
-										and key events.
+										Live status of the selected ingress plus enabled
+										cloudflared/ddns components with 7-day history and key
+										events.
 									</p>
 								</div>
 								<div className="flex items-center gap-2">
@@ -1066,6 +1071,10 @@ export function NodeDetailsPage() {
 										<Alert tone="warning" className={"py-2"}>
 											<span>Realtime stream degraded: {runtimeSseError}</span>
 										</Alert>
+									) : null}
+									{runtime.ingress_runtime &&
+									runtime.ingress_runtime.runtime !== "xray" ? (
+										<IngressRuntimeCard snapshot={runtime.ingress_runtime} />
 									) : null}
 									<div className="grid gap-3 lg:grid-cols-3">
 										{runtime.components.map((component) => (
