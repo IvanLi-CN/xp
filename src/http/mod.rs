@@ -1063,6 +1063,7 @@ pub fn build_router_with_mesh_telemetry(
     spawn_reverse_link_probe_worker(app_state.clone());
     history_repository::spawn_repository_replica_worker(app_state.clone());
     crate::uptime_runtime::spawn_uptime_worker(app_state.clone());
+    crate::sqlite_write_probe::spawn(app_state.config.data_dir.clone());
     node_capability_report::spawn_capability_report_worker(app_state.clone());
 
     let admin = Router::new()
