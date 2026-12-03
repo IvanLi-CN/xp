@@ -664,6 +664,14 @@ impl RepositoryReplicaRuntime {
             .as_ref()
             .map(|receiver| receiver.quarantined_streams())
             .unwrap_or_default();
+        let (sequence_summary_blocks_total, sequence_summary_blocks_dirty) =
+            if self.uses_sqlite_history() {
+                self.storage
+                    .repository_history_sequence_summary_block_counts()
+                    .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?
+            } else {
+                (0, 0)
+            };
         let status = RepositoryRuntimeStatus {
             storage_mode: storage_mode.to_owned(),
             quarantined_streams,
@@ -683,6 +691,9 @@ impl RepositoryReplicaRuntime {
                 self.snapshot.segments.len()
             },
             gap_count: self.snapshot.gaps.len(),
+            sequence_summary_blocks_total,
+            sequence_summary_blocks_dirty,
+            sequence_summary_blocks_complete: self.snapshot.sequence_summary_blocks_complete,
             history_truncated: self.snapshot.history_truncated,
             last_verified_unix_seconds: self.snapshot.last_verified_unix_seconds,
             last_anti_entropy_unix_seconds: self.snapshot.last_anti_entropy_unix_seconds,

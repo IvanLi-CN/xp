@@ -69,6 +69,7 @@ const CHECKPOINT_PAGES: u32 = 64;
 const RETAINED_JOURNAL_BYTES: i64 = 1024 * 1024;
 const VACUUM_PAGES: u32 = 64;
 const SEQUENCE_SUMMARY_SCHEMA: &str = include_str!("sequence_summary_schema.sql");
+const SEQUENCE_SUMMARY_TRIGGERS: &str = include_str!("sequence_summary_triggers.sql");
 
 mod diagnostics;
 #[cfg(test)]
@@ -517,6 +518,10 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
         .execute_batch(SEQUENCE_SUMMARY_SCHEMA)
         .map_err(sqlite_error)?;
     repository::ensure_sequence_summary_digest_version(connection)?;
+    repository::ensure_sequence_summary_rebuild_columns(connection)?;
+    connection
+        .execute_batch(SEQUENCE_SUMMARY_TRIGGERS)
+        .map_err(sqlite_error)?;
     counts::ensure_repository_history_counts(connection)?;
     metrics::ensure_repository_delivery_metrics(connection)
 }

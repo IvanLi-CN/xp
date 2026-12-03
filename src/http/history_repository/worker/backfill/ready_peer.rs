@@ -399,7 +399,7 @@ async fn advance_ready_peer_catch_up_page(
         || {
             concat!(
                 "/api/admin/_internal/history-repository/summary?",
-                "summary_version=3&deep_verification=true"
+                "summary_version=3&deep_verification=true&sequence_blocks=all"
             )
             .to_owned()
         },

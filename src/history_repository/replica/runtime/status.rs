@@ -85,6 +85,12 @@ pub(crate) struct RepositoryRuntimeStatus {
     pub(super) record_count: usize,
     pub(super) segment_count: usize,
     pub(super) gap_count: usize,
+    #[serde(default)]
+    pub(super) sequence_summary_blocks_total: usize,
+    #[serde(default)]
+    pub(super) sequence_summary_blocks_dirty: usize,
+    #[serde(default)]
+    pub(super) sequence_summary_blocks_complete: bool,
     pub(super) history_truncated: bool,
     pub(super) last_verified_unix_seconds: Option<u64>,
     pub(super) last_anti_entropy_unix_seconds: Option<u64>,

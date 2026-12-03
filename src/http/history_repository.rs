@@ -370,7 +370,7 @@ pub(super) async fn admin_internal_history_repository_summary(
                 "repository summary is busy; retry shortly",
             )
         })?;
-    let summary = state
+    let mut summary = state
         .repository_replica
         .lock()
         .await
@@ -382,6 +382,10 @@ pub(super) async fn admin_internal_history_repository_summary(
             query.source_summary_revision.as_deref(),
         )
         .map_err(repository_error)?;
+    summary::apply_legacy_block_limit(
+        &mut summary,
+        query.sequence_blocks.as_deref() == Some("all"),
+    );
     // Encode while the permit is held; Axum's Json response defers serialization until body poll.
     let payload = serde_json::to_vec(&summary)
         .map_err(|error| ApiError::internal(format!("serialize repository summary: {error}")))?;
