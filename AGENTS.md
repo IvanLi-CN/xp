@@ -151,6 +151,13 @@
   five-second replication worker drains up to 16 pages inside a local two-second slice, while
   query and catch-up paths advance one page, and the control snapshot follows the same flush.
 
+  Repository receiver stream states are stored per `(source, stream)` in
+  `repository_receiver_streams` and merged into the control snapshot on read; commits rewrite only
+  changed streams. A pre-split binary fails to deserialize a split replica snapshot that still has
+  stream state instead of starting empty. `xp-ops` restores binaries only and never backs up
+  `${XP_DATA_DIR}`; before an upgrade that can split the database, take a consistent
+  `history.sqlite3` copy with its `-wal`/`-shm`, and restore that copy before downgrading.
+
   Linux/glibc XP startup caps allocator arenas at two before creating Tokio workers unless
   the operator supplies MALLOC_ARENA_MAX. musl and other allocators retain their native behavior.
 

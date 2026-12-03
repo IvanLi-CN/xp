@@ -194,6 +194,12 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
 - tombstone 的过期、receiver 状态、记录、检查点及相关 ACK 必须在同一持久事务中提交。
   批次失败或重启前发生存储错误时，过期删除不得提前落盘。
   过期只删除对应 source、epoch、stream 和 sequence 的标记；同键较新标记继续保护受影响记录。
+- 仓库控制快照中的 `receiver.streams` 按 `(source_node_id, stream)` 拆分到
+  `repository_receiver_streams` 表；变更事务只更新状态变化的流并删除已移除的流，读取时按原顺序
+  合并回快照。首次打开旧库时，拆分迁移与快照重写在同一事务内完成。拆分后的
+  `history.sqlite3` 一旦含有流状态，旧版本二进制会因缺少 `receiver.streams` 反序列化失败而
+  不是以空状态启动。`xp-ops` 只恢复二进制且不备份 `${XP_DATA_DIR}`；升级前必须自行制作包含
+  `-wal`/`-shm` 的一致 `history.sqlite3` 副本，降级时先恢复该副本。
 - repository summary 分页只投影 SQLite segment 的 `id` 与 tombstone phase metadata，用于生成
   segment IDs 和 continuation cursor；summary 不得读取或反序列化 payload。需要 wire 内容的
   repair/backfill 路径仍按既有完整 payload 查询执行，summary 的外部 JSON、分页顺序和 cursor
