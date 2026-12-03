@@ -801,6 +801,30 @@ fn persist_runtime(path: &PathBuf, payload: &PersistedRuntime) -> Result<(), Str
 }
 
 #[cfg(test)]
+fn test_runtime_component(
+    status: RuntimeStatus,
+    last_ok_at: &'static str,
+) -> ComponentRuntimeStatus {
+    ComponentRuntimeStatus {
+        component: RuntimeComponent::Xray,
+        status,
+        last_ok_at: Some(last_ok_at.to_owned()),
+        last_fail_at: Some(xp_test_fixtures::earlier_timestamp().to_owned()),
+        down_since: Some(xp_test_fixtures::earlier_timestamp().to_owned()),
+        consecutive_failures: 0,
+        recoveries_observed: 0,
+        restart_attempts: 0,
+        last_restart_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
+        last_restart_fail_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
+        last_sync_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
+        current_ipv4: None,
+        current_ipv6: None,
+        fast_mode_until: None,
+        last_error: None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -808,27 +832,13 @@ mod tests {
 
     #[test]
     fn probe_timestamps_do_not_require_runtime_persistence() {
-        let component = |status, last_ok_at: &str| ComponentRuntimeStatus {
-            component: RuntimeComponent::Xray,
-            status,
-            last_ok_at: Some(last_ok_at.to_owned()),
-            last_fail_at: None,
-            down_since: None,
-            consecutive_failures: 0,
-            recoveries_observed: 0,
-            restart_attempts: 0,
-            last_restart_at: None,
-            last_restart_fail_at: None,
-            last_sync_at: None,
-            current_ipv4: None,
-            current_ipv6: None,
-            fast_mode_until: None,
-            last_error: None,
-        };
-        let previous = component(RuntimeStatus::Up, "2026-01-01T00:00:00Z");
-        let heartbeat_only = component(RuntimeStatus::Up, "2026-01-01T00:00:05Z");
+        let previous =
+            test_runtime_component(RuntimeStatus::Up, xp_test_fixtures::earlier_timestamp());
+        let heartbeat_only =
+            test_runtime_component(RuntimeStatus::Up, xp_test_fixtures::later_timestamp());
         assert!(!persisted_component_changed(&previous, &heartbeat_only));
-        let changed = component(RuntimeStatus::Down, "2026-01-01T00:00:05Z");
+        let changed =
+            test_runtime_component(RuntimeStatus::Down, xp_test_fixtures::later_timestamp());
         assert!(persisted_component_changed(&previous, &changed));
     }
 
