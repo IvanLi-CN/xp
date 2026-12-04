@@ -138,21 +138,19 @@ impl RepositoryReplicaRuntime {
             }
             return Ok(());
         }
-        if self
+        let late = self
             .snapshot
             .partition_summary_cursor
             .as_ref()
             .is_some_and(|cursor| {
                 partition_summary_cursor_order(&incoming) <= partition_summary_cursor_order(cursor)
-            })
-        {
-            self.reset_partition_summary_cache();
-            return Ok(());
-        }
+            });
         let mut summaries = self.partition_summary_map();
         super::sync::accumulate_record_partitions(&mut summaries, [record])?;
         self.snapshot.partition_summaries = summaries.into_values().collect();
-        self.snapshot.partition_summary_cursor = Some(incoming);
+        if !late {
+            self.snapshot.partition_summary_cursor = Some(incoming);
+        }
         Ok(())
     }
 
