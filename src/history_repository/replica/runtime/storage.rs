@@ -100,6 +100,7 @@ impl RepositoryReplicaRuntime {
             self.snapshot.partition_summaries.clear();
             self.snapshot.partition_summary_cursor = None;
             self.snapshot.partition_summaries_complete = false;
+            self.snapshot.partition_summary_restart_needed = false;
             self.snapshot.deep_verified_peer_ids.clear();
             self.snapshot.sequence_summary_blocks_complete = false;
         }
@@ -130,7 +131,10 @@ impl RepositoryReplicaRuntime {
                         <= partition_summary_cursor_order(cursor)
                 })
             {
-                self.reset_partition_summary_cache();
+                // Do not discard the scan cursor for a record that arrives behind it.
+                // Finish this bounded rebuild, then run one full follow-up so the late row
+                // cannot be missed and continuous writes cannot starve the rebuild.
+                self.snapshot.partition_summary_restart_needed = true;
             }
             return Ok(());
         }
@@ -169,6 +173,13 @@ impl RepositoryReplicaRuntime {
             )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         let Some(last_row) = rows.last() else {
+            if self.snapshot.partition_summary_restart_needed {
+                self.snapshot.partition_summary_restart_needed = false;
+                self.reset_partition_summary_cache();
+                self.persist_control_state_lazy()?;
+                tracing::info!("history partition summary rebuild restarted for late records");
+                return Ok(false);
+            }
             self.snapshot.partition_summaries_complete = true;
             self.persist_control_state_lazy()?;
             tracing::info!(

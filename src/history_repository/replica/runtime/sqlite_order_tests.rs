@@ -287,6 +287,47 @@ fn sqlite_partition_summary_cache_survives_restart_and_invalidates_on_late_recor
 }
 
 #[test]
+fn incomplete_partition_rebuild_keeps_cursor_for_late_record() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut runtime = load(temporary.path());
+    runtime.snapshot.external_history = true;
+    runtime.snapshot.legacy_segment_cursor_index_complete = true;
+    runtime.snapshot.partition_summaries_complete = false;
+    let cursor = RepositoryHistoryCompactionCursor {
+        observed_start_unix_seconds: 100,
+        source_node_id: "node-a".to_owned(),
+        source_epoch: 7,
+        stream: "runtime".to_owned(),
+        sequence: 100,
+    };
+    runtime.snapshot.partition_summary_cursor = Some(cursor.clone());
+    let late = StoredRecord {
+        observed_at_unix_seconds: 9,
+        received_at_unix_seconds: 9,
+        source_node_id: "node-a".to_owned(),
+        source_epoch: 7,
+        stream: "runtime".to_owned(),
+        sequence: 99,
+        subject_node_id: "subject-a".to_owned(),
+        observer_node_id: "node-a".to_owned(),
+        schema_id: "runtime.v1".to_owned(),
+        schema_version: 1,
+        record_key: b"late".to_vec(),
+        payload: b"late-payload".to_vec(),
+        tombstone: false,
+    };
+    runtime
+        .update_partition_summary_for_record(&late)
+        .expect("record late partition row");
+    assert!(!runtime.snapshot.partition_summaries_complete);
+    assert_eq!(
+        runtime.snapshot.partition_summary_cursor.as_ref(),
+        Some(&cursor)
+    );
+    assert!(runtime.snapshot.partition_summary_restart_needed);
+}
+
+#[test]
 fn sqlite_retention_commits_summary_invalidation_with_rewrite() {
     let temporary = tempfile::tempdir().expect("SQLite temporary directory");
     let storage = HistoryStorage::open(temporary.path());
