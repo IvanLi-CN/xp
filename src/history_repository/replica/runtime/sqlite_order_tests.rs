@@ -211,7 +211,7 @@ fn sqlite_summary_keeps_tombstones_first_across_keyset_pages() {
 }
 
 #[test]
-fn sqlite_partition_summary_cache_survives_restart_and_invalidates_on_late_record() {
+fn sqlite_partition_summary_cache_survives_restart_and_merges_late_record() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let mut runtime = load(temporary.path());
     runtime.snapshot.external_history = true;
@@ -278,12 +278,18 @@ fn sqlite_partition_summary_cache_survives_restart_and_invalidates_on_late_recor
     };
     restored
         .update_partition_summary_for_record(&late)
-        .expect("invalidate stale cache");
-    assert!(!restored.partition_summaries_ready());
-    let pending = restored
+        .expect("merge late record into cache");
+    assert!(restored.partition_summaries_ready());
+    let updated = restored
         .replication_summary_after(None, true)
-        .expect("summary while rebuilding");
-    assert!(!pending.partitions_included);
+        .expect("summary after late record");
+    assert!(updated.partitions_included);
+    assert!(
+        updated
+            .partitions
+            .iter()
+            .any(|partition| partition.record_count > 2)
+    );
 }
 
 #[test]
