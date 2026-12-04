@@ -8,6 +8,10 @@ use super::{RepositoryReplicaRuntime, RepositoryRuntimeError};
 /// of JSON because its hash is serialized as 32 numbers.
 pub(crate) const MAX_SEQUENCE_SUMMARY_BLOCKS: usize = 4096;
 const CANONICAL_PAYLOAD_DIGEST_REVISION: u8 = 1;
+#[cfg(not(test))]
+const SEQUENCE_SUMMARY_TAIL_QUIET_SECONDS: u64 = 60;
+#[cfg(test)]
+const SEQUENCE_SUMMARY_TAIL_QUIET_SECONDS: u64 = 0;
 
 #[cfg(test)]
 mod tests;
@@ -136,11 +140,22 @@ impl RepositoryReplicaRuntime {
         }
         let dirty = self
             .storage
-            .repository_history_dirty_sequence_summary_blocks(block_limit.min(16))
+            .repository_history_rebuildable_sequence_summary_blocks(
+                block_limit.min(16),
+                SEQUENCE_SUMMARY_TAIL_QUIET_SECONDS,
+            )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         if dirty.is_empty() {
-            self.snapshot.sequence_summary_blocks_complete = true;
-            self.persist_control_state()?;
+            let remaining = self
+                .storage
+                .repository_history_dirty_sequence_summary_blocks(1)
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+            self.snapshot.sequence_summary_blocks_complete = remaining.is_empty();
+            if self.snapshot.sequence_summary_blocks_complete {
+                self.persist_control_state()?;
+            } else {
+                self.persist_control_state_lazy()?;
+            }
             return Ok(true);
         }
         for (source_node_id, source_epoch, stream, block_index) in dirty {

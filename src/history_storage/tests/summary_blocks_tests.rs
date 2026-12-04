@@ -521,3 +521,67 @@ fn dirty_flags_remain_readable_by_predecessor_binaries() {
         .unwrap();
     assert_eq!((dirty, append_only), (1, 0));
 }
+
+#[test]
+fn active_sequence_summary_tail_waits_for_quiet_window() {
+    let temporary = tempfile::tempdir().unwrap();
+    let storage = HistoryStorage::open(temporary.path());
+    storage
+        .upsert_repository_history_records(&[RepositoryHistoryRecordRow {
+            source_node_id: "source".to_owned(),
+            source_epoch: 1,
+            stream: "runtime".to_owned(),
+            sequence: 1,
+            subject_node_id: "subject".to_owned(),
+            observer_node_id: "observer".to_owned(),
+            schema_id: "schema".to_owned(),
+            schema_version: 1,
+            record_key: b"key".to_vec(),
+            tombstone: false,
+            observed_start_unix_seconds: 10,
+            observed_end_unix_seconds: 10,
+            received_at_unix_seconds: 10,
+            aggregate_complete: Some(true),
+            aggregate_start_unix_seconds: Some(10),
+            aggregate_end_unix_seconds: Some(10),
+            payload: b"payload".to_vec(),
+        }])
+        .unwrap();
+    storage
+        .rebuild_repository_history_sequence_summary_block("source", 1, "runtime", 0)
+        .unwrap();
+    storage
+        .upsert_repository_history_records(&[RepositoryHistoryRecordRow {
+            source_node_id: "source".to_owned(),
+            source_epoch: 1,
+            stream: "runtime".to_owned(),
+            sequence: 2,
+            subject_node_id: "subject".to_owned(),
+            observer_node_id: "observer".to_owned(),
+            schema_id: "schema".to_owned(),
+            schema_version: 1,
+            record_key: b"key2".to_vec(),
+            tombstone: false,
+            observed_start_unix_seconds: 11,
+            observed_end_unix_seconds: 11,
+            received_at_unix_seconds: 11,
+            aggregate_complete: Some(true),
+            aggregate_start_unix_seconds: Some(11),
+            aggregate_end_unix_seconds: Some(11),
+            payload: b"payload2".to_vec(),
+        }])
+        .unwrap();
+    assert!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 3600)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+}

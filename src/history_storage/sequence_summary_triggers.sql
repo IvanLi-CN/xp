@@ -27,7 +27,8 @@ BEGIN
           THEN 1
           ELSE 0
       END,
-      dirty_at = CASE WHEN dirty = 0 THEN unixepoch() ELSE dirty_at END;
+      dirty_at = CASE WHEN dirty = 0 THEN unixepoch() ELSE dirty_at END
+    WHERE dirty = 0 OR append_only = 0 OR NEW.sequence <= last_sequence;
 END;
 CREATE TRIGGER repository_history_sequence_summary_update
 AFTER UPDATE OF source_node_id, source_epoch, stream, sequence, is_tombstone, subject_node_id,
