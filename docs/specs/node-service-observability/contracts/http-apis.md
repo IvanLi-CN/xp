@@ -88,7 +88,7 @@ Response:
       ],
       "ingress_runtime": {
         "runtime": "xray|xp-proxy",
-        "status": "disabled|up|degraded|down|unknown",
+        "status": "up|degraded|down|unknown",
         "last_ok_at": "RFC3339|null",
         "last_fail_at": "RFC3339|null",
         "down_since": "RFC3339|null",
@@ -111,6 +111,9 @@ Response:
 }
 ```
 
+`items[].ingress_runtime` is an object for reachable same-version peers; it is `null` for an
+unreachable node or a peer that has not yet been upgraded.
+
 ## `GET /api/admin/nodes/{node_id}/runtime`
 
 Response:
@@ -120,7 +123,17 @@ Response:
   "node_id": "01J...",
   "summary": "up|degraded|down|unknown",
   "components": [],
-  "ingress_runtime": null,
+  "ingress_runtime": {
+    "runtime": "xray|xp-proxy",
+    "status": "up|degraded|down|unknown",
+    "last_ok_at": "RFC3339|null",
+    "last_fail_at": "RFC3339|null",
+    "down_since": "RFC3339|null",
+    "consecutive_failures": 0,
+    "generation": 0|null,
+    "generation_state": "string|null",
+    "last_error": "string|null"
+  },
   "recent_slots": [],
   "events": []
 }

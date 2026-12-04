@@ -208,6 +208,144 @@ async fn native_runtime_disables_xray_and_reports_ingress_health() {
     assert_eq!(snapshot.summary.status, RuntimeSummaryStatus::Up);
 }
 
+#[tokio::test]
+async fn native_ingress_down_degrades_the_summary() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("service_runtime.json");
+    let handle = NodeRuntimeHandle::test_new(
+        path,
+        "node-1".to_string(),
+        false,
+        false,
+        IngressRuntime::XpProxy,
+    );
+
+    handle
+        .apply_probe_snapshots(
+            Utc::now(),
+            XrayHealthSnapshot {
+                status: XrayStatus::Down,
+                ..XrayHealthSnapshot::default()
+            },
+            CloudflaredHealthSnapshot {
+                status: CloudflaredStatus::Disabled,
+                ..CloudflaredHealthSnapshot::default()
+            },
+            DdnsStatusSnapshot::disabled(),
+            Some(NativeProxyHealthSnapshot {
+                status: RuntimeStatus::Down,
+                consecutive_failures: 4,
+                ..NativeProxyHealthSnapshot::default()
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        handle.snapshot(0).await.summary.status,
+        RuntimeSummaryStatus::Degraded
+    );
+}
+
+#[tokio::test]
+async fn restoring_an_xray_failure_as_xp_proxy_disables_xray() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("service_runtime.json");
+    let handle = NodeRuntimeHandle::test_new(
+        path.clone(),
+        "node-1".to_string(),
+        false,
+        false,
+        IngressRuntime::Xray,
+    );
+    handle
+        .apply_probe_snapshots(
+            Utc::now(),
+            XrayHealthSnapshot {
+                status: XrayStatus::Down,
+                last_fail_at: Some(Utc::now()),
+                down_since: Some(Utc::now()),
+                consecutive_failures: 5,
+                restart_attempts: 2,
+                ..XrayHealthSnapshot::default()
+            },
+            CloudflaredHealthSnapshot {
+                status: CloudflaredStatus::Disabled,
+                ..CloudflaredHealthSnapshot::default()
+            },
+            DdnsStatusSnapshot::disabled(),
+            None,
+        )
+        .await;
+    drop(handle);
+
+    let restored = NodeRuntimeHandle::test_new(
+        path,
+        "node-1".to_string(),
+        false,
+        false,
+        IngressRuntime::XpProxy,
+    );
+    let snapshot = restored.snapshot(0).await;
+    let xray = snapshot
+        .components
+        .iter()
+        .find(|component| component.component == RuntimeComponent::Xray)
+        .expect("xray component");
+    assert_eq!(xray.status, RuntimeStatus::Disabled);
+    assert_eq!(xray.consecutive_failures, 0);
+    assert!(xray.last_fail_at.is_none());
+    assert!(xray.down_since.is_none());
+    assert_ne!(snapshot.summary.status, RuntimeSummaryStatus::Down);
+}
+
+#[tokio::test]
+async fn restoring_xp_proxy_as_xray_returns_xray_to_unknown() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("service_runtime.json");
+    let handle = NodeRuntimeHandle::test_new(
+        path.clone(),
+        "node-1".to_string(),
+        false,
+        false,
+        IngressRuntime::XpProxy,
+    );
+    handle
+        .apply_probe_snapshots(
+            Utc::now(),
+            XrayHealthSnapshot {
+                status: XrayStatus::Down,
+                ..XrayHealthSnapshot::default()
+            },
+            CloudflaredHealthSnapshot {
+                status: CloudflaredStatus::Disabled,
+                ..CloudflaredHealthSnapshot::default()
+            },
+            DdnsStatusSnapshot::disabled(),
+            Some(NativeProxyHealthSnapshot {
+                status: RuntimeStatus::Up,
+                ..NativeProxyHealthSnapshot::default()
+            }),
+        )
+        .await;
+    drop(handle);
+
+    let restored = NodeRuntimeHandle::test_new(
+        path,
+        "node-1".to_string(),
+        false,
+        false,
+        IngressRuntime::Xray,
+    );
+    let snapshot = restored.snapshot(0).await;
+    let xray = snapshot
+        .components
+        .iter()
+        .find(|component| component.component == RuntimeComponent::Xray)
+        .expect("xray component");
+    assert_eq!(xray.status, RuntimeStatus::Unknown);
+    assert_eq!(snapshot.ingress_runtime.expect("ingress").runtime, "xray");
+}
+
 #[test]
 fn disabling_a_component_clears_failure_telemetry() {
     let mut xray = map_xray_component(XrayHealthSnapshot {

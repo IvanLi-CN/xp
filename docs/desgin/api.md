@@ -317,7 +317,7 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
       ],
       "ingress_runtime": {
         "runtime": "xray|xp-proxy",
-        "status": "disabled|up|degraded|down|unknown",
+        "status": "up|degraded|down|unknown",
         "last_ok_at": "RFC3339|null",
         "last_fail_at": "RFC3339|null",
         "down_since": "RFC3339|null",
@@ -338,6 +338,7 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 ```
 
 > `partial=true` 表示跨节点聚合时有不可达节点，`unreachable_nodes` 给出对应 `node_id` 列表。
+> `ingress_runtime` 在不可达节点或尚未升级的 peer 上为 `null`；同版本可达节点返回对象。
 
 ### 2.7 查询单节点运行态详情（管理员）
 
@@ -355,7 +356,17 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
   },
   "summary": { "status": "up|degraded|down|unknown", "updated_at": "RFC3339" },
   "components": [],
-  "ingress_runtime": null,
+  "ingress_runtime": {
+    "runtime": "xray|xp-proxy",
+    "status": "up|degraded|down|unknown",
+    "last_ok_at": "RFC3339|null",
+    "last_fail_at": "RFC3339|null",
+    "down_since": "RFC3339|null",
+    "consecutive_failures": 0,
+    "generation": 0|null,
+    "generation_state": "string|null",
+    "last_error": "string|null"
+  },
   "recent_slots": [],
   "events": [
     {

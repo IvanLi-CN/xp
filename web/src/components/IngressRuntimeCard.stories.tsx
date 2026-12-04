@@ -28,7 +28,7 @@ const failed: IngressRuntimeSnapshot = {
 const meta: Meta<typeof IngressRuntimeCard> = {
 	title: "Components/IngressRuntimeCard",
 	component: IngressRuntimeCard,
-	tags: ["autodocs"],
+	tags: ["autodocs", "coverage-ui"],
 	parameters: { layout: "padded" },
 };
 

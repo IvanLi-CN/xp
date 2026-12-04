@@ -1,6 +1,28 @@
 use super::*;
-use crate::http::health_xray_json;
+use crate::http::{health_xray_json, ingress_disables_xray};
+use crate::node_runtime::{IngressRuntimeSnapshot, RuntimeStatus};
 use pretty_assertions::assert_eq;
+
+fn ingress(runtime: &str) -> IngressRuntimeSnapshot {
+    IngressRuntimeSnapshot {
+        runtime: runtime.to_string(),
+        status: RuntimeStatus::Unknown,
+        last_ok_at: None,
+        last_fail_at: None,
+        down_since: None,
+        consecutive_failures: 0,
+        generation: None,
+        generation_state: None,
+        last_error: None,
+    }
+}
+
+#[test]
+fn only_xp_proxy_disables_the_xray_health_projection() {
+    assert!(ingress_disables_xray(Some(&ingress("xp-proxy"))));
+    assert!(!ingress_disables_xray(Some(&ingress("xray"))));
+    assert!(!ingress_disables_xray(None));
+}
 
 #[tokio::test]
 async fn health_is_200_and_includes_xray_fields() {

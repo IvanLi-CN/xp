@@ -1733,9 +1733,7 @@ async fn health(Extension(state): Extension<AppState>) -> Json<serde_json::Value
     let snap = state.xray_health.snapshot().await;
     let cloudflared = state.cloudflared_health.snapshot().await;
     let ingress_runtime = state.node_runtime.ingress_snapshot().await;
-    let xray_disabled = ingress_runtime
-        .as_ref()
-        .is_some_and(|ingress| ingress.runtime == "xp-proxy");
+    let xray_disabled = ingress_disables_xray(ingress_runtime.as_ref());
     let vless_https_canary = crate::vless_https_canary::load_status(
         &state.config.data_dir,
         state.config.vless_canary_bind,
@@ -1761,6 +1759,12 @@ async fn health(Extension(state): Extension<AppState>) -> Json<serde_json::Value
         "ingress_runtime": ingress_runtime,
         "vless_https_canary": vless_https_canary
     }))
+}
+
+fn ingress_disables_xray(ingress: Option<&IngressRuntimeSnapshot>) -> bool {
+    ingress.is_some_and(|state| {
+        state.runtime == crate::ingress_runtime::IngressRuntime::XpProxy.as_str()
+    })
 }
 
 fn health_xray_json(snapshot: &XrayHealthSnapshot, disabled: bool) -> serde_json::Value {
