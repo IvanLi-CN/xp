@@ -71,7 +71,6 @@ const CONTROL_PERSIST_INTERVAL: Duration = Duration::from_secs(300);
 /// window collapses to zero there; production still coalesces maintenance and observability.
 #[cfg(test)]
 const CONTROL_PERSIST_INTERVAL: Duration = Duration::ZERO;
-
 impl RepositoryReplicaRuntime {
     /// Persist non-critical control state on the bounded coalescing interval. Callers that
     /// change durability-critical state must keep using [`Self::persist_control_state`].
@@ -82,7 +81,6 @@ impl RepositoryReplicaRuntime {
         }
         Ok(())
     }
-
     /// Flush maintenance/observability progress after its coalescing window.
     pub(crate) fn flush_control_state_if_due(&mut self) -> Result<(), RepositoryRuntimeError> {
         if self.control_dirty
@@ -92,7 +90,6 @@ impl RepositoryReplicaRuntime {
         }
         Ok(())
     }
-
     fn control_persist_interval(&self) -> Duration {
         #[cfg(test)]
         if let Some(interval) = self.control_persist_interval_override {
@@ -354,6 +351,8 @@ pub(crate) struct RepositoryReplicaSnapshot {
     #[serde(default)]
     partition_summaries_complete: bool,
     #[serde(default)]
+    partition_summary_restart_needed: bool,
+    #[serde(default)]
     sequence_summary_blocks_complete: bool,
     #[serde(default)]
     sequence_summary_version: u8,
@@ -406,6 +405,7 @@ impl Default for RepositoryReplicaSnapshot {
             partition_summaries: Vec::new(),
             partition_summary_cursor: None,
             partition_summaries_complete: false,
+            partition_summary_restart_needed: false,
             sequence_summary_blocks_complete: false,
             sequence_summary_version: 0,
             sequence_summary_digest_revision: 0,
