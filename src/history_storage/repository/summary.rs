@@ -251,7 +251,7 @@ impl HistoryStorage {
     pub(crate) fn repository_history_rebuildable_sequence_summary_blocks(
         &self,
         limit: usize,
-        quiet_seconds: u64,
+        min_age_seconds: u64,
     ) -> Result<Vec<(String, u64, String, u64)>> {
         let mut backend = self.lock_backend();
         let Some(connection) = sqlite_connection(&mut backend)? else {
@@ -272,7 +272,7 @@ impl HistoryStorage {
             .query_map(
                 [
                     i64::try_from(limit).unwrap_or(i64::MAX),
-                    i64::try_from(quiet_seconds).unwrap_or(i64::MAX),
+                    i64::try_from(min_age_seconds).unwrap_or(i64::MAX),
                 ],
                 |row| {
                     Ok((

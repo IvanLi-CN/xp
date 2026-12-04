@@ -66,3 +66,31 @@ fn deep_verification_falls_back_to_partitions_when_v3_is_throttled() {
             .expect("partition fallback must avoid a repair storm")
     );
 }
+
+#[test]
+fn deep_verification_ignores_empty_v3_remote_partitions() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let key = signing_key();
+    let identity = identity(&key);
+    let segment = segment(&key, 0, vec![record(b"retained", false)], None);
+    let mut runtime = load(temporary.path());
+    runtime
+        .receive_wire(
+            "cluster-a",
+            &identity,
+            &segment.wire_bytes().expect("wire"),
+            11,
+        )
+        .expect("segment");
+    runtime.snapshot.sequence_summary_blocks_complete = false;
+    let mut remote = runtime.replication_summary().expect("summary");
+    remote.summary_version = 3;
+    remote.sequence_blocks.clear();
+    remote.partitions.clear();
+    remote.partitions_included = true;
+    assert!(
+        !runtime
+            .requires_repair(&remote, true)
+            .expect("empty remote partitions must not cause a repair storm")
+    );
+}

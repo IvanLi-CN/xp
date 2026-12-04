@@ -374,24 +374,27 @@ fn production_tail_min_age_defers_active_tail_rebuild() {
         .storage
         .upsert_repository_history_records(&[row(0).sqlite_row().unwrap()])
         .unwrap();
+    runtime.scheduling.sequence_summary_tail_min_age_override = Some(0);
     assert!(
         runtime
-            .advance_sequence_summary_block_rebuild_slice_with_min_age(1, 0)
+            .advance_sequence_summary_block_rebuild_slice(1)
             .unwrap()
     );
     runtime
         .storage
         .upsert_repository_history_records(&[row(1).sqlite_row().unwrap()])
         .unwrap();
+    runtime.scheduling.sequence_summary_tail_min_age_override = Some(60);
     assert!(
         runtime
-            .advance_sequence_summary_block_rebuild_slice_with_min_age(1, 60)
+            .advance_sequence_summary_block_rebuild_slice(1)
             .unwrap()
     );
     assert!(!runtime.snapshot.sequence_summary_blocks_complete);
+    runtime.scheduling.sequence_summary_tail_min_age_override = Some(0);
     assert!(
         runtime
-            .advance_sequence_summary_block_rebuild_slice_with_min_age(1, 0)
+            .advance_sequence_summary_block_rebuild_slice(1)
             .unwrap()
     );
     assert!(runtime.snapshot.sequence_summary_blocks_complete);

@@ -421,7 +421,9 @@ impl RepositoryReplicaRuntime {
             true
         } else if remote.summary_version == 3 && self.sequence_summary_blocks_ready() {
             self.sequence_summary_blocks()?.0 == remote.sequence_blocks
-        } else if self.partition_summaries_ready() {
+        } else if self.partition_summaries_ready()
+            && (remote.summary_version != 3 || !remote.partitions.is_empty())
+        {
             self.retained_partition_summaries()? == remote.partitions
         } else {
             true
@@ -431,7 +433,6 @@ impl RepositoryReplicaRuntime {
         let segments_converged = self.missing_segment_ids(remote, false)?.is_empty();
         Ok(!(segments_converged && gaps_converged && truncation_converged && partitions_converged))
     }
-
     pub(crate) fn retained_partitions_converged(
         &self,
         remote: &RepositoryReplicaSummary,
@@ -447,7 +448,6 @@ impl RepositoryReplicaRuntime {
             },
         )
     }
-
     pub(crate) fn requires_retained_repair(
         &self,
         remote: &RepositoryReplicaSummary,

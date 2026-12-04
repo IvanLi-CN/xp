@@ -85,9 +85,16 @@ impl RepositoryReplicaRuntime {
         &mut self,
         block_limit: usize,
     ) -> Result<bool, RepositoryRuntimeError> {
+        #[cfg(test)]
+        let tail_min_age_seconds = self
+            .scheduling
+            .sequence_summary_tail_min_age_override
+            .unwrap_or(SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS);
+        #[cfg(not(test))]
+        let tail_min_age_seconds = SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS;
         self.advance_sequence_summary_block_rebuild_slice_with_min_age(
             block_limit,
-            SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS,
+            tail_min_age_seconds,
         )
     }
 
