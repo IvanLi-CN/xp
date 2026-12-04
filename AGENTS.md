@@ -535,9 +535,11 @@
 - If an environment is only partially supported or blocked by current implementation limits, the limitation must be stated concretely in specs and ops docs together with the required operator intervention.
 - When deployment or upgrade behavior changes, update `AGENTS.md`, `docs/ops/**`, and the owning spec together so the supported-environment matrix stays aligned.
 
-Raft WAL persistence borrows entries under its existing lock and transfers the serialized buffer
-to the blocking writer. It must preserve the JSON format and atomic replacement while avoiding
-deep copies of the retained log and serialized bytes on small-memory nodes.
+Raft log persistence uses an append-only JSONL `raft/wal/log.json` plus a compacted
+`raft/wal/log.base.<generation>.json` generation fence. Append, truncate and purge write and fsync
+only their records; compaction rewrites the base only at a bounded threshold. The non-JSON append
+header makes pre-v2 binaries fail closed, so a downgrade requires restoring the pre-upgrade
+`raft/wal` backup.
 
 序列汇总维护每次持有 replica 锁最多处理一个 4096 序号块，并在块间释放锁、让出调度。
 

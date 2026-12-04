@@ -296,9 +296,10 @@ Host-managed mode assumptions:
   reports configured, partial and unreachable states with per-member capacity and sync quality.
   `PUT /api/admin/history-repositories` replaces the validated membership through Raft. There is
   no static Mesh proxy environment, listener or compatibility path.
-- Raft WAL persistence borrows retained entries while holding the existing log lock and transfers
-  its JSON buffer to the blocking writer. systemd, OpenRC and Docker/Compose keep the same WAL
-  format, atomic replacement and error propagation without cloning the full retained log or buffer.
+- Raft log persistence uses an append-only JSONL `raft/wal/log.json` with a compacted
+  `raft/wal/log.base.<generation>.json` generation fence. Append, truncate and purge write and fsync only their
+  records; compaction rewrites the base only at a bounded threshold. The non-JSON append header
+  makes pre-v2 binaries fail closed; before a downgrade, restore the pre-upgrade `raft/wal` backup.
 - Service Monitoring uses the same History Repository delivery path. Each XP node keeps a
   WAL-backed `${XP_DATA_DIR}/uptime.sqlite3` capture journal; configured repository nodes retain
   the signed observations and rollups in `${XP_DATA_DIR}/history.sqlite3`. Preserve both files on
@@ -1639,6 +1640,11 @@ Before crossing a release that splits receiver stream state into `repository_rec
 take a consistent `history.sqlite3` copy including `-wal`/`-shm` (SQLite backup or a stopped-node
 copy). An automatic rollback restores the old binary only, which fails closed on a split database;
 restore that copy before downgrading.
+
+Before crossing a release that switches the Raft log to append-only JSONL, stop `xp` and copy
+`${XP_DATA_DIR}/raft/wal` (including `log.json`, `log.base.<generation>.json`, vote and committed state). A
+pre-v2 binary fails closed on the new non-JSON append header, and `xp-ops` rollback restores
+binaries only; restore the `raft/wal` copy before downgrading.
 
 UI notes:
 
