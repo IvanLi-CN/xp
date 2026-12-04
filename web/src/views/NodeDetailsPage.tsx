@@ -1072,11 +1072,11 @@ export function NodeDetailsPage() {
 											<span>Realtime stream degraded: {runtimeSseError}</span>
 										</Alert>
 									) : null}
-									{runtime.ingress_runtime &&
-									runtime.ingress_runtime.runtime !== "xray" ? (
-										<IngressRuntimeCard snapshot={runtime.ingress_runtime} />
-									) : null}
 									<div className="grid gap-3 lg:grid-cols-3">
+										{runtime.ingress_runtime &&
+										runtime.ingress_runtime.runtime !== "xray" ? (
+											<IngressRuntimeCard snapshot={runtime.ingress_runtime} />
+										) : null}
 										{runtime.components.map((component) => (
 											<div
 												key={component.component}
