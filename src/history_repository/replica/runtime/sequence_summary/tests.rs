@@ -343,3 +343,56 @@ fn sequence_summary_publishes_more_than_the_legacy_block_limit() {
     assert!(summary.partitions_included);
     assert_eq!(summary.sequence_blocks.len(), 1100);
 }
+
+#[test]
+fn production_tail_min_age_defers_active_tail_rebuild() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut runtime = load(temporary.path());
+    runtime.snapshot.external_history = true;
+    runtime.snapshot.legacy_segment_cursor_index_complete = true;
+    for _ in 0..2 {
+        runtime
+            .advance_sequence_summary_block_rebuild_page()
+            .unwrap();
+    }
+    let row = |sequence: u64| StoredRecord {
+        observed_at_unix_seconds: sequence,
+        received_at_unix_seconds: sequence + 1,
+        source_node_id: "source".to_owned(),
+        source_epoch: 1,
+        stream: "runtime".to_owned(),
+        sequence,
+        subject_node_id: "subject".to_owned(),
+        observer_node_id: "observer".to_owned(),
+        schema_id: "runtime.v1".to_owned(),
+        schema_version: 1,
+        record_key: sequence.to_be_bytes().to_vec(),
+        payload: b"retained".to_vec(),
+        tombstone: false,
+    };
+    runtime
+        .storage
+        .upsert_repository_history_records(&[row(0).sqlite_row().unwrap()])
+        .unwrap();
+    assert!(
+        runtime
+            .advance_sequence_summary_block_rebuild_slice_with_min_age(1, 0)
+            .unwrap()
+    );
+    runtime
+        .storage
+        .upsert_repository_history_records(&[row(1).sqlite_row().unwrap()])
+        .unwrap();
+    assert!(
+        runtime
+            .advance_sequence_summary_block_rebuild_slice_with_min_age(1, 60)
+            .unwrap()
+    );
+    assert!(!runtime.snapshot.sequence_summary_blocks_complete);
+    assert!(
+        runtime
+            .advance_sequence_summary_block_rebuild_slice_with_min_age(1, 0)
+            .unwrap()
+    );
+    assert!(runtime.snapshot.sequence_summary_blocks_complete);
+}

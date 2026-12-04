@@ -85,6 +85,17 @@ impl RepositoryReplicaRuntime {
         &mut self,
         block_limit: usize,
     ) -> Result<bool, RepositoryRuntimeError> {
+        self.advance_sequence_summary_block_rebuild_slice_with_min_age(
+            block_limit,
+            SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS,
+        )
+    }
+
+    fn advance_sequence_summary_block_rebuild_slice_with_min_age(
+        &mut self,
+        block_limit: usize,
+        tail_min_age_seconds: u64,
+    ) -> Result<bool, RepositoryRuntimeError> {
         // The background worker releases the replica mutex between slices. Keep the
         // ordinary page API for explicit bounded maintenance and resource workloads.
         if block_limit == 0 {
@@ -144,7 +155,7 @@ impl RepositoryReplicaRuntime {
             .storage
             .repository_history_rebuildable_sequence_summary_blocks(
                 block_limit.min(16),
-                SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS,
+                tail_min_age_seconds,
             )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         if dirty.is_empty() {
