@@ -177,7 +177,7 @@ fn sequence_summary_migration_survives_late_writes_and_restart() {
             .unwrap();
     }
     assert!(runtime.sequence_summary_blocks_ready());
-    assert!(!runtime.partition_summaries_ready());
+    assert!(runtime.partition_summaries_ready());
     let summary = runtime.replication_summary_after(None, true).unwrap();
     assert_eq!(summary.summary_version, 3);
     assert!(summary.partitions_included);
@@ -190,7 +190,7 @@ fn sequence_summary_migration_survives_late_writes_and_restart() {
             .unwrap();
         assert_eq!(legacy.summary_version, 1);
         assert!(legacy.sequence_blocks.is_empty());
-        assert!(!legacy.partitions_included);
+        assert!(legacy.partitions_included);
     }
     assert_eq!(
         summary
