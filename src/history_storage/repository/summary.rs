@@ -263,7 +263,6 @@ impl HistoryStorage {
                    FROM repository_history_sequence_summary_blocks
                   WHERE (dirty != 0 OR digest_version != 3 OR length(digest) != 33)
                     AND (dirty = 0 OR digest_version != 3 OR length(digest) != 33
-                         OR dirty_at <= unixepoch() - ?2)
                          OR append_only = 0 OR dirty_at <= unixepoch() - ?2)
                   ORDER BY dirty_at, source_node_id, source_epoch, stream, block_index
                   LIMIT ?1",
