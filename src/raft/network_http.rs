@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, Uri};
 use openraft::{
     RaftNetwork, RaftNetworkFactory,
     error::{RPCError, RaftError, RemoteError},
-    network::RPCOption,
+    network::{Backoff, RPCOption},
     raft::{
         AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
         InstallSnapshotResponse, VoteRequest, VoteResponse,
@@ -321,6 +321,10 @@ impl RaftNetworkFactory<TypeConfig> for HttpNetworkFactory {
 }
 
 impl RaftNetwork<TypeConfig> for HttpNetwork {
+    fn backoff(&self) -> Backoff {
+        unreachable_backoff()
+    }
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -347,6 +351,15 @@ impl RaftNetwork<TypeConfig> for HttpNetwork {
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, NodeMeta, RaftError<NodeId>>> {
         self.post_raft_result("/raft/vote", &rpc, option).await
     }
+}
+
+/// An unreachable voter must not be retried at the default 500 ms cadence forever. Start at two
+/// seconds and cap at one minute so a dead peer costs an idle healthy node almost no work.
+fn unreachable_backoff() -> Backoff {
+    Backoff::new(std::iter::successors(
+        Some(std::time::Duration::from_secs(2)),
+        |delay| Some((*delay * 2).min(std::time::Duration::from_secs(60))),
+    ))
 }
 
 #[cfg(test)]
@@ -454,6 +467,18 @@ mod tests {
                 .to_string()
                 .contains("missing from the local node registry")
         );
+    }
+
+    #[test]
+    fn unreachable_backoff_starts_slow_and_caps_at_one_minute() {
+        let mut backoff = unreachable_backoff();
+        assert_eq!(backoff.next(), Some(std::time::Duration::from_secs(2)));
+        assert_eq!(backoff.next(), Some(std::time::Duration::from_secs(4)));
+        assert_eq!(backoff.next(), Some(std::time::Duration::from_secs(8)));
+        assert_eq!(backoff.next(), Some(std::time::Duration::from_secs(16)));
+        assert_eq!(backoff.next(), Some(std::time::Duration::from_secs(32)));
+        assert_eq!(backoff.next(), Some(std::time::Duration::from_secs(60)));
+        assert_eq!(backoff.next(), Some(std::time::Duration::from_secs(60)));
     }
 }
 
