@@ -17,6 +17,15 @@ pub enum IngressRuntime {
     XpProxy,
 }
 
+impl IngressRuntime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xray => "xray",
+            Self::XpProxy => "xp-proxy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimeState {
     Active,

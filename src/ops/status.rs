@@ -16,6 +16,7 @@ pub async fn cmd_status(paths: Paths, args: StatusArgs) -> Result<(), ExitError>
 
     let xp = bin_status(&paths, Path::new("/usr/local/bin/xp"), &["--version"]);
     let xray = bin_status(&paths, Path::new("/usr/local/bin/xray"), &["version"]);
+    let xp_proxy = bin_presence(&paths, Path::new("/usr/local/bin/xp-proxy"));
     let cloudflared = bin_status(&paths, cloudflared_abs, &["--version"]);
 
     let xp_work_dir = dir_status(&paths, Path::new("/var/lib/xp"));
@@ -27,6 +28,7 @@ pub async fn cmd_status(paths: Paths, args: StatusArgs) -> Result<(), ExitError>
             xp,
             cloudflared,
             xray,
+            xp_proxy,
             xp_work_dir,
             xp_data_dir,
         };
@@ -56,6 +58,15 @@ pub async fn cmd_status(paths: Paths, args: StatusArgs) -> Result<(), ExitError>
         cloudflared.path.as_deref().unwrap_or("-")
     );
     println!(
+        "xp-proxy: {} ({})",
+        if xp_proxy.present {
+            "present"
+        } else {
+            "missing"
+        },
+        xp_proxy.path.as_deref().unwrap_or("-")
+    );
+    println!(
         "xp_work_dir: {}",
         xp_work_dir.path.as_deref().unwrap_or("-")
     );
@@ -73,6 +84,7 @@ struct StatusJson {
     xp: BinInfo,
     cloudflared: BinInfo,
     xray: BinInfo,
+    xp_proxy: BinInfo,
     xp_work_dir: DirInfo,
     xp_data_dir: DirInfo,
 }
@@ -117,6 +129,16 @@ fn bin_status(paths: &Paths, abs: &Path, version_args: &[&str]) -> BinInfo {
         present,
         version,
         path,
+    }
+}
+
+fn bin_presence(paths: &Paths, abs: &Path) -> BinInfo {
+    let mapped = paths.map_abs(abs);
+    let present = mapped.exists() && is_executable(&mapped);
+    BinInfo {
+        present,
+        version: None,
+        path: present.then(|| abs.display().to_string()),
     }
 }
 

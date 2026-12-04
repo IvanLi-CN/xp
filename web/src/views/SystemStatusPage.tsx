@@ -38,6 +38,7 @@ import {
 	directValidationLabel,
 	peerConnectivityLabels,
 } from "./systemStatusLabels";
+import { localRuntimeComponents } from "./systemStatusRuntimeComponents";
 
 export type SystemStatusSurfaceProps = {
 	status: AdminMeshStatus;
@@ -696,7 +697,7 @@ export function SystemStatusSurface({
 			<section className="grid gap-6 border-t border-border/70 pt-6 lg:grid-cols-[1.2fr_0.8fr]">
 				<div>
 					<h2 className="text-lg font-semibold">Runtime components</h2>
-					<div className="mt-3 grid grid-cols-2 border-t border-border/70 sm:grid-cols-5">
+					<div className="mt-3 grid grid-cols-2 border-t border-border/70 sm:grid-cols-3 xl:grid-cols-6">
 						{[...components, { component: "canary", status: canaryStatus }].map(
 							(item) => (
 								<div
@@ -827,13 +828,10 @@ export function SystemStatusPage() {
 		alertsQuery,
 		historyRepositoriesCapability.available ? repositoriesState : null,
 	]);
-	const localComponents =
-		runtimeQuery.data?.items
-			.find((item) => item.node_id === meshData?.local.node_id)
-			?.components.map((item) => ({
-				component: item.component,
-				status: item.status,
-			})) ?? [];
+	const localRuntimeItem = runtimeQuery.data?.items.find(
+		(item) => item.node_id === meshData?.local.node_id,
+	);
+	const localComponents = localRuntimeComponents(localRuntimeItem);
 
 	if (adminToken.length === 0)
 		return (

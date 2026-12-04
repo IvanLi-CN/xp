@@ -226,6 +226,116 @@ describe("<NodeInventoryList />", () => {
 		}
 	});
 
+	it("renders the selected xp-proxy runtime instead of disabled xray", async () => {
+		const originalInnerWidth = window.innerWidth;
+		Object.defineProperty(window, "innerWidth", {
+			configurable: true,
+			writable: true,
+			value: LIST_LAYOUT_BREAKPOINT_PX,
+		});
+
+		try {
+			const { container } = render(
+				<UiPrefsProvider>
+					<NodeInventoryList
+						items={[
+							{
+								...baseNodes[0],
+								components: [
+									{
+										component: "xray",
+										status: "down",
+										consecutive_failures: 1,
+										recoveries_observed: 0,
+										restart_attempts: 0,
+									},
+									{
+										component: "cloudflared",
+										status: "down",
+										consecutive_failures: 1,
+										recoveries_observed: 0,
+										restart_attempts: 0,
+									},
+								],
+								ingress_runtime: {
+									runtime: "xp-proxy",
+									status: "up",
+									consecutive_failures: 0,
+								},
+							},
+						]}
+						partial={false}
+						unreachableNodes={[]}
+					/>
+				</UiPrefsProvider>,
+			);
+
+			expect(
+				container.querySelector("[title='xp-proxy:up']"),
+			).toBeInTheDocument();
+			expect(container.querySelector("[title='xray:down']")).toBeNull();
+			expect(
+				container.querySelector("[title='cloudflared:down']"),
+			).toBeInTheDocument();
+		} finally {
+			Object.defineProperty(window, "innerWidth", {
+				configurable: true,
+				writable: true,
+				value: originalInnerWidth,
+			});
+		}
+	});
+
+	it("keeps xray failures visible when xray is the selected runtime", async () => {
+		const originalInnerWidth = window.innerWidth;
+		Object.defineProperty(window, "innerWidth", {
+			configurable: true,
+			writable: true,
+			value: LIST_LAYOUT_BREAKPOINT_PX,
+		});
+
+		try {
+			const { container } = render(
+				<UiPrefsProvider>
+					<NodeInventoryList
+						items={[
+							{
+								...baseNodes[0],
+								components: [
+									{
+										component: "xray",
+										status: "down",
+										consecutive_failures: 1,
+										recoveries_observed: 0,
+										restart_attempts: 0,
+									},
+								],
+								ingress_runtime: {
+									runtime: "xray",
+									status: "up",
+									consecutive_failures: 0,
+								},
+							},
+						]}
+						partial={false}
+						unreachableNodes={[]}
+					/>
+				</UiPrefsProvider>,
+			);
+
+			expect(
+				container.querySelector("[title='xray:down']"),
+			).toBeInTheDocument();
+			expect(container.querySelector("[title='xp-proxy:up']")).toBeNull();
+		} finally {
+			Object.defineProperty(window, "innerWidth", {
+				configurable: true,
+				writable: true,
+				value: originalInnerWidth,
+			});
+		}
+	});
+
 	it("renders mobile cards below the table breakpoint with both actions", async () => {
 		const originalInnerWidth = window.innerWidth;
 		Object.defineProperty(window, "innerWidth", {

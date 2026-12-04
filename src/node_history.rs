@@ -2289,6 +2289,7 @@ mod tests {
                 component(RuntimeComponent::Xp, RuntimeStatus::Up),
                 component(RuntimeComponent::Xray, RuntimeStatus::Down),
             ],
+            ingress_runtime: None,
             recent_slots: Vec::new(),
             events,
         }

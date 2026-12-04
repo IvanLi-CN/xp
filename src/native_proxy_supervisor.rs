@@ -479,6 +479,34 @@ async fn send_request(
     decode_frame(&frame).map_err(anyhow::Error::msg)
 }
 
+/// Probes the native proxy control socket for its current generation state.
+///
+/// Rejects a response whose request id or protocol version does not match this build.
+pub async fn probe_status(socket: &std::path::Path) -> anyhow::Result<ControlResponse> {
+    let request_id = Uuid::new_v4().to_string();
+    let response = tokio::time::timeout(STATS_REQUEST_TIMEOUT, async {
+        let mut stream = UnixStream::connect(socket).await?;
+        send_request(
+            &mut stream,
+            ControlRequest {
+                protocol_version: CONTROL_PROTOCOL_VERSION,
+                request_id: request_id.clone(),
+                generation: 0,
+                operation: ControlOperation::Status,
+            },
+        )
+        .await
+    })
+    .await??;
+    if response.request_id != request_id {
+        anyhow::bail!("native proxy status response request_id mismatch");
+    }
+    if response.protocol_version != CONTROL_PROTOCOL_VERSION {
+        anyhow::bail!("native proxy status returned unsupported protocol version");
+    }
+    Ok(response)
+}
+
 /// Reads per-membership traffic counters from the native proxy.
 ///
 /// Returns `Err` with a [`crate::traffic_source::TrafficSampling`] describing why the

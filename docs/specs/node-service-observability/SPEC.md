@@ -18,6 +18,12 @@ None
   目标链接必须携带当前合法 tab；其他资源导航不得携带该参数。
 - REQ-NODE-TAB-ORDER: Node details 的 tab 顺序必须固定为 Service runtime、Resources、
   Node metadata、Traffic、IP usage、TCP connections、Node settings，桌面和移动端一致。
+- REQ-INGRESS-ENABLEMENT: 运行态必须按节点实际启用的组件判定异常。节点选择的
+  ingress runtime 之外的另一实现不得报告 `down` 或计入节点摘要；xp-proxy 节点上的
+  Xray 组件必须以 `disabled` 出现，xray 节点不为未选中的 xp-proxy 创建组件记录。
+  当前 ingress runtime 的状态必须独立上报，包含最近的探测时间和错误。
+- REQ-INGRESS-COMPAT: `ingress_runtime` 是 additive 字段；旧 Web 只读取既有
+  `components` 时必须继续得到合法响应，不得因新增 ingress 字段或 xp-proxy 状态解析失败。
 
 ## 背景 / 问题陈述
 
@@ -31,7 +37,7 @@ None
 ### Goals
 
 - 在节点列表展示每个节点的服务状态摘要与 7 天状态指示器（30 分钟粒度）。
-- 在节点详情展示 `xp/xray/cloudflared` 组件状态、最近关键事件，并支持 SSE 实时更新。
+- 在节点详情展示实际启用的 ingress runtime、`xp/cloudflared/ddns` 组件状态、最近关键事件，并支持 SSE 实时更新。
 - 在后端新增节点运行态聚合 API（含跨节点拉取、`partial/unreachable_nodes` 语义）。
 - 为 cloudflared 增加监控与可选自动重启能力，并接入事件记录。
 - 将运行态历史与事件持久化到本地 `${XP_DATA_DIR}/service_runtime.json`（不进 Raft）。
