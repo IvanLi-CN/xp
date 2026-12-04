@@ -523,7 +523,7 @@ fn dirty_flags_remain_readable_by_predecessor_binaries() {
 }
 
 #[test]
-fn active_sequence_summary_tail_waits_for_quiet_window() {
+fn active_sequence_summary_tail_uses_min_age_throttle() {
     let temporary = tempfile::tempdir().unwrap();
     let storage = HistoryStorage::open(temporary.path());
     storage
@@ -571,11 +571,45 @@ fn active_sequence_summary_tail_waits_for_quiet_window() {
             payload: b"payload2".to_vec(),
         }])
         .unwrap();
+    let mut third = RepositoryHistoryRecordRow {
+        source_node_id: "source".to_owned(),
+        source_epoch: 1,
+        stream: "runtime".to_owned(),
+        sequence: 3,
+        subject_node_id: "subject".to_owned(),
+        observer_node_id: "observer".to_owned(),
+        schema_id: "schema".to_owned(),
+        schema_version: 1,
+        record_key: b"key3".to_vec(),
+        tombstone: false,
+        observed_start_unix_seconds: 12,
+        observed_end_unix_seconds: 12,
+        received_at_unix_seconds: 12,
+        aggregate_complete: Some(true),
+        aggregate_start_unix_seconds: Some(12),
+        aggregate_end_unix_seconds: Some(12),
+        payload: b"payload3".to_vec(),
+    };
+    storage
+        .upsert_repository_history_records(&[third.clone()])
+        .unwrap();
     assert!(
         storage
             .repository_history_rebuildable_sequence_summary_blocks(32, 3600)
             .unwrap()
-            .is_empty()
+            .is_empty(),
+        "a second append must not reset the tail throttle"
+    );
+    third.sequence = 0;
+    third.record_key = b"late".to_vec();
+    storage.upsert_repository_history_records(&[third]).unwrap();
+    assert_eq!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 3600)
+            .unwrap()
+            .len(),
+        1,
+        "a late sequence must rebuild immediately"
     );
     assert_eq!(
         storage

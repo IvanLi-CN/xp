@@ -8,10 +8,12 @@ use super::{RepositoryReplicaRuntime, RepositoryRuntimeError};
 /// of JSON because its hash is serialized as 32 numbers.
 pub(crate) const MAX_SEQUENCE_SUMMARY_BLOCKS: usize = 4096;
 const CANONICAL_PAYLOAD_DIGEST_REVISION: u8 = 1;
+/// A dirty active tail is rebuilt at most once per this many seconds. This is a
+/// throttle, not a last-write quiet window: the insert trigger does not rewrite dirty_at.
 #[cfg(not(test))]
-const SEQUENCE_SUMMARY_TAIL_QUIET_SECONDS: u64 = 60;
+const SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS: u64 = 60;
 #[cfg(test)]
-const SEQUENCE_SUMMARY_TAIL_QUIET_SECONDS: u64 = 0;
+const SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS: u64 = 0;
 
 #[cfg(test)]
 mod tests;
@@ -142,7 +144,7 @@ impl RepositoryReplicaRuntime {
             .storage
             .repository_history_rebuildable_sequence_summary_blocks(
                 block_limit.min(16),
-                SEQUENCE_SUMMARY_TAIL_QUIET_SECONDS,
+                SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS,
             )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         if dirty.is_empty() {
