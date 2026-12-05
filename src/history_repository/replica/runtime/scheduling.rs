@@ -8,6 +8,8 @@ pub(crate) type RetentionProgressToken = (Option<RetentionCursorKey>, bool, u64,
 #[derive(Default)]
 pub(super) struct RepositorySchedulingState {
     pub(super) historical_ingest_at: Option<Instant>,
+    #[cfg(test)]
+    pub(super) sequence_summary_tail_min_age_override: Option<u64>,
     initial_sources_attempted: BTreeSet<String>,
 }
 

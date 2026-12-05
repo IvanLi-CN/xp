@@ -521,3 +521,165 @@ fn dirty_flags_remain_readable_by_predecessor_binaries() {
         .unwrap();
     assert_eq!((dirty, append_only), (1, 0));
 }
+
+#[test]
+fn active_sequence_summary_tail_uses_min_age_throttle() {
+    let temporary = tempfile::tempdir().unwrap();
+    let storage = HistoryStorage::open(temporary.path());
+    storage
+        .upsert_repository_history_records(&[RepositoryHistoryRecordRow {
+            source_node_id: "source".to_owned(),
+            source_epoch: 1,
+            stream: "runtime".to_owned(),
+            sequence: 1,
+            subject_node_id: "subject".to_owned(),
+            observer_node_id: "observer".to_owned(),
+            schema_id: "schema".to_owned(),
+            schema_version: 1,
+            record_key: b"key".to_vec(),
+            tombstone: false,
+            observed_start_unix_seconds: 10,
+            observed_end_unix_seconds: 10,
+            received_at_unix_seconds: 10,
+            aggregate_complete: Some(true),
+            aggregate_start_unix_seconds: Some(10),
+            aggregate_end_unix_seconds: Some(10),
+            payload: b"payload".to_vec(),
+        }])
+        .unwrap();
+    storage
+        .rebuild_repository_history_sequence_summary_block("source", 1, "runtime", 0)
+        .unwrap();
+    storage
+        .upsert_repository_history_records(&[RepositoryHistoryRecordRow {
+            source_node_id: "source".to_owned(),
+            source_epoch: 1,
+            stream: "runtime".to_owned(),
+            sequence: 2,
+            subject_node_id: "subject".to_owned(),
+            observer_node_id: "observer".to_owned(),
+            schema_id: "schema".to_owned(),
+            schema_version: 1,
+            record_key: b"key2".to_vec(),
+            tombstone: false,
+            observed_start_unix_seconds: 11,
+            observed_end_unix_seconds: 11,
+            received_at_unix_seconds: 11,
+            aggregate_complete: Some(true),
+            aggregate_start_unix_seconds: Some(11),
+            aggregate_end_unix_seconds: Some(11),
+            payload: b"payload2".to_vec(),
+        }])
+        .unwrap();
+    let connection = rusqlite::Connection::open(temporary.path().join("history.sqlite3"))
+        .expect("history database");
+    connection
+        .execute(
+            "UPDATE repository_history_sequence_summary_blocks
+                SET dirty_at = unixepoch() - 120",
+            [],
+        )
+        .expect("age the tail anchor");
+    drop(connection);
+    let mut third = RepositoryHistoryRecordRow {
+        source_node_id: "source".to_owned(),
+        source_epoch: 1,
+        stream: "runtime".to_owned(),
+        sequence: 3,
+        subject_node_id: "subject".to_owned(),
+        observer_node_id: "observer".to_owned(),
+        schema_id: "schema".to_owned(),
+        schema_version: 1,
+        record_key: b"key3".to_vec(),
+        tombstone: false,
+        observed_start_unix_seconds: 12,
+        observed_end_unix_seconds: 12,
+        received_at_unix_seconds: 12,
+        aggregate_complete: Some(true),
+        aggregate_start_unix_seconds: Some(12),
+        aggregate_end_unix_seconds: Some(12),
+        payload: b"payload3".to_vec(),
+    };
+    storage
+        .upsert_repository_history_records(&[third.clone()])
+        .unwrap();
+    assert_eq!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 60)
+            .unwrap()
+            .len(),
+        1,
+        "a second append must not reset the tail throttle"
+    );
+    assert!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 600)
+            .unwrap()
+            .is_empty()
+    );
+    third.sequence = 0;
+    third.record_key = b"late".to_vec();
+    storage.upsert_repository_history_records(&[third]).unwrap();
+    assert_eq!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 3600)
+            .unwrap()
+            .len(),
+        1,
+        "a late sequence must rebuild immediately"
+    );
+    assert_eq!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 0)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn invalid_sequence_summary_digest_is_immediately_rebuildable() {
+    let temporary = tempfile::tempdir().unwrap();
+    let storage = HistoryStorage::open(temporary.path());
+    storage
+        .upsert_repository_history_records(&[RepositoryHistoryRecordRow {
+            source_node_id: "source".to_owned(),
+            source_epoch: 1,
+            stream: "runtime".to_owned(),
+            sequence: 1,
+            subject_node_id: "subject".to_owned(),
+            observer_node_id: "observer".to_owned(),
+            schema_id: "schema".to_owned(),
+            schema_version: 1,
+            record_key: b"key".to_vec(),
+            tombstone: false,
+            observed_start_unix_seconds: 10,
+            observed_end_unix_seconds: 10,
+            received_at_unix_seconds: 10,
+            aggregate_complete: Some(true),
+            aggregate_start_unix_seconds: Some(10),
+            aggregate_end_unix_seconds: Some(10),
+            payload: b"payload".to_vec(),
+        }])
+        .unwrap();
+    storage
+        .rebuild_repository_history_sequence_summary_block("source", 1, "runtime", 0)
+        .unwrap();
+    let connection = rusqlite::Connection::open(temporary.path().join("history.sqlite3"))
+        .expect("history database");
+    connection
+        .execute(
+            "UPDATE repository_history_sequence_summary_blocks
+                SET digest = zeroblob(32), digest_version = 2, dirty = 0",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    assert_eq!(
+        storage
+            .repository_history_rebuildable_sequence_summary_blocks(32, 3600)
+            .unwrap()
+            .len(),
+        1
+    );
+}

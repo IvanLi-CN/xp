@@ -248,6 +248,46 @@ impl HistoryStorage {
             .map_err(sqlite_error)
     }
 
+    pub(crate) fn repository_history_rebuildable_sequence_summary_blocks(
+        &self,
+        limit: usize,
+        min_age_seconds: u64,
+    ) -> Result<Vec<(String, u64, String, u64)>> {
+        let mut backend = self.lock_backend();
+        let Some(connection) = sqlite_connection(&mut backend)? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = connection
+            .prepare(
+                "SELECT source_node_id, source_epoch, stream, block_index
+                   FROM repository_history_sequence_summary_blocks
+                  WHERE (dirty != 0 OR digest_version != 3 OR length(digest) != 33)
+                    AND (dirty = 0 OR digest_version != 3 OR length(digest) != 33
+                         OR append_only = 0 OR dirty_at <= unixepoch() - ?2)
+                  ORDER BY dirty_at, source_node_id, source_epoch, stream, block_index
+                  LIMIT ?1",
+            )
+            .map_err(sqlite_error)?;
+        statement
+            .query_map(
+                [
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    i64::try_from(min_age_seconds).unwrap_or(i64::MAX),
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        u64::try_from(row.get::<_, i64>(1)?).unwrap_or(u64::MAX),
+                        row.get(2)?,
+                        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(u64::MAX),
+                    ))
+                },
+            )
+            .map_err(sqlite_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sqlite_error)
+    }
+
     pub(crate) fn rebuild_repository_history_sequence_summary_block(
         &self,
         source_node_id: &str,

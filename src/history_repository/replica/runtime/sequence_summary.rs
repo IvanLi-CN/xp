@@ -8,6 +8,12 @@ use super::{RepositoryReplicaRuntime, RepositoryRuntimeError};
 /// of JSON because its hash is serialized as 32 numbers.
 pub(crate) const MAX_SEQUENCE_SUMMARY_BLOCKS: usize = 4096;
 const CANONICAL_PAYLOAD_DIGEST_REVISION: u8 = 1;
+/// A dirty active tail is rebuilt at most once per this many seconds. This is a
+/// throttle, not a last-write quiet window: the insert trigger does not rewrite dirty_at.
+#[cfg(not(test))]
+const SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS: u64 = 60;
+#[cfg(test)]
+const SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS: u64 = 0;
 
 #[cfg(test)]
 mod tests;
@@ -79,6 +85,24 @@ impl RepositoryReplicaRuntime {
         &mut self,
         block_limit: usize,
     ) -> Result<bool, RepositoryRuntimeError> {
+        #[cfg(test)]
+        let tail_min_age_seconds = self
+            .scheduling
+            .sequence_summary_tail_min_age_override
+            .unwrap_or(SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS);
+        #[cfg(not(test))]
+        let tail_min_age_seconds = SEQUENCE_SUMMARY_TAIL_MIN_AGE_SECONDS;
+        self.advance_sequence_summary_block_rebuild_slice_with_min_age(
+            block_limit,
+            tail_min_age_seconds,
+        )
+    }
+
+    fn advance_sequence_summary_block_rebuild_slice_with_min_age(
+        &mut self,
+        block_limit: usize,
+        tail_min_age_seconds: u64,
+    ) -> Result<bool, RepositoryRuntimeError> {
         // The background worker releases the replica mutex between slices. Keep the
         // ordinary page API for explicit bounded maintenance and resource workloads.
         if block_limit == 0 {
@@ -136,11 +160,22 @@ impl RepositoryReplicaRuntime {
         }
         let dirty = self
             .storage
-            .repository_history_dirty_sequence_summary_blocks(block_limit.min(16))
+            .repository_history_rebuildable_sequence_summary_blocks(
+                block_limit.min(16),
+                tail_min_age_seconds,
+            )
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         if dirty.is_empty() {
-            self.snapshot.sequence_summary_blocks_complete = true;
-            self.persist_control_state()?;
+            let remaining = self
+                .storage
+                .repository_history_dirty_sequence_summary_blocks(1)
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+            self.snapshot.sequence_summary_blocks_complete = remaining.is_empty();
+            if self.snapshot.sequence_summary_blocks_complete {
+                self.persist_control_state()?;
+            } else {
+                self.persist_control_state_lazy()?;
+            }
             return Ok(true);
         }
         for (source_node_id, source_epoch, stream, block_index) in dirty {

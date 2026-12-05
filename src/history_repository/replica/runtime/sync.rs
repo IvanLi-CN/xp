@@ -402,7 +402,6 @@ impl RepositoryReplicaRuntime {
             source_summary_revision: None,
         })
     }
-
     pub(crate) fn missing_segment_ids(
         &self,
         remote: &RepositoryReplicaSummary,
@@ -410,7 +409,6 @@ impl RepositoryReplicaRuntime {
     ) -> Result<Vec<String>, RepositoryRuntimeError> {
         Ok(self.missing_segment_page(remote)?.0)
     }
-
     pub(crate) fn requires_repair(
         &self,
         remote: &RepositoryReplicaSummary,
@@ -421,19 +419,20 @@ impl RepositoryReplicaRuntime {
         let truncation_converged = self.snapshot.history_truncated == remote.history_truncated;
         let partitions_converged = if !deep_verification || !remote.partitions_included {
             true
-        } else if remote.summary_version == 3 {
-            !self.sequence_summary_blocks_ready()
-                || self.sequence_summary_blocks()?.0 == remote.sequence_blocks
+        } else if remote.summary_version == 3 && self.sequence_summary_blocks_ready() {
+            self.sequence_summary_blocks()?.0 == remote.sequence_blocks
+        } else if self.partition_summaries_ready()
+            && (remote.summary_version != 3 || !remote.partitions.is_empty())
+        {
+            self.retained_partition_summaries()? == remote.partitions
         } else {
-            !self.partition_summaries_ready()
-                || self.retained_partition_summaries()? == remote.partitions
+            true
         };
         // The remote summary is keyset-paged. Its page is complete only when every advertised
         // segment is present locally; peer-owned extra pages converge on the peer's next cycle.
         let segments_converged = self.missing_segment_ids(remote, false)?.is_empty();
         Ok(!(segments_converged && gaps_converged && truncation_converged && partitions_converged))
     }
-
     pub(crate) fn retained_partitions_converged(
         &self,
         remote: &RepositoryReplicaSummary,
@@ -441,13 +440,14 @@ impl RepositoryReplicaRuntime {
         if !self.retained_summary_available(remote) {
             return Ok(true);
         }
-        Ok(if remote.summary_version == 3 {
-            self.sequence_summary_blocks()?.0 == remote.sequence_blocks
-        } else {
-            self.retained_partition_summaries()? == remote.partitions
-        })
+        Ok(
+            if remote.summary_version == 3 && self.sequence_summary_blocks_ready() {
+                self.sequence_summary_blocks()?.0 == remote.sequence_blocks
+            } else {
+                self.retained_partition_summaries()? == remote.partitions
+            },
+        )
     }
-
     pub(crate) fn requires_retained_repair(
         &self,
         remote: &RepositoryReplicaSummary,
