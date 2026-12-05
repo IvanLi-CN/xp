@@ -22,6 +22,12 @@ use openraft::{
 use tokio::sync::Mutex;
 mod legacy_mesh;
 mod snapshot_install;
+mod wal_append;
+use wal_append::{
+    WAL_COMPACT_BYTES, WalRecord, append_wal_record, extract_entry_command_type,
+    extract_entry_log_index, is_retired_grant_group_command, load_wal,
+    rewrite_entry_payload_to_blank, write_wal_base, write_wal_header,
+};
 
 fn endpoint_requires_inbound_rebuild(
     previous: &crate::domain::Endpoint,
@@ -64,6 +70,10 @@ impl StorePaths {
             snapshot_data_json: snapshot_dir.join("current_snapshot.json"),
         }
     }
+    pub fn wal_base_path(&self, generation: u64) -> PathBuf {
+        self.wal_json
+            .with_file_name(format!("log.base.{generation}.json"))
+    }
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         if let Some(parent) = self.wal_json.parent() {
             std::fs::create_dir_all(parent)?;
@@ -80,17 +90,15 @@ struct PersistedWal {
     last_purged_log_id: Option<LogId<NodeId>>,
     #[serde(default)]
     entries: Vec<openraft::impls::Entry<TypeConfig>>,
-}
-#[derive(serde::Serialize)]
-struct BorrowedWal<'a> {
-    last_purged_log_id: Option<LogId<NodeId>>,
-    entries: Vec<&'a openraft::impls::Entry<TypeConfig>>,
+    #[serde(default)]
+    generation: u64,
 }
 impl PersistedWal {
     fn empty() -> Self {
         Self {
             last_purged_log_id: None,
             entries: Vec::new(),
+            generation: 0,
         }
     }
 }
@@ -98,6 +106,7 @@ impl PersistedWal {
 struct WalInner {
     last_purged_log_id: Option<LogId<NodeId>>,
     entries: BTreeMap<u64, openraft::impls::Entry<TypeConfig>>,
+    generation: u64,
     vote: Option<Vote<NodeId>>,
     committed: Option<LogId<NodeId>>,
 }
@@ -133,7 +142,7 @@ impl FileLogStore {
             .as_ref()
             .and_then(|meta| meta.last_applied.as_ref().map(|log_id| log_id.index));
 
-        let (wal, wal_rewritten) = read_wal_with_compat(&paths.wal_json, last_applied_index)
+        let wal = load_wal(&paths, last_applied_index)
             .await
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
         let vote = read_json::<Vote<NodeId>>(&paths.vote_json)
@@ -149,38 +158,40 @@ impl FileLogStore {
             .map(|ent| (ent.log_id.index, ent))
             .collect::<BTreeMap<_, _>>();
 
-        if wal_rewritten {
-            write_json(
-                &paths.wal_json,
-                &PersistedWal {
-                    last_purged_log_id: wal.last_purged_log_id,
-                    entries: entries.values().cloned().collect(),
-                },
-            )
-            .await
-            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
-        }
-
         Ok(Self {
             paths,
             inner: Arc::new(Mutex::new(WalInner {
                 last_purged_log_id: wal.last_purged_log_id,
                 entries,
+                generation: wal.generation,
                 vote,
                 committed,
             })),
         })
     }
 
+    #[cfg(test)]
     async fn persist_wal(&self) -> Result<(), openraft::StorageError<NodeId>> {
-        let inner = self.inner.lock().await;
-        let wal = BorrowedWal {
+        self.compact_wal().await
+    }
+
+    async fn compact_wal(&self) -> Result<(), openraft::StorageError<NodeId>> {
+        let mut inner = self.inner.lock().await;
+        let previous_generation = inner.generation;
+        let next_generation = previous_generation.saturating_add(1);
+        let wal = PersistedWal {
             last_purged_log_id: inner.last_purged_log_id,
-            entries: inner.entries.values().collect(),
+            entries: inner.entries.values().cloned().collect(),
+            generation: next_generation,
         };
-        write_json(&self.paths.wal_json, &wal)
+        write_wal_base(&self.paths.wal_base_path(next_generation), &wal)
             .await
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        write_wal_header(&self.paths.wal_json, next_generation)
+            .await
+            .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e))?;
+        inner.generation = next_generation;
+        let _ = std::fs::remove_file(self.paths.wal_base_path(previous_generation));
         Ok(())
     }
 
@@ -273,14 +284,32 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
         I: IntoIterator<Item = openraft::impls::Entry<TypeConfig>> + openraft::OptionalSend,
         I::IntoIter: openraft::OptionalSend,
     {
-        {
+        let entries: Vec<_> = entries.into_iter().collect();
+        let generation = {
             let mut inner = self.inner.lock().await;
-            for ent in entries {
-                inner.entries.insert(ent.log_id.index, ent);
+            for ent in &entries {
+                inner.entries.insert(ent.log_id.index, ent.clone());
             }
+            inner.generation
+        };
+        let res = append_wal_record(
+            &self.paths.wal_json,
+            &WalRecord::Append {
+                generation,
+                entries,
+            },
+        )
+        .await
+        .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Write, e));
+        if res.is_ok()
+            && tokio::fs::metadata(&self.paths.wal_json)
+                .await
+                .is_ok_and(|metadata| metadata.len() > WAL_COMPACT_BYTES)
+        {
+            // Compaction is amortized; a failure must not fail an append that is already durable
+            // in the append log.
+            let _ = self.compact_wal().await;
         }
-
-        let res = self.persist_wal().await;
         callback.log_io_completed(
             res.as_ref()
                 .map(|_| ())
@@ -296,7 +325,7 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
             let mut inner = self.inner.lock().await;
             inner.entries.split_off(&log_id.index);
         }
-        self.persist_wal().await
+        self.compact_wal().await
     }
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), openraft::StorageError<NodeId>> {
         {
@@ -311,7 +340,7 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
             }
             inner.last_purged_log_id = Some(log_id);
         }
-        self.persist_wal().await
+        self.compact_wal().await
     }
 }
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -880,67 +909,10 @@ async fn read_wal_with_compat(
         PersistedWal {
             last_purged_log_id,
             entries,
+            generation: 0,
         },
         rewritten,
     ))
-}
-
-fn extract_entry_log_index(entry: &serde_json::Value) -> Option<u64> {
-    entry
-        .pointer("/log_id/index")
-        .and_then(|value| value.as_u64())
-        .or_else(|| {
-            entry
-                .get("log_id")
-                .and_then(|log_id| log_id.get("index"))
-                .and_then(|value| value.as_u64())
-        })
-}
-
-fn extract_entry_command_type(entry: &serde_json::Value) -> Option<String> {
-    fn find_type(value: &serde_json::Value) -> Option<String> {
-        match value {
-            serde_json::Value::Object(map) => {
-                if let Some(serde_json::Value::String(cmd_type)) = map.get("type") {
-                    return Some(cmd_type.clone());
-                }
-                for child in map.values() {
-                    if let Some(cmd_type) = find_type(child) {
-                        return Some(cmd_type);
-                    }
-                }
-                None
-            }
-            serde_json::Value::Array(items) => {
-                for child in items {
-                    if let Some(cmd_type) = find_type(child) {
-                        return Some(cmd_type);
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    entry.get("payload").and_then(find_type)
-}
-
-fn is_retired_grant_group_command(cmd_type: &str) -> bool {
-    matches!(
-        cmd_type,
-        "create_grant_group" | "replace_grant_group" | "delete_grant_group"
-    )
-}
-
-fn rewrite_entry_payload_to_blank(entry: &mut serde_json::Value) -> Result<(), std::io::Error> {
-    let blank_payload =
-        serde_json::to_value(EntryPayload::<TypeConfig>::Blank).map_err(std::io::Error::other)?;
-    let Some(entry_obj) = entry.as_object_mut() else {
-        return Err(std::io::Error::other("wal entry is not an object"));
-    };
-    entry_obj.insert("payload".to_string(), blank_payload);
-    Ok(())
 }
 
 async fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), std::io::Error> {

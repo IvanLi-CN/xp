@@ -324,17 +324,11 @@ mod tests {
             transport: transport.clone(),
             notify: pool.notify.clone(),
         });
-        let checked = Arc::new(std::sync::Barrier::new(3));
-        let resume = Arc::new(std::sync::Barrier::new(3));
+        let entered = Arc::new(AtomicUsize::new(0));
         *pool.wait_hook.lock().unwrap() = Some(Arc::new({
-            let checked = checked.clone();
-            let resume = resume.clone();
-            let calls = AtomicUsize::new(0);
+            let entered = entered.clone();
             move || {
-                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
-                    checked.wait();
-                    resume.wait();
-                }
+                entered.fetch_add(1, Ordering::SeqCst);
             }
         }));
         let mut waiters = tokio::task::JoinSet::new();
@@ -342,9 +336,14 @@ mod tests {
             let pool = pool.clone();
             waiters.spawn(async move { pool.lease().await.unwrap() });
         }
-        checked.wait();
+        timeout(Duration::from_secs(5), async {
+            while entered.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both waiters must reach the admission wait");
         drop(occupied);
-        resume.wait();
         let first = timeout(Duration::from_secs(1), waiters.join_next())
             .await
             .unwrap()
