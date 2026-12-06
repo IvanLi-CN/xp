@@ -55,8 +55,80 @@ export default meta;
 
 type Story = StoryObj<typeof meta>;
 
+export const ProbeTabFromUrl: Story = {
+	tags: ["endpoint-panel-tabs"],
+	parameters: {
+		router: { initialEntry: `/endpoints/${ENDPOINT_ID}?tab=probe` },
+		mockApi: {
+			data: {
+				nodes: [
+					{
+						node_id: fixtureCatalog.nodeId.fixture118(),
+						node_name: fixtureCatalog.nodeName.fixture33(),
+						access_host: fixtureCatalog.host.fixture119(),
+						api_base_url: fixtureCatalog.service.fixture34(),
+						quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+						quota_reset: fixtureCatalog.quota.resetNode(),
+					},
+				],
+				endpoints: [
+					{
+						endpoint_id: fixtureCatalog.endpointId.fixture120(),
+						node_id: fixtureCatalog.nodeId.fixture118(),
+						tag: fixtureCatalog.endpointTag.fixture121(),
+						kind: fixtureCatalog.endpoint.vlessKind(),
+						port: fixtureCatalog.endpoint.port53844(),
+						meta: { managed_default: true },
+					},
+				],
+			},
+			probe: {
+				historyByEndpointId: {
+					[ENDPOINT_ID]: {
+						endpoint_id: ENDPOINT_ID,
+						participating_nodes: 1,
+						slots: [
+							{
+								hour: fixtureCatalog.timestamp.probeHour(),
+								status: "up",
+								participating_nodes: 1,
+								ok_count: 1,
+								sample_count: 1,
+								skipped_count: 0,
+								tested_count: 1,
+								latency_ms_p50: 32,
+								latency_ms_p95: 32,
+								by_node: [
+									{
+										node_id: fixtureCatalog.nodeId.fixture118(),
+										ok: true,
+										checked_at: fixtureCatalog.timestamp.t20260728T140015(),
+										latency_ms: fixtureCatalog.number.value32(),
+										config_hash: fixtureCatalog.identifier.probeConfigPrimary(),
+									},
+								],
+							},
+						],
+					},
+				},
+			},
+		},
+	},
+	play: async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(await canvas.findByText("Cluster probe")).toBeInTheDocument();
+		await expect(canvas.getByRole("tab", { name: "Probe" })).toHaveAttribute(
+			"data-state",
+			"active",
+		);
+		await expect(canvas.queryByText("Update endpoint")).toBeNull();
+		await userEvent.click(canvas.getByRole("tab", { name: "Details" }));
+		await expect(await canvas.findByText("Canary probe")).toBeInTheDocument();
+	},
+};
+
 export const ManagedDefaultAliases: Story = {
-	tags: ["managed-vless-autocomplete"],
+	tags: ["managed-vless-autocomplete", "endpoint-panel-tabs"],
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		const backAction = await canvas.findByRole("link", { name: "Back" });
@@ -64,7 +136,9 @@ export const ManagedDefaultAliases: Story = {
 			name: "Refresh",
 		});
 		await expect(
-			await canvas.findByRole("heading", { name: "Endpoint details" }),
+			await canvas.findByRole("heading", {
+				name: fixtureCatalog.endpointTag.fixture121(),
+			}),
 		).toBeInTheDocument();
 		await expect(
 			Math.abs(

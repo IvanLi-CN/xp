@@ -11,6 +11,7 @@ import { DemoFrame } from "@xp/demo-frame";
 import { z } from "zod";
 
 import { AppLayout } from "./components/AppLayout";
+import { AppNotFound } from "./components/AppNotFound";
 import { AuthGate } from "./components/AuthGate";
 import { FrameworkErrorRecovery } from "./components/FrameworkErrorRecovery";
 import { PwaStatusPrompt } from "./components/PwaStatusPrompt";
@@ -28,7 +29,6 @@ import {
 import { EndpointDetailsPage } from "./views/EndpointDetailsPage";
 import { EndpointNewPage } from "./views/EndpointNewPage";
 import { EndpointProbeRunPage } from "./views/EndpointProbeRunPage";
-import { EndpointProbeStatsPage } from "./views/EndpointProbeStatsPage";
 import { EndpointsPage } from "./views/EndpointsPage";
 import { HomePage } from "./views/HomePage";
 import { LoginPage } from "./views/LoginPage";
@@ -47,6 +47,7 @@ import { ToolsPage } from "./views/ToolsPage";
 import { UserDetailsPage } from "./views/UserDetailsPage";
 import { UserNewPage } from "./views/UserNewPage";
 import { UsersPage } from "./views/UsersPage";
+import { ENDPOINT_PANEL_TAB_VALUES } from "./views/endpointPanelTabs";
 import { NODE_DETAILS_TAB_VALUES } from "./views/nodeDetailsTabs";
 
 const UiDemoSystemStatusPage = lazyRouteComponent(
@@ -59,6 +60,7 @@ const UiDemoFrameworkRecoveryPage = lazyRouteComponent(
 );
 const rootRoute = createRootRoute({
 	component: RootLayout,
+	notFoundComponent: () => <AppNotFound />,
 	validateSearch: z.record(z.string(), z.string()).catch({}),
 	search: {
 		middlewares: [
@@ -88,6 +90,7 @@ const uiDemoFrameworkRecoveryRoute = createRoute({
 const appRoute = createRoute({
 	getParentRoute: () => rootRoute,
 	id: "app",
+	notFoundComponent: () => <AppNotFound />,
 	beforeLoad: ({ location }) => {
 		if (isDemoRuntime()) return;
 		const targetUrl = new URL(location.href, window.location.origin);
@@ -183,13 +186,13 @@ const endpointNewRoute = createRoute({
 const endpointDetailsRoute = createRoute({
 	getParentRoute: () => appRoute,
 	path: "/endpoints/$endpointId",
+	validateSearch: z
+		.object({
+			tab: z.enum(ENDPOINT_PANEL_TAB_VALUES).optional(),
+		})
+		.passthrough()
+		.catch({}),
 	component: EndpointDetailsPage,
-});
-
-const endpointProbeRoute = createRoute({
-	getParentRoute: () => appRoute,
-	path: "/endpoints/$endpointId/probe",
-	component: EndpointProbeStatsPage,
 });
 
 const endpointProbeRunRoute = createRoute({
@@ -270,7 +273,6 @@ const appRouteTree = appRoute.addChildren([
 	endpointsRoute,
 	endpointNewRoute,
 	endpointDetailsRoute,
-	endpointProbeRoute,
 	endpointProbeRunRoute,
 	serviceMonitorsRoute,
 	serviceMonitorNewRoute,

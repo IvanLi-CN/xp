@@ -1,34 +1,16 @@
-import { useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 
-import { buttonVariants } from "@/components/ui/button";
-
-import { fetchAdminEndpointProbeHistory } from "../api/adminEndpointProbes";
-import { fetchAdminEndpoint } from "../api/adminEndpoints";
+import type { AdminEndpointProbeHistoryResponse } from "../api/adminEndpointProbes";
 import type { EndpointProbeStatus } from "../api/adminEndpoints";
-import { fetchAdminNodes } from "../api/adminNodes";
-import { isBackendApiError } from "../api/backendError";
-import { useApiCapability } from "../api/useApiCompatibility";
 import { Button } from "../components/Button";
 import {
 	NodeNameLink,
 	compareNodeIdsByDisplayName,
 } from "../components/NodeNameLink";
-import { PageHeader } from "../components/PageHeader";
 import { CapabilityUnavailableState, PageState } from "../components/PageState";
 import { ResourceTable } from "../components/ResourceTable";
-import { readAdminToken } from "../components/auth";
 import { badgeClass } from "../components/ui-helpers";
-
-function formatErrorMessage(error: unknown): string {
-	if (isBackendApiError(error)) {
-		const code = error.code ? ` ${error.code}` : "";
-		return `${error.status}${code}: ${error.message}`;
-	}
-	if (error instanceof Error) return error.message;
-	return String(error);
-}
+import { formatBackendError } from "../utils/backendErrorMessage";
 
 function statusClass(status: EndpointProbeStatus): string {
 	switch (status) {
@@ -61,50 +43,34 @@ function sampleBadgeClass(sample: { ok: boolean; skipped?: boolean | null }) {
 	return sample.ok ? badgeClass("success", "sm") : badgeClass("error", "sm");
 }
 
-export function EndpointProbeStatsPage() {
-	const { endpointId } = useParams({
-		from: "/app/endpoints/$endpointId/probe",
-	});
-	const adminToken = readAdminToken();
-	const endpointsCapability = useApiCapability("admin.endpoints");
-	const nodesCapability = useApiCapability("admin.nodes");
-	const probesCapability = useApiCapability("admin.node-probes");
+export function EndpointProbeTab(props: {
+	history: AdminEndpointProbeHistoryResponse | undefined;
+	isLoading: boolean;
+	error: unknown;
+	onRetry: () => void;
+	nodeNamesById: Map<string, string>;
+	isCapabilityUnavailable: boolean;
+	capabilityUnavailableReason?: string | null;
+	isReadOnly: boolean;
+	isTesting: boolean;
+	onTestNow: () => void;
+}) {
+	const {
+		history,
+		isLoading,
+		error,
+		onRetry,
+		nodeNamesById,
+		isCapabilityUnavailable,
+		capabilityUnavailableReason,
+		isReadOnly,
+		isTesting,
+		onTestNow,
+	} = props;
 
-	const endpointQuery = useQuery({
-		queryKey: ["adminEndpoint", adminToken, endpointId],
-		enabled: adminToken.length > 0 && endpointsCapability.available,
-		queryFn: ({ signal }) => fetchAdminEndpoint(adminToken, endpointId, signal),
-	});
-
-	const historyQuery = useQuery({
-		queryKey: ["adminEndpointProbeHistory", adminToken, endpointId],
-		enabled: adminToken.length > 0 && probesCapability.available,
-		queryFn: ({ signal }) =>
-			fetchAdminEndpointProbeHistory(adminToken, endpointId, 24, signal),
-	});
-
-	const nodesQuery = useQuery({
-		queryKey: ["adminNodes", adminToken],
-		enabled: adminToken.length > 0 && nodesCapability.available,
-		queryFn: ({ signal }) => fetchAdminNodes(adminToken, signal),
-	});
-
-	const nodeNamesById = useMemo(
-		() =>
-			new Map(
-				(nodesQuery.data?.items ?? []).map((node) => [
-					node.node_id,
-					node.node_name,
-				]),
-			),
-		[nodesQuery.data],
-	);
-
-	const slots = historyQuery.data?.slots ?? [];
+	const slots = history?.slots ?? [];
 	const latestParticipatingNodes =
-		historyQuery.data?.participating_nodes ??
-		historyQuery.data?.expected_nodes ??
-		0;
+		history?.participating_nodes ?? history?.expected_nodes ?? 0;
 
 	const defaultSelectedHour = useMemo(() => {
 		const withData = [...slots].reverse().find((slot) => slot.sample_count > 0);
@@ -139,39 +105,16 @@ export function EndpointProbeStatsPage() {
 		[selected, nodeNamesById],
 	);
 
-	if (
-		endpointsCapability.unavailable ||
-		nodesCapability.unavailable ||
-		probesCapability.unavailable
-	) {
+	if (isCapabilityUnavailable) {
 		return (
 			<CapabilityUnavailableState
 				title="Probe statistics unavailable"
-				reason={
-					probesCapability.reason ??
-					endpointsCapability.reason ??
-					nodesCapability.reason
-				}
+				reason={capabilityUnavailableReason}
 			/>
 		);
 	}
 
-	if (adminToken.length === 0) {
-		return (
-			<PageState
-				variant="empty"
-				title="Admin token required"
-				description="Set an admin token to load probe stats."
-				action={
-					<Link className={buttonVariants()} to="/login">
-						Go to login
-					</Link>
-				}
-			/>
-		);
-	}
-
-	if (endpointQuery.isLoading || historyQuery.isLoading) {
+	if (isLoading) {
 		return (
 			<PageState
 				variant="loading"
@@ -181,24 +124,15 @@ export function EndpointProbeStatsPage() {
 		);
 	}
 
-	if (endpointQuery.isError || historyQuery.isError) {
-		const description = formatErrorMessage(
-			(endpointQuery.error ?? historyQuery.error) as unknown,
-		);
+	if (error) {
 		return (
 			<PageState
 				variant="error"
 				title="Failed to load probe stats"
-				description={description}
-				error={endpointQuery.error ?? historyQuery.error}
+				description={formatBackendError(error)}
+				error={error}
 				action={
-					<Button
-						variant="secondary"
-						onClick={() => {
-							endpointQuery.refetch();
-							historyQuery.refetch();
-						}}
-					>
+					<Button variant="secondary" onClick={onRetry}>
 						Retry
 					</Button>
 				}
@@ -206,45 +140,27 @@ export function EndpointProbeStatsPage() {
 		);
 	}
 
-	const endpoint = endpointQuery.data;
-	if (!endpoint) {
-		return (
-			<PageState
-				variant="empty"
-				title="Endpoint not found"
-				description="The requested endpoint does not exist."
-				action={
-					<Link className={buttonVariants()} to="/endpoints">
-						Back to endpoints
-					</Link>
-				}
-			/>
-		);
-	}
-
 	return (
 		<div className="space-y-6">
-			<PageHeader
-				title="Endpoint probe stats"
-				description={`Endpoint ${endpoint.tag} (${endpoint.endpoint_id})`}
-				actions={
-					<div className="flex gap-2">
-						<Link
-							className={buttonVariants({ variant: "ghost" })}
-							to="/endpoints"
-						>
-							Back
-						</Link>
+			<div className="xp-card">
+				<div className="xp-card-body space-y-3">
+					<h2 className="xp-card-title">Cluster probe</h2>
+					<div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+						<p className="text-sm text-muted-foreground">
+							Run a cluster-wide probe for all endpoints. Results are stored
+							hourly and shown in the endpoint list.
+						</p>
 						<Button
 							variant="secondary"
-							loading={historyQuery.isFetching}
-							onClick={() => historyQuery.refetch()}
+							loading={isTesting}
+							disabled={isReadOnly}
+							onClick={onTestNow}
 						>
-							Refresh
+							Test now
 						</Button>
 					</div>
-				}
-			/>
+				</div>
+			</div>
 
 			<div className="xp-card">
 				<div className="xp-card-body space-y-4">
@@ -268,11 +184,17 @@ export function EndpointProbeStatsPage() {
 							const reportedLabel = participatingNodes
 								? `${slot.sample_count}/${participatingNodes}`
 								: String(slot.sample_count);
+							const probeSlotTitle = [
+								`${slot.hour} • ${statusLabel(slot.status)}`,
+								`OK (tested): ${slot.ok_count}/${testedCount}`,
+								`Skipped: ${skippedCount}`,
+								`Reported: ${reportedLabel}`,
+							].join(" • ");
 							return (
 								<button
 									key={slot.hour}
 									type="button"
-									title={`${slot.hour} • ${statusLabel(slot.status)} • OK (tested): ${slot.ok_count}/${testedCount} • Skipped: ${skippedCount} • Reported: ${reportedLabel}`}
+									title={probeSlotTitle}
 									onClick={() => setSelectedHour(slot.hour)}
 									className={[
 										"h-6 w-2 rounded-sm transition-shadow",

@@ -1,10 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useState } from "react";
+import {
+	Link,
+	useNavigate,
+	useParams,
+	useSearch,
+} from "@tanstack/react-router";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
-	type AdminEndpointCanaryProbeResponse,
-	runAdminEndpointCanaryProbe,
+	fetchAdminEndpointProbeHistory,
 	runAdminEndpointProbeRun,
 } from "../api/adminEndpointProbes";
 import {
@@ -25,6 +29,10 @@ import { EndpointMihomoSmuxSettings } from "../components/EndpointMihomoSmuxSett
 import { EndpointRealityFingerprintSettings } from "../components/EndpointRealityFingerprintSettings";
 import { EndpointVlessTransportSettings } from "../components/EndpointVlessTransportSettings";
 import { InlineHelpTooltip } from "../components/InlineHelpTooltip";
+import {
+	ModuleTabsLayout,
+	ModuleTabsPanel,
+} from "../components/ModuleTabsLayout";
 import { PageHeader } from "../components/PageHeader";
 import { CapabilityUnavailableState, PageState } from "../components/PageState";
 import { ReadStateBanner } from "../components/ReadStateBanner";
@@ -77,7 +85,15 @@ import {
 	realityServerNameSuggestionFromDest,
 	validateRealityServerName,
 } from "../utils/realityServerName";
+import { EndpointCanaryProbeCard } from "./EndpointCanaryProbeCard";
+import { EndpointProbeTab } from "./EndpointProbeTab";
 import { resourceListCache } from "./adminEndpointsCache";
+import {
+	ENDPOINT_PANEL_TAB_OPTIONS,
+	type EndpointPanelTab,
+	endpointPanelTabOrDefault,
+	isEndpointPanelTab,
+} from "./endpointPanelTabs";
 import {
 	useEndpointDraft,
 	useEndpointDraftNavigation,
@@ -85,14 +101,27 @@ import {
 
 const FORM_ROW_CLASS =
 	"grid gap-2 md:grid-cols-[13rem_minmax(0,1fr)] md:items-center md:gap-x-3";
-const CANARY_PROBE_NODE_CLASS = [
-	"flex flex-col gap-1 rounded-lg border border-border/70 bg-background/60 px-3 py-2",
-	"sm:flex-row sm:items-center sm:justify-between",
-].join(" ");
 
 export function EndpointDetailsPage() {
 	const { endpointId } = useParams({ from: "/app/endpoints/$endpointId" });
-	const navigate = useNavigate();
+	const { tab: requestedTab } = useSearch({
+		from: "/app/endpoints/$endpointId",
+	});
+	const navigate = useNavigate({ from: "/endpoints/$endpointId" });
+	const [activeTab, setActiveTab] = useState<EndpointPanelTab>(() =>
+		endpointPanelTabOrDefault(requestedTab),
+	);
+	useEffect(() => {
+		setActiveTab(endpointPanelTabOrDefault(requestedTab));
+	}, [requestedTab]);
+	const handleTabChange = useCallback(
+		(value: string) => {
+			if (!isEndpointPanelTab(value)) return;
+			setActiveTab(value);
+			void navigate({ search: (current) => ({ ...current, tab: value }) });
+		},
+		[navigate],
+	);
 	const queryClient = useQueryClient();
 	const { pushToast } = useToast();
 	const adminToken = readAdminToken();
@@ -118,6 +147,25 @@ export function EndpointDetailsPage() {
 		enabled: adminToken.length > 0 && nodesCapability.available,
 		queryFn: ({ signal }) => fetchAdminNodes(adminToken, signal),
 	});
+	const probeHistoryQuery = useQuery({
+		queryKey: ["adminEndpointProbeHistory", adminToken, endpointId],
+		enabled:
+			activeTab === "probe" &&
+			adminToken.length > 0 &&
+			probesCapability.available,
+		queryFn: ({ signal }) =>
+			fetchAdminEndpointProbeHistory(adminToken, endpointId, 24, signal),
+	});
+	const nodeNamesById = useMemo(
+		() =>
+			new Map(
+				(nodesQuery.data?.items ?? []).map((node) => [
+					node.node_id,
+					node.node_name,
+				]),
+			),
+		[nodesQuery.data],
+	);
 	const [port, setPort] = useState("");
 	const [realityDest, setRealityDest] = useState("");
 	const [realityServerNamesManual, setRealityServerNamesManual] = useState<
@@ -132,10 +180,6 @@ export function EndpointDetailsPage() {
 	);
 	const [mihomoSmuxMaxConnections, setMihomoSmuxMaxConnections] = useState("4");
 	const [mihomoSmuxMinStreams, setMihomoSmuxMinStreams] = useState("4");
-	const [canaryProbeResult, setCanaryProbeResult] = useState<{
-		endpointId: string;
-		result: AdminEndpointCanaryProbeResponse;
-	} | null>(null);
 	const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
 	const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 	const endpointDraft = useEndpointDraft(
@@ -334,26 +378,6 @@ export function EndpointDetailsPage() {
 		},
 	});
 
-	const canaryProbeMutation = useMutation({
-		mutationFn: () => runAdminEndpointCanaryProbe(adminToken, endpointId),
-		onSuccess: (data) => {
-			setCanaryProbeResult({ endpointId, result: data });
-			const okCount = data.nodes.filter((node) => node.ok).length;
-			const totalCount = data.nodes.length;
-			const allOk = totalCount > 0 && okCount === totalCount;
-			const firstError = data.nodes.find((node) => !node.ok)?.error;
-			pushToast({
-				variant: allOk ? "success" : "error",
-				message: allOk
-					? `Canary probe returned 204 from ${okCount}/${totalCount} nodes.`
-					: `Canary probe passed ${okCount}/${totalCount} nodes: ${firstError ?? "unexpected response"}`,
-			});
-		},
-		onError: (error) => {
-			pushToast({ variant: "error", message: formatBackendError(error) });
-		},
-	});
-
 	if (endpointsCapability.unavailable || nodesCapability.unavailable) {
 		return (
 			<CapabilityUnavailableState
@@ -451,20 +475,28 @@ export function EndpointDetailsPage() {
 		);
 	const managedAcceptedAuthoritySuggestions =
 		acceptedAuthoritySuggestionsFromAccessHost(endpointNode?.access_host, port);
-	const currentCanaryProbeResult =
-		canaryProbeResult?.endpointId === endpointId
-			? canaryProbeResult.result
-			: null;
 	const latestSyncedAt = latestQueryDataUpdatedAt([endpointQuery, nodesQuery]);
 	const showCachedBanner =
 		latestSyncedAt !== null &&
 		(hasQueryData(endpointQuery) || hasQueryData(nodesQuery)) &&
 		(!runtime.isOnline || endpointQuery.isError || nodesQuery.isError);
+	const refreshing =
+		activeTab === "probe"
+			? endpointQuery.isFetching || probeHistoryQuery.isFetching
+			: endpointQuery.isFetching || nodesQuery.isFetching;
+	const refreshActiveTab = () => {
+		endpointQuery.refetch();
+		if (activeTab === "probe") {
+			probeHistoryQuery.refetch();
+			return;
+		}
+		nodesQuery.refetch();
+	};
 
 	return (
 		<div className="space-y-6">
 			<PageHeader
-				title="Endpoint details"
+				title={endpoint.tag}
 				description={`Endpoint ${endpoint.endpoint_id}`}
 				actions={
 					<div className="flex gap-2">
@@ -473,9 +505,9 @@ export function EndpointDetailsPage() {
 						</Button>
 						<Button
 							variant="secondary"
-							loading={endpointQuery.isFetching}
+							loading={refreshing}
 							disabled={!runtime.isOnline}
-							onClick={() => endpointQuery.refetch()}
+							onClick={refreshActiveTab}
 						>
 							Refresh
 						</Button>
@@ -497,476 +529,421 @@ export function EndpointDetailsPage() {
 				/>
 			) : null}
 
-			<div className="grid gap-6 lg:grid-cols-2">
-				<div className="xp-card">
-					<div className="xp-card-body">
-						<h2 className="xp-card-title">Overview</h2>
-						<div className="space-y-2 text-sm">
-							<p>
-								Kind: <span className="font-mono">{endpoint.kind}</span>
-							</p>
-							<p>
-								Node ID: <span className="font-mono">{endpoint.node_id}</span>
-							</p>
-							<p>
-								Listen port: <span className="font-mono">{endpoint.port}</span>
-							</p>
-							<p>
-								Tag: <span className="font-mono">{endpoint.tag}</span>
-							</p>
-							<p>
-								Endpoint ID:{" "}
-								<span className="font-mono">{endpoint.endpoint_id}</span>
-							</p>
+			<ModuleTabsLayout
+				ariaLabel="Endpoint panel views"
+				mobileAriaLabel="Endpoint panel view"
+				options={ENDPOINT_PANEL_TAB_OPTIONS}
+				value={activeTab}
+				onValueChange={handleTabChange}
+			>
+				<ModuleTabsPanel value="details" className="space-y-6">
+					<div className="grid gap-6 lg:grid-cols-2">
+						<div className="xp-card">
+							<div className="xp-card-body">
+								<h2 className="xp-card-title">Overview</h2>
+								<div className="space-y-2 text-sm">
+									<p>
+										Kind: <span className="font-mono">{endpoint.kind}</span>
+									</p>
+									<p>
+										Node ID:{" "}
+										<span className="font-mono">{endpoint.node_id}</span>
+									</p>
+									<p>
+										Listen port:{" "}
+										<span className="font-mono">{endpoint.port}</span>
+									</p>
+									<p>
+										Tag: <span className="font-mono">{endpoint.tag}</span>
+									</p>
+									<p>
+										Endpoint ID:{" "}
+										<span className="font-mono">{endpoint.endpoint_id}</span>
+									</p>
+								</div>
+							</div>
 						</div>
-					</div>
-				</div>
 
-				<div className="xp-card">
-					<div className="xp-card-body">
-						<h2 className="xp-card-title">Configuration</h2>
-						{vlessMeta ? (
-							<div className="space-y-2 text-sm">
-								<p>
-									<span className="font-mono">effectiveSni</span>:{" "}
-									<span className="font-mono">
-										{vlessMeta.realityServerNames[0] ?? "-"}
-									</span>
-								</p>
-								<p>
-									<span className="font-mono">fallbackTarget</span>:{" "}
-									<span className="font-mono">{vlessMeta.realityDest}</span>
-								</p>
-								<p>
-									<span className="font-mono">routeAuthority</span>:{" "}
-									<span className="font-mono">
-										{routeAuthority(
-											vlessMeta.managedDefault
-												? endpointNode?.access_host
-												: vlessMeta.realityServerNames[0],
-											endpoint.port,
-										)}
-									</span>
-								</p>
-								<p>
-									<span className="font-mono">fingerprint</span>:{" "}
-									<span className="font-mono">
-										{vlessMeta.realityFingerprint}
-									</span>
-								</p>
-								<p>
-									<span className="font-mono">managedDefault</span>:{" "}
-									<span className="font-mono">
-										{String(vlessMeta.managedDefault)}
-									</span>
-								</p>
-								{vlessMeta.managedDefault ? (
-									<div className="space-y-1 pt-1">
+						<div className="xp-card">
+							<div className="xp-card-body">
+								<h2 className="xp-card-title">Configuration</h2>
+								{vlessMeta ? (
+									<div className="space-y-2 text-sm">
 										<p>
-											<span className="font-mono">acceptedAuthorities</span>:{" "}
+											<span className="font-mono">effectiveSni</span>:{" "}
 											<span className="font-mono">
-												{vlessMeta.acceptedAuthorities.length}
+												{vlessMeta.realityServerNames[0] ?? "-"}
 											</span>
 										</p>
-										<div className="flex flex-wrap gap-2">
-											{vlessMeta.acceptedAuthorities.length > 0 ? (
-												vlessMeta.acceptedAuthorities.map((authority) => (
-													<Badge
-														key={authority}
-														variant="ghost"
-														className="font-mono"
+										<p>
+											<span className="font-mono">fallbackTarget</span>:{" "}
+											<span className="font-mono">{vlessMeta.realityDest}</span>
+										</p>
+										<p>
+											<span className="font-mono">routeAuthority</span>:{" "}
+											<span className="font-mono">
+												{routeAuthority(
+													vlessMeta.managedDefault
+														? endpointNode?.access_host
+														: vlessMeta.realityServerNames[0],
+													endpoint.port,
+												)}
+											</span>
+										</p>
+										<p>
+											<span className="font-mono">fingerprint</span>:{" "}
+											<span className="font-mono">
+												{vlessMeta.realityFingerprint}
+											</span>
+										</p>
+										<p>
+											<span className="font-mono">managedDefault</span>:{" "}
+											<span className="font-mono">
+												{String(vlessMeta.managedDefault)}
+											</span>
+										</p>
+										{vlessMeta.managedDefault ? (
+											<div className="space-y-1 pt-1">
+												<p>
+													<span className="font-mono">acceptedAuthorities</span>
+													:{" "}
+													<span className="font-mono">
+														{vlessMeta.acceptedAuthorities.length}
+													</span>
+												</p>
+												<div className="flex flex-wrap gap-2">
+													{vlessMeta.acceptedAuthorities.length > 0 ? (
+														vlessMeta.acceptedAuthorities.map((authority) => (
+															<Badge
+																key={authority}
+																variant="ghost"
+																className="font-mono"
+															>
+																{authority}
+															</Badge>
+														))
+													) : (
+														<span className="font-mono">-</span>
+													)}
+												</div>
+											</div>
+										) : null}
+										<div className="flex flex-wrap gap-2 pt-1">
+											{vlessMeta.realityServerNames.length > 0 ? (
+												vlessMeta.realityServerNames.map((name, idx) => (
+													<span
+														key={`${idx}:${name}`}
+														className={badgeClass(
+															idx === 0 ? "primary" : "ghost",
+															"default",
+															"font-mono gap-2",
+														)}
 													>
-														{authority}
-													</Badge>
+														<span>{name}</span>
+														{idx === 0 ? (
+															<span className="opacity-80">primary</span>
+														) : null}
+													</span>
 												))
 											) : (
 												<span className="font-mono">-</span>
 											)}
 										</div>
 									</div>
-								) : null}
-								<div className="flex flex-wrap gap-2 pt-1">
-									{vlessMeta.realityServerNames.length > 0 ? (
-										vlessMeta.realityServerNames.map((name, idx) => (
-											<span
-												key={`${idx}:${name}`}
-												className={badgeClass(
-													idx === 0 ? "primary" : "ghost",
-													"default",
-													"font-mono gap-2",
-												)}
-											>
-												<span>{name}</span>
-												{idx === 0 ? (
-													<span className="opacity-80">primary</span>
-												) : null}
-											</span>
-										))
-									) : (
-										<span className="font-mono">-</span>
-									)}
-								</div>
+								) : (
+									<p className="text-sm text-muted-foreground">
+										SS2022 endpoints do not have VLESS Reality configuration.
+									</p>
+								)}
 							</div>
-						) : (
-							<p className="text-sm text-muted-foreground">
-								SS2022 endpoints do not have VLESS Reality configuration.
-							</p>
-						)}
+						</div>
 					</div>
-				</div>
-			</div>
 
-			<div className="xp-card">
-				<div className="xp-card-body space-y-4">
-					<h2 className="xp-card-title">Update endpoint</h2>
-					<form
-						className="space-y-4"
-						onSubmit={(event) => {
-							event.preventDefault();
-							patchMutation.mutate();
-						}}
-					>
-						<div className="space-y-4 border-t border-border/70 pt-4">
-							<h3 className="text-lg font-semibold">
-								{endpoint.kind === "vless_reality_vision_tcp"
-									? "VLESS settings"
-									: "SS2022 settings"}
-							</h3>
-							<div className="grid gap-4">
-								<div className={FORM_ROW_CLASS}>
-									<div className="flex items-center gap-1">
-										<span className="text-sm font-medium font-mono">port</span>
-										<InlineHelpTooltip label="About port">
-											The inbound listen port on this node.
-										</InlineHelpTooltip>
-									</div>
-									<Input
-										aria-label="port"
-										type="number"
-										className={inputClass}
-										value={port}
-										min={1}
-										disabled={patchMutation.isPending || runtime.isReadOnly}
-										onChange={(event) => setPort(event.target.value)}
-									/>
-								</div>
-								<EndpointVlessTransportSettings
-									visible={Boolean(vlessMeta) && vlessXhttpCapability.available}
-									value={endpointDraft.vlessTransport}
-									xmux={
-										xmuxCapability.available ? endpointDraft.xmux : undefined
-									}
-									onXmuxChange={endpointDraft.setXmux}
-									onValueChange={endpointDraft.setVlessTransport}
-									disabled={patchMutation.isPending || runtime.isReadOnly}
-									existing
-									changed={transportChanged}
-								/>
-								{vlessMeta && !vlessMeta.managedDefault ? (
-									<>
+					<div className="xp-card">
+						<div className="xp-card-body space-y-4">
+							<h2 className="xp-card-title">Update endpoint</h2>
+							<form
+								className="space-y-4"
+								onSubmit={(event) => {
+									event.preventDefault();
+									patchMutation.mutate();
+								}}
+							>
+								<div className="space-y-4 border-t border-border/70 pt-4">
+									<h3 className="text-lg font-semibold">
+										{endpoint.kind === "vless_reality_vision_tcp"
+											? "VLESS settings"
+											: "SS2022 settings"}
+									</h3>
+									<div className="grid gap-4">
 										<div className={FORM_ROW_CLASS}>
 											<div className="flex items-center gap-1">
 												<span className="text-sm font-medium font-mono">
-													dest
+													port
 												</span>
-												<InlineHelpTooltip label="About REALITY destination">
-													REALITY destination origin. Destination is stored
-													separately from the SNI list.
+												<InlineHelpTooltip label="About port">
+													The inbound listen port on this node.
 												</InlineHelpTooltip>
 											</div>
 											<Input
-												aria-label="dest"
-												type="text"
+												aria-label="port"
+												type="number"
 												className={inputClass}
-												value={realityDest}
-												placeholder="origin.example.test:443"
+												value={port}
+												min={1}
 												disabled={patchMutation.isPending || runtime.isReadOnly}
-												onChange={(event) => setRealityDest(event.target.value)}
+												onChange={(event) => setPort(event.target.value)}
 											/>
 										</div>
-										<TagInput
-											label="serverNames"
-											value={realityServerNamesManual}
-											onChange={setRealityServerNamesManual}
-											placeholder="download.example.com"
-											disabled={patchMutation.isPending || runtime.isReadOnly}
-											inputClass={inputClass}
-											validateTag={validateRealityServerName}
-											suggestions={realityServerNameSuggestions}
-											suggestionLabel="Show destination suggestion"
-											compact
-											tooltipText={
-												"Camouflage domains (TLS SNI). Use the destination suggestion only when it should also be a serverName."
+										<EndpointVlessTransportSettings
+											visible={
+												Boolean(vlessMeta) && vlessXhttpCapability.available
 											}
-										/>
-										<EndpointRealityFingerprintSettings
-											value={realityFingerprint}
-											inputClass={inputClass}
-											disabled={patchMutation.isPending || runtime.isReadOnly}
-											onChange={setRealityFingerprint}
-										/>
-									</>
-								) : null}
-								{vlessMeta?.managedDefault ? (
-									<div className="space-y-3">
-										<div className={FORM_ROW_CLASS}>
-											<div className="flex items-center gap-1">
-												<span className="text-sm font-medium font-mono">
-													canaryUpstreamUrl
-												</span>
-												<InlineHelpTooltip label="About canary upstream URL">
-													Requests other than GET/HEAD /generate_204 are proxied
-													to this origin.
-												</InlineHelpTooltip>
-											</div>
-											<AutocompleteInput
-												aria-label="canary upstream url"
-												type="url"
-												className={inputClass}
-												value={upstreamUrl}
-												placeholder="http://127.0.0.1:8080"
-												disabled={patchMutation.isPending || runtime.isReadOnly}
-												suggestions={managedCanaryUpstreamSuggestions}
-												suggestionLabel="Show XP HTTPS listener suggestions"
-												onChange={(event) => setUpstreamUrl(event.target.value)}
-												onSuggestionSelect={setUpstreamUrl}
-											/>
-										</div>
-										<div className={FORM_ROW_CLASS}>
-											<div className="flex items-center gap-1">
-												<span className="text-sm font-medium font-mono">
-													mode
-												</span>
-												<InlineHelpTooltip label="About canary upstream mode">
-													Use an origin URL only. WebSocket uses HTTP/1.1
-													upstream; h2c is for non-upgrade HTTP.
-												</InlineHelpTooltip>
-											</div>
-											<Select
-												value={upstreamMode}
-												onValueChange={(value) =>
-													setUpstreamMode(value as CanaryUpstreamMode)
-												}
-												disabled={patchMutation.isPending || runtime.isReadOnly}
-											>
-												<SelectTrigger
-													className={selectClass}
-													aria-label="canary upstream mode"
-												>
-													<SelectValue />
-												</SelectTrigger>
-												<SelectContent>
-													<SelectItem value="auto">auto</SelectItem>
-													<SelectItem value="http1">http1</SelectItem>
-													<SelectItem value="h2c">h2c</SelectItem>
-												</SelectContent>
-											</Select>
-										</div>
-										<TagInput
-											label="accepted host[:port]"
-											value={acceptedAuthorities}
-											onChange={(next) =>
-												setAcceptedAuthorities(
-													dedupeAuthorities(
-														next
-															.map(normalizeAcceptedAuthority)
-															.filter((authority) => authority.length > 0),
-													),
-												)
+											value={endpointDraft.vlessTransport}
+											xmux={
+												xmuxCapability.available
+													? endpointDraft.xmux
+													: undefined
 											}
-											placeholder="edge.example.com"
+											onXmuxChange={endpointDraft.setXmux}
+											onValueChange={endpointDraft.setVlessTransport}
 											disabled={patchMutation.isPending || runtime.isReadOnly}
-											inputClass={inputClass}
-											validateTag={validateAcceptedAuthority}
-											allowPrimary={false}
-											suggestions={managedAcceptedAuthoritySuggestions}
-											suggestionLabel="Show access host suggestions"
-											compact
-											tooltipText={
-												"Accept additional ordinary HTTPS Host headers for camouflage routing. Omit port to use HTTPS default 443. This does not change REALITY serverNames or the canonical /generate_204 URL."
-											}
+											existing
+											changed={transportChanged}
 										/>
-									</div>
-								) : null}
-								{endpointQuery.data?.kind ===
-								"ss2022_2022_blake3_aes_128_gcm" ? (
-									<EndpointMihomoSmuxSettings
-										config={mihomoSmux}
-										available={mihomoSmuxCapability.available}
-										disabled={patchMutation.isPending || runtime.isReadOnly}
-										inputClass={inputClass}
-										maxConnections={mihomoSmuxMaxConnections}
-										minStreams={mihomoSmuxMinStreams}
-										onConfigChange={setMihomoSmux}
-										onMaxConnectionsChange={setMihomoSmuxMaxConnections}
-										onMinStreamsChange={setMihomoSmuxMinStreams}
-									/>
-								) : null}
-							</div>
-						</div>
-						<div className="xp-card-actions justify-end">
-							<Button
-								loading={patchMutation.isPending}
-								type="submit"
-								disabled={runtime.isReadOnly}
-							>
-								Save changes
-							</Button>
-						</div>
-					</form>
-				</div>
-			</div>
-
-			<div className="xp-card">
-				<div className="xp-card-body space-y-4">
-					<h2 className="xp-card-title">Probe</h2>
-					<div className="divide-y divide-border/70">
-						<div className="flex flex-col gap-3 pb-4 md:flex-row md:items-center md:justify-between">
-							<div className="space-y-1">
-								<h3 className="text-sm font-semibold">Proxy path</h3>
-								<p className="text-sm text-muted-foreground">
-									Run a cluster-wide probe for all endpoints. Results are stored
-									hourly and shown in the endpoint list.
-								</p>
-							</div>
-							<Button
-								variant="secondary"
-								loading={probeRunMutation.isPending}
-								disabled={runtime.isReadOnly || probesCapability.unavailable}
-								onClick={() => probeRunMutation.mutate()}
-							>
-								Test now
-							</Button>
-						</div>
-
-						{vlessMeta?.managedDefault ? (
-							<div className="flex flex-col gap-3 py-4 md:flex-row md:items-start md:justify-between">
-								<div className="space-y-2">
-									<div className="space-y-1">
-										<h3 className="text-sm font-semibold">
-											Canary /generate_204
-										</h3>
-										<p className="text-sm text-muted-foreground">
-											Test ordinary HTTPS access to the managed VLESS fallback.
-											This checks DNS, public ingress, TLS, and xp canary
-											without touching upstream.
-										</p>
-									</div>
-									{currentCanaryProbeResult ? (
-										<div className="space-y-3 text-xs">
-											<p className="break-all font-mono">
-												{currentCanaryProbeResult.url}
-											</p>
-											<div className="flex flex-wrap items-center gap-2">
-												{(() => {
-													const okCount = currentCanaryProbeResult.nodes.filter(
-														(node) => node.ok,
-													).length;
-													const totalCount =
-														currentCanaryProbeResult.nodes.length;
-													return (
-														<Badge
-															variant={
-																totalCount > 0 && okCount === totalCount
-																	? "default"
-																	: "destructive"
-															}
-														>
-															{okCount} / {totalCount} nodes OK
-														</Badge>
-													);
-												})()}
-											</div>
-											<div className="space-y-2">
-												{currentCanaryProbeResult.nodes.map((node) => (
-													<div
-														key={node.node_id}
-														className={CANARY_PROBE_NODE_CLASS}
-													>
-														<div className="flex min-w-0 flex-wrap items-center gap-2">
-															<span className="font-mono text-muted-foreground">
-																{node.node_id}
-															</span>
-															<Badge
-																variant={node.ok ? "default" : "destructive"}
-															>
-																{node.ok ? "204 OK" : "failed"}
-															</Badge>
-															{node.status ? (
-																<span className="font-mono text-muted-foreground">
-																	status={node.status}
-																</span>
-															) : null}
-														</div>
-														<div className="flex min-w-0 flex-wrap items-center gap-2 sm:justify-end">
-															<span className="text-muted-foreground">
-																{node.latency_ms} ms
-															</span>
-															{node.error ? (
-																<span className="break-all text-destructive">
-																	{node.error}
-																</span>
-															) : null}
-														</div>
+										{vlessMeta && !vlessMeta.managedDefault ? (
+											<>
+												<div className={FORM_ROW_CLASS}>
+													<div className="flex items-center gap-1">
+														<span className="text-sm font-medium font-mono">
+															dest
+														</span>
+														<InlineHelpTooltip label="About REALITY destination">
+															REALITY destination origin. Destination is stored
+															separately from the SNI list.
+														</InlineHelpTooltip>
 													</div>
-												))}
+													<Input
+														aria-label="dest"
+														type="text"
+														className={inputClass}
+														value={realityDest}
+														placeholder="origin.example.test:443"
+														disabled={
+															patchMutation.isPending || runtime.isReadOnly
+														}
+														onChange={(event) =>
+															setRealityDest(event.target.value)
+														}
+													/>
+												</div>
+												<TagInput
+													label="serverNames"
+													value={realityServerNamesManual}
+													onChange={setRealityServerNamesManual}
+													placeholder="download.example.com"
+													disabled={
+														patchMutation.isPending || runtime.isReadOnly
+													}
+													inputClass={inputClass}
+													validateTag={validateRealityServerName}
+													suggestions={realityServerNameSuggestions}
+													suggestionLabel="Show destination suggestion"
+													compact
+													tooltipText={
+														"Camouflage domains (TLS SNI). Use the destination suggestion only when it should also be a serverName."
+													}
+												/>
+												<EndpointRealityFingerprintSettings
+													value={realityFingerprint}
+													inputClass={inputClass}
+													disabled={
+														patchMutation.isPending || runtime.isReadOnly
+													}
+													onChange={setRealityFingerprint}
+												/>
+											</>
+										) : null}
+										{vlessMeta?.managedDefault ? (
+											<div className="space-y-3">
+												<div className={FORM_ROW_CLASS}>
+													<div className="flex items-center gap-1">
+														<span className="text-sm font-medium font-mono">
+															canaryUpstreamUrl
+														</span>
+														<InlineHelpTooltip label="About canary upstream URL">
+															Requests other than GET/HEAD /generate_204 are
+															proxied to this origin.
+														</InlineHelpTooltip>
+													</div>
+													<AutocompleteInput
+														aria-label="canary upstream url"
+														type="url"
+														className={inputClass}
+														value={upstreamUrl}
+														placeholder="http://127.0.0.1:8080"
+														disabled={
+															patchMutation.isPending || runtime.isReadOnly
+														}
+														suggestions={managedCanaryUpstreamSuggestions}
+														suggestionLabel="Show XP HTTPS listener suggestions"
+														onChange={(event) =>
+															setUpstreamUrl(event.target.value)
+														}
+														onSuggestionSelect={setUpstreamUrl}
+													/>
+												</div>
+												<div className={FORM_ROW_CLASS}>
+													<div className="flex items-center gap-1">
+														<span className="text-sm font-medium font-mono">
+															mode
+														</span>
+														<InlineHelpTooltip label="About canary upstream mode">
+															Use an origin URL only. WebSocket uses HTTP/1.1
+															upstream; h2c is for non-upgrade HTTP.
+														</InlineHelpTooltip>
+													</div>
+													<Select
+														value={upstreamMode}
+														onValueChange={(value) =>
+															setUpstreamMode(value as CanaryUpstreamMode)
+														}
+														disabled={
+															patchMutation.isPending || runtime.isReadOnly
+														}
+													>
+														<SelectTrigger
+															className={selectClass}
+															aria-label="canary upstream mode"
+														>
+															<SelectValue />
+														</SelectTrigger>
+														<SelectContent>
+															<SelectItem value="auto">auto</SelectItem>
+															<SelectItem value="http1">http1</SelectItem>
+															<SelectItem value="h2c">h2c</SelectItem>
+														</SelectContent>
+													</Select>
+												</div>
+												<TagInput
+													label="accepted host[:port]"
+													value={acceptedAuthorities}
+													onChange={(next) =>
+														setAcceptedAuthorities(
+															dedupeAuthorities(
+																next
+																	.map(normalizeAcceptedAuthority)
+																	.filter((authority) => authority.length > 0),
+															),
+														)
+													}
+													placeholder="edge.example.com"
+													disabled={
+														patchMutation.isPending || runtime.isReadOnly
+													}
+													inputClass={inputClass}
+													validateTag={validateAcceptedAuthority}
+													allowPrimary={false}
+													suggestions={managedAcceptedAuthoritySuggestions}
+													suggestionLabel="Show access host suggestions"
+													compact
+													tooltipText={
+														"Accept additional ordinary HTTPS Host headers for camouflage routing. Omit port to use HTTPS default 443. This does not change REALITY serverNames or the canonical /generate_204 URL."
+													}
+												/>
 											</div>
-											{currentCanaryProbeResult.nodes.length === 0 ? (
-												<Badge variant="destructive">no nodes returned</Badge>
-											) : null}
-										</div>
-									) : null}
+										) : null}
+										{endpointQuery.data?.kind ===
+										"ss2022_2022_blake3_aes_128_gcm" ? (
+											<EndpointMihomoSmuxSettings
+												config={mihomoSmux}
+												available={mihomoSmuxCapability.available}
+												disabled={patchMutation.isPending || runtime.isReadOnly}
+												inputClass={inputClass}
+												maxConnections={mihomoSmuxMaxConnections}
+												minStreams={mihomoSmuxMinStreams}
+												onConfigChange={setMihomoSmux}
+												onMaxConnectionsChange={setMihomoSmuxMaxConnections}
+												onMinStreamsChange={setMihomoSmuxMinStreams}
+											/>
+										) : null}
+									</div>
 								</div>
-								<Button
-									variant="secondary"
-									loading={canaryProbeMutation.isPending}
-									disabled={runtime.isReadOnly || probesCapability.unavailable}
-									onClick={() => canaryProbeMutation.mutate()}
-								>
-									Test canary
-								</Button>
-							</div>
-						) : null}
+								<div className="xp-card-actions justify-end">
+									<Button
+										loading={patchMutation.isPending}
+										type="submit"
+										disabled={runtime.isReadOnly}
+									>
+										Save changes
+									</Button>
+								</div>
+							</form>
+						</div>
 					</div>
-				</div>
-			</div>
 
-			{endpoint.kind === "vless_reality_vision_tcp" ? (
-				<div className="xp-card">
-					<div className="xp-card-body space-y-4">
-						<h2 className="xp-card-title">Rotate shortId</h2>
-						<p className="text-sm text-muted-foreground">
-							Generate a new shortId for this VLESS endpoint.
-						</p>
-						<div>
+					{vlessMeta?.managedDefault ? (
+						<EndpointCanaryProbeCard
+							adminToken={adminToken}
+							endpointId={endpointId}
+							isReadOnly={runtime.isReadOnly}
+							probesUnavailable={probesCapability.unavailable}
+						/>
+					) : null}
+
+					{endpoint.kind === "vless_reality_vision_tcp" ? (
+						<div className="xp-card">
+							<div className="xp-card-body space-y-4">
+								<h2 className="xp-card-title">Rotate shortId</h2>
+								<p className="text-sm text-muted-foreground">
+									Generate a new shortId for this VLESS endpoint.
+								</p>
+								<div>
+									<Button
+										variant="secondary"
+										loading={rotateMutation.isPending}
+										disabled={runtime.isReadOnly}
+										onClick={() => setConfirmRotateOpen(true)}
+									>
+										Rotate shortId
+									</Button>
+								</div>
+							</div>
+						</div>
+					) : null}
+
+					<div className="xp-card border border-destructive/30">
+						<div className="xp-card-body space-y-4">
+							<h2 className="xp-card-title text-destructive">Danger zone</h2>
+							<p className="text-sm text-muted-foreground">
+								Deleting an endpoint will remove it from the cluster
+								configuration.
+							</p>
 							<Button
-								variant="secondary"
-								loading={rotateMutation.isPending}
-								disabled={runtime.isReadOnly}
-								onClick={() => setConfirmRotateOpen(true)}
+								variant="danger"
+								onClick={() => setConfirmDeleteOpen(true)}
+								disabled={deleteMutation.isPending || runtime.isReadOnly}
 							>
-								Rotate shortId
+								Delete endpoint
 							</Button>
 						</div>
 					</div>
-				</div>
-			) : null}
-
-			<div className="xp-card border border-destructive/30">
-				<div className="xp-card-body space-y-4">
-					<h2 className="xp-card-title text-destructive">Danger zone</h2>
-					<p className="text-sm text-muted-foreground">
-						Deleting an endpoint will remove it from the cluster configuration.
-					</p>
-					<Button
-						variant="danger"
-						onClick={() => setConfirmDeleteOpen(true)}
-						disabled={deleteMutation.isPending || runtime.isReadOnly}
-					>
-						Delete endpoint
-					</Button>
-				</div>
-			</div>
+				</ModuleTabsPanel>
+				<ModuleTabsPanel value="probe" className="space-y-6">
+					<EndpointProbeTab
+						history={probeHistoryQuery.data}
+						isLoading={probeHistoryQuery.isLoading}
+						error={probeHistoryQuery.isError ? probeHistoryQuery.error : null}
+						onRetry={() => probeHistoryQuery.refetch()}
+						nodeNamesById={nodeNamesById}
+						isCapabilityUnavailable={probesCapability.unavailable}
+						capabilityUnavailableReason={probesCapability.reason}
+						isReadOnly={runtime.isReadOnly}
+						isTesting={probeRunMutation.isPending}
+						onTestNow={() => probeRunMutation.mutate()}
+					/>
+				</ModuleTabsPanel>
+			</ModuleTabsLayout>
 
 			<ConfirmDialog
 				open={confirmRotateOpen}

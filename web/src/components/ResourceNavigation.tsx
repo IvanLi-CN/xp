@@ -80,7 +80,7 @@ function defaultExpanded(groups: ResourceNavigationGroup[], pathname: string) {
 			.flatMap((group) => group.items)
 			.find(
 				(item) =>
-					item.children !== undefined && pathname.startsWith(`${item.href}/`),
+					item.children !== undefined && isRouteMatch(pathname, item.href),
 			)?.id ?? null
 	);
 }
@@ -156,7 +156,7 @@ export function ResourceNavigation({
 	}, [expandedResourceId, groups, pathname]);
 
 	function followLink(
-		event: MouseEvent<HTMLAnchorElement>,
+		event: MouseEvent<HTMLElement>,
 		href: string,
 		navigate: (href: string) => void,
 	) {
@@ -168,10 +168,11 @@ export function ResourceNavigation({
 			event.ctrlKey ||
 			event.shiftKey
 		) {
-			return;
+			return false;
 		}
 		event.preventDefault();
 		navigate(href);
+		return true;
 	}
 
 	function toggleItem(item: ResourceNavigationItem) {
@@ -180,6 +181,26 @@ export function ResourceNavigation({
 		setExpandedResourceId(nextExpandedResourceId);
 		if (nextExpandedResourceId !== null) {
 			onResourceRequested?.(nextExpandedResourceId);
+		}
+	}
+
+	function openItem(item: ResourceNavigationItem) {
+		if (expandedResourceId === item.id) {
+			return;
+		}
+		setExpandedResourceId(item.id);
+		onResourceRequested?.(item.id);
+	}
+
+	function handleParentRowClick(
+		event: MouseEvent<HTMLDivElement>,
+		item: ResourceNavigationItem,
+	) {
+		if (!followLink(event, item.href, onNavigate)) {
+			return;
+		}
+		if (item.children !== undefined) {
+			openItem(item);
 		}
 	}
 
@@ -205,7 +226,11 @@ export function ResourceNavigation({
 									const panelId = `${disclosureIdPrefix}-${item.id}-children`;
 									return (
 										<li key={item.id} className="space-y-1">
-											<div className="flex items-center gap-1">
+											{/* biome-ignore lint/a11y/useKeyWithClickEvents: pointer path mirrors the anchor */}
+											<div
+												className="flex items-center gap-1"
+												onClick={(event) => handleParentRowClick(event, item)}
+											>
 												<a
 													href={item.href}
 													aria-current={
@@ -219,9 +244,6 @@ export function ResourceNavigation({
 													]
 														.filter(Boolean)
 														.join(" ")}
-													onClick={(event) =>
-														followLink(event, item.href, onNavigate)
-													}
 												>
 													<Icon
 														name={item.icon}
@@ -236,7 +258,10 @@ export function ResourceNavigation({
 														aria-controls={panelId}
 														aria-expanded={isExpanded}
 														className={toggleButtonClass}
-														onClick={() => toggleItem(item)}
+														onClick={(event) => {
+															event.stopPropagation();
+															toggleItem(item);
+														}}
 													>
 														<Icon
 															name={

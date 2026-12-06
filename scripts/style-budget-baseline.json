@@ -770,10 +770,6 @@
     "long_line_count": 2,
     "max_line_length": 122
   },
-  "web/src/views/EndpointProbeStatsPage.tsx": {
-    "long_line_count": 1,
-    "max_line_length": 164
-  },
   "web/src/views/LoginPage.test.tsx": {
     "long_line_count": 1,
     "max_line_length": 133

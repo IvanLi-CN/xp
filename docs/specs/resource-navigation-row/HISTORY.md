@@ -18,8 +18,8 @@
 
 ## Related Changes
 
-- None. Record PR, commit, review, and compatibility references here; do not add task history to
-  `SPEC.md`.
+- 2026-12-07：新建主题 Spec、IMPLEMENTATION 与 HISTORY；`ResourceNavigation` 的默认展开改为
+  索引页或子路径，父行点击改为“展开 + 导航”，展开/折叠按钮只切换且不导航。
 
 ## References
 

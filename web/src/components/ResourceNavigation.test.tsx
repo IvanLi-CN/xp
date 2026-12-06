@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -80,7 +81,7 @@ describe("<ResourceNavigation />", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("starts collapsed at the exact index route and uses the shared scroll area", () => {
+	it("starts expanded at the exact index route and uses the shared scroll area", () => {
 		const onNavigate = vi.fn();
 		render(
 			<ResourceNavigation
@@ -91,12 +92,18 @@ describe("<ResourceNavigation />", () => {
 			/>,
 		);
 
-		expect(screen.queryByText("User 01")).toBeNull();
-		fireEvent.click(screen.getByRole("button", { name: "Expand Users" }));
+		expect(
+			screen.getByRole("button", { name: "Collapse Users" }),
+		).toHaveAttribute("aria-expanded", "true");
+		expect(screen.queryByRole("button", { name: "Expand Users" })).toBeNull();
 		expect(screen.getByRole("link", { name: "Users" })).toHaveAttribute(
 			"aria-current",
 			"page",
 		);
+		expect(
+			screen.getByRole("button", { name: "Expand Nodes" }),
+		).toHaveAttribute("aria-expanded", "false");
+		expect(screen.queryByText("Node 01")).toBeNull();
 
 		expect(screen.getByText("User 01")).toBeInTheDocument();
 		expect(screen.getByText("User 12")).toBeInTheDocument();
@@ -112,6 +119,156 @@ describe("<ResourceNavigation />", () => {
 
 		fireEvent.click(screen.getByRole("link", { name: "Dashboard" }));
 		expect(onNavigate).toHaveBeenCalledWith("/");
+	});
+
+	it("navigates and stays expanded when the parent row is clicked", () => {
+		const onNavigate = vi.fn();
+		const onResourceNavigate = vi.fn();
+
+		function NavigationHarness() {
+			const [pathname, setPathname] = useState("/endpoints/endpoint-01");
+			return (
+				<ResourceNavigation
+					ariaLabel="Primary navigation"
+					groups={groups}
+					pathname={pathname}
+					onNavigate={(href) => {
+						onNavigate(href);
+						setPathname(href);
+					}}
+					onResourceNavigate={onResourceNavigate}
+				/>
+			);
+		}
+
+		render(<NavigationHarness />);
+
+		expect(screen.getByText("Endpoint 01")).toBeInTheDocument();
+		expect(
+			screen.getByRole("button", { name: "Collapse Endpoints" }),
+		).toHaveAttribute("aria-expanded", "true");
+
+		fireEvent.click(screen.getByRole("link", { name: "Endpoints" }));
+
+		expect(onNavigate).toHaveBeenCalledWith("/endpoints");
+		expect(onResourceNavigate).not.toHaveBeenCalled();
+		expect(
+			screen.getByRole("button", { name: "Collapse Endpoints" }),
+		).toHaveAttribute("aria-expanded", "true");
+		expect(screen.getByText("Endpoint 01")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("link", { name: "Endpoints" }));
+		expect(
+			screen.getByRole("button", { name: "Collapse Endpoints" }),
+		).toHaveAttribute("aria-expanded", "true");
+		expect(screen.getByText("Endpoint 01")).toBeInTheDocument();
+	});
+
+	it("expands again when the row area outside the label and toggle is clicked", () => {
+		const onNavigate = vi.fn();
+		render(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/nodes"
+				onNavigate={onNavigate}
+			/>,
+		);
+
+		const nodesRow = screen.getByRole("link", { name: "Nodes" }).parentElement;
+		if (!nodesRow) throw new Error("Nodes row is missing.");
+		expect(screen.getByText("Node 01")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "Collapse Nodes" }));
+		expect(screen.queryByText("Node 01")).toBeNull();
+
+		fireEvent.click(nodesRow);
+
+		expect(onNavigate).toHaveBeenCalledWith("/nodes");
+		expect(screen.getByText("Node 01")).toBeInTheDocument();
+		expect(
+			screen.getByRole("button", { name: "Collapse Nodes" }),
+		).toHaveAttribute("aria-expanded", "true");
+	});
+
+	it("toggles only its own section from the disclosure button and never navigates", () => {
+		const onNavigate = vi.fn();
+		const onResourceRequested = vi.fn();
+		const { rerender } = render(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/users"
+				onNavigate={onNavigate}
+				onResourceRequested={onResourceRequested}
+			/>,
+		);
+
+		fireEvent.click(screen.getByRole("button", { name: "Collapse Users" }));
+		expect(onNavigate).not.toHaveBeenCalled();
+		expect(onResourceRequested).not.toHaveBeenCalled();
+		expect(screen.queryByText("User 01")).toBeNull();
+		expect(
+			screen.getByRole("button", { name: "Expand Users" }),
+		).toHaveAttribute("aria-expanded", "false");
+
+		rerender(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/users"
+				onNavigate={onNavigate}
+				onResourceRequested={onResourceRequested}
+			/>,
+		);
+		expect(
+			screen.getByRole("button", { name: "Expand Users" }),
+		).toHaveAttribute("aria-expanded", "false");
+
+		fireEvent.click(screen.getByRole("button", { name: "Expand Nodes" }));
+		expect(
+			screen.getByRole("button", { name: "Collapse Nodes" }),
+		).toHaveAttribute("aria-expanded", "true");
+		expect(
+			screen.getByRole("button", { name: "Expand Users" }),
+		).toHaveAttribute("aria-expanded", "false");
+
+		fireEvent.click(screen.getByRole("button", { name: "Expand Users" }));
+		expect(
+			screen.getByRole("button", { name: "Expand Nodes" }),
+		).toHaveAttribute("aria-expanded", "false");
+		expect(
+			screen.getByRole("button", { name: "Collapse Users" }),
+		).toHaveAttribute("aria-expanded", "true");
+		expect(onNavigate).not.toHaveBeenCalled();
+		expect(onResourceRequested).toHaveBeenCalledTimes(2);
+		expect(onResourceRequested).toHaveBeenNthCalledWith(1, "nodes");
+		expect(onResourceRequested).toHaveBeenNthCalledWith(2, "users");
+	});
+
+	it("only navigates from an item without children", () => {
+		const onNavigate = vi.fn();
+		render(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/users"
+				onNavigate={onNavigate}
+			/>,
+		);
+
+		const dashboard = screen.getByRole("link", { name: "Dashboard" });
+		expect(dashboard.parentElement?.querySelector("button")).toBeNull();
+		expect(dashboard).not.toHaveAttribute("aria-expanded");
+		expect(screen.getAllByRole("button")).toHaveLength(3);
+
+		fireEvent.click(dashboard);
+
+		expect(onNavigate).toHaveBeenCalledWith("/");
+		expect(
+			screen.getByRole("button", { name: "Collapse Users" }),
+		).toHaveAttribute("aria-expanded", "true");
+		expect(screen.queryByText("Node 01")).toBeNull();
 	});
 
 	it("keeps only one resource group expanded and allows every group to close", () => {
@@ -216,6 +373,13 @@ describe("<ResourceNavigation />", () => {
 			...container.querySelectorAll("[aria-controls]"),
 		].map((button) => button.getAttribute("aria-controls"));
 		expect(new Set(disclosureIds).size).toBe(disclosureIds.length);
+
+		const collapseUsers = screen.getAllByRole("button", {
+			name: "Collapse Users",
+		})[0];
+		if (!collapseUsers) throw new Error("Users disclosure is missing.");
+		fireEvent.click(collapseUsers);
+		expect(onResourceRequested).not.toHaveBeenCalled();
 
 		const expandUsers = screen.getAllByRole("button", {
 			name: "Expand Users",

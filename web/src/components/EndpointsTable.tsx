@@ -76,8 +76,9 @@ export function EndpointsTable(props: {
 										"inline-flex items-center rounded-md outline-none transition-opacity",
 										"hover:opacity-80 focus-visible:ring-2 focus-visible:ring-ring/50",
 									].join(" ")}
-									to="/endpoints/$endpointId/probe"
+									to="/endpoints/$endpointId"
 									params={{ endpointId: endpoint.endpoint_id }}
+									search={{ tab: "probe" }}
 								>
 									<EndpointProbeBar slots={endpoint.probe?.slots ?? []} />
 								</Link>
@@ -160,8 +161,9 @@ export function EndpointsTable(props: {
 									"outline-none transition-colors hover:bg-muted/50",
 									"focus-visible:ring-2 focus-visible:ring-ring/50",
 								].join(" ")}
-								to="/endpoints/$endpointId/probe"
+								to="/endpoints/$endpointId"
 								params={{ endpointId: endpoint.endpoint_id }}
+								search={{ tab: "probe" }}
 							>
 								<span className="flex items-center justify-between gap-2 text-xs font-medium">
 									<span>Probe (24h)</span>

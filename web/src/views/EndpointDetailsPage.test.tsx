@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fixtureCatalog } from "../fixture-policy/catalog";
 
+import { fetchAdminEndpointProbeHistory } from "../api/adminEndpointProbes";
 import { fetchAdminEndpoint, patchAdminEndpoint } from "../api/adminEndpoints";
 import { fetchAdminNodes } from "../api/adminNodes";
 import { resolveApiCompatibility } from "../api/apiCompatibility";
@@ -20,9 +21,10 @@ import { UiPrefsProvider } from "../components/UiPrefs";
 import { createQueryClient } from "../queryClient";
 import { EndpointDetailsPage } from "./EndpointDetailsPage";
 
-const { mockNavigate, mockReadAdminToken } = vi.hoisted(() => ({
+const { mockNavigate, mockReadAdminToken, mockUseSearch } = vi.hoisted(() => ({
 	mockNavigate: vi.fn(),
 	mockReadAdminToken: vi.fn(() => "admintoken"),
+	mockUseSearch: vi.fn(() => ({}) as Record<string, string>),
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => {
@@ -44,6 +46,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 		),
 		useNavigate: () => mockNavigate,
 		useParams: () => ({ endpointId: fixtureCatalog.endpointId.fixture172() }),
+		useSearch: () => mockUseSearch(),
 	};
 });
 
@@ -56,6 +59,16 @@ vi.mock("../api/adminEndpoints", async (importOriginal) => {
 	};
 });
 vi.mock("../api/adminNodes");
+vi.mock("../api/adminEndpointProbes", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../api/adminEndpointProbes")>();
+	return {
+		...actual,
+		fetchAdminEndpointProbeHistory: vi.fn(),
+		runAdminEndpointCanaryProbe: vi.fn(),
+		runAdminEndpointProbeRun: vi.fn(),
+	};
+});
 
 vi.mock("../components/auth", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../components/auth")>();
@@ -135,12 +148,71 @@ describe("EndpointDetailsPage", () => {
 		mockNavigate.mockReset();
 		mockReadAdminToken.mockReset();
 		mockReadAdminToken.mockReturnValue("admintoken");
+		mockUseSearch.mockReset();
+		mockUseSearch.mockReturnValue({});
 		vi.clearAllMocks();
 		setupMocks();
 	});
 
 	afterEach(() => {
 		cleanup();
+	});
+
+	it("renders the details tab by default and keeps probe history unfetched", async () => {
+		renderPage();
+
+		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		expect(screen.queryByText("Cluster probe")).toBeNull();
+		expect(vi.mocked(fetchAdminEndpointProbeHistory)).not.toHaveBeenCalled();
+	});
+
+	it("restores the probe tab from the URL and loads probe history lazily", async () => {
+		mockUseSearch.mockReturnValue({ tab: "probe" });
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
+		renderPage();
+
+		expect(await screen.findByText("Cluster probe")).toBeInTheDocument();
+		expect(screen.queryByText("Update endpoint")).toBeNull();
+		await waitFor(() =>
+			expect(vi.mocked(fetchAdminEndpointProbeHistory)).toHaveBeenCalledWith(
+				"admintoken",
+				fixtureCatalog.endpointId.fixture172(),
+				24,
+				expect.any(AbortSignal),
+			),
+		);
+	});
+
+	it("falls back to the details tab for an unknown tab value", async () => {
+		mockUseSearch.mockReturnValue({ tab: "bogus" });
+		renderPage();
+
+		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		expect(screen.queryByText("Cluster probe")).toBeNull();
+	});
+
+	it("writes the selected tab into the URL", async () => {
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
+		renderPage();
+		await screen.findByText("Update endpoint");
+
+		fireEvent.click(screen.getByRole("tab", { name: "Probe" }));
+
+		expect(await screen.findByText("Cluster probe")).toBeInTheDocument();
+		const navigation = mockNavigate.mock.calls.at(-1)?.[0] as {
+			search?: (current: Record<string, unknown>) => Record<string, unknown>;
+		};
+		expect(navigation.search?.({})).toEqual({ tab: "probe" });
 	});
 
 	it("restores managed suggestions and keeps the managed patch payload stable", async () => {

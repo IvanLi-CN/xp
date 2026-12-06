@@ -20,8 +20,13 @@
 
 ## Related Changes
 
-- None. Record PR, commit, review, and compatibility references here; do not add task history to
-  `SPEC.md`.
+2026-12-07：
+
+- 新建主题 Spec、IMPLEMENTATION 与 HISTORY，冻结 URL 形态、tab 顺序与懒加载口径。
+- 合并 `/endpoints/{endpoint_id}` 与 `/endpoints/{endpoint_id}/probe` 为单一 Endpoint Panel；
+  旧路径从应用与 Storybook 路由表移除且不重定向，未匹配路径改由 `AppNotFound` 兜底。
+- 集群探针触发入口从 details 卡片迁入 probe tab；details 卡片改名为 `Canary probe`。
+- 侧栏 endpoint 子链接开始携带当前合法 `tab`；列表页与探针运行页入口改写为 `?tab=probe`。
 
 ## References
 

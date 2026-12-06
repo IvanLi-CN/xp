@@ -148,11 +148,12 @@ export default meta;
 
 type Story = StoryObj<typeof ResourceNavigation>;
 
-export const IndexCollapsed: Story = {
+export const IndexExpanded: Story = {
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		await expect(canvas.queryByText("User 01")).toBeNull();
-		await userEvent.click(canvas.getByRole("button", { name: "Expand Users" }));
+		await expect(
+			canvas.getByRole("button", { name: "Collapse Users" }),
+		).toHaveAttribute("aria-expanded", "true");
 		await expect(canvas.getByText(LONG_USER)).toBeInTheDocument();
 		const resourceList = canvas.getByTestId("resource-list-users");
 		await expect(resourceList).toHaveClass("max-h-[20rem]");

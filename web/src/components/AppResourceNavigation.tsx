@@ -7,6 +7,7 @@ import { fetchAdminUsers } from "../api/adminUsers";
 import type { ApiCompatibilityResult } from "../api/apiCompatibility";
 import { isBackendApiError } from "../api/backendError";
 import { getApiCapabilityState } from "../api/useApiCompatibility";
+import { isEndpointPanelTab } from "../views/endpointPanelTabs";
 import { isNodeDetailsTab } from "../views/nodeDetailsTabs";
 import {
 	ResourceNavigation,
@@ -97,6 +98,13 @@ export function AppResourceNavigation({
 		currentNodeDetailsTab && isNodeDetailsTab(currentNodeDetailsTab)
 			? `?tab=${encodeURIComponent(currentNodeDetailsTab)}`
 			: "";
+	const currentEndpointPanelTab = pathname.startsWith("/endpoints/")
+		? new URLSearchParams(search).get("tab")
+		: null;
+	const currentEndpointPanelTabQuery =
+		currentEndpointPanelTab && isEndpointPanelTab(currentEndpointPanelTab)
+			? `?tab=${encodeURIComponent(currentEndpointPanelTab)}`
+			: "";
 	const adminNodes = useQuery({
 		queryKey: adminNodesQueryKey,
 		enabled:
@@ -166,7 +174,7 @@ export function AppResourceNavigation({
 					return {
 						id: endpoint.endpoint_id,
 						label: endpointName,
-						href: `/endpoints/${encodeURIComponent(endpoint.endpoint_id)}`,
+						href: `/endpoints/${encodeURIComponent(endpoint.endpoint_id)}${currentEndpointPanelTabQuery}`,
 						ariaLabel: `${
 							isLocalEndpoint ? "Endpoint on current hosting node" : "Endpoint"
 						} ${endpointName} (${endpoint.endpoint_id})`,
@@ -249,6 +257,7 @@ export function AppResourceNavigation({
 		nodesRequested,
 		onRetryCompatibility,
 		currentNodeDetailsTabQuery,
+		currentEndpointPanelTabQuery,
 		usersCapability,
 		usersRequested,
 	]);

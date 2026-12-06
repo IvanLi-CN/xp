@@ -13,6 +13,7 @@ import {
 import { PrimaryBackendProvider } from "../src/backend/PrimaryBackendProvider";
 import { resetPrimaryBackendTransportForTests } from "../src/backend/primaryBackend";
 import { AppLayout } from "../src/components/AppLayout";
+import { AppNotFound } from "../src/components/AppNotFound";
 import { PwaStatusPrompt } from "../src/components/PwaStatusPrompt";
 import { ToastProvider } from "../src/components/Toast";
 import { UiPrefsProvider } from "../src/components/UiPrefs";
@@ -26,7 +27,6 @@ import { createQueryClient } from "../src/queryClient";
 import { EndpointDetailsPage } from "../src/views/EndpointDetailsPage";
 import { EndpointNewPage } from "../src/views/EndpointNewPage";
 import { EndpointProbeRunPage } from "../src/views/EndpointProbeRunPage";
-import { EndpointProbeStatsPage } from "../src/views/EndpointProbeStatsPage";
 import { EndpointsPage } from "../src/views/EndpointsPage";
 import { HomePage } from "../src/views/HomePage";
 import { LoginPage } from "../src/views/LoginPage";
@@ -180,6 +180,7 @@ const preview: Preview = {
 
 			const rootRoute = createRootRoute({
 				component: RootLayout,
+				notFoundComponent: () => <AppNotFound />,
 			});
 
 			const storyRoute = createRoute({
@@ -197,6 +198,7 @@ const preview: Preview = {
 			const appRoute = createRoute({
 				getParentRoute: () => rootRoute,
 				id: "app",
+				notFoundComponent: () => <AppNotFound />,
 				component: AppLayout,
 			});
 
@@ -246,12 +248,6 @@ const preview: Preview = {
 				getParentRoute: () => appRoute,
 				path: "/endpoints/$endpointId",
 				component: EndpointDetailsPage,
-			});
-
-			const endpointProbeRoute = createRoute({
-				getParentRoute: () => appRoute,
-				path: "/endpoints/$endpointId/probe",
-				component: EndpointProbeStatsPage,
 			});
 
 			const endpointProbeRunRoute = createRoute({
@@ -330,7 +326,6 @@ const preview: Preview = {
 				endpointsRoute,
 				endpointNewRoute,
 				endpointDetailsRoute,
-				endpointProbeRoute,
 				endpointProbeRunRoute,
 				serviceMonitorsRoute,
 				serviceMonitorNewRoute,
