@@ -78,6 +78,8 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Mihomo import          | active     | complete       | [Spec][56] | -          | Pasted nodes  |
 | Native VLESS XHTTP     | active     | design locked  | [Spec][57] | -          | Host gate     |
 | Native SS2022          | active     | unverified     | [Spec][61] | -          | pending       |
+| Endpoint panel tabs    | active     | not started    | [Spec][62] | -          | details/probe |
+| Resource nav row       | active     | not started    | [Spec][63] | -          | index expand  |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md
@@ -140,5 +142,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 [59]: tcp-connection-history/SPEC.md
 [60]: node-quota-enforcement/SPEC.md
 [61]: native-ss2022-proxy/SPEC.md
+[62]: endpoint-detail-tabs/SPEC.md
+[63]: resource-navigation-row/SPEC.md
 
 | XP 运维 Skill | active | 项目内维护与 runtime 审计 | [SPEC](xp-infra-skill/SPEC.md) | - |

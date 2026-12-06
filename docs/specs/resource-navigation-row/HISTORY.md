@@ -1,0 +1,27 @@
+# 资源导航父行交互主题历史
+
+> 这里记录主题局部生命周期、替换、兼容性与必要背景；完整 ADR 取舍保留在 `docs/adr/`。
+
+## Lifecycle / Compatibility
+
+- 主题于 2026-12-06 新建，首次把主侧栏父行的点击语义写成独立契约。
+- 与 `docs/specs/scroll-containers` 分工：本主题只定义父行的点击与展开语义，
+  子项列表的滚动模型仍归滚动容器规范。
+- 兼容性：不改变任何后端接口与 URL 结构；只改变父行点击后的展开结果，因此没有接口兼容窗口。
+
+## Replacements / Background
+
+- 背景：父行只有按钮能展开/折叠，且停在 section 索引页时该 section 是收起的；
+  管理员点击标签后侧栏收拢，与其“进入该分类”的意图冲突。
+- 未新增 ADR：这是可逆的交互口径调整，且与端点 Panel 合并同一批交付，
+  理由已记录在本主题与 `docs/specs/endpoint-detail-tabs`。
+
+## Related Changes
+
+- None. Record PR, commit, review, and compatibility references here; do not add task history to
+  `SPEC.md`.
+
+## References
+
+- `./SPEC.md`
+- `./IMPLEMENTATION.md`
