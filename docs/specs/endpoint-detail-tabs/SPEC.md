@@ -57,7 +57,7 @@ None
 
 - Endpoint Panel MUST 只由 `/endpoints/{endpoint_id}` 提供；当前合法 tab MUST 写入 `tab`
   查询参数，取值为 `details` 或 `probe`。
-- 缺失或非法 `tab` MUST 回退到 `details`，且 MUST NOT 报错或渲染空视图。
+- 缺失或非法 `tab` MUST 回退到 `probe`，且 MUST NOT 报错或渲染空视图。
 - `/endpoints/{endpoint_id}/probe` MUST NOT 继续作为路由存在，MUST NOT 通过重定向复活。
 - Inputs：路由参数 `endpoint_id`，查询参数 `tab`。
 - Outputs：URL 中的合法 tab、刷新或直达后恢复同一 tab、非法值的 `details` 回退。
@@ -65,13 +65,13 @@ None
 ### REQ-ENDPOINT-TAB-CONTINUITY
 
 - 从主侧栏的资源列表在 Endpoint Panel 之间切换时，目标链接 MUST 携带当前合法 tab。
-- 从端点列表页或任何不带 `tab` 的链接进入时 MUST 打开 `details`。
+- 从端点列表页或任何不带 `tab` 的链接进入时 MUST 打开默认的 `probe`。
 - 探针运行详情页返回 Endpoint Panel 时 MUST 回到 `probe`。
 - 其他资源导航（nodes、users、非资源条目）MUST NOT 携带 endpoint 的 `tab` 参数。
 
 ### REQ-ENDPOINT-TAB-ORDER
 
-- Panel Tab 顺序 MUST 固定为 `Details`、`Probe`。
+- Panel Tab 顺序 MUST 固定为 `Probe`、`Details`，且默认选中 `Probe`。
 - 桌面 `TabsList` 与移动选择器 MUST 共享同一顺序、同一标签文案与同一 tab 取值。
 
 ### REQ-ENDPOINT-TAB-HEADER
@@ -124,7 +124,7 @@ REQ-ENDPOINT-TAB-REMOVAL
 
 - Given 管理员直接打开 `/endpoints/{id}?tab=probe`，When 页面加载完成，Then 显示 Probe tab
   且 URL 保持该参数。
-- Given 管理员打开 `/endpoints/{id}?tab=unknown`，When 页面加载完成，Then 显示 Details tab。
+- Given 管理员打开 `/endpoints/{id}?tab=unknown`，When 页面加载完成，Then 显示 Probe tab。
 - Given 管理员位于 `/endpoints/{id}?tab=probe`，When 通过侧栏切换到另一个 endpoint，
   Then 目标 URL 携带 `tab=probe` 且页面显示 Probe tab。
 - Given 管理员位于任一 tab，When 查看 Panel，Then 只存在一个身份页头，Back 回到端点列表、

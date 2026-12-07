@@ -6,8 +6,8 @@ export const ENDPOINT_PANEL_TAB_OPTIONS: Array<{
 	value: EndpointPanelTab;
 	label: string;
 }> = [
-	{ value: "details", label: "Details" },
 	{ value: "probe", label: "Probe" },
+	{ value: "details", label: "Details" },
 ];
 
 export function isEndpointPanelTab(value: string): value is EndpointPanelTab {
@@ -18,5 +18,5 @@ export function endpointPanelTabOrDefault(
 	value: string | undefined,
 ): EndpointPanelTab {
 	if (value !== undefined && isEndpointPanelTab(value)) return value;
-	return "details";
+	return "probe";
 }

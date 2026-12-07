@@ -40,7 +40,8 @@
 - `tsc -b`：通过（exit 0）。
 - `biome check`（本主题改动文件）：通过，无修复项。
 - 单元测试：`EndpointProbeTab.test.tsx` 7 passed；`EndpointDetailsPage.test.tsx` 14 passed
-  （含默认 Details、`?tab=probe` 恢复、非法值回退、tab 写回 URL、details 下不发起探针历史请求）。
+  （默认 Probe、`?tab=details` 恢复、非法值回退 Probe、tab 顺序与写回 URL、
+  details 下不发起探针历史请求）。
 
 - Storybook play（`endpoint-panel-tabs`）：`EndpointProbePages`（`HistoryWithNodeNames`、
   `RemovedProbePathShowsNotFound`）与 `EndpointDetailsPage`（`ProbeTabFromUrl`、

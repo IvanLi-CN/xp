@@ -22,6 +22,8 @@
 
 2026-12-07：
 
+- 按管理员反馈把 Panel Tab 顺序改为 `Probe`、`Details`，并将 `Probe` 设为缺省选中；
+  缺失或非法 `tab` 一并回退到 `probe`。
 - 新建主题 Spec、IMPLEMENTATION 与 HISTORY，冻结 URL 形态、tab 顺序与懒加载口径。
 - 合并 `/endpoints/{endpoint_id}` 与 `/endpoints/{endpoint_id}/probe` 为单一 Endpoint Panel；
   旧路径从应用与 Storybook 路由表移除且不重定向，未匹配路径改由 `AppNotFound` 兜底。

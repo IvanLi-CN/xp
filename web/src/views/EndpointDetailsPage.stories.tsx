@@ -9,7 +9,7 @@ const meta = {
 	render: () => <div />,
 	parameters: {
 		router: {
-			initialEntry: `/endpoints/${ENDPOINT_ID}`,
+			initialEntry: `/endpoints/${ENDPOINT_ID}?tab=details`,
 		},
 		mockApi: {
 			data: {
@@ -290,7 +290,7 @@ export const ManagedDefaultAliasDefaultsTo443: Story = {
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await expect(
-			await canvas.findByRole("heading", { name: "Endpoint details" }),
+			await canvas.findByRole("tablist", { name: "Endpoint panel views" }),
 		).toBeInTheDocument();
 		const input = await canvas.findByLabelText("accepted host[:port]");
 		const tagInputControl = input.closest("[data-testid='tag-input-control']");
@@ -360,7 +360,7 @@ export const ManagedDefaultNodeAliasSuggestionsWithoutUpstreamHistory: Story = {
 	tags: ["managed-vless-autocomplete"],
 	parameters: {
 		router: {
-			initialEntry: `/endpoints/${fixtureCatalog.endpointId.fixture128()}`,
+			initialEntry: `/endpoints/${fixtureCatalog.endpointId.fixture128()}?tab=details`,
 		},
 		mockApi: {
 			data: {
