@@ -14,6 +14,9 @@
 
 - 当前 PR labels 会在合并后变化，不能作为历史发布决定的稳定来源。
 - #267 曾因 `type:skip` 被跳过，纠正发布必须锁定其合并提交与 `3.33.0` expected version。
+- CI 性能样本的缓存命名空间含 workflow attempt，部分重跑（`gh run rerun --failed`）无法为
+  warm 恢复 cold 缓存；assert 因此先校验回执并拒绝跨 attempt 的样本，而不是把它报成
+  时长上限超限。
 
 ## References
 

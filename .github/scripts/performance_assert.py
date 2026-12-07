@@ -280,6 +280,37 @@ def observability_metrics(
     }
 
 
+def sample_run_attempts(jobs: list[dict[str, Any]], sample: int) -> dict[int, list[str]]:
+    """Maps each workflow attempt to the sample jobs measured under it."""
+    attempts: dict[int, list[str]] = {}
+    for job in jobs:
+        name = str(job.get("name", ""))
+        if re.fullmatch(rf"sample-{sample} / (?:cold|warm) / .+", name) is None:
+            continue
+        attempt = job.get("run_attempt")
+        if attempt is None:
+            continue
+        attempts.setdefault(int(attempt), []).append(name)
+    return attempts
+
+
+def assert_single_sample_attempt(jobs: list[dict[str, Any]], sample: int) -> None:
+    """Rejects a sample measured across two workflow attempts.
+
+    The performance cache namespace embeds the workflow attempt, so a partially re-run
+    workflow (``gh run rerun --failed``) pairs a warm job from the new attempt with cold
+    caches saved under the previous one. That measures a cold phase against the warm
+    ceiling, which is not the regression signal that ceiling is defined on.
+    """
+    attempts = sample_run_attempts(jobs, sample)
+    if len(attempts) > 1:
+        raise PerformanceError(
+            f"sample-{sample} mixes workflow attempts {sorted(attempts)}; "
+            "a partially re-run workflow cannot restore its cold caches, so re-run the "
+            "entire workflow instead of failed jobs"
+        )
+
+
 def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dict[str, Any]:
     components = ("rust", "rust-clippy", "rust-contracts", "docs", "web", "storybook", "docker-smoke")
     cache_components = (
@@ -288,6 +319,7 @@ def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dic
     samples: dict[str, Any] = {}
     for sample in range(1, 4):
         phase_seconds: dict[str, float] = {}
+        assert_single_sample_attempt(jobs, sample)
         for phase, limit in CI_PHASE_LIMITS:
             durations = {}
             for component in components:
@@ -299,19 +331,9 @@ def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dic
                 # workload steps. Complete job wall-clock remains reported
                 # separately in observability metrics.
                 durations[component] = ci_workload_duration(job)
-            web_storybook_path = durations["web"] + durations["storybook"]
-            independent_path = max(
-                duration
-                for component, duration in durations.items()
-                if component not in ("web", "storybook")
-            )
-            critical = max(web_storybook_path, independent_path)
-            if critical > limit:
-                raise PerformanceError(
-                    f"{phase}-{sample} critical path {critical:.1f}s exceeds {limit}s"
-                )
-            phase_seconds[phase] = critical
-
+            # Cache receipts are checked before the wall-clock ceiling: a phase that
+            # restored nothing measured a cold build, so the receipt names the cause of
+            # any ceiling breach instead of the duration it produced.
             for component in cache_components:
                 matches = [
                     receipt
@@ -327,8 +349,22 @@ def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dic
                 expected = phase == "warm"
                 if matches[0].get("cache_hit") is not expected:
                     raise PerformanceError(
-                        f"cache receipt mismatch for {phase}-{sample}/{component}"
+                        f"cache receipt mismatch for {phase}-{sample}/{component}: "
+                        f"cache_hit={matches[0].get('cache_hit')}, "
+                        f"expected {str(expected).lower()}"
                     )
+            web_storybook_path = durations["web"] + durations["storybook"]
+            independent_path = max(
+                duration
+                for component, duration in durations.items()
+                if component not in ("web", "storybook")
+            )
+            critical = max(web_storybook_path, independent_path)
+            if critical > limit:
+                raise PerformanceError(
+                    f"{phase}-{sample} critical path {critical:.1f}s exceeds {limit}s"
+                )
+            phase_seconds[phase] = critical
         samples[str(sample)] = phase_seconds
     verify = find_one(jobs, r"verify")
     assertion = find_one(jobs, r"assert")

@@ -185,6 +185,47 @@ class CiPerformanceTests(unittest.TestCase):
         with self.assertRaises(performance.PerformanceError):
             performance.assert_ci(self.valid_ci_jobs(), receipts)
 
+    def test_ci_reports_a_cache_receipt_before_the_warm_ceiling(self):
+        receipts = self.valid_receipts()
+        for receipt in receipts:
+            if (
+                receipt["sample"] == "1"
+                and receipt["phase"] == "warm"
+                and receipt["component"] == "rust"
+            ):
+                receipt["cache_hit"] = False
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            # A warm phase that restored nothing runs as long as a cold one and is the
+            # ceiling breach the receipt above explains.
+            if candidate["name"] == "sample-1 / warm / rust":
+                candidate["completed_at"] = "2026-09-05T00:05:01Z"
+                candidate["steps"][0]["completed_at"] = "2026-09-05T00:05:01Z"
+        with self.assertRaises(performance.PerformanceError) as raised:
+            performance.assert_ci(jobs, receipts)
+        self.assertIn("cache receipt mismatch", str(raised.exception))
+        self.assertIn("cache_hit=False, expected true", str(raised.exception))
+        self.assertNotIn("critical path", str(raised.exception))
+
+    def test_ci_fails_closed_when_a_sample_mixes_workflow_attempts(self):
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            candidate["run_attempt"] = 1
+            if candidate["name"].startswith("sample-1 / warm / "):
+                candidate["run_attempt"] = 2
+        with self.assertRaises(performance.PerformanceError) as raised:
+            performance.assert_ci(jobs, self.valid_receipts())
+        message = str(raised.exception)
+        self.assertIn("sample-1 mixes workflow attempts [1, 2]", message)
+        self.assertIn("re-run the entire workflow", message)
+
+    def test_ci_accepts_one_workflow_attempt_per_sample(self):
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            candidate["run_attempt"] = 2
+        result = performance.assert_ci(jobs, self.valid_receipts())
+        self.assertEqual(result["status"], "pass")
+
     def test_ci_workload_metric_is_observational_only(self):
         workload_job = job("sample-1 / warm / rust", 900)
         workload_job["steps"] = [

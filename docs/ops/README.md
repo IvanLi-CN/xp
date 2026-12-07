@@ -1821,6 +1821,9 @@ runner; warm
 remains
 the tighter regression signal after cache population.
 
+The SS2022 bind-only status test reserves its loopback port pair with retry, so a runner port
+collision cannot fail a cold sample.
+
 The three cache-heavy workflows — `ci-performance`, `release-performance`, and
 `resource-evidence` — share one concurrency group per ref, so runs against the same ref queue instead
 of running together. Together they write far more than the 10 GiB repository cache pool, and an
@@ -1845,6 +1848,10 @@ required job start through the latest required job completion; queue delay remai
 and critical path follows the declared workflow dependency graph. Durations use GitHub Job
 `started_at` and `completed_at`; missing jobs, failed jobs, incomplete timestamps, SHA mismatches,
 and malformed cache receipts fail closed.
+Cache receipts are compared before the wall-clock ceilings, so a phase that restored nothing reports
+the receipt conflict instead of the longer duration it produced. A sample whose cold and warm jobs
+span two workflow attempts fails closed too: the attempt-scoped cache namespace cannot be
+half-restored, so re-run the entire workflow — not its failed jobs — when a performance run is red.
 Release cache presence is reported, not enforced: `release_cache` records which run-scoped prefixes
 the provider still retains and why any are missing, and only an entirely empty scope fails closed.
 Run-scoped entries can be evicted by an unrelated measurement before this job reads them, so

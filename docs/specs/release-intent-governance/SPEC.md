@@ -45,7 +45,8 @@
 - **REQ-BUILD**: 正式 Release 必须通过共享构建图并行产生目标 SHA 的 Web、musl 和
   managed-runtime 产物，只允许发布同一 run-scoped artifact prefix 的完整产物集。
 - **REQ-PERFORMANCE**: 性能验收必须锁定 workflow SHA 与 `target_sha`，只使用已完成
-  Job 的执行时间，具有读权限且不得创建 tag、镜像版本或 GitHub Release。
+  Job 的执行时间，具有读权限且不得创建 tag、镜像版本或 GitHub Release；单个 CI 样本的
+  cold 与 warm 必须来自同一 workflow attempt，缓存回执冲突必须先于时长上限被报出。
 
 ### MUST
 
@@ -111,7 +112,8 @@
 - **VER-BUILD** covers: REQ-BUILD. workflow contract tests、artifact checksums 和正式
   Release required checks 验证共享构建图与完整产物集。
 - **VER-PERFORMANCE** covers: REQ-PERFORMANCE. `test-ci-performance.py` 和
-  `release-performance` JSON 验证权限、SHA、Job 时间戳、阈值与无发布副作用。
+  `release-performance` JSON 验证权限、SHA、Job 时间戳、阈值、回执先于上限的诊断顺序、
+  单样本 attempt 一致性与无发布副作用。
 
 - Given a PR whose labels change after merge, When release resolves its target,
   Then only labels replayed through the merge event affect the result.
@@ -126,6 +128,9 @@
   seconds, and the composed critical path is at most 960 seconds. Each ceiling keeps roughly three
   standard deviations of headroom over observed releases so ordinary runner variance fails no
   measurement; cache presence is reported rather than enforced.
+- Given a completed CI performance sample, When its cache receipts contradict their phase or its
+  jobs span two workflow attempts, Then the measurement fails closed naming that receipt or attempt
+  conflict instead of the duration ceiling it produced.
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 
