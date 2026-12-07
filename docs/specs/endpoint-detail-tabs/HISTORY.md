@@ -22,6 +22,13 @@
 
 2026-12-07：
 
+- 合并 `/endpoints/{endpoint_id}` 与 `/endpoints/{endpoint_id}/probe` 为单一 Endpoint Panel；
+  旧路径从应用与 Storybook 路由表移除且不重定向，未匹配路径改由 `AppNotFound` 兜底。
+- 集群探针触发入口从 details 卡片迁入 probe tab；details 卡片改名为 `Canary probe`。
+- 侧栏 endpoint 子链接开始携带当前合法 `tab`；列表页与探针运行页入口改写为 `?tab=probe`。
+- 新建主题 Spec、IMPLEMENTATION 与 HISTORY，冻结 URL 形态、tab 顺序与懒加载口径。
+- 基础信息改为对齐的事实网格（`EndpointBasicsCard`）：字段名 + 等宽值 + 复制列，node 变可点链接，
+  宽屏下身份列与 Reality 配置列并排，取消两张近乎空白的卡片。
 - 按管理员反馈把 Panel Tab 顺序改为 `Probe`、`Details`，并将 `Probe` 设为缺省选中；
   缺失或非法 `tab` 一并回退到 `probe`。
 - 合并探针 tab 内过于稀疏的 “Selected hour” 与 “Probe config” 卡片：单卡内联小时汇总 + 节点表，
@@ -31,13 +38,6 @@
   顺序定为 `Probe`、`Details`、`Settings`，缺省仍 `Probe`。
 - 纠正为管理员要求的两个 tab：`Details` 承载基础信息与探针证据，`Settings` 承载可编辑与
   危险操作；缺省 `Details`，旧 `probe` 取值不再合法。列表与探针运行页链接不再写 `?tab=`。
-- 基础信息改为对齐的事实网格（`EndpointBasicsCard`）：字段名 + 等宽值 + 复制列，node 变可点链接，
-  宽屏下身份列与 Reality 配置列并排，取消两张近乎空白的卡片。
-- 新建主题 Spec、IMPLEMENTATION 与 HISTORY，冻结 URL 形态、tab 顺序与懒加载口径。
-- 合并 `/endpoints/{endpoint_id}` 与 `/endpoints/{endpoint_id}/probe` 为单一 Endpoint Panel；
-  旧路径从应用与 Storybook 路由表移除且不重定向，未匹配路径改由 `AppNotFound` 兜底。
-- 集群探针触发入口从 details 卡片迁入 probe tab；details 卡片改名为 `Canary probe`。
-- 侧栏 endpoint 子链接开始携带当前合法 `tab`；列表页与探针运行页入口改写为 `?tab=probe`。
 
 ## References
 

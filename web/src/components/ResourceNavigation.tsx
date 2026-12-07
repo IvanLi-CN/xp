@@ -71,7 +71,8 @@ const retryButtonClass = [
 ].join(" ");
 
 function isRouteMatch(pathname: string, href: string) {
-	return pathname === href || pathname.startsWith(`${href}/`);
+	const path = href.split(/[?#]/)[0] ?? href;
+	return pathname === path || pathname.startsWith(`${path}/`);
 }
 
 function defaultExpanded(groups: ResourceNavigationGroup[], pathname: string) {
@@ -130,11 +131,17 @@ export function ResourceNavigation({
 	);
 	const groupsRef = useRef(groups);
 	groupsRef.current = groups;
+	const onResourceRequestedRef = useRef(onResourceRequested);
+	onResourceRequestedRef.current = onResourceRequested;
 	const activeChildRef = useRef<HTMLAnchorElement | null>(null);
 	const disclosureIdPrefix = useId().replaceAll(":", "");
 
 	useEffect(() => {
-		setExpandedResourceId(defaultExpanded(groupsRef.current, pathname));
+		const nextExpandedResourceId = defaultExpanded(groupsRef.current, pathname);
+		setExpandedResourceId(nextExpandedResourceId);
+		if (nextExpandedResourceId !== null) {
+			onResourceRequestedRef.current?.(nextExpandedResourceId);
+		}
 	}, [pathname]);
 
 	useEffect(() => {

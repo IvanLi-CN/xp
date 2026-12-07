@@ -134,7 +134,7 @@ Typical causes:
 
 1. Confirm whether the failure is isolated to one node (degraded) or all nodes (down):
 
-- Admin UI: endpoint stats page shows per-node results and the exact error string.
+- Admin UI: the endpoint panel's **Details** tab shows per-node results and the exact error string.
 
 2. Validate the required target from the failing node (direct egress sanity check):
 

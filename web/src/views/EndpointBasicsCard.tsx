@@ -99,7 +99,7 @@ export function EndpointBasicsCard(props: {
 				</div>
 
 				<div className="space-y-3 border-t border-border/70 pt-6 lg:border-t-0 lg:pt-0">
-					<h3 className="text-sm font-semibold">Configuration</h3>
+					<h2 className="text-sm font-semibold">Configuration</h2>
 					{vlessMeta ? (
 						<dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] items-baseline gap-x-5 gap-y-2">
 							<Fact label="effectiveSni">

@@ -33,7 +33,7 @@ None
 - **Panel Tab**：Panel 内的可选视图；选中状态是 Panel 的可寻址状态，不是独立页面。
 - **Endpoint Probe / Endpoint Probe History / Endpoint Canary Probe**：见 `GLOSSARY.md`。
   裸词 “Probe” 不是规范术语。
-- Interface：`tab` 查询参数取值为 `details`、`probe`；共享 tab 组件
+- Interface：`tab` 查询参数取值为 `details`、`settings`；共享 tab 组件
   `web/src/components/ModuleTabsLayout.tsx`；资源列表子链接由
   `web/src/components/AppResourceNavigation.tsx` 生成。
 
@@ -48,7 +48,7 @@ None
 ### Non-goals
 
 - 不改变探针采集、留存窗口、参与节点分母或 canary 语义。
-- 不为 probe tab 引入离线缓存，也不改变 details tab 现有的离线快照行为。
+- 不为 `Details` tab 中的探针证据引入离线缓存，也不改变 `Details` tab 现有的离线快照行为。
 - 不把探针运行详情页并入 Panel，也不新增第三个 tab。
 
 ## Requirements
@@ -66,7 +66,10 @@ None
 
 - 从端点列表页或任何不带 `tab` 的链接进入时 MUST 打开默认的 `details`。
 - 探针运行详情页返回 Endpoint Panel 时 MUST 回到 `details`。
+- 在端点之间切换时 MUST 携带当前合法的 `tab`；非法值 MUST 丢弃。
 - 其他资源导航（nodes、users、非资源条目）MUST NOT 携带 endpoint 的 `tab` 参数。
+- 同一 endpoint 内切换 Panel Tab MUST NOT 触发离开对象的未保存修改确认；
+  面板选中态与 URL MUST 保持一致。
 
 ### REQ-ENDPOINT-TAB-ORDER
 
@@ -89,7 +92,7 @@ None
 
 ### REQ-ENDPOINT-TAB-LAZY
 
-- 探针历史与节点名称查询 MUST 只在 `Details` tab 选中时发起；`Settings` tab MUST NOT 发起。
+- 探针历史查询 MUST 只在 `Details` tab 选中时发起；`Settings` tab MUST NOT 发起。
 - Panel MUST 保留 endpoint 详情现有的离线快照横幅与只读态处理。
 - 探针证据 MUST NOT 新增离线缓存语义；离线下 MUST 呈现明确的不可用状态而不是零值。
 
@@ -115,7 +118,8 @@ REQ-ENDPOINT-TAB-REMOVAL
   验证合法 tab 的恢复、缺失与非法 `tab` 的 `details` 回退，以及 `tab` 切换写回 URL。
 - VER-ENDPOINT-TAB-CONTINUITY (REQ-ENDPOINT-TAB-CONTINUITY)：
   `web/src/components/AppResourceNavigation.test.tsx` 验证 endpoint 子链接携带合法 tab、
-  其他资源链接不携带，以及无 tab 入口落到默认 tab。
+  其他资源链接不携带，以及无 tab 入口落到默认 tab；`web/src/views/EndpointDetailsPage.test.tsx`
+  验证 tab 切换写 URL 时不受未保存修改拦截器影响。
 - VER-ENDPOINT-TAB-ORDER (REQ-ENDPOINT-TAB-ORDER)：`web/src/views/EndpointDetailsPage.test.tsx`
 
   验证默认选中、固定顺序，以及桌面标签与移动选择器共享同一选项集合。
@@ -125,7 +129,8 @@ REQ-ENDPOINT-TAB-REMOVAL
 - VER-ENDPOINT-TAB-HEADER (REQ-ENDPOINT-TAB-HEADER)：`web/src/views/EndpointDetailsPage.test.tsx`
   验证 Panel 内只有一个页头标题，且 Refresh 只触发当前 tab 的查询。
 - VER-ENDPOINT-TAB-LAZY (REQ-ENDPOINT-TAB-LAZY)：`web/src/views/EndpointDetailsPage.test.tsx`
-  断言 Settings tab 下不发起探针历史请求，Details tab 下发起。
+  断言 Settings tab 下不发起探针历史请求，Details tab 下发起，
+  且离线无缓存数据时呈现不可用状态而不是零值。
 - VER-ENDPOINT-TAB-PROBE-ACTION (REQ-ENDPOINT-TAB-PROBE-ACTION)：
   `web/src/views/EndpointDetailsPage.test.tsx` 验证触发入口只出现在 Details tab，
   canary 卡片只出现在 Settings tab 并按 canary 命名。
@@ -176,7 +181,7 @@ REQ-ENDPOINT-TAB-REMOVAL
 
 - 风险：旧书签与旧 PWA 会话直达 `/endpoints/{id}/probe` 会落到 not-found；
   本主题以明确的 not-found 入口兜底，而不复活旧路由。
-- 风险：把探针触发入口从 details 移到 probe tab 会改变既有管理动作的位置，
+- 风险：集群探针触发入口位于 `Details` tab 并与历史同处，会改变既有管理动作的位置，
   需要同步 ops 文档叙述。
 - 假设：`ModuleTabsLayout` 继续作为 Panel Tab 的唯一实现，移动端降级为选择器。
 

@@ -117,7 +117,12 @@ export function EndpointDetailsPage() {
 		(value: string) => {
 			if (!isEndpointPanelTab(value)) return;
 			setActiveTab(value);
-			void navigate({ search: (current) => ({ ...current, tab: value }) });
+			void navigate({
+				search: (current) => ({ ...current, tab: value }),
+				// Switching Panel Tabs stays inside the same endpoint, so the
+				// unsaved-changes blocker must not cancel the URL update.
+				ignoreBlocker: true,
+			});
 		},
 		[navigate],
 	);
@@ -540,18 +545,28 @@ export function EndpointDetailsPage() {
 						endpointNode={endpointNode}
 						vlessMeta={vlessMeta}
 					/>
-					<EndpointProbeTab
-						history={probeHistoryQuery.data}
-						isLoading={probeHistoryQuery.isLoading}
-						error={probeHistoryQuery.isError ? probeHistoryQuery.error : null}
-						onRetry={() => probeHistoryQuery.refetch()}
-						nodeNamesById={nodeNamesById}
-						isCapabilityUnavailable={probesCapability.unavailable}
-						capabilityUnavailableReason={probesCapability.reason}
-						isReadOnly={runtime.isReadOnly}
-						isTesting={probeRunMutation.isPending}
-						onTestNow={() => probeRunMutation.mutate()}
-					/>
+					{probesCapability.available &&
+					!hasQueryData(probeHistoryQuery) &&
+					queryIsOfflineBlocked(probeHistoryQuery, runtime.isOnline) ? (
+						<PageState
+							variant="offline"
+							title="Probe history is unavailable offline"
+							description="Reconnect to load the last 24 hours of probe evidence."
+						/>
+					) : (
+						<EndpointProbeTab
+							history={probeHistoryQuery.data}
+							isLoading={probeHistoryQuery.isLoading}
+							error={probeHistoryQuery.isError ? probeHistoryQuery.error : null}
+							onRetry={() => probeHistoryQuery.refetch()}
+							nodeNamesById={nodeNamesById}
+							isCapabilityUnavailable={probesCapability.unavailable}
+							capabilityUnavailableReason={probesCapability.reason}
+							isReadOnly={runtime.isReadOnly}
+							isTesting={probeRunMutation.isPending}
+							onTestNow={() => probeRunMutation.mutate()}
+						/>
+					)}
 				</ModuleTabsPanel>
 				<ModuleTabsPanel value="settings" className="space-y-6">
 					<div className="xp-card">

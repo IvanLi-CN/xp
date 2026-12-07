@@ -22,18 +22,21 @@
     与 Danger zone。
 - REQ-ENDPOINT-TAB-ORDER / HEADER / LAZY / PROBE-ACTION：
   `web/src/views/EndpointDetailsPage.tsx`（`ModuleTabsLayout` 外壳、唯一身份页头、按 active tab
-  门控的探针查询与 Refresh）与 `web/src/views/EndpointProbeTab.tsx`（探针历史、节点名称排序、
-  canary 之外的集群探针触发入口）。
+  门控的探针查询与 Refresh、离线无缓存数据时 `PageState` 的不可用态）与
+  `web/src/views/EndpointProbeTab.tsx`（探针历史、节点名称排序、canary 之外的集群探针触发入口）。
+- REQ-ENDPOINT-TAB-CONTINUITY：`web/src/views/EndpointDetailsPage.tsx` 的 tab 切换写 URL 时传
+  `ignoreBlocker: true`，未保存修改拦截器不会取消同一 endpoint 内的 tab 切换。
 - REQ-ENDPOINT-TAB-REMOVAL：`web/src/components/AppNotFound.tsx` 挂在根路由与 `app` 路由的
   `notFoundComponent`（`/endpoints/*` 未匹配时命中后者）；`web/.storybook/preview.tsx` 同步删除
   旧路由并挂载同一兜底。
 - canary 卡片：`web/src/views/EndpointCanaryProbeCard.tsx` 自含 mutation 与结果状态，
-  由 details tab 在 managed-default 时渲染。
+  由 settings tab 在 managed-default 时渲染。
 - 列表入口改写：`web/src/components/EndpointsTable.tsx` 的两个探针链接改为
-  `/endpoints/$endpointId?tab=probe`。
+  `/endpoints/$endpointId`（不携带 `tab`，落默认 `Details`）。
 - Verification commands: `cd web && bun run typecheck`；`cd web && bun run lint`；
   `cd web && bunx vitest run src/views/EndpointProbeTab.test.tsx`；
-  `cd web && bunx vitest run src/views/EndpointDetailsPage.test.tsx`；
+  `cd web && bunx vitest run src/views/EndpointDetailsPage.test.tsx`
+  （tab 切换忽略拦截器、离线不可用态、Refresh 门控）；
   `cd web && bunx vitest run src/views/EndpointProbeRunPage.test.tsx`；
   `cd web && bun run test-storybook`（tag `endpoint-panel-tabs`）。
 - Rollout facts: 旧路径 `/endpoints/{endpoint_id}/probe` 已从应用与 Storybook 路由表移除，

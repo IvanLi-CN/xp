@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+	fireEvent,
+	render,
+	screen,
+	waitFor,
+	within,
+} from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -121,6 +127,81 @@ describe("<ResourceNavigation />", () => {
 		expect(onNavigate).toHaveBeenCalledWith("/");
 	});
 
+	it("requests the resource whose section the current path expands", () => {
+		const onResourceRequested = vi.fn();
+		const { rerender } = render(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/users"
+				onNavigate={vi.fn()}
+				onResourceRequested={onResourceRequested}
+			/>,
+		);
+
+		expect(onResourceRequested).toHaveBeenCalledTimes(1);
+		expect(onResourceRequested).toHaveBeenCalledWith("users");
+
+		rerender(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/"
+				onNavigate={vi.fn()}
+				onResourceRequested={onResourceRequested}
+			/>,
+		);
+		expect(onResourceRequested).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps a child link active when its href carries a query string", () => {
+		render(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={[
+					{
+						title: "Nav",
+						items: [
+							{
+								id: "endpoints",
+								label: "Endpoints",
+								href: "/endpoints",
+								icon: "tabler:link",
+								children: [
+									{
+										id: "endpoint-01",
+										label: "Endpoint 01",
+										href: "/endpoints/endpoint-01?tab=settings",
+										ariaLabel: "Endpoint 01 (endpoint-01)",
+										leadingIcon: { name: "tabler:link", tone: "muted" },
+									},
+									{
+										id: "endpoint-02",
+										label: "Endpoint 02",
+										href: "/endpoints/endpoint-02?tab=settings",
+										ariaLabel: "Endpoint 02 (endpoint-02)",
+										leadingIcon: { name: "tabler:link", tone: "muted" },
+									},
+								],
+							},
+						],
+					},
+				]}
+				pathname="/endpoints/endpoint-01"
+				onNavigate={vi.fn()}
+			/>,
+		);
+
+		const current = screen.getByRole("link", {
+			name: "Endpoint 01 (endpoint-01)",
+		});
+		expect(current).toHaveAttribute("aria-current", "page");
+		expect(current).toHaveClass("bg-primary/10");
+		expect(
+			screen.getByRole("link", { name: "Endpoint 02 (endpoint-02)" }),
+		).not.toHaveAttribute("aria-current");
+	});
+
 	it("navigates and stays expanded when the parent row is clicked", () => {
 		const onNavigate = vi.fn();
 		const onResourceNavigate = vi.fn();
@@ -151,6 +232,7 @@ describe("<ResourceNavigation />", () => {
 		fireEvent.click(screen.getByRole("link", { name: "Endpoints" }));
 
 		expect(onNavigate).toHaveBeenCalledWith("/endpoints");
+		expect(onNavigate).toHaveBeenCalledTimes(1);
 		expect(onResourceNavigate).not.toHaveBeenCalled();
 		expect(
 			screen.getByRole("button", { name: "Collapse Endpoints" }),
@@ -203,10 +285,12 @@ describe("<ResourceNavigation />", () => {
 				onResourceRequested={onResourceRequested}
 			/>,
 		);
+		const mountRequests = onResourceRequested.mock.calls.length;
+		expect(mountRequests).toBe(1);
 
 		fireEvent.click(screen.getByRole("button", { name: "Collapse Users" }));
 		expect(onNavigate).not.toHaveBeenCalled();
-		expect(onResourceRequested).not.toHaveBeenCalled();
+		expect(onResourceRequested).toHaveBeenCalledTimes(mountRequests);
 		expect(screen.queryByText("User 01")).toBeNull();
 		expect(
 			screen.getByRole("button", { name: "Expand Users" }),
@@ -231,8 +315,8 @@ describe("<ResourceNavigation />", () => {
 		).toHaveAttribute("aria-expanded", "true");
 		expect(screen.getByText("User 01")).toBeInTheDocument();
 		expect(onNavigate).not.toHaveBeenCalled();
-		expect(onResourceRequested).toHaveBeenCalledTimes(1);
-		expect(onResourceRequested).toHaveBeenCalledWith("users");
+		expect(onResourceRequested).toHaveBeenCalledTimes(mountRequests + 1);
+		expect(onResourceRequested).toHaveBeenLastCalledWith("users");
 	});
 
 	it("navigates and expands when another section's disclosure button is clicked", () => {
@@ -273,8 +357,9 @@ describe("<ResourceNavigation />", () => {
 
 		const dashboard = screen.getByRole("link", { name: "Dashboard" });
 		expect(dashboard.parentElement?.querySelector("button")).toBeNull();
-		expect(dashboard).not.toHaveAttribute("aria-expanded");
-		expect(screen.getAllByRole("button")).toHaveLength(3);
+		expect(
+			within(screen.getByRole("navigation")).getAllByRole("button"),
+		).toHaveLength(3);
 
 		fireEvent.click(dashboard);
 
@@ -331,9 +416,9 @@ describe("<ResourceNavigation />", () => {
 		expect(
 			screen.getByRole("button", { name: "Expand Endpoints" }),
 		).toHaveAttribute("aria-expanded", "false");
-		expect(onResourceRequested).toHaveBeenCalledTimes(2);
-		expect(onResourceRequested).toHaveBeenNthCalledWith(1, "nodes");
-		expect(onResourceRequested).toHaveBeenNthCalledWith(2, "endpoints");
+		expect(
+			onResourceRequested.mock.calls.map(([resourceId]) => resourceId),
+		).toEqual(["users", "nodes", "endpoints", "endpoints"]);
 	});
 
 	it("opens nested routes, scrolls active child, and uses guarded navigation", async () => {
@@ -403,14 +488,15 @@ describe("<ResourceNavigation />", () => {
 		})[0];
 		if (!collapseUsers) throw new Error("Users disclosure is missing.");
 		fireEvent.click(collapseUsers);
-		expect(onResourceRequested).not.toHaveBeenCalled();
+		expect(onResourceRequested).toHaveBeenCalledTimes(1);
+		expect(onResourceRequested).toHaveBeenLastCalledWith("users");
 
 		const expandUsers = screen.getAllByRole("button", {
 			name: "Expand Users",
 		})[0];
 		if (!expandUsers) throw new Error("Users disclosure is missing.");
 		fireEvent.click(expandUsers);
-		expect(onResourceRequested).toHaveBeenCalledTimes(1);
-		expect(onResourceRequested).toHaveBeenCalledWith("users");
+		expect(onResourceRequested).toHaveBeenCalledTimes(2);
+		expect(onResourceRequested).toHaveBeenLastCalledWith("users");
 	});
 });

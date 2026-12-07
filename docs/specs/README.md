@@ -78,7 +78,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Mihomo import          | active     | complete       | [Spec][56] | -          | Pasted nodes  |
 | Native VLESS XHTTP     | active     | design locked  | [Spec][57] | -          | Host gate     |
 | Native SS2022          | active     | unverified     | [Spec][61] | -          | pending       |
-| Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details/probe |
+| Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details first |
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
 
 [1]: access-model-hardcut-v9/SPEC.md

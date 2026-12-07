@@ -27,7 +27,8 @@ None
 
 - **Resource Section**：主侧栏中带子项的条目，当前为 Nodes、Endpoints、Users。
 - **Parent Row**：Resource Section 的标签及其所在行区域。
-- **Disclosure Button**：父行内只负责展开/折叠的按钮，已有 `aria-expanded` 与 `aria-controls`。
+- **Disclosure Button**：父行内负责展开/折叠的按钮；对非当前 section 的点击会导航并展开该 section；
+  已有 `aria-expanded` 与 `aria-controls`。
 - Interface：`web/src/components/ResourceNavigation.tsx` 渲染父行与按钮；
   `web/src/components/AppResourceNavigation.tsx` 提供分组、子项与子链接。
 
@@ -35,7 +36,7 @@ None
 
 ### Goals
 
-- 父行与按钮各有一个不重叠、可预测的结果：父行进入 section，按钮切换展开。
+- 父行只负责进入 section 并展开；按钮对当前 section 只切换展开，对其他 section 与父行同结果。
 - 当前页面所在的 section 始终可见其子项，除非管理员明确收起。
 - 三个资源分类语义一致，不产生“有的分类点一下会展开、有的只导航”的差异。
 
@@ -50,7 +51,8 @@ None
 ### REQ-NAV-ROW-CLICK
 
 - 点击 Resource Section 的父行 MUST 导航到该 section 的索引页，并使该 section 展开。
-- 该点击 MUST NOT 使 section 收起：收起只能由 Disclosure Button 触发。
+- 该点击 MUST NOT 使该 section 收起：显式收起只能由 Disclosure Button 触发；
+  路径变化后的重算见 REQ-NAV-ROW-ACTIVE-SECTION。
 - Inputs：父行范围内的指针点击（标签、按钮之外的同行区域）。
 - Outputs：目标 section 的索引页路由、该 section 展开。
 
@@ -69,7 +71,11 @@ None
 
 - 当前路径属于某 Resource Section（等于其索引页，或以其索引页为前缀的子路径）时，
   该 section MUST 视为默认展开。
-- 管理员手动收起后，该状态 MUST 保持到下一次路径变化。
+- 子链接可携带查询串（如 endpoint 的 `tab`）；比较 MUST 只使用路径部分，查询串 MUST NOT 影响
+  默认展开与当前子项判定。
+- 默认展开 MUST 同时按既有 `onResourceRequested` 机制请求该 section 的子项；
+  直接进入索引路由时 MUST 获取子项数据，而不是渲染空的子项列表。
+- 管理员手动收起后，在没有父行点击或按钮展开的情况下，该状态 MUST 保持到下一次路径变化。
 - Inputs：当前 `pathname`、用户手动的展开状态。
 - Outputs：默认展开、手动收起的存续与重置时机。
 
@@ -89,7 +95,8 @@ covers: REQ-NAV-ROW-CLICK, REQ-NAV-ROW-TOGGLE, REQ-NAV-ROW-ACTIVE-SECTION, REQ-N
   非当前 section 的按钮调用导航并在目标 section 展开。
 - VER-NAV-ROW-ACTIVE-SECTION (REQ-NAV-ROW-ACTIVE-SECTION)：
   `web/src/components/ResourceNavigation.test.tsx` 验证索引页与子路径默认展开、
-  手动收起在同路径下保持、路径变化后重置。
+  带查询串的子链接仍被判定为当前项、默认展开触发子项请求、手动收起在同路径下保持、
+  路径变化后重置。
 - VER-NAV-ROW-SCOPE (REQ-NAV-ROW-SCOPE)：`web/src/components/ResourceNavigation.test.tsx`
   与 `web/src/components/AppResourceNavigation.test.tsx` 验证三个资源分类行为一致，
   且非资源条目只导航。
@@ -102,10 +109,10 @@ covers: REQ-NAV-ROW-CLICK, REQ-NAV-ROW-TOGGLE, REQ-NAV-ROW-ACTIVE-SECTION, REQ-N
   Then Endpoints 收起且不发生导航；再次点击后展开。
 - Given 管理员位于 `/nodes`，When 点击 `Endpoints` 的展开图标，
   Then 导航到 `/endpoints` 且 `Endpoints` 展开、`Nodes` 收起。
-- Given 管理员位于 `/endpoints` 并手动收起 Endpoints，When 路径未变化，Then 该 section 保持收起。
+- Given 管理员位于 `/endpoints` 并手动收起 Endpoints，When 不做其他展开操作，Then 该 section 保持收起。
 - Given 管理员位于 `/nodes`，When 侧栏渲染完成，Then Nodes 展开、Endpoints 与 Users 收起。
-- Given 管理员聚焦 Disclosure Button，When 按 Enter 或空格，
-  Then 只切换展开状态，页面不发生导航。
+- Given 管理员位于 `/endpoints` 且聚焦 `Endpoints` 的 Disclosure Button，
+  When 按 Enter 或空格，Then 只切换展开状态，页面不发生导航。
 
 ## 非功能性验收 / 质量门槛（Quality Gates）
 
@@ -114,7 +121,8 @@ covers: REQ-NAV-ROW-CLICK, REQ-NAV-ROW-TOGGLE, REQ-NAV-ROW-ACTIVE-SECTION, REQ-N
 - Unit tests: 父行点击、按钮切换、互斥展开、默认展开与手动收起存续、非资源条目行为。
 - Storybook: `ResourceNavigation.stories.tsx` 与 `AppResourceNavigation` 相关故事确认展开态
   与活动态在 light/dark 下可辨识。
-- E2E: 主侧栏在列表与详情之间的导航回归（`web/tests/e2e/navigation.spec.ts`）。
+- E2E: 侧栏在索引路由请求并列出当前 section 的子项
+  （`web/tests/e2e/sidebar-navigation.spec.ts`）；列表页直达回归（`web/tests/e2e/navigation.spec.ts`）。
 
 ### Quality checks
 
