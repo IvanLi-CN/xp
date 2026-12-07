@@ -16,6 +16,8 @@
 - REQ-ENDPOINT-TAB-CONTINUITY：`web/src/components/AppResourceNavigation.tsx`
   将合法 `tab` 拼入 endpoint 子链接；`web/src/views/EndpointProbeRunPage.tsx` 的 “View stats”
   返回 probe tab。
+- REQ-ENDPOINT-TAB-CONTENT：`EndpointDetailsPage.tsx` 的 `details` 面板只包 Overview/Configuration
+  网格，`settings` 面板包住 Update endpoint 表单、canary 卡片、Rotate shortId 与 Danger zone。
 - REQ-ENDPOINT-TAB-ORDER / HEADER / LAZY / PROBE-ACTION：
   `web/src/views/EndpointDetailsPage.tsx`（`ModuleTabsLayout` 外壳、唯一身份页头、按 active tab
   门控的探针查询与 Refresh）与 `web/src/views/EndpointProbeTab.tsx`（探针历史、节点名称排序、
@@ -39,13 +41,12 @@
 
 - `tsc -b`：通过（exit 0）。
 - `biome check`（本主题改动文件）：通过，无修复项。
-- 单元测试：`EndpointProbeTab.test.tsx` 7 passed；`EndpointDetailsPage.test.tsx` 14 passed
-  （默认 Probe、`?tab=details` 恢复、非法值回退 Probe、tab 顺序与写回 URL、
-  details 下不发起探针历史请求）。
-
-- Storybook play（`endpoint-panel-tabs`）：`EndpointProbePages`（`HistoryWithNodeNames`、
-  `RemovedProbePathShowsNotFound`）与 `EndpointDetailsPage`（`ProbeTabFromUrl`、
-  `ManagedDefaultAliases`）共 4 个 play 用例通过（`test-storybook --includeTags endpoint-panel-tabs`）。
+- 单元测试：`EndpointProbeTab.test.tsx` 8 passed；`EndpointDetailsPage.test.tsx` 14 passed
+  （默认 Probe、`?tab=details` 只渲染基础信息、`?tab=settings` 渲染表单、非法值回退 Probe、
+  tab 顺序 `Probe`/`Details`/`Settings` 与写回 URL、details 下不发起探针历史请求）。
+- Storybook play：`endpoint-panel-tabs` 4 passed、`managed-vless-autocomplete` 8 passed、
+  `endpoint-vless-xhttp` 6 passed、`endpoint-mihomo-smux` 5 passed。
+- Playwright E2E：`managed-vless-autocomplete.spec.ts` 2 passed（已改走 `?tab=settings`）。
 
 ## Remaining Gaps
 

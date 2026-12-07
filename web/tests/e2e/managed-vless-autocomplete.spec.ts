@@ -144,7 +144,7 @@ test.describe("managed VLESS autocomplete", () => {
 		).toBeVisible();
 
 		await page.goto(
-			`/endpoints/${fixtureCatalog.identifier.endpointSecondary()}?tab=details`,
+			`/endpoints/${fixtureCatalog.identifier.endpointSecondary()}?tab=settings`,
 		);
 		await expect(
 			page.getByRole("heading", {

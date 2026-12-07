@@ -9,7 +9,7 @@ const meta = {
 	render: () => <div />,
 	parameters: {
 		router: {
-			initialEntry: `/endpoints/${ENDPOINT_ID}?tab=details`,
+			initialEntry: `/endpoints/${ENDPOINT_ID}?tab=settings`,
 		},
 		mockApi: {
 			data: {
@@ -122,7 +122,7 @@ export const ProbeTabFromUrl: Story = {
 			"active",
 		);
 		await expect(canvas.queryByText("Update endpoint")).toBeNull();
-		await userEvent.click(canvas.getByRole("tab", { name: "Details" }));
+		await userEvent.click(canvas.getByRole("tab", { name: "Settings" }));
 		await expect(await canvas.findByText("Canary probe")).toBeInTheDocument();
 	},
 };
@@ -146,15 +146,7 @@ export const ManagedDefaultAliases: Story = {
 					refreshAction.getBoundingClientRect().height,
 			),
 		).toBeLessThanOrEqual(1);
-		await expect(
-			await canvas.findByText("acceptedAuthorities"),
-		).toBeInTheDocument();
-		await expect(
-			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[0]),
-		).toHaveLength(2);
-		await expect(
-			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[1]),
-		).toHaveLength(2);
+
 		await userEvent.hover(
 			await canvas.findByRole("button", {
 				name: "About accepted host[:port]",
@@ -165,6 +157,17 @@ export const ManagedDefaultAliases: Story = {
 				/Accept additional ordinary HTTPS Host headers/,
 			),
 		).toBeInTheDocument();
+
+		await userEvent.click(await canvas.findByRole("tab", { name: "Details" }));
+		await expect(
+			await canvas.findByText("acceptedAuthorities"),
+		).toBeInTheDocument();
+		await expect(
+			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[0]),
+		).toHaveLength(1);
+		await expect(
+			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[1]),
+		).toHaveLength(1);
 	},
 };
 
@@ -360,7 +363,7 @@ export const ManagedDefaultNodeAliasSuggestionsWithoutUpstreamHistory: Story = {
 	tags: ["managed-vless-autocomplete"],
 	parameters: {
 		router: {
-			initialEntry: `/endpoints/${fixtureCatalog.endpointId.fixture128()}?tab=details`,
+			initialEntry: `/endpoints/${fixtureCatalog.endpointId.fixture128()}?tab=settings`,
 		},
 		mockApi: {
 			data: {

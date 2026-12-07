@@ -1,4 +1,8 @@
-export const ENDPOINT_PANEL_TAB_VALUES = ["details", "probe"] as const;
+export const ENDPOINT_PANEL_TAB_VALUES = [
+	"probe",
+	"details",
+	"settings",
+] as const;
 
 export type EndpointPanelTab = (typeof ENDPOINT_PANEL_TAB_VALUES)[number];
 
@@ -8,6 +12,7 @@ export const ENDPOINT_PANEL_TAB_OPTIONS: Array<{
 }> = [
 	{ value: "probe", label: "Probe" },
 	{ value: "details", label: "Details" },
+	{ value: "settings", label: "Settings" },
 ];
 
 export function isEndpointPanelTab(value: string): value is EndpointPanelTab {

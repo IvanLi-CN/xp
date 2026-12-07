@@ -658,7 +658,8 @@ export function EndpointDetailsPage() {
 							</div>
 						</div>
 					</div>
-
+				</ModuleTabsPanel>
+				<ModuleTabsPanel value="settings" className="space-y-6">
 					<div className="xp-card">
 						<div className="xp-card-body space-y-4">
 							<h2 className="xp-card-title">Update endpoint</h2>

@@ -26,6 +26,9 @@
   缺失或非法 `tab` 一并回退到 `probe`。
 - 合并探针 tab 内过于稀疏的 “Selected hour” 与 “Probe config” 卡片：单卡内联小时汇总 + 节点表，
   集群探针触发入口并入 24 小时卡片标题行，节点表新增 Config 列（hash 前 8 位，`title` 给全值）。
+- 按管理员反馈按“只读 / 可写”拆 tab：`Details` 只留 Overview 与 Configuration，
+  新增 `Settings` 承载 Update endpoint 表单、canary、Rotate shortId 与 Danger zone；
+  顺序定为 `Probe`、`Details`、`Settings`，缺省仍 `Probe`。
 - 新建主题 Spec、IMPLEMENTATION 与 HISTORY，冻结 URL 形态、tab 顺序与懒加载口径。
 - 合并 `/endpoints/{endpoint_id}` 与 `/endpoints/{endpoint_id}/probe` 为单一 Endpoint Panel；
   旧路径从应用与 Storybook 路由表移除且不重定向，未匹配路径改由 `AppNotFound` 兜底。

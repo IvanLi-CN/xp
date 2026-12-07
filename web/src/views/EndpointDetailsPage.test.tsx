@@ -149,7 +149,7 @@ describe("EndpointDetailsPage", () => {
 		mockReadAdminToken.mockReset();
 		mockReadAdminToken.mockReturnValue("admintoken");
 		mockUseSearch.mockReset();
-		mockUseSearch.mockReturnValue({ tab: "details" });
+		mockUseSearch.mockReturnValue({ tab: "settings" });
 		vi.clearAllMocks();
 		setupMocks();
 	});
@@ -194,11 +194,12 @@ describe("EndpointDetailsPage", () => {
 		expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
 			"Probe",
 			"Details",
+			"Settings",
 		]);
 
 		fireEvent.click(screen.getByRole("tab", { name: "Details" }));
 
-		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		expect(await screen.findByText("Configuration")).toBeInTheDocument();
 		const navigation = mockNavigate.mock.calls.at(-1)?.[0] as {
 			search?: (current: Record<string, unknown>) => Record<string, unknown>;
 		};
@@ -209,7 +210,8 @@ describe("EndpointDetailsPage", () => {
 		mockUseSearch.mockReturnValue({ tab: "details" });
 		renderPage();
 
-		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		expect(await screen.findByText("Configuration")).toBeInTheDocument();
+		expect(screen.queryByText("Update endpoint")).toBeNull();
 		expect(screen.queryByText("Last 24 hours")).toBeNull();
 		expect(vi.mocked(fetchAdminEndpointProbeHistory)).not.toHaveBeenCalled();
 	});
