@@ -19,7 +19,7 @@ test("creates and deletes a user, fetches subscription", async ({ page }) => {
 	await setupApiMocks(page, { users: [] });
 
 	await page.goto("/users");
-	await expect(page.getByText("No users yet")).toBeVisible();
+	await expect(page.getByRole("main").getByText("No users yet")).toBeVisible();
 
 	await page.getByRole("link", { name: "New user" }).click();
 	await expect(page.getByRole("heading", { name: "New user" })).toBeVisible();
@@ -67,7 +67,7 @@ test("creates and deletes a user, fetches subscription", async ({ page }) => {
 	await confirm.getByRole("button", { name: "Delete" }).click();
 
 	await expect(page).toHaveURL(/\/users$/);
-	await expect(page.getByText("No users yet")).toBeVisible();
+	await expect(page.getByRole("main").getByText("No users yet")).toBeVisible();
 });
 
 test("opens the Mihomo workspace from User Details", async ({ page }) => {

@@ -9,7 +9,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fixtureCatalog } from "../fixture-policy/catalog";
+import { AppRuntimeProvider } from "../offline/appRuntime";
 
+import { fetchAdminEndpointProbeHistory } from "../api/adminEndpointProbes";
 import { fetchAdminEndpoint, patchAdminEndpoint } from "../api/adminEndpoints";
 import { fetchAdminNodes } from "../api/adminNodes";
 import { resolveApiCompatibility } from "../api/apiCompatibility";
@@ -20,9 +22,10 @@ import { UiPrefsProvider } from "../components/UiPrefs";
 import { createQueryClient } from "../queryClient";
 import { EndpointDetailsPage } from "./EndpointDetailsPage";
 
-const { mockNavigate, mockReadAdminToken } = vi.hoisted(() => ({
+const { mockNavigate, mockReadAdminToken, mockUseSearch } = vi.hoisted(() => ({
 	mockNavigate: vi.fn(),
 	mockReadAdminToken: vi.fn(() => "admintoken"),
+	mockUseSearch: vi.fn(() => ({}) as Record<string, string>),
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => {
@@ -44,6 +47,7 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 		),
 		useNavigate: () => mockNavigate,
 		useParams: () => ({ endpointId: fixtureCatalog.endpointId.fixture172() }),
+		useSearch: () => mockUseSearch(),
 	};
 });
 
@@ -56,6 +60,16 @@ vi.mock("../api/adminEndpoints", async (importOriginal) => {
 	};
 });
 vi.mock("../api/adminNodes");
+vi.mock("../api/adminEndpointProbes", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../api/adminEndpointProbes")>();
+	return {
+		...actual,
+		fetchAdminEndpointProbeHistory: vi.fn(),
+		runAdminEndpointCanaryProbe: vi.fn(),
+		runAdminEndpointProbeRun: vi.fn(),
+	};
+});
 
 vi.mock("../components/auth", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../components/auth")>();
@@ -88,9 +102,11 @@ function renderPage({
 		<QueryClientProvider client={queryClient}>
 			<ApiCompatibilityProvider value={compatibility}>
 				<UiPrefsProvider>
-					<ToastProvider>
-						<EndpointDetailsPage />
-					</ToastProvider>
+					<AppRuntimeProvider>
+						<ToastProvider>
+							<EndpointDetailsPage />
+						</ToastProvider>
+					</AppRuntimeProvider>
 				</UiPrefsProvider>
 			</ApiCompatibilityProvider>
 		</QueryClientProvider>,
@@ -135,12 +151,168 @@ describe("EndpointDetailsPage", () => {
 		mockNavigate.mockReset();
 		mockReadAdminToken.mockReset();
 		mockReadAdminToken.mockReturnValue("admintoken");
+		mockUseSearch.mockReset();
+		mockUseSearch.mockReturnValue({ tab: "settings" });
 		vi.clearAllMocks();
 		setupMocks();
 	});
 
 	afterEach(() => {
+		// The offline probe test flips the shared TanStack online manager.
+		window.dispatchEvent(new Event("online"));
 		cleanup();
+	});
+
+	it("renders Details by default with basic info and probe history", async () => {
+		mockUseSearch.mockReturnValue({});
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
+		renderPage();
+
+		expect(await screen.findByText("Overview")).toBeInTheDocument();
+		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
+		expect(screen.queryByText("Update endpoint")).toBeNull();
+		await waitFor(() =>
+			expect(vi.mocked(fetchAdminEndpointProbeHistory)).toHaveBeenCalledWith(
+				"admintoken",
+				fixtureCatalog.endpointId.fixture172(),
+				24,
+				expect.any(AbortSignal),
+			),
+		);
+	});
+
+	it("lists Details before Settings and writes a tab change into the URL", async () => {
+		mockUseSearch.mockReturnValue({});
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
+		renderPage();
+		await screen.findByText("Last 24 hours");
+
+		expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+			"Details",
+			"Settings",
+		]);
+
+		fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		const navigation = mockNavigate.mock.calls.at(-1)?.[0] as {
+			search?: (current: Record<string, unknown>) => Record<string, unknown>;
+		};
+		expect(mockNavigate).toHaveBeenCalledWith(
+			expect.objectContaining({ ignoreBlocker: true }),
+		);
+		expect(navigation.search?.({})).toEqual({ tab: "settings" });
+	});
+
+	it("restores the Details tab from the URL with probe history", async () => {
+		mockUseSearch.mockReturnValue({ tab: "details" });
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
+		renderPage();
+
+		expect(await screen.findByText("Overview")).toBeInTheDocument();
+		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
+		await waitFor(() =>
+			expect(vi.mocked(fetchAdminEndpointProbeHistory)).toHaveBeenCalled(),
+		);
+	});
+
+	it("restores the Settings tab without loading probe history", async () => {
+		mockUseSearch.mockReturnValue({ tab: "settings" });
+		renderPage();
+
+		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		expect(screen.queryByText("Overview")).toBeNull();
+		expect(vi.mocked(fetchAdminEndpointProbeHistory)).not.toHaveBeenCalled();
+	});
+
+	it("refreshes only the active tab's data", async () => {
+		mockUseSearch.mockReturnValue({ tab: "settings" });
+		renderPage();
+
+		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		const endpointFetches = vi.mocked(fetchAdminEndpoint).mock.calls.length;
+
+		fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+
+		await waitFor(() =>
+			expect(vi.mocked(fetchAdminEndpoint).mock.calls.length).toBeGreaterThan(
+				endpointFetches,
+			),
+		);
+		expect(vi.mocked(fetchAdminEndpointProbeHistory)).not.toHaveBeenCalled();
+	});
+
+	it("refreshes probe history from the Details tab", async () => {
+		mockUseSearch.mockReturnValue({ tab: "details" });
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
+		renderPage();
+
+		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
+		await waitFor(() =>
+			expect(vi.mocked(fetchAdminEndpointProbeHistory)).toHaveBeenCalledTimes(
+				1,
+			),
+		);
+
+		fireEvent.click(await screen.findByRole("button", { name: "Refresh" }));
+
+		await waitFor(() =>
+			expect(vi.mocked(fetchAdminEndpointProbeHistory)).toHaveBeenCalledTimes(
+				2,
+			),
+		);
+	});
+
+	it("shows probe evidence as unavailable while offline", async () => {
+		mockUseSearch.mockReturnValue({ tab: "details" });
+		vi.mocked(fetchAdminEndpointProbeHistory).mockReturnValue(
+			new Promise(() => {}),
+		);
+		renderPage();
+
+		expect(await screen.findByText("Overview")).toBeInTheDocument();
+		window.dispatchEvent(new Event("offline"));
+
+		expect(
+			await screen.findByText("Probe history is unavailable offline"),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText("Select an hour slot to view results"),
+		).toBeNull();
+	});
+
+	it("falls back to the Details tab for an unknown tab value", async () => {
+		mockUseSearch.mockReturnValue({ tab: "bogus" });
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
+		renderPage();
+
+		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
+		expect(screen.queryByText("Update endpoint")).toBeNull();
 	});
 
 	it("restores managed suggestions and keeps the managed patch payload stable", async () => {

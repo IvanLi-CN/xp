@@ -1,7 +1,8 @@
 # Ops: Endpoint probe (availability / latency)
 
 `xp` runs a cluster-wide endpoint probe to measure **reachability** and **latency** for every ingress endpoint.
-Results are recorded per-hour (UTC) and surfaced in the Admin UI (last 24 hours).
+Results are recorded per-hour (UTC) and surfaced in the Admin UI (last 24 hours). The Web console
+exposes the manual trigger and that history on the endpoint panel's **Details** tab.
 
 This document is an ops-oriented companion to the canonical Specs:
 
@@ -40,8 +41,9 @@ running processes.
 
 ## Managed VLESS canary probe
 
-Managed VLESS endpoints also expose an immediate **Canary /generate_204** probe in the endpoint detail
-page. This probe is deliberately separate from the cluster-wide proxy path probe above.
+Managed VLESS endpoints also expose an immediate **Canary /generate_204** probe on the endpoint
+panel's **Settings** tab. This probe is deliberately separate from the cluster-wide proxy path probe
+above.
 
 When triggered, each xp node sends an ordinary HTTPS request from its own network position to:
 
@@ -132,7 +134,7 @@ Typical causes:
 
 1. Confirm whether the failure is isolated to one node (degraded) or all nodes (down):
 
-- Admin UI: endpoint stats page shows per-node results and the exact error string.
+- Admin UI: the endpoint panel's **Details** tab shows per-node results and the exact error string.
 
 2. Validate the required target from the failing node (direct egress sanity check):
 

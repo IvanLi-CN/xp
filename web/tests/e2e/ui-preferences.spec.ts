@@ -20,6 +20,7 @@ test("theme preference persists after reload", async ({ page }) => {
 	).toBeVisible();
 
 	await page
+		.getByRole("main")
 		.getByRole("link", { name: fixtureCatalog.identifier.userPrimary() })
 		.click();
 	await expect(

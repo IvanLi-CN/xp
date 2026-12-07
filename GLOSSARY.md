@@ -47,6 +47,24 @@ A functional signed request that reaches its target through any permitted path; 
 of Direct Connectivity.
 _Avoid_: Direct success, Mesh success
 
+### Endpoint Probing
+
+**Endpoint Probe**:
+The cluster-wide observation of one endpoint's reachability and latency, taken by every
+participating Registered Cluster Node on an hourly schedule or on demand, and retained as
+Endpoint Probe History. It is not a control-plane probe and never claims Direct Connectivity.
+_Avoid_: Mesh probe, bare "probe", health check, port test
+
+**Endpoint Probe History**:
+The retained hourly Endpoint Probe results for one endpoint, with its per-node samples and the
+participation denominator they are reported against.
+_Avoid_: Metrics series, uptime history, raw samples
+
+**Endpoint Canary Probe**:
+An immediate, non-retained diagnostic that verifies ordinary HTTPS access to a managed VLESS
+endpoint's Managed TLS Fallback `/generate_204` path, covering DNS, public ingress and TLS.
+_Avoid_: Endpoint Probe, canary certificate, health check
+
 ### Raft Membership
 
 **DesiredState Node**:
@@ -283,6 +301,21 @@ _Avoid_: Arbitrary backend, relay node
 A temporary Primary Backend choice made on the Login page before admin-token
 verification; it becomes durable only after authentication succeeds.
 _Avoid_: Login server switch, automatic failover
+
+**Panel**:
+The Web Admin view of exactly one resource — one endpoint, one node or one user — reached from
+that resource's list in the primary navigation.
+_Avoid_: Detail page, console, drawer, tab
+
+**Endpoint Panel**:
+The Panel for exactly one endpoint, identified by its endpoint id, presenting that endpoint's
+configuration and its Endpoint Probe evidence as Panel Tabs.
+_Avoid_: Endpoint detail page, probe page, endpoint console
+
+**Panel Tab**:
+One selectable view inside a Panel. Its selection is addressable state of that Panel rather than
+a separate page, and it follows the administrator when switching between Panels of the same kind.
+_Avoid_: Sub-page, section, step, route
 
 ## Native Data Plane
 

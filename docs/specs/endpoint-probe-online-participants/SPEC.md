@@ -99,10 +99,10 @@ None
 ## 测试与验证
 
 - Rust：`cargo test endpoint_probe -- --nocapture`
-- Web：`cd web && bun run test src/utils/endpointProbeStatus.test.ts src/views/EndpointProbeStatsPage.test.tsx src/views/EndpointProbeRunPage.test.tsx`
+- Web：`cd web && bun run test src/utils/endpointProbeStatus.test.ts src/views/EndpointProbeTab.test.tsx src/views/EndpointProbeRunPage.test.tsx`
 - Web：
   - `cd web && bun run test src/components/NodeNameLink.test.tsx`
-  - `cd web && bun run test src/views/EndpointProbeStatsPage.test.tsx`
+  - `cd web && bun run test src/views/EndpointProbeTab.test.tsx`
   - `cd web && bun run test src/views/EndpointProbeRunPage.test.tsx`
 
 ## 风险 / 开放问题 / 假设

@@ -71,7 +71,8 @@ const retryButtonClass = [
 ].join(" ");
 
 function isRouteMatch(pathname: string, href: string) {
-	return pathname === href || pathname.startsWith(`${href}/`);
+	const path = href.split(/[?#]/)[0] ?? href;
+	return pathname === path || pathname.startsWith(`${path}/`);
 }
 
 function defaultExpanded(groups: ResourceNavigationGroup[], pathname: string) {
@@ -80,7 +81,7 @@ function defaultExpanded(groups: ResourceNavigationGroup[], pathname: string) {
 			.flatMap((group) => group.items)
 			.find(
 				(item) =>
-					item.children !== undefined && pathname.startsWith(`${item.href}/`),
+					item.children !== undefined && isRouteMatch(pathname, item.href),
 			)?.id ?? null
 	);
 }
@@ -130,11 +131,17 @@ export function ResourceNavigation({
 	);
 	const groupsRef = useRef(groups);
 	groupsRef.current = groups;
+	const onResourceRequestedRef = useRef(onResourceRequested);
+	onResourceRequestedRef.current = onResourceRequested;
 	const activeChildRef = useRef<HTMLAnchorElement | null>(null);
 	const disclosureIdPrefix = useId().replaceAll(":", "");
 
 	useEffect(() => {
-		setExpandedResourceId(defaultExpanded(groupsRef.current, pathname));
+		const nextExpandedResourceId = defaultExpanded(groupsRef.current, pathname);
+		setExpandedResourceId(nextExpandedResourceId);
+		if (nextExpandedResourceId !== null) {
+			onResourceRequestedRef.current?.(nextExpandedResourceId);
+		}
 	}, [pathname]);
 
 	useEffect(() => {
@@ -156,7 +163,7 @@ export function ResourceNavigation({
 	}, [expandedResourceId, groups, pathname]);
 
 	function followLink(
-		event: MouseEvent<HTMLAnchorElement>,
+		event: MouseEvent<HTMLElement>,
 		href: string,
 		navigate: (href: string) => void,
 	) {
@@ -168,10 +175,11 @@ export function ResourceNavigation({
 			event.ctrlKey ||
 			event.shiftKey
 		) {
-			return;
+			return false;
 		}
 		event.preventDefault();
 		navigate(href);
+		return true;
 	}
 
 	function toggleItem(item: ResourceNavigationItem) {
@@ -181,6 +189,39 @@ export function ResourceNavigation({
 		if (nextExpandedResourceId !== null) {
 			onResourceRequested?.(nextExpandedResourceId);
 		}
+	}
+
+	function openItem(item: ResourceNavigationItem) {
+		if (expandedResourceId === item.id) {
+			return;
+		}
+		setExpandedResourceId(item.id);
+		onResourceRequested?.(item.id);
+	}
+
+	function handleParentRowClick(
+		event: MouseEvent<HTMLDivElement>,
+		item: ResourceNavigationItem,
+	) {
+		if (!followLink(event, item.href, onNavigate)) {
+			return;
+		}
+		if (item.children !== undefined) {
+			openItem(item);
+		}
+	}
+
+	function handleDisclosureClick(
+		event: MouseEvent<HTMLButtonElement>,
+		item: ResourceNavigationItem,
+	) {
+		event.stopPropagation();
+		if (isRouteMatch(pathname, item.href)) {
+			toggleItem(item);
+			return;
+		}
+		openItem(item);
+		onNavigate(item.href);
 	}
 
 	return (
@@ -205,7 +246,11 @@ export function ResourceNavigation({
 									const panelId = `${disclosureIdPrefix}-${item.id}-children`;
 									return (
 										<li key={item.id} className="space-y-1">
-											<div className="flex items-center gap-1">
+											{/* biome-ignore lint/a11y/useKeyWithClickEvents: pointer path mirrors the anchor */}
+											<div
+												className="flex items-center gap-1"
+												onClick={(event) => handleParentRowClick(event, item)}
+											>
 												<a
 													href={item.href}
 													aria-current={
@@ -219,9 +264,6 @@ export function ResourceNavigation({
 													]
 														.filter(Boolean)
 														.join(" ")}
-													onClick={(event) =>
-														followLink(event, item.href, onNavigate)
-													}
 												>
 													<Icon
 														name={item.icon}
@@ -236,7 +278,9 @@ export function ResourceNavigation({
 														aria-controls={panelId}
 														aria-expanded={isExpanded}
 														className={toggleButtonClass}
-														onClick={() => toggleItem(item)}
+														onClick={(event) =>
+															handleDisclosureClick(event, item)
+														}
 													>
 														<Icon
 															name={

@@ -9,7 +9,7 @@ const meta = {
 	render: () => <div />,
 	parameters: {
 		router: {
-			initialEntry: `/endpoints/${ENDPOINT_ID}`,
+			initialEntry: `/endpoints/${ENDPOINT_ID}?tab=settings`,
 		},
 		mockApi: {
 			data: {
@@ -55,8 +55,80 @@ export default meta;
 
 type Story = StoryObj<typeof meta>;
 
+export const ProbeTabFromUrl: Story = {
+	tags: ["endpoint-panel-tabs"],
+	parameters: {
+		router: { initialEntry: `/endpoints/${ENDPOINT_ID}` },
+		mockApi: {
+			data: {
+				nodes: [
+					{
+						node_id: fixtureCatalog.nodeId.fixture118(),
+						node_name: fixtureCatalog.nodeName.fixture33(),
+						access_host: fixtureCatalog.host.fixture119(),
+						api_base_url: fixtureCatalog.service.fixture34(),
+						quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+						quota_reset: fixtureCatalog.quota.resetNode(),
+					},
+				],
+				endpoints: [
+					{
+						endpoint_id: fixtureCatalog.endpointId.fixture120(),
+						node_id: fixtureCatalog.nodeId.fixture118(),
+						tag: fixtureCatalog.endpointTag.fixture121(),
+						kind: fixtureCatalog.endpoint.vlessKind(),
+						port: fixtureCatalog.endpoint.port53844(),
+						meta: { managed_default: true },
+					},
+				],
+			},
+			probe: {
+				historyByEndpointId: {
+					[fixtureCatalog.endpointId.fixture120()]: {
+						endpoint_id: fixtureCatalog.endpointId.fixture120(),
+						participating_nodes: 1,
+						slots: [
+							{
+								hour: fixtureCatalog.timestamp.probeHour(),
+								status: "up",
+								participating_nodes: 1,
+								ok_count: 1,
+								sample_count: 1,
+								skipped_count: 0,
+								tested_count: 1,
+								latency_ms_p50: 32,
+								latency_ms_p95: 32,
+								by_node: [
+									{
+										node_id: fixtureCatalog.nodeId.fixture118(),
+										ok: true,
+										checked_at: fixtureCatalog.timestamp.t20260728T140015(),
+										latency_ms: fixtureCatalog.number.value32(),
+										config_hash: fixtureCatalog.identifier.probeConfigPrimary(),
+									},
+								],
+							},
+						],
+					},
+				},
+			},
+		},
+	},
+	play: async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(await canvas.findByText("Last 24 hours")).toBeInTheDocument();
+		await expect(canvas.getByRole("tab", { name: "Details" })).toHaveAttribute(
+			"data-state",
+			"active",
+		);
+		await expect(canvas.queryByText("Update endpoint")).toBeNull();
+		await userEvent.click(canvas.getByRole("tab", { name: "Settings" }));
+		await expect(await canvas.findByText("Canary probe")).toBeInTheDocument();
+	},
+};
+
 export const ManagedDefaultAliases: Story = {
-	tags: ["managed-vless-autocomplete"],
+	tags: ["managed-vless-autocomplete", "endpoint-panel-tabs"],
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		const backAction = await canvas.findByRole("link", { name: "Back" });
@@ -64,7 +136,9 @@ export const ManagedDefaultAliases: Story = {
 			name: "Refresh",
 		});
 		await expect(
-			await canvas.findByRole("heading", { name: "Endpoint details" }),
+			await canvas.findByRole("heading", {
+				name: fixtureCatalog.endpointTag.fixture121(),
+			}),
 		).toBeInTheDocument();
 		await expect(
 			Math.abs(
@@ -72,15 +146,7 @@ export const ManagedDefaultAliases: Story = {
 					refreshAction.getBoundingClientRect().height,
 			),
 		).toBeLessThanOrEqual(1);
-		await expect(
-			await canvas.findByText("acceptedAuthorities"),
-		).toBeInTheDocument();
-		await expect(
-			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[0]),
-		).toHaveLength(2);
-		await expect(
-			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[1]),
-		).toHaveLength(2);
+
 		await userEvent.hover(
 			await canvas.findByRole("button", {
 				name: "About accepted host[:port]",
@@ -91,6 +157,17 @@ export const ManagedDefaultAliases: Story = {
 				/Accept additional ordinary HTTPS Host headers/,
 			),
 		).toBeInTheDocument();
+
+		await userEvent.click(await canvas.findByRole("tab", { name: "Details" }));
+		await expect(
+			await canvas.findByText("acceptedAuthorities"),
+		).toBeInTheDocument();
+		await expect(
+			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[0]),
+		).toHaveLength(1);
+		await expect(
+			await canvas.findAllByText(fixtureCatalog.hostList.edge6()[1]),
+		).toHaveLength(1);
 	},
 };
 
@@ -216,7 +293,7 @@ export const ManagedDefaultAliasDefaultsTo443: Story = {
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await expect(
-			await canvas.findByRole("heading", { name: "Endpoint details" }),
+			await canvas.findByRole("tablist", { name: "Endpoint panel views" }),
 		).toBeInTheDocument();
 		const input = await canvas.findByLabelText("accepted host[:port]");
 		const tagInputControl = input.closest("[data-testid='tag-input-control']");
@@ -286,7 +363,7 @@ export const ManagedDefaultNodeAliasSuggestionsWithoutUpstreamHistory: Story = {
 	tags: ["managed-vless-autocomplete"],
 	parameters: {
 		router: {
-			initialEntry: `/endpoints/${fixtureCatalog.endpointId.fixture128()}`,
+			initialEntry: `/endpoints/${fixtureCatalog.endpointId.fixture128()}?tab=settings`,
 		},
 		mockApi: {
 			data: {

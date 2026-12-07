@@ -57,7 +57,6 @@ describe("<AppResourceNavigation />", () => {
 			</QueryClientProvider>,
 		);
 
-		fireEvent.click(screen.getByRole("button", { name: "Expand Users" }));
 		expect(screen.queryByText("Loading users...")).toBeNull();
 		expect(screen.getByText("Unable to load")).toBeInTheDocument();
 
@@ -207,6 +206,79 @@ describe("<AppResourceNavigation />", () => {
 		expect(nodeLink()).toHaveAttribute(
 			"href",
 			`/nodes/${encodeURIComponent(fixtureCatalog.identifier.nodePrimary())}?tab=traffic`,
+		);
+	});
+
+	it("preserves only a valid endpoint panel tab while switching endpoints", () => {
+		const queryClient = createQueryClient();
+		const localEndpointId = fixtureCatalog.identifier.endpointPrimary();
+		const remoteEndpointId = fixtureCatalog.identifier.endpointSecondary();
+		queryClient.setQueryData(["adminEndpoints", "admintoken"], {
+			items: [
+				{
+					endpoint_id: fixtureCatalog.identifier.endpointPrimary(),
+					node_id: fixtureCatalog.identifier.nodePrimary(),
+					tag: fixtureCatalog.identifier.endpointTagPrimary(),
+					kind: fixtureCatalog.endpoint.vlessKind(),
+					port: fixtureCatalog.endpoint.port443(),
+					meta: {},
+				},
+				{
+					endpoint_id: fixtureCatalog.identifier.endpointSecondary(),
+					node_id: fixtureCatalog.identifier.nodeSecondary(),
+					tag: fixtureCatalog.identifier.endpointTagSecondary(),
+					kind: fixtureCatalog.endpoint.ssKind(),
+					port: fixtureCatalog.endpoint.port8443(),
+					meta: {},
+				},
+			],
+		});
+		const compatibility = resolveApiCompatibility({
+			capabilities: ["admin.endpoints"],
+		});
+
+		function renderNavigation(pathname: string, search: string) {
+			return render(
+				<QueryClientProvider client={queryClient}>
+					<AppResourceNavigation
+						adminToken="admintoken"
+						compatibility={compatibility}
+						compatibilityError={null}
+						compatibilityPending={false}
+						groups={endpointGroups}
+						localNodeId={null}
+						pathname={pathname}
+						search={search}
+						onNavigate={vi.fn()}
+						onResourceNavigate={vi.fn()}
+						onRetryCompatibility={vi.fn()}
+					/>
+				</QueryClientProvider>,
+			);
+		}
+
+		const siblingLink = () =>
+			screen.getByRole("link", {
+				name: `Endpoint ${formatEndpointLabel(
+					fixtureCatalog.identifier.endpointTagPrimary(),
+					localEndpointId,
+				)}`,
+			});
+
+		const { unmount } = renderNavigation(
+			`/endpoints/${remoteEndpointId}`,
+			"?tab=settings",
+		);
+		expect(siblingLink()).toHaveAttribute(
+			"href",
+			`/endpoints/${encodeURIComponent(localEndpointId)}?tab=settings`,
+		);
+		unmount();
+
+		renderNavigation(`/endpoints/${remoteEndpointId}`, "?tab=bogus");
+		expect(siblingLink()).toHaveAttribute(
+			"href",
+			`/endpoints/${encodeURIComponent(localEndpointId)}`,
 		);
 	});
 

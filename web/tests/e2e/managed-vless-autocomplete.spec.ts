@@ -144,10 +144,13 @@ test.describe("managed VLESS autocomplete", () => {
 		).toBeVisible();
 
 		await page.goto(
-			`/endpoints/${fixtureCatalog.identifier.endpointSecondary()}`,
+			`/endpoints/${fixtureCatalog.identifier.endpointSecondary()}?tab=settings`,
 		);
 		await expect(
-			page.getByRole("heading", { name: "Endpoint details", exact: true }),
+			page.getByRole("heading", {
+				name: fixtureCatalog.identifier.endpointTagSecondary(),
+				exact: true,
+			}),
 		).toBeVisible();
 		await expect(
 			page.getByRole("button", {

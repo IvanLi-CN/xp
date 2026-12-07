@@ -186,13 +186,15 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const HistoryWithNodeNames: Story = {
+	tags: ["endpoint-panel-tabs"],
 	render: () => <></>,
 	parameters: {
-		router: { initialEntry: `/endpoints/${ENDPOINT_ID}/probe` },
+		router: { initialEntry: `/endpoints/${ENDPOINT_ID}` },
 	},
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		const links = await canvas.findAllByRole("link", {
+		const results = await canvas.findByRole("table");
+		const links = within(results).getAllByRole("link", {
 			name: /Open node details:/i,
 		});
 		expect(links.map((link) => link.textContent)).toEqual([
@@ -200,6 +202,23 @@ export const HistoryWithNodeNames: Story = {
 			fixtureCatalog.nodeName.fixture210(),
 			fixtureCatalog.host.fixture99(),
 		]);
+	},
+};
+
+export const RemovedProbePathShowsNotFound: Story = {
+	render: () => <></>,
+	tags: ["endpoint-panel-tabs"],
+	parameters: {
+		router: { initialEntry: `/endpoints/${ENDPOINT_ID}/probe` },
+	},
+	play: async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(
+			await canvas.findByRole("heading", { name: "Page not found" }),
+		).toBeInTheDocument();
+		await expect(
+			await canvas.findByRole("link", { name: "Back to endpoints" }),
+		).toHaveAttribute("href", "/endpoints");
 	},
 };
 
