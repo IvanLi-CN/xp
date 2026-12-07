@@ -23,8 +23,8 @@
 - `performance_assert.py` reports a cache-receipt conflict before the wall-clock ceilings and
   rejects a sample whose jobs started on both sides of the current workflow attempt, because the
   attempt-scoped cache namespace cannot be half-restored.
-- `crates/xp-proxy/src/ss2022_tests.rs` reserves its loopback port pair with retry, so a runner
-  port collision cannot fail a cold performance sample.
+- `crates/xp-proxy/src/ss2022_tests.rs` reserves its loopback port pair with retry, so a reservation
+  collision no longer fails a cold performance sample.
 - `release_readiness.py` requires exact-SHA main push success for `ci`, `fixture-policy`, and
   `xp-proxy-perf`; the workflow name and the required check name differ on purpose, so readiness
   matches the workflow name.

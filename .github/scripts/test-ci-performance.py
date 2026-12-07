@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import re
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -233,10 +236,44 @@ class CiPerformanceTests(unittest.TestCase):
         for sample in range(1, 4):
             performance.assert_single_sample_attempt(jobs, sample, boundary)
 
-    def test_ci_wires_the_sample_attempt_guard(self):
-        source = (SCRIPT_DIR / "performance_assert.py").read_text()
-        self.assertIn('parse_time(run_payload.get("run_started_at"))', source)
-        self.assertIn("assert_single_sample_attempt(jobs, sample, attempt_started_at)", source)
+    def test_main_rejects_a_mixed_sample_before_reading_receipts(self):
+        target_sha = "a" * 40
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            candidate["run_attempt"] = 2
+            if candidate["name"].startswith("sample-1 / cold / "):
+                candidate["started_at"] = "2026-09-05T00:10:00Z"
+            if candidate["name"].startswith("sample-1 / warm / "):
+                candidate["started_at"] = "2026-09-05T00:40:00Z"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "jobs.json").write_text(json.dumps({"jobs": jobs}))
+            (root / "run.json").write_text(
+                json.dumps(
+                    {"head_sha": target_sha, "run_started_at": "2026-09-05T00:30:00Z"}
+                )
+            )
+            (root / "artifacts.json").write_text(json.dumps({"artifacts": []}))
+            (root / "caches.json").write_text(json.dumps({"actions_caches": []}))
+            receipts = root / "receipts"
+            receipts.mkdir()
+            output = root / "output.json"
+            argv = [
+                "performance_assert.py",
+                "--kind", "ci",
+                "--target-sha", target_sha,
+                "--jobs", str(root / "jobs.json"),
+                "--run", str(root / "run.json"),
+                "--receipts", str(receipts),
+                "--artifacts", str(root / "artifacts.json"),
+                "--caches", str(root / "caches.json"),
+                "--output", str(output),
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(performance.main(), 1)
+            error = json.loads(output.read_text())["error"]
+        self.assertIn("sample-1 mixes workflow attempts around", error)
+        self.assertNotIn("cache receipt", error)
 
     def test_ci_workload_metric_is_observational_only(self):
         workload_job = job("sample-1 / warm / rust", 900)

@@ -130,7 +130,8 @@
   measurement; cache presence is reported rather than enforced.
 - Given a completed CI performance sample, When its cache receipts contradict their phase or its
   jobs started on both sides of the current workflow attempt, Then the measurement fails closed
-  naming that receipt or attempt conflict instead of the duration ceiling it produced.
+  without reporting the duration ceiling, naming the receipt or attempt conflict when that is the
+  detected fault.
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 

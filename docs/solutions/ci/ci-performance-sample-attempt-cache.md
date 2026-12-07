@@ -26,10 +26,9 @@ Cache receipts uploaded by the same run, attempt 2:
 | warm-1         | docker-smoke   | false       |
 | warm-2         | rust           | true        |
 
-All seven `warm-1` components missed, and the measured workload matches a cold phase (`rust` 209s
-against 207-232s cold, `docker-smoke` 272s against 326-344s cold). Successful runs of the same
-workflow measured warm critical paths of 129-185s against the 300s ceiling, so the 309s was a cold
-build wearing the warm ceiling.
+All seven `warm-1` components missed, and the measured workload matches a cold phase (`rust` took
+209s against 207-232s cold). Successful runs of the same workflow measured warm critical paths of
+129-185s against the 300s ceiling, so the 309s was a cold build wearing the warm ceiling.
 
 ## Why it happened
 
@@ -53,7 +52,7 @@ attempts: the re-run `sample-1 / cold / xp-proxy` and `sample-1 / warm / rust` s
 ## Decision rule now used
 
 - Cache receipts are compared before the wall-clock ceilings, so a phase that restored nothing
-  reports `cache receipt mismatch ... cache_hit=false, expected true` instead of the longer duration
+  reports `cache receipt mismatch ... cache_hit=False, expected true` instead of the longer duration
   it produced.
 - A sample whose jobs started on both sides of the current attempt fails closed with
   `sample-N mixes workflow attempts around <start>` and the operator instruction: re-run the
