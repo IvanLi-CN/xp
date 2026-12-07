@@ -149,6 +149,18 @@ describe("<EndpointProbeTab />", () => {
 		expect(screen.queryByText("Failed to load probe stats")).toBeNull();
 	});
 
+	it("keeps the hour summary and its samples in one card", () => {
+		renderTab();
+
+		expect(screen.queryByText("Probe config")).toBeNull();
+		expect(screen.getByText("Config")).toBeInTheDocument();
+		expect(
+			screen.getAllByText(
+				fixtureCatalog.identifier.probeConfigPrimary().slice(0, 8),
+			).length,
+		).toBeGreaterThan(0);
+	});
+
 	it("reports an unavailable probe capability instead of zeros", () => {
 		renderTab({
 			history: undefined,

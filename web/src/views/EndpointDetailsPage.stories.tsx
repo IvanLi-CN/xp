@@ -116,7 +116,7 @@ export const ProbeTabFromUrl: Story = {
 	},
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		await expect(await canvas.findByText("Cluster probe")).toBeInTheDocument();
+		await expect(await canvas.findByText("Last 24 hours")).toBeInTheDocument();
 		await expect(canvas.getByRole("tab", { name: "Probe" })).toHaveAttribute(
 			"data-state",
 			"active",

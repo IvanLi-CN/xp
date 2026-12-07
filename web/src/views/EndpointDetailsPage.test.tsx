@@ -168,7 +168,7 @@ describe("EndpointDetailsPage", () => {
 		});
 		renderPage();
 
-		expect(await screen.findByText("Cluster probe")).toBeInTheDocument();
+		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
 		expect(screen.queryByText("Update endpoint")).toBeNull();
 		await waitFor(() =>
 			expect(vi.mocked(fetchAdminEndpointProbeHistory)).toHaveBeenCalledWith(
@@ -189,7 +189,7 @@ describe("EndpointDetailsPage", () => {
 			slots: [],
 		});
 		renderPage();
-		await screen.findByText("Cluster probe");
+		await screen.findByText("Last 24 hours");
 
 		expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
 			"Probe",
@@ -210,7 +210,7 @@ describe("EndpointDetailsPage", () => {
 		renderPage();
 
 		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
-		expect(screen.queryByText("Cluster probe")).toBeNull();
+		expect(screen.queryByText("Last 24 hours")).toBeNull();
 		expect(vi.mocked(fetchAdminEndpointProbeHistory)).not.toHaveBeenCalled();
 	});
 
@@ -224,7 +224,7 @@ describe("EndpointDetailsPage", () => {
 		});
 		renderPage();
 
-		expect(await screen.findByText("Cluster probe")).toBeInTheDocument();
+		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
 		expect(screen.queryByText("Update endpoint")).toBeNull();
 	});
 

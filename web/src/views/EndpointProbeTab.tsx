@@ -38,9 +38,32 @@ function statusLabel(status: EndpointProbeStatus): string {
 	}
 }
 
+function statusBadgeClass(status: EndpointProbeStatus): string {
+	switch (status) {
+		case "up":
+			return badgeClass("success", "sm");
+		case "degraded":
+			return badgeClass("warning", "sm");
+		case "down":
+			return badgeClass("error", "sm");
+		default:
+			return badgeClass("neutral", "sm");
+	}
+}
+
 function sampleBadgeClass(sample: { ok: boolean; skipped?: boolean | null }) {
 	if (sample.skipped === true) return badgeClass("neutral", "sm");
 	return sample.ok ? badgeClass("success", "sm") : badgeClass("error", "sm");
+}
+
+function Metric(props: { label: string; value: string }) {
+	const { label, value } = props;
+	return (
+		<span>
+			<span className="text-muted-foreground">{label}</span>{" "}
+			<span className="font-mono">{value}</span>
+		</span>
+	);
 }
 
 export function EndpointProbeTab(props: {
@@ -143,13 +166,9 @@ export function EndpointProbeTab(props: {
 	return (
 		<div className="space-y-6">
 			<div className="xp-card">
-				<div className="xp-card-body space-y-3">
-					<h2 className="xp-card-title">Cluster probe</h2>
-					<div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-						<p className="text-sm text-muted-foreground">
-							Run a cluster-wide probe for all endpoints. Results are stored
-							hourly and shown in the endpoint list.
-						</p>
+				<div className="xp-card-body space-y-4">
+					<div className="flex flex-wrap items-center justify-between gap-3">
+						<h2 className="xp-card-title">Last 24 hours</h2>
 						<Button
 							variant="secondary"
 							loading={isTesting}
@@ -159,15 +178,9 @@ export function EndpointProbeTab(props: {
 							Test now
 						</Button>
 					</div>
-				</div>
-			</div>
-
-			<div className="xp-card">
-				<div className="xp-card-body space-y-4">
-					<h2 className="xp-card-title">Last 24 hours</h2>
 					<p className="text-sm text-muted-foreground">
-						Each bar represents one hour bucket (UTC). Click a bar to inspect
-						per-node results.
+						Each bar is one UTC hour bucket; click a bar to inspect per-node
+						results. A manual run is stored in the same hourly history.
 					</p>
 
 					<div className="flex flex-wrap items-end gap-1">
@@ -213,127 +226,106 @@ export function EndpointProbeTab(props: {
 				</div>
 			</div>
 
-			<div className="grid gap-6 lg:grid-cols-2">
-				<div className="xp-card">
-					<div className="xp-card-body space-y-2">
-						<h2 className="xp-card-title">Selected hour</h2>
-						{selected ? (
-							(() => {
-								const skippedCount =
-									selected.skipped_count ??
-									selected.by_node.filter((sample) => sample.skipped === true)
-										.length;
-								const testedCount =
-									selected.tested_count ??
-									Math.max(0, selected.sample_count - skippedCount);
-								return (
-									<div className="space-y-1 text-sm">
-										<p>
-											Hour: <span className="font-mono">{selected.hour}</span>
-										</p>
-										<p>
-											Status:{" "}
-											<span className="font-mono">
-												{statusLabel(selected.status)}
-											</span>
-										</p>
-										<p>
-											OK (tested):{" "}
-											<span className="font-mono">
-												{selected.ok_count}/{testedCount}
-											</span>
-										</p>
-										<p>
-											Skipped: <span className="font-mono">{skippedCount}</span>
-										</p>
-										<p>
-											Reported:{" "}
-											<span className="font-mono">
-												{selectedParticipatingNodes
-													? `${selected.sample_count}/${selectedParticipatingNodes}`
-													: String(selected.sample_count)}
-											</span>
-										</p>
-										<p>
-											Latency (p50):{" "}
-											<span className="font-mono">
-												{selected.latency_ms_p50 ?? "-"} ms
-											</span>
-										</p>
-										<p>
-											Latency (p95):{" "}
-											<span className="font-mono">
-												{selected.latency_ms_p95 ?? "-"} ms
-											</span>
-										</p>
-									</div>
-								);
-							})()
-						) : (
-							<p className="text-sm text-muted-foreground">No slot selected.</p>
-						)}
-					</div>
-				</div>
-
-				<div className="xp-card">
-					<div className="xp-card-body space-y-2">
-						<h2 className="xp-card-title">Probe config</h2>
-						<p className="text-sm text-muted-foreground">
-							Probe config hash is recorded per node sample.
-						</p>
-						<p className="text-sm">
-							Participating nodes:{" "}
-							<span className="font-mono">{selectedParticipatingNodes}</span>
-						</p>
-					</div>
-				</div>
-			</div>
-
 			<div className="xp-card">
-				<div className="xp-card-body space-y-4">
-					<h2 className="xp-card-title">Per-node results</h2>
+				<div className="xp-card-body space-y-3">
 					{selected ? (
-						selectedSamples.length === 0 ? (
-							<p className="text-sm text-muted-foreground">
-								No samples for this hour.
-							</p>
-						) : (
-							<ResourceTable
-								ariaLabel="Endpoint probe node results"
-								headers={[
-									{ key: "node", label: "Node" },
-									{ key: "ok", label: "OK" },
-									{ key: "latency", label: "Latency (ms)" },
-									{ key: "checkedAt", label: "Checked at" },
-									{ key: "error", label: "Error" },
-								]}
-							>
-								{selectedSamples.map((sample) => (
-									<tr key={sample.node_id}>
-										<td>
-											<NodeNameLink
-												nodeId={sample.node_id}
-												nodeName={nodeNamesById.get(sample.node_id)}
-											/>
-										</td>
-										<td>
-											<span className={sampleBadgeClass(sample)}>
-												{sample.skipped === true
-													? "SKIP"
-													: sample.ok
-														? "OK"
-														: "FAIL"}
-											</span>
-										</td>
-										<td className="font-mono text-xs">
-											{sample.latency_ms ?? "-"}
-										</td>
-										<td className="font-mono text-xs">{sample.checked_at}</td>
-										<td className="font-mono text-xs">{sample.error ?? "-"}</td>
-									</tr>
-								))}
-							</ResourceTable>
-						)
+						(() => {
+							const skippedCount =
+								selected.skipped_count ??
+								selected.by_node.filter((sample) => sample.skipped === true)
+									.length;
+							const testedCount =
+								selected.tested_count ??
+								Math.max(0, selected.sample_count - skippedCount);
+							const reportedCount = selectedParticipatingNodes
+								? `${selected.sample_count}/${selectedParticipatingNodes}`
+								: String(selected.sample_count);
+							return (
+								<>
+									<div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+										<h2 className="xp-card-title font-mono text-sm">
+											{selected.hour}
+										</h2>
+										<span className={statusBadgeClass(selected.status)}>
+											{statusLabel(selected.status)}
+										</span>
+										<Metric
+											label="OK (tested):"
+											value={`${selected.ok_count}/${testedCount}`}
+										/>
+										<Metric label="Skipped:" value={String(skippedCount)} />
+										<Metric label="Reported:" value={reportedCount} />
+										<Metric
+											label="p50:"
+											value={`${selected.latency_ms_p50 ?? "-"} ms`}
+										/>
+										<Metric
+											label="p95:"
+											value={`${selected.latency_ms_p95 ?? "-"} ms`}
+										/>
+										<Metric
+											label="Participating nodes:"
+											value={String(selectedParticipatingNodes)}
+										/>
+									</div>
+
+									{selectedSamples.length === 0 ? (
+										<p className="text-sm text-muted-foreground">
+											No samples for this hour.
+										</p>
+									) : (
+										<ResourceTable
+											ariaLabel="Endpoint probe node results"
+											headers={[
+												{ key: "node", label: "Node" },
+												{ key: "ok", label: "OK" },
+												{ key: "latency", label: "Latency (ms)" },
+												{ key: "checkedAt", label: "Checked at" },
+												{ key: "config", label: "Config" },
+												{ key: "error", label: "Error" },
+											]}
+										>
+											{selectedSamples.map((sample) => (
+												<tr key={sample.node_id}>
+													<td>
+														<NodeNameLink
+															nodeId={sample.node_id}
+															nodeName={nodeNamesById.get(sample.node_id)}
+														/>
+													</td>
+													<td>
+														<span className={sampleBadgeClass(sample)}>
+															{sample.skipped === true
+																? "SKIP"
+																: sample.ok
+																	? "OK"
+																	: "FAIL"}
+														</span>
+													</td>
+													<td className="font-mono text-xs">
+														{sample.latency_ms ?? "-"}
+													</td>
+													<td className="font-mono text-xs">
+														{sample.checked_at}
+													</td>
+													<td
+														className="font-mono text-xs"
+														title={sample.config_hash}
+													>
+														{sample.config_hash
+															? sample.config_hash.slice(0, 8)
+															: "-"}
+													</td>
+													<td className="font-mono text-xs">
+														{sample.error ?? "-"}
+													</td>
+												</tr>
+											))}
+										</ResourceTable>
+									)}
+								</>
+							);
+						})()
 					) : (
 						<p className="text-sm text-muted-foreground">
 							Select an hour slot to view results.
