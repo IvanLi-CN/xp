@@ -16,9 +16,10 @@
 - REQ-ENDPOINT-TAB-CONTINUITY：`web/src/components/AppResourceNavigation.tsx`
   将合法 `tab` 拼入 endpoint 子链接；`web/src/views/EndpointProbeRunPage.tsx` 的 “View stats”
   返回 Details tab。
-- REQ-ENDPOINT-TAB-CONTENT：`EndpointDetailsPage.tsx` 的 `details` 面板 = Overview/Configuration
-  网格 + `EndpointProbeTab`；`settings` 面板 = Update endpoint 表单、canary 卡片、Rotate shortId
-  与 Danger zone。
+- REQ-ENDPOINT-TAB-CONTENT：`details` 面板 = `EndpointBasicsCard`（对齐的只读事实网格：
+  endpoint_id / node / listen_port / kind + Reality 配置，机器值带复制入口，node 为链接）
+  - `EndpointProbeTab`；`settings` 面板 = Update endpoint 表单、canary 卡片、Rotate shortId
+    与 Danger zone。
 - REQ-ENDPOINT-TAB-ORDER / HEADER / LAZY / PROBE-ACTION：
   `web/src/views/EndpointDetailsPage.tsx`（`ModuleTabsLayout` 外壳、唯一身份页头、按 active tab
   门控的探针查询与 Refresh）与 `web/src/views/EndpointProbeTab.tsx`（探针历史、节点名称排序、

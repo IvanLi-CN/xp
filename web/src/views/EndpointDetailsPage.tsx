@@ -40,12 +40,11 @@ import { TagInput } from "../components/TagInput";
 import { useToast } from "../components/Toast";
 import { useUiPrefs } from "../components/UiPrefs";
 import { readAdminToken } from "../components/auth";
+
 import {
-	badgeClass,
 	inputClass as inputControlClass,
 	selectClass as selectControlClass,
 } from "../components/ui-helpers";
-import { Badge } from "../components/ui/badge";
 import { Input } from "../components/ui/input";
 import {
 	Select,
@@ -72,7 +71,6 @@ import {
 	authoritySetsEqual,
 	dedupeAuthorities,
 	parseVlessMeta,
-	routeAuthority,
 } from "../utils/endpointDetailsVless";
 import {
 	acceptedAuthoritySuggestionsFromAccessHost,
@@ -85,6 +83,7 @@ import {
 	realityServerNameSuggestionFromDest,
 	validateRealityServerName,
 } from "../utils/realityServerName";
+import { EndpointBasicsCard } from "./EndpointBasicsCard";
 import { EndpointCanaryProbeCard } from "./EndpointCanaryProbeCard";
 import { EndpointProbeTab } from "./EndpointProbeTab";
 import { resourceListCache } from "./adminEndpointsCache";
@@ -536,127 +535,11 @@ export function EndpointDetailsPage() {
 				onValueChange={handleTabChange}
 			>
 				<ModuleTabsPanel value="details" className="space-y-6">
-					<div className="grid gap-6 lg:grid-cols-2">
-						<div className="xp-card">
-							<div className="xp-card-body">
-								<h2 className="xp-card-title">Overview</h2>
-								<div className="space-y-2 text-sm">
-									<p>
-										Kind: <span className="font-mono">{endpoint.kind}</span>
-									</p>
-									<p>
-										Node ID:{" "}
-										<span className="font-mono">{endpoint.node_id}</span>
-									</p>
-									<p>
-										Listen port:{" "}
-										<span className="font-mono">{endpoint.port}</span>
-									</p>
-									<p>
-										Tag: <span className="font-mono">{endpoint.tag}</span>
-									</p>
-									<p>
-										Endpoint ID:{" "}
-										<span className="font-mono">{endpoint.endpoint_id}</span>
-									</p>
-								</div>
-							</div>
-						</div>
-
-						<div className="xp-card">
-							<div className="xp-card-body">
-								<h2 className="xp-card-title">Configuration</h2>
-								{vlessMeta ? (
-									<div className="space-y-2 text-sm">
-										<p>
-											<span className="font-mono">effectiveSni</span>:{" "}
-											<span className="font-mono">
-												{vlessMeta.realityServerNames[0] ?? "-"}
-											</span>
-										</p>
-										<p>
-											<span className="font-mono">fallbackTarget</span>:{" "}
-											<span className="font-mono">{vlessMeta.realityDest}</span>
-										</p>
-										<p>
-											<span className="font-mono">routeAuthority</span>:{" "}
-											<span className="font-mono">
-												{routeAuthority(
-													vlessMeta.managedDefault
-														? endpointNode?.access_host
-														: vlessMeta.realityServerNames[0],
-													endpoint.port,
-												)}
-											</span>
-										</p>
-										<p>
-											<span className="font-mono">fingerprint</span>:{" "}
-											<span className="font-mono">
-												{vlessMeta.realityFingerprint}
-											</span>
-										</p>
-										<p>
-											<span className="font-mono">managedDefault</span>:{" "}
-											<span className="font-mono">
-												{String(vlessMeta.managedDefault)}
-											</span>
-										</p>
-										{vlessMeta.managedDefault ? (
-											<div className="space-y-1 pt-1">
-												<p>
-													<span className="font-mono">acceptedAuthorities</span>
-													:{" "}
-													<span className="font-mono">
-														{vlessMeta.acceptedAuthorities.length}
-													</span>
-												</p>
-												<div className="flex flex-wrap gap-2">
-													{vlessMeta.acceptedAuthorities.length > 0 ? (
-														vlessMeta.acceptedAuthorities.map((authority) => (
-															<Badge
-																key={authority}
-																variant="ghost"
-																className="font-mono"
-															>
-																{authority}
-															</Badge>
-														))
-													) : (
-														<span className="font-mono">-</span>
-													)}
-												</div>
-											</div>
-										) : null}
-										<div className="flex flex-wrap gap-2 pt-1">
-											{vlessMeta.realityServerNames.length > 0 ? (
-												vlessMeta.realityServerNames.map((name, idx) => (
-													<span
-														key={`${idx}:${name}`}
-														className={badgeClass(
-															idx === 0 ? "primary" : "ghost",
-															"default",
-															"font-mono gap-2",
-														)}
-													>
-														<span>{name}</span>
-														{idx === 0 ? (
-															<span className="opacity-80">primary</span>
-														) : null}
-													</span>
-												))
-											) : (
-												<span className="font-mono">-</span>
-											)}
-										</div>
-									</div>
-								) : (
-									<p className="text-sm text-muted-foreground">
-										SS2022 endpoints do not have VLESS Reality configuration.
-									</p>
-								)}
-							</div>
-						</div>
-					</div>
+					<EndpointBasicsCard
+						endpoint={endpoint}
+						endpointNode={endpointNode}
+						vlessMeta={vlessMeta}
+					/>
 					<EndpointProbeTab
 						history={probeHistoryQuery.data}
 						isLoading={probeHistoryQuery.isLoading}

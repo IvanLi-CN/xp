@@ -193,7 +193,8 @@ export const HistoryWithNodeNames: Story = {
 	},
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		const links = await canvas.findAllByRole("link", {
+		const results = await canvas.findByRole("table");
+		const links = within(results).getAllByRole("link", {
 			name: /Open node details:/i,
 		});
 		expect(links.map((link) => link.textContent)).toEqual([
