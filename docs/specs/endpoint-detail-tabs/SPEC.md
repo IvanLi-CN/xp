@@ -168,7 +168,9 @@ REQ-ENDPOINT-TAB-REMOVAL
 
 <!-- Optional: normative owner-facing assets only. -->
 
-- None
+- ![Endpoint basics before: two near-empty cards](assets/endpoint-basics-before.png)
+- ![Endpoint basics after: one aligned spec sheet (desktop)](assets/endpoint-basics-desktop.png)
+- ![Endpoint basics after: one aligned spec sheet (mobile)](assets/endpoint-basics-mobile.png)
 
 ## 风险 / 开放问题 / 假设（Risks, Open Questions, Assumptions）
 
