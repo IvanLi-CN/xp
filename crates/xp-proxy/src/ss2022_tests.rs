@@ -122,12 +122,20 @@ impl Drop for SlowUdpResolve {
 }
 
 /// Reserves one port free for both TCP and UDP, then releases it for the listener.
+///
+/// The ephemeral TCP port a reservation starts from can already be taken by another
+/// process's UDP socket, so the reservation retries with a fresh port instead of
+/// failing the suite on a runner port collision.
 fn reserved_port() -> u16 {
-    let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = tcp.local_addr().unwrap().port();
-    let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-    drop((tcp, udp));
-    port
+    for _ in 0..64 {
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if let Ok(udp) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            drop((tcp, udp));
+            return port;
+        }
+    }
+    panic!("no loopback port is free for both TCP and UDP");
 }
 
 fn bind(port: u16) -> std::net::SocketAddr {

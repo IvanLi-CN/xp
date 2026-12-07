@@ -280,6 +280,34 @@ def observability_metrics(
     }
 
 
+def sample_jobs(jobs: list[dict[str, Any]], sample: int) -> list[dict[str, Any]]:
+    """Returns the cold and warm jobs measured for one sample."""
+    pattern = re.compile(rf"sample-{sample} / (?:cold|warm) / .+")
+    return [job for job in jobs if pattern.fullmatch(str(job.get("name", "")))]
+
+
+def assert_single_sample_attempt(
+    jobs: list[dict[str, Any]], sample: int, attempt_started_at: datetime
+) -> None:
+    """Rejects a sample measured across two workflow attempts.
+
+    The jobs endpoint filters to the latest attempt, so a job carried over from a
+    previous attempt still reports the current ``run_attempt``; its original
+    ``started_at`` is what separates the attempts. A job that started before the current
+    attempt began belongs to an earlier one, and the attempt-scoped performance cache
+    namespace cannot be half-restored.
+    """
+    starts = [parse_time(job.get("started_at")) for job in sample_jobs(jobs, sample)]
+    if any(start < attempt_started_at for start in starts) and any(
+        start >= attempt_started_at for start in starts
+    ):
+        raise PerformanceError(
+            f"sample-{sample} mixes workflow attempts around "
+            f"{attempt_started_at.isoformat()}; a partially re-run workflow cannot "
+            "restore its cold caches, so re-run the entire workflow instead of failed jobs"
+        )
+
+
 def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dict[str, Any]:
     components = ("rust", "rust-clippy", "rust-contracts", "docs", "web", "storybook", "docker-smoke")
     cache_components = (
@@ -299,19 +327,9 @@ def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dic
                 # workload steps. Complete job wall-clock remains reported
                 # separately in observability metrics.
                 durations[component] = ci_workload_duration(job)
-            web_storybook_path = durations["web"] + durations["storybook"]
-            independent_path = max(
-                duration
-                for component, duration in durations.items()
-                if component not in ("web", "storybook")
-            )
-            critical = max(web_storybook_path, independent_path)
-            if critical > limit:
-                raise PerformanceError(
-                    f"{phase}-{sample} critical path {critical:.1f}s exceeds {limit}s"
-                )
-            phase_seconds[phase] = critical
-
+            # Cache receipts are checked before the wall-clock ceiling: a phase that
+            # restored nothing measured a cold build, so the receipt names the cause of
+            # any ceiling breach instead of the duration it produced.
             for component in cache_components:
                 matches = [
                     receipt
@@ -327,8 +345,22 @@ def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dic
                 expected = phase == "warm"
                 if matches[0].get("cache_hit") is not expected:
                     raise PerformanceError(
-                        f"cache receipt mismatch for {phase}-{sample}/{component}"
+                        f"cache receipt mismatch for {phase}-{sample}/{component}: "
+                        f"cache_hit={matches[0].get('cache_hit')}, "
+                        f"expected {str(expected).lower()}"
                     )
+            web_storybook_path = durations["web"] + durations["storybook"]
+            independent_path = max(
+                duration
+                for component, duration in durations.items()
+                if component not in ("web", "storybook")
+            )
+            critical = max(web_storybook_path, independent_path)
+            if critical > limit:
+                raise PerformanceError(
+                    f"{phase}-{sample} critical path {critical:.1f}s exceeds {limit}s"
+                )
+            phase_seconds[phase] = critical
         samples[str(sample)] = phase_seconds
     verify = find_one(jobs, r"verify")
     assertion = find_one(jobs, r"assert")
@@ -493,6 +525,9 @@ def main() -> int:
         if args.kind == "ci":
             if args.receipts is None:
                 raise PerformanceError("CI assertions require cache receipts")
+            attempt_started_at = parse_time(run_payload.get("run_started_at"))
+            for sample in range(1, 4):
+                assert_single_sample_attempt(jobs, sample, attempt_started_at)
             result = assert_ci(jobs, load_receipts(args.receipts))
         else:
             result = assert_release(jobs, caches, args.cache_scope)

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import re
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -184,6 +187,93 @@ class CiPerformanceTests(unittest.TestCase):
         receipts[0]["cache_hit"] = True
         with self.assertRaises(performance.PerformanceError):
             performance.assert_ci(self.valid_ci_jobs(), receipts)
+
+    def test_ci_reports_a_cache_receipt_before_the_warm_ceiling(self):
+        receipts = self.valid_receipts()
+        for receipt in receipts:
+            if (
+                receipt["sample"] == "1"
+                and receipt["phase"] == "warm"
+                and receipt["component"] == "rust"
+            ):
+                receipt["cache_hit"] = False
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            # A warm phase that restored nothing runs as long as a cold one and is the
+            # ceiling breach the receipt above explains.
+            if candidate["name"] == "sample-1 / warm / rust":
+                candidate["completed_at"] = "2026-09-05T00:05:01Z"
+                candidate["steps"][0]["completed_at"] = "2026-09-05T00:05:01Z"
+        with self.assertRaises(performance.PerformanceError) as raised:
+            performance.assert_ci(jobs, receipts)
+        self.assertIn("cache receipt mismatch", str(raised.exception))
+        self.assertIn("cache_hit=False, expected true", str(raised.exception))
+        self.assertNotIn("critical path", str(raised.exception))
+
+    def test_sample_attempt_guard_rejects_jobs_from_two_attempts(self):
+        # The jobs endpoint filters to the latest attempt, so carried-over jobs keep
+        # reporting the current run_attempt; their original start is the real signal.
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            candidate["run_attempt"] = 2
+            if candidate["name"].startswith("sample-1 / cold / "):
+                candidate["started_at"] = "2026-09-05T00:10:00Z"
+            if candidate["name"].startswith("sample-1 / warm / "):
+                candidate["started_at"] = "2026-09-05T00:40:00Z"
+        boundary = performance.parse_time("2026-09-05T00:30:00Z")
+        with self.assertRaises(performance.PerformanceError) as raised:
+            performance.assert_single_sample_attempt(jobs, 1, boundary)
+        message = str(raised.exception)
+        self.assertIn("sample-1 mixes workflow attempts around", message)
+        self.assertIn("re-run the entire workflow", message)
+
+    def test_sample_attempt_guard_accepts_one_attempt_per_sample(self):
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            if candidate["name"].startswith("sample-"):
+                candidate["started_at"] = "2026-09-05T00:40:00Z"
+        boundary = performance.parse_time("2026-09-05T00:30:00Z")
+        for sample in range(1, 4):
+            performance.assert_single_sample_attempt(jobs, sample, boundary)
+
+    def test_main_rejects_a_mixed_sample_before_reading_receipts(self):
+        target_sha = "a" * 40
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            candidate["run_attempt"] = 2
+            if candidate["name"].startswith("sample-1 / cold / "):
+                candidate["started_at"] = "2026-09-05T00:10:00Z"
+            if candidate["name"].startswith("sample-1 / warm / "):
+                candidate["started_at"] = "2026-09-05T00:40:00Z"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "jobs.json").write_text(json.dumps({"jobs": jobs}))
+            (root / "run.json").write_text(
+                json.dumps(
+                    {"head_sha": target_sha, "run_started_at": "2026-09-05T00:30:00Z"}
+                )
+            )
+            (root / "artifacts.json").write_text(json.dumps({"artifacts": []}))
+            (root / "caches.json").write_text(json.dumps({"actions_caches": []}))
+            receipts = root / "receipts"
+            receipts.mkdir()
+            output = root / "output.json"
+            argv = [
+                "performance_assert.py",
+                "--kind", "ci",
+                "--target-sha", target_sha,
+                "--jobs", str(root / "jobs.json"),
+                "--run", str(root / "run.json"),
+                "--receipts", str(receipts),
+                "--artifacts", str(root / "artifacts.json"),
+                "--caches", str(root / "caches.json"),
+                "--output", str(output),
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(performance.main(), 1)
+            error = json.loads(output.read_text())["error"]
+        self.assertIn("sample-1 mixes workflow attempts around", error)
+        self.assertNotIn("cache receipt", error)
 
     def test_ci_workload_metric_is_observational_only(self):
         workload_job = job("sample-1 / warm / rust", 900)
