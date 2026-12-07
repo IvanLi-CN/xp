@@ -216,7 +216,7 @@ describe("<AppResourceNavigation />", () => {
 		queryClient.setQueryData(["adminEndpoints", "admintoken"], {
 			items: [
 				{
-					endpoint_id: localEndpointId,
+					endpoint_id: fixtureCatalog.identifier.endpointPrimary(),
 					node_id: fixtureCatalog.identifier.nodePrimary(),
 					tag: fixtureCatalog.identifier.endpointTagPrimary(),
 					kind: fixtureCatalog.endpoint.vlessKind(),
@@ -224,7 +224,7 @@ describe("<AppResourceNavigation />", () => {
 					meta: {},
 				},
 				{
-					endpoint_id: remoteEndpointId,
+					endpoint_id: fixtureCatalog.identifier.endpointSecondary(),
 					node_id: fixtureCatalog.identifier.nodeSecondary(),
 					tag: fixtureCatalog.identifier.endpointTagSecondary(),
 					kind: fixtureCatalog.endpoint.ssKind(),
@@ -267,11 +267,11 @@ describe("<AppResourceNavigation />", () => {
 
 		const { unmount } = renderNavigation(
 			`/endpoints/${remoteEndpointId}`,
-			"?tab=probe",
+			"?tab=settings",
 		);
 		expect(siblingLink()).toHaveAttribute(
 			"href",
-			`/endpoints/${encodeURIComponent(localEndpointId)}?tab=probe`,
+			`/endpoints/${encodeURIComponent(localEndpointId)}?tab=settings`,
 		);
 		unmount();
 

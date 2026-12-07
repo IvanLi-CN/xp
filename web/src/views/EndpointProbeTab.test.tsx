@@ -52,7 +52,7 @@ const slot = {
 	latency_ms_p95: 123,
 	by_node: [
 		{
-			node_id: primaryNodeId,
+			node_id: fixtureCatalog.nodeId.fixture32(),
 			ok: true,
 			skipped: false,
 			checked_at: fixtureCatalog.timestamp.t20260311T110500(),
@@ -60,7 +60,7 @@ const slot = {
 			config_hash: fixtureCatalog.identifier.probeConfigPrimary(),
 		},
 		{
-			node_id: secondaryNodeId,
+			node_id: fixtureCatalog.nodeId.fixture36(),
 			ok: true,
 			skipped: false,
 			checked_at: fixtureCatalog.timestamp.t20260311T110501(),

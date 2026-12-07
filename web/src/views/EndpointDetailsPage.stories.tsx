@@ -84,8 +84,8 @@ export const ProbeTabFromUrl: Story = {
 			},
 			probe: {
 				historyByEndpointId: {
-					[ENDPOINT_ID]: {
-						endpoint_id: ENDPOINT_ID,
+					[fixtureCatalog.endpointId.fixture120()]: {
+						endpoint_id: fixtureCatalog.endpointId.fixture120(),
 						participating_nodes: 1,
 						slots: [
 							{
