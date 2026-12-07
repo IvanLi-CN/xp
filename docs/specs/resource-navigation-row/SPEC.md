@@ -56,11 +56,14 @@ None
 
 ### REQ-NAV-ROW-TOGGLE
 
-- 点击 Disclosure Button MUST 只切换该 section 的展开状态：MUST NOT 导航、
-  MUST NOT 触发其他 section 的展开状态变化。
+- 点击**当前页所属** Resource Section 的 Disclosure Button MUST 只切换该 section 的展开状态：
+  MUST NOT 导航。
+- 点击**其他** Resource Section 的 Disclosure Button MUST 导航到该 section 的索引页并展开它，
+  结果与父行点击一致；MUST NOT 只切换展开项而让侧栏与当前页面错位。
 - 同一时刻 MUST 最多只有一个 Resource Section 展开。
 - Inputs：按钮上的指针点击或键盘激活。
-- Outputs：该 section 的展开或收起，以及按钮的 `aria-expanded` 同步。
+- Outputs：当前 section 的展开或收起，或目标 section 的索引页路由加展开，
+  以及按钮的 `aria-expanded` 同步。
 
 ### REQ-NAV-ROW-ACTIVE-SECTION
 
@@ -82,7 +85,8 @@ covers: REQ-NAV-ROW-CLICK, REQ-NAV-ROW-TOGGLE, REQ-NAV-ROW-ACTIVE-SECTION, REQ-N
 - VER-NAV-ROW-CLICK (REQ-NAV-ROW-CLICK)：`web/src/components/ResourceNavigation.test.tsx`
   验证在子路径点击父行后既导航到索引页、又保持该 section 展开。
 - VER-NAV-ROW-TOGGLE (REQ-NAV-ROW-TOGGLE)：`web/src/components/ResourceNavigation.test.tsx`
-  验证按钮只切换展开、不调用导航回调、互斥展开与 `aria-expanded` 同步。
+  验证当前 section 的按钮只切换展开、不调用导航回调、互斥展开与 `aria-expanded` 同步；
+  非当前 section 的按钮调用导航并在目标 section 展开。
 - VER-NAV-ROW-ACTIVE-SECTION (REQ-NAV-ROW-ACTIVE-SECTION)：
   `web/src/components/ResourceNavigation.test.tsx` 验证索引页与子路径默认展开、
   手动收起在同路径下保持、路径变化后重置。
@@ -96,6 +100,8 @@ covers: REQ-NAV-ROW-CLICK, REQ-NAV-ROW-TOGGLE, REQ-NAV-ROW-ACTIVE-SECTION, REQ-N
   Then 导航到 `/endpoints` 且 Endpoints section 展开。
 - Given 管理员位于 `/endpoints` 且 Endpoints 已展开，When 点击 Disclosure Button，
   Then Endpoints 收起且不发生导航；再次点击后展开。
+- Given 管理员位于 `/nodes`，When 点击 `Endpoints` 的展开图标，
+  Then 导航到 `/endpoints` 且 `Endpoints` 展开、`Nodes` 收起。
 - Given 管理员位于 `/endpoints` 并手动收起 Endpoints，When 路径未变化，Then 该 section 保持收起。
 - Given 管理员位于 `/nodes`，When 侧栏渲染完成，Then Nodes 展开、Endpoints 与 Users 收起。
 - Given 管理员聚焦 Disclosure Button，When 按 Enter 或空格，

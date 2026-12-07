@@ -204,6 +204,19 @@ export function ResourceNavigation({
 		}
 	}
 
+	function handleDisclosureClick(
+		event: MouseEvent<HTMLButtonElement>,
+		item: ResourceNavigationItem,
+	) {
+		event.stopPropagation();
+		if (isRouteMatch(pathname, item.href)) {
+			toggleItem(item);
+			return;
+		}
+		openItem(item);
+		onNavigate(item.href);
+	}
+
 	return (
 		<TooltipProvider delayDuration={500} skipDelayDuration={300}>
 			<nav aria-label={ariaLabel} className="xp-panel p-4">
@@ -258,10 +271,9 @@ export function ResourceNavigation({
 														aria-controls={panelId}
 														aria-expanded={isExpanded}
 														className={toggleButtonClass}
-														onClick={(event) => {
-															event.stopPropagation();
-															toggleItem(item);
-														}}
+														onClick={(event) =>
+															handleDisclosureClick(event, item)
+														}
 													>
 														<Icon
 															name={

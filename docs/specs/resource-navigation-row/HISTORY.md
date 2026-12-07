@@ -20,6 +20,8 @@
 
 - 2026-12-07：新建主题 Spec、IMPLEMENTATION 与 HISTORY；`ResourceNavigation` 的默认展开改为
   索引页或子路径，父行点击改为“展开 + 导航”，展开/折叠按钮只切换且不导航。
+- 2026-12-07：细化展开/折叠按钮语义——对当前页所属 section 只切换展开，
+  对其他 section 则导航到其索引页并展开，使侧栏展开项始终与当前页面一致。
 
 ## References
 

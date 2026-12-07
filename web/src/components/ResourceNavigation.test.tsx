@@ -225,25 +225,39 @@ describe("<ResourceNavigation />", () => {
 			screen.getByRole("button", { name: "Expand Users" }),
 		).toHaveAttribute("aria-expanded", "false");
 
+		fireEvent.click(screen.getByRole("button", { name: "Expand Users" }));
+		expect(
+			screen.getByRole("button", { name: "Collapse Users" }),
+		).toHaveAttribute("aria-expanded", "true");
+		expect(screen.getByText("User 01")).toBeInTheDocument();
+		expect(onNavigate).not.toHaveBeenCalled();
+		expect(onResourceRequested).toHaveBeenCalledTimes(1);
+		expect(onResourceRequested).toHaveBeenCalledWith("users");
+	});
+
+	it("navigates and expands when another section's disclosure button is clicked", () => {
+		const onNavigate = vi.fn();
+		const onResourceRequested = vi.fn();
+		render(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/users"
+				onNavigate={onNavigate}
+				onResourceRequested={onResourceRequested}
+			/>,
+		);
+
 		fireEvent.click(screen.getByRole("button", { name: "Expand Nodes" }));
+
+		expect(onNavigate).toHaveBeenCalledWith("/nodes");
+		expect(onResourceRequested).toHaveBeenCalledWith("nodes");
 		expect(
 			screen.getByRole("button", { name: "Collapse Nodes" }),
 		).toHaveAttribute("aria-expanded", "true");
 		expect(
 			screen.getByRole("button", { name: "Expand Users" }),
 		).toHaveAttribute("aria-expanded", "false");
-
-		fireEvent.click(screen.getByRole("button", { name: "Expand Users" }));
-		expect(
-			screen.getByRole("button", { name: "Expand Nodes" }),
-		).toHaveAttribute("aria-expanded", "false");
-		expect(
-			screen.getByRole("button", { name: "Collapse Users" }),
-		).toHaveAttribute("aria-expanded", "true");
-		expect(onNavigate).not.toHaveBeenCalled();
-		expect(onResourceRequested).toHaveBeenCalledTimes(2);
-		expect(onResourceRequested).toHaveBeenNthCalledWith(1, "nodes");
-		expect(onResourceRequested).toHaveBeenNthCalledWith(2, "users");
 	});
 
 	it("only navigates from an item without children", () => {
@@ -273,7 +287,7 @@ describe("<ResourceNavigation />", () => {
 
 	it("keeps only one resource group expanded and allows every group to close", () => {
 		const onResourceRequested = vi.fn();
-		render(
+		const { rerender } = render(
 			<ResourceNavigation
 				ariaLabel="Primary navigation"
 				groups={groups}
@@ -301,6 +315,16 @@ describe("<ResourceNavigation />", () => {
 		expect(
 			screen.getByRole("button", { name: "Expand Nodes" }),
 		).toHaveAttribute("aria-expanded", "false");
+
+		rerender(
+			<ResourceNavigation
+				ariaLabel="Primary navigation"
+				groups={groups}
+				pathname="/endpoints"
+				onNavigate={vi.fn()}
+				onResourceRequested={onResourceRequested}
+			/>,
+		);
 
 		fireEvent.click(screen.getByRole("button", { name: "Collapse Endpoints" }));
 		expect(screen.queryByText("Endpoint 01")).toBeNull();

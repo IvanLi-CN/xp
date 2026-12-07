@@ -185,10 +185,11 @@ export const ShortListNaturalHeight: Story = {
 };
 
 export const ExclusiveExpansion: Story = {
-	play: async ({ canvasElement }) => {
+	play: async ({ canvasElement, args }) => {
 		const canvas = within(canvasElement);
 		await userEvent.click(canvas.getByRole("button", { name: "Expand Nodes" }));
 		await expect(canvas.getByText("tokyo-1")).toBeInTheDocument();
+		await expect(args.onNavigate).toHaveBeenCalledWith("/nodes");
 
 		await userEvent.click(
 			canvas.getByRole("button", { name: "Expand Endpoints" }),
@@ -198,11 +199,14 @@ export const ExclusiveExpansion: Story = {
 		await expect(
 			canvas.getByRole("button", { name: "Expand Nodes" }),
 		).toHaveAttribute("aria-expanded", "false");
+		await expect(args.onNavigate).toHaveBeenCalledWith("/endpoints");
 
-		await userEvent.click(
-			canvas.getByRole("button", { name: "Collapse Endpoints" }),
-		);
-		await expect(canvas.queryByText(LONG_ENDPOINT)).toBeNull();
+		await userEvent.click(canvas.getByRole("button", { name: "Expand Users" }));
+		await expect(canvas.getByText(LONG_USER)).toBeInTheDocument();
+		await expect(
+			canvas.getByRole("button", { name: "Expand Endpoints" }),
+		).toHaveAttribute("aria-expanded", "false");
+		await expect(args.onNavigate).not.toHaveBeenCalledWith("/users");
 	},
 };
 
