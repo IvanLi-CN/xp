@@ -29,6 +29,8 @@
 - 按管理员反馈按“只读 / 可写”拆 tab：`Details` 只留 Overview 与 Configuration，
   新增 `Settings` 承载 Update endpoint 表单、canary、Rotate shortId 与 Danger zone；
   顺序定为 `Probe`、`Details`、`Settings`，缺省仍 `Probe`。
+- 纠正为管理员要求的两个 tab：`Details` 承载基础信息与探针证据，`Settings` 承载可编辑与
+  危险操作；缺省 `Details`，旧 `probe` 取值不再合法。列表与探针运行页链接不再写 `?tab=`。
 - 新建主题 Spec、IMPLEMENTATION 与 HISTORY，冻结 URL 形态、tab 顺序与懒加载口径。
 - 合并 `/endpoints/{endpoint_id}` 与 `/endpoints/{endpoint_id}/probe` 为单一 Endpoint Panel；
   旧路径从应用与 Storybook 路由表移除且不重定向，未匹配路径改由 `AppNotFound` 兜底。

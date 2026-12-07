@@ -2,7 +2,7 @@
 
 `xp` runs a cluster-wide endpoint probe to measure **reachability** and **latency** for every ingress endpoint.
 Results are recorded per-hour (UTC) and surfaced in the Admin UI (last 24 hours). The Web console
-exposes the manual trigger and that history on the endpoint panel's **Probe** tab.
+exposes the manual trigger and that history on the endpoint panel's **Details** tab.
 
 This document is an ops-oriented companion to the canonical Specs:
 
@@ -42,7 +42,7 @@ running processes.
 ## Managed VLESS canary probe
 
 Managed VLESS endpoints also expose an immediate **Canary /generate_204** probe on the endpoint
-panel's **Details** tab. This probe is deliberately separate from the cluster-wide proxy path probe
+panel's **Settings** tab. This probe is deliberately separate from the cluster-wide proxy path probe
 above.
 
 When triggered, each xp node sends an ordinary HTTPS request from its own network position to:

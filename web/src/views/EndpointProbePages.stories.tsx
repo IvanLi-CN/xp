@@ -189,7 +189,7 @@ export const HistoryWithNodeNames: Story = {
 	tags: ["endpoint-panel-tabs"],
 	render: () => <></>,
 	parameters: {
-		router: { initialEntry: `/endpoints/${ENDPOINT_ID}?tab=probe` },
+		router: { initialEntry: `/endpoints/${ENDPOINT_ID}` },
 	},
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);

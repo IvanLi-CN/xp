@@ -58,7 +58,7 @@ type Story = StoryObj<typeof meta>;
 export const ProbeTabFromUrl: Story = {
 	tags: ["endpoint-panel-tabs"],
 	parameters: {
-		router: { initialEntry: `/endpoints/${ENDPOINT_ID}?tab=probe` },
+		router: { initialEntry: `/endpoints/${ENDPOINT_ID}` },
 		mockApi: {
 			data: {
 				nodes: [
@@ -117,7 +117,7 @@ export const ProbeTabFromUrl: Story = {
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await expect(await canvas.findByText("Last 24 hours")).toBeInTheDocument();
-		await expect(canvas.getByRole("tab", { name: "Probe" })).toHaveAttribute(
+		await expect(canvas.getByRole("tab", { name: "Details" })).toHaveAttribute(
 			"data-state",
 			"active",
 		);

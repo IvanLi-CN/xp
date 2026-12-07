@@ -78,7 +78,6 @@ export function EndpointsTable(props: {
 									].join(" ")}
 									to="/endpoints/$endpointId"
 									params={{ endpointId: endpoint.endpoint_id }}
-									search={{ tab: "probe" }}
 								>
 									<EndpointProbeBar slots={endpoint.probe?.slots ?? []} />
 								</Link>
@@ -163,7 +162,6 @@ export function EndpointsTable(props: {
 								].join(" ")}
 								to="/endpoints/$endpointId"
 								params={{ endpointId: endpoint.endpoint_id }}
-								search={{ tab: "probe" }}
 							>
 								<span className="flex items-center justify-between gap-2 text-xs font-medium">
 									<span>Probe (24h)</span>

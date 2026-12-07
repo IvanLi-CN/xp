@@ -56,30 +56,29 @@ None
 ### REQ-ENDPOINT-TAB-URL
 
 - Endpoint Panel MUST 只由 `/endpoints/{endpoint_id}` 提供；当前合法 tab MUST 写入 `tab`
-  查询参数，取值为 `probe`、`details` 或 `settings`。
-- 缺失或非法 `tab` MUST 回退到 `probe`，且 MUST NOT 报错或渲染空视图。
+  查询参数，取值为 `details` 或 `settings`。
+- 缺失或非法 `tab` MUST 回退到 `details`，且 MUST NOT 报错或渲染空视图。
 - `/endpoints/{endpoint_id}/probe` MUST NOT 继续作为路由存在，MUST NOT 通过重定向复活。
 - Inputs：路由参数 `endpoint_id`，查询参数 `tab`。
 - Outputs：URL 中的合法 tab、刷新或直达后恢复同一 tab、非法值的 `details` 回退。
 
 ### REQ-ENDPOINT-TAB-CONTINUITY
 
-- 从主侧栏的资源列表在 Endpoint Panel 之间切换时，目标链接 MUST 携带当前合法 tab。
-- 从端点列表页或任何不带 `tab` 的链接进入时 MUST 打开默认的 `probe`。
-- 探针运行详情页返回 Endpoint Panel 时 MUST 回到 `probe`。
+- 从端点列表页或任何不带 `tab` 的链接进入时 MUST 打开默认的 `details`。
+- 探针运行详情页返回 Endpoint Panel 时 MUST 回到 `details`。
 - 其他资源导航（nodes、users、非资源条目）MUST NOT 携带 endpoint 的 `tab` 参数。
 
 ### REQ-ENDPOINT-TAB-ORDER
 
-- Panel Tab 顺序 MUST 固定为 `Probe`、`Details`、`Settings`，且默认选中 `Probe`。
+- Panel Tab 顺序 MUST 固定为 `Details`、`Settings`，且默认选中 `Details`。
 - 桌面 `TabsList` 与移动选择器 MUST 共享同一顺序、同一标签文案与同一 tab 取值。
 
 ### REQ-ENDPOINT-TAB-CONTENT
 
-- `Details` MUST 只呈现只读基础信息（Overview 与 Configuration）。
+- `Details` MUST 呈现只读基础信息（Overview、Configuration）与探针证据（集群探针触发与
+  小时级 Endpoint Probe History）。
 - `Settings` MUST 呈现可编辑与危险操作：Update endpoint 表单、Endpoint Canary Probe、
   Rotate shortId、Danger zone。
-- `Probe` MUST 只呈现探针历史与集群探针触发入口。
 - 一个 tab MUST NOT 渲染另一个 tab 专属的区块。
 
 ### REQ-ENDPOINT-TAB-HEADER
@@ -90,15 +89,15 @@ None
 
 ### REQ-ENDPOINT-TAB-LAZY
 
-- probe tab 的探针历史与节点名称查询 MUST 只在该 tab 选中时发起请求。
-- details tab MUST 保留其现有离线快照横幅与只读态处理。
-- probe tab MUST NOT 新增离线缓存语义；离线下 MUST 呈现明确的不可用状态而不是零值。
+- 探针历史与节点名称查询 MUST 只在 `Details` tab 选中时发起；`Settings` tab MUST NOT 发起。
+- Panel MUST 保留 endpoint 详情现有的离线快照横幅与只读态处理。
+- 探针证据 MUST NOT 新增离线缓存语义；离线下 MUST 呈现明确的不可用状态而不是零值。
 
 ### REQ-ENDPOINT-TAB-PROBE-ACTION
 
-- 集群级 Endpoint Probe 的触发入口 MUST 位于 probe tab，与其历史结果同处。
-- details tab MUST 只保留即时诊断的 Endpoint Canary Probe，并以 canary 语义命名该卡片。
-- 两个 tab MUST NOT 出现同名同级区块（不得同时存在两个裸词 “Probe” 区块）。
+- 集群级 Endpoint Probe 的触发入口 MUST 位于 `Details` tab，与其历史结果同处。
+- 即时诊断的 Endpoint Canary Probe MUST 位于 `Settings` tab，并以 canary 语义命名该卡片。
+- `Details` MUST NOT 出现裸词 “Probe” 标题的同级区块。
 
 ### REQ-ENDPOINT-TAB-REMOVAL
 
@@ -118,34 +117,34 @@ REQ-ENDPOINT-TAB-REMOVAL
   `web/src/components/AppResourceNavigation.test.tsx` 验证 endpoint 子链接携带合法 tab、
   其他资源链接不携带，以及无 tab 入口落到默认 tab。
 - VER-ENDPOINT-TAB-ORDER (REQ-ENDPOINT-TAB-ORDER)：`web/src/views/EndpointDetailsPage.test.tsx`
+
   验证默认选中、固定顺序，以及桌面标签与移动选择器共享同一选项集合。
 - VER-ENDPOINT-TAB-CONTENT (REQ-ENDPOINT-TAB-CONTENT)：
-  `web/src/views/EndpointDetailsPage.test.tsx` 验证 `?tab=details` 只渲染 Overview/Configuration
-  且不出现 Update endpoint，`?tab=settings` 渲染表单，而 `Probe` 只渲染探针区块。
+  `web/src/views/EndpointDetailsPage.test.tsx` 验证 `?tab=details` 渲染基础信息与探针证据
+  且不出现 Update endpoint，`?tab=settings` 只渲染表单/危险操作且不发起探针历史请求。
 - VER-ENDPOINT-TAB-HEADER (REQ-ENDPOINT-TAB-HEADER)：`web/src/views/EndpointDetailsPage.test.tsx`
   验证 Panel 内只有一个页头标题，且 Refresh 只触发当前 tab 的查询。
 - VER-ENDPOINT-TAB-LAZY (REQ-ENDPOINT-TAB-LAZY)：`web/src/views/EndpointDetailsPage.test.tsx`
-  断言 details tab 下不发起探针历史请求，probe tab 下发起。
+  断言 Settings tab 下不发起探针历史请求，Details tab 下发起。
 - VER-ENDPOINT-TAB-PROBE-ACTION (REQ-ENDPOINT-TAB-PROBE-ACTION)：
-  `web/src/views/EndpointDetailsPage.test.tsx` 验证触发入口只出现在 probe tab、
-  canary 卡片按 canary 命名。
+  `web/src/views/EndpointDetailsPage.test.tsx` 验证触发入口只出现在 Details tab，
+  canary 卡片只出现在 Settings tab 并按 canary 命名。
 - VER-ENDPOINT-TAB-REMOVAL (REQ-ENDPOINT-TAB-REMOVAL)：路由集合断言与 not-found 视图测试
   验证旧路径不在路由表中，且未匹配路径渲染返回入口。
 
 ## 验收标准（Acceptance Criteria）
 
-- Given 管理员直接打开 `/endpoints/{id}?tab=probe`，When 页面加载完成，Then 显示 Probe tab
-  且 URL 保持该参数。
-- Given 管理员打开 `/endpoints/{id}?tab=unknown`，When 页面加载完成，Then 显示 Probe tab。
-- Given 管理员位于 `/endpoints/{id}?tab=probe`，When 通过侧栏切换到另一个 endpoint，
-  Then 目标 URL 携带 `tab=probe` 且页面显示 Probe tab。
+- Given 管理员直接打开 `/endpoints/{id}`，When 页面加载完成，Then 显示 Details tab。
+- Given 管理员打开 `/endpoints/{id}?tab=unknown`，When 页面加载完成，Then 显示 Details tab。
+- Given 管理员位于 `/endpoints/{id}?tab=settings`，When 通过侧栏切换到另一个 endpoint，
+  Then 目标 URL 携带 `tab=settings` 且页面显示 Settings tab。
 - Given 管理员位于任一 tab，When 查看 Panel，Then 只存在一个身份页头，Back 回到端点列表、
   Refresh 只刷新当前 tab 数据。
-- Given 管理员打开 `?tab=details`，When 页面加载完成，Then 只看到 Overview 与 Configuration，
-  没有 Update endpoint 表单。
+- Given 管理员打开 `?tab=details`，When 页面加载完成，Then 看到 Overview、Configuration
+  与探针证据，且没有 Update endpoint 表单。
 - Given 管理员打开 `?tab=settings`，When 页面加载完成，Then 只看到 Update endpoint、canary、
   Rotate shortId 与 Danger zone。
-- Given 管理员停留在 Details tab，When 观察网络请求，Then 不发起探针历史请求。
+- Given 管理员停留在 Settings tab，When 观察网络请求，Then 不发起探针历史请求。
 - Given 管理员打开已删除的 `/endpoints/{id}/probe`，When 页面渲染，
   Then 出现带返回端点列表入口的 not-found 视图，且不发生重定向。
 

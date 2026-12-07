@@ -158,7 +158,7 @@ describe("EndpointDetailsPage", () => {
 		cleanup();
 	});
 
-	it("renders the probe tab by default and loads probe history", async () => {
+	it("renders Details by default with basic info and probe history", async () => {
 		mockUseSearch.mockReturnValue({});
 		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
 			endpoint_id: fixtureCatalog.endpointId.fixture172(),
@@ -168,6 +168,7 @@ describe("EndpointDetailsPage", () => {
 		});
 		renderPage();
 
+		expect(await screen.findByText("Overview")).toBeInTheDocument();
 		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
 		expect(screen.queryByText("Update endpoint")).toBeNull();
 		await waitFor(() =>
@@ -180,7 +181,7 @@ describe("EndpointDetailsPage", () => {
 		);
 	});
 
-	it("lists Probe before Details and writes a tab change into the URL", async () => {
+	it("lists Details before Settings and writes a tab change into the URL", async () => {
 		mockUseSearch.mockReturnValue({});
 		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
 			endpoint_id: fixtureCatalog.endpointId.fixture172(),
@@ -192,27 +193,42 @@ describe("EndpointDetailsPage", () => {
 		await screen.findByText("Last 24 hours");
 
 		expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-			"Probe",
 			"Details",
 			"Settings",
 		]);
 
-		fireEvent.click(screen.getByRole("tab", { name: "Details" }));
+		fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
 
-		expect(await screen.findByText("Configuration")).toBeInTheDocument();
+		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
 		const navigation = mockNavigate.mock.calls.at(-1)?.[0] as {
 			search?: (current: Record<string, unknown>) => Record<string, unknown>;
 		};
-		expect(navigation.search?.({})).toEqual({ tab: "details" });
+		expect(navigation.search?.({})).toEqual({ tab: "settings" });
 	});
 
-	it("restores the details tab from the URL and keeps probe history unfetched", async () => {
+	it("restores the Details tab from the URL with probe history", async () => {
 		mockUseSearch.mockReturnValue({ tab: "details" });
+		vi.mocked(fetchAdminEndpointProbeHistory).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture172(),
+			participating_nodes: 0,
+			expected_nodes: 0,
+			slots: [],
+		});
 		renderPage();
 
-		expect(await screen.findByText("Configuration")).toBeInTheDocument();
-		expect(screen.queryByText("Update endpoint")).toBeNull();
-		expect(screen.queryByText("Last 24 hours")).toBeNull();
+		expect(await screen.findByText("Overview")).toBeInTheDocument();
+		expect(await screen.findByText("Last 24 hours")).toBeInTheDocument();
+		await waitFor(() =>
+			expect(vi.mocked(fetchAdminEndpointProbeHistory)).toHaveBeenCalled(),
+		);
+	});
+
+	it("restores the Settings tab without loading probe history", async () => {
+		mockUseSearch.mockReturnValue({ tab: "settings" });
+		renderPage();
+
+		expect(await screen.findByText("Update endpoint")).toBeInTheDocument();
+		expect(screen.queryByText("Overview")).toBeNull();
 		expect(vi.mocked(fetchAdminEndpointProbeHistory)).not.toHaveBeenCalled();
 	});
 

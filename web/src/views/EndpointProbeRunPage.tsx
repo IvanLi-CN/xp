@@ -631,7 +631,6 @@ export function EndpointProbeRunPage() {
 									className="text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-primary hover:underline"
 									to="/endpoints/$endpointId"
 									params={{ endpointId: endpoint.endpoint_id }}
-									search={{ tab: "probe" }}
 								>
 									View stats
 								</Link>

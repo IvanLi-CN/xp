@@ -150,7 +150,7 @@ export function EndpointDetailsPage() {
 	const probeHistoryQuery = useQuery({
 		queryKey: ["adminEndpointProbeHistory", adminToken, endpointId],
 		enabled:
-			activeTab === "probe" &&
+			activeTab === "details" &&
 			adminToken.length > 0 &&
 			probesCapability.available,
 		queryFn: ({ signal }) =>
@@ -481,16 +481,15 @@ export function EndpointDetailsPage() {
 		(hasQueryData(endpointQuery) || hasQueryData(nodesQuery)) &&
 		(!runtime.isOnline || endpointQuery.isError || nodesQuery.isError);
 	const refreshing =
-		activeTab === "probe"
-			? endpointQuery.isFetching || probeHistoryQuery.isFetching
+		activeTab === "details"
+			? endpointQuery.isFetching ||
+				nodesQuery.isFetching ||
+				probeHistoryQuery.isFetching
 			: endpointQuery.isFetching || nodesQuery.isFetching;
 	const refreshActiveTab = () => {
 		endpointQuery.refetch();
-		if (activeTab === "probe") {
-			probeHistoryQuery.refetch();
-			return;
-		}
 		nodesQuery.refetch();
+		if (activeTab === "details") probeHistoryQuery.refetch();
 	};
 
 	return (
@@ -658,6 +657,18 @@ export function EndpointDetailsPage() {
 							</div>
 						</div>
 					</div>
+					<EndpointProbeTab
+						history={probeHistoryQuery.data}
+						isLoading={probeHistoryQuery.isLoading}
+						error={probeHistoryQuery.isError ? probeHistoryQuery.error : null}
+						onRetry={() => probeHistoryQuery.refetch()}
+						nodeNamesById={nodeNamesById}
+						isCapabilityUnavailable={probesCapability.unavailable}
+						capabilityUnavailableReason={probesCapability.reason}
+						isReadOnly={runtime.isReadOnly}
+						isTesting={probeRunMutation.isPending}
+						onTestNow={() => probeRunMutation.mutate()}
+					/>
 				</ModuleTabsPanel>
 				<ModuleTabsPanel value="settings" className="space-y-6">
 					<div className="xp-card">
@@ -929,20 +940,6 @@ export function EndpointDetailsPage() {
 							</Button>
 						</div>
 					</div>
-				</ModuleTabsPanel>
-				<ModuleTabsPanel value="probe" className="space-y-6">
-					<EndpointProbeTab
-						history={probeHistoryQuery.data}
-						isLoading={probeHistoryQuery.isLoading}
-						error={probeHistoryQuery.isError ? probeHistoryQuery.error : null}
-						onRetry={() => probeHistoryQuery.refetch()}
-						nodeNamesById={nodeNamesById}
-						isCapabilityUnavailable={probesCapability.unavailable}
-						capabilityUnavailableReason={probesCapability.reason}
-						isReadOnly={runtime.isReadOnly}
-						isTesting={probeRunMutation.isPending}
-						onTestNow={() => probeRunMutation.mutate()}
-					/>
 				</ModuleTabsPanel>
 			</ModuleTabsLayout>
 
