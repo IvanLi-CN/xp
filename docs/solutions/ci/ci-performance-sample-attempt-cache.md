@@ -43,8 +43,11 @@ or the cold phase would not measure a cold build.
 other `sample-1 / cold` components kept their attempt-1 results. The warm phase of attempt 2 then
 restored a namespace that only one cold component had written, so it restored nothing.
 
-Evidence that the whole run became attempt 2: all 58 jobs in the run's job list report
-`run_attempt: 2`, and the terminal `release-caches` job deleted only 6 entries for
+The jobs endpoint filters to the latest attempt, so every job in that list reports
+`run_attempt: 2` — including `sample-1 / cold / rust`, which started at `08:48:04`, before
+attempt 2 began at `09:17:58`. Each job's original start is the signal that separates the
+attempts: the re-run `sample-1 / cold / xp-proxy` and `sample-1 / warm / rust` started at
+`09:18:05` and `09:19:53`. The terminal `release-caches` job also deleted only 6 entries for
 `perf-47783388804-2` instead of the three samples' worth of cold caches.
 
 ## Decision rule now used
@@ -52,9 +55,9 @@ Evidence that the whole run became attempt 2: all 58 jobs in the run's job list 
 - Cache receipts are compared before the wall-clock ceilings, so a phase that restored nothing
   reports `cache receipt mismatch ... cache_hit=false, expected true` instead of the longer duration
   it produced.
-- A sample whose cold and warm jobs span two workflow attempts fails closed with
-  `sample-N mixes workflow attempts [...]` and the operator instruction: re-run the entire
-  workflow, not its failed jobs.
+- A sample whose jobs started on both sides of the current attempt fails closed with
+  `sample-N mixes workflow attempts around <start>` and the operator instruction: re-run the
+  entire workflow, not its failed jobs.
 - The ceilings themselves are unchanged. The workflow topology, cache boundaries and job set stay as
   they were, so `runner_total` and the critical-path definition are untouched.
 

@@ -129,8 +129,8 @@
   standard deviations of headroom over observed releases so ordinary runner variance fails no
   measurement; cache presence is reported rather than enforced.
 - Given a completed CI performance sample, When its cache receipts contradict their phase or its
-  jobs span two workflow attempts, Then the measurement fails closed naming that receipt or attempt
-  conflict instead of the duration ceiling it produced.
+  jobs started on both sides of the current workflow attempt, Then the measurement fails closed
+  naming that receipt or attempt conflict instead of the duration ceiling it produced.
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 

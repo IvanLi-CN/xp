@@ -280,34 +280,31 @@ def observability_metrics(
     }
 
 
-def sample_run_attempts(jobs: list[dict[str, Any]], sample: int) -> dict[int, list[str]]:
-    """Maps each workflow attempt to the sample jobs measured under it."""
-    attempts: dict[int, list[str]] = {}
-    for job in jobs:
-        name = str(job.get("name", ""))
-        if re.fullmatch(rf"sample-{sample} / (?:cold|warm) / .+", name) is None:
-            continue
-        attempt = job.get("run_attempt")
-        if attempt is None:
-            continue
-        attempts.setdefault(int(attempt), []).append(name)
-    return attempts
+def sample_jobs(jobs: list[dict[str, Any]], sample: int) -> list[dict[str, Any]]:
+    """Returns the cold and warm jobs measured for one sample."""
+    pattern = re.compile(rf"sample-{sample} / (?:cold|warm) / .+")
+    return [job for job in jobs if pattern.fullmatch(str(job.get("name", "")))]
 
 
-def assert_single_sample_attempt(jobs: list[dict[str, Any]], sample: int) -> None:
+def assert_single_sample_attempt(
+    jobs: list[dict[str, Any]], sample: int, attempt_started_at: datetime
+) -> None:
     """Rejects a sample measured across two workflow attempts.
 
-    The performance cache namespace embeds the workflow attempt, so a partially re-run
-    workflow (``gh run rerun --failed``) pairs a warm job from the new attempt with cold
-    caches saved under the previous one. That measures a cold phase against the warm
-    ceiling, which is not the regression signal that ceiling is defined on.
+    The jobs endpoint filters to the latest attempt, so a job carried over from a
+    previous attempt still reports the current ``run_attempt``; its original
+    ``started_at`` is what separates the attempts. A job that started before the current
+    attempt began belongs to an earlier one, and the attempt-scoped performance cache
+    namespace cannot be half-restored.
     """
-    attempts = sample_run_attempts(jobs, sample)
-    if len(attempts) > 1:
+    starts = [parse_time(job.get("started_at")) for job in sample_jobs(jobs, sample)]
+    if any(start < attempt_started_at for start in starts) and any(
+        start >= attempt_started_at for start in starts
+    ):
         raise PerformanceError(
-            f"sample-{sample} mixes workflow attempts {sorted(attempts)}; "
-            "a partially re-run workflow cannot restore its cold caches, so re-run the "
-            "entire workflow instead of failed jobs"
+            f"sample-{sample} mixes workflow attempts around "
+            f"{attempt_started_at.isoformat()}; a partially re-run workflow cannot "
+            "restore its cold caches, so re-run the entire workflow instead of failed jobs"
         )
 
 
@@ -319,7 +316,6 @@ def assert_ci(jobs: list[dict[str, Any]], receipts: list[dict[str, Any]]) -> dic
     samples: dict[str, Any] = {}
     for sample in range(1, 4):
         phase_seconds: dict[str, float] = {}
-        assert_single_sample_attempt(jobs, sample)
         for phase, limit in CI_PHASE_LIMITS:
             durations = {}
             for component in components:
@@ -529,6 +525,9 @@ def main() -> int:
         if args.kind == "ci":
             if args.receipts is None:
                 raise PerformanceError("CI assertions require cache receipts")
+            attempt_started_at = parse_time(run_payload.get("run_started_at"))
+            for sample in range(1, 4):
+                assert_single_sample_attempt(jobs, sample, attempt_started_at)
             result = assert_ci(jobs, load_receipts(args.receipts))
         else:
             result = assert_release(jobs, caches, args.cache_scope)

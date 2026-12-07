@@ -207,24 +207,36 @@ class CiPerformanceTests(unittest.TestCase):
         self.assertIn("cache_hit=False, expected true", str(raised.exception))
         self.assertNotIn("critical path", str(raised.exception))
 
-    def test_ci_fails_closed_when_a_sample_mixes_workflow_attempts(self):
-        jobs = self.valid_ci_jobs()
-        for candidate in jobs:
-            candidate["run_attempt"] = 1
-            if candidate["name"].startswith("sample-1 / warm / "):
-                candidate["run_attempt"] = 2
-        with self.assertRaises(performance.PerformanceError) as raised:
-            performance.assert_ci(jobs, self.valid_receipts())
-        message = str(raised.exception)
-        self.assertIn("sample-1 mixes workflow attempts [1, 2]", message)
-        self.assertIn("re-run the entire workflow", message)
-
-    def test_ci_accepts_one_workflow_attempt_per_sample(self):
+    def test_sample_attempt_guard_rejects_jobs_from_two_attempts(self):
+        # The jobs endpoint filters to the latest attempt, so carried-over jobs keep
+        # reporting the current run_attempt; their original start is the real signal.
         jobs = self.valid_ci_jobs()
         for candidate in jobs:
             candidate["run_attempt"] = 2
-        result = performance.assert_ci(jobs, self.valid_receipts())
-        self.assertEqual(result["status"], "pass")
+            if candidate["name"].startswith("sample-1 / cold / "):
+                candidate["started_at"] = "2026-09-05T00:10:00Z"
+            if candidate["name"].startswith("sample-1 / warm / "):
+                candidate["started_at"] = "2026-09-05T00:40:00Z"
+        boundary = performance.parse_time("2026-09-05T00:30:00Z")
+        with self.assertRaises(performance.PerformanceError) as raised:
+            performance.assert_single_sample_attempt(jobs, 1, boundary)
+        message = str(raised.exception)
+        self.assertIn("sample-1 mixes workflow attempts around", message)
+        self.assertIn("re-run the entire workflow", message)
+
+    def test_sample_attempt_guard_accepts_one_attempt_per_sample(self):
+        jobs = self.valid_ci_jobs()
+        for candidate in jobs:
+            if candidate["name"].startswith("sample-"):
+                candidate["started_at"] = "2026-09-05T00:40:00Z"
+        boundary = performance.parse_time("2026-09-05T00:30:00Z")
+        for sample in range(1, 4):
+            performance.assert_single_sample_attempt(jobs, sample, boundary)
+
+    def test_ci_wires_the_sample_attempt_guard(self):
+        source = (SCRIPT_DIR / "performance_assert.py").read_text()
+        self.assertIn('parse_time(run_payload.get("run_started_at"))', source)
+        self.assertIn("assert_single_sample_attempt(jobs, sample, attempt_started_at)", source)
 
     def test_ci_workload_metric_is_observational_only(self):
         workload_job = job("sample-1 / warm / rust", 900)
