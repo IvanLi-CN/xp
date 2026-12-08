@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 aes = "0.8"
+blake2 = "0.10"
 blake3 = "1"
 base64 = "0.22"
 hex = "0.4"

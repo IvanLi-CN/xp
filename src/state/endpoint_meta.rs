@@ -1,12 +1,16 @@
+use base64::Engine as _;
+use rand::RngCore as _;
 use serde::Deserialize;
 
 use super::StoreError;
 use crate::{
     domain::EndpointKind,
     protocol::{
-        MihomoSmuxConfig, MihomoXmuxConfig, RealityKeys, SS2022_METHOD_2022_BLAKE3_AES_128_GCM,
-        Ss2022EndpointMeta, VlessRealityTransport, VlessRealityVisionTcpEndpointMeta,
-        generate_reality_keypair, generate_short_id_16hex, generate_ss2022_psk_b64,
+        Hysteria2BandwidthConfig, Hysteria2EndpointMeta, Hysteria2MasqueradeConfig,
+        Hysteria2PortRange, Hysteria2TlsMode, MihomoSmuxConfig, MihomoXmuxConfig, RealityKeys,
+        SS2022_METHOD_2022_BLAKE3_AES_128_GCM, Ss2022EndpointMeta, VlessRealityTransport,
+        VlessRealityVisionTcpEndpointMeta, generate_reality_keypair, generate_short_id_16hex,
+        generate_ss2022_psk_b64,
     },
 };
 
@@ -33,6 +37,30 @@ fn default_new_vless_transport() -> VlessRealityTransport {
 struct Ss2022EndpointMetaInput {
     #[serde(default)]
     mihomo_smux: MihomoSmuxConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct Hysteria2EndpointMetaInput {
+    #[serde(default)]
+    tls_mode: Hysteria2TlsMode,
+    #[serde(default = "default_true")]
+    obfs_enabled: bool,
+    #[serde(default)]
+    bandwidth: Option<Hysteria2BandwidthConfig>,
+    #[serde(default)]
+    masquerade: Option<Hysteria2MasqueradeConfig>,
+    #[serde(default)]
+    ports: Option<Hysteria2PortRange>,
+    #[serde(default = "default_hysteria2_hop_interval")]
+    hop_interval_secs: u16,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_hysteria2_hop_interval() -> u16 {
+    30
 }
 
 pub(super) fn build_endpoint_meta(
@@ -75,5 +103,99 @@ pub(super) fn build_endpoint_meta(
                 managed_default: false,
             })?)
         }
+        EndpointKind::Hysteria2 => {
+            let input: Hysteria2EndpointMetaInput = serde_json::from_value(meta_input)?;
+            if let Some(ports) = input.ports
+                && (ports.start > ports.end
+                    || ports.start < 1024
+                    || u32::from(ports.end - ports.start) + 1 > 1000)
+            {
+                return Err(StoreError::InvalidHysteria2Meta {
+                    message: "port range is invalid".to_string(),
+                });
+            }
+            if input.hop_interval_secs < 5 {
+                return Err(StoreError::InvalidHysteria2Meta {
+                    message: "hop interval must be at least 5 seconds".to_string(),
+                });
+            }
+            let obfs_password = if input.obfs_enabled {
+                let mut bytes = [0u8; 32];
+                rng.fill_bytes(&mut bytes);
+                Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+            } else {
+                None
+            };
+            Ok(serde_json::to_value(Hysteria2EndpointMeta {
+                tls_mode: input.tls_mode,
+                cert_pin_sha256: None,
+                obfs_password,
+                bandwidth: input.bandwidth,
+                masquerade: input.masquerade.unwrap_or_default(),
+                ports: input.ports,
+                hop_interval_secs: input.hop_interval_secs,
+            })?)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hysteria2_meta_defaults_to_managed_salamander_and_brutal_free() {
+        let value = build_endpoint_meta(
+            &EndpointKind::Hysteria2,
+            serde_json::json!({ "obfs_enabled": true }),
+        )
+        .expect("build");
+        let meta: crate::protocol::Hysteria2EndpointMeta =
+            serde_json::from_value(value).expect("parse");
+        assert_eq!(meta.tls_mode, crate::protocol::Hysteria2TlsMode::Managed);
+        assert!(meta.obfs_password.is_some());
+        assert!(meta.bandwidth.is_none());
+        assert!(meta.ports.is_none());
+        assert_eq!(meta.hop_interval_secs, 30);
+    }
+
+    #[test]
+    fn hysteria2_meta_carries_explicit_bandwidth_and_range() {
+        let value = build_endpoint_meta(
+            &EndpointKind::Hysteria2,
+            serde_json::json!({
+                "tls_mode": "self_signed",
+                "obfs_enabled": false,
+                "bandwidth": { "up_mbps": 100, "down_mbps": 50 },
+                "ports": { "start": 20000, "end": 20100 },
+                "hop_interval_secs": 60
+            }),
+        )
+        .expect("build");
+        let meta: crate::protocol::Hysteria2EndpointMeta =
+            serde_json::from_value(value).expect("parse");
+        assert_eq!(meta.tls_mode, crate::protocol::Hysteria2TlsMode::SelfSigned);
+        assert!(meta.obfs_password.is_none());
+        assert_eq!(meta.bandwidth.expect("bandwidth").up_mbps, 100);
+        assert_eq!(meta.ports.expect("ports").end, 20100);
+        assert_eq!(meta.hop_interval_secs, 60);
+    }
+
+    #[test]
+    fn hysteria2_meta_rejects_invalid_range_and_hop_interval() {
+        assert!(matches!(
+            build_endpoint_meta(
+                &EndpointKind::Hysteria2,
+                serde_json::json!({ "ports": { "start": 20100, "end": 20000 } })
+            ),
+            Err(StoreError::InvalidHysteria2Meta { .. })
+        ));
+        assert!(matches!(
+            build_endpoint_meta(
+                &EndpointKind::Hysteria2,
+                serde_json::json!({ "hop_interval_secs": 1 })
+            ),
+            Err(StoreError::InvalidHysteria2Meta { .. })
+        ));
     }
 }

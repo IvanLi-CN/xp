@@ -272,6 +272,7 @@ impl From<StoreError> for ApiError {
             | StoreError::InvalidMembershipOperation { .. } => {
                 ApiError::conflict(value.to_string())
             }
+            StoreError::InvalidHysteria2Meta { .. } => ApiError::invalid_request(value.to_string()),
             StoreError::ResourcePolicyConflict { current_revision } => {
                 let mut error = ApiError::new(
                     "revision_conflict",
@@ -6236,10 +6237,14 @@ async fn admin_patch_endpoint_local(
     };
 
     let desired_port = req.port.unwrap_or(endpoint.port);
+    let desired_transports = crate::domain::endpoint_transports(&endpoint.kind);
     if endpoints.iter().any(|e| {
         e.endpoint_id != endpoint.endpoint_id
             && e.node_id == desired_node_id
             && e.port == desired_port
+            && crate::domain::endpoint_transports(&e.kind)
+                .iter()
+                .any(|transport| desired_transports.contains(transport))
     }) {
         return Err(ApiError::conflict(format!(
             "endpoint port conflict on target node: node_id={desired_node_id} port={desired_port}"
@@ -6396,6 +6401,90 @@ async fn admin_patch_endpoint_local(
                 endpoint.meta =
                     serde_json::to_value(meta).map_err(|e| ApiError::internal(e.to_string()))?;
             }
+        }
+        EndpointKind::Hysteria2 => {
+            if req.reality.is_some()
+                || req.canary_upstream.is_some()
+                || req.accepted_authorities.is_some()
+                || req.mihomo_smux.is_some()
+                || req.mihomo_xmux.is_some()
+                || req.transport.is_some()
+            {
+                return Err(ApiError::invalid_request(concat!(
+                    "hysteria2 endpoints support only port, tls_mode, obfs, ",
+                    "bandwidth, masquerade, ports and hop_interval updates"
+                )));
+            }
+            let mut meta: crate::protocol::Hysteria2EndpointMeta =
+                serde_json::from_value(endpoint.meta.clone())
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+            if let Some(tls_mode) = req.tls_mode {
+                meta.tls_mode = tls_mode;
+            }
+            if let Some(enabled) = req.obfs_enabled {
+                if enabled && meta.obfs_password.is_none() {
+                    meta.obfs_password = Some(crate::protocol::generate_hysteria2_obfs_password());
+                } else if !enabled {
+                    meta.obfs_password = None;
+                }
+            }
+            if let Some(bandwidth) = req.bandwidth {
+                meta.bandwidth = bandwidth;
+            }
+            if let Some(masquerade) = req.masquerade {
+                meta.masquerade = masquerade;
+            }
+            if let Some(ports) = req.ports {
+                meta.ports = ports;
+            }
+            if let Some(hop_interval_secs) = req.hop_interval_secs {
+                meta.hop_interval_secs = hop_interval_secs;
+            }
+            if let Some(ports) = meta.ports
+                && (ports.start > ports.end
+                    || ports.start < 1024
+                    || u32::from(ports.end - ports.start) + 1 > 1000)
+            {
+                return Err(ApiError::invalid_request("invalid hysteria2 port range"));
+            }
+            if meta.hop_interval_secs < 5 {
+                return Err(ApiError::invalid_request(
+                    "hysteria2 hop interval must be at least 5 seconds",
+                ));
+            }
+            match meta.masquerade.mode {
+                crate::protocol::Hysteria2MasqueradeMode::Proxy => {
+                    let target = meta.masquerade.target.trim();
+                    if !target.is_empty()
+                        && !target.starts_with("http://")
+                        && !target.starts_with("https://")
+                        && !target.starts_with("unix://")
+                    {
+                        return Err(ApiError::invalid_request(
+                            "hysteria2 masquerade proxy must be an http, https or unix URL",
+                        ));
+                    }
+                }
+                crate::protocol::Hysteria2MasqueradeMode::File => {
+                    if meta.masquerade.target.trim().is_empty() {
+                        return Err(ApiError::invalid_request(
+                            "hysteria2 masquerade file dir must not be empty",
+                        ));
+                    }
+                }
+                crate::protocol::Hysteria2MasqueradeMode::String => {
+                    if !(200..=599).contains(&meta.masquerade.status)
+                        || meta.masquerade.status == 233
+                    {
+                        return Err(ApiError::invalid_request(
+                            "hysteria2 masquerade status must be 200..=599 and not 233",
+                        ));
+                    }
+                }
+                crate::protocol::Hysteria2MasqueradeMode::NotFound => {}
+            }
+            endpoint.meta =
+                serde_json::to_value(meta).map_err(|e| ApiError::internal(e.to_string()))?;
         }
     }
 

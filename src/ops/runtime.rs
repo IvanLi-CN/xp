@@ -679,7 +679,13 @@ mod tests {
             "{}",
             error.message
         );
-        assert!(error.message.contains("v3"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains(&format!("v{}", xp_proxy_core::CONTROL_PROTOCOL_VERSION)),
+            "{}",
+            error.message
+        );
         // Nothing was stopped and no runtime state was written.
         assert!(read_state_file(&paths).unwrap().is_none());
         assert_eq!(

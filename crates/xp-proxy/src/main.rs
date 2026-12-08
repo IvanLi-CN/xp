@@ -600,6 +600,9 @@ async fn start_snapshot_listeners(
     let mut staged = Vec::with_capacity(snapshot.listeners.len());
     for listener in &snapshot.listeners {
         let bind = listener.bind().parse::<std::net::SocketAddr>()?;
+        if matches!(listener, ListenerSnapshot::Hysteria2 { .. }) {
+            anyhow::bail!("hysteria2 listener is not implemented yet");
+        }
         let tcp = listen::bind(bind)?;
         let kind = match listener {
             ListenerSnapshot::VlessXhttp { .. } => ListenerKind::Vless {
@@ -627,6 +630,9 @@ async fn start_snapshot_listeners(
                     server: Arc::new(server),
                     udp,
                 }
+            }
+            ListenerSnapshot::Hysteria2 { .. } => {
+                anyhow::bail!("hysteria2 listener is not implemented yet")
             }
         };
         staged.push((bind, tcp, kind));

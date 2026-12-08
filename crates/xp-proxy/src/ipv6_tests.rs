@@ -130,6 +130,7 @@ async fn transfer(raw: bool, ingress: &str, destination: &str) {
                         uuid: user.to_string(),
                         user_id: String::new(),
                         ss2022_psk_b64: None,
+                        hysteria2_password: None,
                     }],
                     snapshot,
                     Arc::new(traffic::TrafficContext::fresh()),
@@ -226,6 +227,7 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
                 uuid: uuid::Uuid::new_v4().to_string(),
                 user_id: String::new(),
                 ss2022_psk_b64: None,
+                hysteria2_password: None,
             }],
             listeners: vec![listener_snapshot(SocketAddr::from(([0, 0, 0, 0], port)))],
         };

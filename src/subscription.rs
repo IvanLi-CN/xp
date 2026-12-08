@@ -8,8 +8,9 @@ use crate::{
     domain::{Endpoint, EndpointKind, Node, User},
     managed_default_endpoints::managed_default_vless_endpoint,
     protocol::{
-        MihomoSmuxConfig, SS2022_METHOD_2022_BLAKE3_AES_128_GCM, Ss2022EndpointMeta,
-        VLESS_XHTTP_PATH, VlessRealityTransport, ss2022_password,
+        Hysteria2EndpointMeta, Hysteria2TlsMode, MihomoSmuxConfig,
+        SS2022_METHOD_2022_BLAKE3_AES_128_GCM, Ss2022EndpointMeta, VLESS_XHTTP_PATH,
+        VlessRealityTransport, ss2022_password,
     },
     state::{
         NodeEgressProbeState, NodeSubscriptionRegion, NodeUserEndpointMembership, UserMihomoProfile,
@@ -18,8 +19,8 @@ use crate::{
 
 mod clash_proxy;
 use clash_proxy::{
-    ClashProxy, ClashRealityOpts, ClashSsProxy, ClashVlessProxy, mihomo_smux_config,
-    mihomo_vless_transport_config, mihomo_xhttp_share_extra_json,
+    ClashHysteria2Proxy, ClashProxy, ClashRealityOpts, ClashSsProxy, ClashVlessProxy,
+    mihomo_smux_config, mihomo_vless_transport_config, mihomo_xhttp_share_extra_json,
 };
 mod mihomo_relay;
 use mihomo_relay::{
@@ -54,6 +55,13 @@ pub enum SubscriptionError {
     InvalidEndpointMetaVless {
         endpoint_id: String,
         reason: String,
+    },
+    InvalidEndpointMetaHysteria2 {
+        endpoint_id: String,
+        reason: String,
+    },
+    Hysteria2MissingPin {
+        endpoint_id: String,
     },
     YamlSerialize {
         reason: String,
@@ -156,6 +164,20 @@ impl std::fmt::Display for SubscriptionError {
                     "invalid vless endpoint meta: endpoint_id={endpoint_id}: {reason}"
                 )
             }
+            Self::InvalidEndpointMetaHysteria2 {
+                endpoint_id,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "invalid hysteria2 endpoint meta: endpoint_id={endpoint_id}: {reason}"
+                )
+            }
+            Self::Hysteria2MissingPin { endpoint_id } => write!(
+                f,
+                "hysteria2 self-signed endpoint is missing a certificate pin: \
+                 endpoint_id={endpoint_id}"
+            ),
             Self::YamlSerialize { reason } => write!(f, "clash yaml serialize error: {reason}"),
             Self::VlessRealityServerNamesEmpty { endpoint_id } => write!(
                 f,
@@ -252,6 +274,7 @@ fn endpoint_kind_key(kind: &EndpointKind) -> &'static str {
     match kind {
         EndpointKind::VlessRealityVisionTcp => "vless_reality_vision_tcp",
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => "ss2022_2022_blake3_aes_128_gcm",
+        EndpointKind::Hysteria2 => "hysteria2",
     }
 }
 
@@ -4951,6 +4974,99 @@ fn build_node_prefix_map(nodes: &[Node]) -> std::collections::BTreeMap<String, S
     out
 }
 
+fn hysteria2_meta(endpoint: &Endpoint) -> Result<Hysteria2EndpointMeta, SubscriptionError> {
+    serde_json::from_value(endpoint.meta.clone()).map_err(|e| {
+        SubscriptionError::InvalidEndpointMetaHysteria2 {
+            endpoint_id: endpoint.endpoint_id.clone(),
+            reason: e.to_string(),
+        }
+    })
+}
+
+fn hysteria2_pin(
+    meta: &Hysteria2EndpointMeta,
+    endpoint: &Endpoint,
+) -> Result<Option<String>, SubscriptionError> {
+    if meta.tls_mode == Hysteria2TlsMode::SelfSigned && meta.cert_pin_sha256.is_none() {
+        return Err(SubscriptionError::Hysteria2MissingPin {
+            endpoint_id: endpoint.endpoint_id.clone(),
+        });
+    }
+    Ok(meta.cert_pin_sha256.clone())
+}
+
+fn hysteria2_clash_proxy(
+    meta: &Hysteria2EndpointMeta,
+    endpoint: &Endpoint,
+    node: &Node,
+    user: &User,
+    password: &str,
+    name: String,
+    dialer_proxy: Option<String>,
+) -> Result<ClashProxy, SubscriptionError> {
+    let pin = hysteria2_pin(meta, endpoint)?;
+    let ports = meta
+        .ports
+        .map(|range| format!("{}-{}", range.start, range.end));
+    let hop_interval = meta.ports.map(|_| meta.hop_interval_secs);
+    let (up, down) = match &meta.bandwidth {
+        Some(bandwidth) => (
+            Some(format!("{} Mbps", bandwidth.down_mbps)),
+            Some(format!("{} Mbps", bandwidth.up_mbps)),
+        ),
+        None => (None, None),
+    };
+    Ok(ClashProxy::Hysteria2(ClashHysteria2Proxy {
+        name,
+        proxy_type: "hysteria2".to_string(),
+        server: node.access_host.clone(),
+        port: endpoint.port,
+        ports,
+        hop_interval,
+        password: format!("{}:{password}", user.user_id),
+        obfs: meta
+            .obfs_password
+            .as_ref()
+            .map(|_| "salamander".to_string()),
+        obfs_password: meta.obfs_password.clone(),
+        sni: node.access_host.clone(),
+        skip_cert_verify: false,
+        fingerprint: pin,
+        up,
+        down,
+        dialer_proxy,
+    }))
+}
+
+fn hysteria2_raw_uri(
+    meta: &Hysteria2EndpointMeta,
+    endpoint: &Endpoint,
+    node: &Node,
+    user: &User,
+    password: &str,
+    name_encoded: &str,
+) -> Result<String, SubscriptionError> {
+    let pin = hysteria2_pin(meta, endpoint)?;
+    let auth = percent_encode_rfc3986(&format!("{}:{password}", user.user_id));
+    let port = match meta.ports {
+        Some(range) => format!("{}-{}", range.start, range.end),
+        None => endpoint.port.to_string(),
+    };
+    let mut query = format!("sni={}", percent_encode_rfc3986(&node.access_host));
+    if let Some(obfs_password) = &meta.obfs_password {
+        query.push_str("&obfs=salamander&obfs-password=");
+        query.push_str(&percent_encode_rfc3986(obfs_password));
+    }
+    if let Some(pin) = pin {
+        query.push_str("&pinSHA256=");
+        query.push_str(&percent_encode_rfc3986(&pin));
+    }
+    Ok(format!(
+        "hysteria2://{auth}@{}:{port}?{query}#{name_encoded}",
+        node.access_host
+    ))
+}
+
 fn build_mihomo_generated_proxies<R: RngCore + ?Sized>(
     cluster_ca_key_pem: &str,
     user: &User,
@@ -4974,6 +5090,14 @@ fn build_mihomo_generated_proxies<R: RngCore + ?Sized>(
                 reason: e.to_string(),
             })?;
     let ss2022_user_psk_b64 = credentials::derive_ss2022_user_psk_b64(
+        cluster_ca_key_pem,
+        &user.user_id,
+        user.credential_epoch,
+    )
+    .map_err(|e| SubscriptionError::CredentialDerive {
+        reason: e.to_string(),
+    })?;
+    let hysteria2_password = credentials::derive_hysteria2_password(
         cluster_ca_key_pem,
         &user.user_id,
         user.credential_epoch,
@@ -5170,6 +5294,37 @@ fn build_mihomo_generated_proxies<R: RngCore + ?Sized>(
                     }
                 })?);
             }
+            EndpointKind::Hysteria2 => {
+                let meta = hysteria2_meta(endpoint)?;
+                let direct = hysteria2_clash_proxy(
+                    &meta,
+                    endpoint,
+                    node,
+                    user,
+                    &hysteria2_password,
+                    format!("{prefix}-hy2"),
+                    None,
+                )?;
+                out.push(serde_yaml::to_value(direct).map_err(|e| {
+                    SubscriptionError::YamlSerialize {
+                        reason: e.to_string(),
+                    }
+                })?);
+                let chain = hysteria2_clash_proxy(
+                    &meta,
+                    endpoint,
+                    node,
+                    user,
+                    &hysteria2_password,
+                    format!("{prefix}-hy2-chain"),
+                    Some(relay_group_name.clone()),
+                )?;
+                out.push(serde_yaml::to_value(chain).map_err(|e| {
+                    SubscriptionError::YamlSerialize {
+                        reason: e.to_string(),
+                    }
+                })?);
+            }
         }
     }
 
@@ -5215,6 +5370,14 @@ fn build_items_with_rng<R: RngCore + ?Sized>(
                 reason: e.to_string(),
             })?;
     let ss2022_user_psk_b64 = credentials::derive_ss2022_user_psk_b64(
+        cluster_ca_key_pem,
+        &user.user_id,
+        user.credential_epoch,
+    )
+    .map_err(|e| SubscriptionError::CredentialDerive {
+        reason: e.to_string(),
+    })?;
+    let hysteria2_password = credentials::derive_hysteria2_password(
         cluster_ca_key_pem,
         &user.user_id,
         user.credential_epoch,
@@ -5386,6 +5549,27 @@ fn build_items_with_rng<R: RngCore + ?Sized>(
                     smux: mihomo_smux_config(&meta.mihomo_smux),
                 });
 
+                (uri, proxy)
+            }
+            EndpointKind::Hysteria2 => {
+                let meta = hysteria2_meta(endpoint)?;
+                let uri = hysteria2_raw_uri(
+                    &meta,
+                    endpoint,
+                    node,
+                    user,
+                    &hysteria2_password,
+                    &name_encoded,
+                )?;
+                let proxy = hysteria2_clash_proxy(
+                    &meta,
+                    endpoint,
+                    node,
+                    user,
+                    &hysteria2_password,
+                    name.clone(),
+                    None,
+                )?;
                 (uri, proxy)
             }
         };

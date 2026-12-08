@@ -215,6 +215,17 @@ pub enum EndpointKind {
     VlessRealityVisionTcp,
     #[serde(rename = "ss2022_2022_blake3_aes_128_gcm")]
     Ss2022_2022Blake3Aes128Gcm,
+    Hysteria2,
+}
+
+/// Transport families an endpoint kind binds. SS2022 owns both TCP and UDP on
+/// its port; Hysteria2 owns UDP only.
+pub fn endpoint_transports(kind: &EndpointKind) -> &'static [&'static str] {
+    match kind {
+        EndpointKind::VlessRealityVisionTcp => &["tcp"],
+        EndpointKind::Ss2022_2022Blake3Aes128Gcm => &["tcp", "udp"],
+        EndpointKind::Hysteria2 => &["udp"],
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

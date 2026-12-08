@@ -244,6 +244,88 @@ pub struct Ss2022EndpointMeta {
     pub managed_default: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Hysteria2TlsMode {
+    #[default]
+    Managed,
+    SelfSigned,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2BandwidthConfig {
+    pub up_mbps: u32,
+    pub down_mbps: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Hysteria2MasqueradeMode {
+    Proxy,
+    File,
+    #[default]
+    String,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2MasqueradeConfig {
+    #[serde(default)]
+    pub mode: Hysteria2MasqueradeMode,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default = "default_masquerade_status")]
+    pub status: u16,
+}
+
+impl Default for Hysteria2MasqueradeConfig {
+    fn default() -> Self {
+        Self {
+            mode: Hysteria2MasqueradeMode::Proxy,
+            target: String::new(),
+            status: default_masquerade_status(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2EndpointMeta {
+    #[serde(default)]
+    pub tls_mode: Hysteria2TlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_pin_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<Hysteria2BandwidthConfig>,
+    #[serde(default)]
+    pub masquerade: Hysteria2MasqueradeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Hysteria2PortRange>,
+    #[serde(default = "default_hysteria2_hop_interval")]
+    pub hop_interval_secs: u16,
+}
+
+fn default_masquerade_status() -> u16 {
+    404
+}
+
+/// Generates a fresh Salamander password for a Hysteria2 endpoint.
+pub fn generate_hysteria2_obfs_password() -> String {
+    let bytes: [u8; 32] = rand::random();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn default_hysteria2_hop_interval() -> u16 {
+    30
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotateShortIdResult {
     pub active_short_id: String,

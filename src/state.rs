@@ -208,6 +208,7 @@ pub enum StoreError {
     InvalidMembershipOperation { message: &'static str },
     ResourcePolicyConflict { current_revision: u64 },
     ResourcePolicyInvalid { message: &'static str },
+    InvalidHysteria2Meta { message: String },
 }
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -230,6 +231,9 @@ impl std::fmt::Display for StoreError {
             Self::ResourcePolicyInvalid { message } => {
                 write!(f, "invalid resource policy: {message}")
             }
+            Self::InvalidHysteria2Meta { message } => {
+                write!(f, "invalid hysteria2 metadata: {message}")
+            }
         }
     }
 }
@@ -243,7 +247,9 @@ impl std::error::Error for StoreError {
             Self::SchemaVersionMismatch { .. } => None,
             Self::InvalidJoinSession { .. } => None,
             Self::InvalidMembershipOperation { .. } => None,
-            Self::ResourcePolicyConflict { .. } | Self::ResourcePolicyInvalid { .. } => None,
+            Self::ResourcePolicyConflict { .. }
+            | Self::ResourcePolicyInvalid { .. }
+            | Self::InvalidHysteria2Meta { .. } => None,
         }
     }
 }
@@ -4531,6 +4537,7 @@ fn endpoint_tag(kind: &EndpointKind, endpoint_id: &str) -> String {
     let kind_short = match kind {
         EndpointKind::VlessRealityVisionTcp => "vless-vision",
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => "ss2022",
+        EndpointKind::Hysteria2 => "hysteria2",
     };
     format!("{kind_short}-{endpoint_id}")
 }

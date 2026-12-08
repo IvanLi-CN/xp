@@ -5999,6 +5999,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "base64 0.22.1",
+ "blake2",
  "blake3",
  "bytes",
  "hex",

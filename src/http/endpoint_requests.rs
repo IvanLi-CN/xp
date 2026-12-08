@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    CanaryUpstreamConfig, MihomoSmuxConfig, MihomoXmuxConfig, RealityServerNamesSource,
+    CanaryUpstreamConfig, Hysteria2BandwidthConfig, Hysteria2MasqueradeConfig, Hysteria2PortRange,
+    Hysteria2TlsMode, MihomoSmuxConfig, MihomoXmuxConfig, RealityServerNamesSource,
     VlessRealityTransport,
 };
 
@@ -72,6 +73,28 @@ where
     )?))
 }
 
+fn deserialize_optional_hysteria2_bandwidth<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Hysteria2BandwidthConfig>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<Hysteria2BandwidthConfig>::deserialize(
+        deserializer,
+    )?))
+}
+
+fn deserialize_optional_hysteria2_ports<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Hysteria2PortRange>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<Hysteria2PortRange>::deserialize(
+        deserializer,
+    )?))
+}
+
 fn deserialize_optional_xmux<'de, D>(
     deserializer: D,
 ) -> Result<Option<Option<MihomoXmuxConfig>>, D::Error>
@@ -110,6 +133,22 @@ pub(super) enum CreateEndpointRequest {
         accepted_authorities: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mihomo_smux: Option<MihomoSmuxConfig>,
+    },
+    Hysteria2 {
+        node_id: String,
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_mode: Option<Hysteria2TlsMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bandwidth: Option<Hysteria2BandwidthConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        masquerade: Option<Hysteria2MasqueradeConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ports: Option<Hysteria2PortRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_interval_secs: Option<u16>,
     },
 }
 
@@ -159,6 +198,26 @@ pub(super) struct PatchEndpointRequest {
         deserialize_with = "deserialize_optional_vless_transport"
     )]
     pub(super) transport: Option<Option<VlessRealityTransport>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tls_mode: Option<Hysteria2TlsMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) obfs_enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_hysteria2_bandwidth"
+    )]
+    pub(super) bandwidth: Option<Option<Hysteria2BandwidthConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) masquerade: Option<Hysteria2MasqueradeConfig>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_hysteria2_ports"
+    )]
+    pub(super) ports: Option<Option<Hysteria2PortRange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) hop_interval_secs: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

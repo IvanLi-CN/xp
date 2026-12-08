@@ -31,6 +31,7 @@ fn user(seed: u128, user_id: &str, psk: Option<[u8; 16]>) -> UserSnapshot {
         uuid: uuid::Uuid::from_u128(seed).to_string(),
         user_id: user_id.into(),
         ss2022_psk_b64: psk.map(|psk| encoded(&psk)),
+        hysteria2_password: None,
     }
 }
 

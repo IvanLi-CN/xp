@@ -167,6 +167,13 @@ async fn admin_create_endpoint_local(
                 endpoint
             }
         }
+        CreateEndpointRequest::Hysteria2 { .. } => {
+            // The listener slice has not landed yet. Keep creation fail-closed so a
+            // snapshot cannot be published before xp-proxy can serve it.
+            return Err(ApiError::conflict(
+                "hysteria2 endpoints are not available in this build",
+            ));
+        }
         CreateEndpointRequest::Ss2022_2022Blake3Aes128Gcm {
             node_id,
             port,

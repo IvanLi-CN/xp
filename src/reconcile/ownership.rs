@@ -104,6 +104,7 @@ mod tests {
             super::super::EndpointKind::Ss2022_2022Blake3Aes128Gcm => {
                 xp_test_fixtures::endpoint_ss_meta().clone()
             }
+            super::super::EndpointKind::Hysteria2 => serde_json::json!({}),
         };
         Endpoint {
             endpoint_id: xp_test_fixtures::primary_endpoint_id().into(),

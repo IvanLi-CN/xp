@@ -1,8 +1,4 @@
 {
-  "GLOSSARY.md": {
-    "long_line_count": 4,
-    "max_line_length": 146
-  },
   ".github/workflows/notify-release-failure.yml": {
     "long_line_count": 7,
     "max_line_length": 141
@@ -18,6 +14,10 @@
   "DESIGN.md": {
     "long_line_count": 20,
     "max_line_length": 177
+  },
+  "GLOSSARY.md": {
+    "long_line_count": 4,
+    "max_line_length": 146
   },
   "PRODUCT.md": {
     "long_line_count": 6,
@@ -35,9 +35,17 @@
     "long_line_count": 1,
     "max_line_length": 101
   },
-  "edgeone.json": {
+  "docs/adr/0001-mihomo-landing-and-relay-group-contract.md": {
+    "long_line_count": 10,
+    "max_line_length": 470
+  },
+  "docs/adr/0028-mihomo-static-subscription-import.md": {
+    "long_line_count": 6,
+    "max_line_length": 393
+  },
+  "docs/adr/0031-native-vless-xhttp-data-plane.md": {
     "long_line_count": 1,
-    "max_line_length": 242
+    "max_line_length": 368
   },
   "docs/desgin/api.md": {
     "long_line_count": 7,
@@ -83,22 +91,6 @@
     "long_line_count": 11,
     "max_line_length": 124
   },
-  "docs/specs/service-log-rotation/SPEC.md": {
-    "long_line_count": 10,
-    "max_line_length": 194
-  },
-  "docs/specs/service-log-rotation/contracts/cli.md": {
-    "long_line_count": 3,
-    "max_line_length": 114
-  },
-  "docs/specs/raft-single-node-recovery/SPEC.md": {
-    "long_line_count": 2,
-    "max_line_length": 129
-  },
-  "docs/specs/prerelease-e2e-verification/SPEC.md": {
-    "long_line_count": 1,
-    "max_line_length": 128
-  },
   "docs/solutions/ci/docker-build-push-post-build-hang.md": {
     "long_line_count": 7,
     "max_line_length": 338
@@ -119,17 +111,9 @@
     "long_line_count": 14,
     "max_line_length": 555
   },
-  "docs/specs/mihomo-provider-dual-track/SPEC.md": {
-    "long_line_count": 62,
-    "max_line_length": 512
-  },
-  "docs/specs/mihomo-provider-dual-track/contracts/final-mihomo-config.md": {
-    "long_line_count": 9,
-    "max_line_length": 204
-  },
-  "docs/specs/mihomo-provider-dual-track/contracts/http-apis.md": {
-    "long_line_count": 16,
-    "max_line_length": 364
+  "docs/specs/access-model-hardcut-v9/SPEC.md": {
+    "long_line_count": 1,
+    "max_line_length": 158
   },
   "docs/specs/admin-delete-node/HISTORY.md": {
     "long_line_count": 3,
@@ -143,57 +127,89 @@
     "long_line_count": 5,
     "max_line_length": 139
   },
-  "docs/specs/node-user-inbound-ip-usage/SPEC.md": {
-    "long_line_count": 23,
-    "max_line_length": 181
-  },
-  "docs/specs/node-user-inbound-ip-usage/contracts/cli.md": {
+  "docs/specs/ci-workflow-yaml-parse-fix/HISTORY.md": {
     "long_line_count": 1,
-    "max_line_length": 183
+    "max_line_length": 103
   },
-  "docs/specs/node-user-inbound-ip-usage/contracts/http-apis.md": {
-    "long_line_count": 1,
-    "max_line_length": 102
-  },
-  "docs/specs/node-service-observability/SPEC.md": {
-    "long_line_count": 15,
-    "max_line_length": 189
-  },
-  "docs/specs/reality-mesh-reverse-relay/HISTORY.md": {
-    "long_line_count": 2,
-    "max_line_length": 144
-  },
-  "docs/specs/reality-mesh-reverse-relay/IMPLEMENTATION.md": {
-    "long_line_count": 2,
-    "max_line_length": 101
-  },
-  "docs/specs/reality-mesh-reverse-relay/SPEC.md": {
-    "long_line_count": 23,
-    "max_line_length": 372
-  },
-  "docs/specs/docker-single-image-cluster-node-deploy/SPEC.md": {
-    "long_line_count": 34,
-    "max_line_length": 162
-  },
-  "docs/specs/shadcn-ui-full-migration/SPEC.md": {
-    "long_line_count": 19,
-    "max_line_length": 238
-  },
-  "docs/specs/web-tools-mihomo-redact/SPEC.md": {
-    "long_line_count": 7,
-    "max_line_length": 184
-  },
-  "docs/specs/web-tools-mihomo-redact/contracts/http-apis.md": {
-    "long_line_count": 4,
-    "max_line_length": 225
+  "docs/specs/country-is-ip-geo/SPEC.md": {
+    "long_line_count": 3,
+    "max_line_length": 128
   },
   "docs/specs/dashboard-nodes-shared-list/SPEC.md": {
     "long_line_count": 5,
     "max_line_length": 197
   },
-  "docs/specs/node-runtime-fanout-timeout-tolerance/SPEC.md": {
+  "docs/specs/docker-single-image-cluster-node-deploy/SPEC.md": {
+    "long_line_count": 34,
+    "max_line_length": 162
+  },
+  "docs/specs/endpoint-probe-online-participants/SPEC.md": {
+    "long_line_count": 8,
+    "max_line_length": 154
+  },
+  "docs/specs/mihomo-external-resource-mirror/SPEC.md": {
     "long_line_count": 2,
-    "max_line_length": 117
+    "max_line_length": 159
+  },
+  "docs/specs/mihomo-provider-dual-track/HISTORY.md": {
+    "long_line_count": 6,
+    "max_line_length": 216
+  },
+  "docs/specs/mihomo-provider-dual-track/SPEC.md": {
+    "long_line_count": 62,
+    "max_line_length": 512
+  },
+  "docs/specs/mihomo-provider-dual-track/contracts/final-mihomo-config.md": {
+    "long_line_count": 9,
+    "max_line_length": 204
+  },
+  "docs/specs/mihomo-provider-dual-track/contracts/http-apis.md": {
+    "long_line_count": 16,
+    "max_line_length": 364
+  },
+  "docs/specs/mihomo-subscription-import/HISTORY.md": {
+    "long_line_count": 8,
+    "max_line_length": 307
+  },
+  "docs/specs/mihomo-subscription-import/IMPLEMENTATION.md": {
+    "long_line_count": 12,
+    "max_line_length": 455
+  },
+  "docs/specs/mihomo-subscription-import/SPEC.md": {
+    "long_line_count": 63,
+    "max_line_length": 501
+  },
+  "docs/specs/mihomo-subscription-import/contracts/http-apis.md": {
+    "long_line_count": 22,
+    "max_line_length": 225
+  },
+  "docs/specs/mihomo-subscription-template/HISTORY.md": {
+    "long_line_count": 6,
+    "max_line_length": 143
+  },
+  "docs/specs/mihomo-subscription-template/SPEC.md": {
+    "long_line_count": 31,
+    "max_line_length": 355
+  },
+  "docs/specs/mihomo-subscription-template/assets/owner-mixin-normalized.yaml": {
+    "long_line_count": 23,
+    "max_line_length": 122
+  },
+  "docs/specs/mihomo-subscription-template/contracts/http-apis.md": {
+    "long_line_count": 3,
+    "max_line_length": 310
+  },
+  "docs/specs/native-vless-xhttp-proxy/PERFORMANCE-DESIGN.md": {
+    "long_line_count": 2,
+    "max_line_length": 173
+  },
+  "docs/specs/native-vless-xhttp-proxy/SPEC.md": {
+    "long_line_count": 8,
+    "max_line_length": 219
+  },
+  "docs/specs/native-vless-xhttp-proxy/contracts/performance.md": {
+    "long_line_count": 2,
+    "max_line_length": 199
   },
   "docs/specs/node-history-fallback/HISTORY.md": {
     "long_line_count": 1,
@@ -207,6 +223,26 @@
     "long_line_count": 6,
     "max_line_length": 167
   },
+  "docs/specs/node-list-cross-origin-actions/IMPLEMENTATION.md": {
+    "long_line_count": 3,
+    "max_line_length": 160
+  },
+  "docs/specs/node-list-cross-origin-actions/SPEC.md": {
+    "long_line_count": 5,
+    "max_line_length": 164
+  },
+  "docs/specs/node-panel-link-entry/HISTORY.md": {
+    "long_line_count": 2,
+    "max_line_length": 115
+  },
+  "docs/specs/node-runtime-fanout-timeout-tolerance/SPEC.md": {
+    "long_line_count": 2,
+    "max_line_length": 117
+  },
+  "docs/specs/node-service-observability/SPEC.md": {
+    "long_line_count": 15,
+    "max_line_length": 189
+  },
   "docs/specs/node-tcp-connection-count/HISTORY.md": {
     "long_line_count": 1,
     "max_line_length": 273
@@ -219,33 +255,21 @@
     "long_line_count": 3,
     "max_line_length": 145
   },
-  "docs/specs/endpoint-probe-online-participants/SPEC.md": {
-    "long_line_count": 8,
-    "max_line_length": 154
-  },
-  "docs/specs/mihomo-external-resource-mirror/SPEC.md": {
-    "long_line_count": 2,
-    "max_line_length": 159
-  },
-  "docs/specs/web-demo-runtime/HISTORY.md": {
-    "long_line_count": 1,
-    "max_line_length": 116
-  },
-  "docs/specs/web-demo-runtime/SPEC.md": {
-    "long_line_count": 19,
-    "max_line_length": 397
-  },
-  "docs/specs/access-model-hardcut-v9/SPEC.md": {
-    "long_line_count": 1,
-    "max_line_length": 158
-  },
-  "docs/specs/node-list-cross-origin-actions/IMPLEMENTATION.md": {
+  "docs/specs/node-user-inbound-ip-usage/HISTORY.md": {
     "long_line_count": 3,
-    "max_line_length": 160
+    "max_line_length": 155
   },
-  "docs/specs/node-list-cross-origin-actions/SPEC.md": {
-    "long_line_count": 5,
-    "max_line_length": 164
+  "docs/specs/node-user-inbound-ip-usage/SPEC.md": {
+    "long_line_count": 23,
+    "max_line_length": 181
+  },
+  "docs/specs/node-user-inbound-ip-usage/contracts/cli.md": {
+    "long_line_count": 1,
+    "max_line_length": 183
+  },
+  "docs/specs/node-user-inbound-ip-usage/contracts/http-apis.md": {
+    "long_line_count": 1,
+    "max_line_length": 102
   },
   "docs/specs/node-user-traffic-analytics/IMPLEMENTATION.md": {
     "long_line_count": 3,
@@ -267,21 +291,85 @@
     "long_line_count": 10,
     "max_line_length": 269
   },
-  "docs/specs/mihomo-subscription-template/SPEC.md": {
-    "long_line_count": 31,
-    "max_line_length": 355
+  "docs/specs/prerelease-e2e-verification/SPEC.md": {
+    "long_line_count": 1,
+    "max_line_length": 128
   },
-  "docs/specs/mihomo-subscription-template/assets/owner-mixin-normalized.yaml": {
-    "long_line_count": 23,
-    "max_line_length": 122
-  },
-  "docs/specs/mihomo-subscription-template/contracts/http-apis.md": {
+  "docs/specs/quota-policy-node-ratio-editor/HISTORY.md": {
     "long_line_count": 3,
-    "max_line_length": 310
+    "max_line_length": 147
   },
   "docs/specs/quota-policy-node-ratio-editor/SPEC.md": {
     "long_line_count": 13,
     "max_line_length": 147
+  },
+  "docs/specs/raft-single-node-recovery/SPEC.md": {
+    "long_line_count": 2,
+    "max_line_length": 129
+  },
+  "docs/specs/reality-mesh-reverse-relay/HISTORY.md": {
+    "long_line_count": 2,
+    "max_line_length": 144
+  },
+  "docs/specs/reality-mesh-reverse-relay/IMPLEMENTATION.md": {
+    "long_line_count": 2,
+    "max_line_length": 101
+  },
+  "docs/specs/reality-mesh-reverse-relay/SPEC.md": {
+    "long_line_count": 23,
+    "max_line_length": 372
+  },
+  "docs/specs/remove-grant-groups-hard-cut/SPEC.md": {
+    "long_line_count": 4,
+    "max_line_length": 185
+  },
+  "docs/specs/remove-grants-hard-cut/HISTORY.md": {
+    "long_line_count": 4,
+    "max_line_length": 231
+  },
+  "docs/specs/remove-grants-hard-cut/IMPLEMENTATION.md": {
+    "long_line_count": 1,
+    "max_line_length": 126
+  },
+  "docs/specs/remove-grants-hard-cut/SPEC.md": {
+    "long_line_count": 18,
+    "max_line_length": 231
+  },
+  "docs/specs/service-log-rotation/SPEC.md": {
+    "long_line_count": 10,
+    "max_line_length": 194
+  },
+  "docs/specs/service-log-rotation/contracts/cli.md": {
+    "long_line_count": 3,
+    "max_line_length": 114
+  },
+  "docs/specs/shadcn-ui-full-migration/HISTORY.md": {
+    "long_line_count": 2,
+    "max_line_length": 212
+  },
+  "docs/specs/shadcn-ui-full-migration/IMPLEMENTATION.md": {
+    "long_line_count": 2,
+    "max_line_length": 202
+  },
+  "docs/specs/shadcn-ui-full-migration/SPEC.md": {
+    "long_line_count": 19,
+    "max_line_length": 238
+  },
+  "docs/specs/web-demo-runtime/HISTORY.md": {
+    "long_line_count": 1,
+    "max_line_length": 116
+  },
+  "docs/specs/web-demo-runtime/SPEC.md": {
+    "long_line_count": 19,
+    "max_line_length": 397
+  },
+  "docs/specs/web-tools-mihomo-redact/SPEC.md": {
+    "long_line_count": 7,
+    "max_line_length": 184
+  },
+  "docs/specs/web-tools-mihomo-redact/contracts/http-apis.md": {
+    "long_line_count": 4,
+    "max_line_length": 225
   },
   "docs/specs/xray-stale-tcp-reclaim/HISTORY.md": {
     "long_line_count": 5,
@@ -295,17 +383,89 @@
     "long_line_count": 7,
     "max_line_length": 188
   },
-  "docs/specs/country-is-ip-geo/SPEC.md": {
-    "long_line_count": 3,
-    "max_line_length": 128
+  "edgeone.json": {
+    "long_line_count": 1,
+    "max_line_length": 242
   },
-  "docs/specs/remove-grants-hard-cut/SPEC.md": {
-    "long_line_count": 18,
-    "max_line_length": 231
+  "fixture-policy/rule-tests/__snapshots__/fixture-policy-rust-inline-data-source-snapshot.yml": {
+    "long_line_count": 5,
+    "max_line_length": 162
   },
-  "docs/specs/remove-grant-groups-hard-cut/SPEC.md": {
+  "fixture-policy/rules/catalog-value-types.yml": {
     "long_line_count": 4,
-    "max_line_length": 185
+    "max_line_length": 876
+  },
+  "fixture-policy/rules/rust-adapter-output-provenance.yml": {
+    "long_line_count": 3,
+    "max_line_length": 325
+  },
+  "fixture-policy/rules/rust-fixture-data.yml": {
+    "long_line_count": 3,
+    "max_line_length": 887
+  },
+  "fixture-policy/rules/rust-inline-fixture-assignment.yml": {
+    "long_line_count": 2,
+    "max_line_length": 1100
+  },
+  "fixture-policy/rules/rust-inline-fixture-data.yml": {
+    "long_line_count": 3,
+    "max_line_length": 1104
+  },
+  "fixture-policy/rules/rust-inline-json-fixture-literal.yml": {
+    "long_line_count": 4,
+    "max_line_length": 130
+  },
+  "fixture-policy/rules/rust-json-fixture-literal.yml": {
+    "long_line_count": 4,
+    "max_line_length": 130
+  },
+  "fixture-policy/rules/tsx-catalog-origin.yml": {
+    "long_line_count": 4,
+    "max_line_length": 161
+  },
+  "fixture-policy/rules/tsx-fixture-assignment.yml": {
+    "long_line_count": 1,
+    "max_line_length": 2062
+  },
+  "fixture-policy/rules/tsx-fixture-data.yml": {
+    "long_line_count": 3,
+    "max_line_length": 806
+  },
+  "fixture-policy/rules/tsx-shorthand-fixture-data.yml": {
+    "long_line_count": 1,
+    "max_line_length": 2064
+  },
+  "fixture-policy/rules/typescript-adapter-imports.yml": {
+    "long_line_count": 1,
+    "max_line_length": 103
+  },
+  "fixture-policy/rules/typescript-adapter-output-provenance.yml": {
+    "long_line_count": 4,
+    "max_line_length": 148
+  },
+  "fixture-policy/rules/typescript-catalog-origin.yml": {
+    "long_line_count": 4,
+    "max_line_length": 173
+  },
+  "fixture-policy/rules/typescript-fixture-assignment.yml": {
+    "long_line_count": 1,
+    "max_line_length": 2062
+  },
+  "fixture-policy/rules/typescript-fixture-data.yml": {
+    "long_line_count": 3,
+    "max_line_length": 806
+  },
+  "fixture-policy/rules/typescript-shorthand-fixture-data.yml": {
+    "long_line_count": 1,
+    "max_line_length": 2064
+  },
+  "fixture-policy/rules/typescript-storybook-fixture-data.yml": {
+    "long_line_count": 4,
+    "max_line_length": 806
+  },
+  "package.json": {
+    "long_line_count": 1,
+    "max_line_length": 208
   },
   "scripts/dev/seed-m6-demo-data.js": {
     "long_line_count": 2,
@@ -323,6 +483,13 @@
     "long_line_count": 2,
     "max_line_length": 105
   },
+  "src/admin_token.rs": {
+    "long_line_count": 2,
+    "max_line_length": 135
+  },
+  "src/control_plane_mesh.rs": {
+    "source_lines": 1192
+  },
   "src/ddns.rs": {
     "long_line_count": 1,
     "max_line_length": 104
@@ -331,32 +498,28 @@
     "long_line_count": 1,
     "max_line_length": 106
   },
-  "src/admin_token.rs": {
-    "long_line_count": 2,
-    "max_line_length": 135
-  },
   "src/endpoint_probe.rs": {
     "long_line_count": 1,
     "max_line_length": 103,
     "source_lines": 1244
   },
-  "src/http/mod.rs": {
-    "long_line_count": 5,
-    "max_line_length": 128,
-    "source_lines": 8820
+  "src/http/history_repository.rs": {
+    "source_lines": 1120
   },
   "src/http/mesh.rs": {
     "long_line_count": 2,
     "max_line_length": 109,
     "source_lines": 1642
   },
+  "src/http/mod.rs": {
+    "long_line_count": 5,
+    "max_line_length": 128,
+    "source_lines": 8820
+  },
   "src/http/tests.rs": {
     "long_line_count": 3,
     "max_line_length": 142,
     "source_lines": 10015
-  },
-  "src/control_plane_mesh.rs": {
-    "source_lines": 1192
   },
   "src/ip_geo_db.rs": {
     "long_line_count": 2,
@@ -370,13 +533,13 @@
     "long_line_count": 1,
     "max_line_length": 193
   },
-  "src/mihomo_redact.rs": {
-    "source_lines": 1339
-  },
   "src/mihomo_import.rs": {
     "long_line_count": 11,
     "max_line_length": 155,
     "source_lines": 2541
+  },
+  "src/mihomo_redact.rs": {
+    "source_lines": 1339
   },
   "src/mihomo_redact/tests.rs": {
     "long_line_count": 5,
@@ -447,10 +610,6 @@
     "long_line_count": 1,
     "max_line_length": 103
   },
-  "src/reverse_mesh_runtime.rs": {
-    "long_line_count": 1,
-    "max_line_length": 102
-  },
   "src/public_ip_probe.rs": {
     "long_line_count": 1,
     "max_line_length": 112
@@ -484,11 +643,15 @@
   "src/reconcile.rs": {
     "long_line_count": 5,
     "max_line_length": 125,
-    "source_lines": 1295
+    "source_lines": 1297
   },
   "src/reconcile/tests.rs": {
     "long_line_count": 8,
     "max_line_length": 237
+  },
+  "src/reverse_mesh_runtime.rs": {
+    "long_line_count": 1,
+    "max_line_length": 102
   },
   "src/state.rs": {
     "long_line_count": 4,
@@ -501,12 +664,12 @@
   "src/subscription.rs": {
     "long_line_count": 4,
     "max_line_length": 124,
-    "source_lines": 5486
+    "source_lines": 5653
   },
   "src/subscription/tests.rs": {
     "long_line_count": 1,
     "max_line_length": 105,
-    "source_lines": 5263
+    "source_lines": 5355
   },
   "src/vless_https_canary.rs": {
     "long_line_count": 5,
@@ -520,11 +683,16 @@
   "src/xray/builder.rs": {
     "long_line_count": 1,
     "max_line_length": 114,
-    "source_lines": 1116
+    "source_lines": 1126
   },
   "src/xray_supervisor.rs": {
     "long_line_count": 3,
     "max_line_length": 112
+  },
+  "test-fixtures/src/lib.rs": {
+    "long_line_count": 36,
+    "max_line_length": 147,
+    "source_lines": 2918
   },
   "tests/forwarding_raft_facade_forwarding.rs": {
     "long_line_count": 1,
@@ -550,6 +718,9 @@
   "web/package.json": {
     "long_line_count": 1,
     "max_line_length": 142
+  },
+  "web/src/api/releaseInventories.ts": {
+    "source_lines": 1126
   },
   "web/src/components/AccessMatrix.tsx": {
     "long_line_count": 2,
@@ -629,13 +800,13 @@
     "long_line_count": 11,
     "max_line_length": 148
   },
-  "web/src/components/TrafficView.tsx": {
-    "long_line_count": 2,
-    "max_line_length": 307
-  },
   "web/src/components/Toast.stories.tsx": {
     "long_line_count": 2,
     "max_line_length": 199
+  },
+  "web/src/components/TrafficView.tsx": {
+    "long_line_count": 2,
+    "max_line_length": 307
   },
   "web/src/components/UiPrefs.stories.tsx": {
     "long_line_count": 1,
@@ -757,6 +928,10 @@
     "long_line_count": 1,
     "max_line_length": 288
   },
+  "web/src/fixture-policy/storybook.ts": {
+    "long_line_count": 1,
+    "max_line_length": 109
+  },
   "web/src/styles.css": {
     "long_line_count": 5,
     "max_line_length": 270
@@ -814,180 +989,5 @@
   "web/src/views/UsersPage.tsx": {
     "long_line_count": 4,
     "max_line_length": 131
-  },
-  "web/src/fixture-policy/storybook.ts": {
-    "long_line_count": 1,
-    "max_line_length": 109
-  },
-  "fixture-policy/rule-tests/__snapshots__/fixture-policy-rust-inline-data-source-snapshot.yml": {
-    "long_line_count": 5,
-    "max_line_length": 162
-  },
-  "fixture-policy/rules/catalog-value-types.yml": {
-    "long_line_count": 4,
-    "max_line_length": 876
-  },
-  "fixture-policy/rules/rust-adapter-output-provenance.yml": {
-    "long_line_count": 3,
-    "max_line_length": 325
-  },
-  "fixture-policy/rules/rust-fixture-data.yml": {
-    "long_line_count": 3,
-    "max_line_length": 887
-  },
-  "fixture-policy/rules/rust-inline-fixture-assignment.yml": {
-    "long_line_count": 2,
-    "max_line_length": 1100
-  },
-  "fixture-policy/rules/rust-inline-fixture-data.yml": {
-    "long_line_count": 3,
-    "max_line_length": 1104
-  },
-  "fixture-policy/rules/tsx-catalog-origin.yml": {
-    "long_line_count": 4,
-    "max_line_length": 161
-  },
-  "fixture-policy/rules/tsx-fixture-assignment.yml": {
-    "long_line_count": 1,
-    "max_line_length": 2062
-  },
-  "fixture-policy/rules/tsx-fixture-data.yml": {
-    "long_line_count": 3,
-    "max_line_length": 806
-  },
-  "fixture-policy/rules/tsx-shorthand-fixture-data.yml": {
-    "long_line_count": 1,
-    "max_line_length": 2064
-  },
-  "fixture-policy/rules/typescript-adapter-imports.yml": {
-    "long_line_count": 1,
-    "max_line_length": 103
-  },
-  "fixture-policy/rules/rust-inline-json-fixture-literal.yml": {
-    "long_line_count": 4,
-    "max_line_length": 130
-  },
-  "fixture-policy/rules/rust-json-fixture-literal.yml": {
-    "long_line_count": 4,
-    "max_line_length": 130
-  },
-  "fixture-policy/rules/typescript-storybook-fixture-data.yml": {
-    "long_line_count": 4,
-    "max_line_length": 806
-  },
-  "fixture-policy/rules/typescript-adapter-output-provenance.yml": {
-    "long_line_count": 4,
-    "max_line_length": 148
-  },
-  "fixture-policy/rules/typescript-fixture-assignment.yml": {
-    "long_line_count": 1,
-    "max_line_length": 2062
-  },
-  "fixture-policy/rules/typescript-fixture-data.yml": {
-    "long_line_count": 3,
-    "max_line_length": 806
-  },
-  "fixture-policy/rules/typescript-shorthand-fixture-data.yml": {
-    "long_line_count": 1,
-    "max_line_length": 2064
-  },
-  "fixture-policy/rules/typescript-catalog-origin.yml": {
-    "long_line_count": 4,
-    "max_line_length": 173
-  },
-  "package.json": {
-    "long_line_count": 1,
-    "max_line_length": 208
-  },
-  "test-fixtures/src/lib.rs": {
-    "long_line_count": 36,
-    "max_line_length": 147,
-    "source_lines": 2918
-  },
-  "src/http/history_repository.rs": {
-    "source_lines": 1120
-  },
-  "docs/specs/remove-grants-hard-cut/IMPLEMENTATION.md": {
-    "long_line_count": 1,
-    "max_line_length": 126
-  },
-  "docs/specs/remove-grants-hard-cut/HISTORY.md": {
-    "long_line_count": 4,
-    "max_line_length": 231
-  },
-  "docs/specs/node-panel-link-entry/HISTORY.md": {
-    "long_line_count": 2,
-    "max_line_length": 115
-  },
-  "docs/specs/ci-workflow-yaml-parse-fix/HISTORY.md": {
-    "long_line_count": 1,
-    "max_line_length": 103
-  },
-  "docs/specs/mihomo-subscription-template/HISTORY.md": {
-    "long_line_count": 6,
-    "max_line_length": 143
-  },
-  "docs/specs/quota-policy-node-ratio-editor/HISTORY.md": {
-    "long_line_count": 3,
-    "max_line_length": 147
-  },
-  "docs/specs/mihomo-provider-dual-track/HISTORY.md": {
-    "long_line_count": 6,
-    "max_line_length": 216
-  },
-  "docs/specs/shadcn-ui-full-migration/IMPLEMENTATION.md": {
-    "long_line_count": 2,
-    "max_line_length": 202
-  },
-  "docs/specs/shadcn-ui-full-migration/HISTORY.md": {
-    "long_line_count": 2,
-    "max_line_length": 212
-  },
-  "docs/specs/node-user-inbound-ip-usage/HISTORY.md": {
-    "long_line_count": 3,
-    "max_line_length": 155
-  },
-  "docs/adr/0028-mihomo-static-subscription-import.md": {
-    "long_line_count": 6,
-    "max_line_length": 393
-  },
-  "docs/specs/mihomo-subscription-import/IMPLEMENTATION.md": {
-    "long_line_count": 12,
-    "max_line_length": 455
-  },
-  "docs/specs/mihomo-subscription-import/HISTORY.md": {
-    "long_line_count": 8,
-    "max_line_length": 307
-  },
-  "docs/specs/mihomo-subscription-import/SPEC.md": {
-    "long_line_count": 63,
-    "max_line_length": 501
-  },
-  "docs/specs/mihomo-subscription-import/contracts/http-apis.md": {
-    "long_line_count": 22,
-    "max_line_length": 225
-  },
-  "web/src/api/releaseInventories.ts": {
-    "source_lines": 1126
-  },
-  "docs/adr/0001-mihomo-landing-and-relay-group-contract.md": {
-    "long_line_count": 10,
-    "max_line_length": 470
-  },
-  "docs/adr/0031-native-vless-xhttp-data-plane.md": {
-    "long_line_count": 1,
-    "max_line_length": 368
-  },
-  "docs/specs/native-vless-xhttp-proxy/SPEC.md": {
-    "long_line_count": 8,
-    "max_line_length": 219
-  },
-  "docs/specs/native-vless-xhttp-proxy/PERFORMANCE-DESIGN.md": {
-    "long_line_count": 2,
-    "max_line_length": 173
-  },
-  "docs/specs/native-vless-xhttp-proxy/contracts/performance.md": {
-    "long_line_count": 2,
-    "max_line_length": 199
   }
 }

@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod fallback;
+pub mod hysteria2;
 pub mod metrics;
 pub mod reality;
 pub mod ss2022;
@@ -13,8 +14,9 @@ pub mod xhttp;
 
 pub use control::{
     CONTROL_PROTOCOL_VERSION, ControlOperation, ControlRequest, ControlResponse, FallbackSnapshot,
-    GenerationManager, GenerationState, ListenerSnapshot, MembershipRef, ProxySnapshot,
-    RealitySnapshot, UserSnapshot, XmuxSnapshot,
+    GenerationManager, GenerationState, Hysteria2BandwidthSnapshot, Hysteria2CongestionSnapshot,
+    Hysteria2HopRangeSnapshot, Hysteria2MasqueradeSnapshot, Hysteria2QuicSnapshot,
+    ListenerSnapshot, MembershipRef, ProxySnapshot, RealitySnapshot, UserSnapshot, XmuxSnapshot,
 };
 pub use metrics::{
     MembershipTrafficCounter, MembershipTrafficRegistry, MembershipTrafficStats, TrafficCounter,

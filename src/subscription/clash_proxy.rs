@@ -8,6 +8,7 @@ const XHTTP_H_MAX_REQUEST_TIMES: &str = "0";
 pub(super) enum ClashProxy {
     Vless(ClashVlessProxy),
     Ss(ClashSsProxy),
+    Hysteria2(ClashHysteria2Proxy),
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -91,6 +92,35 @@ pub(super) struct ClashSsProxy {
     pub(super) network: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) smux: Option<ClashSmuxConfig>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub(super) struct ClashHysteria2Proxy {
+    pub(super) name: String,
+    #[serde(rename = "type")]
+    pub(super) proxy_type: String,
+    pub(super) server: String,
+    pub(super) port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ports: Option<String>,
+    #[serde(rename = "hop-interval", skip_serializing_if = "Option::is_none")]
+    pub(super) hop_interval: Option<u16>,
+    pub(super) password: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) obfs: Option<String>,
+    #[serde(rename = "obfs-password", skip_serializing_if = "Option::is_none")]
+    pub(super) obfs_password: Option<String>,
+    pub(super) sni: String,
+    #[serde(rename = "skip-cert-verify")]
+    pub(super) skip_cert_verify: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) up: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) down: Option<String>,
+    #[serde(rename = "dialer-proxy", skip_serializing_if = "Option::is_none")]
+    pub(super) dialer_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
