@@ -119,6 +119,42 @@ generation；零成员 bind-only listener 跳过自检并在 `Status.self_test_s
 
 端点可达性探测仍使用临时 Xray 客户端，native SS2022 不改变探测实现。
 
+### Native Hysteria2 data plane（计划，未交付）
+
+> 本节描述已锁定、尚未实现的设计；交付前以 v3 为当前事实。
+
+Host-managed 节点选择 `xp-proxy` runtime 时，Hysteria2 端点由 native 数据面服务；容器与
+Xray runtime 节点不服务。创建要求所有 voter 广告 `admin.endpoint-hysteria2`，且目标节点广告
+`ingress.hysteria2-v1`。配置了 Hysteria2 端点的节点在删除端点前不能
+`xp-ops runtime switch --to xray`；解析后目标为 xray 的 `xp-ops deploy` 同样失败，命令以
+`hysteria2_endpoints_present` 返回且不改变 runtime。
+
+Control protocol 计划升到 v4，`xp` 与 `xp-proxy` 仍成对替换与回滚。回滚到 v4 之前的版本前必须
+先删除所有 Hysteria2 端点，因为旧 `xp` 无法反序列化新的 `EndpointKind`。
+
+证书有两种模式：`managed` 复用 VLESS HTTPS Canary 为 `access_host` 签发的证书，`xp` 续期后
+复制到 `/var/lib/xp-proxy/tls/hysteria2/<endpoint_id>/`（目录
+`2770 xp-proxy:xp-proxy`，文件 `0640 xp:xp-proxy`）；`self_signed` 使用每节点稳定 ECDSA P-256
+密钥（10 年），订阅下发整证书 `pinSHA256`。`xp-proxy` 在每个握手重新读取证书，
+托管证书续期不需要新 generation。
+
+认证使用 `userpass`：用户名是小写 `user_id`，密码由集群 CA 与 `credential_epoch` 派生。授权按
+端点 membership fail-closed，流量按 `(user_id, endpoint_id)` 计入既有配额路径；封禁从快照省略
+membership，并关闭该身份的既有 QUIC 连接。
+
+端口跳跃可选：端点声明 `ports` 范围，`xp-proxy` 在 `CAP_NET_ADMIN` 下维护 `inet xp_hy2_hop`
+表，把范围内 UDP 端口 redirect 到监听端口。systemd 单元需要
+`AmbientCapabilities=CAP_NET_ADMIN` 与 `CapabilityBoundingSet=CAP_NET_ADMIN`，OpenRC 需要对应
+`capabilities` 设置；缺 `CAP_NET_ADMIN`、`nft` 或内核支持时，带范围的 activation 失败并保留旧
+generation。
+
+UDP 吞吐依赖内核缓冲。建议节点设置 `net.core.rmem_max=16777216`、
+`net.core.wmem_max=16777216`，并在主机防火墙放行监听端口与跳跃范围；XP 与 `xp-ops` 不修改
+全局 sysctl，只在启动时告警。
+
+`xp-proxy --outbound-config` 支持 `protocol: hysteria2` 的固定目标 TCP 出站，与 VLESS 出站同形，
+不提供 SOCKS5 或 UDP 出站。端点探测改用 native client，不再 spawn Xray。
+
 ### Native TCP 地址族
 
 XP snapshot 的 `0.0.0.0:PORT` 为自动 wildcard，在支持 IPv6 的 Linux 上接收 IPv4 和 IPv6。

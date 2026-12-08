@@ -47,6 +47,13 @@ A functional signed request that reaches its target through any permitted path; 
 of Direct Connectivity.
 _Avoid_: Direct success, Mesh success
 
+### Endpoints
+
+**Endpoint**:
+One protocol configuration owned by one node, identified by `endpoint_id`, with one kind, one port
+and its protocol metadata. A **Membership** grants a user access through one **Endpoint**.
+_Avoid_: Inbound, listener
+
 ### Endpoint Probing
 
 **Endpoint Probe**:
@@ -451,6 +458,36 @@ The data plane implementation an endpoint resolves to, derived from the node's *
 and that endpoint's protocol (its kind and, where applicable, its transport). Exactly one owner
 may hold an endpoint port at a time.
 _Avoid_: Runtime selection, per-endpoint mode, active process
+
+**Hysteria2 Endpoint**:
+An **Endpoint** served by the native data plane over QUIC/UDP, with one listening port and an
+optional **Hysteria2 Port Range**.
+_Avoid_: HY2 node, QUIC endpoint
+
+**Hysteria2 Auth Identity**:
+The `user:password` pair one **Membership** presents to a **Hysteria2 Endpoint**; the previous
+password stops authenticating new sessions when the user's credential epoch advances.
+_Avoid_: Endpoint password, shared secret
+
+**Hysteria2 Port Range**:
+The UDP port interval a client may hop across while the **Hysteria2 Endpoint** still listens on one
+port.
+_Avoid_: Listen range, firewall range
+
+**Hysteria2 Masquerade**:
+The ordinary website response an unauthenticated HTTP/3 request receives from a **Hysteria2
+Endpoint**.
+_Avoid_: Fallback, camouflage page
+
+**Hysteria2 Certificate Mode**:
+Whether a **Hysteria2 Endpoint** presents the node's managed canary certificate or a stable
+self-signed certificate pinned by the subscription.
+_Avoid_: TLS mode, cert source
+
+**Hysteria2 Outbound**:
+The `xp-proxy` client mode that forwards one local fixed target through a remote **Hysteria2
+Endpoint**.
+_Avoid_: Hysteria2 client, SOCKS mode
 
 **Generation**:
 The durable XP ordering value attached to a Proxy Snapshot. It lets XP and `xp-proxy` distinguish
