@@ -33,8 +33,8 @@ root 常驻服务来解决可观测性问题。
 ### In scope
 
 - Linux Resource Domain 的 CPU、内存、Swap、文件系统容量/inode、可归属磁盘 I/O 与 I/O wait。
-- `xp`、Xray、cloudflared、XP-owned canary 四个固定运行角色的 CPU、RSS、PSS、I/O、FD、线程指标及字段级 Measurement
-  Capability。
+- `xp`、当前 ingress runtime（`xray` 或 `xp-proxy`）、cloudflared、XP-owned canary 四个固定运行角色的
+  CPU、RSS、PSS、I/O、FD、线程指标及字段级 Measurement Capability。
 - 每 15 秒采样、内存环形窗口、分钟/15 分钟/小时语义 Rollup、SQLite 持久化、History Repository 投递与容量护栏。
 - 集群资源总览、节点 Resources Tab、专用 API、历史质量和站内 Resource Alert。
 - 集群默认阈值及显式 node/role override、滚动升级兼容和三种一等部署形态。
@@ -133,15 +133,18 @@ root 常驻服务来解决可观测性问题。
 
 - Host-managed 节点的 Resource Domain 是宿主机；官方单镜像容器节点的 Resource Domain 是该工作负载 cgroup。
   容器内不可把宿主机总量伪装为容器总量。
-- 每个样本只包含固定的 Domain 指标和最多四个固定运行角色。角色未托管、已禁用、权限不足与平台不支持必须相互区分。
+- 每个样本只包含固定的 Domain 指标和最多四个固定运行角色。ingress role 由节点本地 runtime 选择决定，`xray` 与
+  `xp_proxy` 互斥且不得同时出现；角色未托管、已禁用、权限不足与平台不支持必须相互区分。
 - Domain 指标包含 CPU busy 与 I/O wait、load average、内存总量/可用量、Swap、root 与 `XP_DATA_DIR`
   文件系统容量/可用量/inode，以及在该 Domain 可归属时的读写速率。
 - 每个运行角色包含 CPU 利用率、RSS、PSS、读写速率、FD 数和线程数。单项无法读取时仅该字段降级，不得让其他可读字段丢失。
 - 值为零只表示一次成功测量得到的零。不可测量的字段必须省略 `value`，并返回 capability 与稳定 reason code。
-- `xp` 是当前 XP 控制面进程；Xray 与 cloudflared 分别是由 XP 托管的代理和 Tunnel 运行时。host-managed
-  systemd 只读取已配置 unit 的固定 cgroup，OpenRC 只读取该服务的 `/run` 或 `/var/run` 固定 supervisor PID
-  文件及其直接子进程；官方单镜像容器只读取由入口原子写入、含 PID 与启动时间的私有身份文件。身份不匹配或 PID
-  已复用时必须拒绝采样。上述读取路径不得启动命令、读取进程命令行或枚举其他 PID。
+- `xp` 是当前 XP 控制面进程；ingress role 是节点当前选中的代理运行时，`xray` 与 `xp_proxy` 分别对应
+  `xray.service`/`xray` 与 `xp-proxy.service`/`xp-proxy`，未选中的一侧不得作为独立角色上报；cloudflared 是由 XP
+  托管的 Tunnel 运行时。host-managed systemd 只读取已配置 unit 的固定 cgroup，OpenRC 只读取该服务的 `/run` 或
+  `/var/run` 固定 supervisor PID 文件及其直接子进程；官方单镜像容器只读取由入口原子写入、含 PID 与启动时间的私有
+  身份文件，容器始终只上报 `xray`。身份不匹配或 PID 已复用时必须拒绝采样。上述读取路径不得启动命令、读取进程命令行
+  或枚举其他 PID。
 - XP-owned canary 是 XP 进程内任务，不是独立 OS 进程。canary 启用时角色状态为 `managed`，但所有进程级指标必须以
   `runtime_not_separable` 返回 `unsupported`；不得重复使用 XP 的 CPU、内存、I/O、FD 或线程数。canary 未启用时为
   `not_managed`。
@@ -209,7 +212,8 @@ root 常驻服务来解决可观测性问题。
   stale age。history query 的错误必须独立显示；已有图表点不能被错误状态替换为空数据。
 - Node Details Resources Tab 的既有标题、说明、指标卡、文件系统与运行角色区块保持原有布局。历史区固定显示四张
   Domain 图表：CPU busy、available memory、root filesystem use 和 I/O wait；不得按 PID、任意挂载点或标签扩展图表。
-  运行角色仍只限 `xp`、`xray`、`cloudflared`、`canary` 四张现有角色卡。点击任一角色卡只能在该区块后展开或收起该角色的
+  运行角色仍只限四张角色卡：`xp`、当前 ingress role（`xray` 或 `xp_proxy`）、`cloudflared`、`canary`；xp-proxy 节点不得继续
+  显示未运行的 xray 卡。点击任一角色卡只能在该区块后展开或收起该角色的
   详情；同一时刻只允许一个详情。详情固定显示 CPU、内存（RSS/PSS 双序列）、吞吐（读/写双序列）、FD 与线程五张图；底层
   仍只读取 CPU、RSS、PSS、读吞吐、写吞吐、FD 与线程七项固定指标，不得引入任意指标、角色、PID 或标签选择器。
 - 所有 Domain 与角色历史图均以同一页面的 `TCP connections` 图表作为视觉合同：复用 ECharts `time` 轴、24/18/36/42 grid、
@@ -222,6 +226,16 @@ root 常驻服务来解决可观测性问题。
   History API 响应不得含多条 series，避免 UI 查询引入任意 fan-out 或无界响应。
 - capability `admin.resource-monitoring` 是 additive。未升级或不支持的节点显示 `unsupported`，不把整个集群标记为
   down/degraded。没有历史回填，采样从新二进制首次成功 tick 后开始。
+- `role_set=ingress-runtime-v1` 是 current snapshot 的显式 opt-in；未携带它的请求只返回 legacy 四角色形状（xp-proxy
+  节点以 `xray not_managed` 表示），因此旧 Web 与旧 XP 不解析 `xp_proxy`。新 Web 只在携带该参数时接收 `xp_proxy`。
+- 跨版本集群中，`xp_proxy` history metric key 只在所有 Raft member 都通过
+  `admin.resource-monitoring.xp-proxy-role-v1` 能力报告后写入 signed Resource History Stream；在此之前
+  本地 current/recent 仍显示 `xp_proxy`，但投递到旧 Repository 的 rollup 必须剥离该 role 的 key，
+  避免旧解码器拒绝整条记录。
+- 含 `xp_proxy` role override 的 Resource Policy 只能在所有 voter 都暴露该能力时写入 Raft；否则返回
+  `coordinated_upgrade_required`。升级完成后再写入，避免旧 voter 无法反序列化 Raft command。
+- 一旦本地 `resource_metrics.sqlite3` 已写入 `xp_proxy` compact history key，降级到不认识该 role 的二进制
+  不受支持；必须先恢复升级前的 Resource Store 备份，或在升级后的版本继续运行。
 - host-managed systemd、OpenRC 与官方单镜像 Docker/Compose 的升级都必须保留
   `${XP_DATA_DIR}/resource_metrics.sqlite3`。数据库缺失、迁移失败或字段不可读必须可见，且只能降级资源监控本身。
 

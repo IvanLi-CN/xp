@@ -18,9 +18,16 @@ export const ResourceHistoryQualitySchema = z.enum([
 export const ResourceRoleSchema = z.enum([
 	"xp",
 	"xray",
+	"xp_proxy",
 	"cloudflared",
 	"canary",
 ]);
+
+const RESOURCE_SNAPSHOT_ROLE_SET = "ingress-runtime-v1";
+
+export function resourceRoleLabel(role: ResourceRole): string {
+	return role === "xp_proxy" ? "xp-proxy" : role;
+}
 
 export const NODE_RESOURCE_HISTORY_METRICS = [
 	"cpu_busy_percent",
@@ -207,7 +214,7 @@ export function fetchAdminNodesResources(
 	signal?: AbortSignal,
 ): Promise<AdminNodesResourcesResponse> {
 	return getJson(
-		"/api/admin/nodes/resources",
+		`/api/admin/nodes/resources?role_set=${RESOURCE_SNAPSHOT_ROLE_SET}`,
 		adminToken,
 		AdminNodesResourcesResponseSchema,
 		signal,
@@ -220,7 +227,7 @@ export function fetchAdminNodeResources(
 	signal?: AbortSignal,
 ): Promise<ResourceSnapshot> {
 	return getJson(
-		`/api/admin/nodes/${nodeId}/resources`,
+		`/api/admin/nodes/${nodeId}/resources?role_set=${RESOURCE_SNAPSHOT_ROLE_SET}`,
 		adminToken,
 		ResourceSnapshotSchema,
 		signal,

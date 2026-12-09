@@ -54,8 +54,9 @@
 
 - `domain` 固定包含 CPU、load、memory、Swap、root/`XP_DATA_DIR` filesystem 与可归属 I/O 的 measurement；同一
   filesystem 只出现一次。
-- `runtimes[].role` 仅为 `xp`、`xray`、`cloudflared` 或 `canary`。`state` 为 `managed` 或 `not_managed`；
-  后者不同于 capability `unsupported`。
+- `runtimes[].role` 仅为 `xp`、`xray`、`xp_proxy`、`cloudflared` 或 `canary`，其中 `xray` 与 `xp_proxy` 是互斥的
+  ingress role；同一 snapshot 不得同时出现。`state` 为 `managed` 或 `not_managed`；后者不同于 capability
+  `unsupported`。官方单镜像容器节点始终只上报 `xray`。
 - 每个 runtime 的固定 measurement 是 CPU、RSS、PSS、read rate、write rate、FD count 与 thread count。不得出现
   PID、command line、任意 process name 或动态 label。
 
@@ -64,8 +65,11 @@
 - `GET /api/admin/nodes/resources`
   - 返回 `{ items, partial, unreachable_nodes }`。
   - `items` 是每个可达节点的 `ResourceSnapshot` 摘要，不包含近期 raw series。
+  - query：可选 `role_set=ingress-runtime-v1`。未携带时返回 legacy 四角色形状；携带时 xp-proxy 节点返回
+    `xp_proxy` ingress role。旧 Web 不携带该参数。
 - `GET /api/admin/nodes/:node_id/resources`
   - 返回一个完整 current `ResourceSnapshot`。
+  - query：同上，`role_set=ingress-runtime-v1` 是显式 opt-in。
 - `GET /api/admin/nodes/:node_id/resources/recent`
   - query：`metric=<name>` 与可选的 `role=<role?>`。
   - 返回一个指定 measurement 的最多 240 个 15 秒点。`role` 只用于 runtime measurement；每次请求只能返回一个 series，以保持响应有界。
@@ -79,14 +83,16 @@
   - 返回 revisioned cluster default 及显式 node/role overrides。
 - `PUT /api/admin/resource-monitoring/policy`
   - 接受完整 policy 与 `expected_revision`，成功时创建下一个 revision。
-  - policy 可选 `node_overrides`（按 node id）和 `role_overrides`（固定 `xp`、`xray`、
+  - policy 可选 `node_overrides`（按 node id）和 `role_overrides`（固定 `xp`、`xray`、`xp_proxy`、
     `cloudflared`、`canary`）；override 只覆盖提供的字段，缺省字段继承 cluster default。
+  - 含 `xp_proxy` override 的写入要求所有 voter 暴露 `admin.resource-monitoring.xp-proxy-role-v1`；否则返回
+    `coordinated_upgrade_required`。
   - 阈值必须有合法范围和非零持续时间；无效输入返回 `invalid_request`。
 
 ## Internal routes
 
 - `GET /api/admin/_internal/nodes/resources/local`
-  - 返回本节点 current `ResourceSnapshot`。
+  - 返回本节点 current `ResourceSnapshot`。query 接受与 external current 相同的 `role_set`；默认 legacy 形状。
 - `GET /api/admin/_internal/nodes/resources/local/recent`
   - query：`metric=<name>` 与可选 `role=<role?>`。
   - 返回本节点的一个 bounded recent series。
@@ -100,6 +106,9 @@
 - payload 的 `kind` 为 `rollup` 或 `capture_gap`。`rollup` 包含固定 Resource Domain、固定 role、bucket、
   expected/captured sample count、数值 aggregates 与 field capability。 `capture_gap` 只含连续的已知 minute
   范围和原因。
+- 紧凑 payload 的 role 前缀包含 `xp_proxy`（`pc`/`pr`/`pp`/`pi`/`po`/`pf`/`pt`）。仅当所有 Raft member 都报告
+  `admin.resource-monitoring.xp-proxy-role-v1` 时，source 才把该 role 写入 history；否则投递前剥离这些 key。
+  旧 Repository 必须继续只接收 legacy role key。
 - payload 超过当前 resolution 的 2 KiB、1 KiB 或 768 B 上限时，source 必须拒绝入队并报告
   `resource_payload_budget_exceeded`；不得截断字段或添加动态压缩后例外。
 - Repository 按资源流专用 reducer 生成 15-minute 和 hour Rollup，保留数值、counter、capability 与 capture

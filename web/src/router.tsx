@@ -58,6 +58,10 @@ const UiDemoFrameworkRecoveryPage = lazyRouteComponent(
 	() => import("./demo/DemoFrameworkRecoveryPage"),
 	"DemoFrameworkRecoveryPage",
 );
+const UiDemoResourceMonitoringPage = lazyRouteComponent(
+	() => import("./demo/DemoResourceMonitoringPage"),
+	"DemoResourceMonitoringPage",
+);
 const rootRoute = createRootRoute({
 	component: RootLayout,
 	notFoundComponent: () => <AppNotFound />,
@@ -85,6 +89,12 @@ const uiDemoFrameworkRecoveryRoute = createRoute({
 	getParentRoute: () => rootRoute,
 	path: "/ui-demo/framework-recovery",
 	component: UiDemoFrameworkRecoveryPage,
+});
+
+const uiDemoResourceMonitoringRoute = createRoute({
+	getParentRoute: () => rootRoute,
+	path: "/ui-demo/resource-monitoring",
+	component: UiDemoResourceMonitoringPage,
 });
 
 const appRoute = createRoute({
@@ -290,6 +300,7 @@ const routeTree = rootRoute.addChildren([
 	loginRoute,
 	uiDemoSystemStatusRoute,
 	uiDemoFrameworkRecoveryRoute,
+	uiDemoResourceMonitoringRoute,
 	appRouteTree,
 ]);
 

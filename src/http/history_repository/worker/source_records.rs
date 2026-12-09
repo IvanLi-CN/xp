@@ -1,6 +1,41 @@
 use super::source::MAX_SOURCE_PAYLOAD_BYTES;
 use super::*;
 
+/// Resource history is a signed stream consumed by repositories that may still
+/// predate the xp-proxy role. Only emit that role after every Raft member has reported
+/// support, so a rolling upgrade never sends an undecodable metric key.
+pub(super) async fn resource_xp_proxy_role_supported(state: &AppState) -> bool {
+    let metrics = super::super::super::raft_metrics(state);
+    let membership = metrics.membership_config.membership();
+    let local_raft_id = crate::raft::types::raft_node_id_from_ulid(&state.cluster.node_id).ok();
+    let store = state.store.lock().await;
+    let nodes_by_raft_id = store
+        .list_nodes()
+        .into_iter()
+        .filter_map(|node| {
+            crate::raft::types::raft_node_id_from_ulid(&node.node_id)
+                .ok()
+                .map(|raft_node_id| (raft_node_id, node.node_id))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    membership
+        .nodes()
+        .map(|(raft_node_id, _)| *raft_node_id)
+        .all(|raft_node_id| {
+            if Some(raft_node_id) == local_raft_id {
+                return true;
+            }
+            nodes_by_raft_id
+                .get(&raft_node_id)
+                .and_then(|node_id| store.get_node_capability_report(node_id))
+                .is_some_and(|report| {
+                    report.is_fresh_at(chrono::Utc::now())
+                        && report
+                            .supports(crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY)
+                })
+        })
+}
+
 const MAX_SOURCE_SUMMARY_ITEMS: usize = 64;
 pub(super) const MAX_PATH_HEALTH_SOURCE_PEERS: usize = 16;
 pub(super) const MAX_PATH_HEALTH_SOURCE_BUCKETS_PER_PEER: usize = 1;
@@ -134,6 +169,7 @@ pub(super) async fn source_records(
     state: &AppState,
     now: u64,
     quarantined_streams: &std::collections::BTreeSet<String>,
+    resource_xp_proxy_role: bool,
 ) -> anyhow::Result<SourceRecordBatch> {
     let runtime = state.node_runtime.snapshot(50).await;
     let history = state.node_history.snapshot(&state.cluster.node_id).await;
@@ -344,17 +380,22 @@ pub(super) async fn source_records(
         .iter()
         .map(|rollup| rollup.bucket_start_unix_seconds)
         .collect::<Vec<_>>();
-    for rollup in pending_resource_rollups {
+    for mut rollup in pending_resource_rollups {
+        if !resource_xp_proxy_role {
+            rollup.strip_xp_proxy_role();
+        }
+        let bucket = rollup.bucket_start_unix_seconds;
+        let subject_node_id = rollup.node_id.clone();
         let payload = crate::resource_monitoring::ResourceHistoryPayload::Rollup {
             resolution: "1m".to_string(),
-            rollup: rollup.clone(),
+            rollup,
         };
         records.push(source_record_with_key_for_subject(
             crate::resource_monitoring::RESOURCE_HISTORY_SCHEMA,
-            &rollup.node_id,
+            &subject_node_id,
             &state.cluster.node_id,
-            u64::try_from(rollup.bucket_start_unix_seconds).unwrap_or_default(),
-            format!("resource:{}", rollup.bucket_start_unix_seconds).into_bytes(),
+            u64::try_from(bucket).unwrap_or_default(),
+            format!("resource:{bucket}").into_bytes(),
             serde_json::to_value(payload)?,
             false,
         )?);

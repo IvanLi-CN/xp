@@ -16,7 +16,51 @@ impl ResourceSnapshot {
                 return Err("resource_runtime_role_duplicate");
             }
         }
+        if roles.contains_key(&ResourceRole::Xray) && roles.contains_key(&ResourceRole::XpProxy) {
+            return Err("resource_runtime_role_ambiguous");
+        }
+        if self.resource_domain == ResourceDomain::Cgroup
+            && roles.contains_key(&ResourceRole::XpProxy)
+        {
+            return Err("resource_runtime_role_invalid_domain");
+        }
         Ok(())
+    }
+
+    /// Render the pre-xp-proxy shape for consumers that do not opt into the
+    /// ingress-runtime role set. The inactive Xray role keeps its legacy
+    /// `not_managed` semantics on xp-proxy nodes.
+    pub(crate) fn into_legacy_ingress_view(mut self) -> Self {
+        let mut replaced = false;
+        for runtime in &mut self.runtimes {
+            if runtime.role == ResourceRole::XpProxy {
+                runtime.role = ResourceRole::Xray;
+                runtime.state = "not_managed".to_string();
+                runtime.capability = Capability::Unsupported;
+                runtime.metrics = super::resource_monitoring_collector::unsupported_runtime(
+                    "runtime_not_managed",
+                );
+                replaced = true;
+            }
+        }
+        if replaced {
+            self.capability = self.capability.worst(Capability::Partial);
+        }
+        self
+    }
+}
+
+impl ResourceRollup {
+    /// Keep the legacy history stream readable by repositories that predate the
+    /// xp-proxy role. Local storage and current/recent reads keep the role.
+    pub(crate) fn strip_xp_proxy_role(&mut self) {
+        self.values.retain(|key, _| !key.starts_with("xp_proxy."));
+        self.capability = self
+            .values
+            .values()
+            .fold(Capability::Supported, |current, value| {
+                current.worst(value.capability)
+            });
     }
 }
 
@@ -292,6 +336,7 @@ fn compact_runtime_metric_key(key: &str) -> Option<&'static str> {
     let role_code = match role {
         "xp" => "x",
         "xray" => "r",
+        "xp_proxy" => "p",
         "cloudflared" => "f",
         "canary" => "c",
         _ => return None,
@@ -321,6 +366,13 @@ fn compact_runtime_metric_key(key: &str) -> Option<&'static str> {
         ("r", "o") => Some("ro"),
         ("r", "f") => Some("rf"),
         ("r", "t") => Some("rt"),
+        ("p", "c") => Some("pc"),
+        ("p", "r") => Some("pr"),
+        ("p", "p") => Some("pp"),
+        ("p", "i") => Some("pi"),
+        ("p", "o") => Some("po"),
+        ("p", "f") => Some("pf"),
+        ("p", "t") => Some("pt"),
         ("f", "c") => Some("fc"),
         ("f", "r") => Some("fr"),
         ("f", "p") => Some("fp"),
@@ -366,6 +418,13 @@ fn expand_metric_key(key: &str) -> Option<&'static str> {
         "ro" => Some("xray.write_bytes_per_second"),
         "rf" => Some("xray.fd_count"),
         "rt" => Some("xray.thread_count"),
+        "pc" => Some("xp_proxy.cpu_percent"),
+        "pr" => Some("xp_proxy.rss_bytes"),
+        "pp" => Some("xp_proxy.pss_bytes"),
+        "pi" => Some("xp_proxy.read_bytes_per_second"),
+        "po" => Some("xp_proxy.write_bytes_per_second"),
+        "pf" => Some("xp_proxy.fd_count"),
+        "pt" => Some("xp_proxy.thread_count"),
         "fc" => Some("cloudflared.cpu_percent"),
         "fr" => Some("cloudflared.rss_bytes"),
         "fp" => Some("cloudflared.pss_bytes"),

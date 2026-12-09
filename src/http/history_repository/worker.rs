@@ -283,6 +283,7 @@ fn should_record_anti_entropy_completion(
 ) -> bool {
     !missing_ready_metadata && (synchronized || peer_count == 1)
 }
+
 async fn publish_local_history_segment(
     state: &AppState,
     ready_repository_ids: &[String],
@@ -333,7 +334,13 @@ async fn publish_local_history_segment(
             runtime.local_source_quarantined_streams()
         })
         .await;
-        source_records(state, now, &quarantined).await?
+        source_records(
+            state,
+            now,
+            &quarantined,
+            source_records::resource_xp_proxy_role_supported(state).await,
+        )
+        .await?
     };
     let (segments, gaps) = {
         let mut runtime = state.repository_replica.lock().await;

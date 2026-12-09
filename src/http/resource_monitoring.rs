@@ -33,6 +33,19 @@ pub(super) struct ResourceSeriesQuery {
     role: Option<ResourceRole>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ResourceSnapshotQuery {
+    #[serde(default)]
+    role_set: Option<String>,
+}
+
+impl ResourceSnapshotQuery {
+    fn extended(&self) -> bool {
+        self.role_set.as_deref()
+            == Some(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_INGRESS_RUNTIME)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct ResourceHistoryQuery {
     metric: String,
@@ -51,6 +64,7 @@ pub(super) struct ResourcePolicyUpdateRequest {
 
 pub(super) async fn admin_list_nodes_resources(
     Extension(state): Extension<AppState>,
+    Query(query): Query<ResourceSnapshotQuery>,
 ) -> Result<Json<AdminNodesResourcesResponse>, ApiError> {
     let nodes = {
         let store = state.store.lock().await;
@@ -60,21 +74,39 @@ pub(super) async fn admin_list_nodes_resources(
     let mut unreachable_nodes = Vec::new();
     for node in nodes {
         if node.node_id == state.cluster.node_id {
-            items.push(state.resource_monitoring.current().await);
+            let snapshot = state.resource_monitoring.current().await;
+            items.push(if query.extended() {
+                snapshot
+            } else {
+                snapshot.into_legacy_ingress_view()
+            });
             continue;
+        }
+        let mut path = "/api/admin/_internal/nodes/resources/local".to_string();
+        if query.extended() {
+            path.push('?');
+            path.push_str(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_QUERY);
+            path.push('=');
+            path.push_str(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_INGRESS_RUNTIME);
         }
         let response = send_mesh_internal_resource_read(
             &state,
             &state.mesh_client,
             &node,
-            "/api/admin/_internal/nodes/resources/local".to_string(),
+            path,
             CLUSTER_RUNTIME_FANOUT_TIMEOUT,
         )
         .await;
         match response {
             Ok(response) if response.status().is_success() => {
                 match response.json::<ResourceSnapshot>().await {
-                    Ok(snapshot) if snapshot.validate_wire_shape().is_ok() => items.push(snapshot),
+                    Ok(snapshot) if snapshot.validate_wire_shape().is_ok() => {
+                        items.push(if query.extended() {
+                            snapshot
+                        } else {
+                            snapshot.into_legacy_ingress_view()
+                        });
+                    }
                     Err(_) => unreachable_nodes.push(node.node_id),
                     Ok(_) => unreachable_nodes.push(node.node_id),
                 }
@@ -109,6 +141,7 @@ pub(super) async fn admin_list_nodes_resources(
 pub(super) async fn admin_get_node_resources(
     Extension(state): Extension<AppState>,
     Path(node_id): Path<String>,
+    Query(query): Query<ResourceSnapshotQuery>,
 ) -> Result<Json<ResourceSnapshot>, ApiError> {
     let node = {
         let store = state.store.lock().await;
@@ -117,13 +150,25 @@ pub(super) async fn admin_get_node_resources(
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
     if node.node_id == state.cluster.node_id {
-        return Ok(Json(state.resource_monitoring.current().await));
+        let snapshot = state.resource_monitoring.current().await;
+        return Ok(Json(if query.extended() {
+            snapshot
+        } else {
+            snapshot.into_legacy_ingress_view()
+        }));
+    }
+    let mut path = "/api/admin/_internal/nodes/resources/local".to_string();
+    if query.extended() {
+        path.push('?');
+        path.push_str(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_QUERY);
+        path.push('=');
+        path.push_str(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_INGRESS_RUNTIME);
     }
     let response = send_mesh_internal_resource_read(
         &state,
         &state.mesh_client,
         &node,
-        "/api/admin/_internal/nodes/resources/local".to_string(),
+        path,
         CLUSTER_RUNTIME_FANOUT_TIMEOUT,
     )
     .await?;
@@ -148,7 +193,11 @@ pub(super) async fn admin_get_node_resources(
     snapshot
         .validate_wire_shape()
         .map_err(|_| malformed_resource_response_error(&node_id))?;
-    Ok(Json(snapshot))
+    Ok(Json(if query.extended() {
+        snapshot
+    } else {
+        snapshot.into_legacy_ingress_view()
+    }))
 }
 
 pub(super) async fn admin_get_node_resources_recent(
@@ -511,9 +560,26 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::{
-        ResourceCapabilityStatus, ResourceResponseDisposition, classify_resource_capability,
-        classify_resource_response, remote_resource_error,
+        ResourceCapabilityStatus, ResourceResponseDisposition, ResourceSnapshotQuery,
+        classify_resource_capability, classify_resource_response, remote_resource_error,
     };
+
+    #[test]
+    fn snapshot_role_set_is_an_explicit_opt_in() {
+        assert!(!ResourceSnapshotQuery::default().extended());
+        assert!(
+            ResourceSnapshotQuery {
+                role_set: Some("ingress-runtime-v1".to_string())
+            }
+            .extended()
+        );
+        assert!(
+            !ResourceSnapshotQuery {
+                role_set: Some("unknown".to_string())
+            }
+            .extended()
+        );
+    }
 
     #[test]
     fn resource_404_is_unsupported_only_after_capability_probe() {
@@ -600,6 +666,13 @@ pub(super) async fn admin_put_resource_policy(
         .policy
         .validate()
         .map_err(ApiError::invalid_request)?;
+    if request
+        .policy
+        .role_overrides
+        .contains_key(&ResourceRole::XpProxy)
+    {
+        super::join_capability::require_resource_xp_proxy_role_on_voters(&state).await?;
+    }
     let mut policy = request.policy;
     policy.revision = request.expected_revision.saturating_add(1);
     super::raft_write(
@@ -621,8 +694,14 @@ pub(super) async fn admin_put_resource_policy(
 
 pub(super) async fn admin_internal_get_local_node_resources(
     Extension(state): Extension<AppState>,
+    Query(query): Query<ResourceSnapshotQuery>,
 ) -> Result<Json<ResourceSnapshot>, ApiError> {
-    Ok(Json(state.resource_monitoring.current().await))
+    let snapshot = state.resource_monitoring.current().await;
+    Ok(Json(if query.extended() {
+        snapshot
+    } else {
+        snapshot.into_legacy_ingress_view()
+    }))
 }
 
 pub(super) async fn admin_internal_get_local_node_resources_recent(
