@@ -1,5 +1,5 @@
 //! One bounded REALITY/H2 transport pool per explicit outbound configuration.
-use crate::{OutboundConfig, reality_tls};
+use crate::{Hysteria2OutboundConfig, OutboundConfig, reality_tls};
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use bytes::Bytes;
@@ -17,6 +17,37 @@ use tokio::{
     sync::{Mutex, Notify},
 };
 use xp_proxy_core::{reality::RealityClientHelloConfig, vless::encode_tcp_request};
+
+/// Runs one fixed-target TCP listener through a persistent Hysteria2 client.
+pub async fn run_hysteria2(config: Hysteria2OutboundConfig) -> Result<()> {
+    let client = xp_proxy_core::hysteria2::Client::connect(
+        xp_proxy_core::hysteria2::ClientConfig {
+            server: config.remote,
+            server_name: config.server_name,
+            cert_pin_sha256: config.cert_pin_sha256,
+            allow_insecure: config.allow_insecure,
+            self_test: false,
+            obfs_password: config.obfs_password,
+        },
+        &config.auth,
+    )
+    .await
+    .map_err(|error| anyhow!("hysteria2 outbound connect failed: {error}"))?;
+    let client = Arc::new(client);
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let destination = format!("{}:{}", config.destination_host, config.destination_port);
+    loop {
+        let (mut local, _) = listener.accept().await?;
+        let client = client.clone();
+        let destination = destination.clone();
+        tokio::spawn(async move {
+            let Ok(mut remote) = client.open_tcp(&destination).await else {
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+        });
+    }
+}
 
 struct Transport {
     sender: h2::client::SendRequest<Bytes>,

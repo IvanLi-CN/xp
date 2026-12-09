@@ -67,6 +67,7 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "admin.endpoint-mihomo-smux",
         "admin.endpoint-vless-xhttp",
         "admin.endpoint-vless-xmux-settings-v1",
+        "admin.endpoint-hysteria2",
         "admin.endpoint-conditional-update",
         "admin.alerts",
         "admin.resource-monitoring",

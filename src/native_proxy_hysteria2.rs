@@ -4,12 +4,17 @@
 //! module turns one already-owned endpoint into a listener and rejects metadata that
 //! would publish an unserviceable certificate or masquerade target.
 
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
 use xp_proxy_core::{
     Hysteria2BandwidthSnapshot, Hysteria2CongestionSnapshot, Hysteria2HopRangeSnapshot,
     Hysteria2MasqueradeSnapshot, ListenerSnapshot,
 };
 
-use crate::protocol::{Hysteria2EndpointMeta, Hysteria2MasqueradeMode};
+use crate::protocol::{Hysteria2EndpointMeta, Hysteria2MasqueradeMode, Hysteria2TlsMode};
 
 /// Shared certificate directory readable by the `xp-proxy` service user.
 pub(crate) const TLS_ROOT: &str = "/var/lib/xp-proxy/tls/hysteria2";
@@ -24,6 +29,12 @@ pub(crate) fn build_listener(
                 endpoint.endpoint_id
             )
         })?;
+    if meta.tls_mode == Hysteria2TlsMode::SelfSigned {
+        anyhow::bail!(
+            "hysteria2 endpoint {} uses unsupported self-signed certificates",
+            endpoint.endpoint_id
+        );
+    }
     let directory = format!("{TLS_ROOT}/{}", endpoint.endpoint_id);
     let bandwidth = meta
         .bandwidth
@@ -74,6 +85,74 @@ pub(crate) fn build_listener(
         udp_enabled: true,
         quic: Default::default(),
     })
+}
+
+/// Copies the node's managed canary certificate into the endpoint directory.
+///
+/// A missing canary certificate is an endpoint-local failure: the caller logs it and
+/// keeps the rest of the native snapshot, so VLESS/SS2022 service is not gated by a
+/// degraded Hysteria2 endpoint.
+pub(crate) fn provision_managed_certificate(
+    endpoint: &crate::domain::Endpoint,
+) -> anyhow::Result<()> {
+    let meta: Hysteria2EndpointMeta =
+        serde_json::from_value(endpoint.meta.clone()).map_err(|error| {
+            anyhow::anyhow!(
+                "hysteria2 endpoint {} has invalid metadata: {error}",
+                endpoint.endpoint_id
+            )
+        })?;
+    if meta.tls_mode != Hysteria2TlsMode::Managed {
+        anyhow::bail!("hysteria2 endpoint {} is not managed", endpoint.endpoint_id);
+    }
+    let data_dir = std::env::var_os("XP_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/xp/data"));
+    let source = data_dir.join("vless-https-canary");
+    let cert = fs::read(source.join("cert.pem")).map_err(|error| {
+        anyhow::anyhow!(
+            "read managed canary certificate {}: {error}",
+            source.join("cert.pem").display()
+        )
+    })?;
+    let key = fs::read(source.join("key.pem")).map_err(|error| {
+        anyhow::anyhow!(
+            "read managed canary key {}: {error}",
+            source.join("key.pem").display()
+        )
+    })?;
+    let directory = Path::new(TLS_ROOT).join(&endpoint.endpoint_id);
+    fs::create_dir_all(&directory)?;
+    set_directory_permissions(&directory)?;
+    let cert_path = directory.join("cert.pem");
+    let key_path = directory.join("key.pem");
+    crate::vless_https_canary::write_atomic(&cert_path, &cert)?;
+    crate::vless_https_canary::write_atomic(&key_path, &key)?;
+    set_file_permissions(&cert_path)?;
+    set_file_permissions(&key_path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_directory_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o2770))
+}
+
+#[cfg(not(unix))]
+fn set_directory_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_file_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o640))
+}
+
+#[cfg(not(unix))]
+fn set_file_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]

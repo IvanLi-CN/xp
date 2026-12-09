@@ -301,6 +301,60 @@ fn runtime_status_view(paths: &Paths) -> Result<RuntimeStatusView, ExitError> {
     )
 }
 
+/// Blocks a switch to Xray while the last published native snapshot still serves
+/// Hysteria2 endpoints. Xray has no Hysteria2 implementation, so switching first
+/// would silently turn those endpoints into dead links.
+pub(crate) fn ensure_hysteria2_allows_runtime(
+    paths: &Paths,
+    target: RuntimeTarget,
+) -> Result<(), ExitError> {
+    if target != RuntimeTarget::Xray {
+        return Ok(());
+    }
+    let path = paths.map_abs(std::path::Path::new(
+        "/var/lib/xp-proxy/last-successful-snapshot.json",
+    ));
+    if !path.exists() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&path).map_err(|error| {
+        ExitError::new(
+            2,
+            format!(
+                "hysteria2_endpoint_state_unreadable: {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        ExitError::new(
+            2,
+            format!(
+                "hysteria2_endpoint_state_unreadable: {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    let endpoint_ids: Vec<&str> = snapshot["listeners"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|listener| listener["protocol"] == "hysteria2")
+        .filter_map(|listener| listener["endpoint_id"].as_str())
+        .filter(|endpoint_id| !endpoint_id.is_empty())
+        .collect();
+    if endpoint_ids.is_empty() {
+        return Ok(());
+    }
+    Err(ExitError::new(
+        2,
+        format!(
+            "hysteria2_endpoints_present: delete Hysteria2 endpoints before switching to xray: {}",
+            endpoint_ids.join(",")
+        ),
+    ))
+}
+
 pub async fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result<(), ExitError> {
     let target = target_from_arg(args.to);
     let state = read_state_file(&paths)?;
@@ -343,6 +397,8 @@ pub async fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result
     // fail readiness against a snapshot it could never activate. Runtime state stays untouched.
     if target == RuntimeTarget::XpProxy {
         preflight_xp_proxy_protocol(&paths)?;
+    } else {
+        ensure_hysteria2_allows_runtime(&paths, target)?;
     }
     save_state(
         &paths,
@@ -445,6 +501,25 @@ mod tests {
         let view = runtime_status_view(&paths).unwrap();
         assert_eq!(view.runtime, RuntimeTarget::Xray);
         assert_eq!(view.state, "active");
+    }
+
+    #[test]
+    fn hysteria2_endpoints_block_an_xray_switch() {
+        let dir = tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let snapshot = paths.map_abs(std::path::Path::new(
+            "/var/lib/xp-proxy/last-successful-snapshot.json",
+        ));
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snapshot,
+            r#"{"listeners":[{"protocol":"hysteria2","endpoint_id":"ep-1"}]}"#,
+        )
+        .unwrap();
+        let error = ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::Xray).unwrap_err();
+        assert!(error.message.starts_with("hysteria2_endpoints_present"));
+        assert!(error.message.contains("ep-1"));
+        assert!(ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::XpProxy).is_ok());
     }
 
     #[test]

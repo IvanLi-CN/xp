@@ -393,6 +393,19 @@ pub async fn publish_reconciled_snapshot(
     if !runtime_state_allows_proxy() {
         return;
     }
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| endpoint.node_id == local_node_id)
+        .filter(|endpoint| endpoint.kind == crate::domain::EndpointKind::Hysteria2)
+    {
+        if let Err(error) = hysteria2_snapshot::provision_managed_certificate(endpoint) {
+            tracing::warn!(
+                %error,
+                endpoint_id = %endpoint.endpoint_id,
+                "hysteria2 managed certificate provisioning failed; the endpoint stays unserved"
+            );
+        }
+    }
     // One helper for both publish and read: a divergent default would silently make
     // XP write snapshots and sample counters on a path the packaged service never binds.
     let socket = crate::ingress_runtime::control_socket_path();
@@ -452,7 +465,7 @@ pub(crate) fn is_native_endpoint(endpoint: &crate::domain::Endpoint, selected: b
         // SS2022 has no per-endpoint owner override: the node's runtime decides.
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => selected,
         // Hysteria2 has no Xray implementation; only the native data plane can serve it.
-        EndpointKind::Hysteria2 => true,
+        EndpointKind::Hysteria2 => selected,
     }
 }
 

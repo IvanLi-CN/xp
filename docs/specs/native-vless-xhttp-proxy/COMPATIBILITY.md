@@ -26,22 +26,20 @@ native control protocol 为 v3。`ListenerSnapshot` 是带协议标签的联合�
 互操作证据由 [native SS2022 主题](../native-ss2022-proxy/SPEC.md) 定义，并与本矩阵使用同一
 锁定基线和候选 SHA；本文件不预先声明尚未运行的 SS2022 互操作结果。
 
-## Hysteria2（计划，未交付）
+## Hysteria2（部分交付）
 
-Hysteria2 主题计划把 control protocol 升到 v4，并增加 `hysteria2` listener 分支。v3 与 v4
+Hysteria2 主题把 control protocol 升到 v4，并增加 `hysteria2` listener 分支。v3 与 v4
 互不接受对方快照或状态响应；回滚到 v4 之前必须先删除所有 Hysteria2 端点。
 协议与验收合同见 [native Hysteria2 主题](../native-hysteria2-proxy/SPEC.md)。
 
-固定基线：官方 `app/v2.14.0`、sing-box `v1.14.8`、Mihomo `v1.19.29`（沿用本文件既有基线）、
-`shoes 0.3.8`、`rsteria2 0.1.1`。六向矩阵：官方 client→native listener、native outbound→官方 server、
-sing-box client→native listener、Mihomo 订阅→native listener、shoes client→native listener、
-rsteria2 client→native listener。覆盖按方向与对端能力收敛：TCP 全向；UDP 只要求 server 入站方向，
-因为 native outbound 只转发 TCP；Salamander 在官方、sing-box、Mihomo、shoes client 与 rsteria2
-方向；Brutal 只在配置带宽且对端支持时；端口跳跃只在配置范围且对端支持时。`shoes` server 不覆盖 Brutal 与
-Salamander，`rsteria2` 只覆盖 client。
+已运行的固定基线：官方 `app/v2.14.0`。双向证据：
 
-本文件不预先声明尚未运行的 Hysteria2 结果；在六向证据与 v3↔v4 成对升级/回滚证据产生前，
-Hysteria2 不得进入 release compatibility 结论。
+- 官方 client → native listener：TCP forwarding、UDP forwarding、Salamander 开启。
+- native client → 官方 server：TCP relay、UDP datagram、Salamander 开启。
+
+尚未运行：sing-box `v1.14.8`、Mihomo `v1.19.29`、`shoes 0.3.8`、`rsteria2 0.1.1`；
+Brutal、端口跳跃、masquerade proxy 与 self-signed 证书未交付，因此不纳入结论；BBR 已启用但未做吞吐门禁。v3↔v4 成对升级/回滚证据
+尚未产生；在补齐前，Hysteria2 不得进入 release compatibility 结论。
 
 ## 互操作矩阵
 

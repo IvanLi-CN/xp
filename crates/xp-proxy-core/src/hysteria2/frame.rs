@@ -7,6 +7,8 @@
 //!
 //! `status` is `0` for success and `1` for failure.
 
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
 use super::{
     FRAME_TYPE_TCP_REQUEST, Hysteria2Error, MAX_ADDRESS_LENGTH, MAX_MESSAGE_LENGTH,
     MAX_PADDING_LENGTH, varint,
@@ -174,6 +176,107 @@ impl TcpResponse {
             padding_end,
         ))
     }
+}
+
+/// Reads one TCP relay request from an async stream.
+pub async fn read_tcp_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<TcpRequest, Hysteria2Error> {
+    let frame_type = read_varint(reader).await?;
+    if frame_type != FRAME_TYPE_TCP_REQUEST {
+        return Err(Hysteria2Error::InvalidFrameType);
+    }
+    let address_len =
+        usize::try_from(read_varint(reader).await?).map_err(|_| Hysteria2Error::AddressTooLong)?;
+    if address_len == 0 {
+        return Err(Hysteria2Error::AddressEmpty);
+    }
+    if address_len > MAX_ADDRESS_LENGTH {
+        return Err(Hysteria2Error::AddressTooLong);
+    }
+    let mut address = vec![0u8; address_len];
+    reader
+        .read_exact(&mut address)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    let address = String::from_utf8(address).map_err(|_| Hysteria2Error::InvalidAddress)?;
+    let padding_len =
+        usize::try_from(read_varint(reader).await?).map_err(|_| Hysteria2Error::PaddingTooLong)?;
+    if padding_len > MAX_PADDING_LENGTH {
+        return Err(Hysteria2Error::PaddingTooLong);
+    }
+    let mut padding = vec![0u8; padding_len];
+    reader
+        .read_exact(&mut padding)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    Ok(TcpRequest { address, padding })
+}
+
+/// Reads one TCP relay response from an async stream.
+pub async fn read_tcp_response<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<TcpResponse, Hysteria2Error> {
+    let mut status = [0u8; 1];
+    reader
+        .read_exact(&mut status)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    let status = TcpStatus::from_byte(status[0])?;
+    let message_len =
+        usize::try_from(read_varint(reader).await?).map_err(|_| Hysteria2Error::MessageTooLong)?;
+    if message_len > MAX_MESSAGE_LENGTH {
+        return Err(Hysteria2Error::MessageTooLong);
+    }
+    let mut message = vec![0u8; message_len];
+    reader
+        .read_exact(&mut message)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    let message = String::from_utf8(message).map_err(|_| Hysteria2Error::InvalidMessage)?;
+    let padding_len =
+        usize::try_from(read_varint(reader).await?).map_err(|_| Hysteria2Error::PaddingTooLong)?;
+    if padding_len > MAX_PADDING_LENGTH {
+        return Err(Hysteria2Error::PaddingTooLong);
+    }
+    let mut padding = vec![0u8; padding_len];
+    reader
+        .read_exact(&mut padding)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    Ok(TcpResponse {
+        status,
+        message,
+        padding,
+    })
+}
+
+/// Writes one TCP relay response to an async stream.
+pub async fn write_tcp_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &TcpResponse,
+) -> Result<(), Hysteria2Error> {
+    writer
+        .write_all(&response.encode()?)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)
+}
+
+async fn read_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64, Hysteria2Error> {
+    let mut first = [0u8; 1];
+    reader
+        .read_exact(&mut first)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    let width = 1usize << (first[0] >> 6);
+    let mut bytes = [0u8; 8];
+    bytes[0] = first[0];
+    reader
+        .read_exact(&mut bytes[1..width])
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    let (value, _) = varint::decode(&bytes[..width])?;
+    Ok(value)
 }
 
 fn validate_address(address: &str) -> Result<(), Hysteria2Error> {

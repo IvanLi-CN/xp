@@ -26,6 +26,10 @@ use xp_proxy_core::{
 };
 
 mod dial;
+mod hysteria2_h3;
+mod hysteria2_listener;
+#[cfg(test)]
+mod hysteria2_tests;
 #[cfg(test)]
 mod ipv6_tests;
 mod listen;
@@ -57,6 +61,22 @@ struct Args {
     /// Runs the explicit Rust outbound client instead of the control-plane listener.
     #[arg(long)]
     outbound_config: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Hysteria2OutboundConfig {
+    listen: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+    server_name: String,
+    auth: String,
+    #[serde(default)]
+    cert_pin_sha256: Option<String>,
+    #[serde(default)]
+    obfs_password: Option<String>,
+    #[serde(default)]
+    allow_insecure: bool,
+    destination_host: String,
+    destination_port: u16,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -156,7 +176,12 @@ impl ListenerRuntime {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(path) = args.outbound_config {
-        let config: OutboundConfig = serde_json::from_slice(&std::fs::read(path)?)?;
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        if value.get("protocol").and_then(|value| value.as_str()) == Some("hysteria2") {
+            let config: Hysteria2OutboundConfig = serde_json::from_value(value)?;
+            return outbound::run_hysteria2(config).await;
+        }
+        let config: OutboundConfig = serde_json::from_value(value)?;
         return run_outbound(config).await;
     }
     if let Some(path) = args.validate_snapshot {
@@ -580,6 +605,9 @@ enum ListenerKind {
         server: Arc<ss2022_listener::SsServer>,
         udp: tokio::net::UdpSocket,
     },
+    Hysteria2 {
+        server: Arc<hysteria2_listener::Hysteria2Server>,
+    },
 }
 
 async fn start_snapshot_listeners(
@@ -600,10 +628,6 @@ async fn start_snapshot_listeners(
     let mut staged = Vec::with_capacity(snapshot.listeners.len());
     for listener in &snapshot.listeners {
         let bind = listener.bind().parse::<std::net::SocketAddr>()?;
-        if matches!(listener, ListenerSnapshot::Hysteria2 { .. }) {
-            anyhow::bail!("hysteria2 listener is not implemented yet");
-        }
-        let tcp = listen::bind(bind)?;
         let kind = match listener {
             ListenerSnapshot::VlessXhttp { .. } => ListenerKind::Vless {
                 listener: Box::new(listener.clone()),
@@ -632,12 +656,30 @@ async fn start_snapshot_listeners(
                 }
             }
             ListenerSnapshot::Hysteria2 { .. } => {
-                anyhow::bail!("hysteria2 listener is not implemented yet")
+                let udp = listen::bind_udp(bind)
+                    .with_context(|| format!("Hysteria2 UDP bind failed: {bind}"))?;
+                let server = hysteria2_listener::Hysteria2Server::build(
+                    listener,
+                    &snapshot.users,
+                    &snapshot.memberships,
+                    traffic.clone(),
+                    udp,
+                )
+                .map_err(anyhow::Error::msg)?;
+                ListenerKind::Hysteria2 {
+                    server: Arc::new(server),
+                }
             }
+        };
+        let tcp = match &kind {
+            ListenerKind::Hysteria2 { .. } => None,
+            _ => Some(listen::bind(bind)?),
         };
         staged.push((bind, tcp, kind));
     }
     let mut self_tests = Vec::new();
+    let mut hysteria2_self_tests = Vec::new();
+    let mut hysteria2_skipped = Vec::new();
     for (bind, tcp, kind) in staged {
         if !runtime.register(bind) {
             anyhow::bail!("listener already registered: {bind}");
@@ -653,6 +695,7 @@ async fn start_snapshot_listeners(
         let traffic = traffic.clone();
         match kind {
             ListenerKind::Vless { listener, users } => {
+                let tcp = tcp.expect("VLESS listener has a TCP socket");
                 let manager = manager.clone();
                 tokio::spawn(async move {
                     loop {
@@ -691,12 +734,29 @@ async fn start_snapshot_listeners(
                 });
             }
             ListenerKind::Ss2022 { server, udp } => {
+                let tcp = tcp.expect("SS2022 listener has a TCP socket");
                 let loopback = ss2022_listener::loopback_address(tcp.local_addr()?);
                 self_tests.push((server.clone(), loopback));
                 let manager = manager.clone();
                 tokio::spawn(async move {
                     ss2022_listener::serve(tcp, udp, server, traffic, stop, manager).await;
                     let _ = runtime.stop_token(bind);
+                });
+            }
+            ListenerKind::Hysteria2 { server } => {
+                if server.has_members() {
+                    hysteria2_self_tests.push(server.clone());
+                } else {
+                    eprintln!(
+                        "hysteria2_self_test endpoint={} skipped=no_members",
+                        server.endpoint_id()
+                    );
+                    hysteria2_skipped.extend(ss2022_listener::self_test_skip(server.endpoint_id()));
+                }
+                let manager = manager.clone();
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    server.serve(stop, runtime, bind, manager).await;
                 });
             }
         }
@@ -735,6 +795,13 @@ async fn start_snapshot_listeners(
             anyhow::bail!("SS2022 activation self-test failed: {error}");
         }
     }
+    for server in hysteria2_self_tests {
+        if let Err(error) = server.self_test().await {
+            let _ = runtime.stop_all().await;
+            anyhow::bail!("Hysteria2 activation self-test failed: {error}");
+        }
+    }
+    self_test_skipped.extend(hysteria2_skipped);
     runtime.self_test_skipped.reset(self_test_skipped);
     Ok(())
 }

@@ -6,6 +6,7 @@
 //! directions and the L1 tests share one implementation.
 
 mod auth;
+mod client;
 mod frame;
 mod obfs;
 pub mod snapshot;
@@ -13,10 +14,15 @@ mod udp;
 mod varint;
 
 pub use auth::{CcRx, UserPass, parse_userpass};
-pub use frame::{TcpRequest, TcpResponse, TcpStatus};
-pub use obfs::Salamander;
+pub use client::{Client, ClientConfig, ClientError, Hysteria2TcpStream};
+pub use frame::{
+    TcpRequest, TcpResponse, TcpStatus, read_tcp_request, read_tcp_response, write_tcp_response,
+};
+pub use obfs::{ObfsUdpSocket, Salamander};
 pub use udp::{ReassembledUdp, Reassembler, UdpPacket};
-pub use varint::{MAX as MAX_VARINT, encoded_len};
+pub use varint::{
+    MAX as MAX_VARINT, decode as decode_varint, encode as encode_varint, encoded_len,
+};
 
 use thiserror::Error;
 
@@ -70,6 +76,8 @@ pub enum Hysteria2Error {
     MessageTooLong,
     #[error("invalid TCP response status")]
     InvalidStatus,
+    #[error("response message is not UTF-8")]
+    InvalidMessage,
     #[error("invalid UDP fragment identity")]
     InvalidFragment,
     #[error("UDP payload exceeds the size bound")]

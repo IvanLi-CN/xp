@@ -1636,6 +1636,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "h3"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10872b55cfb02a821b69dc7cf8dc6a71d6af25eb9a79662bec4a9d016056b3be"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http 1.4.2",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "h3-quinn"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b2e732c8d91a74731663ac8479ab505042fbf547b9a207213ab7fbcbfc4f8b4"
+dependencies = [
+ "bytes",
+ "futures",
+ "h3",
+ "quinn",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3224,6 +3252,7 @@ checksum = "0c1a41e437b6bbd489372cd4971de128e85c855f56c57f283d20ff016cf7c0a8"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -3563,7 +3592,7 @@ dependencies = [
  "once_cell",
  "percent-encoding",
  "pin-project-lite",
- "rustls-pemfile",
+ "rustls-pemfile 1.0.4",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -3816,6 +3845,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c74cae0a4cf6ccbbf5f359f08efdf8ee7e1dc532573bf0db71968cb56b1448c"
 dependencies = [
  "base64 0.21.7",
+]
+
+[[package]]
+name = "rustls-pemfile"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -5008,7 +5046,7 @@ dependencies = [
  "once_cell",
  "rand 0.8.6",
  "rustls 0.21.12",
- "rustls-pemfile",
+ "rustls-pemfile 1.0.4",
  "rustls-webpki 0.101.7",
  "smallvec",
  "thiserror 1.0.69",
@@ -5017,7 +5055,7 @@ dependencies = [
  "tokio-rustls 0.24.1",
  "tracing",
  "url",
- "webpki-roots",
+ "webpki-roots 0.25.4",
 ]
 
 [[package]]
@@ -5061,7 +5099,7 @@ dependencies = [
  "tokio-rustls 0.24.1",
  "tracing",
  "trust-dns-proto 0.23.2",
- "webpki-roots",
+ "webpki-roots 0.25.4",
 ]
 
 [[package]]
@@ -5381,6 +5419,15 @@ name = "webpki-roots"
 version = "0.25.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f20c57d8d7db6d3b86154206ae5d8fba62dd39573114de97c2cb0578251f8e1"
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
+]
 
 [[package]]
 name = "wezterm-bidi"
@@ -5937,6 +5984,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "toml",
  "tonic",
@@ -5950,6 +5998,7 @@ dependencies = [
  "trust-dns-resolver 0.23.2",
  "ulid",
  "uuid",
+ "webpki-roots 1.0.12",
  "wiremock",
  "x25519-dalek",
  "x509-parser",
@@ -5969,6 +6018,8 @@ dependencies = [
  "bytes",
  "clap",
  "h2 0.4.15",
+ "h3",
+ "h3-quinn",
  "hex",
  "hmac",
  "http 1.4.2",
@@ -5976,9 +6027,11 @@ dependencies = [
  "hyper 1.10.1",
  "hyper-util",
  "libc",
+ "quinn",
  "rand 0.8.6",
  "rcgen",
  "rustls 0.23.41",
+ "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
  "sha2",
@@ -6002,10 +6055,15 @@ dependencies = [
  "blake2",
  "blake3",
  "bytes",
+ "h3",
+ "h3-quinn",
  "hex",
  "hkdf",
  "hmac",
+ "http 1.4.2",
+ "quinn",
  "ring",
+ "rustls 0.23.41",
  "serde",
  "serde_json",
  "sha2",
@@ -6014,6 +6072,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "uuid",
+ "webpki-roots 1.0.12",
  "x25519-dalek",
 ]
 

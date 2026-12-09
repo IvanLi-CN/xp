@@ -36,7 +36,7 @@ Rust 生态只有不完整的社区实现。XP 的 native 数据面 `xp-proxy` �
 - **Hysteria2 Certificate Mode**：`managed`（复用 canary 证书）或 `self_signed`（每节点稳定密钥）。
 - **Hysteria2 Outbound**：`xp-proxy` 以客户端身份把本地固定目标转发到远端 Hysteria2 服务端。
 - Interface：`crates/xp-proxy-core/src/hysteria2/`（server 与 client 共享认证、帧、地址、混淆、
-  拥塞控制器）；`crates/xp-proxy/src/hysteria2_listener.rs` 与 `hysteria2_outbound.rs`；
+  拥塞控制器）；`crates/xp-proxy/src/hysteria2_listener.rs`、`hysteria2_h3.rs` 与 `outbound.rs`；
   `CONTROL_PROTOCOL_VERSION = 4` 的 `ListenerSnapshot::Hysteria2`；`xp-proxy --snapshot` 与
   `--validate-snapshot` 作为协议级验证入口。
 

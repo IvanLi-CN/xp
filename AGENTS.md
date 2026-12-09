@@ -45,14 +45,16 @@
   (`2022-blake3-aes-128-gcm`, TCP and UDP) from the native data plane. Containers remain Xray-only
   and must not advertise native capability. Runtime selection stays node-local and never enters
   Raft; subscription rendering and endpoint metadata are semantically identical on both runtimes.
-- Native control protocol v3 is a hard boundary: neither `xp` nor `xp-proxy` accepts the other
+- Native control protocol v4 is a hard boundary: neither `xp` nor `xp-proxy` accepts the other
   version's snapshot or status, so both must be replaced and rolled back as a same-version pair.
   Host-managed `xp-ops upgrade` installs and restarts `xp` first, then replaces the managed
   runtime, so a running old proxy keeps its generation and listeners while the new `xp` rejects
   its status response and per-membership sampling stops until both binaries match. A partially
   replaced pair is therefore an unsampled ingress, not a stopped one. The upgrade transaction is
   not atomic across the two binaries: operators must treat stopping the proxy and replacing or
-  restoring both binaries as one step, including a rollback to v2.
+  restoring both binaries as one step, including a rollback to v3. Before downgrading below v4,
+  every Hysteria2 endpoint must be deleted because older `xp` builds cannot deserialize the new
+  `EndpointKind`.
 - `xp-ops upgrade` verifies the target release's `xp-ops` control protocol before any service
   stop or binary replacement. A mismatch fails with `pair_cutover_required` and points at the
   checksum-verified target driver, which must perform the pair upgrade itself.
@@ -65,8 +67,24 @@
   member runs a loopback self-test at activation; a zero-member bind-only listener skips it and
   reports `Status.self_test_skipped`. Replay protection holds a 60-second window with a bounded
   per-listener cache, and malformed or unauthenticated input receives no response bytes.
-- Endpoint probing still uses a spawned Xray client for SS and VLESS traffic. Replacing it with the
-  native client is a separate follow-up and not a deployment requirement.
+- Host-managed `xp-proxy` nodes also serve Hysteria2 endpoints over QUIC/UDP. This build
+  advertises `admin.endpoint-hysteria2`; the cross-voter creation gate is not implemented yet.
+  Containers and Xray-runtime nodes never serve it, and the native snapshot publishes a Hysteria2
+  listener only when the node's selected runtime is `xp-proxy`.
+  `xp-ops runtime switch --to xray` and `xp-ops deploy --runtime xray` fail with
+  `hysteria2_endpoints_present` while
+  `/var/lib/xp-proxy/last-successful-snapshot.json` still names a Hysteria2 listener; an
+  unreadable existing snapshot fails closed as `hysteria2_endpoint_state_unreadable`.
+  Hysteria2 `userpass` is scoped per `(user_id, endpoint_id)` membership, traffic uses the existing
+  membership counters, and a quota ban omits the membership from the snapshot. Salamander
+  obfuscates every QUIC UDP packet, not only application datagrams. The native client is used for
+  activation self-test, endpoint probing, and the fixed-target TCP `--outbound-config` mode.
+  Brutal, port hopping, masquerade proxy and managed-certificate hot reload are not delivered:
+  a `ports` range fails activation, `proxy` masquerade returns 404, and a managed certificate is
+  read at activation rather than per handshake, and self-signed certificates are not
+  implemented.
+- Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
+  client.
 - Managed runtime memory defaults are part of every deployment path: Xray uses
   `GOMEMLIMIT=48MiB`, `GOGC=100`, and level-0 `bufferSize=0`; cloudflared uses
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and `TUNNEL_MANAGEMENT_DIAGNOSTICS=false`.

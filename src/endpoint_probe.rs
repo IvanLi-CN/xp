@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod child_process;
+mod hysteria2;
 use child_process::configure_probe_child;
 
 pub const PROBE_USER_ID: &str = "user_probe";
@@ -852,9 +853,9 @@ async fn probe_one_endpoint(
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => {
             probe_ss2022(run_id, probe_secret, node, &endpoint).await
         }
-        EndpointKind::Hysteria2 => Err(EndpointProbeError::Store {
-            message: "hysteria2 endpoint probe requires the native client".to_string(),
-        }),
+        EndpointKind::Hysteria2 => {
+            hysteria2::probe_hysteria2(run_id, probe_secret, node, &endpoint).await
+        }
     };
 
     match result {
