@@ -1,4 +1,5 @@
 use super::*;
+use crate::resource_monitoring::resource_monitoring_collector::unsupported_runtime;
 
 fn snapshot(value: f64) -> ResourceSnapshot {
     let mut snapshot = unsupported_snapshot("node-a");
@@ -75,6 +76,92 @@ fn resource_series_wire_shape_requires_requested_identity() {
         invalid.validate_wire_shape("cpu_percent", Some(ResourceRole::Xp)),
         Err("resource_history_quality_invalid")
     );
+}
+
+fn xp_proxy_snapshot() -> ResourceSnapshot {
+    let mut snapshot = snapshot(10.0);
+    for runtime in &mut snapshot.runtimes {
+        if runtime.role == ResourceRole::Xray {
+            runtime.role = ResourceRole::XpProxy;
+        }
+    }
+    snapshot
+}
+
+#[test]
+fn xp_proxy_role_round_trips_through_the_compact_wire() {
+    let mut snapshot = xp_proxy_snapshot();
+    snapshot.runtimes[1].state = "managed".to_string();
+    snapshot.runtimes[1].capability = Capability::Supported;
+    snapshot.runtimes[1].metrics = unsupported_runtime("proc_process_unreadable");
+    assert!(snapshot.validate_wire_shape().is_ok());
+
+    let mut accumulator = RollupAccumulator::new();
+    assert!(accumulator.add(&snapshot, 60).is_none());
+    let rollup = accumulator.add(&snapshot, 120).unwrap();
+    let payload = ResourceHistoryPayload::Rollup {
+        resolution: "1m".to_string(),
+        rollup,
+    };
+    let encoded = serde_json::to_vec(&payload).unwrap();
+    let decoded: ResourceHistoryPayload = serde_json::from_slice(&encoded).unwrap();
+    let ResourceHistoryPayload::Rollup { rollup, .. } = decoded else {
+        panic!("expected rollup payload");
+    };
+    assert!(rollup.values.contains_key("xp_proxy.cpu_percent"));
+    assert!(rollup.values.contains_key("xp_proxy.pss_bytes"));
+}
+
+#[test]
+fn legacy_ingress_view_replaces_xp_proxy_with_disabled_xray() {
+    let mut snapshot = xp_proxy_snapshot();
+    snapshot.capability = Capability::Supported;
+    let legacy = snapshot.into_legacy_ingress_view();
+    assert!(legacy.validate_wire_shape().is_ok());
+    let xray = legacy
+        .runtimes
+        .iter()
+        .find(|runtime| runtime.role == ResourceRole::Xray)
+        .expect("legacy xray role");
+    assert_eq!(xray.state, "not_managed");
+    assert_eq!(xray.capability, Capability::Unsupported);
+    assert_eq!(
+        xray.metrics.cpu_percent.reason_code.as_deref(),
+        Some("runtime_not_managed")
+    );
+    assert_eq!(legacy.capability, Capability::Partial);
+}
+
+#[test]
+fn snapshot_rejects_ambiguous_or_container_xp_proxy_roles() {
+    let mut ambiguous = xp_proxy_snapshot();
+    ambiguous
+        .runtimes
+        .push(unsupported_snapshot("node-a").runtimes[1].clone());
+    assert_eq!(
+        ambiguous.validate_wire_shape(),
+        Err("resource_runtime_role_ambiguous")
+    );
+
+    let mut container = xp_proxy_snapshot();
+    container.resource_domain = ResourceDomain::Cgroup;
+    assert_eq!(
+        container.validate_wire_shape(),
+        Err("resource_runtime_role_invalid_domain")
+    );
+}
+
+#[test]
+fn legacy_history_delivery_strips_only_the_xp_proxy_role() {
+    let mut accumulator = RollupAccumulator::new();
+    assert!(accumulator.add(&xp_proxy_snapshot(), 60).is_none());
+    let mut rollup = accumulator.add(&xp_proxy_snapshot(), 120).unwrap();
+    assert!(rollup.values.contains_key("xp_proxy.cpu_percent"));
+    assert!(rollup.values.contains_key("xp.cpu_percent"));
+    rollup.strip_xp_proxy_role();
+    assert!(!rollup.values.contains_key("xp_proxy.cpu_percent"));
+    assert!(rollup.values.contains_key("xp.cpu_percent"));
+    assert!(rollup.values.contains_key("domain.cpu_busy_percent"));
 }
 
 #[test]
@@ -315,6 +402,13 @@ fn raft_policy_command_is_revisioned_and_validated() {
             ..ResourcePolicyOverride::default()
         },
     );
+    policy.role_overrides.insert(
+        ResourceRole::XpProxy,
+        ResourcePolicyOverride {
+            cpu_warning_percent: Some(55.0),
+            ..ResourcePolicyOverride::default()
+        },
+    );
     policy.revision = 99;
     let command = crate::state::DesiredStateCommand::SetResourcePolicy {
         policy: policy.clone(),
@@ -336,6 +430,12 @@ fn raft_policy_command_is_revisioned_and_validated() {
             .for_role("node-a", Some(ResourceRole::Xp))
             .cpu_warning_percent,
         60.0
+    );
+    assert_eq!(
+        committed
+            .for_role("node-a", Some(ResourceRole::XpProxy))
+            .cpu_warning_percent,
+        55.0
     );
 
     let stale = crate::state::DesiredStateCommand::SetResourcePolicy {

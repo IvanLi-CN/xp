@@ -11,6 +11,7 @@ import { fixtureCatalog } from "../fixture-policy/catalog";
 import {
 	measurement,
 	supportedResourceSnapshot,
+	xpProxyResourceSnapshot,
 } from "../fixture-policy/resourceMonitoring";
 import {
 	ResourceSnapshotPanel,
@@ -176,6 +177,29 @@ export const Supported: Story = {
 		runtimeHistoryByMetric,
 		selectedRuntimeRole: null,
 		onRuntimeDetailsChange: () => undefined,
+	},
+};
+
+export const XpProxyRuntimeDetail: Story = {
+	tags: ["xp-proxy-resource"],
+	args: {
+		snapshot: xpProxyResourceSnapshot,
+		historyByMetric,
+		runtimeHistoryByMetric,
+		selectedRuntimeRole: "xp_proxy",
+		onRuntimeDetailsChange: () => undefined,
+	},
+	play: async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(
+			await canvas.findByRole("button", {
+				name: "Open xp-proxy resource details",
+			}),
+		).toBeInTheDocument();
+		await expect(
+			await canvas.findByText("xp-proxy resource history"),
+		).toBeInTheDocument();
+		await expect(canvas.queryByText("xray")).not.toBeInTheDocument();
 	},
 };
 

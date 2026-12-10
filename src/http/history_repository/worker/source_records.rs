@@ -1,6 +1,79 @@
 use super::source::MAX_SOURCE_PAYLOAD_BYTES;
 use super::*;
 
+/// Resource history is a signed stream consumed by repositories that may still
+/// predate the xp-proxy role. Only emit that role after every Raft member and every
+/// ready history repository has reported support, so a rolling upgrade never sends
+/// an undecodable metric key.
+pub(super) async fn resource_xp_proxy_role_supported(state: &AppState) -> bool {
+    let metrics = super::super::super::raft_metrics(state);
+    let membership = metrics.membership_config.membership();
+    let store = state.store.lock().await;
+    let nodes_by_raft_id = store
+        .list_nodes()
+        .into_iter()
+        .filter_map(|node| {
+            crate::raft::types::raft_node_id_from_ulid(&node.node_id)
+                .ok()
+                .map(|raft_node_id| (raft_node_id, node.node_id))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let raft_node_ids = membership
+        .nodes()
+        .map(|(raft_node_id, _)| *raft_node_id)
+        .collect::<Vec<_>>();
+    if raft_node_ids
+        .iter()
+        .any(|raft_node_id| !nodes_by_raft_id.contains_key(raft_node_id))
+    {
+        return false;
+    }
+    let mut required_node_ids = raft_node_ids
+        .iter()
+        .filter_map(|raft_node_id| nodes_by_raft_id.get(raft_node_id).cloned())
+        .collect::<Vec<_>>();
+    if let Some(repository_membership) = store.state().repository_membership.as_ref() {
+        required_node_ids.extend(
+            repository_membership
+                .ready_members()
+                .map(|member| member.node_id().as_str().to_owned()),
+        );
+    }
+    required_node_ids.sort();
+    required_node_ids.dedup();
+    let reports = required_node_ids
+        .iter()
+        .filter_map(|node_id| {
+            store
+                .get_node_capability_report(node_id)
+                .map(|report| (node_id.clone(), report))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    all_xp_proxy_role_supported(&state.cluster.node_id, &required_node_ids, &reports)
+}
+
+fn all_xp_proxy_role_supported(
+    local_node_id: &str,
+    node_ids: &[String],
+    reports: &std::collections::BTreeMap<String, crate::capability_evidence::NodeCapabilityReport>,
+) -> bool {
+    node_ids.iter().all(|node_id| {
+        node_id == local_node_id || report_supports_xp_proxy_role(reports.get(node_id))
+    })
+}
+
+/// A capability set is a build property, not a liveness signal. The self-report
+/// worker only rewrites a report when the node's version or capabilities change,
+/// so an old `reported_at` must not close the gate for a member that still runs
+/// a supporting build.
+fn report_supports_xp_proxy_role(
+    report: Option<&crate::capability_evidence::NodeCapabilityReport>,
+) -> bool {
+    report.is_some_and(|report| {
+        report.supports(crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY)
+    })
+}
+
 const MAX_SOURCE_SUMMARY_ITEMS: usize = 64;
 pub(super) const MAX_PATH_HEALTH_SOURCE_PEERS: usize = 16;
 pub(super) const MAX_PATH_HEALTH_SOURCE_BUCKETS_PER_PEER: usize = 1;
@@ -344,17 +417,29 @@ pub(super) async fn source_records(
         .iter()
         .map(|rollup| rollup.bucket_start_unix_seconds)
         .collect::<Vec<_>>();
-    for rollup in pending_resource_rollups {
+    // Re-evaluate after every await and immediately before serialization so a capability or
+    // membership change cannot be overtaken by the rest of the source build.
+    let resource_xp_proxy_role = if pending_resource_rollups.is_empty() {
+        false
+    } else {
+        resource_xp_proxy_role_supported(state).await
+    };
+    for mut rollup in pending_resource_rollups {
+        if !resource_xp_proxy_role {
+            rollup.strip_xp_proxy_role();
+        }
+        let bucket = rollup.bucket_start_unix_seconds;
+        let subject_node_id = rollup.node_id.clone();
         let payload = crate::resource_monitoring::ResourceHistoryPayload::Rollup {
             resolution: "1m".to_string(),
-            rollup: rollup.clone(),
+            rollup,
         };
         records.push(source_record_with_key_for_subject(
             crate::resource_monitoring::RESOURCE_HISTORY_SCHEMA,
-            &rollup.node_id,
+            &subject_node_id,
             &state.cluster.node_id,
-            u64::try_from(rollup.bucket_start_unix_seconds).unwrap_or_default(),
-            format!("resource:{}", rollup.bucket_start_unix_seconds).into_bytes(),
+            u64::try_from(bucket).unwrap_or_default(),
+            format!("resource:{bucket}").into_bytes(),
             serde_json::to_value(payload)?,
             false,
         )?);
@@ -470,11 +555,51 @@ pub(super) fn source_records_with_deletion_generations(
 
 #[cfg(test)]
 mod tests {
-    use super::source_collector_repository_ids;
+    use super::{
+        all_xp_proxy_role_supported, report_supports_xp_proxy_role, source_collector_repository_ids,
+    };
     use crate::{
         control_plane_mesh::MeshPeerTarget, mesh_telemetry::MeshPeerReason,
         state::history_repository::replica::rendezvous_collectors,
     };
+
+    #[test]
+    fn stale_capability_report_still_proves_build_support() {
+        let report = crate::capability_evidence::NodeCapabilityReport::new(
+            "3.52.0",
+            vec![crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY.to_string()],
+            "2020-01-01T00:00:00Z".to_string(),
+        );
+        assert!(report_supports_xp_proxy_role(Some(&report)));
+        assert!(!report_supports_xp_proxy_role(None));
+
+        let mut without_capability = report;
+        without_capability.capabilities.clear();
+        assert!(!report_supports_xp_proxy_role(Some(&without_capability)));
+    }
+
+    #[test]
+    fn ready_repository_scope_requires_each_report() {
+        let mut reports = std::collections::BTreeMap::new();
+        reports.insert(
+            "repo-a".to_string(),
+            crate::capability_evidence::NodeCapabilityReport::new(
+                "3.52.0",
+                vec![crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY.to_string()],
+                "2020-01-01T00:00:00Z".to_string(),
+            ),
+        );
+        assert!(all_xp_proxy_role_supported(
+            "local",
+            &["local".to_string(), "repo-a".to_string()],
+            &reports,
+        ));
+        assert!(!all_xp_proxy_role_supported(
+            "local",
+            &["local".to_string(), "repo-b".to_string()],
+            &reports,
+        ));
+    }
 
     #[test]
     fn metadata_gap_uses_only_available_ready_peers_for_source_assignment() {

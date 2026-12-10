@@ -283,6 +283,7 @@ fn should_record_anti_entropy_completion(
 ) -> bool {
     !missing_ready_metadata && (synchronized || peer_count == 1)
 }
+
 async fn publish_local_history_segment(
     state: &AppState,
     ready_repository_ids: &[String],

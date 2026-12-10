@@ -30,12 +30,22 @@ pub(super) struct LinuxResourceReader {
     data_dir: PathBuf,
     domain: ResourceDomain,
     runtime_targets: ManagedRuntimeTargets,
+    ingress_runtime: Option<crate::ingress_runtime::IngressRuntime>,
 }
 
 impl LinuxResourceReader {
     pub(super) fn with_runtime_targets(
         data_dir: PathBuf,
         runtime_targets: ManagedRuntimeTargets,
+    ) -> Self {
+        let ingress_runtime = crate::ingress_runtime::selected().ok();
+        Self::with_runtime_targets_and_ingress(data_dir, runtime_targets, ingress_runtime)
+    }
+
+    pub(super) fn with_runtime_targets_and_ingress(
+        data_dir: PathBuf,
+        runtime_targets: ManagedRuntimeTargets,
+        ingress_runtime: Option<crate::ingress_runtime::IngressRuntime>,
     ) -> Self {
         let domain = if Path::new("/run/.containerenv").exists()
             || Path::new("/.dockerenv").exists()
@@ -45,10 +55,17 @@ impl LinuxResourceReader {
         } else {
             ResourceDomain::Host
         };
+        // Official containers are Xray-only; a host runtime selection never changes that.
+        let ingress_runtime = if domain == ResourceDomain::Cgroup {
+            Some(crate::ingress_runtime::IngressRuntime::Xray)
+        } else {
+            ingress_runtime
+        };
         Self {
             data_dir,
             domain,
             runtime_targets,
+            ingress_runtime,
         }
     }
 
@@ -106,7 +123,8 @@ impl LinuxResourceReader {
             capability = capability.worst(Capability::Partial);
         }
 
-        let runtimes = ResourceRole::ALL
+        let runtimes = self
+            .role_set()
             .into_iter()
             .map(|role| {
                 let target = self.runtime_target(role);
@@ -167,10 +185,24 @@ impl LinuxResourceReader {
             return container_runtime_target(&self.data_dir, role);
         }
         let (unit, service) = match role {
-            ResourceRole::Xray => (
-                self.runtime_targets.xray_systemd_unit.as_str(),
-                self.runtime_targets.xray_openrc_service.as_str(),
-            ),
+            ResourceRole::Xray => {
+                if self.ingress_role() != ResourceRole::Xray {
+                    return RuntimeTarget::NotManaged;
+                }
+                (
+                    self.runtime_targets.xray_systemd_unit.as_str(),
+                    self.runtime_targets.xray_openrc_service.as_str(),
+                )
+            }
+            ResourceRole::XpProxy => {
+                if self.ingress_role() != ResourceRole::XpProxy {
+                    return RuntimeTarget::NotManaged;
+                }
+                (
+                    self.runtime_targets.xp_proxy_systemd_unit.as_str(),
+                    self.runtime_targets.xp_proxy_openrc_service.as_str(),
+                )
+            }
             ResourceRole::Cloudflared => (
                 self.runtime_targets.cloudflared_systemd_unit.as_str(),
                 self.runtime_targets.cloudflared_openrc_service.as_str(),
@@ -181,6 +213,25 @@ impl LinuxResourceReader {
             fixed_systemd_runtime_target(unit),
             fixed_openrc_runtime_target(service),
         )
+    }
+
+    fn ingress_role(&self) -> ResourceRole {
+        if self.domain == ResourceDomain::Host
+            && self.ingress_runtime == Some(crate::ingress_runtime::IngressRuntime::XpProxy)
+        {
+            ResourceRole::XpProxy
+        } else {
+            ResourceRole::Xray
+        }
+    }
+
+    fn role_set(&self) -> [ResourceRole; 4] {
+        [
+            ResourceRole::Xp,
+            self.ingress_role(),
+            ResourceRole::Cloudflared,
+            ResourceRole::Canary,
+        ]
     }
 }
 
@@ -258,7 +309,7 @@ pub(crate) fn unsupported_snapshot(node_id: &str) -> ResourceSnapshot {
             swap_free_bytes: Measurement::unsupported("not_sampled"),
             filesystems: Vec::new(),
         },
-        runtimes: ResourceRole::ALL
+        runtimes: ResourceRole::LEGACY
             .into_iter()
             .map(|role| RuntimeSnapshot {
                 role,
@@ -425,6 +476,7 @@ fn container_runtime_target(data_dir: &Path, role: ResourceRole) -> RuntimeTarge
     };
     let identity = match role {
         ResourceRole::Xray => Some(identities.xray),
+        ResourceRole::XpProxy => return RuntimeTarget::NotManaged,
         ResourceRole::Cloudflared => identities.cloudflared,
         _ => return RuntimeTarget::NotManaged,
     };
@@ -775,6 +827,47 @@ mod tests {
         assert!(!valid_systemd_unit("xray.service/../../other"));
         assert!(valid_openrc_service("cloudflared"));
         assert!(!valid_openrc_service("cloudflared;ps"));
+    }
+
+    #[test]
+    fn ingress_runtime_selects_the_matching_role() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut reader = LinuxResourceReader {
+            data_dir: directory.path().to_path_buf(),
+            domain: ResourceDomain::Host,
+            runtime_targets: ManagedRuntimeTargets::default(),
+            ingress_runtime: Some(crate::ingress_runtime::IngressRuntime::XpProxy),
+        };
+        assert_eq!(
+            reader.role_set(),
+            [
+                ResourceRole::Xp,
+                ResourceRole::XpProxy,
+                ResourceRole::Cloudflared,
+                ResourceRole::Canary,
+            ]
+        );
+
+        reader.ingress_runtime = Some(crate::ingress_runtime::IngressRuntime::Xray);
+        assert_eq!(reader.role_set()[1], ResourceRole::Xray);
+
+        reader.domain = ResourceDomain::Cgroup;
+        reader.ingress_runtime = Some(crate::ingress_runtime::IngressRuntime::XpProxy);
+        assert_eq!(reader.role_set()[1], ResourceRole::Xray);
+    }
+
+    #[test]
+    fn xp_proxy_target_is_not_managed_for_containers() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(CONTAINER_RUNTIME_IDENTITIES_FILE),
+            r#"{"xray":{"pid":1,"start_time_ticks":0}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            container_runtime_target(directory.path(), ResourceRole::XpProxy),
+            RuntimeTarget::NotManaged
+        ));
     }
 
     #[test]
