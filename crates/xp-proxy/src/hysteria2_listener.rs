@@ -644,8 +644,7 @@ async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2S
     if server.udp_enabled {
         tokio::spawn(handle_udp(connection.clone(), auth_rx.clone()));
     }
-    let dispatch =
-        H3DispatchConnection::new(h3_quinn::Connection::new(connection.clone()), hijacked_tx);
+    let dispatch = H3DispatchConnection::new(h3_quinn::Connection::new(connection.clone()));
     let mut h3 = match h3::server::Connection::new(dispatch).await {
         Ok(h3) => h3,
         Err(error) => {
@@ -669,6 +668,12 @@ async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2S
                 {
                     eprintln!("hysteria2 h3 response failed: {error:#}");
                 }
+                if auth_rx.borrow().is_some() {
+                    // Let the H3 driver flush the auth response before the
+                    // raw dispatcher takes over the connection.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    break;
+                }
             }
             Ok(None) => break,
             Err(error) => {
@@ -677,6 +682,15 @@ async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2S
             }
         }
     }
+    // Clients may drop their H3 driver right after auth. From here the raw
+    // dispatcher owns `0x401` streams so those relays outlive HTTP/3. Keep the
+    // H3 driver alive without polling it: dropping it would close QUIC.
+    let hold = connection.clone();
+    tokio::spawn(async move {
+        hold.closed().await;
+        drop(h3);
+    });
+    crate::hysteria2_h3::raw_accept_loop(connection, hijacked_tx).await;
 }
 
 async fn relay_hijacked(

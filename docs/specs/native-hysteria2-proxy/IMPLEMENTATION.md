@@ -56,8 +56,9 @@
 - **self-signed 私钥**：私钥保存在端点元数据中，能读取 Raft 状态或管理 API 的主体可见。
 - **Generation swap**：当前沿用 stop-all/start-all；每次快照变更会重建 QUIC endpoint 并断开现有
   连接，尚未实现 ADR 中的长连接热更新。
-- **互操作矩阵**：只运行了官方 `app/v2.14.0` 双向；sing-box、Mihomo、shoes、rsteria2 尚未
-  产生证据。
+- **互操作矩阵**：官方 `app/v2.14.0` 双向、sing-box `v1.14.8`、Mihomo `v1.19.29`、
+  `shoes 0.3.8` 与 `rsteria2 0.1.1` 已产生证据；外部二进制通过 `HYSTERIA_BIN`、
+  `SING_BOX_BIN`、`MIHOMO_BIN`、`SHOES_BIN` 启用，`rsteria2` 以 dev-dependency 运行。
 - **升级/回滚**：尚未产生 v3↔v4 成对升级与回滚证据；回滚前必须先删除 Hysteria2 端点。
 - **容器**：容器继续 Xray-only，不服务 Hysteria2。
 - **Mesh**：Hysteria2 不作为控制面 Mesh 传输。

@@ -37,9 +37,10 @@ Hysteria2 主题把 control protocol 升到 v4，并增加 `hysteria2` listener 
 - 官方 client → native listener：TCP forwarding、UDP forwarding、Salamander 开启。
 - native client → 官方 server：TCP relay、UDP datagram、Salamander 开启。
 
-尚未运行：sing-box `v1.14.8`、Mihomo `v1.19.29`、`shoes 0.3.8`、`rsteria2 0.1.1`；
-Brutal、端口跳跃、masquerade proxy 与 self-signed 证书未交付，因此不纳入结论；BBR 已启用但未做吞吐门禁。v3↔v4 成对升级/回滚证据
-尚未产生；在补齐前，Hysteria2 不得进入 release compatibility 结论。
+已运行：sing-box `v1.14.8`、Mihomo `v1.19.29`、`shoes 0.3.8`、`rsteria2 0.1.1`。
+Brutal、端口跳跃、masquerade proxy 与 self-signed 证书已实现，但尚未纳入跨实现吞吐/速率门禁；
+BBR 已启用但未做吞吐门禁。v3↔v4 成对升级/回滚证据尚未产生；在补齐前，Hysteria2 不得进入
+release compatibility 结论。
 
 ## 互操作矩阵
 

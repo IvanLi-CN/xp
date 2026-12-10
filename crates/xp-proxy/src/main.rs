@@ -28,6 +28,9 @@ use xp_proxy_core::{
 mod brutal;
 mod dial;
 mod hysteria2_h3;
+#[cfg(test)]
+#[path = "hysteria2_interop_tests.rs"]
+mod hysteria2_interop_tests;
 mod hysteria2_listener;
 #[cfg(test)]
 mod hysteria2_tests;

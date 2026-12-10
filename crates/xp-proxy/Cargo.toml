@@ -50,5 +50,6 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 xp-proxy-core = { path = "../xp-proxy-core" }
 
 [dev-dependencies]
+rsteria2 = "0.1.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 x509-parser = "0.18"

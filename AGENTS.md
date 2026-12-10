@@ -84,9 +84,9 @@
   pacer ignores controller pacing rates. Masquerade `proxy` is available with a 2 MiB response
   cap. `managed` certificates are re-read per handshake; `self_signed` certificates are generated
   at endpoint creation and their private key is stored in endpoint metadata. Snapshot swaps still
-  stop and rebind Hysteria2 endpoints, so existing QUIC connections are dropped. The remaining
-  release gates are the sing-box/Mihomo/shoes/rsteria2 interop matrix and v3↔v4 pair upgrade and
-  rollback evidence.
+  stop and rebind Hysteria2 endpoints, so existing QUIC connections are dropped. The
+  sing-box/Mihomo/shoes/rsteria2 interop matrix is covered; the remaining release gate is
+  v3↔v4 pair upgrade and rollback evidence.
 - Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
   client.
 - Managed runtime memory defaults are part of every deployment path: Xray uses
