@@ -25,15 +25,23 @@ pub(super) async fn resource_xp_proxy_role_supported(state: &AppState) -> bool {
             if Some(raft_node_id) == local_raft_id {
                 return true;
             }
-            nodes_by_raft_id
+            let report = nodes_by_raft_id
                 .get(&raft_node_id)
-                .and_then(|node_id| store.get_node_capability_report(node_id))
-                .is_some_and(|report| {
-                    report.is_fresh_at(chrono::Utc::now())
-                        && report
-                            .supports(crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY)
-                })
+                .and_then(|node_id| store.get_node_capability_report(node_id));
+            report_supports_xp_proxy_role(report.as_ref())
         })
+}
+
+/// A capability set is a build property, not a liveness signal. The self-report
+/// worker only rewrites a report when the node's version or capabilities change,
+/// so an old `reported_at` must not close the gate for a member that still runs
+/// a supporting build.
+fn report_supports_xp_proxy_role(
+    report: Option<&crate::capability_evidence::NodeCapabilityReport>,
+) -> bool {
+    report.is_some_and(|report| {
+        report.supports(crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY)
+    })
 }
 
 const MAX_SOURCE_SUMMARY_ITEMS: usize = 64;
@@ -511,11 +519,26 @@ pub(super) fn source_records_with_deletion_generations(
 
 #[cfg(test)]
 mod tests {
-    use super::source_collector_repository_ids;
+    use super::{report_supports_xp_proxy_role, source_collector_repository_ids};
     use crate::{
         control_plane_mesh::MeshPeerTarget, mesh_telemetry::MeshPeerReason,
         state::history_repository::replica::rendezvous_collectors,
     };
+
+    #[test]
+    fn stale_capability_report_still_proves_build_support() {
+        let report = crate::capability_evidence::NodeCapabilityReport::new(
+            "3.52.0",
+            vec![crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY.to_string()],
+            "2020-01-01T00:00:00Z".to_string(),
+        );
+        assert!(report_supports_xp_proxy_role(Some(&report)));
+        assert!(!report_supports_xp_proxy_role(None));
+
+        let mut without_capability = report;
+        without_capability.capabilities.clear();
+        assert!(!report_supports_xp_proxy_role(Some(&without_capability)));
+    }
 
     #[test]
     fn metadata_gap_uses_only_available_ready_peers_for_source_assignment() {

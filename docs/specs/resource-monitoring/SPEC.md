@@ -139,8 +139,9 @@ root 常驻服务来解决可观测性问题。
   文件系统容量/可用量/inode，以及在该 Domain 可归属时的读写速率。
 - 每个运行角色包含 CPU 利用率、RSS、PSS、读写速率、FD 数和线程数。单项无法读取时仅该字段降级，不得让其他可读字段丢失。
 - 值为零只表示一次成功测量得到的零。不可测量的字段必须省略 `value`，并返回 capability 与稳定 reason code。
-- `xp` 是当前 XP 控制面进程；ingress role 是节点当前选中的代理运行时，`xray` 与 `xp_proxy` 分别对应
-  `xray.service`/`xray` 与 `xp-proxy.service`/`xp-proxy`，未选中的一侧不得作为独立角色上报；cloudflared 是由 XP
+- `xp` 是当前 XP 控制面进程；ingress role 是节点当前选中的代理运行时，`xray` 默认对应可配置的
+  `xray.service`/`xray`，`xp_proxy` 对应 `xp-proxy.service`/`xp-proxy`；未选中的一侧不得作为独立采样角色
+  上报，legacy compatibility view 仅可合成 `xray not_managed` 占位；cloudflared 是由 XP
   托管的 Tunnel 运行时。host-managed systemd 只读取已配置 unit 的固定 cgroup，OpenRC 只读取该服务的 `/run` 或
   `/var/run` 固定 supervisor PID 文件及其直接子进程；官方单镜像容器只读取由入口原子写入、含 PID 与启动时间的私有
   身份文件，容器始终只上报 `xray`。身份不匹配或 PID 已复用时必须拒绝采样。上述读取路径不得启动命令、读取进程命令行
@@ -229,8 +230,9 @@ root 常驻服务来解决可观测性问题。
 - `role_set=ingress-runtime-v1` 是 current snapshot 的显式 opt-in；未携带它的请求只返回 legacy 四角色形状（xp-proxy
   节点以 `xray not_managed` 表示），因此旧 Web 与旧 XP 不解析 `xp_proxy`。新 Web 只在携带该参数时接收 `xp_proxy`。
 - 跨版本集群中，`xp_proxy` history metric key 只在所有 Raft member 都通过
-  `admin.resource-monitoring.xp-proxy-role-v1` 能力报告后写入 signed Resource History Stream；在此之前
-  本地 current/recent 仍显示 `xp_proxy`，但投递到旧 Repository 的 rollup 必须剥离该 role 的 key，
+  `admin.resource-monitoring.xp-proxy-role-v1` 能力报告后写入 signed Resource History Stream；在此之前，
+  携带 `role_set=ingress-runtime-v1` 的 current 与任意 recent 请求仍显示 `xp_proxy`，但投递到旧
+  Repository 的 rollup 必须剥离该 role 的 key，
   避免旧解码器拒绝整条记录。
 - 含 `xp_proxy` role override 的 Resource Policy 只能在所有 voter 都暴露该能力时写入 Raft；否则返回
   `coordinated_upgrade_required`。升级完成后再写入，避免旧 voter 无法反序列化 Raft command。

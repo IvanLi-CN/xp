@@ -66,7 +66,8 @@
   - 返回 `{ items, partial, unreachable_nodes }`。
   - `items` 是每个可达节点的 `ResourceSnapshot` 摘要，不包含近期 raw series。
   - query：可选 `role_set=ingress-runtime-v1`。未携带时返回 legacy 四角色形状；携带时 xp-proxy 节点返回
-    `xp_proxy` ingress role。旧 Web 不携带该参数。
+    `xp_proxy` ingress role。资源监控不支持的节点仍返回 legacy 角色集合，因为没有可采样的 ingress role。
+    旧 Web 不携带该参数。
 - `GET /api/admin/nodes/:node_id/resources`
   - 返回一个完整 current `ResourceSnapshot`。
   - query：同上，`role_set=ingress-runtime-v1` 是显式 opt-in。

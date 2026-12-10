@@ -109,22 +109,26 @@ describe("buildResourceHistoryChartOption", () => {
 
 describe("ResourceTabContent diagnostics", () => {
 	it("shows the active xp-proxy ingress role instead of a stale xray card", () => {
+		const onRuntimeDetailsChange = vi.fn();
 		render(
 			<ResourceSnapshotPanel
 				historyByMetric={{}}
-				onRuntimeDetailsChange={() => undefined}
+				onRuntimeDetailsChange={onRuntimeDetailsChange}
 				runtimeHistoryByMetric={{}}
 				selectedRuntimeRole="xp_proxy"
 				snapshot={resourceMonitoringFixtures.xpProxyResourceSnapshot}
 			/>,
 		);
+		expect(onRuntimeDetailsChange).not.toHaveBeenCalled();
 		expect(
 			screen.getByRole("button", {
 				name: "Open xp-proxy resource details",
 			}),
 		).toBeInTheDocument();
 		expect(screen.getByText("xp-proxy resource history")).toBeInTheDocument();
-		expect(screen.queryByText("xray")).not.toBeInTheDocument();
+		expect(
+			screen.queryByRole("button", { name: "Open xray resource details" }),
+		).not.toBeInTheDocument();
 	});
 
 	it("clears a selected role that the refreshed snapshot no longer exposes", async () => {

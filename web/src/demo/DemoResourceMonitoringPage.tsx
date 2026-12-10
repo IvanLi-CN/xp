@@ -21,7 +21,6 @@ type Scenario = {
 	title: string;
 	description: string;
 	snapshot: ResourceSnapshot;
-	historyRole: ResourceRole | null;
 };
 
 const unsupportedRuntimeMetrics = {
@@ -74,7 +73,6 @@ const scenarios: Scenario[] = [
 			"The node runs xp-proxy. The ingress card is xp-proxy, the stopped xray " +
 			"slot is gone, and the runtime history query uses role=xp_proxy.",
 		snapshot: xpProxyResourceSnapshot,
-		historyRole: "xp_proxy",
 	},
 	{
 		id: "xray",
@@ -83,7 +81,6 @@ const scenarios: Scenario[] = [
 			"An xray node keeps the original four-role shape: xp, xray, " +
 			"cloudflared, canary. No xp_proxy card is advertised.",
 		snapshot: supportedResourceSnapshot,
-		historyRole: "xray",
 	},
 	{
 		id: "legacy",
@@ -93,7 +90,6 @@ const scenarios: Scenario[] = [
 			"shape. An xp-proxy node is represented by xray not_managed so old " +
 			"Web builds remain decodable.",
 		snapshot: legacyIngressView(xpProxyResourceSnapshot),
-		historyRole: null,
 	},
 	{
 		id: "container",
@@ -102,7 +98,6 @@ const scenarios: Scenario[] = [
 			"Official single-image containers stay Xray-only. The domain is " +
 			"cgroup and the snapshot never advertises xp_proxy.",
 		snapshot: containerSnapshot,
-		historyRole: "xray",
 	},
 ];
 
@@ -152,8 +147,12 @@ export function DemoResourceMonitoringPage() {
 		useState<ResourceRole | null>(null);
 	const scenario =
 		scenarios.find((candidate) => candidate.id === scenarioId) ?? scenarios[0];
+	const selectedRuntime = scenario.snapshot.runtimes.find(
+		(runtime) => runtime.role === selectedRuntimeRole,
+	);
 	const selectedRuntimeHistory =
-		scenario.historyRole && selectedRuntimeRole === scenario.historyRole
+		selectedRuntime?.state === "managed" &&
+		selectedRuntime.capability !== "unsupported"
 			? runtimeHistory
 			: {};
 
@@ -173,11 +172,8 @@ export function DemoResourceMonitoringPage() {
 				</p>
 			</header>
 
-			<div
-				aria-label="Resource scenario"
-				className="flex flex-wrap gap-2"
-				role="tablist"
-			>
+			<fieldset className="flex flex-wrap gap-2">
+				<legend className="sr-only">Resource scenario</legend>
 				{scenarios.map((candidate) => (
 					<Button
 						aria-pressed={candidate.id === scenario.id}
@@ -191,7 +187,7 @@ export function DemoResourceMonitoringPage() {
 						{candidate.title}
 					</Button>
 				))}
-			</div>
+			</fieldset>
 
 			<div className={noteClassName}>
 				<span className="font-semibold text-foreground">
