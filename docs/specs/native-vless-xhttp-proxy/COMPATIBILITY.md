@@ -28,9 +28,9 @@ native control protocol 为 v3。`ListenerSnapshot` 是带协议标签的联合�
 
 ## Hysteria2（部分交付）
 
-Hysteria2 主题把 control protocol 升到 v4，并增加 `hysteria2` listener 分支。v3 与 v4
-互不接受对方快照或状态响应；回滚到 v4 之前必须先删除所有 Hysteria2 端点。
-协议与验收合同见 [native Hysteria2 主题](../native-hysteria2-proxy/SPEC.md)。
+Control protocol v4 增加 `hysteria2` listener。v3/v4 互不接受对方的控制请求或快照。
+
+成对回退要求目标能读取持久状态和保留的 Raft 日志。详见 [Hysteria2 规范](../native-hysteria2-proxy/SPEC.md)。
 
 已运行的固定基线：官方 `app/v2.14.0`。双向证据：
 
@@ -38,9 +38,11 @@ Hysteria2 主题把 control protocol 升到 v4，并增加 `hysteria2` listener 
 - native client → 官方 server：TCP relay、UDP datagram、Salamander 开启。
 
 已运行：sing-box `v1.14.8`、Mihomo `v1.19.29`、`shoes 0.3.8`、`rsteria2 0.1.1`。
-Brutal、端口跳跃、masquerade proxy 与 self-signed 证书已实现，但尚未纳入跨实现吞吐/速率门禁；
-BBR 已启用但未做吞吐门禁。v3↔v4 成对升级/回滚证据尚未产生；在补齐前，Hysteria2 不得进入
-release compatibility 结论。
+Brutal、端口跳跃与 masquerade proxy 尚未纳入跨实现门禁，BBR 未做吞吐门禁。
+
+[systemd 成对切换证据](../native-hysteria2-proxy/IMPLEMENTATION.md)不覆盖 OpenRC 或自动恢复。
+
+删除 Hysteria2 端点不自动清理 Raft WAL；准备流程通过兼容快照和日志清理完成回退前置条件。
 
 ## 互操作矩阵
 

@@ -20,6 +20,7 @@ static GENERATION_LOCK: Mutex<()> = Mutex::new(());
 
 #[path = "native_proxy_hysteria2.rs"]
 mod hysteria2_snapshot;
+pub(crate) use hysteria2_snapshot::TLS_ROOT as HYSTERIA2_TLS_ROOT;
 #[path = "native_proxy_ss2022.rs"]
 mod ss2022_snapshot;
 

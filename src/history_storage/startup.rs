@@ -241,6 +241,31 @@ pub(super) fn is_external_repository_startup_failure(error: &HistoryStorageError
     error.0.starts_with(EXTERNAL_REPOSITORY_STARTUP_FAILURE)
 }
 
+/// Read DesiredState for a compatibility check without opening the writable backend.
+pub(crate) fn read_desired_state_for_downgrade(data_dir: &Path) -> Result<Option<Vec<u8>>> {
+    let path = data_dir.join(SQLITE_FILE);
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(sqlite_error)?;
+            connection
+                .busy_timeout(Duration::from_secs(2))
+                .map_err(sqlite_error)?;
+            if !json_fallback_path(data_dir)
+                .try_exists()
+                .map_err(io_error)?
+                || repository_history_is_external(&connection)?
+            {
+                return read_sqlite(&connection, STATE_KEY);
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(error)),
+    }
+    read_json(source_path(data_dir, STATE_KEY))
+}
+
 pub(super) fn repository_history_is_external(connection: &Connection) -> Result<bool> {
     let Some(payload) = read_sqlite(connection, REPOSITORY_REPLICA_KEY)? else {
         return Ok(false);

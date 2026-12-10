@@ -5,7 +5,8 @@
 //! would publish an unserviceable certificate or masquerade target.
 
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -17,7 +18,7 @@ use xp_proxy_core::{
 use crate::protocol::{Hysteria2EndpointMeta, Hysteria2MasqueradeMode, Hysteria2TlsMode};
 
 /// Shared certificate directory readable by the `xp-proxy` service user.
-pub(crate) const TLS_ROOT: &str = "/var/lib/xp-proxy/tls/hysteria2";
+pub(crate) const TLS_ROOT: &str = "/var/lib/xp-hysteria2-tls";
 
 pub(crate) fn build_listener(
     endpoint: &crate::domain::Endpoint,
@@ -81,12 +82,25 @@ pub(crate) fn build_listener(
     })
 }
 
-/// Copies the node's managed canary certificate into the endpoint directory.
+/// Publishes the selected certificate into the endpoint directory.
 ///
-/// A missing canary certificate is an endpoint-local failure: the caller logs it and
+/// Missing certificate material is an endpoint-local failure: the caller logs it and
 /// keeps the rest of the native snapshot, so VLESS/SS2022 service is not gated by a
 /// degraded Hysteria2 endpoint.
 pub(crate) fn provision_certificate(endpoint: &crate::domain::Endpoint) -> anyhow::Result<()> {
+    let data_dir = std::env::var_os("XP_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/xp/data"));
+    provision_certificate_at(endpoint, &data_dir, Path::new(TLS_ROOT))
+}
+
+fn provision_certificate_at(
+    endpoint: &crate::domain::Endpoint,
+    data_dir: &Path,
+    tls_root: &Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
     let meta: Hysteria2EndpointMeta =
         serde_json::from_value(endpoint.meta.clone()).map_err(|error| {
             anyhow::anyhow!(
@@ -94,41 +108,47 @@ pub(crate) fn provision_certificate(endpoint: &crate::domain::Endpoint) -> anyho
                 endpoint.endpoint_id
             )
         })?;
-    if meta.tls_mode != Hysteria2TlsMode::Managed {
-        anyhow::bail!("hysteria2 endpoint {} is not managed", endpoint.endpoint_id);
+    let (cert, key) = match meta.tls_mode {
+        Hysteria2TlsMode::Managed => {
+            let source = data_dir.join("vless-https-canary");
+            (
+                fs::read(source.join("cert.pem")).context("read managed canary certificate")?,
+                fs::read(source.join("key.pem")).context("read managed canary key")?,
+            )
+        }
+        Hysteria2TlsMode::SelfSigned => {
+            meta.cert_pin_sha256
+                .context("missing self-signed certificate pin")?;
+            (
+                meta.cert_pem
+                    .context("missing self-signed certificate")?
+                    .into_bytes(),
+                meta.key_pem
+                    .context("missing self-signed private key")?
+                    .into_bytes(),
+            )
+        }
+    };
+    let directory = tls_root.join(&endpoint.endpoint_id);
+    match fs::create_dir(&directory) {
+        Ok(()) => set_directory_permissions(&directory)?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::ensure!(
+                fs::symlink_metadata(&directory)?.is_dir(),
+                "invalid TLS directory"
+            );
+        }
+        Err(error) => return Err(error.into()),
     }
-    let data_dir = std::env::var_os("XP_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/lib/xp/data"));
-    let source = data_dir.join("vless-https-canary");
-    let cert = fs::read(source.join("cert.pem")).map_err(|error| {
-        anyhow::anyhow!(
-            "read managed canary certificate {}: {error}",
-            source.join("cert.pem").display()
-        )
-    })?;
-    let key = fs::read(source.join("key.pem")).map_err(|error| {
-        anyhow::anyhow!(
-            "read managed canary key {}: {error}",
-            source.join("key.pem").display()
-        )
-    })?;
-    let directory = Path::new(TLS_ROOT).join(&endpoint.endpoint_id);
-    fs::create_dir_all(&directory)?;
-    set_directory_permissions(&directory)?;
-    let cert_path = directory.join("cert.pem");
-    let key_path = directory.join("key.pem");
-    crate::vless_https_canary::write_atomic(&cert_path, &cert)?;
-    crate::vless_https_canary::write_atomic(&key_path, &key)?;
-    set_file_permissions(&cert_path)?;
-    set_file_permissions(&key_path)?;
+    write_private_pem(&directory.join("key.pem"), &key)?;
+    write_private_pem(&directory.join("cert.pem"), &cert)?;
     Ok(())
 }
 
 #[cfg(unix)]
 fn set_directory_permissions(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o2770))
+    fs::set_permissions(path, fs::Permissions::from_mode(0o2750))
 }
 
 #[cfg(not(unix))]
@@ -136,15 +156,30 @@ fn set_directory_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_file_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o640))
-}
+fn write_private_pem(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-#[cfg(not(unix))]
-fn set_file_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+    if fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o777 == 0o640)
+        && fs::read(path).is_ok_and(|current| current == bytes)
+    {
+        return Ok(());
+    }
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o640))?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -160,6 +195,44 @@ mod tests {
             port: 8443,
             meta,
         }
+    }
+
+    #[test]
+    fn self_signed_material_is_published_without_a_canary_and_keeps_its_pin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let material = crate::protocol::generate_hysteria2_self_signed().unwrap();
+        let endpoint = endpoint(serde_json::json!({
+            "tls_mode": "self_signed",
+            "cert_pem": material.cert_pem,
+            "key_pem": material.key_pem,
+            "cert_pin_sha256": material.pin_sha256,
+        }));
+        provision_certificate_at(&endpoint, tmp.path(), tmp.path()).unwrap();
+        let directory = tmp.path().join(&endpoint.endpoint_id);
+        let key = fs::read(directory.join("key.pem")).unwrap();
+        let cert = fs::read(directory.join("cert.pem")).unwrap();
+        assert_eq!(cert, material.cert_pem.as_bytes());
+        assert_eq!(key, material.key_pem.as_bytes());
+        assert_eq!(
+            fs::metadata(directory.join("key.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        let ListenerSnapshot::Hysteria2 {
+            cert_pin_sha256, ..
+        } = build_listener(&endpoint).unwrap()
+        else {
+            panic!("expected Hysteria2 listener");
+        };
+        assert_eq!(
+            cert_pin_sha256.as_deref(),
+            Some(material.pin_sha256.as_str())
+        );
     }
 
     #[test]

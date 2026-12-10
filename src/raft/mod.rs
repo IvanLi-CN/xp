@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod http_rpc;
+pub(crate) mod hysteria2_downgrade;
 pub mod network;
 pub mod network_http;
 pub mod node;

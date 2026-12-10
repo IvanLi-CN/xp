@@ -220,6 +220,7 @@ pub enum XpCommand {
     MembershipOperation(MembershipOperationCommand),
     HistoryRepositoryRecover(XpHistoryRepositoryRecoverArgs),
     HistoryRepositoryQuota(XpHistoryRepositoryQuotaArgs),
+    PrepareHysteria2Downgrade(super::hysteria2_downgrade::PrepareArgs),
     /// Abandon a quarantined source stream and resume it at a new epoch.
     HistoryStreamReset(XpHistoryStreamResetArgs),
     /// Preview or acknowledge an original outbox page after verified collector storage.
@@ -957,6 +958,7 @@ pub async fn run() -> i32 {
             XpCommand::HistoryRepositoryQuota(args) => {
                 history_quota::cmd_xp_history_repository_quota(paths, args).await
             }
+            XpCommand::PrepareHysteria2Downgrade(args) => args.run(paths).await,
             XpCommand::HistoryStreamReset(args) => {
                 super::history_stream::cmd_xp_history_stream_reset(paths, args).await
             }
@@ -985,8 +987,7 @@ pub async fn run() -> i32 {
             RuntimeCommand::Status(args) => runtime::cmd_runtime_status(paths, args),
         },
         Some(Command::Status(args)) => status::cmd_status(paths, args).await,
-        Some(Command::Tui(_args)) => tui::cmd_tui(paths).await,
-        None => tui::cmd_tui(paths).await,
+        Some(Command::Tui(_)) | None => tui::cmd_tui(paths).await,
     };
 
     match res {

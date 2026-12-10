@@ -52,9 +52,12 @@
   its status response and per-membership sampling stops until both binaries match. A partially
   replaced pair is therefore an unsampled ingress, not a stopped one. The upgrade transaction is
   not atomic across the two binaries: operators must treat stopping the proxy and replacing or
-  restoring both binaries as one step, including a rollback to v3. Before downgrading below v4,
-  every Hysteria2 endpoint must be deleted because older `xp` builds cannot deserialize the new
-  `EndpointKind`.
+  restoring both binaries as one step. A downgrade also requires Raft state readable by the
+  target, including retained log entries. Before downgrading below v4, freeze Hysteria2 writes,
+  remove Hysteria2 endpoints and auto-assign kinds, and run the local signed
+  `xp-ops xp prepare-hysteria2-downgrade --apply --yes` on each v4 node. It uses Raft snapshot
+  and purge, not a WAL rewrite. An incompatible state, snapshot or WAL blocks the old driver
+  handoff with `hysteria2_downgrade_not_ready` before services change.
 - `xp-ops upgrade` verifies the target release's `xp-ops` control protocol before any service
   stop or binary replacement. A mismatch fails with `pair_cutover_required` and points at the
   checksum-verified target driver, which must perform the pair upgrade itself.
@@ -83,10 +86,9 @@
   not use nftables or CAP_NET_ADMIN. Brutal is a fixed-rate window approximation because quinn's
   pacer ignores controller pacing rates. Masquerade `proxy` is available with a 2 MiB response
   cap. `managed` certificates are re-read per handshake; `self_signed` certificates are generated
-  at endpoint creation and their private key is stored in endpoint metadata. Snapshot swaps still
-  stop and rebind Hysteria2 endpoints, so existing QUIC connections are dropped. The
-  sing-box/Mihomo/shoes/rsteria2 interop matrix is covered; the remaining release gate is
-  v3↔v4 pair upgrade and rollback evidence.
+  at endpoint creation and their private key is stored in endpoint metadata. XP provisions
+  that pair without a canary using the packaged `xp-proxy` group and mode `0640` files. Snapshot
+  swaps still stop and rebind Hysteria2 endpoints, dropping existing QUIC connections.
 - Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
   client.
 - Managed runtime memory defaults are part of every deployment path: Xray uses

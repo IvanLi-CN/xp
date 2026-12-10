@@ -16,6 +16,7 @@ mod history_prefix;
 mod history_quota;
 pub(crate) mod history_recovery;
 mod history_stream;
+mod hysteria2_downgrade;
 pub(crate) mod ingress_guard;
 mod init;
 mod install;

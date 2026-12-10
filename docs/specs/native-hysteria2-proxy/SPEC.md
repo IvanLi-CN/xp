@@ -181,8 +181,8 @@ Rust 生态只有不完整的社区实现。XP 的 native 数据面 `xp-proxy` �
 
 - `managed` 模式 MUST 复用 **VLESS HTTPS Canary** 为节点 `access_host` 签发的证书。`xp` 负责
   ACME 续期，并在每次续期成功后把 `cert.pem`/`key.pem` 原子复制到
-  `/var/lib/xp-proxy/tls/hysteria2/<endpoint_id>/`；目录 `2770 xp-proxy:xp-proxy`，文件
-  `0640 xp:xp-proxy`。`xp` 通过 `SupplementaryGroups=xp-proxy` 写入，`xp-proxy` 以 owner 读取。
+  `/var/lib/xp-hysteria2-tls/<endpoint_id>/`；目录 `2750 xp:xp-proxy`，文件
+  `0640 xp:xp-proxy`。`xp` 作为所有者写入，`xp-proxy` 以组权限读取；proxy 私有状态目录不共享。
 - Inputs：canary 证书与端点。
 - Outputs：`xp-proxy` 可按路径读取；续期后无需新 generation，因为证书在每个握手重新读取。
 
@@ -396,8 +396,10 @@ Rust 生态只有不完整的社区实现。XP 的 native 数据面 `xp-proxy` �
 - `xp` 与 `xp-proxy` MUST 作为同版本对替换与回滚；`xp-ops upgrade` 继续用目标 `xp-ops` 校验
   control protocol，v3↔v4 不匹配时以 `pair_cutover_required` 失败。
 - Inputs：升级/回滚。
-- Outputs：混合版本对不激活新快照；回滚到 v4 之前的版本前 MUST 先删除所有 Hysteria2 端点，
-  因为旧 `xp` 无法反序列化未知 `EndpointKind`。
+- 回退到 v4 之前时，当前状态、持久 Raft 快照和 WAL MUST 不再编码 Hysteria2 端点或自动分配类型。
+  检测到残留或无法读取时，已安装的驱动 MUST 在变更服务前失败，不交给旧驱动。
+- 节点本地签名的回退准备操作默认只读；显式确认后，仅通过运行中的 Raft 生成快照并清理其覆盖的日志。集群须先删除所有 Hysteria2 端点，并冻结相关写入直至切换完成。
+- Outputs：混合版本对不激活新快照。未就绪时返回 `hysteria2_downgrade_not_ready`。
 
 #### REQ-HY2-094
 
@@ -595,7 +597,7 @@ L1 用 `rsteria2`/`shoes` 作为 dev-dependency 客户端/服务端做协议向�
 - **VER-HY2-080** covers REQ-HY2-080..083. Method：真实流量计数、封禁、周期滚动、IP usage。
   Pass：归属正确，封禁即时，IP 状态为 unavailable。
 - **VER-HY2-090** covers REQ-HY2-090..097. Method：能力矩阵、切换拦截、成对升级/回滚、容器、
-  unit capability、PATCH 与 UI 门控。Pass：不满足能力时创建失败；切换被拒；回滚前必须删端点。
+  unit capability、PATCH 与 UI 门控。Pass：不满足能力时创建失败；切换被拒；只对目标可读取的持久状态完成成对回退。
 - **VER-HY2-100** covers REQ-HY2-100..102. Method：出站到官方 server、pin/insecure 负例。
   Pass：TCP 往返成功，证书策略生效。
 - **VER-HY2-110** covers REQ-HY2-110. Method：探测 Hysteria2 端点。Pass：样本 ok，无 Xray 子进程。
@@ -616,7 +618,7 @@ L1 用 `rsteria2`/`shoes` 作为 dev-dependency 客户端/服务端做协议向�
 - **AC-5 混淆与拥塞**：Salamander 默认可用；BBR 默认；Brutal 在配置带宽时达到目标速率。
 - **AC-6 跳跃可用**：范围内端口均可到达同一 listener，停止后规则清理。
 - **AC-7 证书双模**：managed 无 pin 可连，self_signed 仅 pin 可连。
-- **AC-8 版本边界**：v3 与 v4 互不接受；升级/回滚成对完成；回滚前删除端点。
+- **AC-8 版本边界**：v3 与 v4 互不接受；持久状态兼容时完成成对升级与回退。
 - **AC-9 容器边界**：容器节点不能创建 Hysteria2 端点。
 - **AC-10 资源**：单节点多连接下内存与 FD 有界，64 MiB 预算内。
 

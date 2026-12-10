@@ -76,12 +76,20 @@ pub(super) async fn ensure_target_driver(
     release: &GitHubRelease,
     checksums: &HashMap<String, [u8; 32]>,
     platform: Platform,
+    data_dir: &Path,
 ) -> Result<(), ExitError> {
     let Some((staged, version)) =
         prepare_target_driver(paths, release, checksums, platform).await?
     else {
-        return Ok(());
+        // A predecessor can omit the probe. Never infer that it can read Hysteria2.
+        return require_hysteria2_compatible(data_dir).await;
     };
+    if version < 4
+        && let Err(error) = require_hysteria2_compatible(data_dir).await
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
     let refusal = cutover_refusal(version, &staged, &release.tag_name);
     if refusal.is_none() {
         let _ = fs::remove_file(&staged);
@@ -90,6 +98,24 @@ pub(super) async fn ensure_target_driver(
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+async fn require_hysteria2_compatible(data_dir: &Path) -> Result<(), ExitError> {
+    let residue = crate::raft::hysteria2_downgrade::inspect_async(data_dir)
+        .await
+        .map_err(|error| ExitError::new(7, format!("hysteria2_downgrade_not_ready: {error:#}")))?;
+    if residue.is_clear() {
+        return Ok(());
+    }
+    let message = if residue.live {
+        "remove Hysteria2 endpoints and automatic assignments before downgrading"
+    } else {
+        "run xp-ops xp prepare-hysteria2-downgrade --apply --yes on the running v4 node"
+    };
+    Err(ExitError::new(
+        7,
+        format!("hysteria2_downgrade_not_ready: {message}"),
+    ))
 }
 
 fn probe_control_protocol(binary: &Path) -> Result<Option<u16>, ExitError> {

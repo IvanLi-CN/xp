@@ -145,6 +145,7 @@ mod capabilities;
 mod console_runtime_policy;
 mod endpoint_create;
 mod history_repository;
+mod hysteria2_downgrade;
 mod join_capability;
 mod join_protocol;
 mod membership_restore;
@@ -1179,6 +1180,10 @@ pub fn build_router_with_mesh_telemetry(
         .route(
             "/_internal/history-repository/quota",
             post(history_repository::quota::admin_internal_history_repository_quota),
+        )
+        .route(
+            "/_internal/raft/prepare-hysteria2-downgrade",
+            post(hysteria2_downgrade::prepare),
         )
         .route(
             "/_internal/history-repository/recovery-preflight",

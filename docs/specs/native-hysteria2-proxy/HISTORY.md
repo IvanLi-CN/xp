@@ -8,8 +8,8 @@
 - 主题首次落地：`xp-proxy` 原生服务 Hysteria2 入站与固定目标出站，覆盖 QUIC/H3、userpass、
   TCP/UDP、托管/自签证书、Salamander、BBR/Brutal、masquerade 与端口跳跃。control protocol 由
   3 升到 4。
-- control protocol v4 是硬边界：`xp` 与 `xp-proxy` 必须同版本成对替换与回滚。回滚到 v4 之前的
-  版本前必须删除所有 Hysteria2 端点，因为旧 `xp` 无法反序列化未知 `EndpointKind`。
+- Control protocol v4 要求 `xp` 与 `xp-proxy` 成对切换。原 v4 候选仅删除端点无法回退，
+  因为 v3 仍会解码保留的 Raft 条目。回退准备通过正常的 Raft 快照与日志清理解决这一边界。
 - 与 [native-ss2022-proxy](../native-ss2022-proxy/SPEC.md) 的关系：数据面生命周期、generation、
   control socket、升级与回滚合同沿用；本主题扩展协议范围、listener 联合体、证书模式、拥塞控制
   与端口跳跃。

@@ -385,8 +385,14 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
         }
     };
 
-    if let Err(error) =
-        control_cutover::ensure_target_driver(&paths, &release, &checksums, platform).await
+    if let Err(error) = control_cutover::ensure_target_driver(
+        &paths,
+        &release,
+        &checksums,
+        platform,
+        &lock_data_dir,
+    )
+    .await
     {
         return Err(record_early_upgrade_failure(
             &paths,
