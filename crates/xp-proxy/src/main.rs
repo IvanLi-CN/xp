@@ -25,6 +25,7 @@ use xp_proxy_core::{
     vless::decode_request,
 };
 
+mod brutal;
 mod dial;
 mod hysteria2_h3;
 mod hysteria2_listener;

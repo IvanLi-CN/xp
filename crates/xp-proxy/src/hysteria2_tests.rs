@@ -13,7 +13,10 @@ use tokio::{
 };
 use xp_proxy_core::{
     GenerationManager, MembershipRef, UserSnapshot,
-    control::{Hysteria2MasqueradeSnapshot, Hysteria2QuicSnapshot, ListenerSnapshot},
+    control::{
+        Hysteria2HopRangeSnapshot, Hysteria2MasqueradeSnapshot, Hysteria2QuicSnapshot,
+        ListenerSnapshot,
+    },
     hysteria2::{Client, ClientConfig, UdpPacket},
 };
 
@@ -479,6 +482,116 @@ async fn native_client_reaches_official_server() {
     client.close().await;
     let _ = child.kill();
     let _ = child.wait();
+    sink_task.abort();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn hysteria2_listener_serves_a_port_outside_the_primary_bind() {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("self-signed certificate");
+    let directory = std::env::temp_dir().join(format!(
+        "xp-hysteria2-hop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("test directory");
+    let cert_path = directory.join("cert.pem");
+    let key_path = directory.join("key.pem");
+    std::fs::write(&cert_path, certified.cert.pem()).expect("certificate");
+    std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("key");
+    let pin = hex::encode(Sha256::digest(certified.cert.der()));
+
+    let (base, hop) = {
+        let mut chosen = None;
+        for _ in 0..50 {
+            let first = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe bind");
+            let port = first.local_addr().expect("probe addr").port();
+            if let Ok(second) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port + 1)) {
+                drop(second);
+                chosen = Some((port, port + 1));
+                break;
+            }
+            drop(first);
+        }
+        chosen.expect("contiguous UDP ports")
+    };
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, base))
+        .await
+        .expect("primary UDP bind");
+    let listener = ListenerSnapshot::Hysteria2 {
+        bind: format!("127.0.0.1:{base}"),
+        endpoint_id: "endpoint".to_string(),
+        cert_path: cert_path.to_string_lossy().into_owned(),
+        key_path: key_path.to_string_lossy().into_owned(),
+        cert_pin_sha256: Some(pin.clone()),
+        obfs_password: None,
+        bandwidth: None,
+        congestion: Default::default(),
+        masquerade: Hysteria2MasqueradeSnapshot::NotFound,
+        hop_range: Some(Hysteria2HopRangeSnapshot {
+            start: base,
+            end: hop,
+        }),
+        udp_enabled: false,
+        quic: Hysteria2QuicSnapshot::default(),
+    };
+    let users = vec![UserSnapshot {
+        uuid: "user".to_string(),
+        user_id: "alice".to_string(),
+        ss2022_psk_b64: None,
+        hysteria2_password: Some("secret".to_string()),
+    }];
+    let memberships = vec![MembershipRef {
+        user_id: "alice".to_string(),
+        endpoint_id: "endpoint".to_string(),
+    }];
+    let traffic = Arc::new(TrafficContext::fresh());
+    traffic.sync_memberships(&[("alice".to_string(), "endpoint".to_string())]);
+    let server = Arc::new(
+        Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server"),
+    );
+    let runtime = Arc::new(ListenerRuntime::default());
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, base));
+    assert!(runtime.register(bind));
+    let stop = runtime
+        .bound
+        .lock()
+        .expect("runtime lock")
+        .get(&bind)
+        .cloned()
+        .expect("stop token");
+    let manager = GenerationManager::new();
+    let serving = tokio::spawn(server.clone().serve(stop, runtime.clone(), bind, manager));
+
+    let (sink, sink_task) = start_self_test_sink().await.expect("TCP sink");
+    let client = Client::connect(
+        ClientConfig {
+            server: SocketAddr::from((Ipv4Addr::LOCALHOST, hop)),
+            server_name: "localhost".to_string(),
+            cert_pin_sha256: Some(pin),
+            allow_insecure: false,
+            self_test: false,
+            obfs_password: None,
+        },
+        "alice:secret",
+    )
+    .await
+    .expect("client connect on hop port");
+    let mut stream = client
+        .open_tcp(&sink.to_string())
+        .await
+        .expect("TCP relay open");
+    stream.write_all(b"hop").await.expect("TCP write");
+    let mut echoed = [0u8; 3];
+    stream.read_exact(&mut echoed).await.expect("TCP read");
+    assert_eq!(&echoed, b"hop");
+    client.close().await;
+    assert!(runtime.stop_all().await);
+    serving.await.expect("listener task");
     sink_task.abort();
     let _ = std::fs::remove_dir_all(&directory);
 }

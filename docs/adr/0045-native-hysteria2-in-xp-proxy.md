@@ -1,5 +1,9 @@
 # Implement Hysteria2 natively inside xp-proxy
 
+> Implementation note: the delivered port-hopping path binds every UDP port in the endpoint range
+> (at most 128) instead of taking `CAP_NET_ADMIN` and installing an nftables redirect table. Brutal
+> is a fixed-rate window approximation because quinn's pacer ignores controller pacing rates.
+
 XP needs Hysteria2 as a first-class protocol on host-managed native nodes, both as an inbound
 listener and as an explicit outbound client. Xray-core has no Hysteria2 inbound or outbound, so the
 protocol cannot ride the existing Xray path; it must live in `xp-proxy`. We implement it on

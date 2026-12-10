@@ -29,12 +29,6 @@ pub(crate) fn build_listener(
                 endpoint.endpoint_id
             )
         })?;
-    if meta.tls_mode == Hysteria2TlsMode::SelfSigned {
-        anyhow::bail!(
-            "hysteria2 endpoint {} uses unsupported self-signed certificates",
-            endpoint.endpoint_id
-        );
-    }
     let directory = format!("{TLS_ROOT}/{}", endpoint.endpoint_id);
     let bandwidth = meta
         .bandwidth
@@ -92,9 +86,7 @@ pub(crate) fn build_listener(
 /// A missing canary certificate is an endpoint-local failure: the caller logs it and
 /// keeps the rest of the native snapshot, so VLESS/SS2022 service is not gated by a
 /// degraded Hysteria2 endpoint.
-pub(crate) fn provision_managed_certificate(
-    endpoint: &crate::domain::Endpoint,
-) -> anyhow::Result<()> {
+pub(crate) fn provision_certificate(endpoint: &crate::domain::Endpoint) -> anyhow::Result<()> {
     let meta: Hysteria2EndpointMeta =
         serde_json::from_value(endpoint.meta.clone()).map_err(|error| {
             anyhow::anyhow!(

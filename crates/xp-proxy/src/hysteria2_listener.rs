@@ -8,7 +8,7 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +16,7 @@ use std::{
 use bytes::Bytes;
 use h3::server::RequestStream;
 use http::{Request, Response, StatusCode};
-use quinn::VarInt;
+use quinn::{Runtime, VarInt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{UdpSocket, lookup_host},
@@ -34,6 +34,7 @@ use xp_proxy_core::{
 use crate::{
     dial,
     hysteria2_h3::{H3DispatchConnection, HijackedStream, PrefixedStream},
+    listen,
     traffic::{TrafficContext, TrafficScope},
 };
 
@@ -45,6 +46,7 @@ const UDP_SESSION_LIMIT: usize = 1024;
 const UDP_SESSION_QUEUE: usize = 64;
 const UDP_MAX_DATAGRAM: usize = 65_535;
 const DEFAULT_MAX_DATAGRAM_SIZE: usize = 1200;
+const MAX_HOP_PORTS: u16 = 128;
 
 /// The authenticated identity of one QUIC connection.
 #[derive(Clone)]
@@ -59,8 +61,10 @@ pub(crate) struct Hysteria2Server {
     traffic: Arc<TrafficContext>,
     obfs_password: Option<String>,
     masquerade: Hysteria2MasqueradeSnapshot,
+    proxy_client: Option<reqwest::Client>,
     udp_enabled: bool,
-    endpoint: quinn::Endpoint,
+    endpoints: Vec<quinn::Endpoint>,
+    primary: usize,
 }
 
 impl Hysteria2Server {
@@ -79,6 +83,8 @@ impl Hysteria2Server {
             cert_path,
             key_path,
             obfs_password,
+            bandwidth,
+            congestion,
             masquerade,
             hop_range,
             udp_enabled,
@@ -88,9 +94,6 @@ impl Hysteria2Server {
         else {
             return Err("not a Hysteria2 listener".to_string());
         };
-        if hop_range.is_some() {
-            return Err("Hysteria2 port hopping is not implemented in this build".to_string());
-        }
         if let Some(password) = obfs_password.as_deref()
             && password.len() < 4
         {
@@ -108,12 +111,15 @@ impl Hysteria2Server {
                 user_passwords.insert(membership.user_id.to_ascii_lowercase(), password.clone());
             }
         }
-        let (certs, key) = load_certificate(cert_path, key_path)?;
+        load_certificate(cert_path, key_path)?;
         let _ = rustls::crypto::ring::default_provider().install_default();
+        let resolver = Arc::new(FileCertResolver {
+            cert_path: PathBuf::from(cert_path),
+            key_path: PathBuf::from(key_path),
+        });
         let mut tls = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|error| format!("Hysteria2 TLS configuration failed: {error}"))?;
+            .with_cert_resolver(resolver);
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|error| format!("Hysteria2 QUIC TLS configuration failed: {error}"))?;
@@ -129,43 +135,74 @@ impl Hysteria2Server {
         transport.receive_window(VarInt::from_u32(quic.connection_receive_window));
         transport.datagram_receive_buffer_size(Some(4 << 20));
         transport.datagram_send_buffer_size(4 << 20);
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        if *congestion == xp_proxy_core::control::Hysteria2CongestionSnapshot::Brutal {
+            let bandwidth = bandwidth.as_ref().ok_or_else(|| {
+                "Hysteria2 Brutal congestion requires configured bandwidth".to_string()
+            })?;
+            transport.congestion_controller_factory(Arc::new(crate::brutal::BrutalConfig::new(
+                u64::from(bandwidth.down_mbps) * 1_000_000,
+            )));
+        } else {
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
         server.transport_config(Arc::new(transport));
 
         let runtime = quinn::default_runtime()
             .ok_or_else(|| "no async runtime available for Hysteria2".to_string())?;
-        let endpoint = if let Some(password) = obfs_password.as_deref() {
-            let socket = Arc::new(ObfsUdpSocket::new(udp, password));
-            quinn::Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
-                Some(server),
-                socket,
-                runtime,
-            )
-        } else {
-            let socket = udp
-                .into_std()
-                .map_err(|error| format!("Hysteria2 UDP socket conversion failed: {error}"))?;
-            socket
-                .set_nonblocking(true)
-                .map_err(|error| format!("Hysteria2 UDP socket setup failed: {error}"))?;
-            quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                Some(server),
-                socket,
-                runtime,
-            )
+        let primary_address = udp
+            .local_addr()
+            .map_err(|error| format!("Hysteria2 UDP address failed: {error}"))?;
+        let mut endpoints = vec![build_endpoint(
+            udp,
+            server.clone(),
+            obfs_password.as_deref(),
+            runtime.clone(),
+        )?];
+        if let Some(range) = hop_range {
+            if range.start > range.end {
+                return Err("Hysteria2 port range start is after its end".to_string());
+            }
+            let count = u32::from(range.end - range.start) + 1;
+            if count > u32::from(MAX_HOP_PORTS) {
+                return Err(format!(
+                    "Hysteria2 port range exceeds {MAX_HOP_PORTS} ports"
+                ));
+            }
+            for port in range.start..=range.end {
+                if port == primary_address.port() {
+                    continue;
+                }
+                let socket = listen::bind_udp(SocketAddr::new(primary_address.ip(), port))
+                    .map_err(|error| format!("Hysteria2 hop UDP bind failed: {port}: {error}"))?;
+                endpoints.push(build_endpoint(
+                    socket,
+                    server.clone(),
+                    obfs_password.as_deref(),
+                    runtime.clone(),
+                )?);
+            }
         }
-        .map_err(|error| format!("Hysteria2 QUIC endpoint failed: {error}"))?;
 
+        let proxy_client = match masquerade {
+            Hysteria2MasqueradeSnapshot::Proxy { .. } => Some(
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .map_err(|error| format!("Hysteria2 masquerade client failed: {error}"))?,
+            ),
+            _ => None,
+        };
         Ok(Self {
             endpoint_id: endpoint_id.clone(),
             users: user_passwords,
             traffic,
             obfs_password: obfs_password.clone(),
             masquerade: masquerade.clone(),
+            proxy_client,
             udp_enabled: *udp_enabled,
-            endpoint,
+            endpoints,
+            primary: 0,
         })
     }
 
@@ -178,38 +215,24 @@ impl Hysteria2Server {
         bind: SocketAddr,
         manager: GenerationManager,
     ) {
-        loop {
-            let incoming = tokio::select! {
-                _ = stop.notified() => break,
-                incoming = self.endpoint.accept() => incoming,
-            };
-            let Some(incoming) = incoming else {
-                break;
-            };
-            if matches!(
-                manager.state().0,
-                GenerationState::Draining | GenerationState::Stopped
-            ) {
-                incoming.refuse();
-                continue;
-            }
-            let connecting = match incoming.accept() {
-                Ok(connecting) => connecting,
-                Err(error) => {
-                    eprintln!("hysteria2 accept failed: {error}");
-                    continue;
-                }
-            };
+        let mut tasks = Vec::with_capacity(self.endpoints.len());
+        for endpoint in self.endpoints.clone() {
             let server = self.clone();
-            tokio::spawn(async move {
-                match connecting.await {
-                    Ok(connection) => handle_connection(connection, server).await,
-                    Err(error) => eprintln!("hysteria2 connection failed: {error}"),
-                }
-            });
+            let manager = manager.clone();
+            tasks.push(tokio::spawn(async move {
+                accept_loop(endpoint, server, manager).await;
+            }));
         }
-        self.endpoint.close(0u32.into(), b"shutdown");
-        let _ = tokio::time::timeout(CONNECTION_IDLE_GRACE, self.endpoint.wait_idle()).await;
+        let _ = stop.notified().await;
+        for endpoint in &self.endpoints {
+            endpoint.close(0u32.into(), b"shutdown");
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        for endpoint in &self.endpoints {
+            let _ = tokio::time::timeout(CONNECTION_IDLE_GRACE, endpoint.wait_idle()).await;
+        }
         let _ = runtime.stop_token(bind);
     }
 
@@ -233,8 +256,7 @@ impl Hysteria2Server {
             .iter()
             .next()
             .ok_or_else(|| "Hysteria2 listener has no authorized membership".to_string())?;
-        let local = self
-            .endpoint
+        let local = self.endpoints[self.primary]
             .local_addr()
             .map_err(|error| format!("Hysteria2 local address failed: {error}"))?;
         let config = ClientConfig {
@@ -400,8 +422,65 @@ impl Hysteria2Server {
                 }
             }
             Masquerade::Proxy { url } => {
-                eprintln!("hysteria2 masquerade proxy is not implemented: {url}");
-                send_body(stream, StatusCode::NOT_FOUND, "text/plain", b"not found").await
+                let Some(client) = &self.proxy_client else {
+                    return send_body(
+                        stream,
+                        StatusCode::BAD_GATEWAY,
+                        "text/plain",
+                        b"bad gateway",
+                    )
+                    .await;
+                };
+                let path = request
+                    .uri()
+                    .path_and_query()
+                    .map(|path| path.as_str())
+                    .unwrap_or("/");
+                let target = format!("{}{}", url.trim_end_matches('/'), path);
+                match client.get(&target).send().await {
+                    Ok(response) => {
+                        let status = StatusCode::from_u16(response.status().as_u16())
+                            .unwrap_or(StatusCode::BAD_GATEWAY);
+                        let content_type = response
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("application/octet-stream")
+                            .to_string();
+                        match response.bytes().await {
+                            Ok(body) if body.len() <= 2 * 1024 * 1024 => {
+                                send_body(stream, status, &content_type, &body).await
+                            }
+                            Ok(_) => {
+                                send_body(
+                                    stream,
+                                    StatusCode::BAD_GATEWAY,
+                                    "text/plain",
+                                    b"masquerade response too large",
+                                )
+                                .await
+                            }
+                            Err(_) => {
+                                send_body(
+                                    stream,
+                                    StatusCode::BAD_GATEWAY,
+                                    "text/plain",
+                                    b"bad gateway",
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        send_body(
+                            stream,
+                            StatusCode::BAD_GATEWAY,
+                            "text/plain",
+                            b"bad gateway",
+                        )
+                        .await
+                    }
+                }
             }
             Masquerade::NotFound => {
                 send_body(stream, StatusCode::NOT_FOUND, "text/plain", b"not found").await
@@ -444,6 +523,29 @@ fn safe_file_path(dir: &str, uri_path: &str) -> Option<std::path::PathBuf> {
     Some(Path::new(dir).join(path))
 }
 
+/// Reads the certificate pair for every handshake so a managed renewal does not
+/// need a new generation.
+#[derive(Debug)]
+struct FileCertResolver {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+}
+
+impl rustls::server::ResolvesServerCert for FileCertResolver {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let (certs, key) =
+            load_certificate(self.cert_path.to_str()?, self.key_path.to_str()?).ok()?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).ok()?;
+        Some(Arc::new(rustls::sign::CertifiedKey::new(
+            certs,
+            signing_key,
+        )))
+    }
+}
+
 fn load_certificate(
     cert_path: &str,
     key_path: &str,
@@ -472,6 +574,67 @@ fn load_certificate(
         .map_err(|error| format!("Hysteria2 key parse failed: {error}"))?
         .ok_or_else(|| "Hysteria2 key file is empty".to_string())?;
     Ok((certs, key))
+}
+
+fn build_endpoint(
+    udp: UdpSocket,
+    server: quinn::ServerConfig,
+    obfs_password: Option<&str>,
+    runtime: Arc<dyn Runtime>,
+) -> Result<quinn::Endpoint, String> {
+    let endpoint = if let Some(password) = obfs_password {
+        let socket = Arc::new(ObfsUdpSocket::new(udp, password));
+        quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket,
+            runtime,
+        )
+    } else {
+        let socket = udp
+            .into_std()
+            .map_err(|error| format!("Hysteria2 UDP socket conversion failed: {error}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| format!("Hysteria2 UDP socket setup failed: {error}"))?;
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket,
+            runtime,
+        )
+    };
+    endpoint.map_err(|error| format!("Hysteria2 QUIC endpoint failed: {error}"))
+}
+
+async fn accept_loop(
+    endpoint: quinn::Endpoint,
+    server: Arc<Hysteria2Server>,
+    manager: GenerationManager,
+) {
+    while let Some(incoming) = endpoint.accept().await {
+        if matches!(
+            manager.state().0,
+            GenerationState::Draining | GenerationState::Stopped
+        ) {
+            incoming.refuse();
+            continue;
+        }
+        let connecting = match incoming.accept() {
+            Ok(connecting) => connecting,
+            Err(error) => {
+                eprintln!("hysteria2 accept failed: {error}");
+                continue;
+            }
+        };
+        let server = server.clone();
+        tokio::spawn(async move {
+            match connecting.await {
+                Ok(connection) => handle_connection(connection, server).await,
+                Err(error) => eprintln!("hysteria2 connection failed: {error}"),
+            }
+        });
+    }
 }
 
 async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2Server>) {

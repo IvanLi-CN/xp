@@ -56,7 +56,9 @@ pub(super) async fn admin_create_endpoint(
     ApiJson(req): ApiJson<CreateEndpointRequest>,
 ) -> Result<Json<Endpoint>, ApiError> {
     let request_id = request_id_from_headers(&headers);
-    if create_contains_xmux(&req) && !super::is_leader(&super::raft_metrics(&state)) {
+    if (create_contains_xmux(&req) || matches!(&req, CreateEndpointRequest::Hysteria2 { .. }))
+        && !super::is_leader(&super::raft_metrics(&state))
+    {
         return forward_endpoint_mutation(
             &state,
             EndpointMutationForwardRequest::Create { request: req },
@@ -167,12 +169,31 @@ async fn admin_create_endpoint_local(
                 endpoint
             }
         }
-        CreateEndpointRequest::Hysteria2 { .. } => {
-            // The listener slice has not landed yet. Keep creation fail-closed so a
-            // snapshot cannot be published before xp-proxy can serve it.
-            return Err(ApiError::conflict(
-                "hysteria2 endpoints are not available in this build",
-            ));
+        CreateEndpointRequest::Hysteria2 {
+            node_id,
+            port,
+            tls_mode,
+            obfs_enabled,
+            bandwidth,
+            masquerade,
+            ports,
+            hop_interval_secs,
+        } => {
+            join_capability::require_hysteria2_on_voters(&state).await?;
+            let store = state.store.lock().await;
+            store.build_endpoint(
+                node_id,
+                crate::domain::EndpointKind::Hysteria2,
+                port,
+                json!({
+                    "tls_mode": tls_mode.unwrap_or_default(),
+                    "obfs_enabled": obfs_enabled.unwrap_or(true),
+                    "bandwidth": bandwidth,
+                    "masquerade": masquerade,
+                    "ports": ports,
+                    "hop_interval_secs": hop_interval_secs.unwrap_or(30)
+                }),
+            )?
         }
         CreateEndpointRequest::Ss2022_2022Blake3Aes128Gcm {
             node_id,

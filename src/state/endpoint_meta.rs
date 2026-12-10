@@ -126,9 +126,28 @@ pub(super) fn build_endpoint_meta(
             } else {
                 None
             };
+            let (cert_pin_sha256, cert_pem, key_pem) = if input.tls_mode
+                == Hysteria2TlsMode::SelfSigned
+            {
+                let generated =
+                    crate::protocol::generate_hysteria2_self_signed().map_err(|error| {
+                        StoreError::InvalidHysteria2Meta {
+                            message: format!("self-signed certificate generation failed: {error}"),
+                        }
+                    })?;
+                (
+                    Some(generated.pin_sha256),
+                    Some(generated.cert_pem),
+                    Some(generated.key_pem),
+                )
+            } else {
+                (None, None, None)
+            };
             Ok(serde_json::to_value(Hysteria2EndpointMeta {
                 tls_mode: input.tls_mode,
-                cert_pin_sha256: None,
+                cert_pin_sha256,
+                cert_pem,
+                key_pem,
                 obfs_password,
                 bandwidth: input.bandwidth,
                 masquerade: input.masquerade.unwrap_or_default(),
@@ -175,6 +194,9 @@ mod tests {
         let meta: crate::protocol::Hysteria2EndpointMeta =
             serde_json::from_value(value).expect("parse");
         assert_eq!(meta.tls_mode, crate::protocol::Hysteria2TlsMode::SelfSigned);
+        assert!(meta.cert_pin_sha256.is_some());
+        assert!(meta.cert_pem.is_some());
+        assert!(meta.key_pem.is_some());
         assert!(meta.obfs_password.is_none());
         assert_eq!(meta.bandwidth.expect("bandwidth").up_mbps, 100);
         assert_eq!(meta.ports.expect("ports").end, 20100);

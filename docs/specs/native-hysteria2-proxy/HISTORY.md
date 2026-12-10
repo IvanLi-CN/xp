@@ -19,8 +19,8 @@
 
 - 采用自研协议层 + quinn 内置 BBR 的取舍见
   [ADR 0045](../../adr/0045-native-hysteria2-in-xp-proxy.md)。
-- 端口跳跃采用 `xp-proxy` 自持 `CAP_NET_ADMIN` + 固定 nftables 表，而不是 `xp-ops` root helper
-  或节点级静态范围。
+- 端口跳跃最终采用 `xp-proxy` 直接绑定范围内每个 UDP 端口（单范围上限 128），不需要
+  `CAP_NET_ADMIN` 或 nftables；早期 ADR 中的 redirect 方案未落地。
 
 ## Related Changes
 

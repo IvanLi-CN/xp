@@ -393,25 +393,32 @@ pub async fn publish_reconciled_snapshot(
     if !runtime_state_allows_proxy() {
         return;
     }
+    let mut unserved_hysteria2 = Vec::new();
     for endpoint in endpoints
         .iter()
         .filter(|endpoint| endpoint.node_id == local_node_id)
         .filter(|endpoint| endpoint.kind == crate::domain::EndpointKind::Hysteria2)
     {
-        if let Err(error) = hysteria2_snapshot::provision_managed_certificate(endpoint) {
+        if let Err(error) = hysteria2_snapshot::provision_certificate(endpoint) {
             tracing::warn!(
                 %error,
                 endpoint_id = %endpoint.endpoint_id,
-                "hysteria2 managed certificate provisioning failed; the endpoint stays unserved"
+                "hysteria2 certificate provisioning failed; the endpoint stays unserved"
             );
+            unserved_hysteria2.push(endpoint.endpoint_id.clone());
         }
     }
+    let servable_endpoints: Vec<_> = endpoints
+        .iter()
+        .filter(|endpoint| !unserved_hysteria2.contains(&endpoint.endpoint_id))
+        .cloned()
+        .collect();
     // One helper for both publish and read: a divergent default would silently make
     // XP write snapshots and sample counters on a path the packaged service never binds.
     let socket = crate::ingress_runtime::control_socket_path();
     match build_snapshot(
         local_node_id,
-        endpoints,
+        &servable_endpoints,
         users,
         memberships,
         cluster_ca_key_pem,

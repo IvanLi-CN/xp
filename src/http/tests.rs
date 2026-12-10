@@ -605,7 +605,7 @@ fn no_leader_raft(
     Arc::new(LocalRaft::new(store, rx))
 }
 
-fn app(tmp: &TempDir) -> axum::Router {
+pub(super) fn app(tmp: &TempDir) -> axum::Router {
     app_with(tmp, ReconcileHandle::noop()).0
 }
 
@@ -671,7 +671,7 @@ fn issue_signed_join_token_for_tests(
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&token).unwrap())
 }
 
-fn req_authed(method: &str, uri: &str) -> Request<Body> {
+pub(super) fn req_authed(method: &str, uri: &str) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(uri)
@@ -689,7 +689,7 @@ fn req_json(method: &str, uri: &str, value: Value) -> Request<Body> {
         .unwrap()
 }
 
-fn req_authed_json(method: &str, uri: &str, value: Value) -> Request<Body> {
+pub(super) fn req_authed_json(method: &str, uri: &str, value: Value) -> Request<Body> {
     Request::builder()
         .method(method)
         .uri(uri)
@@ -820,7 +820,7 @@ async fn body_bytes(res: axum::response::Response) -> Bytes {
     res.into_body().collect().await.unwrap().to_bytes()
 }
 
-async fn body_json(res: axum::response::Response) -> Value {
+pub(super) async fn body_json(res: axum::response::Response) -> Value {
     let bytes = body_bytes(res).await;
     serde_json::from_slice(&bytes).unwrap()
 }

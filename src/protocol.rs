@@ -1,6 +1,7 @@
 use base64::Engine as _;
 use rand::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use std::net::SocketAddr;
 
 pub const SS2022_METHOD_2022_BLAKE3_AES_128_GCM: &str = "2022-blake3-aes-128-gcm";
@@ -300,6 +301,12 @@ pub struct Hysteria2EndpointMeta {
     pub tls_mode: Hysteria2TlsMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_pin_sha256: Option<String>,
+    /// PEM certificate for `self_signed` mode. Absent for managed endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_pem: Option<String>,
+    /// PEM private key for `self_signed` mode. Absent for managed endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +321,28 @@ pub struct Hysteria2EndpointMeta {
 
 fn default_masquerade_status() -> u16 {
     404
+}
+
+/// Generated self-signed material for one Hysteria2 endpoint.
+pub struct Hysteria2SelfSigned {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub pin_sha256: String,
+}
+
+/// Generates a stable-per-endpoint self-signed ECDSA P-256 certificate.
+pub fn generate_hysteria2_self_signed() -> anyhow::Result<Hysteria2SelfSigned> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let mut params = rcgen::CertificateParams::new(vec!["xp-hysteria2".to_string()])?;
+    params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2035, 1, 1);
+    let cert = params.self_signed(&key)?;
+    let pin_sha256 = hex::encode(sha2::Sha256::digest(cert.der()));
+    Ok(Hysteria2SelfSigned {
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+        pin_sha256,
+    })
 }
 
 /// Generates a fresh Salamander password for a Hysteria2 endpoint.

@@ -67,10 +67,10 @@
   member runs a loopback self-test at activation; a zero-member bind-only listener skips it and
   reports `Status.self_test_skipped`. Replay protection holds a 60-second window with a bounded
   per-listener cache, and malformed or unauthenticated input receives no response bytes.
-- Host-managed `xp-proxy` nodes also serve Hysteria2 endpoints over QUIC/UDP. This build
-  advertises `admin.endpoint-hysteria2`; the cross-voter creation gate is not implemented yet.
-  Containers and Xray-runtime nodes never serve it, and the native snapshot publishes a Hysteria2
-  listener only when the node's selected runtime is `xp-proxy`.
+- Host-managed `xp-proxy` nodes also serve Hysteria2 endpoints over QUIC/UDP. Endpoint creation
+  requires every voter to advertise `admin.endpoint-hysteria2`. Containers and Xray-runtime nodes
+  never serve it, and the native snapshot publishes a Hysteria2 listener only when the node's
+  selected runtime is `xp-proxy`.
   `xp-ops runtime switch --to xray` and `xp-ops deploy --runtime xray` fail with
   `hysteria2_endpoints_present` while
   `/var/lib/xp-proxy/last-successful-snapshot.json` still names a Hysteria2 listener; an
@@ -79,10 +79,14 @@
   membership counters, and a quota ban omits the membership from the snapshot. Salamander
   obfuscates every QUIC UDP packet, not only application datagrams. The native client is used for
   activation self-test, endpoint probing, and the fixed-target TCP `--outbound-config` mode.
-  Brutal, port hopping, masquerade proxy and managed-certificate hot reload are not delivered:
-  a `ports` range fails activation, `proxy` masquerade returns 404, and a managed certificate is
-  read at activation rather than per handshake, and self-signed certificates are not
-  implemented.
+  Port hopping binds every UDP port in the endpoint range directly (at most 128 ports); it does
+  not use nftables or CAP_NET_ADMIN. Brutal is a fixed-rate window approximation because quinn's
+  pacer ignores controller pacing rates. Masquerade `proxy` is available with a 2 MiB response
+  cap. `managed` certificates are re-read per handshake; `self_signed` certificates are generated
+  at endpoint creation and their private key is stored in endpoint metadata. Snapshot swaps still
+  stop and rebind Hysteria2 endpoints, so existing QUIC connections are dropped. The remaining
+  release gates are the sing-box/Mihomo/shoes/rsteria2 interop matrix and v3↔v4 pair upgrade and
+  rollback evidence.
 - Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
   client.
 - Managed runtime memory defaults are part of every deployment path: Xray uses

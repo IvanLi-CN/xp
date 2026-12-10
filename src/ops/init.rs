@@ -99,6 +99,16 @@ fn ensure_layout(
         ensure_dir(Path::new("/var/lib/xp-proxy"))
             .map_err(|e| ExitError::new(4, format!("filesystem_error: {e}")))?;
         run_or_fail("chown", &["-R", "xp-proxy:xp-proxy", "/var/lib/xp-proxy"])?;
+        let hysteria2_tls = Path::new("/var/lib/xp-proxy/tls/hysteria2");
+        ensure_dir(hysteria2_tls)
+            .map_err(|e| ExitError::new(4, format!("filesystem_error: {e}")))?;
+        chmod(hysteria2_tls, 0o2770)
+            .map_err(|e| ExitError::new(4, format!("filesystem_error: {e}")))?;
+        run_or_fail(
+            "chown",
+            &["xp-proxy:xp-proxy", "/var/lib/xp-proxy/tls/hysteria2"],
+        )?;
+        run_or_fail("usermod", &["-aG", "xp-proxy", "xp"])?;
         run_or_fail(
             "chown",
             &["-R", "xp:xp", args.xp_data_dir.to_string_lossy().as_ref()],

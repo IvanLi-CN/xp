@@ -8778,6 +8778,8 @@ async fn get_subscription_mihomo_provider_system(
 #[cfg(test)]
 mod cluster_join_tests;
 #[cfg(test)]
+mod hysteria2_create_tests;
+#[cfg(test)]
 mod restore_membership_tests;
 #[cfg(test)]
 mod tests;

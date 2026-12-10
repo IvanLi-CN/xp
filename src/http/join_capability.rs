@@ -145,6 +145,10 @@ pub(super) async fn require_mesh_gate_on_voters(state: &AppState) -> Result<(), 
         .await
 }
 
+pub(super) async fn require_hysteria2_on_voters(state: &AppState) -> Result<(), ApiError> {
+    require_capability_on_voters(state, "admin.endpoint-hysteria2", &BTreeSet::new()).await
+}
+
 pub(super) async fn require_xmux_settings_on_members(state: &AppState) -> Result<(), ApiError> {
     require_capability_on_voters_with_probe(
         state,

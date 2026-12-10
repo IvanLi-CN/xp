@@ -280,35 +280,35 @@ Rust 生态只有不完整的社区实现。XP 的 native 数据面 `xp-proxy` �
 
 #### REQ-HY2-060
 
-- 端点 meta MAY 声明 `ports: {start, end}`；`endpoint.port` 仍是唯一监听端口，范围只影响客户端
-  与 redirect 规则。
+- 端点 meta MAY 声明 `ports: {start, end}`；`endpoint.port` 是初始监听端口，范围与它一起被
+  `xp-proxy` 绑定。
 - Inputs：创建/修改请求。
-- Outputs：范围 `1024..=65535`、长度 `1..=1000`、不得与同节点其他 Hysteria2 范围重叠。
+- Outputs：范围 `1024..=65535`、长度 `1..=128`、不得与同节点其他 Hysteria2 范围重叠。
 
 #### REQ-HY2-061
 
-- `xp-proxy` MUST 在 `CAP_NET_ADMIN` 下维护独立 nftables 表 `inet xp_hy2_hop`，把范围内 UDP
-  端口 redirect 到监听端口；监听端口本身 MUST NOT 被 redirect。
+- `xp-proxy` MUST 直接绑定范围内每个 UDP 端口；不依赖 `CAP_NET_ADMIN`、nftables 或主机
+  redirect。监听端口若也在范围内只绑定一次。
 - Inputs：generation 中的 hop range。
-- Outputs：范围内任意端口到达 listener；规则按 generation 原子替换。
+- Outputs：范围内任意端口到达同一 listener 语义；所有端口在任何新 generation 暴露前完成绑定。
 
 #### REQ-HY2-062
 
-- 缺少 `CAP_NET_ADMIN`、`nft` 或内核支持时，带范围的 activation MUST 失败并保留旧 generation；
-  不得静默退化为单端口。
-- Inputs：受限节点。
-- Outputs：明确错误 `hysteria2_hop_unavailable`，运维可修复后重试。
+- 任一范围端口绑定失败时，带范围的 activation MUST 失败并保留旧 generation；不得静默退化为
+  单端口。
+- Inputs：端口冲突或资源不足。
+- Outputs：明确错误 `hysteria2_hop_bind_failed`，运维可修复后重试。
 
 #### REQ-HY2-063
 
-- 停止或 generation 替换 MUST 清理本进程拥有的表；进程启动时 MUST 先清理同名残留表。
+- 停止或 generation 替换 MUST 关闭范围内所有 QUIC endpoint 并释放 UDP 端口。
 - Inputs：Stop、崩溃重启、generation 切换。
-- Outputs：不残留指向已关闭端口的 redirect。
+- Outputs：不残留监听 socket；进程崩溃由内核回收。
 
 #### REQ-HY2-064
 
 - 客户端 MUST 在 `hop_interval`（默认 30 秒，最小 5 秒）后切换到范围内随机端口；范围内任意端口
-  到达的报文 MUST 被 redirect 到监听端口，且不打断已建立连接。
+  到达的报文 MUST 由对应 listener 处理，且不打断已建立连接。
 - Inputs：订阅或出站配置中的范围与间隔。
 - Outputs：跳跃不打断已建立连接。
 
@@ -323,8 +323,8 @@ Rust 生态只有不完整的社区实现。XP 的 native 数据面 `xp-proxy` �
 
 #### REQ-HY2-070
 
-- 默认 masquerade MUST 反代到 canary 的 loopback 地址，保留原始 Host；canary 未启用时 MUST
-  返回 404。
+- 未配置 masquerade 时 MUST 返回 404；显式 `proxy` 模式 MUST 反代配置的 URL 并返回其状态与
+  响应体，响应体上限 2 MiB。
 - Inputs：未认证 HTTP/3 请求。
 - Outputs：普通网站响应，不泄露代理特征。
 
