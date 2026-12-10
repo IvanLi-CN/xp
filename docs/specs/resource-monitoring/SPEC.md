@@ -33,7 +33,7 @@ root 常驻服务来解决可观测性问题。
 ### In scope
 
 - Linux Resource Domain 的 CPU、内存、Swap、文件系统容量/inode、可归属磁盘 I/O 与 I/O wait。
-- `xp`、当前 ingress runtime（`xray` 或 `xp-proxy`）、cloudflared、XP-owned canary 四个固定运行角色的
+- `xp`、当前 ingress runtime（`xray` 或 `xp_proxy`）、cloudflared、XP-owned canary 四个固定运行角色的
   CPU、RSS、PSS、I/O、FD、线程指标及字段级 Measurement Capability。
 - 每 15 秒采样、内存环形窗口、分钟/15 分钟/小时语义 Rollup、SQLite 持久化、History Repository 投递与容量护栏。
 - 集群资源总览、节点 Resources Tab、专用 API、历史质量和站内 Resource Alert。

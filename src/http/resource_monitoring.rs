@@ -20,30 +20,15 @@ use crate::resource_monitoring::{
 };
 use crate::state::history_repository::replica::RepositoryHistoryQueryResponse;
 
+mod query;
+
+use self::query::{ResourceSeriesQuery, ResourceSnapshotQuery};
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct AdminNodesResourcesResponse {
     partial: bool,
     unreachable_nodes: Vec<String>,
     items: Vec<ResourceSnapshot>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct ResourceSeriesQuery {
-    metric: String,
-    role: Option<ResourceRole>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct ResourceSnapshotQuery {
-    #[serde(default)]
-    role_set: Option<String>,
-}
-
-impl ResourceSnapshotQuery {
-    fn extended(&self) -> bool {
-        self.role_set.as_deref()
-            == Some(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_INGRESS_RUNTIME)
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +191,9 @@ pub(super) async fn admin_get_node_resources_recent(
     Query(query): Query<ResourceSeriesQuery>,
 ) -> Result<Json<ResourceRecentSeries>, ApiError> {
     validate_history_metric(&query.metric, query.role).map_err(ApiError::invalid_request)?;
+    if query.role.is_some_and(|role| !query.allows_role(role)) {
+        return Ok(Json(unsupported_recent_series(&query.metric, None)));
+    }
     let node = {
         let store = state.store.lock().await;
         store
@@ -227,6 +215,12 @@ pub(super) async fn admin_get_node_resources_recent(
     if let Some(role) = query.role {
         path.push_str("&role=");
         path.push_str(role.as_str());
+    }
+    if query.extended() {
+        path.push('&');
+        path.push_str(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_QUERY);
+        path.push('=');
+        path.push_str(crate::resource_monitoring::RESOURCE_SNAPSHOT_ROLE_SET_INGRESS_RUNTIME);
     }
     let response = send_mesh_internal_resource_read(
         &state,
@@ -560,26 +554,9 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::{
-        ResourceCapabilityStatus, ResourceResponseDisposition, ResourceSnapshotQuery,
-        classify_resource_capability, classify_resource_response, remote_resource_error,
+        ResourceCapabilityStatus, ResourceResponseDisposition, classify_resource_capability,
+        classify_resource_response, remote_resource_error,
     };
-
-    #[test]
-    fn snapshot_role_set_is_an_explicit_opt_in() {
-        assert!(!ResourceSnapshotQuery::default().extended());
-        assert!(
-            ResourceSnapshotQuery {
-                role_set: Some("ingress-runtime-v1".to_string())
-            }
-            .extended()
-        );
-        assert!(
-            !ResourceSnapshotQuery {
-                role_set: Some("unknown".to_string())
-            }
-            .extended()
-        );
-    }
 
     #[test]
     fn resource_404_is_unsupported_only_after_capability_probe() {
@@ -709,6 +686,9 @@ pub(super) async fn admin_internal_get_local_node_resources_recent(
     Query(query): Query<ResourceSeriesQuery>,
 ) -> Result<Json<ResourceRecentSeries>, ApiError> {
     validate_history_metric(&query.metric, query.role).map_err(ApiError::invalid_request)?;
+    if query.role.is_some_and(|role| !query.allows_role(role)) {
+        return Ok(Json(unsupported_recent_series(&query.metric, None)));
+    }
     Ok(Json(
         state
             .resource_monitoring
