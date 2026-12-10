@@ -334,13 +334,7 @@ async fn publish_local_history_segment(
             runtime.local_source_quarantined_streams()
         })
         .await;
-        source_records(
-            state,
-            now,
-            &quarantined,
-            source_records::resource_xp_proxy_role_supported(state).await,
-        )
-        .await?
+        source_records(state, now, &quarantined).await?
     };
     let (segments, gaps) = {
         let mut runtime = state.repository_replica.lock().await;

@@ -32,9 +32,9 @@ Current support boundaries that operators must know:
   at fixed 28 MiB warning / 32 MiB critical thresholds after one minute; alerts never restart XP.
   Host-managed snapshots report the active ingress role (`xray` or `xp_proxy`) instead of a stopped
   Xray slot; current consumers opt in with `role_set=ingress-runtime-v1`. `xp_proxy` history is
-  gated on every Raft member advertising `admin.resource-monitoring.xp-proxy-role-v1`; policy
-  overrides use a voter barrier. A rolling upgrade therefore keeps old repositories and voters
-  decodable.
+  gated on every Raft member and every ready history repository advertising
+  `admin.resource-monitoring.xp-proxy-role-v1`; policy overrides use a voter barrier. A rolling
+  upgrade therefore keeps old repositories and voters decodable.
   Once the local `resource_metrics.sqlite3` contains `xp_proxy` history keys, rolling back to a
   build without the role decoder is unsupported; restore a pre-upgrade Resource Store backup.
 - Feature delivery must not be container-only. Runtime contracts such as managed-default endpoint reconcile, VLESS HTTPS canary fallback, Mihomo relay URL generation, and upgrade-time auto-adoption must behave the same way once a node is running, regardless of whether the node is host-managed or container-managed.

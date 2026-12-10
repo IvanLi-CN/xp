@@ -318,8 +318,9 @@
   selected by node-local runtime state; the two are mutually exclusive and containers stay
   Xray-only. Legacy consumers receive the four-role snapshot unless they opt into
   `role_set=ingress-runtime-v1`; `xp_proxy` history keys are delivered only after every Raft
-  member advertises `admin.resource-monitoring.xp-proxy-role-v1`, and policy overrides for that
-  role use a voter barrier. Once the local Resource Store contains `xp_proxy` history keys, do not
+  member and every ready history repository advertises
+  `admin.resource-monitoring.xp-proxy-role-v1`, and policy overrides for that role use a voter
+  barrier. Once the local Resource Store contains `xp_proxy` history keys, do not
   downgrade to a build without the role decoder. It never enumerates arbitrary processes, starts
   a helper, or treats XP-internal canary work as a separate process. Upgrades preserve the
   Resource Store.

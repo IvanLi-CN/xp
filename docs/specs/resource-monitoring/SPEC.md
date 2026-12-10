@@ -229,8 +229,8 @@ root 常驻服务来解决可观测性问题。
   down/degraded。没有历史回填，采样从新二进制首次成功 tick 后开始。
 - `role_set=ingress-runtime-v1` 是 current snapshot 的显式 opt-in；未携带它的请求只返回 legacy 四角色形状（xp-proxy
   节点以 `xray not_managed` 表示），因此旧 Web 与旧 XP 不解析 `xp_proxy`。新 Web 只在携带该参数时接收 `xp_proxy`。
-- 跨版本集群中，`xp_proxy` history metric key 只在所有 Raft member 都通过
-  `admin.resource-monitoring.xp-proxy-role-v1` 能力报告后写入 signed Resource History Stream；在此之前，
+- 跨版本集群中，`xp_proxy` history metric key 只在所有 Raft member 与所有 Ready History Repository
+  都通过 `admin.resource-monitoring.xp-proxy-role-v1` 能力报告后写入 signed Resource History Stream；在此之前，
   携带 `role_set=ingress-runtime-v1` 的 current 与任意 recent 请求仍显示 `xp_proxy`，但投递到旧
   Repository 的 rollup 必须剥离该 role 的 key，
   避免旧解码器拒绝整条记录。

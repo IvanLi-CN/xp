@@ -50,7 +50,8 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
   the page session, with observed time, last successful read time, and stale age kept distinct.
 - systemd/OpenRC/Docker 共用完整 `XP_DATA_DIR`，升级路径必须保留
   `resource_metrics.sqlite3`。
-- 跨版本资源 history 以 `admin.resource-monitoring.xp-proxy-role-v1` 能力报告为闸门：只有所有 Raft member 都支持时，
+- 跨版本资源 history 以 `admin.resource-monitoring.xp-proxy-role-v1` 能力报告为闸门：只有所有 Raft member 与所有
+  Ready History Repository 都支持时，
   source 才把 `xp_proxy` metric key 写入 signed `resource_metrics.v1`；否则投递前剥离。含 `xp_proxy`
   role override 的 policy 写入使用同一 voter 能力闸门，旧 voter 未升级前返回 `coordinated_upgrade_required`。
 - Repository membership 变更和新节点加入在提交前按 82 MiB/可采集节点和 40%/4 GiB quota

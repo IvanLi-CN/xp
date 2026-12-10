@@ -72,7 +72,9 @@
   - 返回一个完整 current `ResourceSnapshot`。
   - query：同上，`role_set=ingress-runtime-v1` 是显式 opt-in。
 - `GET /api/admin/nodes/:node_id/resources/recent`
-  - query：`metric=<name>` 与可选的 `role=<role?>`。
+  - query：`metric=<name>`、可选 `role=<role?>` 与可选 `role_set=ingress-runtime-v1`。
+  - `role_set` 只影响 runtime series；未携带时保持 legacy 角色集合，携带时 xp-proxy 节点可查询
+    `xp_proxy` series。
   - 返回一个指定 measurement 的最多 240 个 15 秒点。`role` 只用于 runtime measurement；每次请求只能返回一个 series，以保持响应有界。
 - `GET /api/admin/nodes/:node_id/resources/history`
   - query：`metric=<name>`、可选 `role=<role?>`、`from=<unix>`、`to=<unix>`。
@@ -95,8 +97,8 @@
 - `GET /api/admin/_internal/nodes/resources/local`
   - 返回本节点 current `ResourceSnapshot`。query 接受与 external current 相同的 `role_set`；默认 legacy 形状。
 - `GET /api/admin/_internal/nodes/resources/local/recent`
-  - query：`metric=<name>` 与可选 `role=<role?>`。
-  - 返回本节点的一个 bounded recent series。
+  - query：`metric=<name>`、可选 `role=<role?>` 与可选 `role_set=ingress-runtime-v1`。
+  - 返回本节点的一个 bounded recent series；`role_set` 语义与 external recent 相同。
 
 外部聚合只能调用这两个 internal route；它不能读取另一个节点的 Resource Store 文件。
 
@@ -107,8 +109,9 @@
 - payload 的 `kind` 为 `rollup` 或 `capture_gap`。`rollup` 包含固定 Resource Domain、固定 role、bucket、
   expected/captured sample count、数值 aggregates 与 field capability。 `capture_gap` 只含连续的已知 minute
   范围和原因。
-- 紧凑 payload 的 role 前缀包含 `xp_proxy`（`pc`/`pr`/`pp`/`pi`/`po`/`pf`/`pt`）。仅当所有 Raft member 都报告
-  `admin.resource-monitoring.xp-proxy-role-v1` 时，source 才把该 role 写入 history；否则投递前剥离这些 key。
+- 紧凑 payload 的 role 前缀包含 `xp_proxy`（`pc`/`pr`/`pp`/`pi`/`po`/`pf`/`pt`）。仅当所有 Raft member 与所有
+  Ready History Repository 都报告 `admin.resource-monitoring.xp-proxy-role-v1` 时，source 才把该 role 写入
+  history；否则投递前剥离这些 key。
   旧 Repository 必须继续只接收 legacy role key。
 - payload 超过当前 resolution 的 2 KiB、1 KiB 或 768 B 上限时，source 必须拒绝入队并报告
   `resource_payload_budget_exceeded`；不得截断字段或添加动态压缩后例外。

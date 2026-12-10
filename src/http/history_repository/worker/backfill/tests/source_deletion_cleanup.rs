@@ -398,7 +398,6 @@ async fn large_deletion_backlog_is_captured_in_bounded_pages() {
         &state,
         100,
         &std::collections::BTreeSet::new(),
-        true,
     )
     .await
     .unwrap();
