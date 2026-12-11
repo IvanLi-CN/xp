@@ -486,6 +486,7 @@ async fn legacy_state_machine_meta_keeps_wal_only_restart_closed() {
                 DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
                 2,
             )],
+            generation: 0,
         })
         .unwrap(),
     )
@@ -534,6 +535,7 @@ async fn legacy_state_machine_meta_reopens_from_authenticated_snapshot_after_wal
         serde_json::to_vec(&PersistedWal {
             last_purged_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 2)),
             entries: Vec::new(),
+            generation: 0,
         })
         .unwrap(),
     )
@@ -580,6 +582,7 @@ async fn legacy_state_machine_meta_keeps_blank_snapshot_closed() {
         serde_json::to_vec(&PersistedWal {
             last_purged_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 2)),
             entries: Vec::new(),
+            generation: 0,
         })
         .unwrap(),
     )
