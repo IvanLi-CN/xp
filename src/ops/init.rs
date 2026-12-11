@@ -99,6 +99,7 @@ fn ensure_layout(
         ensure_dir(Path::new("/var/lib/xp-proxy"))
             .map_err(|e| ExitError::new(4, format!("filesystem_error: {e}")))?;
         run_or_fail("chown", &["-R", "xp-proxy:xp-proxy", "/var/lib/xp-proxy"])?;
+        ensure_hysteria2_tls_layout(paths)?;
         run_or_fail(
             "chown",
             &["-R", "xp:xp", args.xp_data_dir.to_string_lossy().as_ref()],
@@ -117,6 +118,20 @@ fn ensure_layout(
     }
     Ok(())
 }
+pub(super) fn ensure_hysteria2_tls_layout(paths: &Paths) -> Result<(), ExitError> {
+    if is_test_root(paths.root()) {
+        return Ok(());
+    }
+    let tls = Path::new(crate::native_proxy_supervisor::HYSTERIA2_TLS_ROOT);
+    let error = |e| ExitError::new(4, format!("hysteria2_tls_layout: {e}"));
+    ensure_dir(tls).map_err(error)?;
+    run_or_fail(
+        "chown",
+        &["xp:xp-proxy", tls.to_str().expect("static TLS path")],
+    )?;
+    chmod(tls, 0o2750).map_err(error)
+}
+
 pub fn write_static_xray_config(paths: &Paths) -> Result<(), ExitError> {
     let cfg = json!({
       "log": { "loglevel": "warning" },

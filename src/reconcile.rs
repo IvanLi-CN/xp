@@ -402,6 +402,7 @@ fn endpoint_kind_key(kind: &EndpointKind) -> &'static str {
     match kind {
         EndpointKind::VlessRealityVisionTcp => "vless_reality_vision_tcp",
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => "ss2022_2022_blake3_aes_128_gcm",
+        EndpointKind::Hysteria2 => "hysteria2",
     }
 }
 fn desired_inbound_hash(endpoint: &Endpoint) -> Option<String> {
@@ -418,6 +419,8 @@ fn desired_inbound_hash(endpoint: &Endpoint) -> Option<String> {
                 .and_then(|m| serde_json::to_value(m).ok())
                 .unwrap_or_else(|| endpoint.meta.clone())
         }
+        // Hysteria2 has no Xray inbound; it never enters the desired-inbound hash set.
+        EndpointKind::Hysteria2 => return None,
     };
     if let Some(object) = meta.as_object_mut() {
         object.remove("mihomo_smux");
@@ -1134,6 +1137,10 @@ async fn apply_membership_enabled(
 ) -> bool {
     use crate::xray::proto::xray::app::proxyman::command::AlterInboundRequest;
 
+    if matches!(endpoint.kind, EndpointKind::Hysteria2) {
+        return true;
+    }
+
     let email = membership_xray_email(&membership.user_id, &membership.endpoint_id);
 
     if needs_refresh {
@@ -1178,6 +1185,7 @@ async fn apply_membership_enabled(
                 return false;
             }
         },
+        EndpointKind::Hysteria2 => return true,
     };
 
     let op = match builder::build_add_user_operation(

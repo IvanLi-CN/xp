@@ -208,6 +208,7 @@ pub enum StoreError {
     InvalidMembershipOperation { message: &'static str },
     ResourcePolicyConflict { current_revision: u64 },
     ResourcePolicyInvalid { message: &'static str },
+    InvalidHysteria2Meta { message: String },
 }
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -230,6 +231,9 @@ impl std::fmt::Display for StoreError {
             Self::ResourcePolicyInvalid { message } => {
                 write!(f, "invalid resource policy: {message}")
             }
+            Self::InvalidHysteria2Meta { message } => {
+                write!(f, "invalid hysteria2 metadata: {message}")
+            }
         }
     }
 }
@@ -243,7 +247,9 @@ impl std::error::Error for StoreError {
             Self::SchemaVersionMismatch { .. } => None,
             Self::InvalidJoinSession { .. } => None,
             Self::InvalidMembershipOperation { .. } => None,
-            Self::ResourcePolicyConflict { .. } | Self::ResourcePolicyInvalid { .. } => None,
+            Self::ResourcePolicyConflict { .. }
+            | Self::ResourcePolicyInvalid { .. }
+            | Self::InvalidHysteria2Meta { .. } => None,
         }
     }
 }
@@ -2396,6 +2402,27 @@ impl DesiredStateCommand {
                 }
                 validate_port(endpoint.port)?;
 
+                if let Some((start, end)) = crate::domain::endpoint_udp_span(endpoint) {
+                    for other in state.endpoints.values() {
+                        if other.endpoint_id == endpoint.endpoint_id
+                            || other.node_id != endpoint.node_id
+                        {
+                            continue;
+                        }
+                        if let Some((other_start, other_end)) =
+                            crate::domain::endpoint_udp_span(other)
+                            && start <= other_end
+                            && other_start <= end
+                        {
+                            return Err(DomainError::EndpointPortConflict {
+                                node_id: endpoint.node_id.clone(),
+                                port: start,
+                            }
+                            .into());
+                        }
+                    }
+                }
+
                 let mut endpoint = endpoint.clone();
                 if endpoint.kind == EndpointKind::VlessRealityVisionTcp {
                     let ingress_owner = endpoint.meta.get("ingress_owner").cloned();
@@ -4531,6 +4558,7 @@ fn endpoint_tag(kind: &EndpointKind, endpoint_id: &str) -> String {
     let kind_short = match kind {
         EndpointKind::VlessRealityVisionTcp => "vless-vision",
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => "ss2022",
+        EndpointKind::Hysteria2 => "hysteria2",
     };
     format!("{kind_short}-{endpoint_id}")
 }

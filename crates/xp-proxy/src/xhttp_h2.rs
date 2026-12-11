@@ -245,6 +245,7 @@ mod tests {
             uuid: user.to_string(),
             user_id: String::new(),
             ss2022_psk_b64: None,
+            hysteria2_password: None,
         }];
         tokio::spawn(async move {
             let (stream, _) = proxy_listener.accept().await.unwrap();
@@ -332,6 +333,7 @@ mod tests {
                         uuid: user.to_string(),
                         user_id: String::new(),
                         ss2022_psk_b64: None,
+                        hysteria2_password: None,
                     }],
                     "endpoint-a".into(),
                     "/xp-xhttp".into(),

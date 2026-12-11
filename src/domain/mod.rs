@@ -40,6 +40,10 @@ pub enum DomainError {
     EndpointChanged {
         endpoint_id: String,
     },
+    EndpointPortConflict {
+        node_id: String,
+        port: u16,
+    },
     NodeInUse {
         node_id: String,
         endpoint_id: String,
@@ -92,6 +96,7 @@ impl DomainError {
             | Self::NodeEndpointSetChanged { .. }
             | Self::NodeLifecycleOperationActive { .. }
             | Self::EndpointChanged { .. }
+            | Self::EndpointPortConflict { .. }
             | Self::ServiceMonitorExists { .. }
             | Self::ServiceMonitorChanged { .. } => "conflict",
             Self::RealityDomainNameConflict { .. } => "conflict",
@@ -136,6 +141,10 @@ impl std::fmt::Display for DomainError {
             Self::EndpointChanged { endpoint_id } => write!(
                 f,
                 "endpoint changed since the edit started: endpoint_id={endpoint_id}"
+            ),
+            Self::EndpointPortConflict { node_id, port } => write!(
+                f,
+                "endpoint UDP port conflict on target node: node_id={node_id} port={port}"
             ),
             Self::NodeInUse {
                 node_id,
@@ -215,6 +224,45 @@ pub enum EndpointKind {
     VlessRealityVisionTcp,
     #[serde(rename = "ss2022_2022_blake3_aes_128_gcm")]
     Ss2022_2022Blake3Aes128Gcm,
+    #[serde(rename = "hysteria2")]
+    Hysteria2,
+}
+
+/// Transport families an endpoint kind binds. SS2022 owns both TCP and UDP on
+/// its port; Hysteria2 owns UDP only.
+pub fn endpoint_transports(kind: &EndpointKind) -> &'static [&'static str] {
+    match kind {
+        EndpointKind::VlessRealityVisionTcp => &["tcp"],
+        EndpointKind::Ss2022_2022Blake3Aes128Gcm => &["tcp", "udp"],
+        EndpointKind::Hysteria2 => &["udp"],
+    }
+}
+
+/// Inclusive UDP port span an endpoint owns on its node.
+///
+/// Hysteria2 owns its listen port plus every port in its optional hop range; SS2022 owns its
+/// numeric port on both transports. VLESS owns no UDP port.
+pub fn endpoint_udp_span(endpoint: &Endpoint) -> Option<(u16, u16)> {
+    match endpoint.kind {
+        EndpointKind::VlessRealityVisionTcp => None,
+        EndpointKind::Ss2022_2022Blake3Aes128Gcm => Some((endpoint.port, endpoint.port)),
+        EndpointKind::Hysteria2 => {
+            let mut start = endpoint.port;
+            let mut end = endpoint.port;
+            if let Some(ports) = endpoint.meta.get("ports") {
+                let range_start = ports.get("start").and_then(serde_json::Value::as_u64);
+                let range_end = ports.get("end").and_then(serde_json::Value::as_u64);
+                if let (Some(range_start), Some(range_end)) = (range_start, range_end)
+                    && let (Ok(range_start), Ok(range_end)) =
+                        (u16::try_from(range_start), u16::try_from(range_end))
+                {
+                    start = start.min(range_start);
+                    end = end.max(range_end);
+                }
+            }
+            Some((start, end))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

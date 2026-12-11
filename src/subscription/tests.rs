@@ -5261,3 +5261,98 @@ providerA:
         .collect::<Vec<_>>();
     assert_eq!(refs, vec!["Alpha-reality"]);
 }
+
+fn hysteria2_endpoint(meta: serde_json::Value) -> Endpoint {
+    Endpoint {
+        endpoint_id: xp_test_fixtures::subscription_endpoint_e1().to_owned(),
+        node_id: xp_test_fixtures::subscription_node_n1().to_owned(),
+        tag: xp_test_fixtures::endpoint_tag_fixture28().to_owned(),
+        kind: EndpointKind::Hysteria2,
+        port: 443,
+        meta,
+    }
+}
+
+#[test]
+fn hysteria2_managed_raw_uri_and_mihomo_render_obfs_hopping_and_bandwidth() {
+    let u = user("alice");
+    let n = node(
+        fixture_node_n1(),
+        fixture_label_node1_variant2,
+        fixture_host_example(),
+    );
+    let ep = hysteria2_endpoint(serde_json::json!({
+        "tls_mode": "managed",
+        "obfs_password": "obfs-secret",
+        "bandwidth": { "up_mbps": 100, "down_mbps": 50 },
+        "ports": { "start": 20000, "end": 20100 },
+        "hop_interval_secs": 30,
+        "masquerade": { "mode": "not_found" }
+    }));
+    let m = membership("n1", "e1");
+
+    let lines = build_raw_lines(SEED, &u, &[m.clone()], &[ep.clone()], &[n.clone()]).unwrap();
+    let uri = &lines[0];
+    assert!(uri.starts_with("hysteria2://"));
+    assert!(uri.contains("@example.fixture.test:20000-20100?"));
+    assert!(uri.contains("sni=example.fixture.test"));
+    assert!(uri.contains("obfs=salamander"));
+    assert!(uri.contains("obfs-password=obfs-secret"));
+    assert!(uri.contains("hopInterval=30s"));
+    assert!(uri.contains("up=50%20Mbps"));
+    assert!(uri.contains("down=100%20Mbps"));
+    assert!(!uri.contains("pinSHA256"));
+
+    let yaml = build_clash_yaml(SEED, &u, &[m], &[ep], &[n.clone()]).unwrap();
+    let root: Value = serde_yaml::from_str(&yaml).unwrap();
+    let proxy = &root["proxies"][0];
+    assert_eq!(proxy["type"], "hysteria2");
+    assert_eq!(proxy["ports"], "20000-20100");
+    assert_eq!(proxy["hop-interval"], 30);
+    assert_eq!(proxy["up"], "50 Mbps");
+    assert_eq!(proxy["down"], "100 Mbps");
+    assert_eq!(proxy["skip-cert-verify"], false);
+    assert!(proxy.get("fingerprint").is_none());
+}
+
+#[test]
+fn hysteria2_self_signed_pin_is_rendered_and_required() {
+    let u = user("alice");
+    let n = node(
+        fixture_node_n1(),
+        fixture_label_node1_variant2,
+        fixture_host_example(),
+    );
+    let pin = "ab".repeat(32);
+    let ep = hysteria2_endpoint(serde_json::json!({
+        "tls_mode": "self_signed",
+        "cert_pin_sha256": pin,
+        "obfs_password": null,
+        "masquerade": { "mode": "not_found" }
+    }));
+    let m = membership("n1", "e1");
+
+    let lines = build_raw_lines(SEED, &u, &[m.clone()], &[ep.clone()], &[n.clone()]).unwrap();
+    assert!(lines[0].contains(&format!("pinSHA256={}", "ab".repeat(32))));
+
+    let yaml = build_clash_yaml(SEED, &u, &[m], &[ep], &[n.clone()]).unwrap();
+    let root: Value = serde_yaml::from_str(&yaml).unwrap();
+    assert_eq!(root["proxies"][0]["fingerprint"], "ab".repeat(32));
+
+    let missing_pin = hysteria2_endpoint(serde_json::json!({
+        "tls_mode": "self_signed",
+        "masquerade": { "mode": "not_found" }
+    }));
+    let error = build_raw_lines(
+        SEED,
+        &u,
+        &[membership("n1", "e1")],
+        &[missing_pin],
+        &[n.clone()],
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        SubscriptionError::Hysteria2MissingPin { .. }
+    ));
+}

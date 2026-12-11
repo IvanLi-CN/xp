@@ -7,10 +7,32 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use crate::hysteria2::AUTH_OK_STATUS;
 use crate::metrics::{MembershipTrafficStats, TrafficSnapshot};
 use crate::ss2022::{METHOD_2022_BLAKE3_AES_128_GCM, decode_psk_b64};
 
-pub const CONTROL_PROTOCOL_VERSION: u16 = 3;
+pub const CONTROL_PROTOCOL_VERSION: u16 = 4;
+
+fn valid_hysteria2_proxy_url(value: &str) -> bool {
+    if let Some(path) = value.strip_prefix("unix://") {
+        if !path.starts_with('/') || path.len() <= 1 || path.contains('\0') {
+            return false;
+        }
+        return http::Uri::try_from(format!("http://localhost{path}")).is_ok();
+    }
+    let Ok(uri) = http::Uri::try_from(value) else {
+        return false;
+    };
+    match uri.scheme_str() {
+        Some("http" | "https") => uri.authority().is_some_and(|authority| {
+            !authority.host().is_empty()
+                && !authority.as_str().ends_with(':')
+                && (authority.port().is_none() || authority.port_u16().is_some())
+        }),
+        _ => false,
+    }
+}
+pub const HYSTERIA2_MAX_HOP_PORTS: u16 = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,17 +93,56 @@ pub enum ListenerSnapshot {
         method: String,
         server_psk_b64: String,
     },
+    Hysteria2 {
+        bind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        endpoint_id: String,
+        cert_path: String,
+        key_path: String,
+        /// SHA-256 of the whole DER certificate, lowercase hex. Present for
+        /// self-signed certificates and absent for managed canary certificates.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_pin_sha256: Option<String>,
+        /// Salamander password. Absent disables obfuscation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs_password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bandwidth: Option<Hysteria2BandwidthSnapshot>,
+        #[serde(default)]
+        congestion: Hysteria2CongestionSnapshot,
+        #[serde(default)]
+        masquerade: Hysteria2MasqueradeSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_range: Option<Hysteria2HopRangeSnapshot>,
+        #[serde(default = "default_true")]
+        udp_enabled: bool,
+        #[serde(default)]
+        quic: Hysteria2QuicSnapshot,
+    },
 }
 
 impl ListenerSnapshot {
     pub fn bind(&self) -> &str {
         match self {
-            Self::VlessXhttp { bind, .. } | Self::Ss2022 { bind, .. } => bind,
+            Self::VlessXhttp { bind, .. }
+            | Self::Ss2022 { bind, .. }
+            | Self::Hysteria2 { bind, .. } => bind,
         }
     }
     pub fn endpoint_id(&self) -> &str {
         match self {
-            Self::VlessXhttp { endpoint_id, .. } | Self::Ss2022 { endpoint_id, .. } => endpoint_id,
+            Self::VlessXhttp { endpoint_id, .. }
+            | Self::Ss2022 { endpoint_id, .. }
+            | Self::Hysteria2 { endpoint_id, .. } => endpoint_id,
+        }
+    }
+    /// Transport families this listener owns. SS2022 owns both TCP and UDP on its
+    /// bind; Hysteria2 owns UDP only.
+    pub fn transports(&self) -> &'static [&'static str] {
+        match self {
+            Self::VlessXhttp { .. } => &["tcp"],
+            Self::Ss2022 { .. } => &["tcp", "udp"],
+            Self::Hysteria2 { .. } => &["udp"],
         }
     }
 }
@@ -114,6 +175,15 @@ pub struct FallbackSnapshot {
     pub target: String,
     #[serde(default)]
     pub authorities: Vec<String>,
+}
+
+pub use crate::hysteria2::snapshot::{
+    Hysteria2BandwidthSnapshot, Hysteria2CongestionSnapshot, Hysteria2HopRangeSnapshot,
+    Hysteria2MasqueradeSnapshot, Hysteria2QuicSnapshot,
+};
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +238,9 @@ pub struct UserSnapshot {
     /// SS2022 user PSK. Only users that authorize an SS2022 endpoint need it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ss2022_psk_b64: Option<String>,
+    /// Hysteria2 user password. Only users that authorize a Hysteria2 endpoint need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hysteria2_password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,8 +676,13 @@ impl ProxySnapshot {
             if listener.bind().parse::<std::net::SocketAddr>().is_err() {
                 return Err(format!("invalid listener bind: {}", listener.bind()));
             }
-            if !binds.insert(listener.bind()) {
-                return Err(format!("duplicate listener bind: {}", listener.bind()));
+            for transport in listener.transports() {
+                if !binds.insert((*transport, listener.bind())) {
+                    return Err(format!(
+                        "duplicate {transport} listener bind: {}",
+                        listener.bind()
+                    ));
+                }
             }
             match listener {
                 ListenerSnapshot::VlessXhttp {
@@ -661,6 +739,101 @@ impl ProxySnapshot {
                     }
                     decode_psk_b64(server_psk_b64)?;
                 }
+                ListenerSnapshot::Hysteria2 {
+                    endpoint_id,
+                    cert_path,
+                    key_path,
+                    cert_pin_sha256,
+                    obfs_password,
+                    bandwidth,
+                    congestion,
+                    masquerade,
+                    hop_range,
+                    udp_enabled,
+                    quic,
+                    ..
+                } => {
+                    if endpoint_id.is_empty() {
+                        return Err("Hysteria2 listener requires an endpoint_id".into());
+                    }
+                    for (label, path) in [("cert_path", cert_path), ("key_path", key_path)] {
+                        if path.is_empty() || !Path::new(path).is_absolute() {
+                            return Err(format!("Hysteria2 {label} must be an absolute path"));
+                        }
+                    }
+                    if let Some(pin) = cert_pin_sha256
+                        && (pin.len() != 64 || !pin.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    {
+                        return Err(
+                            "Hysteria2 cert_pin_sha256 must be 64 hexadecimal characters".into(),
+                        );
+                    }
+                    if let Some(password) = obfs_password
+                        && (password.is_empty() || password.len() > 256)
+                    {
+                        return Err("Hysteria2 obfs_password must be 1..=256 bytes".into());
+                    }
+                    match (congestion, bandwidth) {
+                        (Hysteria2CongestionSnapshot::Brutal, Some(bandwidth))
+                            if bandwidth.up_mbps > 0 && bandwidth.down_mbps > 0 => {}
+                        (Hysteria2CongestionSnapshot::Brutal, _) => {
+                            return Err(
+                                "Hysteria2 Brutal congestion requires positive up/down bandwidth"
+                                    .into(),
+                            );
+                        }
+                        (Hysteria2CongestionSnapshot::Bbr, None) => {}
+                        (Hysteria2CongestionSnapshot::Bbr, Some(_)) => {
+                            return Err(
+                                "Hysteria2 BBR congestion must not carry bandwidth settings".into(),
+                            );
+                        }
+                    }
+                    match masquerade {
+                        Hysteria2MasqueradeSnapshot::Proxy { url } => {
+                            if !valid_hysteria2_proxy_url(url) {
+                                return Err("Hysteria2 masquerade proxy URL is invalid".into());
+                            }
+                        }
+                        Hysteria2MasqueradeSnapshot::File { dir } => {
+                            if dir.is_empty() {
+                                return Err(
+                                    "Hysteria2 masquerade file dir must not be empty".into()
+                                );
+                            }
+                        }
+                        Hysteria2MasqueradeSnapshot::String { content, status } => {
+                            if content.len() > 4096 {
+                                return Err("Hysteria2 masquerade string exceeds 4096 bytes".into());
+                            }
+                            if !(200..=599).contains(status) || *status == AUTH_OK_STATUS {
+                                return Err(concat!(
+                                    "Hysteria2 masquerade string status must be ",
+                                    "200..=599 and not 233"
+                                )
+                                .into());
+                            }
+                        }
+                        Hysteria2MasqueradeSnapshot::NotFound => {}
+                    }
+                    if let Some(range) = hop_range
+                        && (range.start > range.end
+                            || range.start < 1024
+                            || range.end - range.start >= HYSTERIA2_MAX_HOP_PORTS)
+                    {
+                        return Err("Hysteria2 hop range is invalid".into());
+                    }
+                    if !*udp_enabled {
+                        return Err("Hysteria2 UDP relay must stay enabled".into());
+                    }
+                    if quic.stream_receive_window < 16_384
+                        || quic.connection_receive_window < 16_384
+                        || quic.max_idle_timeout_secs == 0
+                        || quic.max_incoming_streams == 0
+                    {
+                        return Err("Hysteria2 QUIC tuning parameters are invalid".into());
+                    }
+                }
             }
         }
         // Membership identity is optional as a whole (older XP builds omit it). A snapshot
@@ -670,6 +843,8 @@ impl ProxySnapshot {
         // SS2022 user PSK exactly for SS2022 members. Publishing either credential beyond
         // those memberships is what would widen authorization.
         if self.memberships.is_empty() {
+            // Hysteria2 derives its authorization table only from memberships.
+            // An empty table is valid: its listeners bind but cannot authorize anyone.
             for user in &self.users {
                 uuid::Uuid::parse_str(&user.uuid)
                     .map_err(|_| format!("invalid VLESS UUID: {}", user.uuid))?;
@@ -702,8 +877,15 @@ impl ProxySnapshot {
             .map(ListenerSnapshot::endpoint_id)
             .filter(|endpoint_id| !endpoint_id.is_empty())
             .collect::<BTreeSet<_>>();
+        let hysteria2_endpoints = self
+            .listeners
+            .iter()
+            .filter(|listener| matches!(listener, ListenerSnapshot::Hysteria2 { .. }))
+            .map(ListenerSnapshot::endpoint_id)
+            .collect::<BTreeSet<_>>();
         let mut seen = BTreeSet::new();
         let mut vless_users = BTreeSet::new();
+        let mut hysteria2_users = BTreeSet::new();
         for membership in &self.memberships {
             if !endpoints.contains(membership.endpoint_id.as_str()) {
                 return Err(format!(
@@ -731,6 +913,26 @@ impl ProxySnapshot {
             if vless_endpoints.contains(membership.endpoint_id.as_str()) {
                 vless_users.insert(membership.user_id.as_str());
             }
+            if hysteria2_endpoints.contains(membership.endpoint_id.as_str()) {
+                let password = self
+                    .users
+                    .iter()
+                    .find(|user| user.user_id == membership.user_id)
+                    .and_then(|user| user.hysteria2_password.as_deref())
+                    .ok_or_else(|| {
+                        format!(
+                            "Hysteria2 membership has no user password: {}",
+                            membership.user_id
+                        )
+                    })?;
+                if password.is_empty() || password.len() > 256 {
+                    return Err(format!(
+                        "Hysteria2 user password is invalid: {}",
+                        membership.user_id
+                    ));
+                }
+                hysteria2_users.insert(membership.user_id.as_str());
+            }
             if !seen.insert((membership.user_id.as_str(), membership.endpoint_id.as_str())) {
                 return Err(format!(
                     "duplicate membership: {}::{}",
@@ -739,6 +941,14 @@ impl ProxySnapshot {
             }
         }
         for user in &self.users {
+            if let Some(password) = &user.hysteria2_password
+                && (password.is_empty() || password.len() > 256)
+            {
+                return Err(format!(
+                    "Hysteria2 user password is invalid: {}",
+                    user.user_id
+                ));
+            }
             if user.uuid.is_empty() {
                 if vless_users.contains(user.user_id.as_str()) {
                     return Err(format!(
@@ -750,6 +960,18 @@ impl ProxySnapshot {
             }
             uuid::Uuid::parse_str(&user.uuid)
                 .map_err(|_| format!("invalid VLESS UUID: {}", user.uuid))?;
+        }
+        for user_id in hysteria2_users {
+            let user = self
+                .users
+                .iter()
+                .find(|user| user.user_id == user_id)
+                .expect("membership user was validated");
+            if user.hysteria2_password.is_none() {
+                return Err(format!(
+                    "Hysteria2 membership requires a user password: {user_id}"
+                ));
+            }
         }
         Ok(())
     }

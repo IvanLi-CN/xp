@@ -145,6 +145,35 @@ pub(super) async fn require_mesh_gate_on_voters(state: &AppState) -> Result<(), 
         .await
 }
 
+pub(super) async fn require_hysteria2_on_voters(state: &AppState) -> Result<(), ApiError> {
+    require_capability_on_voters(state, "admin.endpoint-hysteria2", &BTreeSet::new()).await
+}
+
+/// A Hysteria2 endpoint is native-only. The owning node must be able to serve it; containers
+/// stay Xray-only and never advertise `ingress.hysteria2-v1`.
+pub(super) async fn require_hysteria2_ingress_on_node(
+    state: &AppState,
+    node: &Node,
+) -> Result<(), ApiError> {
+    let supported = if node.node_id == state.cluster.node_id {
+        !crate::upgrade_job::is_container_runtime()
+    } else {
+        public_capability_supports(state, node, "ingress.hysteria2-v1", Instant::now()).await
+    };
+    if supported {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        "hysteria2_ingress_unsupported",
+        StatusCode::CONFLICT,
+        format!(
+            "node {} cannot serve native Hysteria2 ingress; containers and nodes without the \
+             native data plane must not own Hysteria2 endpoints",
+            node.node_id
+        ),
+    ))
+}
+
 pub(super) async fn require_xmux_settings_on_members(state: &AppState) -> Result<(), ApiError> {
     require_capability_on_voters_with_probe(
         state,

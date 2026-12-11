@@ -286,7 +286,7 @@ def snapshot_body(protocol_version, remote, fallback):
         short_ids=[SHORT],
         private_key=KEY,
     )
-    if protocol_version == 3:
+    if protocol_version in (3, 4):
         listener = dict(
             protocol="vless_xhttp",
             bind=f"127.0.0.1:{remote}",
@@ -315,7 +315,7 @@ def control_protocol(binary, directory):
     own `--validate-snapshot` before any measurement starts.
     """
     probe = directory / "control-protocol-probe.json"
-    for version in (3, 2):
+    for version in (4, 3, 2):
         probe.write_text(json.dumps(snapshot_body(version, 1, 1)))
         completed = subprocess.run(
             [str(binary), "--validate-snapshot", str(probe)],

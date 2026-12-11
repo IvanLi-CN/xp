@@ -1,5 +1,5 @@
 //! One bounded REALITY/H2 transport pool per explicit outbound configuration.
-use crate::{OutboundConfig, reality_tls};
+use crate::{Hysteria2OutboundConfig, OutboundConfig, reality_tls};
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use bytes::Bytes;
@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -17,6 +17,130 @@ use tokio::{
     sync::{Mutex, Notify},
 };
 use xp_proxy_core::{reality::RealityClientHelloConfig, vless::encode_tcp_request};
+
+const HYSTERIA2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Hysteria2Peer {
+    client: Option<Arc<xp_proxy_core::hysteria2::Client>>,
+    retry_at: Option<Instant>,
+}
+
+impl Hysteria2Peer {
+    async fn client(
+        &mut self,
+        config: &Hysteria2OutboundConfig,
+    ) -> Result<Arc<xp_proxy_core::hysteria2::Client>> {
+        use xp_proxy_core::hysteria2::{Client, ClientConfig};
+
+        if let Some(client) = &self.client
+            && !client.is_closed()
+        {
+            return Ok(client.clone());
+        }
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            bail!("hysteria2 outbound reconnect is cooling down");
+        }
+        self.client = None;
+        // Install a deadline before awaiting so a cancelled dial cannot cause a retry storm.
+        self.retry_at = Some(Instant::now() + HYSTERIA2_RETRY_DELAY);
+        let result = tokio::time::timeout(
+            HYSTERIA2_DIAL_TIMEOUT,
+            Client::connect(
+                ClientConfig {
+                    server: config.remote,
+                    server_name: config.server_name.clone(),
+                    cert_pin_sha256: config.cert_pin_sha256.clone(),
+                    allow_insecure: config.allow_insecure,
+                    self_test: false,
+                    obfs_password: config.obfs_password.clone(),
+                },
+                &config.auth,
+            ),
+        )
+        .await;
+        self.retry_at = Some(Instant::now() + HYSTERIA2_RETRY_DELAY);
+        let client = Arc::new(result??);
+        self.retry_at = None;
+        self.client = Some(client.clone());
+        Ok(client)
+    }
+
+    fn discard(&mut self, client: &Arc<xp_proxy_core::hysteria2::Client>) {
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, client))
+        {
+            self.client = None;
+            self.retry_at = Some(Instant::now() + HYSTERIA2_RETRY_DELAY);
+        }
+    }
+}
+
+/// Runs one fixed-target TCP listener through a replaceable shared Hysteria2 client.
+pub async fn run_hysteria2(config: Hysteria2OutboundConfig) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    let destination: Arc<str> =
+        hysteria2_authority(&config.destination_host, config.destination_port).into();
+    let config = Arc::new(config);
+    let peer = Arc::new(Mutex::new(Hysteria2Peer::default()));
+    loop {
+        let (mut local, _) = listener.accept().await?;
+        let peer = peer.clone();
+        let config = config.clone();
+        let destination = destination.clone();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    let retry_at = peer.lock().await.retry_at;
+                    if let Some(retry_at) = retry_at {
+                        tokio::time::sleep_until(retry_at.into()).await;
+                    }
+                }
+                let client = match peer.lock().await.client(&config).await {
+                    Ok(client) => client,
+                    Err(_) => continue,
+                };
+                let opened =
+                    tokio::time::timeout(HYSTERIA2_DIAL_TIMEOUT, client.open_tcp(&destination))
+                        .await;
+                let Ok(Ok(mut remote)) = opened else {
+                    peer.lock().await.discard(&client);
+                    continue;
+                };
+                let result = tokio::select! {
+                    result = tokio::io::copy_bidirectional(&mut local, &mut remote) => result,
+                    _ = async {
+                        while !client.is_closed() {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    } => Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "Hysteria2 client closed",
+                    )),
+                };
+                if result.is_err() || client.is_closed() {
+                    peer.lock().await.discard(&client);
+                    return;
+                }
+                return;
+            }
+        });
+    }
+}
+
+fn hysteria2_authority(host: &str, port: u16) -> String {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    }
+}
 
 struct Transport {
     sender: h2::client::SendRequest<Bytes>,
@@ -283,6 +407,16 @@ mod tests {
     };
     use xp_proxy_core::control::{ListenerSnapshot, RealitySnapshot, UserSnapshot, XmuxSnapshot};
 
+    #[test]
+    fn hysteria2_target_authority_brackets_ipv6_literals() {
+        assert_eq!(hysteria2_authority("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(
+            hysteria2_authority("[2001:db8::1]", 443),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(hysteria2_authority("example.test", 443), "example.test:443");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn released_slots_wake_all_waiters_before_their_first_notification_poll() {
         let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
@@ -324,27 +458,24 @@ mod tests {
             transport: transport.clone(),
             notify: pool.notify.clone(),
         });
-        let checked = Arc::new(std::sync::Barrier::new(3));
-        let resume = Arc::new(std::sync::Barrier::new(3));
-        *pool.wait_hook.lock().unwrap() = Some(Arc::new({
-            let checked = checked.clone();
-            let resume = resume.clone();
-            let calls = AtomicUsize::new(0);
-            move || {
-                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
-                    checked.wait();
-                    resume.wait();
-                }
-            }
+        // A blocking barrier inside an async hook can starve the runtime when both waiters land
+        // on the same worker, so record arrival through a non-blocking channel instead.
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        *pool.wait_hook.lock().unwrap() = Some(Arc::new(move || {
+            let _ = reached_tx.send(());
         }));
         let mut waiters = tokio::task::JoinSet::new();
         for _ in 0..2 {
             let pool = pool.clone();
             waiters.spawn(async move { pool.lease().await.unwrap() });
         }
-        checked.wait();
+        for _ in 0..2 {
+            timeout(Duration::from_secs(1), reached_rx.recv())
+                .await
+                .expect("both waiters must reach the wait hook")
+                .expect("wait hook sender must stay alive");
+        }
         drop(occupied);
-        resume.wait();
         let first = timeout(Duration::from_secs(1), waiters.join_next())
             .await
             .unwrap()
@@ -451,6 +582,7 @@ mod tests {
                                 uuid: user.to_string(),
                                 user_id: String::new(),
                                 ss2022_psk_b64: None,
+                                hysteria2_password: None,
                             }],
                             snapshot,
                             Arc::new(crate::traffic::TrafficContext::fresh()),

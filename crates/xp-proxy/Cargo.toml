@@ -11,14 +11,21 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 http-body-util = "0.1"
 h2 = "0.4"
+ipnet = "2.11"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
 hyper = { version = "1", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["http2", "server", "tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-proto = "0.11"
 rcgen = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 rand = "0.8"
+rustls-pemfile = "2"
 rustls = { version = "0.23.35", default-features = false, features = [
   "logging",
   "ring",
@@ -35,6 +42,7 @@ tokio = { version = "1", features = [
   "rt-multi-thread",
   "signal",
   "sync",
+  "fs",
 ] }
 tokio-stream = "0.1"
 tokio-rustls = "0.26.4"
@@ -43,5 +51,6 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 xp-proxy-core = { path = "../xp-proxy-core" }
 
 [dev-dependencies]
+rsteria2 = "0.1.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 x509-parser = "0.18"

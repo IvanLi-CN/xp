@@ -266,6 +266,11 @@ pub fn build_add_user_operation(
             let op = xray::app::proxyman::command::AddUserOperation { user: Some(user) };
             Ok(to_typed_message(TYPE_ADD_USER_OPERATION, &op))
         }
+        EndpointKind::Hysteria2 => Err(BuildError::InvalidUserCredentials {
+            email: email.to_string(),
+            kind: endpoint.kind.clone(),
+            reason: "hysteria2 is served by the native data plane only".to_string(),
+        }),
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => {
             let user_psk_b64 =
                 ss2022_user_psk_b64.ok_or_else(|| BuildError::InvalidUserCredentials {
@@ -352,6 +357,11 @@ pub fn build_add_inbound_request(
     endpoint: &Endpoint,
 ) -> Result<xray::app::proxyman::command::AddInboundRequest, BuildError> {
     match endpoint.kind {
+        EndpointKind::Hysteria2 => Err(BuildError::InvalidEndpointMeta {
+            endpoint_id: endpoint.endpoint_id.clone(),
+            kind: endpoint.kind.clone(),
+            reason: "hysteria2 is served by the native data plane only".to_string(),
+        }),
         EndpointKind::VlessRealityVisionTcp => {
             let meta = parse_vless_meta(endpoint)?;
             if !meta.short_ids.iter().any(|s| s == &meta.active_short_id) {

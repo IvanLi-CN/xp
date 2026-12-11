@@ -18,6 +18,9 @@ use xp_proxy_core::{
 
 static GENERATION_LOCK: Mutex<()> = Mutex::new(());
 
+#[path = "native_proxy_hysteria2.rs"]
+mod hysteria2_snapshot;
+pub(crate) use hysteria2_snapshot::TLS_ROOT as HYSTERIA2_TLS_ROOT;
 #[path = "native_proxy_ss2022.rs"]
 mod ss2022_snapshot;
 
@@ -160,6 +163,7 @@ fn build_snapshot_with_enabled(
     let mut listeners = Vec::new();
     let mut vless_endpoint_ids = BTreeSet::new();
     let mut ss2022_endpoint_ids = BTreeSet::new();
+    let mut hysteria2_endpoint_ids = BTreeSet::new();
     let mut managed_tls_fallback_ready = true;
     let canary_bind = match canary {
         Some(ManagedTlsFallback::Ready(bind)) => Some(*bind),
@@ -242,6 +246,13 @@ fn build_snapshot_with_enabled(
                 listeners.push(ss2022_snapshot::build_listener(endpoint)?);
                 ss2022_endpoint_ids.insert(endpoint.endpoint_id.clone());
             }
+            crate::domain::EndpointKind::Hysteria2 => {
+                if !is_native_endpoint(endpoint, native_runtime_enabled) {
+                    continue;
+                }
+                listeners.push(hysteria2_snapshot::build_listener(endpoint)?);
+                hysteria2_endpoint_ids.insert(endpoint.endpoint_id.clone());
+            }
         }
     }
     // One user entry per user_id. Each credential is published only when a membership names a
@@ -253,13 +264,15 @@ fn build_snapshot_with_enabled(
     for membership in memberships.iter().filter(|membership| {
         membership.node_id == local_node_id
             && (vless_endpoint_ids.contains(&membership.endpoint_id)
-                || ss2022_endpoint_ids.contains(&membership.endpoint_id))
+                || ss2022_endpoint_ids.contains(&membership.endpoint_id)
+                || hysteria2_endpoint_ids.contains(&membership.endpoint_id))
     }) {
         let Some(user) = users.get(&membership.user_id) else {
             continue;
         };
         let needs_vless_uuid = vless_endpoint_ids.contains(&membership.endpoint_id);
         let needs_ss2022_psk = ss2022_endpoint_ids.contains(&membership.endpoint_id);
+        let needs_hysteria2_password = hysteria2_endpoint_ids.contains(&membership.endpoint_id);
         let index = *user_index
             .entry(membership.user_id.clone())
             .or_insert_with(|| {
@@ -267,6 +280,7 @@ fn build_snapshot_with_enabled(
                     uuid: String::new(),
                     user_id: membership.user_id.clone(),
                     ss2022_psk_b64: None,
+                    hysteria2_password: None,
                 });
                 snapshot_users.len() - 1
             });
@@ -280,6 +294,13 @@ fn build_snapshot_with_enabled(
         }
         if needs_ss2022_psk && entry.ss2022_psk_b64.is_none() {
             entry.ss2022_psk_b64 = Some(crate::credentials::derive_ss2022_user_psk_b64(
+                cluster_ca_key_pem,
+                &user.user_id,
+                user.credential_epoch,
+            )?);
+        }
+        if needs_hysteria2_password && entry.hysteria2_password.is_none() {
+            entry.hysteria2_password = Some(crate::credentials::derive_hysteria2_password(
                 cluster_ca_key_pem,
                 &user.user_id,
                 user.credential_epoch,
@@ -373,12 +394,32 @@ pub async fn publish_reconciled_snapshot(
     if !runtime_state_allows_proxy() {
         return;
     }
+    let mut unserved_hysteria2 = Vec::new();
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| endpoint.node_id == local_node_id)
+        .filter(|endpoint| endpoint.kind == crate::domain::EndpointKind::Hysteria2)
+    {
+        if let Err(error) = hysteria2_snapshot::provision_certificate(endpoint) {
+            tracing::warn!(
+                %error,
+                endpoint_id = %endpoint.endpoint_id,
+                "hysteria2 certificate provisioning failed; the endpoint stays unserved"
+            );
+            unserved_hysteria2.push(endpoint.endpoint_id.clone());
+        }
+    }
+    let servable_endpoints: Vec<_> = endpoints
+        .iter()
+        .filter(|endpoint| !unserved_hysteria2.contains(&endpoint.endpoint_id))
+        .cloned()
+        .collect();
     // One helper for both publish and read: a divergent default would silently make
     // XP write snapshots and sample counters on a path the packaged service never binds.
     let socket = crate::ingress_runtime::control_socket_path();
     match build_snapshot(
         local_node_id,
-        endpoints,
+        &servable_endpoints,
         users,
         memberships,
         cluster_ca_key_pem,
@@ -431,6 +472,8 @@ pub(crate) fn is_native_endpoint(endpoint: &crate::domain::Endpoint, selected: b
         }
         // SS2022 has no per-endpoint owner override: the node's runtime decides.
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => selected,
+        // Hysteria2 has no Xray implementation; only the native data plane can serve it.
+        EndpointKind::Hysteria2 => selected,
     }
 }
 
@@ -454,6 +497,8 @@ pub(crate) fn serves_native_endpoint(
         .is_ok_and(|meta| matches!(meta.transport, VlessRealityTransport::Xhttp)),
         // SS2022 has no transport dimension: ownership is the whole capability.
         EndpointKind::Ss2022_2022Blake3Aes128Gcm => true,
+        // Hysteria2 is native-only; an Xray runtime cannot serve it.
+        EndpointKind::Hysteria2 => native_selected,
     }
 }
 

@@ -491,6 +491,9 @@ async fn reconcile_managed_runtime_defaults(
     paths: &Paths,
     target: RuntimeTarget,
 ) -> Result<(), ExitError> {
+    if xp_proxy_service_installed(paths) {
+        crate::ops::init::ensure_hysteria2_tls_layout(paths)?;
+    }
     backfill_low_memory_runtime_defaults(paths)?;
     if !reload_systemd_units(paths) {
         return Err(ExitError::new(

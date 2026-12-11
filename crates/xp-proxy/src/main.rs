@@ -25,7 +25,16 @@ use xp_proxy_core::{
     vless::decode_request,
 };
 
+mod brutal;
 mod dial;
+mod hysteria2_h3;
+#[cfg(test)]
+#[path = "hysteria2_interop_tests.rs"]
+mod hysteria2_interop_tests;
+mod hysteria2_listener;
+mod hysteria2_target;
+#[cfg(test)]
+mod hysteria2_tests;
 #[cfg(test)]
 mod ipv6_tests;
 mod listen;
@@ -60,6 +69,22 @@ struct Args {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct Hysteria2OutboundConfig {
+    listen: std::net::SocketAddr,
+    remote: std::net::SocketAddr,
+    server_name: String,
+    auth: String,
+    #[serde(default)]
+    cert_pin_sha256: Option<String>,
+    #[serde(default)]
+    obfs_password: Option<String>,
+    #[serde(default)]
+    allow_insecure: bool,
+    destination_host: String,
+    destination_port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct OutboundConfig {
     listen: std::net::SocketAddr,
     remote: std::net::SocketAddr,
@@ -77,28 +102,50 @@ struct OutboundConfig {
 
 #[derive(Default)]
 struct ListenerRuntime {
-    bound: Mutex<HashMap<std::net::SocketAddr, Arc<Notify>>>,
+    bound: Mutex<HashMap<(Transport, std::net::SocketAddr), Arc<Notify>>>,
     /// One replay cache per TCP bind, kept across generations so the SS2022 window holds.
     replay: Mutex<BTreeMap<std::net::SocketAddr, Arc<ReplayCache>>>,
     transition: tokio::sync::Mutex<()>,
     self_test_skipped: ss2022_listener::SelfTestSkips,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Transport {
+    Tcp,
+    Udp,
+}
+
 impl ListenerRuntime {
-    fn register(&self, bind: std::net::SocketAddr) -> bool {
+    /// Reserves every transport a listener binds. A UDP-only listener may share a numeric port
+    /// with a TCP listener; two listeners that bind the same transport never share one.
+    fn register(&self, bind: std::net::SocketAddr, transports: &[Transport]) -> bool {
         let mut bound = self.bound.lock().expect("listener runtime lock poisoned");
-        if bound.contains_key(&bind) {
+        if transports
+            .iter()
+            .any(|transport| bound.contains_key(&(*transport, bind)))
+        {
             return false;
         }
-        bound.insert(bind, Arc::new(Notify::new()));
+        let token = Arc::new(Notify::new());
+        for transport in transports {
+            bound.insert((*transport, bind), token.clone());
+        }
         true
     }
 
-    fn stop_token(&self, bind: std::net::SocketAddr) -> Option<Arc<Notify>> {
-        self.bound
-            .lock()
-            .expect("listener runtime lock poisoned")
-            .remove(&bind)
+    fn stop_token(
+        &self,
+        bind: std::net::SocketAddr,
+        transports: &[Transport],
+    ) -> Option<Arc<Notify>> {
+        let mut bound = self.bound.lock().expect("listener runtime lock poisoned");
+        let token = transports
+            .iter()
+            .find_map(|transport| bound.get(&(*transport, bind)).cloned());
+        for transport in transports {
+            bound.remove(&(*transport, bind));
+        }
+        token
     }
 
     fn replay_cache(&self, bind: std::net::SocketAddr) -> Arc<ReplayCache> {
@@ -156,7 +203,12 @@ impl ListenerRuntime {
 async fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(path) = args.outbound_config {
-        let config: OutboundConfig = serde_json::from_slice(&std::fs::read(path)?)?;
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        if value.get("protocol").and_then(|value| value.as_str()) == Some("hysteria2") {
+            let config: Hysteria2OutboundConfig = serde_json::from_value(value)?;
+            return outbound::run_hysteria2(config).await;
+        }
+        let config: OutboundConfig = serde_json::from_value(value)?;
         return run_outbound(config).await;
     }
     if let Some(path) = args.validate_snapshot {
@@ -580,6 +632,9 @@ enum ListenerKind {
         server: Arc<ss2022_listener::SsServer>,
         udp: tokio::net::UdpSocket,
     },
+    Hysteria2 {
+        server: Arc<hysteria2_listener::Hysteria2Server>,
+    },
 }
 
 async fn start_snapshot_listeners(
@@ -600,7 +655,6 @@ async fn start_snapshot_listeners(
     let mut staged = Vec::with_capacity(snapshot.listeners.len());
     for listener in &snapshot.listeners {
         let bind = listener.bind().parse::<std::net::SocketAddr>()?;
-        let tcp = listen::bind(bind)?;
         let kind = match listener {
             ListenerSnapshot::VlessXhttp { .. } => ListenerKind::Vless {
                 listener: Box::new(listener.clone()),
@@ -628,25 +682,52 @@ async fn start_snapshot_listeners(
                     udp,
                 }
             }
+            ListenerSnapshot::Hysteria2 { .. } => {
+                let udp = listen::bind_udp(bind)
+                    .with_context(|| format!("Hysteria2 UDP bind failed: {bind}"))?;
+                let server = hysteria2_listener::Hysteria2Server::build(
+                    listener,
+                    &snapshot.users,
+                    &snapshot.memberships,
+                    traffic.clone(),
+                    udp,
+                )
+                .map_err(anyhow::Error::msg)?;
+                ListenerKind::Hysteria2 {
+                    server: Arc::new(server),
+                }
+            }
+        };
+        let tcp = match &kind {
+            ListenerKind::Hysteria2 { .. } => None,
+            _ => Some(listen::bind(bind)?),
         };
         staged.push((bind, tcp, kind));
     }
     let mut self_tests = Vec::new();
+    let mut hysteria2_self_tests = Vec::new();
+    let mut hysteria2_skipped = Vec::new();
     for (bind, tcp, kind) in staged {
-        if !runtime.register(bind) {
+        let transports: &[Transport] = match &kind {
+            ListenerKind::Vless { .. } => &[Transport::Tcp],
+            ListenerKind::Ss2022 { .. } => &[Transport::Tcp, Transport::Udp],
+            ListenerKind::Hysteria2 { .. } => &[Transport::Udp],
+        };
+        if !runtime.register(bind, transports) {
             anyhow::bail!("listener already registered: {bind}");
         }
         let stop = runtime
             .bound
             .lock()
             .expect("listener runtime lock poisoned")
-            .get(&bind)
+            .get(&(transports[0], bind))
             .cloned()
             .expect("listener token registered before bind");
         let runtime = runtime.clone();
         let traffic = traffic.clone();
         match kind {
             ListenerKind::Vless { listener, users } => {
+                let tcp = tcp.expect("VLESS listener has a TCP socket");
                 let manager = manager.clone();
                 tokio::spawn(async move {
                     loop {
@@ -681,16 +762,33 @@ async fn start_snapshot_listeners(
                     // Publish release only after the socket is closed, not just after
                     // the accept loop exits. Activation may immediately rebind it.
                     drop(tcp);
-                    let _ = runtime.stop_token(bind);
+                    let _ = runtime.stop_token(bind, &[Transport::Tcp]);
                 });
             }
             ListenerKind::Ss2022 { server, udp } => {
+                let tcp = tcp.expect("SS2022 listener has a TCP socket");
                 let loopback = ss2022_listener::loopback_address(tcp.local_addr()?);
                 self_tests.push((server.clone(), loopback));
                 let manager = manager.clone();
                 tokio::spawn(async move {
                     ss2022_listener::serve(tcp, udp, server, traffic, stop, manager).await;
-                    let _ = runtime.stop_token(bind);
+                    let _ = runtime.stop_token(bind, &[Transport::Tcp, Transport::Udp]);
+                });
+            }
+            ListenerKind::Hysteria2 { server } => {
+                if server.has_members() {
+                    hysteria2_self_tests.push(server.clone());
+                } else {
+                    eprintln!(
+                        "hysteria2_self_test endpoint={} skipped=no_members",
+                        server.endpoint_id()
+                    );
+                    hysteria2_skipped.extend(ss2022_listener::self_test_skip(server.endpoint_id()));
+                }
+                let manager = manager.clone();
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    server.serve(stop, runtime, bind, manager).await;
                 });
             }
         }
@@ -729,6 +827,13 @@ async fn start_snapshot_listeners(
             anyhow::bail!("SS2022 activation self-test failed: {error}");
         }
     }
+    for server in hysteria2_self_tests {
+        if let Err(error) = server.self_test().await {
+            let _ = runtime.stop_all().await;
+            anyhow::bail!("Hysteria2 activation self-test failed: {error}");
+        }
+    }
+    self_test_skipped.extend(hysteria2_skipped);
     runtime.self_test_skipped.reset(self_test_skipped);
     Ok(())
 }

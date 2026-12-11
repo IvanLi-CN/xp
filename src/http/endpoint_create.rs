@@ -1,6 +1,8 @@
 use super::*;
 use crate::control_plane_mesh::MeshRequestError;
-use crate::http::endpoint_requests::EndpointMutationForwardRequest;
+use crate::http::endpoint_requests::{
+    EndpointMutationForwardRequest, Hysteria2TlsIssueRequest, Hysteria2TlsIssueResponse,
+};
 use crate::internal_auth::InternalRoute;
 use std::time::Duration;
 
@@ -56,7 +58,9 @@ pub(super) async fn admin_create_endpoint(
     ApiJson(req): ApiJson<CreateEndpointRequest>,
 ) -> Result<Json<Endpoint>, ApiError> {
     let request_id = request_id_from_headers(&headers);
-    if create_contains_xmux(&req) && !super::is_leader(&super::raft_metrics(&state)) {
+    if (create_contains_xmux(&req) || matches!(&req, CreateEndpointRequest::Hysteria2 { .. }))
+        && !super::is_leader(&super::raft_metrics(&state))
+    {
         return forward_endpoint_mutation(
             &state,
             EndpointMutationForwardRequest::Create { request: req },
@@ -167,6 +171,49 @@ async fn admin_create_endpoint_local(
                 endpoint
             }
         }
+        CreateEndpointRequest::Hysteria2 {
+            node_id,
+            port,
+            tls_mode,
+            obfs_enabled,
+            bandwidth,
+            masquerade,
+            ports,
+            hop_interval_secs,
+        } => {
+            join_capability::require_hysteria2_on_voters(&state).await?;
+            let node = {
+                let store = state.store.lock().await;
+                store
+                    .get_node(&node_id)
+                    .ok_or_else(|| ApiError::invalid_request("node not found"))?
+            };
+            join_capability::require_hysteria2_ingress_on_node(&state, &node).await?;
+            let tls_mode = tls_mode.unwrap_or_default();
+            let (cert_pem, cert_pin_sha256) =
+                if tls_mode == crate::protocol::Hysteria2TlsMode::SelfSigned {
+                    let (cert, pin) = issue_hysteria2_self_signed(&state, &node).await?;
+                    (Some(cert), Some(pin))
+                } else {
+                    (None, None)
+                };
+            let store = state.store.lock().await;
+            store.build_endpoint(
+                node_id,
+                crate::domain::EndpointKind::Hysteria2,
+                port,
+                json!({
+                    "tls_mode": tls_mode,
+                    "cert_pem": cert_pem,
+                    "cert_pin_sha256": cert_pin_sha256,
+                    "obfs_enabled": obfs_enabled.unwrap_or(true),
+                    "bandwidth": bandwidth,
+                    "masquerade": masquerade,
+                    "ports": ports,
+                    "hop_interval_secs": hop_interval_secs.unwrap_or(30)
+                }),
+            )?
+        }
         CreateEndpointRequest::Ss2022_2022Blake3Aes128Gcm {
             node_id,
             port,
@@ -204,7 +251,7 @@ async fn admin_create_endpoint_local(
     )
     .await?;
     state.reconcile.request_full();
-    Ok(Json(endpoint))
+    Ok(Json(super::public_endpoint(endpoint)))
 }
 
 pub(super) async fn admin_internal_endpoint_mutation(
@@ -326,6 +373,61 @@ pub(super) async fn admin_internal_endpoint_mutation(
 
 fn should_abort_endpoint_mutation_error(code: &str) -> bool {
     code != "raft_write_outcome_unknown"
+}
+
+pub(super) async fn issue_hysteria2_self_signed(
+    state: &AppState,
+    node: &Node,
+) -> Result<(String, String), ApiError> {
+    let host = node.access_host.trim().trim_end_matches('.');
+    if host.is_empty() {
+        return Err(ApiError::invalid_request("node access_host is empty"));
+    }
+    if node.node_id == state.cluster.node_id {
+        let material =
+            crate::protocol::generate_hysteria2_self_signed(host, &state.config.data_dir).map_err(
+                |error| {
+                    ApiError::internal(format!(
+                        "self-signed certificate generation failed: {error}"
+                    ))
+                },
+            )?;
+        return Ok((material.cert_pem, material.pin_sha256));
+    }
+    let body = serde_json::to_vec(&Hysteria2TlsIssueRequest {
+        host: host.to_string(),
+    })
+    .map_err(|error| ApiError::internal(error.to_string()))?;
+    let response = super::mesh::send_mesh_internal_request(
+        state,
+        &state.mesh_client,
+        node,
+        Method::POST,
+        "/api/admin/_internal/endpoints/hysteria2-self-signed-certificate".to_string(),
+        body,
+        Some("application/json".to_string()),
+        Duration::from_secs(12),
+        false,
+        crate::id::new_ulid_string(),
+    )
+    .await?;
+    let bytes = response.bytes().await.map_err(|_| {
+        ApiError::gateway_timeout("self-signed certificate response could not be read")
+    })?;
+    let parsed: Hysteria2TlsIssueResponse = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::gateway_timeout("self-signed certificate response was invalid"))?;
+    if parsed.cert_pem.trim().is_empty()
+        || parsed.pin_sha256.len() != 64
+        || !parsed
+            .pin_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(ApiError::gateway_timeout(
+            "self-signed certificate response was invalid",
+        ));
+    }
+    Ok((parsed.cert_pem, parsed.pin_sha256))
 }
 
 fn create_contains_xmux(request: &CreateEndpointRequest) -> bool {

@@ -5,7 +5,7 @@ fn snapshot_validation_rejects_invalid_generation() {
 }
 #[test]
 fn snapshot_written_by_an_older_xp_decodes_without_membership_identity() {
-    // A v3 snapshot without memberships must still decode and validate.
+    // A snapshot without memberships must still decode and validate.
     let legacy = serde_json::json!({
         "protocol_version": CONTROL_PROTOCOL_VERSION,
         "generation": 7,
@@ -151,7 +151,9 @@ fn vless_parts(
             reality_tls_target,
             ..
         } => (endpoint_id, reality, reality_tls_target),
-        ListenerSnapshot::Ss2022 { .. } => panic!("expected VLESS listener"),
+        ListenerSnapshot::Ss2022 { .. } | ListenerSnapshot::Hysteria2 { .. } => {
+            panic!("expected VLESS listener")
+        }
     }
 }
 const SS_PSK_B64: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
@@ -194,10 +196,161 @@ fn snapshot(generation: u64) -> ProxySnapshot {
             uuid: uuid::Uuid::nil().to_string(),
             user_id: String::new(),
             ss2022_psk_b64: None,
+            hysteria2_password: None,
         }],
         memberships: Vec::new(),
     }
 }
+fn hysteria2_listener() -> ListenerSnapshot {
+    ListenerSnapshot::Hysteria2 {
+        bind: "127.0.0.1:8444".into(),
+        endpoint_id: "hy2-endpoint".into(),
+        cert_path: "/var/lib/xp-proxy/tls/hysteria2/hy2-endpoint/cert.pem".into(),
+        key_path: "/var/lib/xp-proxy/tls/hysteria2/hy2-endpoint/key.pem".into(),
+        cert_pin_sha256: Some("ab".repeat(32)),
+        obfs_password: Some("obfs-secret".into()),
+        bandwidth: None,
+        congestion: Hysteria2CongestionSnapshot::Bbr,
+        masquerade: Hysteria2MasqueradeSnapshot::NotFound,
+        hop_range: Some(Hysteria2HopRangeSnapshot {
+            start: 20000,
+            end: 20010,
+        }),
+        udp_enabled: true,
+        quic: Hysteria2QuicSnapshot::default(),
+    }
+}
+
+fn hysteria2_snapshot() -> ProxySnapshot {
+    let mut snapshot = snapshot(1);
+    snapshot.listeners = vec![hysteria2_listener()];
+    snapshot.users[0].user_id = "user-a".into();
+    snapshot.users[0].uuid = String::new();
+    snapshot.users[0].hysteria2_password = Some("password-a".into());
+    snapshot.memberships = vec![MembershipRef {
+        user_id: "user-a".into(),
+        endpoint_id: "hy2-endpoint".into(),
+    }];
+    snapshot
+}
+
+#[test]
+fn hysteria2_snapshot_requires_membership_and_user_password() {
+    let current = hysteria2_snapshot();
+    current.validate().expect("valid hysteria2 snapshot");
+
+    let mut missing_password = current.clone();
+    missing_password.users[0].hysteria2_password = None;
+    assert!(missing_password.validate().is_err());
+
+    let mut legacy = current.clone();
+    legacy.memberships.clear();
+    assert!(legacy.validate().is_err());
+
+    let mut bind_only = current;
+    bind_only.memberships.clear();
+    bind_only.users.clear();
+    bind_only
+        .validate()
+        .expect("zero-member Hysteria2 must bind");
+}
+
+#[test]
+fn hysteria2_congestion_and_bandwidth_must_agree() {
+    let mut brutal_without_bandwidth = hysteria2_snapshot();
+    if let ListenerSnapshot::Hysteria2 { congestion, .. } =
+        &mut brutal_without_bandwidth.listeners[0]
+    {
+        *congestion = Hysteria2CongestionSnapshot::Brutal;
+    }
+    assert!(brutal_without_bandwidth.validate().is_err());
+
+    let mut bbr_with_bandwidth = hysteria2_snapshot();
+    if let ListenerSnapshot::Hysteria2 { bandwidth, .. } = &mut bbr_with_bandwidth.listeners[0] {
+        *bandwidth = Some(Hysteria2BandwidthSnapshot {
+            up_mbps: 100,
+            down_mbps: 50,
+        });
+    }
+    assert!(bbr_with_bandwidth.validate().is_err());
+}
+
+#[test]
+fn hysteria2_allows_a_tcp_listener_on_the_same_port_but_not_another_udp_listener() {
+    let mut current = hysteria2_snapshot();
+    current.listeners.push(ListenerSnapshot::VlessXhttp {
+        bind: "127.0.0.1:8444".into(),
+        endpoint_id: "vless-endpoint".into(),
+        path: "/xp-xhttp".into(),
+        reality: RealitySnapshot {
+            dest: "127.0.0.1:8444".into(),
+            server_names: vec!["example.test".into()],
+            short_ids: vec!["0123456789abcdef".into()],
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        },
+        xmux: XmuxSnapshot::default(),
+        fallbacks: Vec::new(),
+        reality_tls_target: None,
+    });
+    current.users[0].uuid = uuid::Uuid::nil().to_string();
+    current.memberships.push(MembershipRef {
+        user_id: "user-a".into(),
+        endpoint_id: "vless-endpoint".into(),
+    });
+    current.validate().expect("TCP and UDP may share a port");
+
+    let mut duplicate_udp = hysteria2_snapshot();
+    let mut second = hysteria2_listener();
+    if let ListenerSnapshot::Hysteria2 { endpoint_id, .. } = &mut second {
+        *endpoint_id = "hy2-endpoint-2".into();
+    }
+    duplicate_udp.listeners.push(second);
+    assert!(duplicate_udp.validate().is_err());
+}
+
+#[test]
+fn hysteria2_rejects_invalid_pin_and_hop_range() {
+    for url in ["http://", "https://", "unix://", "ftp://example.test"] {
+        let mut invalid_proxy = hysteria2_snapshot();
+        if let ListenerSnapshot::Hysteria2 { masquerade, .. } = &mut invalid_proxy.listeners[0] {
+            *masquerade = Hysteria2MasqueradeSnapshot::Proxy { url: url.into() };
+        }
+        assert!(invalid_proxy.validate().is_err(), "accepted {url:?}");
+    }
+
+    for url in [
+        "http://example.test",
+        "https://example.test:8443/path",
+        "unix:///var/run/hysteria.sock",
+    ] {
+        let mut valid_proxy = hysteria2_snapshot();
+        if let ListenerSnapshot::Hysteria2 { masquerade, .. } = &mut valid_proxy.listeners[0] {
+            *masquerade = Hysteria2MasqueradeSnapshot::Proxy { url: url.into() };
+        }
+        valid_proxy
+            .validate()
+            .unwrap_or_else(|error| panic!("rejected {url:?}: {error}"));
+    }
+
+    let mut bad_pin = hysteria2_snapshot();
+    if let ListenerSnapshot::Hysteria2 {
+        cert_pin_sha256, ..
+    } = &mut bad_pin.listeners[0]
+    {
+        *cert_pin_sha256 = Some("not-a-pin".into());
+    }
+    assert!(bad_pin.validate().is_err());
+
+    let mut bad_range = hysteria2_snapshot();
+    if let ListenerSnapshot::Hysteria2 { hop_range, .. } = &mut bad_range.listeners[0] {
+        *hop_range = Some(Hysteria2HopRangeSnapshot {
+            start: 20100,
+            end: 20000,
+        });
+    }
+    assert!(bad_range.validate().is_err());
+}
+
 #[test]
 fn managed_reality_target_requires_matching_nonconflicting_loopback() {
     for (dest, target, valid) in [

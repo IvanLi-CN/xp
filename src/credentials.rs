@@ -59,3 +59,43 @@ pub fn derive_ss2022_user_psk_b64(
     let bytes16: [u8; 16] = digest[0..16].try_into().expect("slice len is 16");
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes16))
 }
+
+/// Derives the Hysteria2 `userpass` password for one credential epoch.
+pub fn derive_hysteria2_password(
+    cluster_ca_key_pem: &str,
+    user_id: &str,
+    credential_epoch: u32,
+) -> Result<String, CredentialError> {
+    let msg = format!("xp:v1:cred:hysteria2:{user_id}:{credential_epoch}");
+    let digest = hmac_sha256(cluster_ca_key_pem, &msg)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hysteria2_password_is_stable_and_epoch_scoped() {
+        let first = derive_hysteria2_password("seed", "user-a", 0).expect("derive");
+        let second = derive_hysteria2_password("seed", "user-a", 0).expect("derive");
+        let rotated = derive_hysteria2_password("seed", "user-a", 1).expect("derive");
+        assert_eq!(first, second);
+        assert_ne!(first, rotated);
+        assert_eq!(first.len(), 43);
+        assert!(!first.contains('='));
+        assert!(
+            first
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        );
+    }
+
+    #[test]
+    fn hysteria2_password_rejects_an_empty_seed() {
+        assert!(matches!(
+            derive_hysteria2_password("", "user-a", 0),
+            Err(CredentialError::EmptySeed)
+        ));
+    }
+}

@@ -47,6 +47,7 @@ async fn outbound_returns_receive_window_for_repeated_and_large_responses() {
                     uuid: user.to_string(),
                     user_id: String::new(),
                     ss2022_psk_b64: None,
+                    hysteria2_password: None,
                 }],
                 snapshot,
                 Arc::new(traffic::TrafficContext::fresh()),
@@ -135,6 +136,7 @@ async fn vless_listener_rejects_a_banned_membership_before_dialing() {
         uuid: user.to_string(),
         user_id: "user-a".into(),
         ss2022_psk_b64: None,
+        hysteria2_password: None,
     }];
     let traffic = Arc::new(traffic::TrafficContext::fresh());
     traffic.sync_memberships(&[("user-a".to_string(), "endpoint-a".to_string())]);

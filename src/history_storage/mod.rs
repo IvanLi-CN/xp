@@ -393,6 +393,8 @@ fn json_fallback_path(data_dir: &Path) -> PathBuf {
     data_dir.join(JSON_FALLBACK_FILE)
 }
 
+pub(crate) use startup::read_desired_state_for_downgrade;
+
 fn migrate_json_snapshots(data_dir: &Path, db_path: &Path) -> Result<()> {
     let staging_path = data_dir.join(SQLITE_STAGING_FILE);
     if staging_path.exists() {

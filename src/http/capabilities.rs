@@ -67,6 +67,7 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "admin.endpoint-mihomo-smux",
         "admin.endpoint-vless-xhttp",
         "admin.endpoint-vless-xmux-settings-v1",
+        "admin.endpoint-hysteria2",
         "admin.endpoint-conditional-update",
         "admin.alerts",
         "admin.resource-monitoring",
@@ -100,6 +101,9 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
     }
     if crate::uptime_runtime::icmp_supported() {
         capabilities.push("admin.service-monitor-icmp-v1");
+    }
+    if !crate::upgrade_job::is_container_runtime() {
+        capabilities.push("ingress.hysteria2-v1");
     }
 
     capabilities

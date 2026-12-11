@@ -145,6 +145,8 @@ mod capabilities;
 mod console_runtime_policy;
 mod endpoint_create;
 mod history_repository;
+mod hysteria2_downgrade;
+mod hysteria2_tls;
 mod join_capability;
 mod join_protocol;
 mod membership_restore;
@@ -260,6 +262,7 @@ impl From<StoreError> for ApiError {
                 crate::domain::DomainError::NodeEndpointSetChanged { .. }
                 | crate::domain::DomainError::NodeLifecycleOperationActive { .. }
                 | crate::domain::DomainError::EndpointChanged { .. }
+                | crate::domain::DomainError::EndpointPortConflict { .. }
                 | crate::domain::DomainError::ServiceMonitorExists { .. }
                 | crate::domain::DomainError::ServiceMonitorChanged { .. } => {
                     ApiError::conflict(domain.to_string())
@@ -272,6 +275,7 @@ impl From<StoreError> for ApiError {
             | StoreError::InvalidMembershipOperation { .. } => {
                 ApiError::conflict(value.to_string())
             }
+            StoreError::InvalidHysteria2Meta { .. } => ApiError::invalid_request(value.to_string()),
             StoreError::ResourcePolicyConflict { current_revision } => {
                 let mut error = ApiError::new(
                     "revision_conflict",
@@ -1099,6 +1103,10 @@ pub fn build_router_with_mesh_telemetry(
             post(node_metadata::admin_internal_update_node_metadata),
         )
         .route(
+            "/_internal/endpoints/hysteria2-self-signed-certificate",
+            post(hysteria2_tls::admin_internal_hysteria2_self_signed_certificate),
+        )
+        .route(
             "/_internal/report-node-state",
             post(node_capability_report::admin_internal_report_node_state),
         )
@@ -1178,6 +1186,10 @@ pub fn build_router_with_mesh_telemetry(
         .route(
             "/_internal/history-repository/quota",
             post(history_repository::quota::admin_internal_history_repository_quota),
+        )
+        .route(
+            "/_internal/raft/prepare-hysteria2-downgrade",
+            post(hysteria2_downgrade::prepare),
         )
         .route(
             "/_internal/history-repository/recovery-preflight",
@@ -5014,6 +5026,15 @@ async fn admin_start_upgrade(
     }))
 }
 
+fn public_endpoint(mut endpoint: Endpoint) -> Endpoint {
+    if endpoint.kind == EndpointKind::Hysteria2
+        && let Some(meta) = endpoint.meta.as_object_mut()
+    {
+        meta.remove("key_pem");
+    }
+    endpoint
+}
+
 async fn admin_list_endpoints(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<Items<AdminEndpointWithProbe>>, ApiError> {
@@ -5032,7 +5053,7 @@ async fn admin_list_endpoints(
                     24,
                     &participant_counts,
                 ),
-                endpoint,
+                endpoint: public_endpoint(endpoint),
             })
             .collect(),
     }))
@@ -5058,7 +5079,7 @@ async fn admin_get_endpoint(
     let now = Utc::now();
     Ok(Json(AdminEndpointWithProbe {
         probe: build_endpoint_probe_summary(&store, &endpoint.endpoint_id, now, 24),
-        endpoint,
+        endpoint: public_endpoint(endpoint),
     }))
 }
 
@@ -6236,10 +6257,15 @@ async fn admin_patch_endpoint_local(
     };
 
     let desired_port = req.port.unwrap_or(endpoint.port);
+    let node_changed = desired_node_id != endpoint.node_id;
+    let desired_transports = crate::domain::endpoint_transports(&endpoint.kind);
     if endpoints.iter().any(|e| {
         e.endpoint_id != endpoint.endpoint_id
             && e.node_id == desired_node_id
             && e.port == desired_port
+            && crate::domain::endpoint_transports(&e.kind)
+                .iter()
+                .any(|transport| desired_transports.contains(transport))
     }) {
         return Err(ApiError::conflict(format!(
             "endpoint port conflict on target node: node_id={desired_node_id} port={desired_port}"
@@ -6397,6 +6423,114 @@ async fn admin_patch_endpoint_local(
                     serde_json::to_value(meta).map_err(|e| ApiError::internal(e.to_string()))?;
             }
         }
+        EndpointKind::Hysteria2 => {
+            if req.reality.is_some()
+                || req.canary_upstream.is_some()
+                || req.accepted_authorities.is_some()
+                || req.mihomo_smux.is_some()
+                || req.mihomo_xmux.is_some()
+                || req.transport.is_some()
+            {
+                return Err(ApiError::invalid_request(concat!(
+                    "hysteria2 endpoints support only port, tls_mode, obfs, ",
+                    "bandwidth, masquerade, ports and hop_interval updates"
+                )));
+            }
+            let mut meta: crate::protocol::Hysteria2EndpointMeta =
+                serde_json::from_value(endpoint.meta.clone())
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+            let target_node = nodes
+                .iter()
+                .find(|node| node.node_id == endpoint.node_id)
+                .cloned()
+                .ok_or_else(|| ApiError::invalid_request("node not found"))?;
+            if node_changed {
+                join_capability::require_hysteria2_ingress_on_node(&state, &target_node).await?;
+            }
+            let next_tls_mode = req.tls_mode.unwrap_or(meta.tls_mode);
+            if next_tls_mode != meta.tls_mode
+                || (node_changed && next_tls_mode == crate::protocol::Hysteria2TlsMode::SelfSigned)
+            {
+                match next_tls_mode {
+                    crate::protocol::Hysteria2TlsMode::Managed => {
+                        meta.cert_pin_sha256 = None;
+                        meta.cert_pem = None;
+                    }
+                    crate::protocol::Hysteria2TlsMode::SelfSigned => {
+                        let (cert, pin) =
+                            endpoint_create::issue_hysteria2_self_signed(&state, &target_node)
+                                .await?;
+                        meta.cert_pin_sha256 = Some(pin);
+                        meta.cert_pem = Some(cert);
+                    }
+                }
+                meta.tls_mode = next_tls_mode;
+            }
+            if let Some(enabled) = req.obfs_enabled {
+                if enabled && meta.obfs_password.is_none() {
+                    meta.obfs_password = Some(crate::protocol::generate_hysteria2_obfs_password());
+                } else if !enabled {
+                    meta.obfs_password = None;
+                }
+            }
+            if let Some(bandwidth) = req.bandwidth {
+                meta.bandwidth = bandwidth;
+            }
+            if let Some(masquerade) = req.masquerade {
+                meta.masquerade = masquerade;
+            }
+            if let Some(ports) = req.ports {
+                meta.ports = ports;
+            }
+            if let Some(hop_interval_secs) = req.hop_interval_secs {
+                meta.hop_interval_secs = hop_interval_secs;
+            }
+            if let Some(ports) = meta.ports
+                && (ports.start > ports.end
+                    || ports.start < 1024
+                    || ports.end - ports.start >= xp_proxy_core::control::HYSTERIA2_MAX_HOP_PORTS)
+            {
+                return Err(ApiError::invalid_request("invalid hysteria2 port range"));
+            }
+            if meta.hop_interval_secs < 5 {
+                return Err(ApiError::invalid_request(
+                    "hysteria2 hop interval must be at least 5 seconds",
+                ));
+            }
+            match meta.masquerade.mode {
+                crate::protocol::Hysteria2MasqueradeMode::Proxy => {
+                    let target = meta.masquerade.target.trim();
+                    if !target.is_empty()
+                        && !target.starts_with("http://")
+                        && !target.starts_with("https://")
+                        && !target.starts_with("unix://")
+                    {
+                        return Err(ApiError::invalid_request(
+                            "hysteria2 masquerade proxy must be an http, https or unix URL",
+                        ));
+                    }
+                }
+                crate::protocol::Hysteria2MasqueradeMode::File => {
+                    if meta.masquerade.target.trim().is_empty() {
+                        return Err(ApiError::invalid_request(
+                            "hysteria2 masquerade file dir must not be empty",
+                        ));
+                    }
+                }
+                crate::protocol::Hysteria2MasqueradeMode::String => {
+                    if !(200..=599).contains(&meta.masquerade.status)
+                        || meta.masquerade.status == 233
+                    {
+                        return Err(ApiError::invalid_request(
+                            "hysteria2 masquerade status must be 200..=599 and not 233",
+                        ));
+                    }
+                }
+                crate::protocol::Hysteria2MasqueradeMode::NotFound => {}
+            }
+            endpoint.meta =
+                serde_json::to_value(meta).map_err(|e| ApiError::internal(e.to_string()))?;
+        }
     }
 
     let _ = raft_write(
@@ -6408,7 +6542,7 @@ async fn admin_patch_endpoint_local(
     )
     .await?;
     state.reconcile.request_full();
-    Ok(Json(endpoint))
+    Ok(Json(public_endpoint(endpoint)))
 }
 
 fn managed_vless_reality_for_node(
@@ -8688,6 +8822,8 @@ async fn get_subscription_mihomo_provider_system(
 
 #[cfg(test)]
 mod cluster_join_tests;
+#[cfg(test)]
+mod hysteria2_create_tests;
 #[cfg(test)]
 mod restore_membership_tests;
 #[cfg(test)]

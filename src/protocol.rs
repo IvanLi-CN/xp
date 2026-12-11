@@ -1,6 +1,7 @@
 use base64::Engine as _;
 use rand::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use std::net::SocketAddr;
 
 pub const SS2022_METHOD_2022_BLAKE3_AES_128_GCM: &str = "2022-blake3-aes-128-gcm";
@@ -242,6 +243,171 @@ pub struct Ss2022EndpointMeta {
     pub mihomo_smux: MihomoSmuxConfig,
     #[serde(default)]
     pub managed_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Hysteria2TlsMode {
+    #[default]
+    Managed,
+    SelfSigned,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2BandwidthConfig {
+    pub up_mbps: u32,
+    pub down_mbps: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Hysteria2MasqueradeMode {
+    Proxy,
+    File,
+    #[default]
+    String,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2MasqueradeConfig {
+    #[serde(default)]
+    pub mode: Hysteria2MasqueradeMode,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default = "default_masquerade_status")]
+    pub status: u16,
+}
+
+impl Default for Hysteria2MasqueradeConfig {
+    fn default() -> Self {
+        Self {
+            mode: Hysteria2MasqueradeMode::Proxy,
+            target: String::new(),
+            status: default_masquerade_status(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hysteria2EndpointMeta {
+    #[serde(default)]
+    pub tls_mode: Hysteria2TlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_pin_sha256: Option<String>,
+    /// PEM certificate for `self_signed` mode. Absent for managed endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<Hysteria2BandwidthConfig>,
+    #[serde(default)]
+    pub masquerade: Hysteria2MasqueradeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Hysteria2PortRange>,
+    #[serde(default = "default_hysteria2_hop_interval")]
+    pub hop_interval_secs: u16,
+}
+
+fn default_masquerade_status() -> u16 {
+    404
+}
+
+/// Generated self-signed material for one Hysteria2 endpoint.
+pub struct Hysteria2SelfSigned {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub pin_sha256: String,
+}
+
+#[derive(Clone)]
+pub struct Hysteria2LocalKey {
+    key_pem: String,
+    key_path: std::path::PathBuf,
+}
+
+impl Hysteria2LocalKey {
+    pub fn key_path(&self) -> &std::path::Path {
+        &self.key_path
+    }
+
+    pub fn load_or_create(data_dir: &std::path::Path) -> anyhow::Result<Self> {
+        let path = data_dir.join("hysteria2-self-signed-key.pem");
+        if let Ok(key_pem) = std::fs::read_to_string(&path) {
+            return Ok(Self {
+                key_pem,
+                key_path: path,
+            });
+        }
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let key_pem = key.serialize_pem();
+        std::fs::create_dir_all(data_dir)?;
+        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        crate::cluster_metadata::write_atomic_private_strict(&temporary, key_pem.as_bytes())?;
+        match std::fs::hard_link(&temporary, &path) {
+            Ok(()) => std::fs::remove_file(&temporary)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&temporary)?;
+                return Self::load_or_create(data_dir);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error.into());
+            }
+        }
+        Ok(Self {
+            key_pem,
+            key_path: path,
+        })
+    }
+
+    /// Loads the node-local key only when it already exists.
+    ///
+    /// A missing key must never be replaced silently: the endpoint metadata already carries a
+    /// certificate signed by the original key, and a fresh key would not match it.
+    pub fn load_existing(data_dir: &std::path::Path) -> Option<Self> {
+        let path = data_dir.join("hysteria2-self-signed-key.pem");
+        std::fs::read_to_string(&path).ok().map(|key_pem| Self {
+            key_pem,
+            key_path: path,
+        })
+    }
+}
+
+pub fn generate_hysteria2_self_signed(
+    host: &str,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Hysteria2SelfSigned> {
+    let key = Hysteria2LocalKey::load_or_create(data_dir)?;
+    let keypair = rcgen::KeyPair::from_pem(&key.key_pem)?;
+    let mut params = rcgen::CertificateParams::new(vec![host.to_string()])?;
+    let issued = time::OffsetDateTime::now_utc();
+    params.not_before = issued - time::Duration::minutes(5);
+    params.not_after = issued + time::Duration::days(3652);
+    let cert = params.self_signed(&keypair)?;
+    let pin_sha256 = hex::encode(sha2::Sha256::digest(cert.der()));
+    Ok(Hysteria2SelfSigned {
+        cert_pem: cert.pem(),
+        key_pem: key.key_pem,
+        pin_sha256,
+    })
+}
+
+/// Generates a fresh Salamander password for a Hysteria2 endpoint.
+pub fn generate_hysteria2_obfs_password() -> String {
+    let bytes: [u8; 32] = rand::random();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn default_hysteria2_hop_interval() -> u16 {
+    30
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

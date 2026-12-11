@@ -111,6 +111,7 @@ pub fn snapshot_v3(
                 uuid: String::new(),
                 user_id: user_id.clone(),
                 ss2022_psk_b64: psk.clone(),
+                hysteria2_password: None,
             })
             .collect(),
         memberships: memberships
@@ -186,7 +187,7 @@ impl ProxyFixture {
                     .parse::<SocketAddr>()
                     .ok()
                     .map(|address| address.port()),
-                ListenerSnapshot::VlessXhttp { .. } => None,
+                ListenerSnapshot::VlessXhttp { .. } | ListenerSnapshot::Hysteria2 { .. } => None,
             })
             .expect("fixture snapshot has an SS2022 listener");
         let dir = tempfile::tempdir().expect("fixture tempdir");

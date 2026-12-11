@@ -1,44 +1,44 @@
 # 兼容性基线
 
-本矩阵是 native proxy 的发布门禁。只有锁定具体版本、fixture identity 和运行
-环境后，才能宣称兼容；协议单测或单向 smoke 不能替代四条路径的
-互操作证据。
+本矩阵是 native proxy 的发布门禁。只有锁定具体版本、fixture identity 和运行环境后，才能宣称兼容；协议单测或单向 smoke 不能替代对应方向的互操作证据。
 
 ## 固定版本
 
-- Xray：`26.3.27`，证据来源是
-  `scripts/e2e/docker-compose.xray.yml` 的默认 image tag。
-- Mihomo：`v1.19.29`，证据来源是
-  `scripts/e2e/install-mihomo-v1.19.29.sh`。
-- Native VLESS protocol：TCP VLESS + REALITY + XHTTP `stream-one`，证据来源是主题
-  SPEC 与 golden snapshot。
+固定互操作基线：Xray `26.3.27`（`scripts/e2e/docker-compose.xray.yml` 默认 image tag）与 Mihomo `v1.19.29`（`scripts/e2e/install-mihomo-v1.19.29.sh`）；Native VLESS protocol 为 TCP VLESS + REALITY + XHTTP `stream-one`。
 
-未明确写入版本、平台、镜像 digest/asset checksum 和测试产物 identity 的运行，
-不能成为 release compatibility evidence。
+未明确写入版本、平台、镜像 digest/asset checksum 和测试产物 identity 的运行，不能成为 release compatibility evidence。
 
 ## 控制协议版本
 
-native control protocol 为 v3。`ListenerSnapshot` 是带协议标签的联合体：`vless_xhttp` 分支
-保留 REALITY、path、fallbacks 与 XMUX 字段，`ss2022` 分支只表达 bind、endpoint_id、method
-与 server PSK。v2 与 v3 互不接受对方的快照或状态响应，`xp` 与 `xp-proxy` 必须成对部署。
+native control protocol v4 增加 `hysteria2` listener；v3/v4 互不接受对方的控制请求或 Proxy Snapshot。VLESS XHTTP 与 SS2022 的互操作矩阵仍按各自主题和本文件中的固定基线执行。
 
-上述 Compatibility Baseline 不因协议升版改变。SS2022 的方法、EIH、TCP/UDP 线格式与参考实现
-互操作证据由 [native SS2022 主题](../native-ss2022-proxy/SPEC.md) 定义，并与本矩阵使用同一
-锁定基线和候选 SHA；本文件不预先声明尚未运行的 SS2022 互操作结果。
+回退准备生成旧版可读的 **Raft 快照**，不转换 Proxy Snapshot。保留的 Raft 日志也须由目标版本读取。
+
+详见 [Hysteria2 规范](../native-hysteria2-proxy/SPEC.md)。
+
+## Hysteria2（部分交付）
+
+当前锁定的 Hysteria2 peer 基线为 official `app/v2.14.0`、sing-box `v1.14.8`、Mihomo `v1.19.29`、`shoes 0.3.8` 与 `rsteria2 0.1.1`。下列条目描述具体 fixture 覆盖，不应从一个方向推断反方向兼容：
+
+- Official Hysteria2 client → native listener：TCP、UDP、Salamander。
+- Native client → official Hysteria2 server：TCP、UDP、Salamander。
+- sing-box client → native listener：TCP only；fixture 未覆盖 UDP。
+- Mihomo client → native listener：TCP only；fixture 未覆盖 UDP。
+- Native client → `shoes` server：TCP、UDP；该 server fixture 未覆盖 Salamander 或 Brutal。
+- `rsteria2` client → native listener：TCP only；fixture 未覆盖 UDP。
+
+Brutal、端口跳跃与 masquerade proxy 尚未纳入跨实现门禁，BBR 未做吞吐门禁。peer 不支持或 fixture 未覆盖的方向/transport 必须标明未覆盖。
+
+[systemd 成对切换证据](../native-hysteria2-proxy/IMPLEMENTATION.md)不覆盖 OpenRC 或自动恢复。
+
+删除 Hysteria2 端点不自动清理 Raft WAL；准备流程通过兼容快照和日志清理完成回退前置条件。
 
 ## 互操作矩阵
 
-- **Rust inbound <- Xray outbound：** Xray `26.3.27` VLESS/REALITY/XHTTP client。
-  必须证明正确握手、认证、大小 payload、并发 stream、idle reuse，
-  以及主动断线后 reconnect。
-- **Rust inbound <- Mihomo client：** Mihomo `v1.19.29` YAML 与 URI。
-  必须证明 `network: xhttp`、`alpn: [h2]`、固定 path/mode、六项 XMUX、
-  连接上限和重连。
-- **Rust outbound -> Xray inbound：** Xray `26.3.27` inbound。
-  必须证明 Rust client REALITY key schedule、SNI/ALPN/fingerprint、VLESS framing 和
-  TCP payload。
-- **Rust outbound -> Mihomo-compatible server：** 固定 Mihomo-compatible H2/REALITY
-  fixture。必须证明 server compatibility、stream cancellation、错误凭据和远端关闭。
+- **Rust inbound <- Xray outbound：** Xray `26.3.27` VLESS/REALITY/XHTTP client。必须证明正确握手、认证、大小 payload、并发 stream、idle reuse，以及主动断线后 reconnect。
+- **Rust inbound <- Mihomo client：** Mihomo `v1.19.29` YAML 与 URI。必须证明 `network: xhttp`、`alpn: [h2]`、固定 path/mode、六项 XMUX、连接上限和重连。
+- **Rust outbound -> Xray inbound：** Xray `26.3.27` inbound。必须证明 Rust client REALITY key schedule、SNI/ALPN/fingerprint、VLESS framing 和 TCP payload。
+- **Rust outbound -> Mihomo-compatible server：** 固定 Mihomo-compatible H2/REALITY fixture。必须证明 server compatibility、stream cancellation、错误凭据和远端关闭。
 
 每一方向都必须记录：
 
@@ -50,41 +50,30 @@ native control protocol 为 v3。`ListenerSnapshot` 是带协议标签的联合�
 
 ## Fallback 矩阵
 
-fallback 是 endpoint snapshot 的固定配置，不接受客户端任意 target、Host、SNI、URL
-或 authority。必须分别验证：
+fallback 是 endpoint snapshot 的固定配置，不接受客户端任意 target、Host、SNI、URL 或 authority。必须分别验证：
 
 - `http`：协议级 request relay、固定 authority、请求/响应 hop-by-hop header 清理。
 - `https`：只向固定 authority 建立 TLS tunnel；错误 SNI/authority 不得扩大目标。
 - `h2`：HTTP/2 over TLS 的固定目标、stream 生命周期和 header 过滤。
 - `h2c`：cleartext HTTP/2 prior-knowledge 的固定目标、stream 生命周期和 header 过滤。
 
-主人尚未确认四种 scheme 是否都要求协议级语义。
-若最终合同只需 raw TCP compatibility，必须显式缩小 scheme 枚举并同步 SPEC；
-实现不得静默把四种 scheme 都当作 raw relay。
+若最终合同只需 raw TCP compatibility，必须显式缩小 scheme 枚举并同步 SPEC；实现不得静默把四种 scheme 都当作 raw relay。
 
-另需覆盖：目标拒绝、空 authority、authority alias、错误 scheme、redirect。
-还需覆盖上游超时、上游断开、malformed request、重复 header 和任意目标注入。
+另需覆盖：目标拒绝、空 authority、authority alias、错误 scheme、redirect、上游超时、上游断开、malformed request、重复 header 和任意目标注入。
 
 ## Deployment evidence
 
 Compatibility Baseline 之外还必须有 Agent VM evidence：
 
 - systemd 独立 `xp-proxy` service 的安装、权限、ready、stop/drain、升级和回滚；
-- OpenRC 独立 service 的 `stop -> stopped twice -> start -> ready twice`，以及 crashed
-  state、respawn、upgrade 和 rollback；
+- OpenRC 独立 service 的 `stop -> stopped twice -> start -> ready twice`，以及 crashed state、respawn、upgrade 和 rollback；
 - Xray/native 同端口冲突、两端口并行、双 owner fail-closed 和 owner handoff；
-- proxy crash、XP crash、control socket 消失、陈旧 snapshot、generation conflict 和
-  unknown outcome；
-- release asset checksum、transaction backup、`rollback_failed`、
-  `cleanup_incomplete: committed_upgrade` 和 secret/symlink 安全检查。
+- proxy crash、XP crash、control socket 消失、陈旧 snapshot、generation conflict 和 unknown outcome；
+- release asset checksum、transaction backup、`rollback_failed`、`cleanup_incomplete: committed_upgrade` 和 secret/symlink 安全检查。
 
 ## Evidence policy
 
-只有四条互操作路径、fallback、部署、资源和安全 evidence 全部绑定到同一
-候选 SHA，并且 `active_ingress` 条件全部成立时，才能把 native proxy
-标记为可用。
-Xray/Mihomo 的单元测试、现有 XHTTP spike 或“xp-proxy 进程已启动”都不能单独
-解锁 production capability。
+只有对应 native 协议互操作路径、fallback、部署、资源和安全 evidence 全部绑定到同一候选 SHA，并且 `active_ingress` 条件全部成立时，才能把 native proxy 标记为可用。Xray/Mihomo 的单元测试、现有 XHTTP spike 或“xp-proxy 进程已启动”都不能单独解锁 production capability。
 
 ## IPv6 TCP 验证入口
 
@@ -114,12 +103,7 @@ Linux 故障使用 `scripts/testbox/native-ip-faults.py`，只在临时 mount/ne
 
 ## 托管 REALITY TLS fallback
 
-使用 XP 生成的托管端点快照，让 Xray 26.3.27 与 xp-proxy 使用同一个 HTTPS canary。
-`canary_upstream` 留空。普通 HTTPS 在 HTTP/1.1 和 HTTP/2 下均须返回 canary 的证书；
-`/generate_204` 须返回 204，签名 Mesh 须通过，未授权请求须拒绝。
-记录 canary 不可达、错误 SNI 和畸形 TLS 的表现。无需复制 Xray 认证前拨号行为。
-跨 control 协议版本（v2/v3）须覆盖双方拒绝发布和拒绝激活；能力缺失时仍须拒绝发布要求
-该能力的新 snapshot。
+使用 XP 生成的托管端点快照，让 Xray 26.3.27 与 xp-proxy 使用同一个 HTTPS canary。`canary_upstream` 留空。普通 HTTPS 在 HTTP/1.1 和 HTTP/2 下均须返回 canary 的证书；`/generate_204` 须返回 204，签名 Mesh 须通过，未授权请求须拒绝。记录 canary 不可达、错误 SNI 和畸形 TLS 的表现。无需复制 Xray 认证前拨号行为。跨 control 协议版本（v2/v3）须覆盖双方拒绝发布和拒绝激活；能力缺失时仍须拒绝发布要求该能力的新 snapshot。
 
 在隔离环境中运行以下探针，使用同一候选构建的两个 Rust 程序及锁定的 Xray 资产。探针生成临时证书和集群身份，并使用 XP 自己发布的快照。
 

@@ -24,7 +24,9 @@ fn vless_parts(
             xmux,
             ..
         } => (path, reality_tls_target, reality, fallbacks, xmux),
-        ListenerSnapshot::Ss2022 { .. } => panic!("expected a VLESS listener"),
+        ListenerSnapshot::Ss2022 { .. } | ListenerSnapshot::Hysteria2 { .. } => {
+            panic!("expected a VLESS listener")
+        }
     }
 }
 
@@ -715,7 +717,7 @@ async fn a_proxy_speaking_a_foreign_control_protocol_is_rejected() {
 }
 
 #[tokio::test]
-async fn a_v3_proxy_rejects_a_snapshot_written_by_another_protocol_version() {
+async fn a_proxy_rejects_a_snapshot_written_by_another_protocol_version() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("proxy.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -758,9 +760,10 @@ async fn a_v3_proxy_rejects_a_snapshot_written_by_another_protocol_version() {
     let error = publish_snapshot(&socket, snapshot).await.unwrap_err();
     task.await.unwrap();
     assert!(
-        error
-            .to_string()
-            .contains("unsupported snapshot protocol version: 2"),
+        error.to_string().contains(&format!(
+            "unsupported snapshot protocol version: {}",
+            CONTROL_PROTOCOL_VERSION - 1
+        )),
         "unexpected error: {error}"
     );
 }
