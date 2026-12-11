@@ -5,6 +5,7 @@ use std::{
     sync::Mutex,
 };
 
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -16,6 +17,14 @@ use xp_proxy_core::{
     control::{ControlOperation, ControlRequest, ControlResponse, decode_frame, encode_frame},
 };
 
+#[derive(Clone)]
+struct PublishedSnapshot {
+    content_hash: [u8; 32],
+    generation: u64,
+}
+
+/// Content hash of the last snapshot this XP process successfully activated.
+static LAST_PUBLISHED: Mutex<Option<PublishedSnapshot>> = Mutex::new(None);
 static GENERATION_LOCK: Mutex<()> = Mutex::new(());
 
 #[path = "native_proxy_hysteria2.rs"]
@@ -341,6 +350,13 @@ fn build_snapshot_with_enabled(
     Ok(snapshot)
 }
 
+fn snapshot_content_hash(snapshot: &ProxySnapshot) -> [u8; 32] {
+    let mut normalized = snapshot.clone();
+    normalized.generation = 0;
+    let bytes = serde_json::to_vec(&normalized).expect("native proxy snapshot serializes");
+    Sha256::digest(bytes).into()
+}
+
 fn next_persistent_generation() -> anyhow::Result<u64> {
     let _guard = GENERATION_LOCK
         .lock()
@@ -425,30 +441,53 @@ pub async fn publish_reconciled_snapshot(
         cluster_ca_key_pem,
         canary,
     ) {
-        Ok(mut snapshot) => {
-            match next_persistent_generation() {
-                Ok(generation) => snapshot.generation = generation,
-                Err(error) => {
-                    tracing::warn!(%error, "native proxy generation persistence failed");
-                    return;
-                }
-            }
-            let generation = snapshot.generation;
-            if let Err(error) = publish_snapshot(&socket, snapshot).await {
-                tracing::warn!(
-                    %error,
-                    generation,
-                    node_id = local_node_id,
-                    socket = %socket.display(),
-                    "native proxy snapshot publication failed"
-                );
-            } else {
-                tracing::info!(socket = %socket.display(), "native proxy snapshot published");
-            }
-        }
+        Ok(snapshot) => publish_if_changed(&socket, snapshot).await,
         Err(error) => {
             tracing::warn!(%error, "native proxy snapshot construction failed")
         }
+    }
+}
+
+async fn publish_if_changed(socket: &std::path::Path, mut snapshot: ProxySnapshot) {
+    let content_hash = snapshot_content_hash(&snapshot);
+    let cached = LAST_PUBLISHED
+        .lock()
+        .expect("native proxy publication lock poisoned")
+        .clone();
+    if let Some(cached) = cached.filter(|cached| cached.content_hash == content_hash)
+        && let Ok(response) = probe_status(socket).await
+        && response.error.is_none()
+        && response.generation == cached.generation
+    {
+        tracing::debug!(
+            generation = cached.generation,
+            "native proxy snapshot unchanged; skipping publication"
+        );
+        return;
+    }
+    let generation = match next_persistent_generation() {
+        Ok(generation) => generation,
+        Err(error) => {
+            tracing::warn!(%error, "native proxy generation persistence failed");
+            return;
+        }
+    };
+    snapshot.generation = generation;
+    if let Err(error) = publish_snapshot(socket, snapshot).await {
+        tracing::warn!(
+            %error,
+            generation,
+            socket = %socket.display(),
+            "native proxy snapshot publication failed"
+        );
+    } else {
+        *LAST_PUBLISHED
+            .lock()
+            .expect("native proxy publication lock poisoned") = Some(PublishedSnapshot {
+            content_hash,
+            generation,
+        });
+        tracing::info!(socket = %socket.display(), "native proxy snapshot published");
     }
 }
 
