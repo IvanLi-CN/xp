@@ -19,10 +19,13 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
 
 ## 已覆盖的实现面
 
-- 固定 Resource Domain、四个运行角色、字段级 capability/reason code、Linux
-  `/proc`/cgroup/statvfs reader。XP 读取自身；systemd 读取固定 unit cgroup，OpenRC 读取固定
-  supervisor PID 文件的直接子进程，官方单镜像容器读取入口写入并以启动时间校验的私有身份文件。canary 是 XP
-  进程内任务，启用时显式返回 `runtime_not_separable`，不复制 XP 指标。
+- 固定 Resource Domain、四个运行角色（`xp`、当前 ingress role、`cloudflared`、`canary`）、字段级
+  capability/reason code、Linux `/proc`/cgroup/statvfs reader。ingress role 由本地
+  `/etc/xp/runtime.json` 选择：`xray` 读取 Xray unit，`xp-proxy` 读取 `xp-proxy.service`/`xp-proxy`，两者互斥；
+  官方单镜像容器始终只上报 `xray`。旧 consumer 未携带 `role_set=ingress-runtime-v1` 时返回 legacy 四角色形状。
+  XP 读取自身；systemd 读取固定 unit cgroup，OpenRC 读取固定 supervisor PID 文件的直接子进程，官方单镜像容器
+  读取入口写入并以启动时间校验的私有身份文件。canary 是 XP 进程内任务，启用时显式返回
+  `runtime_not_separable`，不复制 XP 指标。
 - 15 秒单调 Skip 采样、240 点内存环、分钟 Rollup（min/mean/max/last、expected/captured）
   和 counter reset 饱和处理。
 - 独立 WAL Resource Store，分钟留存上限、policy revision、资源告警状态和 bounded capture
@@ -47,6 +50,10 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
   the page session, with observed time, last successful read time, and stale age kept distinct.
 - systemd/OpenRC/Docker 共用完整 `XP_DATA_DIR`，升级路径必须保留
   `resource_metrics.sqlite3`。
+- 跨版本资源 history 以 `admin.resource-monitoring.xp-proxy-role-v1` 能力报告为闸门：只有所有 Raft member 与所有
+  Ready History Repository 都支持时，
+  source 才把 `xp_proxy` metric key 写入 signed `resource_metrics.v1`；否则投递前剥离。含 `xp_proxy`
+  role override 的 policy 写入使用同一 voter 能力闸门，旧 voter 未升级前返回 `coordinated_upgrade_required`。
 - Repository membership 变更和新节点加入在提交前按 82 MiB/可采集节点和 40%/4 GiB quota
   上限执行资源历史 capacity preflight，并返回稳定 `resource_history_capacity_rejected` 详情。
 

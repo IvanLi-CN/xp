@@ -126,3 +126,12 @@ export const supportedResourceSnapshot: ResourceSnapshot = {
 		},
 	],
 };
+
+export const xpProxyResourceSnapshot: ResourceSnapshot = {
+	...supportedResourceSnapshot,
+	runtimes: supportedResourceSnapshot.runtimes.map((runtime) =>
+		runtime.role === "xray"
+			? { ...runtime, role: "xp_proxy" as const }
+			: runtime,
+	),
+};

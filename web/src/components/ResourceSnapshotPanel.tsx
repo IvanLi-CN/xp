@@ -7,11 +7,12 @@ import * as echarts from "echarts/core";
 import { SVGRenderer } from "echarts/renderers";
 import { useEffect, useMemo, useState } from "react";
 
-import type {
-	NodeResourceHistoryMetric,
-	ResourceRole,
-	ResourceSnapshot,
-	RuntimeResourceHistoryMetric,
+import {
+	type NodeResourceHistoryMetric,
+	type ResourceRole,
+	type ResourceSnapshot,
+	type RuntimeResourceHistoryMetric,
+	resourceRoleLabel,
 } from "../api/adminResources";
 import { classifyResourceError } from "../utils/resourceError";
 import { Icon } from "./Icon";
@@ -608,6 +609,20 @@ export function ResourceSnapshotPanel(props: {
 }) {
 	const { snapshot } = props;
 	const isOnline = props.isOnline ?? true;
+	useEffect(() => {
+		if (
+			props.selectedRuntimeRole &&
+			!snapshot.runtimes.some(
+				(runtime) => runtime.role === props.selectedRuntimeRole,
+			)
+		) {
+			props.onRuntimeDetailsChange(null);
+		}
+	}, [
+		props.selectedRuntimeRole,
+		props.onRuntimeDetailsChange,
+		snapshot.runtimes,
+	]);
 	return (
 		<div className="space-y-4">
 			<div className="flex flex-wrap items-center justify-between gap-2">
@@ -706,7 +721,7 @@ export function ResourceSnapshotPanel(props: {
 				<div className="grid gap-3 sm:grid-cols-2">
 					{snapshot.runtimes.map((runtime) => (
 						<button
-							aria-label={`Open ${runtime.role} resource details`}
+							aria-label={`Open ${resourceRoleLabel(runtime.role)} resource details`}
 							aria-expanded={props.selectedRuntimeRole === runtime.role}
 							className={[
 								"rounded-lg border border-border/60 bg-muted/20 p-3 text-left",
@@ -725,7 +740,9 @@ export function ResourceSnapshotPanel(props: {
 						>
 							<div className="mb-2 flex items-center justify-between gap-2">
 								<div className="flex items-center gap-2">
-									<span className="font-semibold">{runtime.role}</span>
+									<span className="font-semibold">
+										{resourceRoleLabel(runtime.role)}
+									</span>
 									<Badge
 										variant={
 											runtime.state === "managed" ? "secondary" : "outline"
@@ -792,7 +809,7 @@ function RuntimeResourceDetails(props: {
 		<section aria-labelledby="runtime-resource-history-heading">
 			<div className="mb-2">
 				<p className="font-semibold" id="runtime-resource-history-heading">
-					{props.role} resource history
+					{resourceRoleLabel(props.role)} resource history
 				</p>
 				<p className="text-xs text-muted-foreground">
 					Fixed managed-runtime measurements only. Unavailable measurements

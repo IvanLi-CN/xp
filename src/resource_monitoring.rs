@@ -40,6 +40,9 @@ pub const RESOURCE_HOUR_PAYLOAD_LIMIT: usize = 768;
 pub const RESOURCE_HISTORY_PER_NODE_CAPACITY_BYTES: u64 = 82 * 1024 * 1024;
 pub const RESOURCE_HISTORY_MAX_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const CONTAINER_RUNTIME_IDENTITIES_FILE: &str = "resource-runtime-identities.json";
+pub const RESOURCE_XP_PROXY_ROLE_CAPABILITY: &str = "admin.resource-monitoring.xp-proxy-role-v1";
+pub const RESOURCE_SNAPSHOT_ROLE_SET_QUERY: &str = "role_set";
+pub const RESOURCE_SNAPSHOT_ROLE_SET_INGRESS_RUNTIME: &str = "ingress-runtime-v1";
 const RESOURCE_SAMPLE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_LOCAL_ROLLUPS: usize = 1_440;
 const MAX_ALERT_TRANSITIONS: usize = 1_000;
@@ -81,17 +84,26 @@ pub enum ResourceDomain {
 pub enum ResourceRole {
     Xp,
     Xray,
+    XpProxy,
     Cloudflared,
     Canary,
 }
 
 impl ResourceRole {
-    pub const ALL: [Self; 4] = [Self::Xp, Self::Xray, Self::Cloudflared, Self::Canary];
+    pub const ALL: [Self; 5] = [
+        Self::Xp,
+        Self::Xray,
+        Self::XpProxy,
+        Self::Cloudflared,
+        Self::Canary,
+    ];
+    pub const LEGACY: [Self; 4] = [Self::Xp, Self::Xray, Self::Cloudflared, Self::Canary];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Xp => "xp",
             Self::Xray => "xray",
+            Self::XpProxy => "xp_proxy",
             Self::Cloudflared => "cloudflared",
             Self::Canary => "canary",
         }

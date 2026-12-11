@@ -184,6 +184,17 @@ pub(super) async fn require_xmux_settings_on_members(state: &AppState) -> Result
     .await
 }
 
+pub(super) async fn require_resource_xp_proxy_role_on_voters(
+    state: &AppState,
+) -> Result<(), ApiError> {
+    require_capability_on_voters(
+        state,
+        crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY,
+        &BTreeSet::new(),
+    )
+    .await
+}
+
 pub(super) async fn require_xmux_settings_on_node(
     state: &AppState,
     node: &Node,

@@ -343,10 +343,18 @@
   datagram/raw capability is optional and fail-closed as `unsupported`, while HTTP/HTTPS/TCPING
   remain available.
 - Resource Monitoring persists bounded minute Rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3`.
-  It reads only fixed XP/Xray/cloudflared/canary identities: configured systemd cgroups, fixed
-  OpenRC supervisor PID files and direct children, or the official container entrypoint's private
-  PID/start-time identity file. It never enumerates arbitrary processes, starts a helper, or
-  treats XP-internal canary work as a separate process. Upgrades preserve the Resource Store.
+  It reads only fixed XP, active ingress runtime, cloudflared, and canary identities: configured
+  systemd cgroups, fixed OpenRC supervisor PID files and direct children, or the official container
+  entrypoint's private PID/start-time identity file. The ingress role is `xray` or `xp_proxy`
+  selected by node-local runtime state; the two are mutually exclusive and containers stay
+  Xray-only. Legacy consumers receive the four-role snapshot unless they opt into
+  `role_set=ingress-runtime-v1`; `xp_proxy` history keys are delivered only after every Raft
+  member and every ready history repository advertises
+  `admin.resource-monitoring.xp-proxy-role-v1`, and policy overrides for that role use a voter
+  barrier. Once the local Resource Store contains `xp_proxy` history keys, do not
+  downgrade to a build without the role decoder. It never enumerates arbitrary processes, starts
+  a helper, or treats XP-internal canary work as a separate process. Upgrades preserve the
+  Resource Store.
 - TCP connection history persists 1m raw samples and 5m/daily rollups for the local node in
   `${XP_DATA_DIR}/tcp_connections.sqlite3`, with a 7-day raw/5m and 90-day daily retention on the
   node and daily-only retention on a History Repository. The legacy 7-day
