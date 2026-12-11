@@ -78,13 +78,16 @@ async fn hysteria2_listener_relays_tcp_and_udp_after_userpass_auth() {
         Hysteria2Server::build(&listener, &users, &memberships, traffic.clone(), udp)
             .expect("server"),
     );
+    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
+    assert!(server.authenticate("alice:secret", peer).is_some());
+    assert!(server.authenticate("alice:secret", peer).is_some());
     let runtime = Arc::new(ListenerRuntime::default());
-    assert!(runtime.register(bind));
+    assert!(runtime.register(bind, &[crate::Transport::Udp]));
     let stop = runtime
         .bound
         .lock()
         .expect("runtime lock")
-        .get(&bind)
+        .get(&(crate::Transport::Udp, bind))
         .cloned()
         .expect("stop token");
     let manager = GenerationManager::new();
@@ -241,12 +244,12 @@ async fn official_hysteria2_client_relays_tcp() {
         Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server"),
     );
     let runtime = Arc::new(ListenerRuntime::default());
-    assert!(runtime.register(bind));
+    assert!(runtime.register(bind, &[crate::Transport::Udp]));
     let stop = runtime
         .bound
         .lock()
         .expect("runtime lock")
-        .get(&bind)
+        .get(&(crate::Transport::Udp, bind))
         .cloned()
         .expect("stop token");
     let manager = GenerationManager::new();
@@ -556,12 +559,12 @@ async fn hysteria2_listener_serves_a_port_outside_the_primary_bind() {
     );
     let runtime = Arc::new(ListenerRuntime::default());
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, base));
-    assert!(runtime.register(bind));
+    assert!(runtime.register(bind, &[crate::Transport::Udp]));
     let stop = runtime
         .bound
         .lock()
         .expect("runtime lock")
-        .get(&bind)
+        .get(&(crate::Transport::Udp, bind))
         .cloned()
         .expect("stop token");
     let manager = GenerationManager::new();

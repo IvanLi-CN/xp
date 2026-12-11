@@ -247,7 +247,7 @@ pub(super) fn test_geo_db_update_handle(
     handle
 }
 
-fn app_with(
+pub(super) fn app_with(
     tmp: &TempDir,
     reconcile: ReconcileHandle,
 ) -> (axum::Router, Arc<Mutex<JsonSnapshotStore>>) {
@@ -870,7 +870,10 @@ fn series_count_at(series: &Value, minute: &str) -> u64 {
         .unwrap_or_default()
 }
 
-async fn set_bootstrap_node_access_host(store: &Arc<Mutex<JsonSnapshotStore>>, access_host: &str) {
+pub(super) async fn set_bootstrap_node_access_host(
+    store: &Arc<Mutex<JsonSnapshotStore>>,
+    access_host: &str,
+) {
     let mut store = store.lock().await;
     let node_id = store
         .state()

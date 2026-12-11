@@ -5264,9 +5264,9 @@ providerA:
 
 fn hysteria2_endpoint(meta: serde_json::Value) -> Endpoint {
     Endpoint {
-        endpoint_id: "e1".to_string(),
-        node_id: "n1".to_string(),
-        tag: "hysteria2-e1".to_string(),
+        endpoint_id: xp_test_fixtures::subscription_endpoint_e1().to_owned(),
+        node_id: xp_test_fixtures::subscription_node_n1().to_owned(),
+        tag: xp_test_fixtures::endpoint_tag_fixture28().to_owned(),
         kind: EndpointKind::Hysteria2,
         port: 443,
         meta,
@@ -5298,6 +5298,9 @@ fn hysteria2_managed_raw_uri_and_mihomo_render_obfs_hopping_and_bandwidth() {
     assert!(uri.contains("sni=example.fixture.test"));
     assert!(uri.contains("obfs=salamander"));
     assert!(uri.contains("obfs-password=obfs-secret"));
+    assert!(uri.contains("hopInterval=30s"));
+    assert!(uri.contains("up=50%20Mbps"));
+    assert!(uri.contains("down=100%20Mbps"));
     assert!(!uri.contains("pinSHA256"));
 
     let yaml = build_clash_yaml(SEED, &u, &[m], &[ep], &[n.clone()]).unwrap();

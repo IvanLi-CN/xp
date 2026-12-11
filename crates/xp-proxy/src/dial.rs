@@ -16,6 +16,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::{TcpStream, ToSocketAddrs, lookup_host};
 
+use crate::hysteria2_target::TargetPolicy;
+
 /// Delay before dialing the next resolved address while the previous attempt is pending.
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
@@ -29,8 +31,22 @@ pub(crate) async fn connect_authority(authority: &str) -> io::Result<TcpStream> 
     connect_resolved(authority).await
 }
 
+/// Dials an authority only after the Hysteria2 target policy accepts every candidate.
+pub(crate) async fn connect_authority_with_policy(
+    authority: &str,
+    policy: &TargetPolicy,
+    allow_loopback: bool,
+) -> io::Result<TcpStream> {
+    let candidates = policy.resolve_allowed(authority, allow_loopback).await?;
+    connect_candidates(candidates).await
+}
+
 async fn connect_resolved(addrs: impl ToSocketAddrs) -> io::Result<TcpStream> {
     let candidates: Vec<SocketAddr> = lookup_host(addrs).await?.collect();
+    connect_candidates(candidates).await
+}
+
+async fn connect_candidates(candidates: Vec<SocketAddr>) -> io::Result<TcpStream> {
     let connect = |addr| async move { TcpStream::connect(addr).await };
     match candidates.as_slice() {
         [] => Err(io::Error::new(

@@ -153,7 +153,7 @@ impl TcpResponse {
             .filter(|end| *end <= bytes.len())
             .ok_or(Hysteria2Error::PacketTooShort)?;
         let message = std::str::from_utf8(&bytes[offset..message_end])
-            .map_err(|_| Hysteria2Error::InvalidAddress)?
+            .map_err(|_| Hysteria2Error::InvalidMessage)?
             .to_owned();
         offset = message_end;
         let (padding_len, consumed) = varint::decode(&bytes[offset..])?;
@@ -384,6 +384,15 @@ mod tests {
         assert!(matches!(
             TcpResponse::decode(&encoded),
             Err(Hysteria2Error::InvalidStatus)
+        ));
+    }
+
+    #[test]
+    fn tcp_response_decode_rejects_non_utf8_message() {
+        // Status, one-byte message length, invalid UTF-8, zero padding.
+        assert!(matches!(
+            TcpResponse::decode(&[0, 1, 0xff, 0]),
+            Err(Hysteria2Error::InvalidMessage)
         ));
     }
 

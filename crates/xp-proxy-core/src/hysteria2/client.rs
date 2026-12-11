@@ -109,6 +109,13 @@ pub struct Client {
     self_test: bool,
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.driver.abort();
+        self.connection.close(0u32.into(), b"done");
+    }
+}
+
 impl Client {
     /// Connects, verifies the server certificate and completes `userpass` auth.
     pub async fn connect(config: ClientConfig, auth: &str) -> Result<Self, ClientError> {
@@ -234,6 +241,10 @@ impl Client {
     /// The bound local address of the client endpoint.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.endpoint.local_addr().ok()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
     }
 }
 

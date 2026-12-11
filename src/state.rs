@@ -2402,6 +2402,27 @@ impl DesiredStateCommand {
                 }
                 validate_port(endpoint.port)?;
 
+                if let Some((start, end)) = crate::domain::endpoint_udp_span(endpoint) {
+                    for other in state.endpoints.values() {
+                        if other.endpoint_id == endpoint.endpoint_id
+                            || other.node_id != endpoint.node_id
+                        {
+                            continue;
+                        }
+                        if let Some((other_start, other_end)) =
+                            crate::domain::endpoint_udp_span(other)
+                            && start <= other_end
+                            && other_start <= end
+                        {
+                            return Err(DomainError::EndpointPortConflict {
+                                node_id: endpoint.node_id.clone(),
+                                port: start,
+                            }
+                            .into());
+                        }
+                    }
+                }
+
                 let mut endpoint = endpoint.clone();
                 if endpoint.kind == EndpointKind::VlessRealityVisionTcp {
                     let ingress_owner = endpoint.meta.get("ingress_owner").cloned();

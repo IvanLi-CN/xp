@@ -19,12 +19,14 @@ use http::{Request, Response, StatusCode};
 use quinn::{Runtime, VarInt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
     sync::{Notify, mpsc, watch},
 };
 use xp_proxy_core::{
     GenerationManager, MembershipRef, UserSnapshot,
-    control::{GenerationState, Hysteria2MasqueradeSnapshot, ListenerSnapshot},
+    control::{
+        GenerationState, HYSTERIA2_MAX_HOP_PORTS, Hysteria2MasqueradeSnapshot, ListenerSnapshot,
+    },
     hysteria2::{
         Client, ClientConfig, ObfsUdpSocket, Reassembler, TcpResponse, TcpStatus, UdpPacket,
         parse_userpass, read_tcp_request, write_tcp_response,
@@ -34,24 +36,28 @@ use xp_proxy_core::{
 use crate::{
     dial,
     hysteria2_h3::{H3DispatchConnection, HijackedStream, PrefixedStream},
+    hysteria2_target::TargetPolicy,
     listen,
     traffic::{TrafficContext, TrafficScope},
 };
 
-/// A complete QUIC handshake and auth exchange must finish inside this window.
+/// Maximum time to complete a handshake or unauthenticated HTTP/3 exchange.
 const CONNECTION_IDLE_GRACE: Duration = Duration::from_secs(2);
+/// Bounded window for a client to complete QUIC setup and `userpass` auth.
+const AUTHENTICATION_GRACE: Duration = Duration::from_secs(10);
+const MAX_MASQUERADE_BODY: usize = 2 * 1024 * 1024;
 const UDP_REASSEMBLY_CAPACITY: usize = 1024;
 const UDP_REASSEMBLY_TTL: Duration = Duration::from_secs(10);
 const UDP_SESSION_LIMIT: usize = 1024;
 const UDP_SESSION_QUEUE: usize = 64;
 const UDP_MAX_DATAGRAM: usize = 65_535;
 const DEFAULT_MAX_DATAGRAM_SIZE: usize = 1200;
-const MAX_HOP_PORTS: u16 = 128;
 
 /// The authenticated identity of one QUIC connection.
 #[derive(Clone)]
-struct AuthState {
+pub(crate) struct AuthState {
     scope: TrafficScope,
+    self_test: bool,
 }
 
 /// One generation's Hysteria2 listener.
@@ -66,6 +72,10 @@ pub(crate) struct Hysteria2Server {
     udp_enabled: bool,
     endpoints: Vec<quinn::Endpoint>,
     primary: usize,
+    self_test_token: String,
+    bandwidth: Option<xp_proxy_core::control::Hysteria2BandwidthSnapshot>,
+    target_policy: Arc<TargetPolicy>,
+    allow_loopback_targets: bool,
 }
 
 impl Hysteria2Server {
@@ -155,6 +165,7 @@ impl Hysteria2Server {
         let primary_address = udp
             .local_addr()
             .map_err(|error| format!("Hysteria2 UDP address failed: {error}"))?;
+        let allow_loopback_targets = primary_address.ip().is_loopback();
         let mut endpoints = vec![build_endpoint(
             udp,
             server.clone(),
@@ -166,9 +177,9 @@ impl Hysteria2Server {
                 return Err("Hysteria2 port range start is after its end".to_string());
             }
             let count = u32::from(range.end - range.start) + 1;
-            if count > u32::from(MAX_HOP_PORTS) {
+            if count > u32::from(HYSTERIA2_MAX_HOP_PORTS) {
                 return Err(format!(
-                    "Hysteria2 port range exceeds {MAX_HOP_PORTS} ports"
+                    "Hysteria2 port range exceeds {HYSTERIA2_MAX_HOP_PORTS} ports"
                 ));
             }
             for port in range.start..=range.end {
@@ -206,6 +217,10 @@ impl Hysteria2Server {
             udp_enabled: *udp_enabled,
             endpoints,
             primary: 0,
+            self_test_token: uuid::Uuid::new_v4().simple().to_string(),
+            bandwidth: *bandwidth,
+            target_policy: Arc::new(TargetPolicy::from_env()),
+            allow_loopback_targets,
         })
     }
 
@@ -236,7 +251,7 @@ impl Hysteria2Server {
         for endpoint in &self.endpoints {
             let _ = tokio::time::timeout(CONNECTION_IDLE_GRACE, endpoint.wait_idle()).await;
         }
-        let _ = runtime.stop_token(bind);
+        let _ = runtime.stop_token(bind, &[crate::Transport::Udp]);
     }
 
     pub(crate) fn has_members(&self) -> bool {
@@ -261,7 +276,7 @@ impl Hysteria2Server {
             .ok_or_else(|| "Hysteria2 listener has no authorized membership".to_string())?;
         let local = self.endpoints[self.primary]
             .local_addr()
-            .map_err(|error| format!("Hysteria2 local address failed: {error}"))?;
+            .map_err(|error| format!("Hysteria2 UDP address failed: {error}"))?;
         let config = ClientConfig {
             server: crate::ss2022_listener::loopback_address(local),
             server_name: "localhost".to_string(),
@@ -270,9 +285,12 @@ impl Hysteria2Server {
             self_test: true,
             obfs_password: self.obfs_password.clone(),
         };
-        let client = Client::connect(config, &format!("{user}:{password}"))
-            .await
-            .map_err(|error| format!("Hysteria2 client connect failed: {error}"))?;
+        let client = Client::connect(
+            config,
+            &format!("{user}:{password}:{}", self.self_test_token),
+        )
+        .await
+        .map_err(|error| format!("Hysteria2 client connect failed: {error}"))?;
         let (sink, sink_task) = crate::ss2022_listener::start_self_test_sink().await?;
         let payload = b"xp-proxy hysteria2 self-test";
         let result = async {
@@ -343,21 +361,42 @@ impl Hysteria2Server {
         result
     }
 
-    fn authenticate(&self, value: &str, peer: SocketAddr, self_test: bool) -> Option<AuthState> {
+    /// The server's receive capacity in bytes per second. `auto` keeps client-side BBR.
+    fn cc_rx_header(&self) -> String {
+        match self.bandwidth.as_ref() {
+            Some(bandwidth) => (u64::from(bandwidth.down_mbps) * 1_000_000 / 8).to_string(),
+            None => "auto".to_string(),
+        }
+    }
+
+    pub(crate) fn authenticate(&self, value: &str, peer: SocketAddr) -> Option<AuthState> {
+        let self_test_credentials = if peer.ip().is_loopback() {
+            value
+                .rsplit_once(':')
+                .filter(|(_, token)| *token == self.self_test_token)
+                .map(|(credentials, _)| credentials)
+        } else {
+            None
+        };
+        let value = self_test_credentials.unwrap_or(value);
         let parsed = parse_userpass(value).ok()?;
         let password = self.users.get(&parsed.username)?;
         if password != &parsed.password {
             return None;
         }
-        if self_test && peer.ip().is_loopback() {
+        if self_test_credentials.is_some() {
             return Some(AuthState {
                 scope: self.traffic.unattributed(),
+                self_test: true,
             });
         }
         let scope = self
             .traffic
             .for_ss2022(&parsed.username, &self.endpoint_id, Some(peer))?;
-        Some(AuthState { scope })
+        Some(AuthState {
+            scope,
+            self_test: false,
+        })
     }
 
     async fn handle_request(
@@ -373,11 +412,7 @@ impl Hysteria2Server {
                 .get("hysteria-auth")
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default();
-            let self_test = request
-                .headers()
-                .get("x-xp-self-test")
-                .is_some_and(|value| value == "1");
-            if let Some(state) = self.authenticate(value, peer, self_test) {
+            if let Some(state) = self.authenticate(value, peer) {
                 auth.send_replace(Some(state));
                 let response = Response::builder()
                     .status(StatusCode::from_u16(233)?)
@@ -385,7 +420,7 @@ impl Hysteria2Server {
                         "hysteria-udp",
                         if self.udp_enabled { "true" } else { "false" },
                     )
-                    .header("hysteria-cc-rx", "auto")
+                    .header("hysteria-cc-rx", self.cc_rx_header())
                     .body(())?;
                 stream.send_response(response).await?;
                 stream.finish().await?;
@@ -441,7 +476,7 @@ impl Hysteria2Server {
                     .unwrap_or("/");
                 let target = format!("{}{}", url.trim_end_matches('/'), path);
                 match client.get(&target).send().await {
-                    Ok(response) => {
+                    Ok(mut response) => {
                         let status = StatusCode::from_u16(response.status().as_u16())
                             .unwrap_or(StatusCode::BAD_GATEWAY);
                         let content_type = response
@@ -450,28 +485,28 @@ impl Hysteria2Server {
                             .and_then(|value| value.to_str().ok())
                             .unwrap_or("application/octet-stream")
                             .to_string();
-                        match response.bytes().await {
-                            Ok(body) if body.len() <= 2 * 1024 * 1024 => {
-                                send_body(stream, status, &content_type, &body).await
-                            }
-                            Ok(_) => {
-                                send_body(
-                                    stream,
-                                    StatusCode::BAD_GATEWAY,
-                                    "text/plain",
-                                    b"masquerade response too large",
-                                )
-                                .await
-                            }
-                            Err(_) => {
-                                send_body(
-                                    stream,
-                                    StatusCode::BAD_GATEWAY,
-                                    "text/plain",
-                                    b"bad gateway",
-                                )
-                                .await
-                            }
+                        let mut body = Vec::new();
+                        loop {
+                            let reason: &[u8] = match response.chunk().await {
+                                Ok(None) => {
+                                    return send_body(stream, status, &content_type, &body).await;
+                                }
+                                Ok(Some(chunk))
+                                    if chunk.len() <= MAX_MASQUERADE_BODY - body.len() =>
+                                {
+                                    body.extend_from_slice(&chunk);
+                                    continue;
+                                }
+                                Ok(Some(_)) => b"masquerade response too large",
+                                Err(_) => b"bad gateway",
+                            };
+                            return send_body(
+                                stream,
+                                StatusCode::BAD_GATEWAY,
+                                "text/plain",
+                                reason,
+                            )
+                            .await;
                         }
                     }
                     Err(_) => {
@@ -632,9 +667,10 @@ async fn accept_loop(
         };
         let server = server.clone();
         tokio::spawn(async move {
-            match connecting.await {
-                Ok(connection) => handle_connection(connection, server).await,
-                Err(error) => eprintln!("hysteria2 connection failed: {error}"),
+            match tokio::time::timeout(CONNECTION_IDLE_GRACE, connecting).await {
+                Ok(Ok(connection)) => handle_connection(connection, server).await,
+                Ok(Err(error)) => eprintln!("hysteria2 connection failed: {error}"),
+                Err(_) => {}
             }
         });
     }
@@ -643,92 +679,135 @@ async fn accept_loop(
 async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2Server>) {
     let (hijacked_tx, hijacked_rx) = mpsc::unbounded_channel();
     let (auth_tx, auth_rx) = watch::channel(None);
-    tokio::spawn(relay_hijacked(hijacked_rx, auth_rx.clone()));
+    tokio::spawn(relay_hijacked(
+        hijacked_rx,
+        auth_rx.clone(),
+        server.target_policy.clone(),
+        server.allow_loopback_targets,
+    ));
     if server.udp_enabled {
-        tokio::spawn(handle_udp(connection.clone(), auth_rx.clone()));
+        tokio::spawn(handle_udp(
+            connection.clone(),
+            auth_rx.clone(),
+            server.target_policy.clone(),
+            server.allow_loopback_targets,
+        ));
     }
-    let dispatch = H3DispatchConnection::new(h3_quinn::Connection::new(connection.clone()));
-    let mut h3 = match h3::server::Connection::new(dispatch).await {
-        Ok(h3) => h3,
-        Err(error) => {
-            eprintln!("hysteria2 h3 setup failed: {error}");
-            return;
-        }
-    };
-    loop {
-        match h3.accept().await {
-            Ok(Some(resolver)) => {
-                let (request, mut stream) = match resolver.resolve_request().await {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        eprintln!("hysteria2 h3 request failed: {error}");
-                        break;
+    let dispatch = H3DispatchConnection::new(
+        h3_quinn::Connection::new(connection.clone()),
+        hijacked_tx.clone(),
+    );
+    let post_auth_dispatch = H3DispatchConnection::new(
+        h3_quinn::Connection::new(connection.clone()),
+        hijacked_tx.clone(),
+    );
+    let handshake_deadline = tokio::time::Instant::now() + AUTHENTICATION_GRACE;
+    let unauthenticated = async {
+        let mut h3 = match h3::server::Connection::new(dispatch).await {
+            Ok(h3) => h3,
+            Err(error) => {
+                eprintln!("hysteria2 h3 setup failed: {error}");
+                return None;
+            }
+        };
+        loop {
+            match tokio::time::timeout_at(handshake_deadline, h3.accept()).await {
+                Err(_) => break,
+                Ok(Ok(Some(resolver))) => {
+                    let request =
+                        tokio::time::timeout_at(handshake_deadline, resolver.resolve_request())
+                            .await;
+                    let (request, mut stream) = match request {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(error)) => {
+                            eprintln!("hysteria2 h3 request failed: {error}");
+                            break;
+                        }
+                        Err(_) => break,
+                    };
+                    let response = tokio::time::timeout_at(
+                        handshake_deadline,
+                        server.handle_request(
+                            request,
+                            &mut stream,
+                            &auth_tx,
+                            connection.remote_address(),
+                        ),
+                    )
+                    .await;
+                    if let Ok(Err(error)) = response {
+                        eprintln!("hysteria2 h3 response failed: {error:#}");
                     }
-                };
-                if let Err(error) = server
-                    .handle_request(request, &mut stream, &auth_tx, connection.remote_address())
-                    .await
-                {
-                    eprintln!("hysteria2 h3 response failed: {error:#}");
+                    if auth_rx.borrow().is_some() {
+                        // Let the H3 driver flush the auth response before its
+                        // connection-wide dispatcher continues in the background.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        return Some(h3);
+                    }
                 }
-                if auth_rx.borrow().is_some() {
-                    // Let the H3 driver flush the auth response before the
-                    // raw dispatcher takes over the connection.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => {
+                    eprintln!("hysteria2 h3 connection failed: {error}");
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(error) => {
-                eprintln!("hysteria2 h3 connection failed: {error}");
-                break;
-            }
         }
-    }
-    // Clients may drop their H3 driver right after auth. From here the raw
-    // dispatcher owns `0x401` streams so those relays outlive HTTP/3. Keep the
-    // H3 driver alive without polling it: dropping it would close QUIC.
-    let hold = connection.clone();
-    tokio::spawn(async move {
-        hold.closed().await;
-        drop(h3);
-    });
-    crate::hysteria2_h3::raw_accept_loop(connection, hijacked_tx).await;
+        None
+    };
+    let Ok(Some(h3)) = tokio::time::timeout_at(handshake_deadline, unauthenticated).await else {
+        connection.close(0u32.into(), b"authentication incomplete");
+        return;
+    };
+    // Dropping the H3 connection closes the QUIC connection, and polling `accept()` sends a
+    // GOAWAY that clients report as a closed critical stream. Keep it alive unpolled and let the
+    // relay dispatcher own post-auth streams.
+    let _h3 = h3;
+    crate::hysteria2_h3::relay_accept_loop(post_auth_dispatch).await;
 }
 
 async fn relay_hijacked(
     mut rx: mpsc::UnboundedReceiver<HijackedStream>,
     auth: watch::Receiver<Option<AuthState>>,
+    policy: Arc<TargetPolicy>,
+    allow_loopback: bool,
 ) {
     while let Some(stream) = rx.recv().await {
         let Some(auth) = auth.borrow().clone() else {
             continue;
         };
+        let policy = policy.clone();
         tokio::spawn(async move {
-            if let Err(error) = relay_tcp(stream, auth).await {
+            if let Err(error) = relay_tcp(stream, auth, &policy, allow_loopback).await {
                 eprintln!("hysteria2 tcp relay failed: {error:#}");
             }
         });
     }
 }
 
-async fn relay_tcp(mut stream: HijackedStream, auth: AuthState) -> anyhow::Result<()> {
+async fn relay_tcp(
+    mut stream: HijackedStream,
+    auth: AuthState,
+    policy: &TargetPolicy,
+    allow_loopback: bool,
+) -> anyhow::Result<()> {
     let request = read_tcp_request(&mut stream).await?;
-    let target = match dial::connect_authority(&request.address).await {
-        Ok(target) => target,
-        Err(error) => {
-            let _ = write_tcp_response(
-                &mut stream,
-                &TcpResponse {
-                    status: TcpStatus::Error,
-                    message: error.to_string(),
-                    padding: Vec::new(),
-                },
-            )
-            .await;
-            return Ok(());
-        }
-    };
+    let allow_loopback = allow_loopback || auth.self_test;
+    let target =
+        match dial::connect_authority_with_policy(&request.address, policy, allow_loopback).await {
+            Ok(target) => target,
+            Err(error) => {
+                let _ = write_tcp_response(
+                    &mut stream,
+                    &TcpResponse {
+                        status: TcpStatus::Error,
+                        message: error.to_string(),
+                        padding: Vec::new(),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        };
     write_tcp_response(
         &mut stream,
         &TcpResponse {
@@ -810,10 +889,16 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountedDuplex<T> {
 }
 
 struct UdpSession {
+    address: String,
     tx: mpsc::Sender<Vec<u8>>,
 }
 
-async fn handle_udp(connection: quinn::Connection, auth: watch::Receiver<Option<AuthState>>) {
+async fn handle_udp(
+    connection: quinn::Connection,
+    auth: watch::Receiver<Option<AuthState>>,
+    policy: Arc<TargetPolicy>,
+    allow_loopback: bool,
+) {
     let mut reassembler = Reassembler::new(UDP_REASSEMBLY_CAPACITY, UDP_REASSEMBLY_TTL);
     let mut sessions: HashMap<u32, UdpSession> = HashMap::new();
     loop {
@@ -836,8 +921,12 @@ async fn handle_udp(connection: quinn::Connection, auth: watch::Receiver<Option<
             if sessions.len() >= UDP_SESSION_LIMIT {
                 sessions.clear();
             }
-            let target = match lookup_host(&reassembled.address).await {
-                Ok(mut addrs) => match addrs.next() {
+            let allow_loopback = allow_loopback || auth.self_test;
+            let target = match policy
+                .resolve_allowed(&reassembled.address, allow_loopback)
+                .await
+            {
+                Ok(addrs) => match addrs.into_iter().next() {
                     Some(target) => target,
                     None => continue,
                 },
@@ -863,10 +952,18 @@ async fn handle_udp(connection: quinn::Connection, auth: watch::Receiver<Option<
             tokio::spawn(udp_session(
                 rx, socket, connection, session_id, address, scope,
             ));
-            sessions.insert(session_id, UdpSession { tx });
+            sessions.insert(
+                session_id,
+                UdpSession {
+                    address: reassembled.address.clone(),
+                    tx,
+                },
+            );
         }
         if let Some(session) = sessions.get(&reassembled.session_id)
-            && session.tx.send(reassembled.payload).await.is_err()
+            && session.address == reassembled.address
+            && let Err(mpsc::error::TrySendError::Closed(_)) =
+                session.tx.try_send(reassembled.payload)
         {
             sessions.remove(&reassembled.session_id);
         }

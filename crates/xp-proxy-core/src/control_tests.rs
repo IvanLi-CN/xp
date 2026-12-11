@@ -246,6 +246,13 @@ fn hysteria2_snapshot_requires_membership_and_user_password() {
     let mut legacy = current.clone();
     legacy.memberships.clear();
     assert!(legacy.validate().is_err());
+
+    let mut bind_only = current;
+    bind_only.memberships.clear();
+    bind_only.users.clear();
+    bind_only
+        .validate()
+        .expect("zero-member Hysteria2 must bind");
 }
 
 #[test]
@@ -303,6 +310,28 @@ fn hysteria2_allows_a_tcp_listener_on_the_same_port_but_not_another_udp_listener
 
 #[test]
 fn hysteria2_rejects_invalid_pin_and_hop_range() {
+    for url in ["http://", "https://", "unix://", "ftp://example.test"] {
+        let mut invalid_proxy = hysteria2_snapshot();
+        if let ListenerSnapshot::Hysteria2 { masquerade, .. } = &mut invalid_proxy.listeners[0] {
+            *masquerade = Hysteria2MasqueradeSnapshot::Proxy { url: url.into() };
+        }
+        assert!(invalid_proxy.validate().is_err(), "accepted {url:?}");
+    }
+
+    for url in [
+        "http://example.test",
+        "https://example.test:8443/path",
+        "unix:///var/run/hysteria.sock",
+    ] {
+        let mut valid_proxy = hysteria2_snapshot();
+        if let ListenerSnapshot::Hysteria2 { masquerade, .. } = &mut valid_proxy.listeners[0] {
+            *masquerade = Hysteria2MasqueradeSnapshot::Proxy { url: url.into() };
+        }
+        valid_proxy
+            .validate()
+            .unwrap_or_else(|error| panic!("rejected {url:?}: {error}"));
+    }
+
     let mut bad_pin = hysteria2_snapshot();
     if let ListenerSnapshot::Hysteria2 {
         cert_pin_sha256, ..

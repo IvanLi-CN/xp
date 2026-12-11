@@ -50,8 +50,8 @@ _Avoid_: Direct success, Mesh success
 ### Endpoints
 
 **Endpoint**:
-One protocol configuration owned by one node, identified by `endpoint_id`, with one kind, one port
-and its protocol metadata. A **Membership** grants a user access through one **Endpoint**.
+One protocol configuration owned by one node, identified by `endpoint_id`, with a kind, listening
+port or ports, and protocol metadata. A **Membership** grants a user access through one **Endpoint**.
 _Avoid_: Inbound, listener
 
 ### Endpoint Probing
@@ -75,13 +75,13 @@ _Avoid_: Endpoint Probe, canary certificate, health check
 ### Raft Membership
 
 **DesiredState Node**:
-A node recorded in the cluster's authoritative node directory. It describes what the cluster intends
-to manage, and it is distinct from whether that node currently holds a Raft identity.
+A node recorded in the cluster's authoritative node directory. It describes what the cluster
+intends to manage, and it is distinct from whether that node currently holds a Raft identity.
 _Avoid_: Cluster member, registered node
 
 **Raft Voter**:
-A node that holds a voting identity in the current Raft membership and can therefore participate in
-quorum. Every voter maps to exactly one DesiredState Node.
+A node that holds a voting identity in the current Raft membership and can therefore participate
+in quorum. Every voter maps to exactly one DesiredState Node.
 _Avoid_: Node, member
 
 **Orphan Voter**:
@@ -119,8 +119,7 @@ _Avoid_: Row, sample, event
 
 **Observation Span**:
 The time range one History Record covers, from its observation start to its observation end. It is
-bounded by the ingestion schedule of its stream and never equal to the query window that returned
-it.
+bounded by the ingestion schedule of its stream and never equal to the query window that returned it.
 _Avoid_: Retention window, sampling period
 
 **Coverage**:
@@ -169,12 +168,13 @@ The explicit `REJECT` member a provider-derived system group exposes while it ha
 _Avoid_: `COMPATIBLE` placeholder, silent direct
 
 **Escape Direct**:
-The trailing `DIRECT` member of `💎 高质量` and `💎 节点选择`, reachable only when no system candidate is available.
+The trailing `DIRECT` member of `💎 高质量` and `💎 节点选择`, reachable only when no system
+candidate is available.
 _Avoid_: Silent direct, `COMPATIBLE`
 
 **Mihomo Group Interpolation**:
-The render-time expansion of reserved entries inside a user's Mihomo proxy group.
-It resolves to generated groups and preserves surrounding literal references.
+The render-time expansion of reserved entries inside a user's Mihomo proxy group. It resolves to
+generated groups and preserves surrounding literal references.
 _Avoid_: YAML macro, provider substitution
 
 **Region Placeholder**:
@@ -260,19 +260,20 @@ _Avoid_: Any URL, proxied resource
 ## DDNS
 
 **DDNS Family Synchronization**:
-Successful detection of a public address and synchronization of its DNS record.
-Both occur in the current reconciliation round.
+Successful detection of a public address and synchronization of its DNS record. Both occur in the
+current reconciliation round.
 _Avoid_: Client reachability, historical address
 
 **DDNS Health**:
-The status of DDNS reconciliation.
-It is up when a family completes DDNS Family Synchronization in the current round.
+The status of DDNS reconciliation. It is up when a family completes DDNS Family Synchronization in
+the current round.
 _Avoid_: Universal client availability
 
 ## Web Demo
 
 **Demo Runtime**:
-An explicit Web build/runtime that uses the formal XP page tree with an in-memory mock backend and never falls back to a live backend.
+An explicit Web build/runtime that uses the formal XP page tree with an in-memory mock backend and
+never falls back to a live backend.
 _Avoid_: Demo mode query switch, fake page tree
 
 **Demo Scene**:
@@ -280,7 +281,8 @@ A deterministic dataset and fault profile selected by the Demo URL and rebuilt i
 _Avoid_: Demo fixture page, saved demo workspace
 
 **Demo Persona**:
-A simulated authentication state used to exercise the formal permission surface, such as administrator or unauthenticated.
+A simulated authentication state used to exercise the formal permission surface, such as
+administrator or unauthenticated.
 _Avoid_: Demo role, demo account
 
 **Demo Inspector**:
@@ -288,25 +290,25 @@ The local-only control surface for Demo scene, persona, network, data, actions a
 _Avoid_: Product settings, query-string toolbar
 
 **Demo Share State**:
-The allowlisted URL parameters that reproduce a Demo scene, persona, fault profile and product page without carrying secrets or mutation payloads.
+The allowlisted URL parameters that reproduce a Demo scene, persona, fault profile and product page
+without carrying secrets or mutation payloads.
 _Avoid_: Serialized demo state, shareable credentials
 
 ## Web Admin
 
 **Primary Backend**:
-The single same-cluster HTTPS node origin that receives the browser's API and
-status-stream requests for the current Web/PWA session.
+The single same-cluster HTTPS node origin that receives the browser's API and status-stream
+requests for the current Web/PWA session.
 _Avoid_: Service node, current node, automatic failover node
 
 **Backend Candidate**:
-A same-cluster HTTPS origin already known to the browser from the current page,
-an authenticated node profile, or an approved static-console runtime policy and
-eligible for manual selection.
+A same-cluster HTTPS origin already known to the browser from the current page, an authenticated
+node profile, or an approved static-console runtime policy and eligible for manual selection.
 _Avoid_: Arbitrary backend, relay node
 
 **Pre-auth Backend Selection**:
-A temporary Primary Backend choice made on the Login page before admin-token
-verification; it becomes durable only after authentication succeeds.
+A temporary Primary Backend choice made on the Login page before admin-token verification; it
+becomes durable only after authentication succeeds.
 _Avoid_: Login server switch, automatic failover
 
 **Panel**:
@@ -320,8 +322,8 @@ configuration and its Endpoint Probe evidence as Panel Tabs.
 _Avoid_: Endpoint detail page, probe page, endpoint console
 
 **Panel Tab**:
-One selectable view inside a Panel. Its selection is addressable state of that Panel rather than
-a separate page, and it follows the administrator when switching between Panels of the same kind.
+One selectable view inside a Panel. Its selection is addressable state of that Panel rather than a
+separate page, and it follows the administrator when switching between Panels of the same kind.
 _Avoid_: Sub-page, section, step, route
 
 ## Native Data Plane
@@ -365,14 +367,14 @@ _Avoid_: 证据附件、release tag
 _Avoid_: 共享构建缓存、长期缓存
 
 **Control Plane**:
-The XP authority that stores and coordinates cluster, endpoint, user and membership state.
-It produces the complete desired snapshot for a node's data plane.
+The XP authority that stores and coordinates cluster, endpoint, user and membership state. It
+produces the complete desired snapshot for a node's data plane.
 _Avoid_: The process that accepts proxy traffic
 
 **Data Plane**:
-The runtime that accepts external proxy sessions, authenticates them, forwards traffic and
-reports runtime state. In this topic the native data plane is `xp-proxy`; Xray remains a separate
-data-plane implementation.
+The runtime that accepts external proxy sessions, authenticates them, forwards traffic and reports
+runtime state. In this topic the native data plane is `xp-proxy`; Xray remains a separate data-plane
+implementation.
 _Avoid_: Control plane, endpoint metadata
 
 **Proxy Snapshot**:
@@ -381,19 +383,19 @@ that XP authoritatively publishes to the local data plane.
 _Avoid_: Partial config patch, local proxy cache
 
 **Managed TLS Fallback**:
-The loopback HTTPS path a managed-default XHTTP endpoint uses to terminate unauthenticated TLS
-and serve `/generate_204`, signed control-plane Mesh ingress, and camouflage routing.
+The loopback HTTPS path a managed-default XHTTP endpoint uses to terminate unauthenticated TLS and
+serve `/generate_204`, signed control-plane Mesh ingress, and camouflage routing.
 _Avoid_: REALITY dest, canary upstream, proxy fallback
 
 **VLESS HTTPS Canary**:
-The XP-owned loopback TLS server that implements the Managed TLS Fallback and owns its
-certificate for the node's access host.
+The XP-owned loopback TLS server that implements the Managed TLS Fallback and owns its certificate
+for the node's access host.
 _Avoid_: Managed endpoint, upstream server
 
 **Activation Readiness**:
-The condition a runtime establishes through its own activation: an active Proxy Snapshot
-generation with its listeners bound. It excludes capabilities derived from external inputs,
-such as a Managed TLS Fallback certificate.
+The condition a runtime establishes through its own activation: an active Proxy Snapshot generation
+with its listeners bound. It excludes capabilities derived from external inputs, such as a Managed
+TLS Fallback certificate.
 _Avoid_: Service ready, fallback ready, healthy node
 
 **Membership**:
@@ -408,8 +410,8 @@ from the query window that later reads it.
 _Avoid_: Traffic row, usage record, metrics scrape
 
 **Traffic Source**:
-The data plane implementation a **Traffic Sample** is read from, either Xray or `xp-proxy`. Samples
-from two sources are never summed into one series.
+The data plane implementation a **Traffic Sample** is read from, either Xray or `xp-proxy`.
+Samples from two sources are never summed into one series.
 _Avoid_: Stats backend, metrics endpoint
 
 **Traffic Scope**:
@@ -439,13 +441,13 @@ _Avoid_: Zero traffic, empty result, error flag
 
 **Quota Ban**:
 A node-local **Membership** state written by that node's quota worker when the user exhausts the
-shared node quota in the current cycle. It is not cluster state; cycle rollover or auto-unban
-clears it.
+shared node quota in the current cycle. It is not cluster state; cycle rollover or auto-unban clears
+it.
 _Avoid_: Disabled user, global ban, Raft entitlement
 
 **Effective Membership**:
-A **Membership** that is not under a **Quota Ban**; this is the set a node's data plane is
-authorized to accept.
+A **Membership** that is not under a **Quota Ban**; this is the set a node's data plane is authorized
+to accept.
 _Avoid_: Enabled grant, active user
 
 **Ingress Runtime**:
@@ -455,8 +457,8 @@ _Avoid_: Endpoint owner, installed binary, cluster runtime
 
 **Ingress Owner**:
 The data plane implementation an endpoint resolves to, derived from the node's **Ingress Runtime**
-and that endpoint's protocol (its kind and, where applicable, its transport). Exactly one owner
-may hold an endpoint port at a time.
+and that endpoint's protocol (its kind and, where applicable, its transport). Exactly one owner may
+hold an endpoint port at a time.
 _Avoid_: Runtime selection, per-endpoint mode, active process
 
 **Hysteria2 Endpoint**:
@@ -533,8 +535,8 @@ _Avoid_: Active connection, session count
 
 **Connection Total**:
 The same-pass sum of all Connection Classes for one node; a lower bound when the sample is
-`truncated` or a class was not observed. It stays a node-level historical fact when endpoint
-detail is filtered.
+`truncated` or a class was not observed. It stays a node-level historical fact when endpoint detail
+is filtered.
 _Avoid_: Aggregate connection, session total
 
 **Connection Class**:
@@ -547,15 +549,15 @@ An `ESTABLISHED` TCP socket whose local port is a business endpoint listen port.
 _Avoid_: Accepted session, online connection
 
 **Outbound Connection**:
-An `ESTABLISHED` TCP socket that is neither an Inbound Connection nor a Control-plane
-Connection; it is attributed to `outbound_runtime` or `outbound_other`.
+An `ESTABLISHED` TCP socket that is neither an Inbound Connection nor a Control-plane Connection;
+it is attributed to `outbound_runtime` or `outbound_other`.
 _Avoid_: Egress session, user connection
 
 **Control-plane Connection**:
 A connection whose matching local or remote side equals a configured XP API, Xray API, or Reverse
 listener; an accepted socket matches its local side, an initiated socket its remote side, and a
-wildcard listen address matches any local address. Classes resolve by fixed precedence:
-inbound, control plane, ingress-runtime UID, remaining UID.
+wildcard listen address matches any local address. Classes resolve by fixed precedence: inbound,
+control plane, ingress-runtime UID, remaining UID.
 _Avoid_: API call, internal session
 
 **Connection Rollup**:
@@ -563,8 +565,7 @@ The min/avg/max/sample-count aggregate of connection samples inside one Connecti
 _Avoid_: Average session, connection total
 
 **Connection Bucket**:
-One fixed-resolution time slot of a connection series. Every Connection Rollup belongs to
-exactly one bucket. A bucket that no sample falls into is absent from a total/class/subject
-rollup series rather than reported as zero; dense per-endpoint count series still carry zero
-buckets.
+One fixed-resolution time slot of a connection series. Every Connection Rollup belongs to exactly
+one bucket. A bucket that no sample falls into is absent from a total/class/subject rollup series
+rather than reported as zero; dense per-endpoint count series still carry zero buckets.
 _Avoid_: Data point, sample slot

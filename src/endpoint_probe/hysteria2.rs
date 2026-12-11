@@ -25,35 +25,65 @@ pub(super) async fn probe_hysteria2(
         serde_json::from_value(endpoint.meta.clone()).map_err(|e| EndpointProbeError::Store {
             message: e.to_string(),
         })?;
-    let password = derive_hysteria2_password(probe_secret, PROBE_USER_ID, 0).map_err(|e| {
-        EndpointProbeError::Credentials {
+    let password =
+        probe_hysteria2_password(probe_secret).map_err(|e| EndpointProbeError::Credentials {
             message: e.to_string(),
-        }
-    })?;
-    let server = tokio::net::lookup_host((node.access_host.as_str(), endpoint.port))
-        .await
-        .map_err(|e| EndpointProbeError::Store {
-            message: format!("resolve {}: {e}", node.access_host),
-        })?
-        .next()
-        .ok_or_else(|| EndpointProbeError::Store {
-            message: format!("no address for {}", node.access_host),
         })?;
-    let client = xp_proxy_core::hysteria2::Client::connect(
-        xp_proxy_core::hysteria2::ClientConfig {
+    let servers = tokio::time::timeout(
+        DEFAULT_REQUEST_TIMEOUT,
+        tokio::net::lookup_host((node.access_host.as_str(), endpoint.port)),
+    )
+    .await
+    .map_err(|_| EndpointProbeError::Store {
+        message: format!("resolve {}: timed out", node.access_host),
+    })?
+    .map_err(|e| EndpointProbeError::Store {
+        message: format!("resolve {}: {e}", node.access_host),
+    })?;
+    let auth = format!("{PROBE_USER_ID}:{password}");
+    let mut attempts = tokio::task::JoinSet::new();
+    for (index, server) in servers.enumerate() {
+        let config = xp_proxy_core::hysteria2::ClientConfig {
             server,
             server_name: node.access_host.clone(),
             cert_pin_sha256: meta.cert_pin_sha256.clone(),
             allow_insecure: false,
             self_test: false,
             obfs_password: meta.obfs_password.clone(),
-        },
-        &format!("{PROBE_USER_ID}:{password}"),
-    )
+        };
+        let auth = auth.clone();
+        attempts.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                250 * u64::try_from(index).unwrap_or(u64::MAX / 250).min(8),
+            ))
+            .await;
+            xp_proxy_core::hysteria2::Client::connect(config, &auth).await
+        });
+    }
+    if attempts.is_empty() {
+        return Err(EndpointProbeError::Store {
+            message: format!("no address for {}", node.access_host),
+        });
+    }
+    let client = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, async {
+        let mut last_error = format!("no address for {}", node.access_host);
+        while let Some(attempt) = attempts.join_next().await {
+            match attempt {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(error)) => last_error = format!("hysteria2 connect: {error}"),
+                Err(error) => last_error = format!("hysteria2 dial task: {error}"),
+            }
+        }
+        Err(EndpointProbeError::Store {
+            message: last_error,
+        })
+    })
     .await
-    .map_err(|e| EndpointProbeError::Store {
-        message: format!("hysteria2 connect: {e}"),
-    })?;
+    .map_err(|_| EndpointProbeError::Store {
+        message: "hysteria2 connect timed out".to_string(),
+    })??;
+    attempts.abort_all();
+    while attempts.join_next().await.is_some() {}
 
     let mut last_error = None;
     for target in DEFAULT_TARGETS {
@@ -77,6 +107,14 @@ pub(super) async fn probe_hysteria2(
     })
 }
 
+fn probe_hysteria2_password(
+    probe_secret: &str,
+) -> Result<String, crate::credentials::CredentialError> {
+    // Probe provisioning fixes this identity at epoch zero; user credential rotation does
+    // not apply.
+    derive_hysteria2_password(probe_secret, PROBE_USER_ID, 0)
+}
+
 async fn probe_hysteria2_target(
     client: &xp_proxy_core::hysteria2::Client,
     target: &ProbeTarget,
@@ -94,7 +132,7 @@ async fn probe_hysteria2_target(
         .unwrap_or((url, "/".to_string()));
     let (host, port) = split_probe_authority(authority)?;
     let stream = client
-        .open_tcp(&format!("{host}:{port}"))
+        .open_tcp(&probe_hysteria2_authority(&host, port))
         .await
         .map_err(|e| EndpointProbeError::Store {
             message: format!("hysteria2 tcp: {e}"),
@@ -196,9 +234,39 @@ fn split_probe_authority(authority: &str) -> Result<(String, u16), EndpointProbe
     }
 }
 
+fn probe_hysteria2_authority(host: &str, port: u16) -> String {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    }
+}
+
 fn parse_probe_status(response: &[u8]) -> Option<u16> {
     let line = response.split(|byte| *byte == b'\n').next()?;
     let mut parts = line.split(|byte| *byte == b' ');
     let _version = parts.next()?;
     std::str::from_utf8(parts.next()?).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_hysteria2_uses_the_provisioned_fixed_epoch_credential() {
+        let expected = "Psk5wVn6FfJRav2SI_fszIKu4ozcK9nUD7hMEpg1fBc";
+        assert_eq!(probe_hysteria2_password("probe-secret").unwrap(), expected);
+    }
+
+    #[test]
+    fn probe_authority_splits_bracketed_ipv6() {
+        assert_eq!(
+            split_probe_authority("[2001:db8::1]:8443").unwrap(),
+            ("2001:db8::1".to_string(), 8443)
+        );
+        assert_eq!(
+            probe_hysteria2_authority("2001:db8::1", 8443),
+            "[2001:db8::1]:8443"
+        );
+    }
 }

@@ -117,16 +117,14 @@ fn provision_certificate_at(
             )
         }
         Hysteria2TlsMode::SelfSigned => {
-            meta.cert_pin_sha256
-                .context("missing self-signed certificate pin")?;
-            (
-                meta.cert_pem
-                    .context("missing self-signed certificate")?
-                    .into_bytes(),
-                meta.key_pem
-                    .context("missing self-signed private key")?
-                    .into_bytes(),
-            )
+            let cert = meta
+                .cert_pem
+                .context("missing self-signed certificate")?
+                .into_bytes();
+            let key = crate::protocol::Hysteria2LocalKey::load_existing(data_dir)
+                .context("missing node-local self-signed key")?;
+            let key = std::fs::read(key.key_path()).context("read stable self-signed key")?;
+            (cert, key)
         }
     };
     let directory = tls_root.join(&endpoint.endpoint_id);
@@ -202,11 +200,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let material = crate::protocol::generate_hysteria2_self_signed().unwrap();
+        let material =
+            crate::protocol::generate_hysteria2_self_signed("localhost", tmp.path()).unwrap();
         let endpoint = endpoint(serde_json::json!({
             "tls_mode": "self_signed",
             "cert_pem": material.cert_pem,
-            "key_pem": material.key_pem,
             "cert_pin_sha256": material.pin_sha256,
         }));
         provision_certificate_at(&endpoint, tmp.path(), tmp.path()).unwrap();

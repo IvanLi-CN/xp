@@ -304,9 +304,6 @@ pub struct Hysteria2EndpointMeta {
     /// PEM certificate for `self_signed` mode. Absent for managed endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_pem: Option<String>,
-    /// PEM private key for `self_signed` mode. Absent for managed endpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_pem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,17 +327,75 @@ pub struct Hysteria2SelfSigned {
     pub pin_sha256: String,
 }
 
-/// Generates a stable-per-endpoint self-signed ECDSA P-256 certificate.
-pub fn generate_hysteria2_self_signed() -> anyhow::Result<Hysteria2SelfSigned> {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-    let mut params = rcgen::CertificateParams::new(vec!["xp-hysteria2".to_string()])?;
-    params.not_before = rcgen::date_time_ymd(2025, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2035, 1, 1);
-    let cert = params.self_signed(&key)?;
+#[derive(Clone)]
+pub struct Hysteria2LocalKey {
+    key_pem: String,
+    key_path: std::path::PathBuf,
+}
+
+impl Hysteria2LocalKey {
+    pub fn key_path(&self) -> &std::path::Path {
+        &self.key_path
+    }
+
+    pub fn load_or_create(data_dir: &std::path::Path) -> anyhow::Result<Self> {
+        let path = data_dir.join("hysteria2-self-signed-key.pem");
+        if let Ok(key_pem) = std::fs::read_to_string(&path) {
+            return Ok(Self {
+                key_pem,
+                key_path: path,
+            });
+        }
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let key_pem = key.serialize_pem();
+        std::fs::create_dir_all(data_dir)?;
+        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        crate::cluster_metadata::write_atomic_private_strict(&temporary, key_pem.as_bytes())?;
+        match std::fs::hard_link(&temporary, &path) {
+            Ok(()) => std::fs::remove_file(&temporary)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&temporary)?;
+                return Self::load_or_create(data_dir);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error.into());
+            }
+        }
+        Ok(Self {
+            key_pem,
+            key_path: path,
+        })
+    }
+
+    /// Loads the node-local key only when it already exists.
+    ///
+    /// A missing key must never be replaced silently: the endpoint metadata already carries a
+    /// certificate signed by the original key, and a fresh key would not match it.
+    pub fn load_existing(data_dir: &std::path::Path) -> Option<Self> {
+        let path = data_dir.join("hysteria2-self-signed-key.pem");
+        std::fs::read_to_string(&path).ok().map(|key_pem| Self {
+            key_pem,
+            key_path: path,
+        })
+    }
+}
+
+pub fn generate_hysteria2_self_signed(
+    host: &str,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Hysteria2SelfSigned> {
+    let key = Hysteria2LocalKey::load_or_create(data_dir)?;
+    let keypair = rcgen::KeyPair::from_pem(&key.key_pem)?;
+    let mut params = rcgen::CertificateParams::new(vec![host.to_string()])?;
+    let issued = time::OffsetDateTime::now_utc();
+    params.not_before = issued - time::Duration::minutes(5);
+    params.not_after = issued + time::Duration::days(3652);
+    let cert = params.self_signed(&keypair)?;
     let pin_sha256 = hex::encode(sha2::Sha256::digest(cert.der()));
     Ok(Hysteria2SelfSigned {
         cert_pem: cert.pem(),
-        key_pem: key.serialize_pem(),
+        key_pem: key.key_pem,
         pin_sha256,
     })
 }

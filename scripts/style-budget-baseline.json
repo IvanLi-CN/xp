@@ -35,6 +35,16 @@
     "long_line_count": 1,
     "max_line_length": 101
   },
+  "crates/xp-proxy/src/hysteria2_listener.rs": {
+    "long_line_count": 0,
+    "max_line_length": 99,
+    "source_lines": 1020
+  },
+  "crates/xp-proxy/src/main.rs": {
+    "long_line_count": 0,
+    "max_line_length": 100,
+    "source_lines": 1009
+  },
   "docs/adr/0001-mihomo-landing-and-relay-group-contract.md": {
     "long_line_count": 10,
     "max_line_length": 470
@@ -46,6 +56,10 @@
   "docs/adr/0031-native-vless-xhttp-data-plane.md": {
     "long_line_count": 1,
     "max_line_length": 368
+  },
+  "docs/adr/0045-native-hysteria2-in-xp-proxy.md": {
+    "long_line_count": 16,
+    "max_line_length": 377
   },
   "docs/desgin/api.md": {
     "long_line_count": 7,
@@ -198,6 +212,14 @@
   "docs/specs/mihomo-subscription-template/contracts/http-apis.md": {
     "long_line_count": 3,
     "max_line_length": 310
+  },
+  "docs/specs/native-hysteria2-proxy/SPEC.md": {
+    "long_line_count": 63,
+    "max_line_length": 297
+  },
+  "docs/specs/native-vless-xhttp-proxy/COMPATIBILITY.md": {
+    "long_line_count": 12,
+    "max_line_length": 288
   },
   "docs/specs/native-vless-xhttp-proxy/PERFORMANCE-DESIGN.md": {
     "long_line_count": 2,
@@ -514,7 +536,7 @@
   "src/http/mod.rs": {
     "long_line_count": 5,
     "max_line_length": 128,
-    "source_lines": 8820
+    "source_lines": 8830
   },
   "src/http/tests.rs": {
     "long_line_count": 3,
@@ -608,7 +630,8 @@
   },
   "src/protocol.rs": {
     "long_line_count": 1,
-    "max_line_length": 103
+    "max_line_length": 103,
+    "source_lines": 1050
   },
   "src/public_ip_probe.rs": {
     "long_line_count": 1,
@@ -656,7 +679,7 @@
   "src/state.rs": {
     "long_line_count": 4,
     "max_line_length": 129,
-    "source_lines": 4548
+    "source_lines": 4567
   },
   "src/state/tests.rs": {
     "source_lines": 2472
@@ -664,12 +687,12 @@
   "src/subscription.rs": {
     "long_line_count": 4,
     "max_line_length": 124,
-    "source_lines": 5653
+    "source_lines": 5670
   },
   "src/subscription/tests.rs": {
     "long_line_count": 1,
     "max_line_length": 105,
-    "source_lines": 5355
+    "source_lines": 5358
   },
   "src/vless_https_canary.rs": {
     "long_line_count": 5,

@@ -13,6 +13,27 @@ use crate::ss2022::{METHOD_2022_BLAKE3_AES_128_GCM, decode_psk_b64};
 
 pub const CONTROL_PROTOCOL_VERSION: u16 = 4;
 
+fn valid_hysteria2_proxy_url(value: &str) -> bool {
+    if let Some(path) = value.strip_prefix("unix://") {
+        if !path.starts_with('/') || path.len() <= 1 || path.contains('\0') {
+            return false;
+        }
+        return http::Uri::try_from(format!("http://localhost{path}")).is_ok();
+    }
+    let Ok(uri) = http::Uri::try_from(value) else {
+        return false;
+    };
+    match uri.scheme_str() {
+        Some("http" | "https") => uri.authority().is_some_and(|authority| {
+            !authority.host().is_empty()
+                && !authority.as_str().ends_with(':')
+                && (authority.port().is_none() || authority.port_u16().is_some())
+        }),
+        _ => false,
+    }
+}
+pub const HYSTERIA2_MAX_HOP_PORTS: u16 = 128;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationState {
@@ -770,14 +791,8 @@ impl ProxySnapshot {
                     }
                     match masquerade {
                         Hysteria2MasqueradeSnapshot::Proxy { url } => {
-                            if !(url.starts_with("http://")
-                                || url.starts_with("https://")
-                                || url.starts_with("unix://"))
-                            {
-                                return Err(
-                                    "Hysteria2 masquerade proxy must be an http, https or unix URL"
-                                        .into(),
-                                );
+                            if !valid_hysteria2_proxy_url(url) {
+                                return Err("Hysteria2 masquerade proxy URL is invalid".into());
                             }
                         }
                         Hysteria2MasqueradeSnapshot::File { dir } => {
@@ -804,7 +819,7 @@ impl ProxySnapshot {
                     if let Some(range) = hop_range
                         && (range.start > range.end
                             || range.start < 1024
-                            || u32::from(range.end - range.start) + 1 > 1000)
+                            || range.end - range.start >= HYSTERIA2_MAX_HOP_PORTS)
                     {
                         return Err("Hysteria2 hop range is invalid".into());
                     }
@@ -828,13 +843,8 @@ impl ProxySnapshot {
         // SS2022 user PSK exactly for SS2022 members. Publishing either credential beyond
         // those memberships is what would widen authorization.
         if self.memberships.is_empty() {
-            if self
-                .listeners
-                .iter()
-                .any(|listener| matches!(listener, ListenerSnapshot::Hysteria2 { .. }))
-            {
-                return Err("Hysteria2 listener requires membership identity".into());
-            }
+            // Hysteria2 derives its authorization table only from memberships.
+            // An empty table is valid: its listeners bind but cannot authorize anyone.
             for user in &self.users {
                 uuid::Uuid::parse_str(&user.uuid)
                     .map_err(|_| format!("invalid VLESS UUID: {}", user.uuid))?;

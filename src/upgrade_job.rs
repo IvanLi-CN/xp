@@ -665,7 +665,7 @@ fn command_exists(program: &str) -> bool {
         .is_some_and(|status| status.success())
 }
 
-fn is_container_runtime() -> bool {
+pub(crate) fn is_container_runtime() -> bool {
     if std::env::var_os("XP_CONTAINER_NAME").is_some()
         || std::env::var_os("XP_OPS_CONTAINER_XP_BIN").is_some()
     {

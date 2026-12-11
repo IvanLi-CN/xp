@@ -3,9 +3,8 @@
 //! Hysteria2 multiplexes HTTP/3 auth/masquerade requests and `0x401` TCP relay
 //! streams on one QUIC connection. `h3` has no quic-go `StreamHijacker`, so the
 //! adapter peeks the first QUIC varint of every accepted bidirectional stream:
-//! non-`0x401` streams are replayed into the H3 driver, and pre-auth `0x401`
-//! attempts are dropped. After auth, [`raw_accept_loop`] takes over the raw
-//! QUIC streams so relays survive clients that drop their H3 driver.
+//! non-`0x401` streams are replayed into the H3 driver, and `0x401` relay
+//! streams are handed to the authenticated relay path by that same driver.
 
 use std::{
     pin::Pin,
@@ -22,7 +21,6 @@ use h3_quinn::{
     BidiStream as QuinnBidiStream, Connection as QuinnConnection, OpenStreams as QuinnOpenStreams,
     RecvStream as QuinnRecvStream, SendStream as QuinnSendStream,
 };
-use quinn::{RecvStream as RawRecvStream, SendStream as RawSendStream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc::UnboundedSender,
@@ -31,18 +29,16 @@ use xp_proxy_core::hysteria2::{FRAME_TYPE_TCP_REQUEST, Hysteria2Error, decode_va
 
 /// One hijacked `0x401` stream, usable as a plain byte duplex.
 pub(crate) struct HijackedStream {
-    send: RawSendStream,
-    recv: RawRecvStream,
-    prefix: Bytes,
+    send: QuinnSendStream<Bytes>,
+    recv: PrefixedRecv,
     pending: Bytes,
 }
 
 impl HijackedStream {
-    fn new(send: RawSendStream, recv: RawRecvStream, prefix: Bytes) -> Self {
+    fn new(send: QuinnSendStream<Bytes>, recv: PrefixedRecv) -> Self {
         Self {
             send,
             recv,
-            prefix,
             pending: Bytes::new(),
         }
     }
@@ -54,26 +50,20 @@ impl AsyncRead for HijackedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if !self.pending.is_empty() {
-            let len = self.pending.len().min(buf.remaining());
-            buf.put_slice(&self.pending[..len]);
-            let _ = self.pending.split_to(len);
-            return Poll::Ready(Ok(()));
-        }
-        if !self.prefix.is_empty() {
-            let len = self.prefix.len().min(buf.remaining());
-            buf.put_slice(&self.prefix[..len]);
-            let _ = self.prefix.split_to(len);
-            return Poll::Ready(Ok(()));
-        }
-        match self.recv.poll_read(cx, buf.initialize_unfilled()) {
-            Poll::Ready(Ok(read)) => {
-                buf.advance(read);
-                Poll::Ready(Ok(()))
+        if self.pending.is_empty() {
+            match self.recv.poll_data(cx) {
+                Poll::Ready(Ok(Some(data))) => self.pending = data,
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(std::io::Error::other(error.to_string())));
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
-            Poll::Pending => Poll::Pending,
         }
+        let len = self.pending.len().min(buf.remaining());
+        buf.put_slice(&self.pending[..len]);
+        self.pending.advance(len);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -83,21 +73,27 @@ impl AsyncWrite for HijackedStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        match Pin::new(&mut self.send).poll_write(cx, buf) {
+        let mut data = buf;
+        match self.send.poll_send(cx, &mut data) {
             Poll::Ready(Ok(written)) => Poll::Ready(Ok(written)),
             Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
             Poll::Pending => Poll::Pending,
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.send.poll_ready(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
+            Poll::Pending => Poll::Pending,
+        }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.send.finish() {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(error) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.send.poll_finish(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(error.to_string()))),
         }
     }
 }
@@ -107,10 +103,11 @@ pub(crate) struct H3DispatchConnection {
     inner: QuinnConnection,
     opener: DispatchOpenStreams,
     pending: Option<PeekState>,
+    hijacked: UnboundedSender<HijackedStream>,
 }
 
 impl H3DispatchConnection {
-    pub(crate) fn new(inner: QuinnConnection) -> Self {
+    pub(crate) fn new(inner: QuinnConnection, hijacked: UnboundedSender<HijackedStream>) -> Self {
         let opener = DispatchOpenStreams {
             inner: <QuinnConnection as Connection<Bytes>>::opener(&inner),
         };
@@ -118,6 +115,7 @@ impl H3DispatchConnection {
             inner,
             opener,
             pending: None,
+            hijacked,
         }
     }
 }
@@ -213,9 +211,9 @@ impl Connection<Bytes> for H3DispatchConnection {
             let (send, recv) = state.stream.split();
             let recv = PrefixedRecv::new(recv, peeked.prefix);
             if peeked.frame_type == FRAME_TYPE_TCP_REQUEST {
-                // TCP relay streams are accepted only after auth, by the raw
-                // dispatcher. Drop pre-auth attempts without closing the QUIC
-                // connection.
+                // H3 owns all incoming bidirectional streams, avoiding a race
+                // between the HTTP/3 driver and a raw accept_bi loop.
+                let _ = self.hijacked.send(HijackedStream::new(send, recv));
                 continue;
             }
             return Poll::Ready(Ok(PrefixedStream { send, recv }));
@@ -225,6 +223,16 @@ impl Connection<Bytes> for H3DispatchConnection {
     fn opener(&self) -> Self::OpenStreams {
         self.opener.clone()
     }
+}
+
+/// Accepts post-authentication relay streams without polling the H3 driver.
+///
+/// `h3::server::Connection::accept` sends a GOAWAY and closes its control stream once the last
+/// request completes, which clients report as a critical-stream error. After auth the relay
+/// therefore owns stream dispatch: `0x401` streams are handed to the relay, and any other
+/// post-auth stream is dropped because masquerade is only served before authentication.
+pub(crate) async fn relay_accept_loop(mut dispatch: H3DispatchConnection) {
+    while let Ok(_stream) = std::future::poll_fn(|cx| dispatch.poll_accept_bidi(cx)).await {}
 }
 
 struct PeekState {
@@ -377,39 +385,5 @@ impl RecvStream for PrefixedRecv {
 
     fn recv_id(&self) -> StreamId {
         self.inner.recv_id()
-    }
-}
-
-/// Accepts raw bidirectional streams after auth.
-///
-/// Hysteria2 clients may drop their HTTP/3 driver as soon as auth completes;
-/// this loop is independent of that driver and keeps accepting `0x401` relays.
-pub(crate) async fn raw_accept_loop(
-    connection: quinn::Connection,
-    hijacked: UnboundedSender<HijackedStream>,
-) {
-    while let Ok((send, mut recv)) = connection.accept_bi().await {
-        let mut prefix = BytesMut::with_capacity(8);
-        let frame_type = loop {
-            match decode_varint(&prefix) {
-                Ok((frame_type, _)) => break Some(frame_type),
-                Err(Hysteria2Error::PacketTooShort) if prefix.len() < 8 => {}
-                Err(_) => break None,
-            }
-            let mut buffer = [0u8; 8];
-            match recv.read(&mut buffer).await {
-                Ok(Some(read)) if read > 0 => prefix.extend_from_slice(&buffer[..read]),
-                _ => break None,
-            }
-        };
-        if frame_type != Some(FRAME_TYPE_TCP_REQUEST) {
-            continue;
-        }
-        if hijacked
-            .send(HijackedStream::new(send, recv, prefix.freeze()))
-            .is_err()
-        {
-            break;
-        }
     }
 }

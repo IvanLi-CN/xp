@@ -43,8 +43,9 @@
   `CAP_NET_ADMIN` 或 nftables。
 - 拥塞控制：默认 BBR；配置 `bandwidth` 时使用 Brutal 固定速率窗口近似。
 - masquerade：`not_found`、`string`、`file`、`proxy` 均可用，proxy 响应体上限 2 MiB。
-- 证书：managed 证书在每次握手重新读取；self-signed 在端点创建时生成，pin 写入端点元数据，
-  私钥随元数据进入 Raft。
+- 证书：managed 证书在每次握手重新读取；self-signed 由拥有该端点的节点用本地稳定密钥签发，
+  只把证书与 pin 写入端点元数据，私钥留在节点数据目录并复制到
+  `/var/lib/xp-hysteria2-tls/<endpoint_id>/` 供 listener 读取。
 - `xp-ops init` 准备 `/var/lib/xp-hysteria2-tls`；TLS 文件与私有的 proxy 状态目录分开。
 
 ## v3↔v4 成对切换证据
@@ -111,7 +112,8 @@ XP_DISPOSABLE_CI_HOST=1 python3 scripts/testbox/native-control-pair.py \
   Brutal 的逐包 pacing；未做吞吐门禁。
 - **端口跳跃范围**：单范围上限 128；每个端口一个 QUIC endpoint，范围过大时资源开销线性增长。
 - **masquerade proxy**：只转发路径与响应体，不转发客户端请求头；响应体上限 2 MiB。
-- **self-signed 私钥**：私钥保存在端点元数据中，能读取 Raft 状态或管理 API 的主体可见。
+- **self-signed 私钥**：私钥只保存在拥有节点的数据目录；文件丢失后激活失败，必须重新签发证书
+  （PATCH `tls_mode` 或重建端点），不会静默换用新密钥。
 - **Generation swap**：当前沿用 stop-all/start-all；每次快照变更会重建 QUIC endpoint 并断开现有
   连接，尚未实现 ADR 中的长连接热更新。
 - **互操作矩阵**：官方 `app/v2.14.0` 双向、sing-box `v1.14.8`、Mihomo `v1.19.29`、

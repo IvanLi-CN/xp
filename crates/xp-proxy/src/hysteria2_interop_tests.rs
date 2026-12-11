@@ -3,6 +3,7 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    process::{Child, Output},
     sync::Arc,
     time::Duration,
 };
@@ -26,10 +27,58 @@ use crate::{
 struct InteropServer {
     bind: SocketAddr,
     directory: PathBuf,
+    _directory_guard: DirectoryGuard,
     runtime: Arc<ListenerRuntime>,
     serving: tokio::task::JoinHandle<()>,
     sink: SocketAddr,
-    sink_task: tokio::task::JoinHandle<()>,
+    sink_task: TaskGuard,
+}
+
+struct DirectoryGuard(PathBuf);
+
+impl Drop for DirectoryGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TaskGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_with_output(&mut self) -> std::io::Result<Output> {
+        let mut child = self.0.take().expect("child already reaped");
+        let _ = child.kill();
+        child.wait_with_output()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.0.as_mut().expect("child already reaped").try_wait()
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl InteropServer {
@@ -45,6 +94,7 @@ impl InteropServer {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&directory).expect("test directory");
+        let directory_guard = DirectoryGuard(directory.clone());
         let cert_path = directory.join("cert.pem");
         let key_path = directory.join("key.pem");
         std::fs::write(&cert_path, certified.cert.pem()).expect("certificate");
@@ -84,20 +134,22 @@ impl InteropServer {
             Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server"),
         );
         let runtime = Arc::new(ListenerRuntime::default());
-        assert!(runtime.register(bind));
+        assert!(runtime.register(bind, &[crate::Transport::Udp]));
         let stop = runtime
             .bound
             .lock()
             .expect("runtime lock")
-            .get(&bind)
+            .get(&(crate::Transport::Udp, bind))
             .cloned()
             .expect("stop token");
         let manager = GenerationManager::new();
         let serving = tokio::spawn(server.clone().serve(stop, runtime.clone(), bind, manager));
         let (sink, sink_task) = start_self_test_sink().await.expect("TCP sink");
+        let sink_task = TaskGuard(sink_task);
         Self {
             bind,
             directory,
+            _directory_guard: directory_guard,
             runtime,
             serving,
             sink,
@@ -105,10 +157,19 @@ impl InteropServer {
         }
     }
 
-    async fn stop(self) {
+    async fn stop(&mut self) {
         assert!(self.runtime.stop_all().await);
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.serving).await;
-        self.sink_task.abort();
+        self.serving.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut self.serving).await;
+        self.sink_task.0.abort();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+impl Drop for InteropServer {
+    fn drop(&mut self) {
+        self.serving.abort();
+        self.sink_task.0.abort();
         let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
@@ -157,16 +218,40 @@ async fn socks5_echo(proxy: SocketAddr, target: SocketAddr, payload: &[u8]) -> s
 }
 
 async fn socks5_echo_with_retry(proxy: SocketAddr, target: SocketAddr, payload: &[u8]) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
-        match socks5_echo(proxy, target, payload).await {
-            Ok(()) => return,
-            Err(error) if std::time::Instant::now() < deadline => {
-                let _ = error;
+        let attempt_deadline = (tokio::time::Instant::now() + Duration::from_secs(2)).min(deadline);
+        match tokio::time::timeout_at(attempt_deadline, socks5_echo(proxy, target, payload)).await {
+            Ok(Ok(())) => return,
+            Ok(Err(_)) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            Err(error) => panic!("SOCKS relay failed: {error}"),
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(Err(error)) => panic!("SOCKS relay failed: {error}"),
+            Err(_) => panic!("SOCKS relay timed out"),
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_retry_attempts_are_bounded() {
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(socks5_echo_with_retry(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+            b"never connects",
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(9), task)
+            .await
+            .expect("retry helper must remain bounded");
+        assert!(result.is_err(), "exhausted retries should report failure");
+        assert!(started.elapsed() < Duration::from_secs(9));
     }
 }
 
@@ -176,7 +261,7 @@ async fn sing_box_client_relays_tcp() {
     let Ok(binary) = std::env::var("SING_BOX_BIN") else {
         return;
     };
-    let server = InteropServer::start().await;
+    let mut server = InteropServer::start().await;
     let proxy_port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .expect("proxy port")
         .local_addr()
@@ -205,7 +290,7 @@ async fn sing_box_client_relays_tcp() {
     });
     let config_path = server.directory.join("sing-box.json");
     std::fs::write(&config_path, config.to_string()).expect("sing-box config");
-    let mut child = std::process::Command::new(&binary)
+    let child = std::process::Command::new(&binary)
         .arg("run")
         .arg("-c")
         .arg(&config_path)
@@ -213,14 +298,24 @@ async fn sing_box_client_relays_tcp() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn sing-box");
+    let mut child = ChildGuard::new(child);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .is_err()
+    while tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", proxy_port)),
+    )
+    .await
+    .map_or(true, |result| result.is_err())
     {
+        if child.try_wait().expect("sing-box status").is_some() {
+            let output = child.kill_with_output().expect("sing-box output");
+            panic!(
+                "sing-box exited before opening proxy: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let output = child.wait_with_output().expect("sing-box output");
+            let output = child.kill_with_output().expect("sing-box output");
             panic!(
                 "sing-box did not open its proxy: {}",
                 String::from_utf8_lossy(&output.stderr)
@@ -234,8 +329,7 @@ async fn sing_box_client_relays_tcp() {
         b"sing-box hysteria2 interop",
     )
     .await;
-    let _ = child.kill();
-    let _ = child.wait();
+    child.stop();
     server.stop().await;
 }
 
@@ -245,7 +339,7 @@ async fn mihomo_client_relays_tcp() {
     let Ok(binary) = std::env::var("MIHOMO_BIN") else {
         return;
     };
-    let server = InteropServer::start().await;
+    let mut server = InteropServer::start().await;
     let proxy_port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .expect("proxy port")
         .local_addr()
@@ -279,7 +373,7 @@ async fn mihomo_client_relays_tcp() {
     );
     let config_path = server.directory.join("mihomo.yaml");
     std::fs::write(&config_path, config).expect("mihomo config");
-    let mut child = std::process::Command::new(&binary)
+    let child = std::process::Command::new(&binary)
         .arg("-f")
         .arg(&config_path)
         .arg("-d")
@@ -288,14 +382,24 @@ async fn mihomo_client_relays_tcp() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn mihomo");
+    let mut child = ChildGuard::new(child);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
-        .await
-        .is_err()
+    while tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", proxy_port)),
+    )
+    .await
+    .map_or(true, |result| result.is_err())
     {
+        if child.try_wait().expect("mihomo status").is_some() {
+            let output = child.kill_with_output().expect("mihomo output");
+            panic!(
+                "mihomo exited before opening proxy: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let output = child.wait_with_output().expect("mihomo output");
+            let output = child.kill_with_output().expect("mihomo output");
             panic!(
                 "mihomo did not open its proxy: {}",
                 String::from_utf8_lossy(&output.stderr)
@@ -309,8 +413,7 @@ async fn mihomo_client_relays_tcp() {
         b"mihomo hysteria2 interop",
     )
     .await;
-    let _ = child.kill();
-    let _ = child.wait();
+    child.stop();
     server.stop().await;
 }
 
@@ -331,6 +434,7 @@ async fn native_client_reaches_shoes_server() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&directory).expect("test directory");
+    let _directory_guard = DirectoryGuard(directory.clone());
     let cert_path = directory.join("cert.pem");
     let key_path = directory.join("key.pem");
     std::fs::write(&cert_path, certified.cert.pem()).expect("certificate");
@@ -360,39 +464,60 @@ async fn native_client_reaches_shoes_server() {
     );
     let config_path = directory.join("shoes.yaml");
     std::fs::write(&config_path, config).expect("shoes config");
-    let mut child = std::process::Command::new(&binary)
+    let child = std::process::Command::new(&binary)
         .arg("--no-reload")
         .arg(&config_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn shoes");
+    let mut child = ChildGuard::new(child);
     let (sink, sink_task) = start_self_test_sink().await.expect("TCP sink");
+    let sink_task = TaskGuard(sink_task);
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let client = loop {
-        match Client::connect(
-            ClientConfig {
-                server: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-                server_name: "localhost".to_string(),
-                cert_pin_sha256: Some(pin.clone()),
-                allow_insecure: false,
-                self_test: false,
-                obfs_password: None,
-            },
-            "alice:secret",
+        if child.try_wait().expect("shoes status").is_some() {
+            let output = child.kill_with_output().expect("shoes output");
+            panic!(
+                "shoes exited before accepting clients: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(2),
+            Client::connect(
+                ClientConfig {
+                    server: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                    server_name: "localhost".to_string(),
+                    cert_pin_sha256: Some(pin.clone()),
+                    allow_insecure: false,
+                    self_test: false,
+                    obfs_password: None,
+                },
+                "alice:secret",
+            ),
         )
-        .await
-        {
-            Ok(client) => break client,
-            Err(error) if std::time::Instant::now() < deadline => {
+        .await;
+        match attempt {
+            Ok(Ok(client)) => break client,
+            Ok(Err(error)) if std::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let _ = error;
             }
-            Err(error) => {
-                let _ = child.kill();
-                let output = child.wait_with_output().expect("shoes output");
+            Err(_) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(Err(error)) => {
+                let output = child.kill_with_output().expect("shoes output");
                 panic!(
                     "native client could not reach shoes: {error}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Err(_) => {
+                let output = child.kill_with_output().expect("shoes output");
+                panic!(
+                    "native client timed out reaching shoes: {}",
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
@@ -437,16 +562,15 @@ async fn native_client_reaches_shoes_server() {
     assert_eq!(response.payload, b"native shoes udp");
     echo_task.await.expect("UDP echo task");
     client.close().await;
-    let _ = child.kill();
-    let _ = child.wait();
-    sink_task.abort();
+    child.stop();
+    drop(sink_task);
     let _ = std::fs::remove_dir_all(&directory);
 }
 
 /// Interop gate for the rsteria2 Hysteria2 client library.
 #[tokio::test]
 async fn rsteria2_client_relays_tcp() {
-    let server = InteropServer::start().await;
+    let mut server = InteropServer::start().await;
     let config = rsteria2::Config {
         server_addr: server.bind.to_string(),
         server_name: "localhost".to_string(),

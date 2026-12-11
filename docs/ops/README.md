@@ -122,15 +122,15 @@ generation；零成员 bind-only listener 跳过自检并在 `Status.self_test_s
 ### Native Hysteria2 data plane（已交付，边界如下）
 
 > 已交付：QUIC/H3 listener、`userpass`、TCP/UDP relay、Salamander（QUIC 包级）、BBR、Brutal
-> 固定速率近似、端口跳跃、masquerade proxy、managed 证书、逐握手证书重载、native
-> client、激活自检、端点探测、固定目标 TCP 出站与 control protocol v4。
-> v3↔v4 成对切换的覆盖范围见 [实测记录](../specs/native-hysteria2-proxy/IMPLEMENTATION.md)；快照热切换不受支持。
+> 固定速率近似、端口跳跃、masquerade proxy、managed 证书、逐握手证书重载、native client、激活自检、端点探测、固定目标 TCP 出站与 control protocol v4。
+> v3↔v4 成对切换的覆盖范围见 [实测记录](../specs/native-hysteria2-proxy/IMPLEMENTATION.md)。每次快照 activation 都停止并重新绑定 listener，现有 QUIC 连接会中断。
 
 Host-managed 节点选择 `xp-proxy` runtime 时，Hysteria2 端点由 native 数据面服务；容器与
-Xray runtime 节点不服务。创建要求所有 voter 广告 `admin.endpoint-hysteria2`。配置了 Hysteria2
+Xray runtime 节点不服务。创建要求所有 voter 广告 `admin.endpoint-hysteria2`，且目标节点广告
+`ingress.hysteria2-v1`（容器不广告）。配置了 Hysteria2
 端点的节点在删除端点前不能 `xp-ops runtime switch --to xray`；解析后目标为 xray 的
-`xp-ops deploy` 同样失败，命令以 `hysteria2_endpoints_present` 返回且不改变 runtime。守卫读取
-`/var/lib/xp-proxy/last-successful-snapshot.json`；该文件存在但不可读时以
+`xp-ops deploy` 同样失败，命令以 `hysteria2_endpoints_present` 返回且不改变 runtime。守卫检查
+本地持久化的期望端点状态，包括尚未激活的端点；状态不可读时以
 `hysteria2_endpoint_state_unreadable` 失败。
 
 Control protocol v4 要求 `xp` 与 `xp-proxy` 成对替换。回退到 v3 前，冻结 Hysteria2 写入，删除集群中所有 Hysteria2 端点，再用仍在运行的 v4 XP 逐节点准备回退。
@@ -141,12 +141,12 @@ Control protocol v4 要求 `xp` 与 `xp-proxy` 成对替换。回退到 v3 前�
 4. 先运行已安装的 v4 `xp-ops upgrade --version VERSION`。若返回 `hysteria2_downgrade_not_ready`，保留 v4 成对运行。只有收到 `pair_cutover_required` 才运行提示中的校验过的 v3 驱动；不要直接运行旧驱动。保持写入冻结直到成对切换完成。
 
 证书有两种模式：`managed` 复用 VLESS HTTPS Canary 为 `access_host` 签发的证书，`xp` 续期后
-复制到 `/var/lib/xp-hysteria2-tls/<endpoint_id>/`（目录
-`2750 xp:xp-proxy`，文件 `0640 xp:xp-proxy`）；`self_signed` 在端点创建时生成 ECDSA P-256
-证书并记录整证书 `pinSHA256`；XP 直接发布元数据中已保存的证书对，不依赖 canary。
+复制到 `/var/lib/xp-hysteria2-tls/<endpoint_id>/`（目录 `2750 xp:xp-proxy`，文件
+`0640 xp:xp-proxy`）；`self_signed` 由拥有端点的节点用本地密钥为自身 `access_host` 签发，leader
+只保存证书与 pin，私钥只保存在目标节点数据目录，不进入端点元数据、Proxy Snapshot 或状态响应。
 `xp-ops init` 和由支持 Hysteria2 TLS 布局的驱动执行的宿主升级会准备共享目录。旧驱动升级后若目录
 不存在，使用新版 `xp-ops init` 准备目录。`xp-proxy` 在每个握手重新读取证书；托管
-证书续期不需要新 generation。证书不可用时只省略该端点，不阻断其他 native listener。
+证书续期只影响后续握手，不需新 generation。证书不可用时只省略该端点，不阻断其他 native listener。
 
 认证使用 `userpass`：用户名是小写 `user_id`，密码由集群 CA 与 `credential_epoch` 派生。授权按
 端点 membership fail-closed，流量按 `(user_id, endpoint_id)` 计入既有配额路径；封禁从快照省略
@@ -156,16 +156,19 @@ Salamander 在启用 `obfs_password` 时对每个 QUIC UDP 包做混淆，而不
 listener 与 native client 使用同一实现。
 
 端口跳跃通过 `xp-proxy` 直接绑定范围内每个 UDP 端口实现，不依赖 `CAP_NET_ADMIN`、`nft` 或
-主机防火墙 redirect；单个范围最多 128 个端口，超出时 activation 失败并保留旧 generation。
+主机防火墙 redirect；单个范围最多 128 个端口，任一绑定失败都会使候选 activation 失败并尝试
+恢复旧 generation。跳跃只影响新建 QUIC 连接，已建立连接继续使用原端口，不做 connection migration。
 主机防火墙仍必须放行监听端口与范围。
 
 默认拥塞控制为 quinn 的 BBR；配置 `bandwidth` 时使用 Brutal 固定速率窗口近似。quinn 的 pacer
 不读取控制器 pacing rate，因此 Brutal 不保证官方实现的精确速率，只应在已确认链路容量后启用。
+认证响应的 `Hysteria-CC-RX` 在配置带宽时返回服务端接收速率（bytes/sec），否则为 `auto`。
 masquerade 的 `not_found`、`string`、`file` 与 `proxy` 模式均可用；`proxy` 响应体上限 2 MiB。
 
-UDP 吞吐依赖内核缓冲。建议节点设置 `net.core.rmem_max=16777216`、
-`net.core.wmem_max=16777216`，并在主机防火墙放行监听端口与跳跃范围；XP 与 `xp-ops` 不修改
-全局 sysctl，只在启动时告警。
+中继目标默认拒绝 loopback、link-local、multicast、unspecified、CGNAT 与保留地址；私网目标需
+节点本地 `XP_HY2_ALLOWED_PRIVATE_CIDRS` 白名单（逗号分隔 CIDR 或裸 IP）。listener 绑定 loopback
+时（测试或本地部署）额外允许 loopback 目标。策略状态不进入 Raft。
+UDP 吞吐依赖内核缓冲。可由运维按需评估并调整。XP 与 `xp-ops` 不修改全局 sysctl，也不执行启动告警检查。主机防火墙还须放行监听端口及跳跃范围。
 
 `xp-proxy --outbound-config` 支持 `protocol: hysteria2` 的固定目标 TCP 出站：`listen`、`remote`、
 `server_name`、`auth`、`destination_host`、`destination_port`，可选 `cert_pin_sha256`、

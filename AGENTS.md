@@ -71,24 +71,31 @@
   reports `Status.self_test_skipped`. Replay protection holds a 60-second window with a bounded
   per-listener cache, and malformed or unauthenticated input receives no response bytes.
 - Host-managed `xp-proxy` nodes also serve Hysteria2 endpoints over QUIC/UDP. Endpoint creation
-  requires every voter to advertise `admin.endpoint-hysteria2`. Containers and Xray-runtime nodes
+  requires every voter to advertise `admin.endpoint-hysteria2` and the owning node to advertise
+  `ingress.hysteria2-v1`. Containers and Xray-runtime nodes
   never serve it, and the native snapshot publishes a Hysteria2 listener only when the node's
   selected runtime is `xp-proxy`.
-  `xp-ops runtime switch --to xray` and `xp-ops deploy --runtime xray` fail with
-  `hysteria2_endpoints_present` while
-  `/var/lib/xp-proxy/last-successful-snapshot.json` still names a Hysteria2 listener; an
-  unreadable existing snapshot fails closed as `hysteria2_endpoint_state_unreadable`.
+  `xp-ops runtime switch --to xray` and `xp-ops deploy --runtime xray` check the node's persisted
+  desired endpoint state before stopping services and fail with `hysteria2_endpoints_present` if a
+  Hysteria2 endpoint is configured; unreadable state fails closed as
+  `hysteria2_endpoint_state_unreadable`.
   Hysteria2 `userpass` is scoped per `(user_id, endpoint_id)` membership, traffic uses the existing
   membership counters, and a quota ban omits the membership from the snapshot. Salamander
   obfuscates every QUIC UDP packet, not only application datagrams. The native client is used for
   activation self-test, endpoint probing, and the fixed-target TCP `--outbound-config` mode.
   Port hopping binds every UDP port in the endpoint range directly (at most 128 ports); it does
-  not use nftables or CAP_NET_ADMIN. Brutal is a fixed-rate window approximation because quinn's
-  pacer ignores controller pacing rates. Masquerade `proxy` is available with a 2 MiB response
-  cap. `managed` certificates are re-read per handshake; `self_signed` certificates are generated
-  at endpoint creation and their private key is stored in endpoint metadata. XP provisions
-  that pair without a canary using the packaged `xp-proxy` group and mode `0640` files. Snapshot
-  swaps still stop and rebind Hysteria2 endpoints, dropping existing QUIC connections.
+  not use nftables or CAP_NET_ADMIN. Hopping affects new QUIC connections only; established
+  connections keep their port and are not migrated. Brutal is a fixed-rate window approximation
+  because quinn's pacer ignores controller pacing rates. Masquerade `proxy` is available with a
+  2 MiB response cap. Managed certificates are re-read per handshake. A self-signed certificate is
+  issued on the owning node from its local key; only the certificate and pin travel back, so private
+  keys are not distributed in endpoint metadata, snapshots or status. XP provisions certificates
+  under `/var/lib/xp-hysteria2-tls/<endpoint_id>` with `2750 xp:xp-proxy` directories and
+  `0640 xp:xp-proxy` files. Snapshot activation stops and rebinds listeners, dropping existing QUIC
+  connections; a failed candidate attempts to restore the previous snapshot.
+  Relay targets reject loopback, link-local, multicast, unspecified, CGNAT and reserved addresses;
+  private targets need the node-local `XP_HY2_ALLOWED_PRIVATE_CIDRS` allowlist. Loopback targets are
+  allowed only for a loopback-bound listener or the authenticated self-test.
 - Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
   client.
 - Managed runtime memory defaults are part of every deployment path: Xray uses

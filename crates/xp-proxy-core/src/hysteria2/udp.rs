@@ -104,7 +104,10 @@ impl UdpPacket {
             return Err(Hysteria2Error::PayloadTooLarge);
         }
         let overhead = 8 + varint::encoded_len(self.address.len() as u64) + self.address.len();
-        if max_datagram_size <= overhead || max_datagram_size > MAX_DATAGRAM_FRAME_SIZE {
+        if max_datagram_size < overhead
+            || (max_datagram_size == overhead && !self.payload.is_empty())
+            || max_datagram_size > MAX_DATAGRAM_FRAME_SIZE
+        {
             return Err(Hysteria2Error::DatagramTooLarge);
         }
         let chunk = max_datagram_size - overhead;
@@ -372,6 +375,29 @@ mod tests {
             reassembler.insert(first).expect("insert");
             assert_eq!(reassembler.len(), 1);
         }
+    }
+
+    #[test]
+    fn empty_payload_fits_exact_header_budget() {
+        let packet = UdpPacket {
+            session_id: 1,
+            packet_id: 1,
+            fragment_id: 0,
+            fragment_count: 1,
+            address: "localhost:53".to_string(),
+            payload: Vec::new(),
+        };
+        let wire = packet.encode().unwrap();
+        let frames = packet.encode_fragments(wire.len()).unwrap();
+        assert_eq!(frames, vec![wire.clone()]);
+        let nonempty = UdpPacket {
+            payload: vec![1],
+            ..packet
+        };
+        assert!(matches!(
+            nonempty.encode_fragments(wire.len()),
+            Err(Hysteria2Error::DatagramTooLarge)
+        ));
     }
 
     #[test]

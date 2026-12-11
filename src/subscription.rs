@@ -5053,6 +5053,23 @@ fn hysteria2_raw_uri(
         None => endpoint.port.to_string(),
     };
     let mut query = format!("sni={}", percent_encode_rfc3986(&node.access_host));
+    if meta.ports.is_some() {
+        query.push_str("&hopInterval=");
+        query.push_str(&meta.hop_interval_secs.to_string());
+        query.push('s');
+    }
+    if let Some(bandwidth) = &meta.bandwidth {
+        query.push_str("&up=");
+        query.push_str(&percent_encode_rfc3986(&format!(
+            "{} Mbps",
+            bandwidth.down_mbps
+        )));
+        query.push_str("&down=");
+        query.push_str(&percent_encode_rfc3986(&format!(
+            "{} Mbps",
+            bandwidth.up_mbps
+        )));
+    }
     if let Some(obfs_password) = &meta.obfs_password {
         query.push_str("&obfs=salamander&obfs-password=");
         query.push_str(&percent_encode_rfc3986(obfs_password));

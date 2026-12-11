@@ -63,7 +63,7 @@ struct Wal {
 #[derive(Deserialize)]
 struct WalEntry {
     log_id: Index,
-    payload: Payload,
+    payload: serde_json::Value,
 }
 
 fn latest_hysteria2_entry<'de, D: serde::Deserializer<'de>>(
@@ -83,10 +83,11 @@ fn latest_hysteria2_entry<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Self::Value, A::Error> {
             let mut latest = None;
             while let Some(entry) = entries.next_element::<WalEntry>()? {
-                if let Payload::Normal(Command::UpsertEndpoint { endpoint, expected }) =
-                    entry.payload
-                    && (endpoint.is_hysteria2() || expected.is_some_and(|item| item.is_hysteria2()))
-                {
+                let contains_hysteria2 = entry
+                    .payload
+                    .get("Normal")
+                    .is_some_and(contains_hysteria2_kind);
+                if contains_hysteria2 {
                     latest = latest.max(Some(entry.log_id.index));
                 }
             }
@@ -96,22 +97,22 @@ fn latest_hysteria2_entry<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_seq(Latest)
 }
 
-#[derive(Deserialize)]
-enum Payload {
-    Blank,
-    Membership(serde::de::IgnoredAny),
-    Normal(Command),
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Command {
-    UpsertEndpoint {
-        endpoint: Endpoint,
-        expected: Option<Endpoint>,
-    },
-    #[serde(other)]
-    Other,
+fn contains_hysteria2_kind(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let endpoint_kind_field =
+                key == "kind" || key == "endpoint_kind" || key.ends_with("_kinds");
+            let endpoint_kind_field = endpoint_kind_field || key.ends_with("_kind");
+            (endpoint_kind_field
+                && (value == "hysteria2"
+                    || value
+                        .as_array()
+                        .is_some_and(|values| values.iter().any(|value| value == "hysteria2"))))
+                || contains_hysteria2_kind(value)
+        }),
+        serde_json::Value::Array(values) => values.iter().any(contains_hysteria2_kind),
+        _ => false,
+    }
 }
 
 #[derive(Debug)]
@@ -270,6 +271,50 @@ mod tests {
             json!({"endpoints": {"hy2": endpoint}}),
         );
         assert!(inspect(root.path()).unwrap().live);
+    }
+
+    #[test]
+    fn scans_endpoint_kinds_in_all_raft_command_payloads() {
+        let endpoint_ids = json!({
+            "Normal": {
+                "type": "set_user_auto_assign_endpoint_kinds",
+                "endpoint_kinds": ["vless_reality_vision_tcp", "hysteria2"]
+            }
+        });
+        assert!(contains_hysteria2_kind(&endpoint_ids["Normal"]));
+        let assignment_wal = json!({"entries": [{
+            "log_id": {"index": 44},
+            "payload": endpoint_ids
+        }]});
+        assert_eq!(
+            serde_json::from_value::<Wal>(assignment_wal)
+                .unwrap()
+                .latest_hysteria2_entry,
+            Some(44)
+        );
+
+        let profile = json!({
+            "Normal": {
+                "type": "set_user_mihomo_profile",
+                "profile": { "endpoint_kinds": ["hysteria2"] }
+            }
+        });
+        assert!(contains_hysteria2_kind(&profile["Normal"]));
+        let profile_wal = json!({"entries": [{
+            "log_id": {"index": 45},
+            "payload": profile
+        }]});
+        assert_eq!(
+            serde_json::from_value::<Wal>(profile_wal)
+                .unwrap()
+                .latest_hysteria2_entry,
+            Some(45)
+        );
+
+        let ordinary = json!({
+            "Normal": { "type": "set_user_global_weight", "weight": 100 }
+        });
+        assert!(!contains_hysteria2_kind(&ordinary["Normal"]));
     }
 
     #[test]

@@ -89,7 +89,7 @@ impl Controller for Brutal {
     fn metrics(&self) -> ControllerMetrics {
         let mut metrics = ControllerMetrics::default();
         metrics.congestion_window = self.window;
-        metrics.pacing_rate = Some(self.rate_bps);
+        metrics.pacing_rate = Some(self.rate_bps.div_ceil(8));
         metrics
     }
 

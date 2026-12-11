@@ -301,9 +301,7 @@ fn runtime_status_view(paths: &Paths) -> Result<RuntimeStatusView, ExitError> {
     )
 }
 
-/// Blocks a switch to Xray while the last published native snapshot still serves
-/// Hysteria2 endpoints. Xray has no Hysteria2 implementation, so switching first
-/// would silently turn those endpoints into dead links.
+/// Check desired endpoints, including those whose certificates have not activated.
 pub(crate) fn ensure_hysteria2_allows_runtime(
     paths: &Paths,
     target: RuntimeTarget,
@@ -311,38 +309,24 @@ pub(crate) fn ensure_hysteria2_allows_runtime(
     if target != RuntimeTarget::Xray {
         return Ok(());
     }
-    let path = paths.map_abs(std::path::Path::new(
-        "/var/lib/xp-proxy/last-successful-snapshot.json",
-    ));
-    if !path.exists() {
-        return Ok(());
+    let unreadable = |error: &dyn std::fmt::Display| {
+        ExitError::new(2, format!("hysteria2_endpoint_state_unreadable: {error}"))
+    };
+    let raw_env = match fs::read_to_string(paths.etc_xp_env()) {
+        Ok(raw) => Some(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(unreadable(&error)),
+    };
+    let config = crate::ops::xp_env::parse_xp_env(raw_env);
+    let data_dir = std::path::Path::new(config.data_dir.as_deref().unwrap_or("/var/lib/xp/data"));
+    if !data_dir.is_absolute() {
+        return Err(unreadable(&"XP_DATA_DIR must be absolute"));
     }
-    let bytes = std::fs::read(&path).map_err(|error| {
-        ExitError::new(
-            2,
-            format!(
-                "hysteria2_endpoint_state_unreadable: {}: {error}",
-                path.display()
-            ),
-        )
-    })?;
-    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
-        ExitError::new(
-            2,
-            format!(
-                "hysteria2_endpoint_state_unreadable: {}: {error}",
-                path.display()
-            ),
-        )
-    })?;
-    let endpoint_ids: Vec<&str> = snapshot["listeners"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|listener| listener["protocol"] == "hysteria2")
-        .filter_map(|listener| listener["endpoint_id"].as_str())
-        .filter(|endpoint_id| !endpoint_id.is_empty())
-        .collect();
+    let data_dir = paths.map_abs(data_dir);
+    let cluster = crate::cluster_metadata::ClusterMetadata::load(&data_dir)
+        .map_err(|error| unreadable(&error))?;
+    let endpoint_ids = configured_hysteria2_endpoints(&data_dir, &cluster.node_id)
+        .map_err(|error| unreadable(&error))?;
     if endpoint_ids.is_empty() {
         return Ok(());
     }
@@ -355,8 +339,54 @@ pub(crate) fn ensure_hysteria2_allows_runtime(
     ))
 }
 
+fn configured_hysteria2_endpoints(
+    data_dir: &std::path::Path,
+    local_node_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    use crate::domain::EndpointKind;
+    #[derive(Deserialize)]
+    struct State {
+        endpoints: std::collections::BTreeMap<String, EndpointOwner>,
+        #[serde(default)]
+        user_auto_assign_endpoint_kinds: std::collections::BTreeMap<String, Vec<EndpointKind>>,
+    }
+
+    #[derive(Deserialize)]
+    struct EndpointOwner {
+        node_id: String,
+        kind: EndpointKind,
+    }
+
+    let Some(state) = crate::state::history_storage::read_desired_state_for_downgrade(data_dir)?
+    else {
+        return Ok(Vec::new());
+    };
+    let state: State = serde_json::from_slice(&state)?;
+    if state
+        .user_auto_assign_endpoint_kinds
+        .values()
+        .any(|kinds| kinds.contains(&EndpointKind::Hysteria2))
+    {
+        anyhow::bail!("Hysteria2 remains in user automatic endpoint assignments");
+    }
+    let mut hysteria2 = state
+        .endpoints
+        .into_iter()
+        .filter(|(_, endpoint)| endpoint.kind == EndpointKind::Hysteria2)
+        .peekable();
+    if hysteria2.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(hysteria2
+        .filter_map(|(id, endpoint)| (endpoint.node_id == local_node_id).then_some(id))
+        .collect())
+}
+
 pub async fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result<(), ExitError> {
     let target = target_from_arg(args.to);
+    if target == RuntimeTarget::Xray {
+        ensure_hysteria2_allows_runtime(&paths, target)?;
+    }
     let state = read_state_file(&paths)?;
     let deploy_selection = crate::ops::runtime_selection::load_deploy_selection(&paths)?;
     let active_target = state
@@ -504,22 +534,67 @@ mod tests {
     }
 
     #[test]
-    fn hysteria2_endpoints_block_an_xray_switch() {
+    fn hysteria2_runtime_switch_rejects_unreadable_desired_state() {
         let dir = tempdir().unwrap();
         let paths = Paths::new(dir.path().to_path_buf());
-        let snapshot = paths.map_abs(std::path::Path::new(
-            "/var/lib/xp-proxy/last-successful-snapshot.json",
-        ));
-        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
-        std::fs::write(
-            &snapshot,
-            r#"{"listeners":[{"protocol":"hysteria2","endpoint_id":"ep-1"}]}"#,
+        let data_dir = paths.map_abs(std::path::Path::new("/var/lib/xp/data"));
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("state.json"), b"{").unwrap();
+        let error = ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::Xray).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("hysteria2_endpoint_state_unreadable")
+        );
+        assert!(ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::XpProxy).is_ok());
+    }
+
+    #[test]
+    fn hysteria2_runtime_switch_checks_local_desired_endpoint_without_snapshot() {
+        use crate::cluster_metadata::{CLUSTER_METADATA_SCHEMA_VERSION, ClusterMetadata};
+        let dir = tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        let data_dir = paths.map_abs(std::path::Path::new("/var/lib/xp/data"));
+        ClusterMetadata {
+            schema_version: CLUSTER_METADATA_SCHEMA_VERSION,
+            cluster_id: xp_test_fixtures::cluster_fixture557().to_owned(),
+            node_id: xp_test_fixtures::primary_node_id().to_owned(),
+            node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
+            access_host: xp_test_fixtures::host_fixture556().to_owned(),
+            api_base_url: xp_test_fixtures::service_fixture561().to_owned(),
+            has_cluster_ca_key: false,
+            is_bootstrap_node: Some(false),
+        }
+        .save(&data_dir)
+        .unwrap();
+        let state_file = data_dir.join("state.json");
+        let mut endpoints = serde_json::json!({
+            "local-endpoint": {
+                "node_id": xp_test_fixtures::primary_node_id(),
+                "kind": "hysteria2"
+            },
+            "remote-endpoint": {
+                "node_id": xp_test_fixtures::secondary_node_id(),
+                "kind": "hysteria2"
+            }
+        });
+        fs::write(
+            &state_file,
+            serde_json::json!({"endpoints": endpoints}).to_string(),
         )
         .unwrap();
-        let error = ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::Xray).unwrap_err();
-        assert!(error.message.starts_with("hysteria2_endpoints_present"));
-        assert!(error.message.contains("ep-1"));
-        assert!(ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::XpProxy).is_ok());
+        let err = ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::Xray).unwrap_err();
+        assert!(err.message.starts_with("hysteria2_endpoints_present"));
+        assert!(err.message.contains("local-endpoint"));
+        assert!(!err.message.contains("remote-endpoint"));
+
+        endpoints.as_object_mut().unwrap().remove("local-endpoint");
+        fs::write(
+            state_file,
+            serde_json::json!({"endpoints": endpoints}).to_string(),
+        )
+        .unwrap();
+        ensure_hysteria2_allows_runtime(&paths, RuntimeTarget::Xray).unwrap();
     }
 
     #[test]

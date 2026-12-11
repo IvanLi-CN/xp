@@ -232,6 +232,19 @@ pub(super) enum EndpointMutationForwardRequest {
     },
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Hysteria2TlsIssueRequest {
+    pub(super) host: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Hysteria2TlsIssueResponse {
+    pub(super) cert_pem: String,
+    pub(super) pin_sha256: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
