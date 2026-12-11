@@ -69,10 +69,10 @@ const DEFAULT_TARGETS: &[ProbeTarget] = &[
         required: true,
     },
     ProbeTarget {
-        id: "cloudflare-robots",
-        url: "https://www.cloudflare.com/robots.txt",
+        id: "cloudflare-trace",
+        url: "https://www.cloudflare.com/cdn-cgi/trace",
         expected_status: 200,
-        expected_body_prefix: Some("User-agent"),
+        expected_body_prefix: Some("fl="),
         required: false,
     },
 ];

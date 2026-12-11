@@ -4,6 +4,85 @@ use crate::state::NodeUserEndpointMembership;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 use tokio::net::UnixListener;
+
+#[test]
+fn snapshot_content_hash_ignores_generation_and_tracks_content() {
+    let base = ProxySnapshot {
+        protocol_version: xp_proxy_core::CONTROL_PROTOCOL_VERSION,
+        generation: 1,
+        listeners: Vec::new(),
+        users: Vec::new(),
+        memberships: Vec::new(),
+        managed_tls_fallback_ready: Some(true),
+        managed_tls_fallback_reason: None,
+    };
+    let mut newer = base.clone();
+    newer.generation = 99;
+    assert_eq!(snapshot_content_hash(&base), snapshot_content_hash(&newer));
+
+    let mut changed = base.clone();
+    changed.managed_tls_fallback_ready = Some(false);
+    changed.managed_tls_fallback_reason = Some("unavailable".into());
+    assert_ne!(
+        snapshot_content_hash(&base),
+        snapshot_content_hash(&changed)
+    );
+}
+
+#[tokio::test]
+async fn unchanged_snapshot_skips_publication_after_status_check() {
+    let dir = tempdir().unwrap();
+    let socket = dir.path().join("proxy.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        let length = u32::from_be_bytes(header) as usize;
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        let mut frame = header.to_vec();
+        frame.extend_from_slice(&body);
+        let request: ControlRequest = decode_frame(&frame).unwrap();
+        assert!(matches!(request.operation, ControlOperation::Status));
+        let response = ControlResponse {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            request_id: request.request_id,
+            generation: 7,
+            state: GenerationState::Active,
+            error: None,
+            metrics: None,
+            reality_tls_fallback_v1: false,
+            traffic_stats_v1: false,
+            membership_stats: Vec::new(),
+            self_test_skipped: Vec::new(),
+            managed_tls_fallback_ready: None,
+            managed_tls_fallback_reason: None,
+        };
+        stream
+            .write_all(&encode_frame(&response).unwrap())
+            .await
+            .unwrap();
+        let mut extra = [0u8; 4];
+        assert!(stream.read_exact(&mut extra).await.is_err());
+    });
+
+    let snapshot: ProxySnapshot = serde_json::from_value(serde_json::json!({
+        "protocol_version": CONTROL_PROTOCOL_VERSION,
+        "generation": 7,
+        "listeners": [],
+        "users": [],
+        "memberships": []
+    }))
+    .unwrap();
+    *LAST_PUBLISHED.lock().unwrap() = Some(PublishedSnapshot {
+        content_hash: snapshot_content_hash(&snapshot),
+        generation: 7,
+    });
+    publish_if_changed(&socket, snapshot).await;
+    task.await.unwrap();
+    *LAST_PUBLISHED.lock().unwrap() = None;
+}
 use xp_proxy_core::control::{GenerationState, ProxySnapshot};
 
 fn vless_parts(

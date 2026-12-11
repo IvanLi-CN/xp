@@ -23,7 +23,7 @@ Required target (canonical latency):
 
 Optional target:
 
-- `https://www.cloudflare.com/robots.txt` (expects HTTP `200` + body prefix check)
+- `https://www.cloudflare.com/cdn-cgi/trace` (expects HTTP `200` + `fl=` body prefix)
 
 The endpoint latency shown in UI is derived from the **first required target** (stable and comparable).
 
