@@ -323,9 +323,21 @@ pub(crate) fn ensure_hysteria2_allows_runtime(
         return Err(unreadable(&"XP_DATA_DIR must be absolute"));
     }
     let data_dir = paths.map_abs(data_dir);
+    let Some(desired) = crate::state::history_storage::read_desired_state_for_downgrade(&data_dir)
+        .map_err(|error| unreadable(&error))?
+    else {
+        return Ok(());
+    };
+    serde_json::from_slice::<serde_json::Value>(&desired).map_err(|error| unreadable(&error))?;
+    if !crate::cluster_metadata::ClusterPaths::new(&data_dir)
+        .metadata_json
+        .exists()
+    {
+        return Ok(());
+    }
     let cluster = crate::cluster_metadata::ClusterMetadata::load(&data_dir)
         .map_err(|error| unreadable(&error))?;
-    let endpoint_ids = configured_hysteria2_endpoints(&data_dir, &cluster.node_id)
+    let endpoint_ids = configured_hysteria2_endpoints(&desired, &cluster.node_id)
         .map_err(|error| unreadable(&error))?;
     if endpoint_ids.is_empty() {
         return Ok(());
@@ -340,7 +352,7 @@ pub(crate) fn ensure_hysteria2_allows_runtime(
 }
 
 fn configured_hysteria2_endpoints(
-    data_dir: &std::path::Path,
+    desired: &[u8],
     local_node_id: &str,
 ) -> anyhow::Result<Vec<String>> {
     use crate::domain::EndpointKind;
@@ -357,11 +369,7 @@ fn configured_hysteria2_endpoints(
         kind: EndpointKind,
     }
 
-    let Some(state) = crate::state::history_storage::read_desired_state_for_downgrade(data_dir)?
-    else {
-        return Ok(Vec::new());
-    };
-    let state: State = serde_json::from_slice(&state)?;
+    let state: State = serde_json::from_slice(desired)?;
     if state
         .user_auto_assign_endpoint_kinds
         .values()
