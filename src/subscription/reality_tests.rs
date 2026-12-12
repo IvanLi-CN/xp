@@ -166,7 +166,7 @@ fn provider_reality_direct_names_follow_base_order() {
         std::collections::BTreeSet::from(["a-2-reality".to_string(), "a-reality".to_string()]);
 
     assert_eq!(
-        node_selector::provider_reality_access_names(&proxy_names),
+        node_selector::provider_direct_access_names(&proxy_names),
         vec!["a-reality".to_string(), "a-2-reality".to_string()]
     );
 }

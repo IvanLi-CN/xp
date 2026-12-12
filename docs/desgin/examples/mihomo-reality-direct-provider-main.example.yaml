@@ -41,7 +41,7 @@ proxy-groups:
       - 🛬 sg
     use:
       - xp-system-generated
-    filter: '^(?:hinet\-reality|hk2\-reality|sg\-reality)$'
+    filter: '^(?:hinet\-(?:reality|hy2)|hk2\-(?:reality|hy2)|sg\-(?:reality|hy2))$'
     exclude-filter: '^(?:hinet\-ss|hk2\-ss|sg\-ss)$'
 
   - name: 💎 高质量
@@ -61,13 +61,13 @@ proxy-groups:
     type: select
     empty-fallback: REJECT
     use: [xp-system-generated]
-    filter: '(?:日本|🇯🇵|Japan|JP)|(?:^hinet\-reality$)'
+    filter: '(?:日本|🇯🇵|Japan|JP)|(?:^(?:hinet\-reality|hinet\-hy2)$)'
     exclude-filter: '^hinet\-ss$'
   - name: 🔒 HongKong
     type: select
     empty-fallback: REJECT
     use: [xp-system-generated]
-    filter: '(?:香港|🇭🇰|HongKong|Hong Kong|HK)|(?:^hk2\-reality$)'
+    filter: '(?:香港|🇭🇰|HongKong|Hong Kong|HK)|(?:^(?:hk2\-reality|hk2\-hy2)$)'
     exclude-filter: '^hk2\-ss$'
   - name: 🔒 Taiwan
     type: select
@@ -83,7 +83,7 @@ proxy-groups:
     type: select
     empty-fallback: REJECT
     use: [xp-system-generated]
-    filter: '(?:新加坡|🇸🇬|Singapore|SG)|(?:^sg\-reality$)'
+    filter: '(?:新加坡|🇸🇬|Singapore|SG)|(?:^(?:sg\-reality|sg\-hy2)$)'
     exclude-filter: '^sg\-ss$'
   - name: 🔒 US
     type: select
@@ -97,7 +97,7 @@ proxy-groups:
     filter: '.*'
     exclude-filter: "(?:日本|🇯🇵|Japan|JP|香港|🇭🇰|HongKong|Hong Kong|HK|\
       台湾|台灣|🇹🇼|Taiwan|TW|韩国|韓國|🇰🇷|Korea|KR|\
-      新加坡|🇸🇬|Singapore|SG|美国|🇺🇸|United States|USA|US)|(?:^(?:hinet\\-ss|hk2\\-ss|sg\\-ss)$)"
+      新加坡|🇸🇬|Singapore|SG|美国|🇺🇸|United States|USA|US)|(?:^(?:hinet|hk2|sg)\-(?:ss|reality|hy2)$)"
 
   # Hidden region wrappers and probes use the same managed source.
   - name: 🌟 Japan
@@ -107,7 +107,7 @@ proxy-groups:
     interval: 300
     tolerance: 0
     use: [xp-system-generated]
-    filter: '(?:日本|🇯🇵|Japan|JP)|(?:^hinet\-reality$)'
+    filter: '(?:日本|🇯🇵|Japan|JP)|(?:^(?:hinet\-reality|hinet\-hy2)$)'
     exclude-filter: '^hinet\-ss$'
     proxies: [🔒 Japan]
   - name: 🌟 HongKong
@@ -117,7 +117,7 @@ proxy-groups:
     interval: 300
     tolerance: 0
     use: [xp-system-generated]
-    filter: '(?:香港|🇭🇰|HongKong|Hong Kong|HK)|(?:^hk2\-reality$)'
+    filter: '(?:香港|🇭🇰|HongKong|Hong Kong|HK)|(?:^(?:hk2\-reality|hk2\-hy2)$)'
     exclude-filter: '^hk2\-ss$'
     proxies: [🔒 HongKong]
   - name: 🌟 Taiwan
@@ -145,7 +145,7 @@ proxy-groups:
     interval: 300
     tolerance: 0
     use: [xp-system-generated]
-    filter: '(?:新加坡|🇸🇬|Singapore|SG)|(?:^sg\-reality$)'
+    filter: '(?:新加坡|🇸🇬|Singapore|SG)|(?:^(?:sg\-reality|sg\-hy2)$)'
     exclude-filter: '^sg\-ss$'
     proxies: [🔒 Singapore]
   - name: 🌟 US
@@ -181,7 +181,7 @@ proxy-groups:
     lazy: false
     empty-fallback: REJECT
     use: [xp-system-generated]
-    filter: '^(?:hinet\-reality|hinet\-ss\-chain|hinet\-reality\-chain)$'
+    filter: '^(?:hinet\-(?:reality|hy2)|hinet\-ss\-chain|hinet\-reality\-chain|hinet\-hy2\-chain)$'
   - name: 🛬 hk2
     type: fallback
     url: https://www.gstatic.com/generate_204
@@ -191,7 +191,7 @@ proxy-groups:
     lazy: false
     empty-fallback: REJECT
     use: [xp-system-generated]
-    filter: '^(?:hk2\-reality|hk2\-ss\-chain|hk2\-reality\-chain)$'
+    filter: '^(?:hk2\-(?:reality|hy2)|hk2\-ss\-chain|hk2\-reality\-chain|hk2\-hy2\-chain)$'
   - name: 🛬 sg
     type: fallback
     url: https://www.gstatic.com/generate_204
@@ -201,7 +201,7 @@ proxy-groups:
     lazy: false
     empty-fallback: REJECT
     use: [xp-system-generated]
-    filter: '^(?:sg\-reality|sg\-ss\-chain|sg\-reality\-chain)$'
+    filter: '^(?:sg\-(?:reality|hy2)|sg\-ss\-chain|sg\-reality\-chain|sg\-hy2\-chain)$'
 
   - name: 🔒 落地
     type: url-test
@@ -214,7 +214,7 @@ proxy-groups:
     tolerance: 0
     empty-fallback: REJECT
     use: [xp-system-generated]
-    filter: '^(?:hinet\-reality|hk2\-reality|sg\-reality)$'
+    filter: '^(?:hinet\-(?:reality|hy2)|hk2\-(?:reality|hy2)|sg\-(?:reality|hy2))$'
   - name: 🤯 All
     type: url-test
     hidden: true
@@ -230,8 +230,8 @@ proxy-groups:
       - 🌟 US
       - 🌟 Other
 
-  # `proxies` keeps the structural order. The `use` filter exposes only Reality
-  # direct nodes from the system payload; it deliberately excludes *-ss.
+  # `proxies` keeps the structural order. The `use` filter exposes Reality and
+  # Hysteria2 direct nodes from the system payload; it deliberately excludes *-ss.
   - name: 🚀 节点选择
     type: select
     proxies:
@@ -247,7 +247,7 @@ proxy-groups:
       - 🛬 sg
       - 💎 高质量
     use: [xp-system-generated]
-    filter: '^(?:hinet\-reality|hk2\-reality|sg\-reality)$'
+    filter: '^(?:hinet\-(?:reality|hy2)|hk2\-(?:reality|hy2)|sg\-(?:reality|hy2))$'
   - name: 💎 节点选择
     type: fallback
     hidden: true

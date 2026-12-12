@@ -229,8 +229,8 @@ proxy-groups:
 
 - `proxy-providers` = `xp-system-generated` + `extra_proxy_providers_yaml`。
 - 主配置 `proxies` = `extra_proxies_yaml`。
-- 系统直连节点使用 `<node_slug>-reality` 与 `<node_slug>-ss` 命名。
-- 系统链式节点使用 `<node_slug>-ss-chain` 与 `<node_slug>-reality-chain` 命名，并通过 `dialer-proxy` 指向对应的 `🛣️ {relay-base}`。
+- 系统直连节点使用 `<node_slug>-reality`、`<node_slug>-hy2` 与 `<node_slug>-ss` 命名。
+- 系统链式节点使用 `<node_slug>-ss-chain`、`<node_slug>-reality-chain` 与 `<node_slug>-hy2-chain` 命名，并通过 `dialer-proxy` 指向对应的 `🛣️ {relay-base}`。
 - `🔒 高质量`、`🔒 {Region}` 与落地组通过 `use: [xp-system-generated]` 消费系统 provider。
 - Provider URL 使用请求对外 origin 构造，优先级为 `Forwarded`、`X-Forwarded-*`、`Host`，最后回退到 `api_base_url`。
 
@@ -243,7 +243,11 @@ proxy-groups:
 - 聚合组：`🔒 高质量`、`💎 高质量`、`🚀 节点选择`、`💎 节点选择`、`🤯 落地` 与 `🤯 All`。
 - 中转组：按 `Node.access_host` 聚合的隐藏 `🛣️ {relay-base}`。
 
-`🤯 {Region}` 不生成。`🔒 落地` 继续列实际 `🛬 {base}`；`🤯 落地` 只列当前订阅实际生成的 `*-reality` 接入点，没有接入点时不生成。`🤯 All` 继续先列实际 `🛬 {base}`，再列七个 `🌟 {Region}`，按稳定顺序去重。`💎 高质量` 的 fallback 顺序固定为 `🔒 高质量`、`🤯 落地`、`🤯 All`、`DIRECT`；`💎 节点选择` 的 fallback 顺序固定为 `🚀 节点选择`、`🤯 落地`、`🤯 All`、`DIRECT`。末位 `DIRECT` 是唯一授权的逃逸成员，只在全部系统候选不可用时生效。
+`🤯 {Region}` 不生成。`🔒 落地` 继续列实际 `🛬 {base}`；`🤯 落地` 只列当前订阅实际生成的
+`*-reality` 与 `*-hy2` 接入点，没有接入点时不生成。`🤯 All` 继续先列实际 `🛬 {base}`，再列七个
+`🌟 {Region}`，按稳定顺序去重。`💎 高质量` 的 fallback 顺序固定为 `🔒 高质量`、`🤯 落地`、
+`🤯 All`、`DIRECT`；`💎 节点选择` 的 fallback 顺序固定为 `🚀 节点选择`、`🤯 落地`、`🤯 All`、
+`DIRECT`。末位 `DIRECT` 是唯一授权的逃逸成员，只在全部系统候选不可用时生效。
 
 成员完全由 provider `use` + `filter` 派生的系统组（`🛬 {base}`、`🤯 落地`、`🔒 {Region}`）必须显式声明 `empty-fallback: REJECT`。provider payload 为空或 filter 未命中时，这些组显示 `REJECT` 而不是 Mihomo 默认的 `COMPATIBLE` 占位符，也不会静默回落直连。
 
@@ -265,12 +269,12 @@ proxy-groups:
 
 #### 6.4.2 Landing 与 Relay 规则
 
-- `🛬 {base}` 使用精确 filter 匹配 `{base}-reality`、`{base}-ss-chain` 与 `{base}-reality-chain`。
+- `🛬 {base}` 使用精确 filter 匹配 `{base}-reality`、`{base}-hy2`、`{base}-ss-chain`、`{base}-reality-chain` 与 `{base}-hy2-chain`；Reality 优先，Hysteria2 次之。
 - 同一 `access_host` 下的节点共享 `🛣️ {relay-base}`；不同 `access_host` 使用不同 relay 组。
-- Relay 必须使用其他订阅节点的 `*-reality`，排除目标节点、链式节点和 `DIRECT`。
+- Relay 必须使用其他订阅节点的 `*-reality` 与 `*-hy2`，排除目标节点、链式节点和 `DIRECT`。
 - 没有合法 relay 候选时使用 `REJECT` 与 `empty-fallback: REJECT`，不得因为外部 provider 存在而回退直连。
 - `🔒 落地` 使用原有 `url-test`，成员必须完整覆盖最终生成的所有 `🛬 {base}`。
-- `🤯 落地` 使用隐藏 `url-test`，成员必须完整覆盖最终生成的所有 `*-reality` 接入点；没有接入点时省略该组及其 fallback 引用。
+- `🤯 落地` 使用隐藏 `url-test`，成员必须完整覆盖最终生成的所有 `*-reality` 与 `*-hy2` 接入点；没有接入点时省略该组及其 fallback 引用。
 
 #### 6.4.3 输入与兼容校验
 
@@ -282,9 +286,11 @@ proxy-groups:
 ### 6.5 脱敏 Provider 示例
 
 - [provider 主配置示例](./examples/mihomo-reality-direct-provider-main.example.yaml) 展示顶层分组、
-  `🚀 节点选择` 的 Reality-only provider filter，以及保留不变的用户自定义组。
+  `🚀 节点选择` 与 `🔒 高质量` 的直接接入点 provider filter（Reality + Hysteria2，排除 SS 直连），
+  以及保留不变的用户自定义组。
 - [system provider payload 示例](./examples/mihomo-reality-direct-system-provider.example.yaml) 展示
-  `{base}-reality`、`{base}-ss`、`{base}-ss-chain` 与 `{base}-reality-chain` 的节点命名和链式引用。
+  `{base}-reality`、`{base}-hy2`、`{base}-ss`、`{base}-ss-chain`、`{base}-reality-chain` 与
+  `{base}-hy2-chain` 的节点命名和链式引用。
 - 两份文件均为脱敏拓扑样例，使用无效域名与占位凭据，不能用于实际连接。
 
 ### 6.6 缺失混入配置回退
