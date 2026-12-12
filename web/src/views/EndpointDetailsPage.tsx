@@ -17,6 +17,7 @@ import {
 	type MihomoSmuxConfig,
 	deleteAdminEndpoint,
 	fetchAdminEndpoint,
+	parseHysteria2Meta,
 	patchAdminEndpoint,
 	rotateAdminEndpointShortId,
 } from "../api/adminEndpoints";
@@ -28,6 +29,13 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EndpointMihomoSmuxSettings } from "../components/EndpointMihomoSmuxSettings";
 import { EndpointRealityFingerprintSettings } from "../components/EndpointRealityFingerprintSettings";
 import { EndpointVlessTransportSettings } from "../components/EndpointVlessTransportSettings";
+import {
+	DEFAULT_HYSTERIA2_FORM_VALUES,
+	Hysteria2FormFields,
+	type Hysteria2FormValues,
+	hysteria2FormValuesFromMeta,
+	hysteria2PayloadFromForm,
+} from "../components/Hysteria2FormFields";
 import { InlineHelpTooltip } from "../components/InlineHelpTooltip";
 import {
 	ModuleTabsLayout,
@@ -184,6 +192,19 @@ export function EndpointDetailsPage() {
 	);
 	const [mihomoSmuxMaxConnections, setMihomoSmuxMaxConnections] = useState("4");
 	const [mihomoSmuxMinStreams, setMihomoSmuxMinStreams] = useState("4");
+	const [hysteria2, setHysteria2] = useState<Hysteria2FormValues>(
+		DEFAULT_HYSTERIA2_FORM_VALUES,
+	);
+	const hysteria2Meta = useMemo(
+		() =>
+			endpointQuery.data?.kind === "hysteria2"
+				? parseHysteria2Meta(endpointQuery.data.meta)
+				: null,
+		[endpointQuery.data],
+	);
+	useEffect(() => {
+		if (hysteria2Meta) setHysteria2(hysteria2FormValuesFromMeta(hysteria2Meta));
+	}, [hysteria2Meta]);
 	const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
 	const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 	const endpointDraft = useEndpointDraft(
@@ -224,6 +245,18 @@ export function EndpointDetailsPage() {
 				throw new Error("Please enter a valid port.");
 			}
 			const payload: AdminEndpointPatchRequest = { port: portNumber };
+			if (endpoint.kind === "hysteria2") {
+				const result = hysteria2PayloadFromForm(hysteria2);
+				if (result.error !== null) throw new Error(result.error);
+				const hysteria2Payload = result.payload;
+				if (hysteria2Payload.bandwidth) {
+					payload.bandwidth = hysteria2Payload.bandwidth;
+				}
+				if (hysteria2Payload.masquerade) {
+					payload.masquerade = hysteria2Payload.masquerade;
+				}
+				if (hysteria2Payload.ports) payload.ports = hysteria2Payload.ports;
+			}
 			if (endpoint.kind === "ss2022_2022_blake3_aes_128_gcm") {
 				const changedMihomoSmux = changedMihomoSmuxConfig(
 					mihomoSmuxCapability.available,
@@ -583,7 +616,9 @@ export function EndpointDetailsPage() {
 									<h3 className="text-lg font-semibold">
 										{endpoint.kind === "vless_reality_vision_tcp"
 											? "VLESS settings"
-											: "SS2022 settings"}
+											: endpoint.kind === "hysteria2"
+												? "Hysteria2 settings"
+												: "SS2022 settings"}
 									</h3>
 									<div className="grid gap-4">
 										<div className={FORM_ROW_CLASS}>
@@ -605,6 +640,15 @@ export function EndpointDetailsPage() {
 												onChange={(event) => setPort(event.target.value)}
 											/>
 										</div>
+										{endpoint.kind === "hysteria2" ? (
+											<Hysteria2FormFields
+												values={hysteria2}
+												disabled={patchMutation.isPending || runtime.isReadOnly}
+												onChange={(patch) =>
+													setHysteria2((current) => ({ ...current, ...patch }))
+												}
+											/>
+										) : null}
 										<EndpointVlessTransportSettings
 											visible={
 												Boolean(vlessMeta) && vlessXhttpCapability.available

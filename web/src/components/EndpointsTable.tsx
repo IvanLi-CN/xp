@@ -12,6 +12,8 @@ function formatKindShort(kind: AdminEndpointKind): string {
 			return "VLESS";
 		case "ss2022_2022_blake3_aes_128_gcm":
 			return "SS2022";
+		case "hysteria2":
+			return "HY2";
 		default:
 			return kind;
 	}

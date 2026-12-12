@@ -102,12 +102,12 @@ import { normalizeMihomoProfileDraftForSave } from "../utils/userMihomoProfile";
 import { USER_TAB_OPTIONS, type UserDetailsTab } from "./UserDetailsTabs";
 import { removeAdminUser, replaceAdminUser } from "./adminUsersCache";
 import { useUserRouteTransientState } from "./useUserRouteTransientState";
+import {
+	type SupportedProtocolId,
+	USER_ACCESS_PROTOCOLS,
+} from "./userAccessProtocols";
 import { resolveUserTrafficNodeFilter } from "./userTrafficNodeFilter";
-const PROTOCOLS = [
-	{ protocolId: "vless_reality_vision_tcp", label: "VLESS" },
-	{ protocolId: "ss2022_2022_blake3_aes_128_gcm", label: "SS2022" },
-] as const;
-type SupportedProtocolId = (typeof PROTOCOLS)[number]["protocolId"];
+
 function formatError(err: unknown): string {
 	if (isBackendApiError(err)) {
 		const code = err.code ? ` ${err.code}` : "";
@@ -560,7 +560,7 @@ export function UserDetailsPage() {
 		const nodeList = nodesQuery.data?.items ?? [];
 		for (const node of nodeList) {
 			const row: Record<string, AccessMatrixCellState> = {};
-			for (const protocol of PROTOCOLS) {
+			for (const protocol of USER_ACCESS_PROTOCOLS) {
 				const key = buildCellKey(node.node_id, protocol.protocolId);
 				const options = optionsByCell.get(key) ?? [];
 				if (options.length === 0) {
@@ -646,7 +646,7 @@ export function UserDetailsPage() {
 	}
 
 	function toggleRow(nodeId: string) {
-		const keys = PROTOCOLS.map((protocol) =>
+		const keys = USER_ACCESS_PROTOCOLS.map((protocol) =>
 			buildCellKey(nodeId, protocol.protocolId),
 		).filter((key) => (optionsByCell.get(key) ?? []).length > 0);
 		if (keys.length === 0) return;
@@ -735,7 +735,7 @@ export function UserDetailsPage() {
 
 	const accessSelectionHints = useMemo(() => {
 		const selected = new Set(selectedEndpointIds);
-		const protocolLabels = PROTOCOLS.filter((protocol) => {
+		const protocolLabels = USER_ACCESS_PROTOCOLS.filter((protocol) => {
 			const protocolEndpointIds = endpoints
 				.filter((endpoint) => endpoint.kind === protocol.protocolId)
 				.map((endpoint) => endpoint.endpoint_id);
@@ -1505,7 +1505,7 @@ export function UserDetailsPage() {
 										</div>
 									),
 								}))}
-								protocols={PROTOCOLS.map((protocol) => ({
+								protocols={USER_ACCESS_PROTOCOLS.map((protocol) => ({
 									protocolId: protocol.protocolId,
 									label: protocol.label,
 								}))}

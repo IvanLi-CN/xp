@@ -338,6 +338,7 @@ export const fixtureCatalog = {
 			catalog.operations.endpoint.vlessKind as "vless_reality_vision_tcp",
 		ssKind: () =>
 			catalog.operations.endpoint.ssKind as "ss2022_2022_blake3_aes_128_gcm",
+		hyKind: () => catalog.operations.endpoint.hyKind as "hysteria2",
 		port443: () => catalog.operations.endpoint.port443,
 		port444: () => catalog.operations.endpoint.port444,
 		port445: () => catalog.operations.endpoint.port445,

@@ -20,6 +20,8 @@ struct EndpointOperations {
     vless_kind: String,
     #[serde(rename = "ssKind")]
     ss_kind: String,
+    #[serde(rename = "hyKind")]
+    hy_kind: String,
     #[serde(rename = "port443")]
     port_443: u16,
     #[serde(rename = "port444")]

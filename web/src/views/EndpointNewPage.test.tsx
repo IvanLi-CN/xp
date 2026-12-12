@@ -62,7 +62,12 @@ vi.mock("../components/auth", async (importOriginal) => {
 function renderPage({
 	smuxSupported = true,
 	xhttpSupported = true,
-}: { smuxSupported?: boolean; xhttpSupported?: boolean } = {}) {
+	hysteria2Supported = true,
+}: {
+	smuxSupported?: boolean;
+	xhttpSupported?: boolean;
+	hysteria2Supported?: boolean;
+} = {}) {
 	const queryClient = createQueryClient();
 	const compatibility = resolveApiCompatibility({
 		capabilities: [
@@ -76,6 +81,7 @@ function renderPage({
 					]
 				: []),
 			...(smuxSupported ? ["admin.endpoint-mihomo-smux"] : []),
+			...(hysteria2Supported ? ["admin.endpoint-hysteria2"] : []),
 		],
 	});
 	return render(
@@ -718,5 +724,40 @@ describe("EndpointNewPage", () => {
 				name: "Show access host suggestions",
 			}),
 		).toBeNull();
+	});
+
+	it("submits a hysteria2 create payload from the protocol kind", async () => {
+		vi.mocked(createAdminEndpoint).mockResolvedValue({
+			endpoint_id: fixtureCatalog.endpointId.fixture105(),
+			node_id: fixtureCatalog.nodeId.fixture182(),
+			tag: fixtureCatalog.endpointId.fixture105(),
+			kind: fixtureCatalog.endpoint.hyKind(),
+			port: fixtureCatalog.endpoint.port443(),
+			meta: {},
+		});
+
+		renderPage();
+		fireEvent.click(await screen.findByRole("combobox", { name: "Kind" }));
+		fireEvent.click(
+			(await screen.findAllByText("Hysteria2 (QUIC)")).at(-1) as HTMLElement,
+		);
+		fireEvent.click(
+			await screen.findByRole("button", { name: "Create endpoint" }),
+		);
+
+		await waitFor(() => {
+			expect(createAdminEndpoint).toHaveBeenCalledWith(
+				"admintoken",
+				expect.objectContaining({
+					kind: fixtureCatalog.endpoint.hyKind(),
+					node_id: fixtureCatalog.nodeId.fixture182(),
+					port: fixtureCatalog.endpoint.port443(),
+					tls_mode: "managed",
+					obfs_enabled: true,
+					masquerade: { mode: "string", target: "Not Found", status: 404 },
+					hop_interval_secs: 30,
+				}),
+			);
+		});
 	});
 });

@@ -2,7 +2,7 @@ id: fixture-policy-typescript-endpoint-kind
 language: TypeScript
 severity: error
 message: Fixture endpoint kinds must use a catalog accessor.
-note: Use fixtureCatalog.endpoint.vlessKind() or fixtureCatalog.endpoint.ssKind().
+note: Use a fixtureCatalog.endpoint kind accessor.
 files:
   - web/src/**/*.test.ts
   - web/src/**/*.spec.ts
@@ -48,6 +48,7 @@ rule:
           any:
             - pattern: fixtureCatalog.endpoint.vlessKind()
             - pattern: fixtureCatalog.endpoint.ssKind()
+            - pattern: fixtureCatalog.endpoint.hyKind()
             - all:
                 - pattern: seed.kind
                 - inside:
