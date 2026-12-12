@@ -5559,8 +5559,11 @@ fn other_group_excludes_access_names_that_already_have_a_region() {
     proxy_name_set.insert("us2-reality".to_string());
     proxy_name_set.insert("us2-hy2".to_string());
     proxy_name_set.insert("us2-ss".to_string());
+    proxy_name_set.insert("n9-reality".to_string());
+    proxy_name_set.insert("n9-hy2".to_string());
     let mut base_region_map = BTreeMap::new();
     base_region_map.insert("us2".to_string(), NodeSubscriptionRegion::Us);
+    base_region_map.insert("n9".to_string(), NodeSubscriptionRegion::Other);
     let provider_values = vec![serde_yaml::Value::String(
         MIHOMO_SYSTEM_PROVIDER_NAME.to_string(),
     )];
@@ -5583,4 +5586,8 @@ fn other_group_excludes_access_names_that_already_have_a_region() {
         .expect("Other must exclude named-region access names");
     assert!(exclude.contains(r"us2\-reality"), "exclude was {exclude}");
     assert!(exclude.contains(r"us2\-hy2"), "exclude was {exclude}");
+    assert!(
+        !exclude.contains("n9"),
+        "Other must keep its own access names: {exclude}"
+    );
 }

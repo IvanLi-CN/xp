@@ -1919,6 +1919,11 @@ fn inject_mihomo_region_groups(
     _landing_groups: &[String],
 ) {
     let known_region_filter = known_non_other_region_filter();
+    let other_exclude_filter = merge_mihomo_regex(
+        Some(known_region_filter.as_str()),
+        &non_other_access_names(proxy_name_set, base_region_map),
+    )
+    .unwrap_or_else(|| known_region_filter.clone());
     for region in MIHOMO_REGION_GROUPS {
         let source_name = format!("🌟 {}", region.name);
         let visible_name = format!("🔒 {}", region.name);
@@ -1957,7 +1962,7 @@ fn inject_mihomo_region_groups(
         if region.subscription_region == NodeSubscriptionRegion::Other {
             visible_map.insert(
                 serde_yaml::Value::String("exclude-filter".to_string()),
-                serde_yaml::Value::String(known_region_filter.clone()),
+                serde_yaml::Value::String(other_exclude_filter.clone()),
             );
         }
         if !leaf_proxies.is_empty() {
@@ -2004,7 +2009,7 @@ fn inject_mihomo_region_groups(
         if region.subscription_region == NodeSubscriptionRegion::Other {
             source_map.insert(
                 serde_yaml::Value::String("exclude-filter".to_string()),
-                serde_yaml::Value::String(known_region_filter.clone()),
+                serde_yaml::Value::String(other_exclude_filter.clone()),
             );
         }
         source_map.insert(
@@ -2201,9 +2206,9 @@ fn inject_mihomo_provider_region_groups(
 ) {
     let known_region_filter = known_non_other_region_filter();
     // `Other` must not repeat a node that already has a named region. The coarse
-    // word-boundary filter misses `us2-*`-style names, so exact access names are
-    // excluded as well.
-    let direct_access_names = node_selector::provider_direct_access_names(proxy_name_set);
+    // word-boundary filter misses `us2-*`-style names, so the exact access names
+    // of every named region are excluded as well. Other's own nodes stay.
+    let named_region_access_names = non_other_access_names(proxy_name_set, base_region_map);
     for region in MIHOMO_REGION_GROUPS {
         let source_name = format!("🌟 {}", region.name);
         let visible_name = format!("🔒 {}", region.name);
@@ -2267,7 +2272,7 @@ fn inject_mihomo_provider_region_groups(
             merge_mihomo_regex(None, &ss_direct_names)
         };
         let exclude_filter = if region.subscription_region == NodeSubscriptionRegion::Other {
-            merge_mihomo_regex(exclude_filter.as_deref(), &direct_access_names)
+            merge_mihomo_regex(exclude_filter.as_deref(), &named_region_access_names)
         } else {
             exclude_filter
         };
@@ -2324,6 +2329,24 @@ fn inject_mihomo_provider_region_groups(
         );
         groups.push(serde_yaml::Value::Mapping(source_map));
     }
+}
+
+fn non_other_access_names(
+    proxy_name_set: &std::collections::BTreeSet<String>,
+    base_region_map: &std::collections::BTreeMap<String, NodeSubscriptionRegion>,
+) -> Vec<String> {
+    MIHOMO_REGION_GROUPS
+        .iter()
+        .filter(|region| region.subscription_region != NodeSubscriptionRegion::Other)
+        .flat_map(|region| {
+            proxy_ref_names_for_region(
+                proxy_name_set,
+                base_region_map,
+                region.subscription_region,
+                &[ProxyRefKind::Reality, ProxyRefKind::Hy2],
+            )
+        })
+        .collect()
 }
 
 fn provider_ss_direct_names(proxy_name_set: &std::collections::BTreeSet<String>) -> Vec<String> {
