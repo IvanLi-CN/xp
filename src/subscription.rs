@@ -1932,7 +1932,7 @@ fn inject_mihomo_region_groups(
             proxy_name_set,
             base_region_map,
             region.subscription_region,
-            &[ProxyRefKind::Reality],
+            &[ProxyRefKind::Reality, ProxyRefKind::Hy2],
         )
         .into_iter()
         .map(serde_yaml::Value::String)
@@ -2215,7 +2215,14 @@ fn inject_mihomo_provider_region_groups(
             region.subscription_region,
             &[ProxyRefKind::SsDirect],
         );
-        let exact_names = reality_names;
+        let hy2_names = proxy_ref_names_for_region(
+            proxy_name_set,
+            base_region_map,
+            region.subscription_region,
+            &[ProxyRefKind::Hy2],
+        );
+        let mut exact_names = reality_names;
+        exact_names.extend(hy2_names);
 
         let mut visible_map = serde_yaml::Mapping::new();
         visible_map.insert(
@@ -2508,7 +2515,7 @@ fn mihomo_dynamic_region_group_names(
                 let Some((kind, base)) = classify_proxy_ref_name(name) else {
                     return false;
                 };
-                matches!(kind, ProxyRefKind::Reality)
+                matches!(kind, ProxyRefKind::Reality | ProxyRefKind::Hy2)
                     && resolved_subscription_region_for_base(&base, base_region_map)
                         == region.subscription_region
             })
@@ -3485,14 +3492,18 @@ enum ProxyRefKind {
     SsDirect,
     SsChain,
     RealityChain,
+    Hy2,
+    Hy2Chain,
 }
 
 impl ProxyRefKind {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::Reality,
         Self::SsDirect,
         Self::SsChain,
         Self::RealityChain,
+        Self::Hy2,
+        Self::Hy2Chain,
     ];
 
     fn label(self) -> &'static str {
@@ -3501,6 +3512,8 @@ impl ProxyRefKind {
             Self::SsDirect => "ss-direct",
             Self::SsChain => "ss-chain",
             Self::RealityChain => "reality-chain",
+            Self::Hy2 => "hy2",
+            Self::Hy2Chain => "hy2-chain",
         }
     }
 }
@@ -3514,6 +3527,8 @@ fn provider_proxy_order_key(name: &str) -> (String, u8, String) {
         ProxyRefKind::SsChain => 1,
         ProxyRefKind::RealityChain => 2,
         ProxyRefKind::SsDirect => 3,
+        ProxyRefKind::Hy2 => 4,
+        ProxyRefKind::Hy2Chain => 5,
     };
     (base, rank, name.to_string())
 }
@@ -3558,6 +3573,12 @@ fn collect_proxy_names(
 fn classify_proxy_ref_name(name: &str) -> Option<(ProxyRefKind, String)> {
     if let Some(base) = name.strip_suffix("-reality-chain") {
         return Some((ProxyRefKind::RealityChain, base.to_string()));
+    }
+    if let Some(base) = name.strip_suffix("-hy2-chain") {
+        return Some((ProxyRefKind::Hy2Chain, base.to_string()));
+    }
+    if let Some(base) = name.strip_suffix("-hy2") {
+        return Some((ProxyRefKind::Hy2, base.to_string()));
     }
     if let Some(base) = name.strip_suffix("-ss-chain") {
         return Some((ProxyRefKind::SsChain, base.to_string()));

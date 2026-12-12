@@ -687,12 +687,12 @@
   "src/subscription.rs": {
     "long_line_count": 4,
     "max_line_length": 124,
-    "source_lines": 5670
+    "source_lines": 5691
   },
   "src/subscription/tests.rs": {
     "long_line_count": 1,
     "max_line_length": 105,
-    "source_lines": 5358
+    "source_lines": 5398
   },
   "src/vless_https_canary.rs": {
     "long_line_count": 5,

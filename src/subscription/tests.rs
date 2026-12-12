@@ -5356,3 +5356,43 @@ fn hysteria2_self_signed_pin_is_rendered_and_required() {
         SubscriptionError::Hysteria2MissingPin { .. }
     ));
 }
+
+#[test]
+fn hysteria2_proxy_names_classify_so_region_groups_can_collect_them() {
+    assert!(matches!(
+        classify_proxy_ref_name("n1-hy2"),
+        Some((ProxyRefKind::Hy2, base)) if base == "n1"
+    ));
+    assert!(matches!(
+        classify_proxy_ref_name("n1-hy2-chain"),
+        Some((ProxyRefKind::Hy2Chain, base)) if base == "n1"
+    ));
+}
+
+#[test]
+fn hysteria2_member_is_collected_by_its_region_group() {
+    let mut proxy_name_set = std::collections::BTreeSet::new();
+    proxy_name_set.insert("n1-reality".to_string());
+    proxy_name_set.insert("n1-hy2".to_string());
+    let mut base_region_map = BTreeMap::new();
+    base_region_map.insert("n1".to_string(), NodeSubscriptionRegion::Us);
+
+    let hy2 = proxy_ref_names_for_region(
+        &proxy_name_set,
+        &base_region_map,
+        NodeSubscriptionRegion::Us,
+        &[ProxyRefKind::Hy2],
+    );
+    assert_eq!(hy2, vec!["n1-hy2".to_string()]);
+
+    let collected = proxy_ref_names_for_region(
+        &proxy_name_set,
+        &base_region_map,
+        NodeSubscriptionRegion::Us,
+        &[ProxyRefKind::Reality, ProxyRefKind::Hy2],
+    );
+    assert_eq!(
+        collected,
+        vec!["n1-hy2".to_string(), "n1-reality".to_string()]
+    );
+}
