@@ -5396,3 +5396,191 @@ fn hysteria2_member_is_collected_by_its_region_group() {
         vec!["n1-hy2".to_string(), "n1-reality".to_string()]
     );
 }
+
+#[test]
+fn direct_access_names_include_reality_and_hy2_but_not_ss() {
+    let proxy_names = std::collections::BTreeSet::from([
+        "a-reality".to_string(),
+        "a-hy2".to_string(),
+        "a-hy2-chain".to_string(),
+        "a-ss".to_string(),
+        "a-ss-chain".to_string(),
+    ]);
+
+    assert_eq!(
+        node_selector::provider_direct_access_names(&proxy_names),
+        vec!["a-hy2".to_string(), "a-reality".to_string()]
+    );
+}
+
+#[test]
+fn landing_group_lists_reality_then_hy2_then_chain_candidates() {
+    let proxy_names = std::collections::BTreeSet::from([
+        "a-reality".to_string(),
+        "a-hy2".to_string(),
+        "a-hy2-chain".to_string(),
+        "a-ss-chain".to_string(),
+        "a-reality-chain".to_string(),
+    ]);
+
+    assert_eq!(
+        base_landing_proxy_names("a", &proxy_names),
+        vec![
+            "a-reality".to_string(),
+            "a-hy2".to_string(),
+            "a-ss-chain".to_string(),
+            "a-reality-chain".to_string(),
+            "a-hy2-chain".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn landing_group_exists_for_a_node_that_only_serves_hysteria2() {
+    let proxy_names = std::collections::BTreeSet::from(["a-hy2".to_string()]);
+
+    assert_eq!(
+        base_landing_proxy_names("a", &proxy_names),
+        vec!["a-hy2".to_string()]
+    );
+}
+
+#[test]
+fn relay_candidates_include_hy2_access_points() {
+    let nodes = vec![
+        node(
+            fixture_node_n1(),
+            fixture_label_node1_variant2,
+            fixture_host_example(),
+        ),
+        node(
+            fixture_node_n2(),
+            fixture_label_tokyo_a,
+            fixture_host_example(),
+        ),
+    ];
+    // Relay candidates come from the disambiguated node slug, not a fixed string.
+    let prefix_map = build_node_prefix_map(&nodes);
+    let prefix_of = |node_id: &str| {
+        prefix_map
+            .get(node_id)
+            .cloned()
+            .expect("node must have a prefix")
+    };
+    let relay_prefix = prefix_of(fixture_node_n1());
+    let mut relay_node_ids = std::collections::BTreeSet::new();
+    relay_node_ids.insert(fixture_node_n1().to_owned());
+    relay_node_ids.insert(fixture_node_n2().to_owned());
+    let mut relay_groups = vec![MihomoRelayGroup {
+        access_host: "relay.example.test".to_string(),
+        name: "🛣️ relay".to_string(),
+        url: "https://relay.example.test/health".to_string(),
+        target_node_ids: std::collections::BTreeSet::from([fixture_node_n2().to_owned()]),
+        system_reality_proxy_names: Vec::new(),
+    }];
+    let generated = [
+        format!("{relay_prefix}-reality"),
+        format!("{relay_prefix}-hy2"),
+        format!("{relay_prefix}-hy2-chain"),
+        format!("{relay_prefix}-ss"),
+    ]
+    .into_iter()
+    .map(|name| {
+        let mut proxy = serde_yaml::Mapping::new();
+        proxy.insert(
+            serde_yaml::Value::String("name".to_string()),
+            serde_yaml::Value::String(name),
+        );
+        proxy.insert(
+            serde_yaml::Value::String("type".to_string()),
+            serde_yaml::Value::String("hysteria2".to_string()),
+        );
+        serde_yaml::Value::Mapping(proxy)
+    })
+    .collect::<Vec<_>>();
+
+    attach_mihomo_relay_candidates(&mut relay_groups, &generated, &nodes, &relay_node_ids);
+
+    assert_eq!(
+        relay_groups[0].system_reality_proxy_names,
+        vec![
+            format!("{relay_prefix}-reality"),
+            format!("{relay_prefix}-hy2")
+        ]
+    );
+}
+
+#[test]
+fn high_quality_group_filter_carries_hy2_and_still_excludes_ss() {
+    let mut root = serde_yaml::Mapping::new();
+    let mut group = serde_yaml::Mapping::new();
+    group.insert(
+        serde_yaml::Value::String("name".to_string()),
+        serde_yaml::Value::String("🔒 高质量".to_string()),
+    );
+    group.insert(
+        serde_yaml::Value::String("type".to_string()),
+        serde_yaml::Value::String("select".to_string()),
+    );
+    root.insert(
+        serde_yaml::Value::String("proxy-groups".to_string()),
+        serde_yaml::Value::Sequence(vec![serde_yaml::Value::Mapping(group)]),
+    );
+    let proxy_names = std::collections::BTreeSet::from([
+        "a-reality".to_string(),
+        "a-hy2".to_string(),
+        "a-ss".to_string(),
+    ]);
+
+    inject_mihomo_provider_high_quality_access(&mut root, &proxy_names);
+
+    let group = root
+        .get("proxy-groups")
+        .and_then(serde_yaml::Value::as_sequence)
+        .and_then(|groups| groups.first())
+        .expect("high quality group must survive");
+    let filter = group
+        .get("filter")
+        .and_then(serde_yaml::Value::as_str)
+        .expect("filter must be set");
+    assert!(filter.contains(r"a\-hy2"), "filter was {filter}");
+    assert!(filter.contains(r"a\-reality"), "filter was {filter}");
+    let exclude = group
+        .get("exclude-filter")
+        .and_then(serde_yaml::Value::as_str)
+        .expect("ss exclusion must stay");
+    assert!(exclude.contains(r"a\-ss"), "exclude was {exclude}");
+}
+
+#[test]
+fn other_group_excludes_access_names_that_already_have_a_region() {
+    let mut groups = Vec::new();
+    let mut proxy_name_set = std::collections::BTreeSet::new();
+    proxy_name_set.insert("us2-reality".to_string());
+    proxy_name_set.insert("us2-hy2".to_string());
+    proxy_name_set.insert("us2-ss".to_string());
+    let mut base_region_map = BTreeMap::new();
+    base_region_map.insert("us2".to_string(), NodeSubscriptionRegion::Us);
+    let provider_values = vec![serde_yaml::Value::String(
+        MIHOMO_SYSTEM_PROVIDER_NAME.to_string(),
+    )];
+
+    inject_mihomo_provider_region_groups(
+        &mut groups,
+        &provider_values,
+        &proxy_name_set,
+        &base_region_map,
+        &[],
+    );
+
+    let other = groups
+        .iter()
+        .find(|group| group.get("name").and_then(serde_yaml::Value::as_str) == Some("🔒 Other"))
+        .expect("Other group must exist");
+    let exclude = other
+        .get("exclude-filter")
+        .and_then(serde_yaml::Value::as_str)
+        .expect("Other must exclude named-region access names");
+    assert!(exclude.contains(r"us2\-reality"), "exclude was {exclude}");
+    assert!(exclude.contains(r"us2\-hy2"), "exclude was {exclude}");
+}

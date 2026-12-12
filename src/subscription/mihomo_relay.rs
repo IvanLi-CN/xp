@@ -125,7 +125,7 @@ pub(super) fn attach_mihomo_relay_candidates(
             .iter()
             .filter(|node_id| !relay_group.target_node_ids.contains(*node_id))
             .filter_map(|node_id| node_prefix_map.get(node_id))
-            .map(|prefix| format!("{prefix}-reality"))
+            .flat_map(|prefix| [format!("{prefix}-reality"), format!("{prefix}-hy2")])
             .filter(|name| generated_proxy_names.contains(name))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|candidate| provider_proxy_order_key(candidate));

@@ -3,26 +3,26 @@ use super::*;
 pub(super) fn inject_mihomo_default(
     groups: &mut Vec<serde_yaml::Value>,
     landing_groups: &[String],
-    direct_reality_names: &[String],
+    direct_access_names: &[String],
 ) {
     let mut proxies = node_selector_proxy_names(landing_groups);
-    proxies.extend(direct_reality_names.iter().cloned());
+    proxies.extend(direct_access_names.iter().cloned());
     proxies.push("💎 高质量".to_string());
-    inject_node_selector_groups(groups, proxies, !direct_reality_names.is_empty());
+    inject_node_selector_groups(groups, proxies, !landing_groups.is_empty());
 }
 
 pub(super) fn inject_mihomo_provider(
     groups: &mut Vec<serde_yaml::Value>,
     landing_groups: &[String],
     provider_values: &[serde_yaml::Value],
-    direct_reality_names: &[String],
+    direct_access_names: &[String],
 ) {
     let mut node_selector = mihomo_select_group("🚀 节点选择", false, {
         let mut proxies = node_selector_proxy_names(landing_groups);
         proxies.push("💎 高质量".to_string());
         proxies
     });
-    if !direct_reality_names.is_empty() {
+    if !direct_access_names.is_empty() {
         let serde_yaml::Value::Mapping(map) = &mut node_selector else {
             unreachable!("select group helper must return a mapping");
         };
@@ -32,12 +32,12 @@ pub(super) fn inject_mihomo_provider(
         );
         map.insert(
             serde_yaml::Value::String("filter".to_string()),
-            serde_yaml::Value::String(exact_proxy_names_filter(direct_reality_names)),
+            serde_yaml::Value::String(exact_proxy_names_filter(direct_access_names)),
         );
     }
     groups.push(node_selector);
     let mut fallback_proxies = vec!["🚀 节点选择".to_string()];
-    if !direct_reality_names.is_empty() {
+    if !direct_access_names.is_empty() {
         fallback_proxies.push("🤯 落地".to_string());
     }
     fallback_proxies.push("🤯 All".to_string());
@@ -45,14 +45,19 @@ pub(super) fn inject_mihomo_provider(
     groups.push(mihomo_fallback_group("💎 节点选择", true, fallback_proxies));
 }
 
-pub(super) fn provider_reality_access_names(
+/// Direct access proxies a selector may expose: Reality and Hysteria2.
+///
+/// SS2022 direct proxies stay out of the high-quality and node-selector entries
+/// by design; chains are handled by the landing groups instead.
+pub(super) fn provider_direct_access_names(
     proxy_name_set: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
     let mut names = proxy_name_set
         .iter()
         .filter_map(|name| {
             let (kind, base) = classify_proxy_ref_name(name)?;
-            matches!(kind, ProxyRefKind::Reality).then_some((base, name.clone()))
+            matches!(kind, ProxyRefKind::Reality | ProxyRefKind::Hy2)
+                .then_some((base, name.clone()))
         })
         .collect::<Vec<_>>();
     names.sort();

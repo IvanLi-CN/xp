@@ -674,10 +674,7 @@ fn build_mihomo_provider_roots_with_node_probes(
             preserved_custom_relay_group_names: &preserved_custom_relay_group_names,
         },
     );
-    inject_mihomo_provider_high_quality_reality_access(
-        &mut root,
-        &generated_system_provider_name_set,
-    );
+    inject_mihomo_provider_high_quality_access(&mut root, &generated_system_provider_name_set);
     let proxy_group_name_set = collect_proxy_group_names(&root);
     normalize_user_proxy_group_order_strict(
         &mut root,
@@ -1564,16 +1561,15 @@ fn inject_mihomo_proxy_groups(
         .map(|name| serde_yaml::Value::String(name.clone()))
         .collect::<Vec<_>>();
 
-    let direct_reality_names =
-        node_selector::provider_reality_access_names(generated_proxy_name_set);
+    let direct_access_names = node_selector::provider_direct_access_names(generated_proxy_name_set);
     let landing_groups =
         inject_mihomo_landing_groups(&mut groups, generated_proxy_name_set, &base_names);
     inject_mihomo_default_aggregate_groups(
         &mut groups,
         &provider_values,
         &landing_groups,
-        direct_reality_names.clone(),
-        !direct_reality_names.is_empty(),
+        direct_access_names.clone(),
+        !direct_access_names.is_empty(),
     );
     inject_mihomo_relay_groups(
         &mut groups,
@@ -1581,7 +1577,7 @@ fn inject_mihomo_proxy_groups(
         relay_context.relay_groups,
         None,
     );
-    node_selector::inject_mihomo_default(&mut groups, &landing_groups, &direct_reality_names);
+    node_selector::inject_mihomo_default(&mut groups, &landing_groups, &direct_access_names);
     inject_mihomo_region_groups(
         &mut groups,
         &provider_values,
@@ -1590,11 +1586,11 @@ fn inject_mihomo_proxy_groups(
         &landing_groups,
     );
     inject_mihomo_landing_pool_group(&mut groups, &landing_groups);
-    if !direct_reality_names.is_empty() {
+    if !direct_access_names.is_empty() {
         groups.push(mihomo_url_test_group(
             MIHOMO_AUTOMATIC_LANDING_POOL_GROUP,
             true,
-            direct_reality_names.clone(),
+            direct_access_names.clone(),
         ));
     }
 
@@ -1673,8 +1669,7 @@ fn inject_mihomo_provider_proxy_groups(
         .map(|name| serde_yaml::Value::String(name.clone()))
         .collect::<Vec<_>>();
 
-    let direct_reality_names =
-        node_selector::provider_reality_access_names(provider_proxy_name_set);
+    let direct_access_names = node_selector::provider_direct_access_names(provider_proxy_name_set);
     let landing_groups = inject_mihomo_provider_landing_groups(
         &mut groups,
         &system_provider_values,
@@ -1686,7 +1681,7 @@ fn inject_mihomo_provider_proxy_groups(
         &provider_values,
         &landing_groups,
         Vec::new(),
-        !direct_reality_names.is_empty(),
+        !direct_access_names.is_empty(),
     );
     inject_mihomo_relay_groups(
         &mut groups,
@@ -1698,7 +1693,7 @@ fn inject_mihomo_provider_proxy_groups(
         &mut groups,
         &landing_groups,
         &system_provider_values,
-        &direct_reality_names,
+        &direct_access_names,
     );
     inject_mihomo_provider_region_groups(
         &mut groups,
@@ -1708,12 +1703,12 @@ fn inject_mihomo_provider_proxy_groups(
         &landing_groups,
     );
     inject_mihomo_landing_pool_group(&mut groups, &landing_groups);
-    if !direct_reality_names.is_empty() {
+    if !direct_access_names.is_empty() {
         groups.push(mihomo_provider_url_test_group(
             MIHOMO_AUTOMATIC_LANDING_POOL_GROUP,
             true,
             &system_provider_values,
-            &direct_reality_names,
+            &direct_access_names,
         ));
     }
 
@@ -2103,10 +2098,14 @@ fn base_chain_proxy_names(
     base: &str,
     proxy_name_set: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
-    [format!("{base}-ss-chain"), format!("{base}-reality-chain")]
-        .into_iter()
-        .filter(|name| proxy_name_set.contains(name))
-        .collect()
+    [
+        format!("{base}-ss-chain"),
+        format!("{base}-reality-chain"),
+        format!("{base}-hy2-chain"),
+    ]
+    .into_iter()
+    .filter(|name| proxy_name_set.contains(name))
+    .collect()
 }
 
 fn base_landing_proxy_names(
@@ -2114,15 +2113,17 @@ fn base_landing_proxy_names(
     proxy_name_set: &std::collections::BTreeSet<String>,
 ) -> Vec<String> {
     let chain_names = base_chain_proxy_names(base, proxy_name_set);
-    let reality_name = format!("{base}-reality");
-    if !proxy_name_set.contains(&reality_name) && chain_names.is_empty() {
+    let direct_names = [format!("{base}-reality"), format!("{base}-hy2")]
+        .into_iter()
+        .filter(|name| proxy_name_set.contains(name))
+        .collect::<Vec<_>>();
+    if direct_names.is_empty() && chain_names.is_empty() {
         return Vec::new();
     }
 
-    let mut names = Vec::with_capacity(chain_names.len() + 1);
-    if proxy_name_set.contains(&reality_name) {
-        names.push(reality_name);
-    }
+    // Reality stays the primary landing candidate; Hysteria2 follows because it
+    // carries UDP and survives hostile TCP paths.
+    let mut names = direct_names;
     names.extend(chain_names);
     names
 }
@@ -2199,6 +2200,10 @@ fn inject_mihomo_provider_region_groups(
     _landing_groups: &[String],
 ) {
     let known_region_filter = known_non_other_region_filter();
+    // `Other` must not repeat a node that already has a named region. The coarse
+    // word-boundary filter misses `us2-*`-style names, so exact access names are
+    // excluded as well.
+    let direct_access_names = node_selector::provider_direct_access_names(proxy_name_set);
     for region in MIHOMO_REGION_GROUPS {
         let source_name = format!("🌟 {}", region.name);
         let visible_name = format!("🔒 {}", region.name);
@@ -2260,6 +2265,11 @@ fn inject_mihomo_provider_region_groups(
             merge_mihomo_regex(Some(known_region_filter.as_str()), &ss_direct_names)
         } else {
             merge_mihomo_regex(None, &ss_direct_names)
+        };
+        let exclude_filter = if region.subscription_region == NodeSubscriptionRegion::Other {
+            merge_mihomo_regex(exclude_filter.as_deref(), &direct_access_names)
+        } else {
+            exclude_filter
         };
         if let Some(exclude_filter) = exclude_filter.clone() {
             visible_map.insert(
@@ -2340,12 +2350,12 @@ fn merge_mihomo_regex(existing: Option<&str>, exact_names: &[String]) -> Option<
     }
 }
 
-fn inject_mihomo_provider_high_quality_reality_access(
+fn inject_mihomo_provider_high_quality_access(
     root: &mut serde_yaml::Mapping,
     provider_proxy_name_set: &std::collections::BTreeSet<String>,
 ) {
-    let reality_names = node_selector::provider_reality_access_names(provider_proxy_name_set);
-    if reality_names.is_empty() {
+    let access_names = node_selector::provider_direct_access_names(provider_proxy_name_set);
+    if access_names.is_empty() {
         return;
     }
 
@@ -2394,7 +2404,7 @@ fn inject_mihomo_provider_high_quality_reality_access(
         let filter_key = serde_yaml::Value::String("filter".to_string());
         if let Some(filter) = merge_mihomo_regex(
             map.get(&filter_key).and_then(serde_yaml::Value::as_str),
-            &reality_names,
+            &access_names,
         ) {
             map.insert(filter_key, serde_yaml::Value::String(filter));
         }
