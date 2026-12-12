@@ -5,6 +5,7 @@ import {
 	AdminEndpointRotateResponseSchema,
 	AdminEndpointSchema,
 	AdminEndpointsResponseSchema,
+	parseHysteria2Meta,
 } from "./adminEndpoints";
 import { AdminJoinTokenResponseSchema } from "./adminJoinTokens";
 import { AdminNodesResponseSchema } from "./adminNodes";
@@ -144,6 +145,43 @@ describe("AdminEndpointsResponseSchema", () => {
 				},
 			],
 		});
+	});
+});
+
+describe("AdminEndpointsResponseSchema hysteria2", () => {
+	it("parses a list that contains a hysteria2 endpoint", () => {
+		const parsed = AdminEndpointsResponseSchema.parse({
+			items: [
+				{
+					endpoint_id: fixtureCatalog.endpointId.fixture100(),
+					node_id: fixtureCatalog.endpointId.fixture100(),
+					tag: fixtureCatalog.endpointTag.fixture101(),
+					kind: "hysteria2",
+					port: fixtureCatalog.endpoint.port443(),
+					meta: {
+						tls_mode: "managed",
+						obfs_password: "obfs",
+						masquerade: { mode: "proxy", target: "", status: 404 },
+						hop_interval_secs: 30,
+					},
+				},
+			],
+		});
+		expect(parsed.items[0]?.kind).toBe("hysteria2");
+	});
+
+	it("parses the hysteria2 meta the API stores", () => {
+		const meta = parseHysteria2Meta({
+			tls_mode: "self_signed",
+			cert_pin_sha256: "a".repeat(64),
+			obfs_password: "obfs",
+			bandwidth: { up_mbps: 100, down_mbps: 50 },
+			masquerade: { mode: "not_found", target: "", status: 404 },
+			ports: { start: 20000, end: 20100 },
+			hop_interval_secs: 60,
+		});
+		expect(meta?.ports).toEqual({ start: 20000, end: 20100 });
+		expect(meta?.bandwidth?.down_mbps).toBe(50);
 	});
 });
 

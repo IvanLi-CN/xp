@@ -19,6 +19,12 @@ import { AdvancedSettings } from "../components/AdvancedSettings";
 import { AutocompleteInput } from "../components/AutocompleteInput";
 import { Button } from "../components/Button";
 import { EndpointVlessTransportSettings } from "../components/EndpointVlessTransportSettings";
+import {
+	DEFAULT_HYSTERIA2_FORM_VALUES,
+	Hysteria2FormFields,
+	type Hysteria2FormValues,
+	hysteria2PayloadFromForm,
+} from "../components/Hysteria2FormFields";
 import { InlineHelpTooltip } from "../components/InlineHelpTooltip";
 import { PageHeader } from "../components/PageHeader";
 import { CapabilityUnavailableState, PageState } from "../components/PageState";
@@ -70,6 +76,10 @@ const kindOptions = [
 		value: "ss2022_2022_blake3_aes_128_gcm" as const,
 		label: "SS2022 BLAKE3 AES-128-GCM",
 	},
+	{
+		value: "hysteria2" as const,
+		label: "Hysteria2 (QUIC)",
+	},
 ];
 
 const FORM_ROW_CLASS =
@@ -85,7 +95,11 @@ function formatErrorMessage(error: unknown): string {
 }
 
 const endpointSchema = z.object({
-	kind: z.enum(["vless_reality_vision_tcp", "ss2022_2022_blake3_aes_128_gcm"]),
+	kind: z.enum([
+		"vless_reality_vision_tcp",
+		"ss2022_2022_blake3_aes_128_gcm",
+		"hysteria2",
+	]),
 	nodeId: z.string().min(1, "Node is required."),
 	port: z.coerce.number().int().positive("Please enter a valid port."),
 	canaryUpstreamUrl: z.string(),
@@ -123,6 +137,10 @@ export function EndpointNewPage() {
 		"admin.endpoint-vless-xmux-settings-v1",
 	);
 	const [xmux, setXmux] = useState(DEFAULT_XMUX_DRAFT);
+	const hysteria2Capability = useApiCapability("admin.endpoint-hysteria2");
+	const [hysteria2, setHysteria2] = useState<Hysteria2FormValues>(
+		DEFAULT_HYSTERIA2_FORM_VALUES,
+	);
 
 	const nodesQuery = useQuery({
 		queryKey: ["adminNodes", adminToken],
@@ -235,6 +253,25 @@ export function EndpointNewPage() {
 					accepted_authorities:
 						acceptedAuthorities.length > 0 ? acceptedAuthorities : undefined,
 					...(mihomoSmux ? { mihomo_smux: mihomoSmux } : {}),
+				});
+			}
+
+			if (values.kind === "hysteria2") {
+				const result = hysteria2PayloadFromForm(hysteria2);
+				if (result.error !== null) throw new Error(result.error);
+				const payload = result.payload;
+				return createAdminEndpoint(adminToken, {
+					kind: values.kind,
+					node_id: values.nodeId,
+					port: values.port,
+					tls_mode: hysteria2.tlsMode,
+					obfs_enabled: hysteria2.obfsEnabled,
+					...(payload.masquerade ? { masquerade: payload.masquerade } : {}),
+					...(payload.bandwidth ? { bandwidth: payload.bandwidth } : {}),
+					...(payload.ports ? { ports: payload.ports } : {}),
+					...(payload.hopIntervalSecs != null
+						? { hop_interval_secs: payload.hopIntervalSecs }
+						: {}),
 				});
 			}
 
@@ -434,11 +471,20 @@ export function EndpointNewPage() {
 													</SelectTrigger>
 												</FormControl>
 												<SelectContent>
-													{kindOptions.map((option) => (
-														<SelectItem key={option.value} value={option.value}>
-															{option.label}
-														</SelectItem>
-													))}
+													{kindOptions
+														.filter(
+															(option) =>
+																option.value !== "hysteria2" ||
+																hysteria2Capability.available,
+														)
+														.map((option) => (
+															<SelectItem
+																key={option.value}
+																value={option.value}
+															>
+																{option.label}
+															</SelectItem>
+														))}
 												</SelectContent>
 											</Select>
 											<FormMessage className="md:col-start-2" />
@@ -484,7 +530,9 @@ export function EndpointNewPage() {
 								<h2 className="text-lg font-semibold">
 									{kind === "vless_reality_vision_tcp"
 										? "VLESS settings"
-										: "SS2022 settings"}
+										: kind === "hysteria2"
+											? "Hysteria2 settings"
+											: "SS2022 settings"}
 								</h2>
 
 								<FormField
@@ -627,6 +675,16 @@ export function EndpointNewPage() {
 											/>
 										) : null}
 									</div>
+								) : null}
+
+								{kind === "hysteria2" ? (
+									<Hysteria2FormFields
+										values={hysteria2}
+										disabled={createMutation.isPending}
+										onChange={(patch) =>
+											setHysteria2((current) => ({ ...current, ...patch }))
+										}
+									/>
 								) : null}
 
 								{kind === "ss2022_2022_blake3_aes_128_gcm" ? (

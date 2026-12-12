@@ -574,7 +574,8 @@ describe("<UserDetailsPage />", () => {
 		const table = document.body.querySelector("table");
 		expect(table?.className).toContain("table-fixed");
 		const cols = Array.from(table?.querySelectorAll("col") ?? []);
-		expect(cols).toHaveLength(4);
+		// Toggle + node + one per supported protocol (VLESS, SS2022, Hysteria2).
+		expect(cols).toHaveLength(5);
 		expect(cols[0]?.getAttribute("style") ?? "").toContain("2.5rem");
 		expect(cols[1]?.getAttribute("style") ?? "").toContain("14rem");
 		expect(cols[2]?.getAttribute("style") ?? "").toContain("16.5rem");

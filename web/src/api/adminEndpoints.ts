@@ -4,9 +4,15 @@ import type { MihomoXmuxConfig } from "../utils/mihomoXmux";
 import { throwIfNotOk } from "./backendError";
 import { fetchJsonWithTimeout } from "./request";
 
+/**
+ * Kinds the panel renders and creates. `hysteria2` is listed here so a response
+ * containing one endpoint of that kind still parses: an omitted kind made the
+ * whole list fail its schema and surfaced as "invalid JSON".
+ */
 export const AdminEndpointKindSchema = z.enum([
 	"vless_reality_vision_tcp",
 	"ss2022_2022_blake3_aes_128_gcm",
+	"hysteria2",
 ]);
 
 export type AdminEndpointKind = z.infer<typeof AdminEndpointKindSchema>;
@@ -115,6 +121,57 @@ export type AdminEndpointsResponse = z.infer<
 	typeof AdminEndpointsResponseSchema
 >;
 
+export const Hysteria2TlsModeSchema = z.enum(["managed", "self_signed"]);
+export type Hysteria2TlsMode = z.infer<typeof Hysteria2TlsModeSchema>;
+
+export const Hysteria2BandwidthSchema = z.object({
+	up_mbps: z.number().int().positive(),
+	down_mbps: z.number().int().positive(),
+});
+export type Hysteria2Bandwidth = z.infer<typeof Hysteria2BandwidthSchema>;
+
+export const Hysteria2MasqueradeModeSchema = z.enum([
+	"proxy",
+	"file",
+	"string",
+	"not_found",
+]);
+export type Hysteria2MasqueradeMode = z.infer<
+	typeof Hysteria2MasqueradeModeSchema
+>;
+
+export const Hysteria2MasqueradeSchema = z.object({
+	mode: Hysteria2MasqueradeModeSchema,
+	target: z.string(),
+	status: z.number().int().min(100).max(599),
+});
+export type Hysteria2Masquerade = z.infer<typeof Hysteria2MasqueradeSchema>;
+
+export const Hysteria2PortRangeSchema = z.object({
+	start: z.number().int().min(1024).max(65535),
+	end: z.number().int().min(1024).max(65535),
+});
+export type Hysteria2PortRange = z.infer<typeof Hysteria2PortRangeSchema>;
+
+/**
+ * The `meta` payload the API stores for a Hysteria2 endpoint. Only the fields the
+ * panel edits are parsed strictly; the server may add more later.
+ */
+export const Hysteria2MetaSchema = z.object({
+	tls_mode: Hysteria2TlsModeSchema.default("managed"),
+	cert_pin_sha256: z.string().optional(),
+	obfs_password: z.string().optional(),
+	bandwidth: Hysteria2BandwidthSchema.optional(),
+	masquerade: Hysteria2MasqueradeSchema,
+	ports: Hysteria2PortRangeSchema.optional(),
+	hop_interval_secs: z.number().int(),
+});
+export type Hysteria2Meta = z.infer<typeof Hysteria2MetaSchema>;
+
+export function parseHysteria2Meta(value: unknown): Hysteria2Meta | null {
+	const parsed = Hysteria2MetaSchema.safeParse(value);
+	return parsed.success ? parsed.data : null;
+}
 export const AdminEndpointRotateResponseSchema = z.object({
 	endpoint_id: z.string(),
 	active_short_id: z.string(),
@@ -153,6 +210,17 @@ export type AdminEndpointCreateRequest =
 			node_id: string;
 			port: number;
 			mihomo_smux?: MihomoSmuxConfig;
+	  }
+	| {
+			kind: "hysteria2";
+			node_id: string;
+			port: number;
+			tls_mode?: Hysteria2TlsMode;
+			obfs_enabled?: boolean;
+			bandwidth?: Hysteria2Bandwidth;
+			masquerade?: Hysteria2Masquerade;
+			ports?: Hysteria2PortRange;
+			hop_interval_secs?: number;
 	  };
 
 export type AdminEndpointPatchRequest = {
@@ -163,6 +231,10 @@ export type AdminEndpointPatchRequest = {
 	mihomo_smux?: MihomoSmuxConfig;
 	transport?: VlessRealityTransport;
 	mihomo_xmux?: MihomoXmuxConfig | null;
+	bandwidth?: Hysteria2Bandwidth;
+	masquerade?: Hysteria2Masquerade;
+	ports?: Hysteria2PortRange;
+	hop_interval_secs?: number;
 };
 
 export async function fetchAdminEndpoints(

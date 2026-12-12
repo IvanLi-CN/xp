@@ -1,6 +1,10 @@
 import type { ReactNode } from "react";
 
-import type { AdminEndpoint } from "../api/adminEndpoints";
+import {
+	type AdminEndpoint,
+	type Hysteria2Meta,
+	parseHysteria2Meta,
+} from "../api/adminEndpoints";
 import type { AdminNode } from "../api/adminNodes";
 import { CopyButton } from "../components/CopyButton";
 import { NodeNameLink } from "../components/NodeNameLink";
@@ -53,6 +57,8 @@ export function EndpointBasicsCard(props: {
 	vlessMeta: VlessMetaSnapshot | null;
 }) {
 	const { endpoint, endpointNode, vlessMeta } = props;
+	const hysteria2Meta: Hysteria2Meta | null =
+		endpoint.kind === "hysteria2" ? parseHysteria2Meta(endpoint.meta) : null;
 
 	return (
 		<div className="xp-card">
@@ -171,9 +177,69 @@ export function EndpointBasicsCard(props: {
 								)}
 							</Fact>
 						</dl>
+					) : hysteria2Meta ? (
+						<dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] items-baseline gap-x-5 gap-y-2">
+							<Fact label="tls_mode">
+								<span className="font-mono text-sm">
+									{hysteria2Meta.tls_mode}
+								</span>
+							</Fact>
+							<Fact label="transport">
+								<span className="font-mono text-sm">QUIC / HTTP-3 / UDP</span>
+							</Fact>
+							<Fact label="obfs">
+								<Badge variant="ghost">
+									{hysteria2Meta.obfs_password ? "salamander" : "off"}
+								</Badge>
+							</Fact>
+							<Fact label="bandwidth">
+								<span className="font-mono text-sm">
+									{hysteria2Meta.bandwidth
+										? `${hysteria2Meta.bandwidth.up_mbps}/${hysteria2Meta.bandwidth.down_mbps} Mbps`
+										: "BBR"}
+								</span>
+							</Fact>
+							<Fact label="masquerade">
+								<span className="break-all font-mono text-sm">
+									{hysteria2Meta.masquerade.mode}
+									{hysteria2Meta.masquerade.target
+										? ` ${hysteria2Meta.masquerade.target}`
+										: ` ${hysteria2Meta.masquerade.status}`}
+								</span>
+							</Fact>
+							<Fact label="hop_ports">
+								<span className="font-mono text-sm">
+									{hysteria2Meta.ports
+										? `${hysteria2Meta.ports.start}-${hysteria2Meta.ports.end}`
+										: "off"}
+								</span>
+							</Fact>
+							{hysteria2Meta.obfs_password ? (
+								<Fact
+									label="obfs_password"
+									copy={hysteria2Meta.obfs_password}
+									copyLabel="Copy Hysteria2 obfs password"
+								>
+									<span className="truncate font-mono text-sm">
+										{hysteria2Meta.obfs_password}
+									</span>
+								</Fact>
+							) : null}
+							{hysteria2Meta.cert_pin_sha256 ? (
+								<Fact
+									label="cert_pin_sha256"
+									copy={hysteria2Meta.cert_pin_sha256}
+									copyLabel="Copy Hysteria2 certificate pin"
+								>
+									<span className="truncate font-mono text-sm">
+										{hysteria2Meta.cert_pin_sha256}
+									</span>
+								</Fact>
+							) : null}
+						</dl>
 					) : (
 						<p className="text-sm text-muted-foreground">
-							SS2022 endpoints do not have VLESS Reality configuration.
+							This endpoint has no editable protocol configuration.
 						</p>
 					)}
 				</div>
