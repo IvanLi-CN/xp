@@ -73,6 +73,21 @@ const snapshot = { protocol_version: 2, generation: 3, listeners: [{ bind: "0.0.
 test("native preflight preserves verified managed port", () => {
   expect(nativePort(snapshot)).toBe(4443);
 });
+test("native preflight ignores non-ingress listeners and pins the managed endpoint", () => {
+  const listeners = [
+    { protocol: "hysteria2", bind: "0.0.0.0:4443", endpoint_id: "hy2-id" },
+    { protocol: "vless_xhttp", bind: "0.0.0.0:4443", endpoint_id: "managed-id" },
+    { protocol: "vless_xhttp", bind: "0.0.0.0:8443", endpoint_id: "custom-id" },
+    { protocol: "ss2022", bind: "0.0.0.0:9443", endpoint_id: "ss-id" },
+  ];
+  expect(nativePort({ ...snapshot, listeners })).toBe(4443);
+  expect(() =>
+    nativePort({
+      ...snapshot,
+      listeners: listeners.filter((item) => item.endpoint_id !== "managed-id"),
+    }),
+  ).toThrow();
+});
 test("native preflight rejects mismatched port, process, service and generation", () => {
   for (const patch of [
     { ingress_ports: "4444" },
