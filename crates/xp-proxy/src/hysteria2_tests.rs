@@ -598,3 +598,79 @@ async fn hysteria2_listener_serves_a_port_outside_the_primary_bind() {
     sink_task.abort();
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// Membership admission keys on the canonical user id while HTTP/3 `userpass`
+/// names are case-insensitive, so a real ULID must still authenticate.
+#[tokio::test]
+async fn hysteria2_admits_a_canonical_uppercase_user_id() {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("self-signed certificate");
+    let directory = std::env::temp_dir().join(format!(
+        "xp-hysteria2-ulid-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).expect("test directory");
+    let cert_path = directory.join("cert.pem");
+    let key_path = directory.join("key.pem");
+    std::fs::write(&cert_path, certified.cert.pem()).expect("certificate");
+    std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("key");
+
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("UDP bind");
+    let bind = udp.local_addr().expect("UDP address");
+    let listener = ListenerSnapshot::Hysteria2 {
+        bind: bind.to_string(),
+        endpoint_id: "endpoint".to_string(),
+        cert_path: cert_path.to_string_lossy().into_owned(),
+        key_path: key_path.to_string_lossy().into_owned(),
+        cert_pin_sha256: None,
+        obfs_password: None,
+        bandwidth: None,
+        congestion: Default::default(),
+        masquerade: Hysteria2MasqueradeSnapshot::NotFound,
+        hop_range: None,
+        udp_enabled: true,
+        quic: Hysteria2QuicSnapshot::default(),
+    };
+
+    let user_id = "01KF87G9HK0Y9F6RHNEY5ZKYWD";
+    let users = vec![UserSnapshot {
+        uuid: "user".to_string(),
+        user_id: user_id.to_string(),
+        ss2022_psk_b64: None,
+        hysteria2_password: Some("secret".to_string()),
+    }];
+    let memberships = vec![MembershipRef {
+        user_id: user_id.to_string(),
+        endpoint_id: "endpoint".to_string(),
+    }];
+    let traffic = Arc::new(TrafficContext::fresh());
+    traffic.sync_memberships(&[(user_id.to_string(), "endpoint".to_string())]);
+    let server =
+        Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server");
+
+    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
+    assert!(
+        server
+            .authenticate(&format!("{user_id}:secret"), peer)
+            .is_some(),
+        "the canonical uppercase user id must pass membership admission"
+    );
+    assert!(
+        server
+            .authenticate(&format!("{}:secret", user_id.to_ascii_lowercase()), peer)
+            .is_some(),
+        "userpass names are case-insensitive"
+    );
+    assert!(
+        server
+            .authenticate(&format!("{user_id}:wrong"), peer)
+            .is_none(),
+        "a wrong password must still be rejected"
+    );
+}

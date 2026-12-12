@@ -63,7 +63,11 @@ pub(crate) struct AuthState {
 /// One generation's Hysteria2 listener.
 pub(crate) struct Hysteria2Server {
     endpoint_id: String,
-    users: HashMap<String, String>,
+    /// Lowercased `userpass` username -> (canonical user_id, password).
+    ///
+    /// Membership admission and traffic attribution key on the canonical user_id,
+    /// while HTTP/3 `userpass` names are case-insensitive.
+    users: HashMap<String, (String, String)>,
     traffic: Arc<TrafficContext>,
     obfs_password: Option<String>,
     cert_pin_sha256: Option<String>,
@@ -120,7 +124,10 @@ impl Hysteria2Server {
                 continue;
             };
             if let Some(password) = &user.hysteria2_password {
-                user_passwords.insert(membership.user_id.to_ascii_lowercase(), password.clone());
+                user_passwords.insert(
+                    membership.user_id.to_ascii_lowercase(),
+                    (membership.user_id.clone(), password.clone()),
+                );
             }
         }
         load_certificate(cert_path, key_path)?;
@@ -269,7 +276,7 @@ impl Hysteria2Server {
         if !self.has_members() {
             return Ok(());
         }
-        let (user, password) = self
+        let (_, (user, password)) = self
             .users
             .iter()
             .next()
@@ -380,7 +387,7 @@ impl Hysteria2Server {
         };
         let value = self_test_credentials.unwrap_or(value);
         let parsed = parse_userpass(value).ok()?;
-        let password = self.users.get(&parsed.username)?;
+        let (user_id, password) = self.users.get(&parsed.username)?;
         if password != &parsed.password {
             return None;
         }
@@ -392,7 +399,7 @@ impl Hysteria2Server {
         }
         let scope = self
             .traffic
-            .for_ss2022(&parsed.username, &self.endpoint_id, Some(peer))?;
+            .for_ss2022(user_id, &self.endpoint_id, Some(peer))?;
         Some(AuthState {
             scope,
             self_test: false,

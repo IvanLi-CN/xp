@@ -38,7 +38,7 @@
   "crates/xp-proxy/src/hysteria2_listener.rs": {
     "long_line_count": 0,
     "max_line_length": 99,
-    "source_lines": 1020
+    "source_lines": 1027
   },
   "crates/xp-proxy/src/main.rs": {
     "long_line_count": 0,
