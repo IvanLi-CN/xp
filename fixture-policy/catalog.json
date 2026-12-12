@@ -83,6 +83,7 @@
 		"endpoint": {
 			"vlessKind": "vless_reality_vision_tcp",
 			"ssKind": "ss2022_2022_blake3_aes_128_gcm",
+			"hyKind": "hysteria2",
 			"port443": 443,
 			"port444": 444,
 			"port445": 445,

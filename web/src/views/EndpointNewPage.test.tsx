@@ -731,7 +731,7 @@ describe("EndpointNewPage", () => {
 			endpoint_id: fixtureCatalog.endpointId.fixture105(),
 			node_id: fixtureCatalog.nodeId.fixture182(),
 			tag: fixtureCatalog.endpointId.fixture105(),
-			kind: "hysteria2",
+			kind: fixtureCatalog.endpoint.hyKind(),
 			port: fixtureCatalog.endpoint.port443(),
 			meta: {},
 		});
@@ -749,7 +749,7 @@ describe("EndpointNewPage", () => {
 			expect(createAdminEndpoint).toHaveBeenCalledWith(
 				"admintoken",
 				expect.objectContaining({
-					kind: "hysteria2",
+					kind: fixtureCatalog.endpoint.hyKind(),
 					node_id: fixtureCatalog.nodeId.fixture182(),
 					port: fixtureCatalog.endpoint.port443(),
 					tls_mode: "managed",

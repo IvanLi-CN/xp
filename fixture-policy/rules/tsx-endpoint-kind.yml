@@ -37,6 +37,7 @@ rule:
           any:
             - pattern: fixtureCatalog.endpoint.vlessKind()
             - pattern: fixtureCatalog.endpoint.ssKind()
+            - pattern: fixtureCatalog.endpoint.hyKind()
             - all:
                 - pattern: seed.kind
                 - inside:

@@ -156,7 +156,7 @@ describe("AdminEndpointsResponseSchema hysteria2", () => {
 					endpoint_id: fixtureCatalog.endpointId.fixture100(),
 					node_id: fixtureCatalog.endpointId.fixture100(),
 					tag: fixtureCatalog.endpointTag.fixture101(),
-					kind: "hysteria2",
+					kind: fixtureCatalog.endpoint.hyKind(),
 					port: fixtureCatalog.endpoint.port443(),
 					meta: {
 						tls_mode: "managed",
