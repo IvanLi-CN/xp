@@ -144,7 +144,20 @@ export function preflight(text: string, host: string): number {
       );
       const listeners = snapshot.listeners;
       ensure(Array.isArray(listeners), "invalid proxy listeners");
-      const selected = listeners;
+      // One node can serve several listeners now: the managed VLESS ingress plus
+      // SS2022 or Hysteria2 endpoints. Pin the managed one by protocol and
+      // endpoint identity instead of assuming the snapshot has a single entry.
+      const selected = listeners.filter((item) => {
+        const listener = object(item, "proxy listener");
+        const protocol = listener.protocol;
+        if (protocol !== undefined && protocol !== "vless_xhttp") return false;
+        const endpointId = listener.endpoint_id;
+        return (
+          endpointId === undefined ||
+          endpointId === "" ||
+          endpointId === state.vless_endpoint_id
+        );
+      });
       ensure(selected.length === 1, "managed proxy listener missing or ambiguous");
       const bind = String(object(selected[0], "proxy listener").bind);
       ensure(
