@@ -1,0 +1,7 @@
+# Process-level knobs only. Endpoint truth stays in /etc/xp-client/config.json.
+
+config xp-client 'main'
+	option enabled '1'
+	option listen '0.0.0.0:6170'
+	option config '/etc/xp-client/config.json'
+	option control_socket '/run/xp-client/core.sock'

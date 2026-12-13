@@ -1,0 +1,13 @@
+{
+  "admin/services/xp-client": {
+    "title": "XP Client",
+    "order": 60,
+    "action": {
+      "type": "view",
+      "path": "xp-client"
+    },
+    "depends": {
+      "acl": ["luci-app-xp-client"]
+    }
+  }
+}
