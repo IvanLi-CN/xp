@@ -27,7 +27,6 @@ use xp_proxy_core::{
 
 mod brutal;
 mod dial;
-mod hysteria2_h3;
 #[cfg(test)]
 #[path = "hysteria2_interop_tests.rs"]
 mod hysteria2_interop_tests;
@@ -41,8 +40,6 @@ mod listen;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
-mod reality_stream;
-mod reality_tls;
 mod ss2022_listener;
 #[cfg(test)]
 mod ss2022_tests;

@@ -9,7 +9,8 @@ S0 可行性已完成并有运行证据；S1 起的实现尚未开始。
 - 复用面：`crates/xp-proxy-core` 的 `reality.rs`、`vless.rs`、`ss2022/tcp.rs`、
   `hysteria2/client.rs`。
 - 待新增：`crates/xp-transport`（lib，从 `xp-proxy` 的 bin 模块提取的客户端承载：
-  `reality_tls`、`reality_stream`、`xhttp_h2`、`hysteria2_h3`、`dial`、`outbound`）、
+  `reality_tls`、`reality_stream`、`hysteria2_h3`、`outbound`；`dial`、`xhttp_h2` 属于服务端
+  中继路径，留在 `xp-proxy`）、
   `crates/xp-client`（lib + bin：lib 放 `PacketIo`、netstack 桥接、flow 派发与控制协议类型，
   bin 用 `--role core|daemon` 选角色）、`packaging/openwrt/`。
 - `xp-transport` 独立成 crate 的依据是消费者数量：`xp-proxy` 的 `--outbound-config` 自检、

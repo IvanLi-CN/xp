@@ -17,8 +17,9 @@ TUN 客户端每个流的目标都不同，因此抽取成库时必须把目标�
 
 ## 决定
 
-1. 新建 `crates/xp-transport`，把 `outbound`、`dial`、`reality_tls`、`reality_stream`、
-   `xhttp_h2`、`hysteria2_h3` 从 `xp-proxy` 移入；`xp-proxy` 改为依赖它。
+1. 新建 `crates/xp-transport`，把 `outbound`、`reality_tls`、`reality_stream`、`hysteria2_h3`
+   从 `xp-proxy` 移入；`xp-proxy` 改为依赖它。`dial`、`xhttp_h2`、`hysteria2_target` 是服务端
+   中继路径（监听器到目标），留在 `xp-proxy`；客户端需要自己的拨号器，见 ADR 0049 的接口绑定。
 2. 唯一按流入口是 `Pool::connect(&self, target: &Target) -> Result<Flow, TransportError>`；
    `relay` 退化为 `connect` + `copy_bidirectional` 的便捷封装。
 3. `Target { host: String, port: u16 }` 的 `host` 允许域名或 IP 字面量。VLESS 与 SS2022 的
@@ -77,6 +78,8 @@ impl Pool {
 - 抽取会移动约六个模块，服务端回归依赖现有测试基线：`outbound_tests`、`ipv6_tests`、
   `ss2022_tests`、`hysteria2_tests` 必须在抽取前后都通过。
 - `bind_iface` 需要 root 或 `CAP_NET_RAW`；只有客户端会设置，服务端保持 `None`。
+- 服务端 `reality_tls::accept` 的 CertificateVerify 签名依赖 `rustls/aws_lc_rs`，因此该 crate
+  必须开启 aws-lc-rs provider；客户端是否会把这份 C 依赖链进二进制，需在 S1 用体积实测确认。
 - 客户端拿到的 `Flow` 是异步读写对象，flow 派发不需要知道底层是 XHTTP 还是 QUIC。
 
 ## 验证

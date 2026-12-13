@@ -1,5 +1,5 @@
 //! One bounded REALITY/H2 transport pool per explicit outbound configuration.
-use crate::{Hysteria2OutboundConfig, OutboundConfig, reality_tls};
+use crate::{Hysteria2OutboundConfig, OutboundConfig};
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use bytes::Bytes;

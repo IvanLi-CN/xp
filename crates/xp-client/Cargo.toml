@@ -1,0 +1,13 @@
+[package]
+name = "xp-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "fs"] }
+xp-transport = { path = "../xp-transport" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
