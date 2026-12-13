@@ -1,13 +1,13 @@
-[1m[92m    Finished[0m `resource-gate` profile [optimized] target(s) in 0.33s
+[1m[92m    Finished[0m `resource-gate` profile [optimized] target(s) in 0.35s
 [1m[92m     Running[0m tests/mesh_transport_resource_e2e.rs (target/resource-gate/deps/mesh_transport_resource_e2e-18c3b62651e1a5d7)
 
 running 1 test
-source journal baseline PSS Some(PssSample { total_kib: 31040, anon_kib: 10784, file_kib: 20256 })
+source journal baseline PSS Some(PssSample { total_kib: 29572, anon_kib: 9316, file_kib: 20256 })
 source journal warm status pending=9870
 source journal warm status pending=9740
-source journal warm status pending=9545
+source journal warm status pending=9610
 source journal warm status pending=9480
-source journal warm status pending=9350
+source journal warm status pending=9415
 source journal warm status pending=9285
 source journal warm status pending=9155
 source journal warm status pending=9025
@@ -15,49 +15,55 @@ source journal warm status pending=8895
 source journal warm status pending=8765
 source journal warm status pending=8635
 source journal warm status pending=8505
-source journal warm status pending=8310
+source journal warm status pending=8375
+source journal warm status pending=8245
 source journal warm status pending=8180
 source journal warm status pending=8050
 source journal warm status pending=7920
 source journal warm status pending=7790
 source journal warm status pending=7660
 source journal warm status pending=7530
-source journal warm status pending=7335
-source journal warm status pending=7205
+source journal warm status pending=7400
+source journal warm status pending=7270
+source journal warm status pending=7140
 source journal warm status pending=7075
-source journal warm status pending=7010
-source journal warm status pending=6880
-source journal warm status pending=6750
-source journal warm status pending=6620
-source journal warm status pending=6490
+source journal warm status pending=6945
+source journal warm status pending=6815
+source journal warm status pending=6685
+source journal warm status pending=6555
+source journal warm status pending=6425
 source journal warm status pending=6360
 source journal warm status pending=6230
 source journal warm status pending=6100
-source journal warm status pending=5905
-source journal warm status pending=5780
-source journal warm status pending=5646
-source journal warm status pending=5516
-source journal warm status pending=5386
+source journal warm status pending=5970
+source journal warm status pending=5845
+source journal warm status pending=5711
+source journal warm status pending=5581
+source journal warm status pending=5451
+source journal warm status pending=5321
 source journal warm status pending=5256
 source journal warm status pending=5126
 source journal warm status pending=4996
-source journal warm status pending=4801
-source journal warm status pending=4672
-source journal warm status pending=4542
-source journal warm status pending=4412
+source journal warm status pending=4866
+source journal warm status pending=4741
+source journal warm status pending=4607
+source journal warm status pending=4477
+source journal warm status pending=4347
 source journal warm status pending=4282
 source journal warm status pending=4152
 source journal warm status pending=4022
 source journal warm status pending=3892
-source journal warm status pending=3703
-source journal warm status pending=3568
+source journal warm status pending=3768
+source journal warm status pending=3633
+source journal warm status pending=3503
 source journal warm status pending=3438
 source journal warm status pending=3308
+test xp_source_delivery_journal_memory_e2e has been running for over 60 seconds
 source journal warm status pending=3178
 source journal warm status pending=3048
 source journal warm status pending=2918
-source journal warm status pending=2723
-test xp_source_delivery_journal_memory_e2e has been running for over 60 seconds
+source journal warm status pending=2788
+source journal warm status pending=2663
 source journal warm status pending=2594
 source journal warm status pending=2464
 source journal warm status pending=2334
@@ -65,19 +71,20 @@ source journal warm status pending=2204
 source journal warm status pending=2074
 source journal warm status pending=1944
 source journal warm status pending=1814
-source journal warm status pending=1689
-source journal warm status pending=1555
-source journal warm status pending=1425
-source journal warm status pending=1295
-source journal warm status pending=1165
-source journal warm status pending=1035
+source journal warm status pending=1684
+source journal warm status pending=1624
+source journal warm status pending=1490
+source journal warm status pending=1360
+source journal warm status pending=1230
+source journal warm status pending=1100
+source journal warm status pending=970
 source journal warm status pending=840
 source journal warm status pending=710
-source journal warm status pending=585
-source journal warm status pending=451
-source journal warm status pending=321
-source journal warm status pending=191
-source journal warm status pending=61
+source journal warm status pending=650
+source journal warm status pending=516
+source journal warm status pending=386
+source journal warm status pending=256
+source journal warm status pending=126
 source journal warm status pending=66
 source journal warm status pending=66
 source journal warm status pending=66
@@ -103,11 +110,11 @@ source journal warm status pending=86
 source journal warm status pending=86
 source journal warm status pending=86
 source journal warm status pending=86
-source journal warm status pending=91
-source journal warm status pending=91
-source journal warm status pending=91
-source journal warm status pending=91
-source journal warm status pending=91
+source journal warm status pending=92
+source journal warm status pending=92
+source journal warm status pending=92
+source journal warm status pending=92
+source journal warm status pending=92
 source journal warm status pending=97
 source journal warm status pending=97
 source journal warm status pending=97
@@ -163,11 +170,11 @@ source journal warm status pending=147
 source journal warm status pending=147
 source journal warm status pending=147
 source journal warm status pending=147
-source journal warm status pending=152
-source journal warm status pending=152
-source journal warm status pending=152
-source journal warm status pending=152
-source journal warm status pending=152
+source journal warm status pending=153
+source journal warm status pending=153
+source journal warm status pending=153
+source journal warm status pending=153
+source journal warm status pending=153
 source journal warm status pending=158
 source journal warm status pending=158
 source journal warm status pending=158
@@ -223,11 +230,11 @@ source journal warm status pending=208
 source journal warm status pending=208
 source journal warm status pending=208
 source journal warm status pending=208
-source journal warm status pending=213
-source journal warm status pending=213
-source journal warm status pending=213
-source journal warm status pending=213
-source journal warm status pending=213
+source journal warm status pending=214
+source journal warm status pending=214
+source journal warm status pending=214
+source journal warm status pending=214
+source journal warm status pending=214
 source journal warm status pending=219
 source journal warm status pending=219
 source journal warm status pending=219
@@ -283,11 +290,11 @@ source journal warm status pending=269
 source journal warm status pending=269
 source journal warm status pending=269
 source journal warm status pending=269
-source journal warm status pending=274
-source journal warm status pending=274
-source journal warm status pending=274
-source journal warm status pending=274
-source journal warm status pending=274
+source journal warm status pending=275
+source journal warm status pending=275
+source journal warm status pending=275
+source journal warm status pending=275
+source journal warm status pending=275
 source journal warm status pending=280
 source journal warm status pending=280
 source journal warm status pending=280
@@ -297,26 +304,19 @@ source journal warm status pending=285
 source journal warm status pending=285
 source journal warm status pending=285
 source journal warm status pending=285
-source journal warm status pending=285
-source journal warm status pending=290
-source journal warm status pending=290
-source journal warm status pending=290
-source journal warm status pending=290
-source journal warm status pending=290
-source journal warm status pending=295
-source journal window generated=260 / 1284644 bytes, peak=260 / 1284644 bytes, ack=9970 / 155530481 bytes, apply=10162 / 156457519 bytes, source_ack=true / true, repository_apply=true / true
-source_journal_resource cpu_p95_percent=92.93 max_read_bytes=0 max_cycle_read_bytes=0 max_rss_delta=2023424 peak_pss_kib=33512 memory_limit_bytes=134217728 swap_limit_bytes=0 backlog_segments=10000 backlog_bytes=157038596 sample_window_seconds=300 generated_segments=265 generated_bytes=1309816 peak_generated_segments=260 peak_generated_bytes=1284644 acknowledged_segments=9970 acknowledged_bytes=155530481 applied_segments=10165 applied_bytes=156458841
-source_journal_resource_candidate_peak_pss_kib=33512
+source journal window generated=255 / 1259694 bytes, peak=255 / 1259694 bytes, ack=9970 / 155530452 bytes, apply=10147 / 156450884 bytes, source_ack=true / true, repository_apply=true / true
+source_journal_resource cpu_p95_percent=92.88 max_read_bytes=0 max_cycle_read_bytes=0 max_rss_delta=3510272 peak_pss_kib=33528 memory_limit_bytes=134217728 swap_limit_bytes=0 backlog_segments=10000 backlog_bytes=157038596 sample_window_seconds=301 generated_segments=260 generated_bytes=1284866 peak_generated_segments=255 peak_generated_bytes=1259694 acknowledged_segments=9970 acknowledged_bytes=155530452 applied_segments=10147 applied_bytes=156450884
+source_journal_resource_candidate_peak_pss_kib=33528
 test xp_source_delivery_journal_memory_e2e ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 306.80s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 306.52s
 
-[1m[92m    Finished[0m `resource-gate` profile [optimized] target(s) in 0.31s
+[1m[92m    Finished[0m `resource-gate` profile [optimized] target(s) in 0.35s
 [1m[92m     Running[0m tests/mesh_transport_resource_e2e.rs (target/resource-gate/deps/mesh_transport_resource_e2e-18c3b62651e1a5d7)
 
 running 1 test
-repository_summary_resource_candidate_peak_pss_kib=31652
+repository_summary_resource_candidate_peak_pss_kib=31452
 test xp_repository_summary_memory_e2e ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 6.09s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 5.71s
 
