@@ -27,13 +27,22 @@ Sing-box 等）消费订阅，XP 自身没有客户端运行时，也没有面�
 管理面。对标 Mihomo 类产品，但不引入第二个协议实现。
 
 - In scope：`xp-client` 单二进制的两个角色（`core` 数据面、`daemon` 管理面）；`xp-transport`
+  承载库的提取；OpenWrt 打包（`procd`、`uci`、固件体积约束）；可行的主机先行验证路径；
+  `AGENTS.md`、`docs/ops/**` 与部署矩阵的同步。
 - Out of scope：把客户端接入 Raft 集群（节点精益模式属于后续主题）；在路由器上运行 `xp` 控制面；
+  新增协议实现或改写 `xp-proxy-core` 的既有编解码；替换 `endpoint_probe`；容器部署路径的客户端
+  形态；向任何防火墙/路由子系统做权限委托。
 
 ## 架构总览
 
 ### 进程模型
 
 一个二进制、两个角色，由启动参数选定：
+
+| 角色           | 拥有                                            | 不拥有           |
+| -------------- | ----------------------------------------------- | ---------------- |
+| `core`（root） | TUN、PacketIo、netstack、flow、出站池、全部会话 | 配置、订阅、网页 |
+| `daemon`       | 网页、配置、订阅、core 升级编排                 | TUN、任何数据包  |
 
 两条跨进程连线性质不同：**控制协议**（快照 / 状态 / drain）与**进程替换**（重启 / 回滚）。
 数据包不跨 socket，热路径完全在 core 进程内。
@@ -50,7 +59,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 ```
 
 - `xp-transport` 独立的判据是消费者数量（三个）；客户端数据面只有一个消费者，不另立 `-core`
+  crate，用同一 crate 的 lib target 换取可集成测试。
 - 客户端进程不进 `xp-proxy`：其控制协议 v4 与 `xp` 构成成对替换契约，路由器升级不应被绑进去；
+  两者的权限、生命周期与分发通道也不同。
 
 ### 三条路径
 
@@ -64,6 +75,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 ### 已定与未定
 
 - 已定：取包接口与 `/dev/net/tun`（ADR 0046）；client/core 拆分（ADR 0047）；
+  用户态栈 `smoltcp` 0.13 + 自建桥接（ADR 0048）；crate 结构；控制协议版本化。
 - 未定：daemon 降权方案。
 
 ## Terms and Interfaces
@@ -71,10 +83,15 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - **Core**：`xp-client --role core` 进程，持有 TUN 设备、出站传输池与全部会话，不读配置文件。
 - **Daemon**：`xp-client --role daemon` 进程，持有配置、订阅与升级编排，不接触数据包。
 - **Transport**：一个可用的出站描述，来自订阅解析或 URI 导入，落为
+  `OutboundConfig` 的等价结构。
 - **Package**：管理面导入的单位，可以是一条 `vless://` / `ss://` / `hysteria2://` URI，也可以
+  是订阅 URL 的解析结果。
 - **Subscription Snapshot**：一次拉取得到的不可变 `Package` 集合，带拉取时间与失败原因。
 - **TUN Engine**：core 内从虚拟网卡读取 IP 包、按 TCP/UDP 分流、再交给出站会话的组件。
 - Interface：出站承载来自新提取的 `crates/xp-transport`（`reality_tls`、`reality_stream`、
+  `xhttp_h2`、`hysteria2_h3`、`dial`、`outbound`）；协议原语来自 `crates/xp-proxy-core`
+  （`reality`、`vless`、`ss2022`、`hysteria2`）；`PacketIo`、netstack 桥接与 flow 派发位于
+  `crates/xp-client` 的 lib target。
 
 ## Goals and Non-goals
 
@@ -97,11 +114,13 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - S0 必须在写 TUN 之前给出可复核的数字：musl 二进制的文件体积、常驻 RSS、交叉编译路径、
 - 任何一项不成立都作为阶段门禁保持打开，不得以"后续再验证"推迟。
+  三种出站协议在 musl 下的可用性，以及 REALITY 客户端与本项目监听的双端互通。
 
 ### REQ-S0-EVIDENCE：S0 证据形态
 
 - S0 结论必须来自可重复的运行，而不是静态推断；引用外部二进制的体积时注明版本、目标三元组与
 - 工具的度量必须与产品度量分开记录；测试装置自身的错误不得计入产品缺陷。
+  构建 tags，因为同产品的不同构建可相差数倍。
 
 ### REQ-CORE-REUSE：协议实现复用
 
@@ -109,12 +128,17 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 客户端不得复制服务端的 listener 解析路径，也不得依赖 `ListenerSnapshot` 形态来表达出站。
 - 客户端侧承载模块（`outbound`、`reality_tls`、`reality_stream`、`xhttp_h2`、`hysteria2_h3`、
 
+  `dial`）目前位于仅产二进制的 `xp-proxy` crate；S1 必须先将其提取为库并在库上提供按流目标，
+  不能以复制模块的方式交给客户端。
+
 ### REQ-TUN-ENGINE：TUN 引擎
 
 - TUN 引擎负责从虚拟网卡读取 IP 包、按方向与协议分流，并把会话交给出站。
 - 取包入口是 `PacketIo` 接口（`read_packet` / `write_packet`，整包 IP 数据报），Linux 实现基于
 - 接口创建、MTU、`IFF_UP` 与可选地址由 core 角色负责；路由、`ip rule`、`SO_MARK` 与
+  `/dev/net/tun`；引擎与分流层不得直接持有设备 fd（ADR 0046）。
 - UDP 与 DNS 的行为由 REQ-UDP-POLICY、REQ-DNS 与 ADR 0049 定义；本主题内没有 UDP 中继。
+  nftables 不进入任何客户端进程。
 
 ### REQ-UDP-POLICY：UDP 策略
 
@@ -141,7 +165,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - 客户端是单一二进制、两个角色：`core` 持有 TUN 与全部会话，`daemon` 持有配置、订阅与
 - 控制 socket 只承载期望状态与状态回报，任何数据包不得跨 socket；数据面热路径完全在 core
+  升级编排；角色由启动参数选定，不由构建产物区分。
 - core 不读配置文件，只接受控制协议下发的快照；配置只有一个所有者（daemon）。
+  进程内，拆分不得引入每包开销。
 - 控制协议必须自带版本号，版本不匹配时两个角色都拒绝服务并给出明确错误，不得静默降级。
 - daemon 不可用时 core 必须继续转发已建立的会话，不得因为失去控制端而停服。
 
@@ -156,13 +182,19 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 管理面在导入、切换与状态查询上提供稳定 API；状态推送使用 SSE，不引入外部 CDN 依赖。
 - 管理面禁止提供能扩大系统权限的操作（防火墙、路由表、系统服务管理）；唯一例外是内核
 
+  升级，且必须走固定流程（见 REQ-UPGRADE），不得提供任意命令执行。
+
 ### REQ-UPGRADE：升级与回滚
 
 - 配置与订阅变更必须热生效：新建传输池、原子切换、旧池 drain 后回收，不得为配置变更重启
 - 二进制替换允许有界中断，但必须：保留上一版本、启动前自检、自检或首启失败时回滚，不得把
+  core。
 - 网页触发的内核升级必须在 daemon 侧完成并可持续观察（进度、失败原因、回滚结果）；daemon
+  设备留在无流量状态。
 - 客户端升级不要求服务端同版本；线协议兼容性由既有能力协商承担，不引入客户端与服务端的
+  自身升级不得触碰数据面。
 - 用量计数跨重启要么持久化，要么在升级后显式清零并上报，不得静默归零。
+  配对切换。
 
 ### REQ-SUBSCRIPTION：订阅与导入
 
@@ -194,8 +226,10 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - **固件体积**：TUN 引擎与用户态网络栈的增量不可预估，需在 S1 结束后重测；S0 的 5.29 MiB 不含
 - **GPL/许可边界**：复用 Mihomo 订阅与资源语义时只做语义兼容，不引入其代码。
+  TUN 成本。
 - **凭据暴露面**：现有订阅凭据是全局管理员级 token。OpenWrt 设备上任何能访问回环管理面的人都会
 - **OpenWrt 内存**：路由器可用内存远低于服务器，资源监控与日志必须在包内默认收敛。
+  持有它，因此 REQ-WEB-ADMIN 的本地认证是硬要求，且后续需要一个按用户约束的只读包接口。
 
 ## 参考资料（References）
 
