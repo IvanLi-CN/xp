@@ -969,19 +969,18 @@ mod tests {
 
     #[test]
     fn tcp_port_map_ignores_udp_only_hysteria2_endpoints() {
-        let node_id = xp_test_fixtures::label_node1_variant2().to_string();
         let vless = Endpoint {
-            endpoint_id: "vless-endpoint".to_string(),
-            node_id: node_id.clone(),
-            tag: "vless".to_string(),
+            endpoint_id: xp_test_fixtures::endpoint_fixtureinline_a().to_string(),
+            node_id: xp_test_fixtures::label_node1_variant2().to_string(),
+            tag: xp_test_fixtures::endpoint_tag_fixture28().to_string(),
             kind: EndpointKind::VlessRealityVisionTcp,
             port: 58444,
             meta: serde_json::json!({}),
         };
         let hysteria2 = Endpoint {
-            endpoint_id: "hysteria2-endpoint".to_string(),
-            node_id,
-            tag: "hy2".to_string(),
+            endpoint_id: xp_test_fixtures::endpoint_fixtureinline_b().to_string(),
+            node_id: xp_test_fixtures::label_node1_variant2().to_string(),
+            tag: xp_test_fixtures::endpoint_tag_fixture41().to_string(),
             kind: EndpointKind::Hysteria2,
             port: 58444,
             meta: serde_json::json!({}),
