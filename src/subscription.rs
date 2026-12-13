@@ -5079,7 +5079,10 @@ fn hysteria2_clash_proxy(
     Ok(ClashProxy::Hysteria2(ClashHysteria2Proxy {
         name,
         proxy_type: "hysteria2".to_string(),
-        server: node.access_host.clone(),
+        server: meta
+            .advertise_host
+            .clone()
+            .unwrap_or_else(|| node.access_host.clone()),
         port: endpoint.port,
         ports,
         hop_interval,
@@ -5108,6 +5111,12 @@ fn hysteria2_raw_uri(
 ) -> Result<String, SubscriptionError> {
     let pin = hysteria2_pin(meta, endpoint)?;
     let auth = percent_encode_rfc3986(&format!("{}:{password}", user.user_id));
+    let server = meta.advertise_host.as_deref().unwrap_or(&node.access_host);
+    let authority = if server.contains(':') && !server.starts_with('[') {
+        format!("[{server}]")
+    } else {
+        server.to_string()
+    };
     let port = match meta.ports {
         Some(range) => format!("{}-{}", range.start, range.end),
         None => endpoint.port.to_string(),
@@ -5139,8 +5148,7 @@ fn hysteria2_raw_uri(
         query.push_str(&percent_encode_rfc3986(&pin));
     }
     Ok(format!(
-        "hysteria2://{auth}@{}:{port}?{query}#{name_encoded}",
-        node.access_host
+        "hysteria2://{auth}@{authority}:{port}?{query}#{name_encoded}"
     ))
 }
 

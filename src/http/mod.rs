@@ -6432,7 +6432,7 @@ async fn admin_patch_endpoint_local(
                 || req.transport.is_some()
             {
                 return Err(ApiError::invalid_request(concat!(
-                    "hysteria2 endpoints support only port, tls_mode, obfs, ",
+                    "hysteria2 endpoints support only port, tls_mode, advertise_host, obfs, ",
                     "bandwidth, masquerade, ports and hop_interval updates"
                 )));
             }
@@ -6472,6 +6472,14 @@ async fn admin_patch_endpoint_local(
                 } else if !enabled {
                     meta.obfs_password = None;
                 }
+            }
+            if let Some(advertise_host) = req.advertise_host {
+                meta.advertise_host = advertise_host
+                    .as_deref()
+                    .map(crate::protocol::normalize_hysteria2_advertise_host)
+                    .transpose()
+                    .map_err(ApiError::invalid_request)?
+                    .flatten();
             }
             if let Some(bandwidth) = req.bandwidth {
                 meta.bandwidth = bandwidth;

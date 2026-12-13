@@ -29,20 +29,25 @@ pub(super) async fn probe_hysteria2(
         probe_hysteria2_password(probe_secret).map_err(|e| EndpointProbeError::Credentials {
             message: e.to_string(),
         })?;
-    let servers = tokio::time::timeout(
-        DEFAULT_REQUEST_TIMEOUT,
-        tokio::net::lookup_host((node.access_host.as_str(), endpoint.port)),
-    )
-    .await
-    .map_err(|_| EndpointProbeError::Store {
-        message: format!("resolve {}: timed out", node.access_host),
-    })?
-    .map_err(|e| EndpointProbeError::Store {
-        message: format!("resolve {}: {e}", node.access_host),
-    })?;
+    let server_host = meta.advertise_host.as_deref().unwrap_or(&node.access_host);
+    let servers: Vec<std::net::SocketAddr> = match server_host.parse() {
+        Ok(ip) => vec![std::net::SocketAddr::new(ip, endpoint.port)],
+        Err(_) => tokio::time::timeout(
+            DEFAULT_REQUEST_TIMEOUT,
+            tokio::net::lookup_host((server_host, endpoint.port)),
+        )
+        .await
+        .map_err(|_| EndpointProbeError::Store {
+            message: format!("resolve {server_host}: timed out"),
+        })?
+        .map_err(|e| EndpointProbeError::Store {
+            message: format!("resolve {server_host}: {e}"),
+        })?
+        .collect(),
+    };
     let auth = format!("{PROBE_USER_ID}:{password}");
     let mut attempts = tokio::task::JoinSet::new();
-    for (index, server) in servers.enumerate() {
+    for (index, server) in servers.into_iter().enumerate() {
         let config = xp_proxy_core::hysteria2::ClientConfig {
             server,
             server_name: node.access_host.clone(),
@@ -62,11 +67,11 @@ pub(super) async fn probe_hysteria2(
     }
     if attempts.is_empty() {
         return Err(EndpointProbeError::Store {
-            message: format!("no address for {}", node.access_host),
+            message: format!("no address for {server_host}"),
         });
     }
     let client = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, async {
-        let mut last_error = format!("no address for {}", node.access_host);
+        let mut last_error = format!("no address for {server_host}");
         while let Some(attempt) = attempts.join_next().await {
             match attempt {
                 Ok(Ok(client)) => return Ok(client),

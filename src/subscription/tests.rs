@@ -5358,6 +5358,34 @@ fn hysteria2_self_signed_pin_is_rendered_and_required() {
 }
 
 #[test]
+fn hysteria2_advertise_host_replaces_the_dialed_address_but_not_sni() {
+    let u = user("alice");
+    let n = node(
+        fixture_node_n1(),
+        fixture_label_node1_variant2,
+        fixture_host_example(),
+    );
+    let ep = hysteria2_endpoint(serde_json::json!({
+        "tls_mode": "managed",
+        "advertise_host": "2001:db8::1",
+        "obfs_password": "obfs-secret",
+        "masquerade": { "mode": "not_found" }
+    }));
+    let m = membership("n1", "e1");
+
+    let lines = build_raw_lines(SEED, &u, &[m.clone()], &[ep.clone()], &[n.clone()]).unwrap();
+    let uri = &lines[0];
+    assert!(uri.contains("@[2001:db8::1]:443?"), "{uri}");
+    assert!(uri.contains("sni=example.fixture.test"), "{uri}");
+
+    let yaml = build_clash_yaml(SEED, &u, &[m], &[ep], &[n]).unwrap();
+    let root: Value = serde_yaml::from_str(&yaml).unwrap();
+    let proxy = &root["proxies"][0];
+    assert_eq!(proxy["server"], "2001:db8::1");
+    assert_eq!(proxy["sni"], "example.fixture.test");
+}
+
+#[test]
 fn hysteria2_proxy_names_classify_so_region_groups_can_collect_them() {
     assert!(matches!(
         classify_proxy_ref_name("n1-hy2"),

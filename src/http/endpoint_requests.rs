@@ -140,6 +140,8 @@ pub(super) enum CreateEndpointRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tls_mode: Option<Hysteria2TlsMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        advertise_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         obfs_enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bandwidth: Option<Hysteria2BandwidthConfig>,
@@ -162,6 +164,12 @@ pub(super) struct PatchEndpointRequest {
     pub(super) node_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) port: Option<u16>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_string"
+    )]
+    pub(super) advertise_host: Option<Option<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -47,6 +47,8 @@ struct Hysteria2EndpointMetaInput {
     cert_pin_sha256: Option<String>,
     #[serde(default)]
     cert_pem: Option<String>,
+    #[serde(default)]
+    advertise_host: Option<String>,
     #[serde(default = "default_true")]
     obfs_enabled: bool,
     #[serde(default)]
@@ -130,6 +132,15 @@ pub(super) fn build_endpoint_meta(
             } else {
                 None
             };
+            let advertise_host = input
+                .advertise_host
+                .as_deref()
+                .map(crate::protocol::normalize_hysteria2_advertise_host)
+                .transpose()
+                .map_err(|message| StoreError::InvalidHysteria2Meta {
+                    message: message.to_string(),
+                })?
+                .flatten();
             let (cert_pin_sha256, cert_pem) = if input.tls_mode == Hysteria2TlsMode::SelfSigned {
                 let pin = input
                     .cert_pin_sha256
@@ -151,6 +162,7 @@ pub(super) fn build_endpoint_meta(
                 tls_mode: input.tls_mode,
                 cert_pin_sha256,
                 cert_pem,
+                advertise_host,
                 obfs_password,
                 bandwidth: input.bandwidth,
                 masquerade: input.masquerade.unwrap_or_default(),
@@ -220,6 +232,26 @@ mod tests {
             build_endpoint_meta(
                 &EndpointKind::Hysteria2,
                 serde_json::json!({ "hop_interval_secs": 1 }),
+            ),
+            Err(StoreError::InvalidHysteria2Meta { .. })
+        ));
+    }
+
+    #[test]
+    fn hysteria2_meta_normalizes_advertise_host() {
+        let value = build_endpoint_meta(
+            &EndpointKind::Hysteria2,
+            serde_json::json!({ "advertise_host": "[2001:db8::1]" }),
+        )
+        .expect("build");
+        let meta: crate::protocol::Hysteria2EndpointMeta =
+            serde_json::from_value(value).expect("parse");
+        assert_eq!(meta.advertise_host.as_deref(), Some("2001:db8::1"));
+
+        assert!(matches!(
+            build_endpoint_meta(
+                &EndpointKind::Hysteria2,
+                serde_json::json!({ "advertise_host": "bad host" }),
             ),
             Err(StoreError::InvalidHysteria2Meta { .. })
         ));
