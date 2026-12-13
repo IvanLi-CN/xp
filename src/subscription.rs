@@ -2343,7 +2343,13 @@ fn non_other_access_names(
                 proxy_name_set,
                 base_region_map,
                 region.subscription_region,
-                &[ProxyRefKind::Reality, ProxyRefKind::Hy2],
+                &[
+                    ProxyRefKind::Reality,
+                    ProxyRefKind::Hy2,
+                    ProxyRefKind::RealityChain,
+                    ProxyRefKind::Hy2Chain,
+                    ProxyRefKind::SsChain,
+                ],
             )
         })
         .collect()
