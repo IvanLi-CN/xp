@@ -1,0 +1,429 @@
+//! Subscription and share-URI import (S4).
+//!
+//! Supported inputs: a Mihomo `proxies:` profile and `vless://`, `ss://`,
+//! `hysteria2://` share links. Unsupported entries are reported, never silently
+//! dropped.
+
+use crate::config::{Endpoint, ServerConfig, TransportConfig};
+use anyhow::{Context, Result};
+use serde_yaml_ng::Value;
+use std::fmt::Write as _;
+use url::Url;
+
+/// One import run.
+pub struct ImportReport {
+    pub endpoints: Vec<Endpoint>,
+    pub skipped: Vec<String>,
+}
+
+/// Parses a Mihomo profile. `client_key` fills the REALITY client private key.
+pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
+    let document: Value = serde_yaml_ng::from_str(text).context("parse mihomo profile")?;
+    let proxies = document
+        .get("proxies")
+        .and_then(Value::as_sequence)
+        .context("profile has no proxies list")?;
+    let mut endpoints = Vec::new();
+    let mut skipped = Vec::new();
+    for proxy in proxies {
+        match proxy_to_endpoint(proxy, client_key) {
+            Ok(endpoint) => endpoints.push(endpoint),
+            Err(reason) => {
+                let name = proxy
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unnamed>");
+                skipped.push(format!("{name}: {reason}"));
+            }
+        }
+    }
+    Ok(ImportReport { endpoints, skipped })
+}
+
+fn proxy_to_endpoint(proxy: &Value, client_key: &str) -> Result<Endpoint, String> {
+    let name = proxy
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("missing name")?
+        .to_owned();
+    let kind = proxy
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("missing type")?;
+    let host = proxy
+        .get("server")
+        .and_then(Value::as_str)
+        .ok_or("missing server")?;
+    let port = proxy
+        .get("port")
+        .and_then(Value::as_u64)
+        .ok_or("missing port")?;
+    let port = u16::try_from(port).map_err(|_| "port out of range")?;
+    let address = format!("{host}:{port}");
+    let transport = match kind {
+        "vless" => vless_transport(proxy, client_key)?,
+        "ss" => ss_transport(proxy)?,
+        "hysteria2" | "hy2" => hysteria2_transport(proxy)?,
+        other => return Err(format!("unsupported type {other}")),
+    };
+    let id = endpoint_id(&name, &address);
+    Ok(Endpoint {
+        id,
+        name,
+        server: ServerConfig { address, transport },
+    })
+}
+
+fn vless_transport(proxy: &Value, client_key: &str) -> Result<TransportConfig, String> {
+    if proxy.get("tls").and_then(Value::as_bool) != Some(true) {
+        return Err("vless without tls".into());
+    }
+    if proxy.get("flow").is_some() {
+        return Err("vless flow is not supported".into());
+    }
+    let network = proxy
+        .get("network")
+        .and_then(Value::as_str)
+        .unwrap_or("tcp");
+    if network != "xhttp" {
+        return Err(format!("vless network {network} is not supported"));
+    }
+    let reality = proxy
+        .get("reality-opts")
+        .ok_or("vless without reality-opts")?;
+    let server_public_key = reality
+        .get("public-key")
+        .and_then(Value::as_str)
+        .ok_or("missing public-key")?
+        .to_owned();
+    let short_id = reality
+        .get("short-id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let server_name = proxy
+        .get("servername")
+        .or_else(|| proxy.get("sni"))
+        .and_then(Value::as_str)
+        .ok_or("missing servername")?
+        .to_owned();
+    let path = proxy
+        .get("xhttp-opts")
+        .and_then(|opts| opts.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or("/")
+        .to_owned();
+    let uuid = proxy
+        .get("uuid")
+        .and_then(Value::as_str)
+        .ok_or("missing uuid")?
+        .to_owned();
+    Ok(TransportConfig::Reality {
+        server_name,
+        server_public_key,
+        private_key: client_key.to_owned(),
+        short_id,
+        path,
+        uuid,
+    })
+}
+
+fn ss_transport(proxy: &Value) -> Result<TransportConfig, String> {
+    let method = proxy
+        .get("cipher")
+        .and_then(Value::as_str)
+        .ok_or("missing cipher")?;
+    if !method.starts_with("2022-") {
+        return Err(format!("cipher {method} is not supported"));
+    }
+    let password = proxy
+        .get("password")
+        .and_then(Value::as_str)
+        .ok_or("missing password")?;
+    let (server_psk, user_psk) = password
+        .split_once(':')
+        .ok_or("ss2022 password must be server_psk:user_psk")?;
+    Ok(TransportConfig::Ss2022 {
+        server_psk: server_psk.to_owned(),
+        user_psk: user_psk.to_owned(),
+    })
+}
+
+fn hysteria2_transport(proxy: &Value) -> Result<TransportConfig, String> {
+    let auth = proxy
+        .get("password")
+        .and_then(Value::as_str)
+        .ok_or("missing password")?
+        .to_owned();
+    let server_name = proxy
+        .get("sni")
+        .or_else(|| proxy.get("servername"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let allow_insecure = proxy
+        .get("skip-cert-verify")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let obfs_password = proxy
+        .get("obfs-password")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(TransportConfig::Hysteria2 {
+        server_name,
+        auth,
+        cert_pin_sha256: None,
+        obfs_password,
+        allow_insecure,
+    })
+}
+
+/// Parses one share URI.
+pub fn import_uri(uri: &str, client_key: &str) -> Result<Endpoint> {
+    let url = Url::parse(uri).context("parse share uri")?;
+    let name = url
+        .fragment()
+        .map(percent_decode)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| url.host_str().unwrap_or("endpoint").to_owned());
+    let host = url.host_str().context("uri has no host")?.to_owned();
+    let port = url.port().context("uri has no port")?;
+    let address = format!("{host}:{port}");
+    let query: std::collections::HashMap<String, String> = url
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let transport = match url.scheme() {
+        "vless" => {
+            let uuid = percent_decode(url.username());
+            let server_name = query
+                .get("sni")
+                .or_else(|| query.get("host"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("vless uri has no sni"))?;
+            let public_key = query
+                .get("pbk")
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("vless uri has no pbk"))?;
+            let short_id = query.get("sid").cloned().unwrap_or_default();
+            let path = query.get("path").cloned().unwrap_or_else(|| "/".into());
+            let kind = query.get("type").map(String::as_str).unwrap_or("tcp");
+            anyhow::ensure!(kind == "xhttp", "vless uri type {kind} is not supported");
+            TransportConfig::Reality {
+                server_name,
+                server_public_key: public_key,
+                private_key: client_key.to_owned(),
+                short_id,
+                path,
+                uuid,
+            }
+        }
+        "ss" => {
+            let decoded = decode_userinfo(url.username(), url.password())?;
+            let (method, password) = decoded
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("ss uri has no method:password"))?;
+            anyhow::ensure!(
+                method.starts_with("2022-"),
+                "ss cipher {method} is not supported"
+            );
+            let (server_psk, user_psk) = password
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("ss2022 password must be server:user"))?;
+            TransportConfig::Ss2022 {
+                server_psk: server_psk.to_owned(),
+                user_psk: user_psk.to_owned(),
+            }
+        }
+        "hysteria2" | "hy2" => {
+            let auth = percent_decode(url.username());
+            let server_name = query.get("sni").cloned().unwrap_or_default();
+            let allow_insecure = query
+                .get("insecure")
+                .map(|value| value == "1" || value == "true")
+                .unwrap_or(false);
+            let obfs_password = query.get("obfs-password").cloned();
+            TransportConfig::Hysteria2 {
+                server_name,
+                auth,
+                cert_pin_sha256: None,
+                obfs_password,
+                allow_insecure,
+            }
+        }
+        scheme => anyhow::bail!("unsupported scheme {scheme}"),
+    };
+    Ok(Endpoint {
+        id: endpoint_id(&name, &address),
+        name,
+        server: ServerConfig { address, transport },
+    })
+}
+
+fn decode_userinfo(username: &str, password: Option<&str>) -> Result<String> {
+    use base64::Engine;
+    if let Some(password) = password {
+        return Ok(format!("{}:{password}", percent_decode(username)));
+    }
+    let raw = percent_decode(username);
+    let padded = match raw.len() % 4 {
+        2 => format!("{raw}=="),
+        3 => format!("{raw}="),
+        _ => raw.clone(),
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&padded)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&padded))
+        .context("ss uri userinfo is not base64")?;
+    String::from_utf8(decoded).context("ss uri userinfo is not utf-8")
+}
+
+fn percent_decode(value: &str) -> String {
+    url::form_urlencoded::parse(value.as_bytes())
+        .next()
+        .map(|(key, _)| key.into_owned())
+        .unwrap_or_else(|| value.to_owned())
+}
+
+/// Stable short id derived from the endpoint identity.
+fn endpoint_id(name: &str, address: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes().chain([b'|']).chain(address.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut id = String::new();
+    let _ = write!(id, "{hash:016x}");
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROFILE: &str = r#"
+proxies:
+  - name: reality-a
+    type: vless
+    server: edge.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    servername: example.com
+    network: xhttp
+    xhttp-opts:
+      path: /xp-xhttp
+    reality-opts:
+      public-key: pubkeyA
+      short-id: "0123456789abcdef"
+  - name: ss-a
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "serverpsk:userpsk"
+  - name: hy-a
+    type: hysteria2
+    server: hy.example.com
+    port: 8443
+    password: secret
+    sni: hy.example.com
+    skip-cert-verify: true
+    obfs-password: obfs
+  - name: vmess-a
+    type: vmess
+    server: v.example.com
+    port: 443
+"#;
+
+    #[test]
+    fn imports_supported_proxies_and_reports_skips() {
+        let report = import_mihomo(PROFILE, "clientkey").expect("import");
+        assert_eq!(report.endpoints.len(), 3);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].starts_with("vmess-a"));
+
+        let reality = &report.endpoints[0];
+        assert_eq!(reality.name, "reality-a");
+        assert_eq!(reality.server.address, "edge.example.com:443");
+        match &reality.server.transport {
+            TransportConfig::Reality {
+                server_name,
+                server_public_key,
+                short_id,
+                path,
+                private_key,
+                ..
+            } => {
+                assert_eq!(server_name, "example.com");
+                assert_eq!(server_public_key, "pubkeyA");
+                assert_eq!(short_id, "0123456789abcdef");
+                assert_eq!(path, "/xp-xhttp");
+                assert_eq!(private_key, "clientkey");
+            }
+            other => panic!("unexpected transport {other:?}"),
+        }
+        match &report.endpoints[1].server.transport {
+            TransportConfig::Ss2022 {
+                server_psk,
+                user_psk,
+            } => {
+                assert_eq!(server_psk, "serverpsk");
+                assert_eq!(user_psk, "userpsk");
+            }
+            other => panic!("unexpected transport {other:?}"),
+        }
+        match &report.endpoints[2].server.transport {
+            TransportConfig::Hysteria2 {
+                allow_insecure,
+                obfs_password,
+                ..
+            } => {
+                assert!(allow_insecure);
+                assert_eq!(obfs_password.as_deref(), Some("obfs"));
+            }
+            other => panic!("unexpected transport {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ids_are_stable() {
+        let first = import_mihomo(PROFILE, "k").expect("import");
+        let second = import_mihomo(PROFILE, "k").expect("import");
+        let ids: Vec<_> = first.endpoints.iter().map(|e| e.id.clone()).collect();
+        let again: Vec<_> = second.endpoints.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids, again);
+    }
+
+    #[test]
+    fn imports_vless_uri() {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443\
+?sni=example.com&pbk=pubkeyA&sid=abcd&type=xhttp&path=%2Fxp-xhttp#reality-uri";
+        let endpoint = import_uri(uri, "clientkey").expect("uri");
+        assert_eq!(endpoint.name, "reality-uri");
+        assert_eq!(endpoint.server.address, "edge.example.com:443");
+        match endpoint.server.transport {
+            TransportConfig::Reality {
+                server_name, path, ..
+            } => {
+                assert_eq!(server_name, "example.com");
+                assert_eq!(path, "/xp-xhttp");
+            }
+            other => panic!("unexpected transport {other:?}"),
+        }
+    }
+
+    #[test]
+    fn imports_hysteria2_uri() {
+        let endpoint = import_uri(
+            "hysteria2://secret@hy.example.com:8443?sni=hy.example.com#hy",
+            "k",
+        )
+        .expect("uri");
+        assert_eq!(endpoint.server.address, "hy.example.com:8443");
+        assert!(matches!(
+            endpoint.server.transport,
+            TransportConfig::Hysteria2 { .. }
+        ));
+    }
+}

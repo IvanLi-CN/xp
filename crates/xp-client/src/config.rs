@@ -15,7 +15,35 @@ pub struct ClientConfig {
     pub tun: TunConfig,
     pub limits: LimitsConfig,
     pub dns: DnsConfig,
+    /// Legacy single server. Kept readable so S1 documents keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerConfig>,
+    /// Imported endpoints. Empty means the legacy `server` is the only one.
+    #[serde(default)]
+    pub endpoints: Vec<Endpoint>,
+    /// Selected endpoint id. Empty selects the legacy `server` or the first endpoint.
+    #[serde(default)]
+    pub selected: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<SubscriptionConfig>,
+    /// Client X25519 private key for REALITY endpoints, generated on first import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_private_key: Option<String>,
+}
+
+/// One endpoint imported from a subscription or a share URI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub id: String,
+    pub name: String,
     pub server: ServerConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionConfig {
+    pub url: String,
+    /// RFC 3339 timestamp of the last successful import.
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +103,24 @@ fn default_path() -> String {
 }
 
 impl ClientConfig {
+    /// Returns the endpoint the core should dial.
+    pub fn active_server(&self) -> Result<&ServerConfig> {
+        if !self.selected.is_empty() {
+            return self
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == self.selected)
+                .map(|endpoint| &endpoint.server)
+                .with_context(|| format!("selected endpoint {} is missing", self.selected));
+        }
+        if let Some(endpoint) = self.endpoints.first() {
+            return Ok(&endpoint.server);
+        }
+        self.server
+            .as_ref()
+            .context("no server configured: set server or import endpoints")
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -104,8 +150,12 @@ pub async fn resolve_address(address: &str) -> Result<SocketAddr> {
 }
 
 /// Builds the outbound pool for the configured transport.
-pub fn build_pool(config: &ClientConfig, remote: SocketAddr) -> Result<Pool> {
-    let spec = match &config.server.transport {
+pub fn build_pool(
+    config: &ClientConfig,
+    server: &ServerConfig,
+    remote: SocketAddr,
+) -> Result<Pool> {
+    let spec = match &server.transport {
         TransportConfig::Reality {
             server_name,
             server_public_key,

@@ -79,7 +79,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Native VLESS XHTTP     | active     | design locked  | [Spec][57] | -          | Host gate     |
 | Native SS2022          | active     | unverified     | [Spec][61] | -          | pending       |
 | Native Hysteria2       | active     | in progress    | [Spec][64] | -          | release gates |
-| OpenWrt client         | active     | not started    | [Spec][65] | -          | S0 complete   |
+| OpenWrt client         | active     | in progress    | [Spec][65] | -          | S1–S5 gates   |
 | Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details first |
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
 

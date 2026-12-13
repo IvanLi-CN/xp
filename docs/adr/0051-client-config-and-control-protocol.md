@@ -33,6 +33,25 @@ Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。
    快照只在内存中。
 8. **版本不匹配即拒绝**：两个角色都返回明确错误，不静默降级（对齐 REQ-PLANE-SPLIT）。
 
+## 实施修正（S2–S5 落地）
+
+- **配置模型扩展**：在 `server` 之外增加 `endpoints[]` 与 `selected`；`server` 保留为单端点
+  兼容形态。`endpoints[]` 由订阅/URI 导入产生，`selected` 为空时取第一个端点。
+  REALITY 客户端私钥单独存 `reality_private_key`，首次导入生成，不进入订阅内容。
+- **daemon 监督 core**：procd 只启动 daemon；daemon 以 `current_exe()` 的启动时规范路径
+  拉起 `--role core` 子进程。升级会替换该路径上的文件，因此安装路径在启动时固定，
+  不能每次读 `/proc/self/exe`（rename 后它指向旧 inode）。
+- **配置变更热生效**：daemon 把完整配置作为 `Prepare` 快照发给 core；core 解析、解析服务器
+  地址、构造新 `Pool` 后进入 `Prepared`；`Activate` 用 `arc-swap` 原子替换。既有流保持旧池，
+  新流使用新池，core pid 不变。文件落盘在 Activate 成功之后。
+- **升级编排**：daemon 校验 SHA-256，写同目录 `.new`，停 core，`xp-client` → `.prev`，
+  `.new` → `xp-client`，启动并轮询 `Status`。失败时 `.prev` 回滚并重启；报告
+  `rolled_back`。校验和错误不触碰任何文件。
+- **管理面**：内嵌单页（token 登录、状态、端点切换、导入、升级），HTTP API 为
+  `/api/status|config|import|select|upgrade`，令牌首次启动生成并 `0600` 保存。
+- **已知偏差**：订阅 URL 拉取未实现（只接受文本）；管理面默认监听配置地址而非仅回环；
+  core 启动仍读一次 `config.json`，启动后的变更才完全走控制协议。
+
 ## 形状
 
 ```jsonc

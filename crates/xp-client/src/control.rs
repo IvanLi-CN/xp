@@ -1,5 +1,7 @@
 //! Control endpoint for `--role core` (ADR 0051).
 
+use crate::config::{ClientConfig, build_pool, resolve_address};
+use crate::dispatch::Dispatcher;
 use crate::metrics::{Metrics, MetricsSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
+use xp_transport::Pool;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME: usize = 1 << 20;
@@ -20,17 +23,19 @@ pub struct CoreState {
     pub metrics: Arc<Metrics>,
     pub generation: AtomicU64,
     pub status: Mutex<GenerationState>,
-    pending: Mutex<Option<Value>>,
+    pending: Mutex<Option<Pool>>,
+    dispatcher: Arc<Dispatcher>,
     pub shutdown: Notify,
 }
 
 impl CoreState {
-    pub fn new(metrics: Arc<Metrics>) -> Self {
+    pub fn new(metrics: Arc<Metrics>, dispatcher: Arc<Dispatcher>) -> Self {
         Self {
             metrics,
             generation: AtomicU64::new(1),
             status: Mutex::new(GenerationState::Active),
             pending: Mutex::new(None),
+            dispatcher,
             shutdown: Notify::new(),
         }
     }
@@ -45,7 +50,7 @@ impl CoreState {
 }
 
 /// Generation lifecycle, mirroring the server's state names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationState {
     Idle,
@@ -66,9 +71,9 @@ struct ClientRequest {
     operation: Operation,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Operation {
+pub enum Operation {
     Status,
     Prepare { snapshot: Value },
     Activate { generation: u64 },
@@ -80,6 +85,8 @@ enum Operation {
 #[derive(Debug, Serialize)]
 struct ClientResponse {
     protocol_version: u32,
+    version: String,
+    pid: u32,
     request_id: u64,
     generation: u64,
     state: GenerationState,
@@ -113,7 +120,7 @@ pub async fn serve(path: PathBuf, state: Arc<CoreState>) -> io::Result<()> {
 
 async fn handle(mut stream: UnixStream, state: Arc<CoreState>) -> io::Result<()> {
     while let Some(frame) = read_frame(&mut stream).await? {
-        let response = dispatch(&frame, &state);
+        let response = dispatch(&frame, &state).await;
         let encoded = serde_json::to_vec(&response).map_err(io::Error::other)?;
         write_frame(&mut stream, &encoded).await?;
         if response.state == GenerationState::Stopped {
@@ -123,12 +130,14 @@ async fn handle(mut stream: UnixStream, state: Arc<CoreState>) -> io::Result<()>
     Ok(())
 }
 
-fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
+async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
     let request: ClientRequest = match serde_json::from_slice(frame) {
         Ok(request) => request,
         Err(error) => {
             return ClientResponse {
                 protocol_version: PROTOCOL_VERSION,
+                version: crate::version().to_owned(),
+                pid: std::process::id(),
                 request_id: 0,
                 generation: state.generation.load(Ordering::Relaxed),
                 state: state.state(),
@@ -141,6 +150,8 @@ fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
     if request.protocol_version != PROTOCOL_VERSION {
         return ClientResponse {
             protocol_version: PROTOCOL_VERSION,
+            version: crate::version().to_owned(),
+            pid: std::process::id(),
             request_id: request.request_id,
             generation: state.generation.load(Ordering::Relaxed),
             state: state.state(),
@@ -155,6 +166,8 @@ fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
     match request.operation {
         Operation::Status => ClientResponse {
             protocol_version: PROTOCOL_VERSION,
+            version: crate::version().to_owned(),
+            pid: std::process::id(),
             request_id: request.request_id,
             generation: state.generation.load(Ordering::Relaxed),
             state: state.state(),
@@ -163,9 +176,27 @@ fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             metrics: Some(state.metrics.snapshot()),
         },
         Operation::Prepare { snapshot } => {
-            *state.pending.lock().expect("pending") = Some(snapshot);
-            state.set_state(GenerationState::Prepared);
-            reply(state, request.request_id, true, None)
+            let prepared = async {
+                let config: ClientConfig = serde_json::from_value(snapshot)
+                    .map_err(|error| format!("invalid snapshot: {error}"))?;
+                let server = config.active_server().map_err(|error| format!("{error}"))?;
+                let remote = resolve_address(&server.address)
+                    .await
+                    .map_err(|error| format!("{error}"))?;
+                build_pool(&config, server, remote).map_err(|error| format!("{error}"))
+            }
+            .await;
+            match prepared {
+                Ok(pool) => {
+                    *state.pending.lock().expect("pending") = Some(pool);
+                    state.set_state(GenerationState::Prepared);
+                    reply(state, request.request_id, true, None)
+                }
+                Err(error) => {
+                    state.set_state(GenerationState::Rejected);
+                    reply(state, request.request_id, false, Some(error))
+                }
+            }
         }
         Operation::Activate { generation } => {
             if request.generation != 0 && request.generation != generation {
@@ -178,7 +209,7 @@ fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                 );
             }
             let pending = state.pending.lock().expect("pending").take();
-            if pending.is_none() {
+            let Some(pool) = pending else {
                 state.set_state(GenerationState::Rejected);
                 return reply(
                     state,
@@ -186,7 +217,8 @@ fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     false,
                     Some("no prepared snapshot".into()),
                 );
-            }
+            };
+            state.dispatcher.replace(pool);
             state.generation.store(generation, Ordering::Relaxed);
             state.set_state(GenerationState::Active);
             reply(state, request.request_id, true, None)
@@ -215,6 +247,8 @@ fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
 fn reply(state: &CoreState, request_id: u64, ok: bool, error: Option<String>) -> ClientResponse {
     ClientResponse {
         protocol_version: PROTOCOL_VERSION,
+        version: crate::version().to_owned(),
+        pid: std::process::id(),
         request_id,
         generation: state.generation.load(Ordering::Relaxed),
         state: state.state(),
@@ -222,6 +256,50 @@ fn reply(state: &CoreState, request_id: u64, ok: bool, error: Option<String>) ->
         error,
         metrics: None,
     }
+}
+
+/// Reply shape returned to daemon callers.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatusReply {
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub pid: u32,
+    pub request_id: u64,
+    pub generation: u64,
+    pub state: GenerationState,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub metrics: Option<MetricsSnapshot>,
+}
+
+/// Sends one request to the core control socket.
+pub async fn request(path: &std::path::Path, operation: Operation) -> io::Result<StatusReply> {
+    let mut stream = UnixStream::connect(path).await?;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "request_id": 1,
+        "operation": operation,
+    }))
+    .map_err(io::Error::other)?;
+    write_frame(&mut stream, &body).await?;
+    let frame = read_frame(&mut stream)
+        .await?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "control closed"))?;
+    serde_json::from_slice(&frame).map_err(io::Error::other)
+}
+
+/// Queries the core state.
+pub async fn status(path: &std::path::Path) -> io::Result<StatusReply> {
+    request(path, Operation::Status).await
+}
+
+/// Asks the core to exit.
+pub async fn stop(path: &std::path::Path) -> io::Result<StatusReply> {
+    request(path, Operation::Stop).await
 }
 
 async fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {

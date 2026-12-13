@@ -35,6 +35,7 @@ async fn main() -> anyhow::Result<()> {
         Role::Daemon => {
             xp_client::daemon::run(xp_client::daemon::DaemonOptions {
                 config_path: args.config,
+                control_socket: args.control_socket,
                 listen: args.listen,
             })
             .await

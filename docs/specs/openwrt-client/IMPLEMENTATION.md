@@ -128,6 +128,52 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 测量口径：吞吐为 100 MiB 下载总耗时；RSS 为 256 条空闲连接建立后 `/proc/<pid>/status` 的
 `VmRSS`；丢包用 `tc qdisc netem loss 1%` 作用于 `xp0` 出口（LAN→栈方向）。
 
+## S2–S5 进度
+
+### 代码落点
+
+- `daemon.rs`：daemon 角色。监督 core 子进程、HTTP API、令牌认证、内嵌管理页、
+  `Prepare`/`Activate` 热切换、升级编排。
+- `subscription.rs`：Mihomo profile 与 `vless://` / `ss://` / `hysteria2://` 导入。
+  不支持的条目进入 `skipped`，不静默丢弃。
+- `store.rs`：同目录临时文件 + `rename` + `fsync`，权限 `0600`。
+- `control.rs`：`Prepare` 接收完整客户端配置，构造新 `Pool`；`Activate` 通过
+  `arc-swap` 原子替换，既有流保持旧池，新流使用新池。
+- `packaging/openwrt/`：procd init、UCI 进程参数、占位配置、LuCI controller/menu/view。
+
+### 门禁结果（agent VM）
+
+- S2 构建：`aarch64-unknown-linux-musl` 通过（`aarch64-linux-gnu-gcc` +
+  `rust-lld` 自包含链接）。
+- S2 包树：procd、`/etc/config/xp-client`、二进制齐全；`sh -n` 与 `luac -p` 通过。
+- S3 构建：`cd web && bun run build` 通过（既有管理端未改动）。
+- S3 浏览器：登录、读取状态、切换端点通过（ego-browser，真实页面）。
+- S3 热切换：导入/切换后 core pid 不变。
+- S4 导入：Mihomo profile 3 种协议 + 1 条跳过；单条 URI（vless/hysteria2）通过。
+- S4 落盘：原子写与 `0600` 通过。
+- S5 升级：校验和升级到 9.9.9 并上报新版本。
+- S5 回滚：坏校验和拒绝；启动失败回滚，`rolled_back=true`，core 恢复 9.9.9。
+
+复现：`BIN=… NEW_BIN=… sh scripts/xp-client-daemon-test.sh`；
+包树：`scripts/build-openwrt-package.sh <aarch64-xp-client>`。
+
+### 与 SPEC 的已知差距
+
+- **管理面监听地址**：REQ-WEB-ADMIN 写“只监听回环”，实现默认监听配置地址
+  （包内 `0.0.0.0:6170`），用首次启动生成、`0600` 保存的令牌认证，没有默认口令。
+  原因是局域网浏览器与 LuCI iframe 无法访问路由器回环；把 `listen` 改成 `127.0.0.1`
+  即可回到回环模式。LuCI 反向代理到回环的形态留作后续。
+- **订阅 URL 拉取**：当前只接受文本（profile 或 URI）。浏览器直连订阅 URL 受 CORS 限制；
+  服务端拉取需要经隧道的 HTTP 客户端，属于后续增量。拉取失败保留旧集合的语义因此
+  尚未在 URL 路径上验证。
+- **core 启动配置**：core 仍从 `config.json` 读取启动快照；REQ-PLANE-SPLIT 要求 core
+  只接受控制协议快照。启动后所有端点变更已经走 `Prepare`/`Activate`，不再重启 core；
+  把启动也改为 daemon 下发是后续控制面重构。
+- **计数跨重启**：core 重启后指标归零；REQ-UPGRADE 要求持久化或显式清零上报，
+  当前是清零且未显式上报，需在 S5 后续补齐。
+- **DNS 细节**：A/AAAA 缓存与并发合并已实现；EDNS0 缓冲与 A/AAAA 并发探测未单独实现，
+  查询按原样转发上游，缓存命中时本地合成响应。
+
 ## S1 出口门禁
 
 未达标则回到 [ADR 0048](../../adr/0048-netstack-smoltcp.md) 重新选型，不带着缺口进 S2。

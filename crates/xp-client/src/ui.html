@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xp-client</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --card: #fff;
+    --fg: #1c1e21;
+    --muted: #6b7280;
+    --line: #e5e7eb;
+    --accent: #0f766e;
+    --danger: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111318;
+      --card: #1a1d24;
+      --fg: #e5e7eb;
+      --muted: #9ca3af;
+      --line: #2a2f3a;
+      --accent: #2dd4bf;
+      --danger: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--fg);
+  }
+  main {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 24px 16px 64px;
+    display: grid;
+    gap: 16px;
+  }
+  header { display: flex; align-items: baseline; gap: 12px; }
+  h1 { font-size: 18px; margin: 0; }
+  .muted { color: var(--muted); }
+  section {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  h2 {
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    color: var(--muted);
+    margin: 0 0 12px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+  }
+  .stat { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .stat b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  tr.selected td { color: var(--accent); }
+  button {
+    font: inherit;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--fg);
+    border-radius: 6px;
+    padding: 5px 10px;
+    cursor: pointer;
+  }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #04211d;
+    font-weight: 600;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  input, textarea, select {
+    width: 100%;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 7px 9px;
+  }
+  textarea {
+    min-height: 120px;
+    resize: vertical;
+    font-family: ui-monospace, monospace;
+    font-size: 12px;
+  }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+  .row > button { flex: 0 0 auto; }
+  .error { color: var(--danger); white-space: pre-wrap; }
+  .ok { color: var(--accent); }
+  #login { max-width: 360px; margin: 12vh auto; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>xp-client</h1><span class="muted" id="ver"></span></header>
+
+  <section id="login">
+    <h2>管理令牌</h2>
+    <p class="muted">令牌保存在路由器 <code>/etc/xp-client/token</code>。</p>
+    <div class="row">
+      <input id="token" type="password" placeholder="token" autocomplete="off">
+      <button class="primary" id="loginBtn">登录</button>
+    </div>
+    <p class="error" id="loginErr"></p>
+  </section>
+
+  <div id="app" hidden>
+    <section>
+      <h2>状态</h2>
+      <div class="grid" id="stats"></div>
+      <p class="error" id="statusErr"></p>
+    </section>
+
+    <section>
+      <h2>端点</h2>
+      <table>
+        <thead><tr><th>名称</th><th>地址</th><th>类型</th><th></th></tr></thead>
+        <tbody id="endpoints"></tbody>
+      </table>
+      <p class="error" id="endpointErr"></p>
+    </section>
+
+    <section>
+      <h2>导入订阅 / 分享链接</h2>
+      <div class="row" style="margin-bottom:8px">
+        <select id="importKind">
+          <option value="mihomo">Mihomo profile</option>
+          <option value="uri">分享链接</option>
+        </select>
+      </div>
+      <textarea id="importText"
+        placeholder="粘贴 Mihomo YAML 或 vless:// / ss:// / hysteria2:// 链接"></textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" id="importBtn">导入并应用</button>
+      </div>
+      <p id="importResult" class="muted"></p>
+    </section>
+
+    <section>
+      <h2>升级内核</h2>
+      <div class="row" style="margin-bottom:8px">
+        <input id="upBinary" placeholder="/tmp/xp-client-new">
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="upSha" placeholder="sha256">
+      </div>
+      <div class="row"><button class="primary" id="upBtn">校验并升级</button></div>
+      <p id="upResult" class="muted"></p>
+    </section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem("xp-client-token") || "";
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      "Authorization": `Bearer ${token}`,
+      "Content-Type": "application/json",
+      ...(options.headers || {}),
+    },
+  });
+  const body = await response.json().catch(() => ({
+    ok: false,
+    error: `HTTP ${response.status}`,
+  }));
+  if (response.status === 401) {
+    logout();
+    throw new Error("unauthorized");
+  }
+  if (!body.ok && body.error) throw new Error(body.error);
+  return body;
+}
+
+function logout() {
+  localStorage.removeItem("xp-client-token");
+  token = "";
+  $("app").hidden = true;
+  $("login").hidden = false;
+}
+
+function humanBytes(value) {
+  if (!value) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value.toFixed(index ? 1 : 0)} ${units[index]}`;
+}
+
+function renderStatus(status) {
+  $("ver").textContent = `v${status.version}`;
+  const core = status.core || {};
+  const metrics = core.metrics || {};
+  const stats = [
+    ["核心状态", core.ok ? core.state : "不可达"],
+    ["核心版本", core.version || "-"],
+    ["运行时长", `${metrics.uptime_seconds ?? 0}s`],
+    ["活动连接", metrics.connections_active ?? 0],
+    ["累计连接", metrics.connections_total ?? 0],
+    ["下行流量", humanBytes(metrics.bytes_to_lan)],
+  ];
+  $("stats").innerHTML = stats.map(([label, value]) =>
+    `<div class="stat"><span class="muted">${label}</span><b>${value}</b></div>`
+  ).join("");
+  $("statusErr").textContent =
+    core.ok === false && core.error ? core.error : "";
+  const endpoints = status.config.endpoints || [];
+  $("endpoints").innerHTML = endpoints.map((endpoint) => `
+    <tr class="${endpoint.id === status.config.selected ? "selected" : ""}">
+      <td>${endpoint.name}</td><td>${endpoint.address}</td><td>${endpoint.kind}</td>
+      <td><button data-id="${endpoint.id}">${
+        endpoint.id === status.config.selected ? "当前" : "切换"
+      }</button></td>
+    </tr>`).join("") ||
+    `<tr><td colspan="4" class="muted">还没有端点，先导入订阅。</td></tr>`;
+  for (const button of document.querySelectorAll("#endpoints button")) {
+    button.disabled = button.textContent === "当前";
+    button.onclick = async () => {
+      try {
+        await api("/api/select", {
+          method: "POST",
+          body: JSON.stringify({ id: button.dataset.id }),
+        });
+        await refresh();
+      } catch (error) {
+        $("endpointErr").textContent = error.message;
+      }
+    };
+  }
+}
+
+async function refresh() {
+  try {
+    renderStatus(await api("/api/status"));
+  } catch (error) {
+    $("statusErr").textContent = error.message;
+  }
+}
+
+async function login() {
+  const candidate = $("token").value.trim();
+  $("loginErr").textContent = "";
+  try {
+    const response = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: candidate }),
+    });
+    const body = await response.json();
+    if (!body.ok) throw new Error("令牌不正确");
+    token = candidate;
+    localStorage.setItem("xp-client-token", token);
+    $("login").hidden = true;
+    $("app").hidden = false;
+    await refresh();
+  } catch (error) {
+    $("loginErr").textContent = error.message;
+  }
+}
+
+$("loginBtn").onclick = login;
+$("token").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") login();
+});
+
+$("importBtn").onclick = async () => {
+  $("importResult").textContent = "导入中…";
+  try {
+    const body = await api("/api/import", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: $("importKind").value,
+        text: $("importText").value,
+      }),
+    });
+    const skipped = body.skipped && body.skipped.length
+      ? `；跳过 ${body.skipped.length} 个不受支持条目`
+      : "";
+    $("importResult").textContent =
+      `已导入 ${body.imported} 个端点，当前 ${body.selected}${skipped}`;
+    await refresh();
+  } catch (error) {
+    $("importResult").textContent = `失败：${error.message}`;
+  }
+};
+
+$("upBtn").onclick = async () => {
+  $("upResult").textContent = "校验并升级中…";
+  try {
+    const body = await api("/api/upgrade", {
+      method: "POST",
+      body: JSON.stringify({
+        binary: $("upBinary").value,
+        sha256: $("upSha").value,
+      }),
+    });
+    const report = body.report;
+    $("upResult").textContent = report.upgraded
+      ? `升级完成，核心版本 ${report.version}`
+      : `升级失败：${report.error || "unknown"}`;
+    await refresh();
+  } catch (error) {
+    $("upResult").textContent = `失败：${error.message}`;
+  }
+};
+
+if (token) {
+  $("login").hidden = true;
+  $("app").hidden = false;
+  refresh();
+  setInterval(refresh, 2000);
+}
+</script>
+</body>
+</html>

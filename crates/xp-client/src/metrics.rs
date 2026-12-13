@@ -1,6 +1,6 @@
 //! Counters shared by the data plane and the control endpoint.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -58,7 +58,7 @@ impl Default for Metrics {
 }
 
 /// Serialized view returned by `Status`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
     pub uptime_seconds: u64,
     pub connections_active: u64,

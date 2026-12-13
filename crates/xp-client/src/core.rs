@@ -24,11 +24,12 @@ pub struct CoreOptions {
 #[cfg(target_os = "linux")]
 pub async fn run(options: CoreOptions) -> Result<()> {
     let config = ClientConfig::load(&options.config_path)?;
-    let remote = resolve_address(&config.server.address).await?;
-    let pool = build_pool(&config, remote)?;
-    let dispatcher = Arc::new(Dispatcher::new(pool));
+    let server = config.active_server()?;
+    let remote = resolve_address(&server.address).await?;
+    let pool = build_pool(&config, server, remote)?;
     let metrics = Arc::new(Metrics::new());
-    let state = Arc::new(CoreState::new(metrics.clone()));
+    let dispatcher = Arc::new(Dispatcher::new(pool));
+    let state = Arc::new(CoreState::new(metrics.clone(), dispatcher.clone()));
     let upstream = config.dns.upstream.parse().context("dns.upstream")?;
     let resolver = Arc::new(Resolver::new(upstream, config.dns.cache_entries));
     let stack_config = NetstackConfig {
