@@ -6,7 +6,30 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smoltcp = { version = "0.13.1", default-features = false, features = [
+    "std",
+    "alloc",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-tcp-cubic",
+    "socket-udp",
+    "socket-icmp",
+    "async",
+] }
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "fs",
+    "time",
+    "signal",
+] }
 xp-transport = { path = "../xp-transport" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

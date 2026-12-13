@@ -103,9 +103,15 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 - 按流目标 API：完成。`Pool::connect(&Target) -> Flow`；同池双目标用例通过。
 - `crates/xp-client` 取包层：完成。`PacketIo`、Linux opener、内存实现、双角色骨架。
 - `SO_BINDTODEVICE` 拨号：完成（TCP）。REALITY/SS2022 生效；HY2 与绑定同时设置时失败。
-- netstack 桥接：未开始（ADR 0048）。
-- DNS 子系统：未开始（ADR 0049）。
-- 控制端点与 `--role core`：未开始（ADR 0051）。
+- netstack 桥接：完成（ADR 0048）。smoltcp 0.13.1 + AnyIP；SYN 预扫描建监听、按流目标拨号、
+  CUBIC 拥塞控制、连接空闲与握手超时回收。
+- DNS 子系统：完成（ADR 0049）。UDP 53 本地应答、A/AAAA 缓存与合并、隧道内 DNS-over-TCP
+  上游、失败返回 SERVFAIL。
+- 控制端点与 `--role core`：完成（ADR 0051）。unix socket 分帧 JSON，`Status` 返回指标，
+  `Prepare`/`Activate`/`Drain`/`Stop` 维护状态机。
+- 端到端与出口门禁：通过。`scripts/xp-client-s1-e2e.sh` 在 VM 内跑通
+  TUN → smoltcp → REALITY → 真实 `xp-proxy` → HTTP 服务端；`scripts/xp-client-s1-bench.sh`
+  给出三项门禁数据。
 
 ## S1 出口门禁
 

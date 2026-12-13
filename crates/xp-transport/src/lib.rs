@@ -9,3 +9,4 @@ pub use outbound::{
     DialOptions, DuplexStream, Flow, Hysteria2Spec, Pool, RealitySpec, Ss2022Spec, Target,
     TransportError, TransportSpec,
 };
+pub use xp_proxy_core::XmuxSettings;

@@ -1,0 +1,67 @@
+//! `--role core` assembly: TUN, stack, resolver and control endpoint.
+
+use anyhow::Result;
+use std::path::PathBuf;
+
+#[cfg(target_os = "linux")]
+use {
+    crate::config::{ClientConfig, build_pool, resolve_address},
+    crate::control::{self, CoreState},
+    crate::dispatch::Dispatcher,
+    crate::dns::Resolver,
+    crate::metrics::Metrics,
+    crate::netstack::{Netstack, NetstackConfig},
+    anyhow::Context,
+    smoltcp::wire::IpAddress,
+    std::sync::Arc,
+};
+
+pub struct CoreOptions {
+    pub config_path: PathBuf,
+    pub control_socket: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+pub async fn run(options: CoreOptions) -> Result<()> {
+    let config = ClientConfig::load(&options.config_path)?;
+    let remote = resolve_address(&config.server.address).await?;
+    let pool = build_pool(&config, remote)?;
+    let dispatcher = Arc::new(Dispatcher::new(pool));
+    let metrics = Arc::new(Metrics::new());
+    let state = Arc::new(CoreState::new(metrics.clone()));
+    let upstream = config.dns.upstream.parse().context("dns.upstream")?;
+    let resolver = Arc::new(Resolver::new(upstream, config.dns.cache_entries));
+    let stack_config = NetstackConfig {
+        address: IpAddress::v4(10, 0, 0, 1),
+        prefix_len: 32,
+        mtu: config.tun.mtu,
+        max_connections: config.limits.max_connections,
+        buffer_bytes: config.limits.tcp_buffer_kib.saturating_mul(1024),
+    };
+    let stack = Netstack::new(stack_config, metrics.clone())?;
+    let io = open_tun(&config)?;
+    let control_task = tokio::spawn(control::serve(options.control_socket, state.clone()));
+    tokio::select! {
+        result = stack.run(io, dispatcher, resolver) => result.map_err(Into::into),
+        _ = state.shutdown.notified() => Ok(()),
+        result = control_task => {
+            result.context("control task")??;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn run(_options: CoreOptions) -> Result<()> {
+    anyhow::bail!("the core role requires Linux")
+}
+
+#[cfg(target_os = "linux")]
+fn open_tun(config: &ClientConfig) -> Result<crate::packet_io::linux::TunDevice> {
+    let device = crate::packet_io::linux::TunDevice::open(&config.tun.name, config.tun.mtu)
+        .with_context(|| format!("open tun {}", config.tun.name))?;
+    device
+        .set_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 1), 32)
+        .context("assign tun address")?;
+    Ok(device)
+}

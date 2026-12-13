@@ -50,10 +50,6 @@ impl IfReq {
     fn set_int(&mut self, value: i32) {
         self.data[..4].copy_from_slice(&value.to_ne_bytes());
     }
-
-    fn int(&self) -> i32 {
-        i32::from_ne_bytes(self.data[..4].try_into().expect("int"))
-    }
 }
 
 fn ioctl_ifreq(fd: RawFd, request: u64, req: &mut IfReq) -> io::Result<()> {
@@ -63,6 +59,40 @@ fn ioctl_ifreq(fd: RawFd, request: u64, req: &mut IfReq) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn attach(fd: RawFd, name: &str) -> io::Result<()> {
+    let mut req = IfReq::new(name)?;
+    req.set_short(IFF_TUN | IFF_NO_PI);
+    ioctl_ifreq(fd, libc::TUNSETIFF as u64, &mut req)
+}
+
+/// Runs `request` against a throwaway datagram socket, as `SIOC*` ioctls require.
+fn with_control_socket<T>(f: impl FnOnce(RawFd) -> io::Result<T>) -> io::Result<T> {
+    // SAFETY: plain socket creation; the fd is closed by `OwnedFd`.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is an owned fd returned by `socket` above.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    f(owned.as_raw_fd())
+}
+
+fn set_mtu(name: &str, mtu: usize) -> io::Result<()> {
+    let mtu = i32::try_from(mtu)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mtu out of range"))?;
+    let mut req = IfReq::new(name)?;
+    req.set_int(mtu);
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFMTU as u64, &mut req))
+}
+
+fn bring_up(name: &str) -> io::Result<()> {
+    let mut req = IfReq::new(name)?;
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCGIFFLAGS as u64, &mut req))?;
+    let flags = req.short() | IFF_UP;
+    req.set_short(flags);
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFFLAGS as u64, &mut req))
 }
 
 /// A TUN device carrying bare IP datagrams.
@@ -87,49 +117,17 @@ impl TunDevice {
         }
         // SAFETY: `raw` is an owned fd returned by `open` above.
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        let device = Self {
+        // Attach before wrapping in `AsyncFd`: the epoll registration must observe the
+        // attached device, otherwise its wait queue is never armed for packet arrival.
+        let raw = owned.as_raw_fd();
+        attach(raw, name)?;
+        set_mtu(name, mtu)?;
+        bring_up(name)?;
+        Ok(Self {
             fd: AsyncFd::new(owned)?,
             name: name.to_owned(),
             mtu,
-        };
-        device.attach()?;
-        device.set_mtu(mtu)?;
-        device.bring_up()?;
-        Ok(device)
-    }
-
-    fn attach(&self) -> io::Result<()> {
-        let mut req = IfReq::new(&self.name)?;
-        req.set_short(IFF_TUN | IFF_NO_PI);
-        ioctl_ifreq(self.fd.as_raw_fd(), libc::TUNSETIFF as u64, &mut req)
-    }
-
-    /// Runs `request` against a throwaway datagram socket, as `SIOC*` ioctls require.
-    fn with_control_socket<T>(&self, f: impl FnOnce(RawFd) -> io::Result<T>) -> io::Result<T> {
-        // SAFETY: plain socket creation; the fd is closed by `OwnedFd`.
-        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` is an owned fd returned by `socket` above.
-        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        f(owned.as_raw_fd())
-    }
-
-    fn set_mtu(&self, mtu: usize) -> io::Result<()> {
-        let mtu = i32::try_from(mtu)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mtu out of range"))?;
-        let mut req = IfReq::new(&self.name)?;
-        req.set_int(mtu);
-        self.with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFMTU as u64, &mut req))
-    }
-
-    fn bring_up(&self) -> io::Result<()> {
-        let mut req = IfReq::new(&self.name)?;
-        self.with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCGIFFLAGS as u64, &mut req))?;
-        let flags = req.short() | IFF_UP;
-        req.set_short(flags);
-        self.with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFFLAGS as u64, &mut req))
+        })
     }
 
     /// Assigns an IPv4 address and prefix length to the interface.
@@ -141,7 +139,7 @@ impl TunDevice {
         sockaddr[2..4].copy_from_slice(&0u16.to_be_bytes());
         sockaddr[4..8].copy_from_slice(&addr.octets());
         req.data[..16].copy_from_slice(&sockaddr);
-        self.with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFADDR as u64, &mut req))?;
+        with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFADDR as u64, &mut req))?;
 
         let mask = if prefix_len == 0 {
             0u32
@@ -153,7 +151,7 @@ impl TunDevice {
         sockaddr[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
         sockaddr[4..8].copy_from_slice(&mask.to_be_bytes());
         req.data[..16].copy_from_slice(&sockaddr);
-        self.with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFNETMASK as u64, &mut req))
+        with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFNETMASK as u64, &mut req))
     }
 
     /// Interface name as configured.
