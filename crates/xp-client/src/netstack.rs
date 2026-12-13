@@ -4,8 +4,9 @@
 //! `Listen` state accepts connections addressed to any destination address. Each accepted
 //! socket is paired with a [`StackStream`]; the flow task pumps that stream into one
 //! outbound [`xp_transport::Flow`] for the original destination. UDP port 53 is terminated
-//! by the local resolver (ADR 0049); every other UDP datagram is answered by smoltcp with
-//! ICMP port unreachable.
+//! by the local resolver (ADR 0049), and so is TCP port 53 for clients that fall back to
+//! length-prefixed DNS; every other UDP datagram is answered by smoltcp with ICMP port
+//! unreachable.
 
 use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
@@ -34,6 +35,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_DATAGRAM: usize = 65_535;
 const COPY_CHUNK: usize = 4 * 1024;
 const DNS_PORT: u16 = 53;
+const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TCP_MAX: usize = 4096;
 
 /// Stack parameters owned by configuration.
 #[derive(Debug, Clone)]
@@ -229,7 +232,7 @@ impl Netstack {
                 self.metrics.packets_to_lan.fetch_add(1, Ordering::Relaxed);
                 io.write_packet(&out).await?;
             }
-            self.accept(&dispatcher);
+            self.accept(&dispatcher, &resolver);
             self.service_conns();
             self.service_dns(&mut datagram, &dispatcher, &resolver);
         }
@@ -272,7 +275,7 @@ impl Netstack {
     }
 
     /// Turns every listener that completed its handshake into a connection.
-    fn accept(&mut self, dispatcher: &Arc<Dispatcher>) {
+    fn accept(&mut self, dispatcher: &Arc<Dispatcher>, resolver: &Arc<Resolver>) {
         let sockets = &mut self.sockets;
         let listeners = &mut self.listeners;
         let mut established: Vec<(SocketHandle, IpEndpoint)> = Vec::new();
@@ -316,12 +319,23 @@ impl Netstack {
                 .connections_total
                 .fetch_add(1, Ordering::Relaxed);
             let dispatcher = dispatcher.clone();
+            let resolver = resolver.clone();
             let metrics = self.metrics.clone();
+            let dns = local.port == DNS_PORT;
             tokio::spawn(async move {
                 let stream = StackStream {
                     shared: shared.clone(),
                 };
-                let result = pump_flow(stream, dispatcher, target, metrics.clone()).await;
+                let result = if dns {
+                    tokio::time::timeout(
+                        DNS_TCP_TIMEOUT,
+                        serve_dns_tcp(stream, dispatcher, resolver, metrics.clone()),
+                    )
+                    .await
+                    .unwrap_or(Ok(()))
+                } else {
+                    pump_flow(stream, dispatcher, target, metrics.clone()).await
+                };
                 if let Err(error) = result {
                     eprintln!("xp-client: flow to {} failed: {error}", local.addr);
                 }
@@ -519,6 +533,47 @@ async fn pump_flow(
         result = up => result,
         result = down => result,
     }
+}
+
+/// Serves one length-prefixed DNS query over TCP without leaving the process.
+async fn serve_dns_tcp(
+    stream: StackStream,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+) -> io::Result<()> {
+    let mut length = [0u8; 2];
+    read_exact(&stream, &mut length).await?;
+    let size = usize::from(u16::from_be_bytes(length));
+    if size == 0 || size > DNS_TCP_MAX {
+        stream.shutdown();
+        return Ok(());
+    }
+    let mut query = vec![0u8; size];
+    read_exact(&stream, &mut query).await?;
+    metrics.dns_queries.fetch_add(1, Ordering::Relaxed);
+    let Some(response) = resolver.answer(&query, &dispatcher).await else {
+        stream.shutdown();
+        return Ok(());
+    };
+    let mut framed = Vec::with_capacity(response.len() + 2);
+    framed.extend_from_slice(&(response.len() as u16).to_be_bytes());
+    framed.extend_from_slice(&response);
+    stream.write_all(&framed).await?;
+    stream.shutdown();
+    Ok(())
+}
+
+async fn read_exact(stream: &StackStream, out: &mut [u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < out.len() {
+        let n = stream.read(&mut out[offset..]).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "dns tcp eof"));
+        }
+        offset += n;
+    }
+    Ok(())
 }
 
 /// Returns the destination port and whether the packet is a bare SYN.
@@ -720,8 +775,8 @@ mod tests {
                     let n = ring.pop_into(&mut out);
                     let expected = model.len().min(out.len());
                     assert_eq!(n, expected);
-                    for i in 0..n {
-                        assert_eq!(out[i], model.pop_front().unwrap());
+                    for byte in &out[..n] {
+                        assert_eq!(*byte, model.pop_front().unwrap());
                     }
                 }
                 _ => {

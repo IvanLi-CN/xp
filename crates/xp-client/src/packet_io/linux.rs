@@ -129,30 +129,6 @@ impl TunDevice {
         })
     }
 
-    /// Assigns an IPv4 address and prefix length to the interface.
-    pub fn set_ipv4(&self, addr: std::net::Ipv4Addr, prefix_len: u8) -> io::Result<()> {
-        let mut req = IfReq::new(&self.name)?;
-        // `struct sockaddr_in` is 16 bytes and fits the union.
-        let mut sockaddr = [0u8; 16];
-        sockaddr[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-        sockaddr[2..4].copy_from_slice(&0u16.to_be_bytes());
-        sockaddr[4..8].copy_from_slice(&addr.octets());
-        req.data[..16].copy_from_slice(&sockaddr);
-        with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFADDR as u64, &mut req))?;
-
-        let mask = if prefix_len == 0 {
-            0u32
-        } else {
-            u32::MAX << (32 - u32::from(prefix_len))
-        };
-        let mut req = IfReq::new(&self.name)?;
-        let mut sockaddr = [0u8; 16];
-        sockaddr[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-        sockaddr[4..8].copy_from_slice(&mask.to_be_bytes());
-        req.data[..16].copy_from_slice(&sockaddr);
-        with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFNETMASK as u64, &mut req))
-    }
-
     /// Interface name as configured.
     pub fn name(&self) -> &str {
         &self.name

@@ -135,10 +135,11 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - TUN 引擎负责从虚拟网卡读取 IP 包、按方向与协议分流，并把会话交给出站。
 - 取包入口是 `PacketIo` 接口（`read_packet` / `write_packet`，整包 IP 数据报），Linux 实现基于
-- 接口创建、MTU、`IFF_UP` 与可选地址由 core 角色负责；路由、`ip rule`、`SO_MARK` 与
   `/dev/net/tun`；引擎与分流层不得直接持有设备 fd（ADR 0046）。
+- 接口创建、MTU 与 `IFF_UP` 由 core 角色负责；TUN 不配置内核地址，DNS VIP 由打包侧用
+  路由指向该设备，避免内核把发往 VIP 的查询当作本机流量。
+- 路由、`ip rule`、`SO_MARK` 与 nftables 不进入任何客户端进程。
 - UDP 与 DNS 的行为由 REQ-UDP-POLICY、REQ-DNS 与 ADR 0049 定义；本主题内没有 UDP 中继。
-  nftables 不进入任何客户端进程。
 
 ### REQ-UDP-POLICY：UDP 策略
 

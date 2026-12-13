@@ -105,7 +105,7 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 - `SO_BINDTODEVICE` 拨号：完成（TCP）。REALITY/SS2022 生效；HY2 与绑定同时设置时失败。
 - netstack 桥接：完成（ADR 0048）。smoltcp 0.13.1 + AnyIP；SYN 预扫描建监听、按流目标拨号、
   CUBIC 拥塞控制、连接空闲与握手超时回收。
-- DNS 子系统：完成（ADR 0049）。UDP 53 本地应答、A/AAAA 缓存与合并、隧道内 DNS-over-TCP
+- DNS 子系统：完成（ADR 0049）。UDP 53 与 TCP 53 本地应答、A/AAAA 缓存与合并、隧道内 DNS-over-TCP
   上游、失败返回 SERVFAIL。
 - 控制端点与 `--role core`：完成（ADR 0051）。unix socket 分帧 JSON，`Status` 返回指标，
   `Prepare`/`Activate`/`Drain`/`Stop` 维护状态机。
@@ -127,6 +127,24 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-s1-bench.sh`。
 测量口径：吞吐为 100 MiB 下载总耗时；RSS 为 256 条空闲连接建立后 `/proc/<pid>/status` 的
 `VmRSS`；丢包用 `tc qdisc netem loss 1%` 作用于 `xp0` 出口（LAN→栈方向）。
+
+### 透明代理门禁（独立 LAN 客户端）
+
+`scripts/xp-client-lan-e2e.sh` 在 VM 内建立独立的 `xp-lan` 网络命名空间，经 veth 接到
+路由器根命名空间，按源子网做策略路由（`from 10.20.0.0/24 lookup 100`，表 100 默认路由到
+`xp0`），验证：
+
+| 检查                                | 结果                               |
+| ----------------------------------- | ---------------------------------- |
+| LAN 客户端按 IP 访问                | HTTP 200，`s1-e2e-ok`              |
+| LAN 客户端经路由器 DNS 解析后再连接 | A 记录 10.99.0.1，HTTP 200         |
+| DNS over TCP                        | 本地应答，A 记录 10.99.0.1         |
+| 回程路径                            | 由 `xp0` 回到 `lan-root`，无需 NAT |
+| WAN 绑定                            | `wan_iface=veth-root` 下拨号成功   |
+
+前置修正：TUN 不再配置内核地址（`10.0.0.1/32` 会让内核把发往 DNS VIP 的查询当成本机
+流量），DNS VIP 改为纯路由；TCP 53 由 core 本地应答。VM 镜像自带 Docker 的 `FORWARD DROP`
+策略会丢弃转发包，测试脚本显式放行 `lan-root`。
 
 ## S2–S5 进度
 
@@ -173,6 +191,9 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
   当前是清零且未显式上报，需在 S5 后续补齐。
 - **DNS 细节**：A/AAAA 缓存与并发合并已实现；EDNS0 缓冲与 A/AAAA 并发探测未单独实现，
   查询按原样转发上游，缓存命中时本地合成响应。
+- **OpenWrt 路由与防火墙集成**：包只安装 procd/UCI/LuCI，未安装策略路由、DNS VIP 路由与
+  firewall 放行规则；透明代理门禁在 VM 内手工配置等价规则并通过。真机部署前必须把
+  这些规则纳入包，或明确交给用户在 OpenWrt 侧配置。
 
 ## S1 出口门禁
 

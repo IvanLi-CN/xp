@@ -1,5 +1,14 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-14：透明代理门禁与 DNS 修正
+
+- 新增 `scripts/xp-client-lan-e2e.sh`：独立 `xp-lan` 命名空间经策略路由接入 `xp0`，
+  验证 LAN 客户端按 IP 与按域名（路由器 DNS）访问、DNS over TCP、回程路径与 WAN 绑定。
+- 修正两处会阻断透明代理的实现：TUN 不再配置内核地址（否则内核截走发往 DNS VIP 的查询），
+  以及 TCP 53 由 core 本地应答。
+- 门禁在 agent VM 内通过；VM 镜像的 Docker `FORWARD DROP` 策略在脚本内显式放行。
+- 已知差距：OpenWrt 包尚未安装策略路由、DNS VIP 路由与 firewall 放行规则。
+
 ## 2026-12-12：S0 可行性研究完成
 
 - 以 agent VM 为主机环境，验证 `xp-proxy` musl 构建的体积、RSS 与三种出站客户端可用性。

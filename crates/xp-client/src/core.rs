@@ -59,10 +59,9 @@ pub async fn run(_options: CoreOptions) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn open_tun(config: &ClientConfig) -> Result<crate::packet_io::linux::TunDevice> {
-    let device = crate::packet_io::linux::TunDevice::open(&config.tun.name, config.tun.mtu)
-        .with_context(|| format!("open tun {}", config.tun.name))?;
-    device
-        .set_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 1), 32)
-        .context("assign tun address")?;
-    Ok(device)
+    // The interface carries no kernel address on purpose: the resolver VIP must be
+    // forwarded into the stack, and a local address would make the kernel deliver
+    // those packets to itself. The packaging routes the VIP to this device instead.
+    crate::packet_io::linux::TunDevice::open(&config.tun.name, config.tun.mtu)
+        .with_context(|| format!("open tun {}", config.tun.name))
 }
