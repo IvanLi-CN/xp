@@ -38,6 +38,7 @@ SOURCE_SIZE_SUFFIXES = {
 }
 
 SKIP_DIRS = {
+    ".archify",
     ".codex",
     ".git",
     ".impeccable",

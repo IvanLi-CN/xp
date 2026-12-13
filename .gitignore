@@ -20,3 +20,6 @@
 .run/
 __pycache__/
 *.pyc
+
+# Archify diagram artifacts (generated)
+/.archify/
