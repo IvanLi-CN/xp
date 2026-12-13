@@ -113,6 +113,21 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
   TUN → smoltcp → REALITY → 真实 `xp-proxy` → HTTP 服务端；`scripts/xp-client-s1-bench.sh`
   给出三项门禁数据。
 
+一次实现期缺陷记录：`AsyncFd` 在 `TUNSETIFF` 之前注册 fd，epoll 等待队列挂在未 attach 的
+设备上，读取永远不触发。修复为先 attach、再包 `AsyncFd`；`packet_io/linux.rs` 的注释保留该约束。
+
+### S1 门禁实测（agent VM，x86_64 musl，MTU 1420）
+
+| 门禁             | 阈值         | 实测                                 | 结论 |
+| ---------------- | ------------ | ------------------------------------ | ---- |
+| 单流吞吐         | ≥ 100 Mbps   | 133.2 Mbps（100 MiB，多次 133–224）  | 通过 |
+| 256 并发常驻 RSS | ≤ 8 MiB      | 7,872 KiB（VmRSS，空闲连接不拨号）   | 通过 |
+| 1% 丢包          | 无数量级下降 | 123.1 → 87.1 Mbps（0.71×），握手成功 | 通过 |
+
+复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-s1-bench.sh`。
+测量口径：吞吐为 100 MiB 下载总耗时；RSS 为 256 条空闲连接建立后 `/proc/<pid>/status` 的
+`VmRSS`；丢包用 `tc qdisc netem loss 1%` 作用于 `xp0` 出口（LAN→栈方向）。
+
 ## S1 出口门禁
 
 未达标则回到 [ADR 0048](../../adr/0048-netstack-smoltcp.md) 重新选型，不带着缺口进 S2。

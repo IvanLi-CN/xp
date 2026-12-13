@@ -1,0 +1,249 @@
+//! Control endpoint for `--role core` (ADR 0051).
+
+use crate::metrics::{Metrics, MetricsSnapshot};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+const MAX_FRAME: usize = 1 << 20;
+
+/// Shared core state exposed to the control endpoint.
+pub struct CoreState {
+    pub metrics: Arc<Metrics>,
+    pub generation: AtomicU64,
+    pub status: Mutex<GenerationState>,
+    pending: Mutex<Option<Value>>,
+    pub shutdown: Notify,
+}
+
+impl CoreState {
+    pub fn new(metrics: Arc<Metrics>) -> Self {
+        Self {
+            metrics,
+            generation: AtomicU64::new(1),
+            status: Mutex::new(GenerationState::Active),
+            pending: Mutex::new(None),
+            shutdown: Notify::new(),
+        }
+    }
+
+    fn state(&self) -> GenerationState {
+        *self.status.lock().expect("status")
+    }
+
+    fn set_state(&self, state: GenerationState) {
+        *self.status.lock().expect("status") = state;
+    }
+}
+
+/// Generation lifecycle, mirroring the server's state names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationState {
+    Idle,
+    Prepared,
+    Active,
+    Draining,
+    Stopped,
+    Rejected,
+    Failed,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientRequest {
+    protocol_version: u32,
+    request_id: u64,
+    #[serde(default)]
+    generation: u64,
+    operation: Operation,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Operation {
+    Status,
+    Prepare { snapshot: Value },
+    Activate { generation: u64 },
+    Drain,
+    Stop,
+    Rollback { generation: u64 },
+}
+
+#[derive(Debug, Serialize)]
+struct ClientResponse {
+    protocol_version: u32,
+    request_id: u64,
+    generation: u64,
+    state: GenerationState,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<MetricsSnapshot>,
+}
+
+/// Serves the control socket until the listener fails.
+pub async fn serve(path: PathBuf, state: Arc<CoreState>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(&path)?;
+    tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ = handle(stream, state).await;
+        });
+    }
+}
+
+async fn handle(mut stream: UnixStream, state: Arc<CoreState>) -> io::Result<()> {
+    while let Some(frame) = read_frame(&mut stream).await? {
+        let response = dispatch(&frame, &state);
+        let encoded = serde_json::to_vec(&response).map_err(io::Error::other)?;
+        write_frame(&mut stream, &encoded).await?;
+        if response.state == GenerationState::Stopped {
+            state.shutdown.notify_waiters();
+        }
+    }
+    Ok(())
+}
+
+fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
+    let request: ClientRequest = match serde_json::from_slice(frame) {
+        Ok(request) => request,
+        Err(error) => {
+            return ClientResponse {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 0,
+                generation: state.generation.load(Ordering::Relaxed),
+                state: state.state(),
+                ok: false,
+                error: Some(format!("invalid request: {error}")),
+                metrics: None,
+            };
+        }
+    };
+    if request.protocol_version != PROTOCOL_VERSION {
+        return ClientResponse {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            generation: state.generation.load(Ordering::Relaxed),
+            state: state.state(),
+            ok: false,
+            error: Some(format!(
+                "protocol_version {} unsupported",
+                request.protocol_version
+            )),
+            metrics: None,
+        };
+    }
+    match request.operation {
+        Operation::Status => ClientResponse {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            generation: state.generation.load(Ordering::Relaxed),
+            state: state.state(),
+            ok: true,
+            error: None,
+            metrics: Some(state.metrics.snapshot()),
+        },
+        Operation::Prepare { snapshot } => {
+            *state.pending.lock().expect("pending") = Some(snapshot);
+            state.set_state(GenerationState::Prepared);
+            reply(state, request.request_id, true, None)
+        }
+        Operation::Activate { generation } => {
+            if request.generation != 0 && request.generation != generation {
+                state.set_state(GenerationState::Rejected);
+                return reply(
+                    state,
+                    request.request_id,
+                    false,
+                    Some("generation mismatch".into()),
+                );
+            }
+            let pending = state.pending.lock().expect("pending").take();
+            if pending.is_none() {
+                state.set_state(GenerationState::Rejected);
+                return reply(
+                    state,
+                    request.request_id,
+                    false,
+                    Some("no prepared snapshot".into()),
+                );
+            }
+            state.generation.store(generation, Ordering::Relaxed);
+            state.set_state(GenerationState::Active);
+            reply(state, request.request_id, true, None)
+        }
+        Operation::Drain => {
+            state.set_state(GenerationState::Draining);
+            reply(state, request.request_id, true, None)
+        }
+        Operation::Stop => {
+            state.set_state(GenerationState::Stopped);
+            reply(state, request.request_id, true, None)
+        }
+        Operation::Rollback { generation } => {
+            state.generation.store(generation, Ordering::Relaxed);
+            state.set_state(GenerationState::Rejected);
+            reply(
+                state,
+                request.request_id,
+                false,
+                Some("rollback is not implemented".into()),
+            )
+        }
+    }
+}
+
+fn reply(state: &CoreState, request_id: u64, ok: bool, error: Option<String>) -> ClientResponse {
+    ClientResponse {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        generation: state.generation.load(Ordering::Relaxed),
+        state: state.state(),
+        ok,
+        error,
+        metrics: None,
+    }
+}
+
+async fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    match stream.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let size = u32::from_be_bytes(len) as usize;
+    if size > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut body = vec![0u8; size];
+    stream.read_exact(&mut body).await?;
+    Ok(Some(body))
+}
+
+async fn write_frame(stream: &mut UnixStream, body: &[u8]) -> io::Result<()> {
+    stream.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    stream.write_all(body).await
+}

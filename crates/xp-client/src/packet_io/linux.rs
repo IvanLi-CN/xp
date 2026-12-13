@@ -51,7 +51,6 @@ impl IfReq {
         self.data[..4].copy_from_slice(&value.to_ne_bytes());
     }
 }
-
 fn ioctl_ifreq(fd: RawFd, request: u64, req: &mut IfReq) -> io::Result<()> {
     // SAFETY: `req` is a valid, writable `ifreq` for the duration of the call.
     let rc = unsafe { libc::ioctl(fd, request as _, req as *mut IfReq) };
