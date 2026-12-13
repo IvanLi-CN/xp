@@ -1,0 +1,87 @@
+# ADR 0050：`xp-transport` 的按流目标 API
+
+## 状态
+
+Accepted（2026-12-13）。约束 S1 的模块抽取与 `xp-proxy` 改造。
+
+## 背景
+
+出站能力现在困在 bin-only 的 `xp-proxy` 里，且入口绑死单一目标：
+
+- `Pool::relay(&self, local: TcpStream)`（`crates/xp-proxy/src/outbound.rs:319`）用
+  `config.destination_host` / `config.destination_port` 编码 VLESS 请求头，调用方无法指定目标。
+- `OutboundConfig` 定义在 `crates/xp-proxy/src/main.rs:88`，包含 `server_name`、`public_key`、
+  `short_id`、`path`、`uuid`、`xmux` 与固定目标。
+
+TUN 客户端每个流的目标都不同，因此抽取成库时必须把目标变成每次调用的参数。
+
+## 决定
+
+1. 新建 `crates/xp-transport`，把 `outbound`、`dial`、`reality_tls`、`reality_stream`、
+   `xhttp_h2`、`hysteria2_h3` 从 `xp-proxy` 移入；`xp-proxy` 改为依赖它。
+2. 唯一按流入口是 `Pool::connect(&self, target: &Target) -> Result<Flow, TransportError>`；
+   `relay` 退化为 `connect` + `copy_bidirectional` 的便捷封装。
+3. `Target { host: String, port: u16 }` 的 `host` 允许域名或 IP 字面量。VLESS 与 SS2022 的
+   地址字段本来就支持域名类型，客户端 v1 传本地解析得到的 IP，不排除后续传域名。
+4. 传输规格用闭集枚举 `TransportSpec::{Reality, Ss2022, Hysteria2}`，不用 trait 对象；
+   变体数量固定，枚举让「不支持的能力」在编译期可见。
+5. 错误在库边界收敛为 `TransportError`，内部继续用 `anyhow`；客户端按变体决定是否重试。
+6. `DialOptions { bind_iface: Option<String> }` 随 `Pool::new` 传入，用于客户端自身出站绑定
+   WAN 接口（ADR 0049）；`xp-proxy` 传 `None`，行为不变。
+7. 连接复用语义不变：一个端点共享 h2 传输，每流一个请求；传输死亡时标记并按现有逻辑重拨。
+
+## 形状
+
+```rust
+pub struct Target { pub host: String, pub port: u16 }
+
+pub enum TransportSpec {
+    Reality(RealitySpec),
+    Ss2022(Ss2022Spec),
+    Hysteria2(Hysteria2Spec),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("unresolvable target: {0}")] Unresolvable(String),
+    #[error("connect failed: {0}")] Connect(String),
+    #[error("authentication rejected")] Auth,
+    #[error("protocol error: {0}")] Protocol(String),
+    #[error("transport closed")] Closed,
+}
+
+pub trait DuplexStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> DuplexStream for T {}
+pub type Flow = Box<dyn DuplexStream>;
+
+impl Pool {
+    pub fn new(spec: TransportSpec, options: DialOptions) -> Result<Self, TransportError>;
+    pub async fn connect(&self, target: &Target) -> Result<Flow, TransportError>;
+    pub async fn relay(&self, local: TcpStream, target: &Target) -> Result<()>;
+}
+```
+
+## 否决的备选
+
+- **保留固定目标、另开一套客户端 API**：两条连接路径会各自演化，协议修复要改两处。
+- **`Upstream` trait 对象**：三个变体是闭集，枚举足够；trait 对象还要处理 `async fn` 的
+  对象安全问题。
+- **把 API 放进 `xp-proxy-core`**：该 crate 是服务端数据面（监听器、快照、成员），出站拨号是
+  另一种角色，塞进去会把服务端依赖拖进客户端。
+- **每流新建 TCP 连接、不复用 h2**：改变现有性能特征，且服务端已按流解复用，没有收益。
+
+## 后果
+
+- `xp-proxy` 的 `relay` 调用点（`main.rs:271`、`ipv6_tests.rs:169`、`main_tests.rs:78`、
+  `outbound_tests.rs:97`、`outbound.rs:621`）都要传目标；固定目标行为由包装层保持。
+- 抽取会移动约六个模块，服务端回归依赖现有测试基线：`outbound_tests`、`ipv6_tests`、
+  `ss2022_tests`、`hysteria2_tests` 必须在抽取前后都通过。
+- `bind_iface` 需要 root 或 `CAP_NET_RAW`；只有客户端会设置，服务端保持 `None`。
+- 客户端拿到的 `Flow` 是异步读写对象，flow 派发不需要知道底层是 XHTTP 还是 QUIC。
+
+## 验证
+
+- 抽取后 `cargo test -p xp-proxy` 与 `cargo test -p xp-proxy-core` 全绿，`xp-proxy` 的
+  `--outbound-config` 行为不变。
+- 新增用例：同一个 `Pool` 上两条流指向不同目标，各自到达正确目的地（复用现有 Xray e2e 装置）。
+- 客户端侧：`connect` 返回的 `Flow` 能被 `copy_bidirectional` 直接使用。

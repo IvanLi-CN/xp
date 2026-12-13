@@ -1,0 +1,52 @@
+# OpenWrt 客户端与网页管理面历史
+
+## 2026-12-12：S0 可行性研究完成
+
+- 以 agent VM 为主机环境，验证 `xp-proxy` musl 构建的体积、RSS 与三种出站客户端可用性。
+- 复用了 `xp-proxy-core` 的 REALITY、SS2022、Hysteria2 客户端实现，未新增协议代码。
+- 确认仓库内没有 TUN 或透明拦截实现，客户端引擎需要从零实现。
+- 记录一次被撤销的结论：曾依据 `session_id_offset` 的错误解读认为客户端与本项目监听的 REALITY
+  不兼容；复核后确认是测试装置误用，服务端布局自洽。
+
+## 2026-12-13：S1 取包入口选型收敛
+
+- 定下 `PacketIo` 接口 + Linux `/dev/net/tun`，不用 TUN crate，不实现 macOS `utun`，见
+  [ADR 0046](../../adr/0046-tun-entry-as-packet-seam.md)。
+- 设备配置与流量引流的责任边界固定：客户端只管自己的接口，不接管路由与防火墙。
+- 发现并记录 S1 前置：客户端承载模块仍在 bin-only 的 `xp-proxy` crate，且现有中继入口固定目标，
+  复用前必须先提取为库并支持按流目标。
+
+## 2026-12-13：client / core 拆分
+
+- 推翻单进程形态：管理面与数据面拆为两个角色，同一二进制以 `--role core|daemon` 选定，
+  见 [ADR 0047](../../adr/0047-client-core-plane-split.md)。
+- 拆分动机是网页触发内核升级：升级的发起者与观察者必须与被替换者分离。
+- 明确边界：控制 socket 只承载期望状态与状态回报，数据包不跨 socket。
+- 同时记录一个不变的事实：拆分不提供零丢包，core 重启仍断流，因为 TCP 终结在用户态。
+- 代码落点改为 `xp-transport`（lib）与 `xp-client`（lib + bin），`xp-clientd` 不再单独成 crate。
+- 早期计划里的 `xp-client-core` 已取消：它没有第二个消费者，改为 `xp-client` 的 lib target；
+  `xp-transport` 因有三个消费者保留。
+
+## 2026-12-13：netstack 选型收敛
+
+- 用户态 TCP/IP 栈定为 `smoltcp` 0.13.1 + 自建 `Device`/waker 桥接，见 ADR 0048。
+- 实测：双栈 TCP 握手在 musl 下通过；代码增量 71,400 B；每连接（8 KiB 双向）约 11 KiB RSS，
+  512 连接 5.5 MiB。
+- 否决第三方 wrapper、内核 TPROXY、gVisor/lwIP、自写栈；TPROXY 保留为吞吐门禁失败时的逃生口。
+- S1 出口门禁新增吞吐、内存与丢包注入三项，未达标不得进 S2。
+
+## 2026-12-13：UDP 与 DNS 策略收敛
+
+- 定为 ADR 0049：v1 只有 TCP 出口；DNS 在 core 本地应答，上游走隧道内 DNS-over-TCP；
+  其余 UDP 回 ICMP port unreachable。
+- 客户端自身出站绑定 WAN 接口绕开 TUN，服务器域名的引导解析走同一路径，避免启动死锁。
+- 否决按端点分级 UDP、VLESS UDP、DoH/DoT、明文透传与静默丢包。
+- SPEC 新增 REQ-UDP-POLICY、REQ-DNS、REQ-SELF-EGRESS；S1 前置增加 DNS 子系统与接口绑定。
+
+## 2026-12-13：传输 API 与配置协议收敛
+
+- ADR 0050：`xp-transport` 暴露 `Pool::connect(&Target) -> Flow`，`relay` 退化为封装；
+  `DialOptions.bind_iface` 承载客户端自身出站的接口绑定。
+- ADR 0051：配置为单份 `config.json`（`schema_version`、原子写、`0600`），v1 不引入 uci；
+  控制 socket 复用服务端的长度分帧与 `GenerationState` 语义，快照只含 core 需要的字段。
+- 至此 S1 的三个设计缺口全部关闭，仅剩 daemon 降权未定（不阻塞 S1）。
