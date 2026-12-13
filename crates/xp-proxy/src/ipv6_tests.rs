@@ -3,6 +3,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, SocketAddr};
 use xp_proxy_core::control::{ListenerSnapshot, RealitySnapshot, UserSnapshot, XmuxSnapshot};
+use xp_transport::{DialOptions, Pool, RealitySpec, Target, TransportSpec};
 
 #[tokio::test]
 async fn slow_control_reader_does_not_block_another_connections_stop() {
@@ -144,29 +145,31 @@ async fn transfer(raw: bool, ingress: &str, destination: &str) {
     let private = x25519_dalek::StaticSecret::from([9; 32]);
     let public = x25519_dalek::PublicKey::from(&private);
     let pool = Arc::new(
-        outbound::Pool::new(OutboundConfig {
-            listen: "0.0.0.0:0".parse().unwrap(),
-            remote: address,
-            server_name: "test.local".into(),
-            server_public_key: encode(public.as_bytes()),
-            short_id: "0123456789abcdef".into(),
-            private_key: encode(&[7; 32]),
-            path: "/xp-xhttp".into(),
-            uuid: user,
-            destination_host: destination.into(),
-            destination_port: target.port(),
-            xmux: xp_proxy_core::XmuxSettings::default(),
-        })
+        Pool::new(
+            TransportSpec::Reality(Box::new(RealitySpec {
+                remote: address,
+                server_name: "test.local".into(),
+                server_public_key: encode(public.as_bytes()),
+                private_key: encode(&[7; 32]),
+                short_id: "0123456789abcdef".into(),
+                path: "/xp-xhttp".into(),
+                uuid: user,
+                xmux: xp_proxy_core::XmuxSettings::default(),
+            })),
+            DialOptions::default(),
+        )
         .unwrap(),
     );
+    let destination_target = Target::new(destination, target.port());
     let local = listen::bind("0.0.0.0:0".parse().unwrap()).unwrap();
     let local_address = SocketAddr::new(address.ip(), local.local_addr().unwrap().port());
     let relay = tokio::spawn(async move {
         loop {
             let (stream, _) = local.accept().await.unwrap();
             let pool = pool.clone();
+            let destination_target = destination_target.clone();
             tokio::spawn(async move {
-                pool.relay(stream).await.unwrap();
+                pool.relay(stream, &destination_target).await.unwrap();
             });
         }
     });

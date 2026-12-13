@@ -5,7 +5,15 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytes = "1"
+h2 = "0.4"
+hex = "0.4"
+http = "1"
+libc = "0.2"
+socket2 = "0.6"
+thiserror = "2"
+uuid = "1"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
 hmac = "0.12"
@@ -19,7 +27,15 @@ rustls = { version = "0.23.35", default-features = false, features = [
   "aws_lc_rs",
 ] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["io-util", "net", "sync", "rt"] }
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 xp-proxy-core = { path = "../xp-proxy-core" }
 

@@ -2,7 +2,8 @@
 
 ## 当前状态
 
-S0 可行性已完成并有运行证据；S1 起的实现尚未开始。
+S0 可行性已完成并有运行证据。S1 进行中：共享出站 crate、按流目标 API 与 TUN 取包层已落地；
+netstack 桥接、DNS 子系统、控制端点与 `--role core` 主循环尚未开始。
 
 ## 代码落点
 
@@ -85,8 +86,9 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 
 ## S1 开工前置
 
-1. 新建 `crates/xp-transport`：把 `outbound`、`reality_tls`、`reality_stream`、`xhttp_h2`、
-   `hysteria2_h3`、`dial` 从 bin-only 的 `xp-proxy` 移出，`xp-proxy` 改为依赖它；
+1. 新建 `crates/xp-transport`：把 `outbound`、`reality_tls`、`reality_stream`、`hysteria2_h3`
+   从 bin-only 的 `xp-proxy` 移出，`xp-proxy` 改为依赖它；`dial`、`xhttp_h2`、
+   `hysteria2_target` 是服务端中继路径，留在 `xp-proxy`（ADR 0050 决定 1）。
    抽取前后跑通 `outbound_tests`、`ipv6_tests`、`ss2022_tests`、`hysteria2_tests`。
 2. 按 [ADR 0050](../../adr/0050-xp-transport-per-flow-target.md) 把 `relay` 改为按流目标，
    `relay` 保留为 `connect` + `copy_bidirectional` 的封装。
@@ -94,6 +96,16 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 4. 加 `--role core`：接控制端点、建池、起 TUN；`daemon` 角色留到 S3。
 5. 写 DNS 子系统：UDP/TCP 53 本地应答、TTL 缓存、查询合并、隧道内 DNS-over-TCP 上游。
 6. 给出站拨号加 `SO_BINDTODEVICE` 绑定 WAN 接口，并实现服务器域名的引导解析。
+
+## S1 进度
+
+- `crates/xp-transport` 抽取：完成。服务端 58 + 共享 crate 12，与抽取前 69 基线一致。
+- 按流目标 API：完成。`Pool::connect(&Target) -> Flow`；同池双目标用例通过。
+- `crates/xp-client` 取包层：完成。`PacketIo`、Linux opener、内存实现、双角色骨架。
+- `SO_BINDTODEVICE` 拨号：完成（TCP）。REALITY/SS2022 生效；HY2 与绑定同时设置时失败。
+- netstack 桥接：未开始（ADR 0048）。
+- DNS 子系统：未开始（ADR 0049）。
+- 控制端点与 `--role core`：未开始（ADR 0051）。
 
 ## S1 出口门禁
 

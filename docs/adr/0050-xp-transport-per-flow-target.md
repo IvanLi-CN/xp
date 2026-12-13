@@ -37,7 +37,7 @@ TUN 客户端每个流的目标都不同，因此抽取成库时必须把目标�
 pub struct Target { pub host: String, pub port: u16 }
 
 pub enum TransportSpec {
-    Reality(RealitySpec),
+    Reality(Box<RealitySpec>),
     Ss2022(Ss2022Spec),
     Hysteria2(Hysteria2Spec),
 }
@@ -73,14 +73,21 @@ impl Pool {
 
 ## 后果
 
-- `xp-proxy` 的 `relay` 调用点（`main.rs:271`、`ipv6_tests.rs:169`、`main_tests.rs:78`、
-  `outbound_tests.rs:97`、`outbound.rs:621`）都要传目标；固定目标行为由包装层保持。
+- `xp-proxy` 的 `relay` 调用点（`main.rs`、`ipv6_tests.rs`、`main_tests.rs`、
+  `outbound_tests.rs`）都传目标；固定目标行为由 `serve_fixed_target` 保持，`run_hysteria2`
+  也改为走同一个池，删除原先独立的 `Hysteria2Peer` 监听实现。
 - 抽取会移动约六个模块，服务端回归依赖现有测试基线：`outbound_tests`、`ipv6_tests`、
   `ss2022_tests`、`hysteria2_tests` 必须在抽取前后都通过。
 - `bind_iface` 需要 root 或 `CAP_NET_RAW`；只有客户端会设置，服务端保持 `None`。
+- `bind_iface` 目前只覆盖 TCP 拨号（REALITY、SS2022）。Hysteria2 走 QUIC，底层客户端不接受
+  接口绑定，因此 `DialOptions.bind_iface` 与 Hysteria2 同时设置时 `connect` 直接失败，不静默
+  忽略——否则客户端自身出站会重新进入 TUN。补齐需要给 `xp_proxy_core::hysteria2::ClientConfig`
+  增加绑定选项。
 - 服务端 `reality_tls::accept` 的 CertificateVerify 签名依赖 `rustls/aws_lc_rs`，因此该 crate
   必须开启 aws-lc-rs provider；客户端是否会把这份 C 依赖链进二进制，需在 S1 用体积实测确认。
 - 客户端拿到的 `Flow` 是异步读写对象，flow 派发不需要知道底层是 XHTTP 还是 QUIC。
+- `RealitySpec` 装箱（`Box<RealitySpec>`）只用于消除变体尺寸差，调用方仍是
+  `TransportSpec::Reality(Box::new(spec))`，语义不变。
 
 ## 验证
 

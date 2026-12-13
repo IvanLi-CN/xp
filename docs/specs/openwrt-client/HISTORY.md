@@ -50,3 +50,15 @@
 - ADR 0051：配置为单份 `config.json`（`schema_version`、原子写、`0600`），v1 不引入 uci；
   控制 socket 复用服务端的长度分帧与 `GenerationState` 语义，快照只含 core 需要的字段。
 - 至此 S1 的三个设计缺口全部关闭，仅剩 daemon 降权未定（不阻塞 S1）。
+
+## 2026-12-13：按流目标 API 落地
+
+- `crates/xp-transport` 新增 `outbound`：`Pool::connect(&Target) -> Flow`、`relay` 退化为
+  `connect` + `copy_bidirectional`，三种上游（REALITY、SS2022、Hysteria2）都按目标拨号。
+- `xp-proxy` 删除 bin 内的 `outbound.rs`；`run_outbound` 与 `run_hysteria2` 共用
+  `serve_fixed_target`，固定目标语义不变，重复的 `Hysteria2Peer` 监听实现被删除。
+- 发现并记录一个真实缺口：`bind_iface` 无法作用于 QUIC，HY2 与接口绑定同时设置时直接失败，
+  不静默忽略；补齐需给 `hysteria2::ClientConfig` 增加绑定选项（ADR 0050 后果）。
+- 验证：本机 `cargo test -p xp-transport` 12 passed、`cargo test -p xp-proxy --bin xp-proxy`
+  59 passed；两数之和 71，相对抽取前 69 基线新增两个用例（目标地址分类、同池双目标）。
+  同一组测试在 `x86_64-unknown-linux-musl` 下复跑通过。
