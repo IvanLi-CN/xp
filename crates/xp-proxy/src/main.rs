@@ -24,6 +24,7 @@ use xp_proxy_core::{
     tls_hello::parse_client_hello,
     vless::decode_request,
 };
+use xp_transport::reality_tls;
 
 mod brutal;
 mod dial;

@@ -17,6 +17,7 @@ use tokio::{
     sync::{Mutex, Notify},
 };
 use xp_proxy_core::{reality::RealityClientHelloConfig, vless::encode_tcp_request};
+use xp_transport::reality_tls;
 
 const HYSTERIA2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);

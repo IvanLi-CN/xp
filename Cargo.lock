@@ -6047,6 +6047,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xp-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "tokio",
+ "xp-transport",
+]
+
+[[package]]
 name = "xp-proxy"
 version = "0.1.0"
 dependencies = [
@@ -6084,6 +6095,7 @@ dependencies = [
  "x25519-dalek",
  "x509-parser",
  "xp-proxy-core",
+ "xp-transport",
 ]
 
 [[package]]
@@ -6123,6 +6135,26 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "xp-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "h3",
+ "h3-quinn",
+ "hmac",
+ "rand 0.8.6",
+ "rcgen",
+ "rsteria2",
+ "rustls 0.23.41",
+ "sha2",
+ "tokio",
+ "x25519-dalek",
+ "x509-parser",
+ "xp-proxy-core",
 ]
 
 [[package]]

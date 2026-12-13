@@ -39,6 +39,7 @@ use crate::{
     listen,
     traffic::{TrafficContext, TrafficScope},
 };
+use xp_transport::hysteria2_h3::{H3DispatchConnection, HijackedStream, PrefixedStream};
 
 /// Maximum time to complete a handshake or unauthenticated HTTP/3 exchange.
 const CONNECTION_IDLE_GRACE: Duration = Duration::from_secs(2);
