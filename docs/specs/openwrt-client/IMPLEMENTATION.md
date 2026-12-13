@@ -1,0 +1,104 @@
+# OpenWrt 客户端与网页管理面实施
+
+## 当前状态
+
+S0 可行性已完成并有运行证据；S1 起的实现尚未开始。
+
+## 代码落点
+
+- 复用面：`crates/xp-proxy-core` 的 `reality.rs`、`vless.rs`、`ss2022/tcp.rs`、
+  `hysteria2/client.rs`。
+- 待新增：`crates/xp-transport`（lib，从 `xp-proxy` 的 bin 模块提取的客户端承载：
+  `reality_tls`、`reality_stream`、`xhttp_h2`、`hysteria2_h3`、`dial`、`outbound`）、
+  `crates/xp-client`（lib + bin：lib 放 `PacketIo`、netstack 桥接、flow 派发与控制协议类型，
+  bin 用 `--role core|daemon` 选角色）、`packaging/openwrt/`。
+- `xp-transport` 独立成 crate 的依据是消费者数量：`xp-proxy` 的 `--outbound-config` 自检、
+  `xp` 的端点探测、以及新客户端都要拨号。客户端数据面只有一个消费者，因此不另立 `-core`
+  crate，用同一 crate 的 lib target 换取可测试性即可。
+- 客户端不直接依赖 `xp-proxy-core`；承载库会间接依赖它，因此“客户端二进制是否会带入入站
+  监听代码”需在 S1 用符号/体积实测确认，不预先假设链接器会完全剔除。
+- 已知缺口：仓库内没有 TUN 或透明拦截代码，需要从零实现；`Pool` 目前只做固定目标 TCP 中继。
+
+## S0 结果（2026-12-12）
+
+| 项目                | 结果                                                          |
+| ------------------- | ------------------------------------------------------------- |
+| musl release 体积   | 5,547,984 B（5.29 MiB），SHA256 `9875912a…`                   |
+| 空闲 RSS            | 1.3 MiB（`/proc/<pid>/status` 的 `VmHWM`）                    |
+| aarch64 musl        | 裸 `cargo` 缺 `aarch64-linux-musl-gcc`，走 release 的 `cross` |
+| SS2022 客户端       | musl 二进制下 13/13 通过                                      |
+| Hysteria2 客户端    | musl 二进制下 4/4 通过，含对官方服务端互通                    |
+| REALITY 双端互通    | 进程内 `ipv6_tests` 全覆盖用例通过                            |
+| REALITY → 真实 Xray | 26.3.27 上完成握手并进入 VLESS 阶段                           |
+
+复现命令统一带 `--release --target x86_64-unknown-linux-musl`：构建为
+`cargo build --locked -p xp-proxy`，协议用例为 `cargo test` 加模块名
+（`ss2022_tests`、`hysteria2_tests`、`ipv6_tests`），出站链路由
+`xp-proxy --outbound-config` 指向本地 Xray。
+
+S0 出口门禁全部满足，没有保持打开的阻断项。
+
+一次调查中的中间结论需要记录：曾把 `parse_client_hello` 的 `session_id_offset` 误读为
+wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。该判断错误。
+`session_id_offset` 是 `ClientHelloInfo::handshake` 缓冲内的偏移，wire 上的绝对位置是
+44（record 头 5 + 握手头 4）。服务端读取与校验在同一布局下自洽，测试装置误用不构成产品缺陷。
+
+## 阶段计划
+
+| 阶段 | 交付                                | 出口门禁                       |
+| ---- | ----------------------------------- | ------------------------------ |
+| S0   | 可行性度量与双端互通验证            | 已完成                         |
+| S1   | core 角色：TUN、DNS、出站、控制端点 | 真实 Xray 可用；三种出站均验证 |
+| S2   | 订阅、URI 导入、原子落盘            | 失败保留旧集合；重启后选择不变 |
+| S3   | daemon 角色：回环 API、SSE、前端    | 认证生效；升级失败可回滚       |
+| S4   | OpenWrt 打包与真机验证              | 自启、网页可用、卸载无残留     |
+| S5   | 节点精益模式（后续主题）            | 不在本主题内                   |
+
+## 未决项
+
+- daemon 降权方案（非特权进程 + 窄 root helper）未定；v1 两个角色都以 root 运行，
+  见 [ADR 0047](../../adr/0047-client-core-plane-split.md) 的后果段。
+- 按用户约束的只读订阅包接口属于后续主题，本主题内依赖本地认证。
+
+## S1 已收敛决定
+
+- 取包入口：`PacketIo` 接口 + Linux `/dev/net/tun`（`IFF_TUN | IFF_NO_PI`），不用 TUN crate，
+  不实现 macOS `utun`；依据见 [ADR 0046](../../adr/0046-tun-entry-as-packet-seam.md)。
+- 设备配置边界：core 角色管创建、MTU、`IFF_UP`、可选地址；路由与防火墙归 S4 打包侧。
+- 控制面与数据面按 [ADR 0047](../../adr/0047-client-core-plane-split.md) 拆分：单一二进制双角色，
+  控制 socket 只承载期望状态与状态回报，数据包不跨 socket。
+- 按流目标 API：`Pool::connect(&Target) -> Flow`，`relay` 退化为封装；`DialOptions.bind_iface`
+  供客户端绑定 WAN 接口。见 [ADR 0050](../../adr/0050-xp-transport-per-flow-target.md)。
+- 配置与控制协议：`/etc/xp-client/config.json`（`schema_version`、原子写、`0600`）与
+  `/run/xp-client/core.sock`（u32 长度 + JSON，`Prepare`/`Activate`/`Drain`/`Stop`/`Rollback`/
+  `Status`）。见 [ADR 0051](../../adr/0051-client-config-and-control-protocol.md)。
+- 控制协议类型照抄 `crates/xp-proxy-core/src/control.rs` 的形状
+  （`protocol_version` + `request_id` + `generation` + `operation`），但不复用其
+  `ProxySnapshot` 语义。
+- UDP 与 DNS：v1 只做 TCP 出口；DNS 在 core 本地应答，上游走隧道内 DNS-over-TCP；客户端自身
+  出站绑定 WAN 接口绕开 TUN。见 [ADR 0049](../../adr/0049-client-udp-and-dns-policy.md)。
+- 用户态栈：`smoltcp` 0.13.1（`std`、`medium-ip`、IPv4/IPv6、TCP/UDP/ICMP、`async`），
+  自实现 `Device` 与 waker 桥接，不引第三方 wrapper；实测与理由见
+  [ADR 0048](../../adr/0048-netstack-smoltcp.md)。缓冲按连接预分配，连接数显式封顶。
+- `libc` 0.2.186 在 Linux 不导出 `ifreq`，需自建 `#[repr(C)]` 布局并做尺寸断言。
+
+## S1 开工前置
+
+1. 新建 `crates/xp-transport`：把 `outbound`、`reality_tls`、`reality_stream`、`xhttp_h2`、
+   `hysteria2_h3`、`dial` 从 bin-only 的 `xp-proxy` 移出，`xp-proxy` 改为依赖它；
+   抽取前后跑通 `outbound_tests`、`ipv6_tests`、`ss2022_tests`、`hysteria2_tests`。
+2. 按 [ADR 0050](../../adr/0050-xp-transport-per-flow-target.md) 把 `relay` 改为按流目标，
+   `relay` 保留为 `connect` + `copy_bidirectional` 的封装。
+3. 新建 `crates/xp-client` 的 lib target：`PacketIo`、Linux opener、内存实现、控制协议类型。
+4. 加 `--role core`：接控制端点、建池、起 TUN；`daemon` 角色留到 S3。
+5. 写 DNS 子系统：UDP/TCP 53 本地应答、TTL 缓存、查询合并、隧道内 DNS-over-TCP 上游。
+6. 给出站拨号加 `SO_BINDTODEVICE` 绑定 WAN 接口，并实现服务器域名的引导解析。
+
+## S1 出口门禁
+
+未达标则回到 [ADR 0048](../../adr/0048-netstack-smoltcp.md) 重新选型，不带着缺口进 S2。
+
+- 参考硬件单流吞吐 ≥ 100 Mbps（MTU 1420，1400 B MSS）。
+- 256 并发连接下常驻 RSS ≤ 8 MiB。
+- 1% 丢包注入下握手成功率与单流吞吐不出现数量级下降。
+- 经真实 `xp-proxy` 监听的 REALITY 出站成功，证明栈与传输层拼装正确。

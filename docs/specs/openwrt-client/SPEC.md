@@ -1,3 +1,5 @@
+# OpenWrt 客户端与网页管理面（core / daemon）
+
 > 本文是当前有效的主题合同。实现覆盖、交付状态与 rollout 事实见
 > [IMPLEMENTATION.md](./IMPLEMENTATION.md)，主题生命周期与兼容性记录见
 > [HISTORY.md](./HISTORY.md)。

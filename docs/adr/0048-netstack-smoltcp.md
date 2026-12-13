@@ -1,0 +1,70 @@
+# ADR 0048：用户态 TCP/IP 栈选用 smoltcp，自建 tokio 桥接
+
+## 状态
+
+Accepted（2026-12-13）。取代 `docs/specs/openwrt-client/` 中「栈选型未定」的占位结论。
+
+## 背景
+
+ADR 0046 已把取包接口定为 `PacketIo`（`/dev/net/tun` + `AsyncFd`），但没有决定谁在进程内
+终止 TCP。这个选择决定客户端的内存模型、吞吐上限与集成成本，必须在写 flow 派发之前定下来。
+
+约束：musl 静态链接、目标设备 64–256 MiB 内存、单进程持有全部会话、需要同时处理 TCP
+（HTTP/TLS）与 UDP（DNS/QUIC）。
+
+## 决定
+
+使用 **`smoltcp` 0.13.1**，关闭默认特性，只开 `std`、`medium-ip`、`proto-ipv4`、
+`proto-ipv6`、`socket-tcp`、`socket-udp`、`socket-icmp`、`async`；由 `xp-client` 自己实现
+`Device`（约 100 行）并桥接到 tokio。
+
+不引入第三方 netstack wrapper，不使用内核 TPROXY，不自写 TCP。
+
+## 证据
+
+以下均为本机或 agent VM 上的实测，不是估算。
+
+- **MSRV 兼容**：smoltcp 0.13.1 要求 1.91，仓库固定 1.96（读 crate 元数据）。
+- **双栈握手**：两个 smoltcp 实例经内存队列互通，TCP 握手成功、双向载荷正确（自写 spike）。
+- **目标平台运行**：同一 spike 在 `x86_64-unknown-linux-musl` 下构建并运行通过（agent VM）。
+- **代码体积**：musl 基线 554,960 B，含 smoltcp 626,360 B，增量 71,400 B ≈ 70 KiB。
+- **内存**：栈本身 RSS ≈ 196–236 KiB；8 KiB + 8 KiB 缓冲每连接实测 ≈ 11 KiB RSS。
+- **512 连接**：RSS 5.5 MiB（缓冲分配 8 MiB，零页未全部驻留）。
+- **异步桥接**：TCP 套接字提供 `register_recv_waker` / `register_send_waker`，无需忙轮询。
+- **TUN 常量**：smoltcp 自带 phy 使用 `IFF_TUN | IFF_NO_PI`、`TUNSETIFF`、`SIOCGIFMTU`。
+
+最后一条同时是对 ADR 0046 的旁证：我们手写的 ioctl 序列与成熟实现一致。
+
+## 否决的备选
+
+- **`netstack-smoltcp` 等第三方 wrapper**：本地 registry 无该 crate，属新增依赖；它锁定
+  smoltcp 版本，而我们的桥接只需约 100 行（spike 已证）。收益不足以承担维护风险。
+- **内核 TPROXY（不做用户态栈）**：ADR 0046 已把 nftables / `ip rule` / `SO_MARK` 排除在
+  客户端进程外；那套权限模型与 OpenWrt 的 firewall4 冲突面更大。保留为吞吐门禁失败时的逃生口。
+- **gVisor / lwIP**：前者是 Go 运行时，后者要 C 交叉工具链；体积与 musl 链接成本都高于
+  smoltcp。
+- **自写 TCP 栈**：拥塞控制、重传、窗口管理的工作量与正确性风险不成比例。
+- **直接复用 smoltcp 自带 `TunTapInterface`**：它是阻塞 I/O，与 ADR 0046 的 `AsyncFd`
+  数据面冲突；只作为 ioctl 与 `Device` 形状的参考。
+
+## 后果
+
+- **缓冲是主要内存成本**，不是栈。连接数必须显式封顶，缓冲大小必须可配置；默认 256 连接、
+  8 KiB 双向缓冲，对应约 3 MiB RSS。
+- `SocketSet` 预分配容量，避免运行时扩容抖动。
+- 需要一个 poll 任务持有 `Interface` + `Device`，套接字通过 waker 唤醒上层任务；不能每包一次
+  `poll`。
+- **已知能力缺口**（smoltcp 文档明列）：无 SACK、无时间戳、无 PLPMTUD、无 silly-window 规避。
+  影响落在 LAN 侧 TCP；隧道侧走 REALITY/SS2022/Hysteria2，不经过这个栈。Wi-Fi 丢包场景的
+  恢复效率会低于内核栈，需在 S1 用丢包注入量化。
+- 拥塞控制可用 CUBIC/Reno，需显式启用。
+- 代码体积增量 70 KiB 对 8 MiB 预算可接受；真正的大头仍是 h3/quinn 与 rustls。
+
+## 验证
+
+S1 必须以实测闭环，未达标则回到本 ADR：
+
+- 参考硬件上单流吞吐 ≥ 100 Mbps（MTU 1420，1400 B MSS）。
+- 256 并发连接下常驻 RSS ≤ 8 MiB。
+- 1% 丢包注入下握手成功率与单流吞吐不出现数量级下降。
+- 与 `xp-proxy` 监听完成一次真实出站（REALITY），证明栈与传输层拼装正确。
