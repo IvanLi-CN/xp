@@ -304,6 +304,10 @@ pub struct Hysteria2EndpointMeta {
     /// PEM certificate for `self_signed` mode. Absent for managed endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_pem: Option<String>,
+    /// Address clients dial instead of the node access host. SNI and the certificate stay on
+    /// the node access host, so a node reachable only over IPv6 can advertise its literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +322,23 @@ pub struct Hysteria2EndpointMeta {
 
 fn default_masquerade_status() -> u16 {
     404
+}
+
+/// Normalize an optional Hysteria2 advertise host. Brackets around an IPv6 literal are
+/// stripped for storage; the subscription re-adds them where a URI authority needs them.
+pub fn normalize_hysteria2_advertise_host(value: &str) -> Result<Option<String>, &'static str> {
+    let host = value.trim().trim_matches(['[', ']']).trim();
+    if host.is_empty() {
+        return Ok(None);
+    }
+    if host.len() > 255
+        || host.contains(char::is_whitespace)
+        || host.contains('/')
+        || host.contains('@')
+    {
+        return Err("advertise host is invalid");
+    }
+    Ok(Some(host.to_string()))
 }
 
 /// Generated self-signed material for one Hysteria2 endpoint.

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::Config,
-    domain::Endpoint,
+    domain::{Endpoint, EndpointKind},
     tcp_connection_usage::{
         PersistedTcpConnectionUsage, TcpConnectionMinuteSample, TcpConnectionUsageWarning,
     },
@@ -603,6 +603,16 @@ pub struct MinuteSampling {
     pub warning: Option<TcpConnectionUsageWarning>,
 }
 
+fn tcp_listen_ports(endpoints: &[Endpoint]) -> BTreeMap<u16, String> {
+    endpoints
+        .iter()
+        // Hysteria2 is QUIC/UDP-only and never owns inbound TCP connections. Including it
+        // would steal attribution from a TCP endpoint that shares the same numeric port.
+        .filter(|endpoint| endpoint.kind != EndpointKind::Hysteria2)
+        .map(|endpoint| (endpoint.port, endpoint.endpoint_id.clone()))
+        .collect()
+}
+
 pub fn sample_connections_minute(
     config: &Config,
     data_dir: &Path,
@@ -622,10 +632,7 @@ pub fn sample_connections_minute(
         };
     }
 
-    let listen_ports = endpoints
-        .iter()
-        .map(|endpoint| (endpoint.port, endpoint.endpoint_id.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let listen_ports = tcp_listen_ports(endpoints);
     let (runtime_uids, runtime_unresolved) = resolve_runtime_uids(data_dir);
     match collect_full_site_minute(&listen_ports, &control_listeners(config), &runtime_uids) {
         Ok(mut sample) => {
@@ -958,5 +965,31 @@ mod tests {
             deleted[&ConnectionClass::Inbound],
             vec![xp_test_fixtures::endpoint_fixtureinline_a().to_string()]
         );
+    }
+
+    #[test]
+    fn tcp_port_map_ignores_udp_only_hysteria2_endpoints() {
+        let node_id = xp_test_fixtures::label_node1_variant2().to_string();
+        let vless = Endpoint {
+            endpoint_id: "vless-endpoint".to_string(),
+            node_id: node_id.clone(),
+            tag: "vless".to_string(),
+            kind: EndpointKind::VlessRealityVisionTcp,
+            port: 58444,
+            meta: serde_json::json!({}),
+        };
+        let hysteria2 = Endpoint {
+            endpoint_id: "hysteria2-endpoint".to_string(),
+            node_id,
+            tag: "hy2".to_string(),
+            kind: EndpointKind::Hysteria2,
+            port: 58444,
+            meta: serde_json::json!({}),
+        };
+
+        let shared = tcp_listen_ports(&[vless.clone(), hysteria2.clone()]);
+        assert_eq!(shared.get(&58444), Some(&vless.endpoint_id));
+        assert_eq!(shared.len(), 1);
+        assert!(tcp_listen_ports(&[hysteria2]).is_empty());
     }
 }

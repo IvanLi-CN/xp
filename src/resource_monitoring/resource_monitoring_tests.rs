@@ -228,6 +228,59 @@ fn compact_history_payload_round_trips_unavailable_capabilities() {
 }
 
 #[test]
+fn fully_supported_minute_payload_fits_the_history_budget() {
+    let mut accumulator = RollupAccumulator::new();
+    assert!(accumulator.add(&snapshot(10.0), 60).is_none());
+    assert!(accumulator.add(&snapshot(20.0), 60).is_none());
+    let mut rollup = accumulator.add(&snapshot(30.0), 120).unwrap();
+    for value in rollup.values.values_mut() {
+        *value = RollupValue {
+            min: Some(1.0),
+            mean: Some(2.0),
+            max: Some(3.0),
+            last: Some(4.0),
+            counter_delta: Some(5.0),
+            capability: Capability::Supported,
+        };
+    }
+    // The legacy snapshot omits the xp-proxy role; a native node reports it too.
+    for metric in [
+        "cpu_percent",
+        "rss_bytes",
+        "pss_bytes",
+        "read_bytes_per_second",
+        "write_bytes_per_second",
+        "fd_count",
+        "thread_count",
+    ] {
+        rollup.values.insert(
+            format!("xp_proxy.{metric}"),
+            RollupValue {
+                min: Some(1.0),
+                mean: Some(2.0),
+                max: Some(3.0),
+                last: Some(4.0),
+                counter_delta: Some(5.0),
+                capability: Capability::Supported,
+            },
+        );
+    }
+    let payload = ResourceHistoryPayload::Rollup {
+        resolution: "1m".to_string(),
+        rollup,
+    };
+    let size = payload.encoded_size();
+    assert!(
+        size > 2 * 1024,
+        "expected a fully supported payload above the old 2 KiB budget, got {size}"
+    );
+    assert!(
+        payload.validate_budget().is_ok(),
+        "fully supported payload is {size} bytes"
+    );
+}
+
+#[test]
 fn rollup_records_fixed_domain_fields() {
     let mut snapshot = snapshot(10.0);
     snapshot.domain.load1 = Measurement::supported(1.5);

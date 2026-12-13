@@ -536,7 +536,7 @@
   "src/http/mod.rs": {
     "long_line_count": 5,
     "max_line_length": 128,
-    "source_lines": 8830
+    "source_lines": 8838
   },
   "src/http/tests.rs": {
     "long_line_count": 3,
@@ -631,7 +631,7 @@
   "src/protocol.rs": {
     "long_line_count": 1,
     "max_line_length": 103,
-    "source_lines": 1050
+    "source_lines": 1071
   },
   "src/public_ip_probe.rs": {
     "long_line_count": 1,
@@ -687,12 +687,12 @@
   "src/subscription.rs": {
     "long_line_count": 4,
     "max_line_length": 124,
-    "source_lines": 5736
+    "source_lines": 5738
   },
   "src/subscription/tests.rs": {
     "long_line_count": 1,
     "max_line_length": 105,
-    "source_lines": 5599
+    "source_lines": 5627
   },
   "src/vless_https_canary.rs": {
     "long_line_count": 5,
