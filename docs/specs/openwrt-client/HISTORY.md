@@ -1,5 +1,16 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-14：端点切换出口验证
+
+- 两台主机各跑一次性 `xp-proxy --snapshot` REALITY 监听，在第二台放回显对端地址的 echo
+  服务；客户端在同一真机内只切 `/api/select`，请求同一个 URL。
+- 目的端看到的对端随节点变化（node A `192.168.31.203`、node B `192.168.31.6`），core pid
+  不变，`generation` 2→3，`connections_total` 2→4。
+- 公网 IP 是节点所在网络的属性：两节点共用同一 WAN，隧道内 Cloudflare trace 在 A/B 下都是
+  同一直连的 IPv6；验证公网 IP 变化需要跨网络节点，本次未具备。
+- 收尾恢复单节点 profile（`generation=7`），隧道内 DNS 与 `https://example.com/` 200
+  复验通过。
+
 ## 2026-12-14：服务模式真实出网
 
 - 用 daemon 的 `/api/import` 导入 Mihomo profile 端点（`Prepare`/`Activate` 热切换，
