@@ -206,7 +206,9 @@ fn validate_iface(field: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_server(label: &str, server: &ServerConfig, bound: bool) -> Result<()> {
+/// Checks one endpoint in isolation. Imports use it to drop a single entry the core would
+/// refuse instead of persisting a document the next start cannot load.
+pub(crate) fn validate_server(label: &str, server: &ServerConfig, bound: bool) -> Result<()> {
     let (host, port) =
         split_host_port(&server.address).with_context(|| format!("{label} address"))?;
     anyhow::ensure!(port != 0, "{label}: port is 0");

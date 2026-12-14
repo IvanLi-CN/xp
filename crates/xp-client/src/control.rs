@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -17,6 +18,7 @@ use xp_transport::Pool;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME: usize = 1 << 20;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shared core state exposed to the control endpoint.
 pub struct CoreState {
@@ -108,10 +110,15 @@ struct ClientResponse {
 /// Serves the control socket until the listener fails.
 pub async fn serve(path: PathBuf, state: Arc<CoreState>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
+        // Only a directory this endpoint creates is narrowed: an operator-supplied parent
+        // such as /tmp is shared, and an empty parent is the current directory.
+        let existed = !parent.as_os_str().is_empty() && tokio::fs::try_exists(parent).await?;
         tokio::fs::create_dir_all(parent).await?;
-        // The socket carries root-only authority. Restricting the directory first means
-        // the inode mode is never the only gate, not even for an instant after bind.
-        tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await?;
+        if !existed {
+            // The socket carries root-only authority. Restricting the directory before
+            // bind means the inode mode is never the only gate, not even for an instant.
+            tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await?;
+        }
     }
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}
@@ -211,8 +218,9 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             }
         }
         Operation::Activate { generation } => {
-            let pending = state.pending.lock().expect("pending").take();
-            let Some((staged, pool)) = pending else {
+            let mut pending = state.pending.lock().expect("pending");
+            let Some((staged, _)) = pending.as_ref() else {
+                drop(pending);
                 state.set_state(GenerationState::Rejected);
                 return reply(
                     state,
@@ -221,9 +229,11 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     Some("no prepared snapshot".into()),
                 );
             };
+            let staged = *staged;
             if staged != generation {
-                // A later `Prepare` replaced this snapshot; activating it anyway would
-                // install a configuration the caller never received a confirmation for.
+                // A later `Prepare` replaced this snapshot. Rejecting a stale activate must
+                // not consume the snapshot the newer caller was handed, so nothing is taken.
+                drop(pending);
                 state.set_state(GenerationState::Rejected);
                 return reply(
                     state,
@@ -234,6 +244,8 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     )),
                 );
             }
+            let (_, pool) = pending.take().expect("generation matched");
+            drop(pending);
             state.dispatcher.replace(pool);
             // Answers taken through the previous endpoint must not outlive it.
             state.resolver.clear();
@@ -255,9 +267,9 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             state.set_state(GenerationState::Stopped);
             reply(state, request.request_id, true, None)
         }
-        Operation::Rollback { generation } => {
-            state.generation.store(generation, Ordering::Relaxed);
-            state.set_state(GenerationState::Rejected);
+        Operation::Rollback { generation: _ } => {
+            // Refused, not applied: recording the generation here would report a
+            // configuration change that never happened while the old pool keeps forwarding.
             reply(
                 state,
                 request.request_id,
@@ -325,9 +337,18 @@ pub async fn request(path: &std::path::Path, operation: Operation) -> io::Result
         "operation": operation,
     }))
     .map_err(io::Error::other)?;
+    if body.len() > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
     write_frame(&mut stream, &body).await?;
-    let frame = read_frame(&mut stream)
-        .await?
+    // A core that accepted the connection and then wedged must not pin the daemon's
+    // stop, status or upgrade path forever.
+    let frame = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control reply timed out"))??
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "control closed"))?;
     serde_json::from_slice(&frame).map_err(io::Error::other)
 }

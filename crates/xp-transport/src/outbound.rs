@@ -26,7 +26,10 @@ use tokio::{
 };
 use xp_proxy_core::{
     XmuxSettings,
-    hysteria2::{Client as Hysteria2Client, ClientConfig as Hysteria2ClientConfig},
+    hysteria2::{
+        Client as Hysteria2Client, ClientConfig as Hysteria2ClientConfig,
+        ClientError as Hysteria2ClientError,
+    },
     reality::RealityClientHelloConfig,
     ss2022::{
         ClientConfig as Ss2022ClientConfig, SsAddress, connect_tcp as ss2022_connect_tcp,
@@ -37,6 +40,11 @@ use xp_proxy_core::{
 
 const HYSTERIA2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Bounds one plain upstream TCP dial plus its protocol handshake. Nothing above this layer
+/// retries a SYN that the kernel would keep pending for minutes.
+const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pre-shared key length of `2022-blake3-aes-128-gcm`.
+const SS2022_KEY_LEN: usize = 16;
 /// Bounds one REALITY upstream dial. `lease` holds the pool lock across it, so a blackholed
 /// upstream must fail instead of parking every other flow behind the kernel SYN budget.
 const REALITY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,11 +66,7 @@ impl Target {
 
     /// Host and port formatted for protocols that carry a SOCKS5-style authority.
     fn authority(&self) -> String {
-        let host = self
-            .host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(&self.host);
+        let host = self.bare_host();
         match host.parse::<IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, self.port).to_string(),
             Err(_) => format!("{host}:{}", self.port),
@@ -70,10 +74,21 @@ impl Target {
     }
 
     fn ss_address(&self) -> SsAddress {
-        match self.host.parse::<IpAddr>() {
+        // A share link or a subscription may spell IPv6 as `[::1]`; the SOCKS5 authority and
+        // the SS2022 header both want the bare literal.
+        let host = self.bare_host();
+        match host.parse::<IpAddr>() {
             Ok(ip) => SsAddress::Ip(SocketAddr::new(ip, self.port)),
-            Err(_) => SsAddress::Domain(self.host.clone(), self.port),
+            Err(_) => SsAddress::Domain(host.to_owned(), self.port),
         }
+    }
+
+    /// The host without the brackets an IPv6 literal may have been written with.
+    fn bare_host(&self) -> &str {
+        self.host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&self.host)
     }
 }
 
@@ -174,6 +189,16 @@ impl Pool {
                 let server_psk =
                     decode_psk_b64(&spec.server_psk).map_err(TransportError::Protocol)?;
                 let user_psk = decode_psk_b64(&spec.user_psk).map_err(TransportError::Protocol)?;
+                // `2022-blake3-aes-128-gcm` is the only method served, and its keys are
+                // 16 bytes: a longer or shorter one is a different method's material.
+                for psk in [&server_psk, &user_psk] {
+                    if psk.len() != SS2022_KEY_LEN {
+                        return Err(TransportError::Protocol(format!(
+                            "ss2022 key is {} bytes, expected {SS2022_KEY_LEN}",
+                            psk.len()
+                        )));
+                    }
+                }
                 Kind::Ss2022 {
                     spec,
                     config: Ss2022ClientConfig {
@@ -199,12 +224,20 @@ impl Pool {
                 .map(|flow| Box::new(flow) as Flow)
                 .map_err(|error| TransportError::Connect(error.to_string())),
             Kind::Ss2022 { spec, config } => {
-                let stream = dial_tcp(spec.remote, self.options.bind_iface.as_deref())
-                    .await
-                    .map_err(|error| TransportError::Connect(error.to_string()))?;
-                let session = ss2022_connect_tcp(stream, config, &target.ss_address())
-                    .await
-                    .map_err(|error| TransportError::Protocol(error.to_string()))?;
+                let stream = tokio::time::timeout(
+                    TCP_DIAL_TIMEOUT,
+                    dial_tcp(spec.remote, self.options.bind_iface.as_deref()),
+                )
+                .await
+                .map_err(|_| TransportError::Connect("ss2022 dial timed out".into()))?
+                .map_err(|error| TransportError::Connect(error.to_string()))?;
+                let session = tokio::time::timeout(
+                    TCP_DIAL_TIMEOUT,
+                    ss2022_connect_tcp(stream, config, &target.ss_address()),
+                )
+                .await
+                .map_err(|_| TransportError::Connect("ss2022 handshake timed out".into()))?
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
                 Ok(Box::new(session))
             }
             Kind::Hysteria2 { spec, peer } => {
@@ -326,7 +359,7 @@ async fn connect_hysteria2(
     spec: &Hysteria2Spec,
     peer: &Mutex<Hysteria2Peer>,
     target: &Target,
-) -> Result<xp_proxy_core::hysteria2::Hysteria2TcpStream, TransportError> {
+) -> Result<Hysteria2Flow, TransportError> {
     let authority = target.authority();
     let mut last = None;
     for attempt in 0..2 {
@@ -360,6 +393,44 @@ async fn connect_hysteria2(
     Err(TransportError::Connect(
         last.unwrap_or_else(|| "hysteria2 open failed".into()),
     ))
+}
+
+/// One hysteria2 flow, holding its shared client for as long as the flow lives.
+///
+/// The quinn connection belongs to `Hysteria2Client`: dropping the last `Arc` closes it
+/// and every stream opened on it. A flow that only borrowed the pool's handle would be
+/// reset whenever a new generation replaced the pool, so it keeps its own reference.
+struct Hysteria2Flow {
+    _client: Arc<Hysteria2Client>,
+    stream: xp_proxy_core::hysteria2::Hysteria2TcpStream,
+}
+
+impl AsyncRead for Hysteria2Flow {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Hysteria2Flow {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 struct Transport {
@@ -829,158 +900,5 @@ impl AsyncWrite for H2Flow {
 mod read_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        time::timeout,
-    };
-
-    #[test]
-    fn target_authority_brackets_ipv6_literals() {
-        assert_eq!(
-            Target::new("2001:db8::1", 443).authority(),
-            "[2001:db8::1]:443"
-        );
-        assert_eq!(
-            Target::new("[2001:db8::1]", 443).authority(),
-            "[2001:db8::1]:443"
-        );
-        assert_eq!(
-            Target::new("example.test", 443).authority(),
-            "example.test:443"
-        );
-    }
-
-    #[test]
-    fn target_address_keeps_domains_resolvable_upstream() {
-        assert_eq!(
-            Target::new("203.0.113.9", 80).ss_address(),
-            SsAddress::Ip("203.0.113.9:80".parse().unwrap())
-        );
-        assert_eq!(
-            Target::new("example.test", 80).ss_address(),
-            SsAddress::Domain("example.test".into(), 80)
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn released_slots_wake_all_waiters_before_their_first_notification_poll() {
-        use base64::Engine;
-        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-        let pool = Arc::new(
-            RealityPool::new(
-                RealitySpec {
-                    remote: "127.0.0.1:1".parse().unwrap(),
-                    server_name: "example.test".into(),
-                    server_public_key: encode(&[9; 32]),
-                    private_key: encode(&[7; 32]),
-                    short_id: "aaaaaaaaaaaaaaaa".into(),
-                    path: "/xp-xhttp".into(),
-                    uuid: uuid::Uuid::new_v4(),
-                    xmux: XmuxSettings {
-                        max_concurrency: 2,
-                        ..Default::default()
-                    },
-                },
-                None,
-            )
-            .unwrap(),
-        );
-        // Admission needs a live sender, but no request or remote protocol traffic.
-        let (client, _peer) = tokio::io::duplex(4096);
-        let (sender, connection) = h2::client::Builder::new().handshake(client).await.unwrap();
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let transport = Arc::new(Transport {
-            sender,
-            active: AtomicUsize::new(2),
-            requests: AtomicUsize::new(2),
-            created: Instant::now(),
-            dead: Arc::new(AtomicBool::new(false)),
-            driver: driver.abort_handle(),
-        });
-        pool.transports.lock().await.push(transport.clone());
-        let occupied = [0, 1].map(|_| Lease {
-            transport: transport.clone(),
-            notify: pool.notify.clone(),
-        });
-        // A blocking barrier inside an async hook can starve the runtime when both waiters land
-        // on the same worker, so record arrival through a non-blocking channel instead.
-        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
-        *pool.wait_hook.lock().unwrap() = Some(Arc::new(move || {
-            let _ = reached_tx.send(());
-        }));
-        let mut waiters = tokio::task::JoinSet::new();
-        for _ in 0..2 {
-            let pool = pool.clone();
-            waiters.spawn(async move { pool.lease().await.unwrap() });
-        }
-        for _ in 0..2 {
-            timeout(Duration::from_secs(1), reached_rx.recv())
-                .await
-                .expect("both waiters must reach the wait hook")
-                .expect("wait hook sender must stay alive");
-        }
-        drop(occupied);
-        let first = timeout(Duration::from_secs(1), waiters.join_next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let second = timeout(Duration::from_secs(1), waiters.join_next())
-            .await
-            .expect("both free slots must be leased while the first replacement remains active")
-            .unwrap()
-            .unwrap();
-        assert_eq!(transport.active.load(Ordering::SeqCst), 2);
-        drop((first, second));
-        assert_eq!(transport.active.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn a_completed_flow_holds_and_then_releases_its_lease() {
-        let reality = read_tests::pooling(vec![vec![0, 0, 7]]).await;
-        let pool = Pool {
-            kind: Kind::Reality(Box::new(reality)),
-            options: DialOptions::default(),
-        };
-        let mut flow = timeout(
-            Duration::from_secs(5),
-            pool.connect(&Target::new("example.test", 80)),
-        )
-        .await
-        .expect("connect must not stall")
-        .expect("connect");
-        let Kind::Reality(reality) = &pool.kind else {
-            unreachable!("the pool wraps one reality pool");
-        };
-        assert_eq!(
-            reality.transports.lock().await[0]
-                .active
-                .load(Ordering::SeqCst),
-            1,
-            "an open flow must hold its lease"
-        );
-        flow.write_all(b"hello").await.expect("upload");
-        let mut reply = [0u8; 1];
-        timeout(Duration::from_secs(5), flow.read_exact(&mut reply))
-            .await
-            .expect("the reply must arrive")
-            .expect("payload");
-        assert_eq!(reply, [7]);
-        drop(flow);
-        let transports = reality.transports.lock().await;
-        assert_eq!(
-            transports.len(),
-            1,
-            "a completed flow must not add a transport"
-        );
-        assert_eq!(
-            transports[0].active.load(Ordering::SeqCst),
-            0,
-            "a dropped flow must release its lease"
-        );
-    }
-}
+#[path = "outbound_tests.rs"]
+mod tests;

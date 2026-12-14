@@ -12,7 +12,10 @@ mkdir -p "$WORK"
 cd "$WORK"
 
 cleanup() {
-  pkill -x xp-client 2>/dev/null || true
+  [ -n "${daemon_pid:-}" ] && kill "$daemon_pid" 2>/dev/null || true
+  # The core shares the binary name, so it is identified by the socket it was told to use
+  # instead of by name: a name match would also kill an unrelated dev build.
+  pkill -f "$WORK/core.sock" 2>/dev/null || true
   ip link del xp0 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -102,7 +105,7 @@ curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json' \
     --data "{\"id\":\"$selected\"}" "$base/api/select" > select.json
 echo "select=$(cat select.json)"
 status=$(curl --noproxy '*' -sS -H "$auth" "$base/api/status")
-python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["core"]["pid"]==int(sys.argv[2]), s; print("hot_swap_ok")' "$status" "$pid1"
+python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["core"]["pid"]==int(sys.argv[2]), s; assert s["config"]["selected"]==sys.argv[3], s; print("hot_swap_ok")' "$status" "$pid1" "$selected"
 
 sha=$(sha256sum "$NEW/xp-client-9.9.9" | cut -d' ' -f1)
 upgraded=$(curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json' \

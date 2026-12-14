@@ -6,9 +6,8 @@ use crate::store;
 use crate::subscription;
 use anyhow::{Context, Result};
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -35,24 +34,27 @@ pub struct DaemonOptions {
     pub listen: SocketAddr,
 }
 
-struct DaemonState {
-    install_path: PathBuf,
+pub(crate) struct DaemonState {
+    pub(crate) install_path: PathBuf,
     config_path: PathBuf,
     control_socket: PathBuf,
     token: String,
     core: Mutex<Option<Child>>,
     stopping: AtomicBool,
-    upgrade: Mutex<()>,
+    pub(crate) upgrade: Mutex<()>,
     /// Held across load → mutate → prepare → save, so two admin requests cannot interleave
     /// their snapshot between the core's prepare and activate.
     config: Mutex<()>,
     permits: Semaphore,
     started: Instant,
+    /// The document this process started with: the fields a restart owns are the ones that
+    /// differ from it, not from the last save.
+    boot_config: ClientConfig,
 }
 
 /// Starts the daemon, its supervised core, and the HTTP listener.
 pub async fn run(options: DaemonOptions) -> Result<()> {
-    let _config = ClientConfig::load(&options.config_path)?;
+    let boot_config = ClientConfig::load(&options.config_path)?;
     let token = ensure_token(&options.config_path)?;
     let install_path = std::fs::canonicalize(std::env::current_exe()?)
         .context("resolve xp-client install path")?;
@@ -67,7 +69,15 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         config: Mutex::new(()),
         permits: Semaphore::new(MAX_CONNECTIONS),
         started: Instant::now(),
+        boot_config,
     });
+    // An interrupted upgrade leaves the unverified candidate installed and the previous
+    // build in .prev; put the known-good build back before spawning anything.
+    let backup = state.install_path.with_extension("prev");
+    if backup.exists() {
+        std::fs::rename(&backup, &state.install_path)
+            .with_context(|| format!("restore {}", backup.display()))?;
+    }
     state.start_core().await?;
     state.spawn_core_monitor();
     let listener = TcpListener::bind(options.listen)
@@ -143,7 +153,11 @@ impl DaemonState {
                 };
                 let mut guard = state.core.lock().await;
                 let Some(child) = guard.as_mut() else {
-                    continue;
+                    // No child means no data path, and procd sees a healthy instance. Exit so
+                    // it rebuilds the pair instead of leaving a running daemon with no core.
+                    drop(guard);
+                    eprintln!("xp-client: core is gone; exiting so procd rebuilds it");
+                    std::process::exit(1);
                 };
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -158,7 +172,7 @@ impl DaemonState {
         });
     }
 
-    async fn start_core(&self) -> Result<u32> {
+    pub(crate) async fn start_core(&self) -> Result<u32> {
         let mut guard = self.core.lock().await;
         if let Some(child) = guard.as_mut()
             && child.try_wait()?.is_none()
@@ -184,7 +198,7 @@ impl DaemonState {
         Ok(pid)
     }
 
-    async fn stop_core(&self) -> Result<()> {
+    pub(crate) async fn stop_core(&self) -> Result<()> {
         self.stopping.store(true, Ordering::SeqCst);
         let _ = control::stop(&self.control_socket).await;
         let mut guard = self.core.lock().await;
@@ -201,14 +215,20 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn wait_active(&self) -> Result<StatusReply> {
+    pub(crate) async fn wait_active(&self) -> Result<StatusReply> {
         let mut last = String::new();
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            match control::status(&self.control_socket).await {
-                Ok(reply) if reply.ok => return Ok(reply),
-                Ok(reply) => last = reply.error.unwrap_or_default(),
-                Err(error) => last = error.to_string(),
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                control::status(&self.control_socket),
+            )
+            .await
+            {
+                Ok(Ok(reply)) if reply.ok => return Ok(reply),
+                Ok(Ok(reply)) => last = reply.error.unwrap_or_default(),
+                Ok(Err(error)) => last = error.to_string(),
+                Err(_) => last = "status timed out".to_owned(),
             }
         }
         anyhow::bail!("core did not become active: {last}")
@@ -249,116 +269,6 @@ impl DaemonState {
     async fn core_status(&self) -> Option<StatusReply> {
         control::status(&self.control_socket).await.ok()
     }
-
-    async fn upgrade(&self, binary: &Path, expected_sha: &str) -> UpgradeReport {
-        let _guard = self.upgrade.lock().await;
-        match self.upgrade_inner(binary, expected_sha).await {
-            Ok(version) => UpgradeReport {
-                upgraded: true,
-                rolled_back: false,
-                version,
-                error: None,
-            },
-            Err(failure) => UpgradeReport {
-                upgraded: false,
-                rolled_back: failure.rolled_back,
-                version: crate::version().to_owned(),
-                error: Some(failure.error.to_string()),
-            },
-        }
-    }
-
-    async fn upgrade_inner(
-        &self,
-        binary: &Path,
-        expected_sha: &str,
-    ) -> Result<String, UpgradeFailure> {
-        let bytes = tokio::fs::read(binary)
-            .await
-            .with_context(|| format!("read {}", binary.display()))
-            .map_err(fail)?;
-        let actual = hex::encode(Sha256::digest(&bytes));
-        if !actual.eq_ignore_ascii_case(expected_sha) {
-            return Err(fail(anyhow::anyhow!(
-                "checksum mismatch: expected {expected_sha}, got {actual}"
-            )));
-        }
-        let exe = self.install_path.clone();
-        let staged = exe.with_extension("new");
-        let backup = exe.with_extension("prev");
-        tokio::fs::write(&staged, &bytes)
-            .await
-            .context("stage core binary")
-            .map_err(fail)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-                .await
-                .map_err(fail)?;
-        }
-        let _ = tokio::fs::remove_file(&backup).await;
-        // Copy instead of renaming the install path away: renaming it would leave procd's
-        // command missing entirely if the process died between the two renames.
-        tokio::fs::copy(&exe, &backup)
-            .await
-            .with_context(|| format!("backup {}", exe.display()))
-            .map_err(fail)?;
-        self.stop_core().await.map_err(fail)?;
-        if let Err(error) = tokio::fs::rename(&staged, &exe).await {
-            // The install path still holds the previous binary.
-            let _ = tokio::fs::remove_file(&backup).await;
-            let _ = self.start_core().await;
-            return Err(fail(anyhow::Error::new(error).context("install core")));
-        }
-        let failure = match self.start_core().await {
-            Ok(_) => match self.wait_active().await {
-                Ok(reply) => {
-                    let _ = tokio::fs::remove_file(&backup).await;
-                    return Ok(reply.version);
-                }
-                Err(error) => error,
-            },
-            Err(error) => error,
-        };
-        let rolled_back = self.rollback(&exe, &backup).await.is_ok();
-        Err(UpgradeFailure {
-            error: failure,
-            rolled_back,
-        })
-    }
-
-    async fn rollback(&self, exe: &Path, backup: &Path) -> Result<()> {
-        self.stop_core().await?;
-        tokio::fs::rename(backup, exe)
-            .await
-            .context("restore core binary")?;
-        self.start_core().await?;
-        // "Rolled back" has to mean the previous build runs, not that it was spawned.
-        self.wait_active().await?;
-        Ok(())
-    }
-}
-
-struct UpgradeFailure {
-    error: anyhow::Error,
-    rolled_back: bool,
-}
-
-fn fail(error: impl Into<anyhow::Error>) -> UpgradeFailure {
-    UpgradeFailure {
-        error: error.into(),
-        rolled_back: false,
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct UpgradeReport {
-    upgraded: bool,
-    rolled_back: bool,
-    version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
 }
 
 struct Request {
@@ -433,7 +343,7 @@ async fn handle(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Resu
         }
         let ok = request
             .json::<Login>()
-            .map(|login| login.token == state.token)
+            .map(|login| secret_eq(login.token.as_bytes(), state.token.as_bytes()))
             .unwrap_or(false);
         return respond_json(&mut stream, "200 OK", &json!({"ok": ok})).await;
     }
@@ -463,8 +373,20 @@ fn authorized(request: &Request, token: &str) -> bool {
     request
         .header("authorization")
         .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|value| value == token)
+        .map(|value| secret_eq(value.as_bytes(), token.as_bytes()))
         .unwrap_or(false)
+}
+
+/// Compares two secrets without returning early on the first differing byte. Length is not
+/// treated as secret: it is fixed by the token file.
+fn secret_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
 }
 
 async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
@@ -506,8 +428,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let config: ClientConfig =
                 serde_json::from_value(value).context("invalid config document")?;
             config.validate()?;
-            let previous = ClientConfig::load(&state.config_path)?;
-            let restart_required = restart_required(&previous, &config);
+            let restart_required = restart_required(&state.boot_config, &config);
             state.apply_config(&config).await?;
             store::save(&state.config_path, &config)?;
             Ok(json!({
@@ -608,9 +529,22 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 .await;
             Ok(json!({"ok": report.upgraded, "report": report}))
         }
-        _ => anyhow::bail!("not found"),
+        _ => Err(NotFound.into()),
     }
 }
+
+/// A path or method this router does not serve. Reported as 404 so a caller can tell an
+/// unsupported surface from a rejected document.
+#[derive(Debug)]
+struct NotFound;
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("not found")
+    }
+}
+
+impl std::error::Error for NotFound {}
 
 /// Swaps the endpoint set and persists it only after the core accepted it.
 async fn apply_endpoints(
@@ -628,6 +562,9 @@ async fn apply_endpoints(
     {
         config.selected = config.endpoints[0].id.clone();
     }
+    config.endpoints = endpoints;
+    // Nothing reaches disk unless the core could start with it.
+    config.validate()?;
     state.apply_config(config).await?;
     store::save(&state.config_path, config)?;
     Ok(skipped)
@@ -650,6 +587,10 @@ fn usable_endpoints(
                 "{}: hysteria2 needs wan_iface cleared",
                 endpoint.name
             ));
+        } else if let Err(error) = validate_server(&endpoint.name, &endpoint.server, bound) {
+            // An entry the core would refuse must not be persisted: the next start would fail
+            // its whole document and leave the device without a tunnel or an API.
+            skipped.push(format!("{}: {error:#}", endpoint.name));
         } else {
             kept.push(endpoint);
         }
@@ -836,7 +777,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
                     .flatten()
             })
             .unwrap_or(0);
-        anyhow::ensure!(content_length <= MAX_BODY, "body too large");
+        anyhow::ensure!(head_end + 4 + content_length <= MAX_BODY, "body too large");
         let total = head_end + 4 + content_length;
         while buffer.len() < total {
             let n = stream.read(&mut chunk).await?;
@@ -844,6 +785,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
                 break;
             }
             buffer.extend_from_slice(&chunk[..n]);
+            anyhow::ensure!(buffer.len() <= MAX_BODY, "body too large");
         }
         let mut lines = head.lines();
         let request_line = lines.next().unwrap_or_default();

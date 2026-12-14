@@ -178,7 +178,26 @@
 </main>
 <script nonce="__CSP_NONCE__">
 const $ = (id) => document.getElementById(id);
-let token = localStorage.getItem("xp-client-token") || "";
+// Storage can be unavailable (a private window, an operator-disabled store): the token then
+// lives in memory for this page instead of failing the script on load.
+function readToken() {
+  try {
+    return localStorage.getItem("xp-client-token") || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeToken(value) {
+  try {
+    if (value) localStorage.setItem("xp-client-token", value);
+    else localStorage.removeItem("xp-client-token");
+  } catch {
+    // Memory-only session; the page still works until it is reloaded.
+  }
+}
+
+let token = readToken();
 let polling = 0;
 let subUrlDirty = false;
 
@@ -217,8 +236,12 @@ async function api(path, options = {}) {
 }
 
 function logout() {
-  localStorage.removeItem("xp-client-token");
+  writeToken("");
   token = "";
+  if (polling) {
+    clearInterval(polling);
+    polling = 0;
+  }
   $("app").hidden = true;
   $("login").hidden = false;
 }
@@ -317,7 +340,7 @@ async function login() {
     const body = await response.json();
     if (!body.ok) throw new Error("令牌不正确");
     token = candidate;
-    localStorage.setItem("xp-client-token", token);
+    writeToken(token);
     $("login").hidden = true;
     $("app").hidden = false;
     await refresh();
@@ -359,7 +382,9 @@ $("importBtn").onclick = async () => {
   }
 };
 
-$("subBtn").onclick = async () => {
+$("#subBtn").onclick = async () => {
+  // Like a manual import, a refresh replaces the whole endpoint set with no backup.
+  if (!window.confirm("刷新订阅会用新端点替换现有全部端点，且无法撤销。继续？")) return;
   $("subResult").textContent = "拉取中…";
   try {
     const body = await api("/api/subscription", {
@@ -376,7 +401,9 @@ $("subBtn").onclick = async () => {
   }
 };
 
-$("upBtn").onclick = async () => {
+$("#upBtn").onclick = async () => {
+  if ($("upBtn").disabled) return;
+  $("upBtn").disabled = true;
   $("upResult").textContent = "校验并升级中…";
   try {
     const body = await api("/api/upgrade", {
@@ -387,12 +414,21 @@ $("upBtn").onclick = async () => {
       }),
     });
     const report = body.report;
-    $("upResult").textContent = report.upgraded
-      ? `升级完成，核心版本 ${report.version}`
-      : `升级失败：${report.error || "unknown"}`;
+    if (report.upgraded) {
+      $("upResult").textContent = `升级完成，核心版本 ${report.version}`;
+    } else {
+      // A failed rollback leaves the core stopped, so the two outcomes must not read alike.
+      const rollback = report.rolled_back
+        ? `已回滚到 ${report.version}`
+        : "未回滚，核心可能已停止";
+      $("upResult").textContent =
+        `升级失败：${report.error || "unknown"}；${rollback}`;
+    }
     await refresh();
   } catch (error) {
     $("upResult").textContent = `失败：${error.message}`;
+  } finally {
+    $("upBtn").disabled = false;
   }
 };
 

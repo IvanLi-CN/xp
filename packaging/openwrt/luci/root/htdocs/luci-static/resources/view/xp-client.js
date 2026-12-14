@@ -11,10 +11,13 @@ return view.extend({
 				' ',
 				E('a', { href: url, target: '_blank', rel: 'noopener' }, url)
 			]),
-			E('iframe', {
-				src: url,
-				style: 'width:100%;height:80vh;border:1px solid #ddd;border-radius:6px'
-			})
+			E('p', { class: 'cbi-section-descr' }, [
+				_('Open the link in a new tab: the page is served on its own port and sends'),
+				' ',
+				_('frame-ancestors none, so it cannot be embedded here. If the address is'),
+				' ',
+				_('wrong, edit the listen option in /etc/config/xp-client.')
+			])
 		]);
 	},
 	handleSaveApply: null,

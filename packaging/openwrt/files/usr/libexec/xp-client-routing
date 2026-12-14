@@ -178,6 +178,14 @@ apply() {
 	if ! uci -q get firewall.xp_client >/dev/null 2>&1 && \
 		! uci show firewall | grep -q "\.name='xp'"; then
 		log 'firewall zone xp missing; forwarded traffic stays rejected until the firewall defaults run'
+	elif [ -n "$(uci -q get firewall.xp_client.device)" ] && \
+		[ "$(uci -q get firewall.xp_client.device)" != "$TUN" ]; then
+		# The zone is created once with the TUN name of that moment. A renamed TUN leaves
+		# the zone pointing at a device nothing uses, so it follows the configured name.
+		uci set firewall.xp_client.device="$TUN"
+		uci commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		log "firewall zone xp moved to $TUN"
 	fi
 
 	log "steering forwarded traffic from $dev into $TUN (table $TABLE, pref $PREF)"

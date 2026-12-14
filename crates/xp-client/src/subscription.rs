@@ -10,6 +10,10 @@ use serde_yaml_ng::Value;
 use std::fmt::Write as _;
 use url::Url;
 
+/// The only SS2022 method the native data plane serves; every other one would import a
+/// key the transport cannot derive a session from.
+const SS2022_METHOD: &str = "2022-blake3-aes-128-gcm";
+
 /// One import run.
 pub struct ImportReport {
     pub endpoints: Vec<Endpoint>,
@@ -87,7 +91,7 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
         .and_then(Value::as_u64)
         .ok_or("missing port")?;
     let port = u16::try_from(port).map_err(|_| "port out of range")?;
-    let address = format!("{host}:{port}");
+    let address = host_port(host, port);
     let transport = match kind {
         "vless" => vless_transport(proxy, client_key)?,
         "ss" => ss_transport(proxy)?,
@@ -162,8 +166,10 @@ fn ss_transport(proxy: &Value) -> Result<TransportConfig, String> {
         .get("cipher")
         .and_then(Value::as_str)
         .ok_or("missing cipher")?;
-    if !method.starts_with("2022-") {
-        return Err(format!("cipher {method} is not supported"));
+    if method != SS2022_METHOD {
+        return Err(format!(
+            "cipher {method} is not supported; {SS2022_METHOD} is the only one served"
+        ));
     }
     let password = proxy
         .get("password")
@@ -225,7 +231,7 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
         .map(percent_decode)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| host.clone());
-    let address = format!("{host}:{port}");
+    let address = host_port(&host, port);
     let query: std::collections::HashMap<String, String> = url
         .query_pairs()
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
@@ -262,8 +268,8 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
                 .split_once(':')
                 .ok_or_else(|| anyhow::anyhow!("ss uri has no method:password"))?;
             anyhow::ensure!(
-                method.starts_with("2022-"),
-                "ss cipher {method} is not supported"
+                method == SS2022_METHOD,
+                "ss cipher {method} is not supported; {SS2022_METHOD} is the only one served"
             );
             let (server_psk, user_psk) = password
                 .split_once(':')
@@ -300,6 +306,15 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
         name,
         server: ServerConfig { address, transport },
     })
+}
+
+/// Joins a host and port. A profile spells IPv6 bare, so the port would otherwise attach to
+/// the last hextet; share links already carry the brackets and pass through unchanged.
+fn host_port(host: &str, port: u16) -> String {
+    match host.parse::<std::net::Ipv6Addr>() {
+        Ok(_) => format!("[{host}]:{port}"),
+        Err(_) => format!("{host}:{port}"),
+    }
 }
 
 fn decode_userinfo(username: &str, password: Option<&str>) -> Result<String> {

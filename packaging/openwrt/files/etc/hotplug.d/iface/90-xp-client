@@ -1,6 +1,15 @@
 #!/bin/sh
 # Re-apply steering when the LAN device comes up or its prefix changes.
 
-[ "$ACTION" = ifup ] || exit 0
-[ "$INTERFACE" = lan ] || exit 0
+# ifupdate follows a renumbered prefix, which invalidates the throw routes the apply owns.
+case "$ACTION" in
+ifup | ifupdate) ;;
+*) exit 0 ;;
+esac
+
+lan_dev=$(uci -q get xp-client.main.lan_device)
+if [ "$INTERFACE" != lan ] && [ -z "$lan_dev" -o "$INTERFACE" != "$lan_dev" ]; then
+	exit 0
+fi
+
 exec /usr/libexec/xp-client-routing apply

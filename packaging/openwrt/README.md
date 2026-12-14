@@ -26,10 +26,20 @@ The init script runs `xp-client --role daemon`; the daemon spawns and supervises
 `control_socket` and the steering policy; every endpoint and transport setting
 lives in `/etc/xp-client/config.json`.
 
+`/etc/xp-client` ships as `0700` and `config.json` as `0600`: the document holds
+the endpoint credentials. `/etc/uci-defaults/90-xp-client-firewall` enables the
+procd service on first boot unless `xp-client.main.enabled` is `0`; because
+uci-defaults run once, a later change to that option needs an explicit
+`/etc/init.d/xp-client enable|disable`.
+
 The admin API binds `127.0.0.1:6170` by default. It carries the token login and
 `/api/upgrade`, so exposing it on the LAN with `option listen '0.0.0.0:6170'`
 is a deliberate operator choice; the LuCI view needs that when it is opened
 from another host.
+
+The LuCI view is a link, not an embed: the page is served on its own port with
+`frame-ancestors 'none'`, so an iframe would stay blank. Opening the link in a
+new tab keeps the page and LuCI under separate origins.
 
 ## Product limits
 
@@ -71,7 +81,8 @@ file carrying that marker.
 
 The firewall zone `xp` on device `<tun>` with `lan <-> xp` forwardings is created
 by `/etc/uci-defaults/90-xp-client-firewall`; an existing zone named `xp` is
-reused instead of doubled. `masq` stays off: the core re-originates every flow.
+reused instead of doubled, and `apply` moves the zone to the configured TUN name
+when `tun.name` changes. `masq` stays off: the core re-originates every flow.
 
 Build the tree with:
 
@@ -80,4 +91,6 @@ scripts/build-openwrt-package.sh <path-to-musl-xp-client>
 ```
 
 The script checks every shell asset with `sh -n` and, when `luac` is installed,
-syntax-checks the LuCI controller.
+syntax-checks the LuCI controller. `luac` and `python3` are required: the
+controller is always syntax-checked, and the packaged JSON assets (menu entry,
+ACL, `config.json`) are parsed instead of shipped on trust.

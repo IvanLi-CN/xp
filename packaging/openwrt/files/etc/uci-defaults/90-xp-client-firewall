@@ -58,4 +58,11 @@ if [ "$changed" = 1 ]; then
 	logger -t xp-client-firewall -- "created zone xp on $tun with lan forwarding"
 fi
 
+# The package ships the procd unit but procd only starts an enabled one. Enabling here is
+# what makes a fresh install actually run; a later change to xp-client.main.enabled needs a
+# manual /etc/init.d/xp-client enable|disable, because this script runs once.
+if [ "$(uci -q get xp-client.main.enabled)" != "0" ]; then
+	/etc/init.d/xp-client enable >/dev/null 2>&1 || true
+fi
+
 exit 0

@@ -1,10 +1,11 @@
 //! Bounded subscription fetch (REQ-SUBSCRIPTION).
 //!
-//! Only http/https, at most four redirects, a hard byte cap, and a whole-request
-//! timeout: a feed that lies about its length still cannot grow the daemon's
-//! memory without bound.
+//! Only http/https, at most four redirects that never drop TLS or aim at a literal
+//! internal address, a hard byte cap, and a whole-request timeout: a feed that lies
+//! about its length still cannot grow the daemon's memory without bound.
 
 use anyhow::{Context, Result, bail};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 /// Hard cap on a subscription body. A larger feed is rejected, not truncated.
@@ -20,7 +21,7 @@ pub async fn fetch_text(url: &str) -> Result<String> {
     }
     let client = reqwest::Client::builder()
         .timeout(FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .redirect(reqwest::redirect::Policy::custom(redirect_policy))
         .build()
         .context("build subscription client")?;
     let mut response = client
@@ -45,6 +46,61 @@ pub async fn fetch_text(url: &str) -> Result<String> {
         body.extend_from_slice(&chunk);
     }
     String::from_utf8(body).context("subscription is not utf-8")
+}
+
+/// Per-hop redirect policy. The initial URL is the operator's choice, but every hop a
+/// feed chooses must stay on http/https, must not drop TLS, and must not aim at a
+/// literal internal address: the daemon runs as root, so a feed cannot be allowed to
+/// steer it into the router's own services. Hostnames are not resolved here, so a
+/// redirect to a name that resolves to an internal address is not caught by this check.
+fn redirect_policy(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    if attempt.previous().len() >= MAX_REDIRECTS {
+        return attempt.error("subscription has too many redirects");
+    }
+    let url = attempt.url();
+    if !matches!(url.scheme(), "http" | "https") {
+        return attempt.error("subscription redirect must stay on http or https");
+    }
+    let dropped_tls = url.scheme() == "http"
+        && attempt
+            .previous()
+            .last()
+            .is_some_and(|previous| previous.scheme() == "https");
+    if dropped_tls {
+        return attempt.error("subscription redirect must not drop TLS");
+    }
+    let internal = match url.host() {
+        Some(url::Host::Ipv4(address)) => is_internal_v4(address),
+        Some(url::Host::Ipv6(address)) => is_internal_v6(address),
+        _ => false,
+    };
+    if internal {
+        return attempt.error("subscription redirect must not target an internal address");
+    }
+    attempt.follow()
+}
+
+fn is_internal_v4(address: Ipv4Addr) -> bool {
+    let octets = address.octets();
+    address.is_loopback()
+        || address.is_private()
+        || address.is_link_local()
+        || address.is_broadcast()
+        || address.is_multicast()
+        || address.is_unspecified()
+        || octets[0] == 0
+        // 100.64.0.0/10 carrier-grade NAT is never a public subscription origin.
+        || (octets[0] == 100 && (64..128).contains(&octets[1]))
+}
+
+fn is_internal_v6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    address.is_loopback()
+        || address.is_unspecified()
+        || address.is_multicast()
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] & 0xfe00) == 0xfc00
+        || address.to_ipv4_mapped().is_some_and(is_internal_v4)
 }
 
 #[cfg(test)]
@@ -114,5 +170,20 @@ mod tests {
             .block_on(fetch_text("file:///etc/shadow"))
             .expect_err("must reject");
         assert!(error.to_string().contains("http or https"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_redirect_to_an_internal_address() {
+        let redirect = concat!(
+            "HTTP/1.1 302 Found\r\n",
+            "Location: http://127.0.0.1:9/feed.yaml\r\n",
+            "Content-Length: 0\r\n\r\n"
+        );
+        let url = serve(redirect.as_bytes().to_vec()).await;
+        let error = fetch_text(&url).await.expect_err("must reject");
+        // The policy message is the redirect's cause, not the outer context, so the whole
+        // chain has to be inspected.
+        let chain = format!("{error:#}");
+        assert!(chain.contains("internal address"), "{chain}");
     }
 }

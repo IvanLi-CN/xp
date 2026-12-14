@@ -28,6 +28,31 @@ gate_ge() {
   python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)' "$1" "$2"
 }
 
+# Readiness polls instead of fixed sleeps: on a loaded build host a sleep that is too
+# short turns a timing difference into a gate failure that says nothing about the code.
+wait_for_tcp() {
+  for _ in $(seq 1 100); do
+    # stderr is dropped: a refused attempt is expected until the peer is up, and a
+    # hundred tracebacks would bury the gate's own output.
+    python3 - "$1" "$2" 2>/dev/null <<'PY' && return 0
+import socket, sys
+sock = socket.socket()
+sock.settimeout(0.5)
+sock.connect((sys.argv[1], int(sys.argv[2])))
+PY
+
+  done
+  return 1
+}
+
+wait_for_tun() {
+  for _ in $(seq 1 100); do
+    [ -d "/sys/class/net/$1" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 openssl genpkey -algorithm X25519 -out server.pem 2>/dev/null
 openssl genpkey -algorithm X25519 -out client.pem 2>/dev/null
 server_priv=$(openssl pkey -in server.pem -text -noout | sed -n '/^priv:/,/^pub:/p' | grep -v '^priv:\|^pub:' | tr -d ' :\n')
@@ -101,10 +126,10 @@ HTTP=$!
 ip netns exec xp-s1 "$BIN/xp-proxy" --snapshot "$WORK/snapshot.json" \
     --control-socket "$WORK/px.sock" > px.log 2>&1 &
 PX=$!
-sleep 1
+wait_for_tcp 10.99.1.2 24443 || { echo "xp-proxy did not start listening" >&2; cat px.log >&2; exit 3; }
 "$BIN/xp-client" --role core --config client.json --control-socket "$WORK/client.sock" > client.log 2>&1 &
 CL=$!
-sleep 2
+wait_for_tun xp0 || { echo "xp0 did not appear" >&2; tail -20 client.log >&2; exit 3; }
 ip route add 10.99.0.1/32 dev xp0 2>/dev/null || true
 sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.xp0.rp_filter=0 2>/dev/null || true
 ip route get 10.99.0.1 | grep -q 'dev xp0' || { echo "route does not use xp0" >&2; exit 3; }
@@ -201,9 +226,15 @@ sock.connect(sys.argv[1])
 body = json.dumps({"protocol_version": 1, "request_id": 1,
                    "operation": {"kind": "status"}}).encode()
 sock.sendall(struct.pack(">I", len(body)) + body)
-size = struct.unpack(">I", sock.recv(4))[0]
-data = b""
-while len(data) < size:
-    data += sock.recv(size - len(data))
+def read_exact(count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise AssertionError("control socket closed")
+        data += chunk
+    return data
+size = struct.unpack(">I", read_exact(4))[0]
+data = read_exact(size)
 print("status=" + data.decode())
 PY

@@ -52,7 +52,9 @@ impl IfReq {
         self.data[..4].copy_from_slice(&value.to_ne_bytes());
     }
 }
-fn ioctl_ifreq(fd: RawFd, request: libc::c_ulong, req: &mut IfReq) -> io::Result<()> {
+// `libc::Ioctl` is `c_ulong` on glibc and `c_int` on musl, so the request type has to
+// follow the target libc instead of being spelled here.
+fn ioctl_ifreq(fd: RawFd, request: libc::Ioctl, req: &mut IfReq) -> io::Result<()> {
     // SAFETY: `req` is a valid, writable `ifreq` for the duration of the call.
     let rc = unsafe { libc::ioctl(fd, request, req as *mut IfReq) };
     if rc < 0 {
@@ -64,7 +66,7 @@ fn ioctl_ifreq(fd: RawFd, request: libc::c_ulong, req: &mut IfReq) -> io::Result
 fn attach(fd: RawFd, name: &str) -> io::Result<()> {
     let mut req = IfReq::new(name)?;
     req.set_short(IFF_TUN | IFF_NO_PI);
-    ioctl_ifreq(fd, libc::TUNSETIFF, &mut req)
+    ioctl_ifreq(fd, libc::TUNSETIFF as libc::Ioctl, &mut req)
 }
 
 /// Runs `request` against a throwaway datagram socket, as `SIOC*` ioctls require.
@@ -84,15 +86,15 @@ fn set_mtu(name: &str, mtu: usize) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mtu out of range"))?;
     let mut req = IfReq::new(name)?;
     req.set_int(mtu);
-    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFMTU, &mut req))
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFMTU as libc::Ioctl, &mut req))
 }
 
 fn bring_up(name: &str) -> io::Result<()> {
     let mut req = IfReq::new(name)?;
-    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCGIFFLAGS, &mut req))?;
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCGIFFLAGS as libc::Ioctl, &mut req))?;
     let flags = req.short() | IFF_UP;
     req.set_short(flags);
-    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFFLAGS, &mut req))
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFFLAGS as libc::Ioctl, &mut req))
 }
 
 /// A TUN device carrying bare IP datagrams.

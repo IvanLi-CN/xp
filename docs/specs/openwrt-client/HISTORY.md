@@ -1,5 +1,17 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：第二轮评审整改
+
+- 控制面激活不再消费更新的快照，`rollback` 不再写 generation；请求与回复各有 1 MiB / 10 秒上限，
+  端点只收窄自己创建的目录。
+- DNS 的 inflight 条目由 guard 退休，leader 被取消或 panic 也会唤醒等待者；等待者持锁核对
+  notifier 身份，UDP 上限改为按回复传输传入，TCP 路径不再受 1232 字节约束。
+- netstack 先服务 flow 再 `poll`，`Closed` 立即回收；hysteria2 流持有共享 client 的 `Arc`，
+  `TcpRejected` 只算目标失败；ss2022 校验 16 字节 PSK 并加拨号超时。
+- 打包的 LuCI 页面改为链接，uci-defaults 启用服务，`apply` 纠正防火墙 zone 设备名，目录权限收敛到
+  0700；构建脚本强制 `luac` 与 `python3` 并解析 JSON 资产。
+- 门禁用就绪轮询替代固定 `sleep`，daemon 脚本只清理自己的进程并断言 `selected` 切换。
+
 ## 2026-12-14：控制面、持久化与升级事务整改
 
 - 控制面 `prepare` 返回单调 generation，`activate` 必须精确匹配；后到的 `prepare` 让旧值失效，避免把调用方未确认的快照激活到错误代际。

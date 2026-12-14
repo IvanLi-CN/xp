@@ -14,7 +14,8 @@ start_service() {
 	config_get config main config '/etc/xp-client/config.json'
 	config_get control_socket main control_socket '/run/xp-client/core.sock'
 
-	mkdir -p /run/xp-client
+	# The control socket lives here and carries root-only authority.
+	mkdir -p -m 0700 /run/xp-client
 
 	procd_open_instance
 	procd_set_param command /usr/bin/xp-client \

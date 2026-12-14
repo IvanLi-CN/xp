@@ -17,3 +17,4 @@ pub mod netstack;
 pub mod packet_io;
 pub mod store;
 pub mod subscription;
+pub mod upgrade;

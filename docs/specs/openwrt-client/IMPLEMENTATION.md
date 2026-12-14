@@ -26,6 +26,28 @@ README 均已明示。
 - 门禁：bench 对吞吐、RSS 与丢包阈值做断言并以非零退出；daemon 脚本断言热切换、升级与回滚结果。
 - CI：Rust 测试与 `xp-proxy` job 显式加入 `xp-client`、`xp-transport`，否则非默认成员不会被编译或运行。
 
+## 第二轮评审整改
+
+- 控制面：`activate` 拒绝过期 generation 时不消费更新的快照；`rollback` 不再写 generation，
+  避免报告一次不存在的配置回滚；请求帧与回复各有上限（1 MiB / 10 秒）。
+- 控制面：只收窄端点自己创建的目录；`/tmp` 这类外部父目录保持原权限。
+- DNS：leader 用 guard 退休自己的 inflight 条目，取消或 panic 也会唤醒等待者；等待者在持锁
+  武装后核对 notifier 身份，避免丢掉唤醒；UDP 上限作为参数传入，TCP 路径不再受 1232 字节约束。
+- netstack：先服务 flow 再 `poll`，回复不必等下一 tick；`Closed` 立即回收，`TimeWait` 仍需排空。
+- 传输：hysteria2 流持有共享 client 的 `Arc`，池换代不再重置在途流；`TcpRejected` 只算目标失败，
+  不丢弃共享连接；ss2022 校验 16 字节 PSK，并为拨号与握手各加 10 秒上限；IPv6 字面量在 SOCKS5
+  authority 与 SS2022 头里去括号。
+- 打包：LuCI 页面改为链接（页面发送 `frame-ancestors 'none'`，iframe 必然空白）；
+  uci-defaults 启用服务；`apply` 纠正防火墙 zone 的设备名；`/run/xp-client` 与 `/etc/xp-client`
+  均为 0700；hotplug 响应 `ifupdate` 与自定义 `lan_device`。
+- 构建：`luac` 与 `python3` 为硬要求，JSON 资产在交付前解析，`/etc/xp-client` 单独设为 0700。
+- 门禁：bench 与 lan-e2e 用就绪轮询替代固定 `sleep`；bench 控制台读取补全短读；daemon 脚本只按
+  自身 socket 清理进程，并断言 `selected` 真的切换。
+- 升级输入：只接受常规文件且不超过 64 MiB，逐块读取期间持续检查上限；未命中路由返回 404，
+  与参数错误 400 区分；令牌比较改为长度无关的常量时间实现。
+- 结构：升级事务移到 `upgrade.rs`，`xp-transport` 的单元测试移到 `outbound_tests.rs`，
+  两个文件都回到 `source_lines<=1000` 的预算内。
+
 ## 代码落点
 
 - 复用面：`crates/xp-proxy-core` 的 `reality.rs`、`vless.rs`、`ss2022/tcp.rs`、

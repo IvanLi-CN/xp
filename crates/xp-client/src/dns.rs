@@ -22,7 +22,8 @@ const MAX_TTL: u32 = 3600;
 const MAX_NAME_STEPS: usize = 128;
 /// Largest UDP answer this responder sends; a bigger one is truncated with TC set so the
 /// client retries over TCP instead of waiting for a datagram the stack cannot carry.
-const UDP_LIMIT: usize = 1232;
+pub(crate) const UDP_LIMIT: usize = 1232;
+
 const CLASS_IN: u16 = 1;
 
 /// Answer cache and upstream client.
@@ -36,6 +37,21 @@ pub struct Resolver {
 struct CacheEntry {
     addresses: Vec<IpAddr>,
     expires: Instant,
+}
+
+/// Retires one in-flight group on drop, so a cancelled or panicking leader cannot leave its
+/// key wedged: every later query for that name would wait on a notifier nobody owns.
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<(String, u16), Arc<Notify>>>,
+    key: &'a (String, u16),
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(notify) = self.inflight.lock().expect("inflight").remove(self.key) {
+            notify.notify_waiters();
+        }
+    }
 }
 
 /// One parsed question, plus the offsets needed to echo it.
@@ -65,7 +81,12 @@ impl Resolver {
     }
 
     /// Answers one datagram. Returns `None` only for messages that are not standard queries.
-    pub async fn answer(&self, query: &[u8], dispatcher: &Dispatcher) -> Option<Vec<u8>> {
+    pub async fn answer(
+        &self,
+        query: &[u8],
+        dispatcher: &Dispatcher,
+        limit: usize,
+    ) -> Option<Vec<u8>> {
         let parsed = parse_query(query)?;
         if parsed.qclass != CLASS_IN {
             // Answering a non-IN class from the IN cache would hand back a record the
@@ -73,14 +94,14 @@ impl Resolver {
             return Some(build_error(query, &parsed, 4));
         }
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
-            return Some(self.forward(query, &parsed, dispatcher).await);
+            return Some(self.forward(query, &parsed, dispatcher, limit).await);
         }
         let key = (parsed.name.clone(), parsed.qtype);
         // Every round either answers from the cache, becomes the leader, or waits for a
         // leader that always wakes its waiters — so this loop terminates.
         loop {
             if let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype) {
-                return Some(build_response(query, &parsed, &addresses, ttl));
+                return Some(build_response(query, &parsed, &addresses, ttl, limit));
             }
             let leader = {
                 let mut inflight = self.inflight.lock().expect("inflight");
@@ -93,21 +114,33 @@ impl Resolver {
                 }
             };
             let Some(notify) = leader else {
-                let response = self.fetch(query, &parsed, dispatcher).await;
-                // Only the leader removes the entry: a waiter that fell through must not
-                // delete a newer group's notifier.
-                if let Some(notify) = self.inflight.lock().expect("inflight").remove(&key) {
-                    notify.notify_waiters();
-                }
+                // A leader whose future is dropped (the TCP path has an outer deadline) or
+                // that panics still retires its entry and wakes its waiters; otherwise the
+                // key stays wedged for the process lifetime.
+                let _leader = InflightGuard {
+                    inflight: &self.inflight,
+                    key: &key,
+                };
+                let response = self.fetch(query, &parsed, dispatcher, limit).await;
                 return Some(response);
             };
-            // Arm before re-checking the cache: `notify_waiters` keeps no permit, so a
-            // leader finishing in that gap would otherwise leave this task asleep.
+            // Register while the map is locked: the leader retires its entry under the same
+            // lock, so either this task is armed before `notify_waiters`, or the entry is
+            // already gone and it re-elects instead of sleeping on a notifier nobody owns.
             let notified = notify.notified();
             tokio::pin!(notified);
-            notified.as_mut().enable();
+            let still_pending = {
+                let inflight = self.inflight.lock().expect("inflight");
+                notified.as_mut().enable();
+                inflight
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &notify))
+            };
+            if !still_pending {
+                continue;
+            }
             if let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype) {
-                return Some(build_response(query, &parsed, &addresses, ttl));
+                return Some(build_response(query, &parsed, &addresses, ttl, limit));
             }
             notified.await;
         }
@@ -153,7 +186,13 @@ impl Resolver {
         );
     }
 
-    async fn fetch(&self, query: &[u8], parsed: &Query, dispatcher: &Dispatcher) -> Vec<u8> {
+    async fn fetch(
+        &self,
+        query: &[u8],
+        parsed: &Query,
+        dispatcher: &Dispatcher,
+        limit: usize,
+    ) -> Vec<u8> {
         let upstream = tokio::time::timeout(UPSTREAM_TIMEOUT, self.upstream(query, dispatcher))
             .await
             .ok()
@@ -167,10 +206,24 @@ impl Resolver {
         if let Some((addresses, ttl)) = parse_answers(&response, parsed.qtype) {
             self.store(&parsed.name, parsed.qtype, addresses, ttl);
         }
+        if response.len() > limit {
+            // Over the reply transport's ceiling the fresh answer is rebuilt from the record
+            // just cached, so TC is set instead of sending a datagram the client discards.
+            return match self.lookup(&parsed.name, parsed.qtype) {
+                Some((addresses, ttl)) => build_response(query, parsed, &addresses, ttl, limit),
+                None => build_truncated(query, parsed),
+            };
+        }
         response
     }
 
-    async fn forward(&self, query: &[u8], parsed: &Query, dispatcher: &Dispatcher) -> Vec<u8> {
+    async fn forward(
+        &self,
+        query: &[u8],
+        parsed: &Query,
+        dispatcher: &Dispatcher,
+        limit: usize,
+    ) -> Vec<u8> {
         let upstream = tokio::time::timeout(UPSTREAM_TIMEOUT, self.upstream(query, dispatcher))
             .await
             .ok()
@@ -178,7 +231,7 @@ impl Resolver {
         match upstream {
             // A relayed answer that does not fit one datagram is truncated, not dropped.
             Some(response) if answers_the_question(query, &response) => {
-                if response.len() <= UDP_LIMIT {
+                if response.len() <= limit {
                     response
                 } else {
                     build_truncated(query, parsed)
@@ -418,7 +471,13 @@ fn answers_the_question(query: &[u8], response: &[u8]) -> bool {
     response.len() >= 12 && response[2] & 0x80 != 0 && response[..2] == query[..2]
 }
 
-fn build_response(query: &[u8], parsed: &Query, addresses: &[IpAddr], ttl: u32) -> Vec<u8> {
+fn build_response(
+    query: &[u8],
+    parsed: &Query,
+    addresses: &[IpAddr],
+    ttl: u32,
+    limit: usize,
+) -> Vec<u8> {
     // A UDP answer has to fit one datagram. Records that do not fit are dropped and TC is
     // set, so the client retries over TCP instead of waiting for a reply that never lands.
     let mut used = parsed.question_end;
@@ -428,7 +487,7 @@ fn build_response(query: &[u8], parsed: &Query, addresses: &[IpAddr], ttl: u32) 
             IpAddr::V4(_) => 16,
             IpAddr::V6(_) => 28,
         };
-        if used + record > UDP_LIMIT {
+        if used + record > limit {
             break;
         }
         used += record;
@@ -595,7 +654,7 @@ mod tests {
         let many: Vec<IpAddr> = (0..200)
             .map(|index| IpAddr::V4(Ipv4Addr::new(10, 0, index, 1)))
             .collect();
-        let response = build_response(&message, &parsed, &many, 60);
+        let response = build_response(&message, &parsed, &many, 60, UDP_LIMIT);
         assert!(response.len() <= UDP_LIMIT, "{}", response.len());
         assert_eq!(
             u16::from_be_bytes([response[2], response[3]]) & 0x0200,
@@ -633,6 +692,7 @@ mod tests {
             &parsed,
             &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
             120,
+            UDP_LIMIT,
         );
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
         let (addresses, ttl) = parse_answers(&response, TYPE_A).expect("answers");

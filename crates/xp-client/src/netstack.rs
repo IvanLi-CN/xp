@@ -245,13 +245,15 @@ impl Netstack {
             let now = StackInstant::from_millis(
                 i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX),
             );
+            // Bytes the flow tasks pushed move into their sockets before the stack runs,
+            // so a reply leaves on this poll instead of waiting for the next tick.
+            self.accept(&dispatcher, &resolver);
+            self.service_conns();
             self.iface.poll(now, &mut self.device, &mut self.sockets);
             while let Some(out) = self.device.tx.pop_front() {
                 self.metrics.packets_to_lan.fetch_add(1, Ordering::Relaxed);
                 io.write_packet(&out).await?;
             }
-            self.accept(&dispatcher, &resolver);
-            self.service_conns();
             self.service_dns(&mut datagram, &dispatcher, &resolver);
         }
     }
@@ -446,17 +448,19 @@ impl Netstack {
                 conn.close_sent = true;
             }
             let state = socket.state();
-            if matches!(state, tcp::State::Closed) {
-                conn.shared.close();
-            }
-            let drained =
-                conn.shared.to_tunnel.lock().expect("ring").is_empty() && from_tunnel_empty;
             let idle = conn.last_seen.elapsed() > TCP_IDLE_TIMEOUT;
-            if idle {
+            if idle && state != tcp::State::Closed {
                 socket.abort();
-                conn.shared.close();
             }
-            if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) && drained {
+            // `Closed` is terminal in both directions, so waiting for the rings to drain
+            // would keep the socket and its two buffers forever.
+            let reap = state == tcp::State::Closed
+                || idle
+                || (state == tcp::State::TimeWait
+                    && conn.shared.to_tunnel.lock().expect("ring").is_empty()
+                    && from_tunnel_empty);
+            if reap {
+                conn.shared.close();
                 dead.push(index);
             }
         }
@@ -490,7 +494,10 @@ impl Netstack {
             let tx = self.dns_tx.clone();
             let wake = self.wake.clone();
             tokio::spawn(async move {
-                if let Some(response) = resolver.answer(&query, &dispatcher).await {
+                if let Some(response) = resolver
+                    .answer(&query, &dispatcher, crate::dns::UDP_LIMIT)
+                    .await
+                {
                     let _ = tx.send(DnsReply {
                         data: response,
                         meta,
@@ -589,7 +596,7 @@ async fn serve_dns_tcp(
     let mut query = vec![0u8; size];
     read_exact(&stream, &mut query).await?;
     metrics.dns_queries.fetch_add(1, Ordering::Relaxed);
-    let Some(response) = resolver.answer(&query, &dispatcher).await else {
+    let Some(response) = resolver.answer(&query, &dispatcher, usize::MAX).await else {
         stream.shutdown();
         return Ok(());
     };
