@@ -1,5 +1,15 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-14：服务模式真实出网
+
+- 用 daemon 的 `/api/import` 导入 Mihomo profile 端点（`Prepare`/`Activate` 热切换，
+  core pid 不变），`config.json` 落盘；`service xp-client restart` 后新 core 仍能出网。
+- 服务模式实测：DNS VIP 解析 example.com；`https://1.1.1.1/` 301、`https://example.com/`
+  200（TLS 校验通过）；100 MiB 下载 90.3 MB/s（722 Mbps），完整 104857600 字节，core RSS
+  3.8 MiB。
+- 端点是一次性同机 `xp-proxy --snapshot` 测试服务（手工启动），重启即失效；订阅 URL
+  拉取仍未实现。
+
 ## 2026-12-14：真机门禁与截尾缺陷修复
 
 - 在 OpenWrt 25.12.6（x86_64，PVE VM）复跑 S1 门禁：100 MiB 单流在 8 KiB 缓冲下 353 Mbps、

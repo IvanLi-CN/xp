@@ -163,8 +163,24 @@ procd 只停 daemon，core 靠 daemon 的 SIGTERM 路径关闭。`stop_service` 
 `^/usr/bin/xp-client`：未锚定的 `xp-client` 也会命中命令行里提到该字符串的 shell（包含调用者
 自己），`pgrep`/`pkill` 会误杀调用方。
 
-未覆盖：服务模式没有复跑 100 MiB 流量。吞吐门禁用的是同一二进制直接运行 core；procd 只
-改变 cwd 与 `nofile`，托管形态的吞吐留到 S4 打包回归。
+### 服务模式出网（同一台真机）
+
+端点经 daemon 的导入接口写入，而不是手改 `config.json`：`POST /api/import`
+（`kind=mihomo`，Mihomo profile 文本）→ `Prepare`/`Activate` 热切换，core pid 不变；
+导入后 `config.selected` 指向新端点，`generation=2`。
+
+| 检查                  | 结果                                                                  |
+| --------------------- | --------------------------------------------------------------------- |
+| 隧道内 DNS            | `nslookup example.com 10.99.0.9` 返回 A/AAAA                          |
+| 真实 HTTPS（IP 直连） | `https://1.1.1.1/` 301，`ssl_verify_result=0`                         |
+| 真实 HTTPS（域名）    | `https://example.com/` 200，577 字节，`ssl_verify_result=0`           |
+| procd 重启后          | 新 core（generation 1）复跑 DNS 与 200，导入结果落盘并被启动路径读取  |
+| 服务模式 100 MiB      | 90.3 MB/s（722 Mbps），104857600 字节，curl exit 0，core RSS 3.8 MiB  |
+| 指标                  | `bytes_from_flow=104863133`、`connections_total` 增长、`state=active` |
+
+端点是一次性的同机 `xp-proxy --snapshot` 测试服务，手工启动、不归 procd 管理，REALITY
+密钥为本次生成；机器重启后该服务消失，端点要换成真实节点。订阅 URL 拉取仍未实现，本次
+导入的是 profile 文本。
 
 ### 透明代理门禁（独立 LAN 客户端）
 
