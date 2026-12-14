@@ -1,6 +1,6 @@
 //! `--role daemon`: supervises the core and serves the management API.
 
-use crate::config::{ClientConfig, Endpoint, SubscriptionConfig, TransportConfig};
+use crate::config::{ClientConfig, Endpoint, SubscriptionConfig, TransportConfig, validate_server};
 use crate::control::{self, StatusReply};
 use crate::store;
 use crate::subscription;
@@ -200,7 +200,9 @@ impl DaemonState {
 
     pub(crate) async fn stop_core(&self) -> Result<()> {
         self.stopping.store(true, Ordering::SeqCst);
-        let _ = control::stop(&self.control_socket).await;
+        // A core that answers the socket and then wedges must not block shutdown or an upgrade.
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), control::stop(&self.control_socket)).await;
         let mut guard = self.core.lock().await;
         if let Some(child) = guard.as_mut() {
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
@@ -359,12 +361,15 @@ async fn handle(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Resu
     match result {
         Ok(body) => respond_json(&mut stream, "200 OK", &body).await,
         Err(error) => {
-            respond_json(
-                &mut stream,
-                "400 Bad Request",
-                &json!({"ok": false, "error": format!("{error:#}")}),
-            )
-            .await
+            // A path or method this router does not serve is not a malformed request.
+            let (status, body) = match error.downcast_ref::<NotFound>() {
+                Some(_) => ("404 Not Found", json!({"ok": false, "error": "not found"})),
+                None => (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": format!("{error:#}")}),
+                ),
+            };
+            respond_json(&mut stream, status, &body).await
         }
     }
 }
@@ -554,13 +559,36 @@ async fn apply_endpoints(
 ) -> Result<Vec<String>> {
     let (endpoints, skipped) = usable_endpoints(config, endpoints);
     anyhow::ensure!(!endpoints.is_empty(), "no usable endpoints found");
-    config.endpoints = endpoints;
-    if !config
-        .endpoints
+    if config.selected.is_empty() {
+        config.selected = endpoints[0].id.clone();
+    } else if !endpoints
         .iter()
         .any(|endpoint| endpoint.id == config.selected)
     {
-        config.selected = config.endpoints[0].id.clone();
+        // A feed reorder rewrites the ordinal-based ids. The selection follows the server it
+        // named, and a selection whose server is gone is an error rather than a silent switch
+        // to a different exit.
+        let previous = config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == config.selected)
+            .map(|endpoint| (endpoint.name.clone(), endpoint.server.address.clone()));
+        let Some((name, address)) = previous else {
+            anyhow::bail!(
+                "selected endpoint {} is missing from the current set",
+                config.selected
+            );
+        };
+        let followed = endpoints
+            .iter()
+            .find(|endpoint| endpoint.name == name && endpoint.server.address == address)
+            .map(|endpoint| endpoint.id.clone());
+        match followed {
+            Some(id) => config.selected = id,
+            None => {
+                anyhow::bail!("selected endpoint {name} ({address}) is not in the imported set")
+            }
+        }
     }
     config.endpoints = endpoints;
     // Nothing reaches disk unless the core could start with it.

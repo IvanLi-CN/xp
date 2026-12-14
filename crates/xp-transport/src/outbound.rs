@@ -379,7 +379,19 @@ async fn connect_hysteria2(
         let opened =
             tokio::time::timeout(HYSTERIA2_DIAL_TIMEOUT, client.open_tcp(&authority)).await;
         match opened {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                return Ok(Hysteria2Flow {
+                    _client: client,
+                    stream,
+                });
+            }
+            Ok(Err(Hysteria2ClientError::TcpRejected(message))) => {
+                // The peer answered over a healthy connection: the target is what failed, so
+                // the shared client and every other flow riding it stay up.
+                return Err(TransportError::Connect(format!(
+                    "target rejected: {message}"
+                )));
+            }
             Ok(Err(error)) => {
                 peer.lock().await.discard(&client);
                 last = Some(error.to_string());
