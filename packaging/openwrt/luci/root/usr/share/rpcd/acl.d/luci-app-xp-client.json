@@ -1,0 +1,7 @@
+{
+	"luci-app-xp-client": {
+		"description": "Grant access to the XP Client page",
+		"read": {},
+		"write": {}
+	}
+}

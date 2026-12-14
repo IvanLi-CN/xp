@@ -2,18 +2,27 @@
 //!
 //! Real Xray keeps the XHTTP response body empty until the peer has sent something, so the
 //! handshake cannot be resolved inside `connect`: a caller that waits for the response first
-//! deadlocks against it. These tests drive a real h2 connection whose server withholds the
-//! response until it has received the client's first payload.
+//! deadlocks against it. These tests drive `RealityPool::connect` over an in-process h2
+//! connection whose server withholds the response until it has read the client's upload.
 
-use super::{H2Read, H2Write};
+use super::{H2Flow, RealityPool, RealitySpec, Target, Transport};
+use base64::Engine;
 use bytes::Bytes;
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::timeout;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 
-/// Starts one request; the server answers with `parts` as separate DATA frames once it has
-/// read the client's `hello`.
-async fn started(parts: Vec<Vec<u8>>) -> (H2Read, H2Write) {
+/// Builds a pool whose only transport is an in-process h2 connection. The peer answers with
+/// `parts` as separate DATA frames, and only after it has read the client's first upload.
+pub(super) async fn pooling(parts: Vec<Vec<u8>>) -> RealityPool {
     let (client, server) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let mut connection = h2::server::handshake(server)
@@ -27,8 +36,17 @@ async fn started(parts: Vec<Vec<u8>>) -> (H2Read, H2Write) {
         // The driver owns the connection; the streams below only queue frames.
         tokio::spawn(async move { while connection.accept().await.is_some() {} });
         let mut body = request.into_body();
-        let upload = body.data().await.expect("request data").expect("upload");
-        assert_eq!(&upload[..], b"hello", "the client must upload first");
+        let header = body.data().await.expect("request data").expect("upload");
+        xp_proxy_core::vless::decode_request(&header)
+            .expect("connect must upload the VLESS header before the peer answers");
+        // Withhold the response until the caller writes after `connect` returned, so a `connect`
+        // that awaited the response would deadlock instead of returning an idle flow.
+        let hello = body.data().await.expect("request data").expect("upload");
+        assert_eq!(
+            &hello[..],
+            b"hello",
+            "the caller payload must follow the header"
+        );
         let response = http::Response::builder()
             .status(200)
             .body(())
@@ -46,32 +64,49 @@ async fn started(parts: Vec<Vec<u8>>) -> (H2Read, H2Write) {
         .handshake(client)
         .await
         .expect("client handshake");
-    tokio::spawn(async move {
+    let driver = tokio::spawn(async move {
         let _ = connection.await;
     });
-    let request = http::Request::builder()
-        .method("POST")
-        .uri("https://test.local/xp-xhttp")
-        .body(())
-        .expect("request");
-    let (response, send) = sender
-        .ready()
-        .await
-        .expect("ready")
-        .send_request(request, false)
-        .expect("send");
-    let read = H2Read {
-        response: Some(response),
-        body: None,
-        buffered: Bytes::new(),
-        release: 0,
-        header: [0; 2],
-        header_len: 0,
-    };
-    (read, H2Write { send })
+    let pool = RealityPool::new(
+        RealitySpec {
+            remote: "127.0.0.1:1".parse().unwrap(),
+            server_name: "test.local".into(),
+            server_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9; 32]),
+            private_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7; 32]),
+            short_id: "aaaaaaaaaaaaaaaa".into(),
+            path: "/xp-xhttp".into(),
+            uuid: uuid::Uuid::new_v4(),
+            xmux: Default::default(),
+        },
+        None,
+    )
+    .expect("pool");
+    pool.transports.lock().await.push(Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+        created: Instant::now(),
+        dead: Arc::new(AtomicBool::new(false)),
+        driver: driver.abort_handle(),
+    }));
+    pool
 }
 
-async fn read(read: &mut H2Read, size: usize) -> std::io::Result<Vec<u8>> {
+/// Connects through the production entry point. The peer answers only after reading the upload,
+/// so a `connect` that awaited the response would never return.
+async fn started(parts: Vec<Vec<u8>>) -> (RealityPool, H2Flow) {
+    let pool = pooling(parts).await;
+    let flow = timeout(
+        Duration::from_secs(5),
+        pool.connect(&Target::new("example.test", 80)),
+    )
+    .await
+    .expect("connect must not wait for the response")
+    .expect("connect");
+    (pool, flow)
+}
+
+async fn read(read: &mut super::H2Read, size: usize) -> std::io::Result<Vec<u8>> {
     let mut data = vec![0u8; size];
     timeout(Duration::from_secs(5), read.read_exact(&mut data))
         .await
@@ -81,30 +116,30 @@ async fn read(read: &mut H2Read, size: usize) -> std::io::Result<Vec<u8>> {
 
 #[tokio::test]
 async fn uploads_before_the_peer_answers() {
-    let (mut read_half, mut write_half) = started(vec![vec![0, 0, 7, 8, 9]]).await;
-    write_half.write_all(b"hello").await.expect("upload");
-    assert_eq!(read(&mut read_half, 3).await.expect("payload"), [7, 8, 9]);
+    let (_pool, mut flow) = started(vec![vec![0, 0, 7, 8, 9]]).await;
+    flow.write.write_all(b"hello").await.expect("upload");
+    assert_eq!(read(&mut flow.read, 3).await.expect("payload"), [7, 8, 9]);
 }
 
 #[tokio::test]
 async fn reassembles_a_split_response_header() {
-    let (mut read_half, mut write_half) = started(vec![vec![0], vec![0, 4, 2]]).await;
-    write_half.write_all(b"hello").await.expect("upload");
-    assert_eq!(read(&mut read_half, 2).await.expect("payload"), [4, 2]);
+    let (_pool, mut flow) = started(vec![vec![0], vec![0, 4, 2]]).await;
+    flow.write.write_all(b"hello").await.expect("upload");
+    assert_eq!(read(&mut flow.read, 2).await.expect("payload"), [4, 2]);
 }
 
 #[tokio::test]
 async fn rejects_a_truncated_response_header() {
-    let (mut read_half, mut write_half) = started(vec![vec![0]]).await;
-    write_half.write_all(b"hello").await.expect("upload");
-    let error = read(&mut read_half, 2).await.expect_err("truncated header");
+    let (_pool, mut flow) = started(vec![vec![0]]).await;
+    flow.write.write_all(b"hello").await.expect("upload");
+    let error = read(&mut flow.read, 2).await.expect_err("truncated header");
     assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
 #[tokio::test]
 async fn rejects_an_invalid_response_header() {
-    let (mut read_half, mut write_half) = started(vec![vec![1, 0, 4]]).await;
-    write_half.write_all(b"hello").await.expect("upload");
-    let error = read(&mut read_half, 1).await.expect_err("invalid header");
+    let (_pool, mut flow) = started(vec![vec![1, 0, 4]]).await;
+    flow.write.write_all(b"hello").await.expect("upload");
+    let error = read(&mut flow.read, 1).await.expect_err("invalid header");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }

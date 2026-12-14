@@ -33,24 +33,34 @@ xp-client --role daemon    管理面，独占配置、订阅与升级编排
 数据面的热路径完全留在 core 进程内，拆分不引入每包开销。
 
 - core 拥有：TUN 创建与读取、`PacketIo`、netstack、flow 派发、出站传输池。
-- core **不读配置文件**，只接受控制协议下发的快照；配置只有一个所有者。
-- daemon 拥有：回环 HTTP + SSE、配置存储、订阅与 URI 导入、core 生命周期与二进制升级。
+- core 启动时读取一次 `config.json` 建立初始池，此后只经控制协议接收快照；写配置的仍然只有
+  daemon。
+- daemon 拥有：回环 HTTP 与单页管理界面、配置存储、订阅与 URI 导入、core 生命周期与二进制升级。
+- 管理页不使用 SSE：`EventSource` 无法携带 `Authorization` 头，把令牌放进查询串又会漏进日志，
+  所以页面每 2 s 轮询 `/api/status`。HTTP API 默认监听 `127.0.0.1:6170`；暴露到局域网是
+  运维者的显式改动。
 - 控制协议自带版本号，形状照抄 `xp-proxy` 的既有实现，不新造第二套。
+- core 在 Linux 启动时调用 `prctl(PR_SET_PDEATHSIG, SIGTERM)`：daemon 退出，core 随之退出，
+  procd 重建整对进程。TUN 设备只属于一个 fd，第二个 core 无法接管，未受监督的 core 也无法
+  升级或排空。
 
 升级编排（网页触发）固定为：
 
 ```text
-校验和 → 写入临时文件 → --check 自检 → 停止 core → 原子替换（保留 .prev）
-  → 启动 core → 等待 ready → 成功；任一步失败 → 恢复 .prev 并重启
+校验和 → 写成同目录 .new 并设为 0755 → 复制安装路径到 .prev → 停止 core
+  → 一次原子 rename 覆盖安装路径（路径不会缺席）→ 启动 core → 轮询 status
+  → 成功；失败 → 恢复 .prev，确认恢复后的核心重新应答才报告 rolled_back
 ```
 
-daemon 自身的升级不触碰数据面：core 继续转发，网页短暂不可用。
+升级锁被持有时，core 监视器不退出 daemon：坏的首启走到回滚，而不是先杀掉监督者。
 
 ## 理由
 
 - **升级可观察。** 升级的发起者与观察者（daemon）与被替换者（core）分离，进度、失败与回滚
   都在未受影响的一侧，语义与 `xp-ops upgrade` 一致。
-- **崩溃域分离。** 订阅源返回畸形 JSON 或页面渲染 panic 不再导致断网。
+- **管理面缺陷不污染数据面状态。** core 只接受校验过的快照，页面渲染或订阅解析出错不会把半个
+  配置装进转发路径；整对进程重启后从磁盘上的 `config.json` 重建。这不等于 daemon 崩溃时
+  继续转发，那由 `PR_SET_PDEATHSIG` 明确排除。
 - **可测。** core 可以用假控制端点驱动，不需要起 Web 服务器；daemon 可以用假 core 驱动。
 - **与仓库既有形态一致。** 控制协议、`Drain`、候选回滚都已有实现可参照，不引入新范式。
 
@@ -81,6 +91,10 @@ daemon 自身的升级不触碰数据面：core 继续转发，网页短暂不�
 
 - **core 重启仍然断流。** TCP 终结在用户态 netstack，进程退出即失去全部会话。拆分只改善
   「升级粒度」和「谁来观察」，不提供零丢包；零丢包需要推翻 ADR 0046 的取包选型。
+- **core 与 daemon 同生共死。** daemon 退出时 `PR_SET_PDEATHSIG` 让 core 收到 `SIGTERM`，
+  procd 把两个角色一起重建；拆分不提供「daemon 不可用时 core 继续转发」的形态。一个 TUN
+  设备只属于一个 fd，第二个 core 无法接管，未受监督的 core 也无法升级或排空——隔离的是
+  管理面与数据面状态机，不是生命周期。
 - **控制协议必须从第一天就带版本号。** 不匹配时只能同时重启两个角色；单机部署可接受。
 - **多一个常驻进程。** S0 实测控制模式空闲 RSS 为 1.3 MiB，拆分后多一份同等量级。
 - **daemon 在 OpenWrt 上默认以 root 运行。** 这不是权限隔离，只是故障与升级隔离。真正的降权
@@ -90,7 +104,11 @@ daemon 自身的升级不触碰数据面：core 继续转发，网页短暂不�
 
 ## 验证
 
-- 控制协议版本不匹配时，两个角色都拒绝服务并给出明确错误。
-- 模拟 core 启动失败：daemon 恢复 `.prev` 并重新启动，网页持续可访问。
-- 模拟 daemon 崩溃：core 继续转发已建立的会话，daemon 重启后重新接管控制端点。
-- 断开 daemon 后 core 不得停止转发。
+- 控制协议版本不匹配时，core 返回 `protocol_version N unsupported` 并拒绝该请求，不静默降级。
+- 模拟 core 启动失败：daemon 恢复 `.prev` 并重新启动，网页持续可访问；恢复后的核心没有重新
+  应答 `status` 时不得报告 `rolled_back: true`。
+- 升级持锁期间 core 重启不得让 daemon 退出；失败的首启必须走到回滚。
+- 杀掉 daemon 后不得留下 core 进程（`PR_SET_PDEATHSIG`）；procd 重建整对进程后，新 core
+  从 `config.json` 重建初始池并回到 Active。
+- 管理页不得使用 SSE：状态更新来自每 2 s 一次的 `/api/status` 轮询，令牌只经
+  `Authorization` 头传递，不进入查询串。

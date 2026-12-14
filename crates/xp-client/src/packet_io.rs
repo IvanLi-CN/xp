@@ -7,6 +7,9 @@ use std::io;
 #[allow(async_fn_in_trait)]
 pub trait PacketIo {
     /// Reads one IP packet into `buf`, returning its length.
+    ///
+    /// `buf` must hold at least one full datagram (the interface MTU): a shorter buffer
+    /// cannot receive one packet without losing its tail.
     async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 
     /// Writes one IP packet. The slice must be exactly one datagram.
@@ -82,6 +85,11 @@ pub mod memory {
     impl PacketIo for End {
         async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             loop {
+                // Arm the waiter before looking at the queue: `notify_waiters` stores no
+                // permit, so a push landing between the check and `await` would be lost.
+                let notified = self.inbound.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let packet = {
                     let mut queue = self.inbound.queue.lock().expect("queue lock");
                     queue.pop_front()
@@ -96,7 +104,7 @@ pub mod memory {
                     buf[..packet.len()].copy_from_slice(&packet);
                     return Ok(packet.len());
                 }
-                self.inbound.notify.notified().await;
+                notified.await;
             }
         }
 

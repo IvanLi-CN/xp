@@ -1,5 +1,51 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-14：控制面、持久化与升级事务整改
+
+- 控制面 `prepare` 返回单调 generation，`activate` 必须精确匹配；后到的 `prepare` 让旧值失效，避免把调用方未确认的快照激活到错误代际。
+- 控制面的 `drain` 与 `rollback` 在 v1 明确返回 not implemented，不再让调用方误以为会话已结束或版本已回滚。
+- 配置保存加进程级锁与每进程 staging 文件，配合 `sync_all`、原子 `rename` 和目录 `fsync`，并发写入不再可能发布半份文档。
+- 升级事务固定为暂存校验、`.prev` 备份、停 core、原子替换、启动并等待 active；失败恢复后必须等到 active 才报 `rolled_back: true`。
+- 升级锁被持有时 core 监控不退出 daemon，坏的首启因此能走到回滚，而不是先把监督者杀掉。
+
+## 2026-12-14：网页与 API 加固
+
+- 管理页改为每 2 秒轮询 `/api/status`，因为 `EventSource` 无法携带 `Authorization` 头，查询串令牌会泄漏进日志。
+- 页面改为逐响应 CSP nonce，策略包含 `default-src 'none'` 与 `connect-src 'self'`；订阅来源的字符串统一转义。
+- 管理 API 默认监听 `127.0.0.1:6170`；拒绝带 `***` 脱敏占位符的配置，并在 `restart_required` 中列出需要重启 core 的字段。
+- 未认证连接限 64 条并发、10 秒内交付请求；页面明示 v1 只代理 TCP，UDP 与 QUIC 不经过隧道。
+
+## 2026-12-14：配置校验与引导解析
+
+- 配置加载与每次 API 写入走同一校验入口：`tun.name`、`tun.mtu`、`limits`、`dns.upstream`、`selected` 等越界值直接拒绝。
+- 服务器域名的引导解析改为绑定 `wan_iface` 的明文 UDP 直查 `dns.upstream`，先 A 后 AAAA、两次尝试、5 秒超时，不使用系统解析器。
+- 引导解析选中的地址写入日志 `xp-client: bootstrap <host> -> <ip> via <upstream>`，便于现场定位。
+- hysteria2 与 `wan_iface` 互斥：校验拒绝整份文档，导入跳过该端点；包内默认 `wan_iface: "wan"`，使用 hysteria2 前需操作方清空。
+
+## 2026-12-14：DNS 语义补齐
+
+- TTL 0 不再缓存；缓存命中按剩余 TTL 应答并夹在 30..3600 秒，避免在客户端侧续命过期记录。
+- 超过 1232 字节的 UDP 应答截断并置 TC，让客户端改走 TCP；非 IN 查询类返回 NOTIMP；缓存键折叠为小写。
+- 每次 `activate` 成功后清空缓存，避免用上一节点看到的结果回答新节点下的查询。
+- 同名并发查询继续合并为一次上游请求；leader 失败时等待者重新选举，不再永久等待。
+
+## 2026-12-14：订阅解码修正
+
+- 分享链接按出现次序生成稳定 id，同名同地址的两条订阅不再互相覆盖。
+- 百分号解码改为逐字节处理，保留 base64 PSK 中的 `+`、`/`、`=`，不再被 `form_urlencoded` 改写。
+- hysteria2 缺失 SNI 时回退到主机名；非法 UUID 条目只跳过自身，不再拖垮整次导入。
+
+## 2026-12-14：netstack 监听回收与半关闭
+
+- SYN 后握手超时的 listener 会被回收，不再永久占用 socket 与双向缓冲。
+- 上下行两半都跑到完成：客户端半关闭请求后仍能读完响应；连接销毁通过 `close_wake` 唤醒等待方。
+
+## 2026-12-14：门禁断言与 CI 覆盖
+
+- `xp-client-s1-bench.sh` 对吞吐、RSS 与丢包阈值做断言，未达标以非零退出；256 连接负载器必须确认全部建立。
+- `xp-client-daemon-test.sh` 断言热切换前后 core pid 不变、升级后的版本以及回滚结果。
+- Rust 测试脚本与 `xp-proxy` job 显式加入 `xp-client`、`xp-transport`，避免非默认成员从未被编译或运行。
+
 ## 2026-12-14：订阅 URL 与 LAN 转向打包
 
 - 新增 `POST /api/subscription`：daemon 服务端拉取（http/https、4 次重定向、20 s、2 MiB
@@ -58,13 +104,15 @@
 - 门禁在 agent VM 内通过；VM 镜像的 Docker `FORWARD DROP` 策略在脚本内显式放行。
 - 已知差距：OpenWrt 包尚未安装策略路由、DNS VIP 路由与 firewall 放行规则。
 
-## 2026-12-12：S0 可行性研究完成
+## 2026-12-14：出站握手改为惰性解析
 
-- 以 agent VM 为主机环境，验证 `xp-proxy` musl 构建的体积、RSS 与三种出站客户端可用性。
-- 复用了 `xp-proxy-core` 的 REALITY、SS2022、Hysteria2 客户端实现，未新增协议代码。
-- 确认仓库内没有 TUN 或透明拦截实现，客户端引擎需要从零实现。
-- 记录一次被撤销的结论：曾依据 `session_id_offset` 的错误解读认为客户端与本项目监听的 REALITY
-  不兼容；复核后确认是测试装置误用，服务端布局自洽。
+- `Pool::connect` 不再在返回前等待 XHTTP 响应与 VLESS 响应头：Xray 在收到首个载荷前不写响应体，
+  原先的串行握手让两端互等，对端只观察到 0 字节 EOF。
+- 读半部改成状态机（响应 → 两字节头校验 → 载荷），新增四个用例覆盖「先上传后应答」、跨帧拆分、
+  截断与非法头；`cargo test -p xp-transport` 16 passed。
+- 复验：`xp-proxy-perf` 的 interop（18 例）与 address-family（8 例）在同一版本、同一 Xray
+  26.3.27 夹具下均通过；此前两者分别以 `incomplete_at_slot_deadline` 与
+  `truncated payload: 0/131104` 失败。
 
 ## 2026-12-13：S1 取包入口选型收敛
 
@@ -121,12 +169,10 @@
   59 passed；两数之和 71，相对抽取前 69 基线新增两个用例（目标地址分类、同池双目标）。
   同一组测试在 `x86_64-unknown-linux-musl` 下复跑通过。
 
-## 2026-12-14：出站握手改为惰性解析
+## 2026-12-12：S0 可行性研究完成
 
-- `Pool::connect` 不再在返回前等待 XHTTP 响应与 VLESS 响应头：Xray 在收到首个载荷前不写响应体，
-  原先的串行握手让两端互等，对端只观察到 0 字节 EOF。
-- 读半部改成状态机（响应 → 两字节头校验 → 载荷），新增四个用例覆盖「先上传后应答」、跨帧拆分、
-  截断与非法头；`cargo test -p xp-transport` 16 passed。
-- 复验：`xp-proxy-perf` 的 interop（18 例）与 address-family（8 例）在同一版本、同一 Xray
-  26.3.27 夹具下均通过；此前两者分别以 `incomplete_at_slot_deadline` 与
-  `truncated payload: 0/131104` 失败。
+- 以 agent VM 为主机环境，验证 `xp-proxy` musl 构建的体积、RSS 与三种出站客户端可用性。
+- 复用了 `xp-proxy-core` 的 REALITY、SS2022、Hysteria2 客户端实现，未新增协议代码。
+- 确认仓库内没有 TUN 或透明拦截实现，客户端引擎需要从零实现。
+- 记录一次被撤销的结论：曾依据 `session_id_offset` 的错误解读认为客户端与本项目监听的 REALITY
+  不兼容；复核后确认是测试装置误用，服务端布局自洽。

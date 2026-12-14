@@ -2,7 +2,9 @@
 
 config xp-client 'main'
 	option enabled '1'
-	option listen '0.0.0.0:6170'
+	# Admin API bind address. Loopback by default: the API carries the token
+	# login and /api/upgrade, so exposing it on the LAN is a deliberate choice.
+	option listen '127.0.0.1:6170'
 	option config '/etc/xp-client/config.json'
 	option control_socket '/run/xp-client/core.sock'
 

@@ -126,27 +126,180 @@ impl ClientConfig {
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let config: Self =
             serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
-        if config.schema_version != 1 {
-            anyhow::bail!(
-                "unsupported schema_version {} (expected 1)",
-                config.schema_version
-            );
-        }
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Rejects a document the core cannot start with.
+    ///
+    /// Every writer goes through here, so a value that would fail at `Prepare` never
+    /// reaches disk and never turns into an unexplained import failure.
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.schema_version == 1,
+            "unsupported schema_version {} (expected 1)",
+            self.schema_version
+        );
+        validate_iface("tun.name", &self.tun.name)?;
+        anyhow::ensure!(
+            (576..=9000).contains(&self.tun.mtu),
+            "tun.mtu {} is outside 576..9000",
+            self.tun.mtu
+        );
+        anyhow::ensure!(
+            (1..=10_000).contains(&self.limits.max_connections),
+            "limits.max_connections {} is outside 1..10000",
+            self.limits.max_connections
+        );
+        anyhow::ensure!(
+            (4..=1024).contains(&self.limits.tcp_buffer_kib),
+            "limits.tcp_buffer_kib {} is outside 4..1024",
+            self.limits.tcp_buffer_kib
+        );
+        anyhow::ensure!(
+            (16..=65_536).contains(&self.dns.cache_entries),
+            "dns.cache_entries {} is outside 16..65536",
+            self.dns.cache_entries
+        );
+        let upstream = self
+            .dns
+            .upstream
+            .parse::<SocketAddr>()
+            .with_context(|| format!("dns.upstream {} is not host:port", self.dns.upstream))?;
+        anyhow::ensure!(upstream.port() != 0, "dns.upstream port is 0");
+        // The core forwards DNS through its own tunnel, so a loopback upstream would send
+        // every query back into this responder.
+        anyhow::ensure!(
+            !upstream.ip().is_loopback(),
+            "dns.upstream {} is loopback",
+            upstream
+        );
+        if let Some(iface) = &self.wan_iface {
+            validate_iface("wan_iface", iface)?;
+        }
+        let bound = self.wan_iface.is_some();
+        if let Some(server) = &self.server {
+            validate_server("server", server, bound)?;
+        }
+        for endpoint in &self.endpoints {
+            validate_server(&endpoint.name, &endpoint.server, bound)?;
+        }
+        if self.server.is_some() || !self.endpoints.is_empty() {
+            // A selection that no longer resolves leaves the core with nothing to dial.
+            self.active_server()?;
+        }
+        Ok(())
     }
 }
 
-/// Resolves the configured server address. A literal socket address is used as is.
-pub async fn resolve_address(address: &str) -> Result<SocketAddr> {
+fn validate_iface(field: &str, name: &str) -> Result<()> {
+    anyhow::ensure!(!name.is_empty(), "{field} is empty");
+    anyhow::ensure!(name.len() < 16, "{field} {name} is longer than 15 bytes");
+    anyhow::ensure!(
+        !name.contains(['/', ' ', '\t', '\0']),
+        "{field} {name} has an invalid character"
+    );
+    anyhow::ensure!(
+        name != "." && name != "..",
+        "{field} {name} is not an interface"
+    );
+    Ok(())
+}
+
+fn validate_server(label: &str, server: &ServerConfig, bound: bool) -> Result<()> {
+    let (host, port) =
+        split_host_port(&server.address).with_context(|| format!("{label} address"))?;
+    anyhow::ensure!(port != 0, "{label}: port is 0");
+    anyhow::ensure!(!host.trim().is_empty(), "{label}: address has no host");
+    match &server.transport {
+        TransportConfig::Reality {
+            server_name,
+            server_public_key,
+            private_key,
+            uuid,
+            ..
+        } => {
+            anyhow::ensure!(
+                !server_name.trim().is_empty(),
+                "{label}: server_name is empty"
+            );
+            anyhow::ensure!(
+                !server_public_key.trim().is_empty(),
+                "{label}: server_public_key is empty"
+            );
+            anyhow::ensure!(
+                !private_key.trim().is_empty(),
+                "{label}: private_key is empty"
+            );
+            uuid.parse::<uuid::Uuid>()
+                .with_context(|| format!("{label}: uuid is not a uuid"))?;
+        }
+        TransportConfig::Ss2022 {
+            server_psk,
+            user_psk,
+        } => {
+            anyhow::ensure!(!server_psk.is_empty(), "{label}: server_psk is empty");
+            anyhow::ensure!(!user_psk.is_empty(), "{label}: user_psk is empty");
+        }
+        TransportConfig::Hysteria2 {
+            server_name, auth, ..
+        } => {
+            anyhow::ensure!(!auth.is_empty(), "{label}: auth is empty");
+            anyhow::ensure!(
+                !server_name.trim().is_empty(),
+                "{label}: server_name is empty"
+            );
+            // The QUIC client cannot bind its socket to the WAN interface, so the
+            // binding configured for the other transports cannot be honoured here.
+            anyhow::ensure!(
+                !bound,
+                "{label}: hysteria2 cannot run with wan_iface set; clear wan_iface to use it"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Splits `host:port`, accepting a bracketed IPv6 literal.
+pub fn split_host_port(address: &str) -> Result<(String, u16)> {
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .context("address has no closing bracket")?;
+        (host, tail.strip_prefix(':').context("address has no port")?)
+    } else {
+        address.rsplit_once(':').context("address has no port")?
+    };
+    let port: u16 = port
+        .parse()
+        .with_context(|| format!("{address}: port {port} is not a number"))?;
+    Ok((host.to_owned(), port))
+}
+
+/// Resolves the configured server address through the WAN path.
+///
+/// A literal socket address is used as is. A host name is resolved with a plaintext
+/// query to `dns.upstream` bound to the WAN interface: the router's own resolver points
+/// back at this client, so the system resolver cannot answer this lookup.
+pub async fn resolve_address(config: &ClientConfig, address: &str) -> Result<SocketAddr> {
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Ok(addr);
     }
-    let mut resolved = tokio::net::lookup_host(address)
+    let (host, port) = split_host_port(address)?;
+    let upstream: SocketAddr = config
+        .dns
+        .upstream
+        .parse()
+        .with_context(|| format!("dns.upstream {} is not host:port", config.dns.upstream))?;
+    let addresses = crate::dns::resolve_host(&host, upstream, config.wan_iface.as_deref())
         .await
-        .with_context(|| format!("resolve {address}"))?;
-    resolved
-        .next()
-        .with_context(|| format!("no address for {address}"))
+        .with_context(|| format!("resolve {host}"))?;
+    let address = *addresses
+        .first()
+        .with_context(|| format!("no address for {host}"))?;
+    // This is the only lookup that leaves the tunnel, so it is the only one recorded.
+    eprintln!("xp-client: bootstrap {host} -> {address} via {upstream}");
+    Ok(SocketAddr::new(address, port))
 }
 
 /// Builds the outbound pool for the configured transport.
@@ -200,4 +353,114 @@ pub fn build_pool(
         bind_iface: config.wan_iface.clone(),
     };
     Pool::new(spec, options).map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> ClientConfig {
+        ClientConfig {
+            schema_version: 1,
+            wan_iface: Some("wan".into()),
+            tun: TunConfig {
+                name: "xp0".into(),
+                mtu: 1420,
+            },
+            limits: LimitsConfig {
+                max_connections: 256,
+                tcp_buffer_kib: 8,
+            },
+            dns: DnsConfig {
+                upstream: "1.1.1.1:53".into(),
+                cache_entries: 512,
+            },
+            server: None,
+            endpoints: Vec::new(),
+            selected: String::new(),
+            subscription: None,
+            reality_private_key: None,
+        }
+    }
+
+    fn hysteria2(address: &str) -> ServerConfig {
+        ServerConfig {
+            address: address.into(),
+            transport: TransportConfig::Hysteria2 {
+                server_name: "hy.example.com".into(),
+                auth: "secret".into(),
+                cert_pin_sha256: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        }
+    }
+
+    #[test]
+    fn accepts_the_shipped_document() {
+        config().validate().expect("defaults are valid");
+    }
+
+    #[test]
+    fn rejects_a_zero_mtu_and_a_zero_connection_cap() {
+        let mut broken = config();
+        broken.tun.mtu = 0;
+        assert!(broken.validate().is_err());
+
+        let mut broken = config();
+        broken.limits.max_connections = 0;
+        assert!(broken.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_a_tun_name_the_kernel_cannot_take() {
+        let mut broken = config();
+        broken.tun.name = "x".repeat(16);
+        assert!(broken.validate().is_err());
+
+        let mut broken = config();
+        broken.tun.name = "xp/0".into();
+        assert!(broken.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_hysteria2_while_the_wan_binding_is_set() {
+        let mut bound = config();
+        bound.endpoints.push(Endpoint {
+            id: "a".into(),
+            name: "hy".into(),
+            server: hysteria2("hy.example.com:8443"),
+        });
+        let error = bound.validate().expect_err("must reject");
+        assert!(format!("{error}").contains("wan_iface"), "{error}");
+
+        bound.wan_iface = None;
+        bound.validate().expect("valid without the binding");
+    }
+
+    #[test]
+    fn rejects_a_selection_that_does_not_resolve() {
+        let mut broken = config();
+        broken.selected = "missing".into();
+        broken.endpoints.push(Endpoint {
+            id: "a".into(),
+            name: "hy".into(),
+            server: hysteria2("hy.example.com:8443"),
+        });
+        broken.wan_iface = None;
+        assert!(broken.validate().is_err());
+    }
+
+    #[test]
+    fn splits_bracketed_and_plain_addresses() {
+        assert_eq!(
+            split_host_port("[2001:db8::1]:443").expect("bracketed"),
+            ("2001:db8::1".to_owned(), 443)
+        );
+        assert_eq!(
+            split_host_port("edge.example.com:8443").expect("plain"),
+            ("edge.example.com".to_owned(), 8443)
+        );
+        assert!(split_host_port("edge.example.com").is_err());
+    }
 }

@@ -15,7 +15,10 @@ dist/openwrt-xp-client/
 ├── etc/uci-defaults/90-xp-client-firewall
 ├── etc/hotplug.d/net/90-xp-client    # applies steering when the TUN appears
 ├── etc/hotplug.d/iface/90-xp-client  # re-applies on LAN ifup
-└── usr/lib/lua/luci/…                # LuCI controller, menu and view
+├── usr/lib/lua/luci/controller/xp-client.lua
+├── usr/share/luci/menu.d/luci-app-xp-client.json
+├── usr/share/rpcd/acl.d/luci-app-xp-client.json  # ACL group the menu names
+└── www/luci-static/resources/view/xp-client.js
 ```
 
 The init script runs `xp-client --role daemon`; the daemon spawns and supervises
@@ -23,28 +26,50 @@ The init script runs `xp-client --role daemon`; the daemon spawns and supervises
 `control_socket` and the steering policy; every endpoint and transport setting
 lives in `/etc/xp-client/config.json`.
 
+The admin API binds `127.0.0.1:6170` by default. It carries the token login and
+`/api/upgrade`, so exposing it on the LAN with `option listen '0.0.0.0:6170'`
+is a deliberate operator choice; the LuCI view needs that when it is opened
+from another host.
+
+## Product limits
+
+- v1 proxies TCP only. UDP is not relayed, so HTTP/3, QUIC, WireGuard and every
+  other UDP protocol do not traverse the tunnel; unhandled UDP answers ICMP port
+  unreachable instead of being silently dropped. DNS still works because the
+  core answers it locally on port 53 (TCP and UDP).
+- A hysteria2 endpoint cannot run while `wan_iface` is set, because the QUIC
+  client has no interface binding. Such entries are reported as skipped at
+  import (`<name>: hysteria2 needs wan_iface cleared`) and config validation
+  rejects them with `hysteria2 cannot run with wan_iface set; clear wan_iface to use it`.
+  Clearing `wan_iface` is the operator action that enables them.
+
 ## LAN steering
 
 No client process touches routing, marks or the firewall (REQ-TUN-ENGINE). The
 package steers forwarded LAN traffic with `ip rule pref 5215 iif <lan> lookup 100`
-plus a `default dev xp0` in table 100:
+plus a `default dev <tun>` in table 100, where `<tun>` is `tun.name` from
+`/etc/xp-client/config.json` (resolved with `jsonfilter`, `xp0` when the field is
+missing):
 
 - only packets _arriving_ on the LAN device take table 100, so locally generated
   sockets (including the core's dial to the node) never re-enter the tunnel;
 - the LAN prefix is added as a `throw` route so client-to-client forwarding
   stays on the main table;
-- `net.ipv4.conf.xp0.rp_filter=0` keeps the core's reply packets, which carry a
+- `net.ipv4.conf.<tun>.rp_filter=0` keeps the core's reply packets, which carry a
   LAN source but arrive on the TUN, from being filtered;
-- each `dns_vip` gets `<vip>/32 dev xp0 src <vip_source>`; the source address is
-  added to `lo` because the TUN deliberately carries no kernel address (ADR 0049).
+- each `dns_vip` gets `<vip>/32 dev <tun> src <vip_source>`; the source address
+  is added to `lo` because the TUN deliberately carries no kernel address
+  (ADR 0049).
 
-`dns_hijack=1` additionally points dnsmasq at the VIP with `noresolv=1`, which
-resolves nothing while the tunnel is down (no plaintext fallback). Turning it off
-and re-applying, or stopping the service, removes that entry again and restores
-`noresolv=0`; only the VIP this script added is removed, so a hand-written
-upstream that happens to name it stays.
+`dns_hijack=1` writes one owned dnsmasq drop-in (`xp-client.conf`, in the
+directory the running instance loads; `/tmp/dnsmasq.d` by default) carrying
+`server=/#/<vip>`: the VIP becomes dnsmasq's default upstream. Operator
+`server=` entries are never deleted and `noresolv` is never changed. The first
+line of the drop-in is an ownership marker; re-applying rewrites the same file,
+and `teardown`, stopping the service, or turning the hijack off removes only a
+file carrying that marker.
 
-The firewall zone `xp` on device `xp0` with `lan <-> xp` forwardings is created
+The firewall zone `xp` on device `<tun>` with `lan <-> xp` forwardings is created
 by `/etc/uci-defaults/90-xp-client-firewall`; an existing zone named `xp` is
 reused instead of doubled. `masq` stays off: the core re-originates every flow.
 

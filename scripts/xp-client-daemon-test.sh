@@ -52,8 +52,21 @@ EOF
 cp "$BIN/xp-client" ./xp-client
 ./xp-client --role daemon --config config.json --control-socket "$WORK/core.sock" \
     --listen 127.0.0.1:6170 > daemon.log 2>&1 &
-sleep 2
-token=$(cat token)
+daemon_pid=$!
+token=
+for _ in $(seq 1 60); do
+  if [ -s token ]; then
+    token=$(cat token)
+    break
+  fi
+  kill -0 "$daemon_pid" 2>/dev/null || break
+  sleep 1
+done
+if [ -z "$token" ]; then
+  echo "daemon did not publish its API token within 60s" >&2
+  tail -20 daemon.log >&2
+  exit 3
+fi
 base=http://127.0.0.1:6170
 auth="Authorization: Bearer $token"
 

@@ -25,8 +25,8 @@ pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
         .context("profile has no proxies list")?;
     let mut endpoints = Vec::new();
     let mut skipped = Vec::new();
-    for proxy in proxies {
-        match proxy_to_endpoint(proxy, client_key) {
+    for (index, proxy) in proxies.iter().enumerate() {
+        match proxy_to_endpoint(proxy, client_key, index) {
             Ok(endpoint) => endpoints.push(endpoint),
             Err(reason) => {
                 let name = proxy
@@ -55,12 +55,12 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
     }
     let mut endpoints = Vec::new();
     let mut skipped = Vec::new();
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match import_uri(line, client_key) {
+        match import_uri_at(line, client_key, index) {
             Ok(endpoint) => endpoints.push(endpoint),
             Err(error) => skipped.push(format!("{line}: {error}")),
         }
@@ -68,7 +68,7 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
     Ok(ImportReport { endpoints, skipped })
 }
 
-fn proxy_to_endpoint(proxy: &Value, client_key: &str) -> Result<Endpoint, String> {
+fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<Endpoint, String> {
     let name = proxy
         .get("name")
         .and_then(Value::as_str)
@@ -91,10 +91,10 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str) -> Result<Endpoint, String
     let transport = match kind {
         "vless" => vless_transport(proxy, client_key)?,
         "ss" => ss_transport(proxy)?,
-        "hysteria2" | "hy2" => hysteria2_transport(proxy)?,
+        "hysteria2" | "hy2" => hysteria2_transport(proxy, host)?,
         other => return Err(format!("unsupported type {other}")),
     };
-    let id = endpoint_id(&name, &address);
+    let id = endpoint_id(&name, &address, ordinal);
     Ok(Endpoint {
         id,
         name,
@@ -146,6 +146,7 @@ fn vless_transport(proxy: &Value, client_key: &str) -> Result<TransportConfig, S
         .and_then(Value::as_str)
         .ok_or("missing uuid")?
         .to_owned();
+    require_uuid(&uuid)?;
     Ok(TransportConfig::Reality {
         server_name,
         server_public_key,
@@ -177,7 +178,7 @@ fn ss_transport(proxy: &Value) -> Result<TransportConfig, String> {
     })
 }
 
-fn hysteria2_transport(proxy: &Value) -> Result<TransportConfig, String> {
+fn hysteria2_transport(proxy: &Value, host: &str) -> Result<TransportConfig, String> {
     let auth = proxy
         .get("password")
         .and_then(Value::as_str)
@@ -187,7 +188,8 @@ fn hysteria2_transport(proxy: &Value) -> Result<TransportConfig, String> {
         .get("sni")
         .or_else(|| proxy.get("servername"))
         .and_then(Value::as_str)
-        .unwrap_or("")
+        // A feed that omits SNI still names the host, and the QUIC handshake needs one.
+        .unwrap_or(host)
         .to_owned();
     let allow_insecure = proxy
         .get("skip-cert-verify")
@@ -206,16 +208,23 @@ fn hysteria2_transport(proxy: &Value) -> Result<TransportConfig, String> {
     })
 }
 
-/// Parses one share URI.
+/// Parses one share URI pasted on its own.
 pub fn import_uri(uri: &str, client_key: &str) -> Result<Endpoint> {
+    import_uri_at(uri, client_key, 0)
+}
+
+/// Parses one share URI inside a list, where the position keeps two accounts that share
+/// a name and an address apart.
+fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint> {
     let url = Url::parse(uri).context("parse share uri")?;
+    let host = url.host_str().context("uri has no host")?.to_owned();
+    let port = url.port().context("uri has no port")?;
+    anyhow::ensure!(port != 0, "uri port is 0");
     let name = url
         .fragment()
         .map(percent_decode)
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| url.host_str().unwrap_or("endpoint").to_owned());
-    let host = url.host_str().context("uri has no host")?.to_owned();
-    let port = url.port().context("uri has no port")?;
+        .unwrap_or_else(|| host.clone());
     let address = format!("{host}:{port}");
     let query: std::collections::HashMap<String, String> = url
         .query_pairs()
@@ -224,6 +233,7 @@ pub fn import_uri(uri: &str, client_key: &str) -> Result<Endpoint> {
     let transport = match url.scheme() {
         "vless" => {
             let uuid = percent_decode(url.username());
+            require_uuid(&uuid).map_err(anyhow::Error::msg)?;
             let server_name = query
                 .get("sni")
                 .or_else(|| query.get("host"))
@@ -265,7 +275,11 @@ pub fn import_uri(uri: &str, client_key: &str) -> Result<Endpoint> {
         }
         "hysteria2" | "hy2" => {
             let auth = percent_decode(url.username());
-            let server_name = query.get("sni").cloned().unwrap_or_default();
+            let server_name = query
+                .get("sni")
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| host.clone());
             let allow_insecure = query
                 .get("insecure")
                 .map(|value| value == "1" || value == "true")
@@ -282,7 +296,7 @@ pub fn import_uri(uri: &str, client_key: &str) -> Result<Endpoint> {
         scheme => anyhow::bail!("unsupported scheme {scheme}"),
     };
     Ok(Endpoint {
-        id: endpoint_id(&name, &address),
+        id: endpoint_id(&name, &address, ordinal),
         name,
         server: ServerConfig { address, transport },
     })
@@ -291,7 +305,13 @@ pub fn import_uri(uri: &str, client_key: &str) -> Result<Endpoint> {
 fn decode_userinfo(username: &str, password: Option<&str>) -> Result<String> {
     use base64::Engine;
     if let Some(password) = password {
-        return Ok(format!("{}:{password}", percent_decode(username)));
+        // `Url::password` keeps the component encoded, so a base64 PSK carrying `/`,
+        // `+` or `=` arrives as `%2F`, `%2B`, `%3D`.
+        return Ok(format!(
+            "{}:{}",
+            percent_decode(username),
+            percent_decode(password)
+        ));
     }
     let raw = percent_decode(username);
     let padded = match raw.len() % 4 {
@@ -306,17 +326,60 @@ fn decode_userinfo(username: &str, password: Option<&str>) -> Result<String> {
     String::from_utf8(decoded).context("ss uri userinfo is not utf-8")
 }
 
+/// Decodes `%XX` escapes in one URI component.
+///
+/// `form_urlencoded` is the wrong codec for a component: it maps `+` to a space and
+/// returns only the first `key=value` pair, which corrupts a PSK and truncates a
+/// fragment at `&` or `=`.
 fn percent_decode(value: &str) -> String {
-    url::form_urlencoded::parse(value.as_bytes())
-        .next()
-        .map(|(key, _)| key.into_owned())
-        .unwrap_or_else(|| value.to_owned())
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(index + 1).copied().and_then(hex_value),
+                bytes.get(index + 2).copied().and_then(hex_value),
+            )
+        {
+            out.push(high << 4 | low);
+            index += 3;
+        } else {
+            out.push(byte);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Stable short id derived from the endpoint identity.
-fn endpoint_id(name: &str, address: &str) -> String {
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Rejects material the core would fail to parse at `Prepare`, so one bad entry cannot
+/// take the whole import down with it.
+fn require_uuid(uuid: &str) -> Result<(), String> {
+    uuid::Uuid::parse_str(uuid)
+        .map(|_| ())
+        .map_err(|_| "uuid is not a uuid".to_owned())
+}
+
+/// Stable short id derived from the endpoint identity and its position in the import.
+fn endpoint_id(name: &str, address: &str, ordinal: usize) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in name.bytes().chain([b'|']).chain(address.bytes()) {
+    let ordinal = ordinal.to_be_bytes();
+    for byte in name
+        .bytes()
+        .chain([b'|'])
+        .chain(address.bytes())
+        .chain([b'#'])
+        .chain(ordinal)
+    {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -495,5 +558,55 @@ proxies:
         let report = import_text("not a subscription\n", "k").expect("parse");
         assert!(report.endpoints.is_empty());
         assert_eq!(report.skipped.len(), 1);
+    }
+
+    #[test]
+    fn percent_escapes_decode_without_touching_a_plus() {
+        assert_eq!(percent_decode("a+b%2Fc%3D"), "a+b/c=");
+        assert_eq!(percent_decode("node=backup&x"), "node=backup&x");
+        assert_eq!(percent_decode("bad%zz"), "bad%zz");
+    }
+
+    #[test]
+    fn an_ss_password_arrives_decoded() {
+        let endpoint = import_uri(
+            "ss://2022-blake3-aes-128-gcm:a%2Bb%2Fc%3D:d%3D@host.example.com:8388#tokyo+1",
+            "k",
+        )
+        .expect("uri");
+        match endpoint.server.transport {
+            TransportConfig::Ss2022 {
+                server_psk,
+                user_psk,
+            } => {
+                assert_eq!(server_psk, "a+b/c=");
+                assert_eq!(user_psk, "d=");
+            }
+            other => panic!("unexpected transport {other:?}"),
+        }
+        assert_eq!(endpoint.name, "tokyo+1");
+    }
+
+    #[test]
+    fn same_name_and_address_keep_distinct_ids() {
+        let body = concat!(
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443",
+            "?sni=a&pbk=k&type=xhttp#same\n",
+            "vless://11111111-2222-3333-4444-666666666666@edge.example.com:443",
+            "?sni=a&pbk=k&type=xhttp#same\n",
+        );
+        let report = import_text(body, "k").expect("import");
+        assert_eq!(report.endpoints.len(), 2);
+        assert_ne!(report.endpoints[0].id, report.endpoints[1].id);
+    }
+
+    #[test]
+    fn rejects_a_uuid_the_core_cannot_parse() {
+        let error = import_uri(
+            "vless://not-a-uuid@edge.example.com:443?sni=a&pbk=k&type=xhttp#x",
+            "k",
+        )
+        .expect_err("must reject");
+        assert!(format!("{error}").contains("uuid"), "{error}");
     }
 }

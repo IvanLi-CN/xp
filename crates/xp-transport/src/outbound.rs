@@ -37,6 +37,9 @@ use xp_proxy_core::{
 
 const HYSTERIA2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Bounds one REALITY upstream dial. `lease` holds the pool lock across it, so a blackholed
+/// upstream must fail instead of parking every other flow behind the kernel SYN budget.
+const REALITY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One destination the caller wants to reach through the configured upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,7 +233,9 @@ impl Pool {
 /// Binds the upstream socket to `iface` before connecting when one is configured.
 async fn dial_tcp(remote: SocketAddr, iface: Option<&str>) -> io::Result<TcpStream> {
     let Some(iface) = iface else {
-        return TcpStream::connect(remote).await;
+        let stream = TcpStream::connect(remote).await?;
+        stream.set_nodelay(true)?;
+        return Ok(stream);
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -251,6 +256,7 @@ async fn dial_tcp(remote: SocketAddr, iface: Option<&str>) -> io::Result<TcpStre
         if let Some(error) = stream.take_error()? {
             return Err(error);
         }
+        stream.set_nodelay(true)?;
         Ok(stream)
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -450,7 +456,11 @@ impl RealityPool {
             let transport = if let Some(transport) = available {
                 Some(transport.clone())
             } else if transports.len() < self.spec.xmux.max_connections as usize {
-                let transport = Arc::new(self.dial_transport().await?);
+                let dialed =
+                    tokio::time::timeout(REALITY_DIAL_TIMEOUT, self.dial_transport()).await;
+                let transport = Arc::new(dialed.map_err(|_| {
+                    anyhow!("reality dial timed out after {:?}", REALITY_DIAL_TIMEOUT)
+                })??);
                 transports.push(transport.clone());
                 Some(transport)
             } else {
@@ -478,7 +488,6 @@ impl RealityPool {
 
     async fn dial_transport(&self) -> AnyResult<Transport> {
         let tcp = dial_tcp(self.spec.remote, self.bind_iface.as_deref()).await?;
-        tcp.set_nodelay(true)?;
         let tls = reality_tls::connect(
             tcp,
             RealityClientHelloConfig {
@@ -822,7 +831,10 @@ mod read_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::timeout;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
 
     #[test]
     fn target_authority_brackets_ipv6_literals() {
@@ -925,5 +937,50 @@ mod tests {
         assert_eq!(transport.active.load(Ordering::SeqCst), 2);
         drop((first, second));
         assert_eq!(transport.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_completed_flow_holds_and_then_releases_its_lease() {
+        let reality = read_tests::pooling(vec![vec![0, 0, 7]]).await;
+        let pool = Pool {
+            kind: Kind::Reality(Box::new(reality)),
+            options: DialOptions::default(),
+        };
+        let mut flow = timeout(
+            Duration::from_secs(5),
+            pool.connect(&Target::new("example.test", 80)),
+        )
+        .await
+        .expect("connect must not stall")
+        .expect("connect");
+        let Kind::Reality(reality) = &pool.kind else {
+            unreachable!("the pool wraps one reality pool");
+        };
+        assert_eq!(
+            reality.transports.lock().await[0]
+                .active
+                .load(Ordering::SeqCst),
+            1,
+            "an open flow must hold its lease"
+        );
+        flow.write_all(b"hello").await.expect("upload");
+        let mut reply = [0u8; 1];
+        timeout(Duration::from_secs(5), flow.read_exact(&mut reply))
+            .await
+            .expect("the reply must arrive")
+            .expect("payload");
+        assert_eq!(reply, [7]);
+        drop(flow);
+        let transports = reality.transports.lock().await;
+        assert_eq!(
+            transports.len(),
+            1,
+            "a completed flow must not add a transport"
+        );
+        assert_eq!(
+            transports[0].active.load(Ordering::SeqCst),
+            0,
+            "a dropped flow must release its lease"
+        );
     }
 }

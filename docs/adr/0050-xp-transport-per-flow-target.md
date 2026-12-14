@@ -79,10 +79,13 @@ impl Pool {
 - 抽取会移动约六个模块，服务端回归依赖现有测试基线：`outbound_tests`、`ipv6_tests`、
   `ss2022_tests`、`hysteria2_tests` 必须在抽取前后都通过。
 - `bind_iface` 需要 root 或 `CAP_NET_RAW`；只有客户端会设置，服务端保持 `None`。
-- `bind_iface` 目前只覆盖 TCP 拨号（REALITY、SS2022）。Hysteria2 走 QUIC，底层客户端不接受
-  接口绑定，因此 `DialOptions.bind_iface` 与 Hysteria2 同时设置时 `connect` 直接失败，不静默
-  忽略——否则客户端自身出站会重新进入 TUN。补齐需要给 `xp_proxy_core::hysteria2::ClientConfig`
-  增加绑定选项。
+- `bind_iface` 只覆盖 TCP 拨号（REALITY、SS2022）。Hysteria2 走 QUIC，底层
+  `xp_proxy_core::hysteria2` 客户端没有 `SO_BINDTODEVICE`，因此两者互斥，而不是运行时才失败：
+  `ClientConfig::validate` 拒绝同时带 `wan_iface` 和 hysteria2 端点的文档，报
+  `{label}: hysteria2 cannot run with wan_iface set; clear wan_iface to use it`；导入时丢弃
+  这类端点并在 `skipped` 里给出 `<name>: hysteria2 needs wan_iface cleared`。运维动作是清空
+  `wan_iface`；包内默认配置写的是 `"wan"`，所以默认安装下 hysteria2 端点不可用。补齐需要给
+  `xp_proxy_core::hysteria2::ClientConfig` 增加绑定选项。
 - 服务端 `reality_tls::accept` 的 CertificateVerify 签名依赖 `rustls/aws_lc_rs`，因此该 crate
   必须开启 aws-lc-rs provider；客户端是否会把这份 C 依赖链进二进制，需在 S1 用体积实测确认。
 - 客户端拿到的 `Flow` 是异步读写对象，flow 派发不需要知道底层是 XHTTP 还是 QUIC。
@@ -91,7 +94,15 @@ impl Pool {
 
 ## 验证
 
-- 抽取后 `cargo test -p xp-proxy` 与 `cargo test -p xp-proxy-core` 全绿，`xp-proxy` 的
-  `--outbound-config` 行为不变。
-- 新增用例：同一个 `Pool` 上两条流指向不同目标，各自到达正确目的地（复用现有 Xray e2e 装置）。
+- 抽取后 `cargo test -p xp-proxy`（60 passed）与 `cargo test -p xp-proxy-core` 全绿，
+  `xp-proxy` 的 `--outbound-config` 行为不变。
+- `cargo test -p xp-transport` 16 passed：12 个是抽取基线，另外 4 个是握手顺序用例。抽取基线
+  算术为 `59 + 12 = 71`，对比抽取前的 `69` 多 2 个用例，一个是目标分类，一个是同池双目标。
+- 新增用例 `one_pool_routes_each_flow_to_its_own_target`
+  （`crates/xp-proxy/src/outbound_tests.rs`）：进程内起一个 REALITY 监听和两个本地源站，
+  同一个 `Pool` 上的两条流各带自己的 `Target`，分别读到 `alpha` 与 `bravo`，并断言只建立了
+  一条传输。它不依赖 Xray，也不依赖 e2e fixture。
+- 真实 Xray 互通由 `xp-proxy-perf` 工作流覆盖，不属于单元测试：`interop.py` 18 个用例
+  （inbound/outbound × 并发 1/8/64 × latency/upload/download），`address_family.py --peer xray`
+  8 个用例（2 个方向 × 2 个传输地址 × 2 个目标地址）。
 - 客户端侧：`connect` 返回的 `Flow` 能被 `copy_bidirectional` 直接使用。

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Steers forwarded LAN traffic into the xp0 TUN and restores the normal path.
+# Steers forwarded LAN traffic into the client TUN and restores the normal path.
 #
 # The client processes never touch routing, marks or the firewall
 # (REQ-TUN-ENGINE); this script owns the packaging-side glue. It is invoked by
@@ -10,9 +10,31 @@
 
 TABLE=100
 PREF=5215
-TUN=xp0
+DEFAULT_TUN=xp0
+CONFIG=/etc/xp-client/config.json
+TUN=$DEFAULT_TUN
+
+# One owned dnsmasq drop-in; its first line proves ownership on teardown.
+DNSMASQ_CONF_NAME=xp-client.conf
+DNSMASQ_MARKER='# Managed by xp-client-routing: removed on teardown, do not edit.'
 
 log() { logger -t xp-client-routing -- "$@"; }
+
+load_config() {
+	config_load xp-client
+	config_get CONFIG main config "$CONFIG"
+}
+
+# The TUN name is a runtime field of config.json (tun.name); follow it instead
+# of assuming xp0. jsonfilter ships with OpenWrt; the literal stays the
+# fallback.
+tun_name() {
+	local name
+
+	name=$(jsonfilter -i "$CONFIG" -e '@.tun.name' 2>/dev/null)
+	[ -n "$name" ] || name=$DEFAULT_TUN
+	echo "$name"
+}
 
 collect_vip() {
 	VIP_LIST="$VIP_LIST $1"
@@ -56,44 +78,61 @@ drop_vip_source() {
 	ip addr del "$VIP_SOURCE/32" dev lo 2>/dev/null || true
 }
 
-sync_dnsmasq() {
-	local action=$1 vip=$2 servers
+# dnsmasq loads drop-ins from the directory recorded in its generated instance
+# config; newer releases use a per-instance path. The historic /tmp/dnsmasq.d
+# is the fallback when no generated config is readable.
+dnsmasq_dropin_dir() {
+	local dir
 
-	uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
-	# Re-applying with the hijack off must also clear what it left behind,
-	# otherwise dnsmasq keeps a dead VIP as its only upstream.
+	dir=$(sed -n 's/^conf-dir=//p' /var/etc/dnsmasq.conf.* 2>/dev/null | head -n 1)
+	dir=${dir%%,*}
+	[ -n "$dir" ] || dir=/tmp/dnsmasq.d
+	echo "$dir"
+}
+
+# The hijack is expressed only in one owned drop-in. Operator upstreams and
+# noresolv stay untouched, and a re-apply rewrites the same file instead of
+# appending another entry.
+sync_dnsmasq() {
+	local action=$1 conf first='' vip
+
+	[ -x /etc/init.d/dnsmasq ] || return 0
 	if [ "$action" = add ] && [ "$DNS_HIJACK" != 1 ]; then
 		action=del
 	fi
+	conf=$(dnsmasq_dropin_dir)/$DNSMASQ_CONF_NAME
 	if [ "$action" = del ]; then
-		# Only drop the entry this script added; a hand-written upstream that
-		# happens to name the VIP stays.
-		servers=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)
-		case " $servers " in
-		*" $vip "*) ;;
-		*) return 0 ;;
-		esac
+		# Only a file this script wrote is removed; a hand-written file with
+		# the same name survives.
+		[ -r "$conf" ] || conf=/tmp/dnsmasq.d/$DNSMASQ_CONF_NAME
+		[ -r "$conf" ] || return 0
+		IFS= read -r first < "$conf" || first=
+		[ "$first" = "$DNSMASQ_MARKER" ] || return 0
+		rm -f "$conf"
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		log 'dnsmasq upstream override removed'
+		return 0
 	fi
-	case "$action" in
-	add)
-		uci -q del_list "dhcp.@dnsmasq[0].server=$vip" 2>/dev/null
-		uci add_list "dhcp.@dnsmasq[0].server=$vip" >/dev/null
-		uci set dhcp.@dnsmasq[0].noresolv=1
-		;;
-	del)
-		uci -q del_list "dhcp.@dnsmasq[0].server=$vip"
-		uci -q set dhcp.@dnsmasq[0].noresolv=0
-		;;
-	esac
-	uci commit dhcp
+	mkdir -p "${conf%/*}" || return 1
+	{
+		echo "$DNSMASQ_MARKER"
+		# The # domain makes each VIP the default upstream without dropping an
+		# operator's per-domain server= entries.
+		for vip in $VIP_LIST; do
+			echo "server=/#/$vip"
+		done
+	} > "$conf.tmp" || return 1
+	mv -f "$conf.tmp" "$conf" || return 1
 	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
-	log "dnsmasq upstream for $vip: $action"
+	log "dnsmasq default upstream set:$VIP_LIST"
+	return 0
 }
 
 apply() {
 	local dev policy vip
 
-	config_load xp-client
+	load_config
+	TUN=$(tun_name)
 	config_get_bool policy main policy_routing 1
 	config_get DNS_HIJACK main dns_hijack 0
 	config_get VIP_SOURCE main vip_source '10.99.0.2'
@@ -116,15 +155,16 @@ apply() {
 	ip rule del pref "$PREF" 2>/dev/null || true
 	ip route flush table "$TABLE" 2>/dev/null || true
 
-	# Replies the core injects back onto xp0 carry a LAN source but arrive on
-	# the TUN; strict reverse-path filtering drops them.
+	# Replies the core injects back onto the TUN carry a LAN source but arrive
+	# on the TUN; strict reverse-path filtering drops them.
 	sysctl -qw "net.ipv4.conf.$TUN.rp_filter=0" 2>/dev/null || true
 
 	ip route add default dev "$TUN" table "$TABLE" || return 1
 	ip rule add pref "$PREF" iif "$dev" lookup "$TABLE" || return 1
 
 	# LAN-to-LAN forwarding keeps using the main table instead of the TUN.
-	for vip in $(ip -4 route show dev "$dev" proto kernel scope link 2>/dev/null | awk '{print $1}'); do
+	for vip in $(ip -4 route show dev "$dev" proto kernel scope link 2>/dev/null |
+		awk '{print $1}'); do
 		ip route add throw "$vip" table "$TABLE" 2>/dev/null || true
 	done
 
@@ -132,8 +172,8 @@ apply() {
 	for vip in $VIP_LIST; do
 		ip route replace "$vip/32" dev "$TUN" scope link src "$VIP_SOURCE" || \
 			log "could not route DNS VIP $vip into $TUN"
-		sync_dnsmasq add "$vip"
 	done
+	sync_dnsmasq add
 
 	if ! uci -q get firewall.xp_client >/dev/null 2>&1 && \
 		! uci show firewall | grep -q "\.name='xp'"; then
@@ -146,8 +186,8 @@ apply() {
 teardown() {
 	local vip
 
-	config_load xp-client
-	config_get DNS_HIJACK main dns_hijack 0
+	load_config
+	TUN=$(tun_name)
 	config_get VIP_SOURCE main vip_source '10.99.0.2'
 	VIP_LIST=
 	config_list_foreach main dns_vip collect_vip
@@ -157,8 +197,8 @@ teardown() {
 	ip route flush table "$TABLE" 2>/dev/null || true
 	for vip in $VIP_LIST; do
 		ip route del "$vip/32" dev "$TUN" 2>/dev/null || true
-		sync_dnsmasq del "$vip"
 	done
+	sync_dnsmasq del
 	drop_vip_source
 	log 'LAN steering removed'
 }
@@ -166,8 +206,12 @@ teardown() {
 case "$1" in
 apply) apply ;;
 teardown) teardown ;;
+tun)
+	load_config
+	tun_name
+	;;
 *)
-	echo "usage: $0 apply|teardown" >&2
+	echo "usage: $0 apply|teardown|tun" >&2
 	exit 2
 	;;
 esac

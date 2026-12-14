@@ -55,7 +55,7 @@ pub struct Netstack {
     iface: Interface,
     device: QueueDevice,
     sockets: SocketSet<'static>,
-    listeners: HashMap<u16, Vec<SocketHandle>>,
+    listeners: HashMap<u16, Vec<Listener>>,
     conns: Vec<Conn>,
     udp_handle: Option<SocketHandle>,
     dns_rx: mpsc::UnboundedReceiver<DnsReply>,
@@ -68,9 +68,15 @@ pub struct Netstack {
 struct Conn {
     handle: SocketHandle,
     shared: Arc<ConnShared>,
-    created: Instant,
     last_seen: Instant,
     close_sent: bool,
+}
+
+/// A socket waiting for a handshake. Its age is the only bound it has: nothing else
+/// reaps a listener that never reaches `Established`.
+struct Listener {
+    handle: SocketHandle,
+    created: Instant,
 }
 
 struct DnsReply {
@@ -85,6 +91,9 @@ struct ConnShared {
     closed: AtomicBool,
     app_closed: AtomicBool,
     app_wake: Notify,
+    /// Fired only when the connection is gone, so the tunnel half is not woken by every
+    /// byte the stack moves.
+    close_wake: Notify,
     stack_wake: Arc<Notify>,
 }
 
@@ -99,8 +108,17 @@ impl ConnShared {
             closed: AtomicBool::new(false),
             app_closed: AtomicBool::new(false),
             app_wake: Notify::new(),
+            close_wake: Notify::new(),
             stack_wake,
         }
+    }
+
+    /// Marks the connection as gone and wakes everyone waiting on it.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.app_wake.notify_waiters();
+        self.close_wake.notify_waiters();
+        self.stack_wake.notify_one();
     }
 }
 
@@ -263,9 +281,9 @@ impl Netstack {
         let sockets = &mut self.sockets;
         let listeners = &mut self.listeners;
         let handles = listeners.entry(port).or_default();
-        let listening = handles
-            .iter()
-            .any(|handle| sockets.get::<tcp::Socket>(*handle).state() == tcp::State::Listen);
+        let listening = handles.iter().any(|listener| {
+            sockets.get::<tcp::Socket>(listener.handle).state() == tcp::State::Listen
+        });
         if listening {
             return;
         }
@@ -277,7 +295,10 @@ impl Netstack {
             return;
         }
         let handle = sockets.add(socket);
-        handles.push(handle);
+        handles.push(Listener {
+            handle,
+            created: Instant::now(),
+        });
     }
 
     /// Turns every listener that completed its handshake into a connection.
@@ -287,18 +308,23 @@ impl Netstack {
         let mut established: Vec<(SocketHandle, IpEndpoint)> = Vec::new();
         let mut dead: Vec<SocketHandle> = Vec::new();
         for handles in listeners.values_mut() {
-            handles.retain(|handle| {
-                let socket = sockets.get::<tcp::Socket>(*handle);
+            handles.retain(|listener| {
+                let handle = listener.handle;
+                let socket = sockets.get::<tcp::Socket>(handle);
                 match socket.state() {
-                    tcp::State::Listen | tcp::State::SynReceived => true,
+                    // A SYN whose handshake never completes holds a socket and its two
+                    // buffers forever, and `Conn` does not exist yet to reap it.
+                    tcp::State::Listen | tcp::State::SynReceived => {
+                        listener.created.elapsed() <= HANDSHAKE_TIMEOUT
+                    }
                     tcp::State::Established => {
                         if let Some(local) = socket.local_endpoint() {
-                            established.push((*handle, local));
+                            established.push((handle, local));
                         }
                         false
                     }
                     _ => {
-                        dead.push(*handle);
+                        dead.push(handle);
                         false
                     }
                 }
@@ -314,7 +340,6 @@ impl Netstack {
             self.conns.push(Conn {
                 handle,
                 shared: shared.clone(),
-                created: Instant::now(),
                 last_seen: Instant::now(),
                 close_sent: false,
             });
@@ -346,9 +371,7 @@ impl Netstack {
                     eprintln!("xp-client: flow to {} failed: {error}", local.addr);
                 }
                 shared.app_closed.store(true, Ordering::Release);
-                shared.closed.store(true, Ordering::Release);
-                shared.app_wake.notify_waiters();
-                shared.stack_wake.notify_one();
+                shared.close();
                 metrics.connections_active.fetch_sub(1, Ordering::Relaxed);
             });
         }
@@ -410,8 +433,7 @@ impl Netstack {
                 && conn.shared.to_tunnel.lock().expect("ring").is_empty()
                 && !conn.shared.closed.load(Ordering::Acquire)
             {
-                conn.shared.closed.store(true, Ordering::Release);
-                conn.shared.app_wake.notify_waiters();
+                conn.shared.close();
             }
             let from_tunnel_empty = conn.shared.from_tunnel.lock().expect("ring").is_empty();
             if conn.shared.app_closed.load(Ordering::Acquire)
@@ -425,18 +447,14 @@ impl Netstack {
             }
             let state = socket.state();
             if matches!(state, tcp::State::Closed) {
-                conn.shared.closed.store(true, Ordering::Release);
-                conn.shared.app_wake.notify_waiters();
+                conn.shared.close();
             }
             let drained =
                 conn.shared.to_tunnel.lock().expect("ring").is_empty() && from_tunnel_empty;
             let idle = conn.last_seen.elapsed() > TCP_IDLE_TIMEOUT;
-            let stuck = conn.created.elapsed() > HANDSHAKE_TIMEOUT
-                && matches!(state, tcp::State::SynReceived);
-            if idle || stuck {
+            if idle {
                 socket.abort();
-                conn.shared.closed.store(true, Ordering::Release);
-                conn.shared.app_wake.notify_waiters();
+                conn.shared.close();
             }
             if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) && drained {
                 dead.push(index);
@@ -526,21 +544,32 @@ async fn pump_flow(
     let down = async {
         let mut buf = [0u8; COPY_CHUNK];
         loop {
-            let n = flow_read.read(&mut buf).await?;
-            if n == 0 {
-                stream.shutdown();
+            // Arm the wake-up before checking the flag: a socket torn down while this half
+            // waits on the tunnel would otherwise never be noticed.
+            let notified = stream.shared.close_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if stream.shared.closed.load(Ordering::Acquire) {
                 return Ok(());
             }
-            stream.write_all(&buf[..n]).await?;
-            metrics
-                .bytes_from_flow
-                .fetch_add(n as u64, Ordering::Relaxed);
+            tokio::select! {
+                result = flow_read.read(&mut buf) => {
+                    let n = result?;
+                    if n == 0 {
+                        stream.shutdown();
+                        return Ok(());
+                    }
+                    stream.write_all(&buf[..n]).await?;
+                    metrics.bytes_from_flow.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                _ = &mut notified => {}
+            }
         }
     };
-    tokio::select! {
-        result = up => result,
-        result = down => result,
-    }
+    // Both halves run to completion: the client may legitimately half-close its request and
+    // keep reading, and returning on the first finished half would discard the response.
+    let (up, down) = tokio::join!(up, down);
+    up.and(down)
 }
 
 /// Serves one length-prefixed DNS query over TCP without leaving the process.

@@ -183,6 +183,12 @@ cleanup() {
   ip netns del xp-lan 2>/dev/null || true
   ip link del veth-root 2>/dev/null || true
   ip link del lan-root 2>/dev/null || true
+  if [ -n "${saved_ip_forward:-}" ]; then
+    sysctl -qw "net.ipv4.ip_forward=$saved_ip_forward" 2>/dev/null || true
+  fi
+  if [ -n "${saved_rp_filter_all:-}" ]; then
+    sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -216,6 +222,9 @@ ip -n xp-lan addr add 10.20.0.2/24 dev lan-cli
 ip -n xp-lan link set lan-cli up
 ip -n xp-lan link set lo up
 ip -n xp-lan route add default via 10.20.0.1
+# The two host-global sysctls are recorded first and restored by cleanup.
+saved_ip_forward=$(sysctl -n net.ipv4.ip_forward)
+saved_rp_filter_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
 sysctl -qw net.ipv4.ip_forward=1
 sysctl -qw net.ipv4.conf.all.rp_filter=0
 sysctl -qw net.ipv4.conf.xp0.rp_filter=0 2>/dev/null || true

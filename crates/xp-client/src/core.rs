@@ -26,13 +26,17 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     inherit_parent_death_signal();
     let config = ClientConfig::load(&options.config_path)?;
     let server = config.active_server()?;
-    let remote = resolve_address(&server.address).await?;
+    let remote = resolve_address(&config, &server.address).await?;
     let pool = build_pool(&config, server, remote)?;
     let metrics = Arc::new(Metrics::new());
     let dispatcher = Arc::new(Dispatcher::new(pool));
-    let state = Arc::new(CoreState::new(metrics.clone(), dispatcher.clone()));
     let upstream = config.dns.upstream.parse().context("dns.upstream")?;
     let resolver = Arc::new(Resolver::new(upstream, config.dns.cache_entries));
+    let state = Arc::new(CoreState::new(
+        metrics.clone(),
+        dispatcher.clone(),
+        resolver.clone(),
+    ));
     let stack_config = NetstackConfig {
         address: IpAddress::v4(10, 0, 0, 1),
         prefix_len: 32,

@@ -1,7 +1,10 @@
 //! Linux `/dev/net/tun` backed `PacketIo` (ADR 0046).
 //!
-//! `libc` exports `TUNSETIFF` but not `ifreq` on glibc/musl Linux, so the layout
-//! is declared here with a compile-time size assertion.
+//! `libc` exports `TUNSETIFF` but not `ifreq` on glibc/musl Linux, so the layout is
+//! declared here. The kernel's `struct ifreq` is 40 bytes on 64-bit and 32 bytes on
+//! 32-bit targets; this declaration is the larger of the two and only fills the first
+//! 8 bytes of the union, so passing it to the four ioctls below is safe on either word
+//! size. That is the invariant; a size comparison against a literal could never fail.
 
 use super::PacketIo;
 use std::io;
@@ -19,8 +22,6 @@ struct IfReq {
     name: [u8; IFNAMSIZ],
     data: [u8; 24],
 }
-
-const _: () = assert!(std::mem::size_of::<IfReq>() == 40);
 
 impl IfReq {
     fn new(name: &str) -> io::Result<Self> {
@@ -166,6 +167,15 @@ fn write_fd(fd: RawFd, packet: &[u8]) -> io::Result<()> {
 
 impl PacketIo for TunDevice {
     async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mtu = self.mtu;
+        if buf.len() < mtu {
+            // A TUN read takes one packet and silently discards what does not fit, so a
+            // short buffer would return a truncated datagram as if it were whole.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "buffer smaller than the interface MTU",
+            ));
+        }
         loop {
             let mut guard = self.fd.readable().await?;
             match guard.try_io(|inner| read_fd(inner.get_ref().as_raw_fd(), buf)) {
@@ -189,11 +199,6 @@ impl PacketIo for TunDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ifreq_layout_matches_kernel() {
-        assert_eq!(std::mem::size_of::<IfReq>(), 40);
-    }
 
     #[test]
     fn interface_name_is_nul_padded() {

@@ -23,19 +23,29 @@ pub struct CoreState {
     pub metrics: Arc<Metrics>,
     pub generation: AtomicU64,
     pub status: Mutex<GenerationState>,
-    pending: Mutex<Option<Pool>>,
+    /// Bumped for every `Prepare`, so an activation can only apply the snapshot it was
+    /// handed and a newer prepare invalidates an older one.
+    prepared: AtomicU64,
+    pending: Mutex<Option<(u64, Pool)>>,
     dispatcher: Arc<Dispatcher>,
+    resolver: Arc<crate::dns::Resolver>,
     pub shutdown: Notify,
 }
 
 impl CoreState {
-    pub fn new(metrics: Arc<Metrics>, dispatcher: Arc<Dispatcher>) -> Self {
+    pub fn new(
+        metrics: Arc<Metrics>,
+        dispatcher: Arc<Dispatcher>,
+        resolver: Arc<crate::dns::Resolver>,
+    ) -> Self {
         Self {
             metrics,
             generation: AtomicU64::new(1),
             status: Mutex::new(GenerationState::Active),
+            prepared: AtomicU64::new(1),
             pending: Mutex::new(None),
             dispatcher,
+            resolver,
             shutdown: Notify::new(),
         }
     }
@@ -66,8 +76,6 @@ pub enum GenerationState {
 struct ClientRequest {
     protocol_version: u32,
     request_id: u64,
-    #[serde(default)]
-    generation: u64,
     operation: Operation,
 }
 
@@ -101,6 +109,9 @@ struct ClientResponse {
 pub async fn serve(path: PathBuf, state: Arc<CoreState>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
+        // The socket carries root-only authority. Restricting the directory first means
+        // the inode mode is never the only gate, not even for an instant after bind.
+        tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await?;
     }
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}
@@ -180,7 +191,7 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                 let config: ClientConfig = serde_json::from_value(snapshot)
                     .map_err(|error| format!("invalid snapshot: {error}"))?;
                 let server = config.active_server().map_err(|error| format!("{error}"))?;
-                let remote = resolve_address(&server.address)
+                let remote = resolve_address(&config, &server.address)
                     .await
                     .map_err(|error| format!("{error}"))?;
                 build_pool(&config, server, remote).map_err(|error| format!("{error}"))
@@ -188,9 +199,10 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             .await;
             match prepared {
                 Ok(pool) => {
-                    *state.pending.lock().expect("pending") = Some(pool);
+                    let staged = state.prepared.fetch_add(1, Ordering::Relaxed);
+                    *state.pending.lock().expect("pending") = Some((staged, pool));
                     state.set_state(GenerationState::Prepared);
-                    reply(state, request.request_id, true, None)
+                    reply_with(state, request.request_id, staged, true, None)
                 }
                 Err(error) => {
                     state.set_state(GenerationState::Rejected);
@@ -199,17 +211,8 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             }
         }
         Operation::Activate { generation } => {
-            if request.generation != 0 && request.generation != generation {
-                state.set_state(GenerationState::Rejected);
-                return reply(
-                    state,
-                    request.request_id,
-                    false,
-                    Some("generation mismatch".into()),
-                );
-            }
             let pending = state.pending.lock().expect("pending").take();
-            let Some(pool) = pending else {
+            let Some((staged, pool)) = pending else {
                 state.set_state(GenerationState::Rejected);
                 return reply(
                     state,
@@ -218,14 +221,35 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     Some("no prepared snapshot".into()),
                 );
             };
+            if staged != generation {
+                // A later `Prepare` replaced this snapshot; activating it anyway would
+                // install a configuration the caller never received a confirmation for.
+                state.set_state(GenerationState::Rejected);
+                return reply(
+                    state,
+                    request.request_id,
+                    false,
+                    Some(format!(
+                        "generation {generation} is stale: snapshot {staged} is pending"
+                    )),
+                );
+            }
             state.dispatcher.replace(pool);
+            // Answers taken through the previous endpoint must not outlive it.
+            state.resolver.clear();
             state.generation.store(generation, Ordering::Relaxed);
             state.set_state(GenerationState::Active);
             reply(state, request.request_id, true, None)
         }
         Operation::Drain => {
-            state.set_state(GenerationState::Draining);
-            reply(state, request.request_id, true, None)
+            // Nothing stops accepting new flows yet, so a success here would let a caller
+            // tear down sessions it was told had already ended.
+            reply(
+                state,
+                request.request_id,
+                false,
+                Some("drain is not implemented".into()),
+            )
         }
         Operation::Stop => {
             state.set_state(GenerationState::Stopped);
@@ -245,12 +269,28 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
 }
 
 fn reply(state: &CoreState, request_id: u64, ok: bool, error: Option<String>) -> ClientResponse {
+    reply_with(
+        state,
+        request_id,
+        state.generation.load(Ordering::Relaxed),
+        ok,
+        error,
+    )
+}
+
+fn reply_with(
+    state: &CoreState,
+    request_id: u64,
+    generation: u64,
+    ok: bool,
+    error: Option<String>,
+) -> ClientResponse {
     ClientResponse {
         protocol_version: PROTOCOL_VERSION,
         version: crate::version().to_owned(),
         pid: std::process::id(),
         request_id,
-        generation: state.generation.load(Ordering::Relaxed),
+        generation,
         state: state.state(),
         ok,
         error,

@@ -22,6 +22,12 @@ b64url() {
   python3 -c 'import sys,base64; print(base64.urlsafe_b64encode(bytes.fromhex(sys.argv[1])).decode().rstrip("="))' "$1"
 }
 
+# Decimal thresholds do not compare in the shell; gate_ge exits 0 when the
+# measured value reaches the threshold.
+gate_ge() {
+  python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= float(sys.argv[2]) else 1)' "$1" "$2"
+}
+
 openssl genpkey -algorithm X25519 -out server.pem 2>/dev/null
 openssl genpkey -algorithm X25519 -out client.pem 2>/dev/null
 server_priv=$(openssl pkey -in server.pem -text -noout | sed -n '/^priv:/,/^pub:/p' | grep -v '^priv:\|^pub:' | tr -d ' :\n')
@@ -108,23 +114,55 @@ curl --noproxy '*' -sS -o /dev/null --max-time 180 http://10.99.0.1:18080/payloa
 end_ns=$(date +%s%N)
 mbps=$(python3 -c "print(round(838860800*1e9/($end_ns-$start_ns)/1e6, 2))")
 echo "throughput_mbps=$mbps"
+gate_ge "$mbps" 100 || {
+  echo "single-flow throughput gate failed: ${mbps} Mbps < 100 Mbps" >&2
+  exit 4
+}
 
-python3 - <<'PY' &
+python3 - <<'PY' > sockload.log 2>&1 &
 import socket, time
 socks = []
 for _ in range(256):
     sock = socket.socket()
     sock.connect(("10.99.0.1", 18080))
     socks.append(sock)
+print("established=%d" % len(socks), flush=True)
 time.sleep(30)
 PY
 SOCKLOAD=$!
+established=0
+for _ in $(seq 1 60); do
+  if grep -q '^established=256$' sockload.log 2>/dev/null; then
+    established=1
+    break
+  fi
+  kill -0 "$SOCKLOAD" 2>/dev/null || break
+  sleep 1
+done
+if [ "$established" != 1 ]; then
+  echo "256-connection load generator did not establish all sockets" >&2
+  cat sockload.log >&2
+  exit 8
+fi
 sleep 6
 rss_kib=$(awk '/VmRSS/{print $2}' "/proc/$CL/status")
 hwm_kib=$(awk '/VmHWM/{print $2}' "/proc/$CL/status")
 echo "rss_kib_256=$rss_kib"
 echo "hwm_kib=$hwm_kib"
-kill $SOCKLOAD 2>/dev/null || true
+# The design costs ~24 KiB per idle connection (two smoltcp socket buffers plus two rings)
+# over a ~3.5 MiB base, so 256 connections land near 9.6 MiB; the gate allows 12 MiB.
+RSS_LIMIT_KIB=12288
+[ "$rss_kib" -le "$RSS_LIMIT_KIB" ] || {
+  echo "RSS gate failed at 256 connections: ${rss_kib} KiB > ${RSS_LIMIT_KIB} KiB" >&2
+  exit 5
+}
+sockload_status=0
+wait "$SOCKLOAD" || sockload_status=$?
+if [ "$sockload_status" -ne 0 ]; then
+  echo "256-connection load generator exited with status $sockload_status" >&2
+  cat sockload.log >&2
+  exit 8
+fi
 sleep 3
 
 start_ns=$(date +%s%N)
@@ -136,12 +174,25 @@ echo "baseline20_mbps=$base20_mbps"
 tc qdisc add dev xp0 root netem loss 1%
 tc qdisc show dev xp0 | head -1
 start_ns=$(date +%s%N)
-curl --noproxy '*' -sS -o /dev/null --max-time 180 http://10.99.0.1:18080/payload20.bin
-loss_status=$?
+loss_status=0
+curl --noproxy '*' -sS -o /dev/null --max-time 180 http://10.99.0.1:18080/payload20.bin ||
+  loss_status=$?
 end_ns=$(date +%s%N)
-loss_mbps=$(python3 -c "print(round(167772160*1e9/($end_ns-$start_ns)/1e6, 2))")
+loss_mbps=0
+if [ "$loss_status" -eq 0 ]; then
+  loss_mbps=$(python3 -c "print(round(167772160*1e9/($end_ns-$start_ns)/1e6, 2))")
+fi
 echo "loss_1pct_mbps=$loss_mbps loss_curl_status=$loss_status"
 tc qdisc del dev xp0 root 2>/dev/null || true
+if [ "$loss_status" -ne 0 ]; then
+  echo "loss-phase transfer failed with curl status $loss_status" >&2
+  exit 7
+fi
+min_loss_mbps=$(python3 -c "print(round($base20_mbps/10, 2))")
+gate_ge "$loss_mbps" "$min_loss_mbps" || {
+  echo "1% loss gate failed: ${loss_mbps} Mbps < ${min_loss_mbps} Mbps (1/10 of ${base20_mbps} Mbps baseline)" >&2
+  exit 6
+}
 
 python3 - "$WORK/client.sock" <<'PY'
 import json, socket, struct, sys

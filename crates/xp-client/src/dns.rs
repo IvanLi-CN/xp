@@ -19,8 +19,11 @@ const TYPE_AAAA: u16 = 28;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_TTL: u32 = 30;
 const MAX_TTL: u32 = 3600;
-const DEFAULT_TTL: u32 = 60;
 const MAX_NAME_STEPS: usize = 128;
+/// Largest UDP answer this responder sends; a bigger one is truncated with TC set so the
+/// client retries over TCP instead of waiting for a datagram the stack cannot carry.
+const UDP_LIMIT: usize = 1232;
+const CLASS_IN: u16 = 1;
 
 /// Answer cache and upstream client.
 pub struct Resolver {
@@ -41,6 +44,7 @@ struct Query {
     rd: bool,
     name: String,
     qtype: u16,
+    qclass: u16,
     question_end: usize,
 }
 
@@ -54,51 +58,81 @@ impl Resolver {
         }
     }
 
+    /// Drops every cached answer. Called when the tunnel is rebuilt, so a name is not
+    /// answered with what the previous endpoint saw.
+    pub fn clear(&self) {
+        self.cache.lock().expect("cache").clear();
+    }
+
     /// Answers one datagram. Returns `None` only for messages that are not standard queries.
     pub async fn answer(&self, query: &[u8], dispatcher: &Dispatcher) -> Option<Vec<u8>> {
         let parsed = parse_query(query)?;
+        if parsed.qclass != CLASS_IN {
+            // Answering a non-IN class from the IN cache would hand back a record the
+            // client never asked for.
+            return Some(build_error(query, &parsed, 4));
+        }
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
             return Some(self.forward(query, &parsed, dispatcher).await);
         }
-        if let Some(addresses) = self.lookup(&parsed.name, parsed.qtype) {
-            return Some(build_response(query, &parsed, &addresses, DEFAULT_TTL));
-        }
         let key = (parsed.name.clone(), parsed.qtype);
-        let waiter = {
-            let mut inflight = self.inflight.lock().expect("inflight");
-            match inflight.get(&key) {
-                Some(existing) => Some(existing.clone()),
-                None => {
-                    inflight.insert(key.clone(), Arc::new(Notify::new()));
-                    None
+        // Every round either answers from the cache, becomes the leader, or waits for a
+        // leader that always wakes its waiters — so this loop terminates.
+        loop {
+            if let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype) {
+                return Some(build_response(query, &parsed, &addresses, ttl));
+            }
+            let leader = {
+                let mut inflight = self.inflight.lock().expect("inflight");
+                match inflight.get(&key) {
+                    Some(existing) => Some(existing.clone()),
+                    None => {
+                        inflight.insert(key.clone(), Arc::new(Notify::new()));
+                        None
+                    }
                 }
+            };
+            let Some(notify) = leader else {
+                let response = self.fetch(query, &parsed, dispatcher).await;
+                // Only the leader removes the entry: a waiter that fell through must not
+                // delete a newer group's notifier.
+                if let Some(notify) = self.inflight.lock().expect("inflight").remove(&key) {
+                    notify.notify_waiters();
+                }
+                return Some(response);
+            };
+            // Arm before re-checking the cache: `notify_waiters` keeps no permit, so a
+            // leader finishing in that gap would otherwise leave this task asleep.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype) {
+                return Some(build_response(query, &parsed, &addresses, ttl));
             }
-        };
-        if let Some(existing) = waiter {
-            existing.notified().await;
-            if let Some(addresses) = self.lookup(&parsed.name, parsed.qtype) {
-                return Some(build_response(query, &parsed, &addresses, DEFAULT_TTL));
-            }
+            notified.await;
         }
-        let response = self.fetch(query, &parsed, dispatcher).await;
-        let notify = self.inflight.lock().expect("inflight").remove(&key);
-        if let Some(notify) = notify {
-            notify.notify_waiters();
-        }
-        Some(response)
     }
 
-    fn lookup(&self, name: &str, qtype: u16) -> Option<Vec<IpAddr>> {
+    /// Returns the cached addresses and the TTL they have left.
+    fn lookup(&self, name: &str, qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
+        let now = Instant::now();
+        let key = (name.to_owned(), qtype);
         let mut cache = self.cache.lock().expect("cache");
-        let entry = cache.get(&(name.to_owned(), qtype))?;
-        if entry.expires <= Instant::now() {
-            cache.remove(&(name.to_owned(), qtype));
+        let entry = cache.get(&key)?;
+        if entry.expires <= now {
+            cache.remove(&key);
             return None;
         }
-        Some(entry.addresses.clone())
+        // Advertising the full TTL again would outlive the record on the client side.
+        let left = u32::try_from(entry.expires.duration_since(now).as_secs()).unwrap_or(MAX_TTL);
+        Some((entry.addresses.clone(), left.clamp(MIN_TTL, MAX_TTL)))
     }
 
     fn store(&self, name: &str, qtype: u16, addresses: Vec<IpAddr>, ttl: u32) {
+        if ttl == 0 {
+            // TTL 0 means "do not cache": the upstream is forcing a re-resolution.
+            return;
+        }
         let ttl = ttl.clamp(MIN_TTL, MAX_TTL);
         let mut cache = self.cache.lock().expect("cache");
         if cache.len() >= self.cache_capacity {
@@ -127,6 +161,9 @@ impl Resolver {
         let Some(response) = upstream else {
             return build_error(query, parsed, 2);
         };
+        if !answers_the_question(query, &response) {
+            return build_error(query, parsed, 2);
+        }
         if let Some((addresses, ttl)) = parse_answers(&response, parsed.qtype) {
             self.store(&parsed.name, parsed.qtype, addresses, ttl);
         }
@@ -138,7 +175,17 @@ impl Resolver {
             .await
             .ok()
             .and_then(Result::ok);
-        upstream.unwrap_or_else(|| build_error(query, parsed, 2))
+        match upstream {
+            // A relayed answer that does not fit one datagram is truncated, not dropped.
+            Some(response) if answers_the_question(query, &response) => {
+                if response.len() <= UDP_LIMIT {
+                    response
+                } else {
+                    build_truncated(query, parsed)
+                }
+            }
+            _ => build_error(query, parsed, 2),
+        }
     }
 
     async fn upstream(&self, query: &[u8], dispatcher: &Dispatcher) -> io::Result<Vec<u8>> {
@@ -154,10 +201,151 @@ impl Resolver {
         flow.write_all(query).await?;
         let mut len_buf = [0u8; 2];
         flow.read_exact(&mut len_buf).await?;
-        let mut response = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+        let size = usize::from(u16::from_be_bytes(len_buf));
+        if size < 12 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short dns response",
+            ));
+        }
+        let mut response = vec![0u8; size];
         flow.read_exact(&mut response).await?;
         Ok(response)
     }
+}
+
+/// Resolves `name` without the system resolver.
+///
+/// The router's own resolver points back at this client, so a bootstrapping lookup
+/// through `getaddrinfo` would close a loop on itself. Queries go straight to
+/// `upstream` in plaintext and, on Linux, leave through `bind_iface`.
+pub async fn resolve_host(
+    name: &str,
+    upstream: SocketAddr,
+    bind_iface: Option<&str>,
+) -> io::Result<Vec<IpAddr>> {
+    let socket = bootstrap_socket(upstream, bind_iface).await?;
+    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {name}"));
+    for qtype in [TYPE_A, TYPE_AAAA] {
+        match query_plain(&socket, name, qtype).await {
+            Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
+            Ok(_) => {
+                last = io::Error::new(io::ErrorKind::NotFound, format!("{name} has no address"))
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+async fn bootstrap_socket(
+    upstream: SocketAddr,
+    iface: Option<&str>,
+) -> io::Result<tokio::net::UdpSocket> {
+    let bind: SocketAddr = if upstream.is_ipv4() {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    };
+    let socket = std::net::UdpSocket::bind(bind)?;
+    if let Some(iface) = iface {
+        bind_device(&socket, iface)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.connect(upstream)?;
+    tokio::net::UdpSocket::from_std(socket)
+}
+
+#[cfg(target_os = "linux")]
+fn bind_device(socket: &std::net::UdpSocket, iface: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let name = iface.as_bytes();
+    if name.is_empty() || name.len() >= 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid interface name",
+        ));
+    }
+    // SAFETY: the option value is a readable slice of `name` and its length is passed
+    // alongside; the fd is valid for the duration of the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            name.len() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_device(_socket: &std::net::UdpSocket, _iface: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "binding a socket to an interface requires Linux",
+    ))
+}
+
+async fn query_plain(
+    socket: &tokio::net::UdpSocket,
+    name: &str,
+    qtype: u16,
+) -> io::Result<Vec<IpAddr>> {
+    let query = build_query(next_query_id(), name, qtype)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
+    let mut buf = [0u8; 1500];
+    let mut last = io::Error::new(io::ErrorKind::TimedOut, "dns upstream did not answer");
+    for _ in 0..2 {
+        socket.send(&query).await?;
+        match tokio::time::timeout(UPSTREAM_TIMEOUT, socket.recv(&mut buf)).await {
+            Ok(Ok(size)) if size >= 12 && buf[..2] == query[..2] => {
+                return Ok(parse_answers(&buf[..size], qtype)
+                    .map(|(addresses, _)| addresses)
+                    .unwrap_or_default());
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => last = error,
+            Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"),
+        }
+    }
+    Err(last)
+}
+
+fn build_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
+    let name = name.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    let mut message = Vec::with_capacity(name.len() + 18);
+    message.extend_from_slice(&id.to_be_bytes());
+    message.extend_from_slice(&0x0100u16.to_be_bytes());
+    message.extend_from_slice(&1u16.to_be_bytes());
+    message.extend_from_slice(&[0u8; 6]);
+    for label in name.split('.') {
+        let length = u8::try_from(label.len())
+            .ok()
+            .filter(|length| *length <= 63)?;
+        if length == 0 {
+            return None;
+        }
+        message.push(length);
+        message.extend_from_slice(label.as_bytes());
+    }
+    message.push(0);
+    message.extend_from_slice(&qtype.to_be_bytes());
+    message.extend_from_slice(&1u16.to_be_bytes());
+    Some(message)
+}
+
+fn next_query_id() -> u16 {
+    use std::sync::atomic::AtomicU16;
+    static NEXT: AtomicU16 = AtomicU16::new(0x1d0f);
+    NEXT.fetch_add(0x9e37, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn parse_query(message: &[u8]) -> Option<Query> {
@@ -177,12 +365,16 @@ fn parse_query(message: &[u8]) -> Option<Query> {
         return None;
     }
     let qtype = u16::from_be_bytes([message[pos], message[pos + 1]]);
+    let qclass = u16::from_be_bytes([message[pos + 2], message[pos + 3]]);
     pos += 4;
     Some(Query {
         id: u16::from_be_bytes([message[0], message[1]]),
         rd: flags & 0x0100 != 0,
-        name,
         qtype,
+        // Names are case-insensitive, so folding here keeps one cache entry per name
+        // instead of one per spelling; the question is still echoed from the raw query.
+        name: name.to_ascii_lowercase(),
+        qclass,
         question_end: pos,
     })
 }
@@ -220,15 +412,33 @@ fn read_name(message: &[u8], start: usize) -> Option<(String, usize)> {
     None
 }
 
+/// True when `response` answers this exact query: same id, a response bit, and the
+/// standard header.
+fn answers_the_question(query: &[u8], response: &[u8]) -> bool {
+    response.len() >= 12 && response[2] & 0x80 != 0 && response[..2] == query[..2]
+}
+
 fn build_response(query: &[u8], parsed: &Query, addresses: &[IpAddr], ttl: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(query.len() + addresses.len() * 16 + 12);
-    out.extend_from_slice(&parsed.id.to_be_bytes());
-    let mut flags = 0x8000u16;
-    if parsed.rd {
-        flags |= 0x0100;
+    // A UDP answer has to fit one datagram. Records that do not fit are dropped and TC is
+    // set, so the client retries over TCP instead of waiting for a reply that never lands.
+    let mut used = parsed.question_end;
+    let mut listed = 0usize;
+    for address in addresses {
+        let record = match address {
+            IpAddr::V4(_) => 16,
+            IpAddr::V6(_) => 28,
+        };
+        if used + record > UDP_LIMIT {
+            break;
+        }
+        used += record;
+        listed += 1;
     }
-    flags |= 0x0080;
-    out.extend_from_slice(&flags.to_be_bytes());
+    let truncated = listed < addresses.len();
+    let addresses = &addresses[..listed];
+    let mut out = Vec::with_capacity(used);
+    out.extend_from_slice(&parsed.id.to_be_bytes());
+    out.extend_from_slice(&flags(parsed, truncated).to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&(addresses.len() as u16).to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -256,15 +466,37 @@ fn build_response(query: &[u8], parsed: &Query, addresses: &[IpAddr], ttl: u32) 
     out
 }
 
-fn build_error(query: &[u8], parsed: &Query, rcode: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parsed.question_end + 12);
-    out.extend_from_slice(&parsed.id.to_be_bytes());
-    let mut flags = 0x8000u16 | u16::from(rcode & 0x0F);
+/// Response flags: QR, recursion available, the echoed recursion-desired bit, and TC.
+fn flags(parsed: &Query, truncated: bool) -> u16 {
+    let mut flags = 0x8080u16;
     if parsed.rd {
         flags |= 0x0100;
     }
-    flags |= 0x0080;
-    out.extend_from_slice(&flags.to_be_bytes());
+    if truncated {
+        flags |= 0x0200;
+    }
+    flags
+}
+
+fn build_error(query: &[u8], parsed: &Query, rcode: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parsed.question_end + 12);
+    out.extend_from_slice(&parsed.id.to_be_bytes());
+    let mut header = flags(parsed, false) | u16::from(rcode & 0x0F);
+    header &= !0x0200;
+    out.extend_from_slice(&header.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&query[12..parsed.question_end]);
+    out
+}
+
+/// Empty answer with TC set: the client retries this name over TCP.
+fn build_truncated(query: &[u8], parsed: &Query) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parsed.question_end + 12);
+    out.extend_from_slice(&parsed.id.to_be_bytes());
+    out.extend_from_slice(&flags(parsed, true).to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -332,21 +564,62 @@ mod tests {
     use super::*;
 
     fn query(name: &str, qtype: u16) -> Vec<u8> {
-        let mut message = Vec::new();
-        message.extend_from_slice(&0x1234u16.to_be_bytes());
-        message.extend_from_slice(&0x0100u16.to_be_bytes());
-        message.extend_from_slice(&1u16.to_be_bytes());
-        message.extend_from_slice(&0u16.to_be_bytes());
-        message.extend_from_slice(&0u16.to_be_bytes());
-        message.extend_from_slice(&0u16.to_be_bytes());
-        for label in name.split('.') {
-            message.push(label.len() as u8);
-            message.extend_from_slice(label.as_bytes());
-        }
-        message.push(0);
-        message.extend_from_slice(&qtype.to_be_bytes());
-        message.extend_from_slice(&1u16.to_be_bytes());
-        message
+        build_query(0x1234, name, qtype).expect("query")
+    }
+
+    #[test]
+    fn cached_answers_report_the_remaining_ttl() {
+        let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+        resolver.store(
+            "example.com",
+            TYPE_A,
+            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
+            120,
+        );
+        let (addresses, ttl) = resolver.lookup("example.com", TYPE_A).expect("hit");
+        assert_eq!(addresses.len(), 1);
+        assert!((MIN_TTL..=120).contains(&ttl), "ttl {ttl}");
+    }
+
+    #[test]
+    fn rejects_a_name_that_cannot_be_encoded() {
+        assert!(build_query(1, "", TYPE_A).is_none());
+        let long = "a".repeat(64);
+        assert!(build_query(1, &long, TYPE_A).is_none());
+    }
+
+    #[test]
+    fn truncates_a_reply_that_cannot_fit_one_datagram() {
+        let message = query("example.com", TYPE_A);
+        let parsed = parse_query(&message).expect("query");
+        let many: Vec<IpAddr> = (0..200)
+            .map(|index| IpAddr::V4(Ipv4Addr::new(10, 0, index, 1)))
+            .collect();
+        let response = build_response(&message, &parsed, &many, 60);
+        assert!(response.len() <= UDP_LIMIT, "{}", response.len());
+        assert_eq!(
+            u16::from_be_bytes([response[2], response[3]]) & 0x0200,
+            0x0200
+        );
+    }
+
+    #[test]
+    fn folds_the_cache_key_case() {
+        let upper = parse_query(&query("Example.COM", TYPE_A)).expect("query");
+        let lower = parse_query(&query("example.com", TYPE_A)).expect("query");
+        assert_eq!(upper.name, lower.name);
+    }
+
+    #[test]
+    fn does_not_cache_a_zero_ttl() {
+        let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+        resolver.store(
+            "example.com",
+            TYPE_A,
+            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
+            0,
+        );
+        assert!(resolver.lookup("example.com", TYPE_A).is_none());
     }
 
     #[test]

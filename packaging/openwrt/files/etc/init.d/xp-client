@@ -10,7 +10,7 @@ start_service() {
 	config_load xp-client
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
-	config_get listen main listen '0.0.0.0:6170'
+	config_get listen main listen '127.0.0.1:6170'
 	config_get config main config '/etc/xp-client/config.json'
 	config_get control_socket main control_socket '/run/xp-client/core.sock'
 
@@ -22,7 +22,10 @@ start_service() {
 		--config "$config" \
 		--control-socket "$control_socket" \
 		--listen "$listen"
-	procd_set_param respawn 3600 5 0
+	# Bounded respawn: five restarts five seconds apart, then the instance stays
+	# down so LuCI/status shows a failed service instead of a device that flaps
+	# forever on a bad config or a missing capability.
+	procd_set_param respawn 3600 5 5
 	procd_set_param file "$config"
 	procd_set_param limits nofile="4096 4096"
 	procd_set_param stdout 1
@@ -38,7 +41,11 @@ service_triggers() {
 }
 
 reload_service() {
-	/usr/libexec/xp-client-routing apply
+	# The daemon reads config.json only at startup, so a reload restarts the
+	# instance to pick up an edited file. The netdev hotplug re-applies steering
+	# when the new TUN appears; the explicit apply covers a TUN already up.
+	restart
+	/usr/libexec/xp-client-routing apply || true
 }
 
 # procd stops only the daemon; make sure the core (and its TUN) is gone before

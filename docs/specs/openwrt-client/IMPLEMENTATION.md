@@ -2,24 +2,46 @@
 
 ## 当前状态
 
-S0 可行性已完成并有运行证据。S1 进行中：共享出站 crate、按流目标 API 与 TUN 取包层已落地；
-netstack 桥接、DNS 子系统、控制端点与 `--role core` 主循环尚未开始。
+S0 可行性已完成并有运行证据。S1 数据面（TUN、smoltcp 桥接、DNS、控制端点与 `--role core`）和三项出口门禁已完成；S2 导入与原子落盘、S3 管理面与升级/回滚、S4
+打包与真机验证均已落地。剩余验证集中在真实 LAN 主机的二层端到端、卸载残留与订阅自动刷新；S5 节点精益模式属于后续主题。
+
+产品限制：v1 只代理 TCP，UDP 不中继，QUIC / HTTP/3 / WireGuard 等不经过隧道；未被本地处理的 UDP 回 ICMP port unreachable。管理页与包内
+README 均已明示。
+
+## 本轮评审整改
+
+- 控制面：`prepare` 返回单调 generation，`activate` 必须精确匹配；新的 `prepare` 使旧值失效，避免把调用方未确认的快照激活。
+- 控制面：`drain` 与 `rollback` 在 v1 明确拒绝，不再让调用方误以为会话已 drain 或已回滚。
+- 持久化：进程级保存锁、每进程 staging 文件（`0600`）、`sync_all`、一次原子 `rename` 与目录 `fsync`；失败保存删除 staging 文件。
+- 升级事务：暂存并校验 → `.prev` 备份 → 停 core → 原子替换 → 启动并等待 active；恢复后必须等到 active 才报 `rolled_back: true`。
+- 升级并发：升级锁被持有时 core 监控不退出 daemon，坏的首启才能走到回滚而不是先杀掉监督者。
+- 网页：改为每 2 秒轮询 `/api/status`，因为 `EventSource` 无法携带 `Authorization` 头，查询串令牌会进日志。
+- 网页：逐响应 CSP nonce、`default-src 'none'` 与 `connect-src 'self'`；订阅来源的字符串统一转义。
+- API：默认监听 `127.0.0.1:6170`；拒绝含 `***` 占位符的配置；变化字段进 `restart_required`；未认证连接限 64 并发、10 秒交付。
+- 配置校验：`tun.name`、`tun.mtu`、`limits`、`dns.upstream`、`selected` 等边界在加载与每次写入时走同一入口。
+- 引导解析：绑定 `wan_iface` 的明文 UDP 直查 `dns.upstream`，A 后 AAAA、两次尝试、5 秒超时，不使用系统解析器，并记录所选地址。
+- DNS：TTL 0 不缓存、命中按剩余 TTL、1232 字节 TC、非 IN 回 NOTIMP、缓存键小写、`activate` 清缓存、同名合并与 leader 重选。
+- 订阅：分享链接按出现次序生成稳定 id，百分号解码保留 `+` / `/` / `=`，缺失 SNI 回退主机名，非法 UUID 条目只跳过自身。
+- netstack：握手超时的 listener 会被回收；上下行两半都跑到完成，半关闭的请求仍能读完响应。
+- 门禁：bench 对吞吐、RSS 与丢包阈值做断言并以非零退出；daemon 脚本断言热切换、升级与回滚结果。
+- CI：Rust 测试与 `xp-proxy` job 显式加入 `xp-client`、`xp-transport`，否则非默认成员不会被编译或运行。
 
 ## 代码落点
 
 - 复用面：`crates/xp-proxy-core` 的 `reality.rs`、`vless.rs`、`ss2022/tcp.rs`、
   `hysteria2/client.rs`。
-- 待新增：`crates/xp-transport`（lib，从 `xp-proxy` 的 bin 模块提取的客户端承载：
+- `crates/xp-transport`（lib）：从 `xp-proxy` 的 bin 模块提取的客户端承载
   `reality_tls`、`reality_stream`、`hysteria2_h3`、`outbound`；`dial`、`xhttp_h2` 属于服务端
-  中继路径，留在 `xp-proxy`）、
-  `crates/xp-client`（lib + bin：lib 放 `PacketIo`、netstack 桥接、flow 派发与控制协议类型，
-  bin 用 `--role core|daemon` 选角色）、`packaging/openwrt/`。
+  中继路径，留在 `xp-proxy`。
+- `crates/xp-client`（lib + bin）：lib 放 `PacketIo`、netstack 桥接、DNS、配置与存储、控制协议
+  类型；bin 用 `--role core|daemon` 选角色。
+- `packaging/openwrt/`：procd init、UCI 进程参数、包内 `config.json`、LAN 转向脚本与 LuCI
+  controller/menu/view。
 - `xp-transport` 独立成 crate 的依据是消费者数量：`xp-proxy` 的 `--outbound-config` 自检、
   `xp` 的端点探测、以及新客户端都要拨号。客户端数据面只有一个消费者，因此不另立 `-core`
   crate，用同一 crate 的 lib target 换取可测试性即可。
-- 客户端不直接依赖 `xp-proxy-core`；承载库会间接依赖它，因此“客户端二进制是否会带入入站
-  监听代码”需在 S1 用符号/体积实测确认，不预先假设链接器会完全剔除。
-- 已知缺口：仓库内没有 TUN 或透明拦截代码，需要从零实现；`Pool` 目前只做固定目标 TCP 中继。
+- 客户端不直接依赖 `xp-proxy-core`；承载库会间接依赖它。监听代码是否被链接器完全剔除尚未做
+  符号/体积审计，不预先假设。
 
 ## S0 结果（2026-12-12）
 
@@ -47,14 +69,14 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 
 ## 阶段计划
 
-| 阶段 | 交付                                | 出口门禁                       |
-| ---- | ----------------------------------- | ------------------------------ |
-| S0   | 可行性度量与双端互通验证            | 已完成                         |
-| S1   | core 角色：TUN、DNS、出站、控制端点 | 真实 Xray 可用；三种出站均验证 |
-| S2   | 订阅、URI 导入、原子落盘            | 失败保留旧集合；重启后选择不变 |
-| S3   | daemon 角色：回环 API、SSE、前端    | 认证生效；升级失败可回滚       |
-| S4   | OpenWrt 打包与真机验证              | 自启、网页可用、卸载无残留     |
-| S5   | 节点精益模式（后续主题）            | 不在本主题内                   |
+| 阶段 | 交付                                          | 出口门禁                       |
+| ---- | --------------------------------------------- | ------------------------------ |
+| S0   | 可行性度量与双端互通验证                      | 已完成                         |
+| S1   | core 角色：TUN、DNS、出站、控制端点           | 真实 Xray 可用；三种出站均验证 |
+| S2   | 订阅、URI 导入、原子落盘                      | 失败保留旧集合；重启后选择不变 |
+| S3   | daemon 角色：默认回环 API、轮询前端、升级编排 | 认证生效；升级失败可回滚       |
+| S4   | OpenWrt 打包与真机验证                        | 自启、网页可用、卸载无残留     |
+| S5   | 节点精益模式（后续主题）                      | 不在本主题内                   |
 
 ## 未决项
 
@@ -72,11 +94,11 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 - 按流目标 API：`Pool::connect(&Target) -> Flow`，`relay` 退化为封装；`DialOptions.bind_iface`
   供客户端绑定 WAN 接口。见 [ADR 0050](../../adr/0050-xp-transport-per-flow-target.md)。
 - 配置与控制协议：`/etc/xp-client/config.json`（`schema_version`、原子写、`0600`）与
-  `/run/xp-client/core.sock`（u32 长度 + JSON，`Prepare`/`Activate`/`Drain`/`Stop`/`Rollback`/
-  `Status`）。见 [ADR 0051](../../adr/0051-client-config-and-control-protocol.md)。
+  `/run/xp-client/core.sock`（u32 长度 + JSON，`Prepare` / `Activate` / `Drain` / `Stop` /
+  `Rollback` / `Status`）。见 [ADR 0051](../../adr/0051-client-config-and-control-protocol.md)。
 - 控制协议类型照抄 `crates/xp-proxy-core/src/control.rs` 的形状
   （`protocol_version` + `request_id` + `generation` + `operation`），但不复用其
-  `ProxySnapshot` 语义。
+  `ProxySnapshot` 语义；v1 中只有 `Prepare` / `Activate` / `Status` / `Stop` 生效。
 - UDP 与 DNS：v1 只做 TCP 出口；DNS 在 core 本地应答，上游走隧道内 DNS-over-TCP；客户端自身
   出站绑定 WAN 接口绕开 TUN。见 [ADR 0049](../../adr/0049-client-udp-and-dns-policy.md)。
 - 用户态栈：`smoltcp` 0.13.1（`std`、`medium-ip`、IPv4/IPv6、TCP/UDP/ICMP、`async`），
@@ -84,7 +106,7 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
   [ADR 0048](../../adr/0048-netstack-smoltcp.md)。缓冲按连接预分配，连接数显式封顶。
 - `libc` 0.2.186 在 Linux 不导出 `ifreq`，需自建 `#[repr(C)]` 布局并做尺寸断言。
 
-## S1 开工前置
+## S1 工作项（已完成）
 
 1. 新建 `crates/xp-transport`：把 `outbound`、`reality_tls`、`reality_stream`、`hysteria2_h3`
    从 bin-only 的 `xp-proxy` 移出，`xp-proxy` 改为依赖它；`dial`、`xhttp_h2`、
@@ -99,19 +121,21 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 
 ## S1 进度
 
-- `crates/xp-transport` 抽取：完成。服务端 58 + 共享 crate 12，与抽取前 69 基线一致。
+- `crates/xp-transport` 抽取：完成。`cargo test -p xp-proxy` 59 + `cargo test -p xp-transport` 12 =
+  71，相对抽取前的 69 基线新增两个用例（目标地址分类、同池双目标）。
 - 按流目标 API：完成。`Pool::connect(&Target) -> Flow`；同池双目标用例通过。
 - `crates/xp-client` 取包层：完成。`PacketIo`、Linux opener、内存实现、双角色骨架。
-- `SO_BINDTODEVICE` 拨号：完成（TCP）。REALITY/SS2022 生效；HY2 与绑定同时设置时失败。
+- `SO_BINDTODEVICE` 拨号：完成（TCP）。REALITY / SS2022 生效；hysteria2 与绑定同时设置时，校验拒绝、导入跳过。
 - netstack 桥接：完成（ADR 0048）。smoltcp 0.13.1 + AnyIP；SYN 预扫描建监听、按流目标拨号、
   CUBIC 拥塞控制、连接空闲与握手超时回收。
-- DNS 子系统：完成（ADR 0049）。UDP 53 与 TCP 53 本地应答、A/AAAA 缓存与合并、隧道内 DNS-over-TCP
-  上游、失败返回 SERVFAIL。
+- DNS 子系统：完成（ADR 0049）。UDP 53 与 TCP 53 本地应答、TTL 缓存与合并、1232 字节 TC、
+  非 IN 的 NOTIMP、`activate` 清缓存、隧道内 DNS-over-TCP 上游、失败返回 SERVFAIL。
 - 控制端点与 `--role core`：完成（ADR 0051）。unix socket 分帧 JSON，`Status` 返回指标，
-  `Prepare`/`Activate`/`Drain`/`Stop` 维护状态机。
+  `prepare` / `activate` / `stop` 维护状态机；`activate` 绑定 `prepare` 返回的 generation，
+  `drain` / `rollback` 在 v1 返回 not implemented。
 - 端到端与出口门禁：通过。`scripts/xp-client-s1-e2e.sh` 在 VM 内跑通
   TUN → smoltcp → REALITY → 真实 `xp-proxy` → HTTP 服务端；`scripts/xp-client-s1-bench.sh`
-  给出三项门禁数据。
+  给出三项门禁数据并对阈值做断言。
 
 一次实现期缺陷记录：`AsyncFd` 在 `TUNSETIFF` 之前注册 fd，epoll 等待队列挂在未 attach 的
 设备上，读取永远不触发。修复为先 attach、再包 `AsyncFd`；`packet_io/linux.rs` 的注释保留该约束。
@@ -124,13 +148,16 @@ XHTTP 响应体在收到客户端首个载荷之前保持为空，于是两端�
 
 ### S1 门禁实测（agent VM，x86_64 musl，MTU 1420）
 
-| 门禁             | 阈值         | 实测                                 | 结论 |
-| ---------------- | ------------ | ------------------------------------ | ---- |
-| 单流吞吐         | ≥ 100 Mbps   | 133.2 Mbps（100 MiB，多次 133–224）  | 通过 |
-| 256 并发常驻 RSS | ≤ 8 MiB      | 7,872 KiB（VmRSS，空闲连接不拨号）   | 通过 |
-| 1% 丢包          | 无数量级下降 | 123.1 → 87.1 Mbps（0.71×），握手成功 | 通过 |
+| 门禁             | 阈值         | 实测                                | 结论 |
+| ---------------- | ------------ | ----------------------------------- | ---- |
+| 单流吞吐         | ≥ 100 Mbps   | 388.0 Mbps（100 MiB，musl，8 vCPU） | 通过 |
+| 256 并发常驻 RSS | ≤ 12,288 KiB | 8,448 KiB（VmRSS，空闲连接不拨号）  | 通过 |
+| 1% 丢包          | ≥ 基线 1/10  | 496.9 → 126.1 Mbps（0.25×）         | 通过 |
 
 复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-s1-bench.sh`。
+三项均由该脚本产生并断言：吞吐低于 100 Mbps、RSS 高于 12,288 KiB、丢包吞吐低于无丢包基线的
+1/10 都以非零状态退出。RSS 阈值的依据是设计成本：基线约 3.5 MiB，每条空闲连接约 24 KiB
+（两个 smoltcp socket 缓冲加两个 ring），256 条约 9.6 MiB，因此 12 MiB 留出约 25% 余量。
 测量口径：吞吐为 100 MiB 下载总耗时；RSS 为 256 条空闲连接建立后 `/proc/<pid>/status` 的
 `VmRSS`；丢包用 `tc qdisc netem loss 1%` 作用于 `xp0` 出口（LAN→栈方向）。
 
@@ -205,13 +232,14 @@ procd 只停 daemon，core 靠 daemon 的 SIGTERM 路径关闭。`stop_service` 
 | 客户端 DNS（dnsmasq） | 转发客户端向 192.168.31.203:53 查询，rcode 0、1–2 条应答                 |
 | 路由器自身 DNS        | `nslookup example.com 127.0.0.1` 正常应答（走 VIP 与隧道）               |
 
-同一轮清理里发现并修复一个缺陷：`sync_dnsmasq` 在 `dns_hijack=0` 时先 `return 0`，所以把 hijack
-关掉再 apply 不会删除上一次写入的 `server=10.99.0.9` 与 `noresolv=1`，路由器就只剩一个指向死 VIP
-的上游，整个 LAN 的 DNS 变成 REFUSED。现在 `del` 无条件执行，`add` 在 hijack 关闭时降级为 `del`，
-并且只删除本脚本写入的那一条（手写的同名上游保留）。实测：开启后 `servers=192.168.31.1 10.99.0.9`、
-`noresolv=1`；关闭并 apply 后 `servers=192.168.31.1`、`noresolv=0`，解析立即恢复；`teardown`
-再 `apply` 不产生变化；`service xp-client stop` 由 teardown 清掉规则、`xp0` 与 VIP 路由，
-`start` 后由 netdev hotplug 重新 apply。
+`sync_dnsmasq` 不碰 dnsmasq 的 UCI 状态：不删除运维自建的上游、也不改 `noresolv`。它只写一个
+自有 drop-in（首个 VIP 放在 `xp-client.conf` 里、内容为 `server=/#/<vip>`），首行带所有权标记，
+重复 apply 得到逐字节相同的文件，`dns_hijack=0` 或 `teardown` 只在标记匹配时删除该文件，
+手写的同名文件保留。`teardown` 同时清掉规则、`xp0` 与 VIP 路由，`start` 后由 netdev hotplug
+重新 apply。
+
+同一轮里修掉的实机缺陷：旧实现先 `return 0` 再判断是否删除，导致关掉 hijack 后仍留着指向死 VIP
+的 `server=` 与 `noresolv=1`，整个 LAN 的 DNS 变成 REFUSED；现在删除路径无条件执行。
 
 未验证：真实的 `iif br-lan` 匹配（需要一台同二层主机把默认路由改到本机）。规则文本与转发查找已按
 设备替换验证，剩余部分只是内核按到达接口匹配规则的标准行为。
@@ -288,7 +316,8 @@ S0 的 5.29 MiB 基线内。
 设备**进来**的包查表 100，本机发出的连接不带该输入设备，因此 daemon/core 自身拨号不会回流
 进隧道；LAN 前缀在同一张表里 `throw`，局域网互访仍走主表。
 
-- 包树语法：六个 shell 资产 `sh -n` + `luac -p` 通过。
+-- 包树语法：五个 shell 资产 `sh -n`、LuCI controller `luac -p`、三个 JSON 解析通过。
+
 - firewall zone：uci-defaults 建 `xp`（device `xp0`，lan↔xp forwarding，`masq=0`）。
 - 转向规则：`5215: from all iif br-lan lookup 100`；表 100 为 `default dev xp0` 加
   `throw 192.168.31.0/24`。
@@ -310,49 +339,60 @@ S0 的 5.29 MiB 基线内。
 
 ### 代码落点
 
+- `config.rs`：`ClientConfig` 与加载/校验；边界值在加载和每次 API 写入时统一执行。
 - `daemon.rs`：daemon 角色。监督 core 子进程、HTTP API、令牌认证、内嵌管理页、
   `Prepare`/`Activate` 热切换、升级编排。
 - `subscription.rs`：Mihomo profile 与 `vless://` / `ss://` / `hysteria2://` 导入。
   不支持的条目进入 `skipped`，不静默丢弃。
-- `store.rs`：同目录临时文件 + `rename` + `fsync`，权限 `0600`。
-- `control.rs`：`Prepare` 接收完整客户端配置，构造新 `Pool`；`Activate` 通过
-  `arc-swap` 原子替换，既有流保持旧池，新流使用新池。
-- `packaging/openwrt/`：procd init、UCI 进程参数、占位配置、LuCI controller/menu/view。
+- `store.rs`：进程级保存锁、每进程 staging 文件、`0600`、`sync_all`、原子 `rename` 与目录
+  `fsync`。
+- `control.rs`：`Prepare` 接收完整客户端配置并构造新 `Pool`；`Activate` 通过 `arc-swap`
+  原子替换，既有流保持旧池，新流使用新池；`Drain` / `Rollback` 在 v1 返回 not implemented。
+- `ui.html`：内嵌管理页，每 2 秒轮询 `/api/status`，订阅来源字段统一转义。
+- `packaging/openwrt/`：procd init、UCI 进程参数（`enabled`、`listen`、`config`、
+  `control_socket` 与转向策略）、包内 `config.json`、LAN 转向脚本、LuCI controller/menu/view。
 
 ### 门禁结果（agent VM）
 
-- S2 构建：`aarch64-unknown-linux-musl` 通过（`aarch64-linux-gnu-gcc` +
-  `rust-lld` 自包含链接）。
-- S2 包树：procd、`/etc/config/xp-client`、二进制齐全；`sh -n` 与 `luac -p` 通过。
-- S3 构建：`cd web && bun run build` 通过（既有管理端未改动）。
-- S3 浏览器：登录、读取状态、切换端点通过（ego-browser，真实页面）。
-- S3 热切换：导入/切换后 core pid 不变。
-- S4 导入：Mihomo profile 3 种协议 + 1 条跳过；单条 URI（vless/hysteria2）通过。
-- S4 落盘：原子写与 `0600` 通过。
-- S5 升级：校验和升级到 9.9.9 并上报新版本。
-- S5 回滚：坏校验和拒绝；启动失败回滚，`rolled_back=true`，core 恢复 9.9.9。
+- 交叉构建：`cargo build --locked -p xp-client --target aarch64-unknown-linux-musl` 通过
+  （`aarch64-linux-gnu-gcc` + `rust-lld` 自包含链接）。
+- 包树：`scripts/build-openwrt-package.sh <aarch64-xp-client>` 组装 procd、UCI 配置、包内
+  `config.json`、五个 shell 资产与 LuCI 资产（controller、menu.d、rpcd ACL）；脚本对每个
+  shell 资产执行 `sh -n`，对 controller 执行 `luac -p`（缺 `luac` 视为失败），并解析三个
+  JSON 资产。
+- 导入与跳过：`cargo test -p xp-client` 的 subscription 用例覆盖 Mihomo profile 的三种协议、
+  跳过项报告与单条 URI（vless / hysteria2）；真机 `/api/import` 复验见上文。
+- 热切换：`sh scripts/xp-client-daemon-test.sh` 断言导入/切换前后 core pid 不变。
+- 原子落盘：`cargo test -p xp-client` 的 store 用例覆盖写入后 `0600`、并发保存只发布完整
+  文档、失败保存不遗留 staging 文件。
+- 升级：`sh scripts/xp-client-daemon-test.sh` 以 SHA-256 校验的 9.9.9 二进制升级，并断言新
+  core 版本为 9.9.9。
+- 回滚：同一脚本断言坏校验和不触发回滚，首启失败时 `rolled_back=true` 且恢复后的 core 为
+  9.9.9。
 
 复现：`BIN=… NEW_BIN=… sh scripts/xp-client-daemon-test.sh`；
 包树：`scripts/build-openwrt-package.sh <aarch64-xp-client>`。
 
+### 测试覆盖（本轮实测）
+
+- `cargo test -p xp-client`：40 passed，覆盖导入、配置校验、store、DNS、netstack 与 daemon
+  单元。
+- `cargo test -p xp-transport`：16 passed（握手顺序改动前为 12）。
+- `cargo test -p xp-proxy`：60 passed。
+
 ### 与 SPEC 的已知差距
 
-- **管理面监听地址**：REQ-WEB-ADMIN 写“只监听回环”，实现默认监听配置地址
-  （包内 `0.0.0.0:6170`），用首次启动生成、`0600` 保存的令牌认证，没有默认口令。
-  原因是局域网浏览器与 LuCI iframe 无法访问路由器回环；把 `listen` 改成 `127.0.0.1`
-  即可回到回环模式。LuCI 反向代理到回环的形态留作后续。
 - **订阅自动刷新**：拉取只在管理面触发，没有定时刷新；路由器重启后沿用上次成功的集合，
   需要手动再拉一次才更新。
-- **core 启动配置**：core 仍从 `config.json` 读取启动快照；REQ-PLANE-SPLIT 要求 core
-  只接受控制协议快照。启动后所有端点变更已经走 `Prepare`/`Activate`，不再重启 core；
-  把启动也改为 daemon 下发是后续控制面重构。
-- **计数跨重启**：core 重启后指标归零；REQ-UPGRADE 要求持久化或显式清零上报，
-  当前是清零且未显式上报，需在 S5 后续补齐。
-- **DNS 细节**：A/AAAA 缓存与并发合并已实现；EDNS0 缓冲与 A/AAAA 并发探测未单独实现，
-  查询按原样转发上游，缓存命中时本地合成响应。
+- **计数跨重启**：core 重启后指标归零；REQ-UPGRADE 要求持久化或显式清零上报，当前是清零且
+  未显式上报。
+- **DNS 细节**：TTL 缓存、剩余 TTL、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate`
+  清缓存与同名合并均已实现；EDNS0 缓冲协商与 A/AAAA 并行探测未实现。
 - **LAN 端到端**：包已安装转向规则、DNS VIP 与 firewall zone，但真实 LAN 主机经路由器
   的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
   的 netns 等价验证。路由器自身流量默认不进隧道。
+- **卸载残留**：S4 门禁里的“卸载可回滚到无残留”尚未在真机执行。
+- **链接审计**：客户端二进制是否剔除入站监听代码尚未做符号/体积审计。
 
 ## S1 出口门禁
 

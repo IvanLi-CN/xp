@@ -109,6 +109,7 @@
 <body>
 <main>
   <header><h1>xp-client</h1><span class="muted" id="ver"></span></header>
+  <p class="muted">v1 只代理 TCP；UDP 与 QUIC（HTTP/3、WireGuard 等）不经过隧道。</p>
 
   <section id="login">
     <h2>管理令牌</h2>
@@ -158,6 +159,7 @@
         <input id="subUrl" placeholder="https://example.com/sub.yaml">
       </div>
       <div class="row"><button class="primary" id="subBtn">拉取并应用</button></div>
+      <p id="subUpdated" class="muted"></p>
       <p id="subResult" class="muted"></p>
     </section>
 
@@ -174,9 +176,24 @@
     </section>
   </div>
 </main>
-<script>
+<script nonce="__CSP_NONCE__">
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem("xp-client-token") || "";
+let polling = 0;
+let subUrlDirty = false;
+
+const ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+// Everything the page renders comes from a subscription or a feed, so it is escaped on the
+// way into the DOM instead of being trusted as markup.
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ENTITIES[c]);
+
+// A bare count leaves the operator unable to fix the feed, so the reason travels with it.
+function skippedNote(skipped) {
+  if (!skipped || !skipped.length) return "";
+  const shown = skipped.slice(0, 3).join("；");
+  const rest = skipped.length > 3 ? " …" : "";
+  return `；跳过 ${skipped.length} 个：${shown}${rest}`;
+}
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -230,15 +247,17 @@ function renderStatus(status) {
     ["下行流量", humanBytes(metrics.bytes_to_lan)],
   ];
   $("stats").innerHTML = stats.map(([label, value]) =>
-    `<div class="stat"><span class="muted">${label}</span><b>${value}</b></div>`
+    `<div class="stat"><span class="muted">${escapeHtml(label)}</span>` +
+    `<b>${escapeHtml(value)}</b></div>`
   ).join("");
   $("statusErr").textContent =
     core.ok === false && core.error ? core.error : "";
   const endpoints = status.config.endpoints || [];
   $("endpoints").innerHTML = endpoints.map((endpoint) => `
     <tr class="${endpoint.id === status.config.selected ? "selected" : ""}">
-      <td>${endpoint.name}</td><td>${endpoint.address}</td><td>${endpoint.kind}</td>
-      <td><button data-id="${endpoint.id}">${
+      <td>${escapeHtml(endpoint.name)}</td><td>${escapeHtml(endpoint.address)}</td>
+      <td>${escapeHtml(endpoint.kind)}</td>
+      <td><button data-id="${escapeHtml(endpoint.id)}">${
         endpoint.id === status.config.selected ? "当前" : "切换"
       }</button></td>
     </tr>`).join("") ||
@@ -259,16 +278,30 @@ function renderStatus(status) {
   }
   const subscription = status.config.subscription;
   if (subscription) {
-    $("subUrl").value = subscription.url;
-    $("subResult").textContent = `上次成功更新：${subscription.updated_at}`;
+    // The poll runs every two seconds: overwriting the field would destroy whatever the
+    // operator is typing, so it is only filled while it is still empty.
+    if (!subUrlDirty && !$("subUrl").value) $("subUrl").value = subscription.url;
+    $("subUpdated").textContent = `上次成功更新：${subscription.updated_at}`;
   }
+}
+
+function endpointName(status, id) {
+  const endpoint = (status?.config?.endpoints || []).find((item) => item.id === id);
+  return endpoint ? endpoint.name : id;
+}
+
+function startPolling() {
+  if (!polling) polling = setInterval(refresh, 2000);
 }
 
 async function refresh() {
   try {
-    renderStatus(await api("/api/status"));
+    const status = await api("/api/status");
+    renderStatus(status);
+    return status;
   } catch (error) {
     $("statusErr").textContent = error.message;
+    return null;
   }
 }
 
@@ -288,6 +321,9 @@ async function login() {
     $("login").hidden = true;
     $("app").hidden = false;
     await refresh();
+    // Without this a fresh login shows one snapshot and then freezes: only the page-load
+    // path used to start the interval.
+    startPolling();
   } catch (error) {
     $("loginErr").textContent = error.message;
   }
@@ -298,7 +334,13 @@ $("token").addEventListener("keydown", (event) => {
   if (event.key === "Enter") login();
 });
 
+$("subUrl").addEventListener("input", () => {
+  subUrlDirty = true;
+});
+
 $("importBtn").onclick = async () => {
+  // The import replaces the whole endpoint set and keeps no backup of the old one.
+  if (!window.confirm("导入会用新端点替换现有全部端点，且无法撤销。继续？")) return;
   $("importResult").textContent = "导入中…";
   try {
     const body = await api("/api/import", {
@@ -308,12 +350,10 @@ $("importBtn").onclick = async () => {
         text: $("importText").value,
       }),
     });
-    const skipped = body.skipped && body.skipped.length
-      ? `；跳过 ${body.skipped.length} 个不受支持条目`
-      : "";
+    const skipped = skippedNote(body.skipped);
+    const status = await refresh();
     $("importResult").textContent =
-      `已导入 ${body.imported} 个端点，当前 ${body.selected}${skipped}`;
-    await refresh();
+      `已导入 ${body.imported} 个端点，当前 ${endpointName(status, body.selected)}${skipped}`;
   } catch (error) {
     $("importResult").textContent = `失败：${error.message}`;
   }
@@ -326,12 +366,11 @@ $("subBtn").onclick = async () => {
       method: "POST",
       body: JSON.stringify({ url: $("subUrl").value.trim() }),
     });
-    const skipped = body.skipped && body.skipped.length
-      ? `；跳过 ${body.skipped.length} 个不受支持条目`
-      : "";
+    const skipped = skippedNote(body.skipped);
+    subUrlDirty = false;
+    const status = await refresh();
     $("subResult").textContent =
-      `已更新 ${body.imported} 个端点，当前 ${body.selected}${skipped}`;
-    await refresh();
+      `已更新 ${body.imported} 个端点，当前 ${endpointName(status, body.selected)}${skipped}`;
   } catch (error) {
     $("subResult").textContent = `失败：${error.message}`;
   }
@@ -361,7 +400,7 @@ if (token) {
   $("login").hidden = true;
   $("app").hidden = false;
   refresh();
-  setInterval(refresh, 2000);
+  startPolling();
 }
 </script>
 </body>

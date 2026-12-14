@@ -3,5 +3,6 @@
 # event instead of blocking the procd start path.
 
 [ "$ACTION" = add ] || exit 0
-[ "$INTERFACE" = xp0 ] || exit 0
+# The TUN name is a runtime field of config.json; the helper resolves it.
+[ "$INTERFACE" = "$(/usr/libexec/xp-client-routing tun)" ] || exit 0
 exec /usr/libexec/xp-client-routing apply

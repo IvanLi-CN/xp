@@ -1,6 +1,6 @@
 //! `--role daemon`: supervises the core and serves the management API.
 
-use crate::config::{ClientConfig, Endpoint, SubscriptionConfig};
+use crate::config::{ClientConfig, Endpoint, SubscriptionConfig, TransportConfig};
 use crate::control::{self, StatusReply};
 use crate::store;
 use crate::subscription;
@@ -18,9 +18,16 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 const MAX_BODY: usize = 1 << 20;
+/// Bound on concurrent management connections: an unauthenticated peer must not be able
+/// to pin arbitrary tasks.
+const MAX_CONNECTIONS: usize = 64;
+/// A request must arrive in full inside this window, for the same reason.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Marker `redact` writes. A document carrying it back is refused, not written.
+const REDACTED: &str = "***";
 
 pub struct DaemonOptions {
     pub config_path: PathBuf,
@@ -36,6 +43,10 @@ struct DaemonState {
     core: Mutex<Option<Child>>,
     stopping: AtomicBool,
     upgrade: Mutex<()>,
+    /// Held across load → mutate → prepare → save, so two admin requests cannot interleave
+    /// their snapshot between the core's prepare and activate.
+    config: Mutex<()>,
+    permits: Semaphore,
     started: Instant,
 }
 
@@ -53,6 +64,8 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         core: Mutex::new(None),
         stopping: AtomicBool::new(false),
         upgrade: Mutex::new(()),
+        config: Mutex::new(()),
+        permits: Semaphore::new(MAX_CONNECTIONS),
         started: Instant::now(),
     });
     state.start_core().await?;
@@ -123,6 +136,11 @@ impl DaemonState {
                 if state.stopping.load(Ordering::SeqCst) {
                     continue;
                 }
+                // An upgrade restarts the core on purpose and decides the outcome itself:
+                // exiting here would kill the daemon before its rollback can run.
+                let Ok(_upgrade) = state.upgrade.try_lock() else {
+                    continue;
+                };
                 let mut guard = state.core.lock().await;
                 let Some(child) = guard.as_mut() else {
                     continue;
@@ -213,7 +231,9 @@ impl DaemonState {
         let activated = control::request(
             &self.control_socket,
             control::Operation::Activate {
-                generation: prepared.generation + 1,
+                // The core reports the snapshot it staged. Recomputing it here would
+                // disagree whenever another request prepared in between.
+                generation: prepared.generation,
             },
         )
         .await
@@ -278,13 +298,16 @@ impl DaemonState {
                 .map_err(fail)?;
         }
         let _ = tokio::fs::remove_file(&backup).await;
-        self.stop_core().await.map_err(fail)?;
-        tokio::fs::rename(&exe, &backup)
+        // Copy instead of renaming the install path away: renaming it would leave procd's
+        // command missing entirely if the process died between the two renames.
+        tokio::fs::copy(&exe, &backup)
             .await
-            .context("backup core")
+            .with_context(|| format!("backup {}", exe.display()))
             .map_err(fail)?;
+        self.stop_core().await.map_err(fail)?;
         if let Err(error) = tokio::fs::rename(&staged, &exe).await {
-            let _ = tokio::fs::rename(&backup, &exe).await;
+            // The install path still holds the previous binary.
+            let _ = tokio::fs::remove_file(&backup).await;
             let _ = self.start_core().await;
             return Err(fail(anyhow::Error::new(error).context("install core")));
         }
@@ -311,6 +334,8 @@ impl DaemonState {
             .await
             .context("restore core binary")?;
         self.start_core().await?;
+        // "Rolled back" has to mean the previous build runs, not that it was spawned.
+        self.wait_active().await?;
         Ok(())
     }
 }
@@ -357,10 +382,19 @@ impl Request {
 }
 
 async fn handle(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Result<()> {
-    let request = match read_request(&mut stream).await {
-        Ok(Some(request)) => request,
-        Ok(None) => return Ok(()),
-        Err(error) => {
+    let Ok(_permit) = state.permits.try_acquire() else {
+        let _ = respond_json(
+            &mut stream,
+            "503 Service Unavailable",
+            &json!({"ok": false, "error": "too many connections"}),
+        )
+        .await;
+        return Ok(());
+    };
+    let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut stream)).await {
+        Ok(Ok(Some(request))) => request,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(error)) => {
             let _ = respond_json(
                 &mut stream,
                 "400 Bad Request",
@@ -369,15 +403,28 @@ async fn handle(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Resu
             .await;
             return Ok(());
         }
+        Err(_) => {
+            let _ = respond_json(
+                &mut stream,
+                "408 Request Timeout",
+                &json!({"ok": false, "error": "request timed out"}),
+            )
+            .await;
+            return Ok(());
+        }
     };
     if request.path == "/" && request.method == "GET" {
-        return respond(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            UI.as_bytes(),
-        )
-        .await;
+        // The page renders subscription-controlled strings. Escaping below is the primary
+        // defence; the per-response nonce means an injected inline handler cannot run even
+        // if a rendering path ever misses an escape.
+        let nonce = csp_nonce();
+        let page = UI.replace("__CSP_NONCE__", &nonce);
+        let policy = format!(
+            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \
+             connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; \
+             frame-ancestors 'none'"
+        );
+        return respond_html(&mut stream, page.as_bytes(), &policy).await;
     }
     if request.path == "/api/login" && request.method == "POST" {
         #[derive(Deserialize)]
@@ -453,11 +500,21 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             Ok(json!({"ok": true, "config": value}))
         }
         ("PUT", "/api/config") => {
-            let config: ClientConfig = request.json()?;
-            anyhow::ensure!(config.schema_version == 1, "unsupported schema_version");
+            let _write = state.config.lock().await;
+            let value: Value = request.json()?;
+            reject_redacted(&value)?;
+            let config: ClientConfig =
+                serde_json::from_value(value).context("invalid config document")?;
+            config.validate()?;
+            let previous = ClientConfig::load(&state.config_path)?;
+            let restart_required = restart_required(&previous, &config);
             state.apply_config(&config).await?;
             store::save(&state.config_path, &config)?;
-            Ok(json!({"ok": true, "applied": true}))
+            Ok(json!({
+                "ok": true,
+                "applied": true,
+                "restart_required": restart_required,
+            }))
         }
         ("POST", "/api/import") => {
             #[derive(Deserialize)]
@@ -466,6 +523,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 text: String,
             }
             let import: Import = request.json()?;
+            let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             let client_key = ensure_client_key(&mut config)?;
             let (endpoints, skipped) = match import.kind.as_str() {
@@ -479,7 +537,8 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
-            apply_endpoints(state, &mut config, endpoints).await?;
+            let dropped = apply_endpoints(state, &mut config, endpoints).await?;
+            let skipped = [skipped, dropped].concat();
             Ok(json!({
                 "ok": true,
                 "imported": config.endpoints.len(),
@@ -494,6 +553,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 url: String,
             }
             let subscribe: Subscribe = request.json()?;
+            let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             let client_key = ensure_client_key(&mut config)?;
             let body = crate::fetch::fetch_text(&subscribe.url).await?;
@@ -502,11 +562,12 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 url: subscribe.url,
                 updated_at: rfc3339_now(),
             });
-            apply_endpoints(state, &mut config, report.endpoints).await?;
+            let dropped = apply_endpoints(state, &mut config, report.endpoints).await?;
+            let skipped = [report.skipped, dropped].concat();
             Ok(json!({
                 "ok": true,
                 "imported": config.endpoints.len(),
-                "skipped": report.skipped,
+                "skipped": skipped,
                 "selected": config.selected,
                 "updated_at": config
                     .subscription
@@ -521,6 +582,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 id: String,
             }
             let select: Select = request.json()?;
+            let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             anyhow::ensure!(
                 config
@@ -555,8 +617,9 @@ async fn apply_endpoints(
     state: &DaemonState,
     config: &mut ClientConfig,
     endpoints: Vec<Endpoint>,
-) -> Result<()> {
-    anyhow::ensure!(!endpoints.is_empty(), "no supported endpoints found");
+) -> Result<Vec<String>> {
+    let (endpoints, skipped) = usable_endpoints(config, endpoints);
+    anyhow::ensure!(!endpoints.is_empty(), "no usable endpoints found");
     config.endpoints = endpoints;
     if !config
         .endpoints
@@ -567,7 +630,31 @@ async fn apply_endpoints(
     }
     state.apply_config(config).await?;
     store::save(&state.config_path, config)?;
-    Ok(())
+    Ok(skipped)
+}
+
+/// Drops the entries the configured dial options cannot carry, so one unsupported entry
+/// does not take a whole feed down with it.
+fn usable_endpoints(
+    config: &ClientConfig,
+    endpoints: Vec<Endpoint>,
+) -> (Vec<Endpoint>, Vec<String>) {
+    // The QUIC client has no interface binding, so a feed that mixes hysteria2 with the
+    // other transports stays importable: the entries it cannot honour are reported.
+    let bound = config.wan_iface.is_some();
+    let mut kept = Vec::with_capacity(endpoints.len());
+    let mut skipped = Vec::new();
+    for endpoint in endpoints {
+        if bound && matches!(endpoint.server.transport, TransportConfig::Hysteria2 { .. }) {
+            skipped.push(format!(
+                "{}: hysteria2 needs wan_iface cleared",
+                endpoint.name
+            ));
+        } else {
+            kept.push(endpoint);
+        }
+    }
+    (kept, skipped)
 }
 
 /// Current UTC time as RFC 3339 with second precision.
@@ -645,7 +732,7 @@ fn redact(value: &mut Value) {
                         | "reality_private_key"
                         | "token"
                 ) {
-                    *item = json!("***");
+                    *item = json!(REDACTED);
                 } else {
                     redact(item);
                 }
@@ -654,6 +741,76 @@ fn redact(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(redact),
         _ => {}
     }
+}
+
+/// Refuses a document that hands the redaction marker back: writing it would replace the
+/// real credential with the placeholder.
+fn reject_redacted(value: &Value) -> Result<()> {
+    fn find(value: &Value, path: &mut Vec<String>) -> Option<String> {
+        match value {
+            Value::Object(map) => map.iter().find_map(|(key, item)| {
+                path.push(key.clone());
+                let found = find(item, path);
+                path.pop();
+                found
+            }),
+            Value::Array(items) => items.iter().enumerate().find_map(|(index, item)| {
+                path.push(index.to_string());
+                let found = find(item, path);
+                path.pop();
+                found
+            }),
+            Value::String(text) if text == REDACTED => Some(path.join(".")),
+            _ => None,
+        }
+    }
+    match find(value, &mut Vec::new()) {
+        Some(path) => anyhow::bail!(
+            "{path} still holds the {REDACTED} placeholder; send the real value or omit it"
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Fields the core reads once at start. Changing them needs a restart of this process,
+/// which an API handler cannot perform on itself, so the reply names them instead of
+/// claiming they took effect.
+fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if previous.tun.name != next.tun.name || previous.tun.mtu != next.tun.mtu {
+        fields.push("tun");
+    }
+    if previous.limits.max_connections != next.limits.max_connections
+        || previous.limits.tcp_buffer_kib != next.limits.tcp_buffer_kib
+    {
+        fields.push("limits");
+    }
+    if previous.dns.upstream != next.dns.upstream
+        || previous.dns.cache_entries != next.dns.cache_entries
+    {
+        fields.push("dns");
+    }
+    if previous.wan_iface != next.wan_iface {
+        fields.push("wan_iface");
+    }
+    fields
+}
+
+/// Per-response script nonce for the management page.
+fn csp_nonce() -> String {
+    use std::io::Read;
+    let mut raw = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
+        && file.read_exact(&mut raw).is_ok()
+    {
+        return hex::encode(raw);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    raw.copy_from_slice(&nanos.to_le_bytes());
+    hex::encode(raw)
 }
 
 async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
@@ -739,4 +896,67 @@ async fn respond_json(stream: &mut TcpStream, status: &str, body: &Value) -> std
     respond(stream, status, "application/json", &body).await
 }
 
+async fn respond_html(stream: &mut TcpStream, body: &[u8], policy: &str) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nContent-Security-Policy: {policy}\r\n\
+         X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await
+}
+
 const UI: &str = include_str!("ui.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DnsConfig, LimitsConfig, TunConfig};
+
+    fn config() -> ClientConfig {
+        ClientConfig {
+            schema_version: 1,
+            wan_iface: Some("wan".into()),
+            tun: TunConfig {
+                name: "xp0".into(),
+                mtu: 1420,
+            },
+            limits: LimitsConfig {
+                max_connections: 256,
+                tcp_buffer_kib: 8,
+            },
+            dns: DnsConfig {
+                upstream: "1.1.1.1:53".into(),
+                cache_entries: 512,
+            },
+            server: None,
+            endpoints: Vec::new(),
+            selected: String::new(),
+            subscription: None,
+            reality_private_key: None,
+        }
+    }
+
+    #[test]
+    fn refuses_a_document_that_hands_the_marker_back() {
+        let value = json!({ "dns": { "upstream": REDACTED } });
+        let error = reject_redacted(&value).expect_err("must refuse");
+        assert!(format!("{error}").contains("dns.upstream"), "{error}");
+    }
+
+    #[test]
+    fn accepts_a_document_without_the_marker() {
+        reject_redacted(&json!({ "dns": { "upstream": "1.1.1.1:53" } })).expect("clean");
+    }
+
+    #[test]
+    fn names_the_fields_a_restart_owns() {
+        let previous = config();
+        assert!(restart_required(&previous, &config()).is_empty());
+        let mut next = config();
+        next.tun.mtu = 1400;
+        next.dns.cache_entries = 128;
+        assert_eq!(restart_required(&previous, &next), vec!["tun", "dns"]);
+    }
+}

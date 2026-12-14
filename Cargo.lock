@@ -6175,6 +6175,7 @@ dependencies = [
  "smoltcp",
  "tokio",
  "url",
+ "uuid",
  "xp-transport",
 ]
 
