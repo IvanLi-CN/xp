@@ -57,10 +57,23 @@ drop_vip_source() {
 }
 
 sync_dnsmasq() {
-	local action=$1 vip=$2
+	local action=$1 vip=$2 servers
 
-	[ "$DNS_HIJACK" = 1 ] || return 0
 	uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
+	# Re-applying with the hijack off must also clear what it left behind,
+	# otherwise dnsmasq keeps a dead VIP as its only upstream.
+	if [ "$action" = add ] && [ "$DNS_HIJACK" != 1 ]; then
+		action=del
+	fi
+	if [ "$action" = del ]; then
+		# Only drop the entry this script added; a hand-written upstream that
+		# happens to name the VIP stays.
+		servers=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)
+		case " $servers " in
+		*" $vip "*) ;;
+		*) return 0 ;;
+		esac
+	fi
 	case "$action" in
 	add)
 		uci -q del_list "dhcp.@dnsmasq[0].server=$vip" 2>/dev/null
@@ -68,7 +81,7 @@ sync_dnsmasq() {
 		uci set dhcp.@dnsmasq[0].noresolv=1
 		;;
 	del)
-		uci -q del_list "dhcp.@dnsmasq[0].server=$vip" 2>/dev/null
+		uci -q del_list "dhcp.@dnsmasq[0].server=$vip"
 		uci -q set dhcp.@dnsmasq[0].noresolv=0
 		;;
 	esac

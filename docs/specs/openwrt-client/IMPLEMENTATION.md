@@ -182,6 +182,34 @@ procd 只停 daemon，core 靠 daemon 的 SIGTERM 路径关闭。`stop_service` 
 密钥为本次生成；机器重启后该服务消失，端点要换成真实节点。本次导入的是 profile 文本；
 订阅 URL 拉取的验证见「订阅 URL」。
 
+### 转发客户端与 LAN 转向（同一台真机，2026-12-14）
+
+真机没有可用的二层客户端：路由器内核不含 veth/macvlan（`kmod-veth` 的 vermagic 与运行内核
+不一致），本机 Mac 加临时 /32 路由需要 sudo 口令，agent VM 又在 NAT 后面。因此用一台转发客户端
+代替：路由器侧 `socat TUN,tun-name=xpcli0 UDP-LISTEN:9999`，VM 侧同构 TUN 指向它，两端
+10.9.0.1/24 与 10.9.0.2/24；把 `xp-client.main.lan_device` 设为 `xpcli0` 后由包内脚本执行
+真实的 apply 路径。客户端不是本机进程，抓的是 `iif` 转发与防火墙转发的完整链路。
+
+| 检查                  | 结果                                                                     |
+| --------------------- | ------------------------------------------------------------------------ |
+| 转向规则              | `5215: from all iif xpcli0 lookup 100`，表 100 `default dev xp0` + throw |
+| 转发查找              | `ip route get 1.1.1.1 iif xpcli0 from 10.9.0.2` → `dev xp0 table 100`    |
+| 直连 3 MB 下载        | 成功；`xp0` 计数不变（rx 126 / tx 158）                                  |
+| 经路由器 3 MB 下载    | 成功；`xp0` 计数 rx 126→2420、tx 158→1014（+2294 / +856 包）             |
+| 客户端 DNS（dnsmasq） | 转发客户端向 192.168.31.203:53 查询，rcode 0、1–2 条应答                 |
+| 路由器自身 DNS        | `nslookup example.com 127.0.0.1` 正常应答（走 VIP 与隧道）               |
+
+同一轮清理里发现并修复一个缺陷：`sync_dnsmasq` 在 `dns_hijack=0` 时先 `return 0`，所以把 hijack
+关掉再 apply 不会删除上一次写入的 `server=10.99.0.9` 与 `noresolv=1`，路由器就只剩一个指向死 VIP
+的上游，整个 LAN 的 DNS 变成 REFUSED。现在 `del` 无条件执行，`add` 在 hijack 关闭时降级为 `del`，
+并且只删除本脚本写入的那一条（手写的同名上游保留）。实测：开启后 `servers=192.168.31.1 10.99.0.9`、
+`noresolv=1`；关闭并 apply 后 `servers=192.168.31.1`、`noresolv=0`，解析立即恢复；`teardown`
+再 `apply` 不产生变化；`service xp-client stop` 由 teardown 清掉规则、`xp0` 与 VIP 路由，
+`start` 后由 netdev hotplug 重新 apply。
+
+未验证：真实的 `iif br-lan` 匹配（需要一台同二层主机把默认路由改到本机）。规则文本与转发查找已按
+设备替换验证，剩余部分只是内核按到达接口匹配规则的标准行为。
+
 ### 端点切换与出口验证（两台主机）
 
 换节点必须真的换出口，只改配置不算。门禁用两台主机各跑一个一次性

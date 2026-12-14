@@ -39,7 +39,10 @@ plus a `default dev xp0` in table 100:
   added to `lo` because the TUN deliberately carries no kernel address (ADR 0049).
 
 `dns_hijack=1` additionally points dnsmasq at the VIP with `noresolv=1`, which
-resolves nothing while the tunnel is down (no plaintext fallback).
+resolves nothing while the tunnel is down (no plaintext fallback). Turning it off
+and re-applying, or stopping the service, removes that entry again and restores
+`noresolv=0`; only the VIP this script added is removed, so a hand-written
+upstream that happens to name it stays.
 
 The firewall zone `xp` on device `xp0` with `lan <-> xp` forwardings is created
 by `/etc/uci-defaults/90-xp-client-firewall`; an existing zone named `xp` is
