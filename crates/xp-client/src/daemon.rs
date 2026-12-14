@@ -117,6 +117,9 @@ fn ensure_token(config_path: &Path) -> Result<String> {
     if let Ok(token) = std::fs::read_to_string(&path) {
         let token = token.trim().to_owned();
         if token.len() >= 32 {
+            // The token is the whole admin credential. A file that predates the private mode,
+            // or was copied in wide, is narrowed on every start instead of being trusted.
+            restrict_token(&path)?;
             return Ok(token);
         }
     }
@@ -127,13 +130,34 @@ fn ensure_token(config_path: &Path) -> Result<String> {
         file.read_exact(&mut raw).context("read /dev/urandom")?;
     }
     let token = hex::encode(raw);
-    std::fs::write(&path, format!("{token}\n"))?;
+    // Created at 0600 by the open itself: writing first and chmodding after leaves the
+    // credential readable to every local user for the length of one syscall pair.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).context("create token file")?;
+    {
+        use std::io::Write;
+        file.write_all(format!("{token}\n").as_bytes())
+            .context("write token file")?;
+    }
+    file.sync_all().context("sync token file")?;
+    restrict_token(&path)?;
+    Ok(token)
+}
+
+fn restrict_token(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict {}", path.display()))?;
     }
-    Ok(token)
+    Ok(())
 }
 
 impl DaemonState {
