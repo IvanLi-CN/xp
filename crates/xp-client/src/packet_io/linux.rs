@@ -52,9 +52,9 @@ impl IfReq {
         self.data[..4].copy_from_slice(&value.to_ne_bytes());
     }
 }
-fn ioctl_ifreq(fd: RawFd, request: u64, req: &mut IfReq) -> io::Result<()> {
+fn ioctl_ifreq(fd: RawFd, request: libc::c_ulong, req: &mut IfReq) -> io::Result<()> {
     // SAFETY: `req` is a valid, writable `ifreq` for the duration of the call.
-    let rc = unsafe { libc::ioctl(fd, request as _, req as *mut IfReq) };
+    let rc = unsafe { libc::ioctl(fd, request, req as *mut IfReq) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -64,7 +64,7 @@ fn ioctl_ifreq(fd: RawFd, request: u64, req: &mut IfReq) -> io::Result<()> {
 fn attach(fd: RawFd, name: &str) -> io::Result<()> {
     let mut req = IfReq::new(name)?;
     req.set_short(IFF_TUN | IFF_NO_PI);
-    ioctl_ifreq(fd, libc::TUNSETIFF as u64, &mut req)
+    ioctl_ifreq(fd, libc::TUNSETIFF, &mut req)
 }
 
 /// Runs `request` against a throwaway datagram socket, as `SIOC*` ioctls require.
