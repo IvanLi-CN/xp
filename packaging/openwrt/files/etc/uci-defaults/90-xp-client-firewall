@@ -1,0 +1,55 @@
+#!/bin/sh
+# Creates the firewall zone that carries forwarded LAN traffic to the client
+# core. Idempotent: an operator-created zone named xp is reused, never doubled.
+[ -f /etc/config/firewall ] || exit 0
+
+changed=0
+
+has_zone() {
+	uci show firewall | grep -q "\.name='$1'"
+}
+
+has_forward() {
+	local sec
+
+	for sec in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)=forwarding$/\1/p"); do
+		[ "$(uci -q get "firewall.$sec.src")" = "$1" ] || continue
+		[ "$(uci -q get "firewall.$sec.dest")" = "$2" ] && return 0
+	done
+	return 1
+}
+
+if ! has_zone xp; then
+	uci set firewall.xp_client=zone
+	uci set firewall.xp_client.name='xp'
+	uci set firewall.xp_client.device='xp0'
+	uci set firewall.xp_client.input='ACCEPT'
+	uci set firewall.xp_client.output='ACCEPT'
+	uci set firewall.xp_client.forward='ACCEPT'
+	# The core terminates and re-originates every flow, so forwarded packets
+	# never carry a LAN source onto the WAN and no NAT is added here.
+	uci set firewall.xp_client.masq='0'
+	changed=1
+fi
+
+if ! has_forward lan xp; then
+	uci set firewall.xp_client_lan_to_xp=forwarding
+	uci set firewall.xp_client_lan_to_xp.src='lan'
+	uci set firewall.xp_client_lan_to_xp.dest='xp'
+	changed=1
+fi
+
+if ! has_forward xp lan; then
+	uci set firewall.xp_client_xp_to_lan=forwarding
+	uci set firewall.xp_client_xp_to_lan.src='xp'
+	uci set firewall.xp_client_xp_to_lan.dest='lan'
+	changed=1
+fi
+
+if [ "$changed" = 1 ]; then
+	uci commit firewall
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	logger -t xp-client-firewall -- 'created zone xp on xp0 with lan forwarding'
+fi
+
+exit 0

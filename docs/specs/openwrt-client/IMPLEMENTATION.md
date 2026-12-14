@@ -179,8 +179,8 @@ procd 只停 daemon，core 靠 daemon 的 SIGTERM 路径关闭。`stop_service` 
 | 指标                  | `bytes_from_flow=104863133`、`connections_total` 增长、`state=active` |
 
 端点是一次性的同机 `xp-proxy --snapshot` 测试服务，手工启动、不归 procd 管理，REALITY
-密钥为本次生成；机器重启后该服务消失，端点要换成真实节点。订阅 URL 拉取仍未实现，本次
-导入的是 profile 文本。
+密钥为本次生成；机器重启后该服务消失，端点要换成真实节点。本次导入的是 profile 文本；
+订阅 URL 拉取的验证见「订阅 URL」。
 
 ### 端点切换与出口验证（两台主机）
 
@@ -206,6 +206,26 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
 收尾：停掉 node B 与 echo，重导入单节点 profile（`generation=7`），隧道内 DNS 与
 `https://example.com/` 200 复验通过。
 
+### 订阅 URL（真机）
+
+`POST /api/subscription {"url": …}` 由 daemon 在服务端拉取：只接受 http/https，最多 4 次
+重定向，20 秒超时，正文上限 2 MiB；正文按 Mihomo profile（含 `proxies`）或逐行分享链接解析，
+没有可用条目视为失败。**先拉取、解析成功后才写配置**，因此任何失败都保留上一次成功的端点
+集合与订阅记录。
+
+- 本机 profile：`http://127.0.0.1/xp-sub.yaml` → `imported=1`，selected 切到 `sub-box`，
+  `updated_at=2026-12-14T09:22:04Z`。
+- 404：`subscription returned HTTP 404`，端点与订阅记录不变。
+- 超上限：`subscription declares 3072000 bytes, over the 2097152 byte cap`，不变。
+- HTTPS：本机 DNS 可用时 `https://example.com/` 拉取成功，错误只到
+  `no supported endpoints found`（TLS 校验通过）。
+- DNS 故障：错误链完整，含 `dns error: failed to lookup address information`。
+- 管理页：`:6170/` 含「订阅 URL」表单与上次成功时间。
+- 出网：订阅端点建池后 `curl --interface 10.99.0.2 https://1.1.1.1/cdn-cgi/trace` 有 trace。
+
+体积：musl release 3,728,224 → 4,105,056 B（+368 KiB，reqwest + rustls/webpki-roots），仍在
+S0 的 5.29 MiB 基线内。
+
 ### 透明代理门禁（独立 LAN 客户端）
 
 `scripts/xp-client-lan-e2e.sh` 在 VM 内建立独立的 `xp-lan` 网络命名空间，经 veth 接到
@@ -223,6 +243,34 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
 前置修正：TUN 不再配置内核地址（`10.0.0.1/32` 会让内核把发往 DNS VIP 的查询当成本机
 流量），DNS VIP 改为纯路由；TCP 53 由 core 本地应答。VM 镜像自带 Docker 的 `FORWARD DROP`
 策略会丢弃转发包，测试脚本显式放行 `lan-root`。
+
+### LAN 转向打包（真机）
+
+包内新增 `usr/libexec/xp-client-routing`、`etc/uci-defaults/90-xp-client-firewall` 与
+`etc/hotplug.d/{net,iface}/90-xp-client`；客户端进程仍然不碰路由、mark 与防火墙
+（REQ-TUN-ENGINE），这些规则全部由打包侧持有。
+
+转向用 `ip rule pref 5215 iif <lan> lookup 100` + 表 100 的 `default dev xp0`：只有从 LAN
+设备**进来**的包查表 100，本机发出的连接不带该输入设备，因此 daemon/core 自身拨号不会回流
+进隧道；LAN 前缀在同一张表里 `throw`，局域网互访仍走主表。
+
+- 包树语法：六个 shell 资产 `sh -n` + `luac -p` 通过。
+- firewall zone：uci-defaults 建 `xp`（device `xp0`，lan↔xp forwarding，`masq=0`）。
+- 转向规则：`5215: from all iif br-lan lookup 100`；表 100 为 `default dev xp0` 加
+  `throw 192.168.31.0/24`。
+- 转发查找：`ip route get 1.1.1.1 iif br-lan from 192.168.31.6` → `dev xp0 table 100`。
+- 局域网互访：`ip route get 192.168.31.50 iif br-lan from 192.168.31.6` → `dev br-lan`。
+- 路由器自身：`ip route get 1.1.1.1 from 192.168.31.203` → `via 192.168.31.1 dev br-lan`，
+  不进隧道。
+- 防火墙链：`forward_lan` jump `accept_to_xp`（`oifname "xp0" accept`），`forward_xp`
+  jump `accept_to_lan`。
+- DNS VIP：`10.99.0.9/32 dev xp0 scope link src 10.99.0.2`；
+  `nslookup example.com 10.99.0.9` 有应答。
+- hotplug：`service xp-client restart` 后由 netdev hook 重新 apply，`logread` 有 steering 记录。
+
+真实 LAN 主机的端到端未在本机验证：该路由器内核没有 `veth`/`macvlan` 模块
+（`RTNETLINK answers: Not supported`），kmods 源与运行内核的 vermagic 不一致，无法在机内
+建 netns 客户端。等价形态由 `scripts/xp-client-lan-e2e.sh` 在 VM 内验证。
 
 ## S2–S5 进度
 
@@ -259,9 +307,8 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
   （包内 `0.0.0.0:6170`），用首次启动生成、`0600` 保存的令牌认证，没有默认口令。
   原因是局域网浏览器与 LuCI iframe 无法访问路由器回环；把 `listen` 改成 `127.0.0.1`
   即可回到回环模式。LuCI 反向代理到回环的形态留作后续。
-- **订阅 URL 拉取**：当前只接受文本（profile 或 URI）。浏览器直连订阅 URL 受 CORS 限制；
-  服务端拉取需要经隧道的 HTTP 客户端，属于后续增量。拉取失败保留旧集合的语义因此
-  尚未在 URL 路径上验证。
+- **订阅自动刷新**：拉取只在管理面触发，没有定时刷新；路由器重启后沿用上次成功的集合，
+  需要手动再拉一次才更新。
 - **core 启动配置**：core 仍从 `config.json` 读取启动快照；REQ-PLANE-SPLIT 要求 core
   只接受控制协议快照。启动后所有端点变更已经走 `Prepare`/`Activate`，不再重启 core；
   把启动也改为 daemon 下发是后续控制面重构。
@@ -269,9 +316,9 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
   当前是清零且未显式上报，需在 S5 后续补齐。
 - **DNS 细节**：A/AAAA 缓存与并发合并已实现；EDNS0 缓冲与 A/AAAA 并发探测未单独实现，
   查询按原样转发上游，缓存命中时本地合成响应。
-- **OpenWrt 路由与防火墙集成**：包只安装 procd/UCI/LuCI，未安装策略路由、DNS VIP 路由与
-  firewall 放行规则；透明代理门禁在 VM 内手工配置等价规则并通过。真机部署前必须把
-  这些规则纳入包，或明确交给用户在 OpenWrt 侧配置。
+- **LAN 端到端**：包已安装转向规则、DNS VIP 与 firewall zone，但真实 LAN 主机经路由器
+  的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
+  的 netns 等价验证。路由器自身流量默认不进隧道。
 
 ## S1 出口门禁
 

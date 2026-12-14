@@ -5,17 +5,26 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${1:-${BIN:-$ROOT/target/aarch64-unknown-linux-musl/release/xp-client}}
 [ -x "$BIN" ] || { echo "missing binary: $BIN" >&2; exit 2; }
 OUT=${OUT:-$ROOT/dist/openwrt-xp-client}
+FILES=$ROOT/packaging/openwrt/files
 rm -rf "$OUT"
-mkdir -p "$OUT/usr/bin" "$OUT/etc/init.d" "$OUT/etc/config" "$OUT/etc/xp-client"
+mkdir -p "$OUT/usr/bin" "$OUT/usr/libexec" "$OUT/etc/init.d" "$OUT/etc/config" \
+    "$OUT/etc/xp-client" "$OUT/etc/uci-defaults" "$OUT/etc/hotplug.d/net" \
+    "$OUT/etc/hotplug.d/iface" "$OUT/usr/lib/lua/luci/controller" \
+    "$OUT/usr/share/luci/menu.d" "$OUT/www/luci-static/resources/view"
+
 cp "$BIN" "$OUT/usr/bin/xp-client"
-chmod 755 "$OUT/usr/bin/xp-client"
-cp "$ROOT/packaging/openwrt/files/etc/init.d/xp-client" "$OUT/etc/init.d/xp-client"
-chmod 755 "$OUT/etc/init.d/xp-client"
-cp "$ROOT/packaging/openwrt/files/etc/config/xp-client" "$OUT/etc/config/xp-client"
-cp "$ROOT/packaging/openwrt/files/etc/xp-client/config.json" "$OUT/etc/xp-client/config.json"
-mkdir -p "$OUT/usr/lib/lua/luci/controller"
-mkdir -p "$OUT/usr/share/luci/menu.d"
-mkdir -p "$OUT/www/luci-static/resources/view"
+cp "$FILES/etc/init.d/xp-client" "$OUT/etc/init.d/xp-client"
+cp "$FILES/usr/libexec/xp-client-routing" "$OUT/usr/libexec/xp-client-routing"
+cp "$FILES/etc/uci-defaults/90-xp-client-firewall" "$OUT/etc/uci-defaults/90-xp-client-firewall"
+cp "$FILES/etc/hotplug.d/net/90-xp-client" "$OUT/etc/hotplug.d/net/90-xp-client"
+cp "$FILES/etc/hotplug.d/iface/90-xp-client" "$OUT/etc/hotplug.d/iface/90-xp-client"
+cp "$FILES/etc/config/xp-client" "$OUT/etc/config/xp-client"
+cp "$FILES/etc/xp-client/config.json" "$OUT/etc/xp-client/config.json"
+chmod 755 "$OUT/usr/bin/xp-client" "$OUT/etc/init.d/xp-client" \
+    "$OUT/usr/libexec/xp-client-routing" "$OUT/etc/uci-defaults/90-xp-client-firewall" \
+    "$OUT/etc/hotplug.d/net/90-xp-client" "$OUT/etc/hotplug.d/iface/90-xp-client"
+chmod 600 "$OUT/etc/xp-client/config.json"
+
 cp "$ROOT/packaging/openwrt/luci/luasrc/controller/xp-client.lua" \
     "$OUT/usr/lib/lua/luci/controller/xp-client.lua"
 cp "$ROOT/packaging/openwrt/luci/root/usr/share/luci/menu.d/luci-app-xp-client.json" \
@@ -23,7 +32,12 @@ cp "$ROOT/packaging/openwrt/luci/root/usr/share/luci/menu.d/luci-app-xp-client.j
 cp "$ROOT/packaging/openwrt/luci/root/htdocs/luci-static/resources/view/xp-client.js" \
     "$OUT/www/luci-static/resources/view/xp-client.js"
 
-sh -n "$OUT/etc/init.d/xp-client"
+for script in "$OUT/etc/init.d/xp-client" "$OUT/usr/libexec/xp-client-routing" \
+    "$OUT/etc/uci-defaults/90-xp-client-firewall" "$OUT/etc/hotplug.d/net/90-xp-client" \
+    "$OUT/etc/hotplug.d/iface/90-xp-client"; do
+    sh -n "$script"
+done
+echo "sh-n=ok"
 if command -v luac >/dev/null 2>&1; then
     luac -p "$OUT/usr/lib/lua/luci/controller/xp-client.lua"
     echo "luac=ok"

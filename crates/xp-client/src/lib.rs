@@ -11,6 +11,7 @@ pub mod core;
 pub mod daemon;
 pub mod dispatch;
 pub mod dns;
+pub mod fetch;
 pub mod metrics;
 pub mod netstack;
 pub mod packet_io;

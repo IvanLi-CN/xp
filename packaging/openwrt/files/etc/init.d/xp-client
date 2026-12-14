@@ -28,10 +28,17 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+
+	# The core creates the TUN asynchronously; the netdev hotplug hook applies
+	# LAN steering on its event, so the start path never blocks on the device.
 }
 
 service_triggers() {
 	procd_add_reload_trigger xp-client
+}
+
+reload_service() {
+	/usr/libexec/xp-client-routing apply
 }
 
 # procd stops only the daemon; make sure the core (and its TUN) is gone before
@@ -40,16 +47,22 @@ service_triggers() {
 # also hits any shell whose -c text mentions it, including the caller.
 stop_service() {
 	local exe config pid i
+
 	config_load xp-client
 	config_get config main config '/etc/xp-client/config.json'
 	exe=/usr/bin/xp-client
+
+	# Remove steering first: the routes point at a device that is about to go.
+	/usr/libexec/xp-client-routing teardown
 
 	for pid in $(pgrep -f "^$exe --role daemon --config $config"); do
 		kill -TERM "$pid" 2>/dev/null || true
 	done
 	i=0
 	while [ "$i" -lt 4 ]; do
-		pgrep -f "^$exe --role core --config $config" >/dev/null || return 0
+		if ! pgrep -f "^$exe --role core --config $config" >/dev/null; then
+			return 0
+		fi
 		sleep 1
 		i=$((i + 1))
 	done

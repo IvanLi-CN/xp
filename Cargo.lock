@@ -1964,6 +1964,7 @@ dependencies = [
  "tokio",
  "tokio-rustls 0.26.4",
  "tower-service",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -3732,6 +3733,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -6165,6 +6167,7 @@ dependencies = [
  "clap",
  "hex",
  "libc",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "serde_yaml_ng",

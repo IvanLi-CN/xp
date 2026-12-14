@@ -1,6 +1,6 @@
 //! `--role daemon`: supervises the core and serves the management API.
 
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, Endpoint, SubscriptionConfig};
 use crate::control::{self, StatusReply};
 use crate::store;
 use crate::subscription;
@@ -405,7 +405,7 @@ async fn handle(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Resu
             respond_json(
                 &mut stream,
                 "400 Bad Request",
-                &json!({"ok": false, "error": error.to_string()}),
+                &json!({"ok": false, "error": format!("{error:#}")}),
             )
             .await
         }
@@ -439,7 +439,11 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                         "address": endpoint.server.address,
                         "kind": transport_kind(&endpoint.server.transport),
                     })).collect::<Vec<_>>(),
-                }
+                    "subscription": config.subscription.as_ref().map(|subscription| json!({
+                        "url": subscription.url,
+                        "updated_at": subscription.updated_at,
+                    })),
+                },
             }))
         }
         ("GET", "/api/config") => {
@@ -475,22 +479,39 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
-            anyhow::ensure!(!endpoints.is_empty(), "no supported endpoints found");
-            config.endpoints = endpoints;
-            if !config
-                .endpoints
-                .iter()
-                .any(|endpoint| endpoint.id == config.selected)
-            {
-                config.selected = config.endpoints[0].id.clone();
-            }
-            state.apply_config(&config).await?;
-            store::save(&state.config_path, &config)?;
+            apply_endpoints(state, &mut config, endpoints).await?;
             Ok(json!({
                 "ok": true,
                 "imported": config.endpoints.len(),
                 "skipped": skipped,
                 "selected": config.selected,
+                "applied": true,
+            }))
+        }
+        ("POST", "/api/subscription") => {
+            #[derive(Deserialize)]
+            struct Subscribe {
+                url: String,
+            }
+            let subscribe: Subscribe = request.json()?;
+            let mut config = ClientConfig::load(&state.config_path)?;
+            let client_key = ensure_client_key(&mut config)?;
+            let body = crate::fetch::fetch_text(&subscribe.url).await?;
+            let report = subscription::import_text(&body, &client_key)?;
+            config.subscription = Some(SubscriptionConfig {
+                url: subscribe.url,
+                updated_at: rfc3339_now(),
+            });
+            apply_endpoints(state, &mut config, report.endpoints).await?;
+            Ok(json!({
+                "ok": true,
+                "imported": config.endpoints.len(),
+                "skipped": report.skipped,
+                "selected": config.selected,
+                "updated_at": config
+                    .subscription
+                    .as_ref()
+                    .map(|subscription| subscription.updated_at.clone()),
                 "applied": true,
             }))
         }
@@ -527,6 +548,60 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
         }
         _ => anyhow::bail!("not found"),
     }
+}
+
+/// Swaps the endpoint set and persists it only after the core accepted it.
+async fn apply_endpoints(
+    state: &DaemonState,
+    config: &mut ClientConfig,
+    endpoints: Vec<Endpoint>,
+) -> Result<()> {
+    anyhow::ensure!(!endpoints.is_empty(), "no supported endpoints found");
+    config.endpoints = endpoints;
+    if !config
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint.id == config.selected)
+    {
+        config.selected = config.endpoints[0].id.clone();
+    }
+    state.apply_config(config).await?;
+    store::save(&state.config_path, config)?;
+    Ok(())
+}
+
+/// Current UTC time as RFC 3339 with second precision.
+fn rfc3339_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days(i64::try_from(seconds / 86_400).unwrap_or(0));
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        (rest % 3600) / 60,
+        rest % 60
+    )
+}
+
+/// Howard Hinnant's days-from-civil inverse.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+    )
 }
 
 fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {

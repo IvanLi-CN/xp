@@ -153,6 +153,15 @@
     </section>
 
     <section>
+      <h2>订阅 URL</h2>
+      <div class="row" style="margin-bottom:8px">
+        <input id="subUrl" placeholder="https://example.com/sub.yaml">
+      </div>
+      <div class="row"><button class="primary" id="subBtn">拉取并应用</button></div>
+      <p id="subResult" class="muted"></p>
+    </section>
+
+    <section>
       <h2>升级内核</h2>
       <div class="row" style="margin-bottom:8px">
         <input id="upBinary" placeholder="/tmp/xp-client-new">
@@ -248,6 +257,11 @@ function renderStatus(status) {
       }
     };
   }
+  const subscription = status.config.subscription;
+  if (subscription) {
+    $("subUrl").value = subscription.url;
+    $("subResult").textContent = `上次成功更新：${subscription.updated_at}`;
+  }
 }
 
 async function refresh() {
@@ -302,6 +316,24 @@ $("importBtn").onclick = async () => {
     await refresh();
   } catch (error) {
     $("importResult").textContent = `失败：${error.message}`;
+  }
+};
+
+$("subBtn").onclick = async () => {
+  $("subResult").textContent = "拉取中…";
+  try {
+    const body = await api("/api/subscription", {
+      method: "POST",
+      body: JSON.stringify({ url: $("subUrl").value.trim() }),
+    });
+    const skipped = body.skipped && body.skipped.length
+      ? `；跳过 ${body.skipped.length} 个不受支持条目`
+      : "";
+    $("subResult").textContent =
+      `已更新 ${body.imported} 个端点，当前 ${body.selected}${skipped}`;
+    await refresh();
+  } catch (error) {
+    $("subResult").textContent = `失败：${error.message}`;
   }
 };
 

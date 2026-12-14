@@ -5,3 +5,17 @@ config xp-client 'main'
 	option listen '0.0.0.0:6170'
 	option config '/etc/xp-client/config.json'
 	option control_socket '/run/xp-client/core.sock'
+
+	# Packaging-side LAN steering; no client process touches routing.
+	option policy_routing '1'
+	# LAN device that gets the steering rule. Empty resolves network.lan,
+	# then falls back to br-lan.
+	# option lan_device 'br-lan'
+	# Addresses the core answers on port 53; each one is routed into the TUN.
+	list dns_vip '10.99.0.9'
+	# Local source address the router needs to reach a DNS VIP (the TUN carries
+	# no kernel address on purpose).
+	option vip_source '10.99.0.2'
+	# Forward dnsmasq upstream to the DNS VIP. Off by default: while the tunnel
+	# is down the router then resolves nothing (no plaintext fallback).
+	option dns_hijack '0'

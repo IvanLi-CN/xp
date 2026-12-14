@@ -1,0 +1,6 @@
+#!/bin/sh
+# Re-apply steering when the LAN device comes up or its prefix changes.
+
+[ "$ACTION" = ifup ] || exit 0
+[ "$INTERFACE" = lan ] || exit 0
+exec /usr/libexec/xp-client-routing apply

@@ -40,6 +40,34 @@ pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
     Ok(ImportReport { endpoints, skipped })
 }
 
+/// Parses a fetched subscription body.
+///
+/// A body is either a Mihomo profile or newline-separated share links; a feed
+/// that yields nothing supported is an error so a broken subscription cannot
+/// replace the working set with an empty one.
+pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    anyhow::ensure!(!text.is_empty(), "subscription body is empty");
+    if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
+        && document.get("proxies").is_some()
+    {
+        return import_mihomo(text, client_key);
+    }
+    let mut endpoints = Vec::new();
+    let mut skipped = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match import_uri(line, client_key) {
+            Ok(endpoint) => endpoints.push(endpoint),
+            Err(error) => skipped.push(format!("{line}: {error}")),
+        }
+    }
+    Ok(ImportReport { endpoints, skipped })
+}
+
 fn proxy_to_endpoint(proxy: &Value, client_key: &str) -> Result<Endpoint, String> {
     let name = proxy
         .get("name")
@@ -425,5 +453,47 @@ proxies:
             endpoint.server.transport,
             TransportConfig::Hysteria2 { .. }
         ));
+    }
+
+    #[test]
+    fn imports_a_profile_body() {
+        let body = concat!(
+            "proxies:\n",
+            "  - name: box\n",
+            "    type: vless\n",
+            "    server: edge.example.com\n",
+            "    port: 443\n",
+            "    uuid: 11111111-2222-3333-4444-555555555555\n",
+            "    tls: true\n",
+            "    network: xhttp\n",
+            "    servername: example.com\n",
+            "    reality-opts:\n",
+            "      public-key: pubkeyA\n",
+            "      short-id: abcd\n",
+            "    xhttp-opts:\n",
+            "      path: /xp-xhttp\n",
+        );
+        let report = import_text(body, "k").expect("profile");
+        assert_eq!(report.endpoints.len(), 1);
+        assert!(report.skipped.is_empty());
+    }
+
+    #[test]
+    fn imports_a_share_link_list() {
+        let body = concat!(
+            "# feed\n",
+            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443",
+            "?sni=example.com&pbk=pubkeyA&sid=abcd&type=xhttp&path=%2Fxp-xhttp#one\n\n",
+            "hysteria2://secret@hy.example.com:8443?sni=hy.example.com#two\n",
+        );
+        let report = import_text(body, "k").expect("list");
+        assert_eq!(report.endpoints.len(), 2);
+    }
+
+    #[test]
+    fn a_body_without_supported_entries_yields_nothing() {
+        let report = import_text("not a subscription\n", "k").expect("parse");
+        assert!(report.endpoints.is_empty());
+        assert_eq!(report.skipped.len(), 1);
     }
 }

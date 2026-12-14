@@ -13,6 +13,7 @@
 /web/node_modules
 /web/dist
 /web/dist-demo
+/dist
 /web/.vite
 /web/storybook-static
 /web/playwright-report

@@ -1,5 +1,19 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-14：订阅 URL 与 LAN 转向打包
+
+- 新增 `POST /api/subscription`：daemon 服务端拉取（http/https、4 次重定向、20 s、2 MiB
+  上限），正文按 Mihomo profile 或分享链接列表解析；先解析成功才写配置，失败保留上一次
+  成功的端点集合与订阅记录。
+- 真机验证：本机 profile 导入并热切换；404、3 MB 超限、DNS 故障三类失败都保留旧集合；
+  本机 DNS 可用时 HTTPS 拉取成功（TLS 校验通过）；接口错误改为完整 error chain。
+- 包内新增 `usr/libexec/xp-client-routing`、`etc/uci-defaults/90-xp-client-firewall` 与
+  net/iface hotplug：安装后自动建 `xp` zone 与 `iif <lan>` 转向规则，`throw` 保留局域网
+  互访，路由器自身出站不进隧道。
+- 二进制 +368 KiB（reqwest + rustls/webpki-roots），musl release 4,105,056 B。
+- 真实 LAN 主机端到端未验证：路由器内核缺 `veth`/`macvlan` 模块，无法在机内建 netns
+  客户端；等价形态仍由 VM 内的 `scripts/xp-client-lan-e2e.sh` 覆盖。
+
 ## 2026-12-14：端点切换出口验证
 
 - 两台主机各跑一次性 `xp-proxy --snapshot` REALITY 监听，在第二台放回显对端地址的 echo
