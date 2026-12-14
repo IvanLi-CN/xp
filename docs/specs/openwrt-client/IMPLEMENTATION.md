@@ -116,6 +116,12 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 一次实现期缺陷记录：`AsyncFd` 在 `TUNSETIFF` 之前注册 fd，epoll 等待队列挂在未 attach 的
 设备上，读取永远不触发。修复为先 attach、再包 `AsyncFd`；`packet_io/linux.rs` 的注释保留该约束。
 
+第二个实现期缺陷：`Pool::connect` 曾在返回前等待 HTTP 响应与两字节 VLESS 响应头。真实 Xray 的
+XHTTP 响应体在收到客户端首个载荷之前保持为空，于是两端互等——对端只看到 0 字节后 EOF
+（`xp-proxy-perf` 的 interop 与 address-family 两个门禁同时失败）。现在响应与 VLESS 头都推迟到
+首次读取时解析，写入方向可以先发；`crates/xp-transport/src/outbound_read_tests.rs` 用「服务端收到
+载荷后才作答应」的真实 h2 连接固定该时序。
+
 ### S1 门禁实测（agent VM，x86_64 musl，MTU 1420）
 
 | 门禁             | 阈值         | 实测                                 | 结论 |

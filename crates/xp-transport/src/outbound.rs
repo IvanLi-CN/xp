@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     sync::{Mutex, Notify},
 };
@@ -555,25 +555,18 @@ impl RealityPool {
         let (response, mut send) = sender.send_request(request, false)?;
         let header = encode_tcp_request(self.spec.uuid, (&target.host, target.port), &[])?;
         send_bytes(&mut send, Bytes::from(header)).await?;
-        let response = response.await?;
-        if !response.status().is_success() {
-            bail!("remote XHTTP request returned {}", response.status());
-        }
-        let mut flow = H2Flow {
+        Ok(H2Flow {
             read: H2Read {
-                body: response.into_body(),
+                response: Some(response),
+                body: None,
                 buffered: Bytes::new(),
                 release: 0,
+                header: [0; 2],
+                header_len: 0,
             },
             write: H2Write { send },
             _lease: lease,
-        };
-        let mut vless_header = [0u8; 2];
-        flow.read_exact(&mut vless_header).await?;
-        if vless_header != [0, 0] {
-            bail!("invalid VLESS response header");
-        }
-        Ok(flow)
+        })
     }
 }
 
@@ -600,9 +593,89 @@ struct H2Flow {
 }
 
 struct H2Read {
-    body: h2::RecvStream,
+    /// Resolved on the first read so a request can upload before the peer answers.
+    response: Option<h2::client::ResponseFuture>,
+    body: Option<h2::RecvStream>,
     buffered: Bytes,
     release: usize,
+    /// VLESS response header, consumed before any payload is exposed.
+    header: [u8; 2],
+    header_len: usize,
+}
+
+impl H2Read {
+    /// Waits for the HTTP response and installs its body exactly once.
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(response) = self.response.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("H2 response was already consumed")));
+        };
+        match Pin::new(response).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                self.response = None;
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)))
+            }
+            Poll::Ready(Ok(response)) => {
+                self.response = None;
+                if !response.status().is_success() {
+                    return Poll::Ready(Err(io::Error::other(format!(
+                        "remote XHTTP request returned {}",
+                        response.status()
+                    ))));
+                }
+                self.body = Some(response.into_body());
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    /// Consumes and validates the two-byte VLESS response header.
+    fn poll_header(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.header_len < 2 {
+            let Some(body) = self.body.as_mut() else {
+                return Poll::Ready(Err(io::Error::other("H2 body missing before the header")));
+            };
+            match body.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated VLESS response header",
+                    )));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)));
+                }
+                Poll::Ready(Some(Ok(mut chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let mut consumed = 0;
+                    while self.header_len < 2 && !chunk.is_empty() {
+                        self.header[self.header_len] = chunk[0];
+                        self.header_len += 1;
+                        chunk.advance(1);
+                        consumed += 1;
+                    }
+                    if consumed > 0 {
+                        body.flow_control()
+                            .release_capacity(consumed)
+                            .map_err(io::Error::other)?;
+                    }
+                    if !chunk.is_empty() {
+                        self.buffered = chunk;
+                    }
+                }
+            }
+        }
+        if self.header != [0, 0] {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid VLESS response header",
+            )));
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl AsyncRead for H2Read {
@@ -612,22 +685,42 @@ impl AsyncRead for H2Read {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.body.is_none() {
+            match this.poll_response(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if this.header_len < 2 {
+            match this.poll_header(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        let H2Read {
+            body,
+            buffered,
+            release,
+            ..
+        } = this;
+        let body = body.as_mut().expect("the body is installed before payload");
         loop {
-            if !this.buffered.is_empty() {
-                let take = buf.remaining().min(this.buffered.len());
-                buf.put_slice(&this.buffered[..take]);
-                this.buffered.advance(take);
-                this.release += take;
-                if this.buffered.is_empty() {
-                    let released = std::mem::take(&mut this.release);
-                    this.body
-                        .flow_control()
+            if !buffered.is_empty() {
+                let take = buf.remaining().min(buffered.len());
+                buf.put_slice(&buffered[..take]);
+                buffered.advance(take);
+                *release += take;
+                if buffered.is_empty() {
+                    let released = std::mem::take(release);
+                    body.flow_control()
                         .release_capacity(released)
                         .map_err(io::Error::other)?;
                 }
                 return Poll::Ready(Ok(()));
             }
-            match this.body.poll_data(cx) {
+            match body.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(error))) => {
@@ -637,7 +730,7 @@ impl AsyncRead for H2Read {
                     if chunk.is_empty() {
                         continue;
                     }
-                    this.buffered = chunk;
+                    *buffered = chunk;
                 }
             }
         }
@@ -721,6 +814,10 @@ impl AsyncWrite for H2Flow {
         Pin::new(&mut self.get_mut().write).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "outbound_read_tests.rs"]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {

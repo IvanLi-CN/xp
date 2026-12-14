@@ -120,3 +120,13 @@
 - 验证：本机 `cargo test -p xp-transport` 12 passed、`cargo test -p xp-proxy --bin xp-proxy`
   59 passed；两数之和 71，相对抽取前 69 基线新增两个用例（目标地址分类、同池双目标）。
   同一组测试在 `x86_64-unknown-linux-musl` 下复跑通过。
+
+## 2026-12-14：出站握手改为惰性解析
+
+- `Pool::connect` 不再在返回前等待 XHTTP 响应与 VLESS 响应头：Xray 在收到首个载荷前不写响应体，
+  原先的串行握手让两端互等，对端只观察到 0 字节 EOF。
+- 读半部改成状态机（响应 → 两字节头校验 → 载荷），新增四个用例覆盖「先上传后应答」、跨帧拆分、
+  截断与非法头；`cargo test -p xp-transport` 16 passed。
+- 复验：`xp-proxy-perf` 的 interop（18 例）与 address-family（8 例）在同一版本、同一 Xray
+  26.3.27 夹具下均通过；此前两者分别以 `incomplete_at_slot_deadline` 与
+  `truncated payload: 0/131104` 失败。
