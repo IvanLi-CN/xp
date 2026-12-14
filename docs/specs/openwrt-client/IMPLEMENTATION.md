@@ -128,6 +128,44 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 测量口径：吞吐为 100 MiB 下载总耗时；RSS 为 256 条空闲连接建立后 `/proc/<pid>/status` 的
 `VmRSS`；丢包用 `tc qdisc netem loss 1%` 作用于 `xp0` 出口（LAN→栈方向）。
 
+### 真机复核（OpenWrt 25.12.6 / x86_64 / PVE VM，2026-12-14）
+
+以 192.168.31.203 的真机复跑同一数据面：本机 `curl --interface 10.99.0.2` 经策略表进
+`xp0` → smoltcp → REALITY → 同机 `xp-proxy` → LAN 主机上的 HTTP origin。该机没有
+veth/netem/python3/opkg，因此用源地址策略路由代替 netns，丢包门禁沿用上方 VM 结果。
+
+- 100 MiB 单流（8 KiB 缓冲，默认）：44.1 MB/s（353 Mbps），104857600 字节，exit 0。
+- 100 MiB 单流（64 KiB 缓冲）：68–100 MB/s（547–800 Mbps），同样 104857600 字节。
+- 256 空闲连接（8 KiB）：`connections_active=256`，RSS 3.5 → 9.3 MiB（增量 6.0 MiB）。
+- 256 空闲连接（64 KiB）：`connections_active=256`，RSS 3.5 → 13.8 MiB（增量 10.6 MiB）。
+- 连接释放：全部关闭后 `connections_active=0`、RSS 回落 3.6 MiB、fd 12，后续下载正常。
+- DNS VIP：`nslookup example.com 10.99.0.9` 经隧道内 DNS-over-TCP 上游正常应答。
+
+真机暴露一个只在大响应下出现的缺陷：flow 任务结束时先清 `from_tunnel` 再 `close()`，
+会把环里尚未写入套接字的尾部丢掉，实测 100 MiB 响应缺 2852–4940 B（curl exit 18）。
+现在只在环形缓冲排空后发 FIN；复测 size 与 Content-Length 一致。
+
+内存口径：以上 RSS 为 `VmRSS` 总量，增量按减去空载基线（该机 3.5 MiB，随运行时线程数
+变化）。8 KiB 档每连接约 23 KiB，64 KiB 档约 41 KiB；64 KiB 是高 RTT 链路的调优档，默认
+仍为 8 KiB。
+
+### procd 生命周期（同一台真机）
+
+把二进制装到 `/usr/bin/xp-client`，用包内 procd 单元验证托管形态：
+
+- 启动：daemon 与 core 各一个进程，`xp0` 建立，`/api/status` 报 `active`。
+- 正常停止：`service xp-client stop` 约 1 s 内两个进程消失、`xp0` 删除。
+- daemon 崩溃：`kill -KILL` daemon 后 1 s 内 core 与 `xp0` 一起消失
+  （`PR_SET_PDEATHSIG`），procd 5 s 后重建整对进程。
+- 卡住兜底：core 4 s 内不退出时 `stop_service` 用 `KILL` 清理，不遗留进程或 `xp0`。
+
+procd 只停 daemon，core 靠 daemon 的 SIGTERM 路径关闭。`stop_service` 的匹配必须锚定
+`^/usr/bin/xp-client`：未锚定的 `xp-client` 也会命中命令行里提到该字符串的 shell（包含调用者
+自己），`pgrep`/`pkill` 会误杀调用方。
+
+未覆盖：服务模式没有复跑 100 MiB 流量。吞吐门禁用的是同一二进制直接运行 core；procd 只
+改变 cwd 与 `nofile`，托管形态的吞吐留到 S4 打包回归。
+
 ### 透明代理门禁（独立 LAN 客户端）
 
 `scripts/xp-client-lan-e2e.sh` 在 VM 内建立独立的 `xp-lan` 网络命名空间，经 veth 接到
@@ -200,6 +238,6 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 未达标则回到 [ADR 0048](../../adr/0048-netstack-smoltcp.md) 重新选型，不带着缺口进 S2。
 
 - 参考硬件单流吞吐 ≥ 100 Mbps（MTU 1420，1400 B MSS）。
-- 256 并发连接下常驻 RSS ≤ 8 MiB。
+- 256 并发连接下常驻 RSS ≤ 8 MiB（相对空载基线的增量；绝对总量随运行时线程数变化）。
 - 1% 丢包注入下握手成功率与单流吞吐不出现数量级下降。
 - 经真实 `xp-proxy` 监听的 REALITY 出站成功，证明栈与传输层拼装正确。

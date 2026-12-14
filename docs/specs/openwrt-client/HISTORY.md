@@ -1,5 +1,19 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-14：真机门禁与截尾缺陷修复
+
+- 在 OpenWrt 25.12.6（x86_64，PVE VM）复跑 S1 门禁：100 MiB 单流在 8 KiB 缓冲下 353 Mbps、
+  64 KiB 缓冲下 547–800 Mbps 且响应完整；256 条空闲连接全部建立，RSS 增量 6.0 MiB（8 KiB）
+  与 10.6 MiB（64 KiB）；DNS VIP 与连接释放通过。
+- 修复大响应截尾：`app_closed` 时先清 `from_tunnel` 环形缓冲再 `close()` 会丢掉尾部
+  字节（实测缺 2852–4940 B）。改为环形缓冲排空后才发 FIN。
+- 明确门禁口径：256 连接 RSS 按相对空载基线的增量计。
+- 默认缓冲仍为 8 KiB；64 KiB 记为高 RTT 调优档，实测数据进 IMPLEMENTATION。
+- 验证 procd 托管：启动、停止（约 1 s）、daemon 被 `KILL` 后 core 随 `PDEATHSIG` 退出、
+  procd 5 s 重建整对进程；`stop_service` 最多等 4 s 后强杀残留 core。
+- 修正 `stop_service` 的进程匹配：未锚定的 `xp-client` 会命中命令行含该串的 shell，
+  包括调用者，需锚定 `^/usr/bin/xp-client`。
+
 ## 2026-12-14：透明代理门禁与 DNS 修正
 
 - 新增 `scripts/xp-client-lan-e2e.sh`：独立 `xp-lan` 命名空间经策略路由接入 `xp0`，

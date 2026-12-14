@@ -23,6 +23,7 @@ pub struct CoreOptions {
 
 #[cfg(target_os = "linux")]
 pub async fn run(options: CoreOptions) -> Result<()> {
+    inherit_parent_death_signal();
     let config = ClientConfig::load(&options.config_path)?;
     let server = config.active_server()?;
     let remote = resolve_address(&server.address).await?;
@@ -42,12 +43,34 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     let stack = Netstack::new(stack_config, metrics.clone())?;
     let io = open_tun(&config)?;
     let control_task = tokio::spawn(control::serve(options.control_socket, state.clone()));
+    let signal = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        Ok::<(), anyhow::Error>(())
+    };
     tokio::select! {
         result = stack.run(io, dispatcher, resolver) => result.map_err(Into::into),
         _ = state.shutdown.notified() => Ok(()),
         result = control_task => {
             result.context("control task")??;
             Ok(())
+        }
+        result = signal => result,
+    }
+}
+
+/// Makes an orphaned core exit when the daemon dies without a clean shutdown.
+#[cfg(target_os = "linux")]
+fn inherit_parent_death_signal() {
+    // SAFETY: both calls take no pointers and are safe before the runtime starts.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
+        if libc::getppid() == 1 {
+            std::process::exit(0);
         }
     }
 }

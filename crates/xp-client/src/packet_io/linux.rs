@@ -83,15 +83,15 @@ fn set_mtu(name: &str, mtu: usize) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mtu out of range"))?;
     let mut req = IfReq::new(name)?;
     req.set_int(mtu);
-    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFMTU as u64, &mut req))
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFMTU, &mut req))
 }
 
 fn bring_up(name: &str) -> io::Result<()> {
     let mut req = IfReq::new(name)?;
-    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCGIFFLAGS as u64, &mut req))?;
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCGIFFLAGS, &mut req))?;
     let flags = req.short() | IFF_UP;
     req.set_short(flags);
-    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFFLAGS as u64, &mut req))
+    with_control_socket(|fd| ioctl_ifreq(fd, libc::SIOCSIFFLAGS, &mut req))
 }
 
 /// A TUN device carrying bare IP datagrams.

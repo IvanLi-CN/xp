@@ -33,3 +33,25 @@ start_service() {
 service_triggers() {
 	procd_add_reload_trigger xp-client
 }
+
+# procd stops only the daemon; make sure the core (and its TUN) is gone before
+# a restart, either through the daemon's SIGTERM path or a forced cleanup.
+# Patterns are anchored to the executable path: an unanchored `xp-client` match
+# also hits any shell whose -c text mentions it, including the caller.
+stop_service() {
+	local exe config pid i
+	config_load xp-client
+	config_get config main config '/etc/xp-client/config.json'
+	exe=/usr/bin/xp-client
+
+	for pid in $(pgrep -f "^$exe --role daemon --config $config"); do
+		kill -TERM "$pid" 2>/dev/null || true
+	done
+	i=0
+	while [ "$i" -lt 4 ]; do
+		pgrep -f "^$exe --role core --config $config" >/dev/null || return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	pkill -KILL -f "^$exe --role core --config $config" 2>/dev/null || true
+}

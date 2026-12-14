@@ -30,6 +30,10 @@ ADR 0046 已把取包接口定为 `PacketIo`（`/dev/net/tun` + `AsyncFd`），�
 - **代码体积**：musl 基线 554,960 B，含 smoltcp 626,360 B，增量 71,400 B ≈ 70 KiB。
 - **内存**：栈本身 RSS ≈ 196–236 KiB；8 KiB + 8 KiB 缓冲每连接实测 ≈ 11 KiB RSS。
 - **512 连接**：RSS 5.5 MiB（缓冲分配 8 MiB，零页未全部驻留）。
+- **客户端复核（2026-12-14，OpenWrt 真机）**：256 条空闲连接、8 KiB 双向缓冲实测 RSS
+  增量约 6.0 MiB（≈23 KiB/连接，含两个 smoltcp 缓冲与 1 KiB 中继环）；64 KiB 双向缓冲
+  增量约 10.6 MiB。空载基线随运行时线程数变化（该机 3.5 MiB，VM 1.3 MiB），
+  绝对总量不能跨机器比较。
 - **异步桥接**：TCP 套接字提供 `register_recv_waker` / `register_send_waker`，无需忙轮询。
 - **TUN 常量**：smoltcp 自带 phy 使用 `IFF_TUN | IFF_NO_PI`、`TUNSETIFF`、`SIOCGIFMTU`。
 
@@ -50,7 +54,8 @@ ADR 0046 已把取包接口定为 `PacketIo`（`/dev/net/tun` + `AsyncFd`），�
 ## 后果
 
 - **缓冲是主要内存成本**，不是栈。连接数必须显式封顶，缓冲大小必须可配置；默认 256 连接、
-  8 KiB 双向缓冲，对应约 3 MiB RSS。
+  8 KiB 双向缓冲（每连接约 23 KiB 增量）；64 KiB 双向缓冲是低 RTT 大窗口与高 RTT 链路的
+  调优档，实测 256 条空闲连接增量约 10.6 MiB。
 - `SocketSet` 预分配容量，避免运行时扩容抖动。
 - 需要一个 poll 任务持有 `Interface` + `Device`，套接字通过 waker 唤醒上层任务；不能每包一次
   `poll`。

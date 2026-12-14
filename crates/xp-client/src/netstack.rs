@@ -251,7 +251,13 @@ impl Netstack {
             return;
         }
         let capacity = self.config.max_connections;
-        if self.conns.len() >= capacity {
+        let open = self
+            .conns
+            .iter()
+            .filter(|conn| !conn.shared.closed.load(Ordering::Acquire))
+            .count();
+        let pending: usize = self.listeners.values().map(Vec::len).sum();
+        if open + pending >= capacity {
             return;
         }
         let sockets = &mut self.sockets;
@@ -412,6 +418,8 @@ impl Netstack {
                 && !conn.close_sent
                 && from_tunnel_empty
             {
+                // FIN only after the last queued byte reached the socket; closing earlier
+                // truncates the response by whatever the ring still held.
                 socket.close();
                 conn.close_sent = true;
             }
@@ -698,7 +706,10 @@ impl Device for QueueDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
-        caps.max_burst_size = Some(1);
+        // One poll may emit every segment the stack has ready: the bridge polls once
+        // per inbound packet or timer tick, so a single-packet burst caps a download
+        // at one segment per acknowledgement.
+        caps.max_burst_size = None;
         caps.checksum = ChecksumCapabilities::default();
         caps
     }

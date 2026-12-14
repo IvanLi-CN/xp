@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +34,7 @@ struct DaemonState {
     control_socket: PathBuf,
     token: String,
     core: Mutex<Option<Child>>,
+    stopping: AtomicBool,
     upgrade: Mutex<()>,
     started: Instant,
 }
@@ -49,21 +51,42 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         control_socket: options.control_socket.clone(),
         token,
         core: Mutex::new(None),
+        stopping: AtomicBool::new(false),
         upgrade: Mutex::new(()),
         started: Instant::now(),
     });
     state.start_core().await?;
+    state.spawn_core_monitor();
     let listener = TcpListener::bind(options.listen)
         .await
         .with_context(|| format!("bind {}", options.listen))?;
     eprintln!("xp-client daemon listening on {}", options.listen);
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let state = state.clone();
-        tokio::spawn(async move {
-            let _ = handle(stream, state).await;
-        });
+    let serve = async {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = handle(stream, state).await;
+            });
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        tokio::select! {
+            result = serve => result?,
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
     }
+    #[cfg(not(unix))]
+    serve.await?;
+    // procd stops only this process; the core must be gone before a restart.
+    state.stop_core().await?;
+    Ok(())
 }
 
 fn ensure_token(config_path: &Path) -> Result<String> {
@@ -91,6 +114,32 @@ fn ensure_token(config_path: &Path) -> Result<String> {
 }
 
 impl DaemonState {
+    /// Exits the daemon when the core dies on its own so procd restarts the pair.
+    fn spawn_core_monitor(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if state.stopping.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let mut guard = state.core.lock().await;
+                let Some(child) = guard.as_mut() else {
+                    continue;
+                };
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        drop(guard);
+                        eprintln!("xp-client: core exited unexpectedly ({status})");
+                        std::process::exit(1);
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("xp-client: core status failed: {error}"),
+                }
+            }
+        });
+    }
+
     async fn start_core(&self) -> Result<u32> {
         let mut guard = self.core.lock().await;
         if let Some(child) = guard.as_mut()
@@ -113,10 +162,12 @@ impl DaemonState {
             .context("spawn core")?;
         let pid = child.id().unwrap_or(0);
         *guard = Some(child);
+        self.stopping.store(false, Ordering::SeqCst);
         Ok(pid)
     }
 
     async fn stop_core(&self) -> Result<()> {
+        self.stopping.store(true, Ordering::SeqCst);
         let _ = control::stop(&self.control_socket).await;
         let mut guard = self.core.lock().await;
         if let Some(child) = guard.as_mut() {
