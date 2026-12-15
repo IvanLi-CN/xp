@@ -3,8 +3,8 @@
 ## 当前状态
 
 S0 可行性已完成并有运行证据。S1 数据面（TUN、smoltcp 桥接、DNS、控制端点与 `--role core`）和三项出口门禁已完成；S2 导入与原子落盘、S3 管理面与升级/回滚、S4
-打包与真机验证均已落地。订阅自动刷新与真机卸载已在 OpenWrt 25.12.5 x86_64 上确认；剩余验证
-集中在真实 LAN 主机的二层端到端，S5 节点精益模式属于后续主题。
+打包与真机验证均已落地。订阅自动刷新、真机卸载、真实 LAN 主机的二层端到端与计数/DNS 细节
+已在 OpenWrt 25.12.6 x86_64 上确认；S5 节点精益模式属于后续主题。
 
 产品限制：v1 只代理 TCP，UDP 不中继，QUIC / HTTP/3 / WireGuard 等不经过隧道；未被本地处理的 UDP 回 ICMP port unreachable。管理页与包内
 README 均已明示。
@@ -264,8 +264,7 @@ procd 只停 daemon，core 靠 daemon 的 SIGTERM 路径关闭。`stop_service` 
 同一轮里修掉的实机缺陷：旧实现先 `return 0` 再判断是否删除，导致关掉 hijack 后仍留着指向死 VIP
 的 `server=` 与 `noresolv=1`，整个 LAN 的 DNS 变成 REFUSED；现在删除路径无条件执行。
 
-未验证：真实的 `iif br-lan` 匹配（需要一台同二层主机把默认路由改到本机）。规则文本与转发查找已按
-设备替换验证，剩余部分只是内核按到达接口匹配规则的标准行为。
+当时的空白是真实的 `iif br-lan` 匹配，后来由一台同二层真实主机补上，见下方「真实 LAN 主机二层端到端」。
 
 ### 端点切换与出口验证（两台主机）
 
@@ -354,9 +353,29 @@ S0 的 5.29 MiB 基线内。
   `nslookup example.com 10.99.0.9` 有应答。
 - hotplug：`service xp-client restart` 后由 netdev hook 重新 apply，`logread` 有 steering 记录。
 
-真实 LAN 主机的端到端未在本机验证：该路由器内核没有 `veth`/`macvlan` 模块
-（`RTNETLINK answers: Not supported`），kmods 源与运行内核的 vermagic 不一致，无法在机内
-建 netns 客户端。等价形态由 `scripts/xp-client-lan-e2e.sh` 在 VM 内验证。
+机内建 netns 客户端的路线走不通：内核没有 `veth`/`macvlan`（`RTNETLINK answers: Not supported`），
+25.12.6 的 x86/64 源里也没有这两个 kmod（`apk add --simulate kmod-veth` 报 `no such package`，
+`modules.builtin` 里同样没有），所以不是 vermagic 不匹配而是包根本不存在。真实 LAN 主机路径改用
+同二层的一台普通主机验证，见下一节。
+
+### 真实 LAN 主机二层端到端（同一台真机，2026-12-15）
+
+把同二层的一台普通主机（`192.168.31.15`，PVE 宿主）的一条临时 `/32` 指向路由器，测完立刻删除。
+它不是 netns 等价形态：包由独立主机发出，经 `br-lan` 进入路由器转发路径。
+
+- 转向规则：`5215: from all iif br-lan lookup 100`；表 100 为 `default dev xp0` 加
+  `throw 192.168.31.0/24`。
+- 转发查找：`ip route get 1.1.1.1 iif br-lan from 192.168.31.15` → `dev xp0 table 100`。
+- 直连对照：同一被钉住的 IPv4、同 1 MB 下载、不设路由时 `xp0` 计数完全不变
+  （rx 843 包 / 1,041,773 B）。
+- 经路由器：HTTP 200、1,000,000 B；`xp0` rx 843→1615 包、1,041,773→2,080,611 B
+  （+1,038,838 B），tx 621→1113 包。
+- LAN 主机 DNS：向 `192.168.31.203:53` 查 `example.com`，`rcode=0`、`ancount=2`，走
+  dnsmasq → VIP → 隧道。
+- 路由器自身：默认路由仍是 `via 192.168.31.1 dev br-lan`，自身流量不进隧道。
+
+两跳用同一个地址（`curl -4 --resolve` 钉死），所以计数差异只能来自是否经过 `xp0`；`br-lan` 只有
+`eth0` 一个成员，`192.168.31.15` 与路由器同网段，包确实以 `iif br-lan` 进入。临时路由已删除。
 
 ## S2–S5 进度
 
@@ -414,9 +433,8 @@ S0 的 5.29 MiB 基线内。
   与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并、
   EDNS0 缓冲协商与 A/AAAA 并行引导解析均已实现；EDNS0 侧应答自带 `OPT`（公布 1232），有效
   上限取 `min(客户端公布值, 1232)` 且不低于 512，客户端未带 `OPT` 时不添加。
-- **LAN 端到端**：包已安装转向规则、DNS VIP 与 firewall zone，但真实 LAN 主机经路由器
-  的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
-  的 netns 等价验证。路由器自身流量默认不进隧道。
+- **LAN 端到端**：已用同二层的一台普通主机验证（见下方「真实 LAN 主机二层端到端」）：计数 A/B
+  对照证明该主机的流量经 `xp0` 出网，DNS 走路由器 VIP。路由器自身流量仍默认不进隧道。
 - **卸载残留**：已在 OpenWrt 24.10.4 rootfs 的 chroot 中验证（见下方「卸载残留门禁」），
   并在 OpenWrt 25.12.5 x86_64 真机上复验（见下方「真机安装与卸载」）。
 - **链接审计**：已完成，见下方「入站代码链接审计」。
