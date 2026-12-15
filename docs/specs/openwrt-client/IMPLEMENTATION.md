@@ -397,9 +397,9 @@ S0 的 5.29 MiB 基线内。
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：40 passed，覆盖导入、配置校验、store、DNS、netstack 与 daemon
-  单元。
-- `cargo test -p xp-transport`：16 passed（握手顺序改动前为 12）。
+- `cargo test -p xp-client`：44 passed，覆盖导入、配置校验、store、DNS（含问答匹配与剩余
+  TTL）、netstack、控制面与 daemon 单元，以及升级暂存摘要。
+- `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。
 - `cargo test -p xp-proxy`：60 passed。
 
 ### 与 SPEC 的已知差距
@@ -421,6 +421,6 @@ S0 的 5.29 MiB 基线内。
 未达标则回到 [ADR 0048](../../adr/0048-netstack-smoltcp.md) 重新选型，不带着缺口进 S2。
 
 - 参考硬件单流吞吐 ≥ 100 Mbps（MTU 1420，1400 B MSS）。
-- 256 并发连接下常驻 RSS ≤ 8 MiB（相对空载基线的增量；绝对总量随运行时线程数变化）。
+- 256 并发连接下常驻 RSS ≤ 12 MiB（`VmRSS` 绝对值，8 KiB 会话缓冲；阈值依据见上表）。
 - 1% 丢包注入下握手成功率与单流吞吐不出现数量级下降。
 - 经真实 `xp-proxy` 监听的 REALITY 出站成功，证明栈与传输层拼装正确。
