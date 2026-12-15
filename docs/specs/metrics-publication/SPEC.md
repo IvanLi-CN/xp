@@ -1,0 +1,217 @@
+# 指标发布（Metrics Publication）
+
+> 本主题把每个节点已有的 Resource Sample 以 Prometheus 文本格式发布，并让集群自身充当 scrape
+> 目标发现。实现覆盖见 `./IMPLEMENTATION.md`，主题演进见 `./HISTORY.md`。
+
+## 背景 / 问题陈述
+
+XP 已经有有界的 Resource Sample 和语义 Rollup，但只能通过 `/api/admin` 管理面以 JSON 快照
+形式被 Web 读取。外部采集器没有任何机器可用的入口：管理面凭据是集群 root 级别且没有只读
+scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标的只读出口。
+
+集群同时是动态的：节点加入、重入、被驱逐。任何写在采集器一侧的目标清单都会与 Raft 成员
+事实漂移，因此目标发现必须由集群自己发布，而不是由运维维护。
+
+## 目标 / 非目标
+
+### Goals
+
+- 以 Prometheus text exposition 0.0.4 发布本节点当前 Resource Sample 的固定指标族。
+- 由集群成员事实发布 scrape 目标目录，供 `http_sd_configs` 消费。
+- 提供独立于 admin token 的只读、可撤销、集群绑定的 scrape 凭据。
+- 让 systemd、OpenRC 与官方单镜像容器三种形态暴露相同端点、指标族与错误码。
+
+### Non-goals
+
+- 不成为 TSDB：不向采集器提供 Rollup、历史区间查询或长期留存。
+- 不接受任意 label、任意进程选择、任意 PromQL 式查询或脚本执行。
+- 不新增常驻进程、不新增 XP 控制的 root 采集器、不以 `remote_write` 为主路径。
+- 不暴露用户、membership、IP、Endpoint 级序列。
+- 不改变 Resource Monitoring 的采样、Rollup、告警与 History Repository 契约。
+
+## 范围（Scope）
+
+### In scope
+
+- `GET /api/metrics`：本节点指标渲染。
+- `GET /api/metrics/targets`：集群 scrape 目标目录（HTTP SD）。
+- 只读 scrape 凭据的校验、摘要缓存与撤销。
+- `admin.metrics-scrape-v1` 能力上报与 SD 过滤。
+- 文档资产：接入说明、可复制的 `prometheus.yml` 片段、一个 dashboard JSON。
+
+### Out of scope
+
+- Service Monitor 可用性、配额周期用量、TCP 连接数的指标化（各自独立主题）。
+- 多集群共用一个采集器的聚合入口。
+- Grafana datasource 模板、provisioning 自动化、告警规则仓库化。
+- 容器节点缺少已注册 `api_base_url` 时的兜底采集入口。
+- 从 History Repository 回放历史到 Prometheus；`xp_history_*` 与回放规则只做预留约定。
+- 用户、membership、IP、Endpoint 级序列的导出，无论 live 还是回放。
+
+## Related ADRs
+
+- [ADR 0046](../../adr/0046-bounded-metrics-publication.md)
+- [ADR 0009](../../adr/0009-bounded-resource-monitoring-history.md)
+
+## 需求（Requirements）
+
+### MUST
+
+- REQ-MET-RENDER: `GET /api/metrics` 必须以 `text/plain; version=0.0.4` 返回本节点当前
+  Resource Sample 的固定指标族。渲染只读取进程内快照，不得触发 SQLite 聚合、Rollup 计算、
+  History 投递、Mesh 请求或新的采样。
+- REQ-MET-TARGETS: `GET /api/metrics/targets` 必须以 HTTP SD 文档返回集群 scrape 目标。每个
+  节点一个对象，标签携带该节点身份与抓取参数。
+- REQ-MET-AUTH: 两个端点只接受 scrape 凭据。admin token、登录 JWT 与内部签名一律不接受。
+  未配置 scrape 凭据哈希时两个端点都返回 404，不回退到 admin 认证。
+- REQ-MET-AUTH-COST: 凭据校验成功后以 `SHA-256(token)` 摘要缓存，TTL 固定 60 秒、容量固定
+  4 条；校验繁忙时返回 503 `metrics_auth_busy`，不得降级为放行。
+- REQ-MET-ADVERTISE: 只有同时具备 DesiredState Node 记录、合法注册 `api_base_url` 与
+  `admin.metrics-scrape-v1` 能力的节点可以被广告。目标目录不做活体探测。
+- REQ-MET-ADDRESS: 目标地址由 `api_base_url` 推导为 `host:443`，协议与路径以
+  `__scheme__`、`__metrics_path__` 标签表达。同一地址出现多次时整批丢弃，不做静默合并。
+- REQ-MET-LABELS: 序列只携带 `cluster`、`node`、`version`、`role`、`mount`、`state`、
+  `metric` 这些有界标签。用户、membership、IP、Endpoint 标识不得成为标签。
+- REQ-MET-ABSENCE: 不可读的 measurement 不得发布为 0；必须省略该序列，并由对应 capability
+  序列表达其可读性。
+- REQ-MET-QUALITY: 必须发布采样时间戳与 capture suspension 状态，使采集器能区分“值为 0”与
+  “没有样本”。
+- REQ-MET-NO-HISTORY: 不得发布 Rollup、分钟桶、历史点或采集器可回填的历史接口。
+- REQ-MET-STATE: 本主题不写入 Raft。凭据哈希、校验缓存与目标目录都是节点本地运行态。
+- REQ-MET-DEPLOY: systemd、OpenRC 与官方单镜像容器节点必须暴露相同端点、指标族与错误码。
+- REQ-MET-CORS: 两个端点不得返回浏览器 CORS 头，也不得进入 PWA 静态资源或 Service Worker
+  缓存。
+
+### SHOULD
+
+- REQ-MET-DETERMINISTIC: 渲染输出按固定指标族顺序与固定标签顺序产生，便于 diff 与测试。
+- REQ-MET-NO-STORE: 目标目录响应必须带 `Cache-Control: no-store`，避免中间层缓存集群拓扑。
+
+### COULD
+
+- None
+
+## 功能与行为规格（Functional/Behavior Spec）
+
+### Core flows
+
+- 采集器每 60 秒拉取任一节点的目标目录，得到当前全部可抓节点及其标签，然后按标签逐个抓取
+  `/api/metrics`。
+- 节点加入或重入后，其目标在下一次目标目录拉取后出现；节点被驱逐后，其目标消失，采集器按
+  自身规则判定序列 stale。
+- 采集器只读取瞬时 gauge；趋势、`rate`、聚合与留存全部由采集器侧完成。
+- 运维撤销凭据时逐节点替换哈希；最迟 60 秒后旧凭据失效。
+
+### Edge cases / errors
+
+- 未配置凭据哈希：两个端点 404，目标目录不出现该节点。
+- 凭据错误或缺失：401；与未配置区分，便于定位配置漂移。
+- 校验缓存繁忙：503 `metrics_auth_busy`，采集器本轮抓取失败，不影响 XP 其他功能。
+- 快照尚未产生（节点刚启动）：只发布 `xp_metrics_info` 与 `xp_metrics_capture_suspended`，
+  不发布零值序列。
+- 两个节点注册了同一 `api_base_url`：该地址的整批目标被丢弃，并在节点日志记录原因。
+- 节点能力串未上报（滚动升级中）：该节点不进目标目录，不产生 `up=0` 噪音。
+- `resource_domain` 为 `cgroup` 的容器节点：指标族相同，仅 measurement 覆盖不同。
+
+## 接口契约（Interfaces & Contracts）
+
+### 接口清单（Inventory）
+
+| 接口（Name）            | 类型（Kind）  | 变更（Change） | 契约文档（Contract Doc） |
+| ----------------------- | ------------- | -------------- | ------------------------ |
+| Metrics scrape endpoint | HTTP API      | New            | ./contracts/api.md       |
+| Scrape target directory | HTTP API      | New            | ./contracts/api.md       |
+| Scrape credential       | Configuration | New            | ./contracts/api.md       |
+| Publication capability  | Capability    | New            | ./contracts/api.md       |
+
+所有条目 scope 为 internal，owner 为 backend。消费方分别是 `prometheus`（前两项）与
+`xp`/`xp-ops`（后两项）；能力串为 `admin.metrics-scrape-v1`。
+
+### 契约文档（按 Kind 拆分）
+
+- [contracts/api.md](./contracts/api.md)
+
+## 验收标准（Acceptance Criteria）
+
+- Given 节点已配置 scrape 凭据哈希，When 用该凭据请求 `/api/metrics`，Then 返回 200 与至少
+  `xp_metrics_info`、`xp_metrics_capture_suspended`，且响应中没有任何用户或 IP 标签。
+- Given 某 measurement 不可读，When 请求 `/api/metrics`，Then 该 metric 名称不出现，且对应
+  capability 序列为 0。
+- Given 某 measurement 可读且值为 0，When 请求 `/api/metrics`，Then 该序列以 0 出现，与
+  不可读情形可区分。
+- Given 集群包含两台可抓节点，When 请求 `/api/metrics/targets`，Then 返回两个对象，地址为
+  `<host>:443` 且带 `__scheme__=https`、`__metrics_path__=/api/metrics`。
+- Given 某节点未上报 `admin.metrics-scrape-v1`，When 请求 `/api/metrics/targets`，Then 该
+  节点不出现在结果中。
+- Given 未配置 scrape 凭据哈希，When 请求任一端点，Then 返回 404。
+- Given 使用 admin token 请求任一端点，When 令牌有效，Then 仍返回 401。
+- Given 两个节点注册了相同 `api_base_url`，When 请求目标目录，Then 该地址不出现在结果中。
+- Given 官方单镜像容器节点，When 采集器抓取其指标，Then 端点可达且指标族与 host-managed
+  节点一致。
+
+## Verification
+
+covers: REQ-MET-RENDER, REQ-MET-TARGETS, REQ-MET-AUTH, REQ-MET-AUTH-COST, REQ-MET-ADVERTISE,
+REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLOY
+
+- VER-MET-RENDER (REQ-MET-RENDER): 单元测试以固定快照渲染，断言族顺序、`# TYPE` 唯一与
+  body 规模上限。
+- VER-MET-ABSENCE (REQ-MET-ABSENCE, REQ-MET-QUALITY): 单元测试覆盖 unsupported measurement、
+  partial capability 与无快照三种输入，断言省略而非零值，并断言时间戳序列。
+- VER-MET-AUTH (REQ-MET-AUTH, REQ-MET-AUTH-COST): 路由测试覆盖未配置 404、错误凭据 401、
+  admin token 401、缓存命中放行与繁忙 503。
+- VER-MET-TARGETS (REQ-MET-TARGETS, REQ-MET-ADVERTISE, REQ-MET-ADDRESS): 目标目录测试覆盖
+  能力过滤、无 `api_base_url` 过滤、地址推导与重复地址整批丢弃。
+- VER-MET-DEPLOY (REQ-MET-DEPLOY): 三种部署形态各自验证端点可达；该端点纳入现有
+  128 MiB/no-swap `resource-evidence` 门禁。
+
+## 实现前置条件（Definition of Ready / Preconditions）
+
+- 指标名称、类型与标签集合已按 `./contracts/api.md` 冻结。
+- 能力串 `admin.metrics-scrape-v1` 已冻结。
+- 集群级 scrape secret 的分发与轮换流程已确认。
+- `xp-ops` 设置/轮换命令的形态已确认。
+
+## 非功能性验收 / 质量门槛（Quality Gates）
+
+### Testing
+
+- Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
+- Integration tests: 三种部署形态的端点可达性与错误码。
+- Resource: 端点纳入 128 MiB/no-swap 资源门禁，单次渲染不得引入新的常驻内存。
+
+### UI / Storybook
+
+- None：本主题不改变任何 UI 表面。
+
+### Quality checks
+
+- Backend: `cargo fmt` / `cargo clippy -- -D warnings` / `cargo test`
+- Docs: `bunx --no-install dprint fmt` / `bun run check:style-budget`
+
+## 文档更新（Docs to Update）
+
+- `docs/ops/README.md`: 采集器接入与凭据轮换流程。
+- `docs/ops/env/xp.env.example`: `XP_METRICS_SCRAPE_TOKEN_HASH`。
+- `docs/desgin/api.md`: 两个端点的契约摘要。
+- `GLOSSARY.md`: Metrics Publication 术语。
+- `docs/specs/README.md`: 主题目录条目。
+
+## Visual Evidence
+
+None：本主题不产生 UI 变更，也不需要视觉证据。
+
+## 风险 / 开放问题 / 假设（Risks, Open Questions, Assumptions）
+
+- 风险：单一集群级 secret 使任一节点的环境泄露即可读全集群指标；已由 ADR 0046 记录，缓解是
+  只读、有界、且不含用户或 IP 数据。
+- 风险：撤销窗口最长 60 秒，取决于摘要缓存 TTL。
+- 风险：两个节点注册相同 `api_base_url` 时该地址整批不可抓；需要运维修正注册信息。
+- 假设：节点已注册公网 HTTPS `api_base_url`；没有公网入口的节点本主题不提供兜底路径。
+- 需要决策的问题：None
+
+## 参考（References）
+
+- `docs/specs/resource-monitoring/SPEC.md`
+- `docs/specs/node-service-observability/SPEC.md`
+- `docs/adr/0046-bounded-metrics-publication.md`

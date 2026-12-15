@@ -45,7 +45,8 @@ None
 
 ### Non-goals
 
-- 不引入 Prometheus/Loki 等外部监控系统。
+- 不引入外部监控系统；Resource Sample 的只读抓取出口由 `metrics-publication` 主题定义，
+  本主题的运行态可用性指标不在该出口内。
 - 不把运行态历史写入 Raft。
 - 不改动 Endpoint/User/Grant 业务模型。
 

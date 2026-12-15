@@ -527,6 +527,33 @@ The exact Xray/Mihomo versions and fixtures against which native protocol and de
 are accepted. Current native design evidence is bound to Xray `26.3.27` and Mihomo `v1.19.29`.
 _Avoid_: Any recent client, version range without fixtures
 
+## Metrics Publication
+
+**Metrics Publication**:
+The bounded read-only export that lets an external collector scrape one node's current resource
+measurements, together with the cluster-served directory of scrape targets. It carries no history
+and owns no retention.
+_Avoid_: Metrics platform, exporter stack, TSDB
+
+**Scrape Credential**:
+The read-only cluster-wide secret, held by each node as a node-local hash, that authorizes Metrics
+Publication and grants nothing else.
+_Avoid_: Admin token, per-node API key, proxy credential
+
+**Metrics Target**:
+A node eligible for scraping: a DesiredState Node with a registered `api_base_url` and the
+publication capability. Eligibility is a membership fact, never a liveness claim.
+_Avoid_: Monitoring node, live host, scrape host
+
+**Scrape Target Directory**:
+The node-served service discovery document that lists Metrics Targets with their scrape labels.
+_Avoid_: Static target list, inventory file, config export
+
+**Published Measurement**:
+A metric series that exists only while the underlying measurement is readable. Absence is never
+rendered as zero; the measurement's capability explains it.
+_Avoid_: Zero utilization, best-effort value
+
 ## Node Connections
 
 **Connection Count**:

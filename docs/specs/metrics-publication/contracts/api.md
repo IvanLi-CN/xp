@@ -1,0 +1,141 @@
+# Metrics Publication API contract
+
+两个端点都在 `/api/metrics` 只读层。它们只接受 scrape 凭据；admin token、登录 JWT 与内部
+签名一律不接受；响应不带浏览器 CORS 头。
+
+## 凭据
+
+- 环境变量：`XP_METRICS_SCRAPE_TOKEN_HASH`，argon2id PHC 字符串，明文至少 32 字节。
+- 集群内所有节点配置相同明文；该值不进入 Raft、日志、管理 API 响应或 Web 前端。
+- 校验：首次成功后以 `SHA-256(token)` 缓存 60 秒，容量固定 4 条。
+
+## 错误码
+
+响应 body 固定为 `{"error": <error>}`。
+
+| 状态 | 条件                                  | error                                    |
+| ---- | ------------------------------------- | ---------------------------------------- |
+| 404  | 未配置 `XP_METRICS_SCRAPE_TOKEN_HASH` | `metrics_publication_disabled`           |
+| 401  | 缺少或错误凭据                        | `missing or invalid authorization token` |
+| 503  | 校验繁忙                              | `metrics_auth_busy`                      |
+
+404 优先于 401：未启用的节点不暴露端点存在。
+
+## GET /api/metrics
+
+`200 text/plain; version=0.0.4; charset=utf-8`
+
+```text
+# HELP xp_metrics_info Build and cluster identity of the exporting node.
+# TYPE xp_metrics_info gauge
+xp_metrics_info{cluster="xp-ivanli",node="node-a",version="3.48.0"} 1
+# HELP xp_metrics_sample_timestamp_seconds Unix time of the published Resource Sample.
+# TYPE xp_metrics_sample_timestamp_seconds gauge
+xp_metrics_sample_timestamp_seconds 1.765000000e+09
+# HELP xp_metrics_capture_suspended Whether durable Resource Rollup capture is suspended.
+# TYPE xp_metrics_capture_suspended gauge
+xp_metrics_capture_suspended 0
+# HELP xp_runtime_rss_bytes Resident set size of one managed runtime.
+# TYPE xp_runtime_rss_bytes gauge
+xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
+```
+
+## GET /api/metrics/targets
+
+`200 application/json`, `Cache-Control: no-store`
+
+```json
+[
+  {
+    "targets": ["node-a.example.com:443"],
+    "labels": {
+      "__scheme__": "https",
+      "__metrics_path__": "/api/metrics",
+      "cluster": "xp-ivanli",
+      "node": "node-a"
+    }
+  },
+  {
+    "targets": ["node-b.example.com:443"],
+    "labels": {
+      "__scheme__": "https",
+      "__metrics_path__": "/api/metrics",
+      "cluster": "xp-ivanli",
+      "node": "node-b"
+    }
+  }
+]
+```
+
+- 地址由该节点注册的 `api_base_url` 推导：沿用其 host，端口固定 `443`。
+- 目标只包含同时满足三条的节点：DesiredState Node 记录、合法注册 `api_base_url`、
+  `admin.metrics-scrape-v1` 能力。目录不做活体探测。
+- 同一地址出现多次时，该地址的全部目标被丢弃，原因写节点日志。
+
+## 指标族
+
+全部为 gauge。缺测时整条序列消失，不发布零值；可读性由 capability 序列表达。
+
+### 身份与质量
+
+- `xp_metrics_info{cluster,node,version}` — 恒为 1
+- `xp_metrics_sample_timestamp_seconds` — 快照 `observed_at` 的 Unix 秒；无快照不发布
+- `xp_metrics_capture_suspended` — Resource Capture Suspension，0 或 1
+- `xp_metrics_capability{metric}` — domain 与全局 measurement 的可读性，0 或 1
+- `xp_runtime_capability{role,metric}` — runtime measurement 的可读性，0 或 1
+- `xp_runtime_state{role,state}` — `managed` 或 `not_managed`，恒为 1
+
+### Resource Domain
+
+- `xp_resource_cpu_busy_percent` — `cpu_busy_percent`
+- `xp_resource_cpu_iowait_percent` — `cpu_iowait_percent`
+- `xp_resource_load1` — `load1`
+- `xp_resource_memory_bytes` — `memory_total_bytes`
+- `xp_resource_memory_available_bytes` — `memory_available_bytes`
+- `xp_resource_swap_bytes` — `swap_total_bytes`
+- `xp_resource_swap_free_bytes` — `swap_free_bytes`
+- `xp_resource_filesystem_bytes{mount}` — filesystem 总容量
+- `xp_resource_filesystem_available_bytes{mount}` — filesystem 可用容量
+- `xp_resource_filesystem_inodes{mount}` — inode 总数
+- `xp_resource_filesystem_available_inodes{mount}` — 可用 inode
+
+### Managed Runtime Stack
+
+- `xp_runtime_cpu_percent{role}` — `cpu_percent`
+- `xp_runtime_rss_bytes{role}` — `rss_bytes`
+- `xp_runtime_pss_bytes{role}` — `pss_bytes`
+- `xp_runtime_read_bytes_per_second{role}` — `read_bytes_per_second`
+- `xp_runtime_write_bytes_per_second{role}` — `write_bytes_per_second`
+- `xp_runtime_fd_count{role}` — `fd_count`
+- `xp_runtime_thread_count{role}` — `thread_count`
+
+## 有界标签取值
+
+- `role`：`xp`、`xray`、`xp_proxy`、`cloudflared`、`canary`；`xray` 与 `xp_proxy` 互斥。
+  官方单镜像容器节点只出现 `xray`。
+- `mount`：root 与 `XP_DATA_DIR` 两个 filesystem，按文件系统 identity 去重。
+- `metric`：上表中固定的 measurement 名称，不随节点变化。
+- `state`：`managed`、`not_managed`。
+
+## 渲染规则
+
+- 固定族顺序，每个 `# TYPE` 只出现一次，族内按标签字典序。
+- `_total` 后缀只用于计数器；本主题没有计数器，因此所有指标都是 gauge。
+- 标签值转义 `\\`、`"`、`\n`；measurement 缺失即整条序列缺失。
+- 单节点上限 96 条序列、16 KiB body；典型节点约 60 条、3 KiB。
+
+## 历史导出预留
+
+本主题不实现历史导出。以下三条在本主题冻结，供后续从 History Repository 回放时遵守，避免与
+live 序列合流后静默算错。
+
+1. `xp_history_*` 命名空间为回放与导入保留，永不复用 `xp_resource_*` 或 `xp_runtime_*`。
+   live 序列不带 `node`，回放序列必须带 `node`，同名 metric 的两种标签形状会让 `sum by`
+   把同一分钟计算两次。
+2. 回放系列必须带显式 `node` 与 `source`；同一时间窗内不得同时存在两个 `source`，dashboard
+   的变量查询与聚合必须带 `source` 过滤。
+3. 缺桶保持缺失，不写 0；完整性用 `xp_history_bucket_expected_samples` 与
+   `xp_history_bucket_captured_samples` 表达，与 live 的 capability 序列同构。
+
+运维边界：回放不得挂在 `/api/metrics` 或复用 scrape 凭据。那把只读凭据的撤销半径从当前快照
+扩大到全部历史。回放使用独立端点与独立凭据，或完全离线地用 `promtool tsdb create-blocks-from` 生成块后人工导入。
