@@ -434,7 +434,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/status") => {
             let core = state.core_status().await;
-            let refresh = state.refresher.snapshot().await;
+            let refresh = state.refresher.snapshot(&state.config_path).await;
             let config = ClientConfig::load(&state.config_path)?;
             Ok(json!({
                 "ok": true,
@@ -458,6 +458,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                             .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS),
                         "last_attempt_at": refresh.last_attempt_at,
                         "last_error": refresh.last_error,
+                        "next_due_at": refresh.next_due_at,
                     })),
                 },
             }))
@@ -533,6 +534,33 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 "updated_at": installed.updated_at,
                 "applied": true,
             }))
+        }
+        ("PUT", "/api/subscription") => {
+            #[derive(Deserialize)]
+            struct Schedule {
+                /// Absent restores the default. The bounds live in `ClientConfig::validate`,
+                /// so an out-of-range cycle is rejected before anything is written.
+                interval_secs: Option<u64>,
+            }
+            let schedule: Schedule = request.json()?;
+            let _write = state.config.lock().await;
+            let mut config = ClientConfig::load(&state.config_path)?;
+            let feed = config
+                .subscription
+                .as_mut()
+                .context("no subscription is configured")?;
+            feed.interval_secs = schedule.interval_secs;
+            config.validate()?;
+            store::save(&state.config_path, &config)?;
+            // The deadline came from the old cycle; recomputing is what makes the change take
+            // effect now instead of after the timer runs out with the previous interval.
+            state.refresher.replan().await;
+            let interval_secs = config
+                .subscription
+                .as_ref()
+                .and_then(|feed| feed.interval_secs)
+                .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
+            Ok(json!({ "ok": true, "interval_secs": interval_secs }))
         }
         ("POST", "/api/select") => {
             #[derive(Deserialize)]

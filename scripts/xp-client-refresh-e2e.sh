@@ -172,4 +172,27 @@ wait_for "failed pull kept the endpoints" "sorted($names) == ['alpha', 'beta']" 
 wait_for "failed pull kept the stamp" "$stamp == '$installed'" 5
 wait_for "core still active" "status['core']['ok'] and status['core']['state'] == 'active'" 5
 
+# The page stores the cycle over the API, so the floor and the replan are gate material too.
+code=$(curl --noproxy '*' -sS -o interval.json -w '%{http_code}' -X PUT \
+  -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"interval_secs": 30}' "$base/api/subscription")
+if [ "$code" != 400 ]; then
+  echo "  FAIL: a 30 s cycle was accepted ($code): $(cat interval.json)" >&2
+  exit 1
+fi
+echo "  ok: a cycle below the floor is rejected"
+
+code=$(curl --noproxy '*' -sS -o interval.json -w '%{http_code}' -X PUT \
+  -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"interval_secs": 7200}' "$base/api/subscription")
+if [ "$code" != 200 ]; then
+  echo "  FAIL: a stored cycle was refused ($code): $(cat interval.json)" >&2
+  exit 1
+fi
+echo "  ok: a stored cycle is accepted"
+wait_for "the cycle reaches the status" \
+  "status['config']['subscription']['interval_secs'] == 7200" 5
+wait_for "a deadline follows the stored cycle" \
+  "status['config']['subscription']['next_due_at']" 5
+
 echo "refresh-e2e: PASS"

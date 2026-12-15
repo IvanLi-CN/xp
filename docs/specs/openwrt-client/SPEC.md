@@ -267,6 +267,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   放弃该次结果。
 - 生效的 `interval_secs`、`last_attempt_at` 与 `last_error` 必须由 `/api/status` 返回并由
   管理页展示；失败时页面必须说明仍在使用上一次成功的端点。
+- 管理面必须能改刷新周期（`PUT /api/subscription`），越界值在写盘前拒绝，改后立刻重排，
+  不让新周期等旧截止时间跑完；`/api/status` 还要返回 `next_due_at`，页面显示下次刷新时刻。
 
 ### REQ-OPENWRT-PACKAGING：OpenWrt 打包
 

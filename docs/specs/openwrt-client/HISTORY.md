@@ -1,5 +1,22 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：刷新周期落到页面与真机安装/卸载
+
+- 管理面新增刷新周期控件：`PUT /api/subscription {"interval_secs":N}` 走与加载同一入口的
+  `validate`，越界（<60 或 >2_592_000）在写盘前被拒；缺省 `86400` 由文档缺省值表达，不另存。
+- 改周期后立刻重排：旧截止时间来自旧周期，不重排的话新值要等上一轮跑完才生效。
+  `/api/status` 增加 `next_due_at`，页面直接显示下次刷新时刻而不是只显示周期。
+- 新增真机门禁 `scripts/xp-client-device-gate.sh`（本机驱动）与
+  `scripts/xp-client-device-gate.remote`（路由器侧）：安装包树 -> `procd` 启动 -> 页面与周期
+  API -> 卸载 -> 持久化文件集合比对。OpenWrt 25.12.5 x86_64 上 PASS，3610 项快照在卸载后
+  逐字节复原。
+- 门禁必须显式拆掉转向粘合：转向规则匹配 `iif br-lan`，与操作方 SSH 会话同口，留着会切断
+  验证卸载的那条连接；转向对象本身仍由 `xp-client-uninstall-gate.sh` 在隔离 netns 覆盖。
+- 该镜像没有 `diff(1)`，文件集比较改为 `cmp` 并自行打印 surviving / lost 行；重启窗口内的
+  轮询改用 `curl -s ... 2>/dev/null`，避免连接拒绝在日志里伪装成失败。
+- 回归：agent VM 内 `xp-client-refresh-e2e.sh`（含周期读写四段断言）与
+  `xp-client-uninstall-gate.sh` 均 PASS。
+
 ## 2026-12-15：卸载残留
 
 - `opkg remove` 只删包清单里的文件，包此前没有卸载入口，firewall 的 `xp` zone 与两条 forwarding、

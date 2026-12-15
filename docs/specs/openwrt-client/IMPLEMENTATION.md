@@ -3,7 +3,8 @@
 ## 当前状态
 
 S0 可行性已完成并有运行证据。S1 数据面（TUN、smoltcp 桥接、DNS、控制端点与 `--role core`）和三项出口门禁已完成；S2 导入与原子落盘、S3 管理面与升级/回滚、S4
-打包与真机验证均已落地。剩余验证集中在真实 LAN 主机的二层端到端与真机卸载确认；S5 节点精益模式属于后续主题。
+打包与真机验证均已落地。订阅自动刷新与真机卸载已在 OpenWrt 25.12.5 x86_64 上确认；剩余验证
+集中在真实 LAN 主机的二层端到端，S5 节点精益模式属于后续主题。
 
 产品限制：v1 只代理 TCP，UDP 不中继，QUIC / HTTP/3 / WireGuard 等不经过隧道；未被本地处理的 UDP 回 ICMP port unreachable。管理页与包内
 README 均已明示。
@@ -413,8 +414,8 @@ S0 的 5.29 MiB 基线内。
 - **LAN 端到端**：包已安装转向规则、DNS VIP 与 firewall zone，但真实 LAN 主机经路由器
   的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
   的 netns 等价验证。路由器自身流量默认不进隧道。
-- **卸载残留**：已在 OpenWrt 24.10.4 rootfs 的 chroot 中验证（见下方「卸载残留门禁」）；
-  真实路由器上仍需一次真机确认。
+- **卸载残留**：已在 OpenWrt 24.10.4 rootfs 的 chroot 中验证（见下方「卸载残留门禁」），
+  并在 OpenWrt 25.12.5 x86_64 真机上复验（见下方「真机安装与卸载」）。
 - **链接审计**：已完成，见下方「入站代码链接审计」。
 
 ### 入站代码链接审计（agent VM，x86_64 musl）
@@ -487,6 +488,28 @@ daemon 按 `subscription.interval_secs` 自行刷新；`scripts/xp-client-refres
 chroot 本身有三处必须显式补齐，否则会出现看起来像产品缺陷的假失败：设备节点要逐个绑定
 （整目录绑定 `/dev` 会让 `/dev/urandom` 变成不可读的影子）；`/var/lock` 要预先建立，因为
 `/etc/init.d/boot` 在真机上才通过 procd 创建它；`rc.common` 需要它来取锁，否则服务静默不启用。
+
+### 真机安装与卸载（OpenWrt 25.12.5 x86_64）
+
+`scripts/xp-client-device-gate.sh` 是驱动，`scripts/xp-client-device-gate.remote` 在路由器上执行：
+`PKG=<tar.gz> HOST=root@<router> sh scripts/xp-client-device-gate.sh`（不给 `PKG` 时用
+`scripts/build-openwrt-package.sh` 现场切包树，需要本机有 `python3` 与 `luac`）。
+
+- 安装：根相对解包 13 个文件，`procd` 拉起 daemon 后 core 建出 `xp0`，`enable` 建立
+  `/etc/rc.d/S95xp-client`。
+- 管理面：页面带刷新周期控件与下次刷新行；没有订阅时 `/api/status` 报 `"subscription":null`，
+  不编造截止时间。
+- 周期：缺省 86400 秒；把 `updated_at` 置成过去时间并指向不可达 URL 后，失败只写 `last_error`，
+  端点集合不变；`PUT /api/subscription {"interval_secs":1800}` 返回 200 并在状态里回读；
+  低于 60 秒下限的请求被拒。
+- 卸载：helper 连续两次返回 0，包文件全部消失；`ip rule 5215`、`table 100`、`xp0`、
+  firewall 的 `xp` zone、dnsmasq drop-in、`/run/xp-client`、`/etc/xp-client` 与启用链接均无
+  残留；持久化文件集合与未安装前的 3610 项快照逐字节相同。
+
+两处必须在真机上显式处理，否则会假失败：`xp-client-routing apply` 的规则匹配 `iif br-lan`，
+正好是操作方 SSH 会话进入的接口，所以门禁先拆掉转向粘合再启动 daemon（转向对象仍由
+`scripts/xp-client-uninstall-gate.sh` 在隔离 netns 覆盖）；该镜像没有 `diff(1)`，文件集比较
+用 `cmp` 并自行打印 surviving / lost 行。
 
 ## S1 出口门禁
 

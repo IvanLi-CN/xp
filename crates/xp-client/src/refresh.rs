@@ -25,6 +25,8 @@ const RETRY: Duration = Duration::from_secs(300);
 pub struct RefreshSnapshot {
     pub last_attempt_at: Option<String>,
     pub last_error: Option<String>,
+    /// When the next attempt falls due, so the page can show a time instead of only a cycle.
+    pub next_due_at: Option<String>,
 }
 
 /// One applied feed, in the shape the API reports.
@@ -188,11 +190,21 @@ impl Refresher {
         self.schedule.lock().await.due = None;
     }
 
-    pub async fn snapshot(&self) -> RefreshSnapshot {
+    /// Reports the timer. `config_path` is only read when no deadline has been computed yet,
+    /// which is the window between a replan and the next wake; doing it before the lock keeps
+    /// the file read off the attempt path.
+    pub async fn snapshot(&self, config_path: &Path) -> RefreshSnapshot {
+        let derived = configured(config_path).map(|feed| {
+            let interval = feed
+                .interval_secs
+                .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
+            next_due(&feed.updated_at, interval, unix_now())
+        });
         let schedule = self.schedule.lock().await;
         RefreshSnapshot {
             last_attempt_at: schedule.last_attempt_at.clone(),
             last_error: schedule.last_error.clone(),
+            next_due_at: schedule.due.or(derived).map(rfc3339),
         }
     }
 }
