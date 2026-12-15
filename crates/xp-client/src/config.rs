@@ -135,8 +135,26 @@ impl ClientConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        Self::from_text(&text, path)
+    }
+
+    /// Reads the snapshot the daemon passes over an inherited fd, so the core never needs
+    /// read access to a file that carries credentials (ADR 0052).
+    pub fn load_fd(fd: i32, origin: &Path) -> Result<Self> {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        // SAFETY: the daemon owns this read-only fd, clears `CLOEXEC` on it, and passes it to
+        // exactly this process; taking ownership here is what closes it afterwards.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .with_context(|| format!("read inherited config for {}", origin.display()))?;
+        Self::from_text(&text, origin)
+    }
+
+    fn from_text(text: &str, origin: &Path) -> Result<Self> {
         let config: Self =
-            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+            serde_json::from_str(text).with_context(|| format!("parse {}", origin.display()))?;
         config.validate()?;
         Ok(config)
     }

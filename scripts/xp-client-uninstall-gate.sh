@@ -113,12 +113,19 @@ install_tree() {
 		"$PRIMARY/etc/hotplug.d/net/90-xp-client" "$PRIMARY/etc/hotplug.d/iface/90-xp-client"
 	chmod 700 "$PRIMARY/etc/xp-client"
 	write_config
+	# opkg runs the uci-defaults at the end of an install, and the account has to exist
+	# before the daemon starts so the core can drop to it (ADR 0052).
+	chroot "$PRIMARY" /etc/uci-defaults/60-xp-client-user >>"$WORK/install.log" 2>&1 ||
+		fail "the account defaults failed"
 }
 
 start_daemon() {
 	# start_service does this before procd_open_instance; procd cannot run in a
 	# chroot, so the gate repeats the step and the command line verbatim.
-	chroot "$PRIMARY" /bin/sh -c "mkdir -p -m 0700 /run/xp-client"
+	# start_service hands this directory to the core's account; without the account the
+	# chown fails and the core stays root, which is exactly the degraded form the package
+	# documents.
+	chroot "$PRIMARY" /bin/sh -c 'mkdir -p /run/xp-client; chown xp-client:xp-client /run/xp-client 2>/dev/null; chmod 0750 /run/xp-client'
 	chroot "$PRIMARY" /usr/bin/xp-client --role daemon \
 		--config /etc/xp-client/config.json \
 		--control-socket /run/xp-client/core.sock \
@@ -184,6 +191,23 @@ expect_installed() {
 		fail "the runtime directory is missing"
 	fi
 	ok "runtime directory present"
+	if ! grep -q '^xp-client:' "$PRIMARY/etc/passwd"; then
+		fail "the core account was not created"
+	fi
+	ok "core account created"
+	# The account only proves the drop when the running core actually has that uid: a
+	# daemon that created the account and then spawned the core as root would look
+	# identical from /etc/passwd (ADR 0052).
+	want=$(grep '^xp-client:' "$PRIMARY/etc/passwd" | cut -d: -f3)
+	core_pid=$(pgrep -f "^/usr/bin/xp-client --role core --config /etc/xp-client/config.json" | head -n 1)
+	if [ -z "$core_pid" ]; then
+		fail "no core process is running"
+	fi
+	got=$(ps -o uid= -p "$core_pid" | tr -d ' ')
+	if [ "$got" != "$want" ]; then
+		fail "the core runs as uid $got instead of $want"
+	fi
+	ok "core runs under the dedicated account (uid $want)"
 }
 
 # $1 is keep to accept the credentials --keep-config preserves.
@@ -218,6 +242,10 @@ expect_clean() {
 		fail "the runtime directory survived"
 	fi
 	ok "runtime directory gone"
+	if grep -q '^xp-client:' "$PRIMARY/etc/passwd"; then
+		fail "the core account survived"
+	fi
+	ok "core account gone"
 	if [ "$1" = keep ]; then
 		if [ ! -f "$PRIMARY/etc/xp-client/config.json" ] ||
 			[ ! -f "$PRIMARY/etc/xp-client/token" ]; then

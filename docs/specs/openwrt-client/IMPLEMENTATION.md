@@ -103,8 +103,8 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 
 ## 未决项
 
-- daemon 降权方案（非特权进程 + 窄 root helper）未定；v1 两个角色都以 root 运行，
-  见 [ADR 0047](../../adr/0047-client-core-plane-split.md) 的后果段。
+- daemon 降权：已收敛为“daemon 保留 root、core 降到专用账户 + 继承描述符”，
+  见 [ADR 0052](../../adr/0052-core-privilege-split.md)；证据见下方「core 降权」。
 - 按用户约束的只读订阅包接口属于后续主题，本主题内依赖本地认证。
 
 ## S1 已收敛决定
@@ -551,6 +551,39 @@ chroot 本身有三处必须显式补齐，否则会出现看起来像产品缺�
 正好是操作方 SSH 会话进入的接口，所以门禁先拆掉转向粘合再启动 daemon（转向对象仍由
 `scripts/xp-client-uninstall-gate.sh` 在隔离 netns 覆盖）；该镜像没有 `diff(1)`，文件集比较
 用 `cmp` 并自行打印 surviving / lost 行。
+
+### core 降权（ADR 0052）
+
+daemon 保留 root，core 以包创建的 `xp-client` 账户运行；不用文件 capability，也不加常驻 root
+helper：
+
+- 设备与配置以继承描述符交付。daemon 用 `packet_io::linux::create` 建好 `xp0`（MTU 与
+  `IFF_UP` 一并设置），每次启动 core 时 `dup` 一份、清 `FD_CLOEXEC`，把 fd 号经
+  `XP_CLIENT_TUN_FD` 交给子进程；`0600 root` 的凭据文档以只读 fd 经 `XP_CLIENT_CONFIG_FD`
+  交付。core 侧对应 `TunDevice::from_fd` 与 `ClientConfig::load_fd`；两个变量缺失时回落到
+  自行打开，供没有该账户的主机门禁使用。
+- 降权在 `pre_exec` 完成：`setgroups(0)` → `setgid` → `setuid`，三个 syscall、不分配；
+  账户不存在时跳过，所以开发机与主机门禁照旧可用。
+- daemon 常驻持有 TUN 主描述符；`/run/xp-client` 由 init 脚本 `chown xp-client`（0750），
+  控制 socket 由 core 绑定为 `0600`。
+
+证据（agent VM，x86_64 musl）：
+
+- `scripts/xp-client-uninstall-gate.sh` 新增两条断言：运行中 core 的 uid 等于包里账户的 uid
+  （实测 65533，而不是只确认 `/etc/passwd` 有这一行），以及卸载后该账户从 `/etc/passwd`、
+  `/etc/group`、`/etc/shadow` 消失。
+- 路径集合仍与 pristine rootfs 完全相同；账户三行的移除由上面的单独断言覆盖。
+- 同一轮 `xp-client-s1-e2e.sh`、`xp-client-lan-e2e.sh`、`xp-client-refresh-e2e.sh` 全绿，
+  降权没有破坏数据面、DNS 与刷新。
+
+证据（真机 OpenWrt 25.12.6 x86_64）：
+
+- `--role daemon` 的 uid 为 0，`--role core` 的 uid 为 65533；`/run/xp-client` 与
+  `core.sock` 的属主都是 `xp-client`。
+- 只替换 core 的同构建升级：pid 26159→26355、`upgraded=true`、`rolled_back=false`；
+  100 ms 采样 60 次得到 `gone_samples=0`，之后 `ip -br link` 仍显示 `xp0`，新 core 的 uid
+  仍是 65533。
+- 同一台 LAN 主机经路由器下载 1 MB：HTTP 200，`xp0` rx 0→910 包 / 1,044,367 B。
 
 ## S1 出口门禁
 

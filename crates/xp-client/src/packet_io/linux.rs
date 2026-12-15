@@ -107,26 +107,17 @@ pub struct TunDevice {
 impl TunDevice {
     /// Attaches to `name`, creating it when absent, then applies `mtu` and brings it up.
     pub fn open(name: &str, mtu: usize) -> io::Result<Self> {
-        // SAFETY: the path is a NUL-terminated literal; the fd is checked below.
-        let raw = unsafe {
-            libc::open(
-                c"/dev/net/tun".as_ptr(),
-                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` is an owned fd returned by `open` above.
-        let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-        // Attach before wrapping in `AsyncFd`: the epoll registration must observe the
-        // attached device, otherwise its wait queue is never armed for packet arrival.
-        let raw = owned.as_raw_fd();
-        attach(raw, name)?;
-        set_mtu(name, mtu)?;
-        bring_up(name)?;
+        Self::from_fd(create(name, mtu)?, name, mtu)
+    }
+
+    /// Wraps a device the caller already created with [`create`].
+    ///
+    /// The daemon creates the TUN while it still holds `CAP_NET_ADMIN` and hands the fd to a
+    /// core that runs unprivileged (ADR 0052). The fd must come from [`create`]: registering
+    /// with epoll after the attach is what arms the wait queue for packet arrival.
+    pub fn from_fd(fd: OwnedFd, name: &str, mtu: usize) -> io::Result<Self> {
         Ok(Self {
-            fd: AsyncFd::new(owned)?,
+            fd: AsyncFd::new(fd)?,
             name: name.to_owned(),
             mtu,
         })
@@ -141,6 +132,30 @@ impl TunDevice {
     pub fn mtu(&self) -> usize {
         self.mtu
     }
+}
+
+/// Creates the device and returns its fd, leaving `O_CLOEXEC` set.
+///
+/// Requires `CAP_NET_ADMIN`. The caller owns the fd and decides who inherits it, which is
+/// what lets the data plane run without that capability (ADR 0052).
+pub fn create(name: &str, mtu: usize) -> io::Result<OwnedFd> {
+    // SAFETY: the path is a NUL-terminated literal; the fd is checked below.
+    let raw = unsafe {
+        libc::open(
+            c"/dev/net/tun".as_ptr(),
+            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is an owned fd returned by `open` above.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    let raw = owned.as_raw_fd();
+    attach(raw, name)?;
+    set_mtu(name, mtu)?;
+    bring_up(name)?;
+    Ok(owned)
 }
 
 fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {

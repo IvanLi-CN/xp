@@ -14,8 +14,11 @@ start_service() {
 	config_get config main config '/etc/xp-client/config.json'
 	config_get control_socket main control_socket '/run/xp-client/core.sock'
 
-	# The control socket lives here and carries root-only authority.
-	mkdir -p -m 0700 /run/xp-client
+	# The unprivileged core binds the control socket, so the directory belongs to that
+	# account; the daemon still reaches the socket as root (ADR 0052).
+	mkdir -p /run/xp-client
+	chown xp-client:xp-client /run/xp-client 2>/dev/null || true
+	chmod 0750 /run/xp-client
 
 	procd_open_instance
 	procd_set_param command /usr/bin/xp-client \

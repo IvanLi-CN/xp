@@ -24,7 +24,10 @@ pub struct CoreOptions {
 #[cfg(target_os = "linux")]
 pub async fn run(options: CoreOptions) -> Result<()> {
     inherit_parent_death_signal();
-    let config = ClientConfig::load(&options.config_path)?;
+    let config = match crate::privilege::inherited_fd(crate::privilege::CONFIG_FD_ENV) {
+        Some(fd) => ClientConfig::load_fd(fd, &options.config_path)?,
+        None => ClientConfig::load(&options.config_path)?,
+    };
     let server = config.active_server()?;
     let remote = resolve_address(&config, &server.address).await?;
     let pool = build_pool(&config, server, remote)?;
@@ -45,7 +48,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         buffer_bytes: config.limits.tcp_buffer_kib.saturating_mul(1024),
     };
     let stack = Netstack::new(stack_config, metrics.clone())?;
-    let io = open_tun(&config)?;
+    let io = inherit_tun(&config)?;
     let control_task = tokio::spawn(control::serve(options.control_socket, state.clone()));
     let signal = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -82,6 +85,21 @@ fn inherit_parent_death_signal() {
 #[cfg(not(target_os = "linux"))]
 pub async fn run(_options: CoreOptions) -> Result<()> {
     anyhow::bail!("the core role requires Linux")
+}
+
+/// Adopts the descriptor the daemon created, or opens the device when this process is the
+/// daemon-less form used by the host gates.
+#[cfg(target_os = "linux")]
+fn inherit_tun(config: &ClientConfig) -> Result<crate::packet_io::linux::TunDevice> {
+    let Some(fd) = crate::privilege::inherited_fd(crate::privilege::TUN_FD_ENV) else {
+        return open_tun(config);
+    };
+    crate::packet_io::linux::TunDevice::from_fd(
+        crate::privilege::adopt(fd),
+        &config.tun.name,
+        config.tun.mtu,
+    )
+    .with_context(|| format!("adopt tun {}", config.tun.name))
 }
 
 #[cfg(target_os = "linux")]

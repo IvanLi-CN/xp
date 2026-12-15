@@ -77,7 +77,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - 已定：取包接口与 `/dev/net/tun`（ADR 0046）；client/core 拆分（ADR 0047）；
   用户态栈 `smoltcp` 0.13 + 自建桥接（ADR 0048）；crate 结构；控制协议版本化。
-- 未定：daemon 降权方案。
+- 已定：core 降权为专用账户、daemon 保留 root（ADR 0052）。
+- 未定：按用户约束的只读订阅包接口（后续主题）。
 
 ## Terms and Interfaces
 
@@ -188,6 +189,14 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 一个 TUN 设备只属于一个 fd，第二个 core 无法接管，未被监督的 core 也无法被升级或 drain；因此 core 不设计成比 daemon 活得久。
 - 拆分的目的不是延长 core 的生命周期，而是隔离管理面（HTTP API、网页、升级）与数据面状态机，使一次失败的升级不破坏转发状态。
 - core 不写配置文件；启动时读取一次 daemon 落盘的快照，运行期状态变更只经控制协议下发。配置只有一个所有者（daemon）。
+- `daemon` 以 root 运行并独占特权动作：创建 TUN（`CAP_NET_ADMIN`）、替换安装二进制、编排升级。
+  `core` 以包创建的 `xp-client` 账户运行，不带 capability，也不保留 supplementary groups。
+- `core` 需要的 TUN 与配置文档都以继承描述符交付，从不自行打开 `/dev/net/tun`，也不读取
+  `0600 root` 的凭据文档。账户缺失时 `core` 以 root 启动并在日志里说明这一降级。
+- `daemon` 常驻持有 TUN 主描述符，每次启动 `core` 时复制一份交给子进程，所以只替换 `core`
+  的升级不会让接口消失，引用它的路由与 `ip rule` 也不需要在升级窗口里重建。
+- 账户由包在安装期创建、卸载期删除；卸载后 `/etc/passwd`、`/etc/group`、`/etc/shadow` 必须回到
+  安装前的内容。控制 socket 目录归 `core` 账户所有，socket 仍为 `0600`。
 - 控制协议走 Unix socket：4 字节大端长度前缀后接 JSON；请求是一个对象，含 `protocol_version`、
   `request_id` 与 `operation` 三个字段。
 - `operation` 以 `kind` 区分操作；`prepare` 额外携带 `snapshot`，`activate` 与 `rollback` 携带 `generation`。

@@ -4,6 +4,8 @@ use crate::config::{
     ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, TransportConfig, validate_server,
 };
 use crate::control::{self, GenerationState, StatusReply};
+use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
+use crate::privilege;
 use crate::refresh::{self, Refresher};
 use crate::store;
 use crate::subscription;
@@ -12,22 +14,19 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Semaphore};
 
-const MAX_BODY: usize = 1 << 20;
 /// Bound on concurrent management connections: an unauthenticated peer must not be able
 /// to pin arbitrary tasks.
 const MAX_CONNECTIONS: usize = 64;
-/// A request must arrive in full inside this window, for the same reason.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Marker `redact` writes. A document carrying it back is refused, not written.
 const REDACTED: &str = "***";
 
@@ -48,6 +47,10 @@ pub(crate) struct DaemonState {
     /// Held across load → mutate → prepare → save, so two admin requests cannot interleave
     /// their snapshot between the core's prepare and activate.
     pub(crate) config: Mutex<()>,
+    /// Master TUN descriptor. The daemon creates the device while it still holds
+    /// `CAP_NET_ADMIN` and hands a duplicate to each core, so a core-only upgrade leaves the
+    /// interface up instead of making every route to it disappear and reappear.
+    tun: std::sync::Mutex<Option<std::os::fd::OwnedFd>>,
     /// Owns the subscription timer; `/api/status` reads what the last attempt reported.
     pub(crate) refresher: Refresher,
     permits: Semaphore,
@@ -80,6 +83,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         started: Instant::now(),
         boot_config,
         core_seen: std::sync::Mutex::new(None),
+        tun: std::sync::Mutex::new(None),
     });
     // An interrupted upgrade leaves the unverified candidate installed and the previous
     // build in .prev; put the known-good build back before spawning anything.
@@ -88,6 +92,10 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         std::fs::rename(&backup, &state.install_path)
             .with_context(|| format!("restore {}", backup.display()))?;
     }
+    // The core runs unprivileged, so the privileged object is created here and handed over
+    // as an inherited descriptor (ADR 0052).
+    let tun = create_tun(&state.boot_config)?;
+    *state.tun.lock().expect("tun") = Some(tun);
     state.start_core().await?;
     state.spawn_core_monitor();
     refresh::spawn(state.clone());
@@ -121,6 +129,21 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
     // procd stops only this process; the core must be gone before a restart.
     state.stop_core().await?;
     Ok(())
+}
+
+/// Creates the TUN device the core will inherit.
+#[cfg(target_os = "linux")]
+fn create_tun(config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
+    // The interface carries no kernel address on purpose: the resolver VIP must be forwarded
+    // into the stack, and a local address would make the kernel deliver those packets to
+    // itself. The packaging routes the VIP to this device instead.
+    crate::packet_io::linux::create(&config.tun.name, config.tun.mtu)
+        .with_context(|| format!("create tun {}", config.tun.name))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_tun(_config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
+    anyhow::bail!("the daemon role requires Linux")
 }
 
 fn ensure_token(config_path: &Path) -> Result<String> {
@@ -215,7 +238,8 @@ impl DaemonState {
             return Ok(child.id().unwrap_or(0));
         }
         let exe = self.install_path.clone();
-        let child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .arg("--role")
             .arg("core")
             .arg("--config")
@@ -224,9 +248,39 @@ impl DaemonState {
             .arg(&self.control_socket)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("spawn core")?;
+            .stderr(Stdio::inherit());
+        // The core opens neither the TUN (needs `CAP_NET_ADMIN`) nor the document that holds
+        // the endpoint credentials: both arrive as inherited descriptors (ADR 0052).
+        let tun = {
+            let guard = self.tun.lock().expect("tun");
+            match guard.as_ref() {
+                Some(fd) => Some(fd.try_clone().context("clone tun fd")?),
+                None => None,
+            }
+        };
+        if let Some(fd) = tun.as_ref() {
+            privilege::inherit(fd.as_raw_fd()).context("inherit tun fd")?;
+            command.env(privilege::TUN_FD_ENV, fd.as_raw_fd().to_string());
+        }
+        let config_file = std::fs::File::open(&self.config_path)
+            .with_context(|| format!("open {}", self.config_path.display()))?;
+        privilege::inherit(config_file.as_raw_fd()).context("inherit config fd")?;
+        command.env(
+            privilege::CONFIG_FD_ENV,
+            config_file.as_raw_fd().to_string(),
+        );
+        if let Some((uid, gid)) = privilege::core_account() {
+            // SAFETY: the closure runs in the forked child before `exec` and issues only
+            // syscalls. A failure surfaces as a spawn error instead of an exec that keeps
+            // root's ids.
+            unsafe {
+                command.pre_exec(move || privilege::drop_to(uid, gid));
+            }
+        }
+        let child = command.spawn().context("spawn core")?;
+        // The child owns its copies now; the daemon keeps the master TUN for the next core.
+        drop(tun);
+        drop(config_file);
         let pid = child.id().unwrap_or(0);
         *guard = Some(child);
         self.stopping.store(false, Ordering::SeqCst);
@@ -332,26 +386,6 @@ impl DaemonState {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-
-    fn json<T: for<'de> Deserialize<'de>>(&self) -> Result<T> {
-        serde_json::from_slice(&self.body).context("invalid json body")
-    }
-}
-
 async fn handle(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Result<()> {
     let Ok(_permit) = state.permits.try_acquire() else {
         let _ = respond_json(
@@ -439,18 +473,6 @@ fn authorized(request: &Request, token: &str) -> bool {
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(|value| secret_eq(value.as_bytes(), token.as_bytes()))
         .unwrap_or(false)
-}
-
-/// Compares two secrets without returning early on the first differing byte. Length is not
-/// treated as secret: it is fixed by the token file.
-fn secret_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    for index in 0..left.len().max(right.len()) {
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        diff |= usize::from(a ^ b);
-    }
-    diff == 0
 }
 
 async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
@@ -832,101 +854,6 @@ fn csp_nonce() -> String {
         .unwrap_or(0);
     raw.copy_from_slice(&nanos.to_le_bytes());
     hex::encode(raw)
-}
-
-async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buffer.extend_from_slice(&chunk[..n]);
-        anyhow::ensure!(buffer.len() <= MAX_BODY, "request too large");
-        let Some(head_end) = find_head_end(&buffer) else {
-            continue;
-        };
-        let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-        let content_length = head
-            .lines()
-            .find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                key.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        anyhow::ensure!(head_end + 4 + content_length <= MAX_BODY, "body too large");
-        let total = head_end + 4 + content_length;
-        while buffer.len() < total {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..n]);
-            anyhow::ensure!(buffer.len() <= MAX_BODY, "body too large");
-        }
-        let mut lines = head.lines();
-        let request_line = lines.next().unwrap_or_default();
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or_default().to_owned();
-        let path = parts
-            .next()
-            .unwrap_or("/")
-            .split('?')
-            .next()
-            .unwrap_or("/")
-            .to_owned();
-        let headers = lines
-            .filter_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                Some((key.trim().to_owned(), value.trim().to_owned()))
-            })
-            .collect();
-        let body = buffer[head_end + 4..total.min(buffer.len())].to_vec();
-        return Ok(Some(Request {
-            method,
-            path,
-            headers,
-            body,
-        }));
-    }
-}
-
-fn find_head_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
-}
-
-async fn respond(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await
-}
-
-async fn respond_json(stream: &mut TcpStream, status: &str, body: &Value) -> std::io::Result<()> {
-    let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-    respond(stream, status, "application/json", &body).await
-}
-
-async fn respond_html(stream: &mut TcpStream, body: &[u8], policy: &str) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nContent-Security-Policy: {policy}\r\n\
-         X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await
 }
 
 const UI: &str = include_str!("ui.html");

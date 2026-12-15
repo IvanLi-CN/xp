@@ -18,6 +18,7 @@ cp "$FILES/etc/init.d/xp-client" "$OUT/etc/init.d/xp-client"
 cp "$FILES/usr/libexec/xp-client-routing" "$OUT/usr/libexec/xp-client-routing"
 cp "$FILES/usr/libexec/xp-client-uninstall" "$OUT/usr/libexec/xp-client-uninstall"
 cp "$FILES/etc/uci-defaults/90-xp-client-firewall" "$OUT/etc/uci-defaults/90-xp-client-firewall"
+cp "$FILES/etc/uci-defaults/60-xp-client-user" "$OUT/etc/uci-defaults/60-xp-client-user"
 cp "$FILES/etc/hotplug.d/net/90-xp-client" "$OUT/etc/hotplug.d/net/90-xp-client"
 cp "$FILES/etc/hotplug.d/iface/90-xp-client" "$OUT/etc/hotplug.d/iface/90-xp-client"
 cp "$FILES/etc/config/xp-client" "$OUT/etc/config/xp-client"
@@ -25,6 +26,7 @@ cp "$FILES/etc/xp-client/config.json" "$OUT/etc/xp-client/config.json"
 chmod 755 "$OUT/usr/bin/xp-client" "$OUT/etc/init.d/xp-client" \
     "$OUT/usr/libexec/xp-client-routing" "$OUT/usr/libexec/xp-client-uninstall" \
     "$OUT/etc/uci-defaults/90-xp-client-firewall" \
+    "$OUT/etc/uci-defaults/60-xp-client-user" \
     "$OUT/etc/hotplug.d/net/90-xp-client" "$OUT/etc/hotplug.d/iface/90-xp-client"
 chmod 600 "$OUT/etc/xp-client/config.json"
 # The document carries the endpoint credentials, so the directory it lives in is not

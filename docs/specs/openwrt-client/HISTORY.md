@@ -1,5 +1,13 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：core 降权
+
+- 收敛为 ADR 0052：daemon 保留 root，core 降到包创建的 `xp-client` 账户；TUN 与配置都以继承
+  描述符交付，不用文件 capability，也不加常驻 root helper。
+- 主机门禁新增两条断言（运行中 core 的 uid 为 65533、卸载后账户消失），四道门禁全绿。
+- 真机：daemon uid 0、core uid 65533；只换 core 的升级在 100 ms × 60 次采样里 `xp0` 无一消失；
+  LAN 主机 1 MB 下载仍经隧道（`xp0` rx 0→910 包）。
+
 ## 2026-12-15：新构建真机复验
 
 - 覆盖安装包树并保留 `config.json`：`cmp` 逐字节相同，`xp0` 重新拉起，转发复验通过

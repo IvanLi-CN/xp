@@ -103,5 +103,15 @@ if [ "$KEEP_CONFIG" = 0 ]; then
 	fi
 fi
 
+# The account the package created: leaving it would make the rootfs differ from the
+# one this package was installed onto. Deleting the three lines restores them.
+if grep -q '^xp-client:' /etc/passwd 2>/dev/null; then
+	for file in /etc/passwd /etc/shadow /etc/group; do
+		[ -f "$file" ] || continue
+		sed -i '/^xp-client:/d' "$file"
+	done
+	log "removed the core account"
+fi
+
 log "uninstall complete"
 exit 0
