@@ -1,0 +1,107 @@
+#!/bin/sh
+# Undoes everything the package creates outside the files opkg owns.
+#
+# `opkg remove` deletes the files listed in the package and nothing else: the
+# firewall zone and its forwardings, the steering rule, the dnsmasq drop-in, the
+# admin token and the runtime directory all survive it. This script removes
+# exactly those, and only what it can prove the package wrote, so an operator
+# zone named xp or a hand-written drop-in with our filename stays.
+
+. /lib/functions.sh
+
+EXE=/usr/bin/xp-client
+ROUTING=/usr/libexec/xp-client-routing
+STOP_ONLY=0
+KEEP_CONFIG=0
+
+usage() {
+	echo "usage: $0 [--stop-only] [--keep-config]" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--stop-only) STOP_ONLY=1 ;;
+	--keep-config) KEEP_CONFIG=1 ;;
+	*) usage ;;
+	esac
+	shift
+done
+
+log() { logger -t xp-client-uninstall -- "$@" 2>/dev/null || true; }
+
+config_load xp-client
+config_get CONFIG main config /etc/xp-client/config.json
+config_get SOCKET main control_socket /run/xp-client/core.sock
+
+# Steering first: its routes point at a device that is about to disappear.
+if [ -x "$ROUTING" ]; then
+	"$ROUTING" teardown >/dev/null 2>&1 || true
+fi
+
+# The daemon, then the core it supervises. Patterns are anchored to the
+# executable path, exactly as the init script does it: an unanchored match hits
+# any shell whose -c text mentions xp-client, including this one.
+for pid in $(pgrep -f "^$EXE --role daemon --config $CONFIG" 2>/dev/null); do
+	kill -TERM "$pid" 2>/dev/null || true
+done
+i=0
+while [ "$i" -lt 4 ]; do
+	pgrep -f "^$EXE --role core --config $CONFIG" >/dev/null 2>&1 || break
+	sleep 1
+	i=$((i + 1))
+done
+pkill -KILL -f "^$EXE --role core --config $CONFIG" 2>/dev/null || true
+
+# Runtime state: the control socket, its directory, and the candidate and backup
+# an interrupted upgrade may have left next to the binary.
+rm -f "$SOCKET" 2>/dev/null || true
+rmdir "${SOCKET%/*}" 2>/dev/null || true
+rm -f "$EXE.new" "$EXE.prev" 2>/dev/null || true
+
+if [ "$STOP_ONLY" = 1 ]; then
+	exit 0
+fi
+
+# Firewall. The zone is ours only while the section we wrote still describes the
+# xp zone; the forwardings are ours by section name even when the zone is not,
+# because uci-defaults adds them to a reused operator zone.
+if command -v uci >/dev/null 2>&1 && [ -f /etc/config/firewall ]; then
+	changed=0
+	if [ "$(uci -q get firewall.xp_client.name)" = xp ]; then
+		uci -q delete firewall.xp_client
+		changed=1
+	fi
+	for section in xp_client_lan_to_xp xp_client_xp_to_lan; do
+		if [ -n "$(uci -q get "firewall.$section")" ]; then
+			uci -q delete "firewall.$section"
+			changed=1
+		fi
+	done
+	if [ "$changed" = 1 ]; then
+		uci commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		log "removed firewall zone xp and its forwardings"
+	fi
+fi
+
+# procd only starts an enabled service, and the enable symlink outlives the init
+# script it points at once the package files are gone.
+rm -f /etc/rc.d/[SK]*xp-client 2>/dev/null || true
+
+# Credentials: the document carries the endpoint keys and the token file is the
+# whole admin credential. --keep-config is for a reinstall, not for a removal.
+if [ "$KEEP_CONFIG" = 0 ]; then
+	# The token lives beside the document (config_path.with_file_name("token")), so
+	# the directory is only derived when the path actually has one.
+	dir=${CONFIG%/*}
+	[ "$dir" != "$CONFIG" ] || dir=
+	rm -f "$CONFIG" 2>/dev/null || true
+	if [ -n "$dir" ]; then
+		rm -f "$dir/token" 2>/dev/null || true
+		rmdir "$dir" 2>/dev/null || true
+	fi
+fi
+
+log "uninstall complete"
+exit 0

@@ -1,5 +1,20 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：卸载残留
+
+- `opkg remove` 只删包清单里的文件，包此前没有卸载入口，firewall 的 `xp` zone 与两条 forwarding、
+  `/etc/rc.d` 启用链接、dnsmasq drop-in、`/run/xp-client` 与 `/etc/xp-client` 凭据都会留在设备上。
+  新增 `/usr/libexec/xp-client-uninstall`：先拆转向，再按锚定模式停止 daemon 与 core，最后清理
+  firewall、启用链接、dnsmasq drop-in、运行目录、凭据，以及中断升级留下的 `.new`/`.prev`。
+- 只删能证明自己写过的对象：`firewall.xp_client` 仅在仍描述 `xp` zone 时删除，dnsmasq drop-in 仍
+  靠首行标记判定所有权。`--keep-config` 保留凭据供重装；`--stop-only` 供服务停止复用同一段进程
+  清理逻辑，且不触碰防火墙、启用链接与凭据。
+- `procd` 单元的 `stop_service` 改为调用 `--stop-only`，停止与卸载的进程清理不再各写一份。
+- 新增 `scripts/xp-client-uninstall-gate.sh`：官方 OpenWrt 24.10.4 x86/64 rootfs 的 chroot 内做
+  安装 → 启动 → 转向 → 卸载，断言持久化文件集合回到未安装状态、运行期对象全部消失，并覆盖幂等、
+  `--keep-config`、操作方自建 `xp` zone 与同名手写 drop-in 的存活，以及两次变异（置空 firewall
+  删除、置空启用链接删除都必须让门禁失败）。
+
 ## 2026-12-15：订阅自动刷新
 
 - daemon 按 `subscription.interval_secs`（60..2_592_000，缺省 86_400）自动刷新订阅；

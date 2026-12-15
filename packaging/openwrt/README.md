@@ -9,6 +9,7 @@ Layout after assembly:
 dist/openwrt-xp-client/
 ├── usr/bin/xp-client
 ├── usr/libexec/xp-client-routing     # LAN steering glue
+├── usr/libexec/xp-client-uninstall   # removes everything opkg does not own
 ├── etc/init.d/xp-client
 ├── etc/config/xp-client              # process knobs + steering policy
 ├── etc/xp-client/config.json         # endpoint truth (replace placeholders)
@@ -25,6 +26,32 @@ The init script runs `xp-client --role daemon`; the daemon spawns and supervises
 `--role core`. `/etc/config/xp-client` carries `enabled`, `listen`, `config`,
 `control_socket` and the steering policy; every endpoint and transport setting
 lives in `/etc/xp-client/config.json`.
+
+`stop_service` delegates to `xp-client-uninstall --stop-only`, so stopping the
+service and removing the package share one process-cleanup sequence instead of
+two copies that can drift apart.
+
+## Uninstall
+
+`opkg remove` deletes the files the package lists and nothing else. Everything
+created at install or run time therefore has to be undone by the package:
+
+```sh
+/usr/libexec/xp-client-uninstall                # full removal
+/usr/libexec/xp-client-uninstall --keep-config  # keep credentials for a reinstall
+```
+
+It removes the steering rule, table 100, the DNS VIP, the `xp` firewall zone and
+its two forwardings, the `/etc/rc.d` enable link, the owned dnsmasq drop-in,
+`/run/xp-client`, and `/etc/xp-client` with the admin token. The `.new`/`.prev`
+candidates an interrupted upgrade may leave beside the binary go too. Objects the
+package cannot prove it wrote survive: an operator zone named `xp` that no longer
+matches `firewall.xp_client`, and a hand-written drop-in with our filename.
+
+The sequence is idempotent, so running it twice is safe. After removal the
+persistent file set is identical to a rootfs that never had the package;
+`scripts/xp-client-uninstall-gate.sh` asserts exactly that in a chroot of the
+official rootfs, together with the absence of every runtime object.
 
 `/etc/xp-client` ships as `0700` and `config.json` as `0600`: the document holds
 the endpoint credentials. `/etc/uci-defaults/90-xp-client-firewall` enables the

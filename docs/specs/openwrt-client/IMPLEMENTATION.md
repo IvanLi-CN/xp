@@ -3,7 +3,7 @@
 ## 当前状态
 
 S0 可行性已完成并有运行证据。S1 数据面（TUN、smoltcp 桥接、DNS、控制端点与 `--role core`）和三项出口门禁已完成；S2 导入与原子落盘、S3 管理面与升级/回滚、S4
-打包与真机验证均已落地。剩余验证集中在真实 LAN 主机的二层端到端与卸载残留；S5 节点精益模式属于后续主题。
+打包与真机验证均已落地。剩余验证集中在真实 LAN 主机的二层端到端与真机卸载确认；S5 节点精益模式属于后续主题。
 
 产品限制：v1 只代理 TCP，UDP 不中继，QUIC / HTTP/3 / WireGuard 等不经过隧道；未被本地处理的 UDP 回 ICMP port unreachable。管理页与包内
 README 均已明示。
@@ -413,7 +413,8 @@ S0 的 5.29 MiB 基线内。
 - **LAN 端到端**：包已安装转向规则、DNS VIP 与 firewall zone，但真实 LAN 主机经路由器
   的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
   的 netns 等价验证。路由器自身流量默认不进隧道。
-- **卸载残留**：S4 门禁里的“卸载可回滚到无残留”尚未在真机执行。
+- **卸载残留**：已在 OpenWrt 24.10.4 rootfs 的 chroot 中验证（见下方「卸载残留门禁」）；
+  真实路由器上仍需一次真机确认。
 - **链接审计**：已完成，见下方「入站代码链接审计」。
 
 ### 入站代码链接审计（agent VM，x86_64 musl）
@@ -461,6 +462,31 @@ daemon 按 `subscription.interval_secs` 自行刷新；`scripts/xp-client-refres
 
 复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-refresh-e2e.sh`，
 约 2 分钟（两个 `interval_secs=60` 窗口）。
+
+### 卸载残留门禁（agent VM，OpenWrt 24.10.4 rootfs）
+
+`scripts/xp-client-uninstall-gate.sh` 把真实包树装进官方 x86/64 rootfs 的 chroot，用 procd 单元
+的同一条命令行拉起 daemon，按 netdev hotplug 的方式执行 `xp-client-routing apply`，然后卸载。
+持久化残留与运行期残留分开证明：
+
+- 文件集合：卸载后 `find` 的快照与未安装前的解包逐字节相同（`diff` 为空），所以除包清单文件外
+  没有任何持久化残留。`/tmp`（真机是 tmpfs，`/var` 是它的符号链接）不参与该比较。
+- 运行期对象：`ip rule 5215`、`table 100` 的默认路由、`lo` 上的 DNS VIP、`firewall` 的
+  `xp_client` zone 与两条 forwarding、`/etc/rc.d` 启用链接、dnsmasq drop-in、`/run/xp-client`
+  与 `/etc/xp-client` 凭据，逐一断言消失；且无 `xp-client` 进程、无 `xp0` 设备遗留。
+- 幂等与保留：连续两次卸载都返回 0；`--keep-config` 之后凭据保留、其余全部清除。
+- 只删自己的对象：预置一个名为 `xp` 的操作方 zone 与同名无标记 drop-in 后，安装必须复用该
+  zone 而不重复创建，卸载后两者都仍在，只有包添加的 forwarding 消失。
+
+断言非空跑：把卸载脚本里删除 `firewall.xp_client` 或启用链接的两行分别置空，门禁分别在
+`the firewall zone survived` 与 `the enable link survived` 处失败。
+
+复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-uninstall-gate.sh`，
+约 10 秒（rootfs 首次下载除外，缓存在 `/tmp/openwrt-24.10.4-x86-64-rootfs.tar.gz`）。
+
+chroot 本身有三处必须显式补齐，否则会出现看起来像产品缺陷的假失败：设备节点要逐个绑定
+（整目录绑定 `/dev` 会让 `/dev/urandom` 变成不可读的影子）；`/var/lock` 要预先建立，因为
+`/etc/init.d/boot` 在真机上才通过 procd 创建它；`rc.common` 需要它来取锁，否则服务静默不启用。
 
 ## S1 出口门禁
 

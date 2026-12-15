@@ -51,28 +51,9 @@ reload_service() {
 
 # procd stops only the daemon; make sure the core (and its TUN) is gone before
 # a restart, either through the daemon's SIGTERM path or a forced cleanup.
-# Patterns are anchored to the executable path: an unanchored `xp-client` match
-# also hits any shell whose -c text mentions it, including the caller.
+# The sequence lives in xp-client-uninstall so a stop and an uninstall cannot
+# drift apart; --stop-only keeps the firewall zone, the enable link and the
+# credentials, which a stop must not touch.
 stop_service() {
-	local exe config pid i
-
-	config_load xp-client
-	config_get config main config '/etc/xp-client/config.json'
-	exe=/usr/bin/xp-client
-
-	# Remove steering first: the routes point at a device that is about to go.
-	/usr/libexec/xp-client-routing teardown
-
-	for pid in $(pgrep -f "^$exe --role daemon --config $config"); do
-		kill -TERM "$pid" 2>/dev/null || true
-	done
-	i=0
-	while [ "$i" -lt 4 ]; do
-		if ! pgrep -f "^$exe --role core --config $config" >/dev/null; then
-			return 0
-		fi
-		sleep 1
-		i=$((i + 1))
-	done
-	pkill -KILL -f "^$exe --role core --config $config" 2>/dev/null || true
+	/usr/libexec/xp-client-uninstall --stop-only
 }

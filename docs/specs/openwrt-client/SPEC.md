@@ -274,6 +274,12 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - `uci`（`/etc/config/xp-client`）只承载进程与打包参数（`enabled`、`listen`、转向策略等）；端点与 DNS 解析器的唯一事实来源是 JSON
   配置文档，不引入 `--config-dir` 形式的第二套配置目录。
 - 包体积目标以 S0 实测值为基线，超出基线必须重新评估，而不是默认接受。
+- `opkg remove` 只删除包清单里的文件，因此包必须自带一个卸载入口，清掉它在安装期与
+  运行期创建的持久化面：`firewall` 的 `xp` zone 与两条 forwarding、`/etc/rc.d` 的启用链接、
+  `/etc/xp-client` 的配置文档与 admin token、以及中断升级可能留下的 `.new`/`.prev` 候选。
+- 卸载只删除能证明自己写过的对象：操作方自建的 `xp` zone 与同名手写 dnsmasq drop-in 必须存活。
+- 卸载必须幂等；`--keep-config` 保留凭据以便重装，`--stop-only` 供服务停止复用同一段进程
+  清理逻辑，且不得触碰防火墙、启用链接与凭据。
 
 ### REQ-STAGING：分阶段验证
 
@@ -289,7 +295,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 5. 管理面导入一条 URI 后，配置原子落盘，刷新页面后选择保持不变。
 6. 订阅按 `subscription.interval_secs` 自动刷新；拉取失败时保留上一份集合、`selected` 与
    `updated_at`，并在页面与 `/api/status` 展示最近一次失败原因。
-7. OpenWrt 上安装后服务随开机启动，网页可访问，卸载可回滚到无残留。
+7. OpenWrt 上安装后服务随开机启动，网页可访问；卸载后持久化文件集合与未安装前的 rootfs
+   完全一致，且没有进程、TUN、`ip rule`、`table 100` 路由或 dnsmasq drop-in 残留。
 8. 管理面默认只监听回环；页面每 2 秒轮询状态，并明示 v1 只代理 TCP。
 
 ## 风险（Risks）
