@@ -1,4 +1,12 @@
-# OpenWrt 客户端与网页管理面历史
+﻿# OpenWrt 客户端与网页管理面历史
+
+## 2026-12-15：客户端门禁进 CI
+
+- `ci.yml` 新增 `xp-client-gates`：每次 PR 跑数据面、LAN、三种上游、订阅刷新与升级回滚五道门禁，
+  以 `sudo env BIN=…` 运行，构建宿主平台产物。
+- 升级门禁的版本覆盖二进制改在 `target-999` 里 release 编译（`option_env!` 不进指纹），
+  该目录一并缓存；debug 产物 128 MiB 会被 64 MiB 的候选上限直接拒绝。
+- 仍留在 agent VM 与真机的只有 `uninstall-gate.sh`（外部 rootfs 下载）与 `s1-bench.sh`（吞吐不可重复）。
 
 ## 2026-12-15：三种上游出口端到端
 

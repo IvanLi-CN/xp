@@ -435,6 +435,22 @@ S0 的 5.29 MiB 基线内。
 复现：`BIN=… NEW_BIN=… sh scripts/xp-client-daemon-test.sh`；
 包树：`scripts/build-openwrt-package.sh <aarch64-xp-client>`。
 
+### CI 门禁（GitHub Actions）
+
+`ci.yml` 的 `xp-client-gates` 作业在每次 PR 上跑五道纯代码门禁：数据面（`s1-e2e`）、
+LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自动刷新（`refresh-e2e`），
+以及升级与回滚（`daemon-test`）。门禁直接操作 TUN、netns、`ip rule` 与 `sysctl`，
+这些就是被测对象本身，所以作业用 `sudo env BIN=… sh` 运行；构建目标是宿主平台而不是 musl，
+因为门禁不检查产物，体积与 RSS 仍以 S0 记录为准。
+
+`daemon-test` 需要一个版本号不同的二进制，而 `option_env!` 不进 Cargo 指纹，因此该作业另建
+`target-999` 做一次 release 编译，把产物复制成 `newbin/xp-client-9.9.9`；`target-999` 与
+`target` 一起进缓存，避免每次 PR 重编依赖。必须是 release：升级路径拒绝任何大于 64 MiB 的
+候选，而该 crate 的 debug 产物是 128 MiB。
+
+仍未进 CI 的只有 `uninstall-gate.sh`（要下载 OpenWrt rootfs 再 chroot，外部依赖在 CI 里不稳定）
+与 `s1-bench.sh`（吞吐与 RSS 在共享 runner 上不可重复）；两者继续只在 agent VM 与真机上执行。
+
 ### 测试覆盖（本轮实测）
 
 - `cargo test -p xp-client`：44 passed，覆盖导入、配置校验、store、DNS（含问答匹配与剩余

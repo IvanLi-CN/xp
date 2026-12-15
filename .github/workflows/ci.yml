@@ -266,6 +266,58 @@ jobs:
           cargo clippy --locked -p xp-proxy -p xp-proxy-core -p xp-client -p xp-transport
           --all-targets --all-features -- -D warnings
 
+  xp-client-gates:
+    # The client gates drive the real data plane: a TUN device, network namespaces, policy
+    # routing and sysctl writes are the system under test, so they run as root. They build the
+    # host target because nothing here inspects the artifact; the musl size and RSS numbers
+    # live in the S0 record instead.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {ref: "${{ env.TARGET_SHA }}"}
+      - name: verify target sha
+        run: test "$(git rev-parse HEAD)" = "${TARGET_SHA}"
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with: {toolchain: 1.96.0}
+      - name: restore client gate cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            target-999
+          key: >-
+            ${{ runner.os }}-xp-client-gates-${{ env.CACHE_NAMESPACE }}-${{
+            hashFiles('Cargo.lock', 'rust-toolchain.toml', 'crates/**') }}
+          restore-keys: |
+            ${{ runner.os }}-xp-client-gates-${{ env.CACHE_NAMESPACE }}-
+      - name: build the gate binaries
+        run: |
+          set -eu
+          cargo build --locked --release -p xp-client -p xp-proxy
+          # `option_env!` is invisible to Cargo's fingerprint, so the version-override build
+          # behind the upgrade gate gets its own target directory to force a real recompile.
+          # It has to be a release build: the upgrade path rejects any candidate above 64 MiB,
+          # and a debug build of this crate is 128 MiB.
+          XP_CLIENT_VERSION=9.9.9 CARGO_TARGET_DIR=target-999 \
+            cargo build --locked --release -p xp-client
+          mkdir -p newbin
+          cp target-999/release/xp-client newbin/xp-client-9.9.9
+      - name: data plane, LAN, protocol and refresh gates
+        run: |
+          set -eu
+          BIN="$PWD/target/release"
+          sudo env BIN="$BIN" sh scripts/xp-client-s1-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-lan-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-protocol-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-refresh-e2e.sh
+      - name: upgrade and rollback gate
+        run: >-
+          sudo env BIN="$PWD/target/release" NEW_BIN="$PWD/newbin"
+          sh scripts/xp-client-daemon-test.sh
+
   rust-contracts:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
