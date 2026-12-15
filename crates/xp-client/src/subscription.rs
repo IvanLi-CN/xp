@@ -280,7 +280,15 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
             }
         }
         "hysteria2" | "hy2" => {
-            let auth = percent_decode(url.username());
+            // The panel emits `hysteria2://<user>%3A<password>@host`, so the pair arrives
+            // inside the username component; a hand-written link keeps it in the password
+            // slot instead. Both have to produce `user:password`, the only shape the server
+            // accepts as a `userpass` credential.
+            let user = percent_decode(url.username());
+            let auth = match url.password() {
+                Some(password) => format!("{user}:{}", percent_decode(password)),
+                None => user,
+            };
             let server_name = query
                 .get("sni")
                 .filter(|name| !name.is_empty())
@@ -531,6 +539,23 @@ proxies:
             endpoint.server.transport,
             TransportConfig::Hysteria2 { .. }
         ));
+    }
+
+    #[test]
+    fn hysteria2_auth_is_the_user_password_pair() {
+        // The server authorizes a `userpass` credential, so the imported auth has to carry
+        // both halves; a bare password was accepted into the document and then rejected by
+        // the listener at dial time.
+        for uri in [
+            "hysteria2://u1%3As3cret@hy.example.com:8443?sni=hy.example.com#hy",
+            "hysteria2://u1:s3cret@hy.example.com:8443?sni=hy.example.com#hy",
+        ] {
+            let endpoint = import_uri(uri, "k").expect("uri");
+            match endpoint.server.transport {
+                TransportConfig::Hysteria2 { auth, .. } => assert_eq!(auth, "u1:s3cret", "{uri}"),
+                other => panic!("unexpected transport {other:?}"),
+            }
+        }
     }
 
     #[test]

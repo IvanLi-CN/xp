@@ -458,6 +458,8 @@ S0 的 5.29 MiB 基线内。
 - **卸载残留**：已在 OpenWrt 24.10.4 rootfs 的 chroot 中验证（见下方「卸载残留门禁」），
   并在 OpenWrt 25.12.5 x86_64 真机上复验（见下方「真机安装与卸载」）。
 - **链接审计**：已完成，见下方「入站代码链接审计」。
+- **三种上游出口**：验收 2 的 REALITY / SS2022 / Hysteria2 由
+  `scripts/xp-client-protocol-e2e.sh` 覆盖，见下方「协议出口门禁」。
 
 ### 入站代码链接审计（agent VM，x86_64 musl）
 
@@ -483,6 +485,28 @@ CARGO_TARGET_DIR=/tmp/symaudit CARGO_PROFILE_RELEASE_STRIP=none \
 ```
 
 再对两个二进制执行 `nm -C --defined-only` 并比对上列名字。
+
+### 协议出口门禁（agent VM，x86_64 musl）
+
+`scripts/xp-client-protocol-e2e.sh` 让同一份 `xp-client`、同一个 `xp0` 与同一套 flow 派发，
+分别经 REALITY、SS2022 与 Hysteria2 拨到真实 `xp-proxy`，再从隧道取回 HTTP 正文：
+
+- 每轮断言 `ip route get 10.99.0.1` 走 `xp0`、正文为 `proto-e2e-ok`、core 的
+  `connections_total >= 1` 且 `bytes_to_lan > 0`，即字节确实经过栈与出站池。
+- 两处必须显式给出，否则会假失败：
+  - SS2022 与 Hysteria2 的监听绑 `0.0.0.0` 而不是 veth 地址：激活时的回环自检打
+    `127.0.0.1:<port>`，绑单个地址的监听收不到。
+  - Hysteria2 的中继目标策略默认拒绝私网，而 `10.99.0.1` 是伪造的公网地址；门禁给
+    `xp-proxy` 带上节点本地白名单 `XP_HY2_ALLOWED_PRIVATE_CIDRS=10.99.0.0/16`。
+- 本轮顺带修掉一个真实缺陷：`hysteria2://user:pass@host` 导入时只取了 username，落盘的
+  auth 少了密码，服务端按认证失败处理。现在两种 userinfo 写法（`user%3Apass` 在 username、
+  或 `user:pass` 分居两槽）都产出 `user:password`，由
+  `subscription.rs` 的 `hysteria2_auth_is_the_user_password_pair` 固定。
+- Hysteria2 用自签证书加 `cert_pin_sha256` 信任，与自签托管端点一致；门禁不使用
+  `allow_insecure`，因此证书路径也被覆盖。
+
+复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-protocol-e2e.sh`，
+约 50 秒（三轮，每轮重建监听与 core）。
 
 ### 订阅自动刷新（agent VM 门禁）
 

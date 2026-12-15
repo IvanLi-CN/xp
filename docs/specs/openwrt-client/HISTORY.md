@@ -1,5 +1,14 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：三种上游出口端到端
+
+- 新增 `scripts/xp-client-protocol-e2e.sh`：同一客户端分别经 REALITY / SS2022 / Hysteria2
+  从 `xp0` 取回 HTTP 正文，路由与 core 计数一并断言；VM 内 `protocol-e2e: PASS`。
+- 修复 `hysteria2://user:pass@host` 导入丢密码：auth 现在总是 `user:password`，两种
+  userinfo 写法由新增单测固定。
+- 门禁的两处环境前提：协议监听绑 `0.0.0.0`（回环自检）、`XP_HY2_ALLOWED_PRIVATE_CIDRS`
+  （中继目标策略拒绝私网）。
+
 ## 2026-12-15：core 降权
 
 - 收敛为 ADR 0052：daemon 保留 root，core 降到包创建的 `xp-client` 账户；TUN 与配置都以继承
