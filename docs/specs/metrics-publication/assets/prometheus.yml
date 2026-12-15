@@ -1,0 +1,22 @@
+# Minimal Prometheus configuration for XP metrics publication.
+#
+# XP is the only service discovery source: every node serves the same membership-derived target
+# directory, so the collector never maintains a node list of its own.
+global:
+  scrape_interval: 60s
+  scrape_timeout: 10s
+  evaluation_interval: 60s
+
+scrape_configs:
+  - job_name: xp
+    http_sd_configs:
+      - url: https://101-xp.ivanli.cc/api/metrics/targets
+        refresh_interval: 60s
+        authorization:
+          type: Bearer
+          credentials_file: /etc/prometheus/xp-metrics-token
+    # The directory advertises __scheme__=https and __metrics_path__=/api/metrics per target; the
+    # same read-only credential authenticates the scrape itself.
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/xp-metrics-token

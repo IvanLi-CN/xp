@@ -11,19 +11,19 @@
 
 ## 错误码
 
-响应 body 固定为 `{"error": <error>}`。
+响应沿用 XP 既有错误封装 `{"error": {"code", "message", "details"}}`，下表给出 `code`。
 
-| 状态 | 条件                                  | error                                    |
-| ---- | ------------------------------------- | ---------------------------------------- |
-| 404  | 未配置 `XP_METRICS_SCRAPE_TOKEN_HASH` | `metrics_publication_disabled`           |
-| 401  | 缺少或错误凭据                        | `missing or invalid authorization token` |
-| 503  | 校验繁忙                              | `metrics_auth_busy`                      |
+| 状态 | 条件                                  | error                          |
+| ---- | ------------------------------------- | ------------------------------ |
+| 404  | 未配置 `XP_METRICS_SCRAPE_TOKEN_HASH` | `metrics_publication_disabled` |
+| 401  | 缺少或错误凭据                        | `unauthorized`                 |
+| 503  | 校验繁忙                              | `metrics_auth_busy`            |
 
 404 优先于 401：未启用的节点不暴露端点存在。
 
 ## GET /api/metrics
 
-`200 text/plain; version=0.0.4; charset=utf-8`
+`200 text/plain; version=0.0.4; charset=utf-8`，带 `Cache-Control: no-store`。
 
 ```text
 # HELP xp_metrics_info Build and cluster identity of the exporting node.
@@ -113,7 +113,10 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 
 - `role`：`xp`、`xray`、`xp_proxy`、`cloudflared`、`canary`；`xray` 与 `xp_proxy` 互斥。
   官方单镜像容器节点只出现 `xray`。
-- `mount`：root 与 `XP_DATA_DIR` 两个 filesystem，按文件系统 identity 去重。
+- `mount`：root 与 `XP_DATA_DIR` 两个 filesystem，按文件系统 identity 去重。filesystem 的
+  可读性也走 `xp_metrics_capability`：`metric` 取 `filesystem_bytes`、
+  `filesystem_available_bytes`、`filesystem_inodes`、`filesystem_available_inodes` 之一，
+  并附 `mount`。
 - `metric`：上表中固定的 measurement 名称，不随节点变化。
 - `state`：`managed`、`not_managed`。
 
@@ -122,7 +125,8 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 - 固定族顺序，每个 `# TYPE` 只出现一次，族内按标签字典序。
 - `_total` 后缀只用于计数器；本主题没有计数器，因此所有指标都是 gauge。
 - 标签值转义 `\\`、`"`、`\n`；measurement 缺失即整条序列缺失。
-- 单节点上限 96 条序列、16 KiB body；典型节点约 60 条、3 KiB。
+- 单节点上限 128 条序列、12 KiB body。五个运行时角色全在时最坏约 100 条，四个角色的
+  典型节点约 85 条、4 KiB。
 
 ## 历史导出预留
 

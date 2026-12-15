@@ -33,6 +33,8 @@ mod history_repository;
 #[path = "tests/ingress_runtime.rs"]
 mod ingress_runtime;
 mod managed_vless_create;
+#[path = "tests/metrics_publication.rs"]
+mod metrics_publication;
 #[path = "tests/mihomo_external_resource.rs"]
 mod mihomo_external_resource;
 mod mihomo_import_tests;
@@ -169,6 +171,7 @@ pub(super) fn test_config(data_dir: PathBuf) -> Config {
         cloudflared_openrc_service: "cloudflared".to_string(),
         data_dir,
         admin_token_hash: hash,
+        metrics_scrape_token_hash: String::new(),
         node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
         access_host: xp_test_fixtures::label_empty().to_owned(),
         api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
@@ -251,7 +254,14 @@ pub(super) fn app_with(
     tmp: &TempDir,
     reconcile: ReconcileHandle,
 ) -> (axum::Router, Arc<Mutex<JsonSnapshotStore>>) {
-    let config = test_config(tmp.path().to_path_buf());
+    app_with_config(tmp, reconcile, test_config(tmp.path().to_path_buf()))
+}
+
+fn app_with_config(
+    tmp: &TempDir,
+    reconcile: ReconcileHandle,
+    config: Config,
+) -> (axum::Router, Arc<Mutex<JsonSnapshotStore>>) {
     let mut cluster = ClusterMetadata::init_new_cluster(
         tmp.path(),
         config.node_name.clone(),

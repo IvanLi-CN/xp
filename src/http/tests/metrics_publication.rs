@@ -1,0 +1,152 @@
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use tower::util::ServiceExt;
+
+use super::{ReconcileHandle, app_with_config, test_config};
+
+const SCRAPE_TOKEN: &str = "metrics-scrape-token-0123456789abcdef";
+const ADMIN_TOKEN: &str = "testtoken";
+
+fn scrape_token_hash() -> String {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+
+    // Keep the fixture cheap; the verifier accepts any low-memory argon2id profile.
+    let params = Params::new(32, 1, 1, None).expect("argon2 params");
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let salt = SaltString::encode_b64(b"xp-scrape-salt").expect("salt");
+    argon2
+        .hash_password(SCRAPE_TOKEN.as_bytes(), &salt)
+        .expect("hash_password")
+        .to_string()
+}
+
+fn scrape_app(tmp: &tempfile::TempDir, hash: String) -> axum::Router {
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = hash;
+    app_with_config(tmp, ReconcileHandle::noop(), config).0
+}
+
+fn get(uri: &str, bearer: Option<&str>, origin: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    if let Some(bearer) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    if let Some(origin) = origin {
+        builder = builder.header(header::ORIGIN, origin);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+async fn body_json(response: axum::response::Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn unconfigured_node_hides_both_endpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = scrape_app(&tmp, String::new());
+    for uri in ["/api/metrics", "/api/metrics/targets"] {
+        let response = app
+            .clone()
+            .oneshot(get(uri, Some(SCRAPE_TOKEN), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        let body = body_json(response).await;
+        assert_eq!(
+            body.pointer("/error/code").and_then(Value::as_str),
+            Some("metrics_publication_disabled"),
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn admin_token_and_missing_credential_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = scrape_app(&tmp, scrape_token_hash());
+    for bearer in [None, Some(ADMIN_TOKEN), Some("wrong-scrape-token")] {
+        let response = app
+            .clone()
+            .oneshot(get("/api/metrics", bearer, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "bearer {bearer:?} must not authorize a scrape"
+        );
+        let body = body_json(response).await;
+        assert_eq!(
+            body.pointer("/error/code").and_then(Value::as_str),
+            Some("unauthorized")
+        );
+        assert_eq!(
+            body.pointer("/error/message").and_then(Value::as_str),
+            Some("missing or invalid authorization token")
+        );
+    }
+}
+
+#[tokio::test]
+async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = scrape_app(&tmp, scrape_token_hash());
+    let response = app
+        .clone()
+        .oneshot(get(
+            "/api/metrics",
+            Some(SCRAPE_TOKEN),
+            Some("https://xp.ivanli.cc"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+    let body = body_text(response).await;
+    assert!(body.contains("# TYPE xp_metrics_info gauge"));
+    assert!(body.contains("xp_metrics_capture_suspended"));
+    assert!(!body.contains("user"));
+}
+
+#[tokio::test]
+async fn target_directory_is_an_empty_json_array_without_eligible_nodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = scrape_app(&tmp, scrape_token_hash());
+    let response = app
+        .oneshot(get("/api/metrics/targets", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(body_json(response).await, Value::Array(Vec::new()));
+}

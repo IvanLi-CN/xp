@@ -81,7 +81,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Native Hysteria2       | active     | in progress    | [Spec][64] | -          | release gates |
 | Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details first |
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
-| Metrics publication    | active     | not started    | [Spec][65] | -          | Prometheus    |
+| Metrics publication    | active     | in progress    | [Spec][65] | -          | Prometheus    |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md

@@ -19,6 +19,7 @@ mod resource_monitoring_policy;
 mod resource_monitoring_store;
 mod resource_monitoring_targets;
 mod resource_monitoring_wire;
+mod snapshot_access;
 pub(crate) use resource_monitoring_collector::unsupported_snapshot;
 use resource_monitoring_collector::{CollectorState, LinuxResourceReader};
 use resource_monitoring_logic::{
@@ -792,14 +793,6 @@ impl ResourceMonitorHandle {
             }
         }
         let _ = snapshot;
-    }
-
-    pub async fn current(&self) -> ResourceSnapshot {
-        let state = self.inner.read().await;
-        state
-            .current
-            .clone()
-            .unwrap_or_else(|| unsupported_snapshot(&state.node_id))
     }
 
     pub async fn recent(&self, metric: &str, role: Option<ResourceRole>) -> ResourceRecentSeries {

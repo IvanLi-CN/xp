@@ -1,0 +1,253 @@
+{
+  "title": "XP · Node resources",
+  "uid": "xp-node-resources",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "tags": [
+    "xp"
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "c",
+        "label": "Cluster",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values(xp_metrics_info, cluster)",
+        "includeAll": false,
+        "multi": false,
+        "refresh": 2
+      },
+      {
+        "name": "n",
+        "label": "Node",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values(xp_metrics_info{cluster=\"$c\"}, node)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Sample age (s)",
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "time() - xp_metrics_sample_timestamp_seconds{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Capture suspended",
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 8,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "expr": "xp_metrics_capture_suspended{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "CPU busy %",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "max": 100
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "xp_resource_cpu_busy_percent{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Memory available",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "xp_resource_memory_available_bytes{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Filesystem available",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "xp_resource_filesystem_available_bytes{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{mount}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Runtime PSS by role",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "xp_runtime_pss_bytes{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Runtime read throughput",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "xp_runtime_read_bytes_per_second{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}}"
+        },
+        {
+          "expr": "xp_runtime_write_bytes_per_second{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}} write"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Runtime FDs",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "xp_runtime_fd_count{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}}"
+        }
+      ]
+    }
+  ]
+}

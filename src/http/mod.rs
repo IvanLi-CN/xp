@@ -29,6 +29,7 @@ mod api_error;
 mod embedded_ui;
 mod endpoint_requests;
 pub(crate) mod mesh;
+mod metrics_publication;
 mod mihomo_import_api;
 mod mihomo_resource_route;
 mod node_delete;
@@ -1519,6 +1520,7 @@ pub fn build_router_with_mesh_telemetry(
             )),
         )
         .route("/sub/{subscription_token}", get(get_subscription))
+        .merge(metrics_publication::router())
         .nest("/admin", admin)
         .fallback(fallback_not_found);
 

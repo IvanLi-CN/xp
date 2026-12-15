@@ -117,6 +117,22 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 资源历史只使用 `${XP_DATA_DIR}/resource_metrics.sqlite3` 的分钟 Rollup 和 capture gap，
 不保存 15 秒原始样本；旧节点按 additive capability 显示 `unsupported`。
 
+### 1.3.2 指标抓取（Metrics Publication）
+
+供外部采集器使用的只读出口，只接受集群 scrape 凭据；admin token、登录 JWT 与内部签名一律
+不接受，响应也不带浏览器 CORS 头。未配置 `XP_METRICS_SCRAPE_TOKEN_HASH` 时两个端点都返回
+404 `metrics_publication_disabled`。
+
+- `GET /api/metrics`：当前 Resource Sample 的 Prometheus text 0.0.4，全部为 gauge；
+  不可读的 measurement 整条省略，由对应 `xp_metrics_capability`/`xp_runtime_capability`
+  记为 0，不发布零值。
+- `GET /api/metrics/targets`：HTTP SD 目录，节点需同时具备 DesiredState 记录、已注册
+  `api_base_url` 与 `admin.metrics-scrape-v1`；地址为 `host:443`，以
+  `__scheme__`/`__metrics_path__` 标签表达抓取参数。
+
+本出口只提供瞬时值：Rollup、历史区间与留存都不经过它。完整指标族与错误码见
+`docs/specs/metrics-publication/contracts/api.md`。
+
 ### 1.4 服务配置只读视图
 
 `GET /api/admin/config`

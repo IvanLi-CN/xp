@@ -26,6 +26,7 @@ pub mod login_token;
 pub mod managed_default_endpoints;
 mod mesh_gate_body;
 pub mod mesh_telemetry;
+pub mod metrics_publication;
 pub mod mihomo_import;
 pub mod mihomo_policy;
 pub mod mihomo_redact;

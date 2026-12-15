@@ -548,6 +548,45 @@ Contract:
 - Mihomo relay groups prefer `https://<access_host[:managed_vless_port]>/generate_204`, then fall back to `api_base_url + /api/health`, then `https://www.gstatic.com/generate_204`.
 - Legacy `XP_RELAY_PROBE_*` variables are removed; startup/sync now fails fast if they are still present.
 
+## Metrics publication (Prometheus scrape)
+
+XP publishes each node's current Resource Sample plus the cluster target directory for external
+collectors. It is a read-only surface: no Rollup, no history range and no retention leave the node,
+and both endpoints accept only the cluster scrape credential.
+
+1. Write one scrape hash on every node, then restart it:
+
+   ```bash
+   sudo xp-ops metrics-token set --token-stdin <<<"$(openssl rand -base64 48)"
+   sudo xp-ops metrics-token show --redacted
+   sudo xp-ops xp restart
+   ```
+
+2. Point Prometheus at any node's directory; every node serves the same membership-derived list:
+
+   ```yaml
+   scrape_configs:
+     - job_name: xp
+       http_sd_configs:
+         - url: https://<node>/api/metrics/targets
+           authorization:
+             type: Bearer
+             credentials_file: /etc/prometheus/xp-metrics-token
+       authorization:
+         type: Bearer
+         credentials_file: /etc/prometheus/xp-metrics-token
+   ```
+
+3. Verify with the plaintext token, never the hash:
+
+   ```bash
+   curl -fsS -H "Authorization: Bearer <token>" https://<node>/api/metrics | head
+   ```
+
+A node without `XP_METRICS_SCRAPE_TOKEN_HASH` answers 404 and is not advertised as a target.
+Rotation rewrites the hash on every node; the digest cache delays revocation by at most 60 seconds.
+`docs/specs/metrics-publication/assets/` carries the full scrape config and a Grafana dashboard.
+
 ## Reality fallback control-plane Mesh
 
 Mesh is enabled for the cluster by default and is controlled by the Raft-persisted

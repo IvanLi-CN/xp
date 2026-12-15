@@ -206,11 +206,17 @@ async fn record_locally(state: &AppState) -> anyhow::Result<()> {
 
 /// The capability list this build advertises, minus per-request readiness facts. Those are
 /// deliberately excluded: evidence must not claim a transient quality the node may not have later.
-async fn own_capabilities(_state: &AppState) -> Vec<String> {
+async fn own_capabilities(state: &AppState) -> Vec<String> {
     let mut capabilities = capabilities::base_capabilities()
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
+    // A node without a scrape credential answers 404, so it must never be advertised as a target.
+    if state.config.metrics_scrape_token_hash().is_none() {
+        capabilities.retain(|capability| {
+            capability != crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        });
+    }
     capabilities.sort();
     capabilities.dedup();
     capabilities
