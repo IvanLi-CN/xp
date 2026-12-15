@@ -13,6 +13,7 @@ pub struct Metrics {
     pub bytes_from_lan: AtomicU64,
     pub bytes_to_lan: AtomicU64,
     pub dns_queries: AtomicU64,
+    pub dns_dropped: AtomicU64,
     pub bytes_from_flow: AtomicU64,
     pub packets_from_lan: AtomicU64,
     pub packets_to_lan: AtomicU64,
@@ -28,6 +29,7 @@ impl Metrics {
             bytes_from_lan: AtomicU64::new(0),
             bytes_to_lan: AtomicU64::new(0),
             dns_queries: AtomicU64::new(0),
+            dns_dropped: AtomicU64::new(0),
             bytes_from_flow: AtomicU64::new(0),
             packets_from_lan: AtomicU64::new(0),
             packets_to_lan: AtomicU64::new(0),
@@ -43,6 +45,7 @@ impl Metrics {
             bytes_from_lan: self.bytes_from_lan.load(Ordering::Relaxed),
             bytes_to_lan: self.bytes_to_lan.load(Ordering::Relaxed),
             dns_queries: self.dns_queries.load(Ordering::Relaxed),
+            dns_dropped: self.dns_dropped.load(Ordering::Relaxed),
             bytes_from_flow: self.bytes_from_flow.load(Ordering::Relaxed),
             packets_from_lan: self.packets_from_lan.load(Ordering::Relaxed),
             packets_to_lan: self.packets_to_lan.load(Ordering::Relaxed),
@@ -66,6 +69,10 @@ pub struct MetricsSnapshot {
     pub bytes_from_lan: u64,
     pub bytes_to_lan: u64,
     pub dns_queries: u64,
+    /// Absent from a core built before this counter existed; a rollback restores exactly
+    /// that binary under the newer daemon, so the field must decode as zero.
+    #[serde(default)]
+    pub dns_dropped: u64,
     pub bytes_from_flow: u64,
     pub packets_from_lan: u64,
     pub packets_to_lan: u64,

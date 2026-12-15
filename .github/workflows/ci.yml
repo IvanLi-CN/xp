@@ -235,8 +235,8 @@ jobs:
           path: cache-receipt/rust-clippy.json
 
   xp-proxy:
-    # The root package owns the lib suite; the proxy and client crates live outside the default
-    # member set, so their unit tests and lints need an explicit package selection here.
+    # `cargo test` in the workspace root selects only the root package, so the proxy, transport
+    # and client crates need an explicit package selection here.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

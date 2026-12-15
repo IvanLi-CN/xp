@@ -1,7 +1,7 @@
 //! `--role daemon`: supervises the core and serves the management API.
 
 use crate::config::{ClientConfig, Endpoint, SubscriptionConfig, TransportConfig, validate_server};
-use crate::control::{self, StatusReply};
+use crate::control::{self, GenerationState, StatusReply};
 use crate::store;
 use crate::subscription;
 use anyhow::{Context, Result};
@@ -251,7 +251,12 @@ impl DaemonState {
             )
             .await
             {
-                Ok(Ok(reply)) if reply.ok => return Ok(reply),
+                // `ok` alone is not activation: a core that reports no active generation
+                // would make an upgrade announce a build that never ran.
+                Ok(Ok(reply)) if reply.ok && reply.state == GenerationState::Active => {
+                    return Ok(reply);
+                }
+                Ok(Ok(reply)) if reply.ok => last = format!("state {:?}", reply.state),
                 Ok(Ok(reply)) => last = reply.error.unwrap_or_default(),
                 Ok(Err(error)) => last = error.to_string(),
                 Err(_) => last = "status timed out".to_owned(),

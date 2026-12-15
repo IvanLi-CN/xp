@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use xp_transport::Target;
 
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -37,6 +37,9 @@ const COPY_CHUNK: usize = 4 * 1024;
 const DNS_PORT: u16 = 53;
 const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_TCP_MAX: usize = 4096;
+/// Datagrams the resolver may be answering at once. Each one holds a task and, on a cache
+/// miss, a tunnel flow; a LAN can send them faster than the tunnel drains them.
+const DNS_INFLIGHT: usize = 64;
 
 /// Stack parameters owned by configuration.
 #[derive(Debug, Clone)]
@@ -60,6 +63,7 @@ pub struct Netstack {
     udp_handle: Option<SocketHandle>,
     dns_rx: mpsc::UnboundedReceiver<DnsReply>,
     dns_tx: mpsc::UnboundedSender<DnsReply>,
+    dns_permits: Arc<Semaphore>,
     wake: Arc<Notify>,
     config: NetstackConfig,
     metrics: Arc<Metrics>,
@@ -212,6 +216,7 @@ impl Netstack {
             udp_handle,
             dns_rx,
             dns_tx,
+            dns_permits: Arc::new(Semaphore::new(DNS_INFLIGHT)),
             wake: Arc::new(Notify::new()),
             config,
             metrics,
@@ -489,11 +494,18 @@ impl Netstack {
         }
         for (query, meta) in queries {
             self.metrics.dns_queries.fetch_add(1, Ordering::Relaxed);
+            // Past the ceiling the datagram is dropped instead of spawning without bound:
+            // the client retries, and one flood cannot grow this process's memory.
+            let Ok(permit) = self.dns_permits.clone().try_acquire_owned() else {
+                self.metrics.dns_dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             let resolver = resolver.clone();
             let dispatcher = dispatcher.clone();
             let tx = self.dns_tx.clone();
             let wake = self.wake.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Some(response) = resolver
                     .answer(&query, &dispatcher, crate::dns::UDP_LIMIT)
                     .await

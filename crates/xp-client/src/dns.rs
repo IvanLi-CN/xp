@@ -156,9 +156,11 @@ impl Resolver {
             cache.remove(&key);
             return None;
         }
-        // Advertising the full TTL again would outlive the record on the client side.
+        // Advertising the full TTL again would outlive the record on the client side, and
+        // flooring the remainder at `MIN_TTL` would do the same: only the stored lifetime is
+        // floored, so a record about to expire advertises what is actually left.
         let left = u32::try_from(entry.expires.duration_since(now).as_secs()).unwrap_or(MAX_TTL);
-        Some((entry.addresses.clone(), left.clamp(MIN_TTL, MAX_TTL)))
+        Some((entry.addresses.clone(), left.clamp(1, MAX_TTL)))
     }
 
     fn store(&self, name: &str, qtype: u16, addresses: Vec<IpAddr>, ttl: u32) {
@@ -200,7 +202,7 @@ impl Resolver {
         let Some(response) = upstream else {
             return build_error(query, parsed, 2);
         };
-        if !answers_the_question(query, &response) {
+        if !answers_the_question(query, parsed, &response) {
             return build_error(query, parsed, 2);
         }
         if let Some((addresses, ttl)) = parse_answers(&response, parsed.qtype) {
@@ -230,7 +232,7 @@ impl Resolver {
             .and_then(Result::ok);
         match upstream {
             // A relayed answer that does not fit one datagram is truncated, not dropped.
-            Some(response) if answers_the_question(query, &response) => {
+            Some(response) if answers_the_question(query, parsed, &response) => {
                 if response.len() <= limit {
                     response
                 } else {
@@ -465,10 +467,26 @@ fn read_name(message: &[u8], start: usize) -> Option<(String, usize)> {
     None
 }
 
-/// True when `response` answers this exact query: same id, a response bit, and the
-/// standard header.
-fn answers_the_question(query: &[u8], response: &[u8]) -> bool {
-    response.len() >= 12 && response[2] & 0x80 != 0 && response[..2] == query[..2]
+/// True when `response` answers this exact query: same id, the response bit, and the same
+/// question.
+///
+/// The id alone is 16 bits, and an answer carrying a different name would otherwise be
+/// cached under the name this resolver was asked for.
+fn answers_the_question(query: &[u8], parsed: &Query, response: &[u8]) -> bool {
+    if response.len() < 12 || response[2] & 0x80 == 0 || response[..2] != query[..2] {
+        return false;
+    }
+    if u16::from_be_bytes([response[4], response[5]]) != 1 {
+        return false;
+    }
+    let Some((name, pos)) = read_name(response, 12) else {
+        return false;
+    };
+    if pos + 4 > response.len() || !name.eq_ignore_ascii_case(&parsed.name) {
+        return false;
+    }
+    u16::from_be_bytes([response[pos], response[pos + 1]]) == parsed.qtype
+        && u16::from_be_bytes([response[pos + 2], response[pos + 3]]) == parsed.qclass
 }
 
 fn build_response(
@@ -713,6 +731,52 @@ mod tests {
         let response = build_error(&message, &parsed, 2);
         assert_eq!(response[3] & 0x0F, 2);
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    }
+
+    #[test]
+    fn does_not_extend_the_remaining_ttl() {
+        let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+        resolver.store(
+            "example.com",
+            TYPE_A,
+            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
+            30,
+        );
+        // `store` floors the lifetime, so a short remainder is only reachable by an entry
+        // that has already aged.
+        {
+            let mut cache = resolver.cache.lock().expect("cache");
+            let entry = cache
+                .get_mut(&("example.com".to_owned(), TYPE_A))
+                .expect("cached");
+            entry.expires = Instant::now() + Duration::from_secs(3);
+        }
+        let (_, ttl) = resolver.lookup("example.com", TYPE_A).expect("hit");
+        assert!(ttl <= 3, "ttl {ttl}");
+    }
+
+    #[test]
+    fn rejects_an_answer_to_a_different_question() {
+        let asked = query("example.com", TYPE_A);
+        let parsed_asked = parse_query(&asked).expect("query");
+        let honest = build_response(
+            &asked,
+            &parsed_asked,
+            &[IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6))],
+            60,
+            UDP_LIMIT,
+        );
+        assert!(answers_the_question(&asked, &parsed_asked, &honest));
+        let other = query("evil.example", TYPE_A);
+        let parsed_other = parse_query(&other).expect("query");
+        let poison = build_response(
+            &other,
+            &parsed_other,
+            &[IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6))],
+            60,
+            UDP_LIMIT,
+        );
+        assert!(!answers_the_question(&asked, &parsed_asked, &poison));
     }
 
     #[test]
