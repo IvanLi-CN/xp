@@ -408,8 +408,9 @@ S0 的 5.29 MiB 基线内。
   需要手动再拉一次才更新。
 - **计数跨重启**：core 重启后指标归零；REQ-UPGRADE 要求持久化或显式清零上报，当前是清零且
   未显式上报。
-- **DNS 细节**：TTL 缓存、剩余 TTL、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate`
-  清缓存与同名合并均已实现；EDNS0 缓冲协商与 A/AAAA 并行探测未实现。
+- **DNS 细节**：TTL 缓存、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发
+  上限与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并
+  均已实现；EDNS0 缓冲协商与 A/AAAA 并行探测未实现。
 - **LAN 端到端**：包已安装转向规则、DNS VIP 与 firewall zone，但真实 LAN 主机经路由器
   的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
   的 netns 等价验证。路由器自身流量默认不进隧道。
