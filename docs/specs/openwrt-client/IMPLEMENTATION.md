@@ -406,11 +406,14 @@ S0 的 5.29 MiB 基线内。
 ### 与 SPEC 的已知差距
 
 - **订阅自动刷新**：已实现，证据见下方「订阅自动刷新（agent VM 门禁）」。
-- **计数跨重启**：core 重启后指标归零；REQ-UPGRADE 要求持久化或显式清零上报，当前是清零且
-  未显式上报。
-- **DNS 细节**：TTL 缓存、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发
-  上限与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并
-  均已实现；EDNS0 缓冲协商与 A/AAAA 并行探测未实现。
+- **计数跨重启**：取 REQ-UPGRADE 的上报路径。`/api/status` 新增 `counters`：`since` 由 core
+  uptime 反推，`reset_at` 只在同一 daemon 观察到 core 的 pid 变化时出现；daemon 门禁在升级前
+  断言 `since` 有值且 `reset_at` 为 null，升级后断言 `reset_at` 有值。页面显示同一对事实。
+  计数本身仍不跨进程持久化，这是选择不做闪存写放大，不是静默归零。
+- **DNS**：TTL 缓存、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发上限
+  与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并、
+  EDNS0 缓冲协商与 A/AAAA 并行引导解析均已实现；EDNS0 侧应答自带 `OPT`（公布 1232），有效
+  上限取 `min(客户端公布值, 1232)` 且不低于 512，客户端未带 `OPT` 时不添加。
 - **LAN 端到端**：包已安装转向规则、DNS VIP 与 firewall zone，但真实 LAN 主机经路由器
   的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
   的 netns 等价验证。路由器自身流量默认不进隧道。

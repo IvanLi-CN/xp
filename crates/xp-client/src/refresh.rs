@@ -234,6 +234,12 @@ pub fn now_stamp() -> String {
     rfc3339(unix_now())
 }
 
+/// The UTC stamp of a moment `seconds_ago` before now, used to date a counter's start from
+/// the uptime the core reports.
+pub fn stamp_before(seconds_ago: u64) -> String {
+    rfc3339(unix_now().saturating_sub(seconds_ago))
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

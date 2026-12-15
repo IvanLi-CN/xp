@@ -1,5 +1,18 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：EDNS0、引导解析并行与计数起算上报
+
+- DNS：查询带 `OPT` 时应答回带自己的 `OPT`（公布 1232），有效上限取 `min(客户端公布值, 1232)`、
+  不低于 512；纯 DNS 查询不添加 `OPT`。TC 与错误应答同样回带，否则 EDNS0 客户端会把它们当成
+  非 EDNS 回答。
+- 引导解析：A 与 AAAA 并行发出，各用独立 socket。同一 socket 上的两个并发 recv 会互抢数据报，
+  只能靠 16 位 ID 过滤后各自等到超时，所以并行必须成对开 socket。两条都有地址时优先 A。
+- 计数：`/api/status` 增加 `counters.since` 与 `counters.reset_at`。`since` 由 core uptime 反推，
+  `reset_at` 只在同一 daemon 观察到 core 的 pid 变化时出现；页面显示「计数自…起累计」，核心重启
+  后追加「核心在…重启后已清零」。取上报而不是持久化，避免路由器的闪存写放大。
+- 门禁：daemon 门禁升级前断言 `reset_at` 为 null、升级后断言有值；DNS 新增 3 个单元用例
+  （OPT 回带、按客户端缓冲截断、纯查询不带 OPT）。
+
 ## 2026-12-15：刷新周期落到页面与真机安装/卸载
 
 - 管理面新增刷新周期控件：`PUT /api/subscription {"interval_secs":N}` 走与加载同一入口的

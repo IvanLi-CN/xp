@@ -125,6 +125,7 @@
     <section>
       <h2>状态</h2>
       <div class="grid" id="stats"></div>
+      <p id="counterNote" class="muted"></p>
       <p class="error" id="statusErr"></p>
     </section>
 
@@ -283,6 +284,13 @@ function renderStatus(status) {
     `<div class="stat"><span class="muted">${escapeHtml(label)}</span>` +
     `<b>${escapeHtml(value)}</b></div>`
   ).join("");
+  // The counters live in the core process, so a core replacement starts them at zero.
+  // Saying when they began is what keeps that from reading as data the page invented.
+  const counters = status.counters || {};
+  $("counterNote").textContent = counters.since
+    ? `用量计数自 ${counters.since} 起累计` +
+      (counters.reset_at ? `；核心在 ${counters.reset_at} 重启后已清零` : "")
+    : "";
   $("statusErr").textContent =
     core.ok === false && core.error ? core.error : "";
   const endpoints = status.config.endpoints || [];

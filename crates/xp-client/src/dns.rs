@@ -16,6 +16,7 @@ use xp_transport::Target;
 
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
+const TYPE_OPT: u16 = 41;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_TTL: u32 = 30;
 const MAX_TTL: u32 = 3600;
@@ -25,6 +26,20 @@ const MAX_NAME_STEPS: usize = 128;
 pub(crate) const UDP_LIMIT: usize = 1232;
 
 const CLASS_IN: u16 = 1;
+
+/// Wire size of the OPT pseudo-record this responder appends: root name, type, advertised
+/// payload, extended rcode and version, then an empty RDATA length.
+const OPT_RECORD_LEN: usize = 11;
+
+/// RFC 6891 requires the responder to carry an OPT record whenever the query had one; the
+/// answer would otherwise look like a plain DNS answer to an EDNS0 client.
+fn push_opt(out: &mut Vec<u8>) {
+    out.push(0);
+    out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+    out.extend_from_slice(&(UDP_LIMIT as u16).to_be_bytes());
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&0u16.to_be_bytes());
+}
 
 /// Answer cache and upstream client.
 pub struct Resolver {
@@ -62,6 +77,9 @@ struct Query {
     qtype: u16,
     qclass: u16,
     question_end: usize,
+    /// UDP payload size the client advertised with an `OPT` record; it is the only statement
+    /// of how large an answer that client can receive.
+    edns: Option<u16>,
 }
 
 impl Resolver {
@@ -88,6 +106,9 @@ impl Resolver {
         limit: usize,
     ) -> Option<Vec<u8>> {
         let parsed = parse_query(query)?;
+        // The forward path sizes its own datagram from this value, so the bound is resolved
+        // here as well as inside `build_response`, which must hold on its own.
+        let limit = effective_limit(limit, &parsed);
         if parsed.qclass != CLASS_IN {
             // Answering a non-IN class from the IN cache would hand back a record the
             // client never asked for.
@@ -279,10 +300,15 @@ pub async fn resolve_host(
     upstream: SocketAddr,
     bind_iface: Option<&str>,
 ) -> io::Result<Vec<IpAddr>> {
-    let socket = bootstrap_socket(upstream, bind_iface).await?;
+    // Both families are asked at once. This lookup gates the first dial, and asking A then
+    // AAAA spends a whole upstream timeout on every AAAA-only name.
+    let (first, second) = tokio::join!(
+        probe(name, upstream, bind_iface, TYPE_A),
+        probe(name, upstream, bind_iface, TYPE_AAAA),
+    );
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {name}"));
-    for qtype in [TYPE_A, TYPE_AAAA] {
-        match query_plain(&socket, name, qtype).await {
+    for result in [first, second] {
+        match result {
             Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
             Ok(_) => {
                 last = io::Error::new(io::ErrorKind::NotFound, format!("{name} has no address"))
@@ -291,6 +317,18 @@ pub async fn resolve_host(
         }
     }
     Err(last)
+}
+
+/// One family's plaintext probe, on its own socket so the two joins cannot read each other's
+/// answer.
+async fn probe(
+    name: &str,
+    upstream: SocketAddr,
+    bind_iface: Option<&str>,
+    qtype: u16,
+) -> io::Result<Vec<IpAddr>> {
+    let socket = bootstrap_socket(upstream, bind_iface).await?;
+    query_plain(&socket, name, qtype).await
 }
 
 async fn bootstrap_socket(
@@ -422,6 +460,19 @@ fn parse_query(message: &[u8]) -> Option<Query> {
     let qtype = u16::from_be_bytes([message[pos], message[pos + 1]]);
     let qclass = u16::from_be_bytes([message[pos + 2], message[pos + 3]]);
     pos += 4;
+    let arcount = u16::from_be_bytes([message[10], message[11]]);
+    let mut edns = None;
+    if arcount > 0
+        && let Some((_, extra)) = read_name(message, pos)
+        && extra + 10 <= message.len()
+    {
+        // Only the first additional record is inspected: a client states its buffer once,
+        // and anything else in that section is not this responder's business.
+        let rtype = u16::from_be_bytes([message[extra], message[extra + 1]]);
+        if rtype == TYPE_OPT {
+            edns = Some(u16::from_be_bytes([message[extra + 2], message[extra + 3]]));
+        }
+    }
     Some(Query {
         id: u16::from_be_bytes([message[0], message[1]]),
         rd: flags & 0x0100 != 0,
@@ -431,6 +482,7 @@ fn parse_query(message: &[u8]) -> Option<Query> {
         name: name.to_ascii_lowercase(),
         qclass,
         question_end: pos,
+        edns,
     })
 }
 
@@ -489,6 +541,14 @@ fn answers_the_question(query: &[u8], parsed: &Query, response: &[u8]) -> bool {
         && u16::from_be_bytes([response[pos + 2], response[pos + 3]]) == parsed.qclass
 }
 
+/// A client that advertises a buffer through EDNS0 gets an answer bounded by it: this
+/// responder's own `UDP_LIMIT` stays the ceiling and 512 is the floor RFC 1035 guarantees.
+fn effective_limit(limit: usize, parsed: &Query) -> usize {
+    parsed.edns.map_or(limit, |advertised| {
+        limit.min(usize::from(advertised).max(512))
+    })
+}
+
 fn build_response(
     query: &[u8],
     parsed: &Query,
@@ -496,9 +556,14 @@ fn build_response(
     ttl: u32,
     limit: usize,
 ) -> Vec<u8> {
+    let limit = effective_limit(limit, parsed);
     // A UDP answer has to fit one datagram. Records that do not fit are dropped and TC is
     // set, so the client retries over TCP instead of waiting for a reply that never lands.
-    let mut used = parsed.question_end;
+    //
+    // An EDNS0 query also gets its answer bounded by the OPT record this response must carry
+    // back, so the budget is spent on that record before any address.
+    let opt = usize::from(parsed.edns.is_some()) * OPT_RECORD_LEN;
+    let mut used = parsed.question_end + opt;
     let mut listed = 0usize;
     for address in addresses {
         let record = match address {
@@ -519,7 +584,7 @@ fn build_response(
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&(addresses.len() as u16).to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&u16::from(parsed.edns.is_some()).to_be_bytes());
     out.extend_from_slice(&query[12..parsed.question_end]);
     for address in addresses {
         out.extend_from_slice(&[0xC0, 0x0C]);
@@ -539,6 +604,9 @@ fn build_response(
                 out.extend_from_slice(&v6.octets());
             }
         }
+    }
+    if parsed.edns.is_some() {
+        push_opt(&mut out);
     }
     out
 }
@@ -564,8 +632,11 @@ fn build_error(query: &[u8], parsed: &Query, rcode: u8) -> Vec<u8> {
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&u16::from(parsed.edns.is_some()).to_be_bytes());
     out.extend_from_slice(&query[12..parsed.question_end]);
+    if parsed.edns.is_some() {
+        push_opt(&mut out);
+    }
     out
 }
 
@@ -577,8 +648,11 @@ fn build_truncated(query: &[u8], parsed: &Query) -> Vec<u8> {
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&u16::from(parsed.edns.is_some()).to_be_bytes());
     out.extend_from_slice(&query[12..parsed.question_end]);
+    if parsed.edns.is_some() {
+        push_opt(&mut out);
+    }
     out
 }
 
@@ -640,6 +714,17 @@ fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
 mod tests {
     use super::*;
 
+    /// Adds the OPT pseudo-record an EDNS0 resolver puts in its query.
+    fn edns_query(name: &str, qtype: u16, payload: u16) -> Vec<u8> {
+        let mut message = query(name, qtype);
+        message[11] = 1;
+        message.push(0);
+        message.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        message.extend_from_slice(&payload.to_be_bytes());
+        message.extend_from_slice(&[0u8; 4]);
+        message.extend_from_slice(&0u16.to_be_bytes());
+        message
+    }
     fn query(name: &str, qtype: u16) -> Vec<u8> {
         build_query(0x1234, name, qtype).expect("query")
     }
@@ -677,6 +762,70 @@ mod tests {
         assert_eq!(
             u16::from_be_bytes([response[2], response[3]]) & 0x0200,
             0x0200
+        );
+    }
+
+    #[test]
+    fn answers_an_edns_query_with_an_opt_record() {
+        let message = edns_query("example.com", TYPE_A, 4096);
+        let parsed = parse_query(&message).expect("query");
+        assert_eq!(parsed.edns, Some(4096));
+        let response = build_response(
+            &message,
+            &parsed,
+            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+            120,
+            UDP_LIMIT,
+        );
+        // The response carries its own OPT rather than echoing the client's advertised
+        // size: a larger statement here would invite a datagram this responder never sends.
+        assert_eq!(
+            u16::from_be_bytes([response[10], response[11]]),
+            1,
+            "arcount"
+        );
+        let opt = response.len() - OPT_RECORD_LEN;
+        assert_eq!(
+            u16::from_be_bytes([response[opt + 1], response[opt + 2]]),
+            TYPE_OPT
+        );
+        assert_eq!(
+            u16::from_be_bytes([response[opt + 3], response[opt + 4]]),
+            UDP_LIMIT as u16
+        );
+    }
+
+    #[test]
+    fn bounds_the_answer_by_the_advertised_buffer() {
+        let message = edns_query("example.com", TYPE_A, 512);
+        let parsed = parse_query(&message).expect("query");
+        let many: Vec<IpAddr> = (0..200)
+            .map(|index| IpAddr::V4(Ipv4Addr::new(10, 0, index, 1)))
+            .collect();
+        let response = build_response(&message, &parsed, &many, 60, UDP_LIMIT);
+        assert!(response.len() <= 512, "{}", response.len());
+        assert_eq!(
+            u16::from_be_bytes([response[2], response[3]]) & 0x0200,
+            0x0200
+        );
+    }
+
+    #[test]
+    fn leaves_a_plain_query_without_an_opt_record() {
+        let message = query("example.com", TYPE_A);
+        let parsed = parse_query(&message).expect("query");
+        assert_eq!(parsed.edns, None);
+        let response = build_response(
+            &message,
+            &parsed,
+            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+            120,
+            UDP_LIMIT,
+        );
+        assert_eq!(
+            u16::from_be_bytes([response[10], response[11]]),
+            0,
+            "arcount"
         );
     }
 

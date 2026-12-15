@@ -159,12 +159,14 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 同名并发查询合并为一次上游请求；leader 失败时等待者重新选举，不得把等待者永久挂起。
 - 非 IN 查询类返回 `NOTIMP`，不得用 IN 缓存应答。
 - UDP 应答超过 1232 字节时必须截断并置 TC，让客户端改走 TCP，不得让数据报被栈静默丢弃。
+- 查询带 EDNS0 `OPT` 记录时，应答必须带自己的 `OPT`（公布 1232），有效上限取
+  `min(客户端公布值, 1232)` 且不低于 512；客户端没带 `OPT` 时不得擅自添加。
 - 每次 `activate` 成功后清空缓存，避免用上一节点看到的结果回答新节点下的查询。
 - 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
-  绑定 `wan_iface`（Linux `SO_BINDTODEVICE`），先 A 后 AAAA，每次最多两次尝试、5 秒超时。
+  绑定 `wan_iface`（Linux `SO_BINDTODEVICE`）；A 与 AAAA 并行发出，各用独立 socket 以保证
+  应答不串，每次最多两次尝试、5 秒超时；两条都拿到地址时优先返回 A。
 - 引导解析只查询该主机名，不使用系统解析器，也不查询其他主机。
 - 选中的地址写入日志：`xp-client: bootstrap <host> -> <ip> via <upstream>`。
-- 已知差距：EDNS0 缓冲协商与 A/AAAA 并行探测尚未实现；补齐前不得在文档中宣称支持。
 
 ### REQ-SELF-EGRESS：客户端自身出站
 
@@ -250,7 +252,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 升级锁被持有时 core 监控不得退出 daemon，让一次坏的首启走到回滚，而不是先杀掉监督者。
 - 网页触发的 core 升级必须在 daemon 侧完成并可持续观察（进度、失败原因、回滚结果）；daemon 自身被升级时整对进程一起重启，允许有界中断，但不得破坏配置与回滚状态。
 - 客户端升级不要求服务端同版本；线协议兼容性由既有能力协商承担，不引入客户端与服务端的配对切换。
-- 用量计数跨重启要么持久化，要么在升级后显式清零并上报，不得静默归零。
+- 用量计数跨重启要么持久化，要么在升级后显式清零并上报，不得静默归零；本实现取上报：
+  `/api/status` 的 `counters.since` 是按 core uptime 反推的起算时刻，`counters.reset_at`
+  只在同一 daemon 观察到 core 的 pid 变化时出现，页面同时展示两者。
 
 ### REQ-SUBSCRIPTION：订阅与导入
 

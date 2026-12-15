@@ -55,6 +55,9 @@ pub(crate) struct DaemonState {
     /// The document this process started with: the fields a restart owns are the ones that
     /// differ from it, not from the last save.
     boot_config: ClientConfig,
+    /// The core whose counters were last observed. Counters live in the core process, so a
+    /// replacement starts them at zero; remembering the pid is what makes that reportable.
+    core_seen: std::sync::Mutex<Option<u32>>,
 }
 
 /// Starts the daemon, its supervised core, and the HTTP listener.
@@ -76,6 +79,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         permits: Semaphore::new(MAX_CONNECTIONS),
         started: Instant::now(),
         boot_config,
+        core_seen: std::sync::Mutex::new(None),
     });
     // An interrupted upgrade leaves the unverified candidate installed and the previous
     // build in .prev; put the known-good build back before spawning anything.
@@ -307,6 +311,25 @@ impl DaemonState {
     async fn core_status(&self) -> Option<StatusReply> {
         control::status(&self.control_socket).await.ok()
     }
+
+    /// Dates the counters the core is reporting and flags a replacement, so an upgrade that
+    /// zeroes them is reported instead of showing up as a silent reset.
+    fn observe_counters(&self, core: Option<&StatusReply>) -> Value {
+        let Some(core) = core else { return Value::Null };
+        let Some(metrics) = core.metrics.as_ref() else {
+            return Value::Null;
+        };
+        let pid = core.pid;
+        let since = refresh::stamp_before(metrics.uptime_seconds);
+        let mut seen = self.core_seen.lock().expect("core seen");
+        let reset_at = match *seen {
+            Some(previous) if previous == pid => None,
+            Some(_) => Some(since.clone()),
+            None => None,
+        };
+        *seen = Some(pid);
+        json!({ "since": since, "reset_at": reset_at })
+    }
 }
 
 struct Request {
@@ -441,6 +464,9 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 "version": crate::version(),
                 "uptime_seconds": state.started.elapsed().as_secs(),
                 "core": core,
+                // A core restarted under this daemon zeroes its counters; `reset_at` is the
+                // moment they began again, and is absent on the first core this daemon saw.
+                "counters": state.observe_counters(core.as_ref()),
                 "config": {
                     "path": state.config_path,
                     "selected": config.selected,

@@ -75,7 +75,7 @@ auth="Authorization: Bearer $token"
 
 status=$(curl --noproxy '*' -sS -H "$auth" "$base/api/status")
 echo "status=$status"
-python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"]; assert s["core"]["version"]=="0.1.0"; print("status_ok")' "$status"
+python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"]; assert s["core"]["version"]=="0.1.0"; assert s["counters"]["since"], s; assert s["counters"]["reset_at"] is None, s; print("status_ok")' "$status"
 pid1=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["core"]["pid"])' "$status")
 
 python3 - <<PY
@@ -114,7 +114,7 @@ echo "upgrade=$upgraded"
 python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"] and s["report"]["version"]=="9.9.9", s' "$upgraded"
 
 status=$(curl --noproxy '*' -sS -H "$auth" "$base/api/status")
-python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["core"]["version"]=="9.9.9", s; assert s["core"]["pid"]!=int(sys.argv[2]), s; print("upgraded_status_ok")' "$status" "$pid1"
+python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["core"]["version"]=="9.9.9", s; assert s["core"]["pid"]!=int(sys.argv[2]), s; assert s["counters"]["reset_at"], s; print("upgraded_status_ok")' "$status" "$pid1"
 
 bad=$(curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json' \
     --data "{\"binary\":\"$NEW/xp-client-9.9.9\",\"sha256\":\"deadbeef\"}" "$base/api/upgrade")
