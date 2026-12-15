@@ -1,7 +1,10 @@
 //! `--role daemon`: supervises the core and serves the management API.
 
-use crate::config::{ClientConfig, Endpoint, SubscriptionConfig, TransportConfig, validate_server};
+use crate::config::{
+    ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, TransportConfig, validate_server,
+};
 use crate::control::{self, GenerationState, StatusReply};
+use crate::refresh::{self, Refresher};
 use crate::store;
 use crate::subscription;
 use anyhow::{Context, Result};
@@ -36,7 +39,7 @@ pub struct DaemonOptions {
 
 pub(crate) struct DaemonState {
     pub(crate) install_path: PathBuf,
-    config_path: PathBuf,
+    pub(crate) config_path: PathBuf,
     control_socket: PathBuf,
     token: String,
     core: Mutex<Option<Child>>,
@@ -44,7 +47,9 @@ pub(crate) struct DaemonState {
     pub(crate) upgrade: Mutex<()>,
     /// Held across load → mutate → prepare → save, so two admin requests cannot interleave
     /// their snapshot between the core's prepare and activate.
-    config: Mutex<()>,
+    pub(crate) config: Mutex<()>,
+    /// Owns the subscription timer; `/api/status` reads what the last attempt reported.
+    pub(crate) refresher: Refresher,
     permits: Semaphore,
     started: Instant,
     /// The document this process started with: the fields a restart owns are the ones that
@@ -67,6 +72,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         stopping: AtomicBool::new(false),
         upgrade: Mutex::new(()),
         config: Mutex::new(()),
+        refresher: Refresher::default(),
         permits: Semaphore::new(MAX_CONNECTIONS),
         started: Instant::now(),
         boot_config,
@@ -80,6 +86,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
     }
     state.start_core().await?;
     state.spawn_core_monitor();
+    refresh::spawn(state.clone());
     let listener = TcpListener::bind(options.listen)
         .await
         .with_context(|| format!("bind {}", options.listen))?;
@@ -427,6 +434,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/status") => {
             let core = state.core_status().await;
+            let refresh = state.refresher.snapshot().await;
             let config = ClientConfig::load(&state.config_path)?;
             Ok(json!({
                 "ok": true,
@@ -442,9 +450,14 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                         "address": endpoint.server.address,
                         "kind": transport_kind(&endpoint.server.transport),
                     })).collect::<Vec<_>>(),
-                    "subscription": config.subscription.as_ref().map(|subscription| json!({
-                        "url": subscription.url,
-                        "updated_at": subscription.updated_at,
+                    "subscription": config.subscription.as_ref().map(|feed| json!({
+                        "url": feed.url,
+                        "updated_at": feed.updated_at,
+                        "interval_secs": feed
+                            .interval_secs
+                            .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS),
+                        "last_attempt_at": refresh.last_attempt_at,
+                        "last_error": refresh.last_error,
                     })),
                 },
             }))
@@ -508,26 +521,16 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 url: String,
             }
             let subscribe: Subscribe = request.json()?;
-            let _write = state.config.lock().await;
-            let mut config = ClientConfig::load(&state.config_path)?;
-            let client_key = ensure_client_key(&mut config)?;
+            // The fetch runs outside the config lock: holding it across a 20 s fetch would
+            // pin every other admin write for that long.
             let body = crate::fetch::fetch_text(&subscribe.url).await?;
-            let report = subscription::import_text(&body, &client_key)?;
-            config.subscription = Some(SubscriptionConfig {
-                url: subscribe.url,
-                updated_at: rfc3339_now(),
-            });
-            let dropped = apply_endpoints(state, &mut config, report.endpoints).await?;
-            let skipped = [report.skipped, dropped].concat();
+            let installed = refresh::install(state, &subscribe.url, &body, false).await?;
             Ok(json!({
                 "ok": true,
-                "imported": config.endpoints.len(),
-                "skipped": skipped,
-                "selected": config.selected,
-                "updated_at": config
-                    .subscription
-                    .as_ref()
-                    .map(|subscription| subscription.updated_at.clone()),
+                "imported": installed.imported,
+                "skipped": installed.skipped,
+                "selected": installed.selected,
+                "updated_at": installed.updated_at,
                 "applied": true,
             }))
         }
@@ -581,7 +584,7 @@ impl std::fmt::Display for NotFound {
 impl std::error::Error for NotFound {}
 
 /// Swaps the endpoint set and persists it only after the core accepted it.
-async fn apply_endpoints(
+pub(crate) async fn apply_endpoints(
     state: &DaemonState,
     config: &mut ClientConfig,
     endpoints: Vec<Endpoint>,
@@ -655,41 +658,7 @@ fn usable_endpoints(
     (kept, skipped)
 }
 
-/// Current UTC time as RFC 3339 with second precision.
-fn rfc3339_now() -> String {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    let (year, month, day) = civil_from_days(i64::try_from(seconds / 86_400).unwrap_or(0));
-    let rest = seconds % 86_400;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3600,
-        (rest % 3600) / 60,
-        rest % 60
-    )
-}
-
-/// Howard Hinnant's days-from-civil inverse.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (
-        if month <= 2 { year + 1 } else { year },
-        u32::try_from(month).unwrap_or(1),
-        u32::try_from(day).unwrap_or(1),
-    )
-}
-
-fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
+pub(crate) fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
     if let Some(key) = &config.reality_private_key
         && key.len() >= 32
     {

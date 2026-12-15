@@ -6,6 +6,13 @@ use std::net::SocketAddr;
 use std::path::Path;
 use xp_transport::{DialOptions, Hysteria2Spec, Pool, RealitySpec, Ss2022Spec, TransportSpec};
 
+/// Bounds on `subscription.interval_secs`. A router should not poll a feed every minute,
+/// and a month is the longest gap that still picks up a repaired feed.
+pub const MIN_SUBSCRIPTION_REFRESH_SECS: u64 = 60;
+pub const MAX_SUBSCRIPTION_REFRESH_SECS: u64 = 2_592_000;
+/// Used when the document names no interval.
+pub const DEFAULT_SUBSCRIPTION_REFRESH_SECS: u64 = 86_400;
+
 /// One complete client configuration. Only the daemon writes this file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -44,6 +51,10 @@ pub struct SubscriptionConfig {
     pub url: String,
     /// RFC 3339 timestamp of the last successful import.
     pub updated_at: String,
+    /// Seconds between automatic refreshes; absent uses the default. A manual pull keeps
+    /// whatever the operator set here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +194,25 @@ impl ClientConfig {
         }
         for endpoint in &self.endpoints {
             validate_server(&endpoint.name, &endpoint.server, bound)?;
+        }
+        if let Some(subscription) = &self.subscription {
+            // A feed that cannot be fetched or scheduled would be persisted and then fail
+            // on every tick, so both the scheme and the interval are checked here.
+            let url = url::Url::parse(&subscription.url)
+                .with_context(|| format!("subscription.url {} is not a url", subscription.url))?;
+            anyhow::ensure!(
+                matches!(url.scheme(), "http" | "https"),
+                "subscription.url {} is not http or https",
+                subscription.url
+            );
+            if let Some(interval) = subscription.interval_secs {
+                anyhow::ensure!(
+                    (MIN_SUBSCRIPTION_REFRESH_SECS..=MAX_SUBSCRIPTION_REFRESH_SECS)
+                        .contains(&interval),
+                    "subscription.interval_secs {interval} is outside \
+                     {MIN_SUBSCRIPTION_REFRESH_SECS}..{MAX_SUBSCRIPTION_REFRESH_SECS}"
+                );
+            }
         }
         if self.server.is_some() || !self.endpoints.is_empty() {
             // A selection that no longer resolves leaves the core with nothing to dial.

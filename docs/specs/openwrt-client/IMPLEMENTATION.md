@@ -3,7 +3,7 @@
 ## 当前状态
 
 S0 可行性已完成并有运行证据。S1 数据面（TUN、smoltcp 桥接、DNS、控制端点与 `--role core`）和三项出口门禁已完成；S2 导入与原子落盘、S3 管理面与升级/回滚、S4
-打包与真机验证均已落地。剩余验证集中在真实 LAN 主机的二层端到端、卸载残留与订阅自动刷新；S5 节点精益模式属于后续主题。
+打包与真机验证均已落地。剩余验证集中在真实 LAN 主机的二层端到端与卸载残留；S5 节点精益模式属于后续主题。
 
 产品限制：v1 只代理 TCP，UDP 不中继，QUIC / HTTP/3 / WireGuard 等不经过隧道；未被本地处理的 UDP 回 ICMP port unreachable。管理页与包内
 README 均已明示。
@@ -404,8 +404,7 @@ S0 的 5.29 MiB 基线内。
 
 ### 与 SPEC 的已知差距
 
-- **订阅自动刷新**：拉取只在管理面触发，没有定时刷新；路由器重启后沿用上次成功的集合，
-  需要手动再拉一次才更新。
+- **订阅自动刷新**：已实现，证据见下方「订阅自动刷新（agent VM 门禁）」。
 - **计数跨重启**：core 重启后指标归零；REQ-UPGRADE 要求持久化或显式清零上报，当前是清零且
   未显式上报。
 - **DNS 细节**：TTL 缓存、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发
@@ -415,7 +414,53 @@ S0 的 5.29 MiB 基线内。
   的端到端未在本机跑通（路由器内核缺 `veth`/`macvlan`），目前只有内核查找级证据与 VM 内
   的 netns 等价验证。路由器自身流量默认不进隧道。
 - **卸载残留**：S4 门禁里的“卸载可回滚到无残留”尚未在真机执行。
-- **链接审计**：客户端二进制是否剔除入站监听代码尚未做符号/体积审计。
+- **链接审计**：已完成，见下方「入站代码链接审计」。
+
+### 入站代码链接审计（agent VM，x86_64 musl）
+
+同一 `[profile.release]`（`lto = "fat"`、`opt-level = "z"`、`strip = "symbols"`）下用
+`CARGO_PROFILE_RELEASE_STRIP=none` 重建一次取符号表，比较发生在同一份代码与同一 codegen 配置内。
+
+- `xp-client` 没有定义入站入口：`reality_tls::accept`、`ss2022::tcp::accept_tcp`、
+  `TcpServerSession`、`vless::authorized_user`、`hysteria2::frame::read_tcp_request`、
+  `hysteria2::frame::write_tcp_response`、`hysteria2::udp::Reassembler`、
+  `Hysteria2MasqueradeSnapshot`；同一批名字在 `xp-proxy` 里分别有 1 / 2 / 6 / 1 / 1 / 2 / 2 / 14
+  个定义。
+- 两侧共用的是客户端侧实现：`xp_proxy_core::hysteria2` 41 对 88、`Salamander` 1 对 1。
+- 内联风险：符号缺失本身不足以排除“被内联”，但同一配置下这些名字在 `xp-proxy` 里仍是独立
+  定义，说明不是命名差异；剩余可能是客户端调用图不同带来更多内联，只能由行为证据排除。
+- 体积口径：`.text` 客户端 2,700,862 B、`xp-proxy` 3,684,398 B；strip 只去符号与调试表，
+  4,286,112 B 与未 strip 的 8,361,632 B 之间的差不是代码。
+
+复现：
+
+```sh
+CARGO_TARGET_DIR=/tmp/symaudit CARGO_PROFILE_RELEASE_STRIP=none \
+  cargo build --locked --release --target x86_64-unknown-linux-musl -p xp-client -p xp-proxy
+```
+
+再对两个二进制执行 `nm -C --defined-only` 并比对上列名字。
+
+### 订阅自动刷新（agent VM 门禁）
+
+daemon 按 `subscription.interval_secs` 自行刷新；`scripts/xp-client-refresh-e2e.sh` 分三段验证，
+全部通过：
+
+- 启动时文档已过期：`updated_at` 从 `2026-01-01T00:00:00Z` 前进，端点仍为 1 条。
+- 订阅由 1 个端点变成 2 个：一个 interval 后集合为 `alpha`/`beta`，`selected` 跟随名字未变的
+  `alpha`，即选择没有被重排打断。
+- 停掉订阅服务：两个 interval 内出现 `last_error`（`Connection refused`），端点集合与
+  `updated_at` 都不变，core 仍报 `active`。
+
+实现口径：拉取在配置锁外进行，只有安装持锁；`refresh::install` 仅在 core 接受新池后写盘，
+因此失败路径没有第二条写入口。失败重试延迟为 `min(interval, 300)` 秒；`updated_at` 不可解析
+或晚于本机时钟时立即尝试。在途拉取若发现文档中的 `url` 已改指，放弃该次结果。
+
+门禁自身第一次失败是断言捕捉点错误（在第二次成功前读了 `updated_at`），修正后复跑通过，
+不属于产品缺陷。
+
+复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-refresh-e2e.sh`，
+约 2 分钟（两个 `interval_secs=60` 窗口）。
 
 ## S1 出口门禁
 
@@ -425,3 +470,4 @@ S0 的 5.29 MiB 基线内。
 - 256 并发连接下常驻 RSS ≤ 12 MiB（`VmRSS` 绝对值，8 KiB 会话缓冲；阈值依据见上表）。
 - 1% 丢包注入下握手成功率与单流吞吐不出现数量级下降。
 - 经真实 `xp-proxy` 监听的 REALITY 出站成功，证明栈与传输层拼装正确。
+- **订阅自动刷新**：已实现，证据见下方「订阅自动刷新（agent VM 门禁）」。

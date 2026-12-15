@@ -160,6 +160,7 @@
       </div>
       <div class="row"><button class="primary" id="subBtn">拉取并应用</button></div>
       <p id="subUpdated" class="muted"></p>
+      <p id="subAuto" class="muted"></p>
       <p id="subResult" class="muted"></p>
     </section>
 
@@ -305,7 +306,26 @@ function renderStatus(status) {
     // operator is typing, so it is only filled while it is still empty.
     if (!subUrlDirty && !$("subUrl").value) $("subUrl").value = subscription.url;
     $("subUpdated").textContent = `上次成功更新：${subscription.updated_at}`;
+    // A failed pull keeps the installed set, so the page has to say that instead of letting
+    // the timestamp imply the tunnel follows a feed it never received.
+    if (subscription.last_error) {
+      $("subAuto").className = "error";
+      $("subAuto").textContent =
+        `自动刷新失败（${subscription.last_attempt_at || "—"}）：` +
+        `${subscription.last_error}；仍在使用上一次成功的端点`;
+    } else {
+      $("subAuto").className = "muted";
+      $("subAuto").textContent = `每 ${refreshEvery(subscription.interval_secs)}自动刷新一次`;
+    }
+  } else {
+    // A feed the operator removed must not leave a schedule hint pointing at nothing.
+    $("subAuto").textContent = "";
   }
+}
+
+function refreshEvery(secs) {
+  const total = secs || 86400;
+  return total % 3600 === 0 ? `${total / 3600} 小时` : `${Math.round(total / 60)} 分钟`;
 }
 
 function endpointName(status, id) {
@@ -382,7 +402,7 @@ $("importBtn").onclick = async () => {
   }
 };
 
-$("#subBtn").onclick = async () => {
+$("subBtn").onclick = async () => {
   // Like a manual import, a refresh replaces the whole endpoint set with no backup.
   if (!window.confirm("刷新订阅会用新端点替换现有全部端点，且无法撤销。继续？")) return;
   $("subResult").textContent = "拉取中…";
@@ -401,7 +421,7 @@ $("#subBtn").onclick = async () => {
   }
 };
 
-$("#upBtn").onclick = async () => {
+$("upBtn").onclick = async () => {
   if ($("upBtn").disabled) return;
   $("upBtn").disabled = true;
   $("upResult").textContent = "校验并升级中…";

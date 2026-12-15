@@ -206,7 +206,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `wan_iface`、`tun {name, mtu}`、`limits {max_connections, tcp_buffer_kib}`、
   `dns {upstream, cache_entries}`、可选旧版 `server`、
   `endpoints[] {id, name, server {address, transport}}`、`selected`、
-  可选 `subscription {url, updated_at}`，以及可选 `reality_private_key`
+  可选 `subscription {url, updated_at, interval_secs}`，以及可选 `reality_private_key`
   （客户端 X25519 私钥，首次导入时生成）。
 - 配置不写入任何集群状态。
 - 每个端点的 `transport` 携带该端点自己的凭据；REALITY 客户端私钥字段是 `private_key`，文档没有顶层 `user` 对象，也没有 `public_key`
@@ -257,6 +257,16 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 支持单条 URI 导入与订阅 URL 拉取，两者产出一致的 `Transport` 表示。
 - 拉取失败必须保留上一次成功的集合并标注失败原因，不得清空用户已有配置。
 - 订阅内容的解析复用既有 Mihomo 兼容面（profile/provider）语义，不新增第三套订阅格式。
+- 配置了订阅后由 daemon 按 `subscription.interval_secs` 自动刷新；该值域为 60..2_592_000 秒，
+  缺省 86_400 秒，越界在加载与每次 API 写入时拒绝，`url` 必须是 http 或 https。
+- 调度以 `updated_at` 为准：`updated_at + interval` 已过、时间戳不可解析、或时间戳晚于本机
+  时钟时都立即尝试，不让一个读不出来的时间戳把刷新冻死一个周期。
+- 自动刷新失败必须保留已安装的端点集合、`selected` 与 `updated_at`，只更新
+  `last_attempt_at` 与 `last_error`；失败后的下一次尝试延迟取 `min(interval, 300)` 秒。
+- 一次在途拉取不得复活操作方在此期间清空或改指的订阅：文档中的 `url` 与在途请求不一致时
+  放弃该次结果。
+- 生效的 `interval_secs`、`last_attempt_at` 与 `last_error` 必须由 `/api/status` 返回并由
+  管理页展示；失败时页面必须说明仍在使用上一次成功的端点。
 
 ### REQ-OPENWRT-PACKAGING：OpenWrt 打包
 
@@ -277,7 +287,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 3. REALITY 双端互通由仓库内测试覆盖：真实客户端发起的 ClientHello 被本项目监听接受。
 4. 主机 TUN 形态下，浏览器流量经客户端出站可用；不可用协议显式报错。
 5. 管理面导入一条 URI 后，配置原子落盘，刷新页面后选择保持不变。
-6. 订阅拉取失败时保留上一份集合并展示原因。
+6. 订阅按 `subscription.interval_secs` 自动刷新；拉取失败时保留上一份集合、`selected` 与
+   `updated_at`，并在页面与 `/api/status` 展示最近一次失败原因。
 7. OpenWrt 上安装后服务随开机启动，网页可访问，卸载可回滚到无残留。
 8. 管理面默认只监听回环；页面每 2 秒轮询状态，并明示 v1 只代理 TCP。
 

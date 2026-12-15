@@ -1,5 +1,20 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：订阅自动刷新
+
+- daemon 按 `subscription.interval_secs`（60..2_592_000，缺省 86_400）自动刷新订阅；
+  `updated_at` 过期、不可解析或晚于本机时钟时立即尝试，避免读不出的时间戳把刷新冻结一个周期。
+- 失败只更新 `last_attempt_at` / `last_error`：端点集合、`selected` 与 `updated_at` 都不动，
+  因为写盘仍只发生在 core 接受新池之后。失败后按 `min(interval, 300)` 秒重试。
+- 在途拉取不会复活操作方已清空或改指的订阅：文档中的 `url` 与请求不一致时放弃该次结果。
+- `/api/status` 增加 `interval_secs`、`last_attempt_at` 与 `last_error`；管理页展示刷新周期与
+  最近一次失败原因，并说明仍在使用上一次成功的端点。
+- 手动拉取把 HTTP 请求移出配置锁：原先持锁跨越最长 20 秒的拉取，期间所有管理写请求排队。
+- 修复管理页两个失效按钮：`$("#subBtn")` / `$("#upBtn")` 用 `getElementById` 查 `#id` 必为
+  null，脚本在该行抛错，拉取订阅与升级的处理器都没有绑定。
+- 刷新逻辑落在 `crates/xp-client/src/refresh.rs`，daemon 只保留状态接线；新增
+  `scripts/xp-client-refresh-e2e.sh` 门禁。
+
 ## 2026-12-15：第三轮评审整改
 
 - DNS 应答必须与所问问题一致（name、qtype、qclass），16 位 ID 单独不再足以写入缓存；命中时只公布

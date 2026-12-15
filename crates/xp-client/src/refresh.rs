@@ -1,0 +1,348 @@
+//! Automatic subscription refresh (REQ-SUBSCRIPTION).
+//!
+//! This module owns the timer, the attempt bookkeeping and the install path. Installing a
+//! fetched feed persists nothing unless the core accepted the new pool, so a failed attempt
+//! leaves the previous endpoint set exactly as it was and only the reported error moves.
+
+use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, SubscriptionConfig};
+use crate::daemon::{DaemonState, apply_endpoints, ensure_client_key};
+use crate::subscription;
+use anyhow::Result;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+/// How often the schedule is recomputed while nothing is due, so an operator's edit is
+/// noticed within a minute instead of a whole interval.
+const IDLE_POLL: Duration = Duration::from_secs(60);
+/// A failed attempt retries on this delay instead of the full interval: a router behind a
+/// flaky link recovers without an operator.
+const RETRY: Duration = Duration::from_secs(300);
+
+/// What `/api/status` reports about the timer.
+#[derive(Debug, Default, Clone)]
+pub struct RefreshSnapshot {
+    pub last_attempt_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// One applied feed, in the shape the API reports.
+pub(crate) struct Installed {
+    pub(crate) imported: usize,
+    pub(crate) skipped: Vec<String>,
+    pub(crate) selected: String,
+    pub(crate) updated_at: String,
+}
+
+/// Refreshes the configured feed on its own schedule.
+///
+/// A failed attempt keeps the installed endpoint set: `install` writes only after the core
+/// accepted the new pool, and that error is what the timer reports.
+pub(crate) fn spawn(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        loop {
+            let wait = state.refresher.next(&state.config_path).await;
+            tokio::time::sleep(wait).await;
+            let Some(url) = state.refresher.claim(&state.config_path).await else {
+                continue;
+            };
+            state.attempt_refresh(&url).await;
+        }
+    });
+}
+
+impl DaemonState {
+    /// One automatic attempt: fetch outside the config lock, install under it.
+    async fn attempt_refresh(&self, url: &str) {
+        let result = match crate::fetch::fetch_text(url).await {
+            Ok(body) => install(self, url, &body, true).await,
+            Err(error) => Err(error),
+        };
+        let result = result.map(|_| ());
+        if let Err(error) = &result {
+            eprintln!("xp-client subscription refresh failed: {error:#}");
+        }
+        let interval = ClientConfig::load(&self.config_path)
+            .ok()
+            .and_then(|config| config.subscription)
+            .and_then(|feed| feed.interval_secs);
+        self.refresher.finish(&result, interval).await;
+    }
+}
+
+/// Parses and installs a fetched body: hot-swap through the core, then persist.
+///
+/// Nothing reaches disk unless the core accepted the new pool, so a failed pull leaves the
+/// previous endpoint set in place. `expect_unchanged` is set by the timer: it must never
+/// resurrect a feed the operator cleared or repointed while the body was in flight.
+pub(crate) async fn install(
+    state: &DaemonState,
+    url: &str,
+    body: &str,
+    expect_unchanged: bool,
+) -> Result<Installed> {
+    let _write = state.config.lock().await;
+    let mut config = ClientConfig::load(&state.config_path)?;
+    let interval_secs = config
+        .subscription
+        .as_ref()
+        .and_then(|feed| feed.interval_secs);
+    if expect_unchanged
+        && let Some(feed) = &config.subscription
+        && feed.url != url
+    {
+        anyhow::bail!("subscription url changed while the feed was fetching");
+    }
+    let client_key = ensure_client_key(&mut config)?;
+    let report = subscription::import_text(body, &client_key)?;
+    let updated_at = now_stamp();
+    config.subscription = Some(SubscriptionConfig {
+        url: url.to_owned(),
+        updated_at: updated_at.clone(),
+        interval_secs,
+    });
+    let dropped = apply_endpoints(state, &mut config, report.endpoints).await?;
+    // `updated_at` just moved: the timer recomputes instead of sleeping out the old deadline.
+    state.refresher.replan().await;
+    Ok(Installed {
+        imported: config.endpoints.len(),
+        skipped: [report.skipped, dropped].concat(),
+        selected: config.selected.clone(),
+        updated_at,
+    })
+}
+
+#[derive(Default)]
+struct Schedule {
+    /// Unix second the next attempt is due; `None` recomputes it from the document.
+    due: Option<u64>,
+    last_attempt_at: Option<String>,
+    last_error: Option<String>,
+}
+
+/// Timer state for the configured feed.
+#[derive(Default)]
+pub struct Refresher {
+    schedule: Mutex<Schedule>,
+}
+
+impl Refresher {
+    /// How long to sleep before the next attempt. A document without a subscription only
+    /// costs an idle poll.
+    pub async fn next(&self, config_path: &Path) -> Duration {
+        let Some(feed) = configured(config_path) else {
+            return IDLE_POLL;
+        };
+        let interval = feed
+            .interval_secs
+            .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
+        let now = unix_now();
+        let mut schedule = self.schedule.lock().await;
+        let due = match schedule.due {
+            Some(due) => due,
+            None => {
+                let due = next_due(&feed.updated_at, interval, now);
+                schedule.due = Some(due);
+                due
+            }
+        };
+        Duration::from_secs(due.saturating_sub(now).max(1))
+    }
+
+    /// Takes the attempt when it is due and names the url the document holds right now.
+    /// `None` means another wake consumed it, or the operator just replanned the schedule.
+    pub async fn claim(&self, config_path: &Path) -> Option<String> {
+        let now = unix_now();
+        let mut schedule = self.schedule.lock().await;
+        if schedule.due.is_some_and(|due| due > now) {
+            return None;
+        }
+        schedule.due = None;
+        configured(config_path).map(|feed| feed.url)
+    }
+
+    /// Records the outcome and schedules the next attempt.
+    pub async fn finish(&self, result: &anyhow::Result<()>, interval: Option<u64>) {
+        let now = unix_now();
+        let interval = interval.unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
+        let mut schedule = self.schedule.lock().await;
+        schedule.last_attempt_at = Some(rfc3339(now));
+        let delay = match result {
+            Ok(()) => {
+                schedule.last_error = None;
+                interval
+            }
+            Err(error) => {
+                schedule.last_error = Some(format!("{error:#}"));
+                // Retrying at the full interval would leave a repaired feed undetected for a
+                // day; retrying sooner than the operator asked would ignore their intent.
+                interval.min(RETRY.as_secs())
+            }
+        };
+        schedule.due = Some(now.saturating_add(delay));
+    }
+
+    /// Drops the computed deadline after an install moved `updated_at`.
+    pub async fn replan(&self) {
+        self.schedule.lock().await.due = None;
+    }
+
+    pub async fn snapshot(&self) -> RefreshSnapshot {
+        let schedule = self.schedule.lock().await;
+        RefreshSnapshot {
+            last_attempt_at: schedule.last_attempt_at.clone(),
+            last_error: schedule.last_error.clone(),
+        }
+    }
+}
+
+/// The feed the document names, if any. An unreadable document is the same as none: the
+/// idle poll retries once the operator fixes it.
+fn configured(config_path: &Path) -> Option<SubscriptionConfig> {
+    ClientConfig::load(config_path)
+        .ok()
+        .and_then(|config| config.subscription)
+}
+
+/// When a feed last updated at `updated_at` becomes due.
+///
+/// A stamp that cannot be read or lies ahead of the clock is due immediately: the daemon
+/// cannot verify the clock, and waiting an interval on a misread stamp silently freezes the
+/// feed.
+fn next_due(updated_at: &str, interval: u64, now: u64) -> u64 {
+    match parse_rfc3339(updated_at) {
+        Some(last) if last <= now => last.saturating_add(interval),
+        _ => now,
+    }
+}
+
+/// Current UTC time as RFC 3339 with second precision.
+pub fn now_stamp() -> String {
+    rfc3339(unix_now())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn rfc3339(seconds: u64) -> String {
+    let (year, month, day) = civil_from_days(i64::try_from(seconds / 86_400).unwrap_or(0));
+    let rest = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        (rest % 3600) / 60,
+        rest % 60
+    )
+}
+
+/// Parses the second-precision UTC form this crate writes; anything else is `None`.
+fn parse_rfc3339(stamp: &str) -> Option<u64> {
+    let bytes = stamp.as_bytes();
+    let shaped = bytes.len() == 20
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b'T'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b'Z';
+    if !shaped {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<u64>().ok();
+    let (year, month, day) = (field(0..4)?, field(5..7)?, field(8..10)?);
+    let (hour, minute, second) = (field(11..13)?, field(14..16)?, field(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let days = days_from_civil(
+        i64::try_from(year).ok()?,
+        u32::try_from(month).ok()?,
+        u32::try_from(day).ok()?,
+    );
+    let days = u64::try_from(days).ok()?;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Howard Hinnant's days-from-civil.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month = i64::from(month);
+    let shifted = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * shifted + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Howard Hinnant's days-from-civil inverse.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stamp_round_trips_through_the_parser() {
+        for seconds in [0, 1_767_225_600, 951_782_400, 4_102_444_800] {
+            let stamp = rfc3339(seconds);
+            assert_eq!(parse_rfc3339(&stamp), Some(seconds), "{stamp}");
+        }
+    }
+
+    #[test]
+    fn rejects_stamps_it_did_not_write() {
+        for stamp in [
+            "",
+            "2026-12-15",
+            "2026-12-15T03:04:05",
+            "2026-12-15T03:04:05+00:00",
+            "2026-12-15T03:04:05Z ",
+            "2026-13-15T03:04:05Z",
+            "2026-12-15T24:04:05Z",
+            "x026-12-15T03:04:05Z",
+            "1969-12-31T23:59:59Z",
+        ] {
+            assert_eq!(parse_rfc3339(stamp), None, "{stamp}");
+        }
+    }
+
+    #[test]
+    fn a_stale_feed_is_due_at_once_and_a_fresh_one_waits() {
+        let now = 1_767_225_600;
+        let day = 86_400;
+        // Last success one interval old, and well past it.
+        assert_eq!(next_due(&rfc3339(now - 2 * day), day, now), now - day);
+        // Last success a minute ago.
+        assert_eq!(next_due(&rfc3339(now - 60), day, now), now - 60 + day);
+        // A stamp ahead of the clock cannot be trusted to hold the schedule back.
+        assert_eq!(next_due(&rfc3339(now + 3 * day), day, now), now);
+        // An unreadable document is due at once for the same reason.
+        assert_eq!(next_due("", day, now), now);
+    }
+}

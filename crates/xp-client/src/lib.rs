@@ -15,6 +15,7 @@ pub mod fetch;
 pub mod metrics;
 pub mod netstack;
 pub mod packet_io;
+pub mod refresh;
 pub mod store;
 pub mod subscription;
 pub mod upgrade;
