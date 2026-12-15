@@ -1,5 +1,15 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-15：新构建真机复验
+
+- 覆盖安装包树并保留 `config.json`：`cmp` 逐字节相同，`xp0` 重新拉起，转发复验通过
+  （LAN 主机 1 MB 下载，`xp0` rx 0→906 包）。
+- 计数起算：只替换 core（同构建 `POST /api/upgrade`）时 `reset_at` 与 `since` 同值、pid 变化、
+  daemon 存活；`kill -9` core 让 procd 重建整对进程时 `reset_at` 为 null，只是 `since` 前移。
+  没有观察到 pid 变化就不声称清零。
+- EDNS0 在真机成立：纯查询 `arcount=0`，带 `OPT` 的查询 `arcount=1`，空应答也回带 `OPT`。
+- 订阅周期下限在真机上拒绝（`outside 60..2592000`）且不动端点集合；整轮自动拉取仍由 VM 门禁覆盖。
+
 ## 2026-12-15：真机 LAN 二层端到端
 
 - `kmod-veth`/`kmod-macvlan` 在这台 25.12.6 x86/64 上不存在：`apk add --simulate` 报

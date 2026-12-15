@@ -377,6 +377,26 @@ S0 的 5.29 MiB 基线内。
 两跳用同一个地址（`curl -4 --resolve` 钉死），所以计数差异只能来自是否经过 `xp0`；`br-lan` 只有
 `eth0` 一个成员，`192.168.31.15` 与路由器同网段，包确实以 `iif br-lan` 进入。临时路由已删除。
 
+### 新构建真机复验（同一台真机，2026-12-15）
+
+用 `scripts/build-openwrt-package.sh` 组装的包树覆盖安装（`tar -X` 排除包内 `config.json`），
+旧二进制留在 `/tmp/xp-client.prev`。实测：
+
+- 覆盖后 `config.json` 与安装前逐字节相同（`cmp` 通过），`xp0` 由 procd 重新拉起。
+- `/api/status` 出现 `counters`：首次看到 core 时 `since=2026-12-15T10:02:53Z`、
+  `reset_at=null`，管理页同时显示「用量计数自…起累计」。
+- 只替换 core（对同一构建执行 `POST /api/upgrade`）：pid 25374→25491、`upgraded=true`、
+  `reset_at=since=2026-12-15T10:03:50Z`，daemon 存活。
+- 杀 core（`kill -9`）：daemon 随之退出，procd 重建整对进程，新 daemon 报
+  `since=10:03:29Z`、`reset_at=null` —— 没观察到 pid 变化就不声称清零。
+- EDNS0：同一台 LAN 主机查 `example.com`，纯 DNS 应答 `arcount=0`（61 B），带 `OPT`
+  的查询应答 `arcount=1`（+11 B）；空应答（`microsoftonline.com`）同样回带 `OPT`。
+- 订阅周期边界：`PUT /api/subscription {"interval_secs":30}` 返回
+  `subscription.interval_secs 30 is outside 60..2592000`，端点集合不变。真机上没有跑整轮
+  自动拉取，该路径由 VM 门禁 `scripts/xp-client-refresh-e2e.sh` 覆盖。
+- 转发复验：同一台 LAN 主机经路由器下载 1 MB，`xp0` rx 0→906 包 / 1,044,202 B、HTTP 200。
+- 包树首次携带 `usr/libexec/xp-client-uninstall`（上一版真机安装缺这个文件）。
+
 ## S2–S5 进度
 
 ### 代码落点
