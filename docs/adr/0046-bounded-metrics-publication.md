@@ -42,7 +42,7 @@ collector.
   starts a new series identity instead of merging with its predecessor's history.
 - An unreadable measurement is omitted and described by a capability series; the exporter never
   reports zero for missing data.
-- The structural bound is a fixed family set; labels are limited to `cluster`, `node`,
-  `version`, `role`, `mount`, `state` and `metric`, so a response stays within 128 series and
-  12 KiB.
+- The structural bound is a fixed family set. Series labels are limited to `version`, `role`,
+  `mount`, `state` and `metric`; `cluster` and `node` are attached only as scrape target
+  labels, so one response stays within 128 series and 12 KiB.
 - The specs that prohibited Prometheus now prohibit only an unrestricted metrics platform.

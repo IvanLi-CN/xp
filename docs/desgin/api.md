@@ -127,8 +127,8 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
   不可读的 measurement 整条省略，由对应 `xp_metrics_capability`/`xp_runtime_capability`
   记为 0，不发布零值。
 - `GET /api/metrics/targets`：HTTP SD 目录，节点需同时具备 DesiredState 记录、已注册
-  `api_base_url` 与 `admin.metrics-scrape-v1`；地址为 `host:443`，以
-  `__scheme__`/`__metrics_path__` 标签表达抓取参数。
+  `api_base_url` 与 `admin.metrics-scrape-v1`；地址取 `api_base_url` 的 host 与 port
+  （origin 省略端口时用 443），以 `__scheme__`/`__metrics_path__` 标签表达抓取参数。
 
 本出口只提供瞬时值：Rollup、历史区间与留存都不经过它。完整指标族与错误码见
 `docs/specs/metrics-publication/contracts/api.md`。

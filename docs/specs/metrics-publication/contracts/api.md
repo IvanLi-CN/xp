@@ -6,6 +6,7 @@
 ## 凭据
 
 - 环境变量：`XP_METRICS_SCRAPE_TOKEN_HASH`，argon2id PHC 字符串，明文至少 32 字节。
+- 认证头：`Authorization: Bearer <明文 token>`。客户端只发送明文，绝不发送哈希。
 - 集群内所有节点配置相同明文；该值不进入 Raft、日志、管理 API 响应或 Web 前端。
 - 校验：首次成功后以 `SHA-256(token)` 缓存 60 秒，容量固定 4 条。缓存在进程内；哈希在启动时
   读取，轮换后需重启节点，重启即清空缓存。
@@ -114,13 +115,15 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 ## 有界标签取值
 
 - `role`：`xp`、`xray`、`xp_proxy`、`cloudflared`、`canary`；`xray` 与 `xp_proxy` 互斥。
-  官方单镜像容器节点只出现 `xray`。
+  官方单镜像容器节点的 ingress 角色只会是 `xray`（绝不 `xp_proxy`）；`xp`、`canary` 与可选的
+  `cloudflared` 仍然出现。
 - `mount`：root 与 `XP_DATA_DIR` 两个 filesystem，按文件系统 identity 去重。filesystem 的
   可读性也走 `xp_metrics_capability`：`metric` 取 `filesystem_bytes`、
   `filesystem_available_bytes`、`filesystem_inodes`、`filesystem_available_inodes` 之一，
   并附 `mount`。
-- `metric`：上表族名去掉 `xp_resource_` / `xp_runtime_` 前缀后的固定名称（如
-  `memory_bytes`、`filesystem_available_inodes`），不随节点变化。
+- `metric`：固定可枚举的 measurement 名称，等于对应族名去掉 `xp_resource_` / `xp_runtime_`
+  前缀（如 `memory_bytes`、`swap_free_bytes`、`pss_bytes`）；filesystem 的四个取值另带
+  `mount`。同一个 measurement 只对应一个 `metric` 取值。
 - `state`：`managed`、`not_managed`。
 
 ## 渲染规则

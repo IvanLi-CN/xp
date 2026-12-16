@@ -190,10 +190,6 @@ fn render_capabilities(out: &mut String, snapshot: &ResourceSnapshot) {
             "memory_available_bytes",
             domain.memory_available_bytes.value.is_some(),
         ),
-        (
-            "memory_total_bytes",
-            domain.memory_total_bytes.value.is_some(),
-        ),
         ("memory_bytes", domain.memory_total_bytes.value.is_some()),
         ("swap_free_bytes", domain.swap_free_bytes.value.is_some()),
         ("swap_bytes", domain.swap_total_bytes.value.is_some()),
@@ -777,6 +773,34 @@ mod tests {
             .unwrap()
             .timestamp();
         assert!(body.contains(&format!("xp_metrics_sample_timestamp_seconds {expected}\n")));
+    }
+
+    #[test]
+    fn capability_names_are_family_suffixes() {
+        let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
+        let families: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .filter_map(|line| line.split(' ').next())
+            .filter(|name| !name.starts_with("xp_metrics_"))
+            .collect();
+        for line in body.lines().filter(|line| !line.starts_with('#')) {
+            let Some((name, rest)) = line.split_once('{') else {
+                continue;
+            };
+            if !name.ends_with("_capability") {
+                continue;
+            }
+            let metric = rest
+                .split("metric=\"")
+                .nth(1)
+                .and_then(|tail| tail.split('"').next())
+                .expect("capability series carries a metric label");
+            assert!(
+                families.iter().any(|family| family.ends_with(metric)),
+                "{metric} has no metric family"
+            );
+        }
     }
 
     #[test]

@@ -73,8 +73,9 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - REQ-MET-ADDRESS: 目标地址由 `api_base_url` 的 origin 推导：host 与 port 原样保留，origin 省略
   端口时使用 443。协议与路径以
   `__scheme__`、`__metrics_path__` 标签表达。同一地址出现多次时整批丢弃，不做静默合并。
-- REQ-MET-LABELS: 序列只携带 `cluster`、`node`、`version`、`role`、`mount`、`state`、
-  `metric` 这些有界标签。用户、membership、IP、Endpoint 标识不得成为标签。
+- REQ-MET-LABELS: 序列只携带 `version`、`role`、`mount`、`state`、`metric` 这些有界标签；
+  `cluster` 与 `node` 只作为 scrape target 标签附加，不进入序列。用户、membership、IP、
+  Endpoint 标识既不得成为序列标签，也不得成为 target 标签。
 - REQ-MET-ABSENCE: 不可读的 measurement 不得发布为 0；必须省略该序列，并由对应 capability
   序列表达其可读性。
 - REQ-MET-QUALITY: 必须发布采样时间戳与 capture suspension 状态，使采集器能区分“值为 0”与
@@ -159,7 +160,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 ## Verification
 
 covers: REQ-MET-RENDER, REQ-MET-TARGETS, REQ-MET-AUTH, REQ-MET-AUTH-COST, REQ-MET-ADVERTISE,
-REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLOY
+REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLOY,
+REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE
 
 - VER-MET-RENDER (REQ-MET-RENDER): 单元测试以固定快照渲染，断言族顺序、`# TYPE` 唯一与
   body 规模上限。
@@ -171,6 +173,10 @@ REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLO
   能力过滤、无 `api_base_url` 过滤、地址推导与重复地址整批丢弃。
 - VER-MET-DEPLOY (REQ-MET-DEPLOY): 三种部署形态各自验证端点可达；该端点纳入现有
   128 MiB/no-swap `resource-evidence` 门禁。
+- VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS): 单元测试断言
+  固定族顺序与 `# TYPE` 唯一；路由测试断言两端点无 CORS 头，并断言 `Cache-Control: no-store`。
+- VER-MET-BOUNDARY (REQ-MET-NO-HISTORY, REQ-MET-STATE): 契约只冻结即时 gauge 族，没有历史族名；
+  scrape 凭据、摘要缓存与目标目录都是节点本地运行态，不写入 Raft。
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 
