@@ -120,7 +120,16 @@ pub(crate) fn persist_hash(
     keep_plaintext: bool,
 ) -> Result<(), ExitError> {
     let env_path = paths.etc_xp_env();
-    let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
+    let raw = match std::fs::read_to_string(&env_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(ExitError::new(
+                4,
+                format!("filesystem_error: read {}: {error}", env_path.display()),
+            ));
+        }
+    };
 
     let hash_prefix = format!("{}=", spec.hash_key);
     let obsolete_prefix = spec.obsolete_plaintext_key.map(|key| format!("{key}="));

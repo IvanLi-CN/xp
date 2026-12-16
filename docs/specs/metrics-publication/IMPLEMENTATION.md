@@ -7,7 +7,8 @@
 - `GET /api/metrics/targets` 由 DesiredState Node、已注册 `api_base_url` 与
   `admin.metrics-scrape-v1` 能力上报推导 HTTP SD 目录，不做活体探测；同一地址多节点整批丢弃。
 - scrape 凭据存放在 `XP_METRICS_SCRAPE_TOKEN_HASH`，由 `xp-ops metrics-token show|set`
-  维护；未配置时两个端点返回 404，且该节点不上报该能力，因此也不会出现在目标目录里。
+  维护。未配置时两个端点返回 404，`/api/capabilities` 与内部能力文档都不列出
+  `admin.metrics-scrape-v1`，该节点也不会出现在任何目标目录里。
 - `/api/metrics*` 跳过浏览器 CORS 中间件，凭据校验以 `SHA-256(token)` 摘要缓存 60 秒、
   容量 4 条；繁忙时 503 `metrics_auth_busy`，从不降级放行。
 - 现有 Resource Monitoring 的采样、Rollup、`/api/admin` 快照与 History 投递不受影响。

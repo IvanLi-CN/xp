@@ -7,7 +7,8 @@
 
 - 环境变量：`XP_METRICS_SCRAPE_TOKEN_HASH`，argon2id PHC 字符串，明文至少 32 字节。
 - 集群内所有节点配置相同明文；该值不进入 Raft、日志、管理 API 响应或 Web 前端。
-- 校验：首次成功后以 `SHA-256(token)` 缓存 60 秒，容量固定 4 条。
+- 校验：首次成功后以 `SHA-256(token)` 缓存 60 秒，容量固定 4 条。缓存在进程内；哈希在启动时
+  读取，轮换后需重启节点，重启即清空缓存。
 
 ## 错误码
 
@@ -26,9 +27,9 @@
 `200 text/plain; version=0.0.4; charset=utf-8`，带 `Cache-Control: no-store`。
 
 ```text
-# HELP xp_metrics_info Build and cluster identity of the exporting node.
+# HELP xp_metrics_info Build version of the exporting node.
 # TYPE xp_metrics_info gauge
-xp_metrics_info{cluster="xp-ivanli",node="node-a",version="3.48.0"} 1
+xp_metrics_info{version="3.48.0"} 1
 # HELP xp_metrics_sample_timestamp_seconds Unix time of the published Resource Sample.
 # TYPE xp_metrics_sample_timestamp_seconds gauge
 xp_metrics_sample_timestamp_seconds 1.765000000e+09
@@ -67,7 +68,8 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 ]
 ```
 
-- 地址由该节点注册的 `api_base_url` 推导：沿用其 host，端口固定 `443`。
+- 地址由该节点注册的 `api_base_url` 的 origin 推导：沿用其 host 与 port，origin 省略端口时
+  用 `443`。
 - 目标只包含同时满足三条的节点：DesiredState Node 记录、合法注册 `api_base_url`、
   `admin.metrics-scrape-v1` 能力。目录不做活体探测。
 - 同一地址出现多次时，该地址的全部目标被丢弃，原因写节点日志。
@@ -78,7 +80,7 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 
 ### 身份与质量
 
-- `xp_metrics_info{cluster,node,version}` — 恒为 1
+- `xp_metrics_info{version}` — 恒为 1；节点身份只来自 target 标签，不进入序列
 - `xp_metrics_sample_timestamp_seconds` — 快照 `observed_at` 的 Unix 秒；无快照不发布
 - `xp_metrics_capture_suspended` — Resource Capture Suspension，0 或 1
 - `xp_metrics_capability{metric}` — domain 与全局 measurement 的可读性，0 或 1
@@ -117,7 +119,8 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
   可读性也走 `xp_metrics_capability`：`metric` 取 `filesystem_bytes`、
   `filesystem_available_bytes`、`filesystem_inodes`、`filesystem_available_inodes` 之一，
   并附 `mount`。
-- `metric`：上表中固定的 measurement 名称，不随节点变化。
+- `metric`：上表族名去掉 `xp_resource_` / `xp_runtime_` 前缀后的固定名称（如
+  `memory_bytes`、`filesystem_available_inodes`），不随节点变化。
 - `state`：`managed`、`not_managed`。
 
 ## 渲染规则

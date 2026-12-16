@@ -2007,7 +2007,7 @@ async fn admin_internal_capabilities(
     if internal.is_none() {
         return Err(ApiError::unauthorized("internal auth required"));
     }
-    let mut response = api_capabilities().await.0;
+    let mut response = capabilities::capabilities_response(&state);
     let summary_v2_ready = capabilities::repository_summary_ready(&state.repository_replica);
     if summary_v2_ready {
         response

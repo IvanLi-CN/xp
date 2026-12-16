@@ -18,12 +18,7 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
         return response;
     }
     let snapshot = state.resource_monitoring.latest().await;
-    let identity = crate::metrics_publication::RenderIdentity {
-        cluster_id: &state.cluster.cluster_id,
-        node_id: &state.cluster.node_id,
-        version: crate::version::VERSION,
-    };
-    let body = crate::metrics_publication::render(snapshot.as_ref(), &identity);
+    let body = crate::metrics_publication::render(snapshot.as_ref(), crate::version::VERSION);
     (
         StatusCode::OK,
         [

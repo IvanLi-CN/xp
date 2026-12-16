@@ -1,7 +1,7 @@
 # Publish bounded metrics by pull, driven by cluster membership
 
 XP exposes a fixed, bounded metric family from each node's existing in-memory Resource
-Snapshot over a read-only scrape credential, and advertises scrape targets from cluster
+Sample over a read-only scrape credential, and advertises scrape targets from cluster
 membership, so Prometheus can collect without XP becoming a time-series database. Resource
 Monitoring keeps its own Rollups and History Repository; XP never serves trend history to a
 collector.
@@ -16,16 +16,33 @@ collector.
   a 128 MiB no-swap budget, and it hides the target liveness a scrape makes explicit.
 - A generic exporter with arbitrary label or query selection: unbounded cardinality, which is
   what the original prohibition actually protected.
+- Reusing the cluster admin token as the scrape credential: the collector would hold the
+  cluster root credential, so a leaked collector configuration could read and mutate every API
+  surface, and rotating the admin token would break console and collection together.
+- A per-node scrape credential: one collector configuration would need one secret per target,
+  and a node rebuild would rotate it, so `http_sd_configs` could no longer authenticate every
+  dynamic target with one `credentials_file`.
 
 ## Consequences
 
 - One read-only cluster-wide secret is distributed to every node as a node-local hash and is
-  never stored in Raft. A leaked node environment therefore exposes cluster-wide read-only
-  metrics: bounded, and containing no user, membership or IP data.
-- Verification is cached for 60 seconds, so revocation can lag up to 60 seconds and rotation
-  must refresh the local cache.
+  never stored in Raft. A leaked node environment therefore reveals the bounded Resource Sample
+  gauges plus the node identities and registered admin addresses listed in the target directory,
+  which target discovery cannot avoid; it reveals no user, endpoint, IP or traffic series and
+  grants no write path.
+- Verification is cached per process as `SHA-256(token)`, four entries for 60 seconds, so
+  repeated scrapes do not pay Argon2 each time. The hash is read at process start, so changing
+  the credential takes the restart the CLI already asks for: a restarted process starts with an
+  empty cache and rejects the old credential immediately. There is no no-restart revocation
+  window.
+- A target address is the registered `api_base_url` origin: its host and its port, 443 when the
+  origin omits one. Rewriting every target to 443 would point a node registered on another port
+  at a closed listener and would collapse two nodes behind one host into a duplicate address.
 - Node identity lives in scrape target labels, not in series. A node rebuilt under a new id
   starts a new series identity instead of merging with its predecessor's history.
 - An unreadable measurement is omitted and described by a capability series; the exporter never
   reports zero for missing data.
+- The structural bound is a fixed family set; labels are limited to `cluster`, `node`,
+  `version`, `role`, `mount`, `state` and `metric`, so a response stays within 128 series and
+  12 KiB.
 - The specs that prohibited Prometheus now prohibit only an unrestricted metrics platform.

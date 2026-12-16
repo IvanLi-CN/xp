@@ -44,8 +44,8 @@ struct CachedDigest {
 /// Node-local digest cache for verified scrape credentials.
 ///
 /// A verification result is remembered as `SHA-256(token)` for a fixed 60 seconds and at most four
-/// entries, so repeated scrapes never pay Argon2 twice and rotation still takes effect within the
-/// documented window.
+/// entries, so repeated scrapes never pay Argon2 twice. The cache lives in the process, so a
+/// restarted process starts empty: rotation needs the restart the CLI guidance already asks for.
 #[derive(Debug, Default)]
 pub struct MetricsScrapeCache {
     entries: StdMutex<Vec<CachedDigest>>,
@@ -118,21 +118,14 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     digest
 }
 
-/// Identity labels carried by every published measurement family.
-pub struct RenderIdentity<'a> {
-    pub cluster_id: &'a str,
-    pub node_id: &'a str,
-    pub version: &'a str,
-}
-
 /// Render one node's current Resource Sample as Prometheus text exposition 0.0.4.
 ///
 /// Families appear in a fixed order, each `# TYPE` exactly once, and each family keeps its samples
 /// in label order. An unreadable measurement contributes no sample at all; its capability series
 /// reports `0` instead, so absence never reads as a zero utilization.
-pub fn render(snapshot: Option<&ResourceSnapshot>, identity: &RenderIdentity<'_>) -> String {
+pub fn render(snapshot: Option<&ResourceSnapshot>, version: &str) -> String {
     let mut out = String::with_capacity(RENDER_CAPACITY);
-    render_identity(&mut out, snapshot, identity);
+    render_identity(&mut out, snapshot, version);
     if let Some(snapshot) = snapshot {
         render_capabilities(&mut out, snapshot);
         render_domain(&mut out, &snapshot.domain);
@@ -141,26 +134,13 @@ pub fn render(snapshot: Option<&ResourceSnapshot>, identity: &RenderIdentity<'_>
     out
 }
 
-fn render_identity(
-    out: &mut String,
-    snapshot: Option<&ResourceSnapshot>,
-    identity: &RenderIdentity<'_>,
-) {
+fn render_identity(out: &mut String, snapshot: Option<&ResourceSnapshot>, version: &str) {
     family(
         out,
         "xp_metrics_info",
-        "Build and cluster identity of the exporting node.",
+        "Build version of the exporting node.",
     );
-    sample(
-        out,
-        "xp_metrics_info",
-        &[
-            ("cluster", identity.cluster_id),
-            ("node", identity.node_id),
-            ("version", identity.version),
-        ],
-        1,
-    );
+    sample(out, "xp_metrics_info", &[("version", version)], 1);
 
     if let Some(observed_at) =
         snapshot.and_then(|snapshot| DateTime::parse_from_rfc3339(&snapshot.observed_at).ok())
@@ -214,8 +194,9 @@ fn render_capabilities(out: &mut String, snapshot: &ResourceSnapshot) {
             "memory_total_bytes",
             domain.memory_total_bytes.value.is_some(),
         ),
+        ("memory_bytes", domain.memory_total_bytes.value.is_some()),
         ("swap_free_bytes", domain.swap_free_bytes.value.is_some()),
-        ("swap_total_bytes", domain.swap_total_bytes.value.is_some()),
+        ("swap_bytes", domain.swap_total_bytes.value.is_some()),
     ];
     for (metric, present) in readability {
         sample(
@@ -626,21 +607,14 @@ fn target_address(api_base_url: &str) -> Option<String> {
     } else {
         host.to_string()
     };
-    Some(format!("{rendered}:{TARGET_PORT}"))
+    let port = url.port().unwrap_or(TARGET_PORT);
+    Some(format!("{rendered}:{port}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::resource_monitoring::{Capability, DomainMetrics, ResourceDomain};
-
-    fn identity() -> RenderIdentity<'static> {
-        RenderIdentity {
-            cluster_id: xp_test_fixtures::primary_cluster_id(),
-            node_id: xp_test_fixtures::primary_node_id(),
-            version: xp_test_fixtures::release_tag(),
-        }
-    }
 
     fn measurement<T>(value: Option<T>) -> Measurement<T> {
         match value {
@@ -735,7 +709,7 @@ mod tests {
 
     #[test]
     fn missing_measurement_is_omitted_and_reported_by_capability() {
-        let body = render(Some(&snapshot()), &identity());
+        let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
         assert!(!body.contains("xp_runtime_pss_bytes{role=\"xray\"}"));
         assert!(body.contains("xp_runtime_capability{role=\"xray\",metric=\"pss_bytes\"} 0"));
         assert!(body.contains("xp_runtime_capability{role=\"xp\",metric=\"pss_bytes\"} 1"));
@@ -743,7 +717,7 @@ mod tests {
 
     #[test]
     fn readable_zero_is_published_distinct_from_absence() {
-        let body = render(Some(&snapshot()), &identity());
+        let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
         assert!(body.contains("xp_resource_swap_bytes 0\n"));
         assert!(body.contains("xp_resource_cpu_iowait_percent 0\n"));
         // An unreadable filesystem keeps its capability series at zero and publishes no value.
@@ -759,11 +733,9 @@ mod tests {
 
     #[test]
     fn submission_without_snapshot_publishes_identity_only() {
-        let body = render(None, &identity());
+        let body = render(None, xp_test_fixtures::release_tag());
         assert!(body.contains(&format!(
-            "xp_metrics_info{{cluster=\"{}\",node=\"{}\",version=\"{}\"}} 1",
-            xp_test_fixtures::primary_cluster_id(),
-            xp_test_fixtures::primary_node_id(),
+            "xp_metrics_info{{version=\"{}\"}} 1",
             xp_test_fixtures::release_tag()
         )));
         assert!(body.contains("xp_metrics_capture_suspended 0\n"));
@@ -775,7 +747,7 @@ mod tests {
 
     #[test]
     fn families_are_ordered_and_declared_once() {
-        let body = render(Some(&snapshot()), &identity());
+        let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
         for name in [
             "xp_metrics_info",
             "xp_metrics_sample_timestamp_seconds",
@@ -812,13 +784,8 @@ mod tests {
         let mut body = snapshot();
         let mount = "/mnt/q\"uote\\path";
         body.domain.filesystems = vec![readable_filesystem(mount)];
-        let rendered = render(Some(&body), &identity());
-        let escaped = {
-            let mut out = String::new();
-            push_escaped(&mut out, mount);
-            out
-        };
-        assert!(rendered.contains(&format!("mount=\"{escaped}\"")));
+        let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+        assert!(rendered.contains("mount=\"/mnt/q\\\"uote\\\\path\""));
         let mut direct = String::new();
         push_escaped(&mut direct, "a\nb");
         assert_eq!(direct, "a\\nb");
@@ -834,7 +801,7 @@ mod tests {
             .collect();
         body.domain.filesystems =
             vec![readable_filesystem("/"), readable_filesystem("/var/lib/xp")];
-        let rendered = render(Some(&body), &identity());
+        let rendered = render(Some(&body), xp_test_fixtures::release_tag());
         let samples = rendered
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
@@ -949,10 +916,14 @@ mod tests {
     fn ipv6_targets_are_bracketed() {
         assert_eq!(
             target_address("https://[2001:db8::1]:8443").as_deref(),
-            Some("[2001:db8::1]:443")
+            Some("[2001:db8::1]:8443")
         );
         assert_eq!(
             target_address("https://example.com:8443").as_deref(),
+            Some("example.com:8443")
+        );
+        assert_eq!(
+            target_address("https://example.com").as_deref(),
             Some("example.com:443")
         );
         assert_eq!(target_address("not a url"), None);

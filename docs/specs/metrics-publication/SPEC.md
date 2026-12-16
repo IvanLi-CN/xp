@@ -66,9 +66,12 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   未配置 scrape 凭据哈希时两个端点都返回 404，不回退到 admin 认证。
 - REQ-MET-AUTH-COST: 凭据校验成功后以 `SHA-256(token)` 摘要缓存，TTL 固定 60 秒、容量固定
   4 条；校验繁忙时返回 503 `metrics_auth_busy`，不得降级为放行。
+  该缓存只存在于进程内，用于避免重复 Argon2 开销；凭据哈希在启动时读取，因此轮换需要重启节点，
+  重启后旧凭据立即失效。
 - REQ-MET-ADVERTISE: 只有同时具备 DesiredState Node 记录、合法注册 `api_base_url` 与
   `admin.metrics-scrape-v1` 能力的节点可以被广告。目标目录不做活体探测。
-- REQ-MET-ADDRESS: 目标地址由 `api_base_url` 推导为 `host:443`，协议与路径以
+- REQ-MET-ADDRESS: 目标地址由 `api_base_url` 的 origin 推导：host 与 port 原样保留，origin 省略
+  端口时使用 443。协议与路径以
   `__scheme__`、`__metrics_path__` 标签表达。同一地址出现多次时整批丢弃，不做静默合并。
 - REQ-MET-LABELS: 序列只携带 `cluster`、`node`、`version`、`role`、`mount`、`state`、
   `metric` 这些有界标签。用户、membership、IP、Endpoint 标识不得成为标签。
@@ -100,7 +103,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - 节点加入或重入后，其目标在下一次目标目录拉取后出现；节点被驱逐后，其目标消失，采集器按
   自身规则判定序列 stale。
 - 采集器只读取瞬时 gauge；趋势、`rate`、聚合与留存全部由采集器侧完成。
-- 运维撤销凭据时逐节点替换哈希；最迟 60 秒后旧凭据失效。
+- 运维轮换凭据时先在采集器侧写入新凭据，再逐节点替换哈希并重启；摘要缓存不跨进程，重启后旧
+  凭据立即失效。未重启的节点继续接受旧凭据。
 
 ### Edge cases / errors
 
@@ -140,7 +144,10 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - Given 某 measurement 可读且值为 0，When 请求 `/api/metrics`，Then 该序列以 0 出现，与
   不可读情形可区分。
 - Given 集群包含两台可抓节点，When 请求 `/api/metrics/targets`，Then 返回两个对象，地址为
-  `<host>:443` 且带 `__scheme__=https`、`__metrics_path__=/api/metrics`。
+  `<host>:<port>`（origin 省略端口时为 443）且带 `__scheme__=https`、
+  `__metrics_path__=/api/metrics`。
+- Given 某节点注册的 `api_base_url` 带非 443 端口，When 请求 `/api/metrics/targets`，Then 该
+  节点地址沿用注册端口。
 - Given 某节点未上报 `admin.metrics-scrape-v1`，When 请求 `/api/metrics/targets`，Then 该
   节点不出现在结果中。
 - Given 未配置 scrape 凭据哈希，When 请求任一端点，Then 返回 404。
@@ -212,7 +219,8 @@ REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLO
 
 - 风险：单一集群级 secret 使任一节点的环境泄露即可读全集群指标；已由 ADR 0046 记录，缓解是
   只读、有界、且不含用户或 IP 数据。
-- 风险：撤销窗口最长 60 秒，取决于摘要缓存 TTL。
+- 风险：凭据轮换需要逐节点重启；未重启的节点继续接受旧凭据，且目标目录同样需要该节点重启后
+  才反映新的哈希。
 - 风险：两个节点注册相同 `api_base_url` 时该地址整批不可抓；需要运维修正注册信息。
 - 假设：节点已注册公网 HTTPS `api_base_url`；没有公网入口的节点本主题不提供兜底路径。
 - 需要决策的问题：None

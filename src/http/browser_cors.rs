@@ -47,7 +47,8 @@ fn is_api_path(path: &str) -> bool {
 /// Metrics publication is a machine surface: it never carries browser CORS headers.
 fn is_metrics_path(path: &str) -> bool {
     path == crate::metrics_publication::METRICS_PATH
-        || path.starts_with(crate::metrics_publication::METRICS_TARGETS_PATH)
+        || path == crate::metrics_publication::METRICS_TARGETS_PATH
+        || path.starts_with("/api/metrics/targets/")
 }
 
 fn canonical_registered_origins<'a, I>(values: I) -> Vec<String>

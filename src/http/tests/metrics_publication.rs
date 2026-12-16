@@ -77,25 +77,23 @@ async fn admin_token_and_missing_credential_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, scrape_token_hash());
     for bearer in [None, Some(ADMIN_TOKEN), Some("wrong-scrape-token")] {
-        let response = app
-            .clone()
-            .oneshot(get("/api/metrics", bearer, None))
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "bearer {bearer:?} must not authorize a scrape"
-        );
-        let body = body_json(response).await;
-        assert_eq!(
-            body.pointer("/error/code").and_then(Value::as_str),
-            Some("unauthorized")
-        );
-        assert_eq!(
-            body.pointer("/error/message").and_then(Value::as_str),
-            Some("missing or invalid authorization token")
-        );
+        for uri in ["/api/metrics", "/api/metrics/targets"] {
+            let response = app.clone().oneshot(get(uri, bearer, None)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "bearer {bearer:?} must not authorize {uri}"
+            );
+            let body = body_json(response).await;
+            assert_eq!(
+                body.pointer("/error/code").and_then(Value::as_str),
+                Some("unauthorized")
+            );
+            assert_eq!(
+                body.pointer("/error/message").and_then(Value::as_str),
+                Some("missing or invalid authorization token")
+            );
+        }
     }
 }
 
@@ -137,10 +135,20 @@ async fn target_directory_is_an_empty_json_array_without_eligible_nodes() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, scrape_token_hash());
     let response = app
-        .oneshot(get("/api/metrics/targets", Some(SCRAPE_TOKEN), None))
+        .oneshot(get(
+            "/api/metrics/targets",
+            Some(SCRAPE_TOKEN),
+            Some("https://xp.ivanli.cc"),
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
     assert_eq!(
         response
             .headers()

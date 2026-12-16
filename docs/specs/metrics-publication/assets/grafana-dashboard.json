@@ -76,8 +76,7 @@
       },
       "targets": [
         {
-          "expr": "time() - xp_metrics_sample_timestamp_seconds{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}}"
+          "refId": "A"
         }
       ]
     },
@@ -96,16 +95,48 @@
       },
       "targets": [
         {
-          "expr": "xp_metrics_capture_suspended{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}}"
+          "refId": "A"
         }
-      ]
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Capturing",
+                  "index": 0
+                },
+                "1": {
+                  "text": "Suspended",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
     },
     {
       "type": "timeseries",
       "title": "CPU busy %",
       "gridPos": {
-        "h": 8,
+        "h": 6,
         "w": 12,
         "x": 12,
         "y": 0
@@ -123,8 +154,7 @@
       },
       "targets": [
         {
-          "expr": "xp_resource_cpu_busy_percent{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}}"
+          "refId": "A"
         }
       ]
     },
@@ -149,8 +179,7 @@
       },
       "targets": [
         {
-          "expr": "xp_resource_memory_available_bytes{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}}"
+          "refId": "A"
         }
       ]
     },
@@ -175,8 +204,7 @@
       },
       "targets": [
         {
-          "expr": "xp_resource_filesystem_available_bytes{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}} {{mount}}"
+          "refId": "A"
         }
       ]
     },
@@ -201,8 +229,7 @@
       },
       "targets": [
         {
-          "expr": "xp_runtime_pss_bytes{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}} {{role}}"
+          "refId": "A"
         }
       ]
     },
@@ -227,12 +254,10 @@
       },
       "targets": [
         {
-          "expr": "xp_runtime_read_bytes_per_second{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}} {{role}}"
+          "refId": "A"
         },
         {
-          "expr": "xp_runtime_write_bytes_per_second{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}} {{role}} write"
+          "refId": "B"
         }
       ]
     },
@@ -257,8 +282,7 @@
       },
       "targets": [
         {
-          "expr": "xp_runtime_fd_count{cluster=\"$c\",node=~\"$n\"}",
-          "legendFormat": "{{node}} {{role}}"
+          "refId": "A"
         }
       ]
     }

@@ -100,8 +100,11 @@
   client.
 - Metrics publication is read-only and node-local: `GET /api/metrics` renders the current Resource
   Sample and `GET /api/metrics/targets` the membership-derived scrape directory. Both accept only
-  `XP_METRICS_SCRAPE_TOKEN_HASH`, never the admin token, a login JWT or an internal signature, and
-  they carry no browser CORS headers. An unconfigured node answers 404, advertises no
+  the argon2id hash in `XP_METRICS_SCRAPE_TOKEN_HASH`, never the admin token, a login JWT or an
+  internal signature, and they carry no browser CORS headers. A host-managed node reads that hash
+  from `/etc/xp/xp.env` (`xp-ops metrics-token set`); a container node reads it from the container
+  environment, so a credential change needs the same restart or recreate as the admin token.
+  An unconfigured node answers 404, advertises no
   `admin.metrics-scrape-v1`, and stays out of every target directory. The export serves no Rollup,
   history range or retention; history replay needs its own endpoint and credential.
 - Managed runtime memory defaults are part of every deployment path: Xray uses

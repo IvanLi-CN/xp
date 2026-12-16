@@ -527,12 +527,24 @@ The exact Xray/Mihomo versions and fixtures against which native protocol and de
 are accepted. Current native design evidence is bound to Xray `26.3.27` and Mihomo `v1.19.29`.
 _Avoid_: Any recent client, version range without fixtures
 
+## Resource Monitoring
+
+**Resource Sample**:
+One bounded point-in-time reading of a node's Resource Domain and Managed Runtime Stack, taken at
+the supported sampling interval. Metrics Publication exports the current sample only.
+_Avoid_: Metrics scrape, time-series point, probe result
+
+**Measurement Capability**:
+The explicit supported, partial or unsupported ability to provide one named measurement. An
+unreadable measurement is never represented as zero.
+_Avoid_: Best-effort zero, permission error as utilization
+
 ## Metrics Publication
 
 **Metrics Publication**:
-The bounded read-only export that lets an external collector scrape one node's current resource
-measurements, together with the cluster-served directory of scrape targets. It carries no history
-and owns no retention.
+The bounded read-only export that lets an external collector scrape one node's current Resource
+Sample, together with the cluster-served directory of scrape targets. It carries no history and
+owns no retention.
 _Avoid_: Metrics platform, exporter stack, TSDB
 
 **Scrape Credential**:
@@ -546,12 +558,13 @@ publication capability. Eligibility is a membership fact, never a liveness claim
 _Avoid_: Monitoring node, live host, scrape host
 
 **Scrape Target Directory**:
-The node-served service discovery document that lists Metrics Targets with their scrape labels.
+A node-served service discovery document that lists Metrics Targets with their scrape labels,
+built from that node's own membership view.
 _Avoid_: Static target list, inventory file, config export
 
 **Published Measurement**:
-A metric series that exists only while the underlying measurement is readable. Absence is never
-rendered as zero; the measurement's capability explains it.
+A value series for one Resource Sample measurement, present only while that measurement is
+readable. Absence is never rendered as zero; the capability series carries the explanation.
 _Avoid_: Zero utilization, best-effort value
 
 ## Node Connections

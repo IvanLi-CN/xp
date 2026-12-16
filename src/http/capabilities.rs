@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
-use axum::Json;
+use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
+
+use super::AppState;
 
 pub(super) const STATIC_CONSOLE_CAPABILITY: &str = "web.static-console-v1";
 
@@ -36,15 +38,33 @@ pub(super) struct ReverseMeshReadiness {
     pub health_verified: bool,
 }
 
-pub(super) async fn api_capabilities() -> Json<ApiCapabilitiesResponse> {
-    let capabilities = base_capabilities();
+pub(super) async fn api_capabilities(
+    Extension(state): Extension<AppState>,
+) -> Json<ApiCapabilitiesResponse> {
+    Json(capabilities_response(&state))
+}
+
+/// The capability document, with the scrape capability withheld while the surface is disabled.
+pub(super) fn capabilities_response(state: &AppState) -> ApiCapabilitiesResponse {
+    capabilities_for(state.config.metrics_scrape_token_hash().is_some())
+}
+
+fn capabilities_for(metrics_scrape_configured: bool) -> ApiCapabilitiesResponse {
+    let mut capabilities = base_capabilities();
+    // A node that answers 404 on the scrape surface must not advertise it here either; the signed
+    // capability report applies the same rule for target discovery.
+    if !metrics_scrape_configured {
+        capabilities.retain(|capability| {
+            *capability != crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        });
+    }
     let fingerprint = capability_fingerprint();
-    Json(ApiCapabilitiesResponse {
+    ApiCapabilitiesResponse {
         release_tag: format!("v{}", crate::version::VERSION),
         capabilities,
         fingerprint,
         reverse_mesh: None,
-    })
+    }
 }
 
 /// Every capability this build can advertise, independent of live cluster state.
@@ -130,7 +150,7 @@ fn capability_fingerprint() -> BTreeMap<&'static str, Vec<&'static str>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{STATIC_CONSOLE_CAPABILITY, api_capabilities};
+    use super::{STATIC_CONSOLE_CAPABILITY, capabilities_for};
 
     #[tokio::test]
     async fn membership_capabilities_remain_available_while_history_is_locked() {
@@ -142,7 +162,7 @@ mod tests {
         let replica = tokio::sync::Mutex::new(runtime);
         let held = replica.lock().await;
         assert!(!super::repository_summary_ready(&replica));
-        let response = api_capabilities().await.0;
+        let response = capabilities_for(true);
         assert!(
             response
                 .capabilities
@@ -155,13 +175,18 @@ mod tests {
 
     #[tokio::test]
     async fn exposes_stable_capability_ids_and_release_tag() {
-        let response = api_capabilities().await.0;
+        let response = capabilities_for(true);
         assert_eq!(
             response.release_tag,
             format!("v{}", crate::version::VERSION)
         );
         assert!(response.capabilities.contains(&"api.health"));
         assert!(response.capabilities.contains(&STATIC_CONSOLE_CAPABILITY));
+        assert!(
+            response
+                .capabilities
+                .contains(&crate::metrics_publication::METRICS_SCRAPE_CAPABILITY)
+        );
         assert!(
             response
                 .capabilities
@@ -216,5 +241,21 @@ mod tests {
                 .contains(&"cluster.mesh-reverse-assignment-v1")
         );
         assert_eq!(response.fingerprint["/api/health"], vec!["status"]);
+    }
+
+    #[test]
+    fn withholds_the_scrape_capability_while_the_surface_is_disabled() {
+        let configured = capabilities_for(true);
+        assert!(
+            configured
+                .capabilities
+                .contains(&crate::metrics_publication::METRICS_SCRAPE_CAPABILITY)
+        );
+        let disabled = capabilities_for(false);
+        assert!(
+            !disabled
+                .capabilities
+                .contains(&crate::metrics_publication::METRICS_SCRAPE_CAPABILITY)
+        );
     }
 }
