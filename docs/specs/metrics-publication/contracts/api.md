@@ -32,6 +32,9 @@
 
 `200 text/plain; version=0.0.4; charset=utf-8`，带 `Cache-Control: no-store`。
 
+浮点样本按 0.0.4 文法拼写非有限值：`NaN`、`+Inf`、`-Inf`（不是 Rust 的 `inf` / `-inf`）；
+整数与有限浮点用普通十进制，不带指数。
+
 ```text
 # HELP xp_metrics_info Build version of the exporting node.
 # TYPE xp_metrics_info gauge

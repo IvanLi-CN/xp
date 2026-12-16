@@ -91,6 +91,153 @@ fn family_count(body: &str, name: &str) -> usize {
         .count()
 }
 
+fn sample_count(body: &str) -> usize {
+    body.lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .count()
+}
+
+#[test]
+fn every_domain_capability_row_tracks_its_own_measurement() {
+    type ClearDomain = fn(&mut DomainMetrics);
+    let rows: [(&str, ClearDomain); 7] = [
+        ("cpu_busy_percent", |domain| {
+            domain.cpu_busy_percent = measurement(None::<f64>);
+        }),
+        ("cpu_iowait_percent", |domain| {
+            domain.cpu_iowait_percent = measurement(None::<f64>);
+        }),
+        ("load1", |domain| {
+            domain.load1 = measurement(None::<f64>);
+        }),
+        ("memory_available_bytes", |domain| {
+            domain.memory_available_bytes = measurement(None::<u64>);
+        }),
+        ("memory_bytes", |domain| {
+            domain.memory_total_bytes = measurement(None::<u64>);
+        }),
+        ("swap_bytes", |domain| {
+            domain.swap_total_bytes = measurement(None::<u64>);
+        }),
+        ("swap_free_bytes", |domain| {
+            domain.swap_free_bytes = measurement(None::<u64>);
+        }),
+    ];
+    for (cleared, clear) in rows {
+        let mut body = snapshot();
+        clear(&mut body.domain);
+        let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+        for (metric, _) in rows {
+            let expected = u8::from(metric != cleared);
+            let line = format!("xp_metrics_capability{{metric=\"{metric}\"}} {expected}\n");
+            assert!(
+                rendered.contains(&line),
+                "cleared {cleared}: missing {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_runtime_capability_row_tracks_its_own_measurement() {
+    use crate::resource_monitoring::ResourceRole;
+    type ClearRuntime = fn(&mut RuntimeMetrics);
+    let rows: [(&str, ClearRuntime); 7] = [
+        ("cpu_percent", |metrics| {
+            metrics.cpu_percent = measurement(None::<f64>);
+        }),
+        ("fd_count", |metrics| {
+            metrics.fd_count = measurement(None::<u64>);
+        }),
+        ("pss_bytes", |metrics| {
+            metrics.pss_bytes = measurement(None::<u64>);
+        }),
+        ("read_bytes_per_second", |metrics| {
+            metrics.read_bytes_per_second = measurement(None::<f64>);
+        }),
+        ("rss_bytes", |metrics| {
+            metrics.rss_bytes = measurement(None::<u64>);
+        }),
+        ("thread_count", |metrics| {
+            metrics.thread_count = measurement(None::<u64>);
+        }),
+        ("write_bytes_per_second", |metrics| {
+            metrics.write_bytes_per_second = measurement(None::<f64>);
+        }),
+    ];
+    for (cleared, clear) in rows {
+        let mut entry = runtime(ResourceRole::Xp, Some(16_777_216));
+        clear(&mut entry.metrics);
+        let mut body = snapshot();
+        body.runtimes = vec![entry];
+        let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+        for (metric, _) in rows {
+            let expected = u8::from(metric != cleared);
+            let line =
+                format!("xp_runtime_capability{{role=\"xp\",metric=\"{metric}\"}} {expected}\n");
+            assert!(
+                rendered.contains(&line),
+                "cleared {cleared}: missing {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_filesystem_capability_row_tracks_its_own_measurement() {
+    type ClearFilesystem = fn(&mut FilesystemMetrics);
+    let rows: [(&str, ClearFilesystem); 4] = [
+        ("filesystem_available_bytes", |filesystem| {
+            filesystem.available_bytes = None;
+        }),
+        ("filesystem_available_inodes", |filesystem| {
+            filesystem.available_inodes = None;
+        }),
+        ("filesystem_bytes", |filesystem| {
+            filesystem.total_bytes = None;
+        }),
+        ("filesystem_inodes", |filesystem| {
+            filesystem.total_inodes = None;
+        }),
+    ];
+    for (cleared, clear) in rows {
+        let mut filesystem = readable_filesystem("/data");
+        clear(&mut filesystem);
+        let mut body = snapshot();
+        body.domain.filesystems = vec![filesystem];
+        let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+        for (metric, _) in rows {
+            let expected = u8::from(metric != cleared);
+            let line = format!(
+                "xp_metrics_capability{{metric=\"{metric}\",mount=\"/data\"}} {expected}\n"
+            );
+            assert!(
+                rendered.contains(&line),
+                "cleared {cleared}: missing {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_finite_measurements_use_the_exposition_spelling() {
+    use crate::resource_monitoring::ResourceRole;
+    let mut body = snapshot();
+    body.domain.cpu_busy_percent = measurement(Some(f64::INFINITY));
+    body.domain.cpu_iowait_percent = measurement(Some(f64::NEG_INFINITY));
+    body.domain.load1 = measurement(Some(f64::NAN));
+    let mut entry = runtime(ResourceRole::Xp, Some(16_777_216));
+    entry.metrics.cpu_percent = measurement(Some(f64::NEG_INFINITY));
+    body.runtimes = vec![entry];
+    let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+    assert!(rendered.contains("xp_resource_cpu_busy_percent +Inf\n"));
+    assert!(rendered.contains("xp_resource_cpu_iowait_percent -Inf\n"));
+    assert!(rendered.contains("xp_resource_load1 NaN\n"));
+    assert!(rendered.contains("xp_runtime_cpu_percent{role=\"xp\"} -Inf\n"));
+    assert!(!rendered.contains(" inf\n"), "Rust spelling leaked");
+    assert!(!rendered.contains(" -inf\n"), "Rust spelling leaked");
+}
+
 #[test]
 fn suspended_capture_is_reported_as_one() {
     let mut body = snapshot();
@@ -241,25 +388,26 @@ fn label_values_are_escaped() {
 
 #[test]
 fn series_count_is_bounded_whatever_the_mount_length() {
-    let short = render(Some(&snapshot()), xp_test_fixtures::release_tag());
     let long_mount = format!("/{}", "x".repeat(512));
-    let mut body = snapshot();
-    body.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem(&long_mount)];
-    let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+    // Same shape on both sides: one readable filesystem each, so only the mount string differs.
+    let mut control = snapshot();
+    control.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem("/data")];
+    control.runtimes.clear();
+    let mut long = snapshot();
+    long.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem(&long_mount)];
+    long.runtimes.clear();
+    let control_body = render(Some(&control), xp_test_fixtures::release_tag());
+    let long_body = render(Some(&long), xp_test_fixtures::release_tag());
 
     // The contract bounds the series count structurally and the body by the mount path, so a long
     // data directory must not change cardinality while it does grow the response.
-    let samples = rendered
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .count();
-    assert!(samples <= 128, "{samples} samples");
+    assert_eq!(sample_count(&control_body), sample_count(&long_body));
     // Eight rows carry the label (four capability, four value), so growth tracks its length.
     assert!(
-        rendered.len() > short.len() + 8 * 500,
+        long_body.len() > control_body.len() + 8 * 500,
         "{} vs {} bytes",
-        rendered.len(),
-        short.len()
+        long_body.len(),
+        control_body.len()
     );
 }
 
@@ -273,10 +421,7 @@ fn worst_case_stays_within_the_published_bound() {
         .collect();
     body.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem("/var/lib/xp")];
     let rendered = render(Some(&body), xp_test_fixtures::release_tag());
-    let samples = rendered
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .count();
+    let samples = sample_count(&rendered);
     assert!(samples <= 128, "{samples} samples");
     assert!(rendered.len() <= 12 * 1024, "{} bytes", rendered.len());
 }

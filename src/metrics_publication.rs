@@ -346,7 +346,7 @@ fn render_runtimes(out: &mut String, runtimes: &[RuntimeSnapshot]) {
     family(
         out,
         "xp_runtime_state",
-        "Whether one managed runtime role is managed on this node.",
+        "Managed state of one runtime role; the state label carries managed or not_managed.",
     );
     for runtime in &runtimes {
         sample(
@@ -461,7 +461,7 @@ fn emit_f64(out: &mut String, name: &str, help: &str, measurement: &Measurement<
         return;
     };
     family(out, name, help);
-    sample(out, name, &[], value);
+    sample_f64(out, name, &[], value);
 }
 
 fn emit_u64(out: &mut String, name: &str, help: &str, measurement: &Measurement<u64>) {
@@ -509,7 +509,7 @@ fn emit_runtime_f64(
     family(out, name, help);
     for runtime in runtimes {
         if let Some(value) = pick(&runtime.metrics).value {
-            sample(out, name, &[("role", runtime.role.as_str())], value);
+            sample_f64(out, name, &[("role", runtime.role.as_str())], value);
         }
     }
 }
@@ -543,6 +543,31 @@ fn family(out: &mut String, name: &str, help: &str) {
 
 fn sample<T: fmt::Display>(out: &mut String, name: &str, labels: &[(&str, &str)], value: T) {
     use std::fmt::Write as _;
+    sample_prefix(out, name, labels);
+    let _ = writeln!(out, " {value}");
+}
+
+/// The exposition grammar spells non-finite values `NaN`, `+Inf` and `-Inf`, while Rust's
+/// `Display` emits `inf`, `-inf` and `NaN`; a strict parser rejects the whole body over it.
+fn sample_f64(out: &mut String, name: &str, labels: &[(&str, &str)], value: f64) {
+    use std::fmt::Write as _;
+    sample_prefix(out, name, labels);
+    out.push(' ');
+    if value.is_nan() {
+        out.push_str("NaN");
+    } else if value.is_infinite() {
+        out.push_str(if value.is_sign_positive() {
+            "+Inf"
+        } else {
+            "-Inf"
+        });
+    } else {
+        let _ = write!(out, "{value}");
+    }
+    out.push('\n');
+}
+
+fn sample_prefix(out: &mut String, name: &str, labels: &[(&str, &str)]) {
     out.push_str(name);
     if !labels.is_empty() {
         out.push('{');
@@ -557,7 +582,6 @@ fn sample<T: fmt::Display>(out: &mut String, name: &str, labels: &[(&str, &str)]
         }
         out.push('}');
     }
-    let _ = writeln!(out, " {value}");
 }
 
 fn push_escaped(out: &mut String, value: &str) {
