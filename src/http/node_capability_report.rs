@@ -93,11 +93,17 @@ pub(crate) fn spawn_capability_report_worker(state: AppState) {
         // election that will accept its report.
         tokio::time::sleep(Duration::from_secs(20)).await;
         let mut reported: Option<(String, String, String)> = None;
+        // One failed attempt must not hide this node from scrape discovery for ten minutes: keep
+        // retrying at the settle interval until the first report lands, then fall back to the slow
+        // heartbeat.
+        let mut reported_once = false;
         loop {
-            if let Err(error) = report_own_capabilities_once(&state, &mut reported).await {
-                tracing::debug!(%error, "capability self-report skipped");
+            match report_own_capabilities_once(&state, &mut reported).await {
+                Ok(()) => reported_once = true,
+                Err(error) => tracing::debug!(%error, "capability self-report skipped"),
             }
-            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+            let delay = if reported_once { 10 * 60 } else { 20 };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });
 }
