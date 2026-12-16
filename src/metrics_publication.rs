@@ -634,11 +634,13 @@ mod tests {
     use super::*;
     use crate::resource_monitoring::{Capability, DomainMetrics, ResourceDomain};
 
-    const IDENTITY: RenderIdentity<'static> = RenderIdentity {
-        cluster_id: "cluster-a",
-        node_id: "node-a",
-        version: "3.48.0",
-    };
+    fn identity() -> RenderIdentity<'static> {
+        RenderIdentity {
+            cluster_id: xp_test_fixtures::primary_cluster_id(),
+            node_id: xp_test_fixtures::primary_node_id(),
+            version: xp_test_fixtures::release_tag(),
+        }
+    }
 
     fn measurement<T>(value: Option<T>) -> Measurement<T> {
         match value {
@@ -647,17 +649,32 @@ mod tests {
         }
     }
 
-    fn filesystem(mount: &str, capability: Capability, total: Option<u64>) -> FilesystemMetrics {
+    fn readable_filesystem(mount: &str) -> FilesystemMetrics {
+        let total = xp_test_fixtures::traffic_bytes();
         FilesystemMetrics {
             mount: mount.to_string(),
-            capability,
-            total_bytes: total,
-            available_bytes: total.map(|value| value / 2),
-            used_percent: total.map(|_| 50.0),
-            total_inodes: total.map(|value| value / 4),
-            available_inodes: total.map(|value| value / 8),
-            used_inode_percent: total.map(|_| 50.0),
+            capability: Capability::Supported,
+            total_bytes: Some(xp_test_fixtures::traffic_bytes()),
+            available_bytes: Some(total / 2),
+            used_percent: Some(50.0),
+            total_inodes: Some(total / 4),
+            available_inodes: Some(total / 8),
+            used_inode_percent: Some(50.0),
             reason_code: None,
+        }
+    }
+
+    fn unreadable_filesystem(mount: &str) -> FilesystemMetrics {
+        FilesystemMetrics {
+            mount: mount.to_string(),
+            capability: Capability::Partial,
+            total_bytes: xp_test_fixtures::none(),
+            available_bytes: xp_test_fixtures::none(),
+            used_percent: None,
+            total_inodes: xp_test_fixtures::none(),
+            available_inodes: xp_test_fixtures::none(),
+            used_inode_percent: None,
+            reason_code: Some("not_supported".to_string()),
         }
     }
 
@@ -684,8 +701,8 @@ mod tests {
     fn snapshot() -> ResourceSnapshot {
         use crate::resource_monitoring::ResourceRole;
         ResourceSnapshot {
-            node_id: "node-a".to_string(),
-            observed_at: "2026-12-15T10:00:00+00:00".to_string(),
+            node_id: xp_test_fixtures::primary_node_id().to_string(),
+            observed_at: xp_test_fixtures::baseline_timestamp().to_string(),
             resource_domain: ResourceDomain::Host,
             capture_state: "active".to_string(),
             capability: Capability::Supported,
@@ -698,8 +715,8 @@ mod tests {
                 swap_total_bytes: measurement(Some(0)),
                 swap_free_bytes: measurement(Some(0)),
                 filesystems: vec![
-                    filesystem("/", Capability::Supported, Some(1_000)),
-                    filesystem("/var/lib/xp", Capability::Partial, None),
+                    readable_filesystem("/"),
+                    unreadable_filesystem("/var/lib/xp"),
                 ],
             },
             runtimes: vec![
@@ -718,7 +735,7 @@ mod tests {
 
     #[test]
     fn missing_measurement_is_omitted_and_reported_by_capability() {
-        let body = render(Some(&snapshot()), &IDENTITY);
+        let body = render(Some(&snapshot()), &identity());
         assert!(!body.contains("xp_runtime_pss_bytes{role=\"xray\"}"));
         assert!(body.contains("xp_runtime_capability{role=\"xray\",metric=\"pss_bytes\"} 0"));
         assert!(body.contains("xp_runtime_capability{role=\"xp\",metric=\"pss_bytes\"} 1"));
@@ -726,7 +743,7 @@ mod tests {
 
     #[test]
     fn readable_zero_is_published_distinct_from_absence() {
-        let body = render(Some(&snapshot()), &IDENTITY);
+        let body = render(Some(&snapshot()), &identity());
         assert!(body.contains("xp_resource_swap_bytes 0\n"));
         assert!(body.contains("xp_resource_cpu_iowait_percent 0\n"));
         // An unreadable filesystem keeps its capability series at zero and publishes no value.
@@ -734,15 +751,21 @@ mod tests {
             "xp_metrics_capability{metric=\"filesystem_bytes\",mount=\"/var/lib/xp\"} 0"
         ));
         assert!(!body.contains("xp_resource_filesystem_bytes{mount=\"/var/lib/xp\"}"));
-        assert!(body.contains("xp_resource_filesystem_bytes{mount=\"/\"} 1000\n"));
+        assert!(body.contains(&format!(
+            "xp_resource_filesystem_bytes{{mount=\"/\"}} {}\n",
+            xp_test_fixtures::traffic_bytes()
+        )));
     }
 
     #[test]
     fn submission_without_snapshot_publishes_identity_only() {
-        let body = render(None, &IDENTITY);
-        assert!(body.contains(
-            "xp_metrics_info{cluster=\"cluster-a\",node=\"node-a\",version=\"3.48.0\"} 1"
-        ));
+        let body = render(None, &identity());
+        assert!(body.contains(&format!(
+            "xp_metrics_info{{cluster=\"{}\",node=\"{}\",version=\"{}\"}} 1",
+            xp_test_fixtures::primary_cluster_id(),
+            xp_test_fixtures::primary_node_id(),
+            xp_test_fixtures::release_tag()
+        )));
         assert!(body.contains("xp_metrics_capture_suspended 0\n"));
         assert!(!body.contains("xp_metrics_sample_timestamp_seconds"));
         assert!(!body.contains("xp_metrics_capability"));
@@ -752,7 +775,7 @@ mod tests {
 
     #[test]
     fn families_are_ordered_and_declared_once() {
-        let body = render(Some(&snapshot()), &IDENTITY);
+        let body = render(Some(&snapshot()), &identity());
         for name in [
             "xp_metrics_info",
             "xp_metrics_sample_timestamp_seconds",
@@ -778,7 +801,7 @@ mod tests {
             assert!(at >= last, "{name} out of order");
             last = at;
         }
-        let expected = DateTime::parse_from_rfc3339("2026-12-15T10:00:00+00:00")
+        let expected = DateTime::parse_from_rfc3339(xp_test_fixtures::baseline_timestamp())
             .unwrap()
             .timestamp();
         assert!(body.contains(&format!("xp_metrics_sample_timestamp_seconds {expected}\n")));
@@ -788,8 +811,8 @@ mod tests {
     fn label_values_are_escaped() {
         let mut body = snapshot();
         let mount = "/mnt/q\"uote\\path";
-        body.domain.filesystems = vec![filesystem(mount, Capability::Supported, Some(1))];
-        let rendered = render(Some(&body), &IDENTITY);
+        body.domain.filesystems = vec![readable_filesystem(mount)];
+        let rendered = render(Some(&body), &identity());
         let escaped = {
             let mut out = String::new();
             push_escaped(&mut out, mount);
@@ -809,11 +832,9 @@ mod tests {
             .into_iter()
             .map(|role| runtime(role, Some(1_024)))
             .collect();
-        body.domain.filesystems = vec![
-            filesystem("/", Capability::Supported, Some(1 << 40)),
-            filesystem("/var/lib/xp", Capability::Supported, Some(1 << 30)),
-        ];
-        let rendered = render(Some(&body), &IDENTITY);
+        body.domain.filesystems =
+            vec![readable_filesystem("/"), readable_filesystem("/var/lib/xp")];
+        let rendered = render(Some(&body), &identity());
         let samples = rendered
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
@@ -822,12 +843,34 @@ mod tests {
         assert!(rendered.len() <= 12 * 1024, "{} bytes", rendered.len());
     }
 
-    fn node(node_id: &str, api_base_url: &str) -> Node {
+    fn primary_node() -> Node {
         Node {
-            node_id: node_id.to_string(),
-            node_name: node_id.to_string(),
-            access_host: String::new(),
-            api_base_url: api_base_url.to_string(),
+            node_id: xp_test_fixtures::primary_node_id().to_string(),
+            node_name: xp_test_fixtures::primary_node_name().to_string(),
+            access_host: xp_test_fixtures::primary_host().to_string(),
+            api_base_url: xp_test_fixtures::primary_api_url().to_string(),
+            quota_limit_bytes: 0,
+            quota_reset: crate::domain::NodeQuotaReset::default(),
+        }
+    }
+
+    fn secondary_node() -> Node {
+        Node {
+            node_id: xp_test_fixtures::secondary_node_id().to_string(),
+            node_name: xp_test_fixtures::secondary_node_name().to_string(),
+            access_host: xp_test_fixtures::secondary_host().to_string(),
+            api_base_url: xp_test_fixtures::secondary_api_url().to_string(),
+            quota_limit_bytes: 0,
+            quota_reset: crate::domain::NodeQuotaReset::default(),
+        }
+    }
+
+    fn tertiary_node() -> Node {
+        Node {
+            node_id: xp_test_fixtures::tertiary_node_id().to_string(),
+            node_name: xp_test_fixtures::tertiary_node_name().to_string(),
+            access_host: xp_test_fixtures::tertiary_host().to_string(),
+            api_base_url: xp_test_fixtures::tertiary_api_url().to_string(),
             quota_limit_bytes: 0,
             quota_reset: crate::domain::NodeQuotaReset::default(),
         }
@@ -842,43 +885,64 @@ mod tests {
     }
 
     #[test]
-    fn target_directory_filters_by_capability_and_address() {
-        let nodes = vec![
-            node("node-a", "https://a.example.com"),
-            node("node-b", "http://b.example.com"),
-            node("node-c", "https://c.example.com/"),
-        ];
+    fn target_directory_filters_by_capability() {
+        let nodes = vec![primary_node(), secondary_node(), tertiary_node()];
         let groups = scrape_targets(
             &nodes,
-            |node_id| match node_id {
-                "node-a" => Some(report(&[METRICS_SCRAPE_CAPABILITY])),
-                "node-b" => Some(report(&[METRICS_SCRAPE_CAPABILITY])),
-                _ => Some(report(&["admin.nodes"])),
+            |node_id| {
+                if node_id == xp_test_fixtures::secondary_node_id() {
+                    Some(report(&["admin.nodes"]))
+                } else {
+                    Some(report(&[METRICS_SCRAPE_CAPABILITY]))
+                }
             },
-            "cluster-a",
+            xp_test_fixtures::primary_cluster_id(),
         );
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].targets, vec!["a.example.com:443".to_string()]);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.labels["node"].as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                xp_test_fixtures::primary_node_id(),
+                xp_test_fixtures::tertiary_node_id()
+            ]
+        );
+        assert_eq!(
+            groups[0].targets,
+            vec![format!(
+                "{}:{}",
+                xp_test_fixtures::primary_host(),
+                TARGET_PORT
+            )]
+        );
         assert_eq!(groups[0].labels["__scheme__"], "https");
         assert_eq!(groups[0].labels["__metrics_path__"], METRICS_PATH);
-        assert_eq!(groups[0].labels["cluster"], "cluster-a");
-        assert_eq!(groups[0].labels["node"], "node-a");
+        assert_eq!(
+            groups[0].labels["cluster"],
+            xp_test_fixtures::primary_cluster_id()
+        );
+        assert_eq!(
+            groups[0].labels["node"],
+            xp_test_fixtures::primary_node_id()
+        );
     }
 
     #[test]
     fn duplicated_address_is_dropped_whole() {
-        let nodes = vec![
-            node("node-a", "https://shared.example.com"),
-            node("node-b", "https://shared.example.com"),
-            node("node-c", "https://c.example.com"),
-        ];
+        let mut duplicated = secondary_node();
+        duplicated.api_base_url = xp_test_fixtures::primary_api_url().to_string();
+        let nodes = vec![primary_node(), duplicated, tertiary_node()];
         let groups = scrape_targets(
             &nodes,
             |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
-            "cluster-a",
+            xp_test_fixtures::primary_cluster_id(),
         );
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].labels["node"], "node-c");
+        assert_eq!(
+            groups[0].labels["node"],
+            xp_test_fixtures::tertiary_node_id()
+        );
     }
 
     #[test]
@@ -892,6 +956,14 @@ mod tests {
             Some("example.com:443")
         );
         assert_eq!(target_address("not a url"), None);
+    }
+
+    #[test]
+    fn non_https_addresses_are_not_targets() {
+        let plain_http = format!("http://{}", xp_test_fixtures::primary_host());
+        assert_eq!(target_address(&plain_http), None);
+        let plain_port = format!("{}:62416", xp_test_fixtures::primary_host());
+        assert_eq!(target_address(&plain_port), None);
     }
 
     #[test]
