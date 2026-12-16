@@ -9,6 +9,7 @@ const PERSISTED_QUERY_ROOTS = new Set([
 	"health",
 	"clusterInfo",
 	"adminAlerts",
+	"adminClientDevices",
 	"adminConfig",
 	"adminEndpoint",
 	"adminEndpoints",
