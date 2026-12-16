@@ -74,6 +74,13 @@
   `quota{}`。
 - `endpoints[]` 每项携带稳定 `id`、`name`、服务端地址与该端点自己的 **Transport** 形状；
   字段名与 `xp-client` 的既有 `Transport` 一致，客户端不需要第二套解码器。
+- `id` 是该端点的 `endpoint_id`，跨拉取稳定；客户端据此保存选择，而不是按序号或名称。
+- `transport.kind` 取 `reality` / `ss2022` / `hysteria2` / `unsupported`。最后一种携带
+  `reason`，表示该端点存在但本客户端拨不了（例如 `vision_tcp` 的 REALITY）：条目留在文档里，
+  由客户端报为跳过，而不是被服务端静默丢弃。
+- REALITY 条目不携带 `private_key`：客户端私钥是本机生成的，集群从不持有它。
+- `generation` 是内容摘要（有序端点条目 + 建议周期），不是 Raft 修订号。它只回答“集群这一侧
+  有没有变”，所以新增集群状态的需求不成立。
 - 契约以仓库内共享夹具固定：服务端渲染与客户端解析断言同一份文件，任一侧单独改字段都会失败。
 - 服务端不得依赖 `crates/xp-client`；共享靠夹具与字段名，不靠跨 crate 依赖。
 
@@ -82,13 +89,29 @@
 - `policy{}` 只承载三项：`interval_secs` 建议值、`preferred_selected`、端点顺序与显示名。
 - 本地优先且粘性：集群值只在本地从未写过该字段时生效；一旦本地写过，永不被集群覆盖。
 - 策略不得携带任何扩大客户端权限的内容（防火墙、路由规则、命令、升级源）。
+- 客户端把最近一次策略缓存在 `config.json` 的 `projection` 块里，字段为 `generation`、
+  `interval_secs` 与 `preferred_selected`；一次 Mihomo 订阅拉取会清空该块，不让旧策略跨格式
+  残留。
+- 生效周期按“操作方 `subscription.interval_secs` → 集群 `projection.interval_secs` → 内置
+  默认”取值；两者都在加载与写入时接受 60..2_592_000 的同一个边界校验。
+- 选择顺序为“操作方 `selected` → 集群 `preferred_selected` → 集合首项”。操作方置空
+  `selected` 即表示“跟随集群”，而不是“没有选择”。
+- 显示名由文档给出，导入时写入端点；端点 `id` 不变，所以改名不会改动选择。
 
 ### REQ-MC-DEVICE：设备回报
 
 - 客户端首次启动生成随机 `device_id`；它不是凭据，可被伪造，不参与鉴权，不扩大权限。
 - 每次拉取带 `X-XP-Client-Device` 与 `X-XP-Client-Version`。
-- 服务端按 `(user_id, device_id)` 保留有界的最后成功时间与版本，只进内存与快照，不进 Raft。
+- 服务端按 `(user_id, device_id)` 保留最后成功时间与版本：每用户最多 32 条、全局最多 4096 条、
+  30 天无成功拉取即淘汰，按最后成功时间淘汰最旧的一条。
 - 缺失或畸形的头不得使请求失败；只让该次拉取不进设备视图。
+- 登记只存在于进程内：集群快照是 Raft 状态，设备标签不该进入其中，因此这台节点重启会清空
+  视图；每台设备在下一次拉取时重新出现。要持久化就必须新增一个节点本地文件与相配套的备份
+  契约，本主题不做。
+- `device_id` 落在配置目录的 `device-id` 文件里，首次使用时由本机生成并写回。
+- 设备视图是 `GET /api/admin/users/{user_id}/devices`，返回
+  `{user_id, devices[{device_id, version, first_seen_at, last_success_at}]}`，按最后成功时间倒序。
+  未知用户返回 404，而不是空列表：打错 id 不应读成“没有设备”。
 
 ### REQ-MC-FAILURE：失败语义
 
@@ -100,15 +123,41 @@
 
 ### REQ-MC-QUOTA：只读状态
 
-- `quota{}` 只读展示该用户当前的配额与封禁计数，供管理页显示。
-- 客户端不得据此拦截流量，也不得推断节点本地状态：**Quota Ban** 是节点本地事实。
+- `quota{}` 只读展示该用户可达节点的周期预算：固定 `read_only` 与 `usage_included: false`，
+  `limits[]` 每项带 `node_id`、`quota_limit_bytes` 与 `quota_reset`。
+- 用量与封禁计数不进投影：**Traffic Sample** 在节点上测得，**Quota Ban** 是节点本地事实；
+  把它们汇聚到控制面会造出第二份事实来源，而本主题不允许。
+- 客户端不得据此拦截流量。
 
-## 未决（第三轮 grill）
+### REQ-MC-EMPTY：集合变化与空集合
 
-1. **端点集合稳定性**：成员被删、端点被禁或改端口时，`generation` 如何递增，`selected` 与本地
-   已安装集合如何随之变化。
-2. **设备记录的有界与过期**：保留多少条、多久清理，以及快照重启后是否保留。
-3. **验收门禁**：哪些断言进单元测试、哪些进共享夹具、哪些必须有运行证据。
+- 一次成功的投影就是权威答案，包括空集合：客户端替换已安装集合，而不是把它当作坏文档。
+  订阅正文（Mihomo 或分享链接）仍保持原规则——解析不出任何可用条目即失败——因为两者
+  的权威性不同。
+- 选择要跟随成员关系消失时，按 REQ-MC-POLICY 的顺序回退；集合整体为空则清空 `selected` 并
+  停止 core，状态里与“拉取失败”区分开：空集合是成功（无 `last_error`、`imported: 0`），
+  失败则保留上一份集合。
+- 空集合落地顺序固定：先把文档写盘，再停 core。反过来会让新起的 core 读到刚被撤销的集合。
+- 集合从空回到非空时同样先写盘、再起 core，因为 core 只在启动时读一次配置。
+- 被替换掉的端点在途流不强制 drain：按既有热切换语义跑完旧池，新流用新池。
+
+## 已收敛决定（第三轮 grill）
+
+- 端点集合稳定性与空集合语义：见 REQ-MC-SCHEMA 与 REQ-MC-EMPTY；`generation` 是内容摘要，
+  不为它新增集群状态。
+- 设备记录的有界与过期：见 REQ-MC-DEVICE；登记只在进程内，不写任何持久化快照，也不进 Raft。
+- 验收门禁分层：见下方「验收门禁」。
+
+## 验收门禁（分层）
+
+1. 服务端单元测试：投影形状、与 Mihomo 投影的成员集合逐项一致、`no-store`、未知 token 404、
+   空集合 200、设备登记与设备视图。
+2. 共享夹具：仓库内保存一份投影文档，服务端断言自己渲染的每种 `transport` 键集合与夹具一致，
+   `xp-client` 断言能按同一份文档解析出端点与策略。任一侧单独改字段都会失败。
+3. `xp-client` 单元测试：成功替换集合、空集合是答案、更新 schema 被拒、策略与本地优先的回退
+   顺序。
+4. 运行门禁：`scripts/xp-client-refresh-e2e.sh` 覆盖真实 HTTP 拉取路径；真实集群对拉只做一次性
+   人工验证，不作为门禁。
 
 ## 验收标准（Acceptance Criteria，草案）
 
@@ -117,6 +166,9 @@
 3. 集群改显示名或建议周期后，路由器在下一个周期自动跟上；本地改过的字段不被覆盖。
 4. 管理面能按用户列出设备、版本与最后成功拉取时间；缺失该头不影响任何一次拉取。
 5. 未知 token 返回 404，响应带 `no-store`。
+6. 四种 `transport` 键集合与仓库夹具一致；`xp-client` 用同一份夹具解析出同样的端点与策略。
+7. 集合整体为空时，客户端把文档落盘并停 core，`/api/status` 报成功且 `imported: 0`；成员关系
+   恢复后，下一次拉取先写盘再起 core。
 
 ## 风险（Risks）
 
@@ -129,6 +181,9 @@
 ## 参考资料（References）
 
 - `src/domain/mod.rs`：`User.subscription_token`、`credential_epoch`。
-- `src/http/mod.rs`：公开 `api` 路由、`load_subscription_context`、Mihomo 投影处理器。
+- `src/http/subscription_routes.rs`：公开 `/sub/{token}` 路由、`load_subscription_context`、
+  Mihomo 投影与客户端投影处理器。
+- `src/http/client_devices.rs`：设备登记与设备视图。
 - `crates/xp-client/src/subscription.rs`、`crates/xp-client/src/fetch.rs`：客户端侧解析与拉取。
+- `docs/specs/managed-client/fixtures/projection-v1.json`：两侧共用的投影夹具。
 - `docs/specs/openwrt-client/SPEC.md`：REQ-SUBSCRIPTION 与 REQ-CONFIG-MODEL。

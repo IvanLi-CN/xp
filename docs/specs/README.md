@@ -82,7 +82,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | OpenWrt client         | active     | in progress    | [Spec][65] | -          | S1–S4 landed  |
 | Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details first |
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
-| Managed client         | active     | not started    | [Spec][66] | -          | projection    |
+| Managed client         | active     | in progress    | [Spec][66] | -          | devices page  |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md

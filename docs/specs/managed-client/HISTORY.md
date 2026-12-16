@@ -1,5 +1,20 @@
 # 托管客户端与端点集合投影历史
 
+## 2026-12-16：第三轮收敛与实现
+
+- 三条未决全部收敛：`generation` 取内容摘要（不为它新增集群状态）、设备登记有界且只在进程内
+  （集群快照是 Raft 状态）、验收门禁分四层。
+- 新增 `REQ-MC-EMPTY`：投影是集合的权威答案，空集合是成功状态；成员关系消失时选择按策略顺序
+  回退，不再让整次拉取失败。
+- 服务端：`/api/sub/{token}/xp-client` 投影、设备登记与 `/api/admin/users/{id}/devices`；
+  订阅处理器整块从 `src/http/mod.rs` 移到 `src/http/subscription_routes.rs`（原文件已到
+  `source_lines` 预算上限）。
+- 客户端：`config.json` 新增 `projection` 策略块、投影解析、空集合停 core 与恢复后重启 core、
+  拉取带设备头。
+- 夹具：`fixtures/projection-v1.json` 由服务端键集合断言与客户端解析断言共用。
+- 更正第一轮的两处判断：`JsonSnapshotStore` 属于 Raft 状态，设备记录不能“随它落盘”；按节点的
+  quota 写接口已废弃（`410 gone`），因此 `quota{}` 改报节点周期预算，不报每用户配额。
+
 ## 2026-12-16：主题建立
 
 - 起因：`openwrt-client` 的阶段表里有一行“S5 节点精益模式”，但全仓库只有三处提到它，且都写着

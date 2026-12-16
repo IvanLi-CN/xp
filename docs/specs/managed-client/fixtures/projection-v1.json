@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "generation": "0000000000000000000000000000000000000000000000000000000000000000",
+  "endpoints": [
+    {
+      "id": "endpoint-reality",
+      "name": "alice-node-a",
+      "address": "edge.example.com:443",
+      "transport": {
+        "kind": "reality",
+        "server_name": "sni.example.com",
+        "server_public_key": "PUBLIC_KEY_BASE64",
+        "short_id": "0123456789abcdef",
+        "path": "/xp-xhttp",
+        "uuid": "11111111-2222-3333-4444-555555555555"
+      }
+    },
+    {
+      "id": "endpoint-ss2022",
+      "name": "alice-node-b",
+      "address": "edge.example.com:8388",
+      "transport": {
+        "kind": "ss2022",
+        "server_psk": "c2VydmVyLXBzay0xNmJ5dGVz",
+        "user_psk": "dXNlci1wc2stMTZieXRlcw=="
+      }
+    },
+    {
+      "id": "endpoint-hysteria2",
+      "name": "alice-node-c",
+      "address": "edge.example.com:8443",
+      "transport": {
+        "kind": "hysteria2",
+        "server_name": "edge.example.com",
+        "auth": "user_01:password",
+        "cert_pin_sha256": "PIN",
+        "obfs_password": "obfs"
+      }
+    },
+    {
+      "id": "endpoint-unsupported",
+      "name": "alice-node-d",
+      "address": "edge.example.com:8443",
+      "transport": {
+        "kind": "unsupported",
+        "reason": "reality vision_tcp is not served by xp-client"
+      }
+    }
+  ],
+  "policy": {
+    "interval_secs": 86400,
+    "preferred_selected": "endpoint-ss2022",
+    "names": {}
+  },
+  "quota": {
+    "read_only": true,
+    "usage_included": false,
+    "limits": [
+      {
+        "node_id": "node-a",
+        "quota_limit_bytes": 0,
+        "quota_reset": { "policy": "monthly", "day_of_month": 1 }
+      }
+    ]
+  }
+}

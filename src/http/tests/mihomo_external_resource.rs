@@ -143,7 +143,10 @@ fn mirror_origin_resolution_preserves_proxy_header_precedence() {
         "forwarded-host.example".parse().unwrap(),
     );
     assert_eq!(
-        super::super::resolve_request_origin(&headers, "https://node.example/api"),
+        super::super::subscription_routes::resolve_request_origin(
+            &headers,
+            "https://node.example/api"
+        ),
         "https://forwarded.example"
     );
 
@@ -153,19 +156,28 @@ fn mirror_origin_resolution_preserves_proxy_header_precedence() {
         "https".parse().unwrap(),
     );
     assert_eq!(
-        super::super::resolve_request_origin(&headers, "https://node.example/api"),
+        super::super::subscription_routes::resolve_request_origin(
+            &headers,
+            "https://node.example/api"
+        ),
         "https://forwarded-host.example"
     );
 
     headers.clear();
     headers.insert(header::HOST, "host.example".parse().unwrap());
     assert_eq!(
-        super::super::resolve_request_origin(&headers, "https://node.example/api"),
+        super::super::subscription_routes::resolve_request_origin(
+            &headers,
+            "https://node.example/api"
+        ),
         "https://host.example"
     );
     headers.clear();
     assert_eq!(
-        super::super::resolve_request_origin(&headers, "https://node.example/api"),
+        super::super::subscription_routes::resolve_request_origin(
+            &headers,
+            "https://node.example/api"
+        ),
         "https://node.example"
     );
 }
