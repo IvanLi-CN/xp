@@ -199,7 +199,14 @@ REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLO
 
 ## Visual Evidence
 
-None：本主题不产生 UI 变更，也不需要视觉证据。
+- source_type: ui_demo
+  story_id_or_title: Grafana / XP · Node resources
+  state: 1500x1100, single node behind TLS, dark theme
+  evidence_note: Confirms the bundled dashboard renders all eight panels from the published
+  Resource Sample, that both template variables populate from delivered `cluster` / `node`
+  scrape labels, and that an imported dashboard reports no missing data source.
+  image:
+  ![Grafana XP node resources dashboard](./assets/grafana-dashboard-demo.png)
 
 ## 风险 / 开放问题 / 假设（Risks, Open Questions, Assumptions）
 
