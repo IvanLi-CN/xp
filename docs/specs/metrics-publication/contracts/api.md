@@ -38,13 +38,13 @@
 xp_metrics_info{version="3.48.0"} 1
 # HELP xp_metrics_sample_timestamp_seconds Unix time of the published Resource Sample.
 # TYPE xp_metrics_sample_timestamp_seconds gauge
-xp_metrics_sample_timestamp_seconds 1.765000000e+09
+xp_metrics_sample_timestamp_seconds 1765000000
 # HELP xp_metrics_capture_suspended Whether durable Resource Rollup capture is suspended.
 # TYPE xp_metrics_capture_suspended gauge
 xp_metrics_capture_suspended 0
 # HELP xp_runtime_rss_bytes Resident set size of one managed runtime.
 # TYPE xp_runtime_rss_bytes gauge
-xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
+xp_runtime_rss_bytes{role="xp"} 21495808
 ```
 
 ## GET /api/metrics/targets
