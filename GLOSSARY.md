@@ -536,7 +536,8 @@ _Avoid_: Metrics scrape, time-series point, probe result
 
 **Measurement Capability**:
 The explicit supported, partial or unsupported ability to provide one named measurement. An
-unreadable measurement is never represented as zero.
+unreadable measurement is never represented as zero; the published capability series projects
+it to 0 or 1.
 _Avoid_: Best-effort zero, permission error as utilization
 
 ## Metrics Publication
@@ -548,24 +549,19 @@ owns no retention.
 _Avoid_: Metrics platform, exporter stack, TSDB
 
 **Scrape Credential**:
-The read-only cluster-wide secret, held by each node as a node-local hash, that authorizes Metrics
-Publication and grants nothing else.
+The read-only cluster-wide credential: the collector holds its plaintext, while every node holds
+only its node-local argon2id hash. It authorizes Metrics Publication and grants nothing else.
 _Avoid_: Admin token, per-node API key, proxy credential
 
 **Metrics Target**:
-A node eligible for scraping: a DesiredState Node with a registered `api_base_url` and the
-publication capability. Eligibility is a membership fact, never a liveness claim.
+A node eligible for scraping: a DesiredState Node with a registered HTTPS `api_base_url` and
+the publication capability. Eligibility is a membership fact, never a liveness claim.
 _Avoid_: Monitoring node, live host, scrape host
 
 **Scrape Target Directory**:
 A node-served service discovery document that lists Metrics Targets with their scrape labels,
 built from that node's own membership view.
 _Avoid_: Static target list, inventory file, config export
-
-**Published Measurement**:
-A value series for one Resource Sample measurement, present only while that measurement is
-readable. Absence is never rendered as zero; the capability series carries the explanation.
-_Avoid_: Zero utilization, best-effort value
 
 ## Node Connections
 

@@ -76,7 +76,13 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "time()-max(xp_metrics_sample_timestamp_seconds{cluster=\"$c\",node=~\"$n\"})",
+          "legendFormat": "{{node}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ]
     },
@@ -95,7 +101,13 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "max(xp_metrics_capture_suspended{cluster=\"$c\",node=~\"$n\"})",
+          "legendFormat": "{{node}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ],
       "fieldConfig": {
@@ -154,7 +166,13 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "avg(xp_resource_cpu_busy_percent{cluster=\"$c\",node=~\"$n\"})",
+          "legendFormat": "{{node}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ]
     },
@@ -179,7 +197,13 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "avg(xp_resource_memory_available_bytes{cluster=\"$c\",node=~\"$n\"})",
+          "legendFormat": "{{node}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ]
     },
@@ -204,7 +228,13 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "xp_resource_filesystem_available_bytes{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{mount}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ]
     },
@@ -229,7 +259,13 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "xp_runtime_pss_bytes{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ]
     },
@@ -254,10 +290,22 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "xp_runtime_read_bytes_per_second{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}} read",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         },
         {
-          "refId": "B"
+          "refId": "B",
+          "expr": "xp_runtime_write_bytes_per_second{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}} write",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ]
     },
@@ -282,9 +330,49 @@
       },
       "targets": [
         {
-          "refId": "A"
+          "refId": "A",
+          "expr": "xp_runtime_fd_count{cluster=\"$c\",node=~\"$n\"}",
+          "legendFormat": "{{node}} {{role}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
         }
       ]
+    },
+    {
+      "type": "table",
+      "title": "Unreadable measurements",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{__name__=~\"xp_(resource|runtime)_capability\",cluster=\"$c\",node=~\"$n\"}==0",
+          "legendFormat": "{{node}} {{metric}}",
+          "instant": true,
+          "format": "table",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "options": {
+        "showHeader": true
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
     }
   ]
 }

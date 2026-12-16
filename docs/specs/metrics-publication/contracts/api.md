@@ -7,7 +7,8 @@
 
 - 环境变量：`XP_METRICS_SCRAPE_TOKEN_HASH`，argon2id PHC 字符串，明文至少 32 字节。
 - 认证头：`Authorization: Bearer <明文 token>`。客户端只发送明文，绝不发送哈希。
-- 集群内所有节点配置相同明文；该值不进入 Raft、日志、管理 API 响应或 Web 前端。
+- 集群内所有节点使用同一 scrape 凭据；每个节点只配置该凭据的 argon2id 哈希，明文只保留在
+  采集器一侧。哈希不进入 Raft、日志、管理 API 响应或 Web 前端。
 - 校验：首次成功后以 `SHA-256(token)` 缓存 60 秒，容量固定 4 条。缓存在进程内；哈希在启动时
   读取，轮换后需重启节点，重启即清空缓存。
 
@@ -78,6 +79,7 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 ## 指标族
 
 全部为 gauge。缺测时整条序列消失，不发布零值；可读性由 capability 序列表达。
+每行族名后的代码是该 measurement 的 `metric` 标签取值（capability 序列使用）。
 
 ### 身份与质量
 
@@ -93,9 +95,9 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 - `xp_resource_cpu_busy_percent` — `cpu_busy_percent`
 - `xp_resource_cpu_iowait_percent` — `cpu_iowait_percent`
 - `xp_resource_load1` — `load1`
-- `xp_resource_memory_bytes` — `memory_total_bytes`
+- `xp_resource_memory_bytes` — `memory_bytes`
 - `xp_resource_memory_available_bytes` — `memory_available_bytes`
-- `xp_resource_swap_bytes` — `swap_total_bytes`
+- `xp_resource_swap_bytes` — `swap_bytes`
 - `xp_resource_swap_free_bytes` — `swap_free_bytes`
 - `xp_resource_filesystem_bytes{mount}` — filesystem 总容量
 - `xp_resource_filesystem_available_bytes{mount}` — filesystem 可用容量

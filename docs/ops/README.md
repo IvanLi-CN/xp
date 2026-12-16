@@ -578,12 +578,23 @@ and both endpoints accept only the cluster scrape credential.
    docker compose up -d --force-recreate
    ```
 
+   Both shipped templates already forward `XP_METRICS_SCRAPE_TOKEN_HASH`; a Compose file forked
+   before this release must add `XP_METRICS_SCRAPE_TOKEN_HASH: ${XP_METRICS_SCRAPE_TOKEN_HASH:-}`
+   to the service `environment:` block itself, because Compose does not inject unreferenced keys.
+
 3. Store the plaintext on the collector host only, then point Prometheus at any node's directory;
    every node serves the same membership-derived list:
 
    ```bash
-   (umask 077 && printf '%s' "$TOKEN" | sudo tee /etc/prometheus/xp-metrics-token >/dev/null)
+   sudo install -m 0400 -o prometheus -g prometheus /dev/null /etc/prometheus/xp-metrics-token
+   printf '%s' "$TOKEN" | sudo tee /etc/prometheus/xp-metrics-token >/dev/null
    ```
+
+   `install` fixes the mode and owner, and `tee` only writes into that file: `umask` does not
+   survive `sudo`, so creating it in one step leaves the cluster-wide secret either readable by
+   every local account or unreadable by the service. Replace `prometheus:prometheus` with the
+   account that runs Prometheus (the official image runs as `nobody`). A file the service cannot
+   read fails the directory fetch too, so collection never starts and the target list looks empty.
 
    ```yaml
    scrape_configs:
@@ -624,6 +635,13 @@ sudo sed -i '/^XP_METRICS_SCRAPE_TOKEN_HASH=/d' /etc/xp/xp.env && sudo xp-ops xp
 A node missing from the directory usually has a non-HTTPS or unregistered `api_base_url`, has not
 reported `admin.metrics-scrape-v1` yet (it reports at startup and retries every 20 seconds until
 the first report lands), or shares its address with another node, which drops both whole.
+
+Common causes after a credential change are an edit that was never followed by a restart or
+recreate, and a hash that is present but unparseable.
+
+A node that answers 404 to a token you know is right has an empty or unparseable
+`XP_METRICS_SCRAPE_TOKEN_HASH`: the unparseable case warns at startup, and
+`sudo xp-ops metrics-token show` rejects it with `token_invalid`.
 `docs/specs/metrics-publication/assets/` carries the full scrape config and a Grafana dashboard.
 
 ## Reality fallback control-plane Mesh

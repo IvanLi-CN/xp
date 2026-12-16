@@ -27,30 +27,31 @@ xp-ops container run
 
 ### Required environment variables
 
-| Key                                            | Required when                | Notes                                                                                                                                   |
-| ---------------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `XP_NODE_NAME`                                 | always                       | Node display name                                                                                                                       |
-| `XP_ADMIN_TOKEN` or `XP_ADMIN_TOKEN_HASH`      | bootstrap node               | Required on every bootstrap-node start; a low-memory hash also rotates an existing joined node on restart                               |
-| `XP_JOIN_TOKEN`                                | join node first start        | Safe to keep set after join; restart will not re-run `xp join` if data already exists                                                   |
-| `XP_API_BASE_URL`                              | `XP_ENABLE_CLOUDFLARE=false` | Must be an HTTPS origin                                                                                                                 |
-| `XP_ENABLE_CLOUDFLARE=true`                    | optional                     | Enables Cloudflare provisioning + local `cloudflared`                                                                                   |
-| `XP_CLOUDFLARE_ACCOUNT_ID`                     | tunnel enabled               | Cloudflare account id                                                                                                                   |
-| `XP_CLOUDFLARE_HOSTNAME`                       | tunnel enabled               | Public hostname served by Tunnel                                                                                                        |
-| `XP_CLOUDFLARE_ZONE_ID`                        | optional                     | Strongly recommended to avoid a zone lookup on startup                                                                                  |
-| `XP_CLOUDFLARE_TUNNEL_NAME`                    | optional                     | Defaults to `xp-<node-name>`                                                                                                            |
-| `XP_ACCESS_HOST`                               | optional                     | Recommended when DDNS is enabled; use the public endpoint hostname (for example `node-1-ep.example.com`)                                |
-| `XP_CLOUDFLARE_DDNS_ENABLED=true`              | optional                     | Enables runtime DDNS for `XP_ACCESS_HOST`                                                                                               |
-| `XP_CLOUDFLARE_DDNS_ZONE_ID`                   | DDNS enabled                 | Optional when Tunnel and DDNS share the same zone; otherwise provide it explicitly                                                      |
-| `XP_VLESS_CANARY_BIND`                         | optional                     | Loopback TLS canary bind for xp-managed VLESS fallback; defaults to `127.0.0.1:39043`                                                   |
-| `XP_VLESS_CANARY_ACME_CONTACT_EMAIL`           | optional                     | ACME contact email for Let's Encrypt DNS-01                                                                                             |
-| `XP_VLESS_CANARY_CLOUDFLARE_ZONE_ID`           | optional                     | Overrides the canary DNS-01 zone; when unset, runtime first reuses `XP_CLOUDFLARE_DDNS_ZONE_ID`, then falls back to host-derived lookup |
-| `XP_VLESS_CANARY_DNS_PROPAGATION_TIMEOUT_SECS` | optional                     | DNS-01 DoH visibility wait budget; defaults to `180` seconds                                                                            |
-| `XP_DEFAULT_VLESS_PORT`                        | optional                     | Bootstrap port used only when the managed default VLESS endpoint is missing; managed SNI is derived from `XP_ACCESS_HOST`               |
-| `XP_DEFAULT_VLESS_SERVER_NAMES`                | optional                     | Deprecated bootstrap compatibility input; validated only when `XP_DEFAULT_VLESS_PORT` is set and never chooses managed VLESS SNI        |
-| `XP_DEFAULT_VLESS_FINGERPRINT`                 | optional                     | Defaults to `chrome`                                                                                                                    |
-| `XP_DEFAULT_SS_PORT`                           | optional                     | Bootstrap port used only when the managed default SS2022 endpoint is missing                                                            |
-| `XP_REVERSE_MESH_ENABLED`                      | legacy compatibility input   | Ignored by the current Native Reverse quarantine; assignments are retained for diagnosis and Direct/Public remains available            |
-| `CLOUDFLARE_API_TOKEN`                         | tunnel enabled               | Required on every start when Tunnel is enabled                                                                                          |
+| Key                                            | Required when                | Notes                                                                                                                                      |
+| ---------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `XP_NODE_NAME`                                 | always                       | Node display name                                                                                                                          |
+| `XP_ADMIN_TOKEN` or `XP_ADMIN_TOKEN_HASH`      | bootstrap node               | Required on every bootstrap-node start; a low-memory hash also rotates an existing joined node on restart                                  |
+| `XP_JOIN_TOKEN`                                | join node first start        | Safe to keep set after join; restart will not re-run `xp join` if data already exists                                                      |
+| `XP_METRICS_SCRAPE_TOKEN_HASH`                 | optional                     | Argon2id PHC of the read-only scrape credential; only the hash goes here, the collector holds the plaintext. Empty disables `/api/metrics` |
+| `XP_API_BASE_URL`                              | `XP_ENABLE_CLOUDFLARE=false` | Must be an HTTPS origin                                                                                                                    |
+| `XP_ENABLE_CLOUDFLARE=true`                    | optional                     | Enables Cloudflare provisioning + local `cloudflared`                                                                                      |
+| `XP_CLOUDFLARE_ACCOUNT_ID`                     | tunnel enabled               | Cloudflare account id                                                                                                                      |
+| `XP_CLOUDFLARE_HOSTNAME`                       | tunnel enabled               | Public hostname served by Tunnel                                                                                                           |
+| `XP_CLOUDFLARE_ZONE_ID`                        | optional                     | Strongly recommended to avoid a zone lookup on startup                                                                                     |
+| `XP_CLOUDFLARE_TUNNEL_NAME`                    | optional                     | Defaults to `xp-<node-name>`                                                                                                               |
+| `XP_ACCESS_HOST`                               | optional                     | Recommended when DDNS is enabled; use the public endpoint hostname (for example `node-1-ep.example.com`)                                   |
+| `XP_CLOUDFLARE_DDNS_ENABLED=true`              | optional                     | Enables runtime DDNS for `XP_ACCESS_HOST`                                                                                                  |
+| `XP_CLOUDFLARE_DDNS_ZONE_ID`                   | DDNS enabled                 | Optional when Tunnel and DDNS share the same zone; otherwise provide it explicitly                                                         |
+| `XP_VLESS_CANARY_BIND`                         | optional                     | Loopback TLS canary bind for xp-managed VLESS fallback; defaults to `127.0.0.1:39043`                                                      |
+| `XP_VLESS_CANARY_ACME_CONTACT_EMAIL`           | optional                     | ACME contact email for Let's Encrypt DNS-01                                                                                                |
+| `XP_VLESS_CANARY_CLOUDFLARE_ZONE_ID`           | optional                     | Overrides the canary DNS-01 zone; when unset, runtime first reuses `XP_CLOUDFLARE_DDNS_ZONE_ID`, then falls back to host-derived lookup    |
+| `XP_VLESS_CANARY_DNS_PROPAGATION_TIMEOUT_SECS` | optional                     | DNS-01 DoH visibility wait budget; defaults to `180` seconds                                                                               |
+| `XP_DEFAULT_VLESS_PORT`                        | optional                     | Bootstrap port used only when the managed default VLESS endpoint is missing; managed SNI is derived from `XP_ACCESS_HOST`                  |
+| `XP_DEFAULT_VLESS_SERVER_NAMES`                | optional                     | Deprecated bootstrap compatibility input; validated only when `XP_DEFAULT_VLESS_PORT` is set and never chooses managed VLESS SNI           |
+| `XP_DEFAULT_VLESS_FINGERPRINT`                 | optional                     | Defaults to `chrome`                                                                                                                       |
+| `XP_DEFAULT_SS_PORT`                           | optional                     | Bootstrap port used only when the managed default SS2022 endpoint is missing                                                               |
+| `XP_REVERSE_MESH_ENABLED`                      | legacy compatibility input   | Ignored by the current Native Reverse quarantine; assignments are retained for diagnosis and Direct/Public remains available               |
+| `CLOUDFLARE_API_TOKEN`                         | tunnel enabled               | Required on every start when Tunnel is enabled                                                                                             |
 
 ### Derived values
 

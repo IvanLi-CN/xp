@@ -121,6 +121,25 @@ impl Default for AdminTokenVerifier {
 }
 
 impl AdminTokenVerifier {
+    /// A verifier with a short wait, so a saturated-gate test finishes fast.
+    #[cfg(test)]
+    pub(crate) fn with_wait_timeout(wait_timeout: Duration) -> Self {
+        Self {
+            gate: Arc::new(Semaphore::new(1)),
+            wait_timeout,
+        }
+    }
+
+    /// Holds the only verification permit, so the next `verify` times out as busy.
+    #[cfg(test)]
+    pub(crate) async fn hold_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.gate
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("verification gate is open")
+    }
+
     pub async fn verify(
         &self,
         token_plaintext: String,

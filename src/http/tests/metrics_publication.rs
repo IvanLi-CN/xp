@@ -9,6 +9,7 @@ use tower::util::ServiceExt;
 use super::{ReconcileHandle, app_with_config, test_config};
 
 const SCRAPE_TOKEN: &str = "metrics-scrape-token-0123456789abcdef";
+const CAPABILITY: &str = crate::metrics_publication::METRICS_SCRAPE_CAPABILITY;
 const ADMIN_TOKEN: &str = "testtoken";
 
 fn scrape_token_hash() -> String {
@@ -135,6 +136,28 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     assert!(body.contains("# TYPE xp_metrics_info gauge"));
     assert!(body.contains("xp_metrics_capture_suspended"));
     assert!(!body.contains("user"));
+}
+
+#[tokio::test]
+async fn capabilities_advertise_the_scrape_surface_only_when_configured() {
+    for (hash, expected) in [(String::new(), false), (scrape_token_hash(), true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = scrape_app(&tmp, hash);
+        let response = app
+            .oneshot(get("/api/capabilities", None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let listed = body
+            .pointer("/capabilities")
+            .and_then(Value::as_array)
+            .expect("capabilities array")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|capability| capability == CAPABILITY);
+        assert_eq!(listed, expected, "hash configured: {expected}");
+    }
 }
 
 #[tokio::test]

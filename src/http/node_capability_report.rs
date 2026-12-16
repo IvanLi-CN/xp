@@ -97,12 +97,25 @@ pub(crate) fn spawn_capability_report_worker(state: AppState) {
         // retrying at the settle interval until the first report lands, then fall back to the slow
         // heartbeat.
         let mut reported_once = false;
+        let mut attempts: u32 = 0;
         loop {
             match report_own_capabilities_once(&state, &mut reported).await {
                 Ok(()) => reported_once = true,
                 Err(error) => tracing::debug!(%error, "capability self-report skipped"),
             }
-            let delay = if reported_once { 10 * 60 } else { 20 };
+            attempts = attempts.saturating_add(1);
+            // Bound the fast window: a permanent failure returns to the slow heartbeat instead
+            // of charging the control plane every twenty seconds forever.
+            if !reported_once && attempts == 15 {
+                tracing::warn!(
+                    "capability self-report still failing; using the ten-minute heartbeat"
+                );
+            }
+            let delay = if reported_once || attempts >= 15 {
+                10 * 60
+            } else {
+                20
+            };
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });

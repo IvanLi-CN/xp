@@ -155,7 +155,7 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - Given 使用 admin token 请求任一端点，When 令牌有效，Then 仍返回 401。
 - Given 两个节点注册了相同 `api_base_url`，When 请求目标目录，Then 该地址不出现在结果中。
 - Given 官方单镜像容器节点，When 采集器抓取其指标，Then 端点可达且指标族与 host-managed
-  节点一致。
+  节点一致。（待 M4 执行后成立）
 
 ## Verification
 
@@ -168,13 +168,15 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 - VER-MET-ABSENCE (REQ-MET-ABSENCE, REQ-MET-QUALITY): 单元测试覆盖 unsupported measurement、
   partial capability 与无快照三种输入，断言省略而非零值，并断言时间戳序列。
 - VER-MET-AUTH (REQ-MET-AUTH, REQ-MET-AUTH-COST): 路由测试覆盖未配置 404、错误凭据 401、
-  admin token 401、缓存命中放行与繁忙 503。
+  admin token 401、凭据配置后 200 与能力撤回；单元测试固定摘要缓存命中直接放行，以及验证
+  门占满时返回 `Busy` 而不放行。
 - VER-MET-TARGETS (REQ-MET-TARGETS, REQ-MET-ADVERTISE, REQ-MET-ADDRESS): 目标目录测试覆盖
   能力过滤、无 `api_base_url` 过滤、地址推导与重复地址整批丢弃。
-- VER-MET-DEPLOY (REQ-MET-DEPLOY): 三种部署形态各自验证端点可达；该端点纳入现有
-  128 MiB/no-swap `resource-evidence` 门禁。
-- VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS): 单元测试断言
-  固定族顺序与 `# TYPE` 唯一；路由测试断言两端点无 CORS 头，并断言 `Cache-Control: no-store`。
+- VER-MET-DEPLOY (REQ-MET-DEPLOY): 待执行。三种部署形态的端点可达性与 128 MiB/no-swap
+  `resource-evidence` 资源门禁尚未运行，见 `./IMPLEMENTATION.md` 的 M4，发布前必须补齐。
+- VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS,
+  REQ-MET-LABELS): 单元测试断言固定族顺序、`# TYPE` 唯一，以及每条序列的标签名都落在有界集合
+  内；路由测试断言两端点无 CORS 头，并断言 `Cache-Control: no-store`。
 - VER-MET-BOUNDARY (REQ-MET-NO-HISTORY, REQ-MET-STATE): 契约只冻结即时 gauge 族，没有历史族名；
   scrape 凭据、摘要缓存与目标目录都是节点本地运行态，不写入 Raft。
 
@@ -190,7 +192,7 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 ### Testing
 
 - Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
-- Integration tests: 三种部署形态的端点可达性与错误码。
+- Integration tests: 三种部署形态的端点可达性与错误码（M4，待执行）。
 - Resource: 端点纳入 128 MiB/no-swap 资源门禁，单次渲染不得引入新的常驻内存。
 
 ### UI / Storybook
@@ -217,7 +219,8 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
   state: 1500x1100, single node behind TLS, dark theme
   evidence_note: Confirms the bundled dashboard renders all eight panels from the published
   Resource Sample, that both template variables populate from delivered `cluster` / `node`
-  scrape labels, and that an imported dashboard reports no missing data source.
+  scrape labels, and that an imported dashboard reports no missing data source. The capture
+  predates the ninth panel, `Unreadable measurements`, which queries the capability families.
   image:
   ![Grafana XP node resources dashboard](./assets/grafana-dashboard-demo.png)
 

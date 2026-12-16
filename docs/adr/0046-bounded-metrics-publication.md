@@ -25,11 +25,12 @@ collector.
 
 ## Consequences
 
-- One read-only cluster-wide secret is distributed to every node as a node-local hash and is
-  never stored in Raft. A leaked node environment therefore reveals the bounded Resource Sample
-  gauges plus the node identities and registered admin addresses listed in the target directory,
-  which target discovery cannot avoid; it reveals no user, endpoint, IP or traffic series and
-  grants no write path.
+- One read-only cluster-wide credential is distributed to every node as a node-local argon2id
+  hash and is never stored in Raft; only the collector holds the plaintext. A leaked node
+  environment therefore yields no usable credential. A leaked collector credential does reveal
+  the bounded Resource Sample gauges plus the node identities and registered admin addresses
+  listed in the target directory, which target discovery cannot avoid; it reveals no user,
+  endpoint, IP or traffic series and grants no write path.
 - Verification is cached per process as `SHA-256(token)`, four entries for 60 seconds, so
   repeated scrapes do not pay Argon2 each time. The hash is read at process start, so changing
   the credential takes the restart the CLI already asks for: a restarted process starts with an
