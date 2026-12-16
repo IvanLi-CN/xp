@@ -29,7 +29,8 @@ Sing-box 等）消费订阅，XP 自身没有客户端运行时，也没有面�
 - In scope：`xp-client` 单二进制的两个角色（`core` 数据面、`daemon` 管理面）；`xp-transport`
   承载库的提取；OpenWrt 打包（`procd`、`uci`、固件体积约束）；可行的主机先行验证路径；
   `AGENTS.md`、`docs/ops/**` 与部署矩阵的同步。
-- Out of scope：把客户端接入 Raft 集群（节点精益模式属于后续主题）；在路由器上运行 `xp` 控制面；
+- Out of scope：把客户端接入 Raft 集群（受管辖的托管客户端另立
+  [托管客户端主题](../managed-client/SPEC.md)）；在路由器上运行 `xp` 控制面；
   新增协议实现或改写 `xp-proxy-core` 的既有编解码；替换 `endpoint_probe`；容器部署路径的客户端
   形态；向任何防火墙/路由子系统做权限委托。
 
@@ -318,8 +319,10 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - **固件体积**：TUN 引擎与用户态网络栈的增量不可预估，需在 S1 结束后重测；S0 的 5.29 MiB 不含 TUN 成本。
 - **GPL/许可边界**：复用 Mihomo 订阅与资源语义时只做语义兼容，不引入其代码。
-- **凭据暴露面**：现有订阅凭据是全局管理员级 token。OpenWrt 设备上任何能访问管理面的人都会持有它，因此 REQ-WEB-ADMIN
-  的本地认证是硬要求，且后续需要一个按用户约束的只读包接口。
+- **凭据暴露面**：订阅凭据是按用户的 `subscription_token`，只读、可轮换，作用域是该用户自己的订阅
+  （`admin_auth` 只包住 `/admin`）。它落在设备的 `config.json` 里，所以能读到该文件的本地管理员
+  即可取得该用户的订阅；REQ-WEB-ADMIN 的本地认证因此是硬要求。这不构成管理员级暴露，但设备丢失
+  时轮换该 token 是唯一正确的处理。
 - **OpenWrt 内存**：路由器可用内存远低于服务器，资源监控与日志必须在包内默认收敛。
 
 ## 参考资料（References）
