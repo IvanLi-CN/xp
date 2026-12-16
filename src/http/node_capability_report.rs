@@ -104,17 +104,19 @@ pub(crate) fn spawn_capability_report_worker(state: AppState) {
                 Err(error) => tracing::debug!(%error, "capability self-report skipped"),
             }
             attempts = attempts.saturating_add(1);
-            // Bound the fast window: a permanent failure returns to the slow heartbeat instead
-            // of charging the control plane every twenty seconds forever.
-            if !reported_once && attempts == 15 {
+            // One failed attempt must not hide this node for ten minutes, so the first report
+            // retries on a doubling delay: 20s, 40s, 80s and on, capped at the ten-minute
+            // heartbeat. The cap keeps every gap at or below the cadence this worker used before
+            // the fast window existed, so a late recovery is never reported later than it was.
+            if !reported_once && attempts == 6 {
                 tracing::warn!(
-                    "capability self-report still failing; using the ten-minute heartbeat"
+                    "capability self-report still failing; backing off to the ten-minute heartbeat"
                 );
             }
-            let delay = if reported_once || attempts >= 15 {
+            let delay = if reported_once {
                 10 * 60
             } else {
-                20
+                (20_u64 << (attempts - 1).min(5)).min(10 * 60)
             };
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
@@ -231,12 +233,55 @@ async fn own_capabilities(state: &AppState) -> Vec<String> {
         .map(str::to_string)
         .collect::<Vec<_>>();
     // A node without a scrape credential answers 404, so it must never be advertised as a target.
-    if state.config.metrics_scrape_token_hash().is_none() {
+    advertise_scrape_capability(
+        &mut capabilities,
+        state.config.metrics_scrape_token_hash().is_some(),
+    );
+    capabilities.sort();
+    capabilities.dedup();
+    capabilities
+}
+
+/// Drop the scrape capability unless this node can actually serve scrapes.
+///
+/// The directory is built from these reports, so advertising it without a credential publishes a
+/// target that can only answer 404.
+fn advertise_scrape_capability(capabilities: &mut Vec<String>, metrics_configured: bool) {
+    if !metrics_configured {
         capabilities.retain(|capability| {
             capability != crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
         });
     }
-    capabilities.sort();
-    capabilities.dedup();
-    capabilities
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advertise_scrape_capability;
+
+    fn base() -> Vec<String> {
+        vec![
+            "api.health".to_string(),
+            crate::metrics_publication::METRICS_SCRAPE_CAPABILITY.to_string(),
+        ]
+    }
+
+    #[test]
+    fn scrape_capability_is_advertised_only_with_a_configured_hash() {
+        let mut configured = base();
+        advertise_scrape_capability(&mut configured, true);
+        assert!(configured.iter().any(|capability| {
+            capability == crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        }));
+
+        let mut unconfigured = base();
+        advertise_scrape_capability(&mut unconfigured, false);
+        assert!(!unconfigured.iter().any(|capability| {
+            capability == crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        }));
+        assert!(
+            unconfigured
+                .iter()
+                .any(|capability| capability == "api.health")
+        );
+    }
 }
