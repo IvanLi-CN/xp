@@ -262,8 +262,9 @@ async fn target_directory_advertises_an_eligible_node() {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
     config.metrics_scrape_token_hash = scrape_token_hash();
-    // An eligible target needs an HTTPS origin; the loopback default is plain http.
     config.api_base_url = xp_test_fixtures::primary_api_url().to_owned();
+    // Eligibility needs a registered HTTPS origin; the fixture default is already one, and this
+    // line keeps the requirement visible instead of relying on it.
     let (router, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
 
     let node_id = {
