@@ -101,18 +101,21 @@
 - Metrics publication is read-only and node-local: `GET /api/metrics` renders the current Resource
   Sample and `GET /api/metrics/targets` the membership-derived scrape directory. Both accept only
   a Bearer plaintext whose argon2id hash is the one configured in
-  `XP_METRICS_SCRAPE_TOKEN_HASH` (that hash never authenticates), never the admin token, a login
-  JWT or an internal signature, and they carry no browser CORS headers. A host-managed node reads
-  the hash from `/etc/xp/xp.env` (`xp-ops metrics-token set`); a container node reads it from the
-  `environment:` entry both shipped Compose templates forward, so a credential change needs the
-  same restart or recreate as the admin token. An unconfigured or unparseable hash answers 404,
-  advertises no `admin.metrics-scrape-v1`, and stays out of every target directory. The export
-  serves no Rollup, history range or retention; history replay needs its own endpoint and
-  credential.
-- A scrape credential that duplicates the admin credential is refused: `xp-ops metrics-token set`
-  rejects the identical hash and the admin plaintext behind it, and a node configured with the
-  identical hash warns and keeps publication off, so the collector never holds a secret that also
-  opens the admin API.
+  `XP_METRICS_SCRAPE_TOKEN_HASH` (that hash never authenticates), not the admin token, a login
+  JWT or an internal signature, and they carry no browser CORS headers. A hash outside
+  `m=4096,t=3,p=1` cannot be verified by this build and counts as unconfigured. A host-managed
+  node reads the hash from `/etc/xp/xp.env` (`xp-ops metrics-token set`); a container node reads
+  it from the `environment:` entry both shipped Compose templates forward, so a credential change
+  needs the same restart or recreate as the admin token. An unconfigured or unparseable hash
+  answers 404, advertises no `admin.metrics-scrape-v1`, and stays out of every target directory.
+  The export serves no Rollup, history range or retention; history replay needs its own endpoint
+  and credential.
+- A scrape credential that duplicates the admin credential is refused in both directions:
+  `xp-ops metrics-token set` rejects the identical hash and the admin plaintext behind it, and
+  `xp-ops admin-token set` refuses a scrape secret, so neither command installs a read-only
+  credential as the admin token. A node configured with the identical hash warns and keeps
+  publication off. A re-hash of the admin plaintext under a different salt is invisible at
+  runtime; rotate the credential if that is suspected.
 - Managed runtime memory defaults are part of every deployment path: Xray uses
   `GOMEMLIMIT=48MiB`, `GOGC=100`, and level-0 `bufferSize=0`; cloudflared uses
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and `TUNNEL_MANAGEMENT_DIAGNOSTICS=false`.

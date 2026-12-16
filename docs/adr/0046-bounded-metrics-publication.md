@@ -4,7 +4,8 @@ XP exposes a fixed, bounded metric family from each node's existing in-memory Re
 Sample over a read-only scrape credential, and advertises scrape targets from cluster
 membership, so Prometheus can collect without XP becoming a time-series database. Resource
 Monitoring keeps its own Rollups and History Repository; XP never serves trend history to a
-collector.
+collector through this export. An online replay endpoint would be a separate decision with its own
+endpoint and credential.
 
 ## Considered Options
 
@@ -35,8 +36,9 @@ collector.
 - Verification is cached per process as `SHA-256(token)`, four entries for 60 seconds, so
   repeated scrapes do not pay Argon2 each time. The hash is read at process start, so changing
   the credential takes the restart the CLI already asks for: a restarted process starts with an
-  empty cache and rejects the old credential immediately. There is no no-restart revocation
-  window.
+  empty cache and rejects the old credential immediately. Revocation still requires that
+  restart, because the hash is read once at start; until then the old credential remains valid
+  on that node.
 - A target address is the registered `api_base_url` origin: its host and its port, 443 when the
   origin omits one. Rewriting every target to 443 would point a node registered on another port
   at a closed listener and would collapse two nodes behind one host into a duplicate address.
@@ -48,4 +50,8 @@ collector.
   `mount`, `state` and `metric`; `cluster` and `node` are attached only as scrape target
   labels, so one response stays within 128 series. Its body is about 4 KiB, up to 12 KiB with the
   two supported mounts, and grows with the mount path length rather than with cardinality.
-- The specs that prohibited Prometheus now prohibit only an unrestricted metrics platform.
+- The specs that prohibited Prometheus now exempt this bounded export; Loki, external TSDBs, cloud
+  monitoring, arbitrary labels, queries and scripts remain prohibited, and none of them exports
+  their history through it.
+- Prometheus and its retention stay operator-owned: XP adds no resident collector, scrape
+  scheduler or generated scrape configuration, so deployment ownership remains outside XP.

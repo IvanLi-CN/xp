@@ -45,8 +45,9 @@ None
 
 ### Non-goals
 
-- 不以 XP 自带组件引入外部监控系统；Resource Sample 的只读抓取出口由
-  `metrics-publication` 主题定义，只发布资源测量与可读性，本主题的运行态可用性不在该出口内。
+- 不在 XP 内建外部监控系统，也不向其导出本主题的运行态历史；唯一例外是
+  `metrics-publication` 主题定义的有界只读 Resource Sample 抓取出口，它发布有界的资源测量、
+  可读性与目标目录，不发布本主题的运行态可用性。
 - 不把运行态历史写入 Raft。
 - 不改动 Endpoint/User/Grant 业务模型。
 

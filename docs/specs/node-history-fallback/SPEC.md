@@ -21,8 +21,8 @@ None
 
 ### Non-goals
 
-- 不以 XP 自带组件引入 Loki、外部 TSDB 或云监控系统；Resource Sample 的只读抓取出口由
-  `metrics-publication` 主题定义，本主题历史不经该出口发布。
+- 不在 XP 内建 Loki、外部 TSDB 或云监控系统，也不向其导出本主题历史；唯一例外是
+  `metrics-publication` 主题定义的有界只读 Resource Sample 抓取出口，它不发布本主题历史。
 - 不改变 quota 计费规则、用户授权模型或 Xray inbound 生成逻辑。
 - 不要求失联节点继续实时更新；失联后只展示面板最后一次成功同步到的镜像。
 - 不把组件日状态扩展为完整小时桶；本规格只保存日终/当日最后一次可观测状态快照。
