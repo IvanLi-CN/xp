@@ -33,6 +33,40 @@ async fn admin_token_set_creates_env_when_missing() {
 }
 
 #[tokio::test]
+async fn admin_token_set_refuses_the_scrape_plaintext() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    // The scrape credential is broadcast to every node and held on the collector host, so
+    // promoting it to the admin token would hand that read-only secret the management API.
+    let scrape = xp_test_fixtures::tertiary_endpoint_tag();
+    let scrape_hash = crate::admin_token::hash_admin_token_argon2id(scrape).unwrap();
+    std::fs::write(
+        paths.etc_xp_env(),
+        format!("XP_METRICS_SCRAPE_TOKEN_HASH={}\n", scrape_hash.as_str()),
+    )
+    .unwrap();
+
+    let error = cmd_admin_token_set(
+        paths.clone(),
+        AdminTokenSetArgs {
+            hash: xp_test_fixtures::none(),
+            token: Some(scrape.to_owned()),
+            token_stdin: false,
+            keep_plaintext: false,
+            quiet: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code, 2);
+    let env = std::fs::read_to_string(paths.etc_xp_env()).unwrap();
+    assert!(!env.contains("XP_ADMIN_TOKEN_HASH"));
+}
+
+#[tokio::test]
 async fn admin_token_set_removes_plaintext_by_default() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf());

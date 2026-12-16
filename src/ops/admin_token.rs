@@ -2,10 +2,13 @@
 
 use crate::ops::cli::{AdminTokenSetArgs, AdminTokenShowArgs, ExitError};
 use crate::ops::paths::Paths;
-use crate::ops::token_env::{EnvHashSpec, persist_hash, resolve_hash, show_hash};
+use crate::ops::token_env::{
+    EnvHashSpec, METRICS_TOKEN_KEY, duplicates_stored_credential, persist_hash, resolve_hash,
+    show_hash,
+};
 
 const ADMIN_TOKEN: EnvHashSpec = EnvHashSpec {
-    hash_key: "XP_ADMIN_TOKEN_HASH",
+    hash_key: crate::ops::token_env::ADMIN_TOKEN_KEY,
     obsolete_plaintext_key: Some("XP_ADMIN_TOKEN"),
     label: "admin token",
 };
@@ -15,13 +18,26 @@ pub async fn cmd_admin_token_show(paths: Paths, args: AdminTokenShowArgs) -> Res
 }
 
 pub async fn cmd_admin_token_set(paths: Paths, args: AdminTokenSetArgs) -> Result<(), ExitError> {
-    let hash = resolve_hash(
+    let credential = resolve_hash(
         &ADMIN_TOKEN,
         args.hash.as_deref(),
         args.token.as_deref(),
         args.token_stdin,
-    )?
-    .hash;
+    )?;
+    // The scrape credential reaches every node and the collector host; installing it here would
+    // hand that read-only secret the management API.
+    if duplicates_stored_credential(
+        &paths,
+        METRICS_TOKEN_KEY,
+        credential.plaintext.as_deref(),
+        &credential.hash,
+    ) {
+        return Err(ExitError::new(
+            2,
+            "invalid_input: the admin token must not reuse the metrics scrape token",
+        ));
+    }
+    let hash = credential.hash;
     if args.dry_run {
         // Keep output stable for scripting; only indicate success.
         println!("ok");

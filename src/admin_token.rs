@@ -89,6 +89,18 @@ pub fn is_default_admin_token_hash_profile(expected: &AdminTokenHash) -> bool {
         && profile_value(&parsed, "p") == Some(ADMIN_TOKEN_PARALLELISM)
 }
 
+/// Whether this build would ever accept the hash at verification time.
+///
+/// A PHC outside the low-memory profile parses as argon2id but `verify_admin_token` rejects every
+/// attempt, so reusing it to decide "is this control surface configured" advertises a credential
+/// that can only answer 401.
+pub fn is_verifiable_admin_token_hash(expected: &AdminTokenHash) -> bool {
+    let Ok(parsed) = PasswordHash::new(expected.as_str()) else {
+        return false;
+    };
+    parsed.algorithm.as_str() == "argon2id" && is_supported_verification_profile(&parsed)
+}
+
 fn is_supported_verification_profile(parsed: &PasswordHash<'_>) -> bool {
     profile_value(parsed, "m").is_some_and(|value| value <= ADMIN_TOKEN_MEMORY_KIB)
         && profile_value(parsed, "t").is_some_and(|value| value <= ADMIN_TOKEN_TIME_COST)

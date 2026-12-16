@@ -8,7 +8,7 @@ use std::io::Read;
 
 use crate::admin_token::{
     hash_admin_token_argon2id, is_default_admin_token_hash_profile,
-    parse_admin_token_hash as parse_phc,
+    parse_admin_token_hash as parse_phc, verify_admin_token,
 };
 use crate::ops::cli::ExitError;
 use crate::ops::paths::Paths;
@@ -16,6 +16,12 @@ use crate::ops::util::{
     chmod, ensure_dir, is_test_root, shell_quote_single, shell_unquote_wrapping_quotes,
     write_string_if_changed,
 };
+
+/// The management credential key on a host-managed node.
+pub(crate) const ADMIN_TOKEN_KEY: &str = "XP_ADMIN_TOKEN_HASH";
+
+/// The read-only scrape credential key; it grants nothing but metrics publication.
+pub(crate) const METRICS_TOKEN_KEY: &str = "XP_METRICS_SCRAPE_TOKEN_HASH";
 
 /// One hashed credential key in `/etc/xp/xp.env`.
 pub(crate) struct EnvHashSpec {
@@ -61,11 +67,45 @@ pub(crate) fn existing_hash(paths: &Paths, hash_key: &str) -> Option<String> {
         .and_then(|raw| stored_value(&raw, hash_key))
 }
 
+/// Whether a pending credential duplicates the one already stored under `other_key`.
+///
+/// Both directions matter: the scrape credential is broadcast to every node and held by the
+/// collector, so letting either command install it as the admin token would hand a read-only secret
+/// the whole management API. Argon2id salts randomly, so the plaintext is compared by verification,
+/// not only the hash string.
+pub(crate) fn duplicates_stored_credential(
+    paths: &Paths,
+    other_key: &str,
+    plaintext: Option<&str>,
+    hash: &str,
+) -> bool {
+    let Some(stored) = existing_hash(paths, other_key) else {
+        return false;
+    };
+    if stored == hash {
+        return true;
+    }
+    let Some(plaintext) = plaintext else {
+        return false;
+    };
+    parse_phc(&stored).is_some_and(|expected| verify_admin_token(plaintext, &expected))
+}
+
 pub(crate) fn show_hash(
     paths: &Paths,
     spec: &EnvHashSpec,
     redacted: bool,
 ) -> Result<(), ExitError> {
+    println!("{}", rendered_hash(paths, spec, redacted)?);
+    Ok(())
+}
+
+/// The text `show` prints: the stored PHC, or its redacted form.
+pub(crate) fn rendered_hash(
+    paths: &Paths,
+    spec: &EnvHashSpec,
+    redacted: bool,
+) -> Result<String, ExitError> {
     let raw = std::fs::read_to_string(paths.etc_xp_env())
         .map_err(|_| ExitError::new(2, "token_missing: /etc/xp/xp.env not found"))?;
     let hash = spec
@@ -77,8 +117,7 @@ pub(crate) fn show_hash(
             format!("token_invalid: {} is present but invalid", spec.hash_key),
         ));
     }
-    println!("{}", if redacted { redact(&hash) } else { hash });
-    Ok(())
+    Ok(if redacted { redact(&hash) } else { hash })
 }
 
 /// A credential request turned into the hash to store.

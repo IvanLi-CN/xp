@@ -2,6 +2,7 @@ use crate::ops::cli::MetricsTokenSetArgs;
 use crate::ops::cli::MetricsTokenShowArgs;
 use crate::ops::metrics_token::{cmd_metrics_token_set, cmd_metrics_token_show};
 use crate::ops::paths::Paths;
+use crate::ops::token_env::{EnvHashSpec, METRICS_TOKEN_KEY, rendered_hash};
 use tempfile::tempdir;
 
 const VALID_HASH: &str = concat!(
@@ -151,4 +152,52 @@ async fn metrics_token_show_reads_the_stored_hash() {
     .await
     .unwrap_err();
     assert_eq!(error.code, 2);
+}
+
+fn spec() -> EnvHashSpec {
+    EnvHashSpec {
+        hash_key: METRICS_TOKEN_KEY,
+        obsolete_plaintext_key: None,
+        label: "metrics scrape token",
+    }
+}
+
+#[tokio::test]
+async fn show_prints_the_bare_phc_and_redacts_only_the_middle() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    cmd_metrics_token_set(paths.clone(), set_args(VALID_HASH))
+        .await
+        .unwrap();
+
+    // Operators copy this string into `--hash` on other nodes, and the parser neither trims quotes
+    // nor tolerates them, so the stored form must never be echoed back quoted.
+    let plain = rendered_hash(&paths, &spec(), false).unwrap();
+    assert_eq!(plain, VALID_HASH);
+    assert!(!plain.contains('\''));
+
+    let redacted = rendered_hash(&paths, &spec(), true).unwrap();
+    assert_ne!(redacted, plain);
+    assert_eq!(redacted.len(), plain.len());
+    assert_eq!(&redacted[..4], &plain[..4]);
+    assert_eq!(&redacted[plain.len() - 4..], &plain[plain.len() - 4..]);
+}
+
+#[tokio::test]
+async fn show_rejects_a_present_but_invalid_value() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    std::fs::write(
+        paths.etc_xp_env(),
+        format!("{METRICS_TOKEN_KEY}=not-a-phc\n"),
+    )
+    .unwrap();
+
+    let error = cmd_metrics_token_show(paths, MetricsTokenShowArgs { redacted: false })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, 2);
+    assert!(error.message.contains("token_invalid"), "{}", error.message);
 }

@@ -103,6 +103,26 @@ async fn a_scrape_hash_equal_to_the_admin_hash_stays_disabled() {
 }
 
 #[tokio::test]
+async fn an_unverifiable_scrape_hash_stays_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    // A m=65536 PHC parses as argon2id, but the verifier rejects every attempt: advertising it
+    // would publish a target that can only answer 401.
+    config.metrics_scrape_token_hash = concat!(
+        "$argon2id$v=19$m=65536,t=3,p=1$TqOws+M/ypxKCmnVcbWAdg$",
+        "VlLbEUvXvoESmlktijJp9QYD/jJklIIljA1vuce9P+k"
+    )
+    .to_string();
+    let app = app_with_config(&tmp, ReconcileHandle::noop(), config).0;
+
+    let response = app
+        .oneshot(get("/api/metrics", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn unconfigured_node_hides_both_endpoints() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, String::new());

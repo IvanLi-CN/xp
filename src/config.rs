@@ -538,7 +538,10 @@ impl Config {
         if duplicates_admin_hash(&self.metrics_scrape_token_hash, &self.admin_token_hash) {
             return None;
         }
+        // A hash outside the verification profile parses but never authenticates, so advertising it
+        // would publish a target that can only answer 401.
         parse_admin_token_hash(&self.metrics_scrape_token_hash)
+            .filter(crate::admin_token::is_verifiable_admin_token_hash)
     }
 
     pub fn effective_cloudflared_monitor_mode(&self) -> XrayRestartMode {
