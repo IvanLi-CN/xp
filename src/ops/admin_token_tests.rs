@@ -51,7 +51,7 @@ async fn admin_token_set_refuses_the_scrape_plaintext() {
         paths.clone(),
         AdminTokenSetArgs {
             hash: xp_test_fixtures::none(),
-            token: Some(scrape.to_owned()),
+            token: Some(xp_test_fixtures::tertiary_endpoint_tag().to_owned()),
             token_stdin: false,
             keep_plaintext: false,
             quiet: true,
