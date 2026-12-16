@@ -137,13 +137,23 @@ xp_runtime_rss_bytes{role="xp"} 21495808
 
 ## 渲染规则
 
-- 固定族顺序，每个 `# TYPE` 只出现一次。`xp_metrics_capability` 内先按 measurement 名称输出
-  domain 行，再按 `mount`、measurement 名称输出 filesystem 行；其余族的每条序列都是单值。
+- 固定族顺序，每个 `# TYPE` 只出现一次，顺序冻结为：`xp_metrics_info` →
+  `xp_metrics_sample_timestamp_seconds` → `xp_metrics_capture_suspended` → `xp_metrics_capability`
+  → 7 个 `xp_resource_*` 单值族（`cpu_busy_percent`、`cpu_iowait_percent`、`load1`、
+  `memory_bytes`、`memory_available_bytes`、`swap_bytes`、`swap_free_bytes`）→ 4 个 filesystem
+  族（同样按此序）→ `xp_runtime_capability` → `xp_runtime_state` → 7 个 `xp_runtime_*` 值族
+  （`cpu_percent`、`rss_bytes`、`pss_bytes`、`read_bytes_per_second`、
+  `write_bytes_per_second`、`fd_count`、`thread_count`）。`xp_metrics_capability` 内先按
+  measurement 名称输出 domain 行，再按 `mount`、measurement 名称输出 filesystem 行；其余族的
+  每条序列都是单值。上文的样本块是节选，不是连续输出。
 - `_total` 后缀只用于计数器；本主题没有计数器，因此所有指标都是 gauge。
 - 标签值转义 `\\`、`"`、`\n`；measurement 缺失即整条序列缺失。
 - 序列数有结构性上限 128：五个运行时角色加两个 filesystem 时约 108 条，四个角色的典型节点约
-  85 条。body 大小随 `mount` 路径长度增长（每条 filesystem 行都重复一次 mount），在受支持的
-  两个 mount 取值下典型约 4 KiB、最坏约 12 KiB；mount 路径更长时按此线性增加，序列数不变。
+  85 条；单个集群的总量是「可抓取节点数 × 128」，随节点数线性增长。
+- `mount` 标签长度冻结为最多 256 字节：更长的路径截断到 256 字节并追加 `#` 与该路径
+  SHA-256 的前 4 字节（8 个十六进制字符），因此共享长前缀的两个 mount 仍是不同序列，body
+  也不随配置路径增长。由此单次响应的字节上界是 `4 KiB + 8 × (256 + 9) + 512`，约 6.8 KiB；
+  两个受支持的 mount（`/`、`XP_DATA_DIR`）下典型约 4 KiB。序列数不变。
 
 ## 历史导出预留
 

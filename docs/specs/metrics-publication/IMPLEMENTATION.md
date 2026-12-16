@@ -13,7 +13,8 @@
   容量 4 条；繁忙时 503 `metrics_auth_busy`，从不降级放行。
 - `build_router_with_mesh_telemetry` 返回 `(Router, ResourceMonitorHandle)`，使路由测试能用
   同一实例先发布已知样本再断言响应体；`build_router` 与其他生产调用点只取第一项。
-- 现有 Resource Monitoring 的采样、Rollup、`/api/admin` 快照与 History 投递不受影响。
+- `mount` 标签上限 256 字节：更长路径截断并追加路径摘要，因此响应体不随配置的 data
+  directory 增长。
 - 现有 Resource Monitoring 的采样、Rollup、`/api/admin` 快照与 History 投递不受影响。
 
 ## Recorded Delivery State

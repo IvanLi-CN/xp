@@ -86,7 +86,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   “没有样本”。
 - REQ-MET-NO-HISTORY: 不得发布 Rollup、分钟桶、历史点或采集器可回填的历史接口。
 - REQ-MET-STATE: 本主题不写入 Raft。凭据哈希、校验缓存与目标目录都是节点本地运行态。
-- REQ-MET-DEPLOY: systemd、OpenRC 与官方单镜像容器节点必须暴露相同端点、指标族与错误码。
+- REQ-MET-DEPLOY: systemd、OpenRC 与官方单镜像容器节点必须暴露相同端点、错误码和同名同义的
+  指标族；实际出现的族取决于该节点的 measurement 可读性，族集合因此可以不同。
 - REQ-MET-CORS: 两个端点不得返回浏览器 CORS 头，也不得进入 PWA 静态资源或 Service Worker
   缓存。
 
@@ -120,7 +121,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   不发布零值序列。
 - 两个节点注册了同一 `api_base_url`：该地址的整批目标被丢弃，并在节点日志记录原因。
 - 节点能力串未上报（滚动升级中）：该节点不进目标目录，不产生 `up=0` 噪音。
-- `resource_domain` 为 `cgroup` 的容器节点：指标族相同，仅 measurement 覆盖不同。
+- `resource_domain` 为 `cgroup` 的容器节点：族名与语义相同，measurement 覆盖不同，不可读的
+  族整条省略而不是以 0 出现。
 
 ## 接口契约（Interfaces & Contracts）
 
@@ -144,8 +146,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 
 - Given 节点已配置 scrape 凭据哈希，When 用该凭据请求 `/api/metrics`，Then 返回 200 与至少
   `xp_metrics_info`、`xp_metrics_capture_suspended`，且响应中没有任何用户或 IP 标签。
-- Given 某 measurement 不可读，When 请求 `/api/metrics`，Then 该 metric 名称不出现，且对应
-  capability 序列为 0。
+- Given 某 measurement 不可读，When 请求 `/api/metrics`，Then 该 measurement 没有值样本行与
+  `# TYPE` 行，其名称只作为 capability 序列的 `metric` 标签取值以 0 出现。
 - Given 某 measurement 可读且值为 0，When 请求 `/api/metrics`，Then 该序列以 0 出现，与
   不可读情形可区分。
 - Given 集群包含两台可抓节点，When 请求 `/api/metrics/targets`，Then 返回两个对象，地址为
@@ -158,8 +160,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - Given 未配置 scrape 凭据哈希，When 请求任一端点，Then 返回 404。
 - Given 使用 admin token 请求任一端点，When 令牌有效，Then 仍返回 401。
 - Given 两个节点注册了相同 `api_base_url`，When 请求目标目录，Then 该地址不出现在结果中。
-- Given 官方单镜像容器节点，When 采集器抓取其指标，Then 端点可达且指标族与 host-managed
-  节点一致。（待 M4 执行后成立）
+- Given 官方单镜像容器节点，When 采集器抓取其指标，Then 端点可达，共同族的 HELP/TYPE 文本
+  与标签形状与 host-managed 节点逐字一致；不比较族数量。（待 M4 执行后成立）
 
 ## Verification
 
@@ -167,8 +169,8 @@ covers: REQ-MET-RENDER, REQ-MET-TARGETS, REQ-MET-AUTH, REQ-MET-AUTH-COST, REQ-ME
 REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLOY,
 REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE
 
-- VER-MET-RENDER (REQ-MET-RENDER): 单元测试以固定快照渲染，断言族顺序、`# TYPE` 唯一与
-  body 规模上限。
+- VER-MET-RENDER (REQ-MET-RENDER): 单元测试以固定快照渲染，逐项断言契约冻结的族顺序、
+  `# TYPE` 唯一、序列数上限，以及 mount 超长时截断后的 body 规模上限。
 - VER-MET-ABSENCE (REQ-MET-ABSENCE, REQ-MET-QUALITY): 单元测试覆盖 unsupported measurement、
   partial capability 与无快照三种输入，断言省略而非零值，并断言时间戳序列。
 - VER-MET-AUTH (REQ-MET-AUTH, REQ-MET-AUTH-COST): 路由测试覆盖未配置 404、错误凭据 401、
@@ -199,7 +201,9 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 
 - Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
 - Integration tests: 三种部署形态的端点可达性与错误码（M4，待执行）。
-- Resource: 端点纳入 128 MiB/no-swap 资源门禁，单次渲染不得引入新的常驻内存。
+- Resource: 端点纳入 128 MiB/no-swap 资源门禁；渲染缓冲以 4 KiB 初始容量构建，只随响应体
+  增长，响应体受契约冻结的约 6.8 KiB 上界约束，因此每次抓取不分配与快照或历史规模相关的
+  内存。
 
 ### UI / Storybook
 

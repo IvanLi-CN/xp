@@ -388,7 +388,8 @@ fn label_values_are_escaped() {
 
 #[test]
 fn series_count_is_bounded_whatever_the_mount_length() {
-    let long_mount = format!("/{}", "x".repeat(512));
+    // Below the frozen cap, so the label is the path itself and the body tracks its length.
+    let long_mount = format!("/{}", "x".repeat(200));
     // Same shape on both sides: one readable filesystem each, so only the mount string differs.
     let mut control = snapshot();
     control.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem("/data")];
@@ -404,11 +405,39 @@ fn series_count_is_bounded_whatever_the_mount_length() {
     assert_eq!(sample_count(&control_body), sample_count(&long_body));
     // Eight rows carry the label (four capability, four value), so growth tracks its length.
     assert!(
-        long_body.len() > control_body.len() + 8 * 500,
+        long_body.len() > control_body.len() + 8 * 190,
         "{} vs {} bytes",
         long_body.len(),
         control_body.len()
     );
+}
+
+#[test]
+fn a_mount_longer_than_the_cap_is_capped_and_still_distinct() {
+    let shared = "x".repeat(400);
+    let first = format!("/{shared}-one");
+    let second = format!("/{shared}-two");
+    let mut body = snapshot();
+    body.runtimes.clear();
+    body.domain.filesystems = vec![readable_filesystem(&first), readable_filesystem(&second)];
+    let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+
+    // The contract freezes a 256-byte label cap, so a data directory near the kernel path limit
+    // cannot grow the response with the configured path.
+    assert!(rendered.len() <= 12 * 1024, "{} bytes", rendered.len());
+    assert!(
+        !rendered.contains(&"x".repeat(300)),
+        "the uncapped path leaked into the body"
+    );
+    let capped = crate::metrics_publication::mount_label(&first);
+    assert!(capped.len() <= crate::metrics_publication::MOUNT_LABEL_MAX_BYTES + 9);
+    assert!(capped.contains('#'), "{capped}");
+    assert_ne!(
+        capped,
+        crate::metrics_publication::mount_label(&second),
+        "mounts sharing a long prefix must stay distinct series"
+    );
+    assert!(rendered.contains(&format!("mount=\"{capped}\"")));
 }
 
 #[test]

@@ -48,8 +48,10 @@ endpoint and credential.
   reports zero for missing data.
 - The structural bound is a fixed family set. Series labels are limited to `version`, `role`,
   `mount`, `state` and `metric`; `cluster` and `node` are attached only as scrape target
-  labels, so one response stays within 128 series. Its body is about 4 KiB, up to 12 KiB with the
-  two supported mounts, and grows with the mount path length rather than with cardinality.
+  labels, so one response stays within 128 series. A mount label is capped at 256 bytes with a
+  digest suffix when truncated, so two long paths stay distinct; the body stays about 4 KiB with
+  the two supported mounts, under a frozen bound near 7 KiB. Cluster-wide it is the scrapeable
+  node count times 128 series.
 - The specs that prohibited Prometheus now exempt this bounded export; Loki, external TSDBs, cloud
   monitoring, arbitrary labels, queries and scripts remain prohibited, and none of them exports
   their history through it.

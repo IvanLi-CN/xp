@@ -6,6 +6,7 @@
 //! delivery, Mesh or a new sample.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fmt,
     sync::Mutex as StdMutex,
@@ -153,6 +154,37 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     digest
 }
 
+/// The longest mount label the body may carry.
+///
+/// The contract freezes this so the response stays bounded even when an operator registers a data
+/// directory near the kernel path limit. A truncated label keeps a digest suffix so two mounts that
+/// share a long prefix stay distinct series.
+pub const MOUNT_LABEL_MAX_BYTES: usize = 256;
+
+/// The label rendered for one mount: the path itself, or a capped form with a digest suffix.
+pub fn mount_label(mount: &str) -> Cow<'_, str> {
+    use std::fmt::Write as _;
+    if mount.len() <= MOUNT_LABEL_MAX_BYTES {
+        return Cow::Borrowed(mount);
+    }
+    let digest = sha256_bytes(mount.as_bytes());
+    let mut capped = String::with_capacity(MOUNT_LABEL_MAX_BYTES + 9);
+    let mut taken = 0;
+    for character in mount.chars() {
+        let width = character.len_utf8();
+        if taken + width > MOUNT_LABEL_MAX_BYTES {
+            break;
+        }
+        capped.push(character);
+        taken += width;
+    }
+    capped.push('#');
+    for byte in &digest[..4] {
+        let _ = write!(capped, "{byte:02x}");
+    }
+    Cow::Owned(capped)
+}
+
 /// Render one node's current Resource Sample as Prometheus text exposition 0.0.4.
 ///
 /// Families appear in a fixed order, each `# TYPE` exactly once, and each family keeps its samples
@@ -242,7 +274,10 @@ fn render_capabilities(out: &mut String, snapshot: &ResourceSnapshot) {
             sample(
                 out,
                 "xp_metrics_capability",
-                &[("metric", metric), ("mount", filesystem.mount.as_str())],
+                &[
+                    ("metric", metric),
+                    ("mount", mount_label(&filesystem.mount).as_ref()),
+                ],
                 u8::from(present),
             );
         }
@@ -488,7 +523,12 @@ fn emit_filesystem_u64(
     family(out, name, help);
     for filesystem in filesystems {
         if let Some(value) = pick(filesystem) {
-            sample(out, name, &[("mount", filesystem.mount.as_str())], value);
+            sample(
+                out,
+                name,
+                &[("mount", mount_label(&filesystem.mount).as_ref())],
+                value,
+            );
         }
     }
 }
