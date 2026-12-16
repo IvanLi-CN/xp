@@ -741,6 +741,7 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
         mesh_telemetry,
         mesh_client,
     )
+    .0
     .layer(TraceLayer::new_for_http());
 
     info!(

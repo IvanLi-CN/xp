@@ -7,6 +7,8 @@
 
 - 环境变量：`XP_METRICS_SCRAPE_TOKEN_HASH`，argon2id PHC 字符串，明文至少 32 字节。
 - 认证头：`Authorization: Bearer <明文 token>`。客户端只发送明文，绝不发送哈希。
+- 与 `XP_ADMIN_TOKEN_HASH` 逐字相同的值不算已配置：节点启动时 warn，两个端点按未配置返回
+  404，`xp-ops metrics-token set` 返回 `invalid_input`。
 - 集群内所有节点使用同一 scrape 凭据；每个节点只配置该凭据的 argon2id 哈希，明文只保留在
   采集器一侧。哈希不进入 Raft、日志、管理 API 响应或 Web 前端。
 - 校验：首次成功后以 `SHA-256(token)` 缓存 60 秒，容量固定 4 条。缓存在进程内；哈希在启动时

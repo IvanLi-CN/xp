@@ -109,6 +109,8 @@
   advertises no `admin.metrics-scrape-v1`, and stays out of every target directory. The export
   serves no Rollup, history range or retention; history replay needs its own endpoint and
   credential.
+- A scrape hash that duplicates `XP_ADMIN_TOKEN_HASH` is not a credential: the node warns and
+  keeps publication off, so the collector never holds a secret that also opens the admin API.
 - Managed runtime memory defaults are part of every deployment path: Xray uses
   `GOMEMLIMIT=48MiB`, `GOGC=100`, and level-0 `bufferSize=0`; cloudflared uses
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and `TUNNEL_MANAGEMENT_DIAGNOSTICS=false`.

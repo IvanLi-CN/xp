@@ -556,6 +556,9 @@ and both endpoints accept only the cluster scrape credential.
 
 1. Create the credential once. `metrics-token set` stores only the hash, so keep the plaintext in
    your secret manager: it is what the collector sends.
+   Generate a new secret rather than reusing the admin token: the scrape credential must stay
+   read-only, so a hash identical to `XP_ADMIN_TOKEN_HASH` is refused and the node keeps
+   publishing nothing.
 
    ```bash
    TOKEN="$(openssl rand -base64 48)"
@@ -641,7 +644,8 @@ recreate, and a hash that is present but unparseable.
 
 A node that answers 404 to a token you know is right has an empty or unparseable
 `XP_METRICS_SCRAPE_TOKEN_HASH`: the unparseable case warns at startup, and
-`sudo xp-ops metrics-token show` rejects it with `token_invalid`.
+`sudo xp-ops metrics-token show` rejects it with `token_invalid`. The same 404 appears when
+that value is a literal copy of `XP_ADMIN_TOKEN_HASH`, which startup also warns about.
 `docs/specs/metrics-publication/assets/` carries the full scrape config and a Grafana dashboard.
 
 ## Reality fallback control-plane Mesh

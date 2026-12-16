@@ -64,6 +64,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   节点一个对象，标签携带该节点身份与抓取参数。
 - REQ-MET-AUTH: 两个端点只接受 scrape 凭据。admin token、登录 JWT 与内部签名一律不接受。
   未配置 scrape 凭据哈希时两个端点都返回 404，不回退到 admin 认证。
+  与 `XP_ADMIN_TOKEN_HASH` 逐字相同的哈希不算已配置：节点启动时 warn 并按未配置发布（404），
+  `xp-ops metrics-token set` 也拒绝写入，采集器不会拿到同时能开管理 API 的凭据。
 - REQ-MET-AUTH-COST: 凭据校验成功后以 `SHA-256(token)` 摘要缓存，TTL 固定 60 秒、容量固定
   4 条；校验繁忙时返回 503 `metrics_auth_busy`，不得降级为放行。
   该缓存只存在于进程内，用于避免重复 Argon2 开销；凭据哈希在启动时读取，因此轮换需要重启节点，
@@ -168,8 +170,9 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 - VER-MET-ABSENCE (REQ-MET-ABSENCE, REQ-MET-QUALITY): 单元测试覆盖 unsupported measurement、
   partial capability 与无快照三种输入，断言省略而非零值，并断言时间戳序列。
 - VER-MET-AUTH (REQ-MET-AUTH, REQ-MET-AUTH-COST): 路由测试覆盖未配置 404、错误凭据 401、
-  admin token 401、凭据配置后 200 与能力撤回；单元测试固定摘要缓存命中直接放行，以及验证
-  门占满时返回 `Busy` 而不放行。
+  admin token 401、凭据配置后 200 与能力撤回；ops 测试断言 `metrics-token set` 拒绝与
+  `XP_ADMIN_TOKEN_HASH` 逐字相同的哈希且不改写文件；单元测试固定摘要缓存命中直接放行，以及
+  验证门占满时返回 `Busy` 而不放行。
 - VER-MET-TARGETS (REQ-MET-TARGETS, REQ-MET-ADVERTISE, REQ-MET-ADDRESS): 目标目录测试覆盖
   能力过滤、无 `api_base_url` 过滤、地址推导与重复地址整批丢弃。
 - VER-MET-DEPLOY (REQ-MET-DEPLOY): 待执行。三种部署形态的端点可达性与 128 MiB/no-swap

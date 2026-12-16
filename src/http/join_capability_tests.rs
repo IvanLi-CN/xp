@@ -417,6 +417,7 @@ fn build_test_router(
         mesh_telemetry,
         mesh_client,
     )
+    .0
 }
 
 async fn run_orphan_repair_dry_run(

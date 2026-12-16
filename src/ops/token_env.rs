@@ -28,25 +28,37 @@ pub(crate) struct EnvHashSpec {
 
 impl EnvHashSpec {
     fn stored(&self, raw: &str) -> Option<String> {
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some(value) = line
-                .strip_prefix(self.hash_key)
-                .and_then(|rest| rest.strip_prefix('='))
-            else {
-                continue;
-            };
-            let value = shell_unquote_wrapping_quotes(value);
-            if value.is_empty() {
-                return None;
-            }
-            return Some(value.to_string());
-        }
-        None
+        stored_value(raw, self.hash_key)
     }
+}
+
+/// The value an `/etc/xp/xp.env` body stores under `hash_key`, if it stores one.
+fn stored_value(raw: &str, hash_key: &str) -> Option<String> {
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(value) = line
+            .strip_prefix(hash_key)
+            .and_then(|rest| rest.strip_prefix('='))
+        else {
+            continue;
+        };
+        let value = shell_unquote_wrapping_quotes(value);
+        if value.is_empty() {
+            return None;
+        }
+        return Some(value.to_string());
+    }
+    None
+}
+
+/// The hash already stored for `hash_key`, so a command can refuse a duplicate credential.
+pub(crate) fn existing_hash(paths: &Paths, hash_key: &str) -> Option<String> {
+    std::fs::read_to_string(paths.etc_xp_env())
+        .ok()
+        .and_then(|raw| stored_value(&raw, hash_key))
 }
 
 pub(crate) fn show_hash(

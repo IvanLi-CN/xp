@@ -81,9 +81,15 @@ impl MetricsScrapeCache {
 pub fn warn_if_scrape_hash_unusable(config: &crate::config::Config) {
     // An unusable hash disables the surface silently: the node answers 404 and stays out of every
     // target directory, which reads exactly like "nobody configured it".
-    if !config.metrics_scrape_token_hash.trim().is_empty()
-        && config.metrics_scrape_token_hash().is_none()
-    {
+    let raw = config.metrics_scrape_token_hash.trim();
+    if raw.is_empty() {
+        return;
+    }
+    if raw == config.admin_token_hash.trim() {
+        tracing::warn!(
+            "XP_METRICS_SCRAPE_TOKEN_HASH repeats XP_ADMIN_TOKEN_HASH; publication stays off"
+        );
+    } else if config.metrics_scrape_token_hash().is_none() {
         tracing::warn!(
             "XP_METRICS_SCRAPE_TOKEN_HASH is set but is not a valid argon2id PHC; \
              publication stays off"

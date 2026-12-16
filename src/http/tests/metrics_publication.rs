@@ -27,9 +27,20 @@ fn scrape_token_hash() -> String {
 }
 
 fn scrape_app(tmp: &tempfile::TempDir, hash: String) -> axum::Router {
+    scrape_app_with_monitor(tmp, hash).0
+}
+
+fn scrape_app_with_monitor(
+    tmp: &tempfile::TempDir,
+    hash: String,
+) -> (
+    axum::Router,
+    crate::resource_monitoring::ResourceMonitorHandle,
+) {
     let mut config = test_config(tmp.path().to_path_buf());
     config.metrics_scrape_token_hash = hash;
-    app_with_config(tmp, ReconcileHandle::noop(), config).0
+    let (router, _store, monitor) = app_with_config(tmp, ReconcileHandle::noop(), config);
+    (router, monitor)
 }
 
 fn get(uri: &str, bearer: Option<&str>, origin: Option<&str>) -> Request<Body> {
@@ -51,6 +62,29 @@ async fn body_json(response: axum::response::Response) -> Value {
 async fn body_text(response: axum::response::Response) -> String {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn a_scrape_hash_equal_to_the_admin_hash_stays_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    // The admin hash is a valid PHC string, so only the duplicate rule can keep the surface off.
+    config.metrics_scrape_token_hash = config.admin_token_hash.clone();
+    let app = app_with_config(&tmp, ReconcileHandle::noop(), config).0;
+
+    // The plaintext behind that hash authenticates on the admin surface; it must not scrape.
+    let response = app
+        .oneshot(get("/api/metrics", Some(ADMIN_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(response)
+            .await
+            .pointer("/error/code")
+            .and_then(Value::as_str),
+        Some("metrics_publication_disabled")
+    );
 }
 
 #[tokio::test]
@@ -136,6 +170,33 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     assert!(body.contains("# TYPE xp_metrics_info gauge"));
     assert!(body.contains("xp_metrics_capture_suspended"));
     assert!(!body.contains("user"));
+}
+
+#[tokio::test]
+async fn scrape_credential_serves_the_current_resource_sample() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, monitor) = scrape_app_with_monitor(&tmp, scrape_token_hash());
+    monitor.sample_once().await;
+    assert!(
+        monitor.latest().await.is_some(),
+        "sample_once must publish a sample"
+    );
+
+    let response = app
+        .oneshot(get("/api/metrics", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    // Rendering without a sample drops both families below, so a route that dropped the snapshot
+    // cannot produce this body. The monitor's own ticker also samples, so the values are compared
+    // by shape rather than by equality with one reading.
+    assert_ne!(
+        body,
+        crate::metrics_publication::render(None, crate::version::VERSION)
+    );
+    assert!(body.contains("xp_metrics_sample_timestamp_seconds "));
+    assert!(body.contains("xp_metrics_capability{metric="));
 }
 
 #[tokio::test]

@@ -254,14 +254,22 @@ pub(super) fn app_with(
     tmp: &TempDir,
     reconcile: ReconcileHandle,
 ) -> (axum::Router, Arc<Mutex<JsonSnapshotStore>>) {
-    app_with_config(tmp, reconcile, test_config(tmp.path().to_path_buf()))
+    let (router, store, _monitor) =
+        app_with_config(tmp, reconcile, test_config(tmp.path().to_path_buf()));
+    (router, store)
 }
 
+/// The router plus the resource monitor it serves scrapes from, so a route test can publish a
+/// known sample instead of whatever the host happened to read.
 fn app_with_config(
     tmp: &TempDir,
     reconcile: ReconcileHandle,
     config: Config,
-) -> (axum::Router, Arc<Mutex<JsonSnapshotStore>>) {
+) -> (
+    axum::Router,
+    Arc<Mutex<JsonSnapshotStore>>,
+    crate::resource_monitoring::ResourceMonitorHandle,
+) {
     let mut cluster = ClusterMetadata::init_new_cluster(
         tmp.path(),
         config.node_name.clone(),
@@ -298,7 +306,9 @@ fn app_with_config(
         false,
     );
     let geo_db_update = test_geo_db_update_handle(&config, store.clone());
-    let router = build_router(
+    let (mesh_telemetry, mesh_client) =
+        super::mesh_handles(&config, &cluster, &reconcile, &cluster_ca_pem);
+    let (router, resource_monitor) = super::build_router_with_mesh_telemetry(
         config.clone(),
         store.clone(),
         reconcile,
@@ -317,8 +327,10 @@ fn app_with_config(
         raft,
         None,
         geo_db_update,
+        mesh_telemetry,
+        mesh_client,
     );
-    (router, store)
+    (router, store, resource_monitor)
 }
 
 fn build_app_with_cluster_store_and_raft(

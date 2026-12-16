@@ -24,6 +24,27 @@ fn set_args(hash: &str) -> MetricsTokenSetArgs {
 }
 
 #[tokio::test]
+async fn metrics_token_set_refuses_the_admin_hash() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    std::fs::write(
+        paths.etc_xp_env(),
+        format!("XP_ADMIN_TOKEN_HASH={VALID_HASH}\n"),
+    )
+    .unwrap();
+
+    let error = cmd_metrics_token_set(paths.clone(), set_args(VALID_HASH))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, 2);
+    // The refusal happens before the write: the admin credential stays the only one in the file.
+    let env = std::fs::read_to_string(paths.etc_xp_env()).unwrap();
+    assert!(!env.contains("XP_METRICS_SCRAPE_TOKEN_HASH"));
+}
+
+#[tokio::test]
 async fn metrics_token_set_writes_only_the_metrics_key() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf());

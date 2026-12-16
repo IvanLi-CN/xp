@@ -6,13 +6,16 @@
 
 use crate::ops::cli::{ExitError, MetricsTokenSetArgs, MetricsTokenShowArgs};
 use crate::ops::paths::Paths;
-use crate::ops::token_env::{EnvHashSpec, persist_hash, resolve_hash, show_hash};
+use crate::ops::token_env::{EnvHashSpec, existing_hash, persist_hash, resolve_hash, show_hash};
 
 const METRICS_TOKEN: EnvHashSpec = EnvHashSpec {
     hash_key: "XP_METRICS_SCRAPE_TOKEN_HASH",
     obsolete_plaintext_key: None,
     label: "metrics scrape token",
 };
+
+/// The admin credential sits in the same file on a host-managed node.
+const ADMIN_TOKEN_KEY: &str = "XP_ADMIN_TOKEN_HASH";
 
 pub async fn cmd_metrics_token_show(
     paths: Paths,
@@ -31,6 +34,14 @@ pub async fn cmd_metrics_token_set(
         args.token.as_deref(),
         args.token_stdin,
     )?;
+    // The scrape credential must stay read-only: a copy of the admin hash would also open the
+    // admin API for whoever holds it.
+    if existing_hash(&paths, ADMIN_TOKEN_KEY).as_deref() == Some(hash.as_str()) {
+        return Err(ExitError::new(
+            2,
+            "invalid_input: the scrape credential must not reuse XP_ADMIN_TOKEN_HASH",
+        ));
+    }
     if args.dry_run {
         println!("ok");
         if !args.quiet {
