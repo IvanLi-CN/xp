@@ -20,7 +20,8 @@ pub async fn cmd_admin_token_set(paths: Paths, args: AdminTokenSetArgs) -> Resul
         args.hash.as_deref(),
         args.token.as_deref(),
         args.token_stdin,
-    )?;
+    )?
+    .hash;
     if args.dry_run {
         // Keep output stable for scripting; only indicate success.
         println!("ok");

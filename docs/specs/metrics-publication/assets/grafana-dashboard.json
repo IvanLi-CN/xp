@@ -77,7 +77,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "time()-max(xp_metrics_sample_timestamp_seconds{cluster=\"$c\",node=~\"$n\"})",
+          "expr": "time()-xp_metrics_sample_timestamp_seconds{cluster=\"$c\",node=~\"$n\"}",
           "legendFormat": "{{node}}",
           "datasource": {
             "type": "prometheus",
@@ -102,7 +102,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(xp_metrics_capture_suspended{cluster=\"$c\",node=~\"$n\"})",
+          "expr": "xp_metrics_capture_suspended{cluster=\"$c\",node=~\"$n\"}",
           "legendFormat": "{{node}}",
           "datasource": {
             "type": "prometheus",
@@ -167,7 +167,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "avg(xp_resource_cpu_busy_percent{cluster=\"$c\",node=~\"$n\"})",
+          "expr": "xp_resource_cpu_busy_percent{cluster=\"$c\",node=~\"$n\"}",
           "legendFormat": "{{node}}",
           "datasource": {
             "type": "prometheus",
@@ -198,7 +198,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "avg(xp_resource_memory_available_bytes{cluster=\"$c\",node=~\"$n\"})",
+          "expr": "xp_resource_memory_available_bytes{cluster=\"$c\",node=~\"$n\"}",
           "legendFormat": "{{node}}",
           "datasource": {
             "type": "prometheus",
@@ -356,7 +356,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "{__name__=~\"xp_(resource|runtime)_capability\",cluster=\"$c\",node=~\"$n\"}==0",
+          "expr": "{__name__=~\"xp_.*_capability\",cluster=\"$c\",node=~\"$n\"}==0",
           "legendFormat": "{{node}} {{metric}}",
           "instant": true,
           "format": "table",
@@ -372,7 +372,8 @@
       "fieldConfig": {
         "defaults": {},
         "overrides": []
-      }
+      },
+      "description": "0 = measurement present but unreadable, never a utilization value"
     }
   ]
 }

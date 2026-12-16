@@ -81,13 +81,22 @@ pub(crate) fn show_hash(
     Ok(())
 }
 
+/// A credential request turned into the hash to store.
+///
+/// The supplied plaintext rides along so a caller can reject a secret that duplicates another
+/// credential: argon2id salts randomly, so re-hashing a known secret never reproduces its hash.
+pub(crate) struct ResolvedCredential {
+    pub(crate) hash: String,
+    pub(crate) plaintext: Option<String>,
+}
+
 /// Turn the command-line credential request into an argon2id PHC string.
 pub(crate) fn resolve_hash(
     spec: &EnvHashSpec,
     hash: Option<&str>,
     token: Option<&str>,
     token_stdin: bool,
-) -> Result<String, ExitError> {
+) -> Result<ResolvedCredential, ExitError> {
     if let Some(hash) = hash {
         let Some(hash) = parse_phc(hash) else {
             return Err(ExitError::new(
@@ -101,7 +110,10 @@ pub(crate) fn resolve_hash(
                 "invalid_input: --hash must use argon2id m=4096,t=3,p=1",
             ));
         }
-        return Ok(hash.as_str().to_string());
+        return Ok(ResolvedCredential {
+            hash: hash.as_str().to_string(),
+            plaintext: None,
+        });
     }
 
     let token = if let Some(token) = token {
@@ -121,7 +133,10 @@ pub(crate) fn resolve_hash(
 
     let hash = hash_admin_token_argon2id(&token)
         .map_err(|e| ExitError::new(2, format!("invalid_input: {} hash: {e}", spec.label)))?;
-    Ok(hash.as_str().to_string())
+    Ok(ResolvedCredential {
+        hash: hash.as_str().to_string(),
+        plaintext: Some(token),
+    })
 }
 
 /// Replace the key in place, keeping every unrelated line and the file mode.

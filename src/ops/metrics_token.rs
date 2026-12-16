@@ -28,33 +28,49 @@ pub async fn cmd_metrics_token_set(
     paths: Paths,
     args: MetricsTokenSetArgs,
 ) -> Result<(), ExitError> {
-    let hash = resolve_hash(
+    let credential = resolve_hash(
         &METRICS_TOKEN,
         args.hash.as_deref(),
         args.token.as_deref(),
         args.token_stdin,
     )?;
-    // The scrape credential must stay read-only: a copy of the admin hash would also open the
-    // admin API for whoever holds it.
-    if existing_hash(&paths, ADMIN_TOKEN_KEY).as_deref() == Some(hash.as_str()) {
+    if reuses_admin_credential(&paths, credential.plaintext.as_deref(), &credential.hash) {
         return Err(ExitError::new(
             2,
-            "invalid_input: the scrape credential must not reuse XP_ADMIN_TOKEN_HASH",
+            "invalid_input: the scrape credential must not reuse the admin token",
         ));
     }
     if args.dry_run {
         println!("ok");
         if !args.quiet {
-            guidance(&hash);
+            guidance(&credential.hash);
         }
         return Ok(());
     }
-    persist_hash(&paths, &METRICS_TOKEN, &hash, false)?;
+    persist_hash(&paths, &METRICS_TOKEN, &credential.hash, false)?;
     println!("ok");
     if !args.quiet {
-        guidance(&hash);
+        guidance(&credential.hash);
     }
     Ok(())
+}
+
+/// A scrape credential must not be the admin credential.
+///
+/// Argon2id salts randomly, so piping the admin plaintext through `--token` yields a different
+/// hash string: comparing hashes alone would write a credential that also opens the admin API.
+fn reuses_admin_credential(paths: &Paths, plaintext: Option<&str>, hash: &str) -> bool {
+    let Some(admin_hash) = existing_hash(paths, ADMIN_TOKEN_KEY) else {
+        return false;
+    };
+    if admin_hash == hash {
+        return true;
+    }
+    let Some(plaintext) = plaintext else {
+        return false;
+    };
+    crate::admin_token::parse_admin_token_hash(&admin_hash)
+        .is_some_and(|expected| crate::admin_token::verify_admin_token(plaintext, &expected))
 }
 
 fn guidance(hash: &str) {

@@ -24,6 +24,41 @@ fn set_args(hash: &str) -> MetricsTokenSetArgs {
 }
 
 #[tokio::test]
+async fn metrics_token_set_refuses_the_admin_plaintext() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    // Any catalog secret above the 32-byte floor stands in for the admin token: what matters is
+    // that the stored admin hash was derived from exactly this plaintext.
+    let admin = xp_test_fixtures::tertiary_endpoint_tag();
+    let admin_hash = crate::admin_token::hash_admin_token_argon2id(admin).unwrap();
+    std::fs::write(
+        paths.etc_xp_env(),
+        format!("XP_ADMIN_TOKEN_HASH={}\n", admin_hash.as_str()),
+    )
+    .unwrap();
+
+    // Argon2id salts randomly, so this request hashes to a string that differs from the stored
+    // admin hash while carrying the same secret.
+    let error = cmd_metrics_token_set(
+        paths.clone(),
+        MetricsTokenSetArgs {
+            hash: xp_test_fixtures::none(),
+            token: Some(xp_test_fixtures::tertiary_endpoint_tag().to_owned()),
+            token_stdin: false,
+            quiet: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code, 2);
+    let env = std::fs::read_to_string(paths.etc_xp_env()).unwrap();
+    assert!(!env.contains("XP_METRICS_SCRAPE_TOKEN_HASH"));
+}
+
+#[tokio::test]
 async fn metrics_token_set_refuses_the_admin_hash() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf());
