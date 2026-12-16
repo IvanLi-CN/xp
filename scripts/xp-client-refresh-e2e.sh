@@ -1,6 +1,8 @@
 #!/bin/sh
 # Refresh gate: the daemon pulls its subscription on schedule, and a pull that fails keeps
 # the endpoint set it already installed.
+# The last phase serves a cluster projection instead of a feed, where an empty answer is
+# authoritative and must stop the core rather than keep a withdrawn exit.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
@@ -194,5 +196,71 @@ wait_for "the cycle reaches the status" \
   "status['config']['subscription']['interval_secs'] == 7200" 5
 wait_for "a deadline follows the stored cycle" \
   "status['config']['subscription']['next_due_at']" 5
+
+# A cluster projection is authoritative about the set: it replaces the feed's entries, the
+# operator's stored cycle still wins over the cluster's suggestion, and an empty answer stops
+# the core instead of keeping an exit the cluster just withdrew.
+psk=$(python3 -c 'import base64; print(base64.b64encode(bytes(range(16))).decode())')
+projection() {
+  generation=$1
+  body=$2
+  cat > feed/projection.json <<EOF
+{"schema_version": 1, "generation": "$generation", "endpoints": [$body],
+ "policy": {"interval_secs": 1800, "preferred_selected": "$3", "names": {}},
+ "quota": {"read_only": true, "usage_included": false, "limits": []}}
+EOF
+}
+entry() {
+  echo "{\"id\": \"$1\", \"name\": \"$2\", \"address\": \"127.0.0.1:65000\", \"transport\": {\"kind\": \"ss2022\", \"server_psk\": \"$psk\", \"user_psk\": \"$psk\"}}"
+}
+
+projection g1 "$(entry proj-1 proj-one)" proj-1
+(cd feed && exec python3 -m http.server "$FEED_PORT" --bind 127.0.0.1) > http.log 2>&1 &
+http_pid=$!
+for _ in $(seq 1 20); do
+  curl --noproxy '*' -sf "http://127.0.0.1:$FEED_PORT/projection.json" > /dev/null 2>&1 && break
+  sleep 1
+done
+if ! curl --noproxy '*' -sf "http://127.0.0.1:$FEED_PORT/projection.json" > /dev/null 2>&1; then
+  echo "the feed is not serving the projection" >&2
+  exit 4
+fi
+
+install_projection() {
+  code=$(curl --noproxy '*' -sS -o install.json -w '%{http_code}' -X POST \
+    -H "$auth" -H 'Content-Type: application/json' \
+    -d "{\"url\": \"http://127.0.0.1:$FEED_PORT/projection.json\"}" "$base/api/subscription")
+  if [ "$code" != 200 ]; then
+    echo "projection install failed with $code" >&2
+    cat install.json >&2
+    exit 5
+  fi
+}
+
+install_projection
+wait_for "projection replaced the feed set" "$names == ['proj-one']" 10
+wait_for "projection generation is reported" \
+  "status['config']['subscription']['generation'] == 'g1'" 5
+wait_for "the operator cycle still wins over the cluster's" \
+  "status['config']['subscription']['interval_secs'] == 7200" 5
+wait_for "the core runs on the projection" \
+  "status['core']['ok'] and status['core']['state'] == 'active'" 10
+
+projection g2 "" ""
+install_projection
+wait_for "an empty projection emptied the set" "status['config']['endpoints'] == []" 10
+if ! python3 -c 'import json; raise SystemExit(0 if json.load(open("install.json"))["imported"] == 0 else 1)'; then
+  echo "an empty projection did not install as an empty set" >&2
+  cat install.json >&2
+  exit 6
+fi
+echo "  ok: an empty projection installs as an empty set"
+wait_for "an empty projection stopped the core" "not status['core']" 20
+
+projection g3 "$(entry proj-2 proj-two)" proj-2
+install_projection
+wait_for "endpoints came back" "$names == ['proj-two']" 20
+wait_for "the restarted core is active" \
+  "status['core']['ok'] and status['core']['state'] == 'active'" 20
 
 echo "refresh-e2e: PASS"

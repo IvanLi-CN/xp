@@ -84,6 +84,7 @@ mod tests {
             endpoints: Vec::new(),
             selected: String::new(),
             subscription: None,
+            projection: None,
             reality_private_key: None,
         }
     }

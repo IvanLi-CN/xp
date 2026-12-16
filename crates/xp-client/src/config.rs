@@ -33,6 +33,10 @@ pub struct ClientConfig {
     pub selected: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<SubscriptionConfig>,
+    /// The policy the last cluster projection carried. Present only while the feed is one,
+    /// because a Mihomo body has no such block and must not inherit a stale one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<ProjectionState>,
     /// Client X25519 private key for REALITY endpoints, generated on first import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_private_key: Option<String>,
@@ -55,6 +59,23 @@ pub struct SubscriptionConfig {
     /// whatever the operator set here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_secs: Option<u64>,
+}
+
+/// What the cluster asked for, cached beside the endpoints it produced.
+///
+/// The operator's own selection and refresh cycle always win: these values only fill the
+/// gaps, so a cluster change never silently overrides a local choice.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectionState {
+    /// Content digest of the document these endpoints came from.
+    #[serde(default)]
+    pub generation: String,
+    /// The cycle the cluster suggests, used only while the operator set none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+    /// The endpoint the cluster prefers, used only while the operator pinned none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preferred_selected: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,12 +145,34 @@ impl ClientConfig {
                 .map(|endpoint| &endpoint.server)
                 .with_context(|| format!("selected endpoint {} is missing", self.selected));
         }
+        // A cluster preference fills the gap only while the operator pinned nothing.
+        let preferred = self
+            .projection
+            .as_ref()
+            .map(|projection| projection.preferred_selected.as_str())
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.endpoints.iter().find(|endpoint| endpoint.id == id));
+        if let Some(endpoint) = preferred {
+            return Ok(&endpoint.server);
+        }
         if let Some(endpoint) = self.endpoints.first() {
             return Ok(&endpoint.server);
         }
         self.server
             .as_ref()
             .context("no server configured: set server or import endpoints")
+    }
+
+    /// The refresh cycle in force: the operator's value, else the cluster's, else the default.
+    pub fn effective_interval_secs(&self) -> Option<u64> {
+        self.subscription
+            .as_ref()
+            .and_then(|feed| feed.interval_secs)
+            .or_else(|| {
+                self.projection
+                    .as_ref()
+                    .and_then(|projection| projection.interval_secs)
+            })
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -231,6 +274,18 @@ impl ClientConfig {
                      {MIN_SUBSCRIPTION_REFRESH_SECS}..{MAX_SUBSCRIPTION_REFRESH_SECS}"
                 );
             }
+        }
+        // The same bounds apply to a cluster suggestion: it becomes the cycle in force
+        // whenever the operator has not set one.
+        if let Some(interval) = self
+            .projection
+            .as_ref()
+            .and_then(|projection| projection.interval_secs)
+        {
+            anyhow::ensure!(
+                (MIN_SUBSCRIPTION_REFRESH_SECS..=MAX_SUBSCRIPTION_REFRESH_SECS).contains(&interval),
+                "projection interval_secs {interval} is out of range"
+            );
         }
         if self.server.is_some() || !self.endpoints.is_empty() {
             // A selection that no longer resolves leaves the core with nothing to dial.
@@ -429,6 +484,7 @@ mod tests {
             endpoints: Vec::new(),
             selected: String::new(),
             subscription: None,
+            projection: None,
             reality_private_key: None,
         }
     }
@@ -449,6 +505,59 @@ mod tests {
     #[test]
     fn accepts_the_shipped_document() {
         config().validate().expect("defaults are valid");
+    }
+
+    #[test]
+    fn a_cluster_preference_fills_only_an_unpinned_choice() {
+        let mut projected = config();
+        projected.endpoints = vec![
+            Endpoint {
+                id: "a".into(),
+                name: "a".into(),
+                server: hysteria2("a.example.com:443"),
+            },
+            Endpoint {
+                id: "b".into(),
+                name: "b".into(),
+                server: hysteria2("b.example.com:443"),
+            },
+        ];
+        projected.projection = Some(ProjectionState {
+            generation: "g".into(),
+            interval_secs: Some(1800),
+            preferred_selected: "b".into(),
+        });
+        assert_eq!(
+            projected.active_server().unwrap().address,
+            "b.example.com:443"
+        );
+        assert_eq!(projected.effective_interval_secs(), Some(1800));
+
+        // The operator's own pick and cycle always win over the cluster's.
+        projected.selected = "a".into();
+        assert_eq!(
+            projected.active_server().unwrap().address,
+            "a.example.com:443"
+        );
+        projected.subscription = Some(SubscriptionConfig {
+            url: "https://feed.example.com/sub".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            interval_secs: Some(60),
+        });
+        assert_eq!(projected.effective_interval_secs(), Some(60));
+
+        // A preference the current set cannot resolve falls back to the first endpoint.
+        projected.selected.clear();
+        projected.projection = Some(ProjectionState {
+            generation: "g".into(),
+            interval_secs: None,
+            preferred_selected: "gone".into(),
+        });
+        assert_eq!(
+            projected.active_server().unwrap().address,
+            "a.example.com:443"
+        );
+        assert_eq!(projected.effective_interval_secs(), Some(60));
     }
 
     #[test]

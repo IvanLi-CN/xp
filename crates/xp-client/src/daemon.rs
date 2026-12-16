@@ -287,6 +287,42 @@ impl DaemonState {
         Ok(pid)
     }
 
+    /// Whether a live core is answering for this daemon right now.
+    pub(crate) async fn core_running(&self) -> bool {
+        let mut guard = self.core.lock().await;
+        guard
+            .as_mut()
+            .map(|child| child.try_wait().ok().flatten().is_none())
+            .unwrap_or(false)
+    }
+
+    /// The headers every pull carries: a stable device label and the running build.
+    ///
+    /// The label is not a credential. It exists so the cluster can tell two routers of one
+    /// user apart, and it is created once, beside the config, on first use.
+    pub(crate) fn pull_headers(&self) -> Vec<(String, String)> {
+        vec![
+            ("x-xp-client-device".to_string(), self.device_id()),
+            (
+                "x-xp-client-version".to_string(),
+                crate::version().to_string(),
+            ),
+        ]
+    }
+
+    fn device_id(&self) -> String {
+        let path = self.config_path.with_file_name("device-id");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let id = crate::refresh::new_device_id(&path);
+        let _ = std::fs::write(&path, &id);
+        id
+    }
+
     pub(crate) async fn stop_core(&self) -> Result<()> {
         self.stopping.store(true, Ordering::SeqCst);
         // A core that answers the socket and then wedges must not block shutdown or an upgrade.
@@ -332,6 +368,8 @@ impl DaemonState {
 
     /// Pushes a new endpoint pool through Prepare/Activate without restarting the core.
     async fn apply_config(&self, config: &ClientConfig) -> Result<()> {
+        // An emptied projection stops the core; endpoints coming back must start it again.
+        self.start_core().await?;
         let snapshot = serde_json::to_value(config)?;
         let prepared = control::request(
             &self.control_socket,
@@ -501,9 +539,13 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                     "subscription": config.subscription.as_ref().map(|feed| json!({
                         "url": feed.url,
                         "updated_at": feed.updated_at,
-                        "interval_secs": feed
-                            .interval_secs
+                        "interval_secs": config
+                            .effective_interval_secs()
                             .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS),
+                        "generation": config
+                            .projection
+                            .as_ref()
+                            .map(|projection| projection.generation.clone()),
                         "last_attempt_at": refresh.last_attempt_at,
                         "last_error": refresh.last_error,
                         "next_due_at": refresh.next_due_at,
@@ -554,7 +596,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
-            let dropped = apply_endpoints(state, &mut config, endpoints).await?;
+            let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
             let skipped = [skipped, dropped].concat();
             Ok(json!({
                 "ok": true,
@@ -572,7 +614,8 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let subscribe: Subscribe = request.json()?;
             // The fetch runs outside the config lock: holding it across a 20 s fetch would
             // pin every other admin write for that long.
-            let body = crate::fetch::fetch_text(&subscribe.url).await?;
+            let body = crate::fetch::fetch_text_with_headers(&subscribe.url, &state.pull_headers())
+                .await?;
             let installed = refresh::install(state, &subscribe.url, &body, false).await?;
             Ok(json!({
                 "ok": true,
@@ -664,9 +707,22 @@ pub(crate) async fn apply_endpoints(
     state: &DaemonState,
     config: &mut ClientConfig,
     endpoints: Vec<Endpoint>,
+    authoritative: bool,
 ) -> Result<Vec<String>> {
     let (endpoints, skipped) = usable_endpoints(config, endpoints);
-    anyhow::ensure!(!endpoints.is_empty(), "no usable endpoints found");
+    if endpoints.is_empty() {
+        // A cluster projection may answer with no endpoint at all. That is a valid document,
+        // so the set is emptied and the core is stopped instead of keeping a withdrawn exit.
+        anyhow::ensure!(authoritative, "no usable endpoints found");
+        config.endpoints.clear();
+        config.selected.clear();
+        config.validate()?;
+        // Persist first: a core restarted against the old document would dial the exit the
+        // cluster just withdrew.
+        store::save(&state.config_path, config)?;
+        state.stop_core().await?;
+        return Ok(skipped);
+    }
     if config.selected.is_empty() {
         config.selected = endpoints[0].id.clone();
     } else if !endpoints
@@ -674,35 +730,49 @@ pub(crate) async fn apply_endpoints(
         .any(|endpoint| endpoint.id == config.selected)
     {
         // A feed reorder rewrites the ordinal-based ids. The selection follows the server it
-        // named, and a selection whose server is gone is an error rather than a silent switch
-        // to a different exit.
-        let previous = config
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == config.selected)
-            .map(|endpoint| (endpoint.name.clone(), endpoint.server.address.clone()));
-        let Some((name, address)) = previous else {
-            anyhow::bail!(
-                "selected endpoint {} is missing from the current set",
-                config.selected
-            );
-        };
-        let followed = endpoints
-            .iter()
-            .find(|endpoint| endpoint.name == name && endpoint.server.address == address)
-            .map(|endpoint| endpoint.id.clone());
-        match followed {
-            Some(id) => config.selected = id,
-            None => {
-                anyhow::bail!("selected endpoint {name} ({address}) is not in the imported set")
+        if authoritative {
+            // The cluster owns this set: a pin that vanished is not a reason to fail the
+            // pull. Clearing it hands the choice back to the policy order.
+            config.selected.clear();
+        } else {
+            // named, and a selection whose server is gone is an error rather than a silent switch
+            // to a different exit.
+            let previous = config
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == config.selected)
+                .map(|endpoint| (endpoint.name.clone(), endpoint.server.address.clone()));
+            let Some((name, address)) = previous else {
+                anyhow::bail!(
+                    "selected endpoint {} is missing from the current set",
+                    config.selected
+                );
+            };
+            let followed = endpoints
+                .iter()
+                .find(|endpoint| endpoint.name == name && endpoint.server.address == address)
+                .map(|endpoint| endpoint.id.clone());
+            match followed {
+                Some(id) => config.selected = id,
+                None => {
+                    anyhow::bail!("selected endpoint {name} ({address}) is not in the imported set")
+                }
             }
         }
     }
     config.endpoints = endpoints;
     // Nothing reaches disk unless the core could start with it.
     config.validate()?;
-    state.apply_config(config).await?;
-    store::save(&state.config_path, config)?;
+    if state.core_running().await {
+        state.apply_config(config).await?;
+        store::save(&state.config_path, config)?;
+    } else {
+        // The previous projection emptied the set and stopped the core. The document has to
+        // reach disk before a new core starts, because a core reads it once at startup.
+        store::save(&state.config_path, config)?;
+        state.start_core().await?;
+        state.wait_active().await?;
+    }
     Ok(skipped)
 }
 
@@ -883,6 +953,7 @@ mod tests {
             endpoints: Vec::new(),
             selected: String::new(),
             subscription: None,
+            projection: None,
             reality_private_key: None,
         }
     }

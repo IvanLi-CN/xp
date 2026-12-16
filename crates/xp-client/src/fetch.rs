@@ -15,6 +15,12 @@ const MAX_REDIRECTS: usize = 4;
 
 /// Fetches a subscription body as UTF-8 text.
 pub async fn fetch_text(url: &str) -> Result<String> {
+    fetch_text_with_headers(url, &[]).await
+}
+
+/// Fetches with request headers. The daemon sends its device label and build; a feed that
+/// ignores them is unaffected, because both are advisory.
+pub async fn fetch_text_with_headers(url: &str, headers: &[(String, String)]) -> Result<String> {
     let parsed = url::Url::parse(url).context("parse subscription url")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("subscription url must be http or https");
@@ -24,11 +30,11 @@ pub async fn fetch_text(url: &str) -> Result<String> {
         .redirect(reqwest::redirect::Policy::custom(redirect_policy))
         .build()
         .context("build subscription client")?;
-    let mut response = client
-        .get(parsed)
-        .send()
-        .await
-        .context("fetch subscription")?;
+    let mut request = client.get(parsed);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let mut response = request.send().await.context("fetch subscription")?;
     let status = response.status();
     if !status.is_success() {
         bail!("subscription returned HTTP {}", status.as_u16());

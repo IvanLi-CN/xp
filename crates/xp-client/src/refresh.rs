@@ -4,10 +4,13 @@
 //! fetched feed persists nothing unless the core accepted the new pool, so a failed attempt
 //! leaves the previous endpoint set exactly as it was and only the reported error moves.
 
-use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, SubscriptionConfig};
+use crate::config::{
+    ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, ProjectionState, SubscriptionConfig,
+};
 use crate::daemon::{DaemonState, apply_endpoints, ensure_client_key};
 use crate::subscription;
 use anyhow::Result;
+use sha2::{Digest as _, Sha256};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,7 +60,7 @@ pub(crate) fn spawn(state: Arc<DaemonState>) {
 impl DaemonState {
     /// One automatic attempt: fetch outside the config lock, install under it.
     async fn attempt_refresh(&self, url: &str) {
-        let result = match crate::fetch::fetch_text(url).await {
+        let result = match crate::fetch::fetch_text_with_headers(url, &self.pull_headers()).await {
             Ok(body) => install(self, url, &body, true).await,
             Err(error) => Err(error),
         };
@@ -67,8 +70,7 @@ impl DaemonState {
         }
         let interval = ClientConfig::load(&self.config_path)
             .ok()
-            .and_then(|config| config.subscription)
-            .and_then(|feed| feed.interval_secs);
+            .and_then(|config| config.effective_interval_secs());
         self.refresher.finish(&result, interval).await;
     }
 }
@@ -104,7 +106,17 @@ pub(crate) async fn install(
         updated_at: updated_at.clone(),
         interval_secs,
     });
-    let dropped = apply_endpoints(state, &mut config, report.endpoints).await?;
+    // A feed without this block clears the policy: a Mihomo body must not inherit the
+    // previous projection's preference or suggested cycle.
+    config.projection = report.policy.map(|policy| ProjectionState {
+        generation: policy.generation,
+        interval_secs: policy.interval_secs,
+        preferred_selected: policy.preferred_selected,
+    });
+    // A projection is authoritative about the set: an empty answer and a vanished pin are
+    // both its decisions, not failures.
+    let authoritative = config.projection.is_some();
+    let dropped = apply_endpoints(state, &mut config, report.endpoints, authoritative).await?;
     // `updated_at` just moved: the timer recomputes instead of sleeping out the old deadline.
     state.refresher.replan().await;
     Ok(Installed {
@@ -133,12 +145,9 @@ impl Refresher {
     /// How long to sleep before the next attempt. A document without a subscription only
     /// costs an idle poll.
     pub async fn next(&self, config_path: &Path) -> Duration {
-        let Some(feed) = configured(config_path) else {
+        let Some((feed, interval)) = configured(config_path) else {
             return IDLE_POLL;
         };
-        let interval = feed
-            .interval_secs
-            .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
         let now = unix_now();
         let mut schedule = self.schedule.lock().await;
         let due = match schedule.due {
@@ -161,7 +170,7 @@ impl Refresher {
             return None;
         }
         schedule.due = None;
-        configured(config_path).map(|feed| feed.url)
+        configured(config_path).map(|(feed, _)| feed.url)
     }
 
     /// Records the outcome and schedules the next attempt.
@@ -194,12 +203,8 @@ impl Refresher {
     /// which is the window between a replan and the next wake; doing it before the lock keeps
     /// the file read off the attempt path.
     pub async fn snapshot(&self, config_path: &Path) -> RefreshSnapshot {
-        let derived = configured(config_path).map(|feed| {
-            let interval = feed
-                .interval_secs
-                .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
-            next_due(&feed.updated_at, interval, unix_now())
-        });
+        let derived = configured(config_path)
+            .map(|(feed, interval)| next_due(&feed.updated_at, interval, unix_now()));
         let schedule = self.schedule.lock().await;
         RefreshSnapshot {
             last_attempt_at: schedule.last_attempt_at.clone(),
@@ -209,12 +214,15 @@ impl Refresher {
     }
 }
 
-/// The feed the document names, if any. An unreadable document is the same as none: the
-/// idle poll retries once the operator fixes it.
-fn configured(config_path: &Path) -> Option<SubscriptionConfig> {
-    ClientConfig::load(config_path)
-        .ok()
-        .and_then(|config| config.subscription)
+/// The feed the document names and the cycle it runs on, if any. An unreadable document is
+/// the same as none: the idle poll retries once the operator fixes it.
+fn configured(config_path: &Path) -> Option<(SubscriptionConfig, u64)> {
+    let config = ClientConfig::load(config_path).ok()?;
+    let feed = config.subscription.clone()?;
+    let interval = config
+        .effective_interval_secs()
+        .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
+    Some((feed, interval))
 }
 
 /// When a feed last updated at `updated_at` becomes due.
@@ -232,6 +240,19 @@ fn next_due(updated_at: &str, interval: u64, now: u64) -> u64 {
 /// Current UTC time as RFC 3339 with second precision.
 pub fn now_stamp() -> String {
     rfc3339(unix_now())
+}
+
+/// A device label for the pull log: enough entropy that two routers never collide, with no
+/// new dependency and no credential status.
+pub fn new_device_id(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(unix_now().to_be_bytes());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(elapsed.subsec_nanos().to_be_bytes());
+    }
+    hasher.update(std::process::id().to_be_bytes());
+    hasher.update(path.to_string_lossy().as_bytes());
+    hex::encode(&hasher.finalize()[..16])
 }
 
 /// The UTC stamp of a moment `seconds_ago` before now, used to date a counter's start from
