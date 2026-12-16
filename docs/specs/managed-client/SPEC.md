@@ -184,6 +184,8 @@
 - `src/http/subscription_routes.rs`：公开 `/sub/{token}` 路由、`load_subscription_context`、
   Mihomo 投影与客户端投影处理器。
 - `src/http/client_devices.rs`：设备登记与设备视图。
+- `web/src/api/adminClientDevices.ts` 与 `web/src/views/UserDetailsPage.tsx` 的
+  `Devices` 标签页：把设备视图接到管理页。
 - `crates/xp-client/src/subscription.rs`、`crates/xp-client/src/fetch.rs`：客户端侧解析与拉取。
 - `docs/specs/managed-client/fixtures/projection-v1.json`：两侧共用的投影夹具。
 - `docs/specs/openwrt-client/SPEC.md`：REQ-SUBSCRIPTION 与 REQ-CONFIG-MODEL。

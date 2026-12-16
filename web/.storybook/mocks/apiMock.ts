@@ -1,4 +1,5 @@
 import type { AlertsResponse } from "../../src/api/adminAlerts";
+import type { AdminClientDevice } from "../../src/api/adminClientDevices";
 import type {
 	AdminEndpoint,
 	AdminEndpointCreateRequest,
@@ -901,6 +902,19 @@ function createDefaultSeed(): MockStateSeed {
 			inferAutoAssignEndpointKindsFromEndpoints(endpoints, items),
 		]),
 	);
+	const userDevicesByUserId = Object.fromEntries(
+		users.map((user) => [
+			user.user_id,
+			[
+				{
+					device_id: `${user.user_id}-router`,
+					version: "0.1.0",
+					first_seen_at: fixtureCatalog.timestamp.recent(),
+					last_success_at: fixtureCatalog.timestamp.later(),
+				},
+			],
+		]),
+	) satisfies Record<string, AdminClientDevice[]>;
 
 	const alerts: AlertsResponse = {
 		partial: false,
@@ -984,6 +998,7 @@ function createDefaultSeed(): MockStateSeed {
 		users,
 		userAccessByUserId,
 		userAutoAssignEndpointKindsByUserId,
+		userDevicesByUserId,
 		nodeQuotas: [],
 		nodeIpUsageByNodeId,
 		nodeMihomoResourcePolicyByNodeId,
@@ -2394,6 +2409,21 @@ async function handleRequest(
 			items,
 		};
 		return jsonResponse(response);
+	}
+
+	const userDevicesMatch = path.match(
+		/^\/api\/admin\/users\/([^/]+)\/devices$/,
+	);
+	if (userDevicesMatch && method === "GET") {
+		const userId = decodeURIComponent(userDevicesMatch[1]);
+		const userExists = state.users.some((u) => u.user_id === userId);
+		if (!userExists) {
+			return errorResponse(404, "not_found", "user not found");
+		}
+		return jsonResponse({
+			user_id: userId,
+			devices: clone(state.userDevicesByUserId[userId] ?? []),
+		});
 	}
 
 	if (path === "/api/admin/alerts" && method === "GET") {

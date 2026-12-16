@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useRouterState } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { fetchAdminClientDevices } from "../api/adminClientDevices";
 import { fetchAdminEndpoints } from "../api/adminEndpoints";
 import type {
 	AdminIpUsageWindow,
@@ -115,6 +116,11 @@ function formatError(err: unknown): string {
 	}
 	if (err instanceof Error) return err.message;
 	return String(err);
+}
+function formatClientDeviceTimestamp(value: string): string {
+	const parsed = new Date(value);
+	if (Number.isNaN(parsed.getTime())) return value;
+	return parsed.toLocaleString();
 }
 function buildCellKey(nodeId: string, protocolId: string): string {
 	return `${nodeId}::${protocolId}`;
@@ -269,6 +275,12 @@ export function UserDetailsPage() {
 			(tab === "quotaStatus" || tab === "access"),
 		queryFn: ({ signal }) =>
 			fetchAdminUserNodeQuotaStatus(adminToken, userId, signal),
+	});
+	const clientDevicesQuery = useQuery({
+		queryKey: ["adminClientDevices", adminToken, userId],
+		enabled: enabledFor(usersCapability) && tab === "devices",
+		queryFn: ({ signal }) =>
+			fetchAdminClientDevices(adminToken, userId, signal),
 	});
 	const hasCurrentTrafficNodeOptions = trafficNodeOptionsUserId === userId;
 	const activeTrafficNodeForUser = resolveUserTrafficNodeFilter({
@@ -1778,6 +1790,63 @@ export function UserDetailsPage() {
 								</div>
 							);
 						})}
+					</div>
+				</ModuleTabsPanel>
+				<ModuleTabsPanel value="devices">
+					<div className="xp-card p-4 space-y-3">
+						<div>
+							<h3 className="font-semibold">Client devices</h3>
+							<p className="text-sm opacity-70">
+								A device shows up here after it pulls its projection. The log is
+								kept in this node's memory, so a restart forgets it and the next
+								pull puts the device back.
+							</p>
+						</div>
+						{clientDevicesQuery.isLoading &&
+						!hasQueryData(clientDevicesQuery) ? (
+							<PageState variant="loading" title="Loading client devices" />
+						) : null}
+						{!hasQueryData(clientDevicesQuery) &&
+						queryIsOfflineBlocked(clientDevicesQuery, runtime.isOnline) ? (
+							<PageState
+								variant="offline"
+								title="Offline device list unavailable"
+								description="Open the devices tab while online to keep the latest device list available offline."
+							/>
+						) : null}
+						{clientDevicesQuery.isError && !hasQueryData(clientDevicesQuery) ? (
+							<QueryErrorState
+								title="Failed to load client devices"
+								description={formatError(clientDevicesQuery.error)}
+								error={clientDevicesQuery.error}
+								loading={clientDevicesQuery.isFetching}
+								onRetry={() => clientDevicesQuery.refetch()}
+							/>
+						) : null}
+						{(clientDevicesQuery.data?.devices ?? []).length === 0 &&
+						hasQueryData(clientDevicesQuery) ? (
+							<PageState
+								variant="empty"
+								title="No client devices yet"
+								description="Nothing has pulled its projection from this node since it started."
+							/>
+						) : null}
+						{(clientDevicesQuery.data?.devices ?? []).map((device) => (
+							<div
+								key={device.device_id}
+								className="rounded-2xl border border-border/70 p-3 space-y-1"
+							>
+								<div className="font-mono text-sm">{device.device_id}</div>
+								<div className="text-sm">{`Version ${device.version}`}</div>
+								<div className="text-sm opacity-70">
+									First seen {formatClientDeviceTimestamp(device.first_seen_at)}
+								</div>
+								<div className="text-sm opacity-70">
+									Last pull{" "}
+									{formatClientDeviceTimestamp(device.last_success_at)}
+								</div>
+							</div>
+						))}
 					</div>
 				</ModuleTabsPanel>
 			</ModuleTabsLayout>

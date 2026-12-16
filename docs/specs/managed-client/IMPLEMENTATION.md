@@ -2,14 +2,16 @@
 
 ## 当前状态
 
-服务端投影、设备回报与客户端消费都已落地，并有单元测试与运行门禁证据。管理页上的设备视图只到
-API，尚未接 Web 页面（见「与 SPEC 的已知差距」）。
+服务端投影、设备回报与客户端消费都已落地，并有单元测试与运行门禁证据。管理页新增 `Devices`
+标签页，读取同一个设备视图接口，因此「运维能按用户看到设备」已经到页面层。
 
 ## 代码落点
 
 - `src/http/subscription_routes.rs`：公开 `/sub/{token}` 路由（含 `/xp-client` 投影）与两个
   投影共用的上下文装载。
 - `src/http/client_devices.rs`：有界设备登记与 `GET /api/admin/users/{user_id}/devices`。
+- `web/src/api/adminClientDevices.ts`：设备视图的读取与响应校验。
+- `web/src/views/UserDetailsPage.tsx`：用户详情页的 `Devices` 标签页（空列表是成功状态）。
 - `src/http/client_projection_tests.rs`：投影形状、成员集合一致性、空集合、404、设备视图、
   共享夹具。
 - `crates/xp-client/src/subscription.rs`：投影文档解析与 `unsupported` 报告。
@@ -67,10 +69,17 @@ API，尚未接 Web 页面（见「与 SPEC 的已知差距」）。
 - `cargo clippy -p xp-client --all-targets -- -D warnings`（agent VM）：0。
 - `python3 scripts/check-style-budget.py`：通过；三个被改动的基线文件行数未增长。
 
+### 管理页（macOS host）
+
+- `bunx vitest run src/views/UserDetailsPage.test.tsx`：28 passed，含 `Devices` 标签页两条
+  用例——列出拉取过的设备、空列表报空而不是报失败。
+- `bun run test-storybook`（storybook 8.6.14 + chromium）：364 passed，1 skipped；新增的
+  `DevicesTab` 故事在 mock 路由下渲染出设备卡片。
+
 ## 与 SPEC 的已知差距
 
-- 设备视图只有 API：`GET /api/admin/users/{user_id}/devices` 可用并有测试，但 Web 管理页还没有
-  这张表，REQ 的「运维能按用户看到设备」只到接口层。
+- 设备视图只在管理页的用户详情页里：`GET /api/admin/users/{user_id}/devices` 已接
+  `Devices` 标签页，但没有跨用户的设备总览页，也不进集群快照。
 - 共享夹具是形状契约：凭据由集群 CA 派生，无法静态化，所以夹具固定键集合与解析结果，不固定
   每条字段的取值语义。
 - 未对运行中的 XP 拉过投影：一致性与端到端证据来自 fake store 的单元测试与本地夹具；在真实

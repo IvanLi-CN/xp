@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fixtureCatalog } from "../fixture-policy/catalog";
 
+import { fetchAdminClientDevices } from "../api/adminClientDevices";
 import { fetchAdminEndpoints } from "../api/adminEndpoints";
 import {
 	type AdminUserIpUsageResponse,
@@ -60,6 +61,7 @@ vi.mock("../api/adminIpUsage");
 vi.mock("../api/adminUserAccess");
 vi.mock("../api/adminUserNodeQuotas");
 vi.mock("../api/adminUserNodeQuotaStatus");
+vi.mock("../api/adminClientDevices");
 vi.mock("../api/adminIpUsage");
 vi.mock("../api/subscription", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../api/subscription")>();
@@ -192,6 +194,18 @@ function setupMocks(args?: {
 				remaining_bytes: 1024,
 				cycle_end_at: null,
 				quota_reset_source: "user",
+			},
+		],
+	});
+
+	vi.mocked(fetchAdminClientDevices).mockResolvedValue({
+		user_id: fixtureCatalog.identifier.userPrimary(),
+		devices: [
+			{
+				device_id: "device-fixture-a",
+				version: "0.1.0",
+				first_seen_at: fixtureCatalog.timestamp.recent(),
+				last_success_at: fixtureCatalog.timestamp.later(),
 			},
 		],
 	});
@@ -884,6 +898,25 @@ rules: []
 			),
 		).toBeTruthy();
 	});
+	it("lists the client devices that pulled from this node", async () => {
+		setupMocks();
+		renderPage();
+
+		fireEvent.click(await screenByRole("button", "Devices"));
+		expect(await screenByText("device-fixture-a")).toBeTruthy();
+		expect(await screenByText("Version 0.1.0")).toBeTruthy();
+	});
+	it("reports an empty device list as empty rather than as a failure", async () => {
+		setupMocks();
+		vi.mocked(fetchAdminClientDevices).mockResolvedValueOnce({
+			user_id: fixtureCatalog.identifier.userPrimary(),
+			devices: [],
+		});
+		renderPage();
+
+		fireEvent.click(await screenByRole("button", "Devices"));
+		expect(await screenByText("No client devices yet")).toBeTruthy();
+	});
 	it("renders usage details groups and refetches when the window changes", async () => {
 		setupMocks({
 			ipUsage: {
@@ -1161,6 +1194,7 @@ async function screenByRole(role: string, name: string): Promise<HTMLElement> {
 		"User",
 		"Access",
 		"Quota status",
+		"Devices",
 		"Traffic",
 		"Usage details",
 	]);
