@@ -6,11 +6,11 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::util::ServiceExt;
 
-use super::{ReconcileHandle, app_with_config, test_config};
+use super::{ReconcileHandle, TEST_ADMIN_TOKEN, app_with_config, test_config};
 
 const SCRAPE_TOKEN: &str = "metrics-scrape-token-0123456789abcdef";
 const CAPABILITY: &str = crate::metrics_publication::METRICS_SCRAPE_CAPABILITY;
-const ADMIN_TOKEN: &str = "testtoken";
+const ADMIN_TOKEN: &str = TEST_ADMIN_TOKEN;
 
 fn scrape_token_hash() -> String {
     use argon2::password_hash::{PasswordHasher, SaltString};
@@ -184,7 +184,8 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     let body = body_text(response).await;
     assert!(body.contains("# TYPE xp_metrics_info gauge"));
     assert!(body.contains("xp_metrics_capture_suspended"));
-    assert!(!body.contains("user"));
+    // Node identity travels as a scrape target label, never as a series label.
+    assert!(!body.contains("node=\""));
 }
 
 #[tokio::test]
