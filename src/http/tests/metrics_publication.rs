@@ -238,6 +238,47 @@ async fn capabilities_advertise_the_scrape_surface_only_when_configured() {
 }
 
 #[tokio::test]
+async fn target_directory_advertises_an_eligible_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = scrape_token_hash();
+    // An eligible target needs an HTTPS origin; the loopback default is plain http.
+    config.api_base_url = xp_test_fixtures::primary_api_url().to_owned();
+    let (router, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+
+    let node_id = {
+        let store = store.lock().await;
+        let nodes = store.list_nodes();
+        assert_eq!(nodes.len(), 1, "the test cluster holds one node");
+        nodes[0].node_id.clone()
+    };
+    let report = crate::capability_evidence::NodeCapabilityReport::new(
+        crate::version::VERSION,
+        vec![CAPABILITY.to_string()],
+        xp_test_fixtures::baseline_timestamp().to_owned(),
+    );
+    let note =
+        crate::capability_evidence::encode_capability_report_note(&node_id, &report).unwrap();
+    store
+        .lock()
+        .await
+        .apply_command_and_save(crate::state::DesiredStateCommand::CompatNoop { note })
+        .unwrap();
+
+    let response = router
+        .oneshot(get("/api/metrics/targets", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    // A handler that looked the report up by the wrong key, or skipped the store, answers [].
+    let groups = body.as_array().expect("target array");
+    assert_eq!(groups.len(), 1, "{body}");
+    assert_eq!(groups[0]["labels"]["node"], node_id.as_str());
+    assert_eq!(groups[0]["targets"][0], "node-a.fixture.test:443");
+}
+
+#[tokio::test]
 async fn target_directory_is_an_empty_json_array_without_eligible_nodes() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, scrape_token_hash());
