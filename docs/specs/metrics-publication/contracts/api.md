@@ -134,11 +134,13 @@ xp_runtime_rss_bytes{role="xp"} 2.1459200e+07
 
 ## 渲染规则
 
-- 固定族顺序，每个 `# TYPE` 只出现一次，族内按标签字典序。
+- 固定族顺序，每个 `# TYPE` 只出现一次。`xp_metrics_capability` 内先按 measurement 名称输出
+  domain 行，再按 `mount`、measurement 名称输出 filesystem 行；其余族的每条序列都是单值。
 - `_total` 后缀只用于计数器；本主题没有计数器，因此所有指标都是 gauge。
 - 标签值转义 `\\`、`"`、`\n`；measurement 缺失即整条序列缺失。
-- 单节点上限 128 条序列、12 KiB body。五个运行时角色全在时最坏约 100 条，四个角色的
-  典型节点约 85 条、4 KiB。
+- 序列数有结构性上限 128：五个运行时角色加两个 filesystem 时约 108 条，四个角色的典型节点约
+  85 条。body 大小随 `mount` 路径长度增长（每条 filesystem 行都重复一次 mount），在受支持的
+  两个 mount 取值下典型约 4 KiB、最坏约 12 KiB；mount 路径更长时按此线性增加，序列数不变。
 
 ## 历史导出预留
 

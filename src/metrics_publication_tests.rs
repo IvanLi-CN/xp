@@ -70,8 +70,8 @@ fn snapshot() -> ResourceSnapshot {
             load1: measurement(Some(0.5)),
             memory_total_bytes: measurement(Some(8_589_934_592)),
             memory_available_bytes: measurement(Some(4_294_967_296)),
-            swap_total_bytes: measurement(Some(0)),
-            swap_free_bytes: measurement(Some(0)),
+            swap_total_bytes: measurement(Some(2_147_483_648)),
+            swap_free_bytes: measurement(Some(1_073_741_824)),
             filesystems: vec![
                 readable_filesystem("/"),
                 unreadable_filesystem("/var/lib/xp"),
@@ -92,6 +92,40 @@ fn family_count(body: &str, name: &str) -> usize {
 }
 
 #[test]
+fn suspended_capture_is_reported_as_one() {
+    let mut body = snapshot();
+    body.capture_state = "suspended".to_string();
+    let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+    assert!(rendered.contains("xp_metrics_capture_suspended 1\n"));
+}
+
+#[test]
+fn an_unreadable_domain_measurement_publishes_no_family() {
+    let mut body = snapshot();
+    body.domain.memory_available_bytes = measurement(xp_test_fixtures::none());
+    let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+    assert!(rendered.contains("xp_metrics_capability{metric=\"memory_available_bytes\"} 0"));
+    assert!(!rendered.contains("xp_resource_memory_available_bytes"));
+    // The sibling measurement stays readable, so the family list is not simply dropped.
+    assert!(rendered.contains("xp_resource_memory_bytes 8589934592\n"));
+}
+
+#[test]
+fn a_padded_copy_of_the_admin_hash_is_still_a_copy() {
+    let hash = xp_test_fixtures::tertiary_endpoint_tag();
+    assert!(crate::config::duplicates_admin_hash(
+        &format!("  {hash}\n"),
+        hash
+    ));
+    assert!(crate::config::duplicates_admin_hash(
+        hash,
+        &format!(" {hash} ")
+    ));
+    assert!(!crate::config::duplicates_admin_hash("", ""));
+    assert!(!crate::config::duplicates_admin_hash(hash, ""));
+}
+
+#[test]
 fn missing_measurement_is_omitted_and_reported_by_capability() {
     let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
     assert!(!body.contains("xp_runtime_pss_bytes{role=\"xray\"}"));
@@ -102,7 +136,9 @@ fn missing_measurement_is_omitted_and_reported_by_capability() {
 #[test]
 fn readable_zero_is_published_distinct_from_absence() {
     let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
-    assert!(body.contains("xp_resource_swap_bytes 0\n"));
+    // Distinct swap values, so a swapped pair cannot pass unnoticed.
+    assert!(body.contains("xp_resource_swap_bytes 2147483648\n"));
+    assert!(body.contains("xp_resource_swap_free_bytes 1073741824\n"));
     assert!(body.contains("xp_resource_cpu_iowait_percent 0\n"));
     // An unreadable filesystem keeps its capability series at zero and publishes no value.
     assert!(
@@ -201,6 +237,30 @@ fn label_values_are_escaped() {
     let mut direct = String::new();
     push_escaped(&mut direct, "a\nb");
     assert_eq!(direct, "a\\nb");
+}
+
+#[test]
+fn series_count_is_bounded_whatever_the_mount_length() {
+    let short = render(Some(&snapshot()), xp_test_fixtures::release_tag());
+    let long_mount = format!("/{}", "x".repeat(512));
+    let mut body = snapshot();
+    body.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem(&long_mount)];
+    let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+
+    // The contract bounds the series count structurally and the body by the mount path, so a long
+    // data directory must not change cardinality while it does grow the response.
+    let samples = rendered
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .count();
+    assert!(samples <= 128, "{samples} samples");
+    // Eight rows carry the label (four capability, four value), so growth tracks its length.
+    assert!(
+        rendered.len() > short.len() + 8 * 500,
+        "{} vs {} bytes",
+        rendered.len(),
+        short.len()
+    );
 }
 
 #[test]
@@ -349,6 +409,14 @@ fn non_https_addresses_are_not_targets() {
 }
 
 #[test]
+fn a_node_without_an_origin_is_not_a_target() {
+    // A node with no registered api_base_url has no scrape address, so scrape_targets skips it
+    // here rather than advertising an unreachable target.
+    assert_eq!(target_address(""), None);
+    assert_eq!(target_address("   "), None);
+}
+
+#[test]
 fn digest_cache_expires_after_the_documented_window() {
     let cache = MetricsScrapeCache::default();
     let digest = sha256_bytes(b"scrape-token");
@@ -429,4 +497,23 @@ async fn a_cached_token_short_circuits_and_a_busy_gate_never_allows() {
         ScrapeAuthOutcome::Busy,
         "a busy gate must fail closed"
     );
+}
+
+#[tokio::test]
+async fn a_rejected_token_is_never_remembered() {
+    use crate::admin_token::hash_admin_token_argon2id;
+
+    let cache = MetricsScrapeCache::default();
+    let expected = hash_admin_token_argon2id("scrape-cache-probe-0123456789abcdef").expect("hash");
+    let verifier = AdminTokenVerifier::with_wait_timeout(Duration::from_millis(50));
+    let wrong = "wrong-token-0123456789abcdef".to_owned();
+
+    // Caching a failure would allowlist the wrong token for the whole TTL.
+    for attempt in 0..2 {
+        assert_eq!(
+            authorize_scrape_with(&cache, &expected, wrong.clone(), &verifier).await,
+            ScrapeAuthOutcome::Rejected,
+            "attempt {attempt}"
+        );
+    }
 }

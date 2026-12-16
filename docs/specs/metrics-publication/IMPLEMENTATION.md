@@ -11,6 +11,9 @@
   `admin.metrics-scrape-v1`，该节点也不会出现在任何目标目录里。
 - `/api/metrics*` 跳过浏览器 CORS 中间件，凭据校验以 `SHA-256(token)` 摘要缓存 60 秒、
   容量 4 条；繁忙时 503 `metrics_auth_busy`，从不降级放行。
+- `build_router_with_mesh_telemetry` 返回 `(Router, ResourceMonitorHandle)`，使路由测试能用
+  同一实例先发布已知样本再断言响应体；`build_router` 与其他生产调用点只取第一项。
+- 现有 Resource Monitoring 的采样、Rollup、`/api/admin` 快照与 History 投递不受影响。
 - 现有 Resource Monitoring 的采样、Rollup、`/api/admin` 快照与 History 投递不受影响。
 
 ## Recorded Delivery State
@@ -22,7 +25,7 @@
 ## 实现里程碑（Milestones / Delivery checklist）
 
 - [x] M1: `/api/metrics` 渲染器与指标族单元测试（缺测省略、capability 映射、转义、族顺序、
-      序列与 body 上限）
+      序列上限与随 mount 路径增长的 body 规模）
 - [x] M2: scrape 凭据校验、摘要缓存与 404/401/503 错误语义（含 admin token 一律 401 的路由测试）
 - [x] M3: `/api/metrics/targets` 目标目录、能力上报与地址去重
 - [ ] M4: 三种部署形态的端点可达性与 128 MiB/no-swap `resource-evidence` 门禁尚未执行。

@@ -631,6 +631,14 @@ and both endpoints accept only the cluster scrape credential.
 A node without `XP_METRICS_SCRAPE_TOKEN_HASH` answers 404 and is not advertised as a target.
 Rotation needs the collector side first: write the new plaintext into its `credentials_file`, then
 replace the hash and restart every node. A node that has not restarted keeps accepting the old hash.
+The new PHC only comes from `set`, so mint it on one node and copy the printed hash to the rest:
+
+```bash
+TOKEN_NEW="$(openssl rand -base64 48)"
+printf '%s' "$TOKEN_NEW" | sudo xp-ops metrics-token set --token-stdin   # one node
+sudo xp-ops metrics-token show                                          # copy this PHC
+```
+
 Disable the surface on one node by deleting the key and restarting:
 
 ```bash
@@ -639,7 +647,9 @@ sudo sed -i '/^XP_METRICS_SCRAPE_TOKEN_HASH=/d' /etc/xp/xp.env && sudo xp-ops xp
 
 A node missing from the directory usually has a non-HTTPS or unregistered `api_base_url`, has not
 reported `admin.metrics-scrape-v1` yet (it reports at startup and retries every 20 seconds until
-the first report lands), or shares its address with another node, which drops both whole.
+the first report lands, for at most 15 attempts — about five minutes — then falls back to the
+ten-minute heartbeat with a warning), or shares its address with another node, which drops both
+whole.
 
 Common causes after a credential change are an edit that was never followed by a restart or
 recreate, and a hash that is present but unparseable.

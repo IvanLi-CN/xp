@@ -76,20 +76,24 @@ impl MetricsScrapeCache {
     }
 }
 
-/// Warn once at startup when the hash is present but unparseable, so a typo is not mistaken
-/// for an unconfigured node.
+/// Warn once at startup when the configured hash cannot enable publication, so a typo or a copied
+/// admin hash is not mistaken for an unconfigured node.
 pub fn warn_if_scrape_hash_unusable(config: &crate::config::Config) {
     // An unusable hash disables the surface silently: the node answers 404 and stays out of every
     // target directory, which reads exactly like "nobody configured it".
-    let raw = config.metrics_scrape_token_hash.trim();
-    if raw.is_empty() {
+    if config.metrics_scrape_token_hash().is_some()
+        || config.metrics_scrape_token_hash.trim().is_empty()
+    {
         return;
     }
-    if raw == config.admin_token_hash.trim() {
+    if crate::config::duplicates_admin_hash(
+        &config.metrics_scrape_token_hash,
+        &config.admin_token_hash,
+    ) {
         tracing::warn!(
             "XP_METRICS_SCRAPE_TOKEN_HASH repeats XP_ADMIN_TOKEN_HASH; publication stays off"
         );
-    } else if config.metrics_scrape_token_hash().is_none() {
+    } else {
         tracing::warn!(
             "XP_METRICS_SCRAPE_TOKEN_HASH is set but is not a valid argon2id PHC; \
              publication stays off"
@@ -207,7 +211,7 @@ fn render_capabilities(out: &mut String, snapshot: &ResourceSnapshot) {
     family(
         out,
         "xp_metrics_capability",
-        "Readability of one Resource Domain measurement, 0 or 1.",
+        "Readability of one node measurement, 0 or 1.",
     );
     let domain = &snapshot.domain;
     let readability = [
@@ -222,8 +226,8 @@ fn render_capabilities(out: &mut String, snapshot: &ResourceSnapshot) {
             domain.memory_available_bytes.value.is_some(),
         ),
         ("memory_bytes", domain.memory_total_bytes.value.is_some()),
-        ("swap_free_bytes", domain.swap_free_bytes.value.is_some()),
         ("swap_bytes", domain.swap_total_bytes.value.is_some()),
+        ("swap_free_bytes", domain.swap_free_bytes.value.is_some()),
     ];
     for (metric, present) in readability {
         sample(

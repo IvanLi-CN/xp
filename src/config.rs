@@ -518,6 +518,16 @@ pub struct Config {
     pub ip_geo_origin: String,
 }
 
+/// Whether the scrape hash is a copy of the admin hash.
+///
+/// Reusing it would hand the collector a credential that also opens the admin API, which the
+/// publication decision rejects. Both sides are trimmed because `/etc/xp/xp.env` and Compose
+/// values arrive verbatim: padding must not disguise a copy.
+pub(crate) fn duplicates_admin_hash(metrics: &str, admin: &str) -> bool {
+    let metrics = metrics.trim();
+    !metrics.is_empty() && metrics == admin.trim()
+}
+
 impl Config {
     pub fn admin_token_hash(&self) -> Option<AdminTokenHash> {
         parse_admin_token_hash(&self.admin_token_hash)
@@ -525,11 +535,7 @@ impl Config {
 
     /// The read-only scrape credential, or `None` when this node does not publish metrics.
     pub fn metrics_scrape_token_hash(&self) -> Option<AdminTokenHash> {
-        // Reusing the admin hash would hand the collector a credential that also opens the admin
-        // API, which the publication decision rejects. Refuse it instead of accepting a copy-paste.
-        if !self.metrics_scrape_token_hash.trim().is_empty()
-            && self.metrics_scrape_token_hash == self.admin_token_hash
-        {
+        if duplicates_admin_hash(&self.metrics_scrape_token_hash, &self.admin_token_hash) {
             return None;
         }
         parse_admin_token_hash(&self.metrics_scrape_token_hash)

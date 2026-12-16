@@ -15,7 +15,8 @@ collector.
 - `remote_write` from XP: it needs protobuf/snappy and unbounded retry buffering on nodes with
   a 128 MiB no-swap budget, and it hides the target liveness a scrape makes explicit.
 - A generic exporter with arbitrary label or query selection: unbounded cardinality, which is
-  what the original prohibition actually protected.
+  one of the four concerns the original prohibition covered, alongside retention, privilege and
+  deployment ownership.
 - Reusing the cluster admin token as the scrape credential: the collector would hold the
   cluster root credential, so a leaked collector configuration could read and mutate every API
   surface, and rotating the admin token would break console and collection together.
@@ -45,5 +46,6 @@ collector.
   reports zero for missing data.
 - The structural bound is a fixed family set. Series labels are limited to `version`, `role`,
   `mount`, `state` and `metric`; `cluster` and `node` are attached only as scrape target
-  labels, so one response stays within 128 series and 12 KiB.
+  labels, so one response stays within 128 series. Its body is about 4 KiB, up to 12 KiB with the
+  two supported mounts, and grows with the mount path length rather than with cardinality.
 - The specs that prohibited Prometheus now prohibit only an unrestricted metrics platform.

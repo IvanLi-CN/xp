@@ -176,7 +176,8 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
   `XP_ADMIN_TOKEN_HASH` 逐字相同的哈希、用 `--token` 提交的 admin 明文都不写入文件；单元测试
   固定摘要缓存命中直接放行，以及验证门占满时返回 `Busy` 而不放行。
 - VER-MET-TARGETS (REQ-MET-TARGETS, REQ-MET-ADVERTISE, REQ-MET-ADDRESS): 目标目录测试覆盖
-  能力过滤、无 `api_base_url` 过滤、地址推导与重复地址整批丢弃。
+  能力过滤、地址推导（含 IPv6 方括号与省略端口时的 443）、非 HTTPS 与空 origin 不被广告、
+  重复地址整批丢弃。
 - VER-MET-DEPLOY (REQ-MET-DEPLOY): 待执行。三种部署形态的端点可达性与 128 MiB/no-swap
   `resource-evidence` 资源门禁尚未运行，见 `./IMPLEMENTATION.md` 的 M4，发布前必须补齐。
 - VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS,

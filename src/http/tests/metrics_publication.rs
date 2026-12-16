@@ -65,6 +65,21 @@ async fn body_text(response: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn a_padded_admin_hash_is_not_a_credential() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    // /etc/xp/xp.env and Compose values arrive verbatim, so padding must not disguise the copy.
+    config.metrics_scrape_token_hash = format!("  {}\n", config.admin_token_hash);
+    let app = app_with_config(&tmp, ReconcileHandle::noop(), config).0;
+
+    let response = app
+        .oneshot(get("/api/metrics", Some(ADMIN_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_scrape_hash_equal_to_the_admin_hash_stays_disabled() {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
