@@ -1,7 +1,7 @@
 use crate::ops::cli::{
     AdminTokenCommand, CloudflareCommand, CloudflareTokenCommand, Command, ContainerCommand,
-    DeployArgs, ExitError, IngressGuardCommand, InitArgs, InstallArgs, MihomoCommand,
-    RuntimeCommand, UpgradeArgs, XpCommand, XpInstallArgs,
+    DeployArgs, ExitError, IngressGuardCommand, InitArgs, InstallArgs, MetricsTokenCommand,
+    MihomoCommand, RuntimeCommand, UpgradeArgs, XpCommand, XpInstallArgs,
 };
 use crate::ops::paths::Paths;
 use crate::ops::util::is_test_root;
@@ -32,6 +32,19 @@ pub fn preflight(paths: &Paths, command: &Option<Command>) -> Result<(), ExitErr
         Command::Status(_) => Ok(()),
         Command::AdminToken(AdminTokenCommand::Show(_)) => Ok(()),
         Command::AdminToken(AdminTokenCommand::Set(args)) => {
+            if args.dry_run {
+                return Ok(());
+            }
+            check_targets(
+                paths,
+                &[
+                    Target::dir(paths.etc_xp_dir(), "xp env dir"),
+                    Target::file(paths.etc_xp_env(), "xp env file"),
+                ],
+            )
+        }
+        Command::MetricsToken(MetricsTokenCommand::Show(_)) => Ok(()),
+        Command::MetricsToken(MetricsTokenCommand::Set(args)) => {
             if args.dry_run {
                 return Ok(());
             }

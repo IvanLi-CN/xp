@@ -81,6 +81,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Native Hysteria2       | active     | in progress    | [Spec][64] | -          | release gates |
 | Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details first |
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
+| Metrics publication    | active     | in progress    | [Spec][65] | -          | Prometheus    |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md
@@ -146,5 +147,6 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 [62]: endpoint-detail-tabs/SPEC.md
 [63]: resource-navigation-row/SPEC.md
 [64]: native-hysteria2-proxy/SPEC.md
+[65]: metrics-publication/SPEC.md
 
 | XP 运维 Skill | active | 项目内维护与 runtime 审计 | [SPEC](xp-infra-skill/SPEC.md) | - |

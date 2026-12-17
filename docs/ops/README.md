@@ -548,6 +548,154 @@ Contract:
 - Mihomo relay groups prefer `https://<access_host[:managed_vless_port]>/generate_204`, then fall back to `api_base_url + /api/health`, then `https://www.gstatic.com/generate_204`.
 - Legacy `XP_RELAY_PROBE_*` variables are removed; startup/sync now fails fast if they are still present.
 
+## Metrics publication (Prometheus scrape)
+
+XP publishes each node's current Resource Sample plus the cluster target directory for external
+collectors. It is a read-only surface: no Rollup, no history range and no retention leave the node,
+and both endpoints accept only the cluster scrape credential.
+
+1. Create the credential once. `metrics-token set` stores only the hash, so keep the plaintext in
+   your secret manager: it is what the collector sends.
+   Generate a new secret rather than reusing the admin token: the scrape credential must stay
+   read-only, so a hash identical to `XP_ADMIN_TOKEN_HASH` is refused and the node keeps
+   publishing nothing. Piping the admin token itself through `--token-stdin` is refused too, even
+   though it hashes to a different string: `set` checks the plaintext against the stored admin
+   hash.
+
+   The guard runs both ways: `admin-token set` refuses a scrape secret, because promoting it would
+   give the collector's credential the management API.
+
+   ```bash
+   TOKEN="$(openssl rand -base64 48)"
+   printf '%s' "$TOKEN" | sudo xp-ops metrics-token set --token-stdin
+   sudo xp-ops metrics-token show            # the hash for the other nodes
+   sudo xp-ops xp restart
+   ```
+
+2. Copy that same hash to every other host-managed node, then restart it:
+
+   ```bash
+   sudo xp-ops metrics-token set --hash '<hash from step 1>'
+   sudo xp-ops xp restart
+   ```
+
+   `--hash` refuses a hash this build cannot verify (profile bounds outside `m<=4096, t<=3, p=1`, a
+   salt or digest too short, or an unsupported Argon2 version), so a hash that would silently leave
+   publication off cannot be installed.
+
+   Docker/Compose nodes never read `/etc/xp/xp.env`. Put the PHC in the host-owned Compose
+   environment file, like `XP_ADMIN_TOKEN_HASH`, and recreate the service. Quote it with single
+   quotes: Compose interpolates `$` in unquoted and double-quoted values, so an unquoted PHC
+   arrives truncated and the node warns that it cannot verify the hash.
+
+   ```text
+   XP_METRICS_SCRAPE_TOKEN_HASH='$argon2id$v=19$m=4096,t=3,p=1$...'
+   ```
+
+   A Docker-only host has no `xp-ops` and the image entrypoint is fixed, so mint the PHC inside the
+   running container; `--dry-run` resolves and prints it without writing anything. The duplicate
+   guard reads the other credential from `/etc/xp/xp.env` and from the service environment, so this
+   in-container command still refuses the admin token; a re-hash of that plaintext under a different
+   salt stays undetectable, so rotate the credential if you suspect one.
+
+   ```bash
+   printf '%s' "$TOKEN" | docker compose exec -T xp xp-ops metrics-token set --token-stdin --dry-run
+   ```
+
+   Copy the printed `--hash '<phc>'` value into the environment file, then recreate the service:
+
+   ```bash
+   docker compose up -d --force-recreate
+   ```
+
+   Both shipped templates already forward `XP_METRICS_SCRAPE_TOKEN_HASH`; a Compose file forked
+   before this release must add `XP_METRICS_SCRAPE_TOKEN_HASH: ${XP_METRICS_SCRAPE_TOKEN_HASH:-}`
+   to the service `environment:` block itself, because Compose does not inject unreferenced keys.
+
+3. Store the plaintext on the collector host only, then point Prometheus at any node's directory;
+   every node serves the same membership-derived list:
+
+   ```bash
+   read -rsp 'scrape token: ' TOKEN; echo
+   sudo install -m 0400 -o prometheus -g prometheus /dev/null /etc/prometheus/xp-metrics-token
+   printf '%s' "$TOKEN" | sudo tee /etc/prometheus/xp-metrics-token >/dev/null
+   ```
+
+   `install` fixes the mode and owner, and `tee` only writes into that file: `umask` does not
+   survive `sudo`, so creating it in one step leaves the cluster-wide secret either readable by
+   every local account or unreadable by the service. Replace `prometheus:prometheus` with the
+   account that runs Prometheus (the official image runs as `nobody`). A file the service cannot
+   read fails the directory fetch too, so collection never starts and the target list looks empty.
+
+   ```yaml
+   scrape_configs:
+     - job_name: xp
+       http_sd_configs:
+         - url: https://<node-a>/api/metrics/targets
+           authorization:
+             type: Bearer
+             credentials_file: /etc/prometheus/xp-metrics-token
+         - url: https://<node-b>/api/metrics/targets
+           authorization:
+             type: Bearer
+             credentials_file: /etc/prometheus/xp-metrics-token
+       authorization:
+         type: Bearer
+         credentials_file: /etc/prometheus/xp-metrics-token
+   ```
+
+   The second directory is optional redundancy: both list the same cluster with identical labels,
+   so Prometheus collapses them to one target each.
+
+4. Verify both endpoints with the plaintext token, never the hash:
+
+   ```bash
+   curl -fsS -H "Authorization: Bearer $TOKEN" https://<node>/api/metrics | head
+   curl -fsS -H "Authorization: Bearer $TOKEN" https://<node>/api/metrics/targets
+   ```
+
+A node without `XP_METRICS_SCRAPE_TOKEN_HASH` answers 404 and is not advertised as a target.
+Rotation restarts nodes first and the collector last. A hash is read at startup, so writing it
+changes nothing until the service restarts; Prometheus re-reads `credentials_file` before every
+directory fetch and scrape. Rotating the collector first inverts the window: the nodes that have
+not restarted yet reject the new plaintext until each of them does. Either order therefore leaves
+a window in which `up{job="xp"}` is 0 for some nodes — those already restarted in the first order,
+those still on the old hash in the second — and no sample is backfilled afterwards.
+
+The new PHC only comes from `set`, so mint it on one node and copy the printed hash to the rest:
+
+```bash
+TOKEN_NEW="$(openssl rand -base64 48)"
+printf '%s' "$TOKEN_NEW" | sudo xp-ops metrics-token set --token-stdin   # one node
+sudo xp-ops metrics-token show                                          # copy this PHC
+```
+
+Disable the surface on one node by deleting the key and restarting:
+
+```bash
+sudo sed -i '/^XP_METRICS_SCRAPE_TOKEN_HASH=/d' /etc/xp/xp.env && sudo xp-ops xp restart
+```
+
+A node missing from the directory usually has a non-HTTPS or unregistered `api_base_url`, has not
+reported `admin.metrics-scrape-v1` yet (it reports at startup and retries on a doubling delay —
+20 s, 40 s, 80 s, 160 s, 300 s — until the first report lands, warns, and continues on the
+ten-minute heartbeat), or shares its address with another node, which drops both whole.
+
+Common causes after a credential change are an edit that was never followed by a restart or
+recreate, and a hash this build cannot verify.
+
+A node that answers 404 to a token you know is right has an empty or unparseable
+`XP_METRICS_SCRAPE_TOKEN_HASH`: the unparseable case warns at startup, and on a host-managed node
+`sudo xp-ops metrics-token show` rejects it with `token_invalid`. A Docker/Compose node has no
+`/etc/xp/xp.env`, so read the value in the host-owned Compose environment and the `xp` startup
+warning instead of that command. The same 404 appears when that value is a literal copy of
+`XP_ADMIN_TOKEN_HASH`, which startup also warns about, or when it uses an argon2id profile this
+build rejects at verification time (`m` above 4096, `t` above 3, `p` other than 1, or a salt or
+digest too short to verify); both warn at startup. A hash
+derived from the admin plaintext is not caught at runtime (salts differ), only by `set`; if you
+suspect one, rotate the credential.
+`docs/specs/metrics-publication/assets/` carries the full scrape config and a Grafana dashboard.
+
 ## Reality fallback control-plane Mesh
 
 Mesh is enabled for the cluster by default and is controlled by the Raft-persisted
@@ -925,6 +1073,17 @@ Required (or commonly set):
     container reconciles require `m=4096,t=3,p=1`.
   - For Docker/Compose, place the PHC only in the host-owned Compose environment file, then
     recreate the service through Compose. Do not place the plaintext token in the Compose file.
+- `XP_METRICS_SCRAPE_TOKEN_HASH` (optional)
+  - Argon2id PHC (`m=4096,t=3,p=1`, plaintext at least 32 bytes) for the read-only scrape
+    credential. Empty disables `/api/metrics` and keeps the node out of target discovery.
+  - A hash this build cannot verify counts as unset: the node answers 404, stays out of the
+    directory, and warns at startup. That is `m` above 4096, `t` above 3, `p` other than 1, a salt
+    or digest too short to verify, or a literal copy of `XP_ADMIN_TOKEN_HASH`; a cheaper in-profile
+    hash (`m=1024,t=1,p=1`) is verified with its own parameters, so publication stays on.
+  - Host-managed nodes read it from `/etc/xp/xp.env` (`sudo xp-ops metrics-token set`);
+    Docker/Compose nodes read it from the host-owned Compose environment file, exactly like
+    `XP_ADMIN_TOKEN_HASH`.
+  - Only the hash belongs in the environment file; the collector holds the plaintext.
 - `XP_XRAY_API_ADDR` (default: `127.0.0.1:10085`)
   - Address of the local `xray` gRPC API.
 - `XP_REVERSE_MESH_ENABLED` (legacy compatibility input; runtime remains quarantined)

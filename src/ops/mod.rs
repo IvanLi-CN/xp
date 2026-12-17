@@ -22,6 +22,9 @@ mod init;
 mod install;
 pub(crate) mod internal_auth;
 pub(crate) mod membership_lifecycle;
+mod metrics_token;
+#[cfg(test)]
+mod metrics_token_tests;
 mod mihomo;
 mod paths;
 mod platform;
@@ -40,6 +43,8 @@ mod runtime_defaults_tests;
 mod runtime_defaults_xray_tests;
 mod runtime_selection;
 mod status;
+mod token_cli;
+mod token_env;
 mod tui;
 mod upgrade;
 pub(crate) mod upgrade_artifacts;

@@ -45,7 +45,9 @@ None
 
 ### Non-goals
 
-- 不引入 Prometheus/Loki 等外部监控系统。
+- 不在 XP 内建、托管或代为部署外部监控系统，也不向其导出本主题的运行态历史；唯一例外是
+  `metrics-publication` 主题定义的有界只读 Resource Sample 抓取出口，它发布有界的资源测量、
+  可读性与目标目录，不发布本主题的运行态可用性。
 - 不把运行态历史写入 Raft。
 - 不改动 Endpoint/User/Grant 业务模型。
 

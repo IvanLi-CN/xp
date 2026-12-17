@@ -29,6 +29,7 @@ mod api_error;
 mod embedded_ui;
 mod endpoint_requests;
 pub(crate) mod mesh;
+mod metrics_publication;
 mod mihomo_import_api;
 mod mihomo_resource_route;
 mod node_delete;
@@ -921,19 +922,8 @@ pub fn build_router(
     raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
     geo_db_update: GeoDbUpdateHandle,
 ) -> Router {
-    let mesh_gate = reconcile.mesh_gate();
-    let mesh_telemetry =
-        MeshTelemetryHandle::load(&config.data_dir).expect("load local mesh telemetry");
-    let node_cert_pem = cluster
-        .read_node_cert_pem(&config.data_dir)
-        .expect("read node certificate");
-    let node_key_pem = cluster
-        .read_node_key_pem(&config.data_dir)
-        .expect("read node private key");
-    let mesh_client = build_mesh_http_client(&cluster_ca_pem, &node_cert_pem, &node_key_pem)
-        .expect("build Mesh transport clients")
-        .with_mesh_gate(mesh_gate)
-        .with_mesh_observability(mesh_telemetry.clone());
+    let (mesh_telemetry, mesh_client) =
+        mesh_handles(&config, &cluster, &reconcile, &cluster_ca_pem);
     build_router_with_mesh_telemetry(
         config,
         store,
@@ -953,6 +943,32 @@ pub fn build_router(
         mesh_telemetry,
         mesh_client,
     )
+    .0
+}
+
+/// The Mesh transport a router needs, assembled from the local cluster material.
+///
+/// A test that needs the resource monitor builds the same router through
+/// `build_router_with_mesh_telemetry`, so the assembly stays in one place.
+fn mesh_handles(
+    config: &Config,
+    cluster: &ClusterMetadata,
+    reconcile: &ReconcileHandle,
+    cluster_ca_pem: &str,
+) -> (MeshTelemetryHandle, MeshAwareHttpClient) {
+    let mesh_telemetry =
+        MeshTelemetryHandle::load(&config.data_dir).expect("load local mesh telemetry");
+    let node_cert_pem = cluster
+        .read_node_cert_pem(&config.data_dir)
+        .expect("read node certificate");
+    let node_key_pem = cluster
+        .read_node_key_pem(&config.data_dir)
+        .expect("read node private key");
+    let mesh_client = build_mesh_http_client(cluster_ca_pem, &node_cert_pem, &node_key_pem)
+        .expect("build Mesh transport clients")
+        .with_mesh_gate(reconcile.mesh_gate())
+        .with_mesh_observability(mesh_telemetry.clone());
+    (mesh_telemetry, mesh_client)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -974,7 +990,7 @@ pub fn build_router_with_mesh_telemetry(
     geo_db_update: GeoDbUpdateHandle,
     mesh_telemetry: MeshTelemetryHandle,
     mesh_client: MeshAwareHttpClient,
-) -> Router {
+) -> (Router, ResourceMonitorHandle) {
     let mesh_client = mesh_client
         .with_mesh_gate_epoch(reconcile.mesh_gate(), reconcile.mesh_gate_epoch())
         .with_mesh_gate_lock(reconcile.mesh_gate_lock())
@@ -1027,6 +1043,8 @@ pub fn build_router_with_mesh_telemetry(
         Some(store.clone()),
         ManagedRuntimeTargets::from(&config),
     );
+    // Handed back so a route test can publish a known sample instead of whatever the host read.
+    let exported_monitor = resource_monitoring.clone();
     let app_state = AppState {
         config: Arc::new(config),
         store,
@@ -1519,6 +1537,7 @@ pub fn build_router_with_mesh_telemetry(
             )),
         )
         .route("/sub/{subscription_token}", get(get_subscription))
+        .merge(metrics_publication::router())
         .nest("/admin", admin)
         .fallback(fallback_not_found);
 
@@ -1558,10 +1577,12 @@ pub fn build_router_with_mesh_telemetry(
         };
     }
 
-    app.layer(middleware::from_fn(redirect_follower_writes))
+    let app = app
+        .layer(middleware::from_fn(redirect_follower_writes))
         .layer(middleware::from_fn(browser_cors))
         .layer(middleware::from_fn(embedded_ui::document_csp))
-        .layer(Extension(app_state))
+        .layer(Extension(app_state));
+    (app, exported_monitor)
 }
 
 async fn admin_auth(
@@ -2005,7 +2026,7 @@ async fn admin_internal_capabilities(
     if internal.is_none() {
         return Err(ApiError::unauthorized("internal auth required"));
     }
-    let mut response = api_capabilities().await.0;
+    let mut response = capabilities::capabilities_response(&state);
     let summary_v2_ready = capabilities::repository_summary_ready(&state.repository_replica);
     if summary_v2_ready {
         response

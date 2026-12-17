@@ -93,11 +93,33 @@ pub(crate) fn spawn_capability_report_worker(state: AppState) {
         // election that will accept its report.
         tokio::time::sleep(Duration::from_secs(20)).await;
         let mut reported: Option<(String, String, String)> = None;
+        // One failed attempt must not hide this node from scrape discovery for ten minutes: keep
+        // retrying at the settle interval until the first report lands, then fall back to the slow
+        // heartbeat.
+        let mut reported_once = false;
+        let mut attempts: u32 = 0;
         loop {
-            if let Err(error) = report_own_capabilities_once(&state, &mut reported).await {
-                tracing::debug!(%error, "capability self-report skipped");
+            match report_own_capabilities_once(&state, &mut reported).await {
+                Ok(()) => reported_once = true,
+                Err(error) => tracing::debug!(%error, "capability self-report skipped"),
             }
-            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+            attempts = attempts.saturating_add(1);
+            // One failed attempt must not hide this node for ten minutes, so the first report
+            // retries on a doubling delay: 20s, 40s, 80s, 160s, then 300s. Those five delays sum
+            // to the ten-minute heartbeat this worker used before the fast window existed, so the
+            // first slow retry lands on that same grid and a late recovery is never reported later
+            // than it was then.
+            if !reported_once && attempts == 5 {
+                tracing::warn!(
+                    "capability self-report still failing; backing off to the ten-minute heartbeat"
+                );
+            }
+            let delay = if reported_once || attempts >= 6 {
+                10 * 60
+            } else {
+                (20_u64 << (attempts - 1)).min(5 * 60)
+            };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });
 }
@@ -206,12 +228,61 @@ async fn record_locally(state: &AppState) -> anyhow::Result<()> {
 
 /// The capability list this build advertises, minus per-request readiness facts. Those are
 /// deliberately excluded: evidence must not claim a transient quality the node may not have later.
-async fn own_capabilities(_state: &AppState) -> Vec<String> {
+async fn own_capabilities(state: &AppState) -> Vec<String> {
     let mut capabilities = capabilities::base_capabilities()
         .into_iter()
         .map(str::to_string)
         .collect::<Vec<_>>();
+    // A node without a scrape credential answers 404, so it must never be advertised as a target.
+    advertise_scrape_capability(
+        &mut capabilities,
+        state.config.metrics_scrape_token_hash().is_some(),
+    );
     capabilities.sort();
     capabilities.dedup();
     capabilities
+}
+
+/// Drop the scrape capability unless this node can actually serve scrapes.
+///
+/// The directory is built from these reports, so advertising it without a credential publishes a
+/// target that can only answer 404.
+fn advertise_scrape_capability(capabilities: &mut Vec<String>, metrics_configured: bool) {
+    if !metrics_configured {
+        capabilities.retain(|capability| {
+            capability != crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advertise_scrape_capability;
+
+    fn base() -> Vec<String> {
+        vec![
+            "api.health".to_string(),
+            crate::metrics_publication::METRICS_SCRAPE_CAPABILITY.to_string(),
+        ]
+    }
+
+    #[test]
+    fn scrape_capability_is_advertised_only_with_a_configured_hash() {
+        let mut configured = base();
+        advertise_scrape_capability(&mut configured, true);
+        assert!(configured.iter().any(|capability| {
+            capability == crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        }));
+
+        let mut unconfigured = base();
+        advertise_scrape_capability(&mut unconfigured, false);
+        assert!(!unconfigured.iter().any(|capability| {
+            capability == crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        }));
+        assert!(
+            unconfigured
+                .iter()
+                .any(|capability| capability == "api.health")
+        );
+    }
 }

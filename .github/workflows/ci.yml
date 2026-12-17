@@ -133,6 +133,96 @@ jobs:
             http::tests::ui_serves_favicon_and_manifest -- --ignored
           cargo test --lib \
             http::tests::platform_assets::ui_serves_versioned_icon_manifest -- --ignored
+      - name: build deployment form binaries
+        run: cargo build --locked --bin xp --bin xp-ops
+      - name: metrics endpoint form gate (systemd)
+        run: |
+          set -euo pipefail
+          token='ci-metrics-scrape-token-0123456789abcdef'
+          admin='0123456789abcdef0123456789abcdef'
+          sudo groupadd --force xp
+          sudo groupadd --force xp-proxy
+          id -u xp >/dev/null 2>&1 || sudo useradd --system --gid xp \
+            --home-dir /var/lib/xp --no-create-home --shell /usr/sbin/nologin xp
+          sudo install -d -o root -g xp -m 0750 /etc/xp
+          sudo install -d -o xp -g xp -m 0750 /var/lib/xp /var/lib/xp/work
+          sudo install -m 0755 target/debug/xp /usr/local/bin/xp
+          sudo install -m 0755 target/debug/xp-ops /usr/local/bin/xp-ops
+          ops=/usr/local/bin/xp-ops
+          printf '%s' "${admin}" | sudo "${ops}" admin-token set --token-stdin >/dev/null
+          printf '%s' "${token}" | sudo "${ops}" metrics-token set --token-stdin >/dev/null
+          sudo -u xp /usr/local/bin/xp init --data-dir /var/lib/xp/data \
+            --node-name form-node --access-host form.example.com \
+            --api-base-url https://form.example.com
+          sudo systemd-run --unit=xp-metrics-form --collect \
+            --property=Type=simple --property=User=xp --property=Group=xp \
+            --property=WorkingDirectory=/var/lib/xp/work \
+            --property=Environment=XP_DATA_DIR=/var/lib/xp/data \
+            --property=Environment=XP_XRAY_API_ADDR=127.0.0.1:1 \
+            --property=EnvironmentFile=-/etc/xp/xp.env \
+            /usr/local/bin/xp run
+          trap 'sudo systemctl stop xp-metrics-form >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:62416/api/health >/dev/null 2>&1; then
+              ready=1; break
+            fi
+            sleep 1
+          done
+          if [[ "${ready}" != 1 ]]; then
+            sudo journalctl -u xp-metrics-form --no-pager >&2 || true
+            exit 1
+          fi
+          bash .github/scripts/metrics_endpoint_gate.sh http://127.0.0.1:62416 "${token}" "${admin}"
+      - name: metrics endpoint form gate (openrc)
+        run: |
+          set -euo pipefail
+          token='ci-metrics-scrape-token-0123456789abcdef'
+          admin='0123456789abcdef0123456789abcdef'
+          work=$(mktemp -d)
+          cat > "${work}/start.sh" <<'SH'
+          set -eu
+          cp /mnt/xp /usr/local/bin/xp
+          cp /mnt/wrapper /usr/local/bin/xp-openrc-wrapper
+          chmod 0755 /usr/local/bin/xp /usr/local/bin/xp-openrc-wrapper
+          mkdir -p /run/openrc/supervise-daemon
+          touch /run/openrc/softlevel
+          /usr/local/bin/xp init --data-dir /var/lib/xp/data --node-name openrc-form \
+            --access-host openrc.example.com --api-base-url https://openrc.example.com
+          supervise-daemon xp --start -1 /var/log/xp.out -2 /var/log/xp.err \
+            -- /usr/local/bin/xp-openrc-wrapper
+          exec sleep infinity
+          SH
+          docker rm -f xp-openrc-form >/dev/null 2>&1 || true
+          docker run -d --name xp-openrc-form -p 127.0.0.1:16243:62416 \
+            -v "${PWD}/target/debug/xp:/mnt/xp:ro" \
+            -v "${PWD}/docs/ops/openrc/xp-wrapper:/mnt/wrapper:ro" \
+            -v "${work}/start.sh:/mnt/start.sh:ro" \
+            -v /etc/xp/xp.env:/etc/xp/xp.env:ro \
+            -e XP_BIND=0.0.0.0:62416 \
+            -e RC_SVCNAME=xp \
+            debian:trixie sh -c 'set -eu
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          openrc curl ca-certificates >/dev/null 2>&1
+          exec sh /mnt/start.sh'
+          trap 'docker rm -f xp-openrc-form >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 240); do
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:16243/api/health >/dev/null 2>&1; then
+              ready=1; break
+            fi
+            sleep 1
+          done
+          if [[ "${ready}" != 1 ]]; then
+            docker logs xp-openrc-form >&2 || true
+            docker exec xp-openrc-form cat /var/log/xp.err >&2 || true
+            docker exec xp-openrc-form cat /var/log/xp.out >&2 || true
+            exit 1
+          fi
+          bash .github/scripts/metrics_endpoint_gate.sh http://127.0.0.1:16243 "${token}" "${admin}"
       - name: cache receipt
         if: env.CACHE_PHASE != 'normal'
         run: |
@@ -551,6 +641,35 @@ jobs:
             -e XP_API_BASE_URL=https://node-1.example.com \
             -e XP_ADMIN_TOKEN=0123456789abcdef0123456789abcdef \
             xp:smoke --dry-run
+      - name: metrics endpoint form gate (container)
+        run: |
+          set -euo pipefail
+          token='ci-metrics-scrape-token-0123456789abcdef'
+          admin='0123456789abcdef0123456789abcdef'
+          phc='$argon2id$v=19$m=4096,t=3,p=1$AcuTXMnYoAFGyQv5Soq9BQ'
+          phc="${phc}"'$AGboBVnXmE52FwkKV2PrRUDLEzZTe/zV0hrT/kirJGE'
+          docker rm -f xp-metrics-container >/dev/null 2>&1 || true
+          docker run -d --name xp-metrics-container -p 127.0.0.1:16241:62416 \
+            -e XP_NODE_NAME=form-node \
+            -e XP_API_BASE_URL=https://form.example.com \
+            -e XP_BIND=0.0.0.0:62416 \
+            -e XP_ADMIN_TOKEN="${admin}" \
+            -e XP_METRICS_SCRAPE_TOKEN_HASH="${phc}" \
+            xp:smoke
+          trap 'docker rm -f xp-metrics-container >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:16241/api/health >/dev/null 2>&1; then
+              ready=1; break
+            fi
+            sleep 1
+          done
+          if [[ "${ready}" != 1 ]]; then
+            docker logs xp-metrics-container >&2 || true
+            exit 1
+          fi
+          bash .github/scripts/metrics_endpoint_gate.sh http://127.0.0.1:16241 "${token}" "${admin}"
       - name: finalize docker cache
         run: |
           rm -rf .buildx-cache

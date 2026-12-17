@@ -527,6 +527,56 @@ The exact Xray/Mihomo versions and fixtures against which native protocol and de
 are accepted. Current native design evidence is bound to Xray `26.3.27` and Mihomo `v1.19.29`.
 _Avoid_: Any recent client, version range without fixtures
 
+## Resource Monitoring
+
+**Resource Domain**:
+The boundary XP samples as one unit: CPU, memory, swap, filesystem capacity and inodes, and
+attributable disk I/O. It is the host on a host-managed node and the container cgroup on a cgroup
+node, never an arbitrary process.
+_Avoid_: Machine, system panel, host metrics
+
+**Managed Runtime Stack**:
+The fixed set of processes XP supervises on a node: `xp`, the selected ingress runtime (`xray` or
+`xp-proxy`), `cloudflared`, and the XP-owned canary. The set is structural; discovery never
+enumerates any other process.
+_Avoid_: Monitored process list, sidecar set, runtime inventory
+
+**Resource Sample**:
+One bounded point-in-time reading of a node's Resource Domain and Managed Runtime Stack, taken at
+the supported 15-second sampling interval. Metrics Publication exports the current sample only.
+_Avoid_: Metrics scrape, time-series point, probe result
+
+**Measurement Capability**:
+The explicit supported, partial or unsupported ability to provide one named measurement. An
+unreadable measurement is never represented as zero; the published capability series projects
+it to 0 or 1.
+_Avoid_: Best-effort zero, permission error as utilization
+
+## Metrics Publication
+
+**Metrics Publication**:
+The bounded read-only export that lets an external collector scrape one node's current Resource
+Sample, together with the directory of scrape targets that each node derives from its own
+DesiredState node records. It carries no history and owns no retention.
+_Avoid_: Metrics platform, exporter stack, TSDB
+
+**Scrape Credential**:
+The read-only cluster-wide credential: the collector holds its plaintext, while every node holds
+only its node-local argon2id hash. It authorizes Metrics Publication and grants nothing else.
+_Avoid_: Admin token, per-node API key, proxy credential
+
+**Metrics Target**:
+A node eligible for scraping: a DesiredState Node with a registered HTTPS `api_base_url` and
+the publication capability. Eligibility is a cluster-record fact, never a liveness claim.
+_Short form_: scrape target.
+_Avoid_: Monitoring node, live host, scrape host, Target Node
+
+**Scrape Target Directory**:
+A node-served service discovery document that lists Metrics Targets with their scrape labels,
+built from that node's own DesiredState node records.
+_Short form_: target directory.
+_Avoid_: Static target list, inventory file, config export
+
 ## Node Connections
 
 **Connection Count**:
