@@ -3,12 +3,12 @@
 use crate::ops::cli::{AdminTokenSetArgs, AdminTokenShowArgs, ExitError};
 use crate::ops::paths::Paths;
 use crate::ops::token_env::{
-    EnvHashSpec, METRICS_TOKEN_KEY, duplicates_stored_credential, persist_hash, resolve_hash,
+    ADMIN_TOKEN_KEY, EnvHashSpec, duplicates_stored_credential, persist_hash, resolve_hash,
     show_hash,
 };
 
-const ADMIN_TOKEN: EnvHashSpec = EnvHashSpec {
-    hash_key: crate::ops::token_env::ADMIN_TOKEN_KEY,
+pub(crate) const ADMIN_TOKEN: EnvHashSpec = EnvHashSpec {
+    hash_key: ADMIN_TOKEN_KEY,
     obsolete_plaintext_key: Some("XP_ADMIN_TOKEN"),
     label: "admin token",
 };
@@ -28,7 +28,7 @@ pub async fn cmd_admin_token_set(paths: Paths, args: AdminTokenSetArgs) -> Resul
     // hand that read-only secret the management API.
     if duplicates_stored_credential(
         &paths,
-        METRICS_TOKEN_KEY,
+        &crate::ops::metrics_token::METRICS_TOKEN,
         credential.plaintext.as_deref(),
         &credential.hash,
     ) {

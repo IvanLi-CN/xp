@@ -7,11 +7,11 @@
 use crate::ops::cli::{ExitError, MetricsTokenSetArgs, MetricsTokenShowArgs};
 use crate::ops::paths::Paths;
 use crate::ops::token_env::{
-    ADMIN_TOKEN_KEY, EnvHashSpec, METRICS_TOKEN_KEY, duplicates_stored_credential, persist_hash,
-    resolve_hash, show_hash,
+    EnvHashSpec, METRICS_TOKEN_KEY, duplicates_stored_credential, persist_hash, resolve_hash,
+    show_hash,
 };
 
-const METRICS_TOKEN: EnvHashSpec = EnvHashSpec {
+pub(crate) const METRICS_TOKEN: EnvHashSpec = EnvHashSpec {
     hash_key: METRICS_TOKEN_KEY,
     obsolete_plaintext_key: None,
     label: "metrics scrape token",
@@ -36,7 +36,7 @@ pub async fn cmd_metrics_token_set(
     )?;
     if duplicates_stored_credential(
         &paths,
-        ADMIN_TOKEN_KEY,
+        &crate::ops::admin_token::ADMIN_TOKEN,
         credential.plaintext.as_deref(),
         &credential.hash,
     ) {

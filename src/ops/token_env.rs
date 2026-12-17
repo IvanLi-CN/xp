@@ -67,28 +67,65 @@ pub(crate) fn existing_hash(paths: &Paths, hash_key: &str) -> Option<String> {
         .and_then(|raw| stored_value(&raw, hash_key))
 }
 
-/// Whether a pending credential duplicates the one already stored under `other_key`.
+/// Whether a pending credential duplicates the other one, in the env file or in the service
+/// environment.
 ///
 /// Both directions matter: the scrape credential is broadcast to every node and held by the
 /// collector, so letting either command install it as the admin token would hand a read-only secret
 /// the whole management API. Argon2id salts randomly, so the plaintext is compared by verification,
-/// not only the hash string.
+/// not only the hash string. A container node keeps both credentials in the `environment:` block
+/// instead of `/etc/xp/xp.env`, so the file alone would leave the guard switched off there.
 pub(crate) fn duplicates_stored_credential(
     paths: &Paths,
-    other_key: &str,
+    other: &EnvHashSpec,
     plaintext: Option<&str>,
     hash: &str,
 ) -> bool {
-    let Some(stored) = existing_hash(paths, other_key) else {
-        return false;
-    };
-    if stored == hash {
+    let file = std::fs::read_to_string(paths.etc_xp_env()).unwrap_or_default();
+    // A node may still carry the legacy plaintext key instead of the hash, in the file or in the
+    // service environment.
+    let stored_plaintext = other
+        .obsolete_plaintext_key
+        .and_then(|key| stored_value(&file, key).or_else(|| env_value(key)));
+    duplicates_credential(
+        existing_hash(paths, other.hash_key),
+        env_value(other.hash_key),
+        stored_plaintext,
+        plaintext,
+        hash,
+    )
+}
+
+/// The value an environment variable carries, unquoted, unless it is empty.
+fn env_value(key: &str) -> Option<String> {
+    let raw = std::env::var(key).ok()?;
+    let value = shell_unquote_wrapping_quotes(&raw);
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// The duplicate rule over every place the other credential can be stored.
+fn duplicates_credential(
+    file_hash: Option<String>,
+    env_hash: Option<String>,
+    env_plaintext: Option<String>,
+    plaintext: Option<&str>,
+    hash: &str,
+) -> bool {
+    let stored = [file_hash.as_deref(), env_hash.as_deref()];
+    if stored.iter().flatten().any(|candidate| *candidate == hash) {
+        return true;
+    }
+    if let (Some(candidate), Some(plaintext)) = (env_plaintext.as_deref(), plaintext)
+        && candidate == plaintext
+    {
         return true;
     }
     let Some(plaintext) = plaintext else {
         return false;
     };
-    parse_phc(&stored).is_some_and(|expected| verify_admin_token(plaintext, &expected))
+    stored.iter().flatten().any(|candidate| {
+        parse_phc(candidate).is_some_and(|expected| verify_admin_token(plaintext, &expected))
+    })
 }
 
 pub(crate) fn show_hash(
@@ -247,4 +284,57 @@ fn redact(hash: &str) -> String {
     let head = &hash[..4];
     let tail = &hash[len - 4..];
     format!("{head}{}{tail}", "*".repeat(len - 8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::duplicates_credential;
+
+    const HASH: &str = "$argon2id$v=19$m=4096,t=3,p=1$VALUE$DIGEST";
+    const OTHER: &str = "$argon2id$v=19$m=4096,t=3,p=1$OTHER$DIGEST";
+
+    #[test]
+    fn the_env_file_hash_is_a_duplicate() {
+        assert!(duplicates_credential(
+            Some(HASH.to_string()),
+            None,
+            None,
+            None,
+            HASH
+        ));
+    }
+
+    #[test]
+    fn the_service_environment_hash_is_a_duplicate() {
+        // A container node has no /etc/xp/xp.env, so the guard must read the environment too.
+        assert!(duplicates_credential(
+            None,
+            Some(HASH.to_string()),
+            None,
+            None,
+            HASH
+        ));
+    }
+
+    #[test]
+    fn a_plaintext_only_environment_is_a_duplicate() {
+        assert!(duplicates_credential(
+            None,
+            None,
+            Some("plaintext-secret".to_string()),
+            Some("plaintext-secret"),
+            OTHER
+        ));
+    }
+
+    #[test]
+    fn unrelated_credentials_are_not_duplicates() {
+        assert!(!duplicates_credential(
+            Some(HASH.to_string()),
+            Some(HASH.to_string()),
+            Some("plaintext-secret".to_string()),
+            Some("another-secret"),
+            OTHER
+        ));
+    }
 }

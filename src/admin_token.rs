@@ -98,7 +98,20 @@ pub fn is_verifiable_admin_token_hash(expected: &AdminTokenHash) -> bool {
     let Ok(parsed) = PasswordHash::new(expected.as_str()) else {
         return false;
     };
-    parsed.algorithm.as_str() == "argon2id" && is_supported_verification_profile(&parsed)
+    if parsed.algorithm.as_str() != "argon2id" || !is_supported_verification_profile(&parsed) {
+        return false;
+    }
+    // The profile only bounds `m`, `t` and `p`. Argon2 also refuses a salt or output that is too
+    // short, an unusable `m`/`t` combination and a version other than `v=19` while verifying, so a
+    // hash that passes here has to pass those checks too or it would advertise a target that can
+    // only answer 401.
+    let (Some(salt), Some(output)) = (parsed.salt.as_ref(), parsed.hash.as_ref()) else {
+        return false;
+    };
+    parsed.version == Some(Version::V0x13.into())
+        && salt.len() >= argon2::MIN_SALT_LEN
+        && output.len() >= Params::MIN_OUTPUT_LEN
+        && Params::try_from(&parsed).is_ok()
 }
 
 fn is_supported_verification_profile(parsed: &PasswordHash<'_>) -> bool {
@@ -194,6 +207,32 @@ mod tests {
     fn high_memory_hash_is_not_verified() {
         let hash = parse_admin_token_hash(HIGH_MEMORY_HASH).unwrap();
         assert!(!verify_admin_token("irrelevant", &hash));
+    }
+
+    #[test]
+    fn a_hash_argon2_cannot_use_is_not_reported_verifiable() {
+        // Each PHC parses and sits inside the profile bounds, but Argon2 rejects the parameters
+        // while verifying: too few memory blocks for the parallelism, a zero time cost, and a salt
+        // shorter than the eight bytes Argon2 requires.
+        let salt = "TqOws+M/ypxKCmnVcbWAdg";
+        let digest = "QdZvInnh6DNxvD4ZfwAGd/C/eR43+tT7eBPaPcqVjFM";
+        for structurally_invalid in [
+            format!("$argon2id$v=19$m=7,t=3,p=1${salt}${digest}"),
+            format!("$argon2id$v=19$m=4096,t=0,p=1${salt}${digest}"),
+            format!("$argon2id$v=19$m=4096,t=3,p=1$MTIzNA${digest}"),
+        ] {
+            let Some(hash) = parse_admin_token_hash(&structurally_invalid) else {
+                panic!("{structurally_invalid} did not parse");
+            };
+            assert!(
+                !is_verifiable_admin_token_hash(&hash),
+                "{structurally_invalid} was reported verifiable"
+            );
+            assert!(
+                !verify_admin_token("0123456789abcdef0123456789abcdef", &hash),
+                "{structurally_invalid} was verified"
+            );
+        }
     }
 
     #[tokio::test]
