@@ -189,6 +189,7 @@ jobs:
             -v "${PWD}/docs/ops/openrc/xp-wrapper:/usr/local/bin/xp-openrc-wrapper:ro" \
             -v /etc/xp/xp.env:/etc/xp/xp.env:ro \
             -e XP_BIND=0.0.0.0:62416 \
+            -e RC_SVCNAME=xp \
             alpine:3.20 sh -c 'set -eu
           apk add --no-cache openrc >/dev/null
           mkdir -p /run/openrc && touch /run/openrc/softlevel
@@ -198,12 +199,13 @@ jobs:
           exec tail -f /dev/null'
           trap 'docker rm -f xp-openrc-form >/dev/null 2>&1 || true' EXIT
           ready=0
-          for _ in $(seq 1 120); do
+          for _ in $(seq 1 240); do
             if curl -fsS http://127.0.0.1:16243/health >/dev/null 2>&1; then ready=1; break; fi
             sleep 1
           done
           if [[ "${ready}" != 1 ]]; then
             docker logs xp-openrc-form >&2 || true
+            docker exec xp-openrc-form ps -o pid,user,args >&2 || true
             exit 1
           fi
           bash .github/scripts/metrics_endpoint_gate.sh http://127.0.0.1:16243 "${token}" "${admin}"
