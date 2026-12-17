@@ -192,7 +192,7 @@ jobs:
             -e RC_SVCNAME=xp \
             alpine:3.20 sh -c 'set -eu
           apk add --no-cache openrc >/dev/null
-          mkdir -p /run/openrc && touch /run/openrc/softlevel
+          mkdir -p /run/openrc/supervise-daemon && touch /run/openrc/softlevel
           /usr/local/bin/xp init --data-dir /var/lib/xp/data --node-name openrc-form \
           --access-host openrc.example.com --api-base-url https://openrc.example.com
           supervise-daemon xp --start -- /usr/local/bin/xp-openrc-wrapper
@@ -205,7 +205,7 @@ jobs:
           done
           if [[ "${ready}" != 1 ]]; then
             docker logs xp-openrc-form >&2 || true
-            docker exec xp-openrc-form ps -o pid,user,args >&2 || true
+            docker exec xp-openrc-form ps >&2 || true
             exit 1
           fi
           bash .github/scripts/metrics_endpoint_gate.sh http://127.0.0.1:16243 "${token}" "${admin}"
