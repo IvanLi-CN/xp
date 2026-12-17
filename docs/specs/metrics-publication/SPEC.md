@@ -17,9 +17,10 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 ### Goals
 
 - 以 Prometheus text exposition 0.0.4 发布本节点当前 Resource Sample 的固定指标族。
-- 由集群成员事实发布 scrape 目标目录，供 `http_sd_configs` 消费。
+- 由集群的 DesiredState 节点记录与能力上报发布 scrape 目标目录，供 `http_sd_configs` 消费。
 - 提供独立于 admin token 的只读、可撤销、集群绑定的 scrape 凭据。
-- 让 systemd、OpenRC 与官方单镜像容器三种形态暴露相同端点、指标族与错误码。
+- 让 systemd、OpenRC 与官方单镜像容器三种形态暴露相同端点、错误码与同名同义的指标族；实际
+  出现的族取决于该节点的 measurement 可读性，族集合因此可以不同。
 
 ### Non-goals
 
@@ -83,7 +84,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - REQ-MET-ABSENCE: 不可读的 measurement 不得发布为 0；必须省略该序列，并由对应 capability
   序列表达其可读性。
 - REQ-MET-QUALITY: 必须发布采样时间戳与 capture suspension 状态，使采集器能区分“值为 0”与
-  “没有样本”。
+  “没有样本”。有快照时必须发布采样时间戳；尚无快照时省略该序列而不是合成时间戳，
+  capture suspension 状态始终发布。
 - REQ-MET-NO-HISTORY: 不得发布 Rollup、分钟桶、历史点或采集器可回填的历史接口。
 - REQ-MET-STATE: 本主题不写入 Raft。凭据哈希、校验缓存与目标目录都是节点本地运行态。
 - REQ-MET-DEPLOY: systemd、OpenRC 与官方单镜像容器节点必须暴露相同端点、错误码和同名同义的
@@ -146,8 +148,9 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 
 - Given 节点已配置 scrape 凭据哈希，When 用该凭据请求 `/api/metrics`，Then 返回 200 与至少
   `xp_metrics_info`、`xp_metrics_capture_suspended`，且响应中没有任何用户或 IP 标签。
-- Given 某 measurement 不可读，When 请求 `/api/metrics`，Then 该 measurement 没有值样本行与
-  `# TYPE` 行，其名称只作为 capability 序列的 `metric` 标签取值以 0 出现。
+- Given 某 role 或 mount 的 measurement 不可读，When 请求 `/api/metrics`，Then 该 role 或
+  mount 没有值样本行；`# TYPE` 行只在同族所有序列都不可读时缺席，其名称只作为 capability
+  序列的 `metric` 标签取值以 0 出现。
 - Given 某 measurement 可读且值为 0，When 请求 `/api/metrics`，Then 该序列以 0 出现，与
   不可读情形可区分。
 - Given 集群包含两台可抓节点，When 请求 `/api/metrics/targets`，Then 返回两个对象，地址为
@@ -185,8 +188,10 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 - VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS,
   REQ-MET-LABELS): 单元测试断言固定族顺序、`# TYPE` 唯一，以及每条序列的标签名都落在有界集合
   内；路由测试断言两端点无 CORS 头，并断言 `Cache-Control: no-store`。
-- VER-MET-BOUNDARY (REQ-MET-NO-HISTORY, REQ-MET-STATE): 契约只冻结即时 gauge 族，没有历史族名；
-  scrape 凭据、摘要缓存与目标目录都是节点本地运行态，不写入 Raft。
+- VER-MET-BOUNDARY (REQ-MET-NO-HISTORY, REQ-MET-STATE): `families_are_ordered_and_declared_once`
+  以相等而非子集比较声明序列，任何新增（含 `xp_history_*`）或重排都会失败；`scrape_targets`
+  只接收 `&[Node]`、能力闭包与 cluster id，没有 Store、Raft 或历史句柄参数，因此目标目录是
+  纯函数式的节点本地派生结果。
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 
@@ -202,8 +207,8 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 - Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
 - Integration tests: 三种部署形态的端点可达性与错误码（M4，待执行）。
 - Resource: 端点纳入 128 MiB/no-swap 资源门禁；渲染缓冲以 4 KiB 初始容量构建，只随响应体
-  增长，响应体受契约冻结的约 6.8 KiB 上界约束，因此每次抓取不分配与快照或历史规模相关的
-  内存。
+  增长，响应体受契约冻结的 12.5 KiB（12800 字节）上界约束，因此每次抓取不分配与快照或历史
+  规模相关的内存。
 
 ### UI / Storybook
 

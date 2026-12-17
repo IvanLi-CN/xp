@@ -1,8 +1,9 @@
-# Publish bounded metrics by pull, driven by cluster membership
+# Publish bounded metrics by pull, driven by cluster node records
 
 XP exposes a fixed, bounded metric family from each node's existing in-memory Resource
-Sample over a read-only scrape credential, and advertises scrape targets from cluster
-membership, so Prometheus can collect without XP becoming a time-series database. Resource
+Sample over a read-only scrape credential, and advertises scrape targets from the cluster's
+DesiredState node records, so Prometheus can collect without XP becoming a time-series database.
+Resource
 Monitoring keeps its own Rollups and History Repository; XP never serves trend history to a
 collector through this export. An online replay endpoint would be a separate decision with its own
 endpoint and credential.
@@ -10,7 +11,7 @@ endpoint and credential.
 ## Considered Options
 
 - A maintained static target list: nodes join, rejoin and are evicted, so a hand-written list
-  drifts from Raft membership and silently drops new nodes.
+  drifts from the recorded node set and silently drops new nodes.
 - A leader-side aggregated endpoint: it would put a control-plane Mesh fan-out inside every
   scrape and collapse per-node series identity.
 - `remote_write` from XP: it needs protobuf/snappy and unbounded retry buffering on nodes with
@@ -45,13 +46,15 @@ endpoint and credential.
 - Node identity lives in scrape target labels, not in series. A node rebuilt under a new id
   starts a new series identity instead of merging with its predecessor's history.
 - An unreadable measurement is omitted and described by a capability series; the exporter never
-  reports zero for missing data.
+  reports a missing measurement value as zero. The one synthesized sample is
+  `xp_metrics_capture_suspended`, which is 0 until the node has produced a first Resource Sample.
 - The structural bound is a fixed family set. Series labels are limited to `version`, `role`,
   `mount`, `state` and `metric`; `cluster` and `node` are attached only as scrape target
-  labels, so one response stays within 128 series. A mount label is capped at 256 bytes with a
-  digest suffix when truncated, so two long paths stay distinct; the body stays about 4 KiB with
-  the two supported mounts, under a frozen bound near 7 KiB. Cluster-wide it is the scrapeable
-  node count times 128 series.
+  labels, so one response stays within 128 series. A mount label keeps at most 128 bytes of raw
+  path plus a digest suffix, and is truncated before presentation escaping so it never exceeds 265
+  rendered bytes while two long paths stay distinct; the body is therefore bounded at 12.5 KiB,
+  measured at 12632 bytes with both mount labels at that cap. Cluster-wide it is the scrapeable node
+  count times 128 series.
 - The specs that prohibited Prometheus now exempt this bounded export; Loki, external TSDBs, cloud
   monitoring, arbitrary labels, queries and scripts remain prohibited, and none of them exports
   their history through it.

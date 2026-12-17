@@ -1,6 +1,6 @@
 # Minimal Prometheus configuration for XP metrics publication.
 #
-# XP is the only service discovery source: every node serves the same membership-derived target
+# XP is the only service discovery source: every node serves the same node-record-derived target
 # directory, so the collector never maintains a node list of its own. Replace the placeholder hosts
 # with any two cluster nodes; a single entry works while that node exists.
 global:

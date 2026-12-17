@@ -99,7 +99,8 @@
 - Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
   client.
 - Metrics publication is read-only and node-local: `GET /api/metrics` renders the current Resource
-  Sample and `GET /api/metrics/targets` the membership-derived scrape directory. Both accept only
+  Sample and `GET /api/metrics/targets` the scrape directory derived from the cluster's node
+  records. Both accept only
   a Bearer plaintext whose argon2id hash is the one configured in
   `XP_METRICS_SCRAPE_TOKEN_HASH` (that hash never authenticates), not the admin token, a login
   JWT or an internal signature, and they carry no browser CORS headers. A hash outside
@@ -113,7 +114,9 @@
 - A scrape credential that duplicates the admin credential is refused in both directions:
   `xp-ops metrics-token set` rejects the identical hash and the admin plaintext behind it, and
   `xp-ops admin-token set` refuses a scrape secret, so neither command installs a read-only
-  credential as the admin token. A node configured with the identical hash warns and keeps
+  credential as the admin token. Both commands read the other credential from `/etc/xp/xp.env`
+  and from the service environment, so a container node's `environment:` block cannot switch the
+  guard off. A node configured with the identical hash warns and keeps
   publication off. A re-hash of the admin plaintext under a different salt is invisible at
   runtime; rotate the credential if that is suspected.
 - Managed runtime memory defaults are part of every deployment path: Xray uses

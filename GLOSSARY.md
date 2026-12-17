@@ -530,8 +530,9 @@ _Avoid_: Any recent client, version range without fixtures
 ## Resource Monitoring
 
 **Resource Domain**:
-The host boundary XP samples as one unit: CPU, memory, swap, filesystem capacity and inodes, and
-attributable disk I/O. It is the node, never an arbitrary process.
+The boundary XP samples as one unit: CPU, memory, swap, filesystem capacity and inodes, and
+attributable disk I/O. It is the host on a host-managed node and the container cgroup on a cgroup
+node, never an arbitrary process.
 _Avoid_: Machine, system panel, host metrics
 
 **Managed Runtime Stack**:
@@ -542,7 +543,7 @@ _Avoid_: Monitored process list, sidecar set, runtime inventory
 
 **Resource Sample**:
 One bounded point-in-time reading of a node's Resource Domain and Managed Runtime Stack, taken at
-the supported sampling interval. Metrics Publication exports the current sample only.
+the supported 15-second sampling interval. Metrics Publication exports the current sample only.
 _Avoid_: Metrics scrape, time-series point, probe result
 
 **Measurement Capability**:
@@ -556,7 +557,7 @@ _Avoid_: Best-effort zero, permission error as utilization
 **Metrics Publication**:
 The bounded read-only export that lets an external collector scrape one node's current Resource
 Sample, together with the directory of scrape targets that each node derives from its own
-membership view. It carries no history and owns no retention.
+DesiredState node records. It carries no history and owns no retention.
 _Avoid_: Metrics platform, exporter stack, TSDB
 
 **Scrape Credential**:
@@ -566,13 +567,13 @@ _Avoid_: Admin token, per-node API key, proxy credential
 
 **Metrics Target**:
 A node eligible for scraping: a DesiredState Node with a registered HTTPS `api_base_url` and
-the publication capability. Eligibility is a membership fact, never a liveness claim.
+the publication capability. Eligibility is a cluster-record fact, never a liveness claim.
 _Short form_: scrape target.
 _Avoid_: Monitoring node, live host, scrape host, Target Node (that is a probe subject)
 
 **Scrape Target Directory**:
 A node-served service discovery document that lists Metrics Targets with their scrape labels,
-built from that node's own membership view.
+built from that node's own DesiredState node records.
 _Short form_: target directory.
 _Avoid_: Static target list, inventory file, config export
 

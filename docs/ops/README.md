@@ -589,7 +589,10 @@ and both endpoints accept only the cluster scrape credential.
    ```
 
    A Docker-only host has no `xp-ops` and the image entrypoint is fixed, so mint the PHC inside the
-   running container; `--dry-run` resolves and prints it without writing anything.
+   running container; `--dry-run` resolves and prints it without writing anything. The duplicate
+   guard reads the other credential from `/etc/xp/xp.env` and from the service environment, so this
+   in-container command still refuses the admin token; a re-hash of that plaintext under a different
+   salt stays undetectable, so rotate the credential if you suspect one.
 
    ```bash
    printf '%s' "$TOKEN" | docker compose exec -T xp xp-ops metrics-token set --token-stdin --dry-run
@@ -669,9 +672,9 @@ sudo sed -i '/^XP_METRICS_SCRAPE_TOKEN_HASH=/d' /etc/xp/xp.env && sudo xp-ops xp
 ```
 
 A node missing from the directory usually has a non-HTTPS or unregistered `api_base_url`, has not
-reported `admin.metrics-scrape-v1` yet (it reports at startup and retries every 20 seconds until
-the first report lands, for at most 15 attempts — about five minutes — then falls back to the
-ten-minute heartbeat with a warning), or shares its address with another node, which drops both
+reported `admin.metrics-scrape-v1` yet (it reports at startup and retries on a doubling delay —
+20 s, 40 s, 80 s and on, capped at the ten-minute heartbeat — until the first report lands, with a
+warning once the fast window is over), or shares its address with another node, which drops both
 whole.
 
 Common causes after a credential change are an edit that was never followed by a restart or
