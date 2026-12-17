@@ -105,18 +105,19 @@ pub(crate) fn spawn_capability_report_worker(state: AppState) {
             }
             attempts = attempts.saturating_add(1);
             // One failed attempt must not hide this node for ten minutes, so the first report
-            // retries on a doubling delay: 20s, 40s, 80s and on, capped at the ten-minute
-            // heartbeat. The cap keeps every gap at or below the cadence this worker used before
-            // the fast window existed, so a late recovery is never reported later than it was.
-            if !reported_once && attempts == 6 {
+            // retries on a doubling delay: 20s, 40s, 80s, 160s, then 300s. Those five delays sum
+            // to the ten-minute heartbeat this worker used before the fast window existed, so the
+            // first slow retry lands on that same grid and a late recovery is never reported later
+            // than it was then.
+            if !reported_once && attempts == 5 {
                 tracing::warn!(
                     "capability self-report still failing; backing off to the ten-minute heartbeat"
                 );
             }
-            let delay = if reported_once {
+            let delay = if reported_once || attempts >= 6 {
                 10 * 60
             } else {
-                (20_u64 << (attempts - 1).min(5)).min(10 * 60)
+                (20_u64 << (attempts - 1)).min(5 * 60)
             };
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }

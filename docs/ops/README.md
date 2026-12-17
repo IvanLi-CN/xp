@@ -673,9 +673,8 @@ sudo sed -i '/^XP_METRICS_SCRAPE_TOKEN_HASH=/d' /etc/xp/xp.env && sudo xp-ops xp
 
 A node missing from the directory usually has a non-HTTPS or unregistered `api_base_url`, has not
 reported `admin.metrics-scrape-v1` yet (it reports at startup and retries on a doubling delay —
-20 s, 40 s, 80 s and on, capped at the ten-minute heartbeat — until the first report lands, with a
-warning once the fast window is over), or shares its address with another node, which drops both
-whole.
+20 s, 40 s, 80 s, 160 s, 300 s — until the first report lands, warns, and continues on the
+ten-minute heartbeat), or shares its address with another node, which drops both whole.
 
 Common causes after a credential change are an edit that was never followed by a restart or
 recreate, and a hash this build cannot verify.
