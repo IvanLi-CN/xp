@@ -35,6 +35,9 @@ const TARGET_PORT: u16 = 443;
 const DIGEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const DIGEST_CACHE_CAPACITY: usize = 4;
 const RENDER_CAPACITY: usize = 4096;
+/// The frozen ceiling of one rendered body: five runtime roles, two readable filesystems and both
+/// mount labels at their cap (measured at 12632 bytes).
+pub const FROZEN_BODY_BOUND_BYTES: usize = 12_800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CachedDigest {
@@ -154,12 +157,18 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     digest
 }
 
-/// The longest mount label the body may carry.
+/// The longest raw path prefix a `mount` label keeps.
 ///
 /// The contract freezes this so the response stays bounded even when an operator registers a data
-/// directory near the kernel path limit. A truncated label keeps a digest suffix so two mounts that
-/// share a long prefix stay distinct series.
-pub const MOUNT_LABEL_MAX_BYTES: usize = 256;
+/// directory near the kernel path limit, and a truncated label keeps a digest suffix so two mounts
+/// that share a long prefix stay distinct series. Presentation escaping can double a byte, so the
+/// cap applies to the raw path and the rendered label is bounded by
+/// [`MOUNT_LABEL_RENDERED_MAX_BYTES`].
+pub const MOUNT_LABEL_MAX_BYTES: usize = 128;
+
+/// The most bytes a rendered `mount` label occupies: two per kept path byte, plus `#` and eight hex
+/// digits. The frozen body bound depends on this number, not on the raw cap.
+pub const MOUNT_LABEL_RENDERED_MAX_BYTES: usize = 2 * MOUNT_LABEL_MAX_BYTES + 9;
 
 /// The label rendered for one mount: the path itself, or a capped form with a digest suffix.
 pub fn mount_label(mount: &str) -> Cow<'_, str> {

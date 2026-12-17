@@ -48,8 +48,8 @@ fn runtime(role: crate::resource_monitoring::ResourceRole, pss: Option<u64>) -> 
             cpu_percent: measurement(Some(1.5)),
             rss_bytes: measurement(Some(21_495_808)),
             pss_bytes: measurement(pss),
-            read_bytes_per_second: measurement(Some(0.0)),
-            write_bytes_per_second: measurement(Some(0.0)),
+            read_bytes_per_second: measurement(Some(1_024.0)),
+            write_bytes_per_second: measurement(Some(2_048.0)),
             fd_count: measurement(Some(64)),
             thread_count: measurement(Some(9)),
         },
@@ -83,12 +83,6 @@ fn snapshot() -> ResourceSnapshot {
             runtime(ResourceRole::Xray, None),
         ],
     }
-}
-
-fn family_count(body: &str, name: &str) -> usize {
-    body.lines()
-        .filter(|line| line.starts_with("# TYPE ") && line.contains(name))
-        .count()
 }
 
 fn sample_count(body: &str) -> usize {
@@ -135,6 +129,10 @@ fn every_domain_capability_row_tracks_its_own_measurement() {
                 "cleared {cleared}: missing {line}"
             );
         }
+        assert!(
+            !rendered.contains(&format!("# TYPE xp_resource_{cleared} ")),
+            "cleared {cleared}: the value family is still declared"
+        );
     }
 }
 
@@ -180,6 +178,10 @@ fn every_runtime_capability_row_tracks_its_own_measurement() {
                 "cleared {cleared}: missing {line}"
             );
         }
+        assert!(
+            !rendered.contains(&format!("# TYPE xp_runtime_{cleared} ")),
+            "cleared {cleared}: the value family is still declared"
+        );
     }
 }
 
@@ -216,6 +218,10 @@ fn every_filesystem_capability_row_tracks_its_own_measurement() {
                 "cleared {cleared}: missing {line}"
             );
         }
+        assert!(
+            !rendered.contains(&format!("# TYPE xp_resource_{cleared} ")),
+            "cleared {cleared}: the value family is still declared"
+        );
     }
 }
 
@@ -299,6 +305,32 @@ fn readable_zero_is_published_distinct_from_absence() {
 }
 
 #[test]
+fn runtime_and_filesystem_samples_carry_their_own_measurement() {
+    let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
+    for expected in [
+        "xp_runtime_rss_bytes{role=\"xp\"} 21495808\n",
+        "xp_runtime_pss_bytes{role=\"xp\"} 16777216\n",
+        "xp_runtime_cpu_percent{role=\"xp\"} 1.5\n",
+        "xp_runtime_read_bytes_per_second{role=\"xp\"} 1024\n",
+        "xp_runtime_write_bytes_per_second{role=\"xp\"} 2048\n",
+        "xp_runtime_fd_count{role=\"xp\"} 64\n",
+        "xp_runtime_thread_count{role=\"xp\"} 9\n",
+    ] {
+        assert!(body.contains(expected), "missing {expected}");
+    }
+    let total = xp_test_fixtures::traffic_bytes();
+    for expected in [
+        format!("xp_resource_filesystem_bytes{{mount=\"/\"}} {total}\n"),
+        format!(
+            "xp_resource_filesystem_available_inodes{{mount=\"/\"}} {}\n",
+            total / 8
+        ),
+    ] {
+        assert!(body.contains(&expected), "missing {expected}");
+    }
+}
+
+#[test]
 fn submission_without_snapshot_publishes_identity_only() {
     let body = render(None, xp_test_fixtures::release_tag());
     assert!(body.contains(&format!(
@@ -315,31 +347,42 @@ fn submission_without_snapshot_publishes_identity_only() {
 #[test]
 fn families_are_ordered_and_declared_once() {
     let body = render(Some(&snapshot()), xp_test_fixtures::release_tag());
-    for name in [
-        "xp_metrics_info",
-        "xp_metrics_sample_timestamp_seconds",
-        "xp_metrics_capture_suspended",
-        "xp_metrics_capability",
-        "xp_resource_cpu_busy_percent",
-        "xp_runtime_capability",
-        "xp_runtime_state",
-        "xp_runtime_rss_bytes",
-    ] {
-        assert_eq!(family_count(&body, name), 1, "{name} type declarations");
-    }
-    let order = [
-        "xp_metrics_info",
-        "xp_metrics_sample_timestamp_seconds",
-        "xp_metrics_capture_suspended",
-        "xp_runtime_capability",
-        "xp_runtime_state",
-    ];
-    let mut last = 0;
-    for name in order {
-        let at = body.find(&format!("# TYPE {name} ")).expect(name);
-        assert!(at >= last, "{name} out of order");
-        last = at;
-    }
+    // The contract freezes the whole order, so the declared names are compared in sequence: a
+    // reordering or a duplicated `# TYPE` fails here rather than passing on a subset.
+    let declared: Vec<&str> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            "xp_metrics_info",
+            "xp_metrics_sample_timestamp_seconds",
+            "xp_metrics_capture_suspended",
+            "xp_metrics_capability",
+            "xp_resource_cpu_busy_percent",
+            "xp_resource_cpu_iowait_percent",
+            "xp_resource_load1",
+            "xp_resource_memory_bytes",
+            "xp_resource_memory_available_bytes",
+            "xp_resource_swap_bytes",
+            "xp_resource_swap_free_bytes",
+            "xp_resource_filesystem_bytes",
+            "xp_resource_filesystem_available_bytes",
+            "xp_resource_filesystem_inodes",
+            "xp_resource_filesystem_available_inodes",
+            "xp_runtime_capability",
+            "xp_runtime_state",
+            "xp_runtime_cpu_percent",
+            "xp_runtime_rss_bytes",
+            "xp_runtime_pss_bytes",
+            "xp_runtime_read_bytes_per_second",
+            "xp_runtime_write_bytes_per_second",
+            "xp_runtime_fd_count",
+            "xp_runtime_thread_count",
+        ]
+    );
     let expected = DateTime::parse_from_rfc3339(xp_test_fixtures::baseline_timestamp())
         .unwrap()
         .timestamp();
@@ -389,7 +432,7 @@ fn label_values_are_escaped() {
 #[test]
 fn series_count_is_bounded_whatever_the_mount_length() {
     // Below the frozen cap, so the label is the path itself and the body tracks its length.
-    let long_mount = format!("/{}", "x".repeat(200));
+    let long_mount = format!("/{}", "x".repeat(120));
     // Same shape on both sides: one readable filesystem each, so only the mount string differs.
     let mut control = snapshot();
     control.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem("/data")];
@@ -405,7 +448,7 @@ fn series_count_is_bounded_whatever_the_mount_length() {
     assert_eq!(sample_count(&control_body), sample_count(&long_body));
     // Eight rows carry the label (four capability, four value), so growth tracks its length.
     assert!(
-        long_body.len() > control_body.len() + 8 * 190,
+        long_body.len() > control_body.len() + 8 * 100,
         "{} vs {} bytes",
         long_body.len(),
         control_body.len()
@@ -422,22 +465,46 @@ fn a_mount_longer_than_the_cap_is_capped_and_still_distinct() {
     body.domain.filesystems = vec![readable_filesystem(&first), readable_filesystem(&second)];
     let rendered = render(Some(&body), xp_test_fixtures::release_tag());
 
-    // The contract freezes a 256-byte label cap, so a data directory near the kernel path limit
-    // cannot grow the response with the configured path.
-    assert!(rendered.len() <= 12 * 1024, "{} bytes", rendered.len());
+    // Expected label built here from the frozen rule, not from `mount_label`: the first 128 path
+    // bytes, a digest marker, then the first four digest bytes as hex.
+    let digest = sha256_bytes(first.as_bytes());
+    let mut expected = first[..crate::metrics_publication::MOUNT_LABEL_MAX_BYTES].to_string();
+    expected.push('#');
+    for byte in &digest[..4] {
+        expected.push_str(&format!("{byte:02x}"));
+    }
+    assert_eq!(
+        crate::metrics_publication::MOUNT_LABEL_RENDERED_MAX_BYTES,
+        265
+    );
+    assert_eq!(expected.len(), 137);
+    assert!(rendered.contains(&format!("mount=\"{expected}\"")));
     assert!(
-        !rendered.contains(&"x".repeat(300)),
+        !rendered.contains(&"x".repeat(200)),
         "the uncapped path leaked into the body"
     );
-    let capped = crate::metrics_publication::mount_label(&first);
-    assert!(capped.len() <= crate::metrics_publication::MOUNT_LABEL_MAX_BYTES + 9);
-    assert!(capped.contains('#'), "{capped}");
-    assert_ne!(
-        capped,
-        crate::metrics_publication::mount_label(&second),
-        "mounts sharing a long prefix must stay distinct series"
+
+    // Escaping can double a byte, so the cap applies to the raw path: 128 escaped quote bytes plus
+    // the digest marker stay inside the rendered ceiling. A cap applied after escaping would let
+    // the label, and therefore the body, grow past the frozen bound.
+    let escapes = "\"".repeat(400);
+    let mut rendered_label = String::new();
+    push_escaped(
+        &mut rendered_label,
+        &crate::metrics_publication::mount_label(&escapes),
     );
-    assert!(rendered.contains(&format!("mount=\"{capped}\"")));
+    assert_eq!(rendered_label.len(), 128 * 2 + 9);
+    assert!(rendered_label.len() <= crate::metrics_publication::MOUNT_LABEL_RENDERED_MAX_BYTES);
+
+    // Two mounts sharing a long prefix must stay distinct series.
+    let mut second_expected =
+        second[..crate::metrics_publication::MOUNT_LABEL_MAX_BYTES].to_string();
+    second_expected.push('#');
+    for byte in &sha256_bytes(second.as_bytes())[..4] {
+        second_expected.push_str(&format!("{byte:02x}"));
+    }
+    assert_ne!(second_expected, expected);
+    assert!(rendered.contains(&format!("mount=\"{second_expected}\"")));
 }
 
 #[test]
@@ -448,11 +515,22 @@ fn worst_case_stays_within_the_published_bound() {
         .into_iter()
         .map(|role| runtime(role, Some(1_024)))
         .collect();
-    body.domain.filesystems = vec![readable_filesystem("/"), readable_filesystem("/var/lib/xp")];
+    // Every mount label at the rendered ceiling: paths whose bytes all need escaping, so the capped
+    // term of the frozen bound is actually exercised instead of only the typical short mounts.
+    let quotes = "\"".repeat(400);
+    let backslashes = "\\".repeat(400);
+    body.domain.filesystems = vec![
+        readable_filesystem(&quotes),
+        readable_filesystem(&backslashes),
+    ];
     let rendered = render(Some(&body), xp_test_fixtures::release_tag());
     let samples = sample_count(&rendered);
     assert!(samples <= 128, "{samples} samples");
-    assert!(rendered.len() <= 12 * 1024, "{} bytes", rendered.len());
+    assert!(
+        rendered.len() <= crate::metrics_publication::FROZEN_BODY_BOUND_BYTES,
+        "{} bytes",
+        rendered.len()
+    );
 }
 
 fn primary_node() -> Node {
@@ -529,7 +607,8 @@ fn target_directory_filters_by_capability() {
         )]
     );
     assert_eq!(groups[0].labels["__scheme__"], "https");
-    assert_eq!(groups[0].labels["__metrics_path__"], METRICS_PATH);
+    // Literal, so a changed `METRICS_PATH` that the router does not serve fails here.
+    assert_eq!(groups[0].labels["__metrics_path__"], "/api/metrics");
     assert_eq!(
         groups[0].labels["cluster"],
         xp_test_fixtures::primary_cluster_id()
@@ -598,6 +677,9 @@ fn digest_cache_expires_after_the_documented_window() {
     cache.remember(digest, now);
     assert!(cache.is_cached(&digest, now + Duration::from_secs(59)));
     assert!(!cache.is_cached(&digest, now + DIGEST_CACHE_TTL));
+    // Literal values, so the frozen window cannot drift with the constant it is derived from.
+    assert!(!cache.is_cached(&digest, now + Duration::from_secs(61)));
+    assert_eq!(DIGEST_CACHE_TTL, Duration::from_secs(60));
     assert!(!cache.is_cached(&sha256_bytes(b"other"), now));
 }
 
@@ -605,6 +687,7 @@ fn digest_cache_expires_after_the_documented_window() {
 fn digest_cache_keeps_a_fixed_capacity() {
     let cache = MetricsScrapeCache::default();
     let now = Instant::now();
+    assert_eq!(DIGEST_CACHE_CAPACITY, 4);
     for index in 0..DIGEST_CACHE_CAPACITY + 2 {
         cache.remember(sha256_bytes(&[index as u8]), now);
     }
@@ -670,6 +753,20 @@ async fn a_cached_token_short_circuits_and_a_busy_gate_never_allows() {
         .await,
         ScrapeAuthOutcome::Busy,
         "a busy gate must fail closed"
+    );
+    drop(_held);
+    // Replayed with the same token and a free gate: a refused token that was remembered anyway
+    // would come back `Allowed` here, which is the fail-open the contract forbids.
+    assert_eq!(
+        authorize_scrape_with(
+            &cache,
+            &expected,
+            "uncached-token-0123456789abcdef".to_owned(),
+            &verifier
+        )
+        .await,
+        ScrapeAuthOutcome::Rejected,
+        "a busy gate must not remember the token it refused"
     );
 }
 
