@@ -134,7 +134,13 @@ jobs:
           cargo test --lib \
             http::tests::platform_assets::ui_serves_versioned_icon_manifest -- --ignored
       - name: build deployment form binaries
-        run: cargo build --locked --bin xp --bin xp-ops
+        run: |
+          cargo build --locked --bin xp --bin xp-ops
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get install --yes --no-install-recommends musl-tools
+          export CC_x86_64_unknown_linux_musl=musl-gcc
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          cargo build --locked --bin xp --target x86_64-unknown-linux-musl
       - name: metrics endpoint form gate (systemd)
         run: |
           set -euo pipefail
@@ -179,18 +185,17 @@ jobs:
           admin='0123456789abcdef0123456789abcdef'
           docker rm -f xp-openrc-form >/dev/null 2>&1 || true
           docker run -d --name xp-openrc-form -p 127.0.0.1:16243:62416 \
-            -v "${PWD}/target/debug/xp:/usr/local/bin/xp:ro" \
+            -v "${PWD}/target/x86_64-unknown-linux-musl/debug/xp:/usr/local/bin/xp:ro" \
             -v "${PWD}/docs/ops/openrc/xp-wrapper:/usr/local/bin/xp-openrc-wrapper:ro" \
             -v /etc/xp/xp.env:/etc/xp/xp.env:ro \
-            ubuntu:24.04 bash -c 'set -euo pipefail
-          apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-          openrc curl ca-certificates >/dev/null
+            -e XP_BIND=0.0.0.0:62416 \
+            alpine:3.20 sh -c 'set -eu
+          apk add --no-cache openrc >/dev/null
           mkdir -p /run/openrc && touch /run/openrc/softlevel
           /usr/local/bin/xp init --data-dir /var/lib/xp/data --node-name openrc-form \
           --access-host openrc.example.com --api-base-url https://openrc.example.com
           supervise-daemon xp --start -- /usr/local/bin/xp-openrc-wrapper
-          exec sleep infinity'
+          exec tail -f /dev/null'
           trap 'docker rm -f xp-openrc-form >/dev/null 2>&1 || true' EXIT
           ready=0
           for _ in $(seq 1 120); do

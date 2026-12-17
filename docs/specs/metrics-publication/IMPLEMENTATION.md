@@ -34,8 +34,9 @@
 - [x] M4: 三种部署形态的端点可达性与 128 MiB/no-swap `resource-evidence` 门禁已执行。
       形态门禁常驻 CI：容器形态在 `docker-smoke` 启动官方镜像，systemd 形态在 `rust` 作业里用
       transient 服务单元（`EnvironmentFile=-/etc/xp/xp.env`）拉起 `/usr/local/bin/xp`，
-      OpenRC 形态在 `ubuntu:24.04` 容器里用 `supervise-daemon` 拉起
-      `docs/ops/openrc/xp-wrapper`；三者对同一组断言取 200/401、无浏览器 CORS、
+      OpenRC 形态用 `alpine:3.20` 与静态 musl 二进制，以 `supervise-daemon` 拉起
+      `docs/ops/openrc/xp-wrapper`（发行版归档已不提供 openrc 包，Alpine 自带该 init）；
+      三者对同一组断言取 200/401、无浏览器 CORS、
       `Cache-Control: no-store`、响应体 ≤ 12800 字节、目标目录为 JSON 数组。
       资源门禁以 `workflow_dispatch` 绑定该 commit 的 SHA 运行。
       已知边界：门禁跑的是包含本模块的同一 XP 二进制，但抓取负载本身尚未纳入 attestation
