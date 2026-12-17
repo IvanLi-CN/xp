@@ -53,8 +53,10 @@ endpoint and credential.
   labels, so one response stays within 128 series. A `mount` label carries only the fixed token
   `root` or `data`, never a filesystem path; the renderer still caps any mount string at 128 bytes
   plus a digest suffix, truncated before presentation escaping so it never exceeds 265 rendered
-  bytes, which keeps the body under a frozen 12.5 KiB even for an input the collector cannot
-  produce (both labels at that cap measure 12662 bytes). Cluster-wide it is the scrapeable node
+  bytes, which keeps the body under a frozen 13.5 KiB even for an input the collector cannot
+  produce. Every value is bounded too: a finite `f64` at or above 1e18 prints in exponent form, so
+  no sample spends hundreds of bytes on digits. Maximizing the mounts and every value together
+  measures 13501 bytes. Cluster-wide it is the scrapeable node
   count times 128 series.
 - The specs that prohibited Prometheus now exempt this bounded export; Loki, external TSDBs, cloud
   monitoring, arbitrary labels, queries and scripts remain prohibited, and none of them exports

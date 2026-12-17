@@ -35,9 +35,16 @@ const TARGET_PORT: u16 = 443;
 const DIGEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const DIGEST_CACHE_CAPACITY: usize = 4;
 const RENDER_CAPACITY: usize = 4096;
-/// The frozen ceiling of one rendered body: five runtime roles, two readable filesystems and both
-/// mount labels at their cap (measured at 12662 bytes).
-pub const FROZEN_BODY_BOUND_BYTES: usize = 12_800;
+/// The largest magnitude printed in plain decimal.
+///
+/// Rust never uses an exponent for a finite `f64`, so a huge gauge would spend hundreds of bytes on
+/// digits and break the frozen body bound. Values at or above this threshold use the exponent form
+/// the exposition grammar also accepts, which keeps one sample's value within 24 bytes.
+const MAX_PLAIN_F64: f64 = 1e18;
+/// The frozen ceiling of one rendered body: five runtime roles, two readable filesystems, both
+/// mount labels at their cap and every value at the widest form the renderer accepts (measured at
+/// 13501 bytes).
+pub const FROZEN_BODY_BOUND_BYTES: usize = 13_824;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CachedDigest {
@@ -609,6 +616,9 @@ fn sample_f64(out: &mut String, name: &str, labels: &[(&str, &str)], value: f64)
         } else {
             "-Inf"
         });
+    } else if value.abs() >= MAX_PLAIN_F64 {
+        // Plain decimal would print up to 309 digits for a finite f64 and blow the body bound.
+        let _ = write!(out, "{value:e}");
     } else {
         let _ = write!(out, "{value}");
     }

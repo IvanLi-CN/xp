@@ -28,7 +28,7 @@ grep -q '^xp_metrics_capture_suspended' "$body" || fail "response lacks the capt
 grep -q '^# TYPE xp_resource_' "$body" || fail "response lacks the resource domain families"
 
 bytes="$(wc -c < "$body")"
-(( bytes <= 12800 )) || fail "response body is ${bytes} bytes, above the frozen 12800-byte bound"
+(( bytes <= 13824 )) || fail "response body is ${bytes} bytes, above the frozen 13824-byte bound"
 if grep -qi '^access-control-allow-origin:' "$headers"; then
     fail "response carries a browser CORS header"
 fi

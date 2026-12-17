@@ -16,7 +16,7 @@
   `EnvironmentFile=-/etc/xp/xp.env`，OpenRC 形态在 `debian:trixie` 里用 `supervise-daemon`
   拉起 `docs/ops/openrc/xp-wrapper`；三者共用
   `.github/scripts/metrics_endpoint_gate.sh`，
-  断言 200/401、无浏览器 CORS、`Cache-Control: no-store`、响应体 ≤ 12800 字节与目标目录
+  断言 200/401、无浏览器 CORS、`Cache-Control: no-store`、响应体 ≤ 13824 字节与目标目录
   形状。128 MiB/no-swap `resource-evidence` 门禁以该 commit 的 SHA 运行。
 - 2026-12-17: 修正实现记录：`mount` 上限是 128 字节原文（转义后上限 265 字节），单次响应
   冻结上界是 12800 字节，此前记录写成 256 字节。

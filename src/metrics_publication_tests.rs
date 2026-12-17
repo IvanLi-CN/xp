@@ -253,6 +253,15 @@ fn suspended_capture_is_reported_as_one() {
 }
 
 #[test]
+fn an_active_capture_is_reported_as_zero() {
+    // The fixture's capture state is active. A regression that reported "has a snapshot" would
+    // still answer 1 for the suspended case and 0 for no snapshot at all, so only this pins the
+    // active reading.
+    let rendered = render(Some(&snapshot()), xp_test_fixtures::release_tag());
+    assert!(rendered.contains("xp_metrics_capture_suspended 0\n"));
+}
+
+#[test]
 fn an_unreadable_domain_measurement_publishes_no_family() {
     let mut body = snapshot();
     body.domain.memory_available_bytes = measurement(xp_test_fixtures::none());
@@ -395,6 +404,22 @@ fn families_are_ordered_and_declared_once() {
         .unwrap()
         .timestamp();
     assert!(body.contains(&format!("xp_metrics_sample_timestamp_seconds {expected}\n")));
+    for role in ["cloudflared", "xray", "xp"] {
+        let line = format!("xp_runtime_state{{role=\"{role}\",state=\"managed\"}} 1\n");
+        assert!(body.contains(&line), "missing {line}");
+    }
+}
+
+#[test]
+fn a_not_managed_runtime_reports_its_own_state() {
+    let mut body = snapshot();
+    body.runtimes = vec![RuntimeSnapshot {
+        state: "not_managed".to_string(),
+        ..runtime(crate::resource_monitoring::ResourceRole::Xp, Some(1_024))
+    }];
+    let rendered = render(Some(&body), xp_test_fixtures::release_tag());
+    assert!(rendered.contains("xp_runtime_state{role=\"xp\",state=\"not_managed\"} 1\n"));
+    assert!(!rendered.contains("state=\"managed\""));
 }
 
 #[test]
@@ -503,6 +528,15 @@ fn a_mount_longer_than_the_cap_is_capped_and_still_distinct() {
     );
     assert_eq!(rendered_label.len(), 128 * 2 + 9);
     assert!(rendered_label.len() <= crate::metrics_publication::MOUNT_LABEL_RENDERED_MAX_BYTES);
+    // The renderer must cap before escaping: a cap applied to the escaped text would emit a
+    // 128-byte slice of quotes and share a prefix with every other long mount.
+    let mut escaped_body = snapshot();
+    escaped_body.domain.filesystems = vec![readable_filesystem(&escapes)];
+    let escaped_rendered = render(Some(&escaped_body), xp_test_fixtures::release_tag());
+    assert!(
+        escaped_rendered.contains(&format!("mount=\"{rendered_label}\"")),
+        "the body does not carry the capped-then-escaped label"
+    );
 
     // Two mounts sharing a long prefix must stay distinct series.
     let mut second_expected =
@@ -517,23 +551,56 @@ fn a_mount_longer_than_the_cap_is_capped_and_still_distinct() {
 
 #[test]
 fn worst_case_stays_within_the_published_bound() {
-    use crate::resource_monitoring::ResourceRole;
+    use crate::resource_monitoring::{ResourceRole, RuntimeMetrics};
+    // The bound is a claim over any input the renderer accepts, so this fixture maximizes both
+    // dimensions at once: every mount label at the rendered ceiling (paths whose bytes all need
+    // escaping) and every value at the widest form it can take. Maximizing only the mounts would
+    // leave the numeric digits unmeasured, and those grow the body just as much.
+    let widest_u64 = u64::MAX;
     let mut body = snapshot();
-    body.runtimes = ResourceRole::ALL
-        .into_iter()
-        .map(|role| runtime(role, Some(1_024)))
-        .collect();
-    // Every mount label at the rendered ceiling: paths whose bytes all need escaping, so the capped
-    // term of the frozen bound is actually exercised instead of only the typical short mounts.
+    body.domain = DomainMetrics {
+        cpu_busy_percent: measurement(Some(f64::MAX)),
+        cpu_iowait_percent: measurement(Some(-f64::MAX)),
+        load1: measurement(Some(f64::MAX)),
+        memory_total_bytes: measurement(Some(widest_u64)),
+        memory_available_bytes: measurement(Some(widest_u64)),
+        swap_total_bytes: measurement(Some(widest_u64)),
+        swap_free_bytes: measurement(Some(widest_u64)),
+        filesystems: vec![],
+    };
+    let widest_filesystem = |mount: &str| {
+        let mut filesystem = readable_filesystem(mount);
+        filesystem.total_bytes = Some(widest_u64);
+        filesystem.available_bytes = Some(widest_u64);
+        filesystem.total_inodes = Some(widest_u64);
+        filesystem.available_inodes = Some(widest_u64);
+        filesystem
+    };
     let quotes = "\"".repeat(400);
     let backslashes = "\\".repeat(400);
-    body.domain.filesystems = vec![
-        readable_filesystem(&quotes),
-        readable_filesystem(&backslashes),
-    ];
+    body.domain.filesystems = vec![widest_filesystem(&quotes), widest_filesystem(&backslashes)];
+    body.runtimes = ResourceRole::ALL
+        .into_iter()
+        .map(|role| {
+            let mut entry = runtime(role, Some(widest_u64));
+            entry.metrics = RuntimeMetrics {
+                cpu_percent: measurement(Some(f64::MAX)),
+                rss_bytes: measurement(Some(widest_u64)),
+                pss_bytes: measurement(Some(widest_u64)),
+                read_bytes_per_second: measurement(Some(f64::MAX)),
+                write_bytes_per_second: measurement(Some(-f64::MAX)),
+                fd_count: measurement(Some(widest_u64)),
+                thread_count: measurement(Some(widest_u64)),
+            };
+            entry
+        })
+        .collect();
     let rendered = render(Some(&body), xp_test_fixtures::release_tag());
     let samples = sample_count(&rendered);
     assert!(samples <= 128, "{samples} samples");
+    // A finite value this large would spend 309 bytes on digits in plain decimal. The renderer
+    // switches to the exponent form instead, which the exposition grammar also accepts.
+    assert!(rendered.contains("e308"), "the exponent form is missing");
     assert!(
         rendered.len() <= crate::metrics_publication::FROZEN_BODY_BOUND_BYTES,
         "{} bytes",
@@ -675,6 +742,22 @@ fn a_node_without_an_origin_is_not_a_target() {
     // here rather than advertising an unreachable target.
     assert_eq!(target_address(""), None);
     assert_eq!(target_address("   "), None);
+
+    // The skip itself lives in scrape_targets, so a capable node with no origin has to be dropped
+    // there too: otherwise removing the address check would still pass the two assertions above.
+    let mut originless = primary_node();
+    originless.api_base_url = String::new();
+    let nodes = vec![originless, tertiary_node()];
+    let groups = scrape_targets(
+        &nodes,
+        |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
+        xp_test_fixtures::primary_cluster_id(),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0].labels["node"],
+        xp_test_fixtures::tertiary_node_id()
+    );
 }
 
 #[test]
