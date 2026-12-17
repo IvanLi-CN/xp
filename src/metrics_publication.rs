@@ -100,7 +100,8 @@ pub fn warn_if_scrape_hash_unusable(config: &crate::config::Config) {
     } else {
         tracing::warn!(
             "XP_METRICS_SCRAPE_TOKEN_HASH is set but this build cannot verify it: it must be an \
-             argon2id PHC with m=4096,t=3,p=1; publication stays off"
+             argon2id PHC this build accepts (m<=4096, t<=3, p=1, v=19, valid salt and digest); \
+             publication stays off"
         );
     }
 }

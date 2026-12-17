@@ -100,11 +100,11 @@
   client.
 - Metrics publication is read-only and node-local: `GET /api/metrics` renders the current Resource
   Sample and `GET /api/metrics/targets` the scrape directory derived from the cluster's node
-  records. Both accept only
-  a Bearer plaintext whose argon2id hash is the one configured in
+  records. Both accept only a Bearer plaintext whose argon2id hash is the one configured in
   `XP_METRICS_SCRAPE_TOKEN_HASH` (that hash never authenticates), not the admin token, a login
-  JWT or an internal signature, and they carry no browser CORS headers. A hash outside
-  `m=4096,t=3,p=1` cannot be verified by this build and counts as unconfigured. A host-managed
+  JWT or an internal signature, and they carry no browser CORS headers. A hash this build cannot
+  verify — anything outside `m<=4096, t<=3, p=1, v=19` with a valid salt and digest — counts as
+  unconfigured. A host-managed
   node reads the hash from `/etc/xp/xp.env` (`xp-ops metrics-token set`); a container node reads
   it from the `environment:` entry both shipped Compose templates forward, so a credential change
   needs the same restart or recreate as the admin token. An unconfigured or unparseable hash
