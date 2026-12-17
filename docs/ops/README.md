@@ -681,11 +681,13 @@ Common causes after a credential change are an edit that was never followed by a
 recreate, and a hash this build cannot verify.
 
 A node that answers 404 to a token you know is right has an empty or unparseable
-`XP_METRICS_SCRAPE_TOKEN_HASH`: the unparseable case warns at startup, and
-`sudo xp-ops metrics-token show` rejects it with `token_invalid`. The same 404 appears when
-that value is a literal copy of `XP_ADMIN_TOKEN_HASH`, which startup also warns about, or when it
-uses an argon2id profile this build rejects at verification time (`m` above 4096, `t` above 3, or
-`p` other than 1); both warn at startup. A hash
+`XP_METRICS_SCRAPE_TOKEN_HASH`: the unparseable case warns at startup, and on a host-managed node
+`sudo xp-ops metrics-token show` rejects it with `token_invalid`. A Docker/Compose node has no
+`/etc/xp/xp.env`, so read the value in the host-owned Compose environment and the `xp` startup
+warning instead of that command. The same 404 appears when that value is a literal copy of
+`XP_ADMIN_TOKEN_HASH`, which startup also warns about, or when it uses an argon2id profile this
+build rejects at verification time (`m` above 4096, `t` above 3, `p` other than 1, or a salt or
+digest too short to verify); both warn at startup. A hash
 derived from the admin plaintext is not caught at runtime (salts differ), only by `set`; if you
 suspect one, rotate the credential.
 `docs/specs/metrics-publication/assets/` carries the full scrape config and a Grafana dashboard.
@@ -1070,8 +1072,10 @@ Required (or commonly set):
 - `XP_METRICS_SCRAPE_TOKEN_HASH` (optional)
   - Argon2id PHC (`m=4096,t=3,p=1`, plaintext at least 32 bytes) for the read-only scrape
     credential. Empty disables `/api/metrics` and keeps the node out of target discovery.
-  - A hash outside that profile cannot be verified by this build, so it counts as unset: the node
-    answers 404, stays out of the directory, and warns at startup.
+  - A hash this build cannot verify counts as unset: the node answers 404, stays out of the
+    directory, and warns at startup. That is `m` above 4096, `t` above 3, `p` other than 1, a salt
+    or digest too short to verify, or a literal copy of `XP_ADMIN_TOKEN_HASH`; a cheaper in-profile
+    hash (`m=1024,t=1,p=1`) is verified with its own parameters, so publication stays on.
   - Host-managed nodes read it from `/etc/xp/xp.env` (`sudo xp-ops metrics-token set`);
     Docker/Compose nodes read it from the host-owned Compose environment file, exactly like
     `XP_ADMIN_TOKEN_HASH`.

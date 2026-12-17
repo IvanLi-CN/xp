@@ -60,6 +60,34 @@ async fn metrics_token_set_refuses_the_admin_plaintext() {
 }
 
 #[tokio::test]
+async fn metrics_token_set_refuses_the_legacy_admin_plaintext() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    // A node that never migrated keeps the admin secret only as the legacy plaintext key, so the
+    // refusal has to read that key instead of the hash.
+    let admin = xp_test_fixtures::tertiary_endpoint_tag();
+    std::fs::write(paths.etc_xp_env(), format!("XP_ADMIN_TOKEN={admin}\n")).unwrap();
+
+    let error = cmd_metrics_token_set(
+        paths.clone(),
+        MetricsTokenSetArgs {
+            hash: xp_test_fixtures::none(),
+            token: Some(admin.to_owned()),
+            token_stdin: false,
+            quiet: true,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code, 2);
+    let env = std::fs::read_to_string(paths.etc_xp_env()).unwrap();
+    assert!(!env.contains("XP_METRICS_SCRAPE_TOKEN_HASH"));
+}
+
+#[tokio::test]
 async fn metrics_token_set_refuses_the_admin_hash() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf());

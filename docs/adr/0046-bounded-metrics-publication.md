@@ -50,10 +50,11 @@ endpoint and credential.
   `xp_metrics_capture_suspended`, which is 0 until the node has produced a first Resource Sample.
 - The structural bound is a fixed family set. Series labels are limited to `version`, `role`,
   `mount`, `state` and `metric`; `cluster` and `node` are attached only as scrape target
-  labels, so one response stays within 128 series. A mount label keeps at most 128 bytes of raw
-  path plus a digest suffix, and is truncated before presentation escaping so it never exceeds 265
-  rendered bytes while two long paths stay distinct; the body is therefore bounded at 12.5 KiB,
-  measured at 12632 bytes with both mount labels at that cap. Cluster-wide it is the scrapeable node
+  labels, so one response stays within 128 series. A `mount` label carries only the fixed token
+  `root` or `data`, never a filesystem path; the renderer still caps any mount string at 128 bytes
+  plus a digest suffix, truncated before presentation escaping so it never exceeds 265 rendered
+  bytes, which keeps the body under a frozen 12.5 KiB even for an input the collector cannot
+  produce (both labels at that cap measure 12662 bytes). Cluster-wide it is the scrapeable node
   count times 128 series.
 - The specs that prohibited Prometheus now exempt this bounded export; Loki, external TSDBs, cloud
   monitoring, arbitrary labels, queries and scripts remain prohibited, and none of them exports

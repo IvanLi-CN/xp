@@ -174,7 +174,8 @@ REQ-MET-ADDRESS, REQ-MET-LABELS, REQ-MET-ABSENCE, REQ-MET-QUALITY, REQ-MET-DEPLO
 REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE
 
 - VER-MET-RENDER (REQ-MET-RENDER): 单元测试以固定快照渲染，逐项断言契约冻结的族顺序、
-  `# TYPE` 唯一、序列数上限，以及 mount 超长时截断后的 body 规模上限。
+  `# TYPE` 唯一、序列数上限，以及人为超长 mount 输入下（当前采集器只产生 `root` / `data`
+  token，不会触发）截断后的 body 规模上限。
 - VER-MET-ABSENCE (REQ-MET-ABSENCE, REQ-MET-QUALITY): 单元测试覆盖 unsupported measurement、
   partial capability 与无快照三种输入，断言省略而非零值，并断言时间戳序列。
 - VER-MET-AUTH (REQ-MET-AUTH, REQ-MET-AUTH-COST): 路由测试覆盖未配置 404、错误凭据 401、
@@ -186,8 +187,8 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
   重复地址整批丢弃。
 - VER-MET-DEPLOY (REQ-MET-DEPLOY): CI 常驻门禁。容器形态在 `docker-smoke` 应用里用官方镜像
   启动后断言；systemd 形态在 `rust` 作业里以 transient 服务单元与
-  `EnvironmentFile=-/etc/xp/xp.env` 启动同一二进制；OpenRC 形态在同作业的 `ubuntu:24.04`
-  容器里以 `supervise-daemon` 启动 `docs/ops/openrc/xp-wrapper`。三者共跑
+  `EnvironmentFile=-/etc/xp/xp.env` 启动同一二进制；OpenRC 形态在 `debian:trixie` 容器里
+  以 `supervise-daemon` 启动 `docs/ops/openrc/xp-wrapper`。三者共跑
   `.github/scripts/metrics_endpoint_gate.sh`：带 scrape 凭据 200 且含 `xp_metrics_info`、
   `xp_metrics_capture_suspended`、资源族；admin token 与匿名请求 401；无浏览器 CORS；
   `Cache-Control: no-store`；响应体 ≤ 12800 字节；目标目录为 JSON 数组。

@@ -1,8 +1,8 @@
 //! `xp-ops metrics-token show|set`: the read-only cluster scrape credential.
 //!
-//! Every node holds the same plaintext; only its argon2id hash is written to `/etc/xp/xp.env`. The
-//! credential authorizes nothing but metrics publication, so rotating it never touches the admin
-//! API.
+//! Every node holds the same credential as an argon2id hash in `/etc/xp/xp.env`; only the collector
+//! keeps the plaintext. The credential authorizes nothing but metrics publication, so rotating it
+//! never touches the admin API.
 
 use crate::ops::cli::{ExitError, MetricsTokenSetArgs, MetricsTokenShowArgs};
 use crate::ops::paths::Paths;

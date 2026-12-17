@@ -36,7 +36,7 @@ const DIGEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const DIGEST_CACHE_CAPACITY: usize = 4;
 const RENDER_CAPACITY: usize = 4096;
 /// The frozen ceiling of one rendered body: five runtime roles, two readable filesystems and both
-/// mount labels at their cap (measured at 12632 bytes).
+/// mount labels at their cap (measured at 12662 bytes).
 pub const FROZEN_BODY_BOUND_BYTES: usize = 12_800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

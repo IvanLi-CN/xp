@@ -126,8 +126,9 @@ xp_runtime_rss_bytes{role="xp"} 21495808
 - `role`：`xp`、`xray`、`xp_proxy`、`cloudflared`、`canary`；`xray` 与 `xp_proxy` 互斥。
   官方单镜像容器节点的 ingress 角色只会是 `xray`（绝不 `xp_proxy`）；`xp`、`canary` 与可选的
   `cloudflared` 仍然出现。
-- `mount`：root 与 `XP_DATA_DIR` 两个 filesystem，按文件系统 identity 去重。filesystem 的
-  可读性也走 `xp_metrics_capability`：`metric` 取 `filesystem_bytes`、
+- `mount`：固定两个 token，`root` 指 `/` 所在文件系统，`data` 指 `XP_DATA_DIR` 所在文件系统，
+  按文件系统 identity 去重。路径本身不进入标签，查询必须用 `mount="root"` / `mount="data"`。
+  filesystem 的可读性也走 `xp_metrics_capability`：`metric` 取 `filesystem_bytes`、
   `filesystem_available_bytes`、`filesystem_inodes`、`filesystem_available_inodes` 之一，
   并附 `mount`。
 - `metric`：固定可枚举的 measurement 名称，等于对应族名去掉 `xp_resource_` / `xp_runtime_`
@@ -150,14 +151,13 @@ xp_runtime_rss_bytes{role="xp"} 21495808
 - 标签值转义 `\\`、`"`、`\n`；measurement 缺失即整条序列缺失。
 - 序列数有结构性上限 128：五个运行时角色加两个 filesystem 时 108 条，四个角色加一个
   filesystem 的典型节点 85 条；单个集群的总量是「可抓取节点数 × 128」，随节点数线性增长。
-- `mount` 标签长度冻结在**原始路径**上：路径超过 128 字节时截断到 128 字节并追加 `#` 与该
-  路径 SHA-256 的前 4 字节（8 个十六进制字符）。展示层转义会把 `"` 或 `\\` 变成两个字节，
-  所以截断必须在转义之前，渲染出的 `mount` 值因此最多 `2 × 128 + 9 = 265` 字节；共享长前缀
-  的两个 mount 仍是不同序列，body 也不随配置路径增长。单次响应的字节上界是 12.5 KiB
-  （12800 字节）：序列数固定，body 只随 `mount` 标签增长，而每个 `mount` 标签在所属
-  filesystem 上出现 8 次（4 条 capability 加 4 条值序列）。五个角色、两个 filesystem、两个
-  `mount` 都渲染到 265 字节时实测 12632 字节；两个受支持的短 mount（`/`、`XP_DATA_DIR`）
-  下约 8.3 KiB。
+- `mount` 取值固定为 `root` / `data`，所以单次响应的实际字节数只随 measurement 数值的十进制
+  位数变化：典型节点约 8.3 KiB。渲染器仍对任意 `mount` 字符串保留 128 字节上限——超过时截断
+  到 128 字节并追加 `#` 与该字符串 SHA-256 的前 4 字节（8 个十六进制字符），且截断发生在
+  展示层转义之前（转义会把 `"` 或 `\\` 变成两个字节），渲染值最多
+  `2 × 128 + 9 = 265` 字节。该上限只是渲染器不变量：当前唯一的采集器已把路径折叠成 token，
+  永不触发截断；两个 `mount` 都取 265 字节的人为最坏输入实测 12662 字节，仍低于 12.5 KiB
+  （12800 字节）的冻结上界。
 
 ## 历史导出预留
 

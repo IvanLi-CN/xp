@@ -56,7 +56,8 @@ async fn metrics_targets(Extension(state): Extension<AppState>, headers: HeaderM
 /// Authorize one scrape request, or answer the exact documented error.
 async fn authorize_scrape_request(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     let Some(expected) = state.config.metrics_scrape_token_hash() else {
-        // A disabled node must not reveal that the endpoint exists.
+        // A disabled node answers 404 so the surface never looks configured, but the body still
+        // names the reason: an operator has to tell "not configured" apart from "no such route".
         return Err(ApiError::new(
             "metrics_publication_disabled",
             StatusCode::NOT_FOUND,
