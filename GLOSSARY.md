@@ -569,7 +569,7 @@ _Avoid_: Admin token, per-node API key, proxy credential
 A node eligible for scraping: a DesiredState Node with a registered HTTPS `api_base_url` and
 the publication capability. Eligibility is a cluster-record fact, never a liveness claim.
 _Short form_: scrape target.
-_Avoid_: Monitoring node, live host, scrape host, Target Node (that is a probe subject)
+_Avoid_: Monitoring node, live host, scrape host, Target Node
 
 **Scrape Target Directory**:
 A node-served service discovery document that lists Metrics Targets with their scrape labels,

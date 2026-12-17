@@ -229,3 +229,27 @@ async fn show_rejects_a_present_but_invalid_value() {
     assert_eq!(error.code, 2);
     assert!(error.message.contains("token_invalid"), "{}", error.message);
 }
+
+#[tokio::test]
+async fn an_indented_stale_key_is_replaced_instead_of_duplicated() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    // A shell-sourced env file may indent its keys. The rewrite has to match the key the way the
+    // read path does, or the stale line survives: `show` reports the first (old) value while the
+    // runtime loads the last (new) one.
+    std::fs::write(
+        paths.etc_xp_env(),
+        format!("  {METRICS_TOKEN_KEY}={HIGH_MEMORY_HASH}\n"),
+    )
+    .unwrap();
+
+    cmd_metrics_token_set(paths.clone(), set_args(VALID_HASH))
+        .await
+        .unwrap();
+
+    let env = std::fs::read_to_string(paths.etc_xp_env()).unwrap();
+    assert_eq!(env.matches(METRICS_TOKEN_KEY).count(), 1, "{env}");
+    assert!(env.contains(VALID_HASH), "{env}");
+    assert!(!env.contains(HIGH_MEMORY_HASH), "{env}");
+}

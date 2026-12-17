@@ -164,7 +164,10 @@ jobs:
           trap 'sudo systemctl stop xp-metrics-form >/dev/null 2>&1 || true' EXIT
           ready=0
           for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:62416/health >/dev/null 2>&1; then ready=1; break; fi
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:62416/api/health >/dev/null 2>&1; then
+              ready=1; break
+            fi
             sleep 1
           done
           if [[ "${ready}" != 1 ]]; then
@@ -207,7 +210,10 @@ jobs:
           trap 'docker rm -f xp-openrc-form >/dev/null 2>&1 || true' EXIT
           ready=0
           for _ in $(seq 1 240); do
-            if curl -fsS http://127.0.0.1:16243/health >/dev/null 2>&1; then ready=1; break; fi
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:16243/api/health >/dev/null 2>&1; then
+              ready=1; break
+            fi
             sleep 1
           done
           if [[ "${ready}" != 1 ]]; then
@@ -653,7 +659,10 @@ jobs:
           trap 'docker rm -f xp-metrics-container >/dev/null 2>&1 || true' EXIT
           ready=0
           for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:16241/health >/dev/null 2>&1; then ready=1; break; fi
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:16241/api/health >/dev/null 2>&1; then
+              ready=1; break
+            fi
             sleep 1
           done
           if [[ "${ready}" != 1 ]]; then

@@ -555,13 +555,18 @@ fn worst_case_stays_within_the_published_bound() {
     // The bound is a claim over any input the renderer accepts, so this fixture maximizes both
     // dimensions at once: every mount label at the rendered ceiling (paths whose bytes all need
     // escaping) and every value at the widest form it can take. Maximizing only the mounts would
-    // leave the numeric digits unmeasured, and those grow the body just as much.
+    // leave the numeric digits unmeasured, and those grow the body just as much. Both float tails
+    // are covered: plain decimal would spend 309 digits on a huge gauge and 300-odd zeros on a
+    // subnormal one.
     let widest_u64 = u64::MAX;
+    let widest_f64_high = f64::MAX;
+    let widest_f64_low = f64::MIN_POSITIVE;
+    let widest_f64_low_negative = -f64::MIN_POSITIVE;
     let mut body = snapshot();
     body.domain = DomainMetrics {
-        cpu_busy_percent: measurement(Some(f64::MAX)),
-        cpu_iowait_percent: measurement(Some(-f64::MAX)),
-        load1: measurement(Some(f64::MAX)),
+        cpu_busy_percent: measurement(Some(widest_f64_low_negative)),
+        cpu_iowait_percent: measurement(Some(widest_f64_low)),
+        load1: measurement(Some(widest_f64_high)),
         memory_total_bytes: measurement(Some(widest_u64)),
         memory_available_bytes: measurement(Some(widest_u64)),
         swap_total_bytes: measurement(Some(widest_u64)),
@@ -583,12 +588,15 @@ fn worst_case_stays_within_the_published_bound() {
         .into_iter()
         .map(|role| {
             let mut entry = runtime(role, Some(widest_u64));
+            // `not_managed` is four bytes longer than `managed`, and no value sample is withheld
+            // for it, so this is the wider state label for the same series.
+            entry.state = "not_managed".to_string();
             entry.metrics = RuntimeMetrics {
-                cpu_percent: measurement(Some(f64::MAX)),
+                cpu_percent: measurement(Some(widest_f64_low_negative)),
                 rss_bytes: measurement(Some(widest_u64)),
                 pss_bytes: measurement(Some(widest_u64)),
-                read_bytes_per_second: measurement(Some(f64::MAX)),
-                write_bytes_per_second: measurement(Some(-f64::MAX)),
+                read_bytes_per_second: measurement(Some(widest_f64_low)),
+                write_bytes_per_second: measurement(Some(widest_f64_low_negative)),
                 fd_count: measurement(Some(widest_u64)),
                 thread_count: measurement(Some(widest_u64)),
             };
@@ -598,9 +606,10 @@ fn worst_case_stays_within_the_published_bound() {
     let rendered = render(Some(&body), xp_test_fixtures::release_tag());
     let samples = sample_count(&rendered);
     assert!(samples <= 128, "{samples} samples");
-    // A finite value this large would spend 309 bytes on digits in plain decimal. The renderer
-    // switches to the exponent form instead, which the exposition grammar also accepts.
-    assert!(rendered.contains("e308"), "the exponent form is missing");
+    // Both tails would spend hundreds of bytes on digits in plain decimal. The renderer switches to
+    // the exponent form instead, which the exposition grammar also accepts.
+    assert!(rendered.contains("e308"), "the far tail is missing");
+    assert!(rendered.contains("e-308"), "the near-zero tail is missing");
     assert!(
         rendered.len() <= crate::metrics_publication::FROZEN_BODY_BOUND_BYTES,
         "{} bytes",

@@ -33,7 +33,7 @@
 `200 text/plain; version=0.0.4; charset=utf-8`，带 `Cache-Control: no-store`。
 
 浮点样本按 0.0.4 文法拼写非有限值：`NaN`、`+Inf`、`-Inf`（不是 Rust 的 `inf` / `-inf`）；
-整数与有限浮点用普通十进制，不带指数。
+整数用普通十进制；有限浮点在 `0 < |v| < 1e-4` 或 `|v| >= 1e18` 时用指数形式，其余用普通十进制。
 
 ```text
 # HELP xp_metrics_info Build version of the exporting node.
@@ -59,8 +59,8 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   {
     "targets": ["node-a.example.com:443"],
     "labels": {
-      "__scheme__": "https",
       "__metrics_path__": "/api/metrics",
+      "__scheme__": "https",
       "cluster": "xp-ivanli",
       "node": "node-a"
     }
@@ -68,8 +68,8 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   {
     "targets": ["node-b.example.com:443"],
     "labels": {
-      "__scheme__": "https",
       "__metrics_path__": "/api/metrics",
+      "__scheme__": "https",
       "cluster": "xp-ivanli",
       "node": "node-b"
     }
@@ -156,9 +156,9 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   到 128 字节并追加 `#` 与该字符串 SHA-256 的前 4 字节（8 个十六进制字符），且截断发生在
   展示层转义之前（转义会把 `"` 或 `\\` 变成两个字节），渲染值最多
   `2 × 128 + 9 = 265` 字节。该上限只是渲染器不变量：当前唯一的采集器已把路径折叠成 token，
-  永不触发截断。有限 `f64` 在绝对值 ≥ 1e18 时改用指数形式（exposition 同样接受），因此任何
-  一条序列都不会把上界花在数字位上。`mount` 取 265 字节且每个值取最宽形式时实测 13501 字节，
-  低于 13.5 KiB（13824 字节）的冻结上界。
+  永不触发截断。有限 `f64` 在绝对值 ≥ 1e18 或非零且 < 1e-4 时改用指数形式（exposition 同样
+  接受），因此任何一条序列都不会在两端把上界花在数字位上。`mount` 取 265 字节、状态标签取
+  `not_managed` 且每个值取最宽形式时实测 13543 字节，低于 13.5 KiB（13824 字节）的冻结上界。
 
 ## 历史导出预留
 

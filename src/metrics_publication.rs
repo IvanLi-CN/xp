@@ -41,9 +41,14 @@ const RENDER_CAPACITY: usize = 4096;
 /// digits and break the frozen body bound. Values at or above this threshold use the exponent form
 /// the exposition grammar also accepts, which keeps one sample's value within 24 bytes.
 const MAX_PLAIN_F64: f64 = 1e18;
+/// The smallest non-zero magnitude printed in plain decimal.
+///
+/// The near-zero tail is as wide as the far one: `f64::MIN_POSITIVE` prints as more than 300 bytes
+/// of leading zeros. Non-zero values below this threshold take the exponent form as well.
+const MIN_PLAIN_F64: f64 = 1e-4;
 /// The frozen ceiling of one rendered body: five runtime roles, two readable filesystems, both
 /// mount labels at their cap and every value at the widest form the renderer accepts (measured at
-/// 13501 bytes).
+/// 13543 bytes).
 pub const FROZEN_BODY_BOUND_BYTES: usize = 13_824;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,8 +110,8 @@ pub fn warn_if_scrape_hash_unusable(config: &crate::config::Config) {
     } else {
         tracing::warn!(
             "XP_METRICS_SCRAPE_TOKEN_HASH is set but this build cannot verify it: it must be an \
-             argon2id PHC this build accepts (m<=4096, t<=3, p=1, v=19, valid salt and digest); \
-             publication stays off"
+             argon2id PHC this build accepts (m<=4096, t<=3, p=1, version v=19 or v=16, a valid \
+             salt and digest); publication stays off"
         );
     }
 }
@@ -616,8 +621,8 @@ fn sample_f64(out: &mut String, name: &str, labels: &[(&str, &str)], value: f64)
         } else {
             "-Inf"
         });
-    } else if value.abs() >= MAX_PLAIN_F64 {
-        // Plain decimal would print up to 309 digits for a finite f64 and blow the body bound.
+    } else if value.abs() >= MAX_PLAIN_F64 || (value != 0.0 && value.abs() < MIN_PLAIN_F64) {
+        // Plain decimal would print up to 309 digits in either tail and blow the body bound.
         let _ = write!(out, "{value:e}");
     } else {
         let _ = write!(out, "{value}");

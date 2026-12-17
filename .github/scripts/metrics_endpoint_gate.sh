@@ -19,7 +19,7 @@ body="$(mktemp)"
 headers="$(mktemp)"
 trap 'rm -f "$body" "$headers"' EXIT
 
-status="$(curl -sS -o "$body" -D "$headers" -w '%{http_code}' \
+status="$(curl -sS --connect-timeout 2 --max-time 10 -o "${body}" -D "${headers}" -w '%{http_code}' \
     -H "Authorization: Bearer ${token}" "${base_url}/api/metrics")"
 [[ "${status}" == "200" ]] || fail "authenticated scrape answered ${status}"
 
@@ -34,16 +34,27 @@ if grep -qi '^access-control-allow-origin:' "$headers"; then
 fi
 grep -qi '^cache-control: no-store' "$headers" || fail "response lacks Cache-Control: no-store"
 
-status="$(curl -sS -o /dev/null -w '%{http_code}' \
+status="$(curl -sS --connect-timeout 2 --max-time 10 -o /dev/null -w '%{http_code}' \
     -H "Authorization: Bearer ${admin_token}" "${base_url}/api/metrics")"
 [[ "${status}" == "401" ]] || fail "the admin token must not authenticate a scrape (got ${status})"
-status="$(curl -sS -o /dev/null -w '%{http_code}' "${base_url}/api/metrics")"
+status="$(curl -sS --connect-timeout 2 --max-time 10 -o /dev/null -w '%{http_code}' "${base_url}/api/metrics")"
 [[ "${status}" == "401" ]] || fail "an anonymous scrape must be rejected (got ${status})"
 
-directory="$(curl -sS -H "Authorization: Bearer ${token}" "${base_url}/api/metrics/targets")"
+# The capability report lands one settle interval after startup, so the directory is `[]` for the
+# first seconds. Polling keeps the assertion falsifiable: a build that drops every target now fails
+# here instead of matching the array shape of an empty list.
+directory=''
+for _ in $(seq 1 60); do
+    directory="$(curl -sS --connect-timeout 2 --max-time 10 \
+        -H "Authorization: Bearer ${token}" "${base_url}/api/metrics/targets")"
+    grep -q '"__metrics_path__": *"/api/metrics"' <<<"${directory}" && break
+    sleep 1
+done
 case "${directory}" in
     \[*) ;;
-    *) fail "the scrape target directory is not a JSON array" ;;
+    *) fail "the scrape target directory is not a JSON array: ${directory}" ;;
 esac
+grep -q '"__metrics_path__": *"/api/metrics"' <<<"${directory}" ||
+    fail "the scrape target directory never listed a target: ${directory}"
 
 printf 'metrics endpoint gate: ok (%s bytes)\n' "${bytes}"

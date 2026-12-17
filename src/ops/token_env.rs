@@ -239,13 +239,17 @@ pub(crate) fn persist_hash(
     let mut retained = Vec::<String>::new();
     for line in raw.lines() {
         let line = line.trim_end_matches('\r');
-        if line.starts_with(&hash_prefix) {
+        // Match the key the way the read path does: an indented `KEY=value` is the same key, so
+        // leaving it behind would duplicate it — `show` would report the stale first line while the
+        // runtime loads the last one.
+        let key_view = line.trim_start();
+        if key_view.starts_with(&hash_prefix) {
             continue;
         }
         if !keep_plaintext
             && obsolete_prefix
                 .as_deref()
-                .is_some_and(|prefix| line.starts_with(prefix))
+                .is_some_and(|prefix| key_view.starts_with(prefix))
         {
             continue;
         }
