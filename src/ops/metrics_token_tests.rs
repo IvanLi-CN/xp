@@ -73,7 +73,7 @@ async fn metrics_token_set_refuses_the_legacy_admin_plaintext() {
         paths.clone(),
         MetricsTokenSetArgs {
             hash: xp_test_fixtures::none(),
-            token: Some(admin.to_owned()),
+            token: Some(xp_test_fixtures::tertiary_endpoint_tag().to_owned()),
             token_stdin: false,
             quiet: true,
             dry_run: false,
