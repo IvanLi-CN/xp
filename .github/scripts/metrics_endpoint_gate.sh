@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Verify one running node's read-only metrics publication surface.
+#
+# The three deployment forms differ only in how the process receives its credential, so the
+# endpoint contract itself is shared: this script is the single assertion set the container,
+# systemd and OpenRC legs run against whatever they started.
+set -euo pipefail
+
+base_url="${1:?base url}"
+token="${2:?scrape plaintext}"
+admin_token="${3:?admin plaintext}"
+
+fail() {
+    printf 'metrics endpoint gate: %s\n' "$*" >&2
+    exit 1
+}
+
+body="$(mktemp)"
+headers="$(mktemp)"
+trap 'rm -f "$body" "$headers"' EXIT
+
+status="$(curl -sS -o "$body" -D "$headers" -w '%{http_code}' \
+    -H "Authorization: Bearer ${token}" "${base_url}/api/metrics")"
+[[ "${status}" == "200" ]] || fail "authenticated scrape answered ${status}"
+
+grep -q '^# TYPE xp_metrics_info ' "$body" || fail "response lacks the frozen first family"
+grep -q '^xp_metrics_capture_suspended' "$body" || fail "response lacks the capture state"
+grep -q '^# TYPE xp_resource_' "$body" || fail "response lacks the resource domain families"
+
+bytes="$(wc -c < "$body")"
+(( bytes <= 12800 )) || fail "response body is ${bytes} bytes, above the frozen 12800-byte bound"
+if grep -qi '^access-control-allow-origin:' "$headers"; then
+    fail "response carries a browser CORS header"
+fi
+grep -qi '^cache-control: no-store' "$headers" || fail "response lacks Cache-Control: no-store"
+
+status="$(curl -sS -o /dev/null -w '%{http_code}' \
+    -H "Authorization: Bearer ${admin_token}" "${base_url}/api/metrics")"
+[[ "${status}" == "401" ]] || fail "the admin token must not authenticate a scrape (got ${status})"
+status="$(curl -sS -o /dev/null -w '%{http_code}' "${base_url}/api/metrics")"
+[[ "${status}" == "401" ]] || fail "an anonymous scrape must be rejected (got ${status})"
+
+directory="$(curl -sS -H "Authorization: Bearer ${token}" "${base_url}/api/metrics/targets")"
+case "${directory}" in
+    \[*) ;;
+    *) fail "the scrape target directory is not a JSON array" ;;
+esac
+
+printf 'metrics endpoint gate: ok (%s bytes)\n' "${bytes}"

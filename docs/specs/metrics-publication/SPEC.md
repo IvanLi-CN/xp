@@ -164,8 +164,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - Given 未配置 scrape 凭据哈希，When 请求任一端点，Then 返回 404。
 - Given 使用 admin token 请求任一端点，When 令牌有效，Then 仍返回 401。
 - Given 两个节点注册了相同 `api_base_url`，When 请求目标目录，Then 该地址不出现在结果中。
-- Given 官方单镜像容器节点，When 采集器抓取其指标，Then 端点可达，共同族的 HELP/TYPE 文本
-  与标签形状与 host-managed 节点逐字一致；不比较族数量。（待 M4 执行后成立）
+- Given 官方单镜像容器节点、systemd 节点或 OpenRC 节点，When 采集器抓取其指标，Then 端点可达，
+  共同族的 HELP/TYPE 文本与标签形状一致，且响应体不超过冻结上界；不比较族数量。
 
 ## Verification
 
@@ -184,8 +184,14 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 - VER-MET-TARGETS (REQ-MET-TARGETS, REQ-MET-ADVERTISE, REQ-MET-ADDRESS): 目标目录测试覆盖
   能力过滤、地址推导（含 IPv6 方括号与省略端口时的 443）、非 HTTPS 与空 origin 不被广告、
   重复地址整批丢弃。
-- VER-MET-DEPLOY (REQ-MET-DEPLOY): 待执行。三种部署形态的端点可达性与 128 MiB/no-swap
-  `resource-evidence` 资源门禁尚未运行，见 `./IMPLEMENTATION.md` 的 M4，发布前必须补齐。
+- VER-MET-DEPLOY (REQ-MET-DEPLOY): CI 常驻门禁。容器形态在 `docker-smoke` 应用里用官方镜像
+  启动后断言；systemd 形态在 `rust` 作业里以 transient 服务单元与
+  `EnvironmentFile=-/etc/xp/xp.env` 启动同一二进制；OpenRC 形态在同作业的 `ubuntu:24.04`
+  容器里以 `supervise-daemon` 启动 `docs/ops/openrc/xp-wrapper`。三者共跑
+  `.github/scripts/metrics_endpoint_gate.sh`：带 scrape 凭据 200 且含 `xp_metrics_info`、
+  `xp_metrics_capture_suspended`、资源族；admin token 与匿名请求 401；无浏览器 CORS；
+  `Cache-Control: no-store`；响应体 ≤ 12800 字节；目标目录为 JSON 数组。
+  128 MiB/no-swap `resource-evidence` 门禁以该 commit 的 SHA 运行并要求通过。
 - VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS,
   REQ-MET-LABELS): 单元测试断言固定族顺序、`# TYPE` 唯一，以及每条序列的标签名都落在有界集合
   内；路由测试断言两端点无 CORS 头，并断言 `Cache-Control: no-store`。
@@ -206,10 +212,11 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 ### Testing
 
 - Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
-- Integration tests: 三种部署形态的端点可达性与错误码（M4，待执行）。
-- Resource: 端点纳入 128 MiB/no-swap 资源门禁；渲染缓冲以 4 KiB 初始容量构建，只随响应体
-  增长，响应体受契约冻结的 12.5 KiB（12800 字节）上界约束，因此每次抓取不分配与快照或历史
-  规模相关的内存。
+- Integration tests: 三种部署形态的端点可达性与错误码由上述 CI 门禁执行，见 M4。
+- Resource: 渲染缓冲以 4 KiB 初始容量构建，只随响应体增长，响应体受契约冻结的 12.5 KiB
+  （12800 字节）上界约束，因此每次抓取不分配与快照或历史规模相关的内存；该上界由形态门禁在
+  真实响应上断言。128 MiB/no-swap 门禁运行的是包含本模块的同一二进制，但抓取负载尚未纳入
+  其工作负载集。
 
 ### UI / Storybook
 

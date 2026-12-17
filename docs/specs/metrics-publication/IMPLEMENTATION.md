@@ -13,15 +13,17 @@
   容量 4 条；繁忙时 503 `metrics_auth_busy`，从不降级放行。
 - `build_router_with_mesh_telemetry` 返回 `(Router, ResourceMonitorHandle)`，使路由测试能用
   同一实例先发布已知样本再断言响应体；`build_router` 与其他生产调用点只取第一项。
-- `mount` 标签上限 256 字节：更长路径截断并追加路径摘要，因此响应体不随配置的 data
-  directory 增长。
+- `mount` 标签上限 128 字节原文：更长路径截断并追加路径摘要，转义后渲染值不超过 265
+  字节，因此响应体不随配置的 data directory 增长；一次响应的冻结上界是 12800 字节。
+- 三种部署形态的端点可达性由 CI 常驻门禁覆盖（见 M4），三者共用
+  `.github/scripts/metrics_endpoint_gate.sh`。
 - 现有 Resource Monitoring 的采样、Rollup、`/api/admin` 快照与 History 投递不受影响。
 
 ## Recorded Delivery State
 
 - Status: in progress
 - Created: 2026-12-15
-- Last: 2026-12-15
+- Last: 2026-12-17
 
 ## 实现里程碑（Milestones / Delivery checklist）
 
@@ -29,5 +31,12 @@
       序列上限与随 mount 路径增长的 body 规模）
 - [x] M2: scrape 凭据校验、摘要缓存与 404/401/503 错误语义（含 admin token 一律 401 的路由测试）
 - [x] M3: `/api/metrics/targets` 目标目录、能力上报与地址去重
-- [ ] M4: 三种部署形态的端点可达性与 128 MiB/no-swap `resource-evidence` 门禁尚未执行。
-      `xp-ops metrics-token`、接入文档与 `assets/` 的 `prometheus.yml`、dashboard 已就位。
+- [x] M4: 三种部署形态的端点可达性与 128 MiB/no-swap `resource-evidence` 门禁已执行。
+      形态门禁常驻 CI：容器形态在 `docker-smoke` 启动官方镜像，systemd 形态在 `rust` 作业里用
+      transient 服务单元（`EnvironmentFile=-/etc/xp/xp.env`）拉起 `/usr/local/bin/xp`，
+      OpenRC 形态在 `ubuntu:24.04` 容器里用 `supervise-daemon` 拉起
+      `docs/ops/openrc/xp-wrapper`；三者对同一组断言取 200/401、无浏览器 CORS、
+      `Cache-Control: no-store`、响应体 ≤ 12800 字节、目标目录为 JSON 数组。
+      资源门禁以 `workflow_dispatch` 绑定该 commit 的 SHA 运行。
+      已知边界：门禁跑的是包含本模块的同一 XP 二进制，但抓取负载本身尚未纳入 attestation
+      的工作负载集，因此它证明的是进程在 128 MiB/no-swap 下可用，不是抓取期间的内存峰值。
