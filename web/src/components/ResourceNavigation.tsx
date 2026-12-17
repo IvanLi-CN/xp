@@ -61,13 +61,13 @@ const primaryLinkClass = [
 const toggleButtonClass = [
 	"flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground",
 	"transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none",
-	"focus-visible:ring-[3px] focus-visible:ring-ring/20",
+	"focus-visible:ring-[3px] focus-visible:ring-ring",
 ].join(" ");
 
 const retryButtonClass = [
 	"flex size-6 shrink-0 items-center justify-center rounded-md",
 	"hover:bg-destructive/10 focus-visible:outline-none",
-	"focus-visible:ring-[3px] focus-visible:ring-ring/20",
+	"focus-visible:ring-[3px] focus-visible:ring-ring",
 ].join(" ");
 
 function isRouteMatch(pathname: string, href: string) {

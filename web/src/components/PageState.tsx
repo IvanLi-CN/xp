@@ -23,7 +23,7 @@ const variantTone: Record<PageStateVariant, string> = {
 	loading: "text-info",
 	empty: "text-foreground",
 	error: "text-destructive",
-	offline: "text-warning",
+	offline: "text-warning-text",
 };
 
 export function PageState({

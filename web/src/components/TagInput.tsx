@@ -247,7 +247,7 @@ function TagInputImpl(
 								disabled && "opacity-60",
 								error
 									? "border-destructive focus-within:border-destructive focus-within:ring-[3px] focus-within:ring-destructive/20"
-									: "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20",
+									: "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring",
 							)}
 							onMouseDown={(event) => {
 								if (disabled) return;

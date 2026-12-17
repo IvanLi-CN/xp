@@ -11,6 +11,9 @@
 
 /node_modules
 /web/node_modules
+/client-web/node_modules
+/client-web/dist
+/client-web/.vite
 /web/dist
 /web/dist-demo
 /dist

@@ -832,9 +832,9 @@ function ServiceMonitorEditor({ monitorId }: { monitorId?: string }) {
 															}
 															className={
 																observer.state === "succeeded"
-																	? "text-success"
+																	? "text-success-text"
 																	: observer.state === "failed"
-																		? "text-warning"
+																		? "text-warning-text"
 																		: "text-muted-foreground"
 															}
 														/>

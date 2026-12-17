@@ -10,10 +10,14 @@ const badgeVariants = cva(
 			variant: {
 				default: "border-transparent bg-primary/12 text-primary",
 				secondary: "border-transparent bg-secondary text-secondary-foreground",
-				success:
-					"border-success/40 bg-success/22 text-success-foreground ring-1 ring-success/25 dark:bg-success/18 dark:text-success",
-				warning:
-					"border-transparent bg-warning/18 text-warning-foreground dark:bg-warning/16 dark:text-warning",
+				success: [
+					"border-success/40 bg-success/22 text-success-foreground ring-1 ring-success/25",
+					"dark:bg-success/18 dark:text-success-text",
+				].join(" "),
+				warning: [
+					"border-transparent bg-warning/18 text-warning-foreground",
+					"dark:bg-warning/16 dark:text-warning-text",
+				].join(" "),
 				destructive: "border-transparent bg-destructive/14 text-destructive",
 				info: "border-transparent bg-info/14 text-info",
 				ghost: "border-border bg-background text-foreground",

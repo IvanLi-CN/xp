@@ -1120,7 +1120,7 @@ export function NodeDetailsPage() {
 														</p>
 													) : null}
 													{component.last_error ? (
-														<p className="whitespace-pre-wrap break-words text-warning">
+														<p className="whitespace-pre-wrap break-words text-warning-text">
 															last_error: {component.last_error}
 														</p>
 													) : null}
@@ -1491,7 +1491,7 @@ export function NodeDetailsPage() {
 														<div className="mt-2 text-sm">
 															{mihomoPolicyQuery.data.status}
 															{mihomoPolicyQuery.data.error ? (
-																<p className="mt-1 break-words text-warning">
+																<p className="mt-1 break-words text-warning-text">
 																	{mihomoPolicyQuery.data.error}
 																</p>
 															) : null}

@@ -277,7 +277,7 @@ export function PrimaryBackendSwitcher(props: {
 											<span className="block truncate text-xs text-muted-foreground">
 												{hostLabel(candidate.origin)}
 												{version ? (
-													<span className="font-medium text-warning">
+													<span className="font-medium text-warning-text">
 														{` · ${version}`}
 													</span>
 												) : null}

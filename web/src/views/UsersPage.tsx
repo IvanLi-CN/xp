@@ -162,7 +162,7 @@ export function UsersPage() {
 							<div
 								className={[
 									"flex flex-col leading-tight",
-									quotaSummariesQuery.data?.partial ? "text-warning" : "",
+									quotaSummariesQuery.data?.partial ? "text-warning-text" : "",
 								]
 									.filter(Boolean)
 									.join(" ")}

@@ -20,7 +20,7 @@ const TRANSPORT_FORM_ROW_CLASS =
 	"grid gap-2 pt-3 md:grid-cols-[13rem_minmax(0,1fr)] md:items-center md:gap-x-3";
 const TRANSPORT_WARNING_BUTTON_CLASS = [
 	"inline-flex size-7 shrink-0 items-center justify-center rounded-md",
-	"text-warning hover:bg-warning/15 focus-visible:outline-none",
+	"text-warning-text hover:bg-warning/15 focus-visible:outline-none",
 	"focus-visible:ring-[3px] focus-visible:ring-warning/30",
 ].join(" ");
 const XHTTP_HELP_TEXT = [
@@ -111,7 +111,7 @@ export function EndpointVlessTransportSettings({
 											"inline-flex min-w-0 cursor-pointer items-center justify-center",
 											"rounded-md px-3 py-1.5 text-center text-sm font-medium",
 											"text-muted-foreground transition-colors",
-											"peer-focus-visible:ring-[3px] peer-focus-visible:ring-ring/20",
+											"peer-focus-visible:ring-[3px] peer-focus-visible:ring-ring",
 											"peer-disabled:pointer-events-none peer-disabled:opacity-50",
 											checked && "bg-primary text-primary-foreground shadow-sm",
 											!checked &&
@@ -157,7 +157,7 @@ export function EndpointVlessTransportSettings({
 										className={cn(
 											"inline-flex min-w-0 cursor-pointer items-center justify-center rounded-md px-3 py-1.5",
 											"text-center text-sm font-medium transition-colors",
-											"peer-focus-visible:ring-[3px] peer-focus-visible:ring-ring/20",
+											"peer-focus-visible:ring-[3px] peer-focus-visible:ring-ring",
 											"peer-disabled:pointer-events-none peer-disabled:opacity-50",
 											xmux.strategy === strategy
 												? "bg-primary text-primary-foreground shadow-sm"

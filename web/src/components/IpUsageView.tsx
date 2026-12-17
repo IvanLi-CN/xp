@@ -1626,7 +1626,7 @@ function IpListTable({
 										<td className="text-xs">
 											<button
 												type="button"
-												className={`rounded px-1.5 py-0.5 text-left transition-colors ${timeButtonActive ? "bg-warning/15 text-warning" : "hover:bg-muted"}`}
+												className={`rounded px-1.5 py-0.5 text-left transition-colors ${timeButtonActive ? "bg-warning/15 text-warning-text" : "hover:bg-muted"}`}
 												onMouseEnter={() => onHoverTimeRange(timeButtonRange)}
 												onMouseLeave={() => onLeaveTimeRange(timeButtonRange)}
 												onFocus={() => onHoverTimeRange(timeButtonRange)}

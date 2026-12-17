@@ -1,5 +1,88 @@
 ﻿# OpenWrt 客户端与网页管理面历史
 
+## 2026-12-17：管理页改为独立前端工程
+
+- `crates/xp-client/src/ui.html`（1425 行，样式与脚本内联）拆成 `client-web/`：`index.html`
+  只留结构，`src/lib/*` 承载 API、DOM、格式化与错误分类，`src/views/*` 按状态、端点、订阅、
+  导入、升级分模块，`src/styles/page.css` 只留别名与组件 recipe。
+- `scripts/build-client-page.mjs` 先从 `web/src/styles.css` 的 `:root` / `.dark` 生成
+  `tokens.css`，再 `vite build` 并把 CSS 与模块脚本内联成
+  `crates/xp-client/src/ui.generated.html`，由 `include_str!` 编进二进制；`--check` 在 CI
+  判定提交的文档是否过期。交付仍是单文档 + 逐响应 nonce 的 CSP，没有引入第二个运行时。
+- 开发循环改为 `cd client-web && bun run dev`：Vite HMR、`/api/*` 转发真 daemon、
+  `XP_CLIENT_TOKEN` 注入会话；上一轮新增的 `scripts/xp-client-ui-dev.py` 随之删除。
+- token 手抄消失：页面颜色不再是 30 个复制值，而是生成文件；`DESIGN.md` 的对应条目改为
+  「生成自控制台」。
+
+## 2026-12-17：管理页开发改用热重载开发服务器
+
+- 内嵌页（`include_str!("ui.html")`）让每次页面改动都要重编客户端（agent VM 上 1 分 06 秒），
+  与仓库既有的 `cd web && bun run dev` 开发循环不一致。新增 `scripts/xp-client-ui-dev.py`：
+  页面读盘、`/api/*` 转发给真 daemon 并注入 bearer 令牌、保存后浏览器自动重载。
+- 热重载判据是 `ui.html` 的 `mtime` 加长度（同秒内改长度也能触发），由页面内注入的 500 ms
+  轮询驱动；注入脚本不进生产构建，`--no-reload` 可关。
+- 实证：在真实浏览器里装探针变量，闲置 2 秒不重载，`touch` 后探针消失且
+  `navigation.type === "reload"`；把 `<title>` 改掉后同一 URL 立刻返回新标题，全程没有重建二进制。
+- 约束写进 `AGENTS.md` 的开发命令与 `IMPLEMENTATION.md` 的「开发循环」：页面迭代走开发服务器，
+  不再用二进制重建当预览手段。
+
+## 2026-12-17：状态带的说明行间距收回 1rem
+
+- `用量计数…` 与 `上次更新…` 之间实测 60px：两行都是 `<p>`，浏览器默认 `1em` 上下外边距（14px）
+  叠在 `.band` 的 1rem `gap` 上，中间那条空 `<p class="alert">` 虽然高度为 0，仍占一个行槽。
+- 修法放在样式层而非逐个元素：`p { margin: 0 }` 统一清零段落的 UA 外边距，`p:empty { display: none }`
+  让没有文字的提示行不占位；`.stack > * { margin: 0 }` 因此成为死规则并删除。此后所有说明行
+  与上一行的距离都等于容器 `gap`（16px），错误提示出现时也是 16px。
+- 该约束写进 `DESIGN.md` 的 `## Surfaces`，两个表面共用同一套纵向节奏。
+
+## 2026-12-17：对比度改在 token 层修复
+
+- 浅色 `--primary` 由 `oklch(63% 0.22 205)` 收深到 `oklch(48% 0.08 205)`：同一个值既是按钮填充、
+  也是链接和焦点环，白字对填充 5.97、hover 覆写后 4.83、文字对页面 6.06。
+- `--info` 收到 `oklch(50% 0.10 230)`；`--destructive` 收到 `oklch(50% 0.20 25)`（深色 68%），
+  `bg-destructive/14` 上的文字由 3.70 升到 5.15；`--input` 由 86% 降到 64%（深色 32%→52%），
+  对卡片 3.36/3.15，满足 1.4.11；焦点环由 3px/20% 改为 3px 实色（1.4:1 → 6.31/7.47）。
+- 语义色按填充与文字分两个角色：新增 `--success-text` / `--warning-text`，浅色背景下
+  `text-success` / `text-warning` 的 34 处引用改走 `text-success-text` / `text-warning-text`
+  （原先对卡片只有 2.59:1 与 2.02:1，现在 6.24:1 与 6.05:1）。
+- 控制台与客户端取同一组值；客户端 `--destructive-fg` 等既有别名不变，只改数值。
+
+## 2026-12-17：管理页按设计 critique 整改
+
+- 样式层按控制台的设计语言重做，而不是只换颜色：token 全量复制 `web/src/styles.css`
+  （含 `secondary`/`info`/`success`/`warning`/`ring`/`overlay`），组件按 `xp-card`、
+  `xp-table-wrap`、`xp-badge`、`xp-alert`、`ui/button.tsx`、`xp-input` 的 recipe 组装。
+  上一版自造的“状态带无卡片、1.5rem 状态字、满强度焦点环、深墨主色按钮、1.25rem 圆角徽标”
+  全部撤销。`DESIGN.md` 的 `## Surfaces` 改写为逐项对应表，并登记三处属于控制台 token 的
+  对比度缺口。
+- 升级报告新增 `stage`（preflight / install / activation / complete）。预检失败不再被描述成
+  “核心可能已停止”，只有激活阶段失败才允许出现最坏结论；daemon gate 用真实 9.9.9 候选复核。
+- 管理页结构按控制台层级重排：页面标题 `display` 1.5rem + 说明行，核心状态用语义徽标，
+  计数器按 连接 / 流量 / 入站 三组展示，补齐 API 已返回的上下行字节、包数与 DNS 查询/丢弃。
+- 风险排序纠正：升级、导入、拉取都改为页内对话框并逐条列出后果，导入/拉取前可先导出当前端点；
+  Chrome 抑制原生 `confirm` 导致的“无确认替换”随之消失。
+- 失败统一按 输入 / 网络 / 认证 / 内核 分类，给中文结论并把后端原文收进“技术细节”；
+  401 先说明“会话令牌无效”再清会话，不再静默删令牌。
+- 端点切换：选中行底色 + `aria-current` + 前置标记，切换后经 live region 播报并可撤销；
+  当前行按钮改用 `aria-disabled` 保持可聚焦，键盘焦点不再掉回页首。
+- 订阅卡补空状态，无订阅时禁用间隔控件（旧实现在无订阅分支每轮轮询清空输入框）；
+  间隔保存改走 `PUT /api/subscription` 并做内联校验。
+- 表单：常显标签取代占位符标签、单位常驻、sha256 内联校验、地址等宽并可复制、
+  令牌可显示、新增退出登录。
+- `DESIGN.md` 的 `## Surfaces` 记录完整双主题 token、`rounded` 尺度（含 `full`）与五级字号。
+
+## 2026-12-16：管理页可访问性、轮询与设计守则整改
+
+- 设计守则新增硬约束：非触屏表面不做触屏适配。`xp-client` 管理页在 DESIGN.md 里被记为
+  与控制台并列的第二表面，窄视口与触控不再作为它的验收条件。
+- 修掉审计的四条 AA 违规：主按钮文字改用 `--accent-ink`（浅色 5.47:1、深色 9.09:1）、
+  七个控件补程序化标签、错误改 `role="alert"`、结果补 `aria-live="polite"`、
+  统计与端点行按 key 复用节点从而保留键盘焦点。
+- DOM 写入统一走 `textContent`（`escapeHtml` 随之删除），且只在值变化时写；
+  轮询加单飞与 `visibilitychange` 暂停。
+- 表格补 `scope` 与操作列表头、内联样式移入样式表、字号改用 `rem`、
+  `.narrow` 取代被 `flex` 覆盖的死宽度。
+
 ## 2026-12-15：客户端门禁进 CI
 
 - `ci.yml` 新增 `xp-client-gates`：每次 PR 跑数据面、LAN、三种上游、订阅刷新与升级回滚五道门禁，

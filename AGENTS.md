@@ -603,6 +603,12 @@ deep copies of the retained log and serialized bytes on small-memory nodes.
 - Backend checks: `cargo test`, `cargo fmt`, `cargo clippy -- -D warnings`
 - Install frontend deps: `cd web && bun install`
 - Run frontend dev server: `cd web && bun run dev` (binds `127.0.0.1:60080`)
+- Client page dev server: `cd client-web && bun run dev` (binds `127.0.0.1:6173`, proxies
+  `/api/*` to `XP_CLIENT_DAEMON`, logs in from `XP_CLIENT_TOKEN`; `XP_CLIENT_PAGE_PORT`
+  overrides the port). The page is built into the binary by `bun scripts/build-client-page.mjs`;
+  never edit a generated document by hand.
+- Client page checks: `cd client-web && bun run typecheck`, and
+  `bun scripts/build-client-page.mjs --check` for a stale embedded page.
 - Frontend checks: `cd web && bun run lint`, `cd web && bun run typecheck`, `cd web && bun run test`
 - UI regression: `cd web && bun run storybook`, `cd web && bun run test-storybook`
 - E2E: `cd web && bun run test:e2e` (Playwright)

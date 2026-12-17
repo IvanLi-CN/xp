@@ -35,7 +35,7 @@ const triggerButtonClass = cn(
 	"absolute top-1/2 right-1 h-8 min-h-8 w-8 min-w-8",
 	"-translate-y-1/2 rounded-lg p-0",
 	"text-muted-foreground hover:text-foreground",
-	"focus-visible:ring-[3px] focus-visible:ring-ring/20",
+	"focus-visible:ring-[3px] focus-visible:ring-ring",
 );
 
 export const AutocompleteInput = React.forwardRef<

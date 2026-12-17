@@ -926,7 +926,9 @@ fn csp_nonce() -> String {
     hex::encode(raw)
 }
 
-const UI: &str = include_str!("ui.html");
+// Built from `client-web/` by `scripts/build-client-page.mjs`: one document with the inlined
+// bundle, carrying a placeholder the response replaces with its CSP nonce.
+const UI: &str = include_str!("ui.generated.html");
 
 #[cfg(test)]
 mod tests {

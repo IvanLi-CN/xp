@@ -52,7 +52,7 @@ const Switch = React.forwardRef<HTMLButtonElement, SwitchProps>(
 						"inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full",
 						"border-2 border-transparent outline-none transition-colors",
 						"motion-reduce:transition-none",
-						"focus-visible:ring-[3px] focus-visible:ring-ring/20",
+						"focus-visible:ring-[3px] focus-visible:ring-ring",
 						"disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50",
 						checked
 							? "bg-primary hover:bg-primary/90"

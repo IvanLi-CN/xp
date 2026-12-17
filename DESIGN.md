@@ -5,7 +5,7 @@ colors:
   background: "oklch(98.5% 0.01 205)"
   foreground: "oklch(20% 0.03 240)"
   card: "oklch(100% 0 0)"
-  primary: "oklch(63% 0.22 205)"
+  primary: "oklch(48% 0.08 205)"
   primary-foreground: "oklch(98% 0.01 205)"
   secondary: "oklch(93% 0.04 44)"
   secondary-foreground: "oklch(25% 0.02 45)"
@@ -14,16 +14,21 @@ colors:
   accent: "oklch(96% 0.02 205)"
   accent-foreground: "oklch(24% 0.03 240)"
   border: "oklch(89% 0.01 240)"
-  input: "oklch(86% 0.01 240)"
-  info: "oklch(66% 0.14 230)"
+  input: "oklch(64% 0.01 240)"
+  ring: "oklch(48% 0.08 205)"
+  info: "oklch(50% 0.10 230)"
   success: "oklch(69% 0.17 150)"
+  success-text: "oklch(48% 0.10 150)"
   warning: "oklch(78% 0.16 85)"
-  destructive: "oklch(59% 0.22 25)"
+  warning-text: "oklch(50% 0.10 85)"
+  destructive: "oklch(50% 0.20 25)"
   dark-background: "oklch(18% 0.02 250)"
   dark-foreground: "oklch(95% 0.01 205)"
   dark-card: "oklch(22% 0.02 250)"
   dark-primary: "oklch(70% 0.18 205)"
   dark-border: "oklch(30% 0.02 250)"
+  dark-input: "oklch(52% 0.02 250)"
+  dark-destructive: "oklch(68% 0.18 25)"
 typography:
   display:
     fontFamily: "-apple-system, BlinkMacSystemFont, \"Segoe UI\", system-ui, sans-serif"
@@ -66,6 +71,7 @@ rounded:
   md: "0.875rem"
   lg: "1rem"
   xl: "1.25rem"
+  full: "9999px"
 spacing:
   page: "1.5rem"
   page-compact: "1rem"
@@ -139,7 +145,8 @@ xp 应该像一个紧凑的控制室，服务一位谨慎的维护者：状态�
 
 ### Primary
 
-- **集群 Cyan** (`oklch(63% 0.22 205)`): 用于主操作、当前导航、选中状态、焦点环和关键链接。它必须稀缺；accent 应该标记当前路径或动作，而不是装饰静态内容。
+- **集群 Cyan** (`oklch(48% 0.08 205)`): 用于主操作、当前导航、选中状态、焦点环和关键链接。它必须稀缺；accent 应该标记当前路径或动作，而不是装饰静态内容。
+  同一个值既做按钮填充又做链接和焦点环，所以按“对浅色背景仍满足 4.5:1”选值，而不是按鲜艳选值。
 - **夜间 Cyan** (`oklch(70% 0.18 205)`): 深色主题主色。它需要足够明亮以识别动作，但不能变成霓虹。
 
 ### Secondary
@@ -149,18 +156,22 @@ xp 应该像一个紧凑的控制室，服务一位谨慎的维护者：状态�
 
 ### Tertiary
 
-- **信息蓝** (`oklch(66% 0.14 230)`): 信息徽标和后端健康状态。
-- **配额绿** (`oklch(69% 0.17 150)`): 成功状态和健康配额状态。
-- **周期 Amber** (`oklch(78% 0.16 85)`): 警告、partial cluster responses，以及有风险但可恢复的状态。
-- **故障红** (`oklch(59% 0.22 25)`): 危险操作、失败请求，以及连接或策略已破坏的状态。
+- **信息蓝** (`oklch(50% 0.10 230)`): 信息徽标、后端健康状态，以及 `xp-badge-info` 的文字角色。
+- **配额绿** (`oklch(69% 0.17 150)`): 成功状态的填充与 chip 底色，只配 `success-foreground` 或
+  `bg-success/22` 的深色文字使用。当作浅色背景上的文字时改用 `--success-text`
+  (`oklch(48% 0.10 150)`)。
+- **周期 Amber** (`oklch(78% 0.16 85)`): 警告与 partial cluster responses 的填充；当作文字时改用
+  `--warning-text` (`oklch(50% 0.10 85)`)。
+- **故障红** (`oklch(50% 0.20 25)`): 危险操作、失败请求，以及连接或策略已破坏的状态；深色主题用
+  `oklch(68% 0.18 25)`。
 
 ### Neutral
 
 - **浅控制面** (`oklch(98.5% 0.01 205)`): 浅色主题页面背景。
 - **墨色 Slate** (`oklch(20% 0.03 240)`): 浅色主题正文和高重要性标签。
-- **面板白** (`oklch(100% 0 0)`): 当前 card 和 popover surface。除非替换现有 token，不要扩展出新的纯白层级。
-- **柔和蓝灰** (`oklch(95% 0.01 215)`): muted rows、subtle panels 和安静的加载骨架状态。
-- **发丝边框** (`oklch(89% 0.01 240)`): 分隔线、表格外框、输入边框和面板描边。
+- **发丝边框** (`oklch(89% 0.01 240)`): 分隔线、表格外框和面板描边。
+- **输入边界** (`oklch(64% 0.01 240)`, 深色 `oklch(52% 0.02 250)`): 表单控件唯一的可见边界，
+  必须对页面背景与卡片达到 3:1；它比发丝边框深，因为它承担的是可辨识性而不是分隔。
 - **深控制面** (`oklch(18% 0.02 250)`): 深色主题页面背景。
 - **夜间面板** (`oklch(22% 0.02 250)`): 深色主题 card 和 popover surface。
 - **夜间发丝线** (`oklch(30% 0.02 250)`): 深色主题分隔线和面板描边。
@@ -200,7 +211,9 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 
 - **发丝抬升** (`box-shadow: var(--tw-shadow-xs)` through Tailwind `shadow-xs`): 用于 input、keyboard hint 和需要轻微触感分离的低风险控件。
 - **面板抬升** (`box-shadow: var(--tw-shadow-sm)` through Tailwind `shadow-sm`): 用于 card、table shell 和 primary button 的静止状态。
-- **焦点环** (`box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 20%, transparent)` as Tailwind `focus-visible:ring-[3px] focus-visible:ring-ring/20`): 用于键盘和校验焦点。这是交互反馈，不是装饰光晕。
+- **焦点环** (`box-shadow: 0 0 0 3px var(--ring)` as Tailwind
+  `focus-visible:ring-[3px] focus-visible:ring-ring`): 用于键盘和校验焦点。这是交互反馈,不是装饰光晕。
+  它是不透明实色：20% 透明度的环只有 1.4:1,达不到 1.4.11 对焦点指示的 3:1,实色在浅色 6.3:1、深色 7.5:1。
 
 ### Named Rules
 
@@ -214,13 +227,15 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 
 - **Shape:** 默认按钮使用 `rounded-xl`，紧凑按钮使用 `rounded-lg`。
 - **Primary:** 使用 `bg-primary text-primary-foreground`、`h-10 px-4 py-2`、`text-sm font-medium` 和 `shadow-sm`。
-- **Hover / Focus:** hover 将背景调整到 `primary/90`；focus 使用共享 3px ring。disabled 状态使用透明度并阻止 pointer events。
+- **Hover / Focus:** hover 将背景调整到 `primary/90`（叠在同色填充上，文字仍为 4.8:1）；focus 使用共享 3px 实色 ring。disabled 状态使用透明度并阻止 pointer events。
 - **Secondary / Ghost / Danger:** secondary 使用 outline 或中性表面，ghost 只在 hover 时使用 accent，danger 使用 `bg-destructive text-destructive-foreground`。
 - **Icons:** 按钮可包含 Tabler icons；仅图标按钮如果含义不够显而易见，必须有 accessible label 或 tooltip。
 
 ### Chips
 
-- **Style:** 状态 chip 使用 full rounded、紧凑尺寸和低透明语义背景，例如 `info/14`、`success/14`、`warning/18`、`destructive/14`。
+- **Style:** 状态 chip 使用 full rounded、紧凑尺寸和低透明语义背景,例如 `info/14`、`success/14`、
+  `warning/18`、`destructive/14`;chip 上的文字只由与底色同族的 `-foreground` 或 `dark:text-*` 承担,
+  浅色背景上的正文级语义文字改用 `--success-text` / `--warning-text`。
 - **State:** chip 用于状态和紧凑元数据，不用于装饰。Health、leader、term、alerts、quota 和 endpoint status 应该能快速扫读，并在页面间对齐。
 
 ### Alerts
@@ -240,7 +255,7 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 ### Inputs / Fields
 
 - **Style:** 使用 `h-10`、`rounded-xl`、`border-input`、`bg-background`、`px-3 py-2` 和 `text-sm`。
-- **Focus:** 将边框切到 `ring` 并应用 3px 低透明焦点环。
+- **Focus:** 将边框切到 `ring` 并应用 3px 实色焦点环。
 - **Error / Disabled:** error 在字段附近使用 destructive 语义；disabled 使用透明度和 blocked cursor。API error 返回时保留已提交值。
 
 ### Navigation
@@ -271,6 +286,46 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 - **Dialogs:** dialog 用于阻断决策、危险确认和需要隔离的聚焦表单。常规编辑优先使用 inline 或 page-level flow。
 - **Sheets:** Sheet 用于移动端导航或次级 panel，让用户仍能理解自己处于当前页面上下文中。
 
+## Surfaces
+
+Design System 描述的是 Vite 控制台。产品里还有第二个受承认的表面，它不属于上文 token 体系：
+
+### OpenWrt 客户端管理页（`xp-client`）
+
+- 源码是独立前端工程 `client-web/`（Vite + TypeScript，无 React），页面结构与逻辑按模块
+  拆分；产物被内联成一份 HTML 文档，由 `xp-client --role daemon` 在路由器上提供。路由器
+  Flash 与内存不容纳第二个 React 运行时，所以复用 token 与 recipe，而不是控制台的构建产物。
+- token 不手抄：`client-web/src/styles/tokens.css` 由 `scripts/build-client-page.mjs` 从
+  `web/src/styles.css` 的 `:root` / `.dark` 生成，`page.css` 只保留本页别名与组件 recipe。
+- 颜色逐项对应 `web/src/styles.css` 的 `:root` 与 `.dark`：`background`、`card`、`foreground`、
+  `card-foreground`、`primary`/`primary-foreground`、`secondary`/`secondary-foreground`、
+  `muted`/`muted-foreground`、`accent`/`accent-foreground`、`destructive`/`destructive-foreground`、
+  `border`、`input`、`ring`、`info`、`success`、`warning`、`overlay`。两套主题原样照抄。
+- 圆角只用上文的 `rounded` 尺度：卡片 1rem、按钮与输入 1.25rem、小按钮与分段轨道 1rem、
+  chip 与状态徽标 `full`。阴影只用 `shadow-xs`（输入、外框按钮）、`shadow-sm`（卡片、表格外壳、
+  主色与危险按钮）、`shadow-lg`（对话框）。
+- 字号只用本文件的层级：页面标题 `display` 1.5rem/600，卡片标题 `title` 1.125rem/600
+  `tracking-tight`，正文 `body` 0.875rem，标签 `label` 0.75rem/500，机器值 `mono` 0.75rem/500。
+- 组件按控制台的 recipe 组装：配置组 = `xp-card` + `xp-card-body`（1.5rem 内边距、1rem 间距）；
+  端点表 = `xp-table-wrap`（独立外壳、圆角、边框、`shadow-sm`）+ `xp-table`（单元 0.75rem、
+  行分隔 `border/60`、斑马行 `muted/25`）；状态与分类 = `xp-badge`（`rounded-full`、语义 tint）；
+  结果提示 = `xp-alert`（`rounded-xl`、`border-*/30`、`bg-*/10`、正文用主题前景色）；
+  按钮 = `ui/button.tsx` 的 outline / primary / ghost / danger 变体；输入 = `xp-input`。
+- 主题跟随 `prefers-color-scheme`，因为路由器管理页没有控制台那套 `xp_ui_theme` 持久化；
+  密度固定为 comfortable，不提供 `xp_ui_density` 切换。
+- 纵向节奏只由容器的 `gap` 决定：卡片、`.stack`、`.field` 都是 `display: grid`，元素自身的
+  UA 段落外边距必须清零（`p { margin: 0 }`）。一行说明与上一行之间就是 1rem，不允许出现
+  30px 或 60px 的间距；空元素不占行（`p:empty { display: none }`），否则 `gap` 会为一个没有
+  文字的提示行留出 16px。
+- 对比度基线在两个表面共用同一组 token，实测（浅色 / 深色）：`primary-foreground` 对 `primary`
+  5.97 / 8.36，覆写 hover 后 4.83 / 7.02；`text-destructive` 对 `card` 6.67 / 5.53；
+  `--input` 边界对 `card` 3.36 / 3.15；焦点环实色 6.31 / 7.47；`--success-text` 6.24 / 7.90、
+  `--warning-text` 6.05 / 9.18。任何一处再低于 AA，改的是 `web/src/styles.css` 的 token，
+  两个表面一起变，客户端不另造值。
+- 输入方式是桌面浏览器与指针键盘：不做触屏适配（见 Don't），窄视口不作为验收条件。
+- 可访问性与控制台同级：每个控件有程序化标签、错误用 `role="alert"`、结果用 `aria-live="polite"`、
+  轮询不得摧毁键盘焦点、正文与标签对比度按上一条记录。
+
 ## Do's and Don'ts
 
 ### Do:
@@ -282,6 +337,7 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 - **Do** 让机器值可检查：使用等宽文本、复制入口和安全换行。
 - **Do** 使用项目 Tooltip 提供可见的悬浮或 focus 全文提示，并保留可访问名称。
 - **Do** 为可复用组件覆盖 loading、empty、error、disabled、focus 和 destructive 状态。
+- **Do** 先判断表面的输入方式再设计：桌面管理面按指针与键盘布线，触屏优先只留给真正的移动端表面。
 
 ### Don't:
 
@@ -292,3 +348,5 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 - **Don't** 在现有兼容 token 之外引入新的纯黑或纯白中性色；新增 neutral 应向产品色相轻微着色。
 - **Don't** 混用图标库，或绕过 Tabler/Iconify wrapper。
 - **Don't** 使用浏览器原生 `title` 气泡承担用户可见的名称或机器值披露。
+- **Don't** 给非触屏表面做触屏适配：不引入移动断点、不小于 `44px` 的触控目标补偿、
+  手势交互或移动视口策略，也绝不为此牺牲桌面端的密度；`xp-client` 管理页即受此约束。

@@ -732,7 +732,7 @@ export function MihomoProfileEditor({
 											className={cn(
 												"shrink-0",
 												currentStatus === "Unsaved changes"
-													? "text-warning"
+													? "text-warning-text"
 													: "text-muted-foreground",
 											)}
 										>

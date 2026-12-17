@@ -465,7 +465,7 @@ function ResourceHistoryChart(props: {
 				/>
 			</div>
 			{props.error ? (
-				<p className="flex flex-wrap items-center gap-2 text-xs text-warning">
+				<p className="flex flex-wrap items-center gap-2 text-xs text-warning-text">
 					<span>Refresh failed; showing the last successful points.</span>
 					{props.onRetry && diagnostic.layer !== "unsupported" ? (
 						<button

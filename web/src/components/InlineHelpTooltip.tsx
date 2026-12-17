@@ -19,7 +19,7 @@ type InlineHelpTooltipProps = {
 const DEFAULT_HELP_BUTTON_CLASS = [
 	"inline-flex size-7 shrink-0 items-center justify-center rounded-md",
 	"text-muted-foreground hover:bg-accent hover:text-accent-foreground",
-	"focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/20",
+	"focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring",
 ].join(" ");
 
 export function InlineHelpTooltip({

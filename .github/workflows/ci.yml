@@ -515,6 +515,25 @@ jobs:
           name: cache-receipt-${{ env.CACHE_PHASE }}-${{ env.PERF_SAMPLE }}-web
           path: cache-receipt/web.json
 
+  client-web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults: {run: {working-directory: client-web}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {ref: "${{ env.TARGET_SHA }}", fetch-depth: 0}
+      - run: |
+          test "$(git rev-parse HEAD)" = "${TARGET_SHA}"
+        working-directory: .
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with: {bun-version-file: .bun-version}
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      # The daemon embeds the built document, so a stale copy would ship a page nobody edited.
+      - name: embedded page is current
+        working-directory: .
+        run: bun scripts/build-client-page.mjs --check
+
   storybook:
     needs: web
     runs-on: ubuntu-24.04

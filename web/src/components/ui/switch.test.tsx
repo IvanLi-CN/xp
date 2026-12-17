@@ -23,7 +23,7 @@ describe("<Switch />", () => {
 			"border-2",
 			"border-transparent",
 			"focus-visible:ring-[3px]",
-			"focus-visible:ring-ring/20",
+			"focus-visible:ring-ring",
 			"motion-reduce:transition-none",
 			"hover:bg-primary/90",
 		);

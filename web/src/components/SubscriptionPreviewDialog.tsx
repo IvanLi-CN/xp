@@ -244,15 +244,15 @@ export function SubscriptionPreviewDialog({
 	const showFieldsPanel = format === "clash";
 
 	const headerBtnBase =
-		"inline-flex h-10 min-h-10 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-border bg-muted px-3 text-[12px] font-[750] leading-none text-foreground shadow-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto";
+		"inline-flex h-10 min-h-10 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-border bg-muted px-3 text-[12px] font-[750] leading-none text-foreground shadow-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto";
 	const headerIconBtnBase =
-		"flex size-10 shrink-0 items-center justify-center rounded-xl border border-border bg-muted text-foreground shadow-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/20";
+		"flex size-10 shrink-0 items-center justify-center rounded-xl border border-border bg-muted text-foreground shadow-xs transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring";
 	const contentPadClass = "px-4 sm:px-6 lg:pl-9 lg:pr-6";
 	const mutedTextClass = "text-muted-foreground";
 	const fieldValueClass =
 		"block h-11 w-full min-w-0 overflow-hidden rounded-xl border border-input bg-background px-4 py-3 font-mono text-[13px] leading-5 text-foreground";
 	const fieldCopyButtonClass =
-		"min-h-11 w-full rounded-xl border border-primary/25 bg-primary/10 px-3 text-[12px] font-[750] text-foreground shadow-xs transition-colors hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/20";
+		"min-h-11 w-full rounded-xl border border-primary/25 bg-primary/10 px-3 text-[12px] font-[750] text-foreground shadow-xs transition-colors hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring";
 
 	return (
 		<Dialog open={open} onOpenChange={(next) => !next && onClose()}>

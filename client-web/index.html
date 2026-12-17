@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xp-client</title>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>XP 客户端</h1>
+      <p class="host" id="host"></p>
+    </div>
+    <div class="head-actions">
+      <span class="badge badge-outline" id="ver"></span>
+      <button class="ghost small" id="refreshBtn" hidden>刷新</button>
+      <button class="ghost small" id="logoutBtn" hidden>退出登录</button>
+    </div>
+  </header>
+
+  <section id="login">
+    <h2>管理令牌</h2>
+    <p class="muted">令牌保存在路由器的 <code class="mono">/etc/xp-client/token</code>。</p>
+    <div class="stack">
+      <div class="field">
+        <label class="label" for="token">管理令牌</label>
+        <div class="row">
+          <input class="grow mono" id="token" type="password" autocomplete="off" spellcheck="false">
+          <button class="ghost small" id="tokenShow" type="button" aria-pressed="false">显示</button>
+        </div>
+      </div>
+      <div class="row"><button class="primary" id="loginBtn">登录</button></div>
+      <p class="alert" id="loginErr" role="alert"></p>
+    </div>
+  </section>
+
+  <div id="app" hidden>
+    <section class="band" aria-labelledby="statusTitle">
+      <h2 id="statusTitle">状态</h2>
+      <div class="band-head">
+        <span class="state is-unknown" id="coreState"><span class="dot" aria-hidden="true"></span>
+          <b>未知</b></span>
+        <span class="muted" id="coreMeta"></span>
+      </div>
+      <div class="metrics" id="stats"></div>
+      <p id="counterNote" class="muted"></p>
+      <p id="statusErr" class="alert" role="alert"></p>
+      <p id="sampled" class="muted"></p>
+    </section>
+
+    <section class="table-section">
+      <h2 id="endpointsTitle">端点</h2>
+      <p class="caveat">v1 只代理 TCP；UDP 与 QUIC（HTTP/3、WireGuard 等）不经过隧道。</p>
+      <div class="table-wrap">
+        <table aria-labelledby="endpointsTitle">
+          <thead><tr>
+            <th scope="col">名称</th><th scope="col">地址</th><th scope="col">类型</th>
+            <th scope="col"><span class="sr-only">操作</span></th>
+          </tr></thead>
+          <tbody id="endpoints"></tbody>
+        </table>
+      </div>
+      <div class="outcome info" id="switchNote" aria-live="polite"></div>
+      <p class="alert" id="endpointErr" role="alert"></p>
+    </section>
+
+    <section>
+      <h2>粘贴端点</h2>
+      <div class="stack">
+        <div class="field">
+          <span class="label" id="importKindLabel">内容类型</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="importKindLabel">
+            <label><input type="radio" name="importKind" value="mihomo" checked>Mihomo</label>
+            <label><input type="radio" name="importKind" value="uri">分享链接</label>
+          </div>
+          <span class="hint">粘贴后按内容自动判断，判断错了可以手动改。</span>
+        </div>
+        <div class="field">
+          <label class="label" for="importText">订阅内容</label>
+          <textarea id="importText" spellcheck="false"
+            placeholder="proxies: … 或 vless:// / ss:// / hysteria2:// 链接"></textarea>
+        </div>
+        <div class="row">
+          <button class="primary" id="importBtn">导入并替换端点</button>
+          <button class="small" id="exportBtn">导出当前端点</button>
+        </div>
+        <div class="field" id="exportBox" hidden>
+          <label class="label" for="exportText">当前端点（可复制留档，替换后无法恢复）</label>
+          <textarea id="exportText" readonly spellcheck="false"></textarea>
+        </div>
+        <div class="outcome info" id="importResult" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>订阅源</h2>
+      <div class="stack">
+        <p class="muted" id="subEmpty">尚未配置订阅；自动刷新处于关闭状态。</p>
+        <div class="field">
+          <label class="label" for="subUrl">订阅 URL</label>
+          <input id="subUrl" class="mono" spellcheck="false"
+            placeholder="https://example.com/sub.yaml">
+        </div>
+        <div class="row">
+          <button class="primary" id="subBtn">拉取并应用</button>
+        </div>
+        <p class="muted" id="subUpdated"></p>
+        <div class="outcome info" id="subAuto" aria-live="polite"></div>
+        <div class="field">
+          <label class="label" for="subEvery">自动刷新间隔</label>
+          <div class="row">
+            <input id="subEvery" type="number" min="1" max="43200" step="1" inputmode="numeric"
+              aria-describedby="subEveryHint subEveryErr">
+            <span class="unit">分钟</span>
+            <button class="small" id="subEveryBtn">保存</button>
+          </div>
+          <span class="hint" id="subEveryHint">1 分钟到 30 天（43200 分钟）。没有订阅时不可设置。</span>
+          <span class="alert" id="subEveryErr" role="alert"></span>
+        </div>
+        <p class="muted" id="subNext"></p>
+        <div class="outcome info" id="subResult" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>内核升级</h2>
+      <div class="stack">
+        <p class="muted">当前内核 <code class="mono" id="upCurrent">—</code>。升级会重启内核，
+          隧道与计数会短暂中断。</p>
+        <div class="field">
+          <label class="label" for="upBinary">候选二进制路径（路由器本机）</label>
+          <input id="upBinary" class="mono" placeholder="/tmp/xp-client-new" spellcheck="false">
+        </div>
+        <div class="field">
+          <label class="label" for="upSha">候选文件 sha256</label>
+          <input id="upSha" class="mono" placeholder="64 位十六进制" spellcheck="false"
+            aria-describedby="upShaErr">
+          <span class="alert" id="upShaErr" role="alert"></span>
+        </div>
+        <div class="row"><button class="danger" id="upBtn" disabled>校验并升级</button></div>
+        <div class="outcome info" id="upResult" aria-live="polite"></div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<dialog id="confirmDialog" aria-labelledby="confirmTitle">
+  <form method="dialog">
+    <h2 id="confirmTitle"></h2>
+    <div id="confirmBody"></div>
+    <div class="dialog-actions">
+      <button value="cancel">取消</button>
+      <button class="primary" value="ok" id="confirmOk">继续</button>
+    </div>
+  </form>
+</dialog>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

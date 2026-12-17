@@ -67,6 +67,26 @@ README 均已明示。
 - 客户端不直接依赖 `xp-proxy-core`；承载库会间接依赖它。监听代码是否被链接器完全剔除尚未做
   符号/体积审计，不预先假设。
 
+## 开发循环（管理页热重载）
+
+管理面是独立前端工程 `client-web/`（Vite + TypeScript，无框架）。产物由
+`scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，再由
+`include_str!` 编进二进制；daemon 仍只返回一个带逐响应 nonce 的 HTML 文档。
+
+- 开发：`cd client-web && bun run dev`（`127.0.0.1:6173`）。`/api/*` 转发给
+  `XP_CLIENT_DAEMON`（默认 `http://127.0.0.1:6170`），`XP_CLIENT_TOKEN` 注入会话，
+  `XP_CLIENT_PAGE_PORT` 覆盖端口（默认 6173，宿主已有转发时用），HMR 由 Vite 提供，
+  改页面不再需要重建 Rust；已验证改 `page.css` 后计算值即时变化且页面未重载。
+- 构建：先由 `web/src/styles.css` 的 `:root` / `.dark` 生成
+  `client-web/src/styles/tokens.css`，再 `vite build` 并把 CSS 与模块脚本内联；构建脚本
+  断言产物里没有外部 `src`/`href`，且脚本标签带着 nonce 占位符。
+- 校验：`cd client-web && bun run typecheck`（`strict`）与
+  `bun scripts/build-client-page.mjs --check`；CI 的 `client-web` job 两者都跑，提交的
+  生成文档过期即失败。
+- 设计 token 只有一处来源：改 `web/src/styles.css`，两个表面同时生效；`page.css` 只保留
+  本页的别名映射与组件 recipe。
+- 页面需要新 API 时改 Rust 侧并重启 daemon；样式、结构与前端逻辑走 HMR。
+
 ## S0 结果（2026-12-12）
 
 | 项目                | 结果                                                          |
