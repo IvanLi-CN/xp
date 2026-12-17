@@ -349,13 +349,17 @@ pub async fn request(path: &std::path::Path, operation: Operation) -> io::Result
             "frame too large",
         ));
     }
-    write_frame(&mut stream, &body).await?;
-    // A core that accepted the connection and then wedged must not pin the daemon's
-    // stop, status or upgrade path forever.
-    let frame = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control reply timed out"))??
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "control closed"))?;
+    // A core that accepted the connection and then wedged must not pin the daemon's stop,
+    // status or upgrade path forever. The write is inside the same timeout: a `Prepare` body
+    // is a whole document, so a core that stopped reading would block here on the socket
+    // buffer with nothing watching, while the caller still holds the config lock.
+    let frame = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        write_frame(&mut stream, &body).await?;
+        read_frame(&mut stream).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control reply timed out"))??
+    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "control closed"))?;
     serde_json::from_slice(&frame).map_err(io::Error::other)
 }
 

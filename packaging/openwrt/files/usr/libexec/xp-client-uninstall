@@ -51,7 +51,11 @@ while [ "$i" -lt 4 ]; do
 	sleep 1
 	i=$((i + 1))
 done
-pkill -KILL -f "^$EXE --role core --config $CONFIG" 2>/dev/null || true
+# Stock OpenWrt ships pgrep but not pkill, so the loop is the only forced kill this
+# script has.
+for pid in $(pgrep -f "^$EXE --role core --config $CONFIG" 2>/dev/null); do
+	kill -KILL "$pid" 2>/dev/null || true
+done
 
 # Runtime state: the control socket, its directory, and the candidate and backup
 # an interrupted upgrade may have left next to the binary.
@@ -107,13 +111,18 @@ if [ "$KEEP_CONFIG" = 0 ]; then
 fi
 
 # The account the package created: leaving it would make the rootfs differ from the
-# one this package was installed onto. Deleting the three lines restores them.
-if grep -q '^xp-client:' /etc/passwd 2>/dev/null; then
-	for file in /etc/passwd /etc/shadow /etc/group; do
-		[ -f "$file" ] || continue
-		sed -i '/^xp-client:/d' "$file"
+# one this package was installed onto. The installer writes fixed ids, so a line named
+# xp-client with other ids belongs to the operator and is left alone.
+if grep -q '^xp-client:[^:]*:65533:65533:' /etc/passwd 2>/dev/null; then
+	for file in /etc/passwd /etc/shadow; do
+		if [ -f "$file" ]; then
+			sed -i '/^xp-client:/d' "$file"
+		fi
 	done
 	log "removed the core account"
+fi
+if grep -q '^xp-client:[^:]*:65533:' /etc/group 2>/dev/null; then
+	sed -i '/^xp-client:/d' /etc/group
 fi
 
 log "uninstall complete"

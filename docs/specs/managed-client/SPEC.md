@@ -83,13 +83,16 @@
   有没有变”，所以新增集群状态的需求不成立。
 - 契约以仓库内共享夹具固定：服务端渲染与客户端解析断言同一份文件。服务端的断言覆盖顶层
   字段、`policy{}`、`quota{}`、`quota.limits[]` 与四类 `transport`（含 `unsupported`）的字段名，
-  任一侧单独增删字段都会失败。
+  任一侧单独增删字段都会失败；`cert_pin_sha256`、`obfs_password` 与 `preferred_selected`
+  三个字段例外，缺省即通过，因为它们的值取决于端点能力与集群策略。
 - 服务端不得依赖 `crates/xp-client`；共享靠夹具与字段名，不靠跨 crate 依赖。
 
 ### REQ-MC-POLICY：策略与本地优先
 
 - `policy{}` 只承载三项：`interval_secs` 建议值、`preferred_selected`、端点顺序与显示名。
 - v1 渲染的是固定取值：`interval_secs` 取内置建议周期、`preferred_selected` 省略、`names` 为空。
+  共享夹具在 `policy` 里给出了非空的 `preferred_selected` 示例值，作为客户端接受该字段的证据；
+  夹具不是任何一侧渲染结果的逐字副本。
   三个字段是给将来的集群策略留的位置，形状先固定下来；客户端已经按非默认值实现（集群给了就
   用、没给就走本地与内置默认），所以补上服务端取值不需要改客户端，也不需要改 schema。
 - 本地优先且粘性：集群值只在本地从未写过该字段时生效；一旦本地写过，永不被集群覆盖。

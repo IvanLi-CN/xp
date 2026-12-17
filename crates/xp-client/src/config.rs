@@ -287,7 +287,7 @@ impl ClientConfig {
                 "projection interval_secs {interval} is out of range"
             );
         }
-        if self.server.is_some() || !self.endpoints.is_empty() {
+        if !self.selected.is_empty() || self.server.is_some() || !self.endpoints.is_empty() {
             // A selection that no longer resolves leaves the core with nothing to dial.
             self.active_server()?;
         }
@@ -321,6 +321,7 @@ pub(crate) fn validate_server(label: &str, server: &ServerConfig, bound: bool) -
             server_name,
             server_public_key,
             private_key,
+            short_id,
             uuid,
             ..
         } => {
@@ -328,14 +329,11 @@ pub(crate) fn validate_server(label: &str, server: &ServerConfig, bound: bool) -
                 !server_name.trim().is_empty(),
                 "{label}: server_name is empty"
             );
-            anyhow::ensure!(
-                !server_public_key.trim().is_empty(),
-                "{label}: server_public_key is empty"
-            );
-            anyhow::ensure!(
-                !private_key.trim().is_empty(),
-                "{label}: private_key is empty"
-            );
+            // The core decodes exactly this material when it builds its pool, so a key that
+            // would fail there is refused here: a document written with one leaves the device
+            // without a tunnel on every start, while an imported entry can still be skipped.
+            xp_transport::keys::reality_material(server_public_key, private_key, short_id)
+                .map_err(|error| anyhow::anyhow!("{label}: {error}"))?;
             uuid.parse::<uuid::Uuid>()
                 .with_context(|| format!("{label}: uuid is not a uuid"))?;
         }
@@ -343,8 +341,8 @@ pub(crate) fn validate_server(label: &str, server: &ServerConfig, bound: bool) -
             server_psk,
             user_psk,
         } => {
-            anyhow::ensure!(!server_psk.is_empty(), "{label}: server_psk is empty");
-            anyhow::ensure!(!user_psk.is_empty(), "{label}: user_psk is empty");
+            xp_transport::keys::ss2022_material(server_psk, user_psk)
+                .map_err(|error| anyhow::anyhow!("{label}: {error}"))?;
         }
         TransportConfig::Hysteria2 {
             server_name, auth, ..
@@ -608,6 +606,68 @@ mod tests {
         });
         broken.wan_iface = None;
         assert!(broken.validate().is_err());
+    }
+
+    /// A REALITY endpoint with decodable material, so a test changes one field at a time.
+    fn reality(public_key: &str) -> ServerConfig {
+        ServerConfig {
+            address: "edge.example.com:443".into(),
+            transport: TransportConfig::Reality {
+                server_name: "edge.example.com".into(),
+                server_public_key: public_key.into(),
+                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                short_id: "0123456789abcdef".into(),
+                path: "/xp-xhttp".into(),
+                uuid: "00000000-0000-0000-0000-000000000000".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn rejects_a_selection_with_no_set_to_resolve_in() {
+        let mut broken = config();
+        broken.selected = "missing".into();
+        let error = broken.validate().expect_err("must reject");
+        assert!(format!("{error}").contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn rejects_key_material_the_core_cannot_decode() {
+        // A feed stores whatever its profile carried, so the decoder - not a non-empty check -
+        // is what keeps an undecodable key off disk.
+        let mut broken = config();
+        broken.endpoints.push(Endpoint {
+            id: "a".into(),
+            name: "edge".into(),
+            server: reality("pubkeyA"),
+        });
+        let error = broken.validate().expect_err("must reject the public key");
+        assert!(format!("{error}").contains("edge"), "{error}");
+
+        let mut broken = config();
+        broken.endpoints.push(Endpoint {
+            id: "a".into(),
+            name: "ss".into(),
+            server: ServerConfig {
+                address: "ss.example.com:8388".into(),
+                transport: TransportConfig::Ss2022 {
+                    server_psk: "c2hvcnQ=".into(),
+                    user_psk: "c2hvcnQ=".into(),
+                },
+            },
+        });
+        assert!(broken.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_the_key_material_the_core_dials_with() {
+        let mut good = config();
+        good.endpoints.push(Endpoint {
+            id: "a".into(),
+            name: "edge".into(),
+            server: reality("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        });
+        good.validate().expect("decodable material");
     }
 
     #[test]

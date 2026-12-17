@@ -94,6 +94,9 @@ struct ConnShared {
     from_tunnel: Mutex<Ring>,
     closed: AtomicBool,
     app_closed: AtomicBool,
+    /// Set when the LAN peer half-closed. It ends the LAN→tunnel copy only: the tunnel
+    /// may still be returning the response.
+    recv_done: AtomicBool,
     app_wake: Notify,
     /// Fired only when the connection is gone, so the tunnel half is not woken by every
     /// byte the stack moves.
@@ -111,6 +114,7 @@ impl ConnShared {
             from_tunnel: Mutex::new(Ring::new(ring_bytes)),
             closed: AtomicBool::new(false),
             app_closed: AtomicBool::new(false),
+            recv_done: AtomicBool::new(false),
             app_wake: Notify::new(),
             close_wake: Notify::new(),
             stack_wake,
@@ -146,7 +150,9 @@ impl StackStream {
                     return Ok(n);
                 }
             }
-            if self.shared.closed.load(Ordering::Acquire) {
+            if self.shared.closed.load(Ordering::Acquire)
+                || self.shared.recv_done.load(Ordering::Acquire)
+            {
                 return Ok(0);
             }
             notified.await;
@@ -241,7 +247,9 @@ impl Netstack {
                     if n > 0 {
                         self.metrics.packets_from_lan.fetch_add(1, Ordering::Relaxed);
                         self.preprocess(&packet[..n]);
-                        self.device.rx.push_back(packet[..n].to_vec());
+                        let mut inbound = self.device.take(n);
+                        inbound.copy_from_slice(&packet[..n]);
+                        self.device.rx.push_back(inbound);
                     }
                 }
                 _ = tokio::time::sleep(POLL_INTERVAL) => {}
@@ -258,6 +266,7 @@ impl Netstack {
             while let Some(out) = self.device.tx.pop_front() {
                 self.metrics.packets_to_lan.fetch_add(1, Ordering::Relaxed);
                 io.write_packet(&out).await?;
+                self.device.give_back(out);
             }
             self.service_dns(&mut datagram, &dispatcher, &resolver);
         }
@@ -322,7 +331,13 @@ impl Netstack {
                     // A SYN whose handshake never completes holds a socket and its two
                     // buffers forever, and `Conn` does not exist yet to reap it.
                     tcp::State::Listen | tcp::State::SynReceived => {
-                        listener.created.elapsed() <= HANDSHAKE_TIMEOUT
+                        let alive = listener.created.elapsed() <= HANDSHAKE_TIMEOUT;
+                        if !alive {
+                            // Dropping the entry without removing the socket would leak it,
+                            // and a leaked listener keeps winning the next SYN on its port.
+                            dead.push(handle);
+                        }
+                        alive
                     }
                     tcp::State::Established => {
                         if let Some(local) = socket.local_endpoint() {
@@ -436,11 +451,11 @@ impl Netstack {
                     }
                 }
             }
-            if !socket.may_recv()
-                && conn.shared.to_tunnel.lock().expect("ring").is_empty()
-                && !conn.shared.closed.load(Ordering::Acquire)
-            {
-                conn.shared.close();
+            if !socket.may_recv() && !conn.shared.recv_done.swap(true, Ordering::AcqRel) {
+                // The peer sent FIN. A client that half-closes its request may still read
+                // the response, so this ends the LAN→tunnel direction only; the socket and
+                // its buffers are reaped by the state checks below.
+                conn.shared.app_wake.notify_waiters();
             }
             let from_tunnel_empty = conn.shared.from_tunnel.lock().expect("ring").is_empty();
             if conn.shared.app_closed.load(Ordering::Acquire)
@@ -734,6 +749,9 @@ impl Ring {
 struct QueueDevice {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
+    /// Recycled datagram buffers. A flow moves MTU-sized segments at line rate, so the
+    /// allocator would otherwise serve one block per packet in each direction.
+    free: Vec<Vec<u8>>,
     mtu: usize,
 }
 
@@ -742,7 +760,25 @@ impl QueueDevice {
         Self {
             rx: VecDeque::new(),
             tx: VecDeque::new(),
+            free: Vec::new(),
             mtu,
+        }
+    }
+
+    /// Takes a recycled buffer sized to `len`.
+    fn take(&mut self, len: usize) -> Vec<u8> {
+        let mut buffer = self.free.pop().unwrap_or_default();
+        buffer.clear();
+        buffer.resize(len, 0);
+        buffer
+    }
+
+    /// Returns a buffer to the pool. The cap bounds idle memory when a burst is followed
+    /// by silence; anything beyond it is simply dropped.
+    fn give_back(&mut self, buffer: Vec<u8>) {
+        const FREE_BUFFERS: usize = 32;
+        if self.free.len() < FREE_BUFFERS {
+            self.free.push(buffer);
         }
     }
 }
@@ -756,11 +792,20 @@ impl Device for QueueDevice {
         _timestamp: StackInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let packet = self.rx.pop_front()?;
-        Some((QueueRxToken(packet), QueueTxToken { tx: &mut self.tx }))
+        Some((
+            QueueRxToken(packet),
+            QueueTxToken {
+                tx: &mut self.tx,
+                free: &mut self.free,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: StackInstant) -> Option<Self::TxToken<'_>> {
-        Some(QueueTxToken { tx: &mut self.tx })
+        Some(QueueTxToken {
+            tx: &mut self.tx,
+            free: &mut self.free,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -789,6 +834,7 @@ impl RxToken for QueueRxToken {
 
 struct QueueTxToken<'a> {
     tx: &'a mut VecDeque<Vec<u8>>,
+    free: &'a mut Vec<Vec<u8>>,
 }
 
 impl TxToken for QueueTxToken<'_> {
@@ -796,7 +842,9 @@ impl TxToken for QueueTxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buffer = vec![0u8; len];
+        let mut buffer = self.free.pop().unwrap_or_default();
+        buffer.clear();
+        buffer.resize(len, 0);
         let result = f(&mut buffer);
         self.tx.push_back(buffer);
         result

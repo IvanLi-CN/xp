@@ -18,7 +18,11 @@ root 脚本执行。core 只需要一个已经打开的设备描述符。
 
 1. **daemon 保留 root**。它由 procd 以 root 启动，负责创建 TUN、替换二进制、编排升级。这不是
    遗留，而是它的职责。
-2. **core 以专用账户 `xp-client` 运行**，不保留 supplementary groups，不带任何 capability。
+2. **core 以专用账户 `xp-client` 运行**，不保留 supplementary groups。它唯一的 capability 是
+   `CAP_NET_RAW`，且只在配置要求它把自身出站绑定到 WAN 接口（ADR 0049 决定 6）时才保留：
+   `SO_BINDTODEVICE` 单独由这个 capability 把关，否则 core 的每次拨号都会得到 `EPERM`。daemon 在
+   `exec` 前用 `PR_SET_KEEPCAPS`、`capset` 与 ambient raise 交付这一个位，不依赖文件 capability，
+   因此升级替换二进制后无需重新 `setcap`；core 的 `CapEff` 里应当只剩第 13 位。
 3. **特权对象以继承描述符交付**。daemon 用 `packet_io::linux::create` 建好设备，每次启动 core
    时 `dup` 一份、清掉 `FD_CLOEXEC`，把 fd 号经环境变量交给子进程；子进程用 `TunDevice::from_fd`
    接管。core 从不 `open("/dev/net/tun")`。

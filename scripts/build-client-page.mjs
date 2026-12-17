@@ -10,7 +10,7 @@
  *   bun scripts/build-client-page.mjs --check   # fail when the committed document is stale
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -67,11 +67,13 @@ function tokens() {
   ].join("\n");
 }
 
-function writeTokens() {
+/** Copies the console tokens into this project. `persist` is false for `--check`, which must
+ *  report staleness without leaving a regenerated file behind. */
+function writeTokens(persist) {
   const next = tokens();
   mkdirSync(dirname(tokensPath), { recursive: true });
   const previous = existsSync(tokensPath) ? readFileSync(tokensPath, "utf8") : "";
-  if (previous !== next) writeFileSync(tokensPath, next);
+  if (previous !== next && persist) writeFileSync(tokensPath, next);
   return previous !== next;
 }
 
@@ -112,7 +114,7 @@ function inline(distDir) {
   return html;
 }
 
-const tokensChanged = writeTokens();
+const tokensChanged = writeTokens(!check);
 build();
 const page = inline(join(clientWeb, "dist"));
 const previous = existsSync(generatedPath) ? readFileSync(generatedPath, "utf8") : "";
@@ -126,6 +128,10 @@ if (check) {
   }
   console.log(`client page is current (${page.length} B)`);
 } else {
-  writeFileSync(generatedPath, page);
+  // `include_str!` takes any file, so a write interrupted between truncate and the last byte
+  // would ship a half document. Rename over the target instead.
+  const temporary = `${generatedPath}.tmp`;
+  writeFileSync(temporary, page);
+  renameSync(temporary, generatedPath);
   console.log(`wrote ${generatedPath.replace(`${root}/`, "")} (${page.length} B)`);
 }

@@ -17,4 +17,6 @@ elif [ "$INTERFACE" != lan ]; then
 	exit 0
 fi
 
-exec /usr/libexec/xp-client-routing apply
+# nowait: netifd waits for this hook, and the TUN may not exist yet while the service is
+# stopped or still starting. The netdev hook applies steering when it does appear.
+exec /usr/libexec/xp-client-routing apply nowait

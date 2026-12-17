@@ -195,7 +195,7 @@ pub struct StatusReply {
 
 `metrics` 只在 `status` 应答里出现，字段为 `uptime_seconds`、`connections_active`、
 `connections_total`、`bytes_from_lan`、`bytes_to_lan`、`bytes_from_flow`、`dns_queries`、
-`packets_from_lan`、`packets_to_lan`、`syns_seen`。
+`dns_dropped`、`packets_from_lan`、`packets_to_lan`、`syns_seen`。
 
 ## 否决的备选
 

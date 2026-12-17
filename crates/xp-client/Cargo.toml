@@ -40,6 +40,4 @@ tokio = { version = "1", features = [
     "process",
 ] }
 xp-transport = { path = "../xp-transport" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

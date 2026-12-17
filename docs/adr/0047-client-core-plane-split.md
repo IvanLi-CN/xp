@@ -1,6 +1,6 @@
 # 0047：客户端按 client / core 拆分，控制面与数据面分离
 
-- 状态：已接受
+- 状态：已接受（特权划分与 TUN 归属由 [ADR 0052](0052-core-privilege-split.md) 取代）
 - 日期：2026-12-13
 - 相关：[ADR 0046](0046-tun-entry-as-packet-seam.md)、
   [OpenWrt 客户端 SPEC](../specs/openwrt-client/SPEC.md)
@@ -25,14 +25,15 @@
 客户端拆成两个角色，**同一个二进制**通过 `--role core|daemon` 选择：
 
 ```text
-xp-client --role core      数据面，root，独占 /dev/net/tun 与全部会话
-xp-client --role daemon    管理面，独占配置、订阅与升级编排
+xp-client --role core      数据面，专用账户，消费继承来的 TUN 与配置描述符
+xp-client --role daemon    管理面，root，独占 TUN 创建、配置、订阅与升级编排
 ```
 
 **边界规则：控制 socket 只承载期望状态与状态回报，任何数据包都不得跨 socket。**
 数据面的热路径完全留在 core 进程内，拆分不引入每包开销。
 
-- core 拥有：TUN 创建与读取、`PacketIo`、netstack、flow 派发、出站传输池。
+- core 拥有：`PacketIo`、netstack、flow 派发、出站传输池。TUN 与配置文档由 daemon 以只读
+  描述符递入，core 从不自己打开（ADR 0052）。
 - core 启动时读取一次 `config.json` 建立初始池，此后只经控制协议接收快照；写配置的仍然只有
   daemon。
 - daemon 拥有：回环 HTTP 与单页管理界面、配置存储、订阅与 URI 导入、core 生命周期与二进制升级。

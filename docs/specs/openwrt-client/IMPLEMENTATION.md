@@ -434,6 +434,10 @@ S0 的 5.29 MiB 基线内。
 - `ui.html`：内嵌管理页，每 2 秒轮询 `/api/status`，订阅来源字段统一转义。
 - `packaging/openwrt/`：procd init、UCI 进程参数（`enabled`、`listen`、`config`、
   `control_socket` 与转向策略）、包内 `config.json`、LAN 转向脚本、LuCI controller/menu/view。
+- 运行目录约定：`--control-socket` 指向的目录必须由 core 账户可写（包内为
+  `/run/xp-client`，`0750`、属主 `xp-client`）。socket 由降权后的 core 自己 bind，root 只有其父
+  目录时 core 立即以 EACCES 退出、daemon 随后退出让 procd 重建，表现为服务抖动；各门禁脚本
+  按同一约定建目录，并把二进制拷到该账户可执行的路径，不能直接从 `0700` 的构建树运行。
 
 ### 门禁结果（agent VM）
 
@@ -473,8 +477,8 @@ LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自�
 `target` 一起进缓存，避免每次 PR 重编依赖。必须是 release：升级路径拒绝任何大于 64 MiB 的
 候选，而该 crate 的 debug 产物是 128 MiB。
 
-仍未进 CI 的只有 `uninstall-gate.sh`（要下载 OpenWrt rootfs 再 chroot，外部依赖在 CI 里不稳定）
-与 `s1-bench.sh`（吞吐与 RSS 在共享 runner 上不可重复）；两者继续只在 agent VM 与真机上执行。
+仍未进 CI 的只有 `s1-bench.sh`（吞吐与 RSS 在共享 runner 上不可重复），继续只在 agent VM 与
+真机上执行。
 
 ### 测试覆盖（本轮实测）
 
@@ -661,4 +665,4 @@ helper：
 - 256 并发连接下常驻 RSS ≤ 12 MiB（`VmRSS` 绝对值，8 KiB 会话缓冲；阈值依据见上表）。
 - 1% 丢包注入下握手成功率与单流吞吐不出现数量级下降。
 - 经真实 `xp-proxy` 监听的 REALITY 出站成功，证明栈与传输层拼装正确。
-- **订阅自动刷新**：已实现，证据见下方「订阅自动刷新（agent VM 门禁）」。
+- **订阅自动刷新**：已实现，证据见上文「订阅自动刷新（agent VM 门禁）」。

@@ -43,6 +43,16 @@ cleanup() {
 	if [ -n "$DAEMON_PID" ]; then
 		kill "$DAEMON_PID" 2>/dev/null || true
 	fi
+	# A leaked core keeps xp0 and its socket, and the next run's proofs would then pass on
+	# those leftovers instead of on the daemon it just started.
+	for pid in $(pgrep -f '^/usr/bin/xp-client' 2>/dev/null); do
+		kill -KILL "$pid" 2>/dev/null || true
+	done
+	k=0
+	while [ -d /sys/class/net/xp0 ] && [ "$k" -lt 50 ]; do
+		sleep 0.1
+		k=$((k + 1))
+	done
 	ip rule del pref 5215 2>/dev/null || true
 	ip route flush table 100 2>/dev/null || true
 	ip addr del 10.99.0.2/32 dev lo 2>/dev/null || true
@@ -120,6 +130,7 @@ install_tree() {
 }
 
 start_daemon() {
+	[ ! -d /sys/class/net/xp0 ] || fail "xp0 existed before the daemon started"
 	# start_service does this before procd_open_instance; procd cannot run in a
 	# chroot, so the gate repeats the step and the command line verbatim.
 	# start_service hands this directory to the core's account; without the account the

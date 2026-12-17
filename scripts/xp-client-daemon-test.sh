@@ -11,6 +11,15 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 cd "$WORK"
 
+# The core binds the control socket, so its directory belongs to the core's account whenever
+# that account exists; a development host without it keeps the core as root and needs no
+# ownership at all. The package sets up /run/xp-client the same way (ADR 0052).
+mkdir -p run
+if id xp-client >/dev/null 2>&1; then
+  chown xp-client:xp-client run
+  chmod 0750 run
+fi
+
 cleanup() {
   [ -n "${daemon_pid:-}" ] && kill "$daemon_pid" 2>/dev/null || true
   # The core shares the binary name, so it is identified by the socket it was told to use
@@ -53,12 +62,17 @@ cat > config.json <<EOF
 EOF
 
 cp "$BIN/xp-client" ./xp-client
-./xp-client --role daemon --config config.json --control-socket "$WORK/core.sock" \
+./xp-client --role daemon --config config.json --control-socket "$WORK/run/core.sock" \
     --listen 127.0.0.1:6170 > daemon.log 2>&1 &
 daemon_pid=$!
 token=
 for _ in $(seq 1 60); do
-  if [ -s token ]; then
+  # The token is published before the listener binds and before the core starts, so its
+  # presence does not mean the API answers. Probe the endpoint itself: otherwise a bind
+  # failure or a dead core surfaces as a bare curl abort with no log.
+  if [ -s token ] &&
+    curl --noproxy '*' -sf -o /dev/null -H "Authorization: Bearer $(cat token)" \
+      http://127.0.0.1:6170/api/status; then
     token=$(cat token)
     break
   fi
@@ -66,7 +80,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 if [ -z "$token" ]; then
-  echo "daemon did not publish its API token within 60s" >&2
+  echo "daemon API did not answer within 60s" >&2
   tail -20 daemon.log >&2
   exit 3
 fi

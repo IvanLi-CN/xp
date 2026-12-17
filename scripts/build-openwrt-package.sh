@@ -44,7 +44,9 @@ cp "$ROOT/packaging/openwrt/luci/root/htdocs/luci-static/resources/view/xp-clien
 
 for script in "$OUT/etc/init.d/xp-client" "$OUT/usr/libexec/xp-client-routing" \
     "$OUT/usr/libexec/xp-client-uninstall" \
-    "$OUT/etc/uci-defaults/90-xp-client-firewall" "$OUT/etc/hotplug.d/net/90-xp-client" \
+    "$OUT/etc/uci-defaults/90-xp-client-firewall" \
+    "$OUT/etc/uci-defaults/60-xp-client-user" \
+    "$OUT/etc/hotplug.d/net/90-xp-client" \
     "$OUT/etc/hotplug.d/iface/90-xp-client"; do
     sh -n "$script"
 done

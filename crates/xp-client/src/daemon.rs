@@ -238,22 +238,36 @@ impl DaemonState {
             privilege::CONFIG_FD_ENV,
             config_file.as_raw_fd().to_string(),
         );
+        // SO_BINDTODEVICE is gated by CAP_NET_RAW, so the core keeps exactly that one
+        // capability, and only when the document it is about to read asks for the binding.
+        let wants_bind = ClientConfig::load(&self.config_path)
+            .map(|config| config.wan_iface.is_some())
+            .unwrap_or_else(|_| self.boot_config.wan_iface.is_some());
         if let Some((uid, gid)) = privilege::core_account() {
             // SAFETY: the closure runs in the forked child before `exec` and issues only
             // syscalls. A failure surfaces as a spawn error instead of an exec that keeps
             // root's ids.
             unsafe {
-                command.pre_exec(move || privilege::drop_to(uid, gid));
+                command.pre_exec(move || privilege::drop_to(uid, gid, wants_bind));
             }
+        } else {
+            eprintln!(
+                "xp-client: {} is absent; the core keeps root",
+                privilege::CORE_USER
+            );
         }
+        // Both flags describe intent, not outcome. A spawn that fails still leaves a daemon
+        // that owes its users a core, so the supervisor has to see that and exit for procd;
+        // clearing them only on success latched `stopping` at `true` and turned a failed
+        // restart into a daemon that looks healthy with no data path at all.
+        self.stopping.store(false, Ordering::SeqCst);
+        self.core_expected.store(true, Ordering::SeqCst);
         let child = command.spawn().context("spawn core")?;
         // The child owns its copies now; the daemon keeps the master TUN for the next core.
         drop(tun);
         drop(config_file);
         let pid = child.id().unwrap_or(0);
         *guard = Some(child);
-        self.stopping.store(false, Ordering::SeqCst);
-        self.core_expected.store(true, Ordering::SeqCst);
         Ok(pid)
     }
 
@@ -340,6 +354,13 @@ impl DaemonState {
     /// Pushes a new endpoint pool through Prepare/Activate without restarting the core.
     async fn apply_config(&self, config: &ClientConfig) -> Result<()> {
         // An emptied projection stops the core; endpoints coming back must start it again.
+        // A document with no dialable endpoint starts none: that core exits on the spot, and
+        // the supervisor answers a core that left by exiting too — taking the daemon and the
+        // timer that restores the set with it, which `run` refuses to do for the same reason.
+        if config.active_server().is_err() {
+            self.stop_core().await?;
+            return Ok(());
+        }
         self.start_core().await?;
         let snapshot = serde_json::to_value(config)?;
         let prepared = control::request(
@@ -661,6 +682,11 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 sha256: String,
             }
             let upgrade: Upgrade = request.json()?;
+            // The transaction stops the core, renames the install path and starts it again.
+            // A config write landing inside that window would restart the core from the
+            // binary being replaced, and the transaction's own start would then accept that
+            // live child and report success for a build it never installed.
+            let _write = state.config.lock().await;
             let report = state
                 .upgrade(Path::new(&upgrade.binary), &upgrade.sha256)
                 .await;

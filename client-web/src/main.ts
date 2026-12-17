@@ -69,15 +69,17 @@ async function login(): Promise<void> {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: candidate }),
     });
-    const body = (await response.json()) as LoginReply;
+    // A 503 (the daemon's connection cap) and a 400 are not a wrong token, and a non-JSON
+    // body must not reach the operator as a parser message.
+    const body = (await response.json().catch(() => ({
+      ok: false,
+      error: `HTTP ${response.status}`,
+    }))) as LoginReply;
+    if (!body.ok && body.error) throw new Error(body.error);
     if (!body.ok) throw new Error("令牌不正确，请从 /etc/xp-client/token 重新读取。");
     setToken(candidate);
     writeToken(candidate);
     showSession(true);
-    await refresh();
-    // Without this a fresh login shows one snapshot and then freezes: only the page-load
-    // path used to start the interval.
-    startPolling();
   } catch (error) {
     byId("loginErr").textContent = (error as Error).message;
   }
@@ -124,7 +126,9 @@ document.addEventListener("visibilitychange", () => {
   // token and report the consequence as an invalid session.
   if (!getToken()) return;
   void refresh();
-  startPolling();
+  // `refresh` resolves even when the first status request was rejected, and a signed-out
+  // page must not re-arm the interval.
+  if (getToken()) startPolling();
 });
 
 buildMetrics();

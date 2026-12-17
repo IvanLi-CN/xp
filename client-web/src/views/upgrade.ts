@@ -62,7 +62,20 @@ export async function runUpgrade(): Promise<void> {
     }
     await page.refresh();
   } catch (error) {
-    setFailure("upResult", (error as Error).message);
+    const failure = classify((error as Error).message);
+    if (failure.kind === "transport") {
+      // The daemon does not abandon the transaction when the client disconnects, so a
+      // dropped reply says nothing about the candidate: report the unknown, not a failure.
+      // A retry is safe because the daemon rejects a second start while one is running.
+      setOutcome("upResult", {
+        tone: "error",
+        kind: "transport",
+        text: "请求中断：升级可能已经开始，内核可能正在安装或重启。刷新确认状态后再决定是否重试。",
+        raw: (error as Error).message,
+      });
+    } else {
+      setFailure("upResult", failure.message);
+    }
   } finally {
     setText(button, "校验并升级");
     checkUpgradeForm();

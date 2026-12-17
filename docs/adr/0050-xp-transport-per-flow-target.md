@@ -27,6 +27,8 @@ TUN 客户端每个流的目标都不同，因此抽取成库时必须把目标�
 4. 传输规格用闭集枚举 `TransportSpec::{Reality, Ss2022, Hysteria2}`，不用 trait 对象；
    变体数量固定，枚举让「不支持的能力」在编译期可见。
 5. 错误在库边界收敛为 `TransportError`，内部继续用 `anyhow`；客户端按变体决定是否重试。
+   目标解析留在调用方（`config::resolve_address`），库不区分“目标不可解析”与“连接失败”，
+   对端关闭归入 `Protocol`。
 6. `DialOptions { bind_iface: Option<String> }` 随 `Pool::new` 传入，用于客户端自身出站绑定
    WAN 接口（ADR 0049）；`xp-proxy` 传 `None`，行为不变。
 7. 连接复用语义不变：一个端点共享 h2 传输，每流一个请求；传输死亡时标记并按现有逻辑重拨。
@@ -44,11 +46,9 @@ pub enum TransportSpec {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error("unresolvable target: {0}")] Unresolvable(String),
     #[error("connect failed: {0}")] Connect(String),
     #[error("authentication rejected")] Auth,
     #[error("protocol error: {0}")] Protocol(String),
-    #[error("transport closed")] Closed,
 }
 
 pub trait DuplexStream: AsyncRead + AsyncWrite + Send + Unpin {}

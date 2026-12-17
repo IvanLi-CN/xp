@@ -44,8 +44,8 @@
 ### 服务端单元测试（macOS host）
 
 `cargo test --lib client_projection` → 6 passed：成员集合与 Mihomo 投影逐项一致、generation 稳定
-且随集合变化、未知 token 404、空集合 200、设备登记与设备视图（未知用户 404）、共享夹具的
-`transport` 键集合。
+且随集合变化、未知 token 404、空集合 200、设备登记与设备视图（未知用户 404）、共享夹具的顶层
+字段与 `policy{}` / `quota{}` / `quota.limits[]` / 四类 `transport` 键集合。
 
 ### 客户端单元测试（agent VM）
 
@@ -67,7 +67,9 @@
 
 - `cargo clippy -- -D warnings`（与 CI 一致）：0。
 - `cargo clippy -p xp-client --all-targets -- -D warnings`（agent VM）：0。
-- `python3 scripts/check-style-budget.py`：通过；三个被改动的基线文件行数未增长。
+- `python3 scripts/check-style-budget.py`：通过；`UserDetailsPage.tsx` 与
+  `UserDetailsPage.test.tsx` 的基线分别由 1864 / 1188 上调到 1933 / 1220（新增 `Devices`
+  标签页），`crates/xp-proxy/src/main.rs` 的条目随文件删除。
 
 ### 管理页（macOS host）
 

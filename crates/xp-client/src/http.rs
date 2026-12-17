@@ -60,8 +60,13 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Option<Reques
                     .flatten()
             })
             .unwrap_or(0);
-        anyhow::ensure!(head_end + 4 + content_length <= MAX_BODY, "body too large");
-        let total = head_end + 4 + content_length;
+        // `content-length` is the peer's number. Summing it unchecked wraps in the
+        // release profile, and the wrapped total then slices with start > end.
+        let total = head_end
+            .checked_add(4)
+            .and_then(|head| head.checked_add(content_length))
+            .context("body too large")?;
+        anyhow::ensure!(total <= MAX_BODY, "body too large");
         while buffer.len() < total {
             let n = stream.read(&mut chunk).await?;
             if n == 0 {

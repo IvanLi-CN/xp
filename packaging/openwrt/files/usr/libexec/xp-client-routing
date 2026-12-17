@@ -144,7 +144,7 @@ sync_dnsmasq() {
 }
 
 apply() {
-	local dev policy vip
+	local dev policy vip wait=${1:-wait}
 
 	load_config
 	TUN=$(tun_name)
@@ -161,7 +161,12 @@ apply() {
 	fi
 
 	dev=$(lan_device)
-	if ! wait_tun; then
+	# The iface hook runs on every ifup/ifupdate while the service may be stopped or still
+	# starting, and netifd waits for it: that caller passes nowait and only applies to a TUN
+	# that already exists. The netdev hook and reload_service ask for the waiting form.
+	if [ "$wait" = nowait ]; then
+		[ -d "/sys/class/net/$TUN" ] || return 0
+	elif ! wait_tun; then
 		log "$TUN did not appear; LAN steering not applied"
 		return 1
 	fi
@@ -227,14 +232,14 @@ teardown() {
 }
 
 case "$1" in
-apply) apply ;;
+apply) apply "$2" ;;
 teardown) teardown ;;
 tun)
 	load_config
 	tun_name
 	;;
 *)
-	echo "usage: $0 apply|teardown|tun" >&2
+	echo "usage: $0 apply [nowait]|teardown|tun" >&2
 	exit 2
 	;;
 esac

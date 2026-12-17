@@ -18,7 +18,10 @@ const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
-const MIN_TTL: u32 = 30;
+/// Floor of a stored lifetime. It is 1 s rather than a comfort value: a record with TTL 0 is
+/// not cached at all, and any larger floor would serve a failover or DDNS record past the
+/// lifetime its authority asked for.
+const MIN_TTL: u32 = 1;
 const MAX_TTL: u32 = 3600;
 const MAX_NAME_STEPS: usize = 128;
 /// Largest UDP answer this responder sends; a bigger one is truncated with TC set so the

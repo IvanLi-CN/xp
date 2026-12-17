@@ -83,4 +83,7 @@ export interface UpgradeReply {
 
 export interface LoginReply {
   ok?: boolean;
+  /** Present when the request never reached the token comparison: the daemon's connection
+   *  cap, a malformed body, or a request that timed out. */
+  error?: string;
 }

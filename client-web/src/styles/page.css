@@ -338,9 +338,18 @@
     outline: none;
     box-shadow: 0 0 0 3px var(--ring);
   }
+  /* Equal specificity to `button.primary` / `button.danger`, and later in source: those
+     variants set `box-shadow`, so only this ordering keeps the ring on the button itself. */
+  button:focus-visible {
+    box-shadow: 0 0 0 3px var(--ring);
+  }
   input:focus-visible,
-  textarea:focus-visible,
-  .segmented label:has(input:focus-visible) { border-color: var(--ring); }
+  textarea:focus-visible { border-color: var(--ring); }
+  /* The radio is clipped to 1px, so the ring belongs on the label standing in for it. */
+  .segmented label:has(input:focus-visible) {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
+  }
   .sr-only {
     position: absolute;
     width: 1px;

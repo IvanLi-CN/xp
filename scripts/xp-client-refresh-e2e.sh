@@ -12,14 +12,21 @@ INTERVAL=60
 [ -x "$BIN/xp-client" ] || { echo "missing $BIN/xp-client" >&2; exit 2; }
 WORK=/tmp/xprefresh
 rm -rf "$WORK"
-mkdir -p "$WORK/feed"
+mkdir -p "$WORK/feed" "$WORK/run"
 cd "$WORK"
+
+# The core binds the control socket, so its directory belongs to the core's account whenever
+# that account exists (the package creates /run/xp-client the same way, ADR 0052).
+if id xp-client >/dev/null 2>&1; then
+  chown xp-client:xp-client "$WORK/run"
+  chmod 0750 "$WORK/run"
+fi
 
 cleanup() {
   [ -n "${daemon_pid:-}" ] && kill "$daemon_pid" 2>/dev/null || true
   [ -n "${http_pid:-}" ] && kill "$http_pid" 2>/dev/null || true
   # The core shares the binary name, so it is matched by the socket it was told to use.
-  pkill -f "$WORK/core.sock" 2>/dev/null || true
+  pkill -f "$WORK/run/core.sock" 2>/dev/null || true
   ip link del xp0 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -96,7 +103,11 @@ cat > config.json <<EOF
 }
 EOF
 
-"$BIN/xp-client" --role daemon --config config.json --control-socket "$WORK/core.sock" \
+# The core drops to its own account and must be able to exec the installed path, so the gate
+# stages the binary somewhere that account can reach instead of running it out of the
+# root-only build tree (the daemon gate does the same).
+cp "$BIN/xp-client" ./xp-client
+./xp-client --role daemon --config config.json --control-socket "$WORK/run/core.sock" \
     --listen 127.0.0.1:6170 > daemon.log 2>&1 &
 daemon_pid=$!
 

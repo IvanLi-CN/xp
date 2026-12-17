@@ -34,12 +34,22 @@ echo "device gate: $DISTRIB_DESCRIPTION ($DISTRIB_ARCH)"
 if [ -e /usr/bin/xp-client ] || [ -e /etc/init.d/xp-client ]; then
 	/etc/init.d/xp-client stop >/dev/null 2>&1 || true
 	if [ -x /usr/libexec/xp-client-uninstall ]; then
-		/usr/libexec/xp-client-uninstall >/dev/null 2>&1 || true
+		/usr/libexec/xp-client-uninstall >/dev/null 2>&1 ||
+			echo "  note: the previous uninstall helper reported a failure" >&2
 	fi
 	tar -tzf "$PKG" | grep -v '/$' | while IFS= read -r file; do
 		rm -f "/$file"
 	done
 	echo "  ok: cleared a previous run"
+fi
+
+# Residue a broken earlier uninstall left would sit in both snapshots and compare equal, so
+# the baseline has to be asserted before it becomes the ground truth.
+if [ -e /usr/bin/xp-client ] || [ -e /etc/config/xp-client ] || [ -e /etc/xp-client ] ||
+	[ -L /etc/init.d/xp-client ] || [ -d /sys/class/net/xp0 ] ||
+	grep -q '^xp-client:' /etc/passwd 2>/dev/null ||
+	grep -q '^xp-client:' /etc/group 2>/dev/null; then
+	fail "the router was not clean before this run"
 fi
 
 snapshot >"$W/before.txt"
@@ -153,6 +163,12 @@ echo "assertions"
 [ ! -e /run/xp-client ] || fail "the runtime directory survived"
 [ ! -L /etc/rc.d/S95xp-client ] || fail "the boot link survived"
 [ ! -d /sys/class/net/xp0 ] || fail "xp0 survived"
+if grep -q '^xp-client:' /etc/passwd 2>/dev/null; then
+	fail "the core account survived in /etc/passwd"
+fi
+if grep -q '^xp-client:' /etc/group 2>/dev/null; then
+	fail "the core account survived in /etc/group"
+fi
 if uci -q show firewall 2>/dev/null | grep -q 'xp_client'; then
 	fail "the firewall zone survived"
 fi

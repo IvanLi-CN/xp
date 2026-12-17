@@ -57,6 +57,10 @@ cleanup() {
   ip link del xp0 2>/dev/null || true
   ip netns del xp-s1 2>/dev/null || true
   ip link del veth-root 2>/dev/null || true
+  # Host-global and shared with the gates that run after this one, so it goes back.
+  if [ -n "${saved_rp_filter_all:-}" ]; then
+    sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -215,6 +219,9 @@ run_round() {
   CL=$!
   sleep 3
   ip route add 10.99.0.1/32 dev xp0 2>/dev/null || true
+  if [ -z "${saved_rp_filter_all:-}" ]; then
+    saved_rp_filter_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
+  fi
   sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.xp0.rp_filter=0 2>/dev/null || true
   ip route get 10.99.0.1 | grep -q 'dev xp0' ||
     { echo "$name: route does not use xp0" >&2; exit 3; }

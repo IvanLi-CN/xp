@@ -4,6 +4,7 @@
 //! asynchronous byte stream for a caller-supplied [`Target`]. `xp-proxy` keeps its fixed-target
 //! listener behavior by passing the same target for every accepted connection.
 
+use crate::keys::{reality_material, ss2022_material};
 use crate::reality_tls;
 use anyhow::{Result as AnyResult, anyhow};
 use bytes::{Buf, Bytes};
@@ -31,10 +32,7 @@ use xp_proxy_core::{
         ClientError as Hysteria2ClientError,
     },
     reality::RealityClientHelloConfig,
-    ss2022::{
-        ClientConfig as Ss2022ClientConfig, SsAddress, connect_tcp as ss2022_connect_tcp,
-        decode_psk_b64,
-    },
+    ss2022::{ClientConfig as Ss2022ClientConfig, SsAddress, connect_tcp as ss2022_connect_tcp},
     vless::encode_tcp_request,
 };
 
@@ -43,8 +41,6 @@ const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Bounds one plain upstream TCP dial plus its protocol handshake. Nothing above this layer
 /// retries a SYN that the kernel would keep pending for minutes.
 const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Pre-shared key length of `2022-blake3-aes-128-gcm`.
-const SS2022_KEY_LEN: usize = 16;
 /// Bounds one REALITY upstream dial. `lease` holds the pool lock across it, so a blackholed
 /// upstream must fail instead of parking every other flow behind the kernel SYN budget.
 const REALITY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -182,19 +178,8 @@ impl Pool {
                     .map_err(|error| TransportError::Connect(error.to_string()))?,
             )),
             TransportSpec::Ss2022(spec) => {
-                let server_psk =
-                    decode_psk_b64(&spec.server_psk).map_err(TransportError::Protocol)?;
-                let user_psk = decode_psk_b64(&spec.user_psk).map_err(TransportError::Protocol)?;
-                // `2022-blake3-aes-128-gcm` is the only method served, and its keys are
-                // 16 bytes: a longer or shorter one is a different method's material.
-                for psk in [&server_psk, &user_psk] {
-                    if psk.len() != SS2022_KEY_LEN {
-                        return Err(TransportError::Protocol(format!(
-                            "ss2022 key is {} bytes, expected {SS2022_KEY_LEN}",
-                            psk.len()
-                        )));
-                    }
-                }
+                let (server_psk, user_psk) = ss2022_material(&spec.server_psk, &spec.user_psk)
+                    .map_err(TransportError::Protocol)?;
                 Kind::Ss2022 {
                     spec,
                     config: Ss2022ClientConfig {
@@ -500,16 +485,8 @@ struct RealityPool {
 
 impl RealityPool {
     fn new(spec: RealitySpec, bind_iface: Option<String>) -> AnyResult<Self> {
-        let decode = |s: &str| -> AnyResult<[u8; 32]> {
-            use base64::Engine;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(s)?
-                .try_into()
-                .map_err(|_| anyhow!("REALITY key must contain exactly 32 bytes"))
-        };
-        let public_key = decode(&spec.server_public_key)?;
-        let private_key = decode(&spec.private_key)?;
-        let short_id = hex::decode(spec.short_id.trim_start_matches("0x"))?;
+        let material = reality_material(&spec.server_public_key, &spec.private_key, &spec.short_id)
+            .map_err(|error| anyhow!("{error}"))?;
         xp_proxy_core::XhttpConfig {
             path: spec.path.clone(),
             mode: "stream-one".into(),
@@ -520,9 +497,9 @@ impl RealityPool {
         Ok(Self {
             spec,
             bind_iface,
-            public_key,
-            private_key,
-            short_id,
+            public_key: material.public_key,
+            private_key: material.private_key,
+            short_id: material.short_id,
             transports: Mutex::new(Vec::new()),
             notify: Arc::new(Notify::new()),
             #[cfg(test)]
@@ -662,7 +639,7 @@ impl RealityPool {
             .header("content-type", "application/octet-stream")
             .body(())?;
         let (response, mut send) = sender.send_request(request, false)?;
-        let header = encode_tcp_request(self.spec.uuid, (&target.host, target.port), &[])?;
+        let header = encode_tcp_request(self.spec.uuid, (target.bare_host(), target.port), &[])?;
         send_bytes(&mut send, Bytes::from(header)).await?;
         Ok(H2Flow {
             read: H2Read {

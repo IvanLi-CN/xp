@@ -15,6 +15,10 @@ cleanup() {
   wait 2>/dev/null || true
   ip netns del xp-s1 2>/dev/null || true
   ip link del veth-root 2>/dev/null || true
+  # Host-global and shared with the gates that run after this one, so it goes back.
+  if [ -n "${saved_rp_filter_all:-}" ]; then
+    sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -131,12 +135,18 @@ wait_for_tcp 10.99.1.2 24443 || { echo "xp-proxy did not start listening" >&2; c
 CL=$!
 wait_for_tun xp0 || { echo "xp0 did not appear" >&2; tail -20 client.log >&2; exit 3; }
 ip route add 10.99.0.1/32 dev xp0 2>/dev/null || true
+saved_rp_filter_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
 sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.xp0.rp_filter=0 2>/dev/null || true
 ip route get 10.99.0.1 | grep -q 'dev xp0' || { echo "route does not use xp0" >&2; exit 3; }
 
 start_ns=$(date +%s%N)
-curl --noproxy '*' -sS -o /dev/null --max-time 180 http://10.99.0.1:18080/payload.bin
+curl --noproxy '*' -sS -o payload.out --max-time 180 http://10.99.0.1:18080/payload.bin
 end_ns=$(date +%s%N)
+# A 200 with a short body exits 0, so the byte count is the only proof of the transfer.
+[ "$(wc -c < payload.out)" = 104857600 ] || {
+  echo "throughput transfer returned $(wc -c < payload.out) bytes, expected 104857600" >&2
+  exit 4
+}
 mbps=$(python3 -c "print(round(838860800*1e9/($end_ns-$start_ns)/1e6, 2))")
 echo "throughput_mbps=$mbps"
 gate_ge "$mbps" 100 || {
@@ -191,8 +201,12 @@ fi
 sleep 3
 
 start_ns=$(date +%s%N)
-curl --noproxy '*' -sS -o /dev/null --max-time 180 http://10.99.0.1:18080/payload20.bin
+curl --noproxy '*' -sS -o payload.out --max-time 180 http://10.99.0.1:18080/payload20.bin
 end_ns=$(date +%s%N)
+[ "$(wc -c < payload.out)" = 20971520 ] || {
+  echo "baseline20 transfer returned $(wc -c < payload.out) bytes, expected 20971520" >&2
+  exit 4
+}
 base20_mbps=$(python3 -c "print(round(167772160*1e9/($end_ns-$start_ns)/1e6, 2))")
 echo "baseline20_mbps=$base20_mbps"
 
@@ -200,9 +214,13 @@ tc qdisc add dev xp0 root netem loss 1%
 tc qdisc show dev xp0 | head -1
 start_ns=$(date +%s%N)
 loss_status=0
-curl --noproxy '*' -sS -o /dev/null --max-time 180 http://10.99.0.1:18080/payload20.bin ||
+curl --noproxy '*' -sS -o payload.out --max-time 180 http://10.99.0.1:18080/payload20.bin ||
   loss_status=$?
 end_ns=$(date +%s%N)
+if [ "$loss_status" -eq 0 ] && [ "$(wc -c < payload.out)" != 20971520 ]; then
+  echo "loss-phase transfer returned $(wc -c < payload.out) bytes, expected 20971520" >&2
+  loss_status=9
+fi
 loss_mbps=0
 if [ "$loss_status" -eq 0 ]; then
   loss_mbps=$(python3 -c "print(round(167772160*1e9/($end_ns-$start_ns)/1e6, 2))")

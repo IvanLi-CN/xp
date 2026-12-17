@@ -11,6 +11,9 @@ export function setUnauthorizedHandler(handler: () => void): void {
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
     ...options,
+    // No reply must not latch the poll forever: `ui.inFlight` is only cleared in the
+    // caller's `finally`, and a stalled socket never reaches it.
+    signal: options.signal ?? AbortSignal.timeout(60_000),
     headers: {
       Authorization: `Bearer ${getToken()}`,
       "Content-Type": "application/json",
