@@ -85,9 +85,7 @@ impl MetricsScrapeCache {
 pub fn warn_if_scrape_hash_unusable(config: &crate::config::Config) {
     // An unusable hash disables the surface silently: the node answers 404 and stays out of every
     // target directory, which reads exactly like "nobody configured it".
-    if config.metrics_scrape_token_hash().is_some()
-        || config.metrics_scrape_token_hash.trim().is_empty()
-    {
+    if config.metrics_scrape_token_hash().is_some() || config.metrics_scrape_token_hash.is_empty() {
         return;
     }
     if crate::config::duplicates_admin_hash(
