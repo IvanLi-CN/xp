@@ -30,8 +30,8 @@ endpoint and credential.
 
 - One read-only cluster-wide credential is distributed to every node as a node-local argon2id
   hash and is never stored in Raft; only the collector holds the plaintext. A leaked node
-  environment therefore yields no usable credential. A leaked collector credential does reveal
-  the bounded Resource Sample gauges plus the node identities and registered admin addresses
+  environment therefore yields no usable scrape credential. A leaked collector credential does
+  reveal the bounded Resource Sample gauges plus the node identities and registered admin addresses
   listed in the target directory, which target discovery cannot avoid; it reveals no user,
   endpoint, IP or traffic series and grants no write path.
 - Verification is cached per process as `SHA-256(token)`, four entries for 60 seconds, so
@@ -46,8 +46,9 @@ endpoint and credential.
 - Node identity lives in scrape target labels, not in series. A node rebuilt under a new id
   starts a new series identity instead of merging with its predecessor's history.
 - An unreadable measurement is omitted and described by a capability series; the exporter never
-  reports a missing measurement value as zero. The one synthesized sample is
-  `xp_metrics_capture_suspended`, which is 0 until the node has produced a first Resource Sample.
+  reports a missing measurement value as zero. The only synthesized samples are `xp_metrics_info`
+  and `xp_metrics_capture_suspended`, the latter 0 until the node has produced a first Resource
+  Sample.
 - The structural bound is a fixed family set. Series labels are limited to `version`, `role`,
   `mount`, `state` and `metric`; `cluster` and `node` are attached only as scrape target
   labels, so one response stays within 128 series. A `mount` label carries only the fixed token

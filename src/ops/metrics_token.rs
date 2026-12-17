@@ -15,6 +15,7 @@ pub(crate) const METRICS_TOKEN: EnvHashSpec = EnvHashSpec {
     hash_key: METRICS_TOKEN_KEY,
     obsolete_plaintext_key: None,
     label: "metrics scrape token",
+    require_default_profile: false,
 };
 
 pub async fn cmd_metrics_token_show(

@@ -7,7 +7,7 @@
 use std::io::Read;
 
 use crate::admin_token::{
-    hash_admin_token_argon2id, is_default_admin_token_hash_profile,
+    hash_admin_token_argon2id, is_default_admin_token_hash_profile, is_verifiable_admin_token_hash,
     parse_admin_token_hash as parse_phc, verify_admin_token,
 };
 use crate::ops::cli::ExitError;
@@ -30,6 +30,12 @@ pub(crate) struct EnvHashSpec {
     pub(crate) obsolete_plaintext_key: Option<&'static str>,
     /// Human label used in error messages.
     pub(crate) label: &'static str,
+    /// Whether `--hash` must use the exact default profile.
+    ///
+    /// The admin credential's rotation contract demands `m=4096,t=3,p=1`; the scrape credential
+    /// only has to be verifiable by this build, because a cheaper in-profile hash is verified with
+    /// its own parameters and keeps publication on.
+    pub(crate) require_default_profile: bool,
 }
 
 impl EnvHashSpec {
@@ -40,6 +46,9 @@ impl EnvHashSpec {
 
 /// The value an `/etc/xp/xp.env` body stores under `hash_key`, if it stores one.
 fn stored_value(raw: &str, hash_key: &str) -> Option<String> {
+    // The runtime loads the last assignment, so a stale empty default above a written hash must
+    // not decide the result.
+    let mut found = None;
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -52,12 +61,13 @@ fn stored_value(raw: &str, hash_key: &str) -> Option<String> {
             continue;
         };
         let value = shell_unquote_wrapping_quotes(value);
-        if value.is_empty() {
-            return None;
-        }
-        return Some(value.to_string());
+        found = if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        };
     }
-    None
+    found
 }
 
 /// The hash already stored for `hash_key`, so a command can refuse a duplicate credential.
@@ -180,10 +190,19 @@ pub(crate) fn resolve_hash(
                 "invalid_input: --hash must be an argon2id PHC string",
             ));
         };
-        if !is_default_admin_token_hash_profile(&hash) {
+        if spec.require_default_profile && !is_default_admin_token_hash_profile(&hash) {
             return Err(ExitError::new(
                 2,
                 "invalid_input: --hash must use argon2id m=4096,t=3,p=1",
+            ));
+        }
+        // A hash inside the profile bounds can still be one this build never verifies, for example
+        // a salt that decodes below the Argon2 minimum. Writing it would succeed and then silently
+        // disable publication, or lock the admin API out of every credential.
+        if !is_verifiable_admin_token_hash(&hash) {
+            return Err(ExitError::new(
+                2,
+                "invalid_input: --hash is an argon2id PHC this build cannot verify",
             ));
         }
         return Ok(ResolvedCredential {

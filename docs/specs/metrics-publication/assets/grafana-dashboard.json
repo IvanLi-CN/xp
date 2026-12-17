@@ -271,7 +271,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Runtime read throughput",
+      "title": "Runtime I/O throughput",
       "gridPos": {
         "h": 8,
         "w": 12,

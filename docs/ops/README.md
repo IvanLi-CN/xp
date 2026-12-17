@@ -579,6 +579,10 @@ and both endpoints accept only the cluster scrape credential.
    sudo xp-ops xp restart
    ```
 
+   `--hash` refuses a hash this build cannot verify (profile bounds outside `m<=4096, t<=3, p=1`, a
+   salt or digest too short, or an unsupported Argon2 version), so a hash that would silently leave
+   publication off cannot be installed.
+
    Docker/Compose nodes never read `/etc/xp/xp.env`. Put the PHC in the host-owned Compose
    environment file, like `XP_ADMIN_TOKEN_HASH`, and recreate the service. Quote it with single
    quotes: Compose interpolates `$` in unquoted and double-quoted values, so an unquoted PHC

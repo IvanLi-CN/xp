@@ -6,6 +6,10 @@
 ## 凭据
 
 - 环境变量：`XP_METRICS_SCRAPE_TOKEN_HASH`，argon2id PHC 字符串，明文至少 32 字节。
+- 只有本 build 能校验的 argon2id PHC 才算已配置：算法为 argon2id，`m<=4096`、`t<=3`、`p=1`，
+  `v=19` 或缺省（`v=16` 也接受），salt 与 digest 长度满足校验。更便宜的 in-profile 哈希
+  （如 `m=1024,t=1,p=1`）按自身参数校验，发布继续开启。不可解析或超出范围的取值一律按未配置
+  处理：启动时 warn，两个端点 404，节点撤回 `admin.metrics-scrape-v1` 并从目标目录消失。
 - 认证头：`Authorization: Bearer <明文 token>`。客户端只发送明文，绝不发送哈希。
 - 与 `XP_ADMIN_TOKEN_HASH` 逐字相同的值不算已配置：节点启动时 warn，两个端点按未配置返回
   404。`xp-ops metrics-token set` 对逐字相同的哈希、以及用 `--token`/`--token-stdin` 提交的

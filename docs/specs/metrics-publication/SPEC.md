@@ -65,6 +65,9 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   节点一个对象，标签携带该节点身份与抓取参数。
 - REQ-MET-AUTH: 两个端点只接受 scrape 凭据。admin token、登录 JWT 与内部签名一律不接受。
   未配置 scrape 凭据哈希时两个端点都返回 404，不回退到 admin 认证。
+  只有本 build 能校验的 argon2id PHC 才算已配置：算法为 argon2id，`m<=4096`、`t<=3`、`p=1`，
+  `v=19` 或缺省（`v=16` 也接受），salt 与 digest 长度满足校验。其它取值按未配置处理：启动时
+  warn，两个端点 404，节点撤回 `admin.metrics-scrape-v1` 并从 scrape 目标目录消失。
   与 `XP_ADMIN_TOKEN_HASH` 逐字相同的哈希不算已配置：节点启动时 warn 并按未配置发布（404）。
   无论提交的是该哈希还是 admin 明文，`xp-ops metrics-token set` 都拒绝写入：argon2id 每次
   加盐，重新哈希同一明文得到的字符串不同，所以只有比对明文才能拦住这条路径。采集器因此不会
@@ -215,9 +218,9 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 - Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
 - Integration tests: 三种部署形态的端点可达性与错误码由上述 CI 门禁执行，见 M4。
 - Resource: 渲染缓冲以 4 KiB 初始容量构建，只随响应体增长，响应体受契约冻结的 13.5 KiB
-  （13824 字节）上界约束，因此每次抓取不分配与快照或历史规模相关的内存；该上界由形态门禁在
-  真实响应上断言。128 MiB/no-swap 门禁运行的是包含本模块的同一二进制，但抓取负载尚未纳入
-  其工作负载集。
+  （13824 字节）上界约束，该上界由形态门禁在真实响应上断言。每次抓取 clone 当前快照一次，
+  其规模受 runtimes 与 filesystems 的结构性上界约束，不随历史或留存增长。128 MiB/no-swap
+  门禁运行的是包含本模块的同一二进制，但抓取负载尚未纳入其工作负载集。
 
 ### UI / Storybook
 

@@ -557,7 +557,7 @@ fn worst_case_stays_within_the_published_bound() {
     // escaping) and every value at the widest form it can take. Maximizing only the mounts would
     // leave the numeric digits unmeasured, and those grow the body just as much. Both float tails
     // are covered: plain decimal would spend 309 digits on a huge gauge and 300-odd zeros on a
-    // subnormal one.
+    // tiny one at the smallest positive normal.
     let widest_u64 = u64::MAX;
     let widest_f64_high = f64::MAX;
     let widest_f64_low = f64::MIN_POSITIVE;
@@ -610,6 +610,13 @@ fn worst_case_stays_within_the_published_bound() {
     // the exponent form instead, which the exposition grammar also accepts.
     assert!(rendered.contains("e308"), "the far tail is missing");
     assert!(rendered.contains("e-308"), "the near-zero tail is missing");
+    // The contract publishes one number, so the constant is pinned rather than only compared with
+    // itself: raising it to make this test pass has to change the published bound too.
+    assert_eq!(
+        crate::metrics_publication::FROZEN_BODY_BOUND_BYTES,
+        13_824,
+        "the published bound is frozen at 13.5 KiB"
+    );
     assert!(
         rendered.len() <= crate::metrics_publication::FROZEN_BODY_BOUND_BYTES,
         "{} bytes",
@@ -791,12 +798,37 @@ fn digest_cache_keeps_a_fixed_capacity() {
     for index in 0..DIGEST_CACHE_CAPACITY + 2 {
         cache.remember(sha256_bytes(&[index as u8]), now);
     }
-    let entries = cache.entries.lock().unwrap();
-    assert_eq!(entries.len(), DIGEST_CACHE_CAPACITY);
-    assert_eq!(
-        entries.last().unwrap().digest,
-        sha256_bytes(&[(DIGEST_CACHE_CAPACITY + 1) as u8])
-    );
+    // Six inserts keep the four newest: evicting the newest instead would keep the oldest four and
+    // leave the most recently verified credential to re-run Argon2 on every scrape.
+    assert!(!cache.is_cached(&sha256_bytes(&[0]), now));
+    assert!(!cache.is_cached(&sha256_bytes(&[1]), now));
+    for index in 2..DIGEST_CACHE_CAPACITY + 2 {
+        assert!(
+            cache.is_cached(&sha256_bytes(&[index as u8]), now),
+            "digest {index} must survive eviction"
+        );
+    }
+}
+
+#[test]
+fn digest_cache_refreshes_a_repeated_digest_instead_of_duplicating_it() {
+    let cache = MetricsScrapeCache::default();
+    let now = Instant::now();
+    for digest in [b"repeat".as_slice(), b"a", b"b"] {
+        cache.remember(sha256_bytes(digest), now);
+    }
+    // Without the dedupe, the extra copies of `repeat` would push `a` and `b` out when `c` lands.
+    for _ in 0..3 {
+        cache.remember(sha256_bytes(b"repeat"), now);
+    }
+    cache.remember(sha256_bytes(b"c"), now);
+    for digest in [b"repeat".as_slice(), b"a", b"b", b"c"] {
+        assert!(
+            cache.is_cached(&sha256_bytes(digest), now),
+            "{}",
+            String::from_utf8_lossy(digest)
+        );
+    }
 }
 
 #[test]

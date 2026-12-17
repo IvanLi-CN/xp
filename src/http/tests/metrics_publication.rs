@@ -204,6 +204,10 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     let body = body_text(response).await;
     assert!(body.contains("# TYPE xp_metrics_info gauge"));
     assert!(body.contains("xp_metrics_capture_suspended"));
+    // No sample has been published, so the handler must not fall back to a synthetic unsupported
+    // snapshot: that would add capability rows the contract reserves for a real sample.
+    assert!(!body.contains("xp_metrics_capability"));
+    assert!(!body.contains("xp_resource_"));
     // Node identity travels as a scrape target label, never as a series label.
     assert!(!body.contains("node=\""));
 }

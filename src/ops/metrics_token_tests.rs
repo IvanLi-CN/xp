@@ -187,6 +187,7 @@ fn spec() -> EnvHashSpec {
         hash_key: METRICS_TOKEN_KEY,
         obsolete_plaintext_key: None,
         label: "metrics scrape token",
+        require_default_profile: false,
     }
 }
 
@@ -252,4 +253,58 @@ async fn an_indented_stale_key_is_replaced_instead_of_duplicated() {
     assert_eq!(env.matches(METRICS_TOKEN_KEY).count(), 1, "{env}");
     assert!(env.contains(VALID_HASH), "{env}");
     assert!(!env.contains(HIGH_MEMORY_HASH), "{env}");
+}
+
+#[tokio::test]
+async fn metrics_token_set_refuses_a_hash_this_build_cannot_verify() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    let digest = VALID_HASH.rsplit('$').next().unwrap();
+    // A salt that decodes below the Argon2 minimum sits inside the profile bounds, so the profile
+    // check alone accepts it and every verification then fails: the node would answer 404 after a
+    // successful `set`.
+    let short_salt = format!("$argon2id$v=19$m=4096,t=3,p=1$MTIzNA${digest}");
+
+    let error = cmd_metrics_token_set(paths.clone(), set_args(&short_salt))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, 2);
+    assert!(error.message.contains("cannot verify"), "{}", error.message);
+    assert!(!paths.etc_xp_env().exists());
+}
+
+#[tokio::test]
+async fn metrics_token_set_accepts_a_cheaper_in_profile_hash() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    let salt = VALID_HASH.split('$').nth(4).unwrap();
+    let digest = VALID_HASH.rsplit('$').next().unwrap();
+    // The documentation promises that a cheaper in-profile hash is verified with its own
+    // parameters, so the CLI must not reject the documented install path.
+    let cheaper = format!("$argon2id$v=19$m=1024,t=1,p=1${salt}${digest}");
+
+    cmd_metrics_token_set(paths.clone(), set_args(&cheaper))
+        .await
+        .unwrap();
+
+    let env = std::fs::read_to_string(paths.etc_xp_env()).unwrap();
+    assert!(env.contains(&cheaper), "{env}");
+}
+
+#[tokio::test]
+async fn an_empty_default_above_the_hash_does_not_hide_it() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    std::fs::create_dir_all(paths.etc_xp_dir()).unwrap();
+    // `xp.env.example` ships the key empty, and an operator may append the real hash below it. The
+    // runtime loads the last assignment, so `show` must agree instead of reporting token_missing.
+    std::fs::write(
+        paths.etc_xp_env(),
+        format!("{METRICS_TOKEN_KEY}=\n{METRICS_TOKEN_KEY}={VALID_HASH}\n"),
+    )
+    .unwrap();
+
+    let printed = rendered_hash(&paths, &spec(), false).unwrap();
+
+    assert_eq!(printed, VALID_HASH);
 }

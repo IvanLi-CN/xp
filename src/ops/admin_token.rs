@@ -11,6 +11,7 @@ pub(crate) const ADMIN_TOKEN: EnvHashSpec = EnvHashSpec {
     hash_key: ADMIN_TOKEN_KEY,
     obsolete_plaintext_key: Some("XP_ADMIN_TOKEN"),
     label: "admin token",
+    require_default_profile: true,
 };
 
 pub async fn cmd_admin_token_show(paths: Paths, args: AdminTokenShowArgs) -> Result<(), ExitError> {
