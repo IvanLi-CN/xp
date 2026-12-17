@@ -13,8 +13,8 @@
   渲染只读进程内快照，凭据摘要缓存 60 秒，未配置时端点 404 且节点不上报能力。
 - 2026-12-17: 执行 M4。三种部署形态的端点可达性成为 CI 常驻门禁：容器形态跑在
   `docker-smoke` 的官方镜像上，systemd 形态用 transient 服务单元与
-  `EnvironmentFile=-/etc/xp/xp.env`，OpenRC 形态用 `alpine:3.20` 的 `supervise-daemon`
-  拉起静态 musl 二进制上的 `docs/ops/openrc/xp-wrapper`；三者共用
+  `EnvironmentFile=-/etc/xp/xp.env`，OpenRC 形态在 `debian:trixie` 里用 `supervise-daemon`
+  拉起 `docs/ops/openrc/xp-wrapper`；三者共用
   `.github/scripts/metrics_endpoint_gate.sh`，
   断言 200/401、无浏览器 CORS、`Cache-Control: no-store`、响应体 ≤ 12800 字节与目标目录
   形状。128 MiB/no-swap `resource-evidence` 门禁以该 commit 的 SHA 运行。
