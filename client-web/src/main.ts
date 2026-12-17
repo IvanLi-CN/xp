@@ -80,6 +80,10 @@ async function login(): Promise<void> {
     setToken(candidate);
     writeToken(candidate);
     showSession(true);
+    await refresh();
+    // Without this a fresh login shows one snapshot and then freezes: only the page-load
+    // path used to start the interval.
+    startPolling();
   } catch (error) {
     byId("loginErr").textContent = (error as Error).message;
   }
