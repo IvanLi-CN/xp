@@ -609,6 +609,9 @@ deep copies of the retained log and serialized bytes on small-memory nodes.
   never edit a generated document by hand.
 - Client page checks: `cd client-web && bun run typecheck`, and
   `bun scripts/build-client-page.mjs --check` for a stale embedded page.
+- `client-web/bun.lock` must be written by the bun version in `.bun-version`. A newer bun writes
+  `lockfileVersion: 2`, which the pinned version cannot read back, so CI's frozen install fails
+  with `lockfile had changes` while a local install still reports no changes.
 - Frontend checks: `cd web && bun run lint`, `cd web && bun run typecheck`, `cd web && bun run test`
 - UI regression: `cd web && bun run storybook`, `cd web && bun run test-storybook`
 - E2E: `cd web && bun run test:e2e` (Playwright)
