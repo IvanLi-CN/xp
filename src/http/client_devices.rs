@@ -14,6 +14,11 @@ const MAX_TOTAL: usize = 4096;
 /// A device that has not pulled for this long is forgotten even while its user is active.
 const RETENTION_DAYS: i64 = 30;
 
+/// The log stores what a client volunteers, so it also bounds it: one user's pull must not be
+/// able to turn this registry into a memory amplifier.
+const MAX_DEVICE_ID: usize = 64;
+const MAX_VERSION: usize = 32;
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ClientDevice {
     pub device_id: String,
@@ -42,13 +47,15 @@ fn registry() -> &'static Mutex<Registry> {
 
 /// Records one successful pull.
 pub(super) fn record(user_id: &str, device_id: &str, version: &str) {
+    let device_id: String = device_id.chars().take(MAX_DEVICE_ID).collect();
+    let version: String = version.chars().take(MAX_VERSION).collect();
     let now = Utc::now().timestamp();
     let mut registry = registry().lock().expect("client device registry poisoned");
     registry.prune(now);
     let devices = registry.users.entry(user_id.to_string()).or_default();
-    match devices.get_mut(device_id) {
+    match devices.get_mut(&device_id) {
         Some(entry) => {
-            entry.version = version.to_string();
+            entry.version = version;
             entry.last_success_unix = now;
         }
         None => {
@@ -61,9 +68,9 @@ pub(super) fn record(user_id: &str, device_id: &str, version: &str) {
                 devices.remove(&oldest);
             }
             devices.insert(
-                device_id.to_string(),
+                device_id,
                 Entry {
-                    version: version.to_string(),
+                    version,
                     first_seen_unix: now,
                     last_success_unix: now,
                 },

@@ -229,9 +229,6 @@ impl ProjectionEndpoint {
                 "{name}: the cluster sent an endpoint without an id"
             ));
         }
-        if self.address.is_empty() {
-            return Err(format!("{name}: the cluster sent no address"));
-        }
         let transport = match self.transport {
             ProjectedTransport::Unsupported { reason } => {
                 let reason = if reason.is_empty() {
@@ -279,6 +276,11 @@ impl ProjectionEndpoint {
                 allow_insecure,
             },
         };
+        // Checked after the transport: an entry the node cannot serve is reported by its
+        // reason, not by the address it never had.
+        if self.address.is_empty() {
+            return Err(format!("{name}: the cluster sent no address"));
+        }
         Ok(Endpoint {
             id: self.id,
             name,

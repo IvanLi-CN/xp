@@ -120,6 +120,9 @@ document.addEventListener("visibilitychange", () => {
     stopPolling();
     return;
   }
+  // A signed-out page has nothing to sample. Polling here used to send a request without a
+  // token and report the consequence as an invalid session.
+  if (!getToken()) return;
   void refresh();
   startPolling();
 });

@@ -5,7 +5,7 @@ dispatcher, while everything above that entry stays testable without `CAP_NET_AD
 a live interface. S1 therefore splits the entry in two: a `PacketIo` seam
 (`read_packet`/`write_packet` over whole IP datagrams) and a Linux opener that does exactly four
 things — open `/dev/net/tun` non-blocking, claim the interface with `TUNSETIFF` and
-`IFF_TUN | IFF_NO_PI`, set the MTU, and bring it up with an optional IPv4 address. Readiness comes
+`IFF_TUN | IFF_NO_PI`, set the MTU, and bring it up. Readiness comes
 from `tokio::io::unix::AsyncFd`, which the workspace already enables: the type is gated on
 `all(unix, feature = "net")` and the workspace tokio feature set includes `net`.
 
@@ -15,8 +15,10 @@ executes, with its own four-byte address-family framing and unit numbering. The 
 second backend can be added later without touching the dispatcher, not so one is added now.
 
 Interface setup stays inside the client, traffic steering does not. The client owns creation,
-MTU, `IFF_UP` and an optional address, because the kernel will not route to a down interface and
-none of that is expressible outside the process that holds the fd. Routes, `ip rule` entries,
+MTU and `IFF_UP` and nothing else, because the kernel will not route to a down interface and none
+of that is expressible outside the process that holds the fd. It assigns no address on purpose:
+the resolver VIP has to stay forwardable into the stack, and a local address would make the kernel
+deliver those packets to itself. Routes, `ip rule` entries,
 `SO_MARK` and nftables stay out of `xp-client`: S1's harness adds one scoped destination route,
 and S4's packaging owns real steering next to netifd. This keeps a root daemon's writable surface
 at "my own interface".
@@ -29,9 +31,10 @@ that was never carried fails visibly.
 
 `libc` 0.2.186 — the version this workspace resolves — exports `TUNSETIFF` on Linux but defines
 `ifreq` only for Android, L4Re, Apple, NetBSD and NTO; the glibc and musl Linux trees carry
-`in6_ifreq` and no `ifreq`. The opener therefore declares its own `#[repr(C)]` layout and asserts
-the target size at compile time (`40` on 64-bit, `32` on 32-bit). No new crate is added for this:
-the entry needs four ioctls and one struct.
+`in6_ifreq` and no `ifreq`. The opener therefore declares its own `#[repr(C)]` layout, sized to
+the 64-bit kernel struct (`40` bytes) and filling only the first eight bytes of the union,
+so it is valid on a 32-bit target too; a size assertion against a literal could never fail, so
+none is written. No new crate is added for this: the entry needs four ioctls and one struct.
 
 ## Considered options
 

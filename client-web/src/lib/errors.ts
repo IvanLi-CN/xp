@@ -63,6 +63,11 @@ export interface OutcomeOptions {
 export function setOutcome(id: string, options: OutcomeOptions = {}): void {
   const box = byId(id);
   const { tone = "info", kind, text = "", raw = "" } = options;
+  // A live region is announced on every mutation, and the poll runs every two seconds: an
+  // unchanged result has to be left alone or the operator hears the same sentence twice.
+  const signature = `${tone}\u0000${kind ?? ""}\u0000${text}\u0000${raw.trim()}`;
+  if (box.dataset.rendered === signature) return;
+  box.dataset.rendered = signature;
   box.className = `outcome ${tone}`;
   box.replaceChildren();
   if (!text) return;

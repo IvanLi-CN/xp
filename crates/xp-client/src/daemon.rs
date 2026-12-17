@@ -43,6 +43,12 @@ pub(crate) struct DaemonState {
     token: String,
     core: Mutex<Option<Child>>,
     stopping: AtomicBool,
+    /// True while a core is supposed to be running. A document with no endpoint starts none
+    /// on purpose, and the supervisor must not treat that as a crash.
+    core_expected: AtomicBool,
+    /// True for the whole upgrade transaction, so a scheduled pull cannot install a feed
+    /// into a document a candidate was never verified against.
+    pub(crate) upgrading: AtomicBool,
     pub(crate) upgrade: Mutex<()>,
     /// Held across load → mutate → prepare → save, so two admin requests cannot interleave
     /// their snapshot between the core's prepare and activate.
@@ -66,7 +72,7 @@ pub(crate) struct DaemonState {
 /// Starts the daemon, its supervised core, and the HTTP listener.
 pub async fn run(options: DaemonOptions) -> Result<()> {
     let boot_config = ClientConfig::load(&options.config_path)?;
-    let token = ensure_token(&options.config_path)?;
+    let token = store::ensure_token(&options.config_path)?;
     let install_path = std::fs::canonicalize(std::env::current_exe()?)
         .context("resolve xp-client install path")?;
     let state = Arc::new(DaemonState {
@@ -83,20 +89,26 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         started: Instant::now(),
         boot_config,
         core_seen: std::sync::Mutex::new(None),
+        core_expected: AtomicBool::new(false),
+        upgrading: AtomicBool::new(false),
         tun: std::sync::Mutex::new(None),
     });
-    // An interrupted upgrade leaves the unverified candidate installed and the previous
-    // build in .prev; put the known-good build back before spawning anything.
-    let backup = state.install_path.with_extension("prev");
-    if backup.exists() {
-        std::fs::rename(&backup, &state.install_path)
-            .with_context(|| format!("restore {}", backup.display()))?;
-    }
+    // An unfinished upgrade left a marker beside the install path. Only a complete backup
+    // replaces the installed build, and only while that marker proves the transaction never
+    // decided its outcome: a daemon that merely crashed after a good upgrade keeps its build.
+    crate::upgrade::recover(&state.install_path)?;
     // The core runs unprivileged, so the privileged object is created here and handed over
     // as an inherited descriptor (ADR 0052).
     let tun = create_tun(&state.boot_config)?;
     *state.tun.lock().expect("tun") = Some(tun);
-    state.start_core().await?;
+    // A document without a dialable endpoint is a state the cluster produces by withdrawing
+    // a user's exits. Starting a core against it would exit immediately and take this daemon
+    // — including the timer that restores the set — down with it.
+    if state.boot_config.active_server().is_ok() {
+        state.start_core().await?;
+    } else {
+        eprintln!("xp-client: no endpoint in the document; waiting for a refresh");
+    }
     state.spawn_core_monitor();
     refresh::spawn(state.clone());
     let listener = TcpListener::bind(options.listen)
@@ -146,54 +158,6 @@ fn create_tun(_config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
     anyhow::bail!("the daemon role requires Linux")
 }
 
-fn ensure_token(config_path: &Path) -> Result<String> {
-    let path = config_path.with_file_name("token");
-    if let Ok(token) = std::fs::read_to_string(&path) {
-        let token = token.trim().to_owned();
-        if token.len() >= 32 {
-            // The token is the whole admin credential. A file that predates the private mode,
-            // or was copied in wide, is narrowed on every start instead of being trusted.
-            restrict_token(&path)?;
-            return Ok(token);
-        }
-    }
-    let mut raw = [0u8; 24];
-    {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
-        file.read_exact(&mut raw).context("read /dev/urandom")?;
-    }
-    let token = hex::encode(raw);
-    // Created at 0600 by the open itself: writing first and chmodding after leaves the
-    // credential readable to every local user for the length of one syscall pair.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).context("create token file")?;
-    {
-        use std::io::Write;
-        file.write_all(format!("{token}\n").as_bytes())
-            .context("write token file")?;
-    }
-    file.sync_all().context("sync token file")?;
-    restrict_token(&path)?;
-    Ok(token)
-}
-
-fn restrict_token(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restrict {}", path.display()))?;
-    }
-    Ok(())
-}
-
 impl DaemonState {
     /// Exits the daemon when the core dies on its own so procd restarts the pair.
     fn spawn_core_monitor(self: &Arc<Self>) {
@@ -211,6 +175,11 @@ impl DaemonState {
                 };
                 let mut guard = state.core.lock().await;
                 let Some(child) = guard.as_mut() else {
+                    if !state.core_expected.load(Ordering::SeqCst) {
+                        // No core was started on purpose: the document has no endpoint and a
+                        // refresh is what brings one back. Exiting would kill that timer.
+                        continue;
+                    }
                     // No child means no data path, and procd sees a healthy instance. Exit so
                     // it rebuilds the pair instead of leaving a running daemon with no core.
                     drop(guard);
@@ -284,6 +253,7 @@ impl DaemonState {
         let pid = child.id().unwrap_or(0);
         *guard = Some(child);
         self.stopping.store(false, Ordering::SeqCst);
+        self.core_expected.store(true, Ordering::SeqCst);
         Ok(pid)
     }
 
@@ -339,6 +309,7 @@ impl DaemonState {
             }
         }
         *guard = None;
+        self.core_expected.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -567,13 +538,23 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 serde_json::from_value(value).context("invalid config document")?;
             config.validate()?;
             let restart_required = restart_required(&state.boot_config, &config);
-            state.apply_config(&config).await?;
+            // Persist before applying. An operator must be able to repair a document the core
+            // refuses to start with, and the next start reads this file; the request reports
+            // whether the running core took it instead of failing the save.
             store::save(&state.config_path, &config)?;
-            Ok(json!({
-                "ok": true,
-                "applied": true,
-                "restart_required": restart_required,
-            }))
+            match state.apply_config(&config).await {
+                Ok(()) => Ok(json!({
+                    "ok": true,
+                    "applied": true,
+                    "restart_required": restart_required,
+                })),
+                Err(error) => Ok(json!({
+                    "ok": true,
+                    "applied": false,
+                    "restart_required": restart_required,
+                    "error": format!("{error:#}"),
+                })),
+            }
         }
         ("POST", "/api/import") => {
             #[derive(Deserialize)]

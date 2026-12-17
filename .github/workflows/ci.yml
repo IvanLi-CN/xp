@@ -272,7 +272,7 @@ jobs:
     # host target because nothing here inspects the artifact; the musl size and RSS numbers
     # live in the S0 record instead.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with: {ref: "${{ env.TARGET_SHA }}"}
@@ -317,6 +317,22 @@ jobs:
         run: >-
           sudo env BIN="$PWD/target/release" NEW_BIN="$PWD/newbin"
           sh scripts/xp-client-daemon-test.sh
+      - name: package tree and uninstall residue gates
+        # The device gate needs a live router, so the two artifact contracts it shares with this
+        # job are proven here instead: the tree a device receives and the removal that has to
+        # leave a pristine rootfs behind. Both inspect the musl artifact, not the host build.
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools lua5.1
+          command -v luac >/dev/null || sudo ln -sf /usr/bin/luac5.1 /usr/bin/luac
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+            cargo build --locked --release --target x86_64-unknown-linux-musl -p xp-client
+          MUSL="$PWD/target/x86_64-unknown-linux-musl/release"
+          sh scripts/build-openwrt-package.sh "$MUSL/xp-client"
+          sudo env BIN="$MUSL" sh scripts/xp-client-uninstall-gate.sh
 
   rust-contracts:
     runs-on: ubuntu-24.04

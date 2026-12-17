@@ -94,12 +94,14 @@ impl Pool {
 
 ## 验证
 
-- 抽取后 `cargo test -p xp-proxy`（60 passed）与 `cargo test -p xp-proxy-core` 全绿，
-  `xp-proxy` 的 `--outbound-config` 行为不变。
-- `cargo test -p xp-transport` 16 passed：12 个是抽取基线，另外 4 个是握手顺序用例。抽取基线
-  算术为 `59 + 12 = 71`，对比抽取前的 `69` 多 2 个用例，一个是目标分类，一个是同池双目标。
-- 新增用例 `one_pool_routes_each_flow_to_its_own_target`
-  （`crates/xp-proxy/src/outbound_tests.rs`）：进程内起一个 REALITY 监听和两个本地源站，
+- 抽取后 `cargo test -p xp-proxy` 60 passed，`xp-proxy` 的 `--outbound-config` 行为不变。
+- `cargo test -p xp-transport` 17 passed：抽取基线加 `outbound_tests.rs` 的目标分类与租约用例，
+  再加 `outbound_read_tests.rs` 的 4 个读半用例（`uploads_before_the_peer_answers`、
+  `reassembles_a_split_response_header`、`rejects_a_truncated_response_header`、
+  `rejects_an_invalid_response_header`）。读半单独成文件，是因为真实 Xray 在收到上传前不发响应，
+  握手不能在一次 `connect` 里完成。
+- 同池双目标由 `one_pool_routes_each_flow_to_its_own_target`
+  （`crates/xp-proxy/src/outbound_tests.rs`）覆盖：进程内起一个 REALITY 监听和两个本地源站，
   同一个 `Pool` 上的两条流各带自己的 `Target`，分别读到 `alpha` 与 `bravo`，并断言只建立了
   一条传输。它不依赖 Xray，也不依赖 e2e fixture。
 - 真实 Xray 互通由 `xp-proxy-perf` 工作流覆盖，不属于单元测试：`interop.py` 18 个用例

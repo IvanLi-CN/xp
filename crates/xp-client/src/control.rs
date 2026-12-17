@@ -197,6 +197,12 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             let prepared = async {
                 let config: ClientConfig = serde_json::from_value(snapshot)
                     .map_err(|error| format!("invalid snapshot: {error}"))?;
+                // A snapshot the client would refuse at startup must not be staged and
+                // activated either: an out-of-range field or an unusable dial option has to
+                // be reported here, while the running generation is still serving.
+                config
+                    .validate()
+                    .map_err(|error| format!("invalid snapshot: {error:#}"))?;
                 let server = config.active_server().map_err(|error| format!("{error}"))?;
                 let remote = resolve_address(&config, &server.address)
                     .await

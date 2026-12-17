@@ -458,11 +458,15 @@ S0 的 5.29 MiB 基线内。
 
 ### CI 门禁（GitHub Actions）
 
-`ci.yml` 的 `xp-client-gates` 作业在每次 PR 上跑五道纯代码门禁：数据面（`s1-e2e`）、
-LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自动刷新（`refresh-e2e`），
-以及升级与回滚（`daemon-test`）。门禁直接操作 TUN、netns、`ip rule` 与 `sysctl`，
-这些就是被测对象本身，所以作业用 `sudo env BIN=… sh` 运行；构建目标是宿主平台而不是 musl，
-因为门禁不检查产物，体积与 RSS 仍以 S0 记录为准。
+`ci.yml` 的 `xp-client-gates` 作业在每次 PR 上跑六道纯代码门禁：数据面（`s1-e2e`）、
+LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自动刷新（`refresh-e2e`）、
+升级与回滚（`daemon-test`），以及包树与卸载残留（`build-openwrt-package.sh` +
+`uninstall-gate`）。前五道跑宿主构建；最后一道另建一次 `x86_64-unknown-linux-musl` 产物，
+因为设备收到的就是这个静态二进制，而它需要 `musl-tools`、`lua5.1` 与 `luac` 别名。
+真机门禁（`xp-client-device-gate.sh`）需要一台连得上的路由器，不进入 CI，仍在真机上手工执行。
+门禁直接操作 TUN、netns、`ip rule` 与 `sysctl`，
+这些就是被测对象本身，所以作业用 `sudo env BIN=… sh` 运行；前五道的构建目标是宿主平台，
+因为它们不检查产物，体积与 RSS 仍以 S0 记录为准。
 
 `daemon-test` 需要一个版本号不同的二进制，而 `option_env!` 不进 Cargo 指纹，因此该作业另建
 `target-999` 做一次 release 编译，把产物复制成 `newbin/xp-client-9.9.9`；`target-999` 与
@@ -489,7 +493,10 @@ LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自�
 - **DNS**：TTL 缓存、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发上限
   与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并、
   EDNS0 缓冲协商与 A/AAAA 并行引导解析均已实现；EDNS0 侧应答自带 `OPT`（公布 1232），有效
-  上限取 `min(客户端公布值, 1232)` 且不低于 512，客户端未带 `OPT` 时不添加。
+  上限取 `min(客户端公布值, 1232)` 且不低于 512，客户端未带 `OPT` 时不添加。传输上限与报文
+  上限分开：TCP 路径按 16 位长度前缀的框架上限（`STREAM_LIMIT`）应答，不再套用 UDP 的 1232；
+  不带 `OPT` 的查询按 RFC 1035 的 512 封顶。缓存命中在取 permit 之前应答，因此上游慢查询
+  不会把已缓存的请求挤掉。
 - **LAN 端到端**：已用同二层的一台普通主机验证（见下方「真实 LAN 主机二层端到端」）：计数 A/B
   对照证明该主机的流量经 `xp0` 出网，DNS 走路由器 VIP。路由器自身流量仍默认不进隧道。
 - **卸载残留**：已在 OpenWrt 24.10.4 rootfs 的 chroot 中验证（见下方「卸载残留门禁」），

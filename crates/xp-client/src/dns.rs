@@ -25,6 +25,10 @@ const MAX_NAME_STEPS: usize = 128;
 /// client retries over TCP instead of waiting for a datagram the stack cannot carry.
 pub(crate) const UDP_LIMIT: usize = 1232;
 
+/// Largest answer the stream transport carries. A TCP reply is framed by a 16-bit length, so
+/// this is the framing bound rather than a statement about the client's receive buffer.
+pub(crate) const STREAM_LIMIT: usize = u16::MAX as usize;
+
 const CLASS_IN: u16 = 1;
 
 /// Wire size of the OPT pseudo-record this responder appends: root name, type, advertised
@@ -96,6 +100,23 @@ impl Resolver {
     /// answered with what the previous endpoint saw.
     pub fn clear(&self) {
         self.cache.lock().expect("cache").clear();
+    }
+
+    /// Answers from the cache alone, without taking an upstream permit.
+    ///
+    /// A cache hit must not wait behind an upstream fetch that can hold a permit for seconds:
+    /// the whole point of the cache is to answer while the tunnel is busy. `None` means the
+    /// slow path has to run.
+    pub fn cached(&self, query: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let parsed = parse_query(query)?;
+        if parsed.qclass != CLASS_IN {
+            return Some(build_error(query, &parsed, 4));
+        }
+        if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
+            return None;
+        }
+        let (addresses, ttl) = self.lookup(&parsed.name, parsed.qtype)?;
+        Some(build_response(query, &parsed, &addresses, ttl, limit))
     }
 
     /// Answers one datagram. Returns `None` only for messages that are not standard queries.
@@ -543,10 +564,21 @@ fn answers_the_question(query: &[u8], parsed: &Query, response: &[u8]) -> bool {
 
 /// A client that advertises a buffer through EDNS0 gets an answer bounded by it: this
 /// responder's own `UDP_LIMIT` stays the ceiling and 512 is the floor RFC 1035 guarantees.
+///
+/// A limit above `UDP_LIMIT` means the answer travels over a stream, where the advertised
+/// datagram size says nothing: an EDNS0 client that advertises 1232 can still read a larger
+/// TCP reply, and capping it there would serve a truncated answer over the transport that
+/// exists to avoid truncation.
 fn effective_limit(limit: usize, parsed: &Query) -> usize {
-    parsed.edns.map_or(limit, |advertised| {
-        limit.min(usize::from(advertised).max(512))
-    })
+    if limit > UDP_LIMIT {
+        return limit;
+    }
+    match parsed.edns {
+        Some(advertised) => limit.min(usize::from(advertised).max(512)),
+        // Without EDNS0 the client never stated a larger buffer, and RFC 1035 promises only
+        // 512 bytes: sending more makes a classic stub discard the answer as malformed.
+        None => limit.min(512),
+    }
 }
 
 fn build_response(

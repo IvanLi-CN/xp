@@ -14,9 +14,10 @@ ADR 0046 已把取包接口定为 `PacketIo`（`/dev/net/tun` + `AsyncFd`），�
 
 ## 决定
 
-使用 **`smoltcp` 0.13.1**，关闭默认特性，只开 `std`、`medium-ip`、`proto-ipv4`、
-`proto-ipv6`、`socket-tcp`、`socket-udp`、`socket-icmp`、`async`；由 `xp-client` 自己实现
-`Device`（约 100 行）并桥接到 tokio。
+使用 **`smoltcp` 0.13.1**，关闭默认特性，只开 `std`、`alloc`、`medium-ip`、`proto-ipv4`、
+`proto-ipv6`、`socket-tcp`、`socket-tcp-cubic`、`socket-udp`、`socket-icmp`、`async`；由
+`xp-client` 自己实现 `Device`（约 100 行）并桥接到 tokio。拥塞控制显式选 CUBIC：默认实现
+不随特性一起进来，而路由器侧的长肥链路需要它。
 
 不引入第三方 netstack wrapper，不使用内核 TPROXY，不自写 TCP。
 

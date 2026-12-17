@@ -1,5 +1,32 @@
 ﻿# OpenWrt 客户端与网页管理面历史
 
+## 2026-12-17：第三轮评审整改
+
+- **空投影不再拖死守护进程**：无端点文档是集群撤掉出口时的合法结果，但 `run` 起来仍无条件
+  启动 core，core 立刻 `no server configured` 退出，监督循环随即 `exit(1)`，procd 重试耗尽
+  后设备上连刷新定时器都没了。现在启动前先看文档有没有可拨端点，`core_expected` 只在真的
+  起过 core 时才为真，监督循环不会为此退出。
+- **升级备份先成形再命名**：`.prev` 改成 `copy → fsync → rename`，并在安装路径可能变化之前
+  写 `.upgrade` 标记；`upgrade::recover` 只在标记存在且备份完整时才还原，成功或回滚都会删掉
+  标记，因此“只是崩了一次”不会再被当成未完成升级。备份在成形时就设为 `0755`：改名保留源
+  模式，而 `File::create` 给的 `0644` 会让回滚装上一个无法执行的 core（首轮跑 daemon 门禁时
+  就是这样暴露的，日志里表现为 `core did not become active: Connection refused`）。
+- **升级与刷新互斥**：升级窗口内置 `upgrading`，定时拉取在窗口内跳过并把结果记进状态，不再
+  可能把订阅装进候选内核没验过的文档。
+- **周期改动立即生效**：`Refresher` 增加 `Notify`，`replan` 唤醒睡在旧截止时间上的循环；
+  `next_due_at` 不再报一个已经过去的时刻；订阅在拉取途中被清空时不再复活。
+- **DNS 两个边界**：TCP 路径按 16 位框架上限应答（`STREAM_LIMIT`），不再沿用 UDP 的 1232；
+  不带 EDNS0 的查询按 RFC 1035 的 512 封顶；缓存命中在取 permit 之前应答。
+- **打包侧三处**：`dnsmasq` 的 drop-in 增删改为 restart（SIGHUP 只重读 hosts，运行中的
+  dnsmasq 不会重新读 `conf-dir`）；iface 热插拔按设备名匹配 `$DEVICE` 而不是逻辑接口名；
+  卸载删掉 `device-id`，让目录能真正消失。
+- **共享夹具补齐**：服务端断言从“三种 transport 的键集合”扩到顶层字段、`policy`、`quota`、
+  `quota.limits[]` 与四类 transport（含 `unsupported`），并新增第四个 vision_tcp 端点；
+  `managed-client` 的 SPEC 同时写明 v1 的 `policy` 取值是固定的。断言第一次跑就抓到
+  `quota_reset.tz_offset_minutes`：它一直在线上文档里，夹具没写——正是这条门禁要防的漂移。
+- **CI 补门禁**：`xp-client-gates` 增加包树与卸载残留两步（另建一次 musl 产物），真机门禁仍
+  手工执行；该作业的注释与行文同步为六道。
+
 ## 2026-12-17：管理页改为独立前端工程
 
 - `crates/xp-client/src/ui.html`（1425 行，样式与脚本内联）拆成 `client-web/`：`index.html`

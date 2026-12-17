@@ -526,10 +526,25 @@ fn build_client_projection(
                 hysteria2_transport(endpoint, node, &user.user_id, &hysteria2_password)?
             }
         };
+        // `host:port` has to parse back into one address: a bare IPv6 literal needs brackets,
+        // and an endpoint whose node publishes no access host has nothing to dial.
+        if host.trim().is_empty() {
+            // One unusable endpoint must not fail the whole document: the rest of the user's
+            // exits are still dialable, and the entry says why it is not.
+            endpoints.push(ClientProjectionEndpoint {
+                id: endpoint.endpoint_id.clone(),
+                name,
+                address: String::new(),
+                transport: ClientProjectionTransport::Unsupported {
+                    reason: "endpoint names a node with no access host".to_string(),
+                },
+            });
+            continue;
+        }
         endpoints.push(ClientProjectionEndpoint {
             id: endpoint.endpoint_id.clone(),
             name,
-            address: format!("{host}:{}", endpoint.port),
+            address: format!("{}:{}", bracket_host(&host), endpoint.port),
             transport,
         });
     }
@@ -604,6 +619,16 @@ fn reality_transport(
             uuid: uuid.to_string(),
         },
     ))
+}
+
+/// A host the client can dial inside `host:port`: a bare IPv6 literal needs brackets, while a
+/// name or an already bracketed literal stays as it is.
+fn bracket_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
 }
 
 fn ss2022_transport(

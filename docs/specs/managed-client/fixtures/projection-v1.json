@@ -59,7 +59,11 @@
       {
         "node_id": "node-a",
         "quota_limit_bytes": 0,
-        "quota_reset": { "policy": "monthly", "day_of_month": 1 }
+        "quota_reset": {
+          "policy": "monthly",
+          "day_of_month": 1,
+          "tz_offset_minutes": null
+        }
       }
     ]
   }

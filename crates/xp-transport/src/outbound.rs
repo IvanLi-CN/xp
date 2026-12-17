@@ -5,7 +5,7 @@
 //! listener behavior by passing the same target for every accepted connection.
 
 use crate::reality_tls;
-use anyhow::{Result as AnyResult, anyhow, bail};
+use anyhow::{Result as AnyResult, anyhow};
 use bytes::{Buf, Bytes};
 use std::{
     future::poll_fn,
@@ -143,16 +143,12 @@ pub struct DialOptions {
 /// Errors surfaced at the library boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error("unresolvable target: {0}")]
-    Unresolvable(String),
     #[error("connect failed: {0}")]
     Connect(String),
     #[error("authentication rejected")]
     Auth,
     #[error("protocol error: {0}")]
     Protocol(String),
-    #[error("transport closed")]
-    Closed,
 }
 
 pub trait DuplexStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -309,14 +305,23 @@ struct Hysteria2Peer {
 }
 
 impl Hysteria2Peer {
-    async fn client(&mut self, spec: &Hysteria2Spec) -> AnyResult<Arc<Hysteria2Client>> {
+    /// The shared client, or the reason a new one could not be built.
+    ///
+    /// The error is classified rather than flattened into a string: a rejected credential is
+    /// permanent and a caller must not retry it like a flaky dial.
+    async fn client(
+        &mut self,
+        spec: &Hysteria2Spec,
+    ) -> Result<Arc<Hysteria2Client>, TransportError> {
         if let Some(client) = &self.client
             && !client.is_closed()
         {
             return Ok(client.clone());
         }
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            bail!("hysteria2 outbound reconnect is cooling down");
+            return Err(TransportError::Connect(
+                "hysteria2 outbound reconnect is cooling down".into(),
+            ));
         }
         self.client = None;
         // Install a deadline before awaiting so a cancelled dial cannot cause a retry storm.
@@ -337,7 +342,12 @@ impl Hysteria2Peer {
         )
         .await;
         self.retry_at = Some(Instant::now() + HYSTERIA2_RETRY_DELAY);
-        let client = Arc::new(result??);
+        let client = match result {
+            Ok(Ok(client)) => Arc::new(client),
+            Ok(Err(Hysteria2ClientError::AuthRejected)) => return Err(TransportError::Auth),
+            Ok(Err(error)) => return Err(TransportError::Connect(error.to_string())),
+            Err(_) => return Err(TransportError::Connect("hysteria2 dial timed out".into())),
+        };
         self.retry_at = None;
         self.client = Some(client.clone());
         Ok(client)
@@ -371,6 +381,9 @@ async fn connect_hysteria2(
         }
         let client = match peer.lock().await.client(spec).await {
             Ok(client) => client,
+            // A rejected credential is not a transport failure: retrying it turns an
+            // operator's mistake into an endless reconnect instead of a clear answer.
+            Err(TransportError::Auth) => return Err(TransportError::Auth),
             Err(error) => {
                 last = Some(error.to_string());
                 continue;
@@ -391,6 +404,10 @@ async fn connect_hysteria2(
                 return Err(TransportError::Connect(format!(
                     "target rejected: {message}"
                 )));
+            }
+            Ok(Err(Hysteria2ClientError::AuthRejected)) => {
+                peer.lock().await.discard(&client);
+                return Err(TransportError::Auth);
             }
             Ok(Err(error)) => {
                 peer.lock().await.discard(&client);

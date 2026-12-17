@@ -93,6 +93,15 @@ dnsmasq_dropin_dir() {
 # The hijack is expressed only in one owned drop-in. Operator upstreams and
 # noresolv stay untouched, and a re-apply rewrites the same file instead of
 # appending another entry.
+#
+# dnsmasq reads its conf-dir once, at start; SIGHUP (what `reload` sends) re-reads only
+# hosts files. A drop-in added or removed while it runs therefore never takes effect — and
+# a removed one leaves the running resolver pointing at a VIP whose route is gone — so the
+# only correct reload is a restart.
+restart_dnsmasq() {
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
 sync_dnsmasq() {
 	local action=$1 conf first='' vip
 
@@ -109,7 +118,7 @@ sync_dnsmasq() {
 		IFS= read -r first < "$conf" || first=
 		[ "$first" = "$DNSMASQ_MARKER" ] || return 0
 		rm -f "$conf"
-		/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+		restart_dnsmasq
 		log 'dnsmasq upstream override removed'
 		return 0
 	fi
@@ -122,8 +131,14 @@ sync_dnsmasq() {
 			echo "server=/#/$vip"
 		done
 	} > "$conf.tmp" || return 1
+	# A re-apply that changes nothing must not bounce DNS, and one that changes something
+	# has to restart: see restart_dnsmasq.
+	if [ -r "$conf" ] && cmp -s "$conf.tmp" "$conf"; then
+		rm -f "$conf.tmp"
+		return 0
+	fi
 	mv -f "$conf.tmp" "$conf" || return 1
-	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || true
+	restart_dnsmasq
 	log "dnsmasq default upstream set:$VIP_LIST"
 	return 0
 }
@@ -134,7 +149,7 @@ apply() {
 	load_config
 	TUN=$(tun_name)
 	config_get_bool policy main policy_routing 1
-	config_get DNS_HIJACK main dns_hijack 0
+	config_get_bool DNS_HIJACK main dns_hijack 0
 	config_get VIP_SOURCE main vip_source '10.99.0.2'
 	VIP_LIST=
 	config_list_foreach main dns_vip collect_vip

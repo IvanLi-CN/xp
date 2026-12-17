@@ -8,7 +8,12 @@ ifup | ifupdate) ;;
 esac
 
 lan_dev=$(uci -q get xp-client.main.lan_device)
-if [ "$INTERFACE" != lan ] && [ -z "$lan_dev" -o "$INTERFACE" != "$lan_dev" ]; then
+# netifd reports the logical interface in `$INTERFACE` and the L3 device in `$DEVICE`.
+# `lan_device` is a device (the routing helper uses it as the `iif` of the rule), so
+# comparing it with the logical name never matches a renamed LAN.
+if [ -n "$lan_dev" ]; then
+	[ "$DEVICE" = "$lan_dev" ] || [ "$INTERFACE" = "$lan_dev" ] || exit 0
+elif [ "$INTERFACE" != lan ]; then
 	exit 0
 fi
 

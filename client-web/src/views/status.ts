@@ -3,9 +3,14 @@ import { classify } from "../lib/errors";
 import type { CoreStatus } from "../lib/types";
 
 const STATE_WORDS: Record<string, [string, string]> = {
+  // These are the states the core actually reports (`GenerationState`); a name that never
+  // arrives leaves the page showing raw English instead of a word an operator can read.
+  idle: ["is-unknown", "待机"],
+  prepared: ["is-unknown", "已就绪"],
   active: ["is-up", "运行中"],
-  preparing: ["is-unknown", "切换中"],
+  draining: ["is-unknown", "已停接"],
   stopped: ["is-down", "已停止"],
+  rejected: ["is-down", "已拒绝"],
   failed: ["is-down", "异常"],
 };
 

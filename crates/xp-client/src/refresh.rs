@@ -13,8 +13,9 @@ use anyhow::Result;
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 /// How often the schedule is recomputed while nothing is due, so an operator's edit is
 /// noticed within a minute instead of a whole interval.
@@ -48,7 +49,12 @@ pub(crate) fn spawn(state: Arc<DaemonState>) {
     tokio::spawn(async move {
         loop {
             let wait = state.refresher.next(&state.config_path).await;
-            tokio::time::sleep(wait).await;
+            // A new cycle or a fresh install must take effect now. Sleeping out the deadline
+            // the previous schedule computed would keep the old interval for up to a day.
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = state.refresher.wait_replanned() => continue,
+            }
             let Some(url) = state.refresher.claim(&state.config_path).await else {
                 continue;
             };
@@ -60,11 +66,16 @@ pub(crate) fn spawn(state: Arc<DaemonState>) {
 impl DaemonState {
     /// One automatic attempt: fetch outside the config lock, install under it.
     async fn attempt_refresh(&self, url: &str) {
-        let result = match crate::fetch::fetch_text_with_headers(url, &self.pull_headers()).await {
-            Ok(body) => install(self, url, &body, true).await,
-            Err(error) => Err(error),
+        // An upgrade replaces the binary and restarts the core. Installing a feed inside that
+        // window would hand the candidate a document it was never verified against.
+        let result = if self.upgrading.load(Ordering::SeqCst) {
+            Err(anyhow::anyhow!("core upgrade in progress"))
+        } else {
+            match crate::fetch::fetch_text_with_headers(url, &self.pull_headers()).await {
+                Ok(body) => install(self, url, &body, true).await.map(|_| ()),
+                Err(error) => Err(error),
+            }
         };
-        let result = result.map(|_| ());
         if let Err(error) = &result {
             eprintln!("xp-client subscription refresh failed: {error:#}");
         }
@@ -92,11 +103,14 @@ pub(crate) async fn install(
         .subscription
         .as_ref()
         .and_then(|feed| feed.interval_secs);
-    if expect_unchanged
-        && let Some(feed) = &config.subscription
-        && feed.url != url
-    {
-        anyhow::bail!("subscription url changed while the feed was fetching");
+    if expect_unchanged {
+        // The operator may have repointed or cleared the feed while the body was in flight.
+        // Installing then would resurrect an exit set they just removed.
+        match config.subscription.as_ref() {
+            Some(feed) if feed.url == url => {}
+            Some(_) => anyhow::bail!("subscription url changed while the feed was fetching"),
+            None => anyhow::bail!("subscription was cleared while the feed was fetching"),
+        }
     }
     let client_key = ensure_client_key(&mut config)?;
     let report = subscription::import_text(body, &client_key)?;
@@ -139,6 +153,8 @@ struct Schedule {
 #[derive(Default)]
 pub struct Refresher {
     schedule: Mutex<Schedule>,
+    /// Wakes the sleeping loop when a replan replaces the deadline it is waiting on.
+    wake: Notify,
 }
 
 impl Refresher {
@@ -197,6 +213,15 @@ impl Refresher {
     /// Drops the computed deadline after an install moved `updated_at`.
     pub async fn replan(&self) {
         self.schedule.lock().await.due = None;
+        // `notify_one` stores a permit when nothing is waiting, so a replan that lands
+        // outside the sleep still makes the next wait return immediately.
+        self.wake.notify_one();
+    }
+
+    /// Resolves when the schedule is replaced, so the loop can recompute instead of waiting
+    /// out a deadline that no longer applies.
+    async fn wait_replanned(&self) {
+        self.wake.notified().await;
     }
 
     /// Reports the timer. `config_path` is only read when no deadline has been computed yet,
@@ -209,7 +234,12 @@ impl Refresher {
         RefreshSnapshot {
             last_attempt_at: schedule.last_attempt_at.clone(),
             last_error: schedule.last_error.clone(),
-            next_due_at: schedule.due.or(derived).map(rfc3339),
+            // A deadline that already passed means the attempt is imminent, not that the page
+            // should show a moment in the past.
+            next_due_at: schedule
+                .due
+                .or(derived)
+                .map(|due| rfc3339(due.max(unix_now()))),
         }
     }
 }

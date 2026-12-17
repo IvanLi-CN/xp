@@ -494,6 +494,16 @@ impl Netstack {
         }
         for (query, meta) in queries {
             self.metrics.dns_queries.fetch_add(1, Ordering::Relaxed);
+            // A cache hit is answered without a permit: holding the fast path behind fetches
+            // that can take seconds is what turns a burst into dropped queries.
+            if let Some(response) = resolver.cached(&query, crate::dns::UDP_LIMIT) {
+                let _ = self.dns_tx.send(DnsReply {
+                    data: response,
+                    meta,
+                });
+                self.wake.notify_one();
+                continue;
+            }
             // Past the ceiling the datagram is dropped instead of spawning without bound:
             // the client retries, and one flood cannot grow this process's memory.
             let Ok(permit) = self.dns_permits.clone().try_acquire_owned() else {
@@ -608,7 +618,10 @@ async fn serve_dns_tcp(
     let mut query = vec![0u8; size];
     read_exact(&stream, &mut query).await?;
     metrics.dns_queries.fetch_add(1, Ordering::Relaxed);
-    let Some(response) = resolver.answer(&query, &dispatcher, usize::MAX).await else {
+    let Some(response) = resolver
+        .answer(&query, &dispatcher, crate::dns::STREAM_LIMIT)
+        .await
+    else {
         stream.shutdown();
         return Ok(());
     };

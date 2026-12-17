@@ -99,6 +99,9 @@ if [ "$KEEP_CONFIG" = 0 ]; then
 	rm -f "$CONFIG" 2>/dev/null || true
 	if [ -n "$dir" ]; then
 		rm -f "$dir/token" 2>/dev/null || true
+		# The pull log's device label lives beside the document too; leaving it keeps
+		# the directory (and a stable identity) behind after the package is gone.
+		rm -f "$dir/device-id" 2>/dev/null || true
 		rmdir "$dir" 2>/dev/null || true
 	fi
 fi

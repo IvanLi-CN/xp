@@ -1,7 +1,7 @@
 import type { Page } from "../context";
 import { api } from "../lib/api";
 import { byId, child, el, setAttr, setText } from "../lib/dom";
-import { setFailure } from "../lib/errors";
+import { setFailure, setOutcome } from "../lib/errors";
 import type { ClientConfig, Endpoint } from "../lib/types";
 
 interface Row {
@@ -71,7 +71,9 @@ async function copyAddress(text: string | null, button: HTMLElement): Promise<vo
   const value = text ?? "";
   try {
     await navigator.clipboard.writeText(value);
-    setText(byId("switchNote"), `已复制 ${value}`);
+    // The switch note owns the undo affordance, and rewriting it here used to destroy that
+    // node: every poll afterwards then failed looking for the text it had removed.
+    setOutcome("copyNote", { tone: "ok", text: `已复制 ${value}` });
     return;
   } catch {
     // A router is reached over plain HTTP, where the clipboard API is unavailable: select the
@@ -84,7 +86,7 @@ async function copyAddress(text: string | null, button: HTMLElement): Promise<vo
   range.selectNodeContents(code);
   selection?.removeAllRanges();
   selection?.addRange(range);
-  setText(byId("switchNote"), `已选中 ${value}，按 Ctrl+C 复制`);
+  setOutcome("copyNote", { tone: "info", text: `已选中 ${value}，按 Ctrl+C 复制` });
 }
 
 export function renderEndpoints(config: ClientConfig): void {

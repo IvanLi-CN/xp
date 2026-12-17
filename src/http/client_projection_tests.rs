@@ -297,7 +297,29 @@ const SHARED_PROJECTION: &str =
     include_str!("../../docs/specs/managed-client/fixtures/projection-v1.json");
 
 /// Fields a rendered transport may omit when the endpoint has nothing to say about them.
-const OPTIONAL_FIELDS: &[&str] = &["cert_pin_sha256", "obfs_password"];
+const OPTIONAL_FIELDS: &[&str] = &["cert_pin_sha256", "obfs_password", "preferred_selected"];
+
+/// Compares one object's field names against the shared fixture.
+///
+/// Values differ per user and per endpoint, so the field names and their nesting are the
+/// contract: a field either side adds or drops on its own is what this catches.
+fn assert_keys(got: &Value, expected: &Value, path: &str, optional: &[&str]) {
+    let (Value::Object(got), Value::Object(want)) = (got, expected) else {
+        panic!("{path} is not an object");
+    };
+    for key in got.keys() {
+        assert!(
+            want.contains_key(key),
+            "{path}.{key} is rendered but the shared fixture does not name it"
+        );
+    }
+    for key in want.keys() {
+        assert!(
+            got.contains_key(key) || optional.contains(&key.as_str()),
+            "{path}.{key} is missing; the shared fixture names it"
+        );
+    }
+}
 
 fn transport_keys(document: &Value, kind: &str) -> Vec<String> {
     let endpoint = document["endpoints"]
@@ -359,6 +381,26 @@ async fn projection_shape_matches_the_shared_fixture() {
     let created = body_json(res).await;
     let reality_endpoint = created["endpoint_id"].as_str().unwrap().to_string();
 
+    // vision_tcp is the one shape this client cannot dial: the document must say so instead of
+    // dropping the entry, and the fixture is what fixes that field set.
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": fixture.node_id,
+                "kind": "vless_reality_vision_tcp",
+                "port": 8444,
+                "transport": "vision_tcp"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let created = body_json(res).await;
+    let unsupported_endpoint = created["endpoint_id"].as_str().unwrap().to_string();
+
     grant(
         &app,
         &fixture.user_id,
@@ -366,6 +408,7 @@ async fn projection_shape_matches_the_shared_fixture() {
             &fixture.ss2022_endpoint,
             &hysteria2_endpoint,
             &reality_endpoint,
+            &unsupported_endpoint,
         ],
     )
     .await;
@@ -373,7 +416,37 @@ async fn projection_shape_matches_the_shared_fixture() {
     let (status, rendered) = pull(&app, &fixture.token).await;
     assert_eq!(status, StatusCode::OK);
     let shared: Value = serde_json::from_str(SHARED_PROJECTION).expect("fixture parses");
-    for kind in ["reality", "ss2022", "hysteria2"] {
+    // The document, not only its transports: policy, quota and the endpoint entries are part of
+    // the same contract, and a field only one side knows about is how the two drift apart.
+    assert_keys(&rendered, &shared, "projection", &[]);
+    assert_keys(
+        &rendered["policy"],
+        &shared["policy"],
+        "policy",
+        OPTIONAL_FIELDS,
+    );
+    assert_keys(&rendered["quota"], &shared["quota"], "quota", &[]);
+    let limit = &rendered["quota"]["limits"][0];
+    let fixture_limit = &shared["quota"]["limits"][0];
+    assert_keys(limit, fixture_limit, "quota.limits[0]", &[]);
+    assert_keys(
+        &limit["quota_reset"],
+        &fixture_limit["quota_reset"],
+        "quota.limits[0].quota_reset",
+        &[],
+    );
+    let endpoints = rendered["endpoints"].as_array().expect("endpoints");
+    let fixture_endpoints = shared["endpoints"].as_array().expect("fixture endpoints");
+    assert_eq!(endpoints.len(), 4, "one entry per granted endpoint");
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        assert_keys(
+            endpoint,
+            &fixture_endpoints[0],
+            &format!("endpoints[{index}]"),
+            &[],
+        );
+    }
+    for kind in ["reality", "ss2022", "hysteria2", "unsupported"] {
         let expected = transport_keys(&shared, kind);
         let got = transport_keys(&rendered, kind);
         for key in &got {

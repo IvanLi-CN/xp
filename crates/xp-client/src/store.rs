@@ -34,14 +34,23 @@ pub fn save(path: &Path, config: &ClientConfig) -> Result<()> {
 }
 
 fn stage(temp: &Path, data: &[u8]) -> Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The document holds endpoint credentials. Creating it at the mode it is meant to
+        // keep closes the window a later chmod would leave, and a crash inside that window
+        // would otherwise leave a world-readable file behind.
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(temp)
         .with_context(|| format!("open {}", temp.display()))?;
     #[cfg(unix)]
     {
+        // A staging file left by an older build may already exist with a looser mode;
+        // `mode` only applies at creation.
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
@@ -55,6 +64,53 @@ fn publish(temp: &Path, path: &Path, directory: &Path) -> Result<()> {
     std::fs::rename(temp, path).with_context(|| format!("replace {}", path.display()))?;
     if let Ok(handle) = std::fs::File::open(directory) {
         let _ = handle.sync_all();
+    }
+    Ok(())
+}
+
+/// The admin credential, created on first start and reused afterwards.
+///
+/// It lives beside the document, so it is the same private material and is written with the
+/// same care: created at 0600 by the open itself, never written first and chmodded after.
+pub fn ensure_token(config_path: &Path) -> Result<String> {
+    let path = config_path.with_file_name("token");
+    if let Ok(token) = std::fs::read_to_string(&path) {
+        let token = token.trim().to_owned();
+        if token.len() >= 32 {
+            // A file that predates the private mode, or was copied in wide, is narrowed on
+            // every start instead of being trusted.
+            restrict(&path)?;
+            return Ok(token);
+        }
+    }
+    let mut raw = [0u8; 24];
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
+        file.read_exact(&mut raw).context("read /dev/urandom")?;
+    }
+    let token = hex::encode(raw);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).context("create token file")?;
+    file.write_all(format!("{token}\n").as_bytes())
+        .context("write token file")?;
+    file.sync_all().context("sync token file")?;
+    restrict(&path)?;
+    Ok(token)
+}
+
+fn restrict(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict {}", path.display()))?;
     }
     Ok(())
 }
