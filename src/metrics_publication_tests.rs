@@ -322,6 +322,14 @@ fn runtime_and_filesystem_samples_carry_their_own_measurement() {
     for expected in [
         format!("xp_resource_filesystem_bytes{{mount=\"/\"}} {total}\n"),
         format!(
+            "xp_resource_filesystem_available_bytes{{mount=\"/\"}} {}\n",
+            total / 2
+        ),
+        format!(
+            "xp_resource_filesystem_inodes{{mount=\"/\"}} {}\n",
+            total / 4
+        ),
+        format!(
             "xp_resource_filesystem_available_inodes{{mount=\"/\"}} {}\n",
             total / 8
         ),
