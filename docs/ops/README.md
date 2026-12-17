@@ -653,9 +653,10 @@ and both endpoints accept only the cluster scrape credential.
 A node without `XP_METRICS_SCRAPE_TOKEN_HASH` answers 404 and is not advertised as a target.
 Rotation restarts nodes first and the collector last. A hash is read at startup, so writing it
 changes nothing until the service restarts; Prometheus re-reads `credentials_file` before every
-directory fetch and scrape. Rotate the other way and every node rejects the new plaintext until the
-last restart finishes. Either order therefore opens a window in which `up{job="xp"}` is 0 for the
-nodes that already restarted, and no sample is backfilled afterwards.
+directory fetch and scrape. Rotating the collector first inverts the window: the nodes that have
+not restarted yet reject the new plaintext until each of them does. Either order therefore leaves
+a window in which `up{job="xp"}` is 0 for some nodes — those already restarted in the first order,
+those still on the old hash in the second — and no sample is backfilled afterwards.
 
 The new PHC only comes from `set`, so mint it on one node and copy the printed hash to the rest:
 
