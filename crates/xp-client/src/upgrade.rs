@@ -20,19 +20,45 @@ const MAX_CORE_BINARY: u64 = 64 << 20;
 pub(crate) struct UpgradeReport {
     pub(crate) upgraded: bool,
     pub(crate) rolled_back: bool,
+    pub(crate) stage: UpgradeStage,
     pub(crate) version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
 }
 
+/// How far one attempt got. A caller must not report "the core may be stopped" for a
+/// failure that happened before anything was stopped, so the stage travels with the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UpgradeStage {
+    /// The candidate never opened, staged, matched or got its mode: nothing was stopped.
+    Preflight,
+    /// The install path changed and the previous binary is what the daemon restarted.
+    Install,
+    /// The new binary was installed, did not answer, and a rollback was attempted.
+    Activation,
+    /// The new binary answered as active.
+    Complete,
+}
+
 struct UpgradeFailure {
     error: anyhow::Error,
+    stage: UpgradeStage,
     rolled_back: bool,
 }
 
 fn fail(error: impl Into<anyhow::Error>) -> UpgradeFailure {
     UpgradeFailure {
         error: error.into(),
+        stage: UpgradeStage::Preflight,
+        rolled_back: false,
+    }
+}
+
+fn fail_at(stage: UpgradeStage, error: impl Into<anyhow::Error>) -> UpgradeFailure {
+    UpgradeFailure {
+        error: error.into(),
+        stage,
         rolled_back: false,
     }
 }
@@ -85,12 +111,14 @@ impl DaemonState {
             Ok(version) => UpgradeReport {
                 upgraded: true,
                 rolled_back: false,
+                stage: UpgradeStage::Complete,
                 version,
                 error: None,
             },
             Err(failure) => UpgradeReport {
                 upgraded: false,
                 rolled_back: failure.rolled_back,
+                stage: failure.stage,
                 version: crate::version().to_owned(),
                 error: Some(failure.error.to_string()),
             },
@@ -147,13 +175,20 @@ impl DaemonState {
             .await
             .with_context(|| format!("backup {}", exe.display()))
             .map_err(fail)?;
-        self.stop_core().await.map_err(fail)?;
+        // From here the running core is no longer the untouched one, so a failure is
+        // reported as an interruption instead of a rejected candidate.
+        self.stop_core()
+            .await
+            .map_err(|error| fail_at(UpgradeStage::Install, error))?;
         if let Err(error) = tokio::fs::rename(&staged, &exe).await {
             // The install path still holds the previous binary.
             let _ = tokio::fs::remove_file(&backup).await;
             let _ = tokio::fs::remove_file(&staged).await;
             let _ = self.start_core().await;
-            return Err(fail(anyhow::Error::new(error).context("install core")));
+            return Err(fail_at(
+                UpgradeStage::Install,
+                anyhow::Error::new(error).context("install core"),
+            ));
         }
         let failure = match self.start_core().await {
             Ok(_) => match self.wait_active().await {
@@ -168,6 +203,7 @@ impl DaemonState {
         let rolled_back = self.rollback(&exe, &backup).await.is_ok();
         Err(UpgradeFailure {
             error: failure,
+            stage: UpgradeStage::Activation,
             rolled_back,
         })
     }
