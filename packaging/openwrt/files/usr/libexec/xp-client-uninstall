@@ -102,6 +102,9 @@ if [ "$KEEP_CONFIG" = 0 ]; then
 	[ "$dir" != "$CONFIG" ] || dir=
 	rm -f "$CONFIG" 2>/dev/null || true
 	if [ -n "$dir" ]; then
+		# store::save writes `.<name>.<pid>.tmp` beside the document; an interrupted save
+		# leaves a 0600 copy of the credentials behind when the directory is rmdir'd.
+		rm -f "$dir"/.*.tmp 2>/dev/null || true
 		rm -f "$dir/token" 2>/dev/null || true
 		# The pull log's device label lives beside the document too; leaving it keeps
 		# the directory (and a stable identity) behind after the package is gone.

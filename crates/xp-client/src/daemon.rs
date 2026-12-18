@@ -42,10 +42,10 @@ pub(crate) struct DaemonState {
     control_socket: PathBuf,
     token: String,
     core: Mutex<Option<Child>>,
-    stopping: AtomicBool,
+    pub(crate) stopping: AtomicBool,
     /// True while a core is supposed to be running. A document with no endpoint starts none
     /// on purpose, and the supervisor must not treat that as a crash.
-    core_expected: AtomicBool,
+    pub(crate) core_expected: AtomicBool,
     /// True for the whole upgrade transaction, so a scheduled pull cannot install a feed
     /// into a document a candidate was never verified against.
     pub(crate) upgrading: AtomicBool,
@@ -602,8 +602,8 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                     (report.endpoints, report.skipped)
                 }
                 "uri" => {
-                    let endpoint = subscription::import_uri(&import.text, &client_key)?;
-                    (vec![endpoint], Vec::new())
+                    let report = subscription::import_text(&import.text, &client_key)?;
+                    (report.endpoints, report.skipped)
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };

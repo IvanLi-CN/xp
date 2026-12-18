@@ -21,7 +21,8 @@ README 均已明示。
 - 网页：逐响应 CSP nonce、`default-src 'none'` 与 `connect-src 'self'`；订阅来源的字符串统一转义。
 - API：默认监听 `127.0.0.1:6170`；拒绝含 `***` 占位符的配置；变化字段进 `restart_required`；未认证连接限 64 并发、10 秒交付。
 - 配置校验：`tun.name`、`tun.mtu`、`limits`、`dns.upstream`、`selected` 等边界在加载与每次写入时走同一入口。
-- 引导解析：绑定 `wan_iface` 的明文 UDP 直查 `dns.upstream`，A 后 AAAA、两次尝试、5 秒超时，不使用系统解析器，并记录所选地址。
+- 引导解析：绑定 `wan_iface` 的明文 UDP 直查 `dns.upstream`，A 与 AAAA 并行发出
+  （各用独立 socket）、两次尝试、5 秒超时，不使用系统解析器，并记录所选地址。
 - DNS：TTL 0 不缓存、命中按剩余 TTL、1232 字节 TC、非 IN 回 NOTIMP、缓存键小写、`activate` 清缓存、同名合并与 leader 重选。
 - 订阅：分享链接按出现次序生成稳定 id，百分号解码保留 `+` / `/` / `=`，缺失 SNI 回退主机名，非法 UUID 条目只跳过自身。
 - netstack：握手超时的 listener 会被回收；上下行两半都跑到完成，半关闭的请求仍能读完响应。
@@ -132,7 +133,7 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 
 - 取包入口：`PacketIo` 接口 + Linux `/dev/net/tun`（`IFF_TUN | IFF_NO_PI`），不用 TUN crate，
   不实现 macOS `utun`；依据见 [ADR 0046](../../adr/0046-tun-entry-as-packet-seam.md)。
-- 设备配置边界：core 角色管创建、MTU、`IFF_UP`、可选地址；路由与防火墙归 S4 打包侧。
+- 设备配置边界：daemon 角色建好设备、设置 MTU 与 `IFF_UP` 并以继承 fd 交付；TUN 不配置内核地址；路由与防火墙归 S4 打包侧。
 - 控制面与数据面按 [ADR 0047](../../adr/0047-client-core-plane-split.md) 拆分：单一二进制双角色，
   控制 socket 只承载期望状态与状态回报，数据包不跨 socket。
 - 按流目标 API：`Pool::connect(&Target) -> Flow`，`relay` 退化为封装；`DialOptions.bind_iface`
@@ -635,7 +636,8 @@ helper：
   `XP_CLIENT_TUN_FD` 交给子进程；`0600 root` 的凭据文档以只读 fd 经 `XP_CLIENT_CONFIG_FD`
   交付。core 侧对应 `TunDevice::from_fd` 与 `ClientConfig::load_fd`；两个变量缺失时回落到
   自行打开，供没有该账户的主机门禁使用。
-- 降权在 `pre_exec` 完成：`setgroups(0)` → `setgid` → `setuid`，三个 syscall、不分配；
+- 降权在 `pre_exec` 完成：配置要求绑定 WAN 时先 `capset` 收窄并用 `PR_SET_KEEPCAPS` 保留，
+  再 `setgroups(0)` → `setgid` → `setuid`，最后 ambient raise 交付 `CAP_NET_RAW`；不分配；
   账户不存在时跳过，所以开发机与主机门禁照旧可用。
 - daemon 常驻持有 TUN 主描述符；`/run/xp-client` 由 init 脚本 `chown xp-client`（0750），
   控制 socket 由 core 绑定为 `0600`。

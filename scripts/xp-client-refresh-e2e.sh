@@ -29,7 +29,9 @@ cleanup() {
   pkill -f "$WORK/run/core.sock" 2>/dev/null || true
   ip link del xp0 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 b64url() {
   python3 -c 'import sys,base64; print(base64.urlsafe_b64encode(bytes.fromhex(sys.argv[1])).decode().rstrip("="))' "$1"

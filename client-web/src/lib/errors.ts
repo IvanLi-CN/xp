@@ -31,6 +31,11 @@ export function classify(raw: unknown): Verdict {
       "分享链接无法解析，请检查链接是否完整、是否被换行截断。",
     ],
     [/no usable endpoints|no usable endpoint/i, "input", "内容里没有可用的端点。"],
+    [
+      /not in the imported set|is missing from the current set/i,
+      "state",
+      "导入内容不含当前选择的端点，先切换到新集合中的端点再导入。",
+    ],
     [/no subscription is configured/i, "input", "尚未保存订阅 URL。"],
     [/imported none|no endpoints found/i, "input", "没有导入任何端点。"],
     [/unknown endpoint/i, "state", "端点已不存在，页面状态可能已过期，刷新后再试。"],

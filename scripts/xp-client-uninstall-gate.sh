@@ -61,7 +61,9 @@ cleanup() {
 		ip link del br-lan 2>/dev/null || true
 	fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 snapshot() {
 	(
@@ -384,6 +386,9 @@ apply_state
 expect_installed
 
 echo "uninstall"
+# An interrupted store::save leaves its staging file beside the document; the
+# uninstaller has to remove it so the directory can go away with no credentials left.
+: >"$PRIMARY/etc/xp-client/.config.json.4242.tmp"
 chroot "$PRIMARY" /usr/libexec/xp-client-uninstall >>"$WORK/uninstall.log" 2>&1 ||
 	fail "the uninstall script failed"
 expect_clean purge

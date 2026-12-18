@@ -322,12 +322,22 @@ pub(crate) fn validate_server(label: &str, server: &ServerConfig, bound: bool) -
             server_public_key,
             private_key,
             short_id,
+            path,
             uuid,
-            ..
         } => {
             anyhow::ensure!(
                 !server_name.trim().is_empty(),
                 "{label}: server_name is empty"
+            );
+            // The pool runs `XhttpConfig::validate` on this value; refusing it here keeps a
+            // document the core cannot build a pool from off disk.
+            anyhow::ensure!(
+                path.starts_with('/')
+                    && !path.contains("..")
+                    && !path.contains('?')
+                    && !path.contains('#')
+                    && !path.chars().any(|ch| ch.is_ascii_whitespace()),
+                "{label}: XHTTP path must be absolute without '..', '?', '#' or whitespace"
             );
             // The core decodes exactly this material when it builds its pool, so a key that
             // would fail there is refused here: a document written with one leaves the device
@@ -668,6 +678,28 @@ mod tests {
             server: reality("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
         });
         good.validate().expect("decodable material");
+    }
+
+    #[test]
+    fn rejects_an_xhttp_path_the_core_would_refuse() {
+        let bad = TransportConfig::Reality {
+            server_name: "edge.example.com".into(),
+            server_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_id: "0123456789abcdef".into(),
+            path: "xp-xhttp".into(),
+            uuid: "00000000-0000-0000-0000-000000000000".into(),
+        };
+        let mut server = ServerConfig {
+            address: "edge.example.com:443".into(),
+            transport: bad,
+        };
+        let error = validate_server("edge", &server, false).expect_err("relative path");
+        assert!(format!("{error}").contains("XHTTP path"), "{error}");
+        if let TransportConfig::Reality { path, .. } = &mut server.transport {
+            path.clear();
+        }
+        assert!(validate_server("edge", &server, false).is_err());
     }
 
     #[test]

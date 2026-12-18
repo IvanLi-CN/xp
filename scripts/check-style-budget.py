@@ -49,6 +49,7 @@ SKIP_DIRS = {
     "playwright-report",
     "storybook-static",
     "target",
+    "target-999",
 }
 
 SKIP_FILES = {

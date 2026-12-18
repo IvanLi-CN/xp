@@ -27,7 +27,7 @@ sock = socket.socket()
 sock.settimeout(0.5)
 sock.connect((sys.argv[1], int(sys.argv[2])))
 PY
-
+    sleep 0.1
   done
   return 1
 }
@@ -207,11 +207,17 @@ cleanup() {
     sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 printf 's1-e2e-ok\n' > hello.txt
 
 # Server namespace: the HTTP origin and the DNS-over-TCP upstream the resolver dials.
+ip netns del xp-s1 2>/dev/null || true
+ip netns del xp-lan 2>/dev/null || true
+ip link del veth-root 2>/dev/null || true
+ip link del lan-root 2>/dev/null || true
 ip netns add xp-s1
 ip link add veth-root type veth peer name veth-srv
 ip link set veth-srv netns xp-s1
@@ -278,7 +284,7 @@ ip -n xp-lan route get 10.0.0.1 | grep -q 'via 10.20.0.1' || {
 }
 
 status=0
-body=$(ip netns exec xp-lan curl -sS --max-time 15 http://10.99.0.1:18080/hello.txt) || status=$?
+body=$(ip netns exec xp-lan curl --noproxy '*' -sS --max-time 15 http://10.99.0.1:18080/hello.txt) || status=$?
 echo "lan_curl_status=$status body=$body"
 [ "$status" = 0 ] && [ "$body" = "s1-e2e-ok" ] || { tail -20 client.log; exit 4; }
 

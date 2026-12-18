@@ -15,8 +15,9 @@ BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
 ACCOUNT=xp-client
 WORK=/tmp/privgate
 cleanup() {
-  pkill -f 'xp-client --role' 2>/dev/null || true
-  pkill -f 'xp-proxy --snapshot' 2>/dev/null || true
+  [ -n "${http_pid:-}" ] && kill "$http_pid" 2>/dev/null || true
+  pkill -f "^$WORK/bin/xp-client --role" 2>/dev/null || true
+  pkill -f "^$WORK/bin/xp-proxy --snapshot" 2>/dev/null || true
   ip netns del xp-priv 2>/dev/null || true
   ip link del veth-root 2>/dev/null || true
   # Host-global and shared with the gates that run after this one, so it goes back.
@@ -119,6 +120,7 @@ ip -n xp-priv link set lo up
 ip -n xp-priv addr add 10.98.0.1/32 dev lo
 printf 'privgate-ok' > hello.txt
 ip netns exec xp-priv python3 -m http.server 18080 --bind 10.98.0.1 --directory "$WORK" > http.log 2>&1 &
+http_pid=$!
 ip netns exec xp-priv "$BIN/xp-proxy" --snapshot "$WORK/snapshot.json" \
     --control-socket "$WORK/px.sock" > px.log 2>&1 &
 sleep 1

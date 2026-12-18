@@ -427,10 +427,15 @@ fn hysteria2_transport(proxy: &Value, host: &str) -> Result<TransportConfig, Str
         .get("obfs-password")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let cert_pin_sha256 = proxy
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|pin| !pin.is_empty())
+        .map(str::to_owned);
     Ok(TransportConfig::Hysteria2 {
         server_name,
         auth,
-        cert_pin_sha256: None,
+        cert_pin_sha256,
         obfs_password,
         allow_insecure,
     })
@@ -454,9 +459,17 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| host.clone());
     let address = host_port(&host, port);
+    // RFC 3986 queries treat `+` as a literal, unlike form encoding's `query_pairs`, which
+    // would turn a path or password containing `+` into a space.
     let query: std::collections::HashMap<String, String> = url
-        .query_pairs()
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .query()
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(key), percent_decode(value))
+        })
         .collect();
     let transport = match url.scheme() {
         "vless" => {
@@ -528,10 +541,14 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
                 .map(|value| value == "1" || value == "true")
                 .unwrap_or(false);
             let obfs_password = query.get("obfs-password").cloned();
+            let cert_pin_sha256 = query
+                .get("pinSHA256")
+                .filter(|pin| !pin.is_empty())
+                .cloned();
             TransportConfig::Hysteria2 {
                 server_name,
                 auth,
-                cert_pin_sha256: None,
+                cert_pin_sha256,
                 obfs_password,
                 allow_insecure,
             }

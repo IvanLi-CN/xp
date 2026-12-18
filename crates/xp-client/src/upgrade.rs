@@ -340,9 +340,16 @@ impl DaemonState {
 
     async fn rollback(&self, exe: &Path, backup: &Path) -> Result<()> {
         self.stop_core().await?;
-        tokio::fs::rename(backup, exe)
+        let restore = tokio::fs::rename(backup, exe)
             .await
-            .context("restore core binary")?;
+            .context("restore core binary");
+        if restore.is_err() {
+            // Nothing starts a core on this path: release the supervisor so the monitor
+            // exits and lets procd rebuild, where startup recovery restores the backup.
+            self.core_expected.store(true, Ordering::SeqCst);
+            self.stopping.store(false, Ordering::SeqCst);
+        }
+        restore?;
         self.start_core().await?;
         // "Rolled back" has to mean the previous build runs, not that it was spawned.
         self.wait_active().await?;

@@ -338,7 +338,12 @@ impl Netstack {
                         }
                         alive
                     }
-                    tcp::State::Established => {
+                    // A socket can complete its handshake and receive payload+FIN in the same
+                    // poll; it must still be promoted instead of discarded with its request.
+                    tcp::State::Established
+                    | tcp::State::CloseWait
+                    | tcp::State::FinWait1
+                    | tcp::State::FinWait2 => {
                         if let Some(local) = socket.local_endpoint() {
                             established.push((handle, local));
                         }
@@ -543,13 +548,18 @@ impl Netstack {
             });
         }
         while let Ok(reply) = self.dns_rx.try_recv() {
-            let socket = self.sockets.get_mut::<udp::Socket>(handle);
-            let meta = UdpMetadata {
-                endpoint: reply.meta.endpoint,
-                local_address: reply.meta.local_address,
-                meta: reply.meta.meta,
+            let delivered = {
+                let socket = self.sockets.get_mut::<udp::Socket>(handle);
+                let meta = UdpMetadata {
+                    endpoint: reply.meta.endpoint,
+                    local_address: reply.meta.local_address,
+                    meta: reply.meta.meta,
+                };
+                socket.send_slice(&reply.data, meta).is_ok()
             };
-            let _ = socket.send_slice(&reply.data, meta);
+            if !delivered {
+                self.metrics.dns_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

@@ -15,6 +15,9 @@ use tokio::net::TcpStream;
 pub(crate) const MAX_BODY: usize = 1 << 20;
 /// A request must arrive in full inside this window, for the same reason.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A response must leave inside the same bounded window: an unauthenticated peer that asks
+/// for the page and never drains its socket must not hold a connection permit forever.
+pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Request {
     pub(crate) method: String,
@@ -129,8 +132,7 @@ async fn respond(
          Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await
+    write_response(stream, &head, body).await
 }
 
 pub(crate) async fn respond_json(
@@ -153,8 +155,17 @@ pub(crate) async fn respond_html(
          X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await
+    write_response(stream, &head, body).await
+}
+
+async fn write_response(stream: &mut TcpStream, head: &str, body: &[u8]) -> std::io::Result<()> {
+    let write = async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body).await
+    };
+    tokio::time::timeout(RESPONSE_TIMEOUT, write)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "response timed out"))?
 }
 
 /// Compares two secrets without returning early on the first differing byte. Length is not

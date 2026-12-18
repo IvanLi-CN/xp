@@ -14,6 +14,27 @@ b64url() {
   python3 -c 'import sys,base64; print(base64.urlsafe_b64encode(bytes.fromhex(sys.argv[1])).decode().rstrip("="))' "$1"
 }
 
+wait_for_tcp() {
+  for _ in $(seq 1 100); do
+    python3 - "$1" "$2" 2>/dev/null <<'PY' && return 0
+import socket, sys
+sock = socket.socket()
+sock.settimeout(0.5)
+sock.connect((sys.argv[1], int(sys.argv[2])))
+PY
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_for_tun() {
+  for _ in $(seq 1 100); do
+    [ -d "/sys/class/net/$1" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 openssl genpkey -algorithm X25519 -out server.pem 2>/dev/null
 openssl genpkey -algorithm X25519 -out client.pem 2>/dev/null
 server_priv=$(openssl pkey -in server.pem -text -noout | sed -n '/^priv:/,/^pub:/p' | grep -v '^priv:\|^pub:' | tr -d ' :\n')
@@ -77,7 +98,9 @@ cleanup() {
     sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 printf 's1-e2e-ok\n' > hello.txt
 
@@ -100,10 +123,10 @@ HTTP=$!
 ip netns exec xp-s1 "$BIN/xp-proxy" --snapshot "$WORK/snapshot.json" \
     --control-socket "$WORK/px.sock" > px.log 2>&1 &
 PX=$!
-sleep 1
+wait_for_tcp 10.99.1.2 24443 || { echo "xp-proxy did not start listening" >&2; cat px.log >&2; exit 3; }
 "$BIN/xp-client" --role core --config client.json --control-socket "$WORK/client.sock" > client.log 2>&1 &
 CL=$!
-sleep 2
+wait_for_tun xp0 || { echo "xp0 did not appear" >&2; tail -20 client.log >&2; exit 3; }
 ip route add 10.99.0.1/32 dev xp0 2>/dev/null || true
 saved_rp_filter_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
 sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.xp0.rp_filter=0 2>/dev/null || true

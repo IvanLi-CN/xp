@@ -54,7 +54,10 @@ async function performRefresh(): Promise<ApiStatus | null> {
     return status;
   } catch (error) {
     ui.failedPolls += 1;
-    if (ui.failedPolls >= 3) {
+    // #statusErr is a live region: rewriting the counter every tick would re-announce a
+    // sustained outage every two seconds. Announce the transition once; the stale marker on
+    // #sampled carries the ongoing state until a poll succeeds.
+    if (ui.failedPolls === 3) {
       setText(
         byId("statusErr"),
         `已连续 ${ui.failedPolls} 次无法读取守护进程：${classify((error as Error).message).message}`,

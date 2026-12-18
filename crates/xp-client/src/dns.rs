@@ -8,6 +8,7 @@ use crate::dispatch::Dispatcher;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,6 +58,7 @@ pub struct Resolver {
     cache_capacity: usize,
     cache: Mutex<HashMap<(String, u16), CacheEntry>>,
     inflight: Mutex<HashMap<(String, u16), Arc<Notify>>>,
+    generation: AtomicU64,
 }
 
 struct CacheEntry {
@@ -99,12 +101,16 @@ impl Resolver {
             cache_capacity: cache_capacity.max(16),
             cache: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
     /// Drops every cached answer. Called when the tunnel is rebuilt, so a name is not
     /// answered with what the previous endpoint saw.
     pub fn clear(&self) {
+        // A fetch that started before the rebuild must not repopulate the cache with what
+        // the previous endpoint saw.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.cache.lock().expect("cache").clear();
     }
 
@@ -245,6 +251,7 @@ impl Resolver {
         dispatcher: &Dispatcher,
         limit: usize,
     ) -> Vec<u8> {
+        let generation = self.generation.load(Ordering::SeqCst);
         let upstream = tokio::time::timeout(UPSTREAM_TIMEOUT, self.upstream(query, dispatcher))
             .await
             .ok()
@@ -255,7 +262,9 @@ impl Resolver {
         if !answers_the_question(query, parsed, &response) {
             return build_error(query, parsed, 2);
         }
-        if let Some((addresses, ttl)) = parse_answers(&response, parsed.qtype) {
+        if let Some((addresses, ttl)) = parse_answers(&response, parsed.qtype)
+            && self.generation.load(Ordering::SeqCst) == generation
+        {
             self.store(&parsed.name, parsed.qtype, addresses, ttl);
         }
         if response.len() > limit {
@@ -420,17 +429,25 @@ async fn query_plain(
 ) -> io::Result<Vec<IpAddr>> {
     let query = build_query(next_query_id(), name, qtype)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
+    let parsed = parse_query(&query)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
     let mut buf = [0u8; 1500];
     let mut last = io::Error::new(io::ErrorKind::TimedOut, "dns upstream did not answer");
     for _ in 0..2 {
         socket.send(&query).await?;
         match tokio::time::timeout(UPSTREAM_TIMEOUT, socket.recv(&mut buf)).await {
-            Ok(Ok(size)) if size >= 12 && buf[..2] == query[..2] => {
-                return Ok(parse_answers(&buf[..size], qtype)
-                    .map(|(addresses, _)| addresses)
-                    .unwrap_or_default());
+            Ok(Ok(size)) => {
+                let response = &buf[..size];
+                // The 16-bit id alone is not an answer: a same-id datagram for another name
+                // or a SERVFAIL/empty reply must not end the retry loop or be dialed as data.
+                if !answers_the_question(&query, &parsed, response) || response[3] & 0x0f != 0 {
+                    continue;
+                }
+                if let Some((addresses, _)) = parse_answers(response, qtype) {
+                    return Ok(addresses);
+                }
+                continue;
             }
-            Ok(Ok(_)) => continue,
             Ok(Err(error)) => last = error,
             Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"),
         }
