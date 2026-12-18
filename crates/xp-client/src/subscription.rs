@@ -247,7 +247,7 @@ impl ProjectionEndpoint {
                 path,
                 uuid,
             } => {
-                require_uuid(&uuid)?;
+                require_uuid(&uuid).map_err(|reason| format!("{name}: {reason}"))?;
                 TransportConfig::Reality {
                     server_name,
                     server_public_key,

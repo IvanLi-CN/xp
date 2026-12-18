@@ -1,10 +1,13 @@
 'use strict';
 'require view';
 'require dom';
+'require uci';
 
 return view.extend({
 	render: function() {
-		var url = 'http://' + window.location.hostname + ':6170/';
+		var listen = uci.get('xp-client', 'main', 'listen') || '127.0.0.1:6170';
+		var port = listen.slice(listen.lastIndexOf(':') + 1) || '6170';
+		var url = 'http://' + window.location.hostname + ':' + port + '/';
 		return E('div', {}, [
 			E('p', {}, [
 				_('The client UI keeps its own token login:'),

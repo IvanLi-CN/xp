@@ -35,7 +35,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_DATAGRAM: usize = 65_535;
 const COPY_CHUNK: usize = 4 * 1024;
 const DNS_PORT: u16 = 53;
-const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Above the resolver's 5 s upstream budget plus a queue re-election, so a slow answer still
+/// reaches the client as SERVFAIL instead of a cancelled session with no bytes written.
+const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(15);
 const DNS_TCP_MAX: usize = 4096;
 /// Datagrams the resolver may be answering at once. Each one holds a task and, on a cache
 /// miss, a tunnel flow; a LAN can send them faster than the tunnel drains them.
@@ -200,7 +202,7 @@ impl Netstack {
                 .expect("one stack address fits");
         });
         iface.set_any_ip(true);
-        let mut sockets = SocketSet::new(Vec::new());
+        let mut sockets = SocketSet::new(Vec::with_capacity(config.max_connections + 1));
         let udp_handle = {
             let rx =
                 udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 64 * 1024]);
@@ -394,7 +396,14 @@ impl Netstack {
                     pump_flow(stream, dispatcher, target, metrics.clone()).await
                 };
                 if let Err(error) = result {
-                    eprintln!("xp-client: flow to {} failed: {error}", local.addr);
+                    // A DNS-over-TCP peer that closes, or a stack clocking out an idle
+                    // session, is normal traffic rather than a failed flow.
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                    ) {
+                        eprintln!("xp-client: flow to {} failed: {error}", local.addr);
+                    }
                 }
                 shared.app_closed.store(true, Ordering::Release);
                 shared.close();

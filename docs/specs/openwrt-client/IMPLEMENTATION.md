@@ -433,7 +433,9 @@ S0 的 5.29 MiB 基线内。
   `fsync`。
 - `control.rs`：`Prepare` 接收完整客户端配置并构造新 `Pool`；`Activate` 通过 `arc-swap`
   原子替换，既有流保持旧池，新流使用新池；`Drain` / `Rollback` 在 v1 返回 not implemented。
-- `ui.html`：内嵌管理页，每 2 秒轮询 `/api/status`，订阅来源字段统一转义。
+- `client-web/`：独立管理页前端工程（Vite + TypeScript）；产物由
+  `scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，每 2 秒轮询
+  `/api/status`，订阅来源字段统一转义。
 - `packaging/openwrt/`：procd init、UCI 进程参数（`enabled`、`listen`、`config`、
   `control_socket` 与转向策略）、包内 `config.json`、LAN 转向脚本、LuCI controller/menu/view。
 - 运行目录约定：`--control-socket` 指向的目录必须由 core 账户可写（包内为

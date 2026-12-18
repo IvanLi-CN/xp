@@ -43,7 +43,8 @@ server_pub=$(openssl pkey -in server.pem -text -noout | sed -n '/^pub:/,$p' | gr
 client_priv=$(openssl pkey -in client.pem -text -noout | sed -n '/^priv:/,/^pub:/p' | grep -v '^priv:\|^pub:' | tr -d ' :\n')
 uuid=$(cat /proc/sys/kernel/random/uuid)
 
-# One feed entry per name: the first keeps its name so the selection survives a pull.
+# One feed entry per name. A grow that reorders the list proves the selection follows the
+# endpoint name and address rather than the ordinal that happened to be first.
 profile() {
   {
     echo "proxies:"
@@ -170,10 +171,12 @@ stamp='status["config"]["subscription"]["updated_at"]'
 wait_for "stale feed pulled at startup" "$stamp != '2026-01-01T00:00:00Z'" 30
 wait_for "startup pull left one endpoint" "len(status['config']['endpoints']) == 1" 5
 
-# A second tug of the feed replaces the set, which is what a schedule is for.
-profile alpha beta
+# A second tug of the feed replaces the set, which is what a schedule is for. Beta is first,
+# so a selection reset to the first entry would not land on alpha.
+profile beta alpha
 wait_for "grown feed installed" "len(status['config']['endpoints']) == 2" $((INTERVAL + 30))
-wait_for "selection survived the pull" "status['config']['selected'] != 'seed'" 5
+wait_for "selection survived the pull" \
+  "[e['name'] for e in status['config']['endpoints'] if e['id'] == status['config']['selected']] == ['alpha']" 5
 
 # With the feed gone the next attempt must fail and leave the installed set alone.
 # The stamp is read here, after the last success, or the check below compares against the
@@ -270,9 +273,12 @@ fi
 echo "  ok: an empty projection installs as an empty set"
 wait_for "an empty projection stopped the core" "not status['core']" 20
 
-projection g3 "$(entry proj-2 proj-two)" proj-2
+# The projection prefers the second entry, so a client that pins the first would be caught.
+projection g3 "$(entry proj-first first),$(entry proj-2 proj-two)" proj-2
 install_projection
-wait_for "endpoints came back" "$names == ['proj-two']" 20
+wait_for "endpoints came back" "sorted($names) == ['first', 'proj-two']" 20
+wait_for "cluster preference chose its endpoint" \
+  "status['config']['selected'] == 'proj-2'" 5
 wait_for "the restarted core is active" \
   "status['core']['ok'] and status['core']['state'] == 'active'" 20
 

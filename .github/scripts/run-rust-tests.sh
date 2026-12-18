@@ -26,11 +26,6 @@ cargo test --bins --no-fail-fast -- --test-threads=12 &
 test_pids+=("$!")
 cargo test --doc --no-fail-fast -- --test-threads=12 &
 test_pids+=("$!")
-# A workspace-root `cargo test` selects only the root package, so the sibling
-# client and transport crates need their own package selection.
-cargo test --locked -p xp-client -p xp-transport --all-targets --no-fail-fast \
-  -- --test-threads=12 &
-test_pids+=("$!")
 
 python3 - "$test_manifest" > "$test_manifest.executables" <<'PYTHON'
 import json

@@ -517,6 +517,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let core = state.core_status().await;
             let refresh = state.refresher.snapshot(&state.config_path).await;
             let config = ClientConfig::load(&state.config_path)?;
+            let selected = config.effective_selected_id();
             Ok(json!({
                 "ok": true,
                 "version": crate::version(),
@@ -527,7 +528,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 "counters": state.observe_counters(core.as_ref()),
                 "config": {
                     "path": state.config_path,
-                    "selected": config.selected,
+                    "selected": selected,
                     "endpoints": config.endpoints.iter().map(|endpoint| json!({
                         "id": endpoint.id,
                         "name": endpoint.name,
@@ -658,9 +659,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             // effect now instead of after the timer runs out with the previous interval.
             state.refresher.replan().await;
             let interval_secs = config
-                .subscription
-                .as_ref()
-                .and_then(|feed| feed.interval_secs)
+                .effective_interval_secs()
                 .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
             Ok(json!({ "ok": true, "interval_secs": interval_secs }))
         }
@@ -739,7 +738,7 @@ pub(crate) async fn apply_endpoints(
         state.stop_core().await?;
         return Ok(skipped);
     }
-    if config.selected.is_empty() {
+    if config.selected.is_empty() && !config.prefers_projection(&endpoints) {
         config.selected = endpoints[0].id.clone();
     } else if !endpoints
         .iter()

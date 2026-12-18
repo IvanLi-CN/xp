@@ -20,7 +20,16 @@ export function importKind(): string {
 
 export function detectKind(text: string): string {
   const trimmed = text.trim();
-  if (/^(vless|ss|hysteria2|vmess|trojan):\/\//i.test(trimmed)) return "uri";
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (
+    lines.length > 0 &&
+    lines.every((line) => /^(vless|ss|hysteria2|vmess|trojan):\/\//i.test(line))
+  ) {
+    return "uri";
+  }
   if (/proxies\s*:/.test(trimmed)) return "mihomo";
   return "";
 }

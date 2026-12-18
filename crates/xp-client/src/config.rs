@@ -175,6 +175,31 @@ impl ClientConfig {
             })
     }
 
+    /// The endpoint the core dials: the operator pin, else a resolvable cluster preference,
+    /// else the first entry. Empty only when the set is empty.
+    pub fn effective_selected_id(&self) -> String {
+        if !self.selected.is_empty() {
+            return self.selected.clone();
+        }
+        self.prefers_projection(&self.endpoints)
+            .then(|| {
+                self.projection
+                    .as_ref()
+                    .map(|projection| projection.preferred_selected.clone())
+            })
+            .flatten()
+            .or_else(|| self.endpoints.first().map(|endpoint| endpoint.id.clone()))
+            .unwrap_or_default()
+    }
+
+    /// True while an unpinned selection resolves through the cluster preference in `endpoints`.
+    pub fn prefers_projection(&self, endpoints: &[Endpoint]) -> bool {
+        self.projection
+            .as_ref()
+            .map(|projection| projection.preferred_selected.as_str())
+            .is_some_and(|id| !id.is_empty() && endpoints.iter().any(|endpoint| endpoint.id == id))
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;

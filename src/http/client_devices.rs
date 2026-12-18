@@ -82,7 +82,8 @@ pub(super) fn record(user_id: &str, device_id: &str, version: &str) {
 
 /// The devices one user pulled from, most recently seen first.
 pub(super) fn list(user_id: &str) -> Vec<ClientDevice> {
-    let registry = registry().lock().expect("client device registry poisoned");
+    let mut registry = registry().lock().expect("client device registry poisoned");
+    registry.prune(Utc::now().timestamp());
     let Some(devices) = registry.users.get(user_id) else {
         return Vec::new();
     };

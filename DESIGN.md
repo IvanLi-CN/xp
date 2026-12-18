@@ -212,8 +212,8 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 - **发丝抬升** (`box-shadow: var(--tw-shadow-xs)` through Tailwind `shadow-xs`): 用于 input、keyboard hint 和需要轻微触感分离的低风险控件。
 - **面板抬升** (`box-shadow: var(--tw-shadow-sm)` through Tailwind `shadow-sm`): 用于 card、table shell 和 primary button 的静止状态。
 - **焦点环** (`box-shadow: 0 0 0 3px var(--ring)` as Tailwind
-  `focus-visible:ring-[3px] focus-visible:ring-ring`): 用于键盘和校验焦点。这是交互反馈,不是装饰光晕。
-  它是不透明实色：20% 透明度的环只有 1.4:1,达不到 1.4.11 对焦点指示的 3:1,实色在浅色 6.3:1、深色 7.5:1。
+  `focus-visible:ring-[3px] focus-visible:ring-ring`): 用于键盘和校验焦点。这是交互反馈，不是装饰光晕。
+  它是不透明实色：20% 透明度的环只有 1.4:1，达不到 1.4.11 对焦点指示的 3:1，实色在浅色 6.3:1、深色 7.5:1。
 
 ### Named Rules
 
@@ -233,8 +233,8 @@ xp 使用细边框、色调分层和极轻阴影的混合策略。深度用于�
 
 ### Chips
 
-- **Style:** 状态 chip 使用 full rounded、紧凑尺寸和低透明语义背景,例如 `info/14`、`success/14`、
-  `warning/18`、`destructive/14`;chip 上的文字只由与底色同族的 `-foreground` 或 `dark:text-*` 承担,
+- **Style:** 状态 chip 使用 full rounded、紧凑尺寸和低透明语义背景，例如 `info/14`、`success/14`、
+  `warning/18`、`destructive/14`；chip 上的文字只由与底色同族的 `-foreground` 或 `dark:text-*` 承担，
   浅色背景上的正文级语义文字改用 `--success-text` / `--warning-text`。
 - **State:** chip 用于状态和紧凑元数据，不用于装饰。Health、leader、term、alerts、quota 和 endpoint status 应该能快速扫读，并在页面间对齐。
 

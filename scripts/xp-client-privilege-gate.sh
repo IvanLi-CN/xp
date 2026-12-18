@@ -13,6 +13,7 @@ BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
 [ "$(id -u)" = 0 ] || { echo "this gate needs root" >&2; exit 2; }
 
 ACCOUNT=xp-client
+created_account=0
 WORK=/tmp/privgate
 cleanup() {
   [ -n "${http_pid:-}" ] && kill "$http_pid" 2>/dev/null || true
@@ -23,6 +24,10 @@ cleanup() {
   # Host-global and shared with the gates that run after this one, so it goes back.
   if [ -n "${saved_rp_filter_all:-}" ]; then
     sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
+  fi
+  if [ "$created_account" = 1 ]; then
+    userdel "$ACCOUNT" 2>/dev/null || true
+    created_account=0
   fi
 }
 trap cleanup EXIT
@@ -38,8 +43,10 @@ cp "$BIN/xp-client" "$BIN/xp-proxy" bin/
 chmod 755 bin bin/xp-client bin/xp-proxy
 BIN=$WORK/bin
 
-id "$ACCOUNT" >/dev/null 2>&1 || \
+if ! id "$ACCOUNT" >/dev/null 2>&1; then
   useradd -r -s /sbin/nologin -M "$ACCOUNT"
+  created_account=1
+fi
 account_uid=$(id -u "$ACCOUNT")
 echo "account_uid=$account_uid"
 

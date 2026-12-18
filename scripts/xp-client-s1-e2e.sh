@@ -142,14 +142,21 @@ tail -5 px.log || true
 python3 - "$WORK/client.sock" <<'PY'
 import json, socket, struct, sys
 sock = socket.socket(socket.AF_UNIX)
+sock.settimeout(10)
 sock.connect(sys.argv[1])
 body = json.dumps({"protocol_version": 1, "request_id": 1,
                    "operation": {"kind": "status"}}).encode()
 sock.sendall(struct.pack(">I", len(body)) + body)
-size = struct.unpack(">I", sock.recv(4))[0]
-data = b""
-while len(data) < size:
-    data += sock.recv(size - len(data))
+def read_exact(count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise AssertionError("control socket closed")
+        data += chunk
+    return data
+size = struct.unpack(">I", read_exact(4))[0]
+data = read_exact(size)
 reply = json.loads(data)
 print("status=" + json.dumps(reply))
 assert reply["ok"] and reply["metrics"]["connections_total"] >= 1

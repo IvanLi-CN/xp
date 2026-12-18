@@ -146,10 +146,10 @@ async fn handle(mut stream: UnixStream, state: Arc<CoreState>) -> io::Result<()>
     while let Some(frame) = read_frame(&mut stream).await? {
         let response = dispatch(&frame, &state).await;
         let encoded = serde_json::to_vec(&response).map_err(io::Error::other)?;
-        write_frame(&mut stream, &encoded).await?;
         if response.state == GenerationState::Stopped {
             state.shutdown.notify_waiters();
         }
+        write_frame(&mut stream, &encoded).await?;
     }
     Ok(())
 }
@@ -218,8 +218,12 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             .await;
             match prepared {
                 Ok(pool) => {
+                    // Allocating and installing under one lock keeps a newer prepare from
+                    // being overwritten by an older one that lost a race after its await.
+                    let mut pending = state.pending.lock().expect("pending");
                     let staged = state.prepared.fetch_add(1, Ordering::Relaxed);
-                    *state.pending.lock().expect("pending") = Some((staged, pool));
+                    *pending = Some((staged, pool));
+                    drop(pending);
                     state.set_state(GenerationState::Prepared);
                     reply_with(state, request.request_id, staged, true, None)
                 }

@@ -45,6 +45,11 @@ export function classify(raw: unknown): Verdict {
       "内核拒绝了新配置，当前内核仍按旧配置运行。",
     ],
     [
+      /core did not become active|status timed out/i,
+      "core",
+      "内核没有应答，请稍后重试或查看内核状态。",
+    ],
+    [
       /fetch|error sending request|tcp connect|connection refused|dns error|timed out/i,
       "transport",
       "拉取失败：路由器连不上这个地址。",

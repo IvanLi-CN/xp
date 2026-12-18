@@ -16,6 +16,7 @@
 - [ADR 0049：客户端 UDP 与 DNS 策略](../../adr/0049-client-udp-and-dns-policy.md)
 - [ADR 0050：xp-transport 的按流目标 API](../../adr/0050-xp-transport-per-flow-target.md)
 - [ADR 0051：客户端配置模型与控制协议](../../adr/0051-client-config-and-control-protocol.md)
+- [ADR 0052：core 降权为独立账户，daemon 保留 root](../../adr/0052-core-privilege-split.md)
 
 ## Context and Scope
 

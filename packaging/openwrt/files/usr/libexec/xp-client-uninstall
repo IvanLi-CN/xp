@@ -34,6 +34,13 @@ config_load xp-client
 config_get CONFIG main config /etc/xp-client/config.json
 config_get SOCKET main control_socket /run/xp-client/core.sock
 
+# The service instance belongs to procd. Stopping it through procd first avoids a
+# respawn five seconds after a bare SIGTERM, which would undo this removal. The
+# stop path calls this helper with --stop-only, so it cannot recurse back here.
+if [ "$STOP_ONLY" = 0 ] && [ -x /etc/init.d/xp-client ]; then
+	/etc/init.d/xp-client stop >/dev/null 2>&1 || true
+fi
+
 # Steering first: its routes point at a device that is about to disappear.
 if [ -x "$ROUTING" ]; then
 	"$ROUTING" teardown >/dev/null 2>&1 || true

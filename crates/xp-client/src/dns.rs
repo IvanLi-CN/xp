@@ -210,11 +210,10 @@ impl Resolver {
             cache.remove(&key);
             return None;
         }
-        // Advertising the full TTL again would outlive the record on the client side, and
-        // flooring the remainder at `MIN_TTL` would do the same: only the stored lifetime is
-        // floored, so a record about to expire advertises what is actually left.
+        // Advertising the full TTL again or flooring a short remainder would both outlive the
+        // record on the client side, so a near-expiry hit reports exactly what is left.
         let left = u32::try_from(entry.expires.duration_since(now).as_secs()).unwrap_or(MAX_TTL);
-        Some((entry.addresses.clone(), left.clamp(1, MAX_TTL)))
+        Some((entry.addresses.clone(), left.min(MAX_TTL)))
     }
 
     fn store(&self, name: &str, qtype: u16, addresses: Vec<IpAddr>, ttl: u32) {
