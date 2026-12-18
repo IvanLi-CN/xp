@@ -43,8 +43,9 @@ created at install or run time therefore has to be undone by the package:
 
 It removes the steering rule, table 100, the DNS VIP, the `xp` firewall zone and
 its two forwardings, the `/etc/rc.d` enable link, the owned dnsmasq drop-in,
-`/run/xp-client`, and `/etc/xp-client` with the admin token. The `.new`/`.prev`
-candidates an interrupted upgrade may leave beside the binary go too. Objects the
+`/run/xp-client`, and `/etc/xp-client` with the admin token. The temp/backup files an
+interrupted upgrade may leave beside the binary (`.new`, `.prev`, `.prev.new`, `.upgrade`) go
+too. Objects the
 package cannot prove it wrote survive: an operator zone named `xp` that no longer
 matches `firewall.xp_client`, and a hand-written drop-in with our filename.
 

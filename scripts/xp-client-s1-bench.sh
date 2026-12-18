@@ -44,7 +44,7 @@ sock = socket.socket()
 sock.settimeout(0.5)
 sock.connect((sys.argv[1], int(sys.argv[2])))
 PY
-
+    sleep 0.1
   done
   return 1
 }

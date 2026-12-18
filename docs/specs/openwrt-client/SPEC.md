@@ -40,10 +40,9 @@ Sing-box 等）消费订阅，XP 自身没有客户端运行时，也没有面�
 
 一个二进制、两个角色，由启动参数选定：
 
-| 角色           | 拥有                                            | 不拥有           |
-| -------------- | ----------------------------------------------- | ---------------- |
-| `core`（root） | TUN、PacketIo、netstack、flow、出站池、全部会话 | 配置、订阅、网页 |
-| `daemon`       | 网页、配置、订阅、core 升级编排                 | TUN、任何数据包  |
+- `core`（`xp-client` 账户）：拥有 PacketIo、netstack、flow、出站池、全部会话与继承的 TUN fd；
+  不拥有配置、订阅、网页。
+- `daemon`（root）：拥有网页、配置、订阅、升级编排、TUN 创建与主 fd；不拥有任何数据包。
 
 两条跨进程连线性质不同：**控制协议**（快照 / 状态 / stop）与**进程替换**（重启 / 回滚）。
 数据包不跨 socket，热路径完全在 core 进程内。core 通过 `PR_SET_PDEATHSIG` 与 daemon 绑定：
@@ -138,8 +137,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - TUN 引擎负责从虚拟网卡读取 IP 包、按方向与协议分流，并把会话交给出站。
 - 取包入口是 `PacketIo` 接口（`read_packet` / `write_packet`，整包 IP 数据报），Linux 实现基于
   `/dev/net/tun`；引擎与分流层不得直接持有设备 fd（ADR 0046）。
-- 接口创建、MTU 与 `IFF_UP` 由 core 角色负责；TUN 不配置内核地址，DNS VIP 由打包侧用
-  路由指向该设备，避免内核把发往 VIP 的查询当作本机流量。
+- 接口创建、MTU 与 `IFF_UP` 由 daemon 以 `CAP_NET_ADMIN` 完成并经继承 fd 交给 core；core 不
+  创建设备。TUN 不配置内核地址，DNS VIP 由打包侧用路由指向该设备，避免内核把发往 VIP 的查询
+  当作本机流量。
 - 路由、`ip rule`、`SO_MARK` 与 nftables 不进入任何客户端进程。
 - UDP 与 DNS 的行为由 REQ-UDP-POLICY、REQ-DNS 与 ADR 0049 定义；本主题内没有 UDP 中继。
 
@@ -191,7 +191,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 拆分的目的不是延长 core 的生命周期，而是隔离管理面（HTTP API、网页、升级）与数据面状态机，使一次失败的升级不破坏转发状态。
 - core 不写配置文件；启动时读取一次 daemon 落盘的快照，运行期状态变更只经控制协议下发。配置只有一个所有者（daemon）。
 - `daemon` 以 root 运行并独占特权动作：创建 TUN（`CAP_NET_ADMIN`）、替换安装二进制、编排升级。
-  `core` 以包创建的 `xp-client` 账户运行，不带 capability，也不保留 supplementary groups。
+  `core` 以包创建的 `xp-client` 账户运行，仅保留 ADR 0052 规定的条件性 `CAP_NET_RAW`（配置
+  要求绑定 WAN 接口时），也不保留 supplementary groups。
 - `core` 需要的 TUN 与配置文档都以继承描述符交付，从不自行打开 `/dev/net/tun`，也不读取
   `0600 root` 的凭据文档。账户缺失时 `core` 以 root 启动并在日志里说明这一降级。
 - `daemon` 常驻持有 TUN 主描述符，每次启动 `core` 时复制一份交给子进程，所以只替换 `core`
@@ -209,7 +210,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - `prepare` 返回它暂存的 generation（每次 prepare 递增的单调计数）；`activate` 必须携带完全相同的值，更新的一次 prepare
   会让旧的失效（`generation N is stale: snapshot M is pending`）。
 - v1 的 `drain` 与 `rollback` 直接拒绝（`drain is not implemented` / `rollback is not implemented`），不得假装成功。
-- 控制 socket 目录以 `0700` 创建，socket 为 `0600`。
+- 控制 socket 目录由 init 脚本以 `0750`、属主 `xp-client` 创建，socket 由 core 绑定且为 `0600`。
 - 控制协议必须自带版本号；core 拒绝不匹配的 `protocol_version`（`protocol_version N unsupported`），不得静默降级。
 
 ### REQ-CONFIG-MODEL：配置与状态模型

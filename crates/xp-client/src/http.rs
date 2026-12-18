@@ -40,6 +40,7 @@ impl Request {
 pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut searched = 0;
     loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
@@ -47,7 +48,7 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Option<Reques
         }
         buffer.extend_from_slice(&chunk[..n]);
         anyhow::ensure!(buffer.len() <= MAX_BODY, "request too large");
-        let Some(head_end) = find_head_end(&buffer) else {
+        let Some(head_end) = find_head_end(&buffer, &mut searched) else {
             continue;
         };
         let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
@@ -102,8 +103,19 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> Result<Option<Reques
     }
 }
 
-fn find_head_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+/// Searches only the bytes appended since the previous call, overlapping by three bytes so a
+/// terminator split across two reads is still found. Without the cursor an unauthenticated
+/// peer could make one connection cost O(n²) in the allowed megabyte.
+fn find_head_end(buffer: &[u8], searched: &mut usize) -> Option<usize> {
+    let start = (*searched).saturating_sub(3);
+    if let Some(offset) = buffer[start..]
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+    {
+        return Some(start + offset);
+    }
+    *searched = buffer.len();
+    None
 }
 
 async fn respond(
@@ -163,8 +175,13 @@ mod tests {
 
     #[test]
     fn finds_the_end_of_the_head_after_a_short_read() {
-        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n"), None);
-        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n\r\n"), Some(14));
+        let mut searched = 0;
+        assert_eq!(find_head_end(b"GET / HTTP/1.1\r\n", &mut searched), None);
+        assert_eq!(searched, 16);
+        assert_eq!(
+            find_head_end(b"GET / HTTP/1.1\r\n\r\n", &mut searched),
+            Some(14)
+        );
     }
 
     #[test]

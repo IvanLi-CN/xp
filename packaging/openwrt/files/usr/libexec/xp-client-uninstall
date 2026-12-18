@@ -61,7 +61,7 @@ done
 # an interrupted upgrade may have left next to the binary.
 rm -f "$SOCKET" 2>/dev/null || true
 rmdir "${SOCKET%/*}" 2>/dev/null || true
-rm -f "$EXE.new" "$EXE.prev" 2>/dev/null || true
+rm -f "$EXE.new" "$EXE.prev" "$EXE.prev.new" "$EXE.upgrade" 2>/dev/null || true
 
 if [ "$STOP_ONLY" = 1 ]; then
 	exit 0

@@ -1149,6 +1149,7 @@ export function UserDetailsPage() {
 		accessQuery,
 		nodeQuotasQuery,
 		nodeQuotaStatusQuery,
+		clientDevicesQuery,
 		ipUsageQuery,
 		trafficQuery,
 	];

@@ -148,7 +148,8 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 - 用户态栈：`smoltcp` 0.13.1（`std`、`medium-ip`、IPv4/IPv6、TCP/UDP/ICMP、`async`），
   自实现 `Device` 与 waker 桥接，不引第三方 wrapper；实测与理由见
   [ADR 0048](../../adr/0048-netstack-smoltcp.md)。缓冲按连接预分配，连接数显式封顶。
-- `libc` 0.2.186 在 Linux 不导出 `ifreq`，需自建 `#[repr(C)]` 布局并做尺寸断言。
+- `libc` 0.2.186 在 Linux 不导出 `ifreq`，需自建 `#[repr(C)]` 布局；不写尺寸断言（对字面量恒真，
+  见 ADR 0046）。
 
 ## S1 工作项（已完成）
 

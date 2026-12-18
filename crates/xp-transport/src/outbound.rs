@@ -535,9 +535,23 @@ impl RealityPool {
             } else if transports.len() < self.spec.xmux.max_connections as usize {
                 let dialed =
                     tokio::time::timeout(REALITY_DIAL_TIMEOUT, self.dial_transport()).await;
-                let transport = Arc::new(dialed.map_err(|_| {
-                    anyhow!("reality dial timed out after {:?}", REALITY_DIAL_TIMEOUT)
-                })??);
+                let transport = match dialed {
+                    Ok(Ok(transport)) => Arc::new(transport),
+                    Ok(Err(error)) => {
+                        // The exhausted transport was pruned above, so this loop is the only
+                        // notify source left: hand the freed slot to the next waiter rather
+                        // than leaving it parked forever.
+                        self.notify.notify_one();
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        self.notify.notify_one();
+                        return Err(anyhow!(
+                            "reality dial timed out after {:?}",
+                            REALITY_DIAL_TIMEOUT
+                        ));
+                    }
+                };
                 transports.push(transport.clone());
                 Some(transport)
             } else {

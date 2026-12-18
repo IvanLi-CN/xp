@@ -110,7 +110,7 @@ sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.xp0.rp_filter=0 2>/dev/nu
 ip route get 10.99.0.1 | grep -q 'dev xp0' || { echo "route does not use xp0" >&2; exit 3; }
 
 status=0
-body=$(curl -sS --max-time 15 http://10.99.0.1:18080/hello.txt) || status=$?
+body=$(curl --noproxy '*' -sS --max-time 15 http://10.99.0.1:18080/hello.txt) || status=$?
 echo "curl_status=$status body=$body"
 echo "--- client.log ---"
 tail -5 client.log || true

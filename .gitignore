@@ -14,6 +14,7 @@
 /client-web/node_modules
 /client-web/dist
 /client-web/.vite
+/crates/xp-client/src/ui.generated.html.tmp
 /newbin/
 /target-999/
 /web/dist

@@ -162,7 +162,9 @@ async function selectEndpoint(id: string, undo = false): Promise<void> {
   const before = currentId;
   try {
     await api("/api/select", { method: "POST", body: JSON.stringify({ id }) });
-    setText(byId("endpointErr"), "");
+    // `setOutcome` owns the dedupe signature; a bare text write kept the old signature and
+    // made a repeated failure render nothing.
+    setOutcome("endpointErr", {});
     if (!undo) {
       previousId = before;
       undoUntil = Date.now() + 10000;

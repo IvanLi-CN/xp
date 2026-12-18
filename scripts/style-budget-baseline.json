@@ -1002,7 +1002,7 @@
   "web/src/views/UserDetailsPage.tsx": {
     "long_line_count": 14,
     "max_line_length": 151,
-    "source_lines": 1933
+    "source_lines": 1934
   },
   "web/src/views/UsersPage.tsx": {
     "long_line_count": 4,

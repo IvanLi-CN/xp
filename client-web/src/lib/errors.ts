@@ -44,6 +44,7 @@ export function classify(raw: unknown): Verdict {
       "transport",
       "拉取失败：路由器连不上这个地址。",
     ],
+    [/load failed|aborted/i, "transport", "请求中断：路由器没有完成应答。"],
   ];
   for (const [pattern, kind, message] of table) {
     if (pattern.test(text)) return { kind, message, matched: true };

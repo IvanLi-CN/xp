@@ -23,8 +23,9 @@ Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。
    `listen`、配置与控制 socket 路径、策略路由与 DNS VIP），init 脚本传
    `--role`、`--config`、`--control-socket`、`--listen`；端点与 DNS 的唯一真源是 JSON 文档。
    没有 `--config-dir` 参数。
-3. **控制 socket 为 `/run/xp-client/core.sock`**（unix stream，root）：目录以 `0700` 创建，
-   socket 为 `0600`；帧是 4 字节大端长度前缀（上限 1 MiB）后接 JSON。
+3. **控制 socket 为 `/run/xp-client/core.sock`**（unix stream）：目录以 `0700` 创建，
+   socket 为 `0600`；帧是 4 字节大端长度前缀（上限 1 MiB）后接 JSON。目录权限与属主由
+   ADR 0052 决定 6 取代：`/run/xp-client` 归 `xp-client` 账户所有（`0750`），socket 由 core 绑定。
 4. **线上形状**：请求为
    `{"protocol_version": u32, "request_id": u64, "operation": {"kind": "<name>", ...}}`，
    `operation` 以 `tag = "kind"` 区分，取 `status`、`prepare {snapshot}`、

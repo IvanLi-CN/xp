@@ -61,13 +61,18 @@ function logout(): void {
 
 async function login(): Promise<void> {
   const input = byId<HTMLInputElement>("token");
+  const button = byId<HTMLButtonElement>("loginBtn");
   const candidate = input.value.trim();
+  if (button.disabled) return;
   byId("loginErr").textContent = "";
+  button.disabled = true;
   try {
     const response = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: candidate }),
+      // A dropped connection used to leave the form looking inert; bound the wait instead.
+      signal: AbortSignal.timeout(30_000),
     });
     // A 503 (the daemon's connection cap) and a 400 are not a wrong token, and a non-JSON
     // body must not reach the operator as a parser message.
@@ -83,9 +88,15 @@ async function login(): Promise<void> {
     await refresh();
     // Without this a fresh login shows one snapshot and then freezes: only the page-load
     // path used to start the interval.
-    startPolling();
+    if (getToken() && !document.hidden) startPolling();
   } catch (error) {
-    byId("loginErr").textContent = (error as Error).message;
+    const name = error instanceof Error ? error.name : "";
+    byId("loginErr").textContent =
+      name === "TimeoutError" || name === "AbortError"
+        ? "登录请求超时：路由器没有响应，请稍后重试。"
+        : (error as Error).message;
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -142,7 +153,7 @@ document.title = `xp-client · ${location.host}`;
 if (getToken()) {
   showSession(true);
   void refresh();
-  startPolling();
+  if (!document.hidden) startPolling();
 } else {
   showSession(false);
 }

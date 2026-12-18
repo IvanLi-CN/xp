@@ -14,13 +14,21 @@ const STATE_WORDS: Record<string, [string, string]> = {
   failed: ["is-down", "异常"],
 };
 
-export function renderState(core: CoreStatus | undefined): void {
+export function renderState(core: CoreStatus | null | undefined): void {
   const state = byId("coreState");
   const label = child(state, "b");
-  if (!core || core.ok === false) {
-    const reason = core?.error ? classify(core.error).message : "内核没有响应。";
+  if (!core) {
+    // A document without a usable endpoint starts no core at all; the absent document is
+    // the legitimate idle state, not a monitoring alarm.
+    state.className = "state is-unknown";
+    label.textContent = "未运行";
+    setText(byId("statusErr"), "");
+    return;
+  }
+  if (core.ok === false) {
+    const reason = core.error ? classify(core.error).message : "内核没有响应。";
     state.className = "state is-down";
-    label.textContent = core?.error ? "不可达" : "未运行";
+    label.textContent = core.error ? "不可达" : "未运行";
     setText(byId("statusErr"), reason);
     return;
   }

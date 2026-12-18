@@ -80,7 +80,9 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
         }
         match import_uri_at(line, client_key, index) {
             Ok(endpoint) => endpoints.push(endpoint),
-            Err(error) => skipped.push(format!("{line}: {error}")),
+            // The line itself carries credentials (UUIDs, passwords), so it never goes back
+            // through an API response: the position and the reason are enough to fix it.
+            Err(error) => skipped.push(format!("line {}: {error}", index + 1)),
         }
     }
     Ok(ImportReport {
@@ -513,7 +515,14 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
                 .get("sni")
                 .filter(|name| !name.is_empty())
                 .cloned()
-                .unwrap_or_else(|| host.clone());
+                // `host_str()` keeps the brackets of an IPv6 literal; rustls rejects that as a
+                // server name, so the bare address becomes the SNI default while the address
+                // field keeps the bracketed form.
+                .unwrap_or_else(|| {
+                    host.trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_owned()
+                });
             let allow_insecure = query
                 .get("insecure")
                 .map(|value| value == "1" || value == "true")

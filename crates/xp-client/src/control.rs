@@ -44,7 +44,9 @@ impl CoreState {
             metrics,
             generation: AtomicU64::new(1),
             status: Mutex::new(GenerationState::Active),
-            prepared: AtomicU64::new(1),
+            // The staged counter starts one above the running generation, so the first
+            // `prepare`/`activate` advances past the value a fresh core reports.
+            prepared: AtomicU64::new(2),
             pending: Mutex::new(None),
             dispatcher,
             resolver,
@@ -109,10 +111,14 @@ struct ClientResponse {
 
 /// Serves the control socket until the listener fails.
 pub async fn serve(path: PathBuf, state: Arc<CoreState>) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    // An empty parent is the current directory, and `set_permissions("")` fails with ENOENT.
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         // Only a directory this endpoint creates is narrowed: an operator-supplied parent
-        // such as /tmp is shared, and an empty parent is the current directory.
-        let existed = !parent.as_os_str().is_empty() && tokio::fs::try_exists(parent).await?;
+        // such as /tmp is shared.
+        let existed = tokio::fs::try_exists(parent).await?;
         tokio::fs::create_dir_all(parent).await?;
         if !existed {
             // The socket carries root-only authority. Restricting the directory before
@@ -360,12 +366,46 @@ pub async fn request(path: &std::path::Path, operation: Operation) -> io::Result
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control reply timed out"))??
     .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "control closed"))?;
-    serde_json::from_slice(&frame).map_err(io::Error::other)
+    let reply: StatusReply = serde_json::from_slice(&frame).map_err(io::Error::other)?;
+    // The core rejects a mismatched request version; the daemon half has to reject a reply
+    // from a binary that speaks another version instead of trusting matching field names.
+    if reply.protocol_version != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "control replied protocol_version {} (expected {PROTOCOL_VERSION})",
+                reply.protocol_version
+            ),
+        ));
+    }
+    Ok(reply)
 }
 
 /// Queries the core state.
 pub async fn status(path: &std::path::Path) -> io::Result<StatusReply> {
     request(path, Operation::Status).await
+}
+
+/// Waits for a freshly started core to answer on its control socket.
+pub async fn wait_ready(
+    path: &std::path::Path,
+    child: &mut tokio::process::Child,
+) -> io::Result<StatusReply> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "control socket not ready");
+    for _ in 0..50 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(io::Error::other(format!(
+                "core exited during startup ({status})"
+            )));
+        }
+        match tokio::time::timeout(Duration::from_millis(500), status(path)).await {
+            Ok(Ok(reply)) => return Ok(reply),
+            Ok(Err(error)) => last = error,
+            Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "status timed out"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(last)
 }
 
 /// Asks the core to exit.

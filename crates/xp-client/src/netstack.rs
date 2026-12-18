@@ -285,11 +285,10 @@ impl Netstack {
             return;
         }
         let capacity = self.config.max_connections;
-        let open = self
-            .conns
-            .iter()
-            .filter(|conn| !conn.shared.closed.load(Ordering::Acquire))
-            .count();
+        // Every entry owns a socket and its preallocated buffers until `service_conns` reaps
+        // it. A flow task that ended while its peer keeps the half-open socket alive set
+        // `closed` early; counting only live tasks let those sockets pile up past the ceiling.
+        let open = self.conns.len();
         let pending: usize = self.listeners.values().map(Vec::len).sum();
         if open + pending >= capacity {
             return;

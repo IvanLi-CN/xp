@@ -94,12 +94,11 @@ fn inherit_tun(config: &ClientConfig) -> Result<crate::packet_io::linux::TunDevi
     let Some(fd) = crate::privilege::inherited_fd(crate::privilege::TUN_FD_ENV) else {
         return open_tun(config);
     };
-    crate::packet_io::linux::TunDevice::from_fd(
-        crate::privilege::adopt(fd),
-        &config.tun.name,
-        config.tun.mtu,
-    )
-    .with_context(|| format!("adopt tun {}", config.tun.name))
+    // SAFETY: the daemon clears `CLOEXEC` on this descriptor, passes its number only to this
+    // child and keeps its own duplicate, so this process is the sole owner of the number.
+    let tun = unsafe { crate::privilege::adopt(fd) };
+    crate::packet_io::linux::TunDevice::from_fd(tun, &config.tun.name, config.tun.mtu)
+        .with_context(|| format!("adopt tun {}", config.tun.name))
 }
 
 #[cfg(target_os = "linux")]

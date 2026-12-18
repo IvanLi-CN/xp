@@ -226,7 +226,7 @@ run_round() {
   ip route get 10.99.0.1 | grep -q 'dev xp0' ||
     { echo "$name: route does not use xp0" >&2; exit 3; }
   status=0
-  body=$(curl -sS --max-time 20 http://10.99.0.1:18080/hello.txt) || status=$?
+  body=$(curl --noproxy '*' -sS --max-time 20 http://10.99.0.1:18080/hello.txt) || status=$?
   echo "$name: curl_status=$status body=$body"
   python3 - "$WORK/core-$name.sock" "$name" <<'PY'
 import json, socket, struct, sys

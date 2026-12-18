@@ -268,6 +268,12 @@ impl DaemonState {
         drop(config_file);
         let pid = child.id().unwrap_or(0);
         *guard = Some(child);
+        // A fresh core binds only after resolving and building; Prepare must not see ENOENT.
+        if let Some(child) = guard.as_mut() {
+            control::wait_ready(&self.control_socket, child)
+                .await
+                .context("core control socket")?;
+        }
         Ok(pid)
     }
 
@@ -563,6 +569,9 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             // refuses to start with, and the next start reads this file; the request reports
             // whether the running core took it instead of failing the save.
             store::save(&state.config_path, &config)?;
+            // A rewritten document can name a new feed or cycle; the timer must not sleep out
+            // a deadline computed from the old one.
+            state.refresher.replan().await;
             match state.apply_config(&config).await {
                 Ok(()) => Ok(json!({
                     "ok": true,

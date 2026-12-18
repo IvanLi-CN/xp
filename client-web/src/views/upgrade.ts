@@ -63,7 +63,9 @@ export async function runUpgrade(): Promise<void> {
     await page.refresh();
   } catch (error) {
     const failure = classify((error as Error).message);
-    if (failure.kind === "transport") {
+    const aborted =
+      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    if (failure.kind === "transport" || aborted) {
       // The daemon does not abandon the transaction when the client disconnects, so a
       // dropped reply says nothing about the candidate: report the unknown, not a failure.
       // A retry is safe because the daemon rejects a second start while one is running.
@@ -74,7 +76,9 @@ export async function runUpgrade(): Promise<void> {
         raw: (error as Error).message,
       });
     } else {
-      setFailure("upResult", failure.message);
+      // The original string is the evidence: passing the classified sentence as `raw` made
+      // `setOutcome` suppress the details block and lose the concrete path or digest.
+      setFailure("upResult", (error as Error).message);
     }
   } finally {
     setText(button, "校验并升级");

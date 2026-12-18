@@ -90,8 +90,18 @@ pub fn ensure_token(config_path: &Path) -> Result<String> {
         file.read_exact(&mut raw).context("read /dev/urandom")?;
     }
     let token = hex::encode(raw);
+    // A regenerated token must not be written through an existing inode: `mode` applies only
+    // at creation, so a wide or stale file kept its permissions until `restrict` ran. The
+    // invalid file is removed first and the new one created exclusively at 0600.
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("remove {}", path.display()));
+        }
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

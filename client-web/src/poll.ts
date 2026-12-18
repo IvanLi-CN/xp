@@ -7,9 +7,11 @@ import { renderStatus } from "./render";
 import { ui } from "./state";
 
 let polling = 0;
+/** The status request in flight, if any. */
+let active: Promise<ApiStatus | null> | null = null;
 
 export function startPolling(): void {
-  if (!polling) polling = window.setInterval(() => void refresh(), 2000);
+  if (!polling) polling = window.setInterval(() => void refreshIfIdle(), 2000);
 }
 
 export function stopPolling(): void {
@@ -19,10 +21,30 @@ export function stopPolling(): void {
   }
 }
 
+/** A poll tick: skipped while a request is in flight, so a slow router never stacks requests. */
+export async function refreshIfIdle(): Promise<ApiStatus | null> {
+  if (active) return null;
+  return runRefresh();
+}
+
+/** A fresh snapshot for a caller that just mutated state: waits out any request in flight and
+ *  then reads again, so the result is newer than the change instead of being dropped. */
 export async function refresh(): Promise<ApiStatus | null> {
-  // One request at a time: on a slow router the next tick must not stack behind the last one,
-  // and a late answer must not overwrite a newer snapshot.
-  if (ui.inFlight) return null;
+  if (active) await active.catch(() => null);
+  return runRefresh();
+}
+
+async function runRefresh(): Promise<ApiStatus | null> {
+  const pending = performRefresh();
+  active = pending;
+  try {
+    return await pending;
+  } finally {
+    if (active === pending) active = null;
+  }
+}
+
+async function performRefresh(): Promise<ApiStatus | null> {
   ui.inFlight = true;
   try {
     const status = await api<ApiStatus>("/api/status");

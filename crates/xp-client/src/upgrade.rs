@@ -243,6 +243,13 @@ impl DaemonState {
         let staged = exe.with_extension("new");
         let backup = exe.with_extension("prev");
         let marker = exe.with_extension("upgrade");
+        // An interrupted transaction still holds the only known-good build in `.prev`;
+        // staging over it would leave the next start with nothing usable to restore.
+        if tokio::fs::try_exists(&marker).await.unwrap_or(true) {
+            return Err(fail(anyhow::anyhow!(
+                "an interrupted upgrade is pending: restart the daemon before retrying"
+            )));
+        }
         // Hash and stage in one streaming pass. Holding a whole candidate in memory is the
         // cheapest way to kill this daemon, and the bytes written are the bytes hashed, so
         // the checksum still covers exactly what would be installed.

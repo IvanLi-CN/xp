@@ -23,6 +23,9 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// lifetime its authority asked for.
 const MIN_TTL: u32 = 1;
 const MAX_TTL: u32 = 3600;
+/// Per-entry cap on cached addresses: a TCP answer can carry thousands of records, and an
+/// unauthenticated LAN peer chooses which names fill the cache.
+const MAX_CACHED_ADDRESSES: usize = 64;
 const MAX_NAME_STEPS: usize = 128;
 /// Largest UDP answer this responder sends; a bigger one is truncated with TC set so the
 /// client retries over TCP instead of waiting for a datagram the stack cannot carry.
@@ -213,6 +216,8 @@ impl Resolver {
             // TTL 0 means "do not cache": the upstream is forcing a re-resolution.
             return;
         }
+        let mut addresses = addresses;
+        addresses.truncate(MAX_CACHED_ADDRESSES);
         let ttl = ttl.clamp(MIN_TTL, MAX_TTL);
         let mut cache = self.cache.lock().expect("cache");
         if cache.len() >= self.cache_capacity {

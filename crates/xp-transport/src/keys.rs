@@ -31,6 +31,11 @@ pub fn reality_material(
     let private_key = decode(private_key)?;
     let short_id =
         hex::decode(short_id.trim_start_matches("0x")).map_err(|error| error.to_string())?;
+    // The session id builder refuses more than eight bytes, so accepting a longer id here
+    // would let a document validate and then fail every handshake.
+    if short_id.len() > 8 {
+        return Err("REALITY short id must contain at most 8 bytes".to_owned());
+    }
     Ok(RealityMaterial {
         public_key,
         private_key,
@@ -47,4 +52,21 @@ pub fn ss2022_material(
     user_psk: &str,
 ) -> Result<([u8; PSK_LEN], [u8; PSK_LEN]), String> {
     Ok((decode_psk_b64(server_psk)?, decode_psk_b64(user_psk)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn rejects_a_short_id_longer_than_the_handshake_allows() {
+        let error = match reality_material(KEY, KEY, "001122334455667788") {
+            Ok(_) => panic!("nine bytes must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("short id"), "{error}");
+        reality_material(KEY, KEY, "0011223344556677").expect("eight bytes");
+    }
 }

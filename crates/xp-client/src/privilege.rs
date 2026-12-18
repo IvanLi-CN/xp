@@ -63,9 +63,13 @@ pub fn inherited_fd(name: &str) -> Option<RawFd> {
 }
 
 /// Takes ownership of a descriptor the daemon passed to this process.
-pub fn adopt(fd: RawFd) -> OwnedFd {
-    // SAFETY: the daemon opened this descriptor, cleared `CLOEXEC` on it and gave its number
-    // to exactly this child, so the child is the only owner.
+///
+/// # Safety
+///
+/// `fd` must be an open descriptor this process owns exclusively: the caller must not also
+/// hold an `OwnedFd` for it. A duplicated number makes `OwnedFd` close a descriptor another
+/// owner may still use.
+pub unsafe fn adopt(fd: RawFd) -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(fd) }
 }
 

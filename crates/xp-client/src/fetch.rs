@@ -60,7 +60,9 @@ pub async fn fetch_text_with_headers(url: &str, headers: &[(String, String)]) ->
 /// steer it into the router's own services. Hostnames are not resolved here, so a
 /// redirect to a name that resolves to an internal address is not caught by this check.
 fn redirect_policy(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
-    if attempt.previous().len() >= MAX_REDIRECTS {
+    // `previous()` includes the initial URL, so `len()` counts hops plus one; the limit is
+    // reached only once a fifth URL would be followed.
+    if attempt.previous().len() > MAX_REDIRECTS {
         return attempt.error("subscription has too many redirects");
     }
     let url = attempt.url();

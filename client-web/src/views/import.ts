@@ -56,9 +56,10 @@ export async function importPaste(): Promise<void> {
       : "";
     field.value = "";
     markUrlClean();
-    await page.refresh();
-    const name = nameOf(page.status()?.config?.endpoints, body.selected);
-    setSuccess("importResult", `已导入 ${body.imported} 个端点，当前 ${name}${note}`);
+    const fresh = await page.refresh();
+    const name = nameOf((fresh ?? page.status())?.config?.endpoints, body.selected);
+    const current = name && name !== body.selected ? `，当前 ${name}` : "";
+    setSuccess("importResult", `已导入 ${body.imported} 个端点${current}${note}`);
   } catch (error) {
     setFailure("importResult", (error as Error).message, {
       kind: "input",

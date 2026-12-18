@@ -24,7 +24,7 @@ cleanup() {
   [ -n "${daemon_pid:-}" ] && kill "$daemon_pid" 2>/dev/null || true
   # The core shares the binary name, so it is identified by the socket it was told to use
   # instead of by name: a name match would also kill an unrelated dev build.
-  pkill -f "$WORK/core.sock" 2>/dev/null || true
+  pkill -f "$WORK/run/core.sock" 2>/dev/null || true
   ip link del xp0 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM

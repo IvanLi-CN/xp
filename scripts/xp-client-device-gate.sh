@@ -50,4 +50,5 @@ scp -q "$ROOT/scripts/xp-client-device-gate.remote" "$HOST:/tmp/" || {
 	echo "could not copy the router-side script to $HOST" >&2
 	exit 1
 }
-exec ssh "$HOST" 'sh /tmp/xp-client-device-gate.remote'
+# Not `exec`: replacing this shell discards the EXIT trap that removes the temp tree.
+ssh "$HOST" 'sh /tmp/xp-client-device-gate.remote'
