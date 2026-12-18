@@ -4,6 +4,7 @@
 //! all. It never substitutes for a live answer from a node that does respond, and it is rejected
 //! unless the signed request came from the exact node it describes.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::{Extension, Json, http::StatusCode};
@@ -146,6 +147,16 @@ async fn report_own_capabilities_once(
     else {
         anyhow::bail!("leader is not part of the current membership view");
     };
+    // The internal-auth v2 acknowledgement is bound to the responder's node id. An empty peer id
+    // makes every signed report fail ack verification, which silently kept followers out of the
+    // persisted capability reports that the scrape directory reads.
+    let leader_node_id = {
+        let store = state.store.lock().await;
+        leader_node_id_for(&store.state().nodes, leader_id)
+    };
+    let Some(leader_node_id) = leader_node_id else {
+        anyhow::bail!("leader node is not in DesiredState");
+    };
     let capabilities = own_capabilities(state).await;
     let identity = (
         leader_base_url.clone(),
@@ -163,15 +174,7 @@ async fn report_own_capabilities_once(
         "xp_version": crate::version::VERSION,
         "capabilities": capabilities,
     }))?;
-    let peer = crate::control_plane_mesh::MeshPeerTarget {
-        node_id: String::new(),
-        node_name: String::new(),
-        mesh_base_url: None,
-        endpoint_transport: None,
-        endpoint_fingerprint: None,
-        mesh_reason: crate::mesh_telemetry::MeshPeerReason::MissingEndpoint,
-        public_base_url: leader_base_url,
-    };
+    let peer = report_peer_target(leader_node_id, leader_base_url);
     let request = crate::control_plane_mesh::MeshRequest {
         method: reqwest::Method::POST,
         path_and_query: "/api/admin/_internal/report-node-state".to_string(),
@@ -200,6 +203,33 @@ async fn report_own_capabilities_once(
     }
     *reported = Some(identity);
     Ok(())
+}
+
+fn leader_node_id_for(
+    nodes: &BTreeMap<String, crate::domain::Node>,
+    leader_id: crate::raft::types::NodeId,
+) -> Option<String> {
+    nodes
+        .values()
+        .find(|node| {
+            crate::raft::types::raft_node_id_from_ulid(&node.node_id).ok() == Some(leader_id)
+        })
+        .map(|node| node.node_id.clone())
+}
+
+fn report_peer_target(
+    leader_node_id: String,
+    leader_base_url: String,
+) -> crate::control_plane_mesh::MeshPeerTarget {
+    crate::control_plane_mesh::MeshPeerTarget {
+        node_id: leader_node_id,
+        node_name: String::new(),
+        mesh_base_url: None,
+        endpoint_transport: None,
+        endpoint_fingerprint: None,
+        mesh_reason: crate::mesh_telemetry::MeshPeerReason::MissingEndpoint,
+        public_base_url: leader_base_url,
+    }
 }
 
 async fn record_locally(state: &AppState) -> anyhow::Result<()> {
@@ -257,7 +287,7 @@ fn advertise_scrape_capability(capabilities: &mut Vec<String>, metrics_configure
 
 #[cfg(test)]
 mod tests {
-    use super::advertise_scrape_capability;
+    use super::*;
 
     fn base() -> Vec<String> {
         vec![
@@ -284,5 +314,31 @@ mod tests {
                 .iter()
                 .any(|capability| capability == "api.health")
         );
+    }
+
+    #[test]
+    fn the_report_peer_carries_the_leader_node_id() {
+        let leader_id = xp_test_fixtures::identifier_ulid_a();
+        let raft_id =
+            crate::raft::types::raft_node_id_from_ulid(xp_test_fixtures::identifier_ulid_a())
+                .unwrap();
+        let node = crate::domain::Node {
+            node_id: xp_test_fixtures::identifier_ulid_a().to_string(),
+            node_name: xp_test_fixtures::primary_node_name().to_string(),
+            access_host: xp_test_fixtures::primary_host().to_string(),
+            api_base_url: xp_test_fixtures::primary_api_url().to_string(),
+            quota_limit_bytes: 0,
+            quota_reset: crate::domain::NodeQuotaReset::default(),
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(node.node_id.clone(), node);
+
+        // The acknowledgement is bound to the responder id; an empty peer id makes every follower
+        // report fail verification silently.
+        let resolved = leader_node_id_for(&nodes, raft_id).unwrap();
+        let peer = report_peer_target(resolved, xp_test_fixtures::primary_api_url().to_string());
+        assert_eq!(peer.node_id, leader_id);
+        assert_eq!(peer.public_base_url, xp_test_fixtures::primary_api_url());
+        assert_eq!(leader_node_id_for(&nodes, raft_id.wrapping_add(1)), None);
     }
 }
