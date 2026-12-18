@@ -319,9 +319,11 @@ mod tests {
     #[test]
     fn the_report_peer_carries_the_leader_node_id() {
         let leader_id = xp_test_fixtures::identifier_ulid_a();
-        let raft_id = crate::raft::types::raft_node_id_from_ulid(leader_id).unwrap();
+        let raft_id =
+            crate::raft::types::raft_node_id_from_ulid(xp_test_fixtures::identifier_ulid_a())
+                .unwrap();
         let node = crate::domain::Node {
-            node_id: leader_id.to_string(),
+            node_id: xp_test_fixtures::identifier_ulid_a().to_string(),
             node_name: xp_test_fixtures::primary_node_name().to_string(),
             access_host: xp_test_fixtures::primary_host().to_string(),
             api_base_url: xp_test_fixtures::primary_api_url().to_string(),
