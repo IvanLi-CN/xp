@@ -235,6 +235,15 @@ pub struct Config {
     pub admin_token_hash: String,
 
     #[arg(
+        long = "metrics-scrape-token-hash",
+        global = true,
+        env = "XP_METRICS_SCRAPE_TOKEN_HASH",
+        value_name = "HASH",
+        default_value = ""
+    )]
+    pub metrics_scrape_token_hash: String,
+
+    #[arg(
         long,
         global = true,
         env = "XP_NODE_NAME",
@@ -509,9 +518,30 @@ pub struct Config {
     pub ip_geo_origin: String,
 }
 
+/// Whether the scrape hash is a copy of the admin hash.
+///
+/// Reusing it would hand the collector a credential that also opens the admin API, which the
+/// publication decision rejects. Both sides are trimmed because `/etc/xp/xp.env` and Compose
+/// values arrive verbatim: padding must not disguise a copy.
+pub(crate) fn duplicates_admin_hash(metrics: &str, admin: &str) -> bool {
+    let metrics = metrics.trim();
+    !metrics.is_empty() && metrics == admin.trim()
+}
+
 impl Config {
     pub fn admin_token_hash(&self) -> Option<AdminTokenHash> {
         parse_admin_token_hash(&self.admin_token_hash)
+    }
+
+    /// The read-only scrape credential, or `None` when this node does not publish metrics.
+    pub fn metrics_scrape_token_hash(&self) -> Option<AdminTokenHash> {
+        if duplicates_admin_hash(&self.metrics_scrape_token_hash, &self.admin_token_hash) {
+            return None;
+        }
+        // A hash outside the verification profile parses but never authenticates, so advertising it
+        // would publish a target that can only answer 401.
+        parse_admin_token_hash(&self.metrics_scrape_token_hash)
+            .filter(crate::admin_token::is_verifiable_admin_token_hash)
     }
 
     pub fn effective_cloudflared_monitor_mode(&self) -> XrayRestartMode {

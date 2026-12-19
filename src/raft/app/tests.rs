@@ -329,3 +329,41 @@ async fn forwarded_client_write_failures_keep_safe_outcome_details() {
         task.abort();
     }
 }
+
+#[test]
+fn xmux_change_detection_covers_forwarded_create_patch_and_reset() {
+    let mut endpoint = Endpoint {
+        endpoint_id: xp_test_fixtures::primary_endpoint_id().to_owned(),
+        node_id: xp_test_fixtures::primary_node_id().to_owned(),
+        tag: xp_test_fixtures::primary_endpoint_tag().to_owned(),
+        kind: EndpointKind::VlessRealityVisionTcp,
+        port: 443,
+        meta: json!({}),
+    };
+    let baseline = endpoint.clone();
+    endpoint.meta["mihomo_xmux"] = json!({"max_connections": "2"});
+    assert!(xmux_command_requires_local_leader(
+        &DesiredStateCommand::UpsertEndpoint {
+            endpoint: endpoint.clone(),
+            expected: None,
+        }
+    ));
+    assert!(xmux_command_requires_local_leader(
+        &DesiredStateCommand::UpsertEndpoint {
+            endpoint: endpoint.clone(),
+            expected: Some(baseline.clone()),
+        }
+    ));
+    assert!(!xmux_command_requires_local_leader(
+        &DesiredStateCommand::UpsertEndpoint {
+            endpoint: endpoint.clone(),
+            expected: Some(endpoint.clone()),
+        }
+    ));
+    assert!(xmux_command_requires_local_leader(
+        &DesiredStateCommand::UpsertEndpoint {
+            endpoint: baseline,
+            expected: Some(endpoint),
+        }
+    ));
+}

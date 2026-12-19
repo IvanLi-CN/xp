@@ -531,12 +531,12 @@
   "src/http/mod.rs": {
     "long_line_count": 5,
     "max_line_length": 128,
-    "source_lines": 8838
+    "source_lines": 8859
   },
   "src/http/tests.rs": {
     "long_line_count": 3,
     "max_line_length": 142,
-    "source_lines": 10015
+    "source_lines": 10018
   },
   "src/ip_geo_db.rs": {
     "long_line_count": 2,

@@ -1,167 +1,70 @@
-use crate::admin_token::{
-    hash_admin_token_argon2id, is_default_admin_token_hash_profile,
-    parse_admin_token_hash as parse_hash_value,
-};
+//! `xp-ops admin-token show|set`.
+
 use crate::ops::cli::{AdminTokenSetArgs, AdminTokenShowArgs, ExitError};
 use crate::ops::paths::Paths;
-use crate::ops::util::{
-    chmod, ensure_dir, is_test_root, shell_quote_single, shell_unquote_wrapping_quotes,
-    write_string_if_changed,
+use crate::ops::token_env::{
+    ADMIN_TOKEN_KEY, EnvHashSpec, duplicates_stored_credential, persist_hash, resolve_hash,
+    show_hash,
 };
-use std::io::Read;
+
+pub(crate) const ADMIN_TOKEN: EnvHashSpec = EnvHashSpec {
+    hash_key: ADMIN_TOKEN_KEY,
+    obsolete_plaintext_key: Some("XP_ADMIN_TOKEN"),
+    label: "admin token",
+    require_default_profile: true,
+};
 
 pub async fn cmd_admin_token_show(paths: Paths, args: AdminTokenShowArgs) -> Result<(), ExitError> {
-    let path = paths.etc_xp_env();
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|_| ExitError::new(2, "token_missing: /etc/xp/xp.env not found"))?;
-
-    let token_hash = parse_admin_token_hash(&raw)
-        .ok_or_else(|| ExitError::new(2, "token_missing: XP_ADMIN_TOKEN_HASH not set"))?;
-    if parse_hash_value(&token_hash).is_none() {
-        return Err(ExitError::new(
-            2,
-            "token_invalid: XP_ADMIN_TOKEN_HASH is present but invalid",
-        ));
-    }
-
-    let output = if args.redacted {
-        redact_token(&token_hash)
-    } else {
-        token_hash
-    };
-
-    println!("{output}");
-    Ok(())
+    show_hash(&paths, &ADMIN_TOKEN, args.redacted)
 }
 
 pub async fn cmd_admin_token_set(paths: Paths, args: AdminTokenSetArgs) -> Result<(), ExitError> {
-    let env_path = paths.etc_xp_env();
-    let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
-
-    let hash_to_write = if let Some(hash) = args.hash.as_deref() {
-        let Some(hash) = parse_hash_value(hash) else {
-            return Err(ExitError::new(
-                2,
-                "invalid_input: --hash must be an argon2id PHC string",
-            ));
-        };
-        if !is_default_admin_token_hash_profile(&hash) {
-            return Err(ExitError::new(
-                2,
-                "invalid_input: --hash must use argon2id m=4096,t=3,p=1",
-            ));
-        }
-        hash.as_str().to_string()
-    } else {
-        let token = if let Some(token) = args.token.as_deref() {
-            token.to_string()
-        } else if args.token_stdin {
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| ExitError::new(4, format!("io_error: read stdin: {e}")))?;
-            buf.trim().to_string()
-        } else {
-            return Err(ExitError::new(
-                2,
-                "invalid_input: provide either --hash or --token / --token-stdin",
-            ));
-        };
-
-        let hash = hash_admin_token_argon2id(&token)
-            .map_err(|e| ExitError::new(2, format!("invalid_input: admin token hash: {e}")))?;
-        hash.as_str().to_string()
-    };
-
-    let mut retained = Vec::<String>::new();
-    for line in raw.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.starts_with("XP_ADMIN_TOKEN_HASH=") {
-            continue;
-        }
-        if !args.keep_plaintext && line.starts_with("XP_ADMIN_TOKEN=") {
-            continue;
-        }
-        retained.push(line.to_string());
-    }
-    let hash_to_write_quoted = shell_quote_single(&hash_to_write).map_err(|e| {
-        ExitError::new(
+    let credential = resolve_hash(
+        &ADMIN_TOKEN,
+        args.hash.as_deref(),
+        args.token.as_deref(),
+        args.token_stdin,
+    )?;
+    // The scrape credential reaches every node and the collector host; installing it here would
+    // hand that read-only secret the management API.
+    if duplicates_stored_credential(
+        &paths,
+        &crate::ops::metrics_token::METRICS_TOKEN,
+        credential.plaintext.as_deref(),
+        &credential.hash,
+    ) {
+        return Err(ExitError::new(
             2,
-            format!("invalid_input: XP_ADMIN_TOKEN_HASH cannot be written safely: {e}"),
-        )
-    })?;
-    retained.push(format!("XP_ADMIN_TOKEN_HASH={hash_to_write_quoted}"));
-    let content = format!("{}\n", retained.join("\n"));
-
+            "invalid_input: the admin token must not reuse the metrics scrape token",
+        ));
+    }
+    let hash = credential.hash;
     if args.dry_run {
         // Keep output stable for scripting; only indicate success.
         println!("ok");
         if !args.quiet {
-            eprintln!();
-            eprintln!("Next steps:");
-            eprintln!("- Restart local service: sudo xp-ops xp restart");
-            eprintln!(
-                "- Sync other instances (copy hash): sudo xp-ops admin-token set --hash '{}' && sudo xp-ops xp restart",
-                hash_to_write
-            );
-            eprintln!("- Verify (use your plaintext token, not the hash):");
-            eprintln!(
-                "  curl -fsS -H \"Authorization: Bearer <token>\" http://127.0.0.1:62416/api/admin/config && echo OK"
-            );
+            guidance(&hash);
         }
         return Ok(());
     }
-
-    ensure_dir(&paths.etc_xp_dir())
-        .map_err(|e| ExitError::new(4, format!("filesystem_error: {e}")))?;
-    write_string_if_changed(&env_path, &content)
-        .map_err(|e| ExitError::new(4, format!("filesystem_error: {e}")))?;
-    chmod(&env_path, 0o640).ok();
-    if !is_test_root(paths.root()) {
-        let _ = std::process::Command::new("chown")
-            .args(["root:xp", env_path.to_string_lossy().as_ref()])
-            .status();
-    }
+    persist_hash(&paths, &ADMIN_TOKEN, &hash, args.keep_plaintext)?;
     println!("ok");
     if !args.quiet {
-        eprintln!();
-        eprintln!("Next steps:");
-        eprintln!("- Restart local service: sudo xp-ops xp restart");
-        eprintln!(
-            "- Sync other instances (copy hash): sudo xp-ops admin-token set --hash '{}' && sudo xp-ops xp restart",
-            hash_to_write
-        );
-        eprintln!("- Verify (use your plaintext token, not the hash):");
-        eprintln!(
-            "  curl -fsS -H \"Authorization: Bearer <token>\" http://127.0.0.1:62416/api/admin/config && echo OK"
-        );
+        guidance(&hash);
     }
     Ok(())
 }
 
-fn parse_admin_token_hash(raw: &str) -> Option<String> {
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("XP_ADMIN_TOKEN_HASH=") {
-            let value = shell_unquote_wrapping_quotes(value);
-            if value.is_empty() {
-                return None;
-            }
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
-fn redact_token(token: &str) -> String {
-    let len = token.len();
-    if len <= 8 {
-        return "*".repeat(len);
-    }
-    let head = &token[..4];
-    let tail = &token[len - 4..];
-    format!("{head}{}{}", "*".repeat(len - 8), tail)
+fn guidance(hash: &str) {
+    eprintln!();
+    eprintln!("Next steps:");
+    eprintln!("- Restart local service: sudo xp-ops xp restart");
+    eprintln!(
+        "- Sync other instances (copy hash): sudo xp-ops admin-token set --hash '{}' && sudo xp-ops xp restart",
+        hash
+    );
+    eprintln!("- Verify (use your plaintext token, not the hash):");
+    eprintln!(
+        "  curl -fsS -H \"Authorization: Bearer <token>\" http://127.0.0.1:62416/api/admin/config && echo OK"
+    );
 }

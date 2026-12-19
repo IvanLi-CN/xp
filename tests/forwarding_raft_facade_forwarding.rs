@@ -325,6 +325,7 @@ async fn forwarding_raft_facade_client_write_forwards_to_leader() -> anyhow::Res
         cloudflared_openrc_service: "cloudflared".to_string(),
         data_dir: leader_dir.clone(),
         admin_token_hash: test_admin_token_hash(&admin_token),
+        metrics_scrape_token_hash: String::new(),
         node_name: cluster.node_name.clone(),
         access_host: cluster.access_host.clone(),
         api_base_url: admin_base_url.clone(),

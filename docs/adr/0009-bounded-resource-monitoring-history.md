@@ -10,7 +10,9 @@ and does not add an XP-controlled root collector.
 ## Considered Options
 
 - A generic Prometheus-style exporter or external TSDB would make cardinality,
-  retention, privilege, and deployment ownership unbounded.
+  retention, privilege, and deployment ownership unbounded. A bounded read-only
+  scrape export of the current Resource Sample was later accepted in ADR 0046;
+  this ADR still owns sampling, Rollups and retention.
 - Persisting every 15-second sample would multiply SQLite, transport, and
   repository cost without improving the supported operator views.
 - A root collector would make process PSS and I/O more complete on hardened

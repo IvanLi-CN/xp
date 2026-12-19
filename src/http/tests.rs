@@ -33,6 +33,8 @@ mod history_repository;
 #[path = "tests/ingress_runtime.rs"]
 mod ingress_runtime;
 mod managed_vless_create;
+#[path = "tests/metrics_publication.rs"]
+mod metrics_publication;
 #[path = "tests/mihomo_external_resource.rs"]
 mod mihomo_external_resource;
 mod mihomo_import_tests;
@@ -169,6 +171,7 @@ pub(super) fn test_config(data_dir: PathBuf) -> Config {
         cloudflared_openrc_service: "cloudflared".to_string(),
         data_dir,
         admin_token_hash: hash,
+        metrics_scrape_token_hash: String::new(),
         node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
         access_host: xp_test_fixtures::label_empty().to_owned(),
         api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
@@ -251,7 +254,22 @@ pub(super) fn app_with(
     tmp: &TempDir,
     reconcile: ReconcileHandle,
 ) -> (axum::Router, Arc<Mutex<JsonSnapshotStore>>) {
-    let config = test_config(tmp.path().to_path_buf());
+    let (router, store, _monitor) =
+        app_with_config(tmp, reconcile, test_config(tmp.path().to_path_buf()));
+    (router, store)
+}
+
+/// The router plus the resource monitor it serves scrapes from, so a route test can publish a
+/// known sample instead of whatever the host happened to read.
+fn app_with_config(
+    tmp: &TempDir,
+    reconcile: ReconcileHandle,
+    config: Config,
+) -> (
+    axum::Router,
+    Arc<Mutex<JsonSnapshotStore>>,
+    crate::resource_monitoring::ResourceMonitorHandle,
+) {
     let mut cluster = ClusterMetadata::init_new_cluster(
         tmp.path(),
         config.node_name.clone(),
@@ -288,7 +306,9 @@ pub(super) fn app_with(
         false,
     );
     let geo_db_update = test_geo_db_update_handle(&config, store.clone());
-    let router = build_router(
+    let (mesh_telemetry, mesh_client) =
+        super::mesh_handles(&config, &cluster, &reconcile, &cluster_ca_pem);
+    let (router, resource_monitor) = super::build_router_with_mesh_telemetry(
         config.clone(),
         store.clone(),
         reconcile,
@@ -307,8 +327,10 @@ pub(super) fn app_with(
         raft,
         None,
         geo_db_update,
+        mesh_telemetry,
+        mesh_client,
     );
-    (router, store)
+    (router, store, resource_monitor)
 }
 
 fn build_app_with_cluster_store_and_raft(
