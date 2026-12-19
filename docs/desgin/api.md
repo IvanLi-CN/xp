@@ -135,6 +135,29 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 本出口只提供瞬时值：Rollup、历史区间与留存都不经过它。完整指标族与错误码见
 `docs/specs/metrics-publication/contracts/api.md`。
 
+### 1.3.3 公开状态卡片（Public Status Card）
+
+供博客项目墙展示的匿名只读聚合，不经过管理员鉴权，仅对博客公开 origin
+`https://ivanli.cc` 与 `https://console.ivanli.cc` 在该路由上返回浏览器 CORS 头。
+响应使用 `Cache-Control: no-store`，并在进程内缓存 15 秒以收敛运维态扇出。
+
+- `GET /api/public/metrics/v1/xp`：返回 `kind: "xp"`、`observed_at`、`nodes` 与
+  `traffic_24h`。
+  - `nodes`：配置节点的公开 `name` 与 24 个 `uptime_24h` 小时状态（`up` / `degraded` /
+    `down` / `unknown`）。小时桶以观测时刻向下对齐到 5 分钟边界为终点，聚合该小时内两个
+    30 分钟运行态槽；缺失或只有部分已知状态时返回 `degraded` / `unknown`，不补零。
+  - `components_24h`：与 `uptime_24h` 平行的 24 个小时数组，每小时按
+    `xp`、当前 ingress（`xray` / `xp_proxy`）、`cloudflared`、`ddns` 顺序列出该节点的
+    启用组件状态 `{name, status}`，状态取值同 `uptime_24h`；两个 30 分钟槽聚合，禁用组件
+    不列出，升级前未记录组件明细的旧槽返回空数组而不反推状态。
+  - `traffic_24h`：与 uptime 同起点的 24 个连续小时桶，每桶汇总全节点 12 个 5 分钟
+    流量；`total_bytes` 可为 `null`，`complete=false` 表示缺报告、缺采样点或 lower-bound。
+  - 不返回节点 ID、`api_base_url`、`access_host`、用户、凭据或原始资源样本；节点重命名
+    后显示名同步变化。
+
+运行态槽的 `components` 为增量字段，旧数据与旧对端缺失时按无组件明细处理；启用组件
+列表与节点摘要计入规则一致。
+
 ### 1.4 服务配置只读视图
 
 `GET /api/admin/config`
@@ -347,7 +370,13 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
       "recent_slots": [
         {
           "slot_start": "RFC3339",
-          "status": "up|degraded|down|unknown"
+          "status": "up|degraded|down|unknown",
+          "components": [
+            {
+              "component": "xp|xray|xp_proxy|cloudflared|ddns",
+              "status": "up|degraded|down|unknown"
+            }
+          ]
         }
       ]
     }

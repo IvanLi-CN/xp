@@ -34,12 +34,14 @@ mod mihomo_import_api;
 mod mihomo_resource_route;
 mod node_delete;
 mod node_rejoin;
+pub(crate) mod public_metrics;
 mod raft_admin;
 mod raft_write_error;
 mod resource_alerts;
 mod resource_history_capacity;
 mod resource_mesh_error;
 mod resource_monitoring;
+mod runtime_slots;
 mod stale_learner_retirement;
 mod status_events;
 mod subscription_routes;
@@ -195,6 +197,7 @@ pub struct AppState {
     pub ops_github_client: reqwest::Client,
     pub mesh_client: MeshAwareHttpClient,
     pub mesh_telemetry: MeshTelemetryHandle,
+    pub(crate) public_metrics_cache: public_metrics::XpPublicMetricsCache,
     status_events: StatusEventsHub,
     pub reverse_relay: crate::reverse_relay::ReverseRelayRuntime,
     pub internal_idempotency: InternalIdempotencyLedger,
@@ -1076,6 +1079,7 @@ pub fn build_router_with_mesh_telemetry(
         ops_github_client,
         mesh_client,
         mesh_telemetry,
+        public_metrics_cache: public_metrics::XpPublicMetricsCache::default(),
         status_events: StatusEventsHub::new(),
         reverse_relay: crate::reverse_relay::ReverseRelayRuntime::default(),
         internal_idempotency,
@@ -1550,6 +1554,7 @@ pub fn build_router_with_mesh_telemetry(
             "/sub/{subscription_token}/xp-client",
             get(subscription_routes::get_client_projection),
         )
+        .merge(public_metrics::router())
         .merge(metrics_publication::router())
         .nest("/admin", admin)
         .fallback(fallback_not_found);
@@ -2669,24 +2674,6 @@ fn runtime_event_limit(query: &NodeRuntimeQuery) -> usize {
     query.events_limit.unwrap_or(200).clamp(0, 1000) as usize
 }
 
-fn runtime_slots_unknown() -> Vec<NodeRuntimeHistorySlot> {
-    let now = Utc::now();
-    let base = now
-        .with_minute(if now.minute() < 30 { 0 } else { 30 })
-        .and_then(|v| v.with_second(0))
-        .and_then(|v| v.with_nanosecond(0))
-        .unwrap_or(now);
-    let mut slots = Vec::with_capacity(7 * 24 * 2);
-    for i in (0..(7 * 24 * 2)).rev() {
-        let at = base - chrono::Duration::minutes((i as i64) * 30);
-        slots.push(NodeRuntimeHistorySlot {
-            slot_start: at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            status: RuntimeSummaryStatus::Unknown,
-        });
-    }
-    slots
-}
-
 fn runtime_components_unknown() -> Vec<ComponentRuntimeStatus> {
     let mut components = Vec::new();
     for component in [
@@ -2744,7 +2731,7 @@ fn node_runtime_list_item_unreachable(node: &Node) -> AdminNodeRuntimeListItem {
         },
         components: runtime_components_unknown(),
         ingress_runtime: None,
-        recent_slots: runtime_slots_unknown(),
+        recent_slots: runtime_slots::unknown_runtime_slots(),
     }
 }
 

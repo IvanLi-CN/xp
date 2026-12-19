@@ -8,6 +8,9 @@ use tower::util::ServiceExt;
 
 use super::{ReconcileHandle, TEST_ADMIN_TOKEN, app_with_config, test_config};
 
+#[path = "public_metrics.rs"]
+mod public_metrics_route;
+
 const SCRAPE_TOKEN: &str = "metrics-scrape-token-0123456789abcdef";
 const CAPABILITY: &str = crate::metrics_publication::METRICS_SCRAPE_CAPABILITY;
 const ADMIN_TOKEN: &str = TEST_ADMIN_TOKEN;
