@@ -595,6 +595,23 @@ fn emit_runtime_u64(
     }
 }
 
+pub(crate) const NODE_NAME_LABEL_MAX_BYTES: usize = 64;
+
+pub(crate) fn bounded_node_name(value: &str) -> String {
+    let mut name = String::new();
+    for character in value.trim().chars() {
+        if name.len() + character.len_utf8() > NODE_NAME_LABEL_MAX_BYTES {
+            break;
+        }
+        name.push(character);
+    }
+    if name.is_empty() {
+        "node".to_string()
+    } else {
+        name
+    }
+}
+
 pub(crate) fn family(out: &mut String, name: &str, help: &str) {
     use std::fmt::Write as _;
     let _ = writeln!(out, "# HELP {name} {help}");
@@ -710,6 +727,7 @@ pub fn scrape_targets(
         labels.insert("__scheme__".to_string(), "https".to_string());
         labels.insert("cluster".to_string(), cluster_id.to_string());
         labels.insert("node".to_string(), node.node_id.clone());
+        labels.insert("node_name".to_string(), bounded_node_name(&node.node_name));
         groups.push(ScrapeTargetGroup {
             targets: vec![address],
             labels,

@@ -708,6 +708,10 @@ fn target_directory_filters_by_capability() {
         groups[0].labels["node"],
         xp_test_fixtures::primary_node_id()
     );
+    assert_eq!(
+        groups[0].labels["node_name"],
+        xp_test_fixtures::primary_node_name()
+    );
 }
 
 #[test]

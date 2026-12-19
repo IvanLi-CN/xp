@@ -139,18 +139,18 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 
 `/api/metrics` 在原有资源与运行态指标后追加本节点的 `xp_public_*` 指标，供 Prometheus
 抓取和博客 Console 中转。它们不改变 scrape 鉴权与无浏览器 CORS 约束，也不暴露节点 ID、
-`api_base_url`、用户或凭据；prometheus 目标的 `node`/`instance` 标签由 scrape 配置维护，
-指标自身只携带显示用 `node_name`。
+`api_base_url`、用户或凭据；Prometheus 目标的 `node`/`node_name`/`instance` 标签由 HTTP SD
+抓取目标维护，指标样本自身不再重复携带节点显示名。
 
 - `xp_public_window_end_seconds`：本节点 24 小时卡片的共享窗口终点（5 分钟对齐的 Unix 秒）。
-- `xp_public_node_order{node_name}`：配置节点的显示顺序，从 1 开始。
-- `xp_public_node_uptime_hour{node_name,hour_offset}`：24 个小时（0 最旧、23 最新完成小时）的节点摘要状态码；
+- `xp_public_node_order`：配置节点的显示顺序，从 1 开始。
+- `xp_public_node_uptime_hour{hour_offset}`：24 个小时（0 最旧、23 最新完成小时）的节点摘要状态码；
   状态码为 `0 unknown`、`1 up`、`2 degraded`、`3 down`，每桶聚合两个 30 分钟运行态槽。
-- `xp_public_node_component_hour{node_name,component,hour_offset}`：启用组件的同口径状态码；
+- `xp_public_node_component_hour{component,hour_offset}`：启用组件的同口径状态码；
   组件按 `xp`、当前 ingress（`xray` / `xp_proxy`）、`cloudflared`、`ddns` 输出，
   禁用组件不输出，旧槽无组件明细时不反推。
-- `xp_public_traffic_hour_bytes{node_name,hour_offset}`：本节点该小时已知 uplink + downlink 字节数；无已知值时省略样本。
-- `xp_public_traffic_hour_complete{node_name,hour_offset}`：本节点该小时流量是否完整，1 或 0。
+- `xp_public_traffic_hour_bytes{hour_offset}`：本节点该小时已知 uplink + downlink 字节数；无已知值时省略样本。
+- `xp_public_traffic_hour_complete{hour_offset}`：本节点该小时流量是否完整，1 或 0。
 
 运行态槽的 `components` 为增量字段，旧数据与旧对端缺失时按无组件明细处理；启用组件
 列表与节点摘要计入规则一致。

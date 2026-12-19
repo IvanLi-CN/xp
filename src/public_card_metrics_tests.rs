@@ -205,7 +205,7 @@ fn renders_bounded_hour_series_with_offsets_and_node_name() {
         ));
     }
     let report = traffic_report_fixture(start - ChronoDuration::hours(23), 10, true);
-    let body = render(&runtime(slots), "101", 1, Some(&report), now);
+    let body = render(&runtime(slots), 1, Some(&report), now);
 
     assert!(body.contains("# TYPE xp_public_window_end_seconds gauge"));
     assert!(body.contains(&format!(
@@ -213,21 +213,17 @@ fn renders_bounded_hour_series_with_offsets_and_node_name() {
         floor_five_minutes(now).timestamp()
     )));
     assert_eq!(body.matches("xp_public_node_uptime_hour{").count(), HOURS);
-    assert!(body.contains("xp_public_node_uptime_hour{hour_offset=\"23\",node_name=\"101\"} 1\n"));
+    assert!(body.contains("xp_public_node_uptime_hour{hour_offset=\"23\"} 1\n"));
     assert!(body.contains(concat!(
         "xp_public_node_component_hour{component=\"xp_proxy\",",
-        "hour_offset=\"23\",node_name=\"101\"} 3\n"
+        "hour_offset=\"23\"} 3\n"
     )));
     assert_eq!(
         body.matches("xp_public_node_component_hour{").count(),
         HOURS * 3
     );
-    assert!(
-        body.contains("xp_public_traffic_hour_bytes{hour_offset=\"23\",node_name=\"101\"} 240\n")
-    );
-    assert!(
-        body.contains("xp_public_traffic_hour_complete{hour_offset=\"23\",node_name=\"101\"} 1\n")
-    );
+    assert!(body.contains("xp_public_traffic_hour_bytes{hour_offset=\"23\"} 240\n"));
+    assert!(body.contains("xp_public_traffic_hour_complete{hour_offset=\"23\"} 1\n"));
 }
 
 #[test]
@@ -242,15 +238,13 @@ fn omits_component_rows_for_slots_without_component_history() {
             &[],
         ),
     ];
-    let body = render(&runtime(slots), "101", 1, None, now);
+    let body = render(&runtime(slots), 1, None, now);
     assert!(!body.contains("xp_public_node_component_hour{"));
-    assert!(body.contains("xp_public_node_uptime_hour{hour_offset=\"0\",node_name=\"101\"} 0\n"));
+    assert!(body.contains("xp_public_node_uptime_hour{hour_offset=\"0\"} 0\n"));
     assert!(!body.contains("xp_public_traffic_hour_bytes{"));
     assert_eq!(
         body.matches("xp_public_traffic_hour_complete{").count(),
         HOURS
     );
-    assert!(
-        body.contains("xp_public_traffic_hour_complete{hour_offset=\"0\",node_name=\"101\"} 0\n")
-    );
+    assert!(body.contains("xp_public_traffic_hour_complete{hour_offset=\"0\"} 0\n"));
 }

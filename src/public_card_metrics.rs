@@ -22,7 +22,6 @@ use crate::{
 
 pub const HOURS: usize = 24;
 pub const STATUS_CARD_BODY_BOUND_BYTES: usize = 32_768;
-const NODE_NAME_LABEL_MAX_BYTES: usize = 64;
 pub const FIVE_MINUTE_STEP_SECONDS: i64 = 5 * 60;
 const FIVE_MINUTE_BUCKETS_PER_HOUR: usize = 12;
 const COMPONENT_ORDER: [&str; 5] = ["xp", "xray", RUNTIME_ROLE_XP_PROXY, "cloudflared", "ddns"];
@@ -52,21 +51,6 @@ fn floor_five_minutes(now: DateTime<Utc>) -> DateTime<Utc> {
     (now - ChronoDuration::seconds(since))
         .with_nanosecond(0)
         .unwrap_or(now)
-}
-
-fn bounded_node_name(value: &str) -> String {
-    let mut name = String::new();
-    for character in value.trim().chars() {
-        if name.len() + character.len_utf8() > NODE_NAME_LABEL_MAX_BYTES {
-            break;
-        }
-        name.push(character);
-    }
-    if name.is_empty() {
-        "node".to_string()
-    } else {
-        name
-    }
 }
 
 fn hour_starts(now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
@@ -273,12 +257,10 @@ fn aggregate_traffic_hours(
 /// relay can align nodes that scraped a few seconds apart.
 pub fn render(
     runtime: &LocalNodeRuntimeSnapshot,
-    node_name: &str,
     node_rank: u64,
     traffic: Option<&TrafficReport>,
     now: DateTime<Utc>,
 ) -> String {
-    let node_name = bounded_node_name(node_name);
     let hour_starts = hour_starts(now);
     let slots = slots_by_instant(&runtime.recent_slots);
     let traffic_hours = aggregate_traffic_hours(traffic, &hour_starts);
@@ -301,12 +283,7 @@ pub fn render(
         "xp_public_node_order",
         "Configured display order of one node, starting at 1.",
     );
-    sample(
-        &mut out,
-        "xp_public_node_order",
-        &[("node_name", &node_name)],
-        node_rank,
-    );
+    sample(&mut out, "xp_public_node_order", &[], node_rank);
 
     family(
         &mut out,
@@ -318,10 +295,7 @@ pub fn render(
         sample(
             &mut out,
             "xp_public_node_uptime_hour",
-            &[
-                ("hour_offset", &offset.to_string()),
-                ("node_name", &node_name),
-            ],
+            &[("hour_offset", &offset.to_string())],
             status_code(state),
         );
     }
@@ -339,7 +313,6 @@ pub fn render(
                 &[
                     ("component", component),
                     ("hour_offset", &offset.to_string()),
-                    ("node_name", &node_name),
                 ],
                 component_status_code(status),
             );
@@ -356,10 +329,7 @@ pub fn render(
             sample(
                 &mut out,
                 "xp_public_traffic_hour_bytes",
-                &[
-                    ("hour_offset", &offset.to_string()),
-                    ("node_name", &node_name),
-                ],
+                &[("hour_offset", &offset.to_string())],
                 total_bytes,
             );
         }
@@ -374,10 +344,7 @@ pub fn render(
         sample(
             &mut out,
             "xp_public_traffic_hour_complete",
-            &[
-                ("hour_offset", &offset.to_string()),
-                ("node_name", &node_name),
-            ],
+            &[("hour_offset", &offset.to_string())],
             u8::from(hour.complete),
         );
     }
