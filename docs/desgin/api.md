@@ -144,8 +144,9 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 
 - `xp_public_window_end_seconds`：本节点 24 小时卡片的共享窗口终点（5 分钟对齐的 Unix 秒）。
 - `xp_public_node_order`：配置节点的显示顺序，从 1 开始。
-- `xp_public_node_uptime_hour{hour_offset}`：24 个小时（0 最旧、23 最新完成小时）的节点摘要状态码；
-  状态码为 `0 unknown`、`1 up`、`2 degraded`、`3 down`，每桶聚合两个 30 分钟运行态槽。
+- `xp_public_node_uptime_hour{hour_offset}`：24 个小时（0 最旧、23 最新小时窗口）的节点摘要状态码；
+  状态码为 `0 unknown`、`1 up`、`2 degraded`、`3 down`。每桶从与小时窗口重叠时长最大的相邻
+  30 分钟运行态槽中取两个（重叠相同时取较早的一对），以适配 5 分钟对齐的滚动窗口。
 - `xp_public_node_component_hour{component,hour_offset}`：启用组件的同口径状态码；
   组件按 `xp`、当前 ingress（`xray` / `xp_proxy`）、`cloudflared`、`ddns` 输出，
   禁用组件不输出，旧槽无组件明细时不反推。

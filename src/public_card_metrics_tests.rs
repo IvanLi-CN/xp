@@ -87,6 +87,87 @@ fn maps_two_half_hour_slots_into_one_hour_bucket() {
 }
 
 #[test]
+fn picks_nearest_half_hour_slots_for_rolling_hour_buckets() {
+    let cases = [
+        (
+            "2026-12-18T11:00:00Z",
+            "2026-12-18T11:00:00Z",
+            "2026-12-18T11:30:00Z",
+        ),
+        (
+            "2026-12-18T11:05:00Z",
+            "2026-12-18T11:00:00Z",
+            "2026-12-18T11:30:00Z",
+        ),
+        (
+            "2026-12-18T11:15:00Z",
+            "2026-12-18T11:00:00Z",
+            "2026-12-18T11:30:00Z",
+        ),
+        (
+            "2026-12-18T11:20:00Z",
+            "2026-12-18T11:30:00Z",
+            "2026-12-18T12:00:00Z",
+        ),
+        (
+            "2026-12-18T11:30:00Z",
+            "2026-12-18T11:30:00Z",
+            "2026-12-18T12:00:00Z",
+        ),
+        (
+            "2026-12-18T11:35:00Z",
+            "2026-12-18T11:30:00Z",
+            "2026-12-18T12:00:00Z",
+        ),
+        (
+            "2026-12-18T11:45:00Z",
+            "2026-12-18T11:30:00Z",
+            "2026-12-18T12:00:00Z",
+        ),
+        (
+            "2026-12-18T11:50:00Z",
+            "2026-12-18T12:00:00Z",
+            "2026-12-18T12:30:00Z",
+        ),
+    ];
+    for (hour, expected_first, expected_second) in cases {
+        assert_eq!(
+            hour_slot_starts(date(hour)),
+            [date(expected_first), date(expected_second)],
+            "hour {hour}"
+        );
+    }
+}
+
+#[test]
+fn render_unaligned_window_uses_nearest_status_slots() {
+    let now = date("2026-12-18T12:36:00Z");
+    let slots = vec![
+        slot(
+            date("2026-12-18T11:30:00Z"),
+            RuntimeSummaryStatus::Up,
+            &[("xp", RuntimeStatus::Up)],
+        ),
+        slot(
+            date("2026-12-18T12:00:00Z"),
+            RuntimeSummaryStatus::Up,
+            &[("xp", RuntimeStatus::Up)],
+        ),
+        slot(
+            date("2026-12-18T12:30:00Z"),
+            RuntimeSummaryStatus::Down,
+            &[("xp", RuntimeStatus::Down)],
+        ),
+    ];
+    let body = render(&runtime(slots), 1, None, now);
+    assert_eq!(floor_five_minutes(now), date("2026-12-18T12:35:00Z"));
+    assert!(body.contains("xp_public_node_uptime_hour{hour_offset=\"23\"} 1\n"));
+    assert!(
+        body.contains("xp_public_node_component_hour{component=\"xp\",hour_offset=\"23\"} 1\n")
+    );
+}
+
+#[test]
 fn aggregates_component_statuses_without_hiding_missing_slots() {
     let start = hour_start("2026-12-18T12:34:00Z");
     let slots = BTreeMap::from([

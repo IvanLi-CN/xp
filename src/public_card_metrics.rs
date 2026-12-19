@@ -91,9 +91,17 @@ fn slots_by_instant(slots: &[NodeRuntimeHistorySlot]) -> BTreeMap<i64, SlotSnaps
 }
 
 fn hour_slot_starts(hour_start: DateTime<Utc>) -> [DateTime<Utc>; 2] {
-    let minutes = hour_start.minute();
-    let minutes_to_next_slot = (30 - (minutes % 30)) % 30;
-    let first = hour_start + ChronoDuration::minutes(minutes_to_next_slot as i64);
+    let slot_minute = if hour_start.minute() < 30 { 0 } else { 30 };
+    let slot_floor = hour_start
+        .with_minute(slot_minute)
+        .and_then(|value| value.with_second(0))
+        .and_then(|value| value.with_nanosecond(0))
+        .unwrap_or(hour_start);
+    let first = if hour_start.signed_duration_since(slot_floor) > ChronoDuration::minutes(15) {
+        slot_floor + ChronoDuration::minutes(30)
+    } else {
+        slot_floor
+    };
     [first, first + ChronoDuration::minutes(30)]
 }
 

@@ -29,16 +29,17 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
             + 1
     };
     let runtime = state.node_runtime.snapshot(0).await;
+    let now = Utc::now();
     let traffic = state
         .node_history
-        .node_traffic_report(&local_node_id, TrafficWindow::Hours24, Utc::now())
+        .node_traffic_report(&local_node_id, TrafficWindow::Hours24, now)
         .await;
     let mut body = crate::metrics_publication::render(snapshot.as_ref(), crate::version::VERSION);
     body.push_str(&crate::public_card_metrics::render(
         &runtime,
         node_rank,
         traffic.as_ref(),
-        Utc::now(),
+        now,
     ));
     (
         StatusCode::OK,
