@@ -107,6 +107,15 @@ struct TrafficPointSnapshot {
     complete: bool,
 }
 
+impl TrafficPointSnapshot {
+    fn new(total_bytes: Option<u64>, complete: bool) -> Self {
+        Self {
+            total_bytes,
+            complete,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RuntimeSlotSnapshot {
     status: RuntimeSummaryStatus,
@@ -289,10 +298,7 @@ fn traffic_point_snapshot(point: TrafficSeriesPoint) -> Option<(i64, TrafficPoin
     };
     Some((
         start.timestamp(),
-        TrafficPointSnapshot {
-            total_bytes,
-            complete: point.complete,
-        },
+        TrafficPointSnapshot::new(total_bytes, point.complete),
     ))
 }
 
@@ -415,18 +421,6 @@ mod tests {
             .with_timezone(&Utc)
     }
 
-    fn point(start: DateTime<Utc>, total: Option<u64>, complete: bool) -> TrafficSeriesPoint {
-        TrafficSeriesPoint {
-            start_at: rfc3339_seconds(start),
-            end_at: rfc3339_seconds(start + ChronoDuration::minutes(5)),
-            uplink_bytes: total,
-            downlink_bytes: Some(0),
-            total_bytes: total,
-            complete,
-            is_current_day: false,
-        }
-    }
-
     fn hour_start(now: &str) -> DateTime<Utc> {
         floor_to_five_minutes(date(now)) - ChronoDuration::hours(1)
     }
@@ -542,56 +536,19 @@ mod tests {
         let steps = (0..FIVE_MINUTE_BUCKETS_PER_HOUR)
             .map(|index| start + ChronoDuration::minutes((index * 5) as i64))
             .collect::<Vec<_>>();
-        let complete_report = traffic_points_by_instant(TrafficReport {
-            window: "24h".to_string(),
-            window_start_at: rfc3339_seconds(start),
-            window_end_at: rfc3339_seconds(start + ChronoDuration::hours(1)),
-            timezone: "UTC".to_string(),
-            summary: crate::node_history::TrafficSummary {
-                mode: "unlimited".to_string(),
-                cycle_start_at: None,
-                cycle_end_at: None,
-                uplink_bytes: 0,
-                downlink_bytes: 0,
-                total_bytes: 0,
-                complete: true,
-                tracking_since: None,
-            },
-            current: steps
+        let report_with = |per_point: u64| -> BTreeMap<i64, TrafficPointSnapshot> {
+            steps
                 .iter()
-                .map(|step| point(*step, Some(100), true))
-                .collect(),
-            reference: None,
-            partial: false,
-            sampling: None,
-            last_sample_at: None,
-            warnings: Vec::new(),
-        });
-        let second_report = traffic_points_by_instant(TrafficReport {
-            window: "24h".to_string(),
-            window_start_at: rfc3339_seconds(start),
-            window_end_at: rfc3339_seconds(start + ChronoDuration::hours(1)),
-            timezone: "UTC".to_string(),
-            summary: crate::node_history::TrafficSummary {
-                mode: "unlimited".to_string(),
-                cycle_start_at: None,
-                cycle_end_at: None,
-                uplink_bytes: 0,
-                downlink_bytes: 0,
-                total_bytes: 0,
-                complete: true,
-                tracking_since: None,
-            },
-            current: steps
-                .iter()
-                .map(|step| point(*step, Some(50), true))
-                .collect(),
-            reference: None,
-            partial: false,
-            sampling: None,
-            last_sample_at: None,
-            warnings: Vec::new(),
-        });
+                .map(|step| {
+                    (
+                        step.timestamp(),
+                        TrafficPointSnapshot::new(Some(per_point), true),
+                    )
+                })
+                .collect()
+        };
+        let complete_report = report_with(100);
+        let second_report = report_with(50);
 
         let complete = aggregate_traffic_hours(
             &[Some(complete_report.clone()), Some(second_report.clone())],
@@ -610,6 +567,26 @@ mod tests {
         let empty = aggregate_traffic_hours(&[None], &[start]);
         assert_eq!(empty[0].total_bytes, None);
         assert!(!empty[0].complete);
+    }
+
+    #[test]
+    fn traffic_series_points_sum_counters_and_preserve_completeness() {
+        let point = TrafficSeriesPoint {
+            start_at: xp_test_fixtures::probe_hour().to_owned(),
+            end_at: xp_test_fixtures::probe_latest_timestamp().to_owned(),
+            uplink_bytes: Some(xp_test_fixtures::traffic_bytes()),
+            downlink_bytes: Some(xp_test_fixtures::low_latency()),
+            total_bytes: Some(xp_test_fixtures::traffic_bytes()),
+            complete: true,
+            is_current_day: false,
+        };
+        let (instant, snapshot) = traffic_point_snapshot(point).expect("traffic point");
+        assert_eq!(instant, date(xp_test_fixtures::probe_hour()).timestamp());
+        assert_eq!(
+            snapshot.total_bytes,
+            Some(xp_test_fixtures::traffic_bytes() + xp_test_fixtures::low_latency())
+        );
+        assert!(snapshot.complete);
     }
 }
 
