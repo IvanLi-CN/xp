@@ -51,6 +51,7 @@ pub(super) fn app_state(directory: &std::path::Path) -> AppState {
         mihomo_resource_policy: Arc::new(MihomoResourcePolicy::load(directory).unwrap()),
         mihomo_resource_directory: Arc::new(mihomo_resources::ResourceDirectoryCache::new()),
         mesh_telemetry: MeshTelemetryHandle::load(directory).unwrap(),
+
         internal_idempotency: InternalIdempotencyLedger::load(directory).unwrap(),
         config: Arc::new(config),
         store,
