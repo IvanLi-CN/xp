@@ -488,6 +488,7 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
             let path = query.get("path").cloned().unwrap_or_else(|| "/".into());
             let kind = query.get("type").map(String::as_str).unwrap_or("tcp");
             anyhow::ensure!(kind == "xhttp", "vless uri type {kind} is not supported");
+            anyhow::ensure!(!query.contains_key("flow"), "vless flow is not supported");
             TransportConfig::Reality {
                 server_name,
                 server_public_key: public_key,

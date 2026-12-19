@@ -4,6 +4,7 @@
 //! fetched feed persists nothing unless the core accepted the new pool, so a failed attempt
 //! leaves the previous endpoint set exactly as it was and only the reported error moves.
 
+use crate::config::ensure_client_key;
 use crate::config::{
     ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, ProjectionState, SubscriptionConfig,
 };

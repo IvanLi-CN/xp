@@ -937,6 +937,12 @@ mod tests {
         let response = build_error(&message, &parsed, 2);
         assert_eq!(response[3] & 0x0F, 2);
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+        let truncated = build_truncated(&message, &parsed, 3);
+        assert_eq!(truncated[3] & 0x0F, 3);
+        assert_eq!(
+            u16::from_be_bytes([truncated[2], truncated[3]]) & 0x0200,
+            0x0200
+        );
     }
 
     #[test]
