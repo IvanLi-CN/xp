@@ -11,8 +11,15 @@
 
 /node_modules
 /web/node_modules
+/client-web/node_modules
+/client-web/dist
+/client-web/.vite
+/crates/xp-client/src/ui.generated.html.tmp
+/newbin/
+/target-999/
 /web/dist
 /web/dist-demo
+/dist
 /web/.vite
 /web/storybook-static
 /web/playwright-report
@@ -20,3 +27,6 @@
 .run/
 __pycache__/
 *.pyc
+
+# Archify diagram artifacts (generated)
+/.archify/

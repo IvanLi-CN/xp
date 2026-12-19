@@ -211,7 +211,7 @@ export function FrameworkErrorRecovery({
 
 					{repeatFailure ? (
 						<output
-							className="mt-5 flex items-start gap-2 text-sm text-warning"
+							className="mt-5 flex items-start gap-2 text-sm text-warning-text"
 							data-testid="repeat-failure"
 						>
 							<Icon name="tabler:history" size={18} />

@@ -38,6 +38,7 @@ SOURCE_SIZE_SUFFIXES = {
 }
 
 SKIP_DIRS = {
+    ".archify",
     ".codex",
     ".git",
     ".impeccable",
@@ -48,11 +49,15 @@ SKIP_DIRS = {
     "playwright-report",
     "storybook-static",
     "target",
+    "target-999",
 }
 
 SKIP_FILES = {
     "Cargo.lock",
     "bun.lock",
+    # Generated: `tokens.css` from web/src/styles.css, the page document from client-web/.
+    "tokens.css",
+    "ui.generated.html",
 }
 
 SKIP_SUFFIXES = {

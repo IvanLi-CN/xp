@@ -40,11 +40,6 @@
     "max_line_length": 99,
     "source_lines": 1027
   },
-  "crates/xp-proxy/src/main.rs": {
-    "long_line_count": 0,
-    "max_line_length": 100,
-    "source_lines": 1009
-  },
   "docs/adr/0001-mihomo-landing-and-relay-group-contract.md": {
     "long_line_count": 10,
     "max_line_length": 470
@@ -1002,12 +997,12 @@
   "web/src/views/UserDetailsPage.test.tsx": {
     "long_line_count": 8,
     "max_line_length": 156,
-    "source_lines": 1188
+    "source_lines": 1220
   },
   "web/src/views/UserDetailsPage.tsx": {
     "long_line_count": 14,
     "max_line_length": 151,
-    "source_lines": 1864
+    "source_lines": 1934
   },
   "web/src/views/UsersPage.tsx": {
     "long_line_count": 4,

@@ -44,7 +44,7 @@ export function CopyButton({
 				: "tabler:copy";
 	const iconClassName =
 		state === "copied"
-			? "text-success"
+			? "text-success-text"
 			: state === "error"
 				? "text-destructive"
 				: "opacity-70";

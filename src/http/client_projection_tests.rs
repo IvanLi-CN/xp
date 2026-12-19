@@ -1,0 +1,468 @@
+//! The client projection endpoint: shape, parity with the Mihomo projection and the log.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::tests::{
+    app_with, body_json, req_authed, req_authed_json, set_bootstrap_node_access_host,
+};
+use crate::reconcile::ReconcileHandle;
+
+struct Fixture {
+    user_id: String,
+    token: String,
+    node_id: String,
+    ss2022_endpoint: String,
+}
+
+async fn fixture(app: &axum::Router) -> Fixture {
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/users",
+            json!({ "display_name": "alice" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let user = body_json(res).await;
+    let user_id = user["user_id"].as_str().unwrap().to_string();
+    let token = user["subscription_token"].as_str().unwrap().to_string();
+
+    let res = app
+        .clone()
+        .oneshot(req_authed("GET", "/api/admin/nodes"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let nodes = body_json(res).await;
+    let node_id = nodes["items"][0]["node_id"].as_str().unwrap().to_string();
+
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": node_id,
+                "kind": "ss2022_2022_blake3_aes_128_gcm",
+                "port": 8388
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let endpoint = body_json(res).await;
+    let ss2022_endpoint = endpoint["endpoint_id"].as_str().unwrap().to_string();
+
+    Fixture {
+        user_id,
+        token,
+        node_id,
+        ss2022_endpoint,
+    }
+}
+
+async fn grant(app: &axum::Router, user_id: &str, endpoint_ids: &[&str]) {
+    let items: Vec<Value> = endpoint_ids
+        .iter()
+        .map(|endpoint_id| json!({ "endpoint_id": endpoint_id }))
+        .collect();
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "PUT",
+            &format!("/api/admin/users/{user_id}/access"),
+            json!({ "items": items }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    drop(res);
+}
+
+async fn pull(app: &axum::Router, token: &str) -> (StatusCode, Value) {
+    let res = app
+        .clone()
+        .oneshot(req_authed("GET", &format!("/api/sub/{token}/xp-client")))
+        .await
+        .unwrap();
+    let status = res.status();
+    if status != StatusCode::OK {
+        return (status, Value::Null);
+    }
+    (status, body_json(res).await)
+}
+
+async fn text_body(res: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn projection_serves_the_membership_the_mihomo_projection_serves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+    grant(&app, &fixture.user_id, &[&fixture.ss2022_endpoint]).await;
+
+    let res = app
+        .clone()
+        .oneshot(req_authed(
+            "GET",
+            &format!("/api/sub/{}/xp-client", fixture.token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let projection = body_json(res).await;
+    assert_eq!(projection["schema_version"], 1);
+    let endpoints = projection["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0]["id"], fixture.ss2022_endpoint.as_str());
+    assert_eq!(endpoints[0]["transport"]["kind"], "ss2022");
+    assert_eq!(projection["policy"]["interval_secs"], 86_400);
+    assert_eq!(projection["quota"]["read_only"], true);
+    assert_eq!(projection["quota"]["usage_included"], false);
+    assert_eq!(
+        projection["quota"]["limits"][0]["node_id"],
+        fixture.node_id.as_str()
+    );
+    // The bootstrap node runs without a shared budget, so the router shows "unlimited".
+    assert_eq!(projection["quota"]["limits"][0]["quota_limit_bytes"], 0);
+
+    let res = app
+        .clone()
+        .oneshot(req_authed(
+            "GET",
+            &format!("/api/sub/{}/mihomo/provider", fixture.token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let provider: Value = serde_yaml::from_str(&text_body(res).await).unwrap();
+    let mut mihomo_names: Vec<String> = provider["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|proxy| proxy["name"].as_str().unwrap().to_string())
+        .collect();
+    let mut projection_names: Vec<String> = endpoints
+        .iter()
+        .map(|endpoint| endpoint["name"].as_str().unwrap().to_string())
+        .collect();
+    mihomo_names.sort();
+    projection_names.sort();
+    assert_eq!(mihomo_names, projection_names);
+}
+
+#[tokio::test]
+async fn projection_generation_is_stable_until_the_set_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+    grant(&app, &fixture.user_id, &[&fixture.ss2022_endpoint]).await;
+
+    let (_, first) = pull(&app, &fixture.token).await;
+    let (_, second) = pull(&app, &fixture.token).await;
+    let generation = first["generation"].as_str().unwrap();
+    assert_eq!(generation.len(), 64);
+    assert_eq!(second["generation"], first["generation"]);
+
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": fixture.node_id,
+                "kind": "vless_reality_vision_tcp",
+                "port": 8443,
+                "transport": "vision_tcp"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let vless = body_json(res).await;
+    let vless_endpoint = vless["endpoint_id"].as_str().unwrap().to_string();
+    grant(
+        &app,
+        &fixture.user_id,
+        &[&fixture.ss2022_endpoint, &vless_endpoint],
+    )
+    .await;
+
+    let (_, moved) = pull(&app, &fixture.token).await;
+    assert_ne!(moved["generation"], first["generation"]);
+    let endpoints = moved["endpoints"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 2);
+    let unreachable = endpoints
+        .iter()
+        .find(|endpoint| endpoint["id"] == vless_endpoint.as_str())
+        .expect("the vision endpoint stays in the document");
+    assert_eq!(unreachable["transport"]["kind"], "unsupported");
+    assert!(
+        unreachable["transport"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("vision_tcp")
+    );
+}
+
+#[tokio::test]
+async fn projection_of_an_unknown_token_is_not_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _store) = app_with(&tmp, ReconcileHandle::noop());
+    let (status, _) = pull(&app, "sub_doesnotexist").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn projection_without_memberships_is_an_empty_set_not_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+
+    let (status, projection) = pull(&app, &fixture.token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(projection["endpoints"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn projection_logs_the_device_that_pulled_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+    grant(&app, &fixture.user_id, &[&fixture.ss2022_endpoint]).await;
+
+    let mut request: Request<Body> =
+        req_authed("GET", &format!("/api/sub/{}/xp-client", fixture.token));
+    request
+        .headers_mut()
+        .insert("x-xp-client-device", "router-1".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-xp-client-version", "0.1.0".parse().unwrap());
+    let res = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    drop(res);
+
+    let res = app
+        .clone()
+        .oneshot(req_authed(
+            "GET",
+            &format!("/api/admin/users/{}/devices", fixture.user_id),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    let devices = body["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["device_id"], "router-1");
+    assert_eq!(devices[0]["version"], "0.1.0");
+    assert!(
+        devices[0]["last_success_at"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+
+    let res = app
+        .oneshot(req_authed("GET", "/api/admin/users/nobody/devices"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+const SHARED_PROJECTION: &str =
+    include_str!("../../docs/specs/managed-client/fixtures/projection-v1.json");
+
+/// Fields a rendered transport may omit when the endpoint has nothing to say about them.
+const OPTIONAL_FIELDS: &[&str] = &["cert_pin_sha256", "obfs_password", "preferred_selected"];
+
+/// Compares one object's field names against the shared fixture.
+///
+/// Values differ per user and per endpoint, so the field names and their nesting are the
+/// contract: a field either side adds or drops on its own is what this catches.
+fn assert_keys(got: &Value, expected: &Value, path: &str, optional: &[&str]) {
+    let (Value::Object(got), Value::Object(want)) = (got, expected) else {
+        panic!("{path} is not an object");
+    };
+    for key in got.keys() {
+        assert!(
+            want.contains_key(key),
+            "{path}.{key} is rendered but the shared fixture does not name it"
+        );
+    }
+    for key in want.keys() {
+        assert!(
+            got.contains_key(key) || optional.contains(&key.as_str()),
+            "{path}.{key} is missing; the shared fixture names it"
+        );
+    }
+}
+
+fn transport_keys(document: &Value, kind: &str) -> Vec<String> {
+    let endpoint = document["endpoints"]
+        .as_array()
+        .expect("endpoints")
+        .iter()
+        .find(|endpoint| endpoint["transport"]["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} endpoint in the document"));
+    let mut keys: Vec<String> = endpoint["transport"]
+        .as_object()
+        .expect("transport object")
+        .keys()
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[tokio::test]
+async fn projection_shape_matches_the_shared_fixture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": fixture.node_id,
+                "kind": "hysteria2",
+                "port": 8443,
+                "tls_mode": "self_signed",
+                "obfs_enabled": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let created = body_json(res).await;
+    let hysteria2_endpoint = created["endpoint_id"].as_str().unwrap().to_string();
+
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": fixture.node_id,
+                "kind": "vless_reality_vision_tcp",
+                "port": 443
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let created = body_json(res).await;
+    let reality_endpoint = created["endpoint_id"].as_str().unwrap().to_string();
+
+    // vision_tcp is the one shape this client cannot dial: the document must say so instead of
+    // dropping the entry, and the fixture is what fixes that field set.
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": fixture.node_id,
+                "kind": "vless_reality_vision_tcp",
+                "port": 8444,
+                "transport": "vision_tcp"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let created = body_json(res).await;
+    let unsupported_endpoint = created["endpoint_id"].as_str().unwrap().to_string();
+
+    grant(
+        &app,
+        &fixture.user_id,
+        &[
+            &fixture.ss2022_endpoint,
+            &hysteria2_endpoint,
+            &reality_endpoint,
+            &unsupported_endpoint,
+        ],
+    )
+    .await;
+
+    let (status, rendered) = pull(&app, &fixture.token).await;
+    assert_eq!(status, StatusCode::OK);
+    let shared: Value = serde_json::from_str(SHARED_PROJECTION).expect("fixture parses");
+    // The document, not only its transports: policy, quota and the endpoint entries are part of
+    // the same contract, and a field only one side knows about is how the two drift apart.
+    assert_keys(&rendered, &shared, "projection", &[]);
+    assert_keys(
+        &rendered["policy"],
+        &shared["policy"],
+        "policy",
+        OPTIONAL_FIELDS,
+    );
+    assert_keys(&rendered["quota"], &shared["quota"], "quota", &[]);
+    let limit = &rendered["quota"]["limits"][0];
+    let fixture_limit = &shared["quota"]["limits"][0];
+    assert_keys(limit, fixture_limit, "quota.limits[0]", &[]);
+    assert_keys(
+        &limit["quota_reset"],
+        &fixture_limit["quota_reset"],
+        "quota.limits[0].quota_reset",
+        &[],
+    );
+    let endpoints = rendered["endpoints"].as_array().expect("endpoints");
+    let fixture_endpoints = shared["endpoints"].as_array().expect("fixture endpoints");
+    assert_eq!(endpoints.len(), 4, "one entry per granted endpoint");
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        assert_keys(
+            endpoint,
+            &fixture_endpoints[0],
+            &format!("endpoints[{index}]"),
+            &[],
+        );
+    }
+    for kind in ["reality", "ss2022", "hysteria2", "unsupported"] {
+        let expected = transport_keys(&shared, kind);
+        let got = transport_keys(&rendered, kind);
+        for key in &got {
+            assert!(
+                expected.contains(key),
+                "{kind} renders {key}, which the shared fixture does not name"
+            );
+        }
+        for key in &expected {
+            if OPTIONAL_FIELDS.contains(&key.as_str()) {
+                continue;
+            }
+            assert!(
+                got.contains(key),
+                "{kind} must always render {key}, as the shared fixture does"
+            );
+        }
+    }
+}

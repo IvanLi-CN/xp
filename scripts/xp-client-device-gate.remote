@@ -1,0 +1,222 @@
+#!/bin/sh
+# Real-device verification of the package's removal path.
+#
+# The steering rule \`xp-client-routing apply\` installs matches \`iif br-lan\`, and this
+# router's admin session arrives exactly there, so applying it live would cut the session
+# that verifies the removal. The router also has no \`unshare\`, so the steering objects stay
+# with the VM gate; this run proves the persistent surfaces, the runtime artefacts and the
+# admin page on real hardware.
+set -u
+PKG=${PKG:-/tmp/pkg.tgz}
+W=/tmp/xpdev
+rm -rf "$W"
+mkdir -p "$W"
+say() { echo "  ok: $*"; }
+fail() {
+	echo "FAIL: $*" >&2
+	exit 1
+}
+
+INSTALLED=0
+restore_router() {
+	rc=$?
+	if [ "$rc" -ne 0 ] && [ "$INSTALLED" = 1 ]; then
+		echo "  note: restoring the router after an interrupted run" >&2
+		/etc/init.d/xp-client stop >/dev/null 2>&1 || true
+		[ -x /usr/libexec/xp-client-uninstall ] &&
+			/usr/libexec/xp-client-uninstall >/dev/null 2>&1 || true
+		if [ -f "$W/files.txt" ]; then
+			while IFS= read -r file; do rm -f "/$file"; done <"$W/files.txt"
+		fi
+	fi
+	exit "$rc"
+}
+trap restore_router EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+snapshot() {
+	(
+		cd / &&
+			find . \( -path ./tmp -o -path ./proc -o -path ./sys -o -path ./dev \
+				-o -path ./rom -o -path ./overlay \) -prune -o \
+				\( -type f -o -type l \) -print | sort
+	)
+}
+
+. /etc/openwrt_release
+echo "device gate: $DISTRIB_DESCRIPTION ($DISTRIB_ARCH)"
+
+# A failed earlier run leaves the tree installed; the baseline has to be a router that never
+# had it, or the comparison below would call residue pristine.
+if [ -e /usr/bin/xp-client ] || [ -e /etc/init.d/xp-client ]; then
+	/etc/init.d/xp-client stop >/dev/null 2>&1 || true
+	if [ -x /usr/libexec/xp-client-uninstall ]; then
+		/usr/libexec/xp-client-uninstall >/dev/null 2>&1 ||
+			echo "  note: the previous uninstall helper reported a failure" >&2
+	fi
+	tar -tzf "$PKG" | grep -v '/$' | while IFS= read -r file; do
+		rm -f "/$file"
+	done
+	echo "  ok: cleared a previous run"
+fi
+
+# Residue a broken earlier uninstall left would sit in both snapshots and compare equal, so
+# the baseline has to be asserted before it becomes the ground truth.
+if [ -e /usr/bin/xp-client ] || [ -e /etc/config/xp-client ] || [ -e /etc/xp-client ] ||
+	[ -L /etc/init.d/xp-client ] || [ -d /sys/class/net/xp0 ] ||
+	grep -q '^xp-client:' /etc/passwd 2>/dev/null ||
+	grep -q '^xp-client:' /etc/group 2>/dev/null; then
+	fail "the router was not clean before this run"
+fi
+
+snapshot >"$W/before.txt"
+echo "pristine persistent files: $(wc -l <"$W/before.txt")"
+
+echo "install"
+tar -xzf "$PKG" -C / || fail "extracting $PKG"
+tar -tzf "$PKG" | grep -v '/$' >"$W/files.txt"
+INSTALLED=1
+[ -x /usr/bin/xp-client ] || fail "the binary did not land in /usr/bin"
+say "package tree installed ($(wc -l <"$W/files.txt") files)"
+
+# A steering rule would cut this session, so the daemon runs with the glue disarmed while
+# every other packaged default stays.
+uci set xp-client.main.policy_routing=0 || fail "uci policy_routing"
+uci set xp-client.main.dns_hijack=0 || fail "uci dns_hijack"
+uci commit xp-client || fail "uci commit"
+say "steering disarmed for a live run"
+
+# A raw tar extraction never runs uci-defaults, so without these the account and firewall
+# assertions below would be vacuous. Run them after disarming steering: the firewall
+# defaults also enable and start the service.
+for defaults in /etc/uci-defaults/60-xp-client-user /etc/uci-defaults/90-xp-client-firewall; do
+	[ -x "$defaults" ] && sh "$defaults" || fail "defaults $defaults failed"
+done
+say "package uci-defaults executed"
+
+echo "service"
+/etc/init.d/xp-client enable >/dev/null 2>&1 || fail "enable"
+/etc/init.d/xp-client start >/dev/null 2>&1 || fail "start"
+i=0
+while [ "$i" -lt 40 ]; do
+	[ -S /var/run/xp-client/core.sock ] && break
+	sleep 1
+	i=$((i + 1))
+done
+[ -S /var/run/xp-client/core.sock ] || fail "the daemon published no control socket"
+say "procd started the daemon"
+
+i=0
+while [ "$i" -lt 30 ]; do
+	[ -d /sys/class/net/xp0 ] && break
+	sleep 1
+	i=$((i + 1))
+done
+[ -d /sys/class/net/xp0 ] || fail "the core did not create xp0"
+say "core created xp0"
+[ -L /etc/rc.d/S95xp-client ] || fail "procd never enabled the service"
+say "boot enablement link present"
+
+echo "admin page"
+page=$(curl -sS --max-time 8 http://127.0.0.1:6170/) || fail "the page did not answer"
+echo "$page" | grep -q 'id="subEveryBtn"' || fail "the page ships no refresh-cycle control"
+echo "$page" | grep -q 'id="subNext"' || fail "the page ships no next-refresh line"
+say "page ships the cycle control and the next-refresh line"
+
+token=$(cat /etc/xp-client/token) || fail "no admin token"
+status=$(curl -sS --max-time 8 -H "Authorization: Bearer $token" http://127.0.0.1:6170/api/status)
+echo "$status" | grep -q '"ok":true' || fail "the status API did not answer: $status"
+# Without a feed there is no schedule to report, and the document must say so instead of
+# inventing a deadline.
+echo "$status" | grep -q '"subscription":null' || fail "status invents a subscription"
+say "status reports no schedule while no feed is set"
+
+echo "schedule"
+# A feed is what makes the cycle observable; the URL never has to answer. The stale stamp
+# makes the first attempt immediate, so the failure path runs here too.
+/etc/init.d/xp-client stop >/dev/null 2>&1 || true
+sed -i 's/}$/,"subscription":{"url":"http:\/\/127.0.0.1:1\/sub.yaml","updated_at":"2026-01-01T00:00:00Z"}}/' \
+	/etc/xp-client/config.json || fail "could not add a feed to the document"
+/etc/init.d/xp-client start >/dev/null 2>&1 || fail "restart"
+
+i=0
+while [ "$i" -lt 30 ]; do
+	# The daemon is restarting here, so the connection refusal is expected and must not read
+	# like a gate failure in the log.
+	status=$(curl -s --max-time 8 -H "Authorization: Bearer $token" \
+		http://127.0.0.1:6170/api/status 2>/dev/null) || true
+	echo "$status" | grep -q '"last_error":"' && break
+	sleep 1
+	i=$((i + 1))
+done
+echo "$status" | grep -q '"interval_secs":86400' || fail "the default cycle is not 24 h"
+say "default cycle is 24 h"
+echo "$status" | grep -q '"last_error":"' || fail "the failed pull was not reported"
+say "a failed pull is reported and the set kept"
+echo "$status" | grep -q '"next_due_at":"' || fail "status carries no next_due_at"
+say "status carries the next due time"
+
+code=$(curl -sS -o "$W/put.json" -w '%{http_code}' -X PUT \
+	-H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+	-d '{"interval_secs":1800}' http://127.0.0.1:6170/api/subscription)
+[ "$code" = 200 ] || fail "the cycle was refused ($code): $(cat "$W/put.json")"
+status=$(curl -sS -H "Authorization: Bearer $token" http://127.0.0.1:6170/api/status)
+echo "$status" | grep -q '"interval_secs":1800' || fail "the stored cycle is not reported"
+say "a stored cycle is reported back"
+
+code=$(curl -sS -o "$W/bad.json" -w '%{http_code}' -X PUT \
+	-H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+	-d '{"interval_secs":5}' http://127.0.0.1:6170/api/subscription)
+[ "$code" = 400 ] || fail "a 5 s cycle was accepted ($code)"
+say "a cycle below the floor is rejected"
+
+echo "uninstall"
+/etc/init.d/xp-client stop >/dev/null 2>&1 || true
+/usr/libexec/xp-client-uninstall || fail "the uninstall helper failed"
+/usr/libexec/xp-client-uninstall || fail "the uninstall helper is not idempotent"
+say "uninstall helper completed twice"
+
+# opkg and apk both delete only the files they list, so the removal is completed here the
+# way either would do it.
+while IFS= read -r file; do
+	rm -f "/$file"
+done <"$W/files.txt"
+INSTALLED=0
+say "package files removed"
+
+echo "assertions"
+[ ! -e /etc/xp-client ] || fail "credentials survived"
+[ ! -e /etc/config/xp-client ] || fail "the uci document survived"
+[ ! -e /var/run/xp-client ] || fail "the runtime directory survived"
+[ ! -L /etc/rc.d/S95xp-client ] || fail "the boot link survived"
+[ ! -d /sys/class/net/xp0 ] || fail "xp0 survived"
+if grep -q '^xp-client:' /etc/passwd 2>/dev/null; then
+	fail "the core account survived in /etc/passwd"
+fi
+if grep -q '^xp-client:' /etc/group 2>/dev/null; then
+	fail "the core account survived in /etc/group"
+fi
+if uci -q show firewall 2>/dev/null | grep -q 'xp_client'; then
+	fail "the firewall zone survived"
+fi
+if ip rule show | grep -q 5215; then
+	fail "the steering rule survived"
+fi
+if pgrep -f '^/usr/bin/xp-client' >/dev/null 2>&1; then
+	fail "a process survived"
+fi
+say "persistent and runtime surfaces gone"
+
+snapshot >"$W/after.txt"
+# This image ships no diff(1), so the comparison is a byte compare and the report picks the
+# differing lines out of the two sorted snapshots.
+if ! cmp -s "$W/before.txt" "$W/after.txt"; then
+	echo "surviving:" >&2
+	grep -vxFf "$W/before.txt" "$W/after.txt" | sed -n '1,20p' >&2
+	echo "lost:" >&2
+	grep -vxFf "$W/after.txt" "$W/before.txt" | sed -n '1,20p' >&2
+	fail "the persistent file set changed"
+fi
+say "file set identical to the pristine router"
+echo "device-gate: PASS"

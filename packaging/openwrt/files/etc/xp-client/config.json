@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "wan_iface": "wan",
+  "tun": { "name": "xp0", "mtu": 1420 },
+  "limits": { "max_connections": 256, "tcp_buffer_kib": 8 },
+  "dns": { "upstream": "1.1.1.1:53", "cache_entries": 512 },
+  "server": {
+    "address": "127.0.0.1:443",
+    "transport": {
+      "kind": "reality",
+      "server_name": "example.com",
+      "server_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "short_id": "0123456789abcdef",
+      "path": "/xp-xhttp",
+      "uuid": "00000000-0000-0000-0000-000000000000"
+    }
+  }
+}

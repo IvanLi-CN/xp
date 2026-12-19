@@ -59,7 +59,7 @@ function statusClass(
 	status: AdminMihomoImportPreview["items"][number]["status"],
 ): string {
 	return status === "added"
-		? "bg-success/12 text-success"
+		? "bg-success/12 text-success-text"
 		: status === "skipped"
 			? "bg-muted text-muted-foreground"
 			: "bg-destructive/12 text-destructive";
@@ -313,10 +313,10 @@ export function MihomoSubscriptionImportDialog({
 								)}
 							>
 								{[
-									["Added", preview.counts.added, "text-success"],
+									["Added", preview.counts.added, "text-success-text"],
 									["Skipped", preview.counts.skipped, "text-muted-foreground"],
 									["Failed", preview.counts.failed, "text-destructive"],
-									["Warnings", preview.counts.warnings, "text-warning"],
+									["Warnings", preview.counts.warnings, "text-warning-text"],
 								].map(([label, count, color]) => (
 									<div
 										key={label}

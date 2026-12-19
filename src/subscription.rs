@@ -5043,7 +5043,7 @@ fn hysteria2_meta(endpoint: &Endpoint) -> Result<Hysteria2EndpointMeta, Subscrip
     })
 }
 
-fn hysteria2_pin(
+pub(crate) fn hysteria2_pin(
     meta: &Hysteria2EndpointMeta,
     endpoint: &Endpoint,
 ) -> Result<Option<String>, SubscriptionError> {
@@ -5674,7 +5674,7 @@ fn build_items_with_rng<R: RngCore + ?Sized>(
     Ok(items)
 }
 
-fn build_default_name(user: &User, node: &Node, endpoint: &Endpoint) -> String {
+pub(crate) fn build_default_name(user: &User, node: &Node, endpoint: &Endpoint) -> String {
     format!("{}-{}-{}", user.display_name, node.node_name, endpoint.tag)
 }
 

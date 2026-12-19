@@ -35,11 +35,11 @@ use xp_proxy_core::{
 
 use crate::{
     dial,
-    hysteria2_h3::{H3DispatchConnection, HijackedStream, PrefixedStream},
     hysteria2_target::TargetPolicy,
     listen,
     traffic::{TrafficContext, TrafficScope},
 };
+use xp_transport::hysteria2_h3::{H3DispatchConnection, HijackedStream, PrefixedStream};
 
 /// Maximum time to complete a handshake or unauthenticated HTTP/3 exchange.
 const CONNECTION_IDLE_GRACE: Duration = Duration::from_secs(2);
@@ -769,7 +769,7 @@ async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2S
     // GOAWAY that clients report as a closed critical stream. Keep it alive unpolled and let the
     // relay dispatcher own post-auth streams.
     let _h3 = h3;
-    crate::hysteria2_h3::relay_accept_loop(post_auth_dispatch).await;
+    xp_transport::hysteria2_h3::relay_accept_loop(post_auth_dispatch).await;
 }
 
 async fn relay_hijacked(

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,10 +23,10 @@ use xp_proxy_core::{
     tls_hello::parse_client_hello,
     vless::decode_request,
 };
+use xp_transport::reality_tls;
 
 mod brutal;
 mod dial;
-mod hysteria2_h3;
 #[cfg(test)]
 #[path = "hysteria2_interop_tests.rs"]
 mod hysteria2_interop_tests;
@@ -38,16 +37,16 @@ mod hysteria2_tests;
 #[cfg(test)]
 mod ipv6_tests;
 mod listen;
-mod outbound;
+mod outbound_run;
 #[cfg(test)]
 mod outbound_tests;
-mod reality_stream;
-mod reality_tls;
 mod ss2022_listener;
 #[cfg(test)]
 mod ss2022_tests;
 mod traffic;
 mod xhttp_h2;
+
+use outbound_run::{Hysteria2OutboundConfig, OutboundConfig, run_hysteria2, run_outbound};
 
 #[derive(Debug, Parser)]
 #[command(name = "xp-proxy")]
@@ -66,38 +65,6 @@ struct Args {
     /// Runs the explicit Rust outbound client instead of the control-plane listener.
     #[arg(long)]
     outbound_config: Option<std::path::PathBuf>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Hysteria2OutboundConfig {
-    listen: std::net::SocketAddr,
-    remote: std::net::SocketAddr,
-    server_name: String,
-    auth: String,
-    #[serde(default)]
-    cert_pin_sha256: Option<String>,
-    #[serde(default)]
-    obfs_password: Option<String>,
-    #[serde(default)]
-    allow_insecure: bool,
-    destination_host: String,
-    destination_port: u16,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct OutboundConfig {
-    listen: std::net::SocketAddr,
-    remote: std::net::SocketAddr,
-    server_name: String,
-    server_public_key: String,
-    short_id: String,
-    private_key: String,
-    path: String,
-    uuid: uuid::Uuid,
-    destination_host: String,
-    destination_port: u16,
-    #[serde(default)]
-    xmux: xp_proxy_core::XmuxSettings,
 }
 
 #[derive(Default)]
@@ -206,7 +173,7 @@ async fn main() -> Result<()> {
         let value: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
         if value.get("protocol").and_then(|value| value.as_str()) == Some("hysteria2") {
             let config: Hysteria2OutboundConfig = serde_json::from_value(value)?;
-            return outbound::run_hysteria2(config).await;
+            return run_hysteria2(config).await;
         }
         let config: OutboundConfig = serde_json::from_value(value)?;
         return run_outbound(config).await;
@@ -258,21 +225,6 @@ async fn main() -> Result<()> {
     }
     let _ = std::fs::remove_file(socket);
     Ok(())
-}
-
-async fn run_outbound(config: OutboundConfig) -> Result<()> {
-    let listener = listen::bind(config.listen)?;
-    let pool = Arc::new(outbound::Pool::new(config)?);
-    loop {
-        let (local, _) = listener.accept().await?;
-        local.set_nodelay(true)?;
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            if let Err(error) = pool.relay(local).await {
-                eprintln!("native outbound connection failed: {error}");
-            }
-        });
-    }
 }
 
 async fn handle_connection(

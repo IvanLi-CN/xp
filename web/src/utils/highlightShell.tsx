@@ -13,11 +13,11 @@ export function highlightShell(text: string) {
 		if (part.startsWith("http://") || part.startsWith("https://")) {
 			className = "text-info";
 		} else if (part.startsWith("--")) {
-			className = "text-warning";
+			className = "text-warning-text";
 		} else if (part.startsWith("$")) {
 			className = "text-accent-foreground";
 		} else if (part.startsWith("'") || part.startsWith('"')) {
-			className = "text-success";
+			className = "text-success-text";
 		}
 
 		return className ? (

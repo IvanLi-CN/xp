@@ -1,0 +1,8 @@
+#!/bin/sh
+# The core creates the TUN at runtime, so LAN steering is applied on its netdev
+# event instead of blocking the procd start path.
+
+[ "$ACTION" = add ] || exit 0
+# The TUN name is a runtime field of config.json; the helper resolves it.
+[ "$INTERFACE" = "$(/usr/libexec/xp-client-routing tun)" ] || exit 0
+exec /usr/libexec/xp-client-routing apply

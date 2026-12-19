@@ -288,7 +288,7 @@ function ConnectionAccounting({ status }: { status: AdminMeshStatus }) {
 				) : null}
 			</div>
 			{usage && !usage.supported ? (
-				<p className="mt-3 text-sm text-warning">
+				<p className="mt-3 text-sm text-warning-text">
 					{usage.warning ??
 						"Linux socket inspection is unavailable on this node."}
 				</p>
@@ -453,7 +453,7 @@ function PeerRows({
 						className={`mt-1 truncate whitespace-nowrap text-xs ${
 							peer.mesh_transport?.health === "churning" &&
 							showMeshTransportReuse
-								? "font-medium text-warning"
+								? "font-medium text-warning-text"
 								: "text-muted-foreground"
 						}`}
 						data-peer-route-line

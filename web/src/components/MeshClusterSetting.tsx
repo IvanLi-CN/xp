@@ -277,7 +277,7 @@ export function MeshClusterSetting({
 						<span>Backend: {observerBackend || "current page"}</span>
 					</div>
 					{statusReason ? (
-						<p className="mt-3 flex items-start gap-2 text-sm text-warning">
+						<p className="mt-3 flex items-start gap-2 text-sm text-warning-text">
 							<Icon
 								name="tabler:alert-circle"
 								size={16}

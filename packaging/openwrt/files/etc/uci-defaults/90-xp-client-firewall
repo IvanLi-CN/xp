@@ -1,0 +1,72 @@
+#!/bin/sh
+# Creates the firewall zone that carries forwarded LAN traffic to the client
+# core. Idempotent: an operator-created zone named xp is reused, never doubled.
+# The TUN is a runtime field of config.json (tun.name); follow it instead of
+# assuming xp0. jsonfilter ships with OpenWrt; the literal is the fallback.
+client_config=/etc/xp-client/config.json
+tun=$(jsonfilter -i "$client_config" -e '@.tun.name' 2>/dev/null)
+[ -n "$tun" ] || tun=xp0
+
+changed=0
+
+has_zone() {
+	uci show firewall | grep -q "\.name='$1'"
+}
+
+has_forward() {
+	local sec
+
+	for sec in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)=forwarding$/\1/p"); do
+		[ "$(uci -q get "firewall.$sec.src")" = "$1" ] || continue
+		[ "$(uci -q get "firewall.$sec.dest")" = "$2" ] && return 0
+	done
+	return 1
+}
+
+if [ -f /etc/config/firewall ]; then
+if ! has_zone xp; then
+	uci set firewall.xp_client=zone
+	uci set firewall.xp_client.name='xp'
+	uci set firewall.xp_client.device="$tun"
+	uci set firewall.xp_client.input='ACCEPT'
+	uci set firewall.xp_client.output='ACCEPT'
+	uci set firewall.xp_client.forward='ACCEPT'
+	# The core terminates and re-originates every flow, so forwarded packets
+	# never carry a LAN source onto the WAN and no NAT is added here.
+	uci set firewall.xp_client.masq='0'
+	changed=1
+fi
+
+if ! has_forward lan xp; then
+	uci set firewall.xp_client_lan_to_xp=forwarding
+	uci set firewall.xp_client_lan_to_xp.src='lan'
+	uci set firewall.xp_client_lan_to_xp.dest='xp'
+	changed=1
+fi
+
+if ! has_forward xp lan; then
+	uci set firewall.xp_client_xp_to_lan=forwarding
+	uci set firewall.xp_client_xp_to_lan.src='xp'
+	uci set firewall.xp_client_xp_to_lan.dest='lan'
+	changed=1
+fi
+
+if [ "$changed" = 1 ]; then
+	uci commit firewall
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	logger -t xp-client-firewall -- "created zone xp on $tun with lan forwarding"
+fi
+fi
+
+# The package ships the procd unit but procd only starts an enabled one. Enabling here is
+# what makes a fresh install actually run; a later change to xp-client.main.enabled needs a
+# manual /etc/init.d/xp-client enable|disable, because this script runs once.
+if [ "$(uci -q get xp-client.main.enabled)" != "0" ]; then
+	/etc/init.d/xp-client enable >/dev/null 2>&1 || true
+	# procd snapshots `/etc/rc.d/S*` before uci-defaults run, so enabling alone would start
+	# the service only on the next boot. Start it now; a later enable/disable toggle still
+	# needs a manual `/etc/init.d/xp-client enable|disable`.
+	[ -x /etc/init.d/xp-client ] && /etc/init.d/xp-client start >/dev/null 2>&1 || true
+fi
+
+exit 0

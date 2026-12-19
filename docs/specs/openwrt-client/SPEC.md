@@ -1,0 +1,356 @@
+# OpenWrt 客户端与网页管理面（core / daemon）
+
+> 本文是当前有效的主题合同。实现覆盖、交付状态与 rollout 事实见
+> [IMPLEMENTATION.md](./IMPLEMENTATION.md)，主题生命周期与兼容性记录见
+> [HISTORY.md](./HISTORY.md)。
+
+## Related ADRs
+
+- [ADR 0031：Rust 原生 VLESS XHTTP 数据面](../../adr/0031-native-vless-xhttp-data-plane.md)
+- [ADR 0035：xp-proxy 独占节点入口 runtime](../../adr/0035-xp-proxy-exclusive-node-runtime.md)
+- [ADR 0042：在 xp-proxy 内实现 Shadowsocks 2022](../../adr/0042-native-ss2022-in-xp-proxy.md)
+- [ADR 0045：xp-proxy 内的原生 Hysteria2](../../adr/0045-native-hysteria2-in-xp-proxy.md)
+- [ADR 0046：TUN 入口取包接口与 /dev/net/tun](../../adr/0046-tun-entry-as-packet-seam.md)
+- [ADR 0047：client / core 拆分与控制面分离](../../adr/0047-client-core-plane-split.md)
+- [ADR 0048：用户态栈选用 smoltcp](../../adr/0048-netstack-smoltcp.md)
+- [ADR 0049：客户端 UDP 与 DNS 策略](../../adr/0049-client-udp-and-dns-policy.md)
+- [ADR 0050：xp-transport 的按流目标 API](../../adr/0050-xp-transport-per-flow-target.md)
+- [ADR 0051：客户端配置模型与控制协议](../../adr/0051-client-config-and-control-protocol.md)
+- [ADR 0052：core 降权为独立账户，daemon 保留 root](../../adr/0052-core-privilege-split.md)
+
+## Context and Scope
+
+XP 目前只有服务端数据面：`xp` 是集群控制面，`xp-proxy` 是节点入口数据面（VLESS + REALITY +
+XHTTP、SS2022、Hysteria2）。用户在 OpenWrt 路由器上使用 XP 服务时，只能靠外部客户端（Mihomo、
+Sing-box 等）消费订阅，XP 自身没有客户端运行时，也没有面向路由器的管理面。
+
+本主题定义一个 **OpenWrt 客户端产品**：以 `xp-proxy` 的协议实现复用的常驻客户端，配一个本地网页
+管理面。对标 Mihomo 类产品，但不引入第二个协议实现。
+
+- In scope：`xp-client` 单二进制的两个角色（`core` 数据面、`daemon` 管理面）；`xp-transport`
+  承载库的提取；OpenWrt 打包（`procd`、`uci`、固件体积约束）；可行的主机先行验证路径；
+  `AGENTS.md`、`docs/ops/**` 与部署矩阵的同步。
+- Out of scope：把客户端接入 Raft 集群（受管辖的托管客户端另立
+  [托管客户端主题](../managed-client/SPEC.md)）；在路由器上运行 `xp` 控制面；
+  新增协议实现或改写 `xp-proxy-core` 的既有编解码；替换 `endpoint_probe`；容器部署路径的客户端
+  形态；向任何防火墙/路由子系统做权限委托。
+
+## 架构总览
+
+### 进程模型
+
+一个二进制、两个角色，由启动参数选定：
+
+- `core`（`xp-client` 账户）：拥有 PacketIo、netstack、flow、出站池、全部会话与继承的 TUN fd；
+  不拥有配置、订阅、网页。
+- `daemon`（root）：拥有网页、配置、订阅、升级编排、TUN 创建与主 fd；不拥有任何数据包。
+
+两条跨进程连线性质不同：**控制协议**（快照 / 状态 / stop）与**进程替换**（重启 / 回滚）。
+数据包不跨 socket，热路径完全在 core 进程内。core 通过 `PR_SET_PDEATHSIG` 与 daemon 绑定：
+daemon 死亡时 core 收到 `SIGTERM` 退出，由 procd 重启整对进程。
+
+### crate 结构
+
+```text
+xp-proxy-core (lib)  ──► xp（控制面）、xp-proxy（数据面）
+       ▲
+xp-transport (lib)   ──► xp-proxy --outbound-config、xp 端点探测、xp-client
+       ▲
+xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制协议类型
+                         bin：--role core | daemon
+```
+
+- `xp-transport` 独立的判据是消费者数量（三个）；客户端数据面只有一个消费者，不另立 `-core`
+  crate，用同一 crate 的 lib target 换取可集成测试。
+- 客户端进程不进 `xp-proxy`：其控制协议 v4 与 `xp` 构成成对替换契约，路由器升级不应被绑进去；
+  两者的权限、生命周期与分发通道也不同。
+
+### 三条路径
+
+```text
+数据：LAN → 内核路由 → xp0 TUN → PacketIo → netstack → flow → 出站池 → 远端 xp-proxy
+控制：daemon ── unix socket ──► core（prepare / activate / status / stop；v1 不含 drain / rollback）
+升级：SHA-256 校验 → 暂存并 fsync/chmod → .prev 备份 → 停 core → 原子替换
+      → 启 core → 等 active；失败恢复 .prev 并等 active
+```
+
+### 已定与未定
+
+- 已定：取包接口与 `/dev/net/tun`（ADR 0046）；client/core 拆分（ADR 0047）；
+  用户态栈 `smoltcp` 0.13 + 自建桥接（ADR 0048）；crate 结构；控制协议版本化。
+- 已定：core 降权为专用账户、daemon 保留 root（ADR 0052）。
+- 未定：按用户约束的只读订阅包接口（后续主题）。
+
+## Terms and Interfaces
+
+- **Core**：`xp-client --role core` 进程，持有 TUN 设备、出站传输池与全部会话；启动时读取一次
+  配置快照，运行期不写配置。
+- **Daemon**：`xp-client --role daemon` 进程，持有配置、订阅与升级编排，不接触数据包。
+- **Transport**：一个可用的出站描述，来自订阅解析或 URI 导入，落为
+  `OutboundConfig` 的等价结构。
+- **Package**：管理面导入的单位，可以是一条 `vless://` / `ss://` / `hysteria2://` URI，也可以
+  是订阅 URL 的解析结果。
+- **Subscription Snapshot**：一次拉取得到的不可变 `Package` 集合，带拉取时间与失败原因。
+- **TUN Engine**：core 内从虚拟网卡读取 IP 包、按 TCP/UDP 分流、再交给出站会话的组件。
+- Interface：出站承载来自 `crates/xp-transport`（`reality_tls`、`reality_stream`、
+  `hysteria2_h3`、`outbound`）；`dial`、`xhttp_h2` 属于服务端中继路径，留在 `xp-proxy`；
+  协议原语来自 `crates/xp-proxy-core`（`reality`、`vless`、`ss2022`、`hysteria2`）；
+  `PacketIo`、netstack 桥接与 flow 派发位于 `crates/xp-client` 的 lib target。
+
+## Goals and Non-goals
+
+### Goals
+
+- 在 OpenWrt 路由器上以两个常驻角色提供可用代理，且固件体积与常驻内存显著低于同功能 Go 客户端。
+- 复用既有 native 协议实现，不产生第二套 REALITY / SS2022 / Hysteria2 代码路径。
+- 用户在本地网页完成导入、切换、状态查看，不依赖云端或 XP 集群在线。
+- 每个阶段都有可在路由器之外完成的验证关口，失败不推迟到真机才发现。
+
+### Non-goals
+
+- 取代 Mihomo 的规则引擎、DNS 与 provider 生态。
+- 在客户端内实现集群成员管理、加入/退出、Raft 复制。
+- 支持非 OpenWrt 的路由器固件作为一等目标。
+
+## 需求（Requirements）
+
+### REQ-S0-FEASIBILITY：S0 可行性关口
+
+- S0 必须在写 TUN 之前给出可复核的数字：musl 二进制的文件体积、常驻 RSS、交叉编译路径、三种出站协议在 musl 下的可用性，以及 REALITY 客户端与本项目监听的双端互通。
+- 任何一项不成立都作为阶段门禁保持打开，不得以"后续再验证"推迟。
+
+### REQ-S0-EVIDENCE：S0 证据形态
+
+- S0 结论必须来自可重复的运行，而不是静态推断。
+- 引用外部二进制的体积时注明版本、目标三元组与构建 tags，因为同产品的不同构建可相差数倍。
+- 工具的度量必须与产品度量分开记录；测试装置自身的错误不得计入产品缺陷。
+
+### REQ-CORE-REUSE：协议实现复用
+
+- `xp-client` 的出站必须复用 `crates/xp-proxy-core` 的既有实现，不新增协议编解码。
+- 客户端不得复制服务端的 listener 解析路径，也不得依赖 `ListenerSnapshot` 形态来表达出站。
+- 客户端承载模块必须位于可被客户端依赖的 `xp-transport`（`outbound`、`reality_tls`、`reality_stream`、`hysteria2_h3`），不得以复制
+  模块的方式交给客户端。
+- `dial` 与 `xhttp_h2` 属于服务端中继路径，留在 `xp-proxy`，不进入客户端依赖。
+
+### REQ-TUN-ENGINE：TUN 引擎
+
+- TUN 引擎负责从虚拟网卡读取 IP 包、按方向与协议分流，并把会话交给出站。
+- 取包入口是 `PacketIo` 接口（`read_packet` / `write_packet`，整包 IP 数据报），Linux 实现基于
+  `/dev/net/tun`；引擎与分流层不得直接持有设备 fd（ADR 0046）。
+- 接口创建、MTU 与 `IFF_UP` 由 daemon 以 `CAP_NET_ADMIN` 完成并经继承 fd 交给 core；core 不
+  创建设备。TUN 不配置内核地址，DNS VIP 由打包侧用路由指向该设备，避免内核把发往 VIP 的查询
+  当作本机流量。
+- 路由、`ip rule`、`SO_MARK` 与 nftables 不进入任何客户端进程。
+- UDP 与 DNS 的行为由 REQ-UDP-POLICY、REQ-DNS 与 ADR 0049 定义；本主题内没有 UDP 中继。
+
+### REQ-UDP-POLICY：UDP 策略
+
+- v1 出口只有 TCP，不实现 UDP 中继。
+- 未被本地处理的 UDP 一律回 ICMP port unreachable，不得静默丢包。
+- QUIC 与依赖 UDP 的应用在 v1 不可用，属于已声明的降级，必须在网页与包内 README 中明示。
+
+### REQ-DNS：本地 DNS 解析
+
+- core 在 UDP 53 与 TCP 53 上本地应答，不把查询透传上游。
+- 上游解析经隧道内 DNS-over-TCP 到可配置解析器（默认 `1.1.1.1:53`），报文使用 RFC 1035 两字节长度前缀；隧道已加密，不额外套 TLS。
+- 隧道不可用时返回 `SERVFAIL`，禁止任何明文回退。
+- TTL 为 0 的记录不缓存；缓存命中只公布实际剩余 TTL，夹在 1..3600 秒，不得把将过期的记录续长。
+- 上游应答必须与所问问题一致：name、qtype 与 qclass 全部匹配才可写入缓存；16 位 ID 单独不足以确认一条应答。
+- 并发解析以 64 个数据报为上限，超限的查询直接丢弃并计入 `dns_dropped`，不得无界起任务。
+- 缓存键把域名折叠为小写，避免大小写变体绕过缓存。
+- 同名并发查询合并为一次上游请求；leader 失败时等待者重新选举，不得把等待者永久挂起。
+- 非 IN 查询类返回 `NOTIMP`，不得用 IN 缓存应答。
+- UDP 应答超过 1232 字节时必须截断并置 TC，让客户端改走 TCP，不得让数据报被栈静默丢弃。
+- 查询带 EDNS0 `OPT` 记录时，应答必须带自己的 `OPT`（公布 1232），有效上限取
+  `min(客户端公布值, 1232)` 且不低于 512；客户端没带 `OPT` 时不得擅自添加。
+- 每次 `activate` 成功后清空缓存，避免用上一节点看到的结果回答新节点下的查询。
+- 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
+  绑定 `wan_iface`（Linux `SO_BINDTODEVICE`）；A 与 AAAA 并行发出，各用独立 socket 以保证
+  应答不串，每次最多两次尝试、5 秒超时；两条都拿到地址时优先返回 A。
+- 引导解析只查询该主机名，不使用系统解析器，也不查询其他主机。
+- 选中的地址写入日志：`xp-client: bootstrap <host> -> <ip> via <upstream>`。
+
+### REQ-SELF-EGRESS：客户端自身出站
+
+- 客户端到代理服务器的连接必须绑定配置的 WAN 接口（`SO_BINDTODEVICE`），不得回流进 TUN。
+- 服务器地址为域名时，引导解析走 REQ-DNS 描述的绑定路径、明文、仅针对该主机名，并写入日志。
+- WAN 接口名变更后必须重建出站池并重新解析服务器地址，不得沿用旧绑定。
+- QUIC 客户端没有 `SO_BINDTODEVICE`，因此 hysteria2 要求 `wan_iface` 未设置；两者同时设置时 `ClientConfig::validate`
+  拒绝整份文档，错误为 `<label>: hysteria2 cannot run with wan_iface set; clear wan_iface to use it`。
+- 导入遇到 hysteria2 且 `wan_iface` 已设置时，跳过该端点并列入 `skipped`，
+  原因为 `<name>: hysteria2 needs wan_iface cleared`。
+- 包内默认配置设置 `wan_iface: "wan"`；操作方使用 hysteria2 前必须显式清空该字段。
+
+### REQ-PLANE-SPLIT：控制面与数据面分离
+
+- 客户端是单一二进制、两个角色，角色由启动参数 `--role core|daemon` 选定，不由构建产物区分。
+- `core` 持有 TUN、PacketIo、netstack、flow、出站池与全部会话；`daemon` 持有配置、订阅、网页与升级编排。
+- 控制 socket 只承载期望状态与状态回报，任何数据包不得跨 socket；数据面热路径完全在 core 进程内，拆分不得引入每包开销。
+- core 在启动时向内核登记 `PR_SET_PDEATHSIG`（`SIGTERM`），daemon 死亡时 core 随之退出，由 procd 重启整对进程。
+- 一个 TUN 设备只属于一个 fd，第二个 core 无法接管，未被监督的 core 也无法被升级或 drain；因此 core 不设计成比 daemon 活得久。
+- 拆分的目的不是延长 core 的生命周期，而是隔离管理面（HTTP API、网页、升级）与数据面状态机，使一次失败的升级不破坏转发状态。
+- core 不写配置文件；启动时读取一次 daemon 落盘的快照，运行期状态变更只经控制协议下发。配置只有一个所有者（daemon）。
+- `daemon` 以 root 运行并独占特权动作：创建 TUN（`CAP_NET_ADMIN`）、替换安装二进制、编排升级。
+  `core` 以包创建的 `xp-client` 账户运行，仅保留 ADR 0052 规定的条件性 `CAP_NET_RAW`（配置
+  要求绑定 WAN 接口时），也不保留 supplementary groups。
+- `core` 需要的 TUN 与配置文档都以继承描述符交付，从不自行打开 `/dev/net/tun`，也不读取
+  `0600 root` 的凭据文档（仅当以 root 直接运行 `core` 的主机门禁才在环境变量缺失时自行打开；
+  daemon 启动的 `core` 不走该回落）。账户缺失时 `core` 以 root 启动并在日志里说明这一降级。
+- `daemon` 常驻持有 TUN 主描述符，每次启动 `core` 时复制一份交给子进程，所以只替换 `core`
+  的升级不会让接口消失，引用它的路由与 `ip rule` 也不需要在升级窗口里重建。
+- 账户由包在安装期创建、卸载期删除；卸载后 `/etc/passwd`、`/etc/group`、`/etc/shadow` 必须回到
+  安装前的内容。控制 socket 目录归 `core` 账户所有，socket 仍为 `0600`。
+- 控制协议走 Unix socket：4 字节大端长度前缀后接 JSON；请求是一个对象，含 `protocol_version`、
+  `request_id` 与 `operation` 三个字段。
+- `operation` 以 `kind` 区分操作；`prepare` 额外携带 `snapshot`，`activate` 与 `rollback` 携带 `generation`。
+- 应答含 `protocol_version`、`version`、`pid`、`request_id`、`generation`、`state`、`ok`，
+  并按需携带 `error` 与 `metrics`。
+- 操作集为 `status`、`prepare {snapshot}`、`activate {generation}`、`drain`、`stop`、
+  `rollback {generation}`。
+- `state` 取 `idle` / `prepared` / `active` / `draining` / `stopped` / `rejected` / `failed`。
+- `prepare` 返回它暂存的 generation（每次 prepare 递增的单调计数）；`activate` 必须携带完全相同的值，更新的一次 prepare
+  会让旧的失效（`generation N is stale: snapshot M is pending`）。
+- v1 的 `drain` 与 `rollback` 直接拒绝（`drain is not implemented` / `rollback is not implemented`），不得假装成功。
+- 控制 socket 目录 `/var/run/xp-client` 由 init 脚本以 `0750`、属主 `xp-client` 创建，socket 由 core 绑定且为 `0600`。
+- 控制协议必须自带版本号；core 拒绝不匹配的 `protocol_version`（`protocol_version N unsupported`），不得静默降级。
+
+### REQ-CONFIG-MODEL：配置与状态模型
+
+- 客户端配置是节点本地的 `/etc/xp-client/config.json`（`schema_version: 1`），字段包括可选
+  `wan_iface`、`tun {name, mtu}`、`limits {max_connections, tcp_buffer_kib}`、
+  `dns {upstream, cache_entries}`、可选旧版 `server`、
+  `endpoints[] {id, name, server {address, transport}}`、`selected`、
+  可选 `subscription {url, updated_at, interval_secs}`，以及可选 `reality_private_key`
+  （客户端 X25519 私钥，首次导入时生成）。
+- 配置不写入任何集群状态。
+- 每个端点的 `transport` 携带该端点自己的凭据；REALITY 客户端私钥字段是 `private_key`，文档没有顶层 `user` 对象，也没有 `public_key`
+  字段（服务端公钥字段是 `server_public_key`）。
+- `transport` 的形态固定，三种协议分别为：
+  `{"kind":"reality","server_name","server_public_key","private_key","short_id","path","uuid"}`、
+  `{"kind":"ss2022","server_psk","user_psk"}`、
+  `{"kind":"hysteria2","server_name","auth","cert_pin_sha256","obfs_password","allow_insecure"}`。
+- 加载和每次 API 写入都必须校验边界：`schema_version` 必须是 1。
+- `tun.name` 非空、短于 16 字节、不含 `/`、空格、制表符或 NUL，且不是 `.` 或 `..`。
+- `tun.mtu` 576..9000；`limits.max_connections` 1..10000；`limits.tcp_buffer_kib` 4..1024。
+- `dns.cache_entries` 16..65536；`dns.upstream` 必须解析为 host:port、端口非零且不是回环。
+- 非空的 `selected` 必须解析到端点；解析不到是错误，不得静默回退。
+- 配置读写必须原子：一个进程级保存锁、同目录的每进程 staging
+  文件 `.config.json.<pid>.tmp`（`0600`）、`sync_all`、一次原子 `rename`，随后对目录 `fsync`。
+- 保存失败必须删除自己的 staging 文件；并发写入不得发布半份文档。
+- 写失败时保留上一份完整配置或返回明确错误，不得留下截断文件。
+
+### REQ-WEB-ADMIN：本地管理面
+
+- 管理面默认只监听 `127.0.0.1:6170`；把它暴露到局域网是操作方的显式配置改动，不是默认行为。
+- 认证凭据由本地生成或首次写入时设置，没有默认口令。
+- 管理面在导入、切换、状态查询与升级上提供稳定 API；页面每 2 秒轮询 `/api/status`，不使用 SSE。
+- 不使用 SSE 的原因是 `EventSource` 无法携带 `Authorization` 头，把令牌放进查询串又会泄漏进日志。
+- 页面必须由带逐响应 nonce 的 `Content-Security-Policy` 提供：`default-src 'none'`、`connect-src 'self'`。
+- 所有来自订阅的字符串只能以文本节点写入 DOM（`textContent`），不得拼进 HTML 标记；
+  节点只在值变化时更新，避免 live region 每轮轮询重复播报。
+- 页面与包内 README 必须明示 v1 只代理 TCP，UDP 与 QUIC 不在隧道内。
+- `PUT /api/config` 必须先校验文档，并拒绝仍带 `***` 脱敏占位符的文档（`<path> still holds the *** placeholder`）。
+- 当 `tun`、`limits`、`dns` 或 `wan_iface` 变化时，`PUT /api/config` 必须在应答的 `restart_required` 中列出这些字段，因为
+  core 只在启动时读一次。
+- 未认证连接必须有界：最多 64 条并发，10 秒内必须交付请求。
+- 管理面禁止提供能扩大系统权限的操作（防火墙、路由表、系统服务管理）；唯一例外是内核升级，且必须走固定流程（见 REQ-UPGRADE），不得提供任意命令执行。
+- 管理页是桌面管理面：按指针与键盘设计，不做触屏适配，不为窄视口引入移动断点或触控目标补偿；
+  它的验收只看桌面浏览器。
+- 可访问性底线：每个控件有程序化标签，错误以 `role="alert"`、结果以 `aria-live="polite"` 播报，
+  页面自绘可见焦点环；颜色与圆角取控制台 token（`web/src/styles.css`），两边不得各自造值。
+  对比度按 1.4.11 与 1.4.3 判定：表单控件边界对卡片 ≥3:1、焦点指示实色 ≥3:1、正文与其各状态
+  （含 hover）≥4.5:1；语义色分填充与文字两个角色，浅色背景上的正文级语义文字用 `*-text`。
+- 轮询不得摧毁键盘焦点：统计与端点行按 key 复用节点，只更新变化的文本；同一时刻最多一个在途
+  `/api/status`，页面隐藏时停止轮询。
+- 状态必须能回答“流量在不在动”：分别呈现上下行字节、入站包数与 DNS 查询/丢弃，并标注取样时刻；
+  连续读取失败要显示为过期，而不是停在一个仍在更新的旧快照上。
+- 端点切换必须留下可核验的状态：选中行有 `aria-current` 与不依赖颜色的视觉标记，切换结果经
+  live region 播报，且该行按钮在变成“当前”后仍留在焦点顺序里，键盘焦点不因此回到页首。
+- 不可逆与高风险动作（替换端点、升级内核）必须用页内对话框列出对象与后果后再确认，
+  不使用浏览器原生 `confirm`。
+- 失败必须按 输入 / 网络 / 认证 / 内核 分类，给出中文原因与下一步，后端原文只作折叠详情；
+  令牌失效时先说明再清除会话。
+
+### REQ-UPGRADE：升级与回滚
+
+- 配置与订阅变更必须热生效：新建传输池、原子切换，新流使用新池、既有流保持旧池直到结束；不得为配置变更重启 core。
+- 二进制替换允许有界中断，但必须保留上一版本、在替换前校验提供的 SHA-256、首启失败时回滚，不得把设备留在无流量状态。
+- 升级事务固定为：暂存并校验二进制 → `fsync` / `chmod` → 把已安装二进制复制为 `.prev` → 停止 core → 一次原子 `rename`
+  覆盖安装路径（安装路径在替换期间不会缺失）→ 启动 → 等待 active generation。
+- 失败时恢复备份，并且只有恢复后的 generation 真的变为 active 才可报告 `rolled_back: true`；仅仅重新拉起进程不算回滚成功。
+- 升级报告必须带 `stage`（`preflight` / `install` / `activation` / `complete`）。预检失败意味着
+  安装路径与 core 都未被改动，API 与页面不得声称核心可能已停止；只有 `activation` 阶段失败且
+  `rolled_back: false` 才允许出现该结论。
+- 升级锁被持有时 core 监控不得退出 daemon，让一次坏的首启走到回滚，而不是先杀掉监督者。
+- 网页触发的 core 升级必须在 daemon 侧完成并可持续观察（进度、失败原因、回滚结果）；daemon 自身被升级时整对进程一起重启，允许有界中断，但不得破坏配置与回滚状态。
+- 客户端升级不要求服务端同版本；线协议兼容性由既有能力协商承担，不引入客户端与服务端的配对切换。
+- 用量计数跨重启要么持久化，要么在升级后显式清零并上报，不得静默归零；本实现取上报：
+  `/api/status` 的 `counters.since` 是按 core uptime 反推的起算时刻，`counters.reset_at`
+  只在同一 daemon 观察到 core 的 pid 变化时出现，页面同时展示两者。
+
+### REQ-SUBSCRIPTION：订阅与导入
+
+- 支持单条 URI 导入与订阅 URL 拉取，两者产出一致的 `Transport` 表示。
+- 拉取失败必须保留上一次成功的集合并标注失败原因，不得清空用户已有配置。
+- 订阅内容的解析复用既有 Mihomo 兼容面（profile/provider）语义，不新增第三套订阅格式。
+- 配置了订阅后由 daemon 按 `subscription.interval_secs` 自动刷新；该值域为 60..2_592_000 秒，
+  缺省 86_400 秒，越界在加载与每次 API 写入时拒绝，`url` 必须是 http 或 https。
+- 调度以 `updated_at` 为准：`updated_at + interval` 已过、时间戳不可解析、或时间戳晚于本机
+  时钟时都立即尝试，不让一个读不出来的时间戳把刷新冻死一个周期。
+- 自动刷新失败必须保留已安装的端点集合、`selected` 与 `updated_at`，只更新
+  `last_attempt_at` 与 `last_error`；失败后的下一次尝试延迟取 `min(interval, 300)` 秒。
+- 一次在途拉取不得复活操作方在此期间清空或改指的订阅：文档中的 `url` 与在途请求不一致时
+  放弃该次结果。
+- 生效的 `interval_secs`、`last_attempt_at` 与 `last_error` 必须由 `/api/status` 返回并由
+  管理页展示；失败时页面必须说明仍在使用上一次成功的端点。
+- 管理面必须能改刷新周期（`PUT /api/subscription`），越界值在写盘前拒绝，改后立刻重排，
+  不让新周期等旧截止时间跑完；`/api/status` 还要返回 `next_due_at`，页面显示下次刷新时刻。
+
+### REQ-OPENWRT-PACKAGING：OpenWrt 打包
+
+- 包必须提供 `procd` 服务、`uci` 配置与可回滚的启停语义；不向 `/usr` 写运行期文件。
+- `uci`（`/etc/config/xp-client`）只承载进程与打包参数（`enabled`、`listen`、转向策略等）；端点与 DNS 解析器的唯一事实来源是 JSON
+  配置文档，不引入 `--config-dir` 形式的第二套配置目录。
+- 包体积目标以 S0 实测值为基线，超出基线必须重新评估，而不是默认接受。
+- `opkg remove` 只删除包清单里的文件，因此包必须自带一个卸载入口，清掉它在安装期与
+  运行期创建的持久化面：`firewall` 的 `xp` zone 与两条 forwarding、`/etc/rc.d` 的启用链接、
+  `/etc/xp-client` 的配置文档与 admin token、以及中断升级可能留下的 `.new`/`.prev` 候选。
+- 卸载只删除能证明自己写过的对象：操作方自建的 `xp` zone 与同名手写 dnsmasq drop-in 必须存活。
+- 卸载必须幂等；`--keep-config` 保留凭据以便重装，`--stop-only` 供服务停止复用同一段进程
+  清理逻辑，且不得触碰防火墙、启用链接与凭据。
+
+### REQ-STAGING：分阶段验证
+
+- 每个阶段都必须在路由器之外的等价环境完成验证再进入下一阶段；真机验证只确认已验证行为。
+- 阶段推进不得以"先合并再验证"的形式绕过门禁。
+
+## 验收标准（Acceptance Criteria）
+
+1. musl 构建产物在 S0 记录中给出体积与 RSS 数字，且可由命令复现。
+2. `xp-client` 的出站在主机上对真实 Xray 服务端完成 REALITY、SS2022、Hysteria2 三种连接；hysteria2 仅在 `wan_iface` 未设置时适用。
+3. REALITY 双端互通由仓库内测试覆盖：真实客户端发起的 ClientHello 被本项目监听接受。
+4. 主机 TUN 形态下，浏览器流量经客户端出站可用；不可用协议显式报错。
+5. 管理面导入一条 URI 后，配置原子落盘，刷新页面后选择保持不变。
+6. 订阅按 `subscription.interval_secs` 自动刷新；拉取失败时保留上一份集合、`selected` 与
+   `updated_at`，并在页面与 `/api/status` 展示最近一次失败原因。
+7. OpenWrt 上安装后服务随开机启动，网页可访问；卸载后持久化文件集合与未安装前的 rootfs
+   完全一致，且没有进程、TUN、`ip rule`、`table 100` 路由或 dnsmasq drop-in 残留。
+8. 管理面默认只监听回环；页面每 2 秒轮询状态，并明示 v1 只代理 TCP。
+
+## 风险（Risks）
+
+- **固件体积**：TUN 引擎与用户态网络栈的增量不可预估，需在 S1 结束后重测；S0 的 5.29 MiB 不含 TUN 成本。
+- **GPL/许可边界**：复用 Mihomo 订阅与资源语义时只做语义兼容，不引入其代码。
+- **凭据暴露面**：订阅凭据是按用户的 `subscription_token`，只读、可轮换，作用域是该用户自己的订阅
+  （`admin_auth` 只包住 `/admin`）。它落在设备的 `config.json` 里，所以能读到该文件的本地管理员
+  即可取得该用户的订阅；REQ-WEB-ADMIN 的本地认证因此是硬要求。这不构成管理员级暴露，但设备丢失
+  时轮换该 token 是唯一正确的处理。
+- **OpenWrt 内存**：路由器可用内存远低于服务器，资源监控与日志必须在包内默认收敛。
+
+## 参考资料（References）
+
+- `docs/specs/native-vless-xhttp-proxy/SPEC.md`
+- `docs/specs/native-ss2022-proxy/SPEC.md`
+- `docs/specs/native-hysteria2-proxy/SPEC.md`
+- `docs/ops/README.md`

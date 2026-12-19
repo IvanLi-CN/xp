@@ -313,7 +313,9 @@ export function HomePage() {
 						reason={alertsCapability.reason}
 					/>
 				) : adminToken.length === 0 ? (
-					<p className="text-warning">Please set admin token to query nodes.</p>
+					<p className="text-warning-text">
+						Please set admin token to query nodes.
+					</p>
 				) : (
 					<p className="text-sm text-muted-foreground">
 						Token is set (length {adminToken.length}).
@@ -400,7 +402,7 @@ export function HomePage() {
 						reason={alertsCapability.reason}
 					/>
 				) : adminToken.length === 0 ? (
-					<p className="text-warning">Please set admin token.</p>
+					<p className="text-warning-text">Please set admin token.</p>
 				) : adminAlerts.isLoading && !hasQueryData(adminAlerts) ? (
 					<p>Loading...</p>
 				) : adminAlerts.isError && !hasQueryData(adminAlerts) ? (
@@ -479,7 +481,7 @@ export function HomePage() {
 						reason={nodesCapability.reason}
 					/>
 				) : adminToken.length === 0 ? (
-					<p className="text-warning">Please set admin token.</p>
+					<p className="text-warning-text">Please set admin token.</p>
 				) : adminNodes.isLoading && !hasQueryData(adminNodes) ? (
 					<p>Loading...</p>
 				) : adminNodes.isError && !hasQueryData(adminNodes) ? (
@@ -531,7 +533,7 @@ export function HomePage() {
 						reason={resourcesCapability.reason}
 					/>
 				) : adminToken.length === 0 ? (
-					<p className="text-warning">Please set admin token.</p>
+					<p className="text-warning-text">Please set admin token.</p>
 				) : adminResources.isLoading && !hasQueryData(adminResources) ? (
 					<p>Loading...</p>
 				) : adminResources.isError && !hasQueryData(adminResources) ? (

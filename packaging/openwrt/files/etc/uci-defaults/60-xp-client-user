@@ -1,0 +1,16 @@
+#!/bin/sh
+# The core carries every packet, so it runs as its own account (ADR 0052). The
+# account exists only while the package is installed; xp-client-uninstall removes
+# it again so an uninstalled rootfs matches the pre-install one.
+#
+# A minimal OpenWrt rootfs has no adduser applet, so the two lines are written
+# directly. The password field is `*`: no shadow entry is involved and no login is
+# possible. Fixed ids keep the documents comparable across installs.
+
+[ -f /etc/passwd ] || exit 0
+[ -f /etc/group ] || exit 0
+grep -q '^xp-client:' /etc/group ||
+	echo 'xp-client:x:65533:' >>/etc/group
+grep -q '^xp-client:' /etc/passwd ||
+	echo 'xp-client:*:65533:65533:XP client core:/var/run/xp-client:/sbin/nologin' >>/etc/passwd
+exit 0

@@ -1,6 +1,7 @@
 use super::*;
 use x25519_dalek::{PublicKey, StaticSecret};
 use xp_proxy_core::reality::{RealityClientHelloConfig, build_client_hello};
+use xp_transport::{DialOptions, Pool, RealitySpec, Target, TransportSpec};
 
 #[tokio::test]
 async fn outbound_returns_receive_window_for_repeated_and_large_responses() {
@@ -61,21 +62,24 @@ async fn outbound_returns_receive_window_for_repeated_and_large_responses() {
             .unwrap();
         client.set_nodelay(true).unwrap();
         let (tcp, _) = local.accept().await.unwrap();
-        let config = OutboundConfig {
-            listen: local.local_addr().unwrap(),
-            remote: address,
-            server_name: "example.test".into(),
-            server_public_key: encode(public.as_bytes()),
-            short_id: "aaaaaaaaaaaaaaaa".into(),
-            private_key: encode(&[7; 32]),
-            path: "/xp-xhttp".into(),
-            uuid: user,
-            destination_host: origin.ip().to_string(),
-            destination_port: origin.port(),
-            xmux: xp_proxy_core::XmuxSettings::default(),
-        };
-        let pool = Arc::new(outbound::Pool::new(config).unwrap());
-        let relay = tokio::spawn(async move { pool.relay(tcp).await });
+        let pool = Arc::new(
+            Pool::new(
+                TransportSpec::Reality(Box::new(RealitySpec {
+                    remote: address,
+                    server_name: "example.test".into(),
+                    server_public_key: encode(public.as_bytes()),
+                    short_id: "aaaaaaaaaaaaaaaa".into(),
+                    private_key: encode(&[7; 32]),
+                    path: "/xp-xhttp".into(),
+                    uuid: user,
+                    xmux: xp_proxy_core::XmuxSettings::default(),
+                })),
+                DialOptions::default(),
+            )
+            .unwrap(),
+        );
+        let target = Target::new(origin.ip().to_string(), origin.port());
+        let relay = tokio::spawn(async move { pool.relay(tcp, &target).await });
         for i in 0..80 {
             let data = [i as u8; 1024];
             client.write_all(&data).await.unwrap();

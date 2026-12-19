@@ -1,0 +1,313 @@
+#!/bin/sh
+# Steers forwarded LAN traffic into the client TUN and restores the normal path.
+#
+# The client processes never touch routing, marks or the firewall
+# (REQ-TUN-ENGINE); this script owns the packaging-side glue. It is invoked by
+# the netdev hotplug hook when the TUN appears, by the LAN ifup hook, and by the
+# procd unit when the service stops.
+
+. /lib/functions.sh
+
+TABLE=100
+PREF=5215
+DEFAULT_TUN=xp0
+CONFIG=/etc/xp-client/config.json
+STATE=/var/run/xp-client/routing.state
+TUN=$DEFAULT_TUN
+
+# One owned dnsmasq drop-in; its first line proves ownership on teardown.
+DNSMASQ_CONF_NAME=xp-client.conf
+DNSMASQ_MARKER='# Managed by xp-client-routing: removed on teardown, do not edit.'
+
+log() { logger -t xp-client-routing -- "$@"; }
+
+load_config() {
+	config_load xp-client
+	config_get CONFIG main config "$CONFIG"
+}
+
+# The TUN name is a runtime field of config.json (tun.name); follow it instead
+# of assuming xp0. jsonfilter ships with OpenWrt; the literal stays the
+# fallback.
+tun_name() {
+	local name
+
+	name=$(jsonfilter -i "$CONFIG" -e '@.tun.name' 2>/dev/null)
+	[ -n "$name" ] || name=$DEFAULT_TUN
+	echo "$name"
+}
+
+collect_vip() {
+	VIP_LIST="$VIP_LIST $1"
+}
+
+lan_device() {
+	local dev
+
+	config_get dev main lan_device
+	if [ -z "$dev" ] && [ -r /lib/functions/network.sh ]; then
+		. /lib/functions/network.sh
+		network_get_device dev lan 2>/dev/null || true
+	fi
+	[ -n "$dev" ] || dev=br-lan
+	echo "$dev"
+}
+
+wait_tun() {
+	local i=0
+
+	while [ "$i" -lt 50 ]; do
+		[ -d "/sys/class/net/$TUN" ] && return 0
+		sleep 0.1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# The router's own resolver has to reach the DNS VIP, but the TUN carries no
+# kernel address on purpose (ADR 0049). Packets into it therefore need an
+# explicit local source; it lives on lo and is only a source address. Ownership
+# is recorded so teardown never removes an address the operator already had.
+ensure_vip_source() {
+	VIP_SOURCE_OWNED=0
+	[ -n "$VIP_SOURCE" ] || return 0
+	ip -4 addr show dev lo | grep -q "inet $VIP_SOURCE/32" && return 0
+	ip addr add "$VIP_SOURCE/32" dev lo || return 1
+	VIP_SOURCE_OWNED=1
+}
+
+# dnsmasq loads drop-ins from the directory recorded in its generated instance
+# config; newer releases use a per-instance path. The historic /tmp/dnsmasq.d
+# is the fallback when no generated config is readable.
+dnsmasq_dropin_dir() {
+	local dir
+
+	dir=$(sed -n 's/^conf-dir=//p' /var/etc/dnsmasq.conf.* 2>/dev/null | head -n 1)
+	dir=${dir%%,*}
+	[ -n "$dir" ] || dir=/tmp/dnsmasq.d
+	echo "$dir"
+}
+
+# The hijack is expressed only in one owned drop-in. Operator upstreams and
+# noresolv stay untouched, and a re-apply rewrites the same file instead of
+# appending another entry.
+#
+# dnsmasq reads its conf-dir once, at start; SIGHUP (what `reload` sends) re-reads only
+# hosts files. A drop-in added or removed while it runs therefore never takes effect — and
+# a removed one leaves the running resolver pointing at a VIP whose route is gone — so the
+# only correct reload is a restart.
+restart_dnsmasq() {
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+sync_dnsmasq() {
+	local action=$1 conf first='' vip
+
+	[ -x /etc/init.d/dnsmasq ] || return 0
+	if [ "$action" = add ] && [ "$DNS_HIJACK" != 1 ]; then
+		action=del
+	fi
+	conf=$(dnsmasq_dropin_dir)/$DNSMASQ_CONF_NAME
+	if [ "$action" = del ]; then
+		# Only a file this script wrote is removed; a hand-written file with
+		# the same name survives.
+		[ -r "$conf" ] || conf=/tmp/dnsmasq.d/$DNSMASQ_CONF_NAME
+		[ -r "$conf" ] || return 0
+		IFS= read -r first < "$conf" || first=
+		[ "$first" = "$DNSMASQ_MARKER" ] || return 0
+		rm -f "$conf"
+		restart_dnsmasq
+		log 'dnsmasq upstream override removed'
+		return 0
+	fi
+	# Never overwrite a hand-written file that happens to share our name.
+	if [ -r "$conf" ]; then
+		IFS= read -r first < "$conf" || first=
+		if [ "$first" != "$DNSMASQ_MARKER" ]; then
+			log "refusing to overwrite unowned $conf"
+			return 1
+		fi
+	fi
+	mkdir -p "${conf%/*}" || return 1
+	{
+		echo "$DNSMASQ_MARKER"
+		# The # domain makes each VIP the default upstream without dropping an
+		# operator's per-domain server= entries.
+		for vip in $VIP_LIST; do
+			echo "server=/#/$vip"
+		done
+	} > "$conf.tmp" || return 1
+	# A re-apply that changes nothing must not bounce DNS, and one that changes something
+	# has to restart: see restart_dnsmasq.
+	if [ -r "$conf" ] && cmp -s "$conf.tmp" "$conf"; then
+		rm -f "$conf.tmp"
+		return 0
+	fi
+	mv -f "$conf.tmp" "$conf" || return 1
+	restart_dnsmasq
+	log "dnsmasq default upstream set:$VIP_LIST"
+	return 0
+}
+
+save_state() {
+	mkdir -p "${STATE%/*}" 2>/dev/null || true
+	{
+		printf "APPLIED_TUN='%s'\n" "$TUN"
+		printf "APPLIED_VIP_SOURCE='%s'\n" "$VIP_SOURCE"
+		printf "APPLIED_VIP_SOURCE_OWNED='%s'\n" "${VIP_SOURCE_OWNED:-0}"
+		printf "APPLIED_VIP_LIST='%s'\n" "$VIP_LIST"
+		printf "APPLIED_RP_FILTER_ALL_SAVED='%s'\n" "${RP_FILTER_ALL_SAVED:-}"
+		printf "APPLIED_RP_FILTER_ALL_CHANGED='%s'\n" "${RP_FILTER_ALL_CHANGED:-0}"
+	} > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
+}
+
+cleanup_owned() {
+	local old_tun=$1 old_source=$2 old_owned=$3 old_list=$4 old_saved=$5 old_changed=$6 vip
+
+	for vip in $old_list; do
+		[ -n "$old_tun" ] && ip route del "$vip/32" dev "$old_tun" 2>/dev/null || true
+	done
+	if [ "$old_owned" = 1 ] && [ -n "$old_source" ]; then
+		ip addr del "$old_source/32" dev lo 2>/dev/null || true
+	fi
+	if [ "$old_changed" = 1 ] && [ -n "$old_saved" ]; then
+		sysctl -qw "net.ipv4.conf.all.rp_filter=$old_saved" 2>/dev/null || true
+	fi
+}
+
+apply() {
+	local dev policy vip wait=${1:-wait}
+	local new_tun new_source new_list
+
+	load_config
+	TUN=$(tun_name)
+	config_get_bool policy main policy_routing 1
+	config_get_bool DNS_HIJACK main dns_hijack 0
+	config_get VIP_SOURCE main vip_source '10.99.0.2'
+	VIP_LIST=
+	config_list_foreach main dns_vip collect_vip
+	[ -n "$VIP_LIST" ] || VIP_LIST=' 10.99.0.9'
+
+	if [ "$policy" != 1 ]; then
+		[ -f "$STATE" ] && teardown
+		log 'policy routing disabled; leaving routing untouched'
+		return 0
+	fi
+
+	dev=$(lan_device)
+	# The iface hook runs on every ifup/ifupdate while the service may be stopped or still
+	# starting, and netifd waits for it: that caller passes nowait and only applies to a TUN
+	# that already exists. The netdev hook and reload_service ask for the waiting form.
+	if [ "$wait" = nowait ]; then
+		[ -d "/sys/class/net/$TUN" ] || return 0
+	elif ! wait_tun; then
+		log "$TUN did not appear; LAN steering not applied"
+		return 1
+	fi
+
+	# Replace the previous apply's owned objects before applying the current config, so a
+	# changed vip_source/dns_vip leaves nothing behind.
+	new_tun=$TUN
+	new_source=$VIP_SOURCE
+	new_list=$VIP_LIST
+	if [ -f "$STATE" ]; then
+		. "$STATE"
+		cleanup_owned "${APPLIED_TUN:-}" "${APPLIED_VIP_SOURCE:-}" \
+			"${APPLIED_VIP_SOURCE_OWNED:-0}" "${APPLIED_VIP_LIST:-}" \
+			"${APPLIED_RP_FILTER_ALL_SAVED:-}" "${APPLIED_RP_FILTER_ALL_CHANGED:-0}"
+	fi
+	TUN=$new_tun
+	VIP_SOURCE=$new_source
+	VIP_LIST=$new_list
+
+	# Rewrite the whole table: a re-apply must not keep stale prefixes.
+	ip rule del pref "$PREF" 2>/dev/null || true
+	ip route flush table "$TABLE" 2>/dev/null || true
+
+	# Replies the core injects back onto the TUN carry a LAN source but arrive
+	# on the TUN; strict reverse-path filtering drops them. The effective value
+	# is max(all, iface), so all.rp_filter must be relaxed too and later restored.
+	RP_FILTER_ALL_CHANGED=0
+	RP_FILTER_ALL_SAVED=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo 0)
+	if [ "$RP_FILTER_ALL_SAVED" != "0" ]; then
+		if sysctl -qw net.ipv4.conf.all.rp_filter=0 2>/dev/null; then
+			RP_FILTER_ALL_CHANGED=1
+		fi
+	fi
+	sysctl -qw "net.ipv4.conf.$TUN.rp_filter=0" 2>/dev/null || true
+
+	ip route add default dev "$TUN" table "$TABLE" || return 1
+	ip rule add pref "$PREF" iif "$dev" lookup "$TABLE" || return 1
+
+	# LAN-to-LAN forwarding keeps using the main table instead of the TUN.
+	for vip in $(ip -4 route show dev "$dev" proto kernel scope link 2>/dev/null |
+		awk '{print $1}'); do
+		ip route add throw "$vip" table "$TABLE" 2>/dev/null || true
+	done
+
+	ensure_vip_source || log "could not add $VIP_SOURCE to lo"
+	for vip in $VIP_LIST; do
+		ip route replace "$vip/32" dev "$TUN" scope link src "$VIP_SOURCE" || \
+			log "could not route DNS VIP $vip into $TUN"
+	done
+	sync_dnsmasq add || log 'dnsmasq override not updated'
+	save_state
+
+	if ! uci -q get firewall.xp_client >/dev/null 2>&1 && \
+		! uci show firewall | grep -q "\.name='xp'"; then
+		log 'firewall zone xp missing; forwarded traffic stays rejected until the firewall defaults run'
+	elif [ -n "$(uci -q get firewall.xp_client.device)" ] && \
+		[ "$(uci -q get firewall.xp_client.device)" != "$TUN" ]; then
+		# The zone is created once with the TUN name of that moment. A renamed TUN leaves
+		# the zone pointing at a device nothing uses, so it follows the configured name.
+		uci set firewall.xp_client.device="$TUN"
+		uci commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		log "firewall zone xp moved to $TUN"
+	fi
+
+	log "steering forwarded traffic from $dev into $TUN (table $TABLE, pref $PREF)"
+}
+
+teardown() {
+	local tun source owned saved changed vip_list vip
+
+	# Without our state file we cannot prove ownership of the steering objects, so only
+	# remove a drop-in that carries the ownership marker. `apply` always writes the state.
+	if [ -f "$STATE" ]; then
+		. "$STATE"
+		tun=${APPLIED_TUN:-$DEFAULT_TUN}
+		source=${APPLIED_VIP_SOURCE:-}
+		owned=${APPLIED_VIP_SOURCE_OWNED:-0}
+		vip_list=${APPLIED_VIP_LIST:-}
+		saved=${APPLIED_RP_FILTER_ALL_SAVED:-}
+		changed=${APPLIED_RP_FILTER_ALL_CHANGED:-0}
+		ip rule del pref "$PREF" 2>/dev/null || true
+		ip route flush table "$TABLE" 2>/dev/null || true
+		for vip in $vip_list; do
+			ip route del "$vip/32" dev "$tun" 2>/dev/null || true
+		done
+		if [ "$owned" = 1 ] && [ -n "$source" ]; then
+			ip addr del "$source/32" dev lo 2>/dev/null || true
+		fi
+		if [ "$changed" = 1 ] && [ -n "$saved" ]; then
+			sysctl -qw "net.ipv4.conf.all.rp_filter=$saved" 2>/dev/null || true
+		fi
+	fi
+	sync_dnsmasq del
+	rm -f "$STATE"
+	log 'LAN steering removed'
+}
+
+case "$1" in
+apply) apply "$2" ;;
+teardown) teardown ;;
+tun)
+	load_config
+	tun_name
+	;;
+*)
+	echo "usage: $0 apply [nowait]|teardown|tun" >&2
+	exit 2
+	;;
+esac

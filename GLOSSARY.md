@@ -215,6 +215,24 @@ _Avoid_: Saved profile, provider configuration
 The outcome of an import attempt: converted nodes plus items that failed or were skipped.
 _Avoid_: Import log, provider status
 
+### Managed Client
+
+**Managed Client**:
+A client instance that pulls its endpoint set and policy from one user's subscription and never
+becomes a cluster node; it owns no **Endpoint** and holds no membership in the cluster's node
+directory.
+_Avoid_: 节点精益模式, 精益节点, 客户端节点, client node
+
+**Managed Client Device**:
+One self-reported instance of a **Managed Client**, distinguished only for the purpose of reporting
+when it last pulled successfully. It is a label rather than a credential, and it authorizes nothing.
+_Avoid_: Device account, client node
+
+**Endpoint Projection**:
+One rendering of a user's **Membership** set for a specific consumer; the Mihomo subscription and
+the **Managed Client** feed are two projections of the same membership state, not two sources.
+_Avoid_: Second subscription, client-specific membership
+
 ### External Resources
 
 **External Resource**:

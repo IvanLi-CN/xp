@@ -1,0 +1,993 @@
+//! `--role daemon`: supervises the core and serves the management API.
+
+use crate::config::{
+    ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, TransportConfig, ensure_client_key,
+    validate_server,
+};
+use crate::control::{self, GenerationState, StatusReply};
+use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
+use crate::privilege;
+use crate::refresh::{self, Refresher};
+use crate::store;
+use crate::subscription;
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, Semaphore};
+
+/// Bound on concurrent management connections: an unauthenticated peer must not be able
+/// to pin arbitrary tasks.
+const MAX_CONNECTIONS: usize = 64;
+/// Marker `redact` writes. A document carrying it back is refused, not written.
+const REDACTED: &str = "***";
+
+pub struct DaemonOptions {
+    pub config_path: PathBuf,
+    pub control_socket: PathBuf,
+    pub listen: SocketAddr,
+}
+
+pub(crate) struct DaemonState {
+    pub(crate) install_path: PathBuf,
+    pub(crate) config_path: PathBuf,
+    control_socket: PathBuf,
+    token: String,
+    core: Mutex<Option<Child>>,
+    pub(crate) stopping: AtomicBool,
+    /// True while a core is supposed to be running. A document with no endpoint starts none
+    /// on purpose, and the supervisor must not treat that as a crash.
+    pub(crate) core_expected: AtomicBool,
+    /// True for the whole upgrade transaction, so a scheduled pull cannot install a feed
+    /// into a document a candidate was never verified against.
+    pub(crate) upgrading: AtomicBool,
+    pub(crate) upgrade: Mutex<()>,
+    /// Held across load → mutate → prepare → save, so two admin requests cannot interleave
+    /// their snapshot between the core's prepare and activate.
+    pub(crate) config: Mutex<()>,
+    /// Master TUN descriptor. The daemon creates the device while it still holds
+    /// `CAP_NET_ADMIN` and hands a duplicate to each core, so a core-only upgrade leaves the
+    /// interface up instead of making every route to it disappear and reappear.
+    tun: std::sync::Mutex<Option<std::os::fd::OwnedFd>>,
+    /// Owns the subscription timer; `/api/status` reads what the last attempt reported.
+    pub(crate) refresher: Refresher,
+    permits: Semaphore,
+    started: Instant,
+    /// The document this process started with: the fields a restart owns are the ones that
+    /// differ from it, not from the last save.
+    boot_config: ClientConfig,
+    /// The core whose counters were last observed. Counters live in the core process, so a
+    /// replacement starts them at zero; remembering the pid is what makes that reportable.
+    core_seen: std::sync::Mutex<Option<u32>>,
+}
+
+/// Starts the daemon, its supervised core, and the HTTP listener.
+pub async fn run(options: DaemonOptions) -> Result<()> {
+    let boot_config = ClientConfig::load(&options.config_path)?;
+    let token = store::ensure_token(&options.config_path)?;
+    let install_path = std::fs::canonicalize(std::env::current_exe()?)
+        .context("resolve xp-client install path")?;
+    let state = Arc::new(DaemonState {
+        install_path,
+        config_path: options.config_path.clone(),
+        control_socket: options.control_socket.clone(),
+        token,
+        core: Mutex::new(None),
+        stopping: AtomicBool::new(false),
+        upgrade: Mutex::new(()),
+        config: Mutex::new(()),
+        refresher: Refresher::default(),
+        permits: Semaphore::new(MAX_CONNECTIONS),
+        started: Instant::now(),
+        boot_config,
+        core_seen: std::sync::Mutex::new(None),
+        core_expected: AtomicBool::new(false),
+        upgrading: AtomicBool::new(false),
+        tun: std::sync::Mutex::new(None),
+    });
+    // An unfinished upgrade left a marker beside the install path. Only a complete backup
+    // replaces the installed build, and only while that marker proves the transaction never
+    // decided its outcome: a daemon that merely crashed after a good upgrade keeps its build.
+    crate::upgrade::recover(&state.install_path)?;
+    // The core runs unprivileged, so the privileged object is created here and handed over
+    // as an inherited descriptor (ADR 0052).
+    let tun = create_tun(&state.boot_config)?;
+    *state.tun.lock().expect("tun") = Some(tun);
+    // A document without a dialable endpoint is a state the cluster produces by withdrawing
+    // a user's exits. Starting a core against it would exit immediately and take this daemon
+    // — including the timer that restores the set — down with it.
+    if state.boot_config.active_server().is_ok() {
+        state.start_core().await?;
+    } else {
+        eprintln!("xp-client: no endpoint in the document; waiting for a refresh");
+    }
+    state.spawn_core_monitor();
+    refresh::spawn(state.clone());
+    let listener = TcpListener::bind(options.listen)
+        .await
+        .with_context(|| format!("bind {}", options.listen))?;
+    eprintln!("xp-client daemon listening on {}", options.listen);
+    let serve = async {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = handle(stream, state).await;
+            });
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        tokio::select! {
+            result = serve => result?,
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    serve.await?;
+    // procd stops only this process; the core must be gone before a restart.
+    state.stop_core().await?;
+    Ok(())
+}
+
+/// Creates the TUN device the core will inherit.
+#[cfg(target_os = "linux")]
+fn create_tun(config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
+    // The interface carries no kernel address on purpose: the resolver VIP must be forwarded
+    // into the stack, and a local address would make the kernel deliver those packets to
+    // itself. The packaging routes the VIP to this device instead.
+    crate::packet_io::linux::create(&config.tun.name, config.tun.mtu)
+        .with_context(|| format!("create tun {}", config.tun.name))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_tun(_config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
+    anyhow::bail!("the daemon role requires Linux")
+}
+
+impl DaemonState {
+    /// Exits the daemon when the core dies on its own so procd restarts the pair.
+    fn spawn_core_monitor(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if state.stopping.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // An upgrade restarts the core on purpose and decides the outcome itself:
+                // exiting here would kill the daemon before its rollback can run.
+                let Ok(_upgrade) = state.upgrade.try_lock() else {
+                    continue;
+                };
+                let mut guard = state.core.lock().await;
+                let Some(child) = guard.as_mut() else {
+                    if !state.core_expected.load(Ordering::SeqCst) {
+                        // No core was started on purpose: the document has no endpoint and a
+                        // refresh is what brings one back. Exiting would kill that timer.
+                        continue;
+                    }
+                    // No child means no data path, and procd sees a healthy instance. Exit so
+                    // it rebuilds the pair instead of leaving a running daemon with no core.
+                    drop(guard);
+                    eprintln!("xp-client: core is gone; exiting so procd rebuilds it");
+                    std::process::exit(1);
+                };
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        drop(guard);
+                        eprintln!("xp-client: core exited unexpectedly ({status})");
+                        std::process::exit(1);
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("xp-client: core status failed: {error}"),
+                }
+            }
+        });
+    }
+
+    pub(crate) async fn start_core(&self) -> Result<u32> {
+        let mut guard = self.core.lock().await;
+        if let Some(child) = guard.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            return Ok(child.id().unwrap_or(0));
+        }
+        let exe = self.install_path.clone();
+        let mut command = Command::new(exe);
+        command
+            .arg("--role")
+            .arg("core")
+            .arg("--config")
+            .arg(&self.config_path)
+            .arg("--control-socket")
+            .arg(&self.control_socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        // The core opens neither the TUN (needs `CAP_NET_ADMIN`) nor the document that holds
+        // the endpoint credentials: both arrive as inherited descriptors (ADR 0052).
+        let tun = {
+            let guard = self.tun.lock().expect("tun");
+            match guard.as_ref() {
+                Some(fd) => Some(fd.try_clone().context("clone tun fd")?),
+                None => None,
+            }
+        };
+        if let Some(fd) = tun.as_ref() {
+            privilege::inherit(fd.as_raw_fd()).context("inherit tun fd")?;
+            command.env(privilege::TUN_FD_ENV, fd.as_raw_fd().to_string());
+        }
+        let config_file = std::fs::File::open(&self.config_path)
+            .with_context(|| format!("open {}", self.config_path.display()))?;
+        privilege::inherit(config_file.as_raw_fd()).context("inherit config fd")?;
+        command.env(
+            privilege::CONFIG_FD_ENV,
+            config_file.as_raw_fd().to_string(),
+        );
+        // SO_BINDTODEVICE is gated by CAP_NET_RAW, so the core keeps exactly that one
+        // capability, and only when the document it is about to read asks for the binding.
+        let wants_bind = ClientConfig::load(&self.config_path)
+            .map(|config| config.wan_iface.is_some())
+            .unwrap_or_else(|_| self.boot_config.wan_iface.is_some());
+        if let Some((uid, gid)) = privilege::core_account() {
+            // SAFETY: the closure runs in the forked child before `exec` and issues only
+            // syscalls. A failure surfaces as a spawn error instead of an exec that keeps
+            // root's ids.
+            unsafe {
+                command.pre_exec(move || privilege::drop_to(uid, gid, wants_bind));
+            }
+        } else {
+            eprintln!(
+                "xp-client: {} is absent; the core keeps root",
+                privilege::CORE_USER
+            );
+        }
+        // Both flags describe intent, not outcome. A spawn that fails still leaves a daemon
+        // that owes its users a core, so the supervisor has to see that and exit for procd;
+        // clearing them only on success latched `stopping` at `true` and turned a failed
+        // restart into a daemon that looks healthy with no data path at all.
+        self.stopping.store(false, Ordering::SeqCst);
+        self.core_expected.store(true, Ordering::SeqCst);
+        let child = command.spawn().context("spawn core")?;
+        // The child owns its copies now; the daemon keeps the master TUN for the next core.
+        drop(tun);
+        drop(config_file);
+        let pid = child.id().unwrap_or(0);
+        *guard = Some(child);
+        // A fresh core binds only after resolving and building; Prepare must not see ENOENT.
+        if let Some(child) = guard.as_mut() {
+            control::wait_ready(&self.control_socket, child)
+                .await
+                .context("core control socket")?;
+        }
+        Ok(pid)
+    }
+
+    /// Whether a live core is answering for this daemon right now.
+    pub(crate) async fn core_running(&self) -> bool {
+        let mut guard = self.core.lock().await;
+        guard
+            .as_mut()
+            .map(|child| child.try_wait().ok().flatten().is_none())
+            .unwrap_or(false)
+    }
+
+    /// The headers every pull carries: a stable device label and the running build.
+    ///
+    /// The label is not a credential. It exists so the cluster can tell two routers of one
+    /// user apart, and it is created once, beside the config, on first use.
+    pub(crate) fn pull_headers(&self) -> Vec<(String, String)> {
+        vec![
+            ("x-xp-client-device".to_string(), self.device_id()),
+            (
+                "x-xp-client-version".to_string(),
+                crate::version().to_string(),
+            ),
+        ]
+    }
+
+    fn device_id(&self) -> String {
+        let path = self.config_path.with_file_name("device-id");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let id = crate::refresh::new_device_id(&path);
+        let _ = std::fs::write(&path, &id);
+        id
+    }
+
+    pub(crate) async fn stop_core(&self) -> Result<()> {
+        self.stopping.store(true, Ordering::SeqCst);
+        // A core that answers the socket and then wedges must not block shutdown or an upgrade.
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), control::stop(&self.control_socket)).await;
+        let mut guard = self.core.lock().await;
+        if let Some(child) = guard.as_mut() {
+            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            }
+        }
+        *guard = None;
+        self.core_expected.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(crate) async fn wait_active(&self) -> Result<StatusReply> {
+        let mut last = String::new();
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                control::status(&self.control_socket),
+            )
+            .await
+            {
+                // `ok` alone is not activation: a core that reports no active generation
+                // would make an upgrade announce a build that never ran.
+                Ok(Ok(reply)) if reply.ok && reply.state == GenerationState::Active => {
+                    return Ok(reply);
+                }
+                Ok(Ok(reply)) if reply.ok => last = format!("state {:?}", reply.state),
+                Ok(Ok(reply)) => last = reply.error.unwrap_or_default(),
+                Ok(Err(error)) => last = error.to_string(),
+                Err(_) => last = "status timed out".to_owned(),
+            }
+        }
+        anyhow::bail!("core did not become active: {last}")
+    }
+
+    /// Pushes a new endpoint pool through Prepare/Activate without restarting the core.
+    async fn apply_config(&self, config: &ClientConfig) -> Result<()> {
+        // An emptied projection stops the core; endpoints coming back must start it again.
+        // A document with no dialable endpoint starts none: that core exits on the spot, and
+        // the supervisor answers a core that left by exiting too — taking the daemon and the
+        // timer that restores the set with it, which `run` refuses to do for the same reason.
+        if config.active_server().is_err() {
+            self.stop_core().await?;
+            return Ok(());
+        }
+        self.start_core().await?;
+        let snapshot = serde_json::to_value(config)?;
+        let prepared = control::request(
+            &self.control_socket,
+            control::Operation::Prepare { snapshot },
+        )
+        .await
+        .context("prepare core")?;
+        anyhow::ensure!(
+            prepared.ok,
+            "prepare rejected: {}",
+            prepared.error.unwrap_or_default()
+        );
+        let activated = control::request(
+            &self.control_socket,
+            control::Operation::Activate {
+                // The core reports the snapshot it staged. Recomputing it here would
+                // disagree whenever another request prepared in between.
+                generation: prepared.generation,
+            },
+        )
+        .await
+        .context("activate core")?;
+        anyhow::ensure!(
+            activated.ok,
+            "activate rejected: {}",
+            activated.error.unwrap_or_default()
+        );
+        Ok(())
+    }
+
+    async fn core_status(&self) -> Option<StatusReply> {
+        control::status(&self.control_socket).await.ok()
+    }
+
+    /// Dates the counters the core is reporting and flags a replacement, so an upgrade that
+    /// zeroes them is reported instead of showing up as a silent reset.
+    fn observe_counters(&self, core: Option<&StatusReply>) -> Value {
+        let Some(core) = core else { return Value::Null };
+        let Some(metrics) = core.metrics.as_ref() else {
+            return Value::Null;
+        };
+        let pid = core.pid;
+        let since = refresh::stamp_before(metrics.uptime_seconds);
+        let mut seen = self.core_seen.lock().expect("core seen");
+        let reset_at = match *seen {
+            Some(previous) if previous == pid => None,
+            Some(_) => Some(since.clone()),
+            None => None,
+        };
+        *seen = Some(pid);
+        json!({ "since": since, "reset_at": reset_at })
+    }
+}
+
+async fn handle(mut stream: TcpStream, state: Arc<DaemonState>) -> std::io::Result<()> {
+    let Ok(_permit) = state.permits.try_acquire() else {
+        let _ = respond_json(
+            &mut stream,
+            "503 Service Unavailable",
+            &json!({"ok": false, "error": "too many connections"}),
+        )
+        .await;
+        return Ok(());
+    };
+    let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut stream)).await {
+        Ok(Ok(Some(request))) => request,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(error)) => {
+            let _ = respond_json(
+                &mut stream,
+                "400 Bad Request",
+                &json!({"ok": false, "error": error.to_string()}),
+            )
+            .await;
+            return Ok(());
+        }
+        Err(_) => {
+            let _ = respond_json(
+                &mut stream,
+                "408 Request Timeout",
+                &json!({"ok": false, "error": "request timed out"}),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    if request.path == "/" && request.method == "GET" {
+        // The page renders subscription-controlled strings. Escaping below is the primary
+        // defence; the per-response nonce means an injected inline handler cannot run even
+        // if a rendering path ever misses an escape.
+        let nonce = csp_nonce();
+        let page = UI.replace("__CSP_NONCE__", &nonce);
+        let policy = format!(
+            "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \
+             connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; \
+             frame-ancestors 'none'"
+        );
+        return respond_html(&mut stream, page.as_bytes(), &policy).await;
+    }
+    if request.path == "/api/login" && request.method == "POST" {
+        #[derive(Deserialize)]
+        struct Login {
+            token: String,
+        }
+        let ok = request
+            .json::<Login>()
+            .map(|login| secret_eq(login.token.as_bytes(), state.token.as_bytes()))
+            .unwrap_or(false);
+        return respond_json(&mut stream, "200 OK", &json!({"ok": ok})).await;
+    }
+    if request.path.starts_with("/api/") && !authorized(&request, &state.token) {
+        return respond_json(
+            &mut stream,
+            "401 Unauthorized",
+            &json!({"ok": false, "error": "unauthorized"}),
+        )
+        .await;
+    }
+    let result = route(&request, &state).await;
+    match result {
+        Ok(body) => respond_json(&mut stream, "200 OK", &body).await,
+        Err(error) => {
+            // A path or method this router does not serve is not a malformed request.
+            let (status, body) = match error.downcast_ref::<NotFound>() {
+                Some(_) => ("404 Not Found", json!({"ok": false, "error": "not found"})),
+                None => (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": format!("{error:#}")}),
+                ),
+            };
+            respond_json(&mut stream, status, &body).await
+        }
+    }
+}
+
+fn authorized(request: &Request, token: &str) -> bool {
+    request
+        .header("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|value| secret_eq(value.as_bytes(), token.as_bytes()))
+        .unwrap_or(false)
+}
+
+async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/api/status") => {
+            let core = state.core_status().await;
+            let refresh = state.refresher.snapshot(&state.config_path).await;
+            let config = ClientConfig::load(&state.config_path)?;
+            let selected = config.effective_selected_id();
+            Ok(json!({
+                "ok": true,
+                "version": crate::version(),
+                "uptime_seconds": state.started.elapsed().as_secs(),
+                "core": core,
+                // A core restarted under this daemon zeroes its counters; `reset_at` is the
+                // moment they began again, and is absent on the first core this daemon saw.
+                "counters": state.observe_counters(core.as_ref()),
+                "config": {
+                    "path": state.config_path,
+                    "selected": selected,
+                    "endpoints": config.endpoints.iter().map(|endpoint| json!({
+                        "id": endpoint.id,
+                        "name": endpoint.name,
+                        "address": endpoint.server.address,
+                        "kind": transport_kind(&endpoint.server.transport),
+                    })).collect::<Vec<_>>(),
+                    "subscription": config.subscription.as_ref().map(|feed| json!({
+                        "url": feed.url,
+                        "updated_at": feed.updated_at,
+                        "interval_secs": config
+                            .effective_interval_secs()
+                            .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS),
+                        "generation": config
+                            .projection
+                            .as_ref()
+                            .map(|projection| projection.generation.clone()),
+                        "last_attempt_at": refresh.last_attempt_at,
+                        "last_error": refresh.last_error,
+                        "next_due_at": refresh.next_due_at,
+                    })),
+                },
+            }))
+        }
+        ("GET", "/api/config") => {
+            let config = ClientConfig::load(&state.config_path)?;
+            let mut value = serde_json::to_value(&config)?;
+            redact(&mut value);
+            Ok(json!({"ok": true, "config": value}))
+        }
+        ("PUT", "/api/config") => {
+            let _write = state.config.lock().await;
+            let value: Value = request.json()?;
+            reject_redacted(&value)?;
+            let config: ClientConfig =
+                serde_json::from_value(value).context("invalid config document")?;
+            config.validate()?;
+            let restart_required = restart_required(&state.boot_config, &config);
+            // Persist before applying. An operator must be able to repair a document the core
+            // refuses to start with, and the next start reads this file; the request reports
+            // whether the running core took it instead of failing the save.
+            store::save(&state.config_path, &config)?;
+            // A rewritten document can name a new feed or cycle; the timer must not sleep out
+            // a deadline computed from the old one.
+            state.refresher.replan().await;
+            match state.apply_config(&config).await {
+                Ok(()) => Ok(json!({
+                    "ok": true,
+                    "applied": true,
+                    "restart_required": restart_required,
+                })),
+                Err(error) => Ok(json!({
+                    "ok": true,
+                    "applied": false,
+                    "restart_required": restart_required,
+                    "error": format!("{error:#}"),
+                })),
+            }
+        }
+        ("POST", "/api/import") => {
+            #[derive(Deserialize)]
+            struct Import {
+                kind: String,
+                text: String,
+            }
+            let import: Import = request.json()?;
+            let _write = state.config.lock().await;
+            let mut config = ClientConfig::load(&state.config_path)?;
+            let client_key = ensure_client_key(&mut config)?;
+            let (endpoints, skipped) = match import.kind.as_str() {
+                "mihomo" => {
+                    let report = subscription::import_mihomo(&import.text, &client_key)?;
+                    (report.endpoints, report.skipped)
+                }
+                "uri" => {
+                    let report = subscription::import_text(&import.text, &client_key)?;
+                    (report.endpoints, report.skipped)
+                }
+                other => anyhow::bail!("unknown import kind {other}"),
+            };
+            let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
+            let skipped = [skipped, dropped].concat();
+            Ok(json!({
+                "ok": true,
+                "imported": config.endpoints.len(),
+                "skipped": skipped,
+                "selected": config.selected,
+                "applied": true,
+            }))
+        }
+        ("POST", "/api/subscription") => {
+            #[derive(Deserialize)]
+            struct Subscribe {
+                url: String,
+            }
+            let subscribe: Subscribe = request.json()?;
+            // The fetch runs outside the config lock: holding it across a 20 s fetch would
+            // pin every other admin write for that long.
+            let body = crate::fetch::fetch_text_with_headers(&subscribe.url, &state.pull_headers())
+                .await?;
+            let installed = refresh::install(state, &subscribe.url, &body, false).await?;
+            Ok(json!({
+                "ok": true,
+                "imported": installed.imported,
+                "skipped": installed.skipped,
+                "selected": installed.selected,
+                "updated_at": installed.updated_at,
+                "applied": true,
+            }))
+        }
+        ("PUT", "/api/subscription") => {
+            #[derive(Deserialize)]
+            struct Schedule {
+                /// Absent restores the default. The bounds live in `ClientConfig::validate`,
+                /// so an out-of-range cycle is rejected before anything is written.
+                interval_secs: Option<u64>,
+            }
+            let schedule: Schedule = request.json()?;
+            let _write = state.config.lock().await;
+            let mut config = ClientConfig::load(&state.config_path)?;
+            let feed = config
+                .subscription
+                .as_mut()
+                .context("no subscription is configured")?;
+            feed.interval_secs = schedule.interval_secs;
+            config.validate()?;
+            store::save(&state.config_path, &config)?;
+            // The deadline came from the old cycle; recomputing is what makes the change take
+            // effect now instead of after the timer runs out with the previous interval.
+            state.refresher.replan().await;
+            let interval_secs = config
+                .effective_interval_secs()
+                .unwrap_or(DEFAULT_SUBSCRIPTION_REFRESH_SECS);
+            Ok(json!({ "ok": true, "interval_secs": interval_secs }))
+        }
+        ("POST", "/api/select") => {
+            #[derive(Deserialize)]
+            struct Select {
+                id: String,
+            }
+            let select: Select = request.json()?;
+            let _write = state.config.lock().await;
+            let mut config = ClientConfig::load(&state.config_path)?;
+            anyhow::ensure!(
+                config
+                    .endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.id == select.id),
+                "unknown endpoint"
+            );
+            config.selected = select.id;
+            state.apply_config(&config).await?;
+            store::save(&state.config_path, &config)?;
+            Ok(json!({"ok": true, "selected": config.selected, "applied": true}))
+        }
+        ("POST", "/api/upgrade") => {
+            #[derive(Deserialize)]
+            struct Upgrade {
+                binary: String,
+                sha256: String,
+            }
+            let upgrade: Upgrade = request.json()?;
+            // The transaction stops the core, renames the install path and starts it again.
+            // A config write landing inside that window would restart the core from the
+            // binary being replaced, and the transaction's own start would then accept that
+            // live child and report success for a build it never installed.
+            let _write = state.config.lock().await;
+            let report = state
+                .upgrade(Path::new(&upgrade.binary), &upgrade.sha256)
+                .await;
+            Ok(json!({"ok": report.upgraded, "report": report}))
+        }
+        _ => Err(NotFound.into()),
+    }
+}
+
+/// A path or method this router does not serve. Reported as 404 so a caller can tell an
+/// unsupported surface from a rejected document.
+#[derive(Debug)]
+struct NotFound;
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("not found")
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+/// Swaps the endpoint set and persists it only after the core accepted it.
+pub(crate) async fn apply_endpoints(
+    state: &DaemonState,
+    config: &mut ClientConfig,
+    endpoints: Vec<Endpoint>,
+    authoritative: bool,
+) -> Result<Vec<String>> {
+    let (endpoints, skipped) = usable_endpoints(config, endpoints);
+    if endpoints.is_empty() {
+        // A cluster projection may answer with no endpoint at all. That is a valid document,
+        // so the set is emptied and the core is stopped instead of keeping a withdrawn exit.
+        anyhow::ensure!(authoritative, "no usable endpoints found");
+        config.endpoints.clear();
+        config.selected.clear();
+        config.validate()?;
+        // Persist first: a core restarted against the old document would dial the exit the
+        // cluster just withdrew.
+        store::save(&state.config_path, config)?;
+        state.stop_core().await?;
+        return Ok(skipped);
+    }
+    if config.selected.is_empty() && !config.prefers_projection(&endpoints) {
+        config.selected = endpoints[0].id.clone();
+    } else if !endpoints
+        .iter()
+        .any(|endpoint| endpoint.id == config.selected)
+    {
+        // A feed reorder rewrites the ordinal-based ids. The selection follows the server it
+        if authoritative {
+            // The cluster owns this set: a pin that vanished is not a reason to fail the
+            // pull. Clearing it hands the choice back to the policy order.
+            config.selected.clear();
+        } else {
+            // named, and a selection whose server is gone is an error rather than a silent switch
+            // to a different exit.
+            let previous = config
+                .endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == config.selected)
+                .map(|endpoint| (endpoint.name.clone(), endpoint.server.address.clone()));
+            let Some((name, address)) = previous else {
+                anyhow::bail!(
+                    "selected endpoint {} is missing from the current set",
+                    config.selected
+                );
+            };
+            let followed = endpoints
+                .iter()
+                .find(|endpoint| endpoint.name == name && endpoint.server.address == address)
+                .map(|endpoint| endpoint.id.clone());
+            match followed {
+                Some(id) => config.selected = id,
+                None => {
+                    anyhow::bail!("selected endpoint {name} ({address}) is not in the imported set")
+                }
+            }
+        }
+    }
+    config.endpoints = endpoints;
+    // Nothing reaches disk unless the core could start with it.
+    config.validate()?;
+    if state.core_running().await {
+        state.apply_config(config).await?;
+        store::save(&state.config_path, config)?;
+    } else {
+        // The previous projection emptied the set and stopped the core. The document has to
+        // reach disk before a new core starts, because a core reads it
+        // once at startup. Keep the previous one so a core that cannot start does not leave
+        // an unverified set on disk: the refresh contract keeps the old set on failure.
+        let previous = ClientConfig::load(&state.config_path)?;
+        store::save(&state.config_path, config)?;
+        if let Err(error) = state.start_core().await {
+            let _ = state.stop_core().await;
+            let _ = store::save(&state.config_path, &previous);
+            return Err(error);
+        }
+        if let Err(error) = state.wait_active().await {
+            let _ = state.stop_core().await;
+            let _ = store::save(&state.config_path, &previous);
+            return Err(error);
+        }
+    }
+    Ok(skipped)
+}
+
+/// Drops the entries the configured dial options cannot carry, so one unsupported entry
+/// does not take a whole feed down with it.
+fn usable_endpoints(
+    config: &ClientConfig,
+    endpoints: Vec<Endpoint>,
+) -> (Vec<Endpoint>, Vec<String>) {
+    // The QUIC client has no interface binding, so a feed that mixes hysteria2 with the
+    // other transports stays importable: the entries it cannot honour are reported.
+    let bound = config.wan_iface.is_some();
+    let mut kept = Vec::with_capacity(endpoints.len());
+    let mut skipped = Vec::new();
+    for endpoint in endpoints {
+        if bound && matches!(endpoint.server.transport, TransportConfig::Hysteria2 { .. }) {
+            skipped.push(format!(
+                "{}: hysteria2 needs wan_iface cleared",
+                endpoint.name
+            ));
+        } else if let Err(error) = validate_server(&endpoint.name, &endpoint.server, bound) {
+            // An entry the core would refuse must not be persisted: the next start would fail
+            // its whole document and leave the device without a tunnel or an API.
+            skipped.push(format!("{}: {error:#}", endpoint.name));
+        } else {
+            kept.push(endpoint);
+        }
+    }
+    (kept, skipped)
+}
+
+fn transport_kind(transport: &crate::config::TransportConfig) -> &'static str {
+    match transport {
+        crate::config::TransportConfig::Reality { .. } => "reality",
+        crate::config::TransportConfig::Ss2022 { .. } => "ss2022",
+        crate::config::TransportConfig::Hysteria2 { .. } => "hysteria2",
+    }
+}
+
+fn redact(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "uuid"
+                        | "private_key"
+                        | "server_public_key"
+                        | "server_psk"
+                        | "user_psk"
+                        | "auth"
+                        | "obfs_password"
+                        | "reality_private_key"
+                        | "token"
+                ) {
+                    *item = json!(REDACTED);
+                } else {
+                    redact(item);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact),
+        _ => {}
+    }
+}
+
+/// Refuses a document that hands the redaction marker back: writing it would replace the
+/// real credential with the placeholder.
+fn reject_redacted(value: &Value) -> Result<()> {
+    fn find(value: &Value, path: &mut Vec<String>) -> Option<String> {
+        match value {
+            Value::Object(map) => map.iter().find_map(|(key, item)| {
+                path.push(key.clone());
+                let found = find(item, path);
+                path.pop();
+                found
+            }),
+            Value::Array(items) => items.iter().enumerate().find_map(|(index, item)| {
+                path.push(index.to_string());
+                let found = find(item, path);
+                path.pop();
+                found
+            }),
+            Value::String(text) if text == REDACTED => Some(path.join(".")),
+            _ => None,
+        }
+    }
+    match find(value, &mut Vec::new()) {
+        Some(path) => anyhow::bail!(
+            "{path} still holds the {REDACTED} placeholder; send the real value or omit it"
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Fields the core reads once at start. Changing them needs a restart of this process,
+/// which an API handler cannot perform on itself, so the reply names them instead of
+/// claiming they took effect.
+fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if previous.tun.name != next.tun.name || previous.tun.mtu != next.tun.mtu {
+        fields.push("tun");
+    }
+    if previous.limits.max_connections != next.limits.max_connections
+        || previous.limits.tcp_buffer_kib != next.limits.tcp_buffer_kib
+    {
+        fields.push("limits");
+    }
+    if previous.dns.upstream != next.dns.upstream
+        || previous.dns.cache_entries != next.dns.cache_entries
+    {
+        fields.push("dns");
+    }
+    if previous.wan_iface != next.wan_iface {
+        fields.push("wan_iface");
+    }
+    fields
+}
+
+/// Per-response script nonce for the management page.
+fn csp_nonce() -> String {
+    use std::io::Read;
+    let mut raw = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
+        && file.read_exact(&mut raw).is_ok()
+    {
+        return hex::encode(raw);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    raw.copy_from_slice(&nanos.to_le_bytes());
+    hex::encode(raw)
+}
+
+// Built from `client-web/` by `scripts/build-client-page.mjs`: one document with the inlined
+// bundle, carrying a placeholder the response replaces with its CSP nonce.
+const UI: &str = include_str!("ui.generated.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DnsConfig, LimitsConfig, TunConfig};
+
+    fn config() -> ClientConfig {
+        ClientConfig {
+            schema_version: 1,
+            wan_iface: Some("wan".into()),
+            tun: TunConfig {
+                name: "xp0".into(),
+                mtu: 1420,
+            },
+            limits: LimitsConfig {
+                max_connections: 256,
+                tcp_buffer_kib: 8,
+            },
+            dns: DnsConfig {
+                upstream: "1.1.1.1:53".into(),
+                cache_entries: 512,
+            },
+            server: None,
+            endpoints: Vec::new(),
+            selected: String::new(),
+            subscription: None,
+            projection: None,
+            reality_private_key: None,
+        }
+    }
+
+    #[test]
+    fn refuses_a_document_that_hands_the_marker_back() {
+        let value = json!({ "dns": { "upstream": REDACTED } });
+        let error = reject_redacted(&value).expect_err("must refuse");
+        assert!(format!("{error}").contains("dns.upstream"), "{error}");
+    }
+
+    #[test]
+    fn accepts_a_document_without_the_marker() {
+        reject_redacted(&json!({ "dns": { "upstream": "1.1.1.1:53" } })).expect("clean");
+    }
+
+    #[test]
+    fn names_the_fields_a_restart_owns() {
+        let previous = config();
+        assert!(restart_required(&previous, &config()).is_empty());
+        let mut next = config();
+        next.tun.mtu = 1400;
+        next.dns.cache_entries = 128;
+        assert_eq!(restart_required(&previous, &next), vec!["tun", "dns"]);
+    }
+}

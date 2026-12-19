@@ -223,7 +223,10 @@ export function ServiceMonitorsPage() {
 						>
 							<div className="flex flex-wrap items-center gap-x-3 gap-y-2">
 								<div className="flex items-center gap-2">
-									<Icon name="tabler:alert-triangle" className="text-warning" />
+									<Icon
+										name="tabler:alert-triangle"
+										className="text-warning-text"
+									/>
 									<p id="monitor-attention-heading" className="font-semibold">
 										Needs attention
 									</p>

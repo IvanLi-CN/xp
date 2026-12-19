@@ -68,7 +68,7 @@ const SheetContent = React.forwardRef<
 						className={cn(
 							"absolute right-4 top-4 flex size-11 items-center justify-center rounded-md",
 							"text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-							"focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/20",
+							"focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring",
 						)}
 					>
 						<span className="sr-only">Close</span>

@@ -37,7 +37,7 @@ export function IngressRuntimeCard({
 					</p>
 				))}
 				{snapshot.last_error ? (
-					<p className="break-all text-warning">{snapshot.last_error}</p>
+					<p className="break-all text-warning-text">{snapshot.last_error}</p>
 				) : null}
 			</div>
 		</div>

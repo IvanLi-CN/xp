@@ -38,7 +38,7 @@ const DialogContent = React.forwardRef<
 		>
 			{children}
 			{showCloseButton ? (
-				<DialogPrimitive.Close className="absolute right-4 top-4 rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/20">
+				<DialogPrimitive.Close className="absolute right-4 top-4 rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring">
 					<span className="sr-only">Close</span>
 					<svg
 						viewBox="0 0 16 16"

@@ -246,8 +246,8 @@ function TagInputImpl(
 								"flex h-auto min-h-12 w-full flex-wrap items-center gap-2 py-2",
 								disabled && "opacity-60",
 								error
-									? "border-destructive focus-within:border-destructive focus-within:ring-[3px] focus-within:ring-destructive/20"
-									: "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/20",
+									? "border-destructive focus-within:border-destructive focus-within:ring-[3px] focus-within:ring-destructive"
+									: "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring",
 							)}
 							onMouseDown={(event) => {
 								if (disabled) return;

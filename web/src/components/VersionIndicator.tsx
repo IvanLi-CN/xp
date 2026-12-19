@@ -181,7 +181,7 @@ export function VersionIndicator({
 									"max-[359px]:size-11 max-[359px]:min-h-11",
 									"max-[359px]:min-w-11 max-[359px]:gap-0 max-[359px]:p-0",
 									"hover:bg-accent focus-visible:ring-[3px]",
-									"focus-visible:ring-ring/20",
+									"focus-visible:ring-ring",
 								].join(" "),
 							)}
 							aria-label={statusText}
@@ -456,7 +456,7 @@ function describeUpgrade(
 	upgradeObservation?: UpgradeObservation | null,
 ): ReactNode {
 	if (upgradeObservation?.phase === "observing") {
-		return <span className="text-warning">reconnecting</span>;
+		return <span className="text-warning-text">reconnecting</span>;
 	}
 	if (upgradeObservation?.phase === "timed_out") {
 		return <span className="text-destructive">status timeout</span>;
@@ -465,10 +465,10 @@ function describeUpgrade(
 		return <span className="text-destructive">stale conflict</span>;
 	}
 	if (job?.state === "running" || job?.state === "restarting") {
-		return <span className="text-warning">running</span>;
+		return <span className="text-warning-text">running</span>;
 	}
 	if (job?.state === "succeeded") {
-		return <span className="text-success">last succeeded</span>;
+		return <span className="text-success-text">last succeeded</span>;
 	}
 	if (job?.state === "failed") {
 		return <span className="text-destructive">last failed</span>;

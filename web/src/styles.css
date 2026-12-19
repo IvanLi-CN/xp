@@ -27,8 +27,10 @@
 	--color-info-foreground: var(--info-foreground);
 	--color-success: var(--success);
 	--color-success-foreground: var(--success-foreground);
+	--color-success-text: var(--success-text);
 	--color-warning: var(--warning);
 	--color-warning-foreground: var(--warning-foreground);
+	--color-warning-text: var(--warning-text);
 	--color-neutral: var(--neutral);
 	--color-neutral-foreground: var(--neutral-foreground);
 	--radius-sm: calc(var(--radius) - 4px);
@@ -44,7 +46,7 @@
 	--card-foreground: oklch(20% 0.03 240);
 	--popover: oklch(100% 0 0);
 	--popover-foreground: oklch(20% 0.03 240);
-	--primary: oklch(63% 0.22 205);
+	--primary: oklch(48% 0.08 205);
 	--primary-foreground: oklch(98% 0.01 205);
 	--secondary: oklch(93% 0.04 44);
 	--secondary-foreground: oklch(25% 0.02 45);
@@ -52,17 +54,19 @@
 	--muted-foreground: oklch(45% 0.03 240);
 	--accent: oklch(96% 0.02 205);
 	--accent-foreground: oklch(24% 0.03 240);
-	--destructive: oklch(59% 0.22 25);
+	--destructive: oklch(50% 0.2 25);
 	--destructive-foreground: oklch(98% 0.01 25);
 	--border: oklch(89% 0.01 240);
-	--input: oklch(86% 0.01 240);
-	--ring: oklch(63% 0.22 205);
-	--info: oklch(66% 0.14 230);
+	--input: oklch(64% 0.01 240);
+	--ring: oklch(48% 0.08 205);
+	--info: oklch(50% 0.1 230);
 	--info-foreground: oklch(98% 0.01 230);
 	--success: oklch(69% 0.17 150);
 	--success-foreground: oklch(18% 0.02 150);
+	--success-text: oklch(48% 0.1 150);
 	--warning: oklch(78% 0.16 85);
 	--warning-foreground: oklch(22% 0.02 85);
+	--warning-text: oklch(50% 0.1 85);
 	--neutral: oklch(72% 0.03 250);
 	--neutral-foreground: oklch(20% 0.03 250);
 	--xp-overlay: oklch(16% 0.02 250 / 0.58);
@@ -103,17 +107,19 @@
 	--muted-foreground: oklch(74% 0.03 230);
 	--accent: oklch(28% 0.02 240);
 	--accent-foreground: oklch(95% 0.01 205);
-	--destructive: oklch(66% 0.18 25);
+	--destructive: oklch(68% 0.18 25);
 	--destructive-foreground: oklch(16% 0.02 25);
 	--border: oklch(30% 0.02 250);
-	--input: oklch(32% 0.02 250);
+	--input: oklch(52% 0.02 250);
 	--ring: oklch(70% 0.18 205);
 	--info: oklch(74% 0.11 230);
 	--info-foreground: oklch(16% 0.02 230);
 	--success: oklch(74% 0.13 150);
 	--success-foreground: oklch(16% 0.02 150);
+	--success-text: oklch(74% 0.13 150);
 	--warning: oklch(80% 0.14 85);
 	--warning-foreground: oklch(18% 0.02 85);
+	--warning-text: oklch(80% 0.14 85);
 	--neutral: oklch(76% 0.03 250);
 	--neutral-foreground: oklch(15% 0.02 250);
 	--xp-overlay: oklch(10% 0.02 250 / 0.66);
@@ -204,7 +210,7 @@ html[data-density="compact"] {
 	.xp-input,
 	.xp-select,
 	.xp-textarea {
-		@apply w-full rounded-xl border border-input bg-background text-sm shadow-xs transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50;
+		@apply w-full rounded-xl border border-input bg-background text-sm shadow-xs transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50;
 	}
 
 	.xp-input,
@@ -222,7 +228,7 @@ html[data-density="compact"] {
 	}
 
 	.xp-checkbox {
-		@apply size-11 rounded-lg border border-input bg-background text-primary shadow-xs outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/20 disabled:cursor-not-allowed disabled:opacity-50 sm:size-4 sm:rounded;
+		@apply size-11 rounded-lg border border-input bg-background text-primary shadow-xs outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 sm:size-4 sm:rounded;
 	}
 
 	.xp-link {
@@ -255,11 +261,11 @@ html[data-density="compact"] {
 	}
 
 	.xp-badge-success {
-		@apply border-success/40 bg-success/22 text-success-foreground ring-1 ring-success/25 dark:bg-success/18 dark:text-success;
+		@apply border-success/40 bg-success/22 text-success-foreground ring-1 ring-success/25 dark:bg-success/18 dark:text-success-text;
 	}
 
 	.xp-badge-warning {
-		@apply border-transparent bg-warning/18 text-warning-foreground dark:bg-warning/16 dark:text-warning;
+		@apply border-transparent bg-warning/18 text-warning-foreground dark:bg-warning/16 dark:text-warning-text;
 	}
 
 	.xp-badge-error {

@@ -42,6 +42,7 @@ mod resource_mesh_error;
 mod resource_monitoring;
 mod stale_learner_retirement;
 mod status_events;
+mod subscription_routes;
 mod tcp_connection_compact;
 mod tcp_connection_peer;
 mod tcp_connections;
@@ -143,6 +144,7 @@ use status_events::StatusEventsHub;
 mod bounded_json;
 mod browser_cors;
 mod capabilities;
+mod client_devices;
 mod console_runtime_policy;
 mod endpoint_create;
 mod history_repository;
@@ -1376,6 +1378,10 @@ pub fn build_router_with_mesh_telemetry(
         )
         .route("/users/{user_id}/reset-token", post(admin_reset_user_token))
         .route(
+            "/users/{user_id}/devices",
+            get(client_devices::admin_list_user_devices),
+        )
+        .route(
             "/users/{user_id}/node-quotas/status",
             get(admin_get_user_node_quota_status),
         )
@@ -1524,11 +1530,11 @@ pub fn build_router_with_mesh_telemetry(
         .route("/cluster/join", post(cluster_join))
         .route(
             "/sub/{subscription_token}/mihomo/provider",
-            get(get_subscription_mihomo_provider),
+            get(subscription_routes::get_subscription_mihomo_provider),
         )
         .route(
             "/sub/{subscription_token}/mihomo/provider/system",
-            get(get_subscription_mihomo_provider_system),
+            get(subscription_routes::get_subscription_mihomo_provider_system),
         )
         .route(
             "/mihomo/resources/{resource_id}",
@@ -1536,7 +1542,14 @@ pub fn build_router_with_mesh_telemetry(
                 mihomo_resource_route::no_store_response,
             )),
         )
-        .route("/sub/{subscription_token}", get(get_subscription))
+        .route(
+            "/sub/{subscription_token}",
+            get(subscription_routes::get_subscription),
+        )
+        .route(
+            "/sub/{subscription_token}/xp-client",
+            get(subscription_routes::get_client_projection),
+        )
         .merge(metrics_publication::router())
         .nest("/admin", admin)
         .fallback(fallback_not_found);
@@ -8507,348 +8520,8 @@ async fn admin_internal_get_alerts(
 async fn fallback_not_found() -> ApiError {
     ApiError::not_found("not found")
 }
-
-#[derive(Debug, Deserialize)]
-struct SubscriptionQuery {
-    format: Option<String>,
-    external_resources: Option<String>,
-}
-
-#[derive(Clone)]
-struct SubscriptionContext {
-    user: User,
-    memberships: Vec<crate::state::NodeUserEndpointMembership>,
-    endpoints: Vec<Endpoint>,
-    nodes: Vec<Node>,
-    node_egress_probes: BTreeMap<String, NodeEgressProbeState>,
-    mihomo_profile: Option<crate::state::UserMihomoProfile>,
-}
-
-#[derive(Clone, Copy)]
-enum MihomoRenderMode {
-    Provider,
-    ProviderSystem,
-}
-
-fn text_plain_utf8(body: String) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        "text/plain; charset=utf-8".parse().unwrap(),
-    );
-    (headers, body).into_response()
-}
-
-fn text_yaml_utf8(body: String) -> Response {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        "text/yaml; charset=utf-8".parse().unwrap(),
-    );
-    (headers, body).into_response()
-}
-
-async fn load_subscription_context(
-    state: &AppState,
-    subscription_token: &str,
-) -> Result<SubscriptionContext, ApiError> {
-    let store = state.store.lock().await;
-    let user = store
-        .get_user_by_subscription_token(subscription_token)
-        .ok_or_else(|| ApiError::not_found("not found"))?;
-    let memberships = store
-        .list_user_access(&user.user_id)
-        .map_err(ApiError::from)?;
-    let endpoints = store.list_endpoints();
-    let nodes = store.list_nodes();
-    let node_egress_probes = store.list_node_egress_probes();
-    let mihomo_profile = store.get_user_mihomo_profile(&user.user_id);
-    Ok(SubscriptionContext {
-        user,
-        memberships,
-        endpoints,
-        nodes,
-        node_egress_probes,
-        mihomo_profile,
-    })
-}
-
-fn map_subscription_render_error(err: subscription::SubscriptionError) -> ApiError {
-    match err {
-        other @ subscription::SubscriptionError::MihomoReservedProxyProviderNameConflict {
-            ..
-        }
-        | other @ subscription::SubscriptionError::MihomoReservedProxyNameConflict { .. }
-        | other @ subscription::SubscriptionError::MihomoExtraProxyConflict { .. }
-        | other @ subscription::SubscriptionError::MihomoExtraProxyProviderConflict { .. }
-        | other @ subscription::SubscriptionError::MihomoInvalidFinalConfigReference { .. } => {
-            ApiError::invalid_request(other.to_string())
-        }
-        other @ subscription::SubscriptionError::MihomoExternalResourceMirrorInvalid { .. } => {
-            ApiError::unprocessable_entity(other.to_string())
-        }
-        other => ApiError::internal(format!("failed to build subscription: {other}")),
-    }
-}
-
-fn first_header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn forwarded_pair(value: &str, key: &str) -> Option<String> {
-    value.split(',').next()?.split(';').find_map(|segment| {
-        let (raw_key, raw_value) = segment.trim().split_once('=')?;
-        raw_key
-            .trim()
-            .eq_ignore_ascii_case(key)
-            .then(|| raw_value.trim().trim_matches('"').to_string())
-    })
-}
-
-fn normalized_origin_from_url(value: &str) -> Option<String> {
-    let url = reqwest::Url::parse(value).ok()?;
-    let host = url.host_str()?;
-    let mut origin = format!("{}://{host}", url.scheme());
-    if let Some(port) = url.port() {
-        origin.push(':');
-        origin.push_str(&port.to_string());
-    }
-    Some(origin)
-}
-
-fn resolve_request_origin(headers: &HeaderMap, fallback_api_base_url: &str) -> String {
-    let fallback_origin = normalized_origin_from_url(fallback_api_base_url)
-        .unwrap_or_else(|| fallback_api_base_url.trim_end_matches('/').to_string());
-    let fallback_scheme = fallback_origin
-        .split("://")
-        .next()
-        .filter(|value| !value.is_empty())
-        .unwrap_or("https");
-
-    if let Some(forwarded) = first_header_value(headers, "forwarded")
-        && let Some(host) = forwarded_pair(&forwarded, "host")
-    {
-        let scheme =
-            forwarded_pair(&forwarded, "proto").unwrap_or_else(|| fallback_scheme.to_string());
-        return format!("{scheme}://{host}");
-    }
-
-    let scheme = first_header_value(headers, "x-forwarded-proto")
-        .unwrap_or_else(|| fallback_scheme.to_string());
-    let forwarded_port = first_header_value(headers, "x-forwarded-port");
-    if let Some(mut host) = first_header_value(headers, "x-forwarded-host")
-        .or_else(|| first_header_value(headers, "host"))
-    {
-        if let Some(port) = forwarded_port
-            && !host.contains(':')
-        {
-            host.push(':');
-            host.push_str(&port);
-        }
-        return format!("{scheme}://{host}");
-    }
-
-    fallback_origin
-}
-
-fn render_mihomo_subscription(
-    ca_key_pem: &str,
-    ctx: &SubscriptionContext,
-    mode: MihomoRenderMode,
-    headers: &HeaderMap,
-    fallback_api_base_url: &str,
-    external_resource_mode: subscription::MihomoExternalResourceMode,
-) -> Result<Response, ApiError> {
-    match mode {
-        MihomoRenderMode::ProviderSystem => subscription::build_mihomo_provider_system_yaml(
-            ca_key_pem,
-            &ctx.user,
-            &ctx.memberships,
-            &ctx.endpoints,
-            &ctx.nodes,
-        )
-        .map(text_yaml_utf8)
-        .map_err(map_subscription_render_error),
-        MihomoRenderMode::Provider => {
-            if let Some(profile) = &ctx.mihomo_profile {
-                let origin = resolve_request_origin(headers, fallback_api_base_url);
-                let system_provider_url = format!(
-                    "{origin}/api/sub/{}/mihomo/provider/system",
-                    ctx.user.subscription_token
-                );
-                let resource_mirror_base_url = format!("{origin}/api/mihomo/resources");
-                subscription::build_mihomo_provider_yaml_with_node_probes_mode(
-                    ca_key_pem,
-                    &ctx.user,
-                    &ctx.memberships,
-                    &ctx.endpoints,
-                    &ctx.nodes,
-                    &ctx.node_egress_probes,
-                    profile,
-                    &system_provider_url,
-                    external_resource_mode,
-                    &resource_mirror_base_url,
-                )
-                .map(text_yaml_utf8)
-                .map_err(map_subscription_render_error)
-            } else {
-                if external_resource_mode == subscription::MihomoExternalResourceMode::Mirror {
-                    return Err(ApiError::unprocessable_entity(
-                        "external resource mirror requires a Mihomo profile",
-                    ));
-                }
-                subscription::build_clash_yaml(
-                    ca_key_pem,
-                    &ctx.user,
-                    &ctx.memberships,
-                    &ctx.endpoints,
-                    &ctx.nodes,
-                )
-                .map(text_yaml_utf8)
-                .map_err(map_subscription_render_error)
-            }
-        }
-    }
-}
-
-async fn get_subscription(
-    Extension(state): Extension<AppState>,
-    headers: HeaderMap,
-    Path(subscription_token): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<SubscriptionQuery>,
-) -> Result<Response, ApiError> {
-    let format = match query.format.as_deref() {
-        None => "base64",
-        Some("raw") => "raw",
-        Some("clash") => "clash",
-        Some("mihomo") => "mihomo",
-        Some(_) => {
-            return Err(ApiError::invalid_request(
-                "invalid format, expected raw|clash|mihomo or omit for base64",
-            ));
-        }
-    };
-
-    let external_resource_mode = match query.external_resources.as_deref() {
-        None => subscription::MihomoExternalResourceMode::Direct,
-        Some("mirror") if format == "mihomo" => subscription::MihomoExternalResourceMode::Mirror,
-        Some("mirror") => {
-            return Err(ApiError::invalid_request(
-                "external_resources=mirror is only supported for mihomo",
-            ));
-        }
-        Some(_) => {
-            return Err(ApiError::invalid_request(
-                "invalid external_resources, expected mirror or omit",
-            ));
-        }
-    };
-
-    let ca_key_pem = state
-        .cluster_ca_key_pem
-        .as_ref()
-        .as_ref()
-        .ok_or_else(|| ApiError::internal("cluster ca key is not available on this node"))?;
-
-    let ctx = load_subscription_context(&state, &subscription_token).await?;
-
-    match format {
-        "raw" => subscription::build_raw_text(
-            ca_key_pem,
-            &ctx.user,
-            &ctx.memberships,
-            &ctx.endpoints,
-            &ctx.nodes,
-        )
-        .map(text_plain_utf8)
-        .map_err(|_e| ApiError::internal("failed to build subscription")),
-        "base64" => subscription::build_base64(
-            ca_key_pem,
-            &ctx.user,
-            &ctx.memberships,
-            &ctx.endpoints,
-            &ctx.nodes,
-        )
-        .map(text_plain_utf8)
-        .map_err(|_e| ApiError::internal("failed to build subscription")),
-        "clash" => subscription::build_clash_yaml(
-            ca_key_pem,
-            &ctx.user,
-            &ctx.memberships,
-            &ctx.endpoints,
-            &ctx.nodes,
-        )
-        .map(text_yaml_utf8)
-        .map_err(|_e| ApiError::internal("failed to build subscription")),
-        "mihomo" => render_mihomo_subscription(
-            ca_key_pem,
-            &ctx,
-            MihomoRenderMode::Provider,
-            &headers,
-            &state.config.api_base_url,
-            external_resource_mode,
-        ),
-        _ => Err(ApiError::internal("unreachable subscription format")),
-    }
-}
-
-async fn get_subscription_mihomo_provider(
-    Extension(state): Extension<AppState>,
-    headers: HeaderMap,
-    Path(subscription_token): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<SubscriptionQuery>,
-) -> Result<Response, ApiError> {
-    let ca_key_pem = state
-        .cluster_ca_key_pem
-        .as_ref()
-        .as_ref()
-        .ok_or_else(|| ApiError::internal("cluster ca key is not available on this node"))?;
-    let ctx = load_subscription_context(&state, &subscription_token).await?;
-    render_mihomo_subscription(
-        ca_key_pem,
-        &ctx,
-        MihomoRenderMode::Provider,
-        &headers,
-        &state.config.api_base_url,
-        match query.external_resources.as_deref() {
-            None => subscription::MihomoExternalResourceMode::Direct,
-            Some("mirror") => subscription::MihomoExternalResourceMode::Mirror,
-            Some(_) => {
-                return Err(ApiError::invalid_request(
-                    "invalid external_resources, expected mirror or omit",
-                ));
-            }
-        },
-    )
-}
-
-async fn get_subscription_mihomo_provider_system(
-    Extension(state): Extension<AppState>,
-    headers: HeaderMap,
-    Path(subscription_token): Path<String>,
-) -> Result<Response, ApiError> {
-    let ca_key_pem = state
-        .cluster_ca_key_pem
-        .as_ref()
-        .as_ref()
-        .ok_or_else(|| ApiError::internal("cluster ca key is not available on this node"))?;
-    let ctx = load_subscription_context(&state, &subscription_token).await?;
-    render_mihomo_subscription(
-        ca_key_pem,
-        &ctx,
-        MihomoRenderMode::ProviderSystem,
-        &headers,
-        &state.config.api_base_url,
-        subscription::MihomoExternalResourceMode::Direct,
-    )
-}
-
+#[cfg(test)]
+mod client_projection_tests;
 #[cfg(test)]
 mod cluster_join_tests;
 #[cfg(test)]

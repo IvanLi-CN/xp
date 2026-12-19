@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 const buttonBaseClass = [
 	"inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-xl",
 	"text-sm font-medium transition-colors outline-none focus-visible:ring-[3px]",
-	"focus-visible:ring-ring/20 disabled:pointer-events-none disabled:opacity-50",
+	"focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
 	"[&_svg]:pointer-events-none [&_svg]:size-4 shrink-0",
 ].join(" ");
 

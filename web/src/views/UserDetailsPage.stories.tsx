@@ -208,6 +208,16 @@ export const QuotaStatusTab: Story = {
 	},
 };
 
+export const DevicesTab: Story = {
+	play: async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByRole("tab", { name: "Devices" }));
+		await expect(
+			await canvas.findByText("Version 0.1.0", {}, { timeout: 5_000 }),
+		).toBeInTheDocument();
+	},
+};
+
 export const TrafficTab: Story = {
 	play: async ({ canvasElement }) => {
 		const canvas = within(canvasElement);

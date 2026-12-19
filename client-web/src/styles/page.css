@@ -1,0 +1,381 @@
+/* Page styles. Brand values live in exactly one place: `tokens.css` is generated from
+   `web/src/styles.css`, so a token change reaches both surfaces without a second copy. The
+   aliases below are this page's names for the same values. */
+@import "./tokens.css";
+
+:root {
+  color-scheme: light dark;
+  /* Only names that differ are aliased. A token the console already calls `card` or `primary`
+     is used by that name: re-declaring `--card: var(--card)` is a cycle, and both sides
+     compute to the guaranteed-invalid value, which silently drops the fill. */
+  --bg: var(--background);
+  --fg: var(--foreground);
+  --card-fg: var(--card-foreground);
+  --primary-fg: var(--primary-foreground);
+  --secondary-fg: var(--secondary-foreground);
+  --muted-fg: var(--muted-foreground);
+  --accent-fg: var(--accent-foreground);
+  --destructive-fg: var(--destructive-foreground);
+  --success-fg: var(--success-text);
+  --warning-fg: var(--warning-text);
+  --overlay: var(--xp-overlay);
+  --radius-xl: calc(var(--radius) + 4px);
+  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+  /* Captions are grid or flex items whose container already spaces them with `gap`. The UA's
+     1em block margins would add 14px on each side and make every caption gap 30px instead
+     of 16px, so they are removed once here rather than per rule. */
+  p { margin: 0; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 400 0.875rem/1.5 var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 1.5rem;
+    display: grid;
+    gap: 1.5rem;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+  header > div:first-child { min-width: 0; }
+  h1 { margin: 0; font-size: 1.5rem; font-weight: 600; line-height: 1.25; }
+  .host { margin: 0.25rem 0 0; font-size: 0.875rem; opacity: 0.7; }
+  .head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+  #app { display: grid; gap: 1.5rem; }
+  #app[hidden] { display: none; }
+  .muted { color: var(--muted-fg); }
+  .mono { font-family: var(--font-mono); }
+  .band-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+  /* `xp-badge`: full radius, hairline border, compact label type. State and kind share it. */
+  .badge, .state {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.125rem 0.625rem;
+    border: 1px solid transparent;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.33;
+  }
+  .badge-outline { border-color: var(--border); background: var(--card); color: var(--fg); }
+  .badge:empty { display: none; }
+  .state.is-up {
+    background: color-mix(in oklab, var(--success) 22%, transparent);
+    color: var(--success-fg);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--success) 25%, transparent);
+  }
+  .state.is-down {
+    background: color-mix(in oklab, var(--destructive) 14%, transparent);
+    color: var(--destructive);
+  }
+  .state.is-unknown {
+    background: color-mix(in oklab, var(--warning) 18%, transparent);
+    color: var(--warning-fg);
+  }
+  .state b { font-weight: 500; }
+  .state .dot { display: none; }
+  /* `dark:bg-success/18 dark:text-success` and the warning twin, as `xp-badge-*` does:
+     the light foreground is unreadable on a tint over the dark card. */
+  @media (prefers-color-scheme: dark) {
+    .state.is-up {
+      background: color-mix(in oklab, var(--success) 18%, transparent);
+      color: var(--success);
+    }
+    .state.is-unknown {
+      background: color-mix(in oklab, var(--warning) 16%, transparent);
+      color: var(--warning);
+    }
+  }
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+  .metric { display: grid; gap: 0.25rem; align-content: start; }
+  .metric-k {
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.33;
+    color: var(--muted-fg);
+  }
+  .metric-row { display: flex; justify-content: space-between; gap: 0.5rem; }
+  .metric-row b {
+    font-family: var(--font-mono);
+    font-size: 0.875rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+  /* `xp-card` + `xp-card-body`: one surface for every config group. */
+  section {
+    display: grid;
+    gap: 1rem;
+    min-width: 0;
+    padding: 1.5rem;
+    background: var(--card);
+    color: var(--card-fg);
+    border: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-sm);
+  }
+  /* `xp-card-title` */
+  h2 {
+    margin: 0;
+    font-size: 1.125rem;
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: -0.025em;
+  }
+  .table-section {
+    gap: 0.75rem;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+  }
+  .caveat { margin: 0; font-size: 0.875rem; opacity: 0.7; }
+  /* `xp-table-wrap` + `xp-table`: its own shell, hairline row separators, zebra body. */
+  .table-wrap {
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+    background: var(--card);
+    border: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-sm);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
+  th { padding: 0.75rem; text-align: left; font-weight: 500; color: var(--muted-fg); }
+  td { padding: 0.75rem; vertical-align: middle; }
+  tbody tr { border-top: 1px solid color-mix(in oklab, var(--border) 60%, transparent); }
+  tbody tr:nth-child(even) { background: color-mix(in oklab, var(--muted) 25%, transparent); }
+  tr.is-current td { background: var(--accent); }
+  tr.is-current td:first-child { font-weight: 600; }
+  .mark { display: none; }
+  .addr { display: flex; align-items: center; gap: 0.5rem; }
+  .addr code { font-family: var(--font-mono); font-size: 0.75rem; font-weight: 500; }
+  /* `ui/button.tsx`: outline is the resting shape; primary, ghost and danger carry the
+     console's variant fills. */
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    height: 2.5rem;
+    padding: 0 1rem;
+    font: 500 0.875rem/1 var(--font);
+    color: var(--fg);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-xs);
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  button:hover { background: var(--accent); color: var(--accent-fg); }
+  button.small {
+    height: 2rem;
+    padding: 0 0.75rem;
+    font-size: 0.75rem;
+    border-radius: var(--radius);
+  }
+  button.primary {
+    color: var(--primary-fg);
+    background: var(--primary);
+    border-color: var(--primary);
+    box-shadow: var(--shadow-sm);
+  }
+  button.primary:hover { background: color-mix(in oklab, var(--primary) 90%, transparent); }
+  button.ghost {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  button.ghost:hover { background: var(--accent); color: var(--accent-fg); }
+  button.danger {
+    color: var(--destructive-fg);
+    background: var(--destructive);
+    border-color: var(--destructive);
+    box-shadow: var(--shadow-sm);
+  }
+  button.danger:hover { background: color-mix(in oklab, var(--destructive) 90%, transparent); }
+  button:disabled { opacity: 0.5; pointer-events: none; }
+  input:disabled, textarea:disabled { opacity: 0.5; cursor: not-allowed; }
+  /* The active row's button states a fact; it must stay readable and focusable. */
+  button[aria-disabled="true"] {
+    color: var(--muted-fg);
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    cursor: default;
+  }
+  /* `xp-input` / `xp-textarea` */
+  input, textarea {
+    width: 100%;
+    height: 2.5rem;
+    padding: 0 0.75rem;
+    font: 400 0.875rem/1.5 var(--font);
+    color: var(--fg);
+    background: var(--bg);
+    border: 1px solid var(--input);
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-xs);
+  }
+  input[aria-invalid="true"] { border-color: var(--destructive); }
+  textarea {
+    height: auto;
+    min-height: 6rem;
+    padding: 0.5rem 0.75rem;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    line-height: 1.4;
+    resize: vertical;
+  }
+  .field { display: grid; gap: 0.5rem; }
+  .label { font-size: 0.75rem; font-weight: 500; line-height: 1.33; }
+  .hint { font-size: 0.75rem; color: var(--muted-fg); }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+  .row > .grow { flex: 1 1 12rem; min-width: 0; }
+  .row > input[type="number"] { flex: 0 0 7rem; }
+  .unit { color: var(--muted-fg); }
+  .stack { display: grid; gap: 1rem; }
+  /* `ui/tabs.tsx`: muted track, active segment on the page surface. */
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    width: 100%;
+    height: 2.5rem;
+    padding: 0.25rem;
+    color: var(--muted-fg);
+    background: var(--muted);
+    border-radius: var(--radius-xl);
+  }
+  .segmented label {
+    display: inline-flex;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    height: 2rem;
+    padding: 0 0.75rem;
+    font-size: 0.875rem;
+    font-weight: 500;
+    text-align: center;
+    cursor: pointer;
+    border-radius: var(--radius);
+  }
+  .segmented input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .segmented label:has(input:checked) {
+    color: var(--fg);
+    background: var(--bg);
+    box-shadow: var(--shadow-xs);
+  }
+  /* `xp-alert`: tinted surface, semantic hairline, body text on the theme foreground. */
+  .outcome {
+    display: grid;
+    gap: 0.25rem;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    color: var(--fg);
+    border: 1px solid transparent;
+    border-radius: var(--radius-xl);
+  }
+  .outcome:empty { display: none; }
+  .outcome.info {
+    border-color: color-mix(in oklab, var(--info) 30%, transparent);
+    background: color-mix(in oklab, var(--info) 10%, transparent);
+  }
+  .outcome.error {
+    border-color: color-mix(in oklab, var(--destructive) 30%, transparent);
+    background: color-mix(in oklab, var(--destructive) 10%, transparent);
+  }
+  .outcome.ok {
+    border-color: color-mix(in oklab, var(--success) 30%, transparent);
+    background: color-mix(in oklab, var(--success) 10%, transparent);
+  }
+  .tag {
+    justify-self: start;
+    padding: 0.125rem 0.625rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--secondary-fg);
+    background: var(--secondary);
+    border-radius: 9999px;
+  }
+  .outcome details > summary {
+    cursor: pointer;
+    font-size: 0.75rem;
+    color: var(--muted-fg);
+  }
+  .outcome pre {
+    margin: 0.5rem 0 0;
+    padding: 0.75rem;
+    background: var(--bg);
+    border: 1px solid color-mix(in oklab, var(--border) 60%, transparent);
+    border-radius: var(--radius);
+    font-size: 0.75rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .alert { margin: 0; font-size: 0.75rem; color: var(--destructive); white-space: pre-wrap; }
+  .notice { margin: 0; font-weight: 500; color: var(--fg); }
+  /* An empty caption is not a row: `gap` would otherwise reserve 16px for a line with no text. */
+  p:empty { display: none; }
+  /* `focus-visible:ring-[3px] ring-ring`: solid, because a 20% ring is 1.4:1 and 1.4.11
+     asks for 3:1 on the indicator. */
+  :focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  /* Equal specificity to `button.primary` / `button.danger`, and later in source: those
+     variants set `box-shadow`, so only this ordering keeps the ring on the button itself. */
+  button:focus-visible {
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  input:focus-visible,
+  textarea:focus-visible { border-color: var(--ring); }
+  /* The radio is clipped to 1px, so the ring belongs on the label standing in for it. */
+  .segmented label:has(input:focus-visible) {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
+  }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  dialog {
+    padding: 1.5rem;
+    max-width: 28rem;
+    width: calc(100% - 2rem);
+    color: var(--fg);
+    background: var(--card);
+    border: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-lg);
+  }
+  dialog::backdrop { background: var(--overlay); }
+  dialog h2 { margin-bottom: 0.75rem; }
+  dialog ul { margin: 0 0 1rem; padding-left: 1.1rem; }
+  dialog li { margin: 0.125rem 0; }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+  #login { max-width: 380px; margin: 12vh auto; }
+  /* Last, so it beats every display rule above that the element also matches. */
+  [hidden] { display: none; }

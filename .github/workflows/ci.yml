@@ -325,8 +325,8 @@ jobs:
           path: cache-receipt/rust-clippy.json
 
   xp-proxy:
-    # The root package owns the lib suite; the proxy crates live outside the default member
-    # set, so their unit tests and lints need their own required job.
+    # `cargo test` in the workspace root selects only the root package, so the proxy, transport
+    # and client crates need an explicit package selection here.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -344,14 +344,86 @@ jobs:
             target
           key: >-
             ${{ runner.os }}-xp-proxy-${{ env.CACHE_NAMESPACE }}-${{
-            hashFiles('Cargo.lock', 'crates/xp-proxy/**', 'crates/xp-proxy-core/**') }}
+            hashFiles('Cargo.lock', 'crates/xp-proxy/**', 'crates/xp-proxy-core/**',
+            'crates/xp-client/**', 'crates/xp-transport/**') }}
           restore-keys: |
             ${{ runner.os }}-xp-proxy-${{ env.CACHE_NAMESPACE }}-
-      - run: cargo test --locked -p xp-proxy -p xp-proxy-core --all-targets
+      - run: >-
+          cargo test --locked -p xp-proxy -p xp-proxy-core -p xp-client -p xp-transport
+          --all-targets
       - name: cargo clippy
         run: >-
-          cargo clippy --locked -p xp-proxy -p xp-proxy-core --all-targets
-          --all-features -- -D warnings
+          cargo clippy --locked -p xp-proxy -p xp-proxy-core -p xp-client -p xp-transport
+          --all-targets --all-features -- -D warnings
+
+  xp-client-gates:
+    # The client gates drive the real data plane: a TUN device, network namespaces, policy
+    # routing and sysctl writes are the system under test, so they run as root. They build the
+    # host target because nothing here inspects the artifact; the musl size and RSS numbers
+    # live in the S0 record instead.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {ref: "${{ env.TARGET_SHA }}"}
+      - name: verify target sha
+        run: test "$(git rev-parse HEAD)" = "${TARGET_SHA}"
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with: {toolchain: 1.96.0}
+      - name: restore client gate cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            target-999
+          key: >-
+            ${{ runner.os }}-xp-client-gates-${{ env.CACHE_NAMESPACE }}-${{
+            hashFiles('Cargo.lock', 'rust-toolchain.toml', 'crates/**') }}
+          restore-keys: |
+            ${{ runner.os }}-xp-client-gates-${{ env.CACHE_NAMESPACE }}-
+      - name: build the gate binaries
+        run: |
+          set -eu
+          cargo build --locked --release -p xp-client -p xp-proxy
+          # `option_env!` is invisible to Cargo's fingerprint, so the version-override build
+          # behind the upgrade gate gets its own target directory to force a real recompile.
+          # It has to be a release build: the upgrade path rejects any candidate above 64 MiB,
+          # and a debug build of this crate is 128 MiB.
+          XP_CLIENT_VERSION=9.9.9 CARGO_TARGET_DIR=target-999 \
+            cargo build --locked --release -p xp-client
+          mkdir -p newbin
+          cp target-999/release/xp-client newbin/xp-client-9.9.9
+      - name: data plane, LAN, protocol, refresh and privilege gates
+        run: |
+          set -eu
+          BIN="$PWD/target/release"
+          sudo env BIN="$BIN" sh scripts/xp-client-s1-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-lan-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-protocol-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-refresh-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-privilege-gate.sh
+      - name: upgrade and rollback gate
+        run: >-
+          sudo env BIN="$PWD/target/release" NEW_BIN="$PWD/newbin"
+          sh scripts/xp-client-daemon-test.sh
+      - name: package tree and uninstall residue gates
+        # The device gate needs a live router, so the two artifact contracts it shares with this
+        # job are proven here instead: the tree a device receives and the removal that has to
+        # leave a pristine rootfs behind. Both inspect the musl artifact, not the host build.
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools lua5.1
+          command -v luac >/dev/null || sudo ln -sf /usr/bin/luac5.1 /usr/bin/luac
+          rustup target add x86_64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+            cargo build --locked --release --target x86_64-unknown-linux-musl -p xp-client
+          MUSL="$PWD/target/x86_64-unknown-linux-musl/release"
+          sh scripts/build-openwrt-package.sh "$MUSL/xp-client"
+          sudo env BIN="$MUSL" sh scripts/xp-client-uninstall-gate.sh
 
   rust-contracts:
     runs-on: ubuntu-24.04
@@ -549,6 +621,25 @@ jobs:
         with:
           name: cache-receipt-${{ env.CACHE_PHASE }}-${{ env.PERF_SAMPLE }}-web
           path: cache-receipt/web.json
+
+  client-web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults: {run: {working-directory: client-web}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: {ref: "${{ env.TARGET_SHA }}", fetch-depth: 0}
+      - run: |
+          test "$(git rev-parse HEAD)" = "${TARGET_SHA}"
+        working-directory: .
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with: {bun-version-file: .bun-version}
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      # The daemon embeds the built document, so a stale copy would ship a page nobody edited.
+      - name: embedded page is current
+        working-directory: .
+        run: bun scripts/build-client-page.mjs --check
 
   storybook:
     needs: web

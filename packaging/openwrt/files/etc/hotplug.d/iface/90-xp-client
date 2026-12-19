@@ -1,0 +1,22 @@
+#!/bin/sh
+# Re-apply steering when the LAN device comes up or its prefix changes.
+
+# ifupdate follows a renumbered prefix, which invalidates the throw routes the apply owns.
+case "$ACTION" in
+ifup | ifupdate) ;;
+*) exit 0 ;;
+esac
+
+lan_dev=$(uci -q get xp-client.main.lan_device)
+# netifd reports the logical interface in `$INTERFACE` and the L3 device in `$DEVICE`.
+# `lan_device` is a device (the routing helper uses it as the `iif` of the rule), so
+# comparing it with the logical name never matches a renamed LAN.
+if [ -n "$lan_dev" ]; then
+	[ "$DEVICE" = "$lan_dev" ] || [ "$INTERFACE" = "$lan_dev" ] || exit 0
+elif [ "$INTERFACE" != lan ]; then
+	exit 0
+fi
+
+# nowait: netifd waits for this hook, and the TUN may not exist yet while the service is
+# stopped or still starting. The netdev hook applies steering when it does appear.
+exec /usr/libexec/xp-client-routing apply nowait

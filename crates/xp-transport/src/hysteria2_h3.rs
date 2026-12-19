@@ -28,7 +28,7 @@ use tokio::{
 use xp_proxy_core::hysteria2::{FRAME_TYPE_TCP_REQUEST, Hysteria2Error, decode_varint};
 
 /// One hijacked `0x401` stream, usable as a plain byte duplex.
-pub(crate) struct HijackedStream {
+pub struct HijackedStream {
     send: QuinnSendStream<Bytes>,
     recv: PrefixedRecv,
     pending: Bytes,
@@ -99,7 +99,7 @@ impl AsyncWrite for HijackedStream {
 }
 
 /// QUIC connection wrapper that keeps `0x401` streams away from H3.
-pub(crate) struct H3DispatchConnection {
+pub struct H3DispatchConnection {
     inner: QuinnConnection,
     opener: DispatchOpenStreams,
     pending: Option<PeekState>,
@@ -107,7 +107,7 @@ pub(crate) struct H3DispatchConnection {
 }
 
 impl H3DispatchConnection {
-    pub(crate) fn new(inner: QuinnConnection, hijacked: UnboundedSender<HijackedStream>) -> Self {
+    pub fn new(inner: QuinnConnection, hijacked: UnboundedSender<HijackedStream>) -> Self {
         let opener = DispatchOpenStreams {
             inner: <QuinnConnection as Connection<Bytes>>::opener(&inner),
         };
@@ -146,7 +146,7 @@ impl OpenStreams<Bytes> for H3DispatchConnection {
 }
 
 #[derive(Clone)]
-pub(crate) struct DispatchOpenStreams {
+pub struct DispatchOpenStreams {
     inner: QuinnOpenStreams,
 }
 
@@ -231,7 +231,7 @@ impl Connection<Bytes> for H3DispatchConnection {
 /// request completes, which clients report as a critical-stream error. After auth the relay
 /// therefore owns stream dispatch: `0x401` streams are handed to the relay, and any other
 /// post-auth stream is dropped because masquerade is only served before authentication.
-pub(crate) async fn relay_accept_loop(mut dispatch: H3DispatchConnection) {
+pub async fn relay_accept_loop(mut dispatch: H3DispatchConnection) {
     while let Ok(_stream) = std::future::poll_fn(|cx| dispatch.poll_accept_bidi(cx)).await {}
 }
 
@@ -289,7 +289,7 @@ impl PeekState {
 }
 
 /// An H3 bidirectional stream with a replayed peeked prefix.
-pub(crate) struct PrefixedStream {
+pub struct PrefixedStream {
     send: QuinnSendStream<Bytes>,
     recv: PrefixedRecv,
 }
@@ -355,7 +355,7 @@ impl BidiStream<Bytes> for PrefixedStream {
 }
 
 /// Receive half that replays bytes consumed while peeking the frame type.
-pub(crate) struct PrefixedRecv {
+pub struct PrefixedRecv {
     prefix: Bytes,
     inner: QuinnRecvStream,
 }

@@ -1,4 +1,5 @@
 import type { AlertsResponse } from "../../src/api/adminAlerts";
+import type { AdminClientDevice } from "../../src/api/adminClientDevices";
 import type { AdminEndpointKind } from "../../src/api/adminEndpoints";
 import type { NodeHistorySnapshot } from "../../src/api/adminNodeHistory";
 import type {
@@ -68,6 +69,7 @@ export type MockStateSeed = {
 	users: AdminUser[];
 	userAccessByUserId: Record<string, AdminUserAccessItem[]>;
 	userAutoAssignEndpointKindsByUserId: Record<string, AdminEndpointKind[]>;
+	userDevicesByUserId: Record<string, AdminClientDevice[]>;
 	nodeQuotas: AdminUserNodeQuota[];
 	nodeIpUsageByNodeId: Record<string, MockWindowedNodeIpUsage>;
 	nodeMihomoResourcePolicyByNodeId: Record<

@@ -191,7 +191,7 @@ export const ResourceNavigationChildLink = forwardRef<
 							"flex h-8 w-full min-w-0 items-center overflow-hidden rounded-full px-3",
 							"text-xs font-medium text-muted-foreground",
 							"transition-colors hover:bg-muted hover:text-foreground",
-							"focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/20",
+							"focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring",
 							isActive && "bg-primary/10 text-foreground",
 							className,
 						)}

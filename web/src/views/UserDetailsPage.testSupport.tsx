@@ -3,6 +3,7 @@ import { render } from "@testing-library/react";
 import { vi } from "vitest";
 import { fixtureCatalog } from "../fixture-policy/catalog";
 
+import { fetchAdminClientDevices } from "../api/adminClientDevices";
 import { fetchAdminEndpoints } from "../api/adminEndpoints";
 import {
 	type AdminUserIpUsageResponse,
@@ -78,6 +79,7 @@ vi.mock("../api/adminUsers", async (importOriginal) => ({
 	resetAdminUserCredentials: mockResetAdminUserCredentials,
 }));
 vi.mock("../api/adminNodes");
+vi.mock("../api/adminClientDevices");
 vi.mock("../api/adminEndpoints");
 vi.mock("../api/adminIpUsage");
 vi.mock("../api/adminUserAccess");
@@ -206,6 +208,18 @@ export function setupMocks(args?: {
 				remaining_bytes: 1024,
 				cycle_end_at: null,
 				quota_reset_source: "user",
+			},
+		],
+	});
+
+	vi.mocked(fetchAdminClientDevices).mockResolvedValue({
+		user_id: fixtureCatalog.identifier.userPrimary(),
+		devices: [
+			{
+				device_id: "device-fixture-a",
+				version: "0.1.0",
+				first_seen_at: fixtureCatalog.timestamp.recent(),
+				last_success_at: fixtureCatalog.timestamp.later(),
 			},
 		],
 	});
