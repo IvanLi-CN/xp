@@ -194,7 +194,7 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
   以 `supervise-daemon` 启动 `docs/ops/openrc/xp-wrapper`。三者共跑
   `.github/scripts/metrics_endpoint_gate.sh`：带 scrape 凭据 200 且含 `xp_metrics_info`、
   `xp_metrics_capture_suspended`、资源族；admin token 与匿名请求 401；无浏览器 CORS；
-  `Cache-Control: no-store`；响应体 ≤ 13824 字节；目标目录为 JSON 数组。
+  `Cache-Control: no-store`；响应体 ≤ 46592 字节；目标目录为 JSON 数组。
   128 MiB/no-swap `resource-evidence` 门禁以该 commit 的 SHA 运行并要求通过。
 - VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS,
   REQ-MET-LABELS): 单元测试断言固定族顺序、`# TYPE` 唯一，以及每条序列的标签名都落在有界集合
@@ -218,7 +218,7 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 - Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
 - Integration tests: 三种部署形态的端点可达性与错误码由上述 CI 门禁执行，见 M4。
 - Resource: 渲染缓冲以 4 KiB 初始容量构建，只随响应体增长，响应体受契约冻结的 13.5 KiB
-  （13824 字节）上界约束，该上界由形态门禁在真实响应上断言。每次抓取 clone 当前快照一次，
+  （13824 字节，追加状态卡片指标后总响应为 46592 字节）上界约束，该上界由形态门禁在真实响应上断言。每次抓取 clone 当前快照一次，
   其规模受 runtimes 与 filesystems 的结构性上界约束，不随历史或留存增长。128 MiB/no-swap
   门禁运行的是包含本模块的同一二进制，但抓取负载尚未纳入其工作负载集。
 

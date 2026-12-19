@@ -18,7 +18,35 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
         return response;
     }
     let snapshot = state.resource_monitoring.latest().await;
-    let body = crate::metrics_publication::render(snapshot.as_ref(), crate::version::VERSION);
+    let local_node_id = state.cluster.node_id.clone();
+    let (node_name, node_rank) = {
+        let store = state.store.lock().await;
+        let nodes = store.list_nodes();
+        let rank = nodes
+            .iter()
+            .position(|node| node.node_id == local_node_id)
+            .unwrap_or(0) as u64
+            + 1;
+        let name = store
+            .get_node(&local_node_id)
+            .map(|node| node.node_name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| local_node_id.clone());
+        (name, rank)
+    };
+    let runtime = state.node_runtime.snapshot(0).await;
+    let traffic = state
+        .node_history
+        .node_traffic_report(&local_node_id, TrafficWindow::Hours24, Utc::now())
+        .await;
+    let mut body = crate::metrics_publication::render(snapshot.as_ref(), crate::version::VERSION);
+    body.push_str(&crate::public_card_metrics::render(
+        &runtime,
+        &node_name,
+        node_rank,
+        traffic.as_ref(),
+        Utc::now(),
+    ));
     (
         StatusCode::OK,
         [

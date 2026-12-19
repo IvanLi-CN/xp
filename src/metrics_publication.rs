@@ -595,13 +595,18 @@ fn emit_runtime_u64(
     }
 }
 
-fn family(out: &mut String, name: &str, help: &str) {
+pub(crate) fn family(out: &mut String, name: &str, help: &str) {
     use std::fmt::Write as _;
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} gauge");
 }
 
-fn sample<T: fmt::Display>(out: &mut String, name: &str, labels: &[(&str, &str)], value: T) {
+pub(crate) fn sample<T: fmt::Display>(
+    out: &mut String,
+    name: &str,
+    labels: &[(&str, &str)],
+    value: T,
+) {
     use std::fmt::Write as _;
     sample_prefix(out, name, labels);
     let _ = writeln!(out, " {value}");

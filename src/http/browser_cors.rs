@@ -15,14 +15,6 @@ const ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 const ALLOW_HEADERS: &str = "Authorization, Content-Type, Accept, Cache-Control";
 pub(super) const STATIC_CONSOLE_ORIGIN: &str = "https://xp.ivanli.cc";
 
-fn is_public_metrics_path(path: &str) -> bool {
-    path == super::public_metrics::XP_PUBLIC_METRICS_PATH
-}
-
-fn is_blog_public_origin(origin: &str) -> bool {
-    super::public_metrics::XP_PUBLIC_BLOG_ORIGINS.contains(&origin)
-}
-
 pub(super) fn canonical_https_origin(value: &str) -> Option<String> {
     let url = Url::parse(value).ok()?;
     if url.scheme() != "https"
@@ -135,9 +127,7 @@ pub(super) async fn browser_cors(
     let Some(origin) = canonical_https_origin(raw_origin) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let allowed = origin_is_registered(&state, &origin).await
-        || (is_public_metrics_path(request.uri().path()) && is_blog_public_origin(&origin));
-    if !allowed {
+    if !origin_is_registered(&state, &origin).await {
         return StatusCode::FORBIDDEN.into_response();
     }
 

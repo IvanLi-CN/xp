@@ -38,6 +38,7 @@ pub mod node_runtime;
 mod openrc_process;
 pub mod ops;
 pub mod protocol;
+pub mod public_card_metrics;
 pub mod public_ip_probe;
 pub mod quota;
 pub mod quota_policy;

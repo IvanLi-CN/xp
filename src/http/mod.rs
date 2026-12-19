@@ -34,7 +34,6 @@ mod mihomo_import_api;
 mod mihomo_resource_route;
 mod node_delete;
 mod node_rejoin;
-pub(crate) mod public_metrics;
 mod raft_admin;
 mod raft_write_error;
 mod resource_alerts;
@@ -197,7 +196,6 @@ pub struct AppState {
     pub ops_github_client: reqwest::Client,
     pub mesh_client: MeshAwareHttpClient,
     pub mesh_telemetry: MeshTelemetryHandle,
-    pub(crate) public_metrics_cache: public_metrics::XpPublicMetricsCache,
     status_events: StatusEventsHub,
     pub reverse_relay: crate::reverse_relay::ReverseRelayRuntime,
     pub internal_idempotency: InternalIdempotencyLedger,
@@ -1079,7 +1077,6 @@ pub fn build_router_with_mesh_telemetry(
         ops_github_client,
         mesh_client,
         mesh_telemetry,
-        public_metrics_cache: public_metrics::XpPublicMetricsCache::default(),
         status_events: StatusEventsHub::new(),
         reverse_relay: crate::reverse_relay::ReverseRelayRuntime::default(),
         internal_idempotency,
@@ -1554,7 +1551,6 @@ pub fn build_router_with_mesh_telemetry(
             "/sub/{subscription_token}/xp-client",
             get(subscription_routes::get_client_projection),
         )
-        .merge(public_metrics::router())
         .merge(metrics_publication::router())
         .nest("/admin", admin)
         .fallback(fallback_not_found);
