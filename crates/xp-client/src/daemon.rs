@@ -1,7 +1,8 @@
 //! `--role daemon`: supervises the core and serves the management API.
 
 use crate::config::{
-    ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, TransportConfig, validate_server,
+    ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, TransportConfig, ensure_client_key,
+    validate_server,
 };
 use crate::control::{self, GenerationState, StatusReply};
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
@@ -10,7 +11,6 @@ use crate::refresh::{self, Refresher};
 use crate::store;
 use crate::subscription;
 use anyhow::{Context, Result};
-use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -783,10 +783,21 @@ pub(crate) async fn apply_endpoints(
         store::save(&state.config_path, config)?;
     } else {
         // The previous projection emptied the set and stopped the core. The document has to
-        // reach disk before a new core starts, because a core reads it once at startup.
+        // reach disk before a new core starts, because a core reads it
+        // once at startup. Keep the previous one so a core that cannot start does not leave
+        // an unverified set on disk: the refresh contract keeps the old set on failure.
+        let previous = ClientConfig::load(&state.config_path)?;
         store::save(&state.config_path, config)?;
-        state.start_core().await?;
-        state.wait_active().await?;
+        if let Err(error) = state.start_core().await {
+            let _ = state.stop_core().await;
+            let _ = store::save(&state.config_path, &previous);
+            return Err(error);
+        }
+        if let Err(error) = state.wait_active().await {
+            let _ = state.stop_core().await;
+            let _ = store::save(&state.config_path, &previous);
+            return Err(error);
+        }
     }
     Ok(skipped)
 }
@@ -817,23 +828,6 @@ fn usable_endpoints(
         }
     }
     (kept, skipped)
-}
-
-pub(crate) fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
-    if let Some(key) = &config.reality_private_key
-        && key.len() >= 32
-    {
-        return Ok(key.clone());
-    }
-    let mut raw = [0u8; 32];
-    {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
-        file.read_exact(&mut raw).context("read /dev/urandom")?;
-    }
-    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-    config.reality_private_key = Some(key.clone());
-    Ok(key)
 }
 
 fn transport_kind(transport: &crate::config::TransportConfig) -> &'static str {

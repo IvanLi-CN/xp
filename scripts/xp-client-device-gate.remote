@@ -17,6 +17,24 @@ fail() {
 	exit 1
 }
 
+INSTALLED=0
+restore_router() {
+	rc=$?
+	if [ "$rc" -ne 0 ] && [ "$INSTALLED" = 1 ]; then
+		echo "  note: restoring the router after an interrupted run" >&2
+		/etc/init.d/xp-client stop >/dev/null 2>&1 || true
+		[ -x /usr/libexec/xp-client-uninstall ] &&
+			/usr/libexec/xp-client-uninstall >/dev/null 2>&1 || true
+		if [ -f "$W/files.txt" ]; then
+			while IFS= read -r file; do rm -f "/$file"; done <"$W/files.txt"
+		fi
+	fi
+	exit "$rc"
+}
+trap restore_router EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 snapshot() {
 	(
 		cd / &&
@@ -58,6 +76,7 @@ echo "pristine persistent files: $(wc -l <"$W/before.txt")"
 echo "install"
 tar -xzf "$PKG" -C / || fail "extracting $PKG"
 tar -tzf "$PKG" | grep -v '/$' >"$W/files.txt"
+INSTALLED=1
 [ -x /usr/bin/xp-client ] || fail "the binary did not land in /usr/bin"
 say "package tree installed ($(wc -l <"$W/files.txt") files)"
 
@@ -68,16 +87,24 @@ uci set xp-client.main.dns_hijack=0 || fail "uci dns_hijack"
 uci commit xp-client || fail "uci commit"
 say "steering disarmed for a live run"
 
+# A raw tar extraction never runs uci-defaults, so without these the account and firewall
+# assertions below would be vacuous. Run them after disarming steering: the firewall
+# defaults also enable and start the service.
+for defaults in /etc/uci-defaults/60-xp-client-user /etc/uci-defaults/90-xp-client-firewall; do
+	[ -x "$defaults" ] && sh "$defaults" || fail "defaults $defaults failed"
+done
+say "package uci-defaults executed"
+
 echo "service"
 /etc/init.d/xp-client enable >/dev/null 2>&1 || fail "enable"
 /etc/init.d/xp-client start >/dev/null 2>&1 || fail "start"
 i=0
 while [ "$i" -lt 40 ]; do
-	[ -S /run/xp-client/core.sock ] && break
+	[ -S /var/run/xp-client/core.sock ] && break
 	sleep 1
 	i=$((i + 1))
 done
-[ -S /run/xp-client/core.sock ] || fail "the daemon published no control socket"
+[ -S /var/run/xp-client/core.sock ] || fail "the daemon published no control socket"
 say "procd started the daemon"
 
 i=0
@@ -155,12 +182,13 @@ say "uninstall helper completed twice"
 while IFS= read -r file; do
 	rm -f "/$file"
 done <"$W/files.txt"
+INSTALLED=0
 say "package files removed"
 
 echo "assertions"
 [ ! -e /etc/xp-client ] || fail "credentials survived"
 [ ! -e /etc/config/xp-client ] || fail "the uci document survived"
-[ ! -e /run/xp-client ] || fail "the runtime directory survived"
+[ ! -e /var/run/xp-client ] || fail "the runtime directory survived"
 [ ! -L /etc/rc.d/S95xp-client ] || fail "the boot link survived"
 [ ! -d /sys/class/net/xp0 ] || fail "xp0 survived"
 if grep -q '^xp-client:' /etc/passwd 2>/dev/null; then

@@ -16,8 +16,8 @@
   --muted-fg: var(--muted-foreground);
   --accent-fg: var(--accent-foreground);
   --destructive-fg: var(--destructive-foreground);
-  --success-fg: var(--success-foreground);
-  --warning-fg: var(--warning-foreground);
+  --success-fg: var(--success-text);
+  --warning-fg: var(--warning-text);
   --overlay: var(--xp-overlay);
   --radius-xl: calc(var(--radius) + 4px);
   --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);

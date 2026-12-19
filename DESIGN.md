@@ -300,7 +300,8 @@ Design System 描述的是 Vite 控制台。产品里还有第二个受承认的
 - 颜色逐项对应 `web/src/styles.css` 的 `:root` 与 `.dark`：`background`、`card`、`foreground`、
   `card-foreground`、`primary`/`primary-foreground`、`secondary`/`secondary-foreground`、
   `muted`/`muted-foreground`、`accent`/`accent-foreground`、`destructive`/`destructive-foreground`、
-  `border`、`input`、`ring`、`info`、`success`、`warning`、`overlay`。两套主题原样照抄。
+  `border`、`input`、`ring`、`info`、`success`/`success-foreground`/`success-text`、
+  `warning`/`warning-foreground`/`warning-text`、`overlay`。两套主题原样照抄。
 - 圆角只用上文的 `rounded` 尺度：卡片 1rem、按钮与输入 1.25rem、小按钮与分段轨道 1rem、
   chip 与状态徽标 `full`。阴影只用 `shadow-xs`（输入、外框按钮）、`shadow-sm`（卡片、表格外壳、
   主色与危险按钮）、`shadow-lg`（对话框）。

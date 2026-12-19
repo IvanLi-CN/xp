@@ -5,20 +5,35 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
 [ -x "$BIN/xp-client" ] || { echo "missing $BIN/xp-client" >&2; exit 2; }
 [ -x "$BIN/xp-proxy" ] || { echo "missing $BIN/xp-proxy" >&2; exit 2; }
-WORK=/tmp/s1bench
-rm -rf "$WORK"
-mkdir -p "$WORK"
+WORK=$(mktemp -d /tmp/s1bench.XXXXXX)
+exec 9>/tmp/xp-client-gates.lock
+flock 9
 cd "$WORK"
+
+wait_for_http() {
+  for _ in $(seq 1 100); do
+    ip netns exec xp-s1 python3 - "$1" "$2" 2>/dev/null <<'PY' && return 0
+import socket, sys
+sock = socket.socket()
+sock.settimeout(0.5)
+sock.connect((sys.argv[1], int(sys.argv[2])))
+PY
+    sleep 0.1
+  done
+  return 1
+}
 
 cleanup() {
   kill ${CL:-} ${PX:-} ${HTTP:-} ${SOCKLOAD:-} 2>/dev/null || true
   wait 2>/dev/null || true
+  ip link del xp0 2>/dev/null || true
   ip netns del xp-s1 2>/dev/null || true
   ip link del veth-root 2>/dev/null || true
   # Host-global and shared with the gates that run after this one, so it goes back.
   if [ -n "${saved_rp_filter_all:-}" ]; then
     sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
   fi
+  rm -rf "$WORK"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -117,6 +132,7 @@ dd if=/dev/zero of=payload20.bin bs=1M count=20 2>/dev/null
 
 ip netns del xp-s1 2>/dev/null || true
 ip link del veth-root 2>/dev/null || true
+ip link del xp0 2>/dev/null || true
 ip addr del 10.99.0.1/32 dev lo 2>/dev/null || true
 ip netns add xp-s1
 ip link add veth-root type veth peer name veth-srv
@@ -129,6 +145,7 @@ ip -n xp-s1 link set lo up
 ip -n xp-s1 addr add 10.99.0.1/32 dev lo
 ip netns exec xp-s1 python3 -m http.server 18080 --bind 10.99.0.1 > http.log 2>&1 &
 HTTP=$!
+wait_for_http 10.99.0.1 18080 || { echo "origin HTTP server did not start" >&2; exit 3; }
 ip netns exec xp-s1 "$BIN/xp-proxy" --snapshot "$WORK/snapshot.json" \
     --control-socket "$WORK/px.sock" > px.log 2>&1 &
 PX=$!
@@ -136,7 +153,7 @@ wait_for_tcp 10.99.1.2 24443 || { echo "xp-proxy did not start listening" >&2; c
 "$BIN/xp-client" --role core --config client.json --control-socket "$WORK/client.sock" > client.log 2>&1 &
 CL=$!
 wait_for_tun xp0 || { echo "xp0 did not appear" >&2; tail -20 client.log >&2; exit 3; }
-ip route add 10.99.0.1/32 dev xp0 2>/dev/null || true
+ip route replace 10.99.0.1/32 dev xp0
 saved_rp_filter_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
 sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.xp0.rp_filter=0 2>/dev/null || true
 ip route get 10.99.0.1 | grep -q 'dev xp0' || { echo "route does not use xp0" >&2; exit 3; }
@@ -181,8 +198,21 @@ if [ "$established" != 1 ]; then
   cat sockload.log >&2
   exit 8
 fi
-sleep 6
-rss_kib=$(awk '/VmRSS/{print $2}' "/proc/$CL/status")
+rss_kib=0
+previous_rss=0
+same=0
+for _ in $(seq 1 40); do
+  rss_kib=$(awk '/VmRSS/{print $2}' "/proc/$CL/status")
+  [ -n "$rss_kib" ] || break
+  if [ "$rss_kib" -le $((previous_rss + 64)) ] && [ "$rss_kib" -ge $((previous_rss - 64)) ]; then
+    same=$((same + 1))
+    [ "$same" -ge 4 ] && break
+  else
+    same=0
+  fi
+  previous_rss=$rss_kib
+  sleep 0.5
+done
 hwm_kib=$(awk '/VmHWM/{print $2}' "/proc/$CL/status")
 echo "rss_kib_256=$rss_kib"
 echo "hwm_kib=$hwm_kib"
@@ -200,7 +230,6 @@ if [ "$sockload_status" -ne 0 ]; then
   cat sockload.log >&2
   exit 8
 fi
-sleep 3
 
 start_ns=$(date +%s%N)
 curl --noproxy '*' -sS -o payload.out --max-time 180 http://10.99.0.1:18080/payload20.bin
@@ -212,7 +241,9 @@ end_ns=$(date +%s%N)
 base20_mbps=$(python3 -c "print(round(167772160*1e9/($end_ns-$start_ns)/1e6, 2))")
 echo "baseline20_mbps=$base20_mbps"
 
-tc qdisc add dev xp0 root netem loss 1%
+# 1% random loss with an explicit queue limit; the 1/10 throughput floor matches the
+# "no order-of-magnitude drop" contract in ADR 0048 rather than an arbitrary cutoff.
+tc qdisc add dev xp0 root netem loss 1% limit 1000
 tc qdisc show dev xp0 | head -1
 start_ns=$(date +%s%N)
 loss_status=0

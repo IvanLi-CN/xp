@@ -11,10 +11,23 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
 [ -x "$BIN/xp-client" ] || { echo "missing $BIN/xp-client" >&2; exit 2; }
 [ -x "$BIN/xp-proxy" ] || { echo "missing $BIN/xp-proxy" >&2; exit 2; }
-WORK=/tmp/proto-e2e
-rm -rf "$WORK"
-mkdir -p "$WORK"
+WORK=$(mktemp -d /tmp/proto-e2e.XXXXXX)
+exec 9>/tmp/xp-client-gates.lock
+flock 9
 cd "$WORK"
+
+wait_for_http() {
+  for _ in $(seq 1 100); do
+    ip netns exec xp-s1 python3 - "$1" "$2" 2>/dev/null <<'PY' && return 0
+import socket, sys
+sock = socket.socket()
+sock.settimeout(0.5)
+sock.connect((sys.argv[1], int(sys.argv[2])))
+PY
+    sleep 0.1
+  done
+  return 1
+}
 
 cat > b64url.py <<'PY'
 import base64, sys
@@ -90,6 +103,7 @@ cleanup() {
   if [ -n "${saved_rp_filter_all:-}" ]; then
     sysctl -qw "net.ipv4.conf.all.rp_filter=$saved_rp_filter_all" 2>/dev/null || true
   fi
+  rm -rf "$WORK"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -99,6 +113,8 @@ printf 'proto-e2e-ok\n' > hello.txt
 
 ip netns del xp-s1 2>/dev/null || true
 ip link del veth-root 2>/dev/null || true
+ip link del xp0 2>/dev/null || true
+ip route del 10.99.0.1/32 dev xp0 2>/dev/null || true
 ip netns add xp-s1
 ip link add veth-root type veth peer name veth-srv
 ip link set veth-srv netns xp-s1
@@ -110,6 +126,7 @@ ip -n xp-s1 link set lo up
 ip -n xp-s1 addr add 10.99.0.1/32 dev lo
 ip netns exec xp-s1 python3 -m http.server 18080 --bind 10.99.0.1 > http.log 2>&1 &
 HTTP=$!
+wait_for_http 10.99.0.1 18080 || { echo "origin HTTP server did not start" >&2; exit 3; }
 
 cat > snapshot-reality.json <<EOF
 {
@@ -253,7 +270,8 @@ run_round() {
       --control-socket "$WORK/core-$name.sock" > "core-$name.log" 2>&1 &
   CL=$!
   wait_for_tun xp0 || { echo "$name: xp0 did not appear" >&2; tail -8 "core-$name.log" >&2; exit 3; }
-  ip route add 10.99.0.1/32 dev xp0 2>/dev/null || true
+  ip route del 10.99.0.1/32 dev xp0 2>/dev/null || true
+  ip route add 10.99.0.1/32 dev xp0
   if [ -z "${saved_rp_filter_all:-}" ]; then
     saved_rp_filter_all=$(sysctl -n net.ipv4.conf.all.rp_filter)
   fi

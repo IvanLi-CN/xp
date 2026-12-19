@@ -10,7 +10,14 @@
  *   bun scripts/build-client-page.mjs --check   # fail when the committed document is stale
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -91,10 +98,26 @@ function asset(distDir, url) {
  *  carrying the CSP nonce placeholder the daemon fills per response. */
 function inline(distDir) {
   const dist = readFileSync(join(distDir, "index.html"), "utf8");
+  const tags = dist.match(/<(?:script|link)\b[^>]*>/g) ?? [];
+  const inlined = new Set();
+  for (const tag of tags) {
+    if (/<link\b[^>]*rel="modulepreload"/.test(tag)) continue;
+    const stylesheet = tag.match(/<link\b[^>]*rel="stylesheet"[^>]*href="([^"]+)"/);
+    const script = tag.match(/<script\b[^>]*src="([^"]+)"/);
+    if (stylesheet) inlined.add(stylesheet[1].replace(/^\//, ""));
+    else if (script) inlined.add(script[1].replace(/^\//, ""));
+    else if (/\b(?:src|href)="/.test(tag)) {
+      throw new Error(`the built page has an unsupported external reference: ${tag}`);
+    }
+  }
   let html = dist
     .replace(/<link[^>]+rel="modulepreload"[^>]*>/g, "")
     .replace(/<link[^>]+rel="stylesheet"[^>]*href="([^"]+)"[^>]*>/g, (_, href) => {
-      return `<style>\n${asset(distDir, href)}</style>`;
+      const css = asset(distDir, href);
+      if (/url\([^)]*(?:^|\/|["'])assets\//.test(css)) {
+        throw new Error(`stylesheet ${href} references an external asset`);
+      }
+      return `<style>\n${css}</style>`;
     })
     .replace(/<script[^>]*src="([^"]+)"[^>]*><\/script>/g, (_, src) => {
       const code = asset(distDir, src).replace(/<\/script/gi, "<\\/script");
@@ -102,8 +125,19 @@ function inline(distDir) {
       // <head> would run before <body> exists, and every id lookup would fail.
       return `<script type="module" nonce="__CSP_NONCE__">\n${code}</script>`;
     });
-  if (/<(script|link)[^>]+(src|href)=/.test(html)) {
-    throw new Error("the built page still references an external file");
+  for (const tag of tags) {
+    if (html.includes(tag)) throw new Error(`an external tag survived inlining: ${tag}`);
+  }
+  const assetsDir = join(distDir, "assets");
+  const emitted = existsSync(assetsDir)
+    ? readdirSync(assetsDir).map((name) => `assets/${name}`).sort()
+    : [];
+  const expected = [...inlined].sort();
+  if (emitted.join("\n") !== expected.join("\n")) {
+    const detail = `emitted=${emitted.join(",")} expected=${expected.join(",")}`;
+    throw new Error(
+      `the built page emits assets that are not inlined: ${detail}`,
+    );
   }
   if (!html.includes('nonce="__CSP_NONCE__"')) {
     throw new Error("the built page has no script tag to carry the CSP nonce");

@@ -774,6 +774,14 @@ proxies:
     }
 
     #[test]
+    fn rejects_a_vless_share_uri_with_flow() {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443\
+?sni=example.com&pbk=pubkeyA&sid=abcd&type=xhttp&flow=xtls-rprx-vision#flow";
+        let error = import_uri(uri, "clientkey").expect_err("flow must be rejected");
+        assert!(format!("{error}").contains("flow"), "{error}");
+    }
+
+    #[test]
     fn imports_hysteria2_uri() {
         let endpoint = import_uri(
             "hysteria2://secret@hy.example.com:8443?sni=hy.example.com#hy",

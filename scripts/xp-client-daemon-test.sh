@@ -13,7 +13,7 @@ cd "$WORK"
 
 # The core binds the control socket, so its directory belongs to the core's account whenever
 # that account exists; a development host without it keeps the core as root and needs no
-# ownership at all. The package sets up /run/xp-client the same way (ADR 0052).
+# ownership at all. The package sets up /var/run/xp-client the same way (ADR 0052).
 mkdir -p run
 if id xp-client >/dev/null 2>&1; then
   chown xp-client:xp-client run

@@ -84,6 +84,6 @@ ADR 0046 已把取包接口定为 `PacketIo`（`/dev/net/tun` + `AsyncFd`），�
 S1 必须以实测闭环，未达标则回到本 ADR：
 
 - 参考硬件上单流吞吐 ≥ 100 Mbps（MTU 1420，1400 B MSS）。
-- 256 并发连接下常驻 RSS ≤ 8 MiB。
+- 256 并发连接下常驻 RSS ≤ 12 MiB（与 S1 bench/IMPLEMENTATION 的 12,288 KiB 门禁一致）。
 - 1% 丢包注入下握手成功率与单流吞吐不出现数量级下降。
 - 与 `xp-proxy` 监听完成一次真实出站（REALITY），证明栈与传输层拼装正确。

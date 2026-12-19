@@ -7,7 +7,7 @@
 use crate::config::{
     ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, ProjectionState, SubscriptionConfig,
 };
-use crate::daemon::{DaemonState, apply_endpoints, ensure_client_key};
+use crate::daemon::{DaemonState, apply_endpoints};
 use crate::subscription;
 use anyhow::Result;
 use sha2::{Digest as _, Sha256};

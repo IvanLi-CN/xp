@@ -195,7 +195,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `core` 以包创建的 `xp-client` 账户运行，仅保留 ADR 0052 规定的条件性 `CAP_NET_RAW`（配置
   要求绑定 WAN 接口时），也不保留 supplementary groups。
 - `core` 需要的 TUN 与配置文档都以继承描述符交付，从不自行打开 `/dev/net/tun`，也不读取
-  `0600 root` 的凭据文档。账户缺失时 `core` 以 root 启动并在日志里说明这一降级。
+  `0600 root` 的凭据文档（仅当以 root 直接运行 `core` 的主机门禁才在环境变量缺失时自行打开；
+  daemon 启动的 `core` 不走该回落）。账户缺失时 `core` 以 root 启动并在日志里说明这一降级。
 - `daemon` 常驻持有 TUN 主描述符，每次启动 `core` 时复制一份交给子进程，所以只替换 `core`
   的升级不会让接口消失，引用它的路由与 `ip rule` 也不需要在升级窗口里重建。
 - 账户由包在安装期创建、卸载期删除；卸载后 `/etc/passwd`、`/etc/group`、`/etc/shadow` 必须回到
@@ -211,7 +212,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - `prepare` 返回它暂存的 generation（每次 prepare 递增的单调计数）；`activate` 必须携带完全相同的值，更新的一次 prepare
   会让旧的失效（`generation N is stale: snapshot M is pending`）。
 - v1 的 `drain` 与 `rollback` 直接拒绝（`drain is not implemented` / `rollback is not implemented`），不得假装成功。
-- 控制 socket 目录由 init 脚本以 `0750`、属主 `xp-client` 创建，socket 由 core 绑定且为 `0600`。
+- 控制 socket 目录 `/var/run/xp-client` 由 init 脚本以 `0750`、属主 `xp-client` 创建，socket 由 core 绑定且为 `0600`。
 - 控制协议必须自带版本号；core 拒绝不匹配的 `protocol_version`（`protocol_version N unsupported`），不得静默降级。
 
 ### REQ-CONFIG-MODEL：配置与状态模型

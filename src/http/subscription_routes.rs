@@ -561,9 +561,9 @@ fn build_client_projection(
             quota_reset: node.quota_reset.clone(),
         })
         .collect();
-    Ok(ClientProjection {
+    let mut projection = ClientProjection {
         schema_version: PROJECTION_SCHEMA_VERSION,
-        generation: projection_generation(&endpoints)?,
+        generation: String::new(),
         endpoints,
         policy: ClientProjectionPolicy {
             interval_secs: SUGGESTED_REFRESH_SECS,
@@ -575,7 +575,9 @@ fn build_client_projection(
             usage_included: false,
             limits,
         },
-    })
+    };
+    projection.generation = projection_generation(&projection)?;
+    Ok(projection)
 }
 
 fn reality_transport(
@@ -694,20 +696,44 @@ fn hysteria2_transport(
 
 /// A content digest of the document. It answers "did the cluster move?" rather than "who
 /// wrote last", so no revision counter enters Raft for it.
-fn projection_generation(endpoints: &[ClientProjectionEndpoint]) -> Result<String, ApiError> {
-    let mut hasher = Sha256::new();
-    for endpoint in endpoints {
-        hasher.update(endpoint.id.as_bytes());
-        hasher.update([0x1f]);
-        hasher.update(endpoint.name.as_bytes());
-        hasher.update([0x1f]);
-        hasher.update(endpoint.address.as_bytes());
-        hasher.update([0x1f]);
-        let transport = serde_json::to_vec(&endpoint.transport)
-            .map_err(|error| ApiError::internal(format!("encode transport: {error}")))?;
-        hasher.update(&transport);
-        hasher.update([0x1e]);
+fn projection_generation(projection: &ClientProjection) -> Result<String, ApiError> {
+    // Every field the client reads is part of the digest: endpoints alone would leave a
+    // changed quota limit or policy invisible to a client comparing generations.
+    let encoded = serde_json::to_vec(projection)
+        .map_err(|error| ApiError::internal(format!("encode projection: {error}")))?;
+    Ok(hex::encode(Sha256::digest(&encoded)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn projection(quota_limit_bytes: u64) -> ClientProjection {
+        ClientProjection {
+            schema_version: PROJECTION_SCHEMA_VERSION,
+            generation: String::new(),
+            endpoints: Vec::new(),
+            policy: ClientProjectionPolicy {
+                interval_secs: SUGGESTED_REFRESH_SECS,
+                preferred_selected: None,
+                names: BTreeMap::new(),
+            },
+            quota: ClientProjectionQuota {
+                read_only: true,
+                usage_included: false,
+                limits: vec![ClientProjectionQuotaLimit {
+                    node_id: "node-1".to_string(),
+                    quota_limit_bytes,
+                    quota_reset: NodeQuotaReset::default(),
+                }],
+            },
+        }
     }
-    hasher.update(SUGGESTED_REFRESH_SECS.to_le_bytes());
-    Ok(hex::encode(hasher.finalize()))
+
+    #[test]
+    fn generation_covers_the_quota_block() {
+        let first = projection_generation(&projection(1 << 30)).unwrap();
+        let second = projection_generation(&projection(2 << 30)).unwrap();
+        assert_ne!(first, second);
+    }
 }

@@ -40,7 +40,8 @@ xp-client --role daemon    管理面，root，独占 TUN 创建、配置、订�
 - 管理页不使用 SSE：`EventSource` 无法携带 `Authorization` 头，把令牌放进查询串又会漏进日志，
   所以页面每 2 s 轮询 `/api/status`。HTTP API 默认监听 `127.0.0.1:6170`；暴露到局域网是
   运维者的显式改动。
-- 控制协议自带版本号，形状照抄 `xp-proxy` 的既有实现，不新造第二套。
+- 控制协议自带版本号；请求形状遵循 ADR 0051（`protocol_version`、`request_id`、`operation`，
+  `generation` 只出现在 `Activate`/`Rollback` 的负载里），沿用 `xp-proxy` 的版本化控制面思路。
 - core 在 Linux 启动时调用 `prctl(PR_SET_PDEATHSIG, SIGTERM)`：daemon 退出，core 随之退出，
   procd 重建整对进程。TUN 设备只属于一个 fd，第二个 core 无法接管，未受监督的 core 也无法
   升级或排空。
@@ -98,8 +99,8 @@ xp-client --role daemon    管理面，root，独占 TUN 创建、配置、订�
   管理面与数据面状态机，不是生命周期。
 - **控制协议必须从第一天就带版本号。** 不匹配时只能同时重启两个角色；单机部署可接受。
 - **多一个常驻进程。** S0 实测控制模式空闲 RSS 为 1.3 MiB，拆分后多一份同等量级。
-- **daemon 在 OpenWrt 上默认以 root 运行。** 这不是权限隔离，只是故障与升级隔离。真正的降权
-  需要固定的 root helper 与窄授权，留作后续独立决定，不在本 ADR 范围内。
+- **daemon 在 OpenWrt 上默认以 root 运行。** 这不是权限隔离，只是故障与升级隔离；core 的降权
+  由 [ADR 0052](0052-core-privilege-split.md) 以专用账户与继承描述符实现，不需要常驻 root helper。
 - 升级编排必须复用 `xp-ops` 已验证的语义（校验和绑定、事务备份、就绪检查、回滚、有界诊断），
   不新造一套。
 

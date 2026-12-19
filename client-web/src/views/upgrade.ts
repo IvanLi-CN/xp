@@ -92,7 +92,9 @@ function upgradeMessage(report: UpgradeReport): string {
   const detail = classify(report.error || "").message;
   const version = report.version || "未知";
   if (report.stage === "preflight") return `${detail} 内核未受影响，仍运行 ${version}。`;
-  if (report.stage === "install") return `${detail} 安装已中断，内核以 ${version} 重新启动。`;
+  if (report.stage === "install" && report.rolled_back) {
+    return `${detail} 安装已中断，内核以 ${version} 重新启动。`;
+  }
   if (report.rolled_back) return `新内核未就绪，已回滚到 ${version}。${detail}`;
   return `新内核未就绪且回滚失败，内核可能已停止。${detail}`;
 }

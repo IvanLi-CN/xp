@@ -32,7 +32,7 @@ log() { logger -t xp-client-uninstall -- "$@" 2>/dev/null || true; }
 
 config_load xp-client
 config_get CONFIG main config /etc/xp-client/config.json
-config_get SOCKET main control_socket /run/xp-client/core.sock
+config_get SOCKET main control_socket /var/run/xp-client/core.sock
 
 # The service instance belongs to procd. Stopping it through procd first avoids a
 # respawn five seconds after a bare SIGTERM, which would undo this removal. The
@@ -54,14 +54,19 @@ for pid in $(pgrep -f "^$EXE --role daemon --config $CONFIG" 2>/dev/null); do
 done
 i=0
 while [ "$i" -lt 4 ]; do
-	pgrep -f "^$EXE --role core --config $CONFIG" >/dev/null 2>&1 || break
+	if ! pgrep -f "^$EXE --role daemon --config $CONFIG" >/dev/null 2>&1 &&
+		! pgrep -f "^$EXE --role core --config $CONFIG" >/dev/null 2>&1; then
+		break
+	fi
 	sleep 1
 	i=$((i + 1))
 done
-# Stock OpenWrt ships pgrep but not pkill, so the loop is the only forced kill this
-# script has.
-for pid in $(pgrep -f "^$EXE --role core --config $CONFIG" 2>/dev/null); do
-	kill -KILL "$pid" 2>/dev/null || true
+# Stock OpenWrt ships pgrep but not pkill, so these loops are the only forced kill this
+# script has. A hung daemon must not survive removal either.
+for role in daemon core; do
+	for pid in $(pgrep -f "^$EXE --role $role --config $CONFIG" 2>/dev/null); do
+		kill -KILL "$pid" 2>/dev/null || true
+	done
 done
 
 # Runtime state: the control socket, its directory, and the candidate and backup

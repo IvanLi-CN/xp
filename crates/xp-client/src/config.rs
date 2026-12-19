@@ -493,6 +493,25 @@ pub fn build_pool(
     Pool::new(spec, options).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Ensures the client document has a REALITY private key, generating one when absent.
+pub(crate) fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
+    if let Some(key) = &config.reality_private_key
+        && key.len() >= 32
+    {
+        return Ok(key.clone());
+    }
+    use base64::Engine as _;
+    let mut raw = [0u8; 32];
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
+        file.read_exact(&mut raw).context("read /dev/urandom")?;
+    }
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    config.reality_private_key = Some(key.clone());
+    Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

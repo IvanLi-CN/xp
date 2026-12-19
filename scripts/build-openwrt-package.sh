@@ -41,6 +41,10 @@ cp "$ROOT/packaging/openwrt/luci/root/usr/share/rpcd/acl.d/luci-app-xp-client.js
     "$OUT/usr/share/rpcd/acl.d/luci-app-xp-client.json"
 cp "$ROOT/packaging/openwrt/luci/root/htdocs/luci-static/resources/view/xp-client.js" \
     "$OUT/www/luci-static/resources/view/xp-client.js"
+chmod 644 "$OUT/usr/lib/lua/luci/controller/xp-client.lua" \
+    "$OUT/usr/share/luci/menu.d/luci-app-xp-client.json" \
+    "$OUT/usr/share/rpcd/acl.d/luci-app-xp-client.json" \
+    "$OUT/www/luci-static/resources/view/xp-client.js"
 
 for script in "$OUT/etc/init.d/xp-client" "$OUT/usr/libexec/xp-client-routing" \
     "$OUT/usr/libexec/xp-client-uninstall" \

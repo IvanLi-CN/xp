@@ -1,5 +1,9 @@
 # Read TUN input through a packet seam over /dev/net/tun instead of a TUN crate
 
+> Status note: privilege split and TUN ownership are superseded by
+> [ADR 0052](0052-core-privilege-split.md); the netstack decision left open here is recorded in
+> [ADR 0048](0048-netstack-smoltcp.md).
+
 `xp-client` needs an entry that turns IP datagrams from a virtual interface into its flow
 dispatcher, while everything above that entry stays testable without `CAP_NET_ADMIN` and without
 a live interface. S1 therefore splits the entry in two: a `PacketIo` seam
@@ -14,9 +18,10 @@ Only Linux is implemented. The shipped target is OpenWrt, and every validation e
 executes, with its own four-byte address-family framing and unit numbering. The seam exists so a
 second backend can be added later without touching the dispatcher, not so one is added now.
 
-Interface setup stays inside the client, traffic steering does not. The client owns creation,
-MTU and `IFF_UP` and nothing else, because the kernel will not route to a down interface and none
-of that is expressible outside the process that holds the fd. It assigns no address on purpose:
+Interface setup stays inside the daemon, traffic steering does not. The root daemon creates the
+interface, sets MTU and `IFF_UP`, and hands a duplicated descriptor to the unprivileged core
+(ADR 0052); the process that holds the fd is still the only one that can configure it. It assigns
+no address on purpose:
 the resolver VIP has to stay forwardable into the stack, and a local address would make the kernel
 deliver those packets to itself. Routes, `ip rule` entries,
 `SO_MARK` and nftables stay out of `xp-client`: S1's harness adds one scoped destination route,
@@ -50,9 +55,9 @@ none is written. No new crate is added for this: the entry needs four ioctls and
 - Use `AF_PACKET` or a raw socket instead of TUN: rejected because it would require duplicating
   the host routing table and firewall state into the process, which is exactly the steering the
   client must not own.
-- Let the netifd/hotplug layer create the device and pass an fd: rejected for S1 because it makes
-  the entry untestable outside a full OpenWrt image, and an inherited fd is not more than the
-  `PacketIo` seam already abstracts.
+- Let the netifd/hotplug layer create the device and pass an fd: rejected because the daemon
+  itself creates the device and passes a duplicated fd to the core (ADR 0052); the `PacketIo` seam
+  still abstracts packet I/O on both sides of the fd.
 - Set up routes and `SO_MARK` rules inside `xp-client`: rejected because it turns a client into a
   partial network manager, needs the proxy endpoint's resolved address pinned before the first
   packet, and would collide with netifd on the router.
@@ -63,12 +68,13 @@ none is written. No new crate is added for this: the entry needs four ioctls and
   (an `AF_UNIX` socket pair or a canned packet trace), so S1's engine work does not need root.
 - The OpenWrt package must depend on `kmod-tun`; the device file does not exist otherwise. This is a
   packaging requirement of the S4 package, not a runtime fallback.
-- The client must run with `CAP_NET_ADMIN` to create the interface, set MTU and bring it up.
-  Nothing about this grants firewall or route delegation.
-- The netstack decision stays open and is independent: any userspace TCP/IP stack consumes the
-  seam as datagrams. That decision is recorded separately.
+- The root daemon must run with `CAP_NET_ADMIN` to create the interface, set MTU and bring it up;
+  the core receives only the inherited descriptor and no `CAP_NET_ADMIN` (ADR 0052). Nothing about
+  this grants firewall or route delegation.
+- The netstack decision is independent and recorded in [ADR 0048](0048-netstack-smoltcp.md): any
+  userspace TCP/IP stack consumes the seam as datagrams.
 - Reusing the existing outbound stack is not free: the client-side carriers
-  (`outbound`, `reality_tls`, `reality_stream`, `xhttp_h2`, `hysteria2_h3`, `dial`) currently live
-  inside the bin-only `xp-proxy` crate, and `Pool::relay` hardcodes the configured fixed
-  destination. S1 must extract those modules into a library crate and add a per-flow destination
-  entry point before any TUN code can call them.
+  (`outbound`, `reality_tls`, `reality_stream`, `hysteria2_h3`) live inside the bin-only
+  `xp-proxy` crate, and `Pool::relay` hardcodes the configured fixed destination. S1 extracts
+  those modules into a library crate and adds a per-flow destination entry point (ADR 0050);
+  `dial` and `xhttp_h2` are server relay paths and stay in `xp-proxy`.

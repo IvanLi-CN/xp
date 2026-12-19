@@ -1,6 +1,15 @@
-import { byId, child, setText } from "../lib/dom";
+import { byId, child } from "../lib/dom";
 import { classify } from "../lib/errors";
 import type { CoreStatus } from "../lib/types";
+
+/** The poll runs every two seconds; a live region must only change when its text does. */
+function writeText(target: HTMLElement, value: string): void {
+  if (target.textContent !== value) target.textContent = value;
+}
+
+function writeClass(target: HTMLElement, value: string): void {
+  if (target.className !== value) target.className = value;
+}
 
 const STATE_WORDS: Record<string, [string, string]> = {
   // These are the states the core actually reports (`GenerationState`); a name that never
@@ -17,23 +26,24 @@ const STATE_WORDS: Record<string, [string, string]> = {
 export function renderState(core: CoreStatus | null | undefined): void {
   const state = byId("coreState");
   const label = child(state, "b");
+  const error = byId("statusErr");
   if (!core) {
     // A document without a usable endpoint starts no core at all; the absent document is
     // the legitimate idle state, not a monitoring alarm.
-    state.className = "state is-unknown";
-    label.textContent = "未运行";
-    setText(byId("statusErr"), "");
+    writeClass(state, "state is-unknown");
+    writeText(label, "未运行");
+    writeText(error, "");
     return;
   }
   if (core.ok === false) {
     const reason = core.error ? classify(core.error).message : "内核没有响应。";
-    state.className = "state is-down";
-    label.textContent = core.error ? "不可达" : "未运行";
-    setText(byId("statusErr"), reason);
+    writeClass(state, "state is-down");
+    writeText(label, core.error ? "不可达" : "未运行");
+    writeText(error, reason);
     return;
   }
   const [tone, word] = STATE_WORDS[core.state ?? ""] ?? ["is-unknown", core.state || "未知"];
-  state.className = `state ${tone}`;
-  label.textContent = word;
-  setText(byId("statusErr"), "");
+  writeClass(state, `state ${tone}`);
+  writeText(label, word);
+  writeText(error, "");
 }

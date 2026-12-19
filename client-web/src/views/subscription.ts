@@ -146,6 +146,6 @@ export async function saveInterval(): Promise<void> {
   } catch (failure) {
     setFailure("subResult", (failure as Error).message);
   } finally {
-    button.disabled = false;
+    button.disabled = !page.status()?.config?.subscription;
   }
 }

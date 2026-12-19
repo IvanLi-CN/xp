@@ -43,7 +43,7 @@ created at install or run time therefore has to be undone by the package:
 
 It removes the steering rule, table 100, the DNS VIP, the `xp` firewall zone and
 its two forwardings, the `/etc/rc.d` enable link, the owned dnsmasq drop-in,
-`/run/xp-client`, and `/etc/xp-client` with the admin token. The temp/backup files an
+`/var/run/xp-client`, and `/etc/xp-client` with the admin token. The temp/backup files an
 interrupted upgrade may leave beside the binary (`.new`, `.prev`, `.prev.new`, `.upgrade`) go
 too. Objects the
 package cannot prove it wrote survive: an operator zone named `xp` that no longer
@@ -94,10 +94,15 @@ missing):
 - the LAN prefix is added as a `throw` route so client-to-client forwarding
   stays on the main table;
 - `net.ipv4.conf.<tun>.rp_filter=0` keeps the core's reply packets, which carry a
-  LAN source but arrive on the TUN, from being filtered;
+  LAN source but arrive on the TUN, from being filtered; because the effective value is
+  `max(all, iface)`, `apply` also relaxes `net.ipv4.conf.all.rp_filter` and restores the
+  previous value on teardown;
 - each `dns_vip` gets `<vip>/32 dev <tun> src <vip_source>`; the source address
   is added to `lo` because the TUN deliberately carries no kernel address
-  (ADR 0049).
+  (ADR 0049). Ownership of the `lo` address, the applied VIP list and the saved `rp_filter`
+  value is recorded in `/var/run/xp-client/routing.state`; a re-apply or teardown removes
+  only objects this script added, and `add` refuses to overwrite a hand-written dnsmasq
+  drop-in.
 
 `dns_hijack=1` writes one owned dnsmasq drop-in (`xp-client.conf`, in the
 directory the running instance loads; `/tmp/dnsmasq.d` by default) carrying

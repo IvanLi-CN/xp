@@ -25,13 +25,15 @@ root 脚本执行。core 只需要一个已经打开的设备描述符。
    因此升级替换二进制后无需重新 `setcap`；core 的 `CapEff` 里应当只剩第 13 位。
 3. **特权对象以继承描述符交付**。daemon 用 `packet_io::linux::create` 建好设备，每次启动 core
    时 `dup` 一份、清掉 `FD_CLOEXEC`，把 fd 号经环境变量交给子进程；子进程用 `TunDevice::from_fd`
-   接管。core 从不 `open("/dev/net/tun")`。
+   接管。daemon 启动的 core 从不 `open("/dev/net/tun")`；只有不经 daemon、以 root 直接运行的
+   主机门禁才在环境变量缺失时回落到自行打开。
 4. **daemon 常驻持有 master fd**。所以“只换 core”的升级不会让 `xp0` 消失，引用它的路由与
    `ip rule` 也不需要在升级窗口里重建。
 5. **配置文件同样以只读 fd 继承**。凭据文档保持 `0600 root`，core 读不到文件也不需要读：
    它拿到的是一个只读描述符，读完即关闭。
-6. **运行时目录归 core**。`/run/xp-client` 由 init 脚本 `chown xp-client`（0750），控制 socket 由 core
-   绑定。socket 的权威从“root 进程”变成“core 进程”，而 core 本身已无特权，可窃取的东西随之下移。
+6. **运行时目录归 core**。`/var/run/xp-client`（OpenWrt 的 `/tmp/run`）由 init 脚本
+   `chown xp-client`（0750），控制 socket 由 core 绑定。socket 的权威从“root 进程”变成
+   “core 进程”，而 core 本身已无特权，可窃取的东西随之下移。
 7. **账户由包管理**。安装期 uci-defaults 创建，卸载期 `xp-client-uninstall` 删除，
    `/etc/passwd`、`/etc/shadow`、`/etc/group` 三行一并移除，使卸载后的 rootfs 与安装前逐字节一致。
 8. **账户缺失时以 root 运行**，并在日志里说明。开发机与主机门禁没有这个账户，这条降级让它们

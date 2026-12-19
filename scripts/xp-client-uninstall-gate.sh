@@ -17,11 +17,15 @@ BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
 VERSION=${OPENWRT_VERSION:-24.10.4}
 URL=${ROOTFS_URL:-https://downloads.openwrt.org/releases/$VERSION/targets/x86/64/openwrt-$VERSION-x86-64-rootfs.tar.gz}
 CACHE=${ROOTFS_CACHE:-/tmp/openwrt-$VERSION-x86-64-rootfs.tar.gz}
-WORK=${WORK:-/tmp/xp-uninstall}
+WORK=${WORK:-$(mktemp -d /tmp/xp-uninstall.XXXXXX)}
+exec 9>/tmp/xp-client-gates.lock
+flock 9
 PRIMARY=$WORK/rootfs
 PRISTINE=$WORK/pristine
 DAEMON_PID=
 BRIDGE_CREATED=0
+GATE_OWNED=0
+GATE_STATE=/tmp/xp-client-uninstall-gate.state
 
 fail() {
 	echo "FAIL: $*" >&2
@@ -53,9 +57,12 @@ cleanup() {
 		sleep 0.1
 		k=$((k + 1))
 	done
-	ip rule del pref 5215 2>/dev/null || true
-	ip route flush table 100 2>/dev/null || true
-	ip addr del 10.99.0.2/32 dev lo 2>/dev/null || true
+	if [ "$GATE_OWNED" = 1 ]; then
+		ip rule del pref 5215 2>/dev/null || true
+		ip route flush table 100 2>/dev/null || true
+		ip addr del 10.99.0.2/32 dev lo 2>/dev/null || true
+		rm -f "$GATE_STATE"
+	fi
 	release_mounts
 	if [ "$BRIDGE_CREATED" = 1 ]; then
 		ip link del br-lan 2>/dev/null || true
@@ -72,7 +79,11 @@ snapshot() {
 		# survives a reboot: a whole-tree comparison has to ignore it while the
 		# explicit checks below still prove the runtime artefacts were removed.
 		find . \( -path ./proc -o -path ./sys -o -path ./dev -o -path ./tmp \) -prune -o \
-			\( -type f -o -type l \) -print | sort
+			\( -type d -o -type f -o -type l \) -printf '%y %m %p\n' | sort
+		find . \( -path ./proc -o -path ./sys -o -path ./dev -o -path ./tmp \) -prune -o \
+			-type f ! -path ./etc/config/firewall -exec sha256sum {} + | sort -k2
+		# UCI re-serializes /etc/config/firewall whenever the package zone is added or
+		# removed; its semantic residue is asserted by uci show firewall above.
 	)
 }
 
@@ -138,10 +149,10 @@ start_daemon() {
 	# start_service hands this directory to the core's account; without the account the
 	# chown fails and the core stays root, which is exactly the degraded form the package
 	# documents.
-	chroot "$PRIMARY" /bin/sh -c 'mkdir -p /run/xp-client; chown xp-client:xp-client /run/xp-client 2>/dev/null; chmod 0750 /run/xp-client'
+	chroot "$PRIMARY" /bin/sh -c 'mkdir -p /var/run/xp-client; chown xp-client:xp-client /var/run/xp-client 2>/dev/null; chmod 0750 /var/run/xp-client'
 	chroot "$PRIMARY" /usr/bin/xp-client --role daemon \
 		--config /etc/xp-client/config.json \
-		--control-socket /run/xp-client/core.sock \
+		--control-socket /var/run/xp-client/core.sock \
 		--listen 127.0.0.1:6170 >>"$WORK/daemon.log" 2>&1 &
 	DAEMON_PID=$!
 	i=0
@@ -165,6 +176,10 @@ apply_state() {
 	chroot "$PRIMARY" uci -q commit xp-client
 	chroot "$PRIMARY" /etc/uci-defaults/90-xp-client-firewall >>"$WORK/install.log" 2>&1 ||
 		fail "the firewall defaults failed"
+	if [ "$GATE_OWNED" = 0 ]; then
+		printf 'owned\n' >"$GATE_STATE"
+		GATE_OWNED=1
+	fi
 	if ! chroot "$PRIMARY" /usr/libexec/xp-client-routing apply >>"$WORK/install.log" 2>&1; then
 		cat "$WORK/install.log" >&2
 		fail "LAN steering was not applied"
@@ -200,7 +215,7 @@ expect_installed() {
 		fail "the daemon wrote no admin token"
 	fi
 	ok "admin token created"
-	if [ ! -d "$PRIMARY/run/xp-client" ]; then
+	if [ ! -d "$PRIMARY/var/run/xp-client" ]; then
 		fail "the runtime directory is missing"
 	fi
 	ok "runtime directory present"
@@ -251,7 +266,7 @@ expect_clean() {
 		fail "the dnsmasq drop-in survived"
 	fi
 	ok "dnsmasq drop-in gone"
-	if [ -e "$PRIMARY/run/xp-client" ]; then
+	if [ -e "$PRIMARY/var/run/xp-client" ]; then
 		fail "the runtime directory survived"
 	fi
 	ok "runtime directory gone"
@@ -338,6 +353,18 @@ echo "uninstall gate: OpenWrt $VERSION rootfs"
 release_mounts
 rm -rf "$WORK" || fail "cannot clear $WORK; a mount is still busy"
 mkdir -p "$WORK" "$PRIMARY" "$PRISTINE"
+# A marker from an aborted gate proves these host objects are ours; without it, refuse
+# to touch steering state an operator or another tool may own.
+if [ -f "$GATE_STATE" ]; then
+	ip rule del pref 5215 2>/dev/null || true
+	ip route flush table 100 2>/dev/null || true
+	ip addr del 10.99.0.2/32 dev lo 2>/dev/null || true
+	rm -f "$GATE_STATE"
+fi
+if ip rule show | grep -q '^5215:' || [ -n "$(ip route show table 100)" ] ||
+	ip -4 addr show dev lo | grep -q '10.99.0.2/32'; then
+	fail "pre-existing steering objects (5215/table 100/10.99.0.2); refusing to remove them"
+fi
 tar -xzf "$CACHE" -C "$PRIMARY"
 tar -xzf "$CACHE" -C "$PRISTINE"
 
@@ -424,6 +451,7 @@ expect_operator_objects_survive
 chroot "$PRIMARY" uci -q delete firewall.opxp
 chroot "$PRIMARY" uci -q commit firewall
 rm -f "$PRIMARY/tmp/dnsmasq.d/xp-client.conf"
+expect_clean purge
 
 echo "final removal"
 chroot "$PRIMARY" /usr/libexec/xp-client-uninstall >>"$WORK/uninstall.log" 2>&1 ||

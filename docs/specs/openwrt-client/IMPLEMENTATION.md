@@ -41,7 +41,7 @@ README 均已明示。
   不丢弃共享连接；ss2022 校验 16 字节 PSK，并为拨号与握手各加 10 秒上限；IPv6 字面量在 SOCKS5
   authority 与 SS2022 头里去括号。
 - 打包：LuCI 页面改为链接（页面发送 `frame-ancestors 'none'`，iframe 必然空白）；
-  uci-defaults 启用服务；`apply` 纠正防火墙 zone 的设备名；`/run/xp-client` 与 `/etc/xp-client`
+  uci-defaults 启用服务；`apply` 纠正防火墙 zone 的设备名；`/var/run/xp-client` 与 `/etc/xp-client`
   均为 0700；hotplug 响应 `ifupdate` 与自定义 `lan_device`。
 - 构建：`luac` 与 `python3` 为硬要求，JSON 资产在交付前解析，`/etc/xp-client` 单独设为 0700。
 - 门禁：bench 与 lan-e2e 用就绪轮询替代固定 `sleep`；bench 控制台读取补全短读；daemon 脚本只按
@@ -139,11 +139,12 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
 - 按流目标 API：`Pool::connect(&Target) -> Flow`，`relay` 退化为封装；`DialOptions.bind_iface`
   供客户端绑定 WAN 接口。见 [ADR 0050](../../adr/0050-xp-transport-per-flow-target.md)。
 - 配置与控制协议：`/etc/xp-client/config.json`（`schema_version`、原子写、`0600`）与
-  `/run/xp-client/core.sock`（u32 长度 + JSON，`Prepare` / `Activate` / `Drain` / `Stop` /
+  `/var/run/xp-client/core.sock`（u32 长度 + JSON，`Prepare` / `Activate` / `Drain` / `Stop` /
   `Rollback` / `Status`）。见 [ADR 0051](../../adr/0051-client-config-and-control-protocol.md)。
-- 控制协议类型照抄 `crates/xp-proxy-core/src/control.rs` 的形状
-  （`protocol_version` + `request_id` + `generation` + `operation`），但不复用其
-  `ProxySnapshot` 语义；v1 中只有 `Prepare` / `Activate` / `Status` / `Stop` 生效。
+- 控制协议类型沿用 `crates/xp-proxy-core/src/control.rs` 的版本化思路
+  （`protocol_version` + `request_id` + `operation`，`generation` 只在 `Activate` /
+  `Rollback` 的负载中），但不复用其 `ProxySnapshot` 语义；v1 中只有 `Prepare` / `Activate` /
+  `Status` / `Stop` 生效。
 - UDP 与 DNS：v1 只做 TCP 出口；DNS 在 core 本地应答，上游走隧道内 DNS-over-TCP；客户端自身
   出站绑定 WAN 接口绕开 TUN。见 [ADR 0049](../../adr/0049-client-udp-and-dns-policy.md)。
 - 用户态栈：`smoltcp` 0.13.1（`std`、`medium-ip`、IPv4/IPv6、TCP/UDP/ICMP、`async`），
@@ -203,7 +204,8 @@ XHTTP 响应体在收到客户端首个载荷之前保持为空，于是两端�
 复现：`BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-s1-bench.sh`。
 三项均由该脚本产生并断言：吞吐低于 100 Mbps、RSS 高于 12,288 KiB、丢包吞吐低于无丢包基线的
 1/10 都以非零状态退出。RSS 阈值的依据是设计成本：基线约 3.5 MiB，每条空闲连接约 24 KiB
-（两个 smoltcp socket 缓冲加两个 ring），256 条约 9.6 MiB，因此 12 MiB 留出约 25% 余量。
+（两个 smoltcp socket 缓冲加两个 ring），256 条约 6.0 MiB，总估计约 9.5 MiB，因此 12 MiB 留出
+约 2.5 MiB 余量。
 测量口径：吞吐为 100 MiB 下载总耗时；RSS 为 256 条空闲连接建立后 `/proc/<pid>/status` 的
 `VmRSS`；丢包用 `tc qdisc netem loss 1%` 作用于 `xp0` 出口（LAN→栈方向）。
 
@@ -439,7 +441,7 @@ S0 的 5.29 MiB 基线内。
 - `packaging/openwrt/`：procd init、UCI 进程参数（`enabled`、`listen`、`config`、
   `control_socket` 与转向策略）、包内 `config.json`、LAN 转向脚本、LuCI controller/menu/view。
 - 运行目录约定：`--control-socket` 指向的目录必须由 core 账户可写（包内为
-  `/run/xp-client`，`0750`、属主 `xp-client`）。socket 由降权后的 core 自己 bind，root 只有其父
+  `/var/run/xp-client`，`0750`、属主 `xp-client`）。socket 由降权后的 core 自己 bind，root 只有其父
   目录时 core 立即以 EACCES 退出、daemon 随后退出让 procd 重建，表现为服务抖动；各门禁脚本
   按同一约定建目录，并把二进制拷到该账户可执行的路径，不能直接从 `0700` 的构建树运行。
 
@@ -590,7 +592,7 @@ daemon 按 `subscription.interval_secs` 自行刷新；`scripts/xp-client-refres
 - 文件集合：卸载后 `find` 的快照与未安装前的解包逐字节相同（`diff` 为空），所以除包清单文件外
   没有任何持久化残留。`/tmp`（真机是 tmpfs，`/var` 是它的符号链接）不参与该比较。
 - 运行期对象：`ip rule 5215`、`table 100` 的默认路由、`lo` 上的 DNS VIP、`firewall` 的
-  `xp_client` zone 与两条 forwarding、`/etc/rc.d` 启用链接、dnsmasq drop-in、`/run/xp-client`
+  `xp_client` zone 与两条 forwarding、`/etc/rc.d` 启用链接、dnsmasq drop-in、`/var/run/xp-client`
   与 `/etc/xp-client` 凭据，逐一断言消失；且无 `xp-client` 进程、无 `xp0` 设备遗留。
 - 幂等与保留：连续两次卸载都返回 0；`--keep-config` 之后凭据保留、其余全部清除。
 - 只删自己的对象：预置一个名为 `xp` 的操作方 zone 与同名无标记 drop-in 后，安装必须复用该
@@ -620,7 +622,7 @@ chroot 本身有三处必须显式补齐，否则会出现看起来像产品缺�
   端点集合不变；`PUT /api/subscription {"interval_secs":1800}` 返回 200 并在状态里回读；
   低于 60 秒下限的请求被拒。
 - 卸载：helper 连续两次返回 0，包文件全部消失；`ip rule 5215`、`table 100`、`xp0`、
-  firewall 的 `xp` zone、dnsmasq drop-in、`/run/xp-client`、`/etc/xp-client` 与启用链接均无
+  firewall 的 `xp` zone、dnsmasq drop-in、`/var/run/xp-client`、`/etc/xp-client` 与启用链接均无
   残留；持久化文件集合与未安装前的 3610 项快照逐字节相同。
 
 两处必须在真机上显式处理，否则会假失败：`xp-client-routing apply` 的规则匹配 `iif br-lan`，
@@ -636,12 +638,12 @@ helper：
 - 设备与配置以继承描述符交付。daemon 用 `packet_io::linux::create` 建好 `xp0`（MTU 与
   `IFF_UP` 一并设置），每次启动 core 时 `dup` 一份、清 `FD_CLOEXEC`，把 fd 号经
   `XP_CLIENT_TUN_FD` 交给子进程；`0600 root` 的凭据文档以只读 fd 经 `XP_CLIENT_CONFIG_FD`
-  交付。core 侧对应 `TunDevice::from_fd` 与 `ClientConfig::load_fd`；两个变量缺失时回落到
-  自行打开，供没有该账户的主机门禁使用。
+  交付。core 侧对应 `TunDevice::from_fd` 与 `ClientConfig::load_fd`；只有不经 daemon 直接以
+  root 运行 core 的主机门禁会在两个变量缺失时回落到自行打开，daemon 启动的 core 不走该路径。
 - 降权在 `pre_exec` 完成：配置要求绑定 WAN 时先 `capset` 收窄并用 `PR_SET_KEEPCAPS` 保留，
   再 `setgroups(0)` → `setgid` → `setuid`，最后 ambient raise 交付 `CAP_NET_RAW`；不分配；
   账户不存在时跳过，所以开发机与主机门禁照旧可用。
-- daemon 常驻持有 TUN 主描述符；`/run/xp-client` 由 init 脚本 `chown xp-client`（0750），
+- daemon 常驻持有 TUN 主描述符；`/var/run/xp-client` 由 init 脚本 `chown xp-client`（0750），
   控制 socket 由 core 绑定为 `0600`。
 
 证据（agent VM，x86_64 musl）：
@@ -655,7 +657,7 @@ helper：
 
 证据（真机 OpenWrt 25.12.6 x86_64）：
 
-- `--role daemon` 的 uid 为 0，`--role core` 的 uid 为 65533；`/run/xp-client` 与
+- `--role daemon` 的 uid 为 0，`--role core` 的 uid 为 65533；`/var/run/xp-client` 与
   `core.sock` 的属主都是 `xp-client`。
 - 只替换 core 的同构建升级：pid 26159→26355、`upgraded=true`、`rolled_back=false`；
   100 ms 采样 60 次得到 `gone_samples=0`，之后 `ip -br link` 仍显示 `xp0`，新 core 的 uid

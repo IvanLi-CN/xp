@@ -1,8 +1,6 @@
 #!/bin/sh
 # Creates the firewall zone that carries forwarded LAN traffic to the client
 # core. Idempotent: an operator-created zone named xp is reused, never doubled.
-[ -f /etc/config/firewall ] || exit 0
-
 # The TUN is a runtime field of config.json (tun.name); follow it instead of
 # assuming xp0. jsonfilter ships with OpenWrt; the literal is the fallback.
 client_config=/etc/xp-client/config.json
@@ -25,6 +23,7 @@ has_forward() {
 	return 1
 }
 
+if [ -f /etc/config/firewall ]; then
 if ! has_zone xp; then
 	uci set firewall.xp_client=zone
 	uci set firewall.xp_client.name='xp'
@@ -56,6 +55,7 @@ if [ "$changed" = 1 ]; then
 	uci commit firewall
 	/etc/init.d/firewall reload >/dev/null 2>&1 || true
 	logger -t xp-client-firewall -- "created zone xp on $tun with lan forwarding"
+fi
 fi
 
 # The package ships the procd unit but procd only starts an enabled one. Enabling here is

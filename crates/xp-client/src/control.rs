@@ -146,10 +146,13 @@ async fn handle(mut stream: UnixStream, state: Arc<CoreState>) -> io::Result<()>
     while let Some(frame) = read_frame(&mut stream).await? {
         let response = dispatch(&frame, &state).await;
         let encoded = serde_json::to_vec(&response).map_err(io::Error::other)?;
-        if response.state == GenerationState::Stopped {
-            state.shutdown.notify_waiters();
-        }
         write_frame(&mut stream, &encoded).await?;
+        // The reply has to leave before the shutdown waiter can end the process, or the
+        // caller sees EOF for a Stop that succeeded. `notify_one` also stores a permit, so a
+        // Stop that wins the startup race still wakes `core::run` once it selects.
+        if response.state == GenerationState::Stopped {
+            state.shutdown.notify_one();
+        }
     }
     Ok(())
 }

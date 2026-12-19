@@ -4,6 +4,9 @@
 'require uci';
 
 return view.extend({
+	load: function() {
+		return uci.load('xp-client');
+	},
 	render: function() {
 		var listen = uci.get('xp-client', 'main', 'listen') || '127.0.0.1:6170';
 		var port = listen.slice(listen.lastIndexOf(':') + 1) || '6170';

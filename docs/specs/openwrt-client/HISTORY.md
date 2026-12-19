@@ -189,7 +189,7 @@
 ## 2026-12-15：卸载残留
 
 - `opkg remove` 只删包清单里的文件，包此前没有卸载入口，firewall 的 `xp` zone 与两条 forwarding、
-  `/etc/rc.d` 启用链接、dnsmasq drop-in、`/run/xp-client` 与 `/etc/xp-client` 凭据都会留在设备上。
+  `/etc/rc.d` 启用链接、dnsmasq drop-in、`/var/run/xp-client` 与 `/etc/xp-client` 凭据都会留在设备上。
   新增 `/usr/libexec/xp-client-uninstall`：先拆转向，再按锚定模式停止 daemon 与 core，最后清理
   firewall、启用链接、dnsmasq drop-in、运行目录、凭据，以及中断升级留下的 `.new`/`.prev`。
 - 只删能证明自己写过的对象：`firewall.xp_client` 仅在仍描述 `xp` zone 时删除，dnsmasq drop-in 仍

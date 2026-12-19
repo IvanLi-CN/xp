@@ -12,13 +12,14 @@ start_service() {
 	[ "$enabled" -eq 1 ] || return 0
 	config_get listen main listen '127.0.0.1:6170'
 	config_get config main config '/etc/xp-client/config.json'
-	config_get control_socket main control_socket '/run/xp-client/core.sock'
+	config_get control_socket main control_socket '/var/run/xp-client/core.sock'
 
 	# The unprivileged core binds the control socket, so the directory belongs to that
 	# account; the daemon still reaches the socket as root (ADR 0052).
-	mkdir -p /run/xp-client
-	chown xp-client:xp-client /run/xp-client 2>/dev/null || true
-	chmod 0750 /run/xp-client
+	# OpenWrt has no writable /run; /var is a symlink to /tmp and /var/run is tmpfs.
+	mkdir -p /var/run/xp-client
+	chown xp-client:xp-client /var/run/xp-client 2>/dev/null || true
+	chmod 0750 /var/run/xp-client
 
 	procd_open_instance
 	procd_set_param command /usr/bin/xp-client \

@@ -1,5 +1,4 @@
 //! Local DNS responder (ADR 0049).
-//!
 //! Queries are answered from a bounded cache; misses are forwarded to the configured
 //! upstream over a TCP flow through the tunnel. There is no plaintext fallback: when the
 //! tunnel is unavailable the responder returns `SERVFAIL`.
@@ -269,9 +268,10 @@ impl Resolver {
         if response.len() > limit {
             // Over the reply transport's ceiling the fresh answer is rebuilt from the record
             // just cached, so TC is set instead of sending a datagram the client discards.
+            let rcode = response.get(3).map_or(0, |byte| byte & 0x0F);
             return match self.lookup(&parsed.name, parsed.qtype) {
                 Some((addresses, ttl)) => build_response(query, parsed, &addresses, ttl, limit),
-                None => build_truncated(query, parsed),
+                None => build_truncated(query, parsed, rcode),
             };
         }
         response
@@ -294,7 +294,8 @@ impl Resolver {
                 if response.len() <= limit {
                     response
                 } else {
-                    build_truncated(query, parsed)
+                    let rcode = response.get(3).map_or(0, |byte| byte & 0x0F);
+                    build_truncated(query, parsed, rcode)
                 }
             }
             _ => build_error(query, parsed, 2),
@@ -697,10 +698,10 @@ fn build_error(query: &[u8], parsed: &Query, rcode: u8) -> Vec<u8> {
 }
 
 /// Empty answer with TC set: the client retries this name over TCP.
-fn build_truncated(query: &[u8], parsed: &Query) -> Vec<u8> {
+fn build_truncated(query: &[u8], parsed: &Query, rcode: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(parsed.question_end + 12);
     out.extend_from_slice(&parsed.id.to_be_bytes());
-    out.extend_from_slice(&flags(parsed, true).to_be_bytes());
+    out.extend_from_slice(&(flags(parsed, true) | u16::from(rcode & 0x0F)).to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());

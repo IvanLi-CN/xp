@@ -10,13 +10,27 @@ FEED_PORT=${FEED_PORT:-18099}
 # The schedule floor is 60 s, so this gate spends two windows of that length.
 INTERVAL=60
 [ -x "$BIN/xp-client" ] || { echo "missing $BIN/xp-client" >&2; exit 2; }
-WORK=/tmp/xprefresh
-rm -rf "$WORK"
+WORK=$(mktemp -d /tmp/xprefresh.XXXXXX)
 mkdir -p "$WORK/feed" "$WORK/run"
+exec 9>/tmp/xp-client-gates.lock
+flock 9
 cd "$WORK"
 
+wait_for_tcp() {
+  for _ in $(seq 1 100); do
+    python3 - "$1" "$2" 2>/dev/null <<'PY' && return 0
+import socket, sys
+sock = socket.socket()
+sock.settimeout(0.5)
+sock.connect((sys.argv[1], int(sys.argv[2])))
+PY
+    sleep 0.1
+  done
+  return 1
+}
+
 # The core binds the control socket, so its directory belongs to the core's account whenever
-# that account exists (the package creates /run/xp-client the same way, ADR 0052).
+# that account exists (the package creates /var/run/xp-client the same way, ADR 0052).
 if id xp-client >/dev/null 2>&1; then
   chown xp-client:xp-client "$WORK/run"
   chmod 0750 "$WORK/run"
@@ -28,6 +42,7 @@ cleanup() {
   # The core shares the binary name, so it is matched by the socket it was told to use.
   pkill -f "$WORK/run/core.sock" 2>/dev/null || true
   ip link del xp0 2>/dev/null || true
+  rm -rf "$WORK"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -71,6 +86,7 @@ EOF
 profile alpha
 (cd feed && exec python3 -m http.server "$FEED_PORT" --bind 127.0.0.1) > http.log 2>&1 &
 http_pid=$!
+wait_for_tcp 127.0.0.1 "$FEED_PORT" || { echo "feed server did not start" >&2; exit 3; }
 
 cat > config.json <<EOF
 {
@@ -110,6 +126,7 @@ EOF
 # stages the binary somewhere that account can reach instead of running it out of the
 # root-only build tree (the daemon gate does the same).
 cp "$BIN/xp-client" ./xp-client
+ip link del xp0 2>/dev/null || true
 ./xp-client --role daemon --config config.json --control-socket "$WORK/run/core.sock" \
     --listen 127.0.0.1:6170 > daemon.log 2>&1 &
 daemon_pid=$!
@@ -132,7 +149,7 @@ base=http://127.0.0.1:6170
 auth="Authorization: Bearer $token"
 
 status_body() {
-  curl --noproxy '*' -sS -H "$auth" "$base/api/status"
+  curl --noproxy '*' -sS --max-time 5 --connect-timeout 2 -H "$auth" "$base/api/status"
 }
 
 # `wait_for <label> <python condition> <seconds> [extra argv]`: the condition sees the
@@ -200,6 +217,7 @@ if [ "$code" != 400 ]; then
 fi
 echo "  ok: a cycle below the floor is rejected"
 
+before_due=$(status_body | python3 -c 'import json, sys; print(json.load(sys.stdin)["config"]["subscription"]["next_due_at"] or "")')
 code=$(curl --noproxy '*' -sS -o interval.json -w '%{http_code}' -X PUT \
   -H "$auth" -H 'Content-Type: application/json' \
   -d '{"interval_secs": 7200}' "$base/api/subscription")
@@ -211,7 +229,7 @@ echo "  ok: a stored cycle is accepted"
 wait_for "the cycle reaches the status" \
   "status['config']['subscription']['interval_secs'] == 7200" 5
 wait_for "a deadline follows the stored cycle" \
-  "status['config']['subscription']['next_due_at']" 5
+  "status['config']['subscription']['next_due_at'] and status['config']['subscription']['next_due_at'] != '$before_due'" 5
 
 # A cluster projection is authoritative about the set: it replaces the feed's entries, the
 # operator's stored cycle still wins over the cluster's suggestion, and an empty answer stops
@@ -233,11 +251,8 @@ entry() {
 projection g1 "$(entry proj-1 proj-one)" proj-1
 (cd feed && exec python3 -m http.server "$FEED_PORT" --bind 127.0.0.1) > http.log 2>&1 &
 http_pid=$!
-for _ in $(seq 1 20); do
-  curl --noproxy '*' -sf "http://127.0.0.1:$FEED_PORT/projection.json" > /dev/null 2>&1 && break
-  sleep 1
-done
-if ! curl --noproxy '*' -sf "http://127.0.0.1:$FEED_PORT/projection.json" > /dev/null 2>&1; then
+if ! wait_for_tcp 127.0.0.1 "$FEED_PORT" ||
+  ! curl --noproxy '*' -sf --max-time 5 "http://127.0.0.1:$FEED_PORT/projection.json" > /dev/null 2>&1; then
   echo "the feed is not serving the projection" >&2
   exit 4
 fi

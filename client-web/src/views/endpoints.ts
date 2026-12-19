@@ -135,7 +135,17 @@ export function renderEndpoints(config: ClientConfig): void {
 
 export function renderUndo(list: Endpoint[]): void {
   const box = byId("switchNote");
-  if (!previousId || previousId === currentId || Date.now() > undoUntil) {
+  const previousExists = list.some((endpoint) => endpoint.id === previousId);
+  const currentExists = list.some((endpoint) => endpoint.id === currentId);
+  if (
+    !previousId ||
+    previousId === currentId ||
+    !previousExists ||
+    !currentExists ||
+    Date.now() > undoUntil
+  ) {
+    previousId = "";
+    undoUntil = 0;
     if (box.dataset.mode === "undo") {
       box.replaceChildren();
       box.className = "outcome info";
