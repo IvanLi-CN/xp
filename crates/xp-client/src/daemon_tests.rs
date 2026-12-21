@@ -49,3 +49,19 @@ fn names_the_fields_a_restart_owns() {
     next.dns.cache_entries = 128;
     assert_eq!(restart_required(&previous, &next), vec!["tun", "dns"]);
 }
+
+#[test]
+fn share_link_import_keeps_subscription_rules() {
+    let mut current = config();
+    current.routing.subscription_rules = vec!["DOMAIN,example.com,PROXY".into()];
+    replace_subscription_rules(&mut current, None);
+    assert_eq!(
+        current.routing.subscription_rules,
+        vec!["DOMAIN,example.com,PROXY".to_string()]
+    );
+    replace_subscription_rules(&mut current, Some(vec!["MATCH,DIRECT".into()]));
+    assert_eq!(
+        current.routing.subscription_rules,
+        vec!["MATCH,DIRECT".to_string()]
+    );
+}

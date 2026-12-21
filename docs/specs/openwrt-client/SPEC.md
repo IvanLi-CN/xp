@@ -179,7 +179,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 查询带 EDNS0 `OPT` 记录时，应答必须带自己的 `OPT`（公布 1232），有效上限取
   `min(客户端公布值, 1232)` 且不低于 512；客户端没带 `OPT` 时不得擅自添加。
 - 拦截的 A/AAAA 上游答案同时进入有界、带 TTL、LRU 淘汰的 **Domain Association** 表，供域名
-  规则匹配；TTL 为 0 或未经过本解析器的查询不产生关联，关联表上限 4096 项。
+  规则匹配；TTL 为 0 或未经过本解析器的查询不产生关联，关联表上限为 soft 4096 项、
+  hard 1024 项（见 REQ-PROFILE）。
 - 选中端点改变时清空 DNS 缓存与 Domain Association，避免用上一节点看到的结果回答新节点下的
   查询；仅切换模式或规则时保留缓存与关联。
 - 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
@@ -243,7 +244,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `routing {mode, rules[], subscription_rules[]}`。
 - 缺少 `routing` 等价于 `mode: "global"` 且规则为空；`routing.mode` 只取 `global` / `rule` /
   `direct`。`rules` 是本地严格校验的规则行；`subscription_rules` 来自订阅 profile 的 `rules:`，
-  不支持或非法的行跳过并进入诊断，不拒绝整份文档。规则数量上限 4096、单行上限 512 字节，
+  不支持或非法的行跳过并进入诊断，不拒绝整份文档。规则数量上限按档位为 soft 4096 / hard 1024、单行上限 512 字节，
   本地规则出错必须拒绝保存/加载；订阅规则诊断最多保留 64 条。
 - 配置不写入任何集群状态。
 - 每个端点的 `transport` 携带该端点自己的凭据；REALITY 客户端私钥字段是 `private_key`，文档没有顶层 `user` 对象，也没有 `public_key`
@@ -287,10 +288,11 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `/api/status`，页面隐藏时停止轮询。
 - 状态必须能回答“流量在不在动”：分别呈现上下行字节、入站包数与 DNS 查询/丢弃，并标注取样时刻；
   连续读取失败要显示为过期，而不是停在一个仍在更新的旧快照上。
-- `GET /api/status` 的 `routing` 对象包含 `mode`、`rules`、`subscription_rules`、
-  `rules_count`、`subscription_rules_count` 与 `diagnostics`；`PUT /api/routing` 接受
-  `{mode, rules?}`，校验后热应用
-  并持久化。管理页提供模式三态控件、本地规则文本框与诊断展示，订阅规则只读显示条数。
+- `GET /api/status` 的 `routing` 对象包含 `mode`、`rules_count`、`subscription_rules_count`
+  与 `diagnostics`，不得在每 2 秒轮询中携带完整
+  规则原文；`GET /api/routing` 按需返回 `mode`、本地 `rules`、计数与诊断。`PUT /api/routing`
+  接受 `{mode, rules?}`，先校验并持久化，再热应用；持久化失败不得改变运行中的策略。
+  管理页提供模式三态控件、本地规则文本框与诊断展示，订阅规则只读显示条数。
 - 端点切换必须留下可核验的状态：选中行有 `aria-current` 与不依赖颜色的视觉标记，切换结果经
   live region 播报，且该行按钮在变成“当前”后仍留在焦点顺序里，键盘焦点不因此回到页首。
 - 不可逆与高风险动作（替换端点、升级内核）必须用页内对话框列出对象与后果后再确认，
@@ -343,7 +345,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   时绑定 WAN 接口）；`rule` 按本地规则、订阅规则顺序匹配，首条命中决定 `Direct` / `Proxy` /
   `Reject`，未命中时兜底 `Direct`。
 - 首版支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`DST-PORT`
-  与 `MATCH`；接受 `no-resolve` 后缀，`MATCH` 必须位于各自列表末尾。`DOMAIN-REGEX`、`GEOIP`、
+  与 `MATCH`；接受 `no-resolve` 后缀，`MATCH` 必须位于本地规则与订阅规则合并后的末尾，
+  本地 `MATCH` 之后的订阅规则跳过并进入诊断。`DOMAIN-REGEX`、`GEOIP`、
   `GEOSITE`、`RULE-SET`、`PROCESS-*`、`AND/OR/NOT` 等不支持类型必须报告诊断，不得静默当作
   任意目标。
 - 目标支持 `DIRECT`、`PROXY`（当前选中端点）与 `REJECT` / `REJECT-DROP`；订阅中的代理组或

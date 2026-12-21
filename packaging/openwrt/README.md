@@ -51,7 +51,7 @@ and rule changes still hot-apply. The profile is node-local and never enters
 
 Operator preferences:
 
-- **Hard router (128–256 MiB), `hard` (auto)**: keep the shipped
+- **Hard router (128–255 MiB), `hard` (auto)**: keep the shipped
   `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries).
   Keep rules ≤1024 and avoid oversized rule subscriptions. Do not raise the
   limits or force `soft`.

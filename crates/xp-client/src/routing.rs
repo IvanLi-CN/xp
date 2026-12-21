@@ -16,7 +16,7 @@ pub const MAX_RULE_LINE_BYTES: usize = 512;
 /// bound.
 const MAX_DIAGNOSTICS: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingMode {
     /// Every non-DNS flow uses the selected endpoint (the pre-routing behaviour).
@@ -29,7 +29,7 @@ pub enum RoutingMode {
 }
 
 /// The routing block of `config.json`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize, Default)]
 pub struct RoutingConfig {
     #[serde(default)]
     pub mode: RoutingMode,
@@ -83,10 +83,16 @@ impl RoutingConfig {
     /// overflow stops at the ceiling and becomes a diagnostic, like any other skipped line.
     pub fn compile_with_limit(&self, limit: usize) -> Result<CompiledRouting> {
         let limit = limit.min(MAX_RULES);
-        let (local, _) = compile_list(&self.rules, true, "local", limit)?;
+        let mut seen_match = false;
+        let (local, _) = compile_list(&self.rules, true, "local", limit, &mut seen_match)?;
         let remaining = limit.saturating_sub(local.len());
-        let (subscription, diagnostics) =
-            compile_list(&self.subscription_rules, false, "subscription", remaining)?;
+        let (subscription, diagnostics) = compile_list(
+            &self.subscription_rules,
+            false,
+            "subscription",
+            remaining,
+            &mut seen_match,
+        )?;
         let local_count = local.len();
         let subscription_count = subscription.len();
         let mut rules = local;
@@ -211,14 +217,24 @@ fn compile_list(
     strict: bool,
     source: &str,
     limit: usize,
+    seen_match: &mut bool,
 ) -> Result<(Vec<CompiledRule>, Vec<RuleDiagnostic>)> {
     let mut rules = Vec::new();
     let mut diagnostics = Vec::new();
-    let mut seen_match = false;
     for (index, raw) in lines.iter().enumerate() {
         let line_number = index + 1;
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // A MATCH in an earlier list already covers every destination; later rules from the
+        // next source can never be reached and must not affect `requires_proxy`.
+        if *seen_match {
+            let reason = "rule after MATCH".to_string();
+            if strict {
+                bail!("{source} rule line {line_number}: {reason}");
+            }
+            push_diagnostic(&mut diagnostics, source, line_number, reason);
             continue;
         }
         if rules.len() >= limit {
@@ -237,14 +253,6 @@ fn compile_list(
             push_diagnostic(&mut diagnostics, source, line_number, reason);
             continue;
         }
-        if seen_match {
-            let reason = "rule after MATCH".to_string();
-            if strict {
-                bail!("{source} rule line {line_number}: {reason}");
-            }
-            push_diagnostic(&mut diagnostics, source, line_number, reason);
-            continue;
-        }
         match parse_rule(line, strict) {
             Ok((rule, normalized)) => {
                 if let Some(target) = normalized {
@@ -256,7 +264,7 @@ fn compile_list(
                     );
                 }
                 if matches!(rule.matcher, Matcher::Match) {
-                    seen_match = true;
+                    *seen_match = true;
                 }
                 rules.push(rule);
             }
@@ -622,5 +630,47 @@ mod tests {
         let compiled = feed.compile_with_limit(1).expect("lenient");
         assert_eq!(compiled.subscription_count, 1);
         assert!(compiled.diagnostics[0].reason.contains("rule limit 1"));
+    }
+
+    #[test]
+    fn local_match_terminates_subscription_rules() {
+        let config = RoutingConfig {
+            mode: RoutingMode::Rule,
+            rules: vec!["MATCH,DIRECT".into()],
+            subscription_rules: vec![
+                "DOMAIN,example.com,PROXY".into(),
+                "IP-CIDR,203.0.113.0/24,PROXY".into(),
+            ],
+        };
+        let compiled = config.compile().expect("compiles");
+        assert_eq!(compiled.local_count, 1);
+        assert_eq!(compiled.subscription_count, 0);
+        assert!(!compiled.requires_proxy(RoutingMode::Rule));
+        assert_eq!(compiled.diagnostics.len(), 2);
+        assert!(
+            compiled
+                .diagnostics
+                .iter()
+                .all(|item| item.source == "subscription" && item.reason.contains("after MATCH"))
+        );
+        assert_eq!(
+            compiled.decide(
+                RoutingMode::Rule,
+                &ctx("203.0.113.1", 80, Some("example.com"))
+            ),
+            PolicyTarget::Direct
+        );
+    }
+
+    #[test]
+    fn local_match_proxy_still_requires_an_endpoint() {
+        let config = RoutingConfig {
+            mode: RoutingMode::Rule,
+            rules: vec!["MATCH,PROXY".into()],
+            subscription_rules: vec!["DOMAIN,example.com,DIRECT".into()],
+        };
+        let compiled = config.compile().expect("compiles");
+        assert!(compiled.requires_proxy(RoutingMode::Rule));
+        assert_eq!(compiled.subscription_count, 0);
     }
 }

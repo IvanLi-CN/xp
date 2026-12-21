@@ -10,12 +10,14 @@ use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_
 use crate::privilege;
 use crate::profile::ResourceProfile;
 use crate::refresh::{self, Refresher};
-use crate::routing::RoutingMode;
+use crate::routing::{RoutingConfig, RoutingMode, RuleDiagnostic};
 use crate::store;
 use crate::subscription;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,18 @@ pub struct DaemonOptions {
     pub control_socket: PathBuf,
     pub listen: SocketAddr,
     pub profile: ResourceProfile,
+}
+
+#[derive(Debug, Clone)]
+struct RoutingSummary {
+    rules_count: usize,
+    subscription_rules_count: usize,
+    diagnostics: Vec<RuleDiagnostic>,
+}
+
+struct RoutingCache {
+    key: u64,
+    summary: RoutingSummary,
 }
 
 pub(crate) struct DaemonState {
@@ -63,6 +77,9 @@ pub(crate) struct DaemonState {
     /// The document this process started with: the fields a restart owns are the ones that
     /// differ from it, not from the last save.
     boot_config: ClientConfig,
+    /// Compiled routing counts and diagnostics, keyed by the routing document. `/api/status`
+    /// polls every two seconds; recompiling the ordered rule list on each poll was wasted work.
+    routing_cache: std::sync::Mutex<Option<RoutingCache>>,
     /// The core whose counters were last observed. Counters live in the core process, so a
     /// replacement starts them at zero; remembering the pid is what makes that reportable.
     core_seen: std::sync::Mutex<Option<u32>>,
@@ -89,6 +106,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         permits: Semaphore::new(options.profile.http_connections()),
         started: Instant::now(),
         boot_config,
+        routing_cache: std::sync::Mutex::new(None),
         core_seen: std::sync::Mutex::new(None),
         core_expected: AtomicBool::new(false),
         upgrading: AtomicBool::new(false),
@@ -160,6 +178,34 @@ fn create_tun(_config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
 }
 
 impl DaemonState {
+    fn routing_summary(&self, routing: &RoutingConfig) -> RoutingSummary {
+        let mut hasher = DefaultHasher::new();
+        routing.hash(&mut hasher);
+        let key = hasher.finish();
+        let mut cache = self
+            .routing_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.as_ref()
+            && entry.key == key
+        {
+            return entry.summary.clone();
+        }
+        let compiled = routing
+            .compile_with_limit(self.profile.max_rules())
+            .unwrap_or_default();
+        let summary = RoutingSummary {
+            rules_count: compiled.local_count,
+            subscription_rules_count: compiled.subscription_count,
+            diagnostics: compiled.diagnostics,
+        };
+        *cache = Some(RoutingCache {
+            key,
+            summary: summary.clone(),
+        });
+        summary
+    }
+
     /// Exits the daemon when the core dies on its own so procd restarts the pair.
     fn spawn_core_monitor(self: &Arc<Self>) {
         let state = self.clone();
@@ -520,12 +566,9 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
         ("GET", "/api/status") => {
             let core = state.core_status().await;
             let refresh = state.refresher.snapshot(&state.config_path).await;
-            let config = ClientConfig::load(&state.config_path)?;
+            let config = ClientConfig::load_unvalidated(&state.config_path)?;
             let selected = config.effective_selected_id();
-            let compiled = config
-                .routing
-                .compile_with_limit(state.profile.max_rules())
-                .unwrap_or_default();
+            let routing = state.routing_summary(&config.routing);
             Ok(json!({
                 "ok": true,
                 "version": crate::version(),
@@ -537,11 +580,9 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 "counters": state.observe_counters(core.as_ref()),
                 "routing": {
                     "mode": config.routing.mode,
-                    "rules": config.routing.rules,
-                    "subscription_rules": config.routing.subscription_rules,
-                    "rules_count": compiled.local_count,
-                    "subscription_rules_count": compiled.subscription_count,
-                    "diagnostics": compiled.diagnostics,
+                    "rules_count": routing.rules_count,
+                    "subscription_rules_count": routing.subscription_rules_count,
+                    "diagnostics": routing.diagnostics,
                 },
                 "config": {
                     "path": state.config_path,
@@ -569,6 +610,18 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 },
             }))
         }
+        ("GET", "/api/routing") => {
+            let config = ClientConfig::load_unvalidated(&state.config_path)?;
+            let summary = state.routing_summary(&config.routing);
+            Ok(json!({
+                "ok": true,
+                "mode": config.routing.mode,
+                "rules": config.routing.rules,
+                "rules_count": summary.rules_count,
+                "subscription_rules_count": summary.subscription_rules_count,
+                "diagnostics": summary.diagnostics,
+            }))
+        }
         ("PUT", "/api/routing") => {
             #[derive(Deserialize)]
             struct Update {
@@ -585,27 +638,22 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 config.routing.rules = rules;
             }
             config.validate_with(state.profile)?;
-            if state.core_running().await {
-                state.apply_config(&config).await?;
-                store::save(&state.config_path, &config)?;
-            } else if config.core_can_run_with(state.profile) {
-                store::save(&state.config_path, &config)?;
-                if let Err(error) = state.apply_config(&config).await {
-                    let _ = store::save(&state.config_path, &previous);
-                    return Err(error);
-                }
-            } else {
-                store::save(&state.config_path, &config)?;
+            // Persist before touching the running core: a failed write must not leave the
+            // process on a policy that the next restart silently discards.
+            store::save(&state.config_path, &config)?;
+            if (state.core_running().await || config.core_can_run_with(state.profile))
+                && let Err(error) = state.apply_config(&config).await
+            {
+                let _ = store::save(&state.config_path, &previous);
+                return Err(error);
             }
-            let compiled = config
-                .routing
-                .compile_with_limit(state.profile.max_rules())?;
+            let summary = state.routing_summary(&config.routing);
             Ok(json!({
                 "ok": true,
                 "mode": config.routing.mode,
-                "rules_count": compiled.local_count,
-                "subscription_rules_count": compiled.subscription_count,
-                "diagnostics": compiled.diagnostics,
+                "rules_count": summary.rules_count,
+                "subscription_rules_count": summary.subscription_rules_count,
+                "diagnostics": summary.diagnostics,
                 "applied": true,
             }))
         }
@@ -665,7 +713,9 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
-            config.routing.subscription_rules = rules.unwrap_or_default();
+            // A share link carries no rules; importing it must not wipe the rules the current
+            // Mihomo feed installed. A Mihomo body is authoritative, including an empty list.
+            replace_subscription_rules(&mut config, rules);
             let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
             skipped.extend(dropped);
             Ok(json!({
@@ -910,6 +960,14 @@ fn csp_nonce() -> String {
         .unwrap_or(0);
     raw.copy_from_slice(&nanos.to_le_bytes());
     hex::encode(raw)
+}
+
+/// Replaces subscription rules only when the imported source carries them. A share link is
+/// an endpoint import, not a replacement of the active Mihomo feed's policy.
+fn replace_subscription_rules(config: &mut ClientConfig, rules: Option<Vec<String>>) {
+    if let Some(rules) = rules {
+        config.routing.subscription_rules = rules;
+    }
 }
 
 // Built from `client-web/` by `scripts/build-client-page.mjs`: one document with the inlined

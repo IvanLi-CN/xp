@@ -1,3 +1,4 @@
+#!/bin/sh
 # S1 exit gates: single-flow throughput, RSS at 256 connections, 1% loss.
 # Set PROFILE=soft or PROFILE=hard to run the core under a resource profile.
 set -eu

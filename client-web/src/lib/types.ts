@@ -23,21 +23,19 @@ export interface RoutingDiagnostic {
   reason: string;
 }
 
-export interface Routing {
+export interface RoutingSummary {
   mode: RoutingMode;
-  rules?: string[];
-  subscription_rules?: string[];
   rules_count?: number;
   subscription_rules_count?: number;
   diagnostics?: RoutingDiagnostic[];
 }
 
-export interface RoutingReply {
+export interface RoutingDetail extends RoutingSummary {
+  rules?: string[];
+}
+
+export interface RoutingReply extends RoutingSummary {
   ok?: boolean;
-  mode?: RoutingMode;
-  rules_count?: number;
-  subscription_rules_count?: number;
-  diagnostics?: RoutingDiagnostic[];
   applied?: boolean;
 }
 
@@ -81,7 +79,7 @@ export interface ApiStatus {
   version: string;
   core?: CoreStatus;
   counters?: Counters;
-  routing?: Routing;
+  routing?: RoutingSummary;
   config: ClientConfig;
 }
 

@@ -2,7 +2,12 @@ import type { Page } from "../context";
 import { api } from "../lib/api";
 import { byId, setText } from "../lib/dom";
 import { setFailure, setOutcome, setSuccess } from "../lib/errors";
-import type { Routing, RoutingMode, RoutingReply } from "../lib/types";
+import type {
+  RoutingDetail,
+  RoutingMode,
+  RoutingReply,
+  RoutingSummary,
+} from "../lib/types";
 
 const MODE_HINTS: Record<RoutingMode, string> = {
   global: "所有 TCP 流量都经当前选中端点转发。",
@@ -13,9 +18,27 @@ const MODE_HINTS: Record<RoutingMode, string> = {
 let page: Page;
 let rulesDirty = false;
 let modeDirty = false;
+let rulesLoaded = false;
+let rulesLoading = false;
+let rulesLoadFailed = false;
+let loading: Promise<void> | null = null;
 
 export function mountRouting(context: Page): void {
   page = context;
+}
+
+/** A new session must not inherit the previous operator's local rule text. */
+export function resetRouting(): void {
+  rulesDirty = false;
+  modeDirty = false;
+  rulesLoaded = false;
+  rulesLoading = false;
+  rulesLoadFailed = false;
+  loading = null;
+  const rules = document.getElementById("routingRules");
+  if (rules) (rules as HTMLTextAreaElement).value = "";
+  setOutcome("routingResult", { tone: "info", text: "" });
+  setOutcome("routingDiagnostics", { tone: "info", text: "" });
 }
 
 export function markRulesDirty(): void {
@@ -41,7 +64,7 @@ function updateModeHint(mode: RoutingMode): void {
   setText(byId("routingModeHint"), MODE_HINTS[mode]);
 }
 
-function renderDiagnostics(diagnostics: Routing["diagnostics"]): void {
+function renderDiagnostics(diagnostics: RoutingSummary["diagnostics"]): void {
   if (!diagnostics || diagnostics.length === 0) {
     setOutcome("routingDiagnostics", { tone: "info", text: "" });
     return;
@@ -56,12 +79,7 @@ function renderDiagnostics(diagnostics: Routing["diagnostics"]): void {
   });
 }
 
-export function renderRouting(routing: Routing | undefined): void {
-  if (!routing) return;
-  const rules = byId<HTMLTextAreaElement>("routingRules");
-  if (!rulesDirty && document.activeElement !== rules) {
-    rules.value = (routing.rules || []).join("\n");
-  }
+function renderSummary(routing: RoutingSummary): void {
   if (!modeDirty) {
     const radio = document.querySelector<HTMLInputElement>(
       `input[name="routingMode"][value="${routing.mode}"]`,
@@ -79,8 +97,47 @@ export function renderRouting(routing: Routing | undefined): void {
   renderDiagnostics(routing.diagnostics);
 }
 
+async function loadRouting(force = false): Promise<void> {
+  if (loading) return loading;
+  if (rulesLoaded && !force) return;
+  rulesLoading = true;
+  loading = (async () => {
+    try {
+      const detail = await api<RoutingDetail>("/api/routing");
+      rulesLoaded = true;
+      rulesLoadFailed = false;
+      if (!rulesDirty) {
+        byId<HTMLTextAreaElement>("routingRules").value = (detail.rules || []).join("\n");
+      }
+      renderSummary(detail);
+    } catch (error) {
+      rulesLoadFailed = true;
+      setFailure("routingResult", (error as Error).message, {
+        kind: "transport",
+        message: "无法读取本地路由规则，保存前请重试。",
+      });
+    } finally {
+      rulesLoading = false;
+      loading = null;
+    }
+  })();
+  return loading;
+}
+
+export function renderRouting(routing: RoutingSummary | undefined): void {
+  if (!routing) return;
+  renderSummary(routing);
+  if (!rulesLoaded && !rulesLoading && !rulesLoadFailed) {
+    void loadRouting();
+  }
+}
+
 export async function saveRouting(): Promise<void> {
   const mode = selectedMode();
+  if (!rulesLoaded && !rulesDirty) {
+    await loadRouting(true);
+    if (!rulesLoaded) return;
+  }
   const rules = byId<HTMLTextAreaElement>("routingRules")
     .value.split(/\r?\n/)
     .map((line) => line.trim())
@@ -92,6 +149,8 @@ export async function saveRouting(): Promise<void> {
       method: "PUT",
       body: JSON.stringify({ mode, rules }),
     });
+    rulesLoaded = true;
+    rulesLoadFailed = false;
     rulesDirty = false;
     modeDirty = false;
     setSuccess(

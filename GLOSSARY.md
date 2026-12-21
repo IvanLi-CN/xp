@@ -235,8 +235,6 @@ _Avoid_: Second subscription, client-specific membership
 
 ### External Resources
 
-### External Resources
-
 **External Resource**:
 A Geo data file or provider document obtained outside XP's generated system provider.
 _Avoid_: Subscription node, upstream proxy

@@ -213,6 +213,15 @@ impl ClientConfig {
         Self::from_text(&text, path)
     }
 
+    /// Reads a document for a read-only surface such as `/api/status`. Writers still go
+    /// through [`load`](Self::load) and [`validate_with`](Self::validate_with); this path
+    /// avoids compiling the routing table on every status poll.
+    pub fn load_unvalidated(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
     /// Reads the snapshot the daemon passes over an inherited fd, so the core never needs
     /// read access to a file that carries credentials (ADR 0052).
     pub fn load_fd(fd: i32, origin: &Path) -> Result<Self> {

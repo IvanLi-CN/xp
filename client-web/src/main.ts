@@ -8,7 +8,13 @@ import { ui } from "./state";
 import { detectKind, exportEndpoints, importPaste, mountImport } from "./views/import";
 import { buildMetrics } from "./views/metrics";
 import { mountEndpoints } from "./views/endpoints";
-import { markModeDirty, markRulesDirty, mountRouting, saveRouting } from "./views/routing";
+import {
+  markModeDirty,
+  markRulesDirty,
+  mountRouting,
+  resetRouting,
+  saveRouting,
+} from "./views/routing";
 import {
   markEveryDirty,
   markUrlDirty,
@@ -41,6 +47,7 @@ function showSession(visible: boolean): void {
 function authLost(): void {
   writeToken("");
   setToken("");
+  resetRouting();
   stopPolling();
   showSession(false);
   byId("loginErr").textContent = "会话令牌无效，请重新输入。";
@@ -50,6 +57,7 @@ function authLost(): void {
 function logout(): void {
   writeToken("");
   setToken("");
+  resetRouting();
   stopPolling();
   showSession(false);
   byId("loginErr").textContent = "";
@@ -87,6 +95,7 @@ async function login(): Promise<void> {
     setToken(candidate);
     writeToken(candidate);
     showSession(true);
+    resetRouting();
     await refresh();
     // Without this a fresh login shows one snapshot and then freezes: only the page-load
     // path used to start the interval.

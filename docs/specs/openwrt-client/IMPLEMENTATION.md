@@ -20,20 +20,22 @@ README 均已明示。
   绑定接口），无端点也能启动；`rule`：本地规则优先、订阅规则随后、首条命中生效，无 `MATCH` 时
   兜底直连。
 - 首版匹配器：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`DST-PORT`、
-  `MATCH`；接受 `no-resolve`。`MATCH` 必须在各自列表末尾；目标为 `DIRECT` / `PROXY` / `REJECT`
+  `MATCH`；接受 `no-resolve`。`MATCH` 必须在合并后的规则末尾，本地 `MATCH` 之后的订阅规则
+  跳过并进入诊断；目标为 `DIRECT` / `PROXY` / `REJECT`
   (`REJECT-DROP` 归一为拒绝)，订阅中的代理组/节点名归一为 `PROXY` 并产生诊断。本地规则非法
-  拒绝保存；订阅非法/不支持规则跳过并进入最多 64 条诊断。规则上限 4096、单行 512 字节。
+  拒绝保存；订阅非法/不支持规则跳过并进入最多 64 条诊断。规则上限按档位为 soft 4096 / hard 1024、单行 512 字节。
 - `Prepare` 构造 `RoutingSnapshot`，`Activate` 原子替换；既有流保留旧快照，新流使用新快照。
   仅改变模式/规则时保留 DNS 缓存与域名映射，选中端点变化时才 `Resolver::clear()`。
 - DNS：`global` / 有池的 `rule` 经隧道 DNS-over-TCP，`direct` / 无池规则集经 WAN 直连同一
-  `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA 答案写入有界（4096）、带 TTL 的
+  `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA 答案写入有界（soft 4096 / hard 1024）、带 TTL 的
   `IP → 域名` 关联表，域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配
   IP/端口规则。
 - 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
   本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。
-- 管理面：`GET /api/status` 的 `routing` 对象新增 `mode`、`rules`、`subscription_rules`、
-  `rules_count`、`subscription_rules_count` 与 `diagnostics`；`PUT /api/routing` 保存并热应用模式与本地规则；
-  `client-web` 新增路由模式三态、原始规则文本框与诊断展示。
+- 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`rules_count`、`subscription_rules_count`
+  与 `diagnostics`，不再在 2 秒轮询中携带规则原文，并缓存编译摘要；`GET /api/routing` 按需返回
+  本地 `rules`；`PUT /api/routing` 先校验并持久化，再热应用模式与本地规则；
+  `client-web` 新增路由模式三态、原始规则文本框与诊断展示，首次加载时按需读取本地规则。
 - 指标：`/api/status` 与 core metric 快照新增 `direct_flows` / `proxy_flows` /
   `rejected_flows` 计数。
 
@@ -77,7 +79,7 @@ runtime；`config.rs` 的 `validate_with` 与 `routing.rs` 的 `compile_with_lim
 
 agent VM 实跑（x86_64 musl）：
 
-- `cargo test -p xp-client --all-targets`：84 passed；`clippy -D warnings` 通过。
+- `cargo test -p xp-client --all-targets`：87 passed；`clippy -D warnings` 通过。
 - `--profile hard` 启动 daemon：`/api/status` 返回 `"profile":"hard"`，daemon 门禁全部通过
   （热切换、升级 9.9.9、坏 checksum 拒绝、失败脚本回滚 `rolled_back=true`）。
 - `--profile hard` 启动 core 跑 `routing-e2e`：`routing-e2e: PASS`。
@@ -128,7 +130,7 @@ PROFILE=hard BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client
 - `rule` + `REJECT`：请求失败、无 origin 连接，`rejected_flows=1`。
 - 切回 `rule` + `PROXY`：正文恢复 `peer=10.99.0.1`，`proxy_flows=2`；全程 core pid 不变。
 
-- 回归：`cargo test -p xp-client` 84 passed（Linux）。
+- 回归：`cargo test -p xp-client` 87 passed（Linux）。
 - 回归：`cargo clippy -p xp-client --all-targets -- -D warnings` 通过。
 - 回归：`s1-e2e`、`lan-e2e`、`protocol-e2e`、`refresh-e2e`、`daemon-test` 全部通过。
 
@@ -632,8 +634,8 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：84 passed（Linux 实测），覆盖资源档位与上限校验、路由解析/匹配、订阅规则导入、
-  导入、配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
+- `cargo test -p xp-client`：87 passed（Linux 实测），覆盖资源档位与上限校验、路由解析/匹配、订阅规则导入、
+  配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。
 - `cargo test -p xp-proxy`：60 passed。

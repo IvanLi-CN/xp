@@ -1,5 +1,16 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-21：路由评审修复
+
+- 规则编译把本地与订阅列表视为同一条有序链：本地 `MATCH` 之后的订阅规则跳过并进入诊断，
+  `requires_proxy` 只统计可到达规则。
+- `GET /api/status` 不再返回完整规则原文，改为缓存编译摘要并只返回计数与诊断；新增
+  `GET /api/routing` 按需返回本地规则，管理页首次加载时读取。
+- 单条 URI 导入不再清空现有订阅规则；`PUT /api/routing` 先原子保存再热应用，保存失败
+  不改变运行中的策略。
+- 修正 hard 档 128–255 MiB 边界、SPEC 的 Domain Association 档位上限与文档措辞；恢复
+  `xp-client-s1-bench.sh` 的 shebang。
+
 ## 2026-12-21：软硬路由资源档位与 LRU 缓存
 
 - 新增 ADR 0055 与 SPEC `REQ-PROFILE`：`--profile auto|soft|hard`（缺省 auto）在启动时
