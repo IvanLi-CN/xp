@@ -736,6 +736,9 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let groups = report.groups;
             // A share link carries no rules or groups; importing it must not wipe the policy the
             // current Mihomo feed installed. A Mihomo body is authoritative, including empty lists.
+            if let Some(mode) = report.mode {
+                config.routing.mode = mode;
+            }
             replace_subscription_rules(&mut config, rules);
             if let Some(rule_providers) = report.rule_providers {
                 config.routing.rule_providers = rule_providers;

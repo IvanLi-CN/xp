@@ -34,7 +34,8 @@ README 均已明示。
   `IP → 域名` 关联表，域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配
   IP/端口规则。
 - 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
-  本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。
+  本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。Mihomo `mode:` 导入到
+  `routing.mode`，使 `mode: rule` 的订阅应用后立即按规则分流。
 - 策略组：`policy_groups.rs` 编译 `routing.proxy_groups`（`select` / `url-test` / `fallback` /
   `load-balance`）与内置 `GLOBAL`；校验重名、保留名、未知成员、选择越界与环；成员解析为
   端点、策略组或 `DIRECT`/`REJECT`/`PROXY`。`routing.group_selections` 保存手动选择，端点

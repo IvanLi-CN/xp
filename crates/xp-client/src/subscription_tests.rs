@@ -176,9 +176,11 @@ fn imports_a_profile_body() {
 
 #[test]
 fn imports_profile_rules_as_subscription_rules() {
-    let body =
-        format!("{PROFILE}\nrules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - GEOIP,CN,DIRECT\n");
+    let body = format!(
+        "{PROFILE}\nmode: rule\nrules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - GEOIP,CN,DIRECT\n"
+    );
     let report = import_text(&body, "k").expect("profile");
+    assert_eq!(report.mode, Some(RoutingMode::Rule));
     assert_eq!(
         report.rules,
         Some(vec![

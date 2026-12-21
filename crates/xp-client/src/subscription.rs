@@ -6,7 +6,7 @@
 
 use crate::config::{Endpoint, ServerConfig, TransportConfig};
 use crate::policy_groups::{GroupType, ProxyGroup};
-use crate::routing::RuleProvider;
+use crate::routing::{RoutingMode, RuleProvider};
 use crate::subscription_util::{
     decode_userinfo, endpoint_id, host_port, percent_decode, require_uuid,
 };
@@ -31,6 +31,8 @@ const SS2022_METHOD: &str = "2022-blake3-aes-128-gcm";
 pub struct ImportReport {
     pub endpoints: Vec<Endpoint>,
     pub skipped: Vec<String>,
+    /// Present when a Mihomo profile names `mode: rule|global|direct`.
+    pub mode: Option<RoutingMode>,
     /// Present only when the body was a cluster projection.
     pub policy: Option<ProjectionPolicy>,
     /// Present when the body was a Mihomo profile: its ordered `rules:` lines, kept as
@@ -131,9 +133,11 @@ fn import_mihomo_document(
     let rules = profile_rules(document, &mut skipped);
     let groups = profile_groups(document, providers, &mut skipped);
     let sub_rules = profile_sub_rules(document, &mut skipped);
+    let mode = profile_mode(document, &mut skipped);
     ImportReport {
         endpoints,
         skipped,
+        mode,
         policy: None,
         rules: Some(rules),
         groups,
@@ -383,6 +387,23 @@ fn is_mihomo_document(document: &Value) -> bool {
         || document.get("proxy-groups").is_some()
 }
 
+fn profile_mode(document: &Value, skipped: &mut Vec<String>) -> Option<RoutingMode> {
+    let value = document.get("mode")?;
+    let Some(mode) = value.as_str() else {
+        skipped.push("mode: not a string".into());
+        return None;
+    };
+    match mode.to_ascii_lowercase().as_str() {
+        "rule" => Some(RoutingMode::Rule),
+        "global" => Some(RoutingMode::Global),
+        "direct" => Some(RoutingMode::Direct),
+        other => {
+            skipped.push(format!("mode: unsupported mode '{other}'"));
+            None
+        }
+    }
+}
+
 fn import_share_links(text: &str, client_key: &str) -> Result<ImportReport> {
     let mut endpoints = Vec::new();
     let mut skipped = Vec::new();
@@ -401,6 +422,7 @@ fn import_share_links(text: &str, client_key: &str) -> Result<ImportReport> {
     Ok(ImportReport {
         endpoints,
         skipped,
+        mode: None,
         policy: None,
         rules: None,
         groups: None,
@@ -538,6 +560,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
     Ok(ImportReport {
         endpoints,
         skipped,
+        mode: None,
         policy: Some(policy),
         rules: None,
         groups: None,

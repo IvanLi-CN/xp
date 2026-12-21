@@ -118,6 +118,7 @@ pub(crate) async fn install(
     let subscription::ImportReport {
         endpoints,
         skipped,
+        mode,
         policy,
         rules,
         groups,
@@ -150,6 +151,9 @@ pub(crate) async fn install(
         preferred_selected: policy.preferred_selected,
     });
     config.routing.subscription_rules = rules.unwrap_or_default();
+    if let Some(mode) = mode {
+        config.routing.mode = mode;
+    }
     config.routing.rule_providers = rule_providers.unwrap_or_default();
     config.routing.geoip = geoip.unwrap_or_default();
     config.routing.sub_rules = sub_rules.unwrap_or_default();

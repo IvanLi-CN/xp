@@ -342,6 +342,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   不让新周期等旧截止时间跑完；`/api/status` 还要返回 `next_due_at`，页面显示下次刷新时刻。
 - Mihomo profile 的 `rules:` 导入为 `routing.subscription_rules`；订阅刷新成功才替换该列表，
   刷新失败保留旧端点集合与旧订阅规则。集群 `/xp-client` 投影不携带路由规则。
+- Mihomo profile 顶层 `mode: rule|global|direct` 导入为 `routing.mode`；缺少该字段时保留当前
+  模式，未知取值进入导入 `skipped` 列表而不改变现有模式。
 
 ### REQ-ROUTING：三模式与 Mihomo 风格规则
 

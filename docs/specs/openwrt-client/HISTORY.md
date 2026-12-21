@@ -10,6 +10,8 @@
   后台任务，按策略组的 `url` / `interval` / `timeout` 经成员隧道探测测试 URL 主机的 TCP
   端口。`fallback` 选择首个健康成员，`url-test` 选择健康且延迟最低成员并尊重 `tolerance`，
   `load-balance` 在健康成员间轮询；无健康数据或全部不健康时回退到成员顺序。
+- Mihomo profile 顶层 `mode` 导入到 `routing.mode`；线上订阅的 `mode: rule` 应用后直接进入
+  规则模式，不再停留在默认 `global`。
 - 线上 `?format=mihomo` 订阅解析验证：14 个端点、51 个策略组、52 条规则、38 个 rule-provider、
   3 个 sub-rule、`geoip.cn` 6383 条；规则编译 0 条诊断。
 - 已知边界：`GEOSITE`、`IP-ASN`、`UID`、`DSCP`、`SUB-RULE`、`relay` 链式策略组未实现；
