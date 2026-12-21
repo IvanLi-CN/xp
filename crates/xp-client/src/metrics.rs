@@ -18,6 +18,9 @@ pub struct Metrics {
     pub packets_from_lan: AtomicU64,
     pub packets_to_lan: AtomicU64,
     pub syns_seen: AtomicU64,
+    pub direct_flows: AtomicU64,
+    pub proxy_flows: AtomicU64,
+    pub rejected_flows: AtomicU64,
 }
 
 impl Metrics {
@@ -34,6 +37,9 @@ impl Metrics {
             packets_from_lan: AtomicU64::new(0),
             packets_to_lan: AtomicU64::new(0),
             syns_seen: AtomicU64::new(0),
+            direct_flows: AtomicU64::new(0),
+            proxy_flows: AtomicU64::new(0),
+            rejected_flows: AtomicU64::new(0),
         }
     }
 
@@ -50,6 +56,9 @@ impl Metrics {
             packets_from_lan: self.packets_from_lan.load(Ordering::Relaxed),
             packets_to_lan: self.packets_to_lan.load(Ordering::Relaxed),
             syns_seen: self.syns_seen.load(Ordering::Relaxed),
+            direct_flows: self.direct_flows.load(Ordering::Relaxed),
+            proxy_flows: self.proxy_flows.load(Ordering::Relaxed),
+            rejected_flows: self.rejected_flows.load(Ordering::Relaxed),
         }
     }
 }
@@ -77,4 +86,10 @@ pub struct MetricsSnapshot {
     pub packets_from_lan: u64,
     pub packets_to_lan: u64,
     pub syns_seen: u64,
+    #[serde(default)]
+    pub direct_flows: u64,
+    #[serde(default)]
+    pub proxy_flows: u64,
+    #[serde(default)]
+    pub rejected_flows: u64,
 }

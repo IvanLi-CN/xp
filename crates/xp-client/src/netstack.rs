@@ -12,6 +12,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::packet_io::PacketIo;
+use crate::routing::{FlowContext, PolicyTarget};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::udp::UdpMetadata;
@@ -39,9 +40,6 @@ const DNS_PORT: u16 = 53;
 /// reaches the client as SERVFAIL instead of a cancelled session with no bytes written.
 const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(15);
 const DNS_TCP_MAX: usize = 4096;
-/// Datagrams the resolver may be answering at once. Each one holds a task and, on a cache
-/// miss, a tunnel flow; a LAN can send them faster than the tunnel drains them.
-const DNS_INFLIGHT: usize = 64;
 
 /// Stack parameters owned by configuration.
 #[derive(Debug, Clone)]
@@ -53,6 +51,8 @@ pub struct NetstackConfig {
     pub max_connections: usize,
     /// Per-direction buffer for one connection.
     pub buffer_bytes: usize,
+    /// Datagrams the resolver may answer at once (profile-sized).
+    pub dns_inflight: usize,
 }
 
 /// One userspace TCP/IP stack bound to one TUN device.
@@ -224,7 +224,7 @@ impl Netstack {
             udp_handle,
             dns_rx,
             dns_tx,
-            dns_permits: Arc::new(Semaphore::new(DNS_INFLIGHT)),
+            dns_permits: Arc::new(Semaphore::new(config.dns_inflight.max(1))),
             wake: Arc::new(Notify::new()),
             config,
             metrics,
@@ -365,6 +365,11 @@ impl Netstack {
         for (handle, local) in established {
             let shared = Arc::new(ConnShared::new(self.config.buffer_bytes, self.wake.clone()));
             let target = Target::new(local.addr.to_string(), local.port);
+            let domain = target
+                .host
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .and_then(|address| resolver.domain_for(address));
             self.conns.push(Conn {
                 handle,
                 shared: shared.clone(),
@@ -393,7 +398,7 @@ impl Netstack {
                     .await
                     .unwrap_or(Ok(()))
                 } else {
-                    pump_flow(stream, dispatcher, target, metrics.clone()).await
+                    pump_flow(stream, dispatcher, target, domain, metrics.clone()).await
                 };
                 if let Err(error) = result {
                     // A DNS-over-TCP peer that closes, or a stack clocking out an idle
@@ -577,8 +582,19 @@ async fn pump_flow(
     stream: StackStream,
     dispatcher: Arc<Dispatcher>,
     target: Target,
+    domain: Option<String>,
     metrics: Arc<Metrics>,
 ) -> io::Result<()> {
+    let snapshot = dispatcher.snapshot();
+    let decision = snapshot.decide(&FlowContext {
+        dest: target.host.parse().ok(),
+        port: target.port,
+        domain: domain.as_deref(),
+    });
+    if decision == PolicyTarget::Reject {
+        metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
     // Dial only once the LAN side sends something: a preconnected but idle socket
     // costs buffers, not a tunnel stream.
     let mut first = [0u8; COPY_CHUNK];
@@ -587,9 +603,13 @@ async fn pump_flow(
         return Ok(());
     }
     let flow = dispatcher
-        .connect(&target)
-        .await
-        .map_err(|error| io::Error::other(error.to_string()))?;
+        .connect_routed(&snapshot, &target, decision)
+        .await?;
+    match decision {
+        PolicyTarget::Direct => metrics.direct_flows.fetch_add(1, Ordering::Relaxed),
+        PolicyTarget::Proxy => metrics.proxy_flows.fetch_add(1, Ordering::Relaxed),
+        PolicyTarget::Reject => 0,
+    };
     let (mut flow_read, mut flow_write) = tokio::io::split(flow);
     flow_write.write_all(&first[..first_len]).await?;
     let up = async {

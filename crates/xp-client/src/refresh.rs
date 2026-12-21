@@ -114,7 +114,12 @@ pub(crate) async fn install(
         }
     }
     let client_key = ensure_client_key(&mut config)?;
-    let report = subscription::import_text(body, &client_key)?;
+    let subscription::ImportReport {
+        endpoints,
+        skipped,
+        policy,
+        rules,
+    } = subscription::import_text(body, &client_key)?;
     let updated_at = now_stamp();
     config.subscription = Some(SubscriptionConfig {
         url: url.to_owned(),
@@ -123,20 +128,21 @@ pub(crate) async fn install(
     });
     // A feed without this block clears the policy: a Mihomo body must not inherit the
     // previous projection's preference or suggested cycle.
-    config.projection = report.policy.map(|policy| ProjectionState {
+    config.projection = policy.map(|policy| ProjectionState {
         generation: policy.generation,
         interval_secs: policy.interval_secs,
         preferred_selected: policy.preferred_selected,
     });
+    config.routing.subscription_rules = rules.unwrap_or_default();
     // A projection is authoritative about the set: an empty answer and a vanished pin are
     // both its decisions, not failures.
     let authoritative = config.projection.is_some();
-    let dropped = apply_endpoints(state, &mut config, report.endpoints, authoritative).await?;
+    let dropped = apply_endpoints(state, &mut config, endpoints, authoritative).await?;
     // `updated_at` just moved: the timer recomputes instead of sleeping out the old deadline.
     state.refresher.replan().await;
     Ok(Installed {
         imported: config.endpoints.len(),
-        skipped: [report.skipped, dropped].concat(),
+        skipped: [skipped, dropped].concat(),
         selected: config.selected.clone(),
         updated_at,
     })

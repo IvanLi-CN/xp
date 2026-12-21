@@ -5,9 +5,12 @@ use crate::config::{
     validate_server,
 };
 use crate::control::{self, GenerationState, StatusReply};
+use crate::daemon_util::{redact, reject_redacted, restart_required};
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::privilege;
+use crate::profile::ResourceProfile;
 use crate::refresh::{self, Refresher};
+use crate::routing::RoutingMode;
 use crate::store;
 use crate::subscription;
 use anyhow::{Context, Result};
@@ -24,21 +27,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Semaphore};
 
-/// Bound on concurrent management connections: an unauthenticated peer must not be able
-/// to pin arbitrary tasks.
-const MAX_CONNECTIONS: usize = 64;
-/// Marker `redact` writes. A document carrying it back is refused, not written.
-const REDACTED: &str = "***";
-
 pub struct DaemonOptions {
     pub config_path: PathBuf,
     pub control_socket: PathBuf,
     pub listen: SocketAddr,
+    pub profile: ResourceProfile,
 }
 
 pub(crate) struct DaemonState {
     pub(crate) install_path: PathBuf,
     pub(crate) config_path: PathBuf,
+    pub(crate) profile: ResourceProfile,
     control_socket: PathBuf,
     token: String,
     core: Mutex<Option<Child>>,
@@ -72,12 +71,14 @@ pub(crate) struct DaemonState {
 /// Starts the daemon, its supervised core, and the HTTP listener.
 pub async fn run(options: DaemonOptions) -> Result<()> {
     let boot_config = ClientConfig::load(&options.config_path)?;
+    boot_config.validate_with(options.profile)?;
     let token = store::ensure_token(&options.config_path)?;
     let install_path = std::fs::canonicalize(std::env::current_exe()?)
         .context("resolve xp-client install path")?;
     let state = Arc::new(DaemonState {
         install_path,
         config_path: options.config_path.clone(),
+        profile: options.profile,
         control_socket: options.control_socket.clone(),
         token,
         core: Mutex::new(None),
@@ -85,7 +86,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         upgrade: Mutex::new(()),
         config: Mutex::new(()),
         refresher: Refresher::default(),
-        permits: Semaphore::new(MAX_CONNECTIONS),
+        permits: Semaphore::new(options.profile.http_connections()),
         started: Instant::now(),
         boot_config,
         core_seen: std::sync::Mutex::new(None),
@@ -104,10 +105,10 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
     // A document without a dialable endpoint is a state the cluster produces by withdrawing
     // a user's exits. Starting a core against it would exit immediately and take this daemon
     // — including the timer that restores the set — down with it.
-    if state.boot_config.active_server().is_ok() {
+    if state.boot_config.core_can_run_with(state.profile) {
         state.start_core().await?;
     } else {
-        eprintln!("xp-client: no endpoint in the document; waiting for a refresh");
+        eprintln!("xp-client: no usable route in the document; waiting for a refresh");
     }
     state.spawn_core_monitor();
     refresh::spawn(state.clone());
@@ -209,6 +210,8 @@ impl DaemonState {
         let exe = self.install_path.clone();
         let mut command = Command::new(exe);
         command
+            .arg("--profile")
+            .arg(self.profile.name())
             .arg("--role")
             .arg("core")
             .arg("--config")
@@ -359,11 +362,12 @@ impl DaemonState {
 
     /// Pushes a new endpoint pool through Prepare/Activate without restarting the core.
     async fn apply_config(&self, config: &ClientConfig) -> Result<()> {
+        config.validate_with(self.profile)?;
         // An emptied projection stops the core; endpoints coming back must start it again.
         // A document with no dialable endpoint starts none: that core exits on the spot, and
         // the supervisor answers a core that left by exiting too — taking the daemon and the
         // timer that restores the set with it, which `run` refuses to do for the same reason.
-        if config.active_server().is_err() {
+        if !config.core_can_run_with(self.profile) {
             self.stop_core().await?;
             return Ok(());
         }
@@ -518,14 +522,27 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let refresh = state.refresher.snapshot(&state.config_path).await;
             let config = ClientConfig::load(&state.config_path)?;
             let selected = config.effective_selected_id();
+            let compiled = config
+                .routing
+                .compile_with_limit(state.profile.max_rules())
+                .unwrap_or_default();
             Ok(json!({
                 "ok": true,
                 "version": crate::version(),
+                "profile": state.profile,
                 "uptime_seconds": state.started.elapsed().as_secs(),
                 "core": core,
                 // A core restarted under this daemon zeroes its counters; `reset_at` is the
                 // moment they began again, and is absent on the first core this daemon saw.
                 "counters": state.observe_counters(core.as_ref()),
+                "routing": {
+                    "mode": config.routing.mode,
+                    "rules": config.routing.rules,
+                    "subscription_rules": config.routing.subscription_rules,
+                    "rules_count": compiled.local_count,
+                    "subscription_rules_count": compiled.subscription_count,
+                    "diagnostics": compiled.diagnostics,
+                },
                 "config": {
                     "path": state.config_path,
                     "selected": selected,
@@ -552,6 +569,46 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 },
             }))
         }
+        ("PUT", "/api/routing") => {
+            #[derive(Deserialize)]
+            struct Update {
+                mode: RoutingMode,
+                #[serde(default)]
+                rules: Option<Vec<String>>,
+            }
+            let update: Update = request.json()?;
+            let _write = state.config.lock().await;
+            let mut config = ClientConfig::load(&state.config_path)?;
+            let previous = config.clone();
+            config.routing.mode = update.mode;
+            if let Some(rules) = update.rules {
+                config.routing.rules = rules;
+            }
+            config.validate_with(state.profile)?;
+            if state.core_running().await {
+                state.apply_config(&config).await?;
+                store::save(&state.config_path, &config)?;
+            } else if config.core_can_run_with(state.profile) {
+                store::save(&state.config_path, &config)?;
+                if let Err(error) = state.apply_config(&config).await {
+                    let _ = store::save(&state.config_path, &previous);
+                    return Err(error);
+                }
+            } else {
+                store::save(&state.config_path, &config)?;
+            }
+            let compiled = config
+                .routing
+                .compile_with_limit(state.profile.max_rules())?;
+            Ok(json!({
+                "ok": true,
+                "mode": config.routing.mode,
+                "rules_count": compiled.local_count,
+                "subscription_rules_count": compiled.subscription_count,
+                "diagnostics": compiled.diagnostics,
+                "applied": true,
+            }))
+        }
         ("GET", "/api/config") => {
             let config = ClientConfig::load(&state.config_path)?;
             let mut value = serde_json::to_value(&config)?;
@@ -564,7 +621,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             reject_redacted(&value)?;
             let config: ClientConfig =
                 serde_json::from_value(value).context("invalid config document")?;
-            config.validate()?;
+            config.validate_with(state.profile)?;
             let restart_required = restart_required(&state.boot_config, &config);
             // Persist before applying. An operator must be able to repair a document the core
             // refuses to start with, and the next start reads this file; the request reports
@@ -597,19 +654,20 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             let client_key = ensure_client_key(&mut config)?;
-            let (endpoints, skipped) = match import.kind.as_str() {
+            let (endpoints, mut skipped, rules) = match import.kind.as_str() {
                 "mihomo" => {
                     let report = subscription::import_mihomo(&import.text, &client_key)?;
-                    (report.endpoints, report.skipped)
+                    (report.endpoints, report.skipped, report.rules)
                 }
                 "uri" => {
                     let report = subscription::import_text(&import.text, &client_key)?;
-                    (report.endpoints, report.skipped)
+                    (report.endpoints, report.skipped, report.rules)
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
+            config.routing.subscription_rules = rules.unwrap_or_default();
             let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
-            let skipped = [skipped, dropped].concat();
+            skipped.extend(dropped);
             Ok(json!({
                 "ok": true,
                 "imported": config.endpoints.len(),
@@ -653,7 +711,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 .as_mut()
                 .context("no subscription is configured")?;
             feed.interval_secs = schedule.interval_secs;
-            config.validate()?;
+            config.validate_with(state.profile)?;
             store::save(&state.config_path, &config)?;
             // The deadline came from the old cycle; recomputing is what makes the change take
             // effect now instead of after the timer runs out with the previous interval.
@@ -731,7 +789,7 @@ pub(crate) async fn apply_endpoints(
         anyhow::ensure!(authoritative, "no usable endpoints found");
         config.endpoints.clear();
         config.selected.clear();
-        config.validate()?;
+        config.validate_with(state.profile)?;
         // Persist first: a core restarted against the old document would dial the exit the
         // cluster just withdrew.
         store::save(&state.config_path, config)?;
@@ -777,7 +835,7 @@ pub(crate) async fn apply_endpoints(
     }
     config.endpoints = endpoints;
     // Nothing reaches disk unless the core could start with it.
-    config.validate()?;
+    config.validate_with(state.profile)?;
     if state.core_running().await {
         state.apply_config(config).await?;
         store::save(&state.config_path, config)?;
@@ -838,87 +896,6 @@ fn transport_kind(transport: &crate::config::TransportConfig) -> &'static str {
     }
 }
 
-fn redact(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, item) in map.iter_mut() {
-                if matches!(
-                    key.as_str(),
-                    "uuid"
-                        | "private_key"
-                        | "server_public_key"
-                        | "server_psk"
-                        | "user_psk"
-                        | "auth"
-                        | "obfs_password"
-                        | "reality_private_key"
-                        | "token"
-                ) {
-                    *item = json!(REDACTED);
-                } else {
-                    redact(item);
-                }
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(redact),
-        _ => {}
-    }
-}
-
-/// Refuses a document that hands the redaction marker back: writing it would replace the
-/// real credential with the placeholder.
-fn reject_redacted(value: &Value) -> Result<()> {
-    fn find(value: &Value, path: &mut Vec<String>) -> Option<String> {
-        match value {
-            Value::Object(map) => map.iter().find_map(|(key, item)| {
-                path.push(key.clone());
-                let found = find(item, path);
-                path.pop();
-                found
-            }),
-            Value::Array(items) => items.iter().enumerate().find_map(|(index, item)| {
-                path.push(index.to_string());
-                let found = find(item, path);
-                path.pop();
-                found
-            }),
-            Value::String(text) if text == REDACTED => Some(path.join(".")),
-            _ => None,
-        }
-    }
-    match find(value, &mut Vec::new()) {
-        Some(path) => anyhow::bail!(
-            "{path} still holds the {REDACTED} placeholder; send the real value or omit it"
-        ),
-        None => Ok(()),
-    }
-}
-
-/// Fields the core reads once at start. Changing them needs a restart of this process,
-/// which an API handler cannot perform on itself, so the reply names them instead of
-/// claiming they took effect.
-fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> Vec<&'static str> {
-    let mut fields = Vec::new();
-    if previous.tun.name != next.tun.name || previous.tun.mtu != next.tun.mtu {
-        fields.push("tun");
-    }
-    if previous.limits.max_connections != next.limits.max_connections
-        || previous.limits.tcp_buffer_kib != next.limits.tcp_buffer_kib
-    {
-        fields.push("limits");
-    }
-    if previous.dns.upstream != next.dns.upstream
-        || previous.dns.cache_entries != next.dns.cache_entries
-    {
-        fields.push("dns");
-    }
-    if previous.wan_iface != next.wan_iface {
-        fields.push("wan_iface");
-    }
-    fields
-}
-
-/// Per-response script nonce for the management page.
 fn csp_nonce() -> String {
     use std::io::Read;
     let mut raw = [0u8; 16];
@@ -940,54 +917,5 @@ fn csp_nonce() -> String {
 const UI: &str = include_str!("ui.generated.html");
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{DnsConfig, LimitsConfig, TunConfig};
-
-    fn config() -> ClientConfig {
-        ClientConfig {
-            schema_version: 1,
-            wan_iface: Some("wan".into()),
-            tun: TunConfig {
-                name: "xp0".into(),
-                mtu: 1420,
-            },
-            limits: LimitsConfig {
-                max_connections: 256,
-                tcp_buffer_kib: 8,
-            },
-            dns: DnsConfig {
-                upstream: "1.1.1.1:53".into(),
-                cache_entries: 512,
-            },
-            server: None,
-            endpoints: Vec::new(),
-            selected: String::new(),
-            subscription: None,
-            projection: None,
-            reality_private_key: None,
-        }
-    }
-
-    #[test]
-    fn refuses_a_document_that_hands_the_marker_back() {
-        let value = json!({ "dns": { "upstream": REDACTED } });
-        let error = reject_redacted(&value).expect_err("must refuse");
-        assert!(format!("{error}").contains("dns.upstream"), "{error}");
-    }
-
-    #[test]
-    fn accepts_a_document_without_the_marker() {
-        reject_redacted(&json!({ "dns": { "upstream": "1.1.1.1:53" } })).expect("clean");
-    }
-
-    #[test]
-    fn names_the_fields_a_restart_owns() {
-        let previous = config();
-        assert!(restart_required(&previous, &config()).is_empty());
-        let mut next = config();
-        next.tun.mtu = 1400;
-        next.dns.cache_entries = 128;
-        assert_eq!(restart_required(&previous, &next), vec!["tun", "dns"]);
-    }
-}
+#[path = "daemon_tests.rs"]
+mod tests;

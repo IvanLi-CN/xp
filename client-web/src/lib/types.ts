@@ -10,6 +10,35 @@ export interface Metrics {
   packets_from_lan?: number;
   dns_queries?: number;
   dns_dropped?: number;
+  direct_flows?: number;
+  proxy_flows?: number;
+  rejected_flows?: number;
+}
+
+export type RoutingMode = "global" | "rule" | "direct";
+
+export interface RoutingDiagnostic {
+  source: string;
+  line: number;
+  reason: string;
+}
+
+export interface Routing {
+  mode: RoutingMode;
+  rules?: string[];
+  subscription_rules?: string[];
+  rules_count?: number;
+  subscription_rules_count?: number;
+  diagnostics?: RoutingDiagnostic[];
+}
+
+export interface RoutingReply {
+  ok?: boolean;
+  mode?: RoutingMode;
+  rules_count?: number;
+  subscription_rules_count?: number;
+  diagnostics?: RoutingDiagnostic[];
+  applied?: boolean;
 }
 
 export interface CoreStatus {
@@ -52,6 +81,7 @@ export interface ApiStatus {
   version: string;
   core?: CoreStatus;
   counters?: Counters;
+  routing?: Routing;
   config: ClientConfig;
 }
 

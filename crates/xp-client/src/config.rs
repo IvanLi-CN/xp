@@ -1,9 +1,13 @@
 //! Client configuration document (ADR 0051).
 
+use crate::dispatch::RoutingSnapshot;
+use crate::profile::ResourceProfile;
+use crate::routing::RoutingConfig;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use xp_transport::{DialOptions, Hysteria2Spec, Pool, RealitySpec, Ss2022Spec, TransportSpec};
 
 /// Bounds on `subscription.interval_secs`. A router should not poll a feed every minute,
@@ -40,6 +44,9 @@ pub struct ClientConfig {
     /// Client X25519 private key for REALITY endpoints, generated on first import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_private_key: Option<String>,
+    /// Routing mode and rules. Absent in older documents, where the default is global.
+    #[serde(default)]
+    pub routing: RoutingConfig,
 }
 
 /// One endpoint imported from a subscription or a share URI.
@@ -232,11 +239,19 @@ impl ClientConfig {
     /// Every writer goes through here, so a value that would fail at `Prepare` never
     /// reaches disk and never turns into an unexplained import failure.
     pub fn validate(&self) -> Result<()> {
+        self.validate_with(ResourceProfile::Soft)
+    }
+
+    /// Same checks as [`validate`], plus the ceilings of the active resource profile.
+    /// A value above the ceiling is rejected instead of being silently clamped, so an
+    /// operator who wants it chooses the matching profile.
+    pub fn validate_with(&self, profile: ResourceProfile) -> Result<()> {
         anyhow::ensure!(
             self.schema_version == 1,
             "unsupported schema_version {} (expected 1)",
             self.schema_version
         );
+        self.routing.compile_with_limit(profile.max_rules())?;
         validate_iface("tun.name", &self.tun.name)?;
         anyhow::ensure!(
             (576..=9000).contains(&self.tun.mtu),
@@ -257,6 +272,30 @@ impl ClientConfig {
             (16..=65_536).contains(&self.dns.cache_entries),
             "dns.cache_entries {} is outside 16..65536",
             self.dns.cache_entries
+        );
+        anyhow::ensure!(
+            self.limits.max_connections <= profile.max_connections(),
+            "limits.max_connections {} exceeds the {} profile ceiling of {}; \
+             use --profile soft or lower it",
+            self.limits.max_connections,
+            profile.name(),
+            profile.max_connections()
+        );
+        anyhow::ensure!(
+            self.limits.tcp_buffer_kib <= profile.max_tcp_buffer_kib(),
+            "limits.tcp_buffer_kib {} exceeds the {} profile ceiling of {}; \
+             use --profile soft or lower it",
+            self.limits.tcp_buffer_kib,
+            profile.name(),
+            profile.max_tcp_buffer_kib()
+        );
+        anyhow::ensure!(
+            self.dns.cache_entries <= profile.max_dns_cache_entries(),
+            "dns.cache_entries {} exceeds the {} profile ceiling of {}; \
+             use --profile soft or lower it",
+            self.dns.cache_entries,
+            profile.name(),
+            profile.max_dns_cache_entries()
         );
         let upstream = self
             .dns
@@ -317,6 +356,20 @@ impl ClientConfig {
             self.active_server()?;
         }
         Ok(())
+    }
+
+    /// Whether the core has enough configuration to run. A direct (or direct-only rule)
+    /// document does not need an endpoint; a document that needs `PROXY` does.
+    pub fn core_can_run(&self) -> bool {
+        self.core_can_run_with(ResourceProfile::Soft)
+    }
+
+    /// Profile-aware form: the compiled rule set is the one the core will activate.
+    pub fn core_can_run_with(&self, profile: ResourceProfile) -> bool {
+        let Ok(compiled) = self.routing.compile_with_limit(profile.max_rules()) else {
+            return false;
+        };
+        !compiled.requires_proxy(self.routing.mode) || self.active_server().is_ok()
     }
 }
 
@@ -493,6 +546,35 @@ pub fn build_pool(
     Pool::new(spec, options).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Builds the hot-swappable routing snapshot the core prepares and activates.
+///
+/// Only a policy that can select `PROXY` resolves and builds a transport pool. `direct` (and a
+/// direct-only rule set) can start without any configured endpoint.
+pub async fn build_routing_snapshot(
+    config: &ClientConfig,
+    profile: ResourceProfile,
+) -> Result<RoutingSnapshot> {
+    let compiled = config.routing.compile_with_limit(profile.max_rules())?;
+    let endpoint_key = config
+        .active_server()
+        .ok()
+        .map(|server| format!("{}|{}", config.effective_selected_id(), server.address));
+    let pool = if compiled.requires_proxy(config.routing.mode) {
+        let server = config.active_server()?;
+        let remote = resolve_address(config, &server.address).await?;
+        Some(Arc::new(build_pool(config, server, remote)?))
+    } else {
+        None
+    };
+    Ok(RoutingSnapshot {
+        mode: config.routing.mode,
+        rules: compiled,
+        pool,
+        wan_iface: config.wan_iface.clone(),
+        endpoint_key,
+    })
+}
+
 /// Ensures the client document has a REALITY private key, generating one when absent.
 pub(crate) fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
     if let Some(key) = &config.reality_private_key
@@ -538,6 +620,7 @@ mod tests {
             subscription: None,
             projection: None,
             reality_private_key: None,
+            routing: RoutingConfig::default(),
         }
     }
 
@@ -557,6 +640,56 @@ mod tests {
     #[test]
     fn accepts_the_shipped_document() {
         config().validate().expect("defaults are valid");
+    }
+
+    #[test]
+    fn direct_mode_runs_without_an_endpoint_but_global_needs_one() {
+        let mut direct = config();
+        direct.routing.mode = crate::routing::RoutingMode::Direct;
+        direct.wan_iface = None;
+        direct.validate().expect("direct document is valid");
+        assert!(direct.core_can_run());
+
+        let mut global = direct;
+        global.routing.mode = crate::routing::RoutingMode::Global;
+        global
+            .validate()
+            .expect("empty set is still a valid document");
+        assert!(!global.core_can_run());
+    }
+
+    #[test]
+    fn rejects_invalid_local_rules_but_keeps_subscription_diagnostics() {
+        let mut invalid = config();
+        invalid.routing.rules = vec!["GEOIP,CN,DIRECT".into()];
+        assert!(invalid.validate().is_err());
+
+        let mut lenient = config();
+        lenient.routing.subscription_rules = vec!["GEOIP,CN,DIRECT".into()];
+        lenient.validate().expect("subscription rule is skipped");
+        let compiled = lenient.routing.compile().expect("compiles");
+        assert_eq!(compiled.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn hard_profile_rejects_settings_above_its_ceiling() {
+        let mut config = config();
+        config.limits.max_connections = 1000;
+        config
+            .validate_with(ResourceProfile::Soft)
+            .expect("soft allows the larger value");
+        let error = config
+            .validate_with(ResourceProfile::Hard)
+            .expect_err("hard must refuse it");
+        assert!(
+            format!("{error}").contains("hard profile ceiling"),
+            "{error}"
+        );
+
+        let mut rules = config;
+        rules.limits.max_connections = 256;
+        rules.routing.rules = vec!["DOMAIN,a.example,DIRECT".into(); 1025];
+        assert!(rules.validate_with(ResourceProfile::Hard).is_err());
     }
 
     #[test]

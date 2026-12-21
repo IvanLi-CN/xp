@@ -66,6 +66,34 @@
       <p class="alert" id="endpointErr" role="alert"></p>
     </section>
 
+    <section aria-labelledby="routingTitle">
+      <h2 id="routingTitle">路由</h2>
+      <div class="stack">
+        <div class="field">
+          <span class="label" id="routingModeLabel">路由模式</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="routingModeLabel">
+            <label><input type="radio" name="routingMode" value="global" checked>全局</label>
+            <label><input type="radio" name="routingMode" value="rule">规则</label>
+            <label><input type="radio" name="routingMode" value="direct">直连</label>
+          </div>
+          <span class="hint" id="routingModeHint">所有 TCP 流量都经当前选中端点转发。</span>
+        </div>
+        <div class="field">
+          <label class="label" for="routingRules">本地规则（Mihomo 语法）</label>
+          <textarea id="routingRules" spellcheck="false"
+            placeholder="DOMAIN-SUFFIX,example.com,DIRECT&#10;MATCH,DIRECT"
+          ></textarea>
+          <span class="hint">每行一条，优先级高于订阅规则；支持 DOMAIN、DOMAIN-SUFFIX、
+            DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6、DST-PORT 与 MATCH。未被本地 DNS 解析的 IP
+            无法匹配域名规则。</span>
+        </div>
+        <p class="muted" id="routingSubscription"></p>
+        <div class="row"><button class="primary" id="routingBtn">保存路由设置</button></div>
+        <div class="outcome info" id="routingDiagnostics" aria-live="polite"></div>
+        <div class="outcome info" id="routingResult" aria-live="polite"></div>
+      </div>
+    </section>
+
     <section>
       <h2>粘贴端点</h2>
       <div class="stack">

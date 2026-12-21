@@ -8,6 +8,7 @@ import { ui } from "./state";
 import { detectKind, exportEndpoints, importPaste, mountImport } from "./views/import";
 import { buildMetrics } from "./views/metrics";
 import { mountEndpoints } from "./views/endpoints";
+import { markModeDirty, markRulesDirty, mountRouting, saveRouting } from "./views/routing";
 import {
   markEveryDirty,
   markUrlDirty,
@@ -23,6 +24,7 @@ const page = {
 };
 
 mountEndpoints(page);
+mountRouting(page);
 mountSubscription(page);
 mountImport(page);
 mountUpgrade(page);
@@ -127,6 +129,11 @@ byId("subBtn").onclick = () => void pullSubscription();
 byId("subEveryBtn").onclick = () => void saveInterval();
 byId<HTMLInputElement>("subUrl").addEventListener("input", markUrlDirty);
 byId<HTMLInputElement>("subEvery").addEventListener("input", markEveryDirty);
+document
+  .querySelectorAll<HTMLInputElement>('input[name="routingMode"]')
+  .forEach((input) => input.addEventListener("change", markModeDirty));
+byId<HTMLTextAreaElement>("routingRules").addEventListener("input", markRulesDirty);
+byId("routingBtn").onclick = () => void saveRouting();
 byId<HTMLInputElement>("upBinary").addEventListener("input", checkUpgradeForm);
 byId<HTMLInputElement>("upSha").addEventListener("input", checkUpgradeForm);
 byId("upBtn").onclick = () => void runUpgrade();

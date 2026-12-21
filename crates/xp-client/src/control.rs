@@ -1,8 +1,9 @@
 //! Control endpoint for `--role core` (ADR 0051).
 
-use crate::config::{ClientConfig, build_pool, resolve_address};
-use crate::dispatch::Dispatcher;
+use crate::config::{ClientConfig, build_routing_snapshot};
+use crate::dispatch::{Dispatcher, RoutingSnapshot};
 use crate::metrics::{Metrics, MetricsSnapshot};
+use crate::profile::ResourceProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -14,7 +15,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
-use xp_transport::Pool;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME: usize = 1 << 20;
@@ -28,9 +28,10 @@ pub struct CoreState {
     /// Bumped for every `Prepare`, so an activation can only apply the snapshot it was
     /// handed and a newer prepare invalidates an older one.
     prepared: AtomicU64,
-    pending: Mutex<Option<(u64, Pool)>>,
+    pending: Mutex<Option<(u64, RoutingSnapshot)>>,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<crate::dns::Resolver>,
+    profile: ResourceProfile,
     pub shutdown: Notify,
 }
 
@@ -39,6 +40,7 @@ impl CoreState {
         metrics: Arc<Metrics>,
         dispatcher: Arc<Dispatcher>,
         resolver: Arc<crate::dns::Resolver>,
+        profile: ResourceProfile,
     ) -> Self {
         Self {
             metrics,
@@ -50,6 +52,7 @@ impl CoreState {
             pending: Mutex::new(None),
             dispatcher,
             resolver,
+            profile,
             shutdown: Notify::new(),
         }
     }
@@ -210,22 +213,20 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                 // activated either: an out-of-range field or an unusable dial option has to
                 // be reported here, while the running generation is still serving.
                 config
-                    .validate()
+                    .validate_with(state.profile)
                     .map_err(|error| format!("invalid snapshot: {error:#}"))?;
-                let server = config.active_server().map_err(|error| format!("{error}"))?;
-                let remote = resolve_address(&config, &server.address)
+                build_routing_snapshot(&config, state.profile)
                     .await
-                    .map_err(|error| format!("{error}"))?;
-                build_pool(&config, server, remote).map_err(|error| format!("{error}"))
+                    .map_err(|error| format!("{error}"))
             }
             .await;
             match prepared {
-                Ok(pool) => {
+                Ok(snapshot) => {
                     // Allocating and installing under one lock keeps a newer prepare from
                     // being overwritten by an older one that lost a race after its await.
                     let mut pending = state.pending.lock().expect("pending");
                     let staged = state.prepared.fetch_add(1, Ordering::Relaxed);
-                    *pending = Some((staged, pool));
+                    *pending = Some((staged, snapshot));
                     drop(pending);
                     state.set_state(GenerationState::Prepared);
                     reply_with(state, request.request_id, staged, true, None)
@@ -263,11 +264,13 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     )),
                 );
             }
-            let (_, pool) = pending.take().expect("generation matched");
+            let (_, snapshot) = pending.take().expect("generation matched");
             drop(pending);
-            state.dispatcher.replace(pool);
-            // Answers taken through the previous endpoint must not outlive it.
-            state.resolver.clear();
+            if state.dispatcher.replace(snapshot) {
+                // Answers taken through the previous endpoint must not outlive it. A mode or
+                // rule-only change keeps the cache and its domain mappings.
+                state.resolver.clear();
+            }
             state.generation.store(generation, Ordering::Relaxed);
             state.set_state(GenerationState::Active);
             reply(state, request.request_id, true, None)

@@ -10,6 +10,98 @@ S0 可行性已完成并有运行证据。S1 数据面（TUN、smoltcp 桥接、
 产品限制：v1 只代理 TCP，UDP 不中继，QUIC / HTTP/3 / WireGuard 等不经过隧道；未被本地处理的 UDP 回 ICMP port unreachable。管理页与包内
 README 均已明示。
 
+## 客户端路由模式（已实现）
+
+`config.json` 新增可选 `routing {mode, rules[], subscription_rules[]}`，缺省 `global` 兼容旧文档。
+`routing.rs` 负责 Mihomo 风格解析与有序匹配，`dispatch.rs` 的 `RoutingSnapshot` / `PolicyRouter`
+负责 `Direct` / `Proxy` / `Reject`：
+
+- `global`：非 DNS 流量走当前选中端点；`direct`：core 直接经 WAN TCP 拨号（设置 `wan_iface` 时
+  绑定接口），无端点也能启动；`rule`：本地规则优先、订阅规则随后、首条命中生效，无 `MATCH` 时
+  兜底直连。
+- 首版匹配器：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`DST-PORT`、
+  `MATCH`；接受 `no-resolve`。`MATCH` 必须在各自列表末尾；目标为 `DIRECT` / `PROXY` / `REJECT`
+  (`REJECT-DROP` 归一为拒绝)，订阅中的代理组/节点名归一为 `PROXY` 并产生诊断。本地规则非法
+  拒绝保存；订阅非法/不支持规则跳过并进入最多 64 条诊断。规则上限 4096、单行 512 字节。
+- `Prepare` 构造 `RoutingSnapshot`，`Activate` 原子替换；既有流保留旧快照，新流使用新快照。
+  仅改变模式/规则时保留 DNS 缓存与域名映射，选中端点变化时才 `Resolver::clear()`。
+- DNS：`global` / 有池的 `rule` 经隧道 DNS-over-TCP，`direct` / 无池规则集经 WAN 直连同一
+  `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA 答案写入有界（4096）、带 TTL 的
+  `IP → 域名` 关联表，域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配
+  IP/端口规则。
+- 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
+  本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。
+- 管理面：`GET /api/status` 的 `routing` 对象新增 `mode`、`rules`、`subscription_rules`、
+  `rules_count`、`subscription_rules_count` 与 `diagnostics`；`PUT /api/routing` 保存并热应用模式与本地规则；
+  `client-web` 新增路由模式三态、原始规则文本框与诊断展示。
+- 指标：`/api/status` 与 core metric 快照新增 `direct_flows` / `proxy_flows` /
+  `rejected_flows` 计数。
+
+已知边界：不实现 `DOMAIN-REGEX`、`GEOIP`、`GEOSITE`、`RULE-SET`、`PROCESS-*`、`AND/OR/NOT`、
+proxy-groups 或按规则选择其他端点；`schema_version: 1` 的旧 core 忽略 `routing`，非 `global`
+模式降级前必须恢复兼容配置。
+
+## 资源档位（软路由 / 硬路由，ADR 0055）
+
+`--profile auto|soft|hard`（缺省 `auto`）在启动时解析：`auto` 读 `/proc/meminfo`
+`MemTotal`，低于 256 MiB 选 `hard`，否则 `soft`，读取失败按 `hard`。`daemon` 解析一次后以
+`--profile <soft|hard>` 启动 `core`；OpenWrt 的 `/etc/config/xp-client` 提供
+`option profile 'auto'` 并由 procd 传入。profile 不写入 `config.json`，不进入集群投影。
+
+档位是上限而不是静默裁剪：`ClientConfig::validate_with(profile)` 检查
+`limits.max_connections`、`limits.tcp_buffer_kib`、`dns.cache_entries` 与规则编译上限；
+daemon 的启动、`PUT /api/config`、`PUT /api/routing`、`PUT /api/subscription`、导入/刷新、
+`apply_config` 与 core 的 `Prepare` 都走同一校验。超限时报错包含字段、档位和上限，并提示
+`use --profile soft or lower it`。
+
+| 项                          | soft  | hard |
+| --------------------------- | ----- | ---- |
+| `limits.max_connections`    | 10000 | 256  |
+| `limits.tcp_buffer_kib`     | 1024  | 16   |
+| `dns.cache_entries`         | 65536 | 512  |
+| 编译规则                    | 4096  | 1024 |
+| Domain Association          | 4096  | 1024 |
+| DNS 在途请求                | 64    | 16   |
+| 管理 API 并发连接           | 64    | 16   |
+| tokio worker 线程（每进程） | 默认  | 1    |
+
+实现位置：`profile.rs` 定义档位与自动判定；`main.rs` 解析 `--profile` 并按档位配置 tokio
+runtime；`config.rs` 的 `validate_with` 与 `routing.rs` 的 `compile_with_limit` 执行配置上限；
+`dns.rs` 的 `Resolver::with_profile` 设置 Domain Association 容量；`netstack.rs` 的
+`NetstackConfig.dns_inflight` 与 `daemon.rs` 的 permits 使用档位值；`/api/status` 返回解析后的
+`profile`。随包默认配置（256 连接 / 8 KiB / 512 缓存）在 `hard` 档合法。
+
+验证：`profile.rs` 单测覆盖 128/240 MiB 选 hard、512 MiB 选 soft、不可读回退 hard 与
+`MemTotal` 解析；`config.rs` 单测覆盖 soft 接受而 hard 拒绝超限配置及 1025 条本地规则；
+`routing.rs` 单测覆盖档位规则上限对本地报错、对订阅截断并产生诊断。
+
+agent VM 实跑（x86_64 musl）：
+
+- `cargo test -p xp-client --all-targets`：84 passed；`clippy -D warnings` 通过。
+- `--profile hard` 启动 daemon：`/api/status` 返回 `"profile":"hard"`，daemon 门禁全部通过
+  （热切换、升级 9.9.9、坏 checksum 拒绝、失败脚本回滚 `rolled_back=true`）。
+- `--profile hard` 启动 core 跑 `routing-e2e`：`routing-e2e: PASS`。
+- 硬路由超限配置 `dns.cache_entries=1024`：启动被拒，输出
+  `hard profile ceiling of 512; use --profile soft or lower it`，退出码 1。
+- 同一 4 GiB VM 不传 `--profile`：auto 解析为 `soft`，daemon 门禁通过。
+- 回归：`lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 全部通过。
+
+### 三模式路由门禁（agent VM）
+
+`scripts/xp-client-routing-e2e.sh` 用真实 TUN、`xp-lan` 命名空间与同机 `xp-proxy` 覆盖：
+
+- `global`：LAN 请求经 xp-proxy 到达 origin，正文 `peer=10.99.0.1`，`proxy_flows=1`。
+- `rule` 首条命中：规则先 `IP-CIDR,10.99.0.0/24,DIRECT` 再同 CIDR `PROXY`，正文
+  `peer=10.99.1.1`，`direct_flows=1`。
+- `direct` 无端点配置：模式切到 `direct` 且删除 `server`/`endpoints`，正文仍为
+  `peer=10.99.1.1`，`direct_flows=2`，core 未重启。
+- `rule` + `REJECT`：请求失败、无 origin 连接，`rejected_flows=1`。
+- 切回 `rule` + `PROXY`：正文恢复 `peer=10.99.0.1`，`proxy_flows=2`；全程 core pid 不变。
+
+- 回归：`cargo test -p xp-client` 84 passed（Linux）。
+- 回归：`cargo clippy -p xp-client --all-targets -- -D warnings` 通过。
+- 回归：`s1-e2e`、`lan-e2e`、`protocol-e2e`、`refresh-e2e`、`daemon-test` 全部通过。
+
 ## 本轮评审整改
 
 - 控制面：`prepare` 返回单调 generation，`activate` 必须精确匹配；新的 `prepare` 使旧值失效，避免把调用方未确认的快照激活。
@@ -230,6 +322,27 @@ veth/netem/python3/opkg，因此用源地址策略路由代替 netns，丢包门
 变化）。8 KiB 档每连接约 23 KiB，64 KiB 档约 41 KiB；64 KiB 是高 RTT 链路的调优档，默认
 仍为 8 KiB。
 
+### 路由引擎性能（agent VM，x86_64 musl，2 vCPU / 4 GiB）
+
+规则决策是每条新连接一次，位于首包之前，成本与数据面拷贝不在同一量级。
+
+| 规则数 | 编译    | 最坏决策（未命中，线性扫完） | 首条命中 | 额外 RSS |
+| ------ | ------- | ---------------------------- | -------- | -------- |
+| 16     | 0.09 ms | 98 ns                        | 51 ns    | 60 KiB   |
+| 256    | 0.19 ms | 895 ns                       | 48 ns    | 48 KiB   |
+| 1024   | 0.52 ms | 3.1 us                       | 53 ns    | 168 KiB  |
+| 4096   | 1.79 ms | 13.3 us                      | 73 ns    | 620 KiB  |
+
+同一 VM 的端到端对照（`s1-bench.sh`，100 MiB 单流）：无规则 `global` 132.7 Mbps、256 连接
+RSS 8.3 MiB；注入 4096 条 `rule` 规则后 137.9 Mbps、RSS 8.96 MiB、每 100 MiB 消耗 3.82 s
+CPU。规则决策没有可测的吞吐影响；瓶颈仍是 smoltcp 单流拷贝。
+
+单核受限（`taskset` 只留一个 CPU）时该 2 vCPU VM 落在 92–99 Mbps，低于 100 Mbps 门禁，说明
+吞吐上限主要由单核拷贝决定，而不是规则引擎。此前 8 vCPU VM 的同一门禁为 388 Mbps。
+
+未做真实路由器（MIPS/ARM 小核）实测；上表是 x86_64 LXC 数据。4096 条是配置上限，实际订阅
+通常在数百条量级，决策成本在亚微秒级。
+
 ### procd 生命周期（同一台真机）
 
 把二进制装到 `/usr/bin/xp-client`，用包内 procd 单元验证托管形态：
@@ -433,8 +546,9 @@ S0 的 5.29 MiB 基线内。
   不支持的条目进入 `skipped`，不静默丢弃。
 - `store.rs`：进程级保存锁、每进程 staging 文件、`0600`、`sync_all`、原子 `rename` 与目录
   `fsync`。
-- `control.rs`：`Prepare` 接收完整客户端配置并构造新 `Pool`；`Activate` 通过 `arc-swap`
-  原子替换，既有流保持旧池，新流使用新池；`Drain` / `Rollback` 在 v1 返回 not implemented。
+- `control.rs`：`Prepare` 接收完整客户端配置并构造 `RoutingSnapshot`（模式、规则与可选出站池）；
+  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；只有选中端点变化
+  才清空 DNS 缓存；`Drain` / `Rollback` 在 v1 返回 not implemented。
 - `client-web/`：独立管理页前端工程（Vite + TypeScript）；产物由
   `scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，每 2 秒轮询
   `/api/status`，订阅来源字段统一转义。
@@ -468,10 +582,10 @@ S0 的 5.29 MiB 基线内。
 
 ### CI 门禁（GitHub Actions）
 
-`ci.yml` 的 `xp-client-gates` 作业在每次 PR 上跑六道纯代码门禁：数据面（`s1-e2e`）、
-LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自动刷新（`refresh-e2e`）、
-升级与回滚（`daemon-test`），以及包树与卸载残留（`build-openwrt-package.sh` +
-`uninstall-gate`）。前五道跑宿主构建；最后一道另建一次 `x86_64-unknown-linux-musl` 产物，
+`ci.yml` 的 `xp-client-gates` 作业在每次 PR 上跑七道纯代码门禁：数据面（`s1-e2e`）、
+LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种上游（`protocol-e2e`）、
+订阅自动刷新（`refresh-e2e`）、升级与回滚（`daemon-test`），以及包树与卸载残留（`build-openwrt-package.sh` +
+`uninstall-gate`）。前六道跑宿主构建；最后一道另建一次 `x86_64-unknown-linux-musl` 产物，
 因为设备收到的就是这个静态二进制，而它需要 `musl-tools`、`lua5.1` 与 `luac` 别名。
 真机门禁（`xp-client-device-gate.sh`）需要一台连得上的路由器，不进入 CI，仍在真机上手工执行。
 门禁直接操作 TUN、netns、`ip rule` 与 `sysctl`，
@@ -488,8 +602,9 @@ LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：44 passed，覆盖导入、配置校验、store、DNS（含问答匹配与剩余
-  TTL）、netstack、控制面与 daemon 单元，以及升级暂存摘要。
+- `cargo test -p xp-client`：84 passed（Linux 实测），覆盖资源档位与上限校验、路由解析/匹配、订阅规则导入、
+  导入、配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
+  控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。
 - `cargo test -p xp-proxy`：60 passed。
 
@@ -500,7 +615,7 @@ LAN 转向与 DNS（`lan-e2e`）、三种上游（`protocol-e2e`）、订阅自�
   uptime 反推，`reset_at` 只在同一 daemon 观察到 core 的 pid 变化时出现；daemon 门禁在升级前
   断言 `since` 有值且 `reset_at` 为 null，升级后断言 `reset_at` 有值。页面显示同一对事实。
   计数本身仍不跨进程持久化，这是选择不做闪存写放大，不是静默归零。
-- **DNS**：TTL 缓存、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发上限
+- **DNS**：TTL 缓存（LRU 淘汰，命中毒提为最近使用）、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发上限
   与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并、
   EDNS0 缓冲协商与 A/AAAA 并行引导解析均已实现；EDNS0 侧应答自带 `OPT`（公布 1232），有效
   上限取 `min(客户端公布值, 1232)` 且不低于 512，客户端未带 `OPT` 时不添加。传输上限与报文

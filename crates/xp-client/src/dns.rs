@@ -1,12 +1,14 @@
-//! Local DNS responder (ADR 0049).
-//! Queries are answered from a bounded cache; misses are forwarded to the configured
-//! upstream over a TCP flow through the tunnel. There is no plaintext fallback: when the
-//! tunnel is unavailable the responder returns `SERVFAIL`.
+//! Local DNS responder (ADR 0049). Bounded cache, mode-aware upstream TCP path, and a
+//! bounded IP-to-domain association for routing rules.
 
 use crate::dispatch::Dispatcher;
+use crate::domain_association::DomainAssociation;
+use crate::profile::ResourceProfile;
+use lru::LruCache;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,8 +56,8 @@ fn push_opt(out: &mut Vec<u8>) {
 /// Answer cache and upstream client.
 pub struct Resolver {
     upstream: SocketAddr,
-    cache_capacity: usize,
-    cache: Mutex<HashMap<(String, u16), CacheEntry>>,
+    cache: Mutex<LruCache<(String, u16), CacheEntry>>,
+    domains: DomainAssociation,
     inflight: Mutex<HashMap<(String, u16), Arc<Notify>>>,
     generation: AtomicU64,
 }
@@ -95,10 +97,20 @@ struct Query {
 
 impl Resolver {
     pub fn new(upstream: SocketAddr, cache_capacity: usize) -> Self {
+        Self::with_profile(upstream, cache_capacity, ResourceProfile::Soft)
+    }
+
+    /// Builds a resolver whose domain-association table follows the active profile.
+    pub fn with_profile(
+        upstream: SocketAddr,
+        cache_capacity: usize,
+        profile: ResourceProfile,
+    ) -> Self {
+        let capacity = NonZeroUsize::new(cache_capacity.max(16)).expect("capacity is non-zero");
         Self {
             upstream,
-            cache_capacity: cache_capacity.max(16),
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LruCache::new(capacity)),
+            domains: DomainAssociation::new(profile.domain_entries()),
             inflight: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
         }
@@ -111,6 +123,11 @@ impl Resolver {
         // the previous endpoint saw.
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.cache.lock().expect("cache").clear();
+        self.domains.clear();
+    }
+
+    pub fn domain_for(&self, address: IpAddr) -> Option<String> {
+        self.domains.lookup(address)
     }
 
     /// Answers from the cache alone, without taking an upstream permit.
@@ -204,15 +221,26 @@ impl Resolver {
         let now = Instant::now();
         let key = (name.to_owned(), qtype);
         let mut cache = self.cache.lock().expect("cache");
-        let entry = cache.get(&key)?;
-        if entry.expires <= now {
-            cache.remove(&key);
-            return None;
+        let expired = {
+            match cache.get(&key) {
+                // A hit promotes the entry to most-recently-used, which is what keeps a hot
+                // name resident while one-off lookups age out at capacity.
+                Some(entry) if entry.expires > now => {
+                    // Advertising the full TTL again or flooring a short remainder would both
+                    // outlive the record on the client side, so a near-expiry hit reports
+                    // exactly what is left.
+                    let left = u32::try_from(entry.expires.duration_since(now).as_secs())
+                        .unwrap_or(MAX_TTL);
+                    return Some((entry.addresses.clone(), left.min(MAX_TTL)));
+                }
+                Some(_) => true,
+                None => return None,
+            }
+        };
+        if expired {
+            cache.pop(&key);
         }
-        // Advertising the full TTL again or flooring a short remainder would both outlive the
-        // record on the client side, so a near-expiry hit reports exactly what is left.
-        let left = u32::try_from(entry.expires.duration_since(now).as_secs()).unwrap_or(MAX_TTL);
-        Some((entry.addresses.clone(), left.min(MAX_TTL)))
+        None
     }
 
     fn store(&self, name: &str, qtype: u16, addresses: Vec<IpAddr>, ttl: u32) {
@@ -223,23 +251,12 @@ impl Resolver {
         let mut addresses = addresses;
         addresses.truncate(MAX_CACHED_ADDRESSES);
         let ttl = ttl.clamp(MIN_TTL, MAX_TTL);
+        let expires = Instant::now() + Duration::from_secs(u64::from(ttl));
+        self.domains.record(name, &addresses, expires);
         let mut cache = self.cache.lock().expect("cache");
-        if cache.len() >= self.cache_capacity {
-            let now = Instant::now();
-            cache.retain(|_, entry| entry.expires > now);
-            if cache.len() >= self.cache_capacity
-                && let Some(key) = cache.keys().next().cloned()
-            {
-                cache.remove(&key);
-            }
-        }
-        cache.insert(
-            (name.to_owned(), qtype),
-            CacheEntry {
-                addresses,
-                expires: Instant::now() + Duration::from_secs(u64::from(ttl)),
-            },
-        );
+        // `put` evicts the least-recently-used entry once the capacity is reached, so a hot
+        // name survives a stream of one-off lookups instead of being dropped at random.
+        cache.put((name.to_owned(), qtype), CacheEntry { addresses, expires });
     }
 
     async fn fetch(
@@ -304,10 +321,7 @@ impl Resolver {
 
     async fn upstream(&self, query: &[u8], dispatcher: &Dispatcher) -> io::Result<Vec<u8>> {
         let target = Target::new(self.upstream.ip().to_string(), self.upstream.port());
-        let mut flow = dispatcher
-            .connect(&target)
-            .await
-            .map_err(io::Error::other)?;
+        let mut flow = dispatcher.connect_dns(&target).await?;
         let len = u16::try_from(query.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "query too long"))?
             .to_be_bytes();
@@ -768,233 +782,5 @@ fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Adds the OPT pseudo-record an EDNS0 resolver puts in its query.
-    fn edns_query(name: &str, qtype: u16, payload: u16) -> Vec<u8> {
-        let mut message = query(name, qtype);
-        message[11] = 1;
-        message.push(0);
-        message.extend_from_slice(&TYPE_OPT.to_be_bytes());
-        message.extend_from_slice(&payload.to_be_bytes());
-        message.extend_from_slice(&[0u8; 4]);
-        message.extend_from_slice(&0u16.to_be_bytes());
-        message
-    }
-    fn query(name: &str, qtype: u16) -> Vec<u8> {
-        build_query(0x1234, name, qtype).expect("query")
-    }
-
-    #[test]
-    fn cached_answers_report_the_remaining_ttl() {
-        let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
-        resolver.store(
-            "example.com",
-            TYPE_A,
-            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
-            120,
-        );
-        let (addresses, ttl) = resolver.lookup("example.com", TYPE_A).expect("hit");
-        assert_eq!(addresses.len(), 1);
-        assert!((MIN_TTL..=120).contains(&ttl), "ttl {ttl}");
-    }
-
-    #[test]
-    fn rejects_a_name_that_cannot_be_encoded() {
-        assert!(build_query(1, "", TYPE_A).is_none());
-        let long = "a".repeat(64);
-        assert!(build_query(1, &long, TYPE_A).is_none());
-    }
-
-    #[test]
-    fn truncates_a_reply_that_cannot_fit_one_datagram() {
-        let message = query("example.com", TYPE_A);
-        let parsed = parse_query(&message).expect("query");
-        let many: Vec<IpAddr> = (0..200)
-            .map(|index| IpAddr::V4(Ipv4Addr::new(10, 0, index, 1)))
-            .collect();
-        let response = build_response(&message, &parsed, &many, 60, UDP_LIMIT);
-        assert!(response.len() <= UDP_LIMIT, "{}", response.len());
-        assert_eq!(
-            u16::from_be_bytes([response[2], response[3]]) & 0x0200,
-            0x0200
-        );
-    }
-
-    #[test]
-    fn answers_an_edns_query_with_an_opt_record() {
-        let message = edns_query("example.com", TYPE_A, 4096);
-        let parsed = parse_query(&message).expect("query");
-        assert_eq!(parsed.edns, Some(4096));
-        let response = build_response(
-            &message,
-            &parsed,
-            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
-            120,
-            UDP_LIMIT,
-        );
-        // The response carries its own OPT rather than echoing the client's advertised
-        // size: a larger statement here would invite a datagram this responder never sends.
-        assert_eq!(
-            u16::from_be_bytes([response[10], response[11]]),
-            1,
-            "arcount"
-        );
-        let opt = response.len() - OPT_RECORD_LEN;
-        assert_eq!(
-            u16::from_be_bytes([response[opt + 1], response[opt + 2]]),
-            TYPE_OPT
-        );
-        assert_eq!(
-            u16::from_be_bytes([response[opt + 3], response[opt + 4]]),
-            UDP_LIMIT as u16
-        );
-    }
-
-    #[test]
-    fn bounds_the_answer_by_the_advertised_buffer() {
-        let message = edns_query("example.com", TYPE_A, 512);
-        let parsed = parse_query(&message).expect("query");
-        let many: Vec<IpAddr> = (0..200)
-            .map(|index| IpAddr::V4(Ipv4Addr::new(10, 0, index, 1)))
-            .collect();
-        let response = build_response(&message, &parsed, &many, 60, UDP_LIMIT);
-        assert!(response.len() <= 512, "{}", response.len());
-        assert_eq!(
-            u16::from_be_bytes([response[2], response[3]]) & 0x0200,
-            0x0200
-        );
-    }
-
-    #[test]
-    fn leaves_a_plain_query_without_an_opt_record() {
-        let message = query("example.com", TYPE_A);
-        let parsed = parse_query(&message).expect("query");
-        assert_eq!(parsed.edns, None);
-        let response = build_response(
-            &message,
-            &parsed,
-            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
-            120,
-            UDP_LIMIT,
-        );
-        assert_eq!(
-            u16::from_be_bytes([response[10], response[11]]),
-            0,
-            "arcount"
-        );
-    }
-
-    #[test]
-    fn folds_the_cache_key_case() {
-        let upper = parse_query(&query("Example.COM", TYPE_A)).expect("query");
-        let lower = parse_query(&query("example.com", TYPE_A)).expect("query");
-        assert_eq!(upper.name, lower.name);
-    }
-
-    #[test]
-    fn does_not_cache_a_zero_ttl() {
-        let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
-        resolver.store(
-            "example.com",
-            TYPE_A,
-            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
-            0,
-        );
-        assert!(resolver.lookup("example.com", TYPE_A).is_none());
-    }
-
-    #[test]
-    fn parses_and_echoes_the_question() {
-        let message = query("example.com", TYPE_A);
-        let parsed = parse_query(&message).expect("query");
-        assert_eq!(parsed.name, "example.com");
-        assert_eq!(parsed.qtype, TYPE_A);
-        let response = build_response(
-            &message,
-            &parsed,
-            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
-            120,
-            UDP_LIMIT,
-        );
-        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
-        let (addresses, ttl) = parse_answers(&response, TYPE_A).expect("answers");
-        assert_eq!(addresses.len(), 1);
-        assert_eq!(ttl, 120);
-        let (name, pos) = read_name(&response, 12).expect("echo");
-        assert_eq!(name, "example.com");
-        assert_eq!(
-            u16::from_be_bytes([response[pos], response[pos + 1]]),
-            TYPE_A
-        );
-    }
-
-    #[test]
-    fn builds_servfail_without_answers() {
-        let message = query("example.com", TYPE_AAAA);
-        let parsed = parse_query(&message).expect("query");
-        let response = build_error(&message, &parsed, 2);
-        assert_eq!(response[3] & 0x0F, 2);
-        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
-        let truncated = build_truncated(&message, &parsed, 3);
-        assert_eq!(truncated[3] & 0x0F, 3);
-        assert_eq!(
-            u16::from_be_bytes([truncated[2], truncated[3]]) & 0x0200,
-            0x0200
-        );
-    }
-
-    #[test]
-    fn does_not_extend_the_remaining_ttl() {
-        let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
-        resolver.store(
-            "example.com",
-            TYPE_A,
-            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
-            30,
-        );
-        // `store` floors the lifetime, so a short remainder is only reachable by an entry
-        // that has already aged.
-        {
-            let mut cache = resolver.cache.lock().expect("cache");
-            let entry = cache
-                .get_mut(&("example.com".to_owned(), TYPE_A))
-                .expect("cached");
-            entry.expires = Instant::now() + Duration::from_secs(3);
-        }
-        let (_, ttl) = resolver.lookup("example.com", TYPE_A).expect("hit");
-        assert!(ttl <= 3, "ttl {ttl}");
-    }
-
-    #[test]
-    fn rejects_an_answer_to_a_different_question() {
-        let asked = query("example.com", TYPE_A);
-        let parsed_asked = parse_query(&asked).expect("query");
-        let honest = build_response(
-            &asked,
-            &parsed_asked,
-            &[IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6))],
-            60,
-            UDP_LIMIT,
-        );
-        assert!(answers_the_question(&asked, &parsed_asked, &honest));
-        let other = query("evil.example", TYPE_A);
-        let parsed_other = parse_query(&other).expect("query");
-        let poison = build_response(
-            &other,
-            &parsed_other,
-            &[IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6))],
-            60,
-            UDP_LIMIT,
-        );
-        assert!(!answers_the_question(&asked, &parsed_asked, &poison));
-    }
-
-    #[test]
-    fn ignores_responses() {
-        let mut message = query("example.com", TYPE_A);
-        message[2] |= 0x80;
-        assert!(parse_query(&message).is_none());
-    }
-}
+#[path = "dns_tests.rs"]
+mod tests;

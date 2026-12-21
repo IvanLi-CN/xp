@@ -235,6 +235,8 @@ _Avoid_: Second subscription, client-specific membership
 
 ### External Resources
 
+### External Resources
+
 **External Resource**:
 A Geo data file or provider document obtained outside XP's generated system provider.
 _Avoid_: Subscription node, upstream proxy
@@ -274,6 +276,51 @@ _Avoid_: Upstream origin, cluster primary
 **Mirrorable Resource**:
 An External Resource eligible for access through XP's Resource Mirror.
 _Avoid_: Any URL, proxied resource
+
+### Client Routing
+
+**Routing Mode**:
+The client's selected policy for non-DNS flows: `global` sends every flow through the selected
+endpoint, `rule` evaluates the ordered rule list, and `direct` sends every flow over the WAN.
+_Avoid_: Proxy mode, bypass mode, transparent flag
+
+**Routing Rule**:
+One ordered Mihomo-style match condition with a Policy Target. The first matching rule wins; a
+terminal `MATCH` rule supplies the fallback when present.
+_Avoid_: Filter, ACL, rule line
+
+**Policy Target**:
+The outcome a routing rule selects for a flow: Direct, Proxy (the selected endpoint), or Reject.
+_Avoid_: Proxy group, node choice, policy action
+
+**Subscription Rules**:
+The routing rules carried by the current Mihomo profile or feed, kept separate from operator-authored
+local rules and replaced only by a successful refresh.
+_Avoid_: Remote policy, provider rules, inherited rules
+
+**Domain Association**:
+A bounded record that a destination IP was returned for a domain by the client's local DNS
+resolver, valid for the answer's lifetime. It lets domain rules match a connection without SNI
+sniffing and does not claim the hostname of literal-IP or externally resolved traffic.
+_Avoid_: Fake IP, sniffed host, reverse DNS
+
+### Client Resource Profiles
+
+**Resource Profile**:
+A startup-selected resource budget for the client: `soft` for routers with ample memory and
+disk, `hard` for memory-constrained routers. It caps settings and working sets; it never rewrites
+operator configuration.
+_Avoid_: Mode, tier, performance preset
+
+**Soft Router**:
+A router with enough memory and disk to run larger caches, buffers, connection counts, and rule
+sets without memory pressure.
+_Avoid_: x86 router, server
+
+**Hard Router**:
+A memory-constrained router, typically around 128 MiB RAM, that keeps working sets and
+concurrency small.
+_Avoid_: Low-end, embedded mode
 
 ## DDNS
 

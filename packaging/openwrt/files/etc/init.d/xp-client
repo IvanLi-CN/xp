@@ -6,13 +6,14 @@ START=95
 STOP=10
 
 start_service() {
-	local enabled listen config control_socket
+	local enabled listen config control_socket profile
 	config_load xp-client
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
 	config_get listen main listen '127.0.0.1:6170'
 	config_get config main config '/etc/xp-client/config.json'
 	config_get control_socket main control_socket '/var/run/xp-client/core.sock'
+	config_get profile main profile 'auto'
 
 	# The unprivileged core binds the control socket, so the directory belongs to that
 	# account; the daemon still reaches the socket as root (ADR 0052).
@@ -26,7 +27,8 @@ start_service() {
 		--role daemon \
 		--config "$config" \
 		--control-socket "$control_socket" \
-		--listen "$listen"
+		--listen "$listen" \
+		--profile "$profile"
 	# Bounded respawn: five restarts five seconds apart, then the instance stays
 	# down so LuCI/status shows a failed service instead of a device that flaps
 	# forever on a bad config or a missing capability.

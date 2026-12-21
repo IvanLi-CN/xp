@@ -24,8 +24,46 @@ dist/openwrt-xp-client/
 
 The init script runs `xp-client --role daemon`; the daemon spawns and supervises
 `--role core`. `/etc/config/xp-client` carries `enabled`, `listen`, `config`,
-`control_socket` and the steering policy; every endpoint and transport setting
-lives in `/etc/xp-client/config.json`.
+`control_socket`, `profile` and the steering policy; every endpoint and transport
+setting lives in `/etc/xp-client/config.json`.
+
+## Resource profiles
+
+`option profile 'auto'` (default) picks a startup resource profile for the
+router class:
+
+- `auto`: reads `/proc/meminfo` `MemTotal`; below 256 MiB selects `hard`,
+  otherwise `soft`; an unreadable value falls back to `hard`.
+- `soft`: soft routers with ample RAM/disk. Allows the full configuration
+  ceilings: 10000 connections, 1024 KiB TCP buffers, 65536 DNS cache entries,
+  4096 rules, default tokio workers.
+- `hard`: memory-constrained routers around 128 MiB. Ceilings are 256
+  connections, 16 KiB TCP buffers, 512 DNS cache entries, 1024 rules, 1024
+  domain associations, 16 in-flight DNS queries, 16 management connections and
+  one tokio worker per process.
+
+The profile is a ceiling, not a silent clamp: a `config.json` value above the
+selected profile is rejected at startup, `Prepare`, API writes and subscription
+installs with the field, profile and limit named. `/api/status` reports the
+resolved `profile`. Changing the profile needs a service restart; routing mode
+and rule changes still hot-apply. The profile is node-local and never enters
+`config.json`, the cluster projection or Raft.
+
+Operator preferences:
+
+- **Hard router (128–256 MiB), `hard` (auto)**: keep the shipped
+  `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries).
+  Keep rules ≤1024 and avoid oversized rule subscriptions. Do not raise the
+  limits or force `soft`.
+- **Soft router (ample RAM/disk), `soft` (auto)**: start from the shipped
+  defaults, then raise `max_connections`, `tcp_buffer_kib` (64 KiB is a
+  reasonable high-RTT starting point), `dns.cache_entries` (4096–16384) and
+  rules (up to 4096) as needed. Disk is for upgrade staging/backups, not for
+  DNS caches.
+
+Both classes keep the same upgrade/rollback rules and reserve enough free space
+for the upgrade transaction. Before copying a `config.json` between routers,
+check it against the target profile's ceilings.
 
 `stop_service` delegates to `xp-client-uninstall --stop-only`, so stopping the
 service and removing the package share one process-cleanup sequence instead of

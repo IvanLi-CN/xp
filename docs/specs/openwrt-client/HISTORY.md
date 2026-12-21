@@ -1,5 +1,42 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-21：软硬路由资源档位与 LRU 缓存
+
+- 新增 ADR 0055 与 SPEC `REQ-PROFILE`：`--profile auto|soft|hard`（缺省 auto）在启动时
+  解析；`auto` 按 `/proc/meminfo` 的 `MemTotal`（<256 MiB → hard）判定，daemon 解析后以同一
+  档位启动 core；OpenWrt UCI 新增 `option profile 'auto'` 并由 procd 传入。
+- 档位是配置与内部表上限，拒绝而不静默裁剪：soft 沿用 10000 连接 / 1024 KiB 缓冲 / 65536
+  DNS 缓存 / 4096 规则；hard 为 256 / 16 KiB / 512 / 1024，另有 Domain Association 1024、
+  DNS 在途 16、管理 API 并发 16、每进程 1 个 tokio worker。`/api/status` 返回解析后的
+  `profile`；启动、API 写入、订阅安装与 core `Prepare` 均按档位校验。
+- DNS 应答缓存与 Domain Association 改为 LRU（`lru` 0.18），命中提升为最近使用，替代
+  原先的 `HashMap` 任意淘汰；新增 LRU 淘汰测试。
+- 文档：ADR 0055、SPEC `REQ-PROFILE`、`GLOSSARY.md` 的 Resource Profile / Soft Router /
+  Hard Router、`packaging/openwrt/README.md` 的档位与运营偏好表。
+- 验证（Linux musl VM）：84 个 xp-client 单测通过；`--profile hard` 下 daemon 门禁（状态
+  `profile=hard`、升级/回滚）与 `routing-e2e` 通过；`dns.cache_entries=1024` 在 hard 档启动被
+  拒并提示档位上限；同一 VM 不传 `--profile` 时 auto 解析为 `soft`，daemon 门禁通过；
+  `lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 回归通过。
+
+## 2026-12-19：客户端三模式路由与 Mihomo 风格规则
+
+- 新增 ADR 0054 与 SPEC `REQ-ROUTING`。`config.json` 增加可选 `routing` 块
+  （`mode`、`rules`、`subscription_rules`），缺省 `global` 兼容旧文档；模式与规则走
+  `Prepare`/`Activate` 热切换，
+  已建立连接保留旧快照，仅端点变化清空 DNS 缓存。
+- `routing.rs` 支持 `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `IP-CIDR6` /
+  `DST-PORT` / `MATCH`，目标 `DIRECT` / `PROXY` / `REJECT`；本地规则严格校验，订阅规则
+  宽松跳过并产生诊断，代理组名归一为 `PROXY`。`GEOIP`/`GEOSITE`/`RULE-SET`/`PROCESS-*` 等
+  明确列为不支持。
+- `dispatch.rs` 改为 `RoutingSnapshot` 策略路由：`direct` 由 core 直接经 WAN TCP 拨号并可无
+  端点启动，`reject` 在读取首包前关闭。DNS 解析器维护有界 `IP → 域名` TTL 关联供域名规则；
+  上游路径按模式选择隧道或 WAN 直连，DNS 请求不参与规则。
+- Mihomo `rules:` 导入为订阅规则，刷新失败保留旧规则；集群投影不携带规则。管理面新增
+  `PUT /api/routing`、状态诊断、模式三态与原始规则文本框。
+- 验证：Linux `cargo test -p xp-client` 78 passed、clippy `-D warnings` 通过；
+  `scripts/xp-client-routing-e2e.sh` 通过（global/rule 首条/direct 无端点/REJECT/切回 PROXY，
+  全程 core pid 不变），`s1`/`lan`/`protocol`/`refresh`/`daemon` 回归门禁均通过。
+
 ## 2026-12-17：第三轮评审整改
 
 - **空投影不再拖死守护进程**：无端点文档是集群撤掉出口时的合法结果，但 `run` 起来仍无条件

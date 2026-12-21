@@ -5,11 +5,13 @@
 //! dropped.
 
 use crate::config::{Endpoint, ServerConfig, TransportConfig};
+use crate::subscription_util::{
+    decode_userinfo, endpoint_id, host_port, percent_decode, require_uuid,
+};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use url::Url;
 
 /// The only SS2022 method the native data plane serves; every other one would import a
@@ -23,6 +25,9 @@ pub struct ImportReport {
     pub skipped: Vec<String>,
     /// Present only when the body was a cluster projection.
     pub policy: Option<ProjectionPolicy>,
+    /// Present when the body was a Mihomo profile: its ordered `rules:` lines, kept as
+    /// subscription rules. Share links and projections carry no rules.
+    pub rules: Option<Vec<String>>,
 }
 
 /// Parses a Mihomo profile. `client_key` fills the REALITY client private key.
@@ -46,11 +51,27 @@ pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
             }
         }
     }
+    let rules = profile_rules(&document, &mut skipped);
     Ok(ImportReport {
         endpoints,
         skipped,
         policy: None,
+        rules: Some(rules),
     })
+}
+
+fn profile_rules(document: &Value, skipped: &mut Vec<String>) -> Vec<String> {
+    let Some(sequence) = document.get("rules").and_then(Value::as_sequence) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for (index, item) in sequence.iter().enumerate() {
+        match item.as_str() {
+            Some(rule) => rules.push(rule.to_owned()),
+            None => skipped.push(format!("rules[{}]: not a string", index + 1)),
+        }
+    }
+    rules
 }
 
 /// Parses a fetched subscription body.
@@ -89,6 +110,7 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
         endpoints,
         skipped,
         policy: None,
+        rules: None,
     })
 }
 
@@ -221,6 +243,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
         endpoints,
         skipped,
         policy: Some(policy),
+        rules: None,
     })
 }
 
@@ -563,101 +586,6 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
     })
 }
 
-/// Joins a host and port. A profile spells IPv6 bare, so the port would otherwise attach to
-/// the last hextet; share links already carry the brackets and pass through unchanged.
-fn host_port(host: &str, port: u16) -> String {
-    match host.parse::<std::net::Ipv6Addr>() {
-        Ok(_) => format!("[{host}]:{port}"),
-        Err(_) => format!("{host}:{port}"),
-    }
-}
-
-fn decode_userinfo(username: &str, password: Option<&str>) -> Result<String> {
-    use base64::Engine;
-    if let Some(password) = password {
-        // `Url::password` keeps the component encoded, so a base64 PSK carrying `/`,
-        // `+` or `=` arrives as `%2F`, `%2B`, `%3D`.
-        return Ok(format!(
-            "{}:{}",
-            percent_decode(username),
-            percent_decode(password)
-        ));
-    }
-    let raw = percent_decode(username);
-    let padded = match raw.len() % 4 {
-        2 => format!("{raw}=="),
-        3 => format!("{raw}="),
-        _ => raw.clone(),
-    };
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(&padded)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&padded))
-        .context("ss uri userinfo is not base64")?;
-    String::from_utf8(decoded).context("ss uri userinfo is not utf-8")
-}
-
-/// Decodes `%XX` escapes in one URI component.
-///
-/// `form_urlencoded` is the wrong codec for a component: it maps `+` to a space and
-/// returns only the first `key=value` pair, which corrupts a PSK and truncates a
-/// fragment at `&` or `=`.
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'%'
-            && let (Some(high), Some(low)) = (
-                bytes.get(index + 1).copied().and_then(hex_value),
-                bytes.get(index + 2).copied().and_then(hex_value),
-            )
-        {
-            out.push(high << 4 | low);
-            index += 3;
-        } else {
-            out.push(byte);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Rejects material the core would fail to parse at `Prepare`, so one bad entry cannot
-/// take the whole import down with it.
-fn require_uuid(uuid: &str) -> Result<(), String> {
-    uuid::Uuid::parse_str(uuid)
-        .map(|_| ())
-        .map_err(|_| "uuid is not a uuid".to_owned())
-}
-
-/// Stable short id derived from the endpoint identity and its position in the import.
-fn endpoint_id(name: &str, address: &str, ordinal: usize) -> String {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let ordinal = ordinal.to_be_bytes();
-    for byte in name
-        .bytes()
-        .chain([b'|'])
-        .chain(address.bytes())
-        .chain([b'#'])
-        .chain(ordinal)
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let mut id = String::new();
-    let _ = write!(id, "{hash:016x}");
-    id
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,6 +762,23 @@ proxies:
         let report = import_text(body, "k").expect("profile");
         assert_eq!(report.endpoints.len(), 1);
         assert!(report.skipped.is_empty());
+    }
+
+    #[test]
+    fn imports_profile_rules_as_subscription_rules() {
+        let body = format!(
+            "{PROFILE}\nrules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - GEOIP,CN,DIRECT\n"
+        );
+        let report = import_text(&body, "k").expect("profile");
+        assert_eq!(
+            report.rules,
+            Some(vec![
+                "DOMAIN-SUFFIX,example.com,PROXY".to_string(),
+                "GEOIP,CN,DIRECT".to_string(),
+            ])
+        );
+        let uri = import_text("ss://YWVzLTI1Ni1nY206cGFzcw@example.com:8388#x", "k");
+        assert!(uri.is_err() || uri.expect("uri").rules.is_none());
     }
 
     #[test]
