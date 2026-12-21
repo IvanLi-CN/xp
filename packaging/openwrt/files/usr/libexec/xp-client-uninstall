@@ -48,14 +48,18 @@ fi
 
 # The daemon, then the core it supervises. Patterns are anchored to the
 # executable path, exactly as the init script does it: an unanchored match hits
-# any shell whose -c text mentions xp-client, including this one.
-for pid in $(pgrep -f "^$EXE --role daemon --config $CONFIG" 2>/dev/null); do
+# any shell whose -c text mentions xp-client, including this one. The daemon
+# passes `--profile <profile>` to the core before `--role core`, so the role
+# patterns accept that optional leading argument in either role.
+DAEMON_PATTERN="^$EXE( --profile [^ ]+)? --role daemon --config $CONFIG"
+CORE_PATTERN="^$EXE( --profile [^ ]+)? --role core --config $CONFIG"
+for pid in $(pgrep -f "$DAEMON_PATTERN" 2>/dev/null); do
 	kill -TERM "$pid" 2>/dev/null || true
 done
 i=0
 while [ "$i" -lt 4 ]; do
-	if ! pgrep -f "^$EXE --role daemon --config $CONFIG" >/dev/null 2>&1 &&
-		! pgrep -f "^$EXE --role core --config $CONFIG" >/dev/null 2>&1; then
+	if ! pgrep -f "$DAEMON_PATTERN" >/dev/null 2>&1 &&
+		! pgrep -f "$CORE_PATTERN" >/dev/null 2>&1; then
 		break
 	fi
 	sleep 1
@@ -63,8 +67,8 @@ while [ "$i" -lt 4 ]; do
 done
 # Stock OpenWrt ships pgrep but not pkill, so these loops are the only forced kill this
 # script has. A hung daemon must not survive removal either.
-for role in daemon core; do
-	for pid in $(pgrep -f "^$EXE --role $role --config $CONFIG" 2>/dev/null); do
+for pattern in "$DAEMON_PATTERN" "$CORE_PATTERN"; do
+	for pid in $(pgrep -f "$pattern" 2>/dev/null); do
 		kill -KILL "$pid" 2>/dev/null || true
 	done
 done
