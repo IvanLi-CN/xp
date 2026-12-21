@@ -86,6 +86,36 @@ agent VM 实跑（x86_64 musl）：
 - 同一 4 GiB VM 不传 `--profile`：auto 解析为 `soft`，daemon 门禁通过。
 - 回归：`lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 全部通过。
 
+### soft / hard 档对比数据（agent VM，x86_64 musl，2 vCPU / 4 GiB）
+
+同一台 VM、同一份默认配置（256 连接 / 8 KiB 缓冲 / 512 DNS 缓存）与 `xp-client-s1-bench.sh`，
+分别用 `PROFILE=soft` 和 `PROFILE=hard` 各跑 5 次（每次含 100 MiB 单流、256 连接 RSS、20 MiB
+基线与 1% 丢包阶段，全部通过门禁）：
+
+以下数值为“均值 / 中位（范围）”（RSS 为均值与范围）：
+
+| 指标             | soft                         | hard                         |
+| ---------------- | ---------------------------- | ---------------------------- |
+| 单流吞吐 Mbps    | 144.7 / 153.7（110.8–162.0） | 140.8 / 126.5（119.7–168.1） |
+| 256 连接 RSS KiB | 8424.8（8384–8512）          | 8354.4（8312–8384）          |
+| 20 MiB 基线 Mbps | 145.1 / 136.1                | 157.9 / 161.6                |
+| 1% 丢包 Mbps     | 62.8 / 49.7                  | 96.6 / 96.5                  |
+
+结论：默认配置下 hard 档 RSS 比 soft 低约 70 KiB（约 0.8%）；吞吐与丢包数据受共享 VM 噪声影响
+（单次波动可达 ±20%），**没有观察到 hard 单 worker 带来一致的单流吞吐下降**，两种档位都通过
+100 Mbps / 12 MiB / 1% 丢包门禁。hard 档的价值是配置上限与内部表规模（规则 1024、Domain
+Association 1024、DNS 在途 16、管理 API 16），而不是在默认配置下省出显著内存。一次 hard 运行
+在测试装置建立 veth/路由时因 `Device for nexthop is not up` 中止，未计入；重跑后数据完整。
+
+复现：
+
+```sh
+PROFILE=soft BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-s1-bench.sh
+PROFILE=hard BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client-s1-bench.sh
+```
+
+未在真实 MIPS/ARM 硬路由上测；上表是 x86_64 LXC 数据，真实硬路由预期吞吐更低。
+
 ### 三模式路由门禁（agent VM）
 
 `scripts/xp-client-routing-e2e.sh` 用真实 TUN、`xp-lan` 命名空间与同机 `xp-proxy` 覆盖：

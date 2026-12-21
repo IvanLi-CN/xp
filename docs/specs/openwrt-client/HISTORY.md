@@ -17,6 +17,9 @@
   `profile=hard`、升级/回滚）与 `routing-e2e` 通过；`dns.cache_entries=1024` 在 hard 档启动被
   拒并提示档位上限；同一 VM 不传 `--profile` 时 auto 解析为 `soft`，daemon 门禁通过；
   `lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 回归通过。
+- 对比数据（2 vCPU / 4 GiB VM，默认配置，各 5 次）：soft 单流吞吐均值 144.7 Mbps、中位
+  153.7，hard 均值 140.8、中位 126.5；256 连接 RSS soft 均值 8424.8 KiB、hard 8354.4 KiB；
+  两种档位全部通过门禁。`s1-bench.sh` 支持 `PROFILE=soft|hard` 环境变量。
 
 ## 2026-12-19：客户端三模式路由与 Mihomo 风格规则
 
