@@ -135,6 +135,27 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 本出口只提供瞬时值：Rollup、历史区间与留存都不经过它。完整指标族与错误码见
 `docs/specs/metrics-publication/contracts/api.md`。
 
+### 1.3.3 状态卡片指标（Status Card Metrics）
+
+`/api/metrics` 在原有资源与运行态指标后追加本节点的 `xp_public_*` 指标，供 Prometheus
+抓取和博客 Console 中转。它们不改变 scrape 鉴权与无浏览器 CORS 约束，也不暴露节点 ID、
+`api_base_url`、用户或凭据；Prometheus 目标的 `node`/`node_name`/`instance` 标签由 HTTP SD
+抓取目标维护，指标样本自身不再重复携带节点显示名。
+
+- `xp_public_window_end_seconds`：本节点 24 小时卡片的共享窗口终点（5 分钟对齐的 Unix 秒）。
+- `xp_public_node_order`：配置节点的显示顺序，从 1 开始。
+- `xp_public_node_uptime_hour{hour_offset}`：24 个小时（0 最旧、23 最新小时窗口）的节点摘要状态码；
+  状态码为 `0 unknown`、`1 up`、`2 degraded`、`3 down`。每桶从与小时窗口重叠时长最大的相邻
+  30 分钟运行态槽中取两个（重叠相同时取较早的一对），以适配 5 分钟对齐的滚动窗口。
+- `xp_public_node_component_hour{component,hour_offset}`：启用组件的同口径状态码；
+  组件按 `xp`、当前 ingress（`xray` / `xp_proxy`）、`cloudflared`、`ddns` 输出，
+  禁用组件不输出，旧槽无组件明细时不反推。
+- `xp_public_traffic_hour_bytes{hour_offset}`：本节点该小时已知 uplink + downlink 字节数；无已知值时省略样本。
+- `xp_public_traffic_hour_complete{hour_offset}`：本节点该小时流量是否完整，1 或 0。
+
+运行态槽的 `components` 为增量字段，旧数据与旧对端缺失时按无组件明细处理；启用组件
+列表与节点摘要计入规则一致。
+
 ### 1.4 服务配置只读视图
 
 `GET /api/admin/config`
@@ -347,7 +368,13 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
       "recent_slots": [
         {
           "slot_start": "RFC3339",
-          "status": "up|degraded|down|unknown"
+          "status": "up|degraded|down|unknown",
+          "components": [
+            {
+              "component": "xp|xray|xp_proxy|cloudflared|ddns",
+              "status": "up|degraded|down|unknown"
+            }
+          ]
         }
       ]
     }

@@ -16,9 +16,13 @@ use tracing::warn;
 
 #[path = "node_runtime_ingress.rs"]
 mod ingress;
+#[path = "node_runtime_slots.rs"]
+mod slots;
 
 pub use ingress::{IngressRuntimeSnapshot, NativeProxyHealthSnapshot};
 use ingress::{NativeProxyProbe, disable_component_status, persisted_ingress_changed};
+pub use slots::{NodeRuntimeHistorySlot, NodeRuntimeSlotComponentStatus};
+use slots::{RuntimeSlotSnapshot, current_slot_components};
 
 use crate::{
     cloudflared_supervisor::{
@@ -35,6 +39,7 @@ const RUNTIME_SCHEMA_VERSION: u32 = 1;
 const SLOT_WINDOW: usize = 7 * 24 * 2; // 7 days, 30 minutes per slot
 const EVENT_WINDOW_DAYS: i64 = 7;
 const MAX_EVENTS: usize = 2_000;
+pub const RUNTIME_ROLE_XP_PROXY: &str = "xp_proxy";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,12 +143,6 @@ pub struct ComponentRuntimeStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodeRuntimeHistorySlot {
-    pub slot_start: String,
-    pub status: RuntimeSummaryStatus,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeRuntimeEvent {
     pub event_id: String,
     pub occurred_at: String,
@@ -184,7 +183,7 @@ struct NodeRuntimeState {
     components: BTreeMap<RuntimeComponent, ComponentRuntimeStatus>,
     ingress_runtime: IngressRuntime,
     ingress_status: IngressRuntimeSnapshot,
-    slot_statuses: BTreeMap<String, RuntimeSummaryStatus>,
+    slot_statuses: BTreeMap<String, RuntimeSlotSnapshot>,
     events: VecDeque<NodeRuntimeEvent>,
 }
 
@@ -342,7 +341,13 @@ impl NodeRuntimeState {
         }
         state.normalize_ingress_status();
         for slot in persisted.slots {
-            state.slot_statuses.insert(slot.slot_start, slot.status);
+            state.slot_statuses.insert(
+                slot.slot_start,
+                RuntimeSlotSnapshot {
+                    status: slot.status,
+                    components: slot.components,
+                },
+            );
         }
         for event in persisted.events {
             state.events.push_back(event);
@@ -361,9 +366,10 @@ impl NodeRuntimeState {
             slots: self
                 .slot_statuses
                 .iter()
-                .map(|(slot_start, status)| NodeRuntimeHistorySlot {
+                .map(|(slot_start, snapshot)| NodeRuntimeHistorySlot {
                     slot_start: slot_start.clone(),
-                    status: *status,
+                    status: snapshot.status,
+                    components: snapshot.components.clone(),
                 })
                 .collect(),
             events: self.events.iter().cloned().collect(),
@@ -415,10 +421,18 @@ impl NodeRuntimeState {
 
     fn record_slot(&mut self, now: DateTime<Utc>) -> bool {
         let slot_start = slot_key(now);
-        match self.slot_statuses.get(&slot_start).copied() {
-            Some(current) if current == self.summary.status => false,
+        let snapshot = RuntimeSlotSnapshot {
+            status: self.summary.status,
+            components: current_slot_components(
+                &self.components,
+                self.ingress_runtime,
+                self.ingress_status.status,
+            ),
+        };
+        match self.slot_statuses.get(&slot_start) {
+            Some(current) if current == &snapshot => false,
             _ => {
-                self.slot_statuses.insert(slot_start, self.summary.status);
+                self.slot_statuses.insert(slot_start, snapshot);
                 true
             }
         }
@@ -464,8 +478,13 @@ impl NodeRuntimeState {
                 status: self
                     .slot_statuses
                     .get(&key)
-                    .copied()
+                    .map(|snapshot| snapshot.status)
                     .unwrap_or(RuntimeSummaryStatus::Unknown),
+                components: self
+                    .slot_statuses
+                    .get(&key)
+                    .map(|snapshot| snapshot.components.clone())
+                    .unwrap_or_default(),
             });
         }
         slots

@@ -14,7 +14,7 @@
 - `build_router_with_mesh_telemetry` 返回 `(Router, ResourceMonitorHandle)`，使路由测试能用
   同一实例先发布已知样本再断言响应体；`build_router` 与其他生产调用点只取第一项。
 - `mount` 标签上限 128 字节原文：更长路径截断并追加路径摘要，转义后渲染值不超过 265
-  字节，因此响应体不随配置的 data directory 增长；一次响应的冻结上界是 13824 字节。
+  字节，因此响应体不随配置的 data directory 增长；资源渲染部分冻结上界是 13824 字节；追加 `xp_public_*` 状态卡片指标后总响应上界是 46592 字节。
 - 三种部署形态的端点可达性由 CI 常驻门禁覆盖（见 M4），三者共用
   `.github/scripts/metrics_endpoint_gate.sh`。
 - 现有 Resource Monitoring 的采样、Rollup、`/api/admin` 快照与 History 投递不受影响。
@@ -38,7 +38,7 @@
       `docs/ops/openrc/xp-wrapper`（Ubuntu 归档没有 openrc 包，bookworm 的 glibc 又低于
       runner 构建基线）；
       三者对同一组断言取 200/401、无浏览器 CORS、
-      `Cache-Control: no-store`、响应体 ≤ 13824 字节、目标目录为 JSON 数组。
+      `Cache-Control: no-store`、响应体 ≤ 46592 字节、目标目录为 JSON 数组。
       资源门禁以 `workflow_dispatch` 绑定该 commit 的 SHA 运行。
       已知边界：门禁跑的是包含本模块的同一 XP 二进制，但抓取负载本身尚未纳入 attestation
       的工作负载集，因此它证明的是进程在 128 MiB/no-swap 下可用，不是抓取期间的内存峰值。

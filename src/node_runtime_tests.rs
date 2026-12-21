@@ -206,6 +206,94 @@ async fn native_runtime_disables_xray_and_reports_ingress_health() {
     assert_eq!(ingress.runtime, "xp-proxy");
     assert_eq!(ingress.status, RuntimeStatus::Up);
     assert_eq!(snapshot.summary.status, RuntimeSummaryStatus::Up);
+    assert_eq!(
+        snapshot
+            .recent_slots
+            .last()
+            .expect("current slot")
+            .components,
+        vec![
+            NodeRuntimeSlotComponentStatus {
+                component: "xp".to_string(),
+                status: RuntimeStatus::Up,
+            },
+            NodeRuntimeSlotComponentStatus {
+                component: "xp_proxy".to_string(),
+                status: RuntimeStatus::Up,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn runtime_slots_record_enabled_component_statuses_and_restore_them() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("service_runtime.json");
+    let handle = NodeRuntimeHandle::test_new(
+        path.clone(),
+        "node-1".to_string(),
+        true,
+        true,
+        IngressRuntime::Xray,
+    );
+
+    handle
+        .apply_probe_snapshots(
+            Utc::now(),
+            XrayHealthSnapshot {
+                status: XrayStatus::Down,
+                ..XrayHealthSnapshot::default()
+            },
+            CloudflaredHealthSnapshot {
+                status: CloudflaredStatus::Up,
+                ..CloudflaredHealthSnapshot::default()
+            },
+            DdnsStatusSnapshot::unknown(),
+            None,
+        )
+        .await;
+
+    let expected = vec![
+        NodeRuntimeSlotComponentStatus {
+            component: "xp".to_string(),
+            status: RuntimeStatus::Up,
+        },
+        NodeRuntimeSlotComponentStatus {
+            component: "xray".to_string(),
+            status: RuntimeStatus::Down,
+        },
+        NodeRuntimeSlotComponentStatus {
+            component: "cloudflared".to_string(),
+            status: RuntimeStatus::Up,
+        },
+        NodeRuntimeSlotComponentStatus {
+            component: "ddns".to_string(),
+            status: RuntimeStatus::Unknown,
+        },
+    ];
+    assert_eq!(
+        handle
+            .snapshot(0)
+            .await
+            .recent_slots
+            .last()
+            .expect("current slot")
+            .components,
+        expected
+    );
+
+    let restored =
+        NodeRuntimeHandle::test_new(path, "node-1".to_string(), true, true, IngressRuntime::Xray);
+    assert_eq!(
+        restored
+            .snapshot(0)
+            .await
+            .recent_slots
+            .last()
+            .expect("restored current slot")
+            .components,
+        expected
+    );
 }
 
 #[tokio::test]
