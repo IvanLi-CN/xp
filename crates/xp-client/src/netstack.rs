@@ -607,6 +607,7 @@ async fn pump_flow(
         src_port,
         network: "tcp",
         inbound: "TUN",
+        process: None,
     });
     if decision == ResolvedTarget::Reject {
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);

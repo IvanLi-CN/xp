@@ -1,5 +1,21 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-22：规则提供器、GeoIP 与策略组健康探测
+
+- `subscription.rs` 导入并持久化 Mihomo `rule-providers`（`classical` / `ipcidr` / `domain`）、
+  `geoip` 表与 `sub-rules`；`routing.rs` 支持 `RULE-SET`、`GEOIP` / `SRC-GEOIP` 与
+  `PROCESS-NAME`。订阅与 provider 规则宽松接受 `IP-CIDR` 中的 IPv6 以及无前缀的裸 IP
+  （按 `/32` 或 `/128` 处理），本地规则仍保持严格校验。
+- `policy_groups.rs` 增加共享 `HealthRegistry` 与组 `timeout` 字段；core 新增 `health.rs`
+  后台任务，按策略组的 `url` / `interval` / `timeout` 经成员隧道探测测试 URL 主机的 TCP
+  端口。`fallback` 选择首个健康成员，`url-test` 选择健康且延迟最低成员并尊重 `tolerance`，
+  `load-balance` 在健康成员间轮询；无健康数据或全部不健康时回退到成员顺序。
+- 线上 `?format=mihomo` 订阅解析验证：14 个端点、51 个策略组、52 条规则、38 个 rule-provider、
+  3 个 sub-rule、`geoip.cn` 6383 条；规则编译 0 条诊断。
+- 已知边界：`GEOSITE`、`IP-ASN`、`UID`、`DSCP`、`SUB-RULE`、`relay` 链式策略组未实现；
+  `load-balance` 未实现 `consistent-hashing` / `sticky-sessions`；健康探测只做 TCP 建连，
+  `max-failed-times` 未生效。
+
 ## 2026-12-21：Mihomo 策略组与规则扩展
 
 - 新增 `policy_groups.rs` 与 `routing.proxy_groups` / `routing.group_selections`：实现
@@ -16,6 +32,10 @@
   立即持久化，非 `select` 组只读展示自动选择，不提供策略组定义编辑器。
 - 本地规则默认以只读文本展示，点击“编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本保存；
   不提供图形化逐条规则配置器。
+- `subscription.rs` 支持 Mihomo HTTP `proxy-providers` 拉取与 `proxy-groups` 的 `use` /
+  `filter` / `exclude-filter` / `empty-fallback` 展开；切换订阅 URL 时旧 `selected` 不在新集合
+  中则清空。线上 `?format=mihomo` 订阅实测应用成功（14 个端点、51 个策略组）；
+  `RULE-SET` / `GEOIP` 仍按既有契约进入订阅规则诊断。
 - 验证：Linux VM `cargo test -p xp-client --all-targets` 92 passed、`clippy -D warnings` 通过；
   musl release 构建通过；`scripts/xp-client-routing-e2e.sh` 新增策略组 select 切换阶段后 PASS；
   Linux daemon 实测 `GET/PUT /api/routing` 返回并持久化 `proxy_groups` / `group_selections`；

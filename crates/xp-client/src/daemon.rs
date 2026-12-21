@@ -3,8 +3,8 @@
 use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, ensure_client_key};
 use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
-    create_tun, redact, reject_redacted, remap_endpoint_references, restart_required,
-    usable_endpoints,
+    create_tun, csp_nonce, redact, reject_redacted, remap_endpoint_references,
+    replace_subscription_rules, restart_required, usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::policy_groups::ProxyGroup;
@@ -711,30 +711,41 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             let client_key = ensure_client_key(&mut config)?;
-            let (endpoints, mut skipped, rules, groups) = match import.kind.as_str() {
+            let report = match import.kind.as_str() {
                 "mihomo" => {
-                    let report = subscription::import_mihomo(&import.text, &client_key)?;
-                    (
-                        report.endpoints,
-                        report.skipped,
-                        report.rules,
-                        report.groups,
+                    subscription::import_mihomo_resolved(
+                        &import.text,
+                        &client_key,
+                        &state.pull_headers(),
                     )
+                    .await?
                 }
                 "uri" => {
-                    let report = subscription::import_text(&import.text, &client_key)?;
-                    (
-                        report.endpoints,
-                        report.skipped,
-                        report.rules,
-                        report.groups,
+                    subscription::import_text_resolved(
+                        &import.text,
+                        &client_key,
+                        &state.pull_headers(),
                     )
+                    .await?
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
+            let endpoints = report.endpoints;
+            let mut skipped = report.skipped;
+            let rules = report.rules;
+            let groups = report.groups;
             // A share link carries no rules or groups; importing it must not wipe the policy the
             // current Mihomo feed installed. A Mihomo body is authoritative, including empty lists.
             replace_subscription_rules(&mut config, rules);
+            if let Some(rule_providers) = report.rule_providers {
+                config.routing.rule_providers = rule_providers;
+            }
+            if let Some(geoip) = report.geoip {
+                config.routing.geoip = geoip;
+            }
+            if let Some(sub_rules) = report.sub_rules {
+                config.routing.sub_rules = sub_rules;
+            }
             if let Some(groups) = groups {
                 let names: std::collections::BTreeSet<&str> =
                     groups.iter().map(|group| group.name.as_str()).collect();
@@ -743,6 +754,13 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                     .group_selections
                     .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
                 config.routing.proxy_groups = groups;
+            }
+            if !config.selected.is_empty()
+                && !endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.id == config.selected)
+            {
+                config.selected.clear();
             }
             let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
             skipped.extend(dropped);
@@ -949,30 +967,6 @@ fn transport_kind(transport: &crate::config::TransportConfig) -> &'static str {
         crate::config::TransportConfig::Reality { .. } => "reality",
         crate::config::TransportConfig::Ss2022 { .. } => "ss2022",
         crate::config::TransportConfig::Hysteria2 { .. } => "hysteria2",
-    }
-}
-
-fn csp_nonce() -> String {
-    use std::io::Read;
-    let mut raw = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
-        && file.read_exact(&mut raw).is_ok()
-    {
-        return hex::encode(raw);
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    raw.copy_from_slice(&nanos.to_le_bytes());
-    hex::encode(raw)
-}
-
-/// Replaces subscription rules only when the imported source carries them. A share link is
-/// an endpoint import, not a replacement of the active Mihomo feed's policy.
-fn replace_subscription_rules(config: &mut ClientConfig, rules: Option<Vec<String>>) {
-    if let Some(rules) = rules {
-        config.routing.subscription_rules = rules;
     }
 }
 

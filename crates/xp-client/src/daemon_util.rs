@@ -180,3 +180,29 @@ pub(crate) fn usable_endpoints(
     }
     (kept, skipped)
 }
+
+/// Per-response CSP nonce: 128 bits from the kernel, falling back to the clock if
+/// `/dev/urandom` cannot be read.
+pub(crate) fn csp_nonce() -> String {
+    use std::io::Read;
+    let mut raw = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom")
+        && file.read_exact(&mut raw).is_ok()
+    {
+        return hex::encode(raw);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    raw.copy_from_slice(&nanos.to_le_bytes());
+    hex::encode(raw)
+}
+
+/// Replaces subscription rules only when the imported source carries them. A share link is
+/// an endpoint import, not a replacement of the active Mihomo feed's policy.
+pub(crate) fn replace_subscription_rules(config: &mut ClientConfig, rules: Option<Vec<String>>) {
+    if let Some(rules) = rules {
+        config.routing.subscription_rules = rules;
+    }
+}

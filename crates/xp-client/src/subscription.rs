@@ -1,19 +1,26 @@
 //! Subscription and share-URI import (S4).
 //!
-//! Supported inputs: a Mihomo `proxies:` profile and `vless://`, `ss://`,
-//! `hysteria2://` share links. Unsupported entries are reported, never silently
-//! dropped.
+//! Supported inputs: a Mihomo profile (inline `proxies:` and HTTP `proxy-providers:`,
+//! with `proxy-groups:` expansion), a cluster projection, and `vless://`, `ss://`,
+//! `hysteria2://` share links. Unsupported entries are reported, never silently dropped.
 
 use crate::config::{Endpoint, ServerConfig, TransportConfig};
-use crate::policy_groups::ProxyGroup;
+use crate::policy_groups::{GroupType, ProxyGroup};
+use crate::routing::RuleProvider;
 use crate::subscription_util::{
     decode_userinfo, endpoint_id, host_port, percent_decode, require_uuid,
 };
 use anyhow::{Context, Result};
+use regex::Regex;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
 use url::Url;
+
+#[path = "subscription_providers.rs"]
+mod subscription_providers;
+
+use subscription_providers::{fetch_geoip_tables, fetch_proxy_providers, fetch_rule_providers};
 
 /// The only SS2022 method the native data plane serves; every other one would import a
 /// key the transport cannot derive a session from.
@@ -31,19 +38,70 @@ pub struct ImportReport {
     pub rules: Option<Vec<String>>,
     /// Present when the body was a Mihomo profile with a `proxy-groups:` block.
     pub groups: Option<Vec<ProxyGroup>>,
+    /// Present when the body was a Mihomo profile with `rule-providers:`.
+    pub rule_providers: Option<BTreeMap<String, RuleProvider>>,
+    /// Expanded GeoIP ranges for countries referenced by the profile's rules.
+    pub geoip: Option<BTreeMap<String, Vec<String>>>,
+    /// Present when the body was a Mihomo profile with `sub-rules:`.
+    pub sub_rules: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// Parses a Mihomo profile. `client_key` fills the REALITY client private key.
 pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
     let document: Value = serde_yaml_ng::from_str(text).context("parse mihomo profile")?;
+    Ok(import_mihomo_document(
+        &document,
+        client_key,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    ))
+}
+
+/// Parses a Mihomo profile after fetching its HTTP providers and GeoIP database.
+pub async fn import_mihomo_resolved(
+    text: &str,
+    client_key: &str,
+    headers: &[(String, String)],
+) -> Result<ImportReport> {
+    let document: Value = serde_yaml_ng::from_str(text).context("parse mihomo profile")?;
+    resolve_mihomo_document(&document, client_key, headers).await
+}
+
+async fn resolve_mihomo_document(
+    document: &Value,
+    client_key: &str,
+    headers: &[(String, String)],
+) -> Result<ImportReport> {
+    let providers = fetch_proxy_providers(document, headers).await?;
+    let rule_providers = fetch_rule_providers(document, headers).await?;
+    let geoip = fetch_geoip_tables(document, &rule_providers, headers).await?;
+    Ok(import_mihomo_document(
+        document,
+        client_key,
+        &providers,
+        &rule_providers,
+        &geoip,
+    ))
+}
+
+fn import_mihomo_document(
+    document: &Value,
+    client_key: &str,
+    providers: &BTreeMap<String, Vec<Value>>,
+    rule_providers: &BTreeMap<String, RuleProvider>,
+    geoip: &BTreeMap<String, Vec<String>>,
+) -> ImportReport {
     let proxies = document
         .get("proxies")
         .and_then(Value::as_sequence)
-        .context("profile has no proxies list")?;
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut endpoints = Vec::new();
     let mut skipped = Vec::new();
-    for (index, proxy) in proxies.iter().enumerate() {
-        match proxy_to_endpoint(proxy, client_key, index) {
+    let mut ordinal = 0usize;
+    for proxy in proxies {
+        match proxy_to_endpoint(proxy, client_key, ordinal) {
             Ok(endpoint) => endpoints.push(endpoint),
             Err(reason) => {
                 let name = proxy
@@ -53,30 +111,214 @@ pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
                 skipped.push(format!("{name}: {reason}"));
             }
         }
+        ordinal += 1;
     }
-    let rules = profile_rules(&document, &mut skipped);
-    let groups = profile_groups(&document, &mut skipped);
-    Ok(ImportReport {
+    for provider_proxies in providers.values() {
+        for proxy in provider_proxies {
+            match proxy_to_endpoint(proxy, client_key, ordinal) {
+                Ok(endpoint) => endpoints.push(endpoint),
+                Err(reason) => {
+                    let name = proxy
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("<unnamed>");
+                    skipped.push(format!("{name}: {reason}"));
+                }
+            }
+            ordinal += 1;
+        }
+    }
+    let rules = profile_rules(document, &mut skipped);
+    let groups = profile_groups(document, providers, &mut skipped);
+    let sub_rules = profile_sub_rules(document, &mut skipped);
+    ImportReport {
         endpoints,
         skipped,
         policy: None,
         rules: Some(rules),
         groups,
-    })
+        rule_providers: Some(rule_providers.clone()),
+        geoip: Some(geoip.clone()),
+        sub_rules,
+    }
 }
 
-fn profile_groups(document: &Value, skipped: &mut Vec<String>) -> Option<Vec<ProxyGroup>> {
+fn profile_sub_rules(
+    document: &Value,
+    skipped: &mut Vec<String>,
+) -> Option<BTreeMap<String, Vec<String>>> {
+    let value = document.get("sub-rules")?;
+    let Some(map) = value.as_mapping() else {
+        skipped.push("sub-rules: not a mapping".into());
+        return Some(BTreeMap::new());
+    };
+    let mut sub_rules = BTreeMap::new();
+    for (key, value) in map {
+        let Some(name) = key.as_str() else {
+            skipped.push("sub-rules: name is not a string".into());
+            continue;
+        };
+        let Some(sequence) = value.as_sequence() else {
+            skipped.push(format!("sub-rules.{name}: not a list"));
+            continue;
+        };
+        let mut lines = Vec::new();
+        for (index, item) in sequence.iter().enumerate() {
+            match item.as_str() {
+                Some(line) => lines.push(line.to_owned()),
+                None => skipped.push(format!("sub-rules.{name}[{}]: not a string", index + 1)),
+            }
+        }
+        sub_rules.insert(name.to_owned(), lines);
+    }
+    Some(sub_rules)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProxyGroup {
+    name: String,
+    #[serde(rename = "type")]
+    kind: GroupType,
+    #[serde(default)]
+    proxies: Vec<String>,
+    #[serde(rename = "use", default)]
+    use_providers: Vec<String>,
+    #[serde(default)]
+    filter: Option<Value>,
+    #[serde(rename = "exclude-filter", default)]
+    exclude_filter: Option<Value>,
+    #[serde(rename = "empty-fallback", default)]
+    empty_fallback: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    interval: Option<u64>,
+    #[serde(default)]
+    tolerance: Option<u32>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default, alias = "default-selected")]
+    default_selected: Option<String>,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    lazy: bool,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    disable_udp: bool,
+}
+
+fn compile_filter_patterns(
+    value: Option<&Value>,
+    field: &str,
+    group: &str,
+    skipped: &mut Vec<String>,
+) -> Option<Vec<Regex>> {
+    let Some(value) = value else {
+        return Some(Vec::new());
+    };
+    let patterns: Vec<&str> = match value {
+        Value::String(pattern) => vec![pattern.as_str()],
+        Value::Sequence(items) => items.iter().filter_map(Value::as_str).collect(),
+        _ => {
+            skipped.push(format!(
+                "proxy group '{group}': {field} is not a string or list"
+            ));
+            return None;
+        }
+    };
+    let mut compiled = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        match Regex::new(pattern) {
+            Ok(regex) => compiled.push(regex),
+            Err(error) => {
+                skipped.push(format!("proxy group '{group}': invalid {field}: {error}"));
+                return None;
+            }
+        }
+    }
+    Some(compiled)
+}
+
+fn profile_groups(
+    document: &Value,
+    providers: &BTreeMap<String, Vec<Value>>,
+    skipped: &mut Vec<String>,
+) -> Option<Vec<ProxyGroup>> {
     let value = document.get("proxy-groups")?;
     let Some(sequence) = value.as_sequence() else {
         skipped.push("proxy-groups: not a list".into());
         return Some(Vec::new());
     };
+    let provider_names: BTreeMap<&str, Vec<&str>> = providers
+        .iter()
+        .map(|(name, proxies)| {
+            let names = proxies
+                .iter()
+                .filter_map(|proxy| proxy.get("name").and_then(Value::as_str))
+                .collect();
+            (name.as_str(), names)
+        })
+        .collect();
     let mut groups = Vec::new();
     for (index, item) in sequence.iter().enumerate() {
-        match serde_yaml_ng::from_value::<ProxyGroup>(item.clone()) {
-            Ok(group) => groups.push(group),
-            Err(error) => skipped.push(format!("proxy-groups[{}]: {error}", index + 1)),
+        let group: RawProxyGroup = match serde_yaml_ng::from_value(item.clone()) {
+            Ok(group) => group,
+            Err(error) => {
+                skipped.push(format!("proxy-groups[{}]: {error}", index + 1));
+                continue;
+            }
+        };
+        let mut members = group.proxies;
+        let filter = compile_filter_patterns(group.filter.as_ref(), "filter", &group.name, skipped);
+        let exclude = compile_filter_patterns(
+            group.exclude_filter.as_ref(),
+            "exclude-filter",
+            &group.name,
+            skipped,
+        );
+        if let (Some(filter), Some(exclude)) = (filter, exclude) {
+            for provider in &group.use_providers {
+                let Some(names) = provider_names.get(provider.as_str()) else {
+                    skipped.push(format!(
+                        "proxy group '{}': unknown proxy-provider '{provider}'",
+                        group.name
+                    ));
+                    continue;
+                };
+                for name in names {
+                    if !filter.is_empty() && !filter.iter().any(|regex| regex.is_match(name)) {
+                        continue;
+                    }
+                    if exclude.iter().any(|regex| regex.is_match(name)) {
+                        continue;
+                    }
+                    if !members.iter().any(|member| member == name) {
+                        members.push((*name).to_owned());
+                    }
+                }
+            }
         }
+        if members.is_empty()
+            && let Some(fallback) = group.empty_fallback
+        {
+            members.push(fallback);
+        }
+        groups.push(ProxyGroup {
+            name: group.name,
+            kind: group.kind,
+            proxies: members,
+            url: group.url,
+            interval: group.interval,
+            tolerance: group.tolerance,
+            timeout: group.timeout,
+            default_selected: group.default_selected,
+            strategy: group.strategy,
+            lazy: group.lazy,
+            hidden: group.hidden,
+            disable_udp: group.disable_udp,
+        });
     }
     Some(groups)
 }
@@ -109,10 +351,39 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
         return import_projection(text, client_key);
     }
     if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
-        && document.get("proxies").is_some()
+        && is_mihomo_document(&document)
     {
         return import_mihomo(text, client_key);
     }
+    import_share_links(text, client_key)
+}
+
+/// Parses a fetched subscription body, resolving Mihomo HTTP proxy-providers first.
+pub async fn import_text_resolved(
+    text: &str,
+    client_key: &str,
+    headers: &[(String, String)],
+) -> Result<ImportReport> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    anyhow::ensure!(!text.is_empty(), "subscription body is empty");
+    if is_projection_document(text) {
+        return import_projection(text, client_key);
+    }
+    if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
+        && is_mihomo_document(&document)
+    {
+        return resolve_mihomo_document(&document, client_key, headers).await;
+    }
+    import_share_links(text, client_key)
+}
+
+fn is_mihomo_document(document: &Value) -> bool {
+    document.get("proxies").is_some()
+        || document.get("proxy-providers").is_some()
+        || document.get("proxy-groups").is_some()
+}
+
+fn import_share_links(text: &str, client_key: &str) -> Result<ImportReport> {
     let mut endpoints = Vec::new();
     let mut skipped = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -133,6 +404,9 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
         policy: None,
         rules: None,
         groups: None,
+        rule_providers: None,
+        geoip: None,
+        sub_rules: None,
     })
 }
 
@@ -267,6 +541,9 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
         policy: Some(policy),
         rules: None,
         groups: None,
+        rule_providers: None,
+        geoip: None,
+        sub_rules: None,
     })
 }
 
@@ -610,390 +887,5 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PROFILE: &str = r#"
-proxies:
-  - name: reality-a
-    type: vless
-    server: edge.example.com
-    port: 443
-    uuid: 11111111-2222-3333-4444-555555555555
-    tls: true
-    servername: example.com
-    network: xhttp
-    xhttp-opts:
-      path: /xp-xhttp
-    reality-opts:
-      public-key: pubkeyA
-      short-id: "0123456789abcdef"
-  - name: ss-a
-    type: ss
-    server: 203.0.113.10
-    port: 8388
-    cipher: 2022-blake3-aes-128-gcm
-    password: "serverpsk:userpsk"
-  - name: hy-a
-    type: hysteria2
-    server: hy.example.com
-    port: 8443
-    password: secret
-    sni: hy.example.com
-    skip-cert-verify: true
-    obfs-password: obfs
-  - name: vmess-a
-    type: vmess
-    server: v.example.com
-    port: 443
-"#;
-
-    #[test]
-    fn imports_supported_proxies_and_reports_skips() {
-        let report = import_mihomo(PROFILE, "clientkey").expect("import");
-        assert_eq!(report.endpoints.len(), 3);
-        assert_eq!(report.skipped.len(), 1);
-        assert!(report.skipped[0].starts_with("vmess-a"));
-
-        let reality = &report.endpoints[0];
-        assert_eq!(reality.name, "reality-a");
-        assert_eq!(reality.server.address, "edge.example.com:443");
-        match &reality.server.transport {
-            TransportConfig::Reality {
-                server_name,
-                server_public_key,
-                short_id,
-                path,
-                private_key,
-                ..
-            } => {
-                assert_eq!(server_name, "example.com");
-                assert_eq!(server_public_key, "pubkeyA");
-                assert_eq!(short_id, "0123456789abcdef");
-                assert_eq!(path, "/xp-xhttp");
-                assert_eq!(private_key, "clientkey");
-            }
-            other => panic!("unexpected transport {other:?}"),
-        }
-        match &report.endpoints[1].server.transport {
-            TransportConfig::Ss2022 {
-                server_psk,
-                user_psk,
-            } => {
-                assert_eq!(server_psk, "serverpsk");
-                assert_eq!(user_psk, "userpsk");
-            }
-            other => panic!("unexpected transport {other:?}"),
-        }
-        match &report.endpoints[2].server.transport {
-            TransportConfig::Hysteria2 {
-                allow_insecure,
-                obfs_password,
-                ..
-            } => {
-                assert!(allow_insecure);
-                assert_eq!(obfs_password.as_deref(), Some("obfs"));
-            }
-            other => panic!("unexpected transport {other:?}"),
-        }
-    }
-
-    #[test]
-    fn ids_are_stable() {
-        let first = import_mihomo(PROFILE, "k").expect("import");
-        let second = import_mihomo(PROFILE, "k").expect("import");
-        let ids: Vec<_> = first.endpoints.iter().map(|e| e.id.clone()).collect();
-        let again: Vec<_> = second.endpoints.iter().map(|e| e.id.clone()).collect();
-        assert_eq!(ids, again);
-    }
-
-    #[test]
-    fn imports_vless_uri() {
-        let uri = "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443\
-?sni=example.com&pbk=pubkeyA&sid=abcd&type=xhttp&path=%2Fxp-xhttp#reality-uri";
-        let endpoint = import_uri(uri, "clientkey").expect("uri");
-        assert_eq!(endpoint.name, "reality-uri");
-        assert_eq!(endpoint.server.address, "edge.example.com:443");
-        match endpoint.server.transport {
-            TransportConfig::Reality {
-                server_name, path, ..
-            } => {
-                assert_eq!(server_name, "example.com");
-                assert_eq!(path, "/xp-xhttp");
-            }
-            other => panic!("unexpected transport {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_a_vless_share_uri_with_flow() {
-        let uri = "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443\
-?sni=example.com&pbk=pubkeyA&sid=abcd&type=xhttp&flow=xtls-rprx-vision#flow";
-        let error = import_uri(uri, "clientkey").expect_err("flow must be rejected");
-        assert!(format!("{error}").contains("flow"), "{error}");
-    }
-
-    #[test]
-    fn imports_hysteria2_uri() {
-        let endpoint = import_uri(
-            "hysteria2://secret@hy.example.com:8443?sni=hy.example.com#hy",
-            "k",
-        )
-        .expect("uri");
-        assert_eq!(endpoint.server.address, "hy.example.com:8443");
-        assert!(matches!(
-            endpoint.server.transport,
-            TransportConfig::Hysteria2 { .. }
-        ));
-    }
-
-    #[test]
-    fn hysteria2_auth_is_the_user_password_pair() {
-        // The server authorizes a `userpass` credential, so the imported auth has to carry
-        // both halves; a bare password was accepted into the document and then rejected by
-        // the listener at dial time.
-        for uri in [
-            "hysteria2://u1%3As3cret@hy.example.com:8443?sni=hy.example.com#hy",
-            "hysteria2://u1:s3cret@hy.example.com:8443?sni=hy.example.com#hy",
-        ] {
-            let endpoint = import_uri(uri, "k").expect("uri");
-            match endpoint.server.transport {
-                TransportConfig::Hysteria2 { auth, .. } => assert_eq!(auth, "u1:s3cret", "{uri}"),
-                other => panic!("unexpected transport {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn imports_a_profile_body() {
-        let body = concat!(
-            "proxies:\n",
-            "  - name: box\n",
-            "    type: vless\n",
-            "    server: edge.example.com\n",
-            "    port: 443\n",
-            "    uuid: 11111111-2222-3333-4444-555555555555\n",
-            "    tls: true\n",
-            "    network: xhttp\n",
-            "    servername: example.com\n",
-            "    reality-opts:\n",
-            "      public-key: pubkeyA\n",
-            "      short-id: abcd\n",
-            "    xhttp-opts:\n",
-            "      path: /xp-xhttp\n",
-        );
-        let report = import_text(body, "k").expect("profile");
-        assert_eq!(report.endpoints.len(), 1);
-        assert!(report.skipped.is_empty());
-    }
-
-    #[test]
-    fn imports_profile_rules_as_subscription_rules() {
-        let body = format!(
-            "{PROFILE}\nrules:\n  - DOMAIN-SUFFIX,example.com,PROXY\n  - GEOIP,CN,DIRECT\n"
-        );
-        let report = import_text(&body, "k").expect("profile");
-        assert_eq!(
-            report.rules,
-            Some(vec![
-                "DOMAIN-SUFFIX,example.com,PROXY".to_string(),
-                "GEOIP,CN,DIRECT".to_string(),
-            ])
-        );
-        let uri = import_text("ss://YWVzLTI1Ni1nY206cGFzcw@example.com:8388#x", "k");
-        assert!(uri.is_err() || uri.expect("uri").rules.is_none());
-    }
-
-    #[test]
-    fn imports_a_share_link_list() {
-        let body = concat!(
-            "# feed\n",
-            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443",
-            "?sni=example.com&pbk=pubkeyA&sid=abcd&type=xhttp&path=%2Fxp-xhttp#one\n\n",
-            "hysteria2://secret@hy.example.com:8443?sni=hy.example.com#two\n",
-        );
-        let report = import_text(body, "k").expect("list");
-        assert_eq!(report.endpoints.len(), 2);
-    }
-
-    #[test]
-    fn a_body_without_supported_entries_yields_nothing() {
-        let report = import_text("not a subscription\n", "k").expect("parse");
-        assert!(report.endpoints.is_empty());
-        assert_eq!(report.skipped.len(), 1);
-    }
-
-    #[test]
-    fn percent_escapes_decode_without_touching_a_plus() {
-        assert_eq!(percent_decode("a+b%2Fc%3D"), "a+b/c=");
-        assert_eq!(percent_decode("node=backup&x"), "node=backup&x");
-        assert_eq!(percent_decode("bad%zz"), "bad%zz");
-    }
-
-    #[test]
-    fn an_ss_password_arrives_decoded() {
-        let endpoint = import_uri(
-            "ss://2022-blake3-aes-128-gcm:a%2Bb%2Fc%3D:d%3D@host.example.com:8388#tokyo+1",
-            "k",
-        )
-        .expect("uri");
-        match endpoint.server.transport {
-            TransportConfig::Ss2022 {
-                server_psk,
-                user_psk,
-            } => {
-                assert_eq!(server_psk, "a+b/c=");
-                assert_eq!(user_psk, "d=");
-            }
-            other => panic!("unexpected transport {other:?}"),
-        }
-        assert_eq!(endpoint.name, "tokyo+1");
-    }
-
-    #[test]
-    fn same_name_and_address_keep_distinct_ids() {
-        let body = concat!(
-            "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443",
-            "?sni=a&pbk=k&type=xhttp#same\n",
-            "vless://11111111-2222-3333-4444-666666666666@edge.example.com:443",
-            "?sni=a&pbk=k&type=xhttp#same\n",
-        );
-        let report = import_text(body, "k").expect("import");
-        assert_eq!(report.endpoints.len(), 2);
-        assert_ne!(report.endpoints[0].id, report.endpoints[1].id);
-    }
-
-    #[test]
-    fn rejects_a_uuid_the_core_cannot_parse() {
-        let error = import_uri(
-            "vless://not-a-uuid@edge.example.com:443?sni=a&pbk=k&type=xhttp#x",
-            "k",
-        )
-        .expect_err("must reject");
-        assert!(format!("{error}").contains("uuid"), "{error}");
-    }
-
-    const PROJECTION: &str = r#"{
-      "schema_version": 1,
-      "generation": "abc",
-      "endpoints": [
-        {"id": "e1", "name": "alice-n1-a", "address": "a.example.com:443",
-         "transport": {"kind": "ss2022", "server_psk": "c2VydmVy", "user_psk": "dXNlcg=="}},
-        {"id": "e2", "name": "alice-n1-b", "address": "b.example.com:8443",
-         "transport": {"kind": "unsupported",
-                       "reason": "reality vision_tcp is not served by xp-client"}},
-        {"id": "e3", "name": "alice-n1-c", "address": "c.example.com:443",
-         "transport": {"kind": "reality", "server_name": "sni.example.com",
-                       "server_public_key": "pbk", "short_id": "ab",
-                       "path": "/xp-xhttp",
-                       "uuid": "11111111-2222-3333-4444-555555555555"}}
-      ],
-      "policy": {"interval_secs": 1800, "preferred_selected": "e3",
-                 "names": {"e1": "renamed"}},
-      "quota": {"read_only": true, "usage_included": false, "limits": []}
-    }"#;
-
-    #[test]
-    fn a_projection_replaces_the_set_and_names_what_it_cannot_dial() {
-        let report = import_text(PROJECTION, "client-key").expect("import");
-        assert_eq!(report.endpoints.len(), 2);
-        assert_eq!(report.endpoints[0].id, "e1");
-        // A cluster display name wins over the rendered default.
-        assert_eq!(report.endpoints[0].name, "renamed");
-        assert_eq!(report.endpoints[1].id, "e3");
-        // The client's own REALITY key fills the field the cluster never sends.
-        match &report.endpoints[1].server.transport {
-            TransportConfig::Reality { private_key, .. } => {
-                assert_eq!(private_key, "client-key");
-            }
-            other => panic!("unexpected transport {other:?}"),
-        }
-        assert_eq!(report.skipped.len(), 1);
-        assert!(
-            report.skipped[0].contains("vision_tcp"),
-            "{:?}",
-            report.skipped
-        );
-        let policy = report.policy.expect("policy");
-        assert_eq!(policy.generation, "abc");
-        assert_eq!(policy.interval_secs, Some(1800));
-        assert_eq!(policy.preferred_selected, "e3");
-    }
-
-    #[test]
-    fn an_empty_projection_is_an_answer_not_a_broken_body() {
-        let body = r#"{"schema_version":1,"generation":"g","endpoints":[]}"#;
-        let report = import_text(body, "k").expect("import");
-        assert!(report.endpoints.is_empty());
-        assert!(report.skipped.is_empty());
-        assert!(report.policy.is_some());
-    }
-
-    #[test]
-    fn a_projection_from_a_newer_schema_is_rejected() {
-        let error =
-            import_text(r#"{"schema_version":2,"endpoints":[]}"#, "k").expect_err("must reject");
-        assert!(format!("{error}").contains("schema_version"), "{error}");
-    }
-
-    const SHARED_PROJECTION: &str =
-        include_str!("../../../docs/specs/managed-client/fixtures/projection-v1.json");
-
-    #[test]
-    fn the_shared_fixture_parses_into_endpoints_and_policy() {
-        let report = import_text(SHARED_PROJECTION, "client-key").expect("import");
-        assert_eq!(report.endpoints.len(), 3);
-        assert_eq!(report.endpoints.len() + report.skipped.len(), 4);
-        let ids: Vec<&str> = report
-            .endpoints
-            .iter()
-            .map(|endpoint| endpoint.id.as_str())
-            .collect();
-        assert_eq!(
-            ids,
-            ["endpoint-reality", "endpoint-ss2022", "endpoint-hysteria2"]
-        );
-        let policy = report.policy.expect("policy");
-        assert_eq!(policy.generation.len(), 64);
-        assert_eq!(policy.interval_secs, Some(86_400));
-        assert_eq!(policy.preferred_selected, "endpoint-ss2022");
-    }
-    #[test]
-    fn imports_proxy_groups_from_a_mihomo_profile() {
-        let body = concat!(
-            "proxies:\n",
-            "  - name: box\n",
-            "    type: vless\n",
-            "    server: edge.example.com\n",
-            "    port: 443\n",
-            "    uuid: 11111111-2222-3333-4444-555555555555\n",
-            "    tls: true\n",
-            "    network: xhttp\n",
-            "    servername: example.com\n",
-            "    reality-opts:\n",
-            "      public-key: pubkeyA\n",
-            "      short-id: abcd\n",
-            "    xhttp-opts:\n",
-            "      path: /xp-xhttp\n",
-            "proxy-groups:\n",
-            "  - name: Proxy\n",
-            "    type: select\n",
-            "    proxies: [box, DIRECT]\n",
-            "    default-selected: box\n",
-            "  - name: Auto\n",
-            "    type: url-test\n",
-            "    proxies: [Proxy]\n",
-            "    url: https://www.gstatic.com/generate_204\n",
-            "rules:\n",
-            "  - DOMAIN-SUFFIX,example.com,Proxy\n",
-        );
-        let report = import_text(body, "k").expect("profile");
-        let groups = report.groups.expect("groups");
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].name, "Proxy");
-        assert_eq!(groups[0].kind, crate::policy_groups::GroupType::Select);
-        assert_eq!(groups[0].default_selected.as_deref(), Some("box"));
-        assert_eq!(groups[1].kind, crate::policy_groups::GroupType::UrlTest);
-        assert_eq!(report.rules.expect("rules").len(), 1);
-    }
-}
+#[path = "subscription_tests.rs"]
+mod tests;

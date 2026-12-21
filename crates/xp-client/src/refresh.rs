@@ -100,6 +100,7 @@ pub(crate) async fn install(
 ) -> Result<Installed> {
     let _write = state.config.lock().await;
     let mut config = ClientConfig::load(&state.config_path)?;
+    let previous_url = config.subscription.as_ref().map(|feed| feed.url.clone());
     let interval_secs = config
         .subscription
         .as_ref()
@@ -120,7 +121,21 @@ pub(crate) async fn install(
         policy,
         rules,
         groups,
-    } = subscription::import_text(body, &client_key)?;
+        rule_providers,
+        geoip,
+        sub_rules,
+    } = subscription::import_text_resolved(body, &client_key, &state.pull_headers()).await?;
+    // Switching to another feed replaces the exit set. A pin that belonged to the previous
+    // feed must not make the new subscription fail; keep it only when the new set still
+    // contains that endpoint.
+    if previous_url.as_deref() != Some(url)
+        && !config.selected.is_empty()
+        && !endpoints
+            .iter()
+            .any(|endpoint| endpoint.id == config.selected)
+    {
+        config.selected.clear();
+    }
     let updated_at = now_stamp();
     config.subscription = Some(SubscriptionConfig {
         url: url.to_owned(),
@@ -135,6 +150,9 @@ pub(crate) async fn install(
         preferred_selected: policy.preferred_selected,
     });
     config.routing.subscription_rules = rules.unwrap_or_default();
+    config.routing.rule_providers = rule_providers.unwrap_or_default();
+    config.routing.geoip = geoip.unwrap_or_default();
+    config.routing.sub_rules = sub_rules.unwrap_or_default();
     if let Some(groups) = groups {
         let names: std::collections::BTreeSet<&str> =
             groups.iter().map(|group| group.name.as_str()).collect();

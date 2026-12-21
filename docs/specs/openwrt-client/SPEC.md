@@ -117,8 +117,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 ### Non-goals
 
-- 取代完整 Mihomo 规则生态（`RULE-SET`、`GEOIP` / `GEOSITE` provider、进程规则与脚本规则）；
-  策略组按 Mihomo 语义实现，但不提供 provider 展开、relay 链式代理与真实测速探针。
+- 取代完整 Mihomo 规则生态（`GEOSITE` provider、脚本规则、`IP-ASN`、`UID`、`DSCP` 与 relay
+  链式策略组）；策略组与规则覆盖 `RULE-SET`、`GEOIP`、`PROCESS-NAME` 及成员健康探测，
+  但不实现脚本规则与 UDP 代理。
 - 在客户端内实现集群成员管理、加入/退出、Raft 复制。
 - 支持非 OpenWrt 的路由器固件作为一等目标。
 
@@ -324,6 +325,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 支持单条 URI 导入与订阅 URL 拉取，两者产出一致的 `Transport` 表示。
 - 拉取失败必须保留上一次成功的集合并标注失败原因，不得清空用户已有配置。
 - 订阅内容的解析复用既有 Mihomo 兼容面（profile/provider）语义，不新增第三套订阅格式。
+- Mihomo profile 的 HTTP `proxy-providers` 在导入/刷新时拉取并展开为端点；`proxy-groups` 的
+  `use` / `filter` / `exclude-filter` / `empty-fallback` 展开为具体成员。provider 拉取失败使本次
+  导入失败并保留旧集合；切换订阅 URL 时，旧 `selected` 不在新集合中则清除并重新选择。
 - 配置了订阅后由 daemon 按 `subscription.interval_secs` 自动刷新；该值域为 60..2_592_000 秒，
   缺省 86_400 秒，越界在加载与每次 API 写入时拒绝，`url` 必须是 http 或 https。
 - 调度以 `updated_at` 为准：`updated_at + interval` 已过、时间戳不可解析、或时间戳晚于本机
@@ -348,9 +352,11 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `Reject`，未命中时兜底 `Direct`。
 - 支持 Mihomo 规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、
   `DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6`、`IP-SUFFIX`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`、
-  `SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`、`OR`、`NOT` 与
-  `MATCH`；接受 `no-resolve`、`src` 参数与端口范围，`MATCH` 必须位于合并规则末尾，本地
-  `MATCH` 之后的订阅规则跳过并进入诊断。`GEOIP`、`GEOSITE`、`RULE-SET`、`PROCESS-*`、
+  `SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`、`OR`、`NOT`、
+  `MATCH`、`RULE-SET`（classical / ipcidr / domain provider，支持 `no-resolve` 与逻辑组合）、
+  `GEOIP` / `SRC-GEOIP`（按导入的 GeoIP 表匹配 IP）与 `PROCESS-NAME`（按 FlowContext 的
+  进程字段匹配；TUN 入口没有进程归属时不会命中）。接受 `no-resolve`、`src` 参数与端口范围，
+  `MATCH` 必须位于合并规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。`GEOSITE`、
   `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
   必须报告诊断，不得静默当作任意目标。
 - 支持 Mihomo 策略组：`routing.proxy_groups` 定义 `select` / `url-test` / `fallback` /
@@ -359,8 +365,10 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `PROXY`）。`select` 的当前成员持久化在 `routing.group_selections`，切换后热生效；`global`
   模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
   `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
-  仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 当前分别按首个成员/首个
-  成员/轮询成员选择，尚未执行外部 URL 探测与一致性哈希策略。
+  仍归一为 `PROXY` 并写入诊断。core 后台按组的 `url`、`interval`、`timeout` 探测成员端点：
+  经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）。
+  `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
+  `load-balance` 在健康成员间轮询；无健康数据或全部不健康时回退到首个/成员顺序。
 - 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
   策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
   `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/

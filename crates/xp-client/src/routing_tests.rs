@@ -9,6 +9,7 @@ fn ctx<'a>(ip: &str, port: u16, domain: Option<&'a str>) -> FlowContext<'a> {
         src_port: None,
         network: "tcp",
         inbound: "TUN",
+        process: None,
     }
 }
 
@@ -27,6 +28,7 @@ fn ctx_with<'a>(
         src_port,
         network: "tcp",
         inbound: "TUN",
+        process: None,
     }
 }
 
@@ -50,6 +52,7 @@ fn matches_domain_ip_and_port_in_order() {
             "MATCH,REJECT".into(),
         ],
         subscription_rules: Vec::new(),
+        ..RoutingConfig::default()
     };
     let compiled = config.compile().expect("compiles");
     assert_eq!(
@@ -115,7 +118,7 @@ fn proxy_group_names_normalize_only_in_subscription_rules() {
         compiled
             .diagnostics
             .iter()
-            .any(|item| item.reason.contains("unsupported rule type"))
+            .any(|item| item.reason.contains("has no loaded database"))
     );
     assert!(
         compiled
@@ -218,6 +221,7 @@ fn local_match_terminates_subscription_rules() {
             "DOMAIN,example.com,PROXY".into(),
             "IP-CIDR,203.0.113.0/24,PROXY".into(),
         ],
+        ..RoutingConfig::default()
     };
     let compiled = config.compile().expect("compiles");
     assert_eq!(compiled.local_count, 1);
@@ -247,6 +251,7 @@ fn local_match_proxy_still_requires_an_endpoint() {
         group_selections: BTreeMap::new(),
         rules: vec!["MATCH,PROXY".into()],
         subscription_rules: vec!["DOMAIN,example.com,DIRECT".into()],
+        ..RoutingConfig::default()
     };
     let compiled = config.compile().expect("compiles");
     assert!(compiled.requires_proxy(RoutingMode::Rule));
@@ -260,6 +265,7 @@ fn group(name: &str, kind: crate::policy_groups::GroupType, proxies: &[&str]) ->
         url: None,
         interval: None,
         tolerance: None,
+        timeout: None,
         default_selected: None,
         strategy: None,
         lazy: false,
@@ -419,6 +425,7 @@ fn expanded_mihomo_rule_types_match_metadata() {
             "MATCH,DIRECT".into(),
         ],
         subscription_rules: Vec::new(),
+        ..RoutingConfig::default()
     };
     let compiled = config.compile().expect("compiles");
     let hit = |context: &FlowContext<'_>| {
@@ -454,6 +461,7 @@ fn expanded_mihomo_rule_types_match_metadata() {
         group_selections: BTreeMap::new(),
         rules: vec!["IN-TYPE,tun,REJECT".into(), "MATCH,DIRECT".into()],
         subscription_rules: Vec::new(),
+        ..RoutingConfig::default()
     }
     .compile()
     .expect("inbound compiles");
@@ -461,4 +469,175 @@ fn expanded_mihomo_rule_types_match_metadata() {
         inbound.decide(RoutingMode::Rule, &ctx("203.0.113.1", 80, None)),
         PolicyTarget::Reject
     );
+}
+
+#[test]
+fn rule_sets_geoip_and_process_rules_compile() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec![
+            "RULE-SET,classical,DIRECT".into(),
+            "RULE-SET,networks,REJECT".into(),
+            "GEOIP,cn,REJECT".into(),
+            "PROCESS-NAME,UnityHub.exe,PROXY".into(),
+            "DOMAIN-SUFFIX,*.wild.test,REJECT".into(),
+            "MATCH,DIRECT".into(),
+        ],
+        rule_providers: BTreeMap::from([
+            (
+                "classical".to_owned(),
+                RuleProvider {
+                    behavior: RuleProviderBehavior::Classical,
+                    payload: vec![
+                        "DOMAIN-SUFFIX,example.com".into(),
+                        "IP-CIDR,198.51.100.0/24,no-resolve".into(),
+                        "PROCESS-NAME,com.spotify.music".into(),
+                    ],
+                },
+            ),
+            (
+                "networks".to_owned(),
+                RuleProvider {
+                    behavior: RuleProviderBehavior::Ipcidr,
+                    payload: vec!["192.0.2.0/24".into()],
+                },
+            ),
+        ]),
+        geoip: BTreeMap::from([("cn".to_owned(), vec!["203.0.113.0/24".into()])]),
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("compiles");
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("198.51.100.5", 80, None)),
+        PolicyTarget::Direct
+    );
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx("198.51.100.5", 80, Some("a.example.com"))
+        ),
+        PolicyTarget::Direct
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("192.0.2.5", 80, None)),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("203.0.113.5", 80, None)),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("a.wild.test"))),
+        PolicyTarget::Reject
+    );
+    let with_process = FlowContext {
+        dest: Some("1.2.3.4".parse().expect("ip")),
+        port: 80,
+        domain: None,
+        src: None,
+        src_port: None,
+        network: "tcp",
+        inbound: "TUN",
+        process: Some("UnityHub.exe"),
+    };
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &with_process),
+        PolicyTarget::Proxy
+    );
+}
+
+#[test]
+fn missing_rule_provider_or_geoip_is_reported_for_subscriptions() {
+    let config = RoutingConfig {
+        subscription_rules: vec![
+            "RULE-SET,absent,DIRECT".into(),
+            "GEOIP,us,DIRECT".into(),
+            "MATCH,DIRECT".into(),
+        ],
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("lenient");
+    assert_eq!(compiled.subscription_count, 1);
+    assert_eq!(compiled.diagnostics.len(), 2);
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|item| item.reason.contains("unknown rule-provider"))
+    );
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|item| item.reason.contains("has no loaded database"))
+    );
+}
+
+#[test]
+fn health_probes_drive_fallback_and_url_test_selection() {
+    let mut fallback = group("FB", crate::policy_groups::GroupType::Fallback, &["A", "B"]);
+    fallback.url = Some("https://www.gstatic.com/generate_204".into());
+    fallback.interval = Some(30);
+    fallback.timeout = Some(1000);
+    let mut url_test = group("UT", crate::policy_groups::GroupType::UrlTest, &["A", "B"]);
+    url_test.url = Some("https://www.gstatic.com/generate_204".into());
+    url_test.interval = Some(30);
+    url_test.timeout = Some(1000);
+    url_test.tolerance = Some(50);
+    let config = RoutingConfig {
+        proxy_groups: vec![fallback, url_test],
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    let health = compiled.groups.health();
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("FB".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+    health.record("a", false, 5000);
+    health.record("b", true, 42);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("FB".into())),
+        ResolvedTarget::Endpoint("b".into())
+    );
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("b".into())
+    );
+    health.record("a", true, 10);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+    health.record("a", true, 50);
+    health.record("b", true, 40);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+    health.record("a", true, 100);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("b".into())
+    );
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("FB".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+    let targets = compiled.groups.probe_targets();
+    assert!(
+        targets
+            .iter()
+            .any(|target| { target.endpoint_id == "a" && target.url.contains("gstatic.com") })
+    );
+    assert_eq!(compiled.groups.probe_interval_secs(), 30);
 }

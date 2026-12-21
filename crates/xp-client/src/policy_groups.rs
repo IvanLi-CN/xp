@@ -8,8 +8,8 @@ use crate::routing::{PolicyTarget, ResolvedTarget};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyGroup {
@@ -24,6 +24,8 @@ pub struct ProxyGroup {
     pub interval: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
     #[serde(
         default,
         alias = "default-selected",
@@ -81,15 +83,57 @@ pub struct CompiledGroup {
     pub url: Option<String>,
     pub interval: Option<u64>,
     pub tolerance: Option<u32>,
+    pub timeout: Option<u64>,
     pub strategy: Option<String>,
     pub lazy: bool,
     load_counter: Arc<AtomicUsize>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EndpointHealth {
+    pub healthy: bool,
+    pub latency_ms: u64,
+}
+
+/// Latest probe results keyed by endpoint id. The core's health task writes; group
+/// selection reads on each flow, so a dead member leaves rotation without a config reload.
+#[derive(Debug, Default)]
+pub struct HealthRegistry {
+    endpoints: Mutex<BTreeMap<String, EndpointHealth>>,
+}
+
+impl HealthRegistry {
+    pub fn record(&self, endpoint_id: &str, healthy: bool, latency_ms: u64) {
+        self.endpoints.lock().expect("health registry").insert(
+            endpoint_id.to_owned(),
+            EndpointHealth {
+                healthy,
+                latency_ms,
+            },
+        );
+    }
+
+    pub fn endpoint(&self, endpoint_id: &str) -> Option<EndpointHealth> {
+        self.endpoints
+            .lock()
+            .expect("health registry")
+            .get(endpoint_id)
+            .copied()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub endpoint_id: String,
+    pub url: String,
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CompiledGroups {
     groups: BTreeMap<String, CompiledGroup>,
     endpoint_ids: BTreeMap<String, String>,
+    health: Arc<HealthRegistry>,
 }
 
 impl CompiledGroups {
@@ -111,6 +155,7 @@ impl CompiledGroups {
         Ok(Self {
             groups,
             endpoint_ids,
+            health: Arc::new(HealthRegistry::default()),
         })
     }
 
@@ -125,6 +170,54 @@ impl CompiledGroups {
 
     pub fn groups(&self) -> &BTreeMap<String, CompiledGroup> {
         &self.groups
+    }
+
+    pub fn health(&self) -> Arc<HealthRegistry> {
+        Arc::clone(&self.health)
+    }
+
+    pub fn probe_interval_secs(&self) -> u64 {
+        self.groups
+            .values()
+            .filter(|group| {
+                group.url.is_some()
+                    && matches!(
+                        group.kind,
+                        GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+                    )
+            })
+            .filter_map(|group| group.interval)
+            .min()
+            .unwrap_or(30)
+            .clamp(5, 300)
+    }
+
+    pub fn probe_targets(&self) -> Vec<ProbeTarget> {
+        let mut seen = BTreeSet::new();
+        let mut targets = Vec::new();
+        for group in self.groups.values() {
+            let Some(url) = group.url.as_deref() else {
+                continue;
+            };
+            if !matches!(
+                group.kind,
+                GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+            ) {
+                continue;
+            }
+            let mut endpoints = BTreeSet::new();
+            self.collect_group(&group.name, &mut BTreeSet::new(), &mut endpoints);
+            for endpoint_id in endpoints {
+                if seen.insert((endpoint_id.clone(), url.to_owned())) {
+                    targets.push(ProbeTarget {
+                        endpoint_id,
+                        url: url.to_owned(),
+                        timeout_ms: group.timeout.unwrap_or(5_000).clamp(500, 30_000),
+                    });
+                }
+            }
+        }
+        targets
     }
 
     pub fn resolve_target(&self, target: &PolicyTarget) -> ResolvedTarget {
@@ -163,7 +256,7 @@ impl CompiledGroups {
         let Some(group) = self.groups.get(name) else {
             return ResolvedTarget::Direct;
         };
-        let member = choose_member(group);
+        let member = self.choose_member(group);
         let resolved = match member {
             Some(GroupMember::Direct) => ResolvedTarget::Direct,
             Some(GroupMember::Proxy) => ResolvedTarget::Proxy,
@@ -192,9 +285,9 @@ impl CompiledGroups {
             return false;
         };
         let result = match group.kind {
-            GroupType::Select | GroupType::UrlTest | GroupType::Fallback => {
-                choose_member(group).is_some_and(|member| self.member_needs_proxy(&member, visited))
-            }
+            GroupType::Select | GroupType::UrlTest | GroupType::Fallback => self
+                .choose_member(group)
+                .is_some_and(|member| self.member_needs_proxy(&member, visited)),
             GroupType::LoadBalance | GroupType::Relay => group
                 .members
                 .iter()
@@ -388,6 +481,7 @@ fn compile_group(
         url: config.url.clone(),
         interval: config.interval,
         tolerance: config.tolerance,
+        timeout: config.timeout,
         strategy,
         lazy: config.lazy,
         load_counter: Arc::new(AtomicUsize::new(0)),
@@ -449,6 +543,7 @@ fn compile_global(
         url: None,
         interval: None,
         tolerance: None,
+        timeout: None,
         strategy: None,
         lazy: false,
         load_counter: Arc::new(AtomicUsize::new(0)),
@@ -486,23 +581,121 @@ fn ensure_member(owner: &str, members: &[GroupMember], member: &GroupMember) -> 
     Ok(())
 }
 
-fn choose_member(group: &CompiledGroup) -> Option<GroupMember> {
-    if group.members.is_empty() {
-        return None;
+impl CompiledGroups {
+    fn choose_member(&self, group: &CompiledGroup) -> Option<GroupMember> {
+        let mut visited = BTreeSet::new();
+        visited.insert(group.name.clone());
+        self.choose_member_inner(group, &mut visited)
     }
-    match group.kind {
-        GroupType::Select => group
-            .selected
-            .clone()
-            .or_else(|| group.default_selected.clone())
-            .or_else(|| group.members.first().cloned()),
-        GroupType::UrlTest | GroupType::Fallback | GroupType::Relay => group
-            .selected
-            .clone()
-            .or_else(|| group.members.first().cloned()),
-        GroupType::LoadBalance => {
-            let index = group.load_counter.fetch_add(1, Ordering::Relaxed) % group.members.len();
-            group.members.get(index).cloned()
+
+    fn choose_member_inner(
+        &self,
+        group: &CompiledGroup,
+        visited: &mut BTreeSet<String>,
+    ) -> Option<GroupMember> {
+        if group.members.is_empty() {
+            return None;
+        }
+        match group.kind {
+            GroupType::Select => group
+                .selected
+                .clone()
+                .or_else(|| group.default_selected.clone())
+                .or_else(|| group.members.first().cloned()),
+            GroupType::Fallback => {
+                for member in &group.members {
+                    if self.member_healthy(member, visited) {
+                        return Some(member.clone());
+                    }
+                }
+                group.members.first().cloned()
+            }
+            GroupType::UrlTest => {
+                let mut best: Option<(u64, &GroupMember)> = None;
+                for member in &group.members {
+                    if let Some(latency) = self.member_latency(member, visited)
+                        && best.is_none_or(|(current, _)| latency < current)
+                    {
+                        best = Some((latency, member));
+                    }
+                }
+                let Some((best_latency, best_member)) = best else {
+                    return group.members.first().cloned();
+                };
+                if let Some(tolerance) = group.tolerance {
+                    let current = group.selected.as_ref().or(group.default_selected.as_ref());
+                    if let Some(current) = current
+                        && let Some(latency) = self.member_latency(current, visited)
+                        && latency <= best_latency.saturating_add(u64::from(tolerance))
+                    {
+                        return Some(current.clone());
+                    }
+                }
+                Some(best_member.clone())
+            }
+            GroupType::Relay => group
+                .selected
+                .clone()
+                .or_else(|| group.members.first().cloned()),
+            GroupType::LoadBalance => {
+                let healthy: Vec<&GroupMember> = group
+                    .members
+                    .iter()
+                    .filter(|member| self.member_healthy(member, visited))
+                    .collect();
+                let candidates: Vec<&GroupMember> = if healthy.is_empty() {
+                    group.members.iter().collect()
+                } else {
+                    healthy
+                };
+                let index = group.load_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                candidates.get(index).map(|member| (*member).clone())
+            }
+        }
+    }
+
+    fn member_healthy(&self, member: &GroupMember, visited: &mut BTreeSet<String>) -> bool {
+        match member {
+            GroupMember::Direct | GroupMember::Proxy => true,
+            GroupMember::Reject => false,
+            GroupMember::Endpoint(id) => self
+                .health
+                .endpoint(id)
+                .is_some_and(|health| health.healthy),
+            GroupMember::Group(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                let result = self.groups.get(name).is_some_and(|group| {
+                    self.choose_member_inner(group, visited)
+                        .is_some_and(|chosen| self.member_healthy(&chosen, visited))
+                });
+                visited.remove(name);
+                result
+            }
+        }
+    }
+
+    fn member_latency(&self, member: &GroupMember, visited: &mut BTreeSet<String>) -> Option<u64> {
+        match member {
+            GroupMember::Direct => Some(0),
+            GroupMember::Proxy | GroupMember::Reject => None,
+            GroupMember::Endpoint(id) => self
+                .health
+                .endpoint(id)
+                .filter(|health| health.healthy)
+                .map(|health| health.latency_ms),
+            GroupMember::Group(name) => {
+                if !visited.insert(name.clone()) {
+                    return None;
+                }
+                let result = self.groups.get(name).and_then(|group| {
+                    let chosen = self.choose_member_inner(group, visited)?;
+                    self.member_latency(&chosen, visited)
+                });
+                visited.remove(name);
+                result
+            }
         }
     }
 }

@@ -10,7 +10,9 @@ use std::time::Duration;
 
 /// Hard cap on a subscription body. A larger feed is rejected, not truncated.
 pub const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GEOIP_BYTES: usize = 16 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const GEOIP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REDIRECTS: usize = 4;
 
 /// Fetches a subscription body as UTF-8 text.
@@ -21,12 +23,28 @@ pub async fn fetch_text(url: &str) -> Result<String> {
 /// Fetches with request headers. The daemon sends its device label and build; a feed that
 /// ignores them is unaffected, because both are advisory.
 pub async fn fetch_text_with_headers(url: &str, headers: &[(String, String)]) -> Result<String> {
+    let body = fetch_bytes(url, headers, MAX_SUBSCRIPTION_BYTES, FETCH_TIMEOUT).await?;
+    String::from_utf8(body).context("subscription is not utf-8")
+}
+
+/// Fetches the GeoIP MMDB referenced by a Mihomo profile. It has a larger cap and timeout
+/// than a subscription body because the database is several megabytes.
+pub async fn fetch_geoip_bytes(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
+    fetch_bytes(url, headers, MAX_GEOIP_BYTES, GEOIP_TIMEOUT).await
+}
+
+async fn fetch_bytes(
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let parsed = url::Url::parse(url).context("parse subscription url")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("subscription url must be http or https");
     }
     let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(redirect_policy))
         .build()
         .context("build subscription client")?;
@@ -40,18 +58,18 @@ pub async fn fetch_text_with_headers(url: &str, headers: &[(String, String)]) ->
         bail!("subscription returned HTTP {}", status.as_u16());
     }
     if let Some(length) = response.content_length()
-        && length > MAX_SUBSCRIPTION_BYTES as u64
+        && length > max_bytes as u64
     {
-        bail!("subscription declares {length} bytes, over the {MAX_SUBSCRIPTION_BYTES} byte cap");
+        bail!("subscription declares {length} bytes, over the {max_bytes} byte cap");
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.context("read subscription body")? {
-        if body.len() + chunk.len() > MAX_SUBSCRIPTION_BYTES {
-            bail!("subscription is over the {MAX_SUBSCRIPTION_BYTES} byte cap");
+        if body.len() + chunk.len() > max_bytes {
+            bail!("subscription is over the {max_bytes} byte cap");
         }
         body.extend_from_slice(&chunk);
     }
-    String::from_utf8(body).context("subscription is not utf-8")
+    Ok(body)
 }
 
 /// Per-hop redirect policy. The initial URL is the operator's choice, but every hop a

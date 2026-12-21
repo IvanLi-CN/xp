@@ -58,6 +58,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     let stack = Netstack::new(stack_config, metrics.clone())?;
     let io = inherit_tun(&config)?;
     let control_task = tokio::spawn(control::serve(options.control_socket, state.clone()));
+    let health_task = tokio::spawn(crate::health::run(dispatcher.clone()));
     let signal = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -67,7 +68,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = stack.run(io, dispatcher, resolver) => result.map_err(Into::into),
         _ = state.shutdown.notified() => Ok(()),
         result = control_task => {
@@ -75,7 +76,9 @@ pub async fn run(options: CoreOptions) -> Result<()> {
             Ok(())
         }
         result = signal => result,
-    }
+    };
+    health_task.abort();
+    result
 }
 
 /// Makes an orphaned core exit when the daemon dies without a clean shutdown.

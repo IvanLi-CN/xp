@@ -14,6 +14,7 @@ pub mod dispatch;
 pub mod dns;
 mod domain_association;
 pub mod fetch;
+pub mod health;
 pub mod http;
 pub mod metrics;
 pub mod netstack;

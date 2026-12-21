@@ -40,9 +40,16 @@ README 均已明示。
   端点、策略组或 `DIRECT`/`REJECT`/`PROXY`。`routing.group_selections` 保存手动选择，端点
   刷新按名称+地址把旧 id 重映射到新 id。规则目标按组名/端点名解析，`GLOBAL` 交给 `global`
   模式；快照为被引用的端点建立独立 `Pool`，`ResolvedTarget` 在连接时解析到具体端点。
+  `health.rs` 在 core 内后台按组 `url` / `interval` / `timeout` 探测端点，把健康与连接延迟写入
+  共享 `HealthRegistry`；`fallback` 选首个健康成员，`url-test` 选健康且延迟最低成员并尊重
+  `tolerance`，`load-balance` 在健康成员间轮询。探测只做经成员隧道到测试 URL 主机的 TCP 建连，
+  不发起 TLS/HTTP 请求；`max-failed-times` 尚未实现。
 - 规则扩展：`routing.rs` 新增 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
   `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
   支持 `no-resolve`/`src` 与端口范围；`FlowContext` 携带源地址/端口与入站类型。
+  `RULE-SET` 支持 classical / ipcidr / domain provider 并展开为规则；`GEOIP` / `SRC-GEOIP` 按
+  导入的 GeoIP 表匹配；`PROCESS-NAME` 按 FlowContext 进程字段匹配。`routing.sub_rules` 随订阅
+  保存供查看，但尚未作为 `SUB-RULE` 规则执行。
 - 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`rules_count`、
   `subscription_rules_count`、`groups_count` 与 `diagnostics`，不再在 2 秒轮询中携带规则原文，
   并缓存编译摘要；`GET /api/routing` 按需返回本地 `rules`、`proxy_groups` 与
@@ -55,10 +62,10 @@ README 均已明示。
 - 指标：`/api/status` 与 core metric 快照新增 `direct_flows` / `proxy_flows` /
   `rejected_flows` 计数。
 
-已知边界：不实现 `GEOIP`、`GEOSITE`、`RULE-SET`、`PROCESS-*`、`IP-ASN`、`UID`、`DSCP`、
-`SUB-RULE` 与 `relay` 链式策略组；`url-test`/`fallback`/`load-balance` 暂按首个/首个/轮询
-成员选择，不执行外部 URL 健康探测或一致性哈希；`schema_version: 1` 的旧 core 忽略 `routing`，
-非 `global` 模式降级前必须恢复兼容配置。
+已知边界：不实现 `GEOSITE`、`IP-ASN`、`UID`、`DSCP`、`SUB-RULE` 与 `relay` 链式策略组；
+`load-balance` 只做健康成员轮询，未实现 `consistent-hashing` / `sticky-sessions`；健康探测是
+TCP 建连而不是完整 HTTP 探测，且 `max-failed-times` 未生效；`schema_version: 1` 的旧 core 忽略
+`routing`，非 `global` 模式降级前必须恢复兼容配置。
 
 ## 资源档位（软路由 / 硬路由，ADR 0055）
 
@@ -483,6 +490,13 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
 重定向，20 秒超时，正文上限 2 MiB；正文按 Mihomo profile（含 `proxies`）或逐行分享链接解析，
 没有可用条目视为失败。**先拉取、解析成功后才写配置**，因此任何失败都保留上一次成功的端点
 集合与订阅记录。
+
+Mihomo profile 同时支持 HTTP `proxy-providers`：导入时按 provider 的 `url` 拉取
+`proxies:` 并解析为端点，`proxy-groups` 的 `use` / `filter` / `exclude-filter` /
+`empty-fallback` 展开为具体成员；provider 拉取失败按导入失败处理。切换订阅 URL 时，若旧
+`selected` 不在新集合中则清除并按新集合重新选择，旧订阅的选中项不会阻塞新订阅应用。
+`RULE-SET`、`GEOIP` 与 `PROCESS-NAME` 按导入的 provider / GeoIP 表编译；provider 缺失或 GeoIP
+未加载时进入订阅规则诊断。
 
 - 本机 profile：`http://127.0.0.1/xp-sub.yaml` → `imported=1`，selected 切到 `sub-box`，
   `updated_at=2026-12-14T09:22:04Z`。
