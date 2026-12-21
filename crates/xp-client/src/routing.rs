@@ -5,8 +5,11 @@
 //! lenient: unsupported entries are reported as diagnostics and skipped, so one rule a client
 //! does not implement cannot take a working subscription down with it.
 
+use crate::policy_groups::{CompiledGroups, PolicyContext, ProxyGroup};
 use anyhow::{Result, bail};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 /// Bounds on the compiled policy. A router configuration is not a rule database.
@@ -40,14 +43,30 @@ pub struct RoutingConfig {
     /// list; unsupported lines are reported in diagnostics instead of failing the feed.
     #[serde(default)]
     pub subscription_rules: Vec<String>,
+    /// Mihomo-style policy groups. Rules name these groups; `GLOBAL` is built in.
+    #[serde(default)]
+    pub proxy_groups: Vec<ProxyGroup>,
+    /// Manual selections for `select` groups (including `GLOBAL`).
+    #[serde(default)]
+    pub group_selections: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyTarget {
     Direct,
     Proxy,
     Reject,
+    Group(String),
+    Endpoint(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTarget {
+    Direct,
+    Proxy,
+    Reject,
+    Endpoint(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +82,10 @@ pub struct FlowContext<'a> {
     pub dest: Option<IpAddr>,
     pub port: u16,
     pub domain: Option<&'a str>,
+    pub src: Option<IpAddr>,
+    pub src_port: Option<u16>,
+    pub network: &'a str,
+    pub inbound: &'a str,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,6 +94,7 @@ pub struct CompiledRouting {
     pub diagnostics: Vec<RuleDiagnostic>,
     pub local_count: usize,
     pub subscription_count: usize,
+    pub groups: CompiledGroups,
 }
 
 impl RoutingConfig {
@@ -82,9 +106,28 @@ impl RoutingConfig {
     /// Compiles under a profile rule ceiling. Local overflow is an error; subscription
     /// overflow stops at the ceiling and becomes a diagnostic, like any other skipped line.
     pub fn compile_with_limit(&self, limit: usize) -> Result<CompiledRouting> {
+        self.compile_with_context(
+            limit,
+            PolicyContext {
+                endpoints: &[],
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+    }
+
+    /// Compiles under a profile rule ceiling with the endpoint and group context a running
+    /// client has. Local overflow is an error; subscription overflow stops at the ceiling and
+    /// becomes a diagnostic, like any other skipped line.
+    pub fn compile_with_context(
+        &self,
+        limit: usize,
+        context: PolicyContext<'_>,
+    ) -> Result<CompiledRouting> {
         let limit = limit.min(MAX_RULES);
+        let groups = CompiledGroups::compile(&self.proxy_groups, &self.group_selections, context)?;
         let mut seen_match = false;
-        let (local, _) = compile_list(&self.rules, true, "local", limit, &mut seen_match)?;
+        let (local, _) = compile_list(&self.rules, true, "local", limit, &mut seen_match, &groups)?;
         let remaining = limit.saturating_sub(local.len());
         let (subscription, diagnostics) = compile_list(
             &self.subscription_rules,
@@ -92,6 +135,7 @@ impl RoutingConfig {
             "subscription",
             remaining,
             &mut seen_match,
+            &groups,
         )?;
         let local_count = local.len();
         let subscription_count = subscription.len();
@@ -102,6 +146,7 @@ impl RoutingConfig {
             diagnostics,
             local_count,
             subscription_count,
+            groups,
         })
     }
 }
@@ -110,14 +155,14 @@ impl CompiledRouting {
     pub fn decide(&self, mode: RoutingMode, context: &FlowContext<'_>) -> PolicyTarget {
         match mode {
             RoutingMode::Direct => PolicyTarget::Direct,
-            RoutingMode::Global => PolicyTarget::Proxy,
+            RoutingMode::Global => PolicyTarget::Group("GLOBAL".to_owned()),
             RoutingMode::Rule => {
                 let domain = context
                     .domain
                     .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase());
                 for rule in &self.rules {
                     if rule.matches(context, domain.as_deref()) {
-                        return rule.target;
+                        return rule.target.clone();
                     }
                 }
                 // The recommendation approved for v1: an unmatched rule-mode flow is direct.
@@ -126,16 +171,39 @@ impl CompiledRouting {
         }
     }
 
+    pub fn resolve(&self, target: &PolicyTarget) -> ResolvedTarget {
+        self.groups.resolve_target(target)
+    }
+
+    pub fn needed_endpoints(&self, mode: RoutingMode) -> BTreeSet<String> {
+        let mut endpoints = BTreeSet::new();
+        match mode {
+            RoutingMode::Global => {
+                self.groups
+                    .collect_endpoints(&PolicyTarget::Group("GLOBAL".to_owned()), &mut endpoints);
+            }
+            RoutingMode::Rule => {
+                for rule in &self.rules {
+                    self.groups.collect_endpoints(&rule.target, &mut endpoints);
+                }
+            }
+            RoutingMode::Direct => {}
+        }
+        endpoints
+    }
+
     /// Whether this policy can ever select the selected endpoint. Direct-only rule sets do not
     /// need an endpoint, which is what lets `direct` and direct-only `rule` run without a feed.
     pub fn requires_proxy(&self, mode: RoutingMode) -> bool {
         match mode {
-            RoutingMode::Global => true,
+            RoutingMode::Global => self
+                .groups
+                .requires_proxy(&PolicyTarget::Group("GLOBAL".to_owned())),
             RoutingMode::Direct => false,
             RoutingMode::Rule => self
                 .rules
                 .iter()
-                .any(|rule| rule.target == PolicyTarget::Proxy),
+                .any(|rule| self.groups.requires_proxy(&rule.target)),
         }
     }
 }
@@ -151,14 +219,26 @@ enum Matcher {
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
-    Ip(IpNet),
-    DstPort(u16),
+    DomainRegex(Regex),
+    DomainWildcard(String),
+    Ip { net: IpNet, source: bool },
+    IpSuffix { net: IpNet, source: bool },
+    Port { ranges: PortRanges, source: bool },
+    Network(String),
+    Inbound(String),
+    Logic(LogicOp, Vec<Matcher>),
     Match,
 }
 
 impl CompiledRule {
     fn matches(&self, context: &FlowContext<'_>, domain: Option<&str>) -> bool {
-        match &self.matcher {
+        self.matcher.matches(context, domain)
+    }
+}
+
+impl Matcher {
+    fn matches(&self, context: &FlowContext<'_>, domain: Option<&str>) -> bool {
+        match self {
             Matcher::Match => true,
             Matcher::Domain(expected) => domain == Some(expected.as_str()),
             Matcher::DomainSuffix(suffix) => domain.is_some_and(|name| {
@@ -168,8 +248,35 @@ impl CompiledRule {
                         && name.as_bytes()[name.len() - suffix.len() - 1] == b'.')
             }),
             Matcher::DomainKeyword(keyword) => domain.is_some_and(|name| name.contains(keyword)),
-            Matcher::Ip(net) => context.dest.is_some_and(|address| net.contains(address)),
-            Matcher::DstPort(port) => context.port == *port,
+            Matcher::DomainRegex(regex) => domain.is_some_and(|name| regex.is_match(name)),
+            Matcher::DomainWildcard(pattern) => {
+                domain.is_some_and(|name| wildcard_matches(pattern, name))
+            }
+            Matcher::Ip { net, source } => {
+                let address = if *source { context.src } else { context.dest };
+                address.is_some_and(|address| net.contains(address))
+            }
+            Matcher::IpSuffix { net, source } => {
+                let address = if *source { context.src } else { context.dest };
+                address.is_some_and(|address| net.contains_suffix(address))
+            }
+            Matcher::Port { ranges, source } => {
+                let port = if *source {
+                    context.src_port
+                } else {
+                    Some(context.port)
+                };
+                port.is_some_and(|port| ranges.contains(port))
+            }
+            Matcher::Network(expected) => context.network.eq_ignore_ascii_case(expected),
+            Matcher::Inbound(expected) => context.inbound.eq_ignore_ascii_case(expected),
+            Matcher::Logic(op, rules) => match op {
+                LogicOp::And => rules.iter().all(|rule| rule.matches(context, domain)),
+                LogicOp::Or => rules.iter().any(|rule| rule.matches(context, domain)),
+                LogicOp::Not => rules
+                    .first()
+                    .is_some_and(|rule| !rule.matches(context, domain)),
+            },
         }
     }
 }
@@ -196,6 +303,109 @@ impl IpNet {
     }
 }
 
+impl IpNet {
+    fn contains_suffix(&self, address: IpAddr) -> bool {
+        match (self, address) {
+            (IpNet::V4 { network, prefix }, IpAddr::V4(address)) => {
+                let bits = *prefix;
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u32::MAX >> (32 - u32::from(bits))
+                };
+                u32::from(address) & mask == *network & mask
+            }
+            (IpNet::V6 { network, prefix }, IpAddr::V6(address)) => {
+                let bits = *prefix;
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u128::MAX >> (128 - u128::from(bits))
+                };
+                u128::from(address) & mask == *network & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LogicOp {
+    And,
+    Or,
+    Not,
+}
+
+#[derive(Debug, Clone)]
+struct PortRanges(Vec<(u16, u16)>);
+
+impl PortRanges {
+    fn parse(raw: &str) -> std::result::Result<Self, String> {
+        let mut ranges = Vec::new();
+        for part in raw
+            .split(['/', ','])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            let (start, end) = if let Some((start, end)) = part.split_once('-') {
+                (
+                    start
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid port range '{part}'"))?,
+                    end.parse::<u16>()
+                        .map_err(|_| format!("invalid port range '{part}'"))?,
+                )
+            } else {
+                let port = part
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port '{part}'"))?;
+                (port, port)
+            };
+            if start == 0 || end == 0 || start > end {
+                return Err(format!("invalid port range '{part}'"));
+            }
+            ranges.push((start, end));
+        }
+        if ranges.is_empty() {
+            return Err("port rule has no ports".into());
+        }
+        Ok(Self(ranges))
+    }
+
+    fn contains(&self, port: u16) -> bool {
+        self.0
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&port))
+    }
+}
+
+fn wildcard_matches(pattern: &str, value: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let value = value.as_bytes();
+    let (mut p, mut v) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while v < value.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = p;
+            mark = v;
+            p += 1;
+        } else if star != usize::MAX {
+            p = star + 1;
+            mark += 1;
+            v = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
 fn mask_v4(prefix: u8) -> u32 {
     if prefix == 0 {
         0
@@ -218,6 +428,7 @@ fn compile_list(
     source: &str,
     limit: usize,
     seen_match: &mut bool,
+    groups: &CompiledGroups,
 ) -> Result<(Vec<CompiledRule>, Vec<RuleDiagnostic>)> {
     let mut rules = Vec::new();
     let mut diagnostics = Vec::new();
@@ -253,7 +464,7 @@ fn compile_list(
             push_diagnostic(&mut diagnostics, source, line_number, reason);
             continue;
         }
-        match parse_rule(line, strict) {
+        match parse_rule(line, strict, groups) {
             Ok((rule, normalized)) => {
                 if let Some(target) = normalized {
                     push_diagnostic(
@@ -297,78 +508,215 @@ fn push_diagnostic(
 fn parse_rule(
     line: &str,
     strict_target: bool,
+    groups: &CompiledGroups,
 ) -> std::result::Result<(CompiledRule, Option<String>), String> {
-    let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+    let fields = split_top_level(line);
     let Some(kind) = fields.first() else {
         return Err("empty rule".into());
     };
     let kind = kind.to_ascii_uppercase();
-    let (matcher, target_index) = match kind.as_str() {
-        "MATCH" => {
-            if fields.len() != 2 {
-                return Err("MATCH takes exactly one target".into());
-            }
-            (Matcher::Match, 1)
+    if kind == "MATCH" {
+        if fields.len() != 2 {
+            return Err("MATCH takes exactly one target".into());
         }
-        "DOMAIN" => {
-            if fields.len() != 3 {
-                return Err("DOMAIN takes a domain and a target".into());
-            }
-            (Matcher::Domain(normalize_domain(fields[1])?), 2)
-        }
-        "DOMAIN-SUFFIX" => {
-            if fields.len() != 3 {
-                return Err("DOMAIN-SUFFIX takes a suffix and a target".into());
-            }
-            (Matcher::DomainSuffix(normalize_suffix(fields[1])?), 2)
-        }
-        "DOMAIN-KEYWORD" => {
-            if fields.len() != 3 {
-                return Err("DOMAIN-KEYWORD takes a keyword and a target".into());
-            }
-            let keyword = normalize_keyword(fields[1])?;
-            (Matcher::DomainKeyword(keyword), 2)
-        }
-        "IP-CIDR" | "IP-CIDR6" => {
-            if fields.len() < 3 || fields.len() > 4 {
-                return Err(format!(
-                    "{kind} takes a CIDR, a target and optional no-resolve"
-                ));
-            }
-            if fields.len() == 4 && !fields[3].eq_ignore_ascii_case("no-resolve") {
-                return Err(format!("{kind} only accepts no-resolve as its option"));
-            }
-            let network = parse_ipnet(fields[1], kind == "IP-CIDR6")?;
-            (Matcher::Ip(network), 2)
-        }
-        "DST-PORT" => {
-            if fields.len() != 3 {
-                return Err("DST-PORT takes a port and a target".into());
-            }
-            let port: u16 = fields[1]
-                .parse()
-                .map_err(|_| format!("invalid DST-PORT {}", fields[1]))?;
-            if port == 0 {
-                return Err("DST-PORT must be 1..=65535".into());
-            }
-            (Matcher::DstPort(port), 2)
-        }
-        other => return Err(format!("unsupported rule type {other}")),
+        let (target, normalized) = parse_target(fields[1], strict_target, groups)?;
+        return Ok((
+            CompiledRule {
+                matcher: Matcher::Match,
+                target,
+            },
+            normalized,
+        ));
+    }
+    if fields.len() < 3 {
+        return Err(format!("{kind} needs a payload and a target"));
+    }
+    let matcher = if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
+        parse_logic(&kind, fields[1])?
+    } else {
+        parse_matcher(&kind, fields[1], &fields[3..])?
     };
-    let Some(raw_target) = fields.get(target_index) else {
-        return Err("missing rule target".into());
-    };
-    let (target, normalized) = parse_target(raw_target, strict_target)?;
+    let (target, normalized) = parse_target(fields[2], strict_target, groups)?;
     Ok((CompiledRule { matcher, target }, normalized))
+}
+
+fn parse_matcher(
+    kind: &str,
+    payload: &str,
+    params: &[&str],
+) -> std::result::Result<Matcher, String> {
+    match kind {
+        "DOMAIN" => Ok(Matcher::Domain(normalize_domain(payload)?)),
+        "DOMAIN-SUFFIX" => Ok(Matcher::DomainSuffix(normalize_suffix(payload)?)),
+        "DOMAIN-KEYWORD" => Ok(Matcher::DomainKeyword(normalize_keyword(payload)?)),
+        "DOMAIN-WILDCARD" => Ok(Matcher::DomainWildcard(normalize_keyword(payload)?)),
+        "DOMAIN-REGEX" => {
+            let regex = RegexBuilder::new(payload.trim())
+                .case_insensitive(true)
+                .build()
+                .map_err(|error| format!("invalid DOMAIN-REGEX: {error}"))?;
+            Ok(Matcher::DomainRegex(regex))
+        }
+        "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
+            let (source, _) = parse_ip_params(params)?;
+            let source = source || kind.starts_with("SRC-");
+            let ipv6 = kind.ends_with('6');
+            Ok(Matcher::Ip {
+                net: parse_ipnet(payload, ipv6)?,
+                source,
+            })
+        }
+        "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
+            let (source, _) = parse_ip_params(params)?;
+            let source = source || kind.starts_with("SRC-");
+            Ok(Matcher::IpSuffix {
+                net: parse_ipnet(payload, false)?,
+                source,
+            })
+        }
+        "DST-PORT" | "SRC-PORT" => {
+            if !params.is_empty() {
+                return Err(format!("{kind} takes no extra parameters"));
+            }
+            Ok(Matcher::Port {
+                ranges: PortRanges::parse(payload)?,
+                source: kind == "SRC-PORT",
+            })
+        }
+        "NETWORK" => {
+            let value = payload.trim().to_ascii_lowercase();
+            if value != "tcp" && value != "udp" {
+                return Err(format!("NETWORK only accepts tcp or udp, got '{payload}'"));
+            }
+            Ok(Matcher::Network(value))
+        }
+        "IN-TYPE" => {
+            let value = payload.trim();
+            if value.is_empty() {
+                return Err("IN-TYPE payload is empty".into());
+            }
+            Ok(Matcher::Inbound(value.to_owned()))
+        }
+        other => Err(format!("unsupported rule type {other}")),
+    }
+}
+
+fn parse_ip_params(params: &[&str]) -> std::result::Result<(bool, bool), String> {
+    let mut source = false;
+    let mut no_resolve = false;
+    for param in params {
+        let value = param.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" => {}
+            "src" => source = true,
+            "no-resolve" => no_resolve = true,
+            other => return Err(format!("unknown IP rule parameter '{other}'")),
+        }
+    }
+    Ok((source, no_resolve))
+}
+
+fn parse_logic(kind: &str, payload: &str) -> std::result::Result<Matcher, String> {
+    let payload = payload.trim();
+    let Some(inner) = payload
+        .strip_prefix('(')
+        .and_then(|value| value.strip_suffix(')'))
+    else {
+        return Err(format!("{kind} payload must be wrapped in parentheses"));
+    };
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    start = Some(index + 1);
+                }
+                depth += 1;
+            }
+            ')' => {
+                if depth == 0 {
+                    return Err(format!("{kind} has an unmatched ')'"));
+                }
+                depth -= 1;
+                if depth == 0
+                    && let Some(begin) = start.take()
+                {
+                    parts.push(&inner[begin..index]);
+                }
+            }
+            ',' if depth == 0 => {}
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(format!("{kind} has an unmatched '('"));
+    }
+    if parts.is_empty() {
+        return Err(format!("{kind} needs at least one sub-rule"));
+    }
+    if kind == "NOT" && parts.len() != 1 {
+        return Err("NOT takes exactly one sub-rule".into());
+    }
+    let mut rules = Vec::with_capacity(parts.len());
+    for part in parts {
+        let fields = split_top_level(part);
+        let Some(sub_kind) = fields.first() else {
+            return Err(format!("{kind} contains an empty sub-rule"));
+        };
+        let sub_kind = sub_kind.to_ascii_uppercase();
+        if matches!(sub_kind.as_str(), "MATCH" | "SUB-RULE") {
+            return Err(format!("{sub_kind} is not allowed inside a logic rule"));
+        }
+        if fields.len() < 2 {
+            return Err(format!("{kind} sub-rule '{part}' has no payload"));
+        }
+        let matcher = if matches!(sub_kind.as_str(), "AND" | "OR" | "NOT") {
+            parse_logic(&sub_kind, fields[1])?
+        } else {
+            parse_matcher(&sub_kind, fields[1], &fields[2..])?
+        };
+        rules.push(matcher);
+    }
+    let op = match kind {
+        "AND" => LogicOp::And,
+        "OR" => LogicOp::Or,
+        _ => LogicOp::Not,
+    };
+    Ok(Matcher::Logic(op, rules))
+}
+
+fn split_top_level(line: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                fields.push(line[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(line[start..].trim());
+    fields
 }
 
 fn parse_target(
     raw: &str,
     strict: bool,
+    groups: &CompiledGroups,
 ) -> std::result::Result<(PolicyTarget, Option<String>), String> {
     let value = raw.trim();
     if value.is_empty() {
         return Err("rule target is empty".into());
+    }
+    if let Some(target) = groups.lookup(value) {
+        return Ok((target, None));
     }
     match value.to_ascii_uppercase().as_str() {
         "DIRECT" => Ok((PolicyTarget::Direct, None)),
@@ -380,7 +728,7 @@ fn parse_target(
         // still tells the operator that a target was normalized rather than resolved by name.
         _ if !strict => Ok((PolicyTarget::Proxy, Some(value.to_owned()))),
         _ => Err(format!(
-            "unsupported rule target '{value}'; expected DIRECT, PROXY or REJECT"
+            "unsupported rule target '{value}'; expected DIRECT, PROXY, REJECT, a group or endpoint"
         )),
     }
 }
@@ -448,229 +796,5 @@ fn parse_ipnet(raw: &str, ipv6: bool) -> std::result::Result<IpNet, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ctx<'a>(ip: &str, port: u16, domain: Option<&'a str>) -> FlowContext<'a> {
-        FlowContext {
-            dest: Some(ip.parse().expect("ip")),
-            port,
-            domain,
-        }
-    }
-
-    #[test]
-    fn defaults_to_global_for_old_documents() {
-        let config: RoutingConfig = serde_json::from_str("{}").expect("default");
-        assert_eq!(config.mode, RoutingMode::Global);
-        assert!(config.rules.is_empty());
-    }
-
-    #[test]
-    fn matches_domain_ip_and_port_in_order() {
-        let config = RoutingConfig {
-            mode: RoutingMode::Rule,
-            rules: vec![
-                "DOMAIN-SUFFIX,example.com,PROXY".into(),
-                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".into(),
-                "DST-PORT,443,DIRECT".into(),
-                "MATCH,REJECT".into(),
-            ],
-            subscription_rules: Vec::new(),
-        };
-        let compiled = config.compile().expect("compiles");
-        assert_eq!(
-            compiled.decide(
-                RoutingMode::Rule,
-                &ctx("1.2.3.4", 80, Some("a.example.com"))
-            ),
-            PolicyTarget::Proxy
-        );
-        assert_eq!(
-            compiled.decide(
-                RoutingMode::Rule,
-                &ctx("10.2.3.4", 80, Some("a.example.com"))
-            ),
-            PolicyTarget::Proxy
-        );
-        assert_eq!(
-            compiled.decide(RoutingMode::Rule, &ctx("10.2.3.4", 80, None)),
-            PolicyTarget::Direct
-        );
-        assert_eq!(
-            compiled.decide(RoutingMode::Rule, &ctx("203.0.113.1", 443, None)),
-            PolicyTarget::Direct
-        );
-        assert_eq!(
-            compiled.decide(RoutingMode::Rule, &ctx("203.0.113.1", 80, None)),
-            PolicyTarget::Reject
-        );
-        // Modes override the rule table.
-        assert_eq!(
-            compiled.decide(
-                RoutingMode::Direct,
-                &ctx("1.2.3.4", 80, Some("a.example.com"))
-            ),
-            PolicyTarget::Direct
-        );
-        assert_eq!(
-            compiled.decide(RoutingMode::Global, &ctx("10.2.3.4", 80, None)),
-            PolicyTarget::Proxy
-        );
-    }
-
-    #[test]
-    fn proxy_group_names_normalize_only_in_subscription_rules() {
-        let local = RoutingConfig {
-            rules: vec!["DOMAIN,example.com,SomeGroup".into()],
-            ..RoutingConfig::default()
-        };
-        assert!(local.compile().is_err());
-
-        let feed = RoutingConfig {
-            subscription_rules: vec![
-                "DOMAIN,example.com,🚀 节点选择".into(),
-                "GEOIP,CN,DIRECT".into(),
-                "IP-CIDR,192.168.0.0/16,DIRECT".into(),
-            ],
-            ..RoutingConfig::default()
-        };
-        let compiled = feed.compile().expect("lenient");
-        assert_eq!(compiled.subscription_count, 2);
-        assert_eq!(compiled.diagnostics.len(), 2);
-        assert!(
-            compiled
-                .diagnostics
-                .iter()
-                .any(|item| item.reason.contains("unsupported rule type"))
-        );
-        assert!(
-            compiled
-                .diagnostics
-                .iter()
-                .any(|item| item.reason.contains("mapped to PROXY"))
-        );
-        assert_eq!(
-            compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("example.com"))),
-            PolicyTarget::Proxy
-        );
-        let pass = RoutingConfig {
-            subscription_rules: vec!["DOMAIN,example.com,PASS".into()],
-            ..RoutingConfig::default()
-        };
-        let compiled = pass.compile().expect("lenient");
-        assert_eq!(compiled.subscription_count, 0);
-        assert!(compiled.diagnostics[0].reason.contains("PASS"));
-    }
-
-    #[test]
-    fn rejects_rule_after_match_and_ipv6_in_v4_cidr() {
-        let after = RoutingConfig {
-            rules: vec!["MATCH,DIRECT".into(), "DOMAIN,example.com,PROXY".into()],
-            ..RoutingConfig::default()
-        };
-        assert!(after.compile().is_err());
-        let wrong = RoutingConfig {
-            rules: vec!["IP-CIDR,2001:db8::/32,DIRECT".into()],
-            ..RoutingConfig::default()
-        };
-        assert!(wrong.compile().is_err());
-        let v6 = RoutingConfig {
-            rules: vec!["IP-CIDR6,2001:db8::/32,DIRECT".into()],
-            ..RoutingConfig::default()
-        };
-        assert!(v6.compile().is_ok());
-    }
-
-    #[test]
-    fn domain_suffix_requires_a_label_boundary() {
-        let config = RoutingConfig {
-            mode: RoutingMode::Rule,
-            rules: vec![
-                "DOMAIN-SUFFIX,example.com,DIRECT".into(),
-                "MATCH,PROXY".into(),
-            ],
-            ..RoutingConfig::default()
-        };
-        let compiled = config.compile().expect("compiles");
-        assert_eq!(
-            compiled.decide(
-                RoutingMode::Rule,
-                &ctx("1.1.1.1", 80, Some("notexample.com"))
-            ),
-            PolicyTarget::Proxy
-        );
-        assert_eq!(
-            compiled.decide(
-                RoutingMode::Rule,
-                &ctx("1.1.1.1", 80, Some("a.example.com"))
-            ),
-            PolicyTarget::Direct
-        );
-    }
-
-    #[test]
-    fn profile_rule_limit_is_enforced() {
-        let local = RoutingConfig {
-            rules: vec![
-                "DOMAIN,a.example,DIRECT".into(),
-                "DOMAIN,b.example,DIRECT".into(),
-            ],
-            ..RoutingConfig::default()
-        };
-        assert!(local.compile_with_limit(1).is_err());
-
-        let feed = RoutingConfig {
-            subscription_rules: vec![
-                "DOMAIN,a.example,PROXY".into(),
-                "DOMAIN,b.example,PROXY".into(),
-            ],
-            ..RoutingConfig::default()
-        };
-        let compiled = feed.compile_with_limit(1).expect("lenient");
-        assert_eq!(compiled.subscription_count, 1);
-        assert!(compiled.diagnostics[0].reason.contains("rule limit 1"));
-    }
-
-    #[test]
-    fn local_match_terminates_subscription_rules() {
-        let config = RoutingConfig {
-            mode: RoutingMode::Rule,
-            rules: vec!["MATCH,DIRECT".into()],
-            subscription_rules: vec![
-                "DOMAIN,example.com,PROXY".into(),
-                "IP-CIDR,203.0.113.0/24,PROXY".into(),
-            ],
-        };
-        let compiled = config.compile().expect("compiles");
-        assert_eq!(compiled.local_count, 1);
-        assert_eq!(compiled.subscription_count, 0);
-        assert!(!compiled.requires_proxy(RoutingMode::Rule));
-        assert_eq!(compiled.diagnostics.len(), 2);
-        assert!(
-            compiled
-                .diagnostics
-                .iter()
-                .all(|item| item.source == "subscription" && item.reason.contains("after MATCH"))
-        );
-        assert_eq!(
-            compiled.decide(
-                RoutingMode::Rule,
-                &ctx("203.0.113.1", 80, Some("example.com"))
-            ),
-            PolicyTarget::Direct
-        );
-    }
-
-    #[test]
-    fn local_match_proxy_still_requires_an_endpoint() {
-        let config = RoutingConfig {
-            mode: RoutingMode::Rule,
-            rules: vec!["MATCH,PROXY".into()],
-            subscription_rules: vec!["DOMAIN,example.com,DIRECT".into()],
-        };
-        let compiled = config.compile().expect("compiles");
-        assert!(compiled.requires_proxy(RoutingMode::Rule));
-        assert_eq!(compiled.subscription_count, 0);
-    }
-}
+#[path = "routing_tests.rs"]
+mod tests;

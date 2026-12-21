@@ -1,42 +1,107 @@
 import type { Page } from "../context";
 import { api } from "../lib/api";
-import { byId, setText } from "../lib/dom";
+import { byId, el, setText } from "../lib/dom";
 import { setFailure, setOutcome, setSuccess } from "../lib/errors";
+import { tablerIcon } from "../lib/icons";
 import type {
+  GroupType,
+  ProxyGroup,
   RoutingDetail,
   RoutingMode,
   RoutingReply,
   RoutingSummary,
 } from "../lib/types";
 
+const MODE_LABELS: Record<RoutingMode, string> = {
+  global: "全局代理",
+  rule: "规则分流",
+  direct: "全部直连",
+};
+
 const MODE_HINTS: Record<RoutingMode, string> = {
-  global: "所有 TCP 流量都经当前选中端点转发。",
-  rule: "按本地规则与订阅规则逐条匹配；未命中 MATCH 时直连。",
+  global: "所有 TCP 流量交给 GLOBAL 策略组选中的成员。",
+  rule: "按本地规则与订阅规则逐条匹配；规则目标可以是策略组、DIRECT 或 REJECT。",
   direct: "所有 TCP 流量直接从 WAN 出站，不经过隧道。",
 };
 
+const GROUP_TYPE_LABELS: Record<GroupType, string> = {
+  select: "Select",
+  "url-test": "URLTest",
+  fallback: "Fallback",
+  "load-balance": "LoadBalance",
+};
+
+type RoutingTab = "policies" | "rules";
+
 let page: Page;
-let rulesDirty = false;
-let modeDirty = false;
+let savedMode: RoutingMode = "global";
+let modeSaving = false;
 let rulesLoaded = false;
 let rulesLoading = false;
 let rulesLoadFailed = false;
 let loading: Promise<void> | null = null;
+let groups: ProxyGroup[] = [];
+let selections: Record<string, string> = {};
+let localRules: string[] = [];
+let rulesEditing = false;
+let rulesDirty = false;
+let selectionSaving = false;
+let lastEndpoints = "";
+let groupQuery = "";
+const collapsed = new Set<string>();
 
 export function mountRouting(context: Page): void {
   page = context;
+  byId("routingEditRules").onclick = startRulesEditing;
+  byId("routingSaveRules").onclick = () => void saveRules();
+  byId("routingCancelRules").onclick = cancelRulesEditing;
+  byId("routingTabPolicies").onclick = () => showTab("policies");
+  byId("routingTabRules").onclick = () => showTab("rules");
+  byId<HTMLInputElement>("routingGroupSearch").addEventListener("input", () => {
+    groupQuery = byId<HTMLInputElement>("routingGroupSearch").value.trim().toLowerCase();
+    renderGroups();
+  });
+  byId("routingToggleAll").onclick = toggleAllGroups;
 }
 
-/** A new session must not inherit the previous operator's local rule text. */
+function showTab(tab: RoutingTab): void {
+  const policies = byId("routingPoliciesPanel");
+  const rules = byId("routingRulesPanel");
+  policies.hidden = tab !== "policies";
+  rules.hidden = tab !== "rules";
+  const policiesTab = byId("routingTabPolicies");
+  const rulesTab = byId("routingTabRules");
+  policiesTab.classList.toggle("active", tab === "policies");
+  rulesTab.classList.toggle("active", tab === "rules");
+  policiesTab.setAttribute("aria-selected", String(tab === "policies"));
+  rulesTab.setAttribute("aria-selected", String(tab === "rules"));
+}
+
+/** A new session must not inherit the previous operator's routing draft. */
 export function resetRouting(): void {
-  rulesDirty = false;
-  modeDirty = false;
+  savedMode = "global";
+  modeSaving = false;
   rulesLoaded = false;
   rulesLoading = false;
   rulesLoadFailed = false;
   loading = null;
-  const rules = document.getElementById("routingRules");
-  if (rules) (rules as HTMLTextAreaElement).value = "";
+  groups = [];
+  selections = {};
+  localRules = [];
+  rulesEditing = false;
+  rulesDirty = false;
+  selectionSaving = false;
+  lastEndpoints = "";
+  groupQuery = "";
+  collapsed.clear();
+  const search = document.getElementById("routingGroupSearch") as HTMLInputElement | null;
+  if (search) search.value = "";
+  const rules = document.getElementById("routingRules") as HTMLTextAreaElement | null;
+  if (rules) rules.value = "";
+  const list = document.getElementById("routingGroups");
+  if (list) list.replaceChildren();
+  showTab("policies");
+  renderRules();
   setOutcome("routingResult", { tone: "info", text: "" });
   setOutcome("routingDiagnostics", { tone: "info", text: "" });
 }
@@ -46,10 +111,47 @@ export function markRulesDirty(): void {
   setOutcome("routingResult", { tone: "info", text: "" });
 }
 
-export function markModeDirty(): void {
-  modeDirty = true;
-  updateModeHint(selectedMode());
+/** Mode options apply immediately, like the proxy-mode switch in Zashboard. */
+export function selectRoutingMode(): void {
+  if (modeSaving) return;
+  const mode = selectedMode();
+  if (mode === savedMode) {
+    updateModeHint(mode);
+    return;
+  }
+  void saveMode(mode);
+}
+
+async function saveMode(mode: RoutingMode): Promise<void> {
+  modeSaving = true;
+  updateModeHint(mode);
   setOutcome("routingResult", { tone: "info", text: "" });
+  try {
+    const reply = await api<RoutingReply>("/api/routing", {
+      method: "PUT",
+      body: JSON.stringify({ mode }),
+    });
+    savedMode = reply.mode ?? mode;
+    setSuccess("routingResult", `已切换：${MODE_LABELS[savedMode]}`);
+    await page.refresh();
+    await loadRouting(true);
+  } catch (error) {
+    setFailure("routingResult", (error as Error).message, {
+      kind: "state",
+      message: "路由模式未切换，当前运行配置不变。",
+    });
+    restoreModeRadio();
+  } finally {
+    modeSaving = false;
+    updateModeHint(selectedMode());
+  }
+}
+
+function restoreModeRadio(): void {
+  const radio = document.querySelector<HTMLInputElement>(
+    `input[name="routingMode"][value="${savedMode}"]`,
+  );
+  if (radio && !radio.checked) radio.checked = true;
 }
 
 function selectedMode(): RoutingMode {
@@ -61,7 +163,46 @@ function selectedMode(): RoutingMode {
 }
 
 function updateModeHint(mode: RoutingMode): void {
-  setText(byId("routingModeHint"), MODE_HINTS[mode]);
+  setText(
+    byId("routingModeHint"),
+    `当前方案：${MODE_LABELS[mode]}。${MODE_HINTS[mode]}切换后立即生效。`,
+  );
+}
+
+function endpointNames(): string[] {
+  const endpoints = page.status()?.config.endpoints ?? [];
+  return endpoints
+    .map((endpoint) => endpoint.name || endpoint.id)
+    .filter((name, index, all) => name.length > 0 && all.indexOf(name) === index);
+}
+
+function endpointDisplayName(value: string): string {
+  const endpoint = page.status()?.config.endpoints?.find(
+    (item) => item.id === value || item.name === value,
+  );
+  return endpoint?.name || value;
+}
+
+function normalizeSelection(value: string): string {
+  return value ? endpointDisplayName(value) : "";
+}
+
+function globalMembers(): string[] {
+  return [...endpointNames(), ...groups.map((group) => group.name), "DIRECT", "REJECT"];
+}
+
+function memberKind(member: string): string {
+  if (member === "DIRECT") return "直连";
+  if (member === "REJECT") return "拒绝";
+  if (member === "PROXY") return "当前端点";
+  const endpoint = page.status()?.config.endpoints?.find(
+    (item) => item.id === member || item.name === member,
+  );
+  if (endpoint) {
+    return endpoint.kind ? `${endpoint.kind} · ${endpoint.address}` : endpoint.address;
+  }
+  if (groups.some((group) => group.name === member)) return "策略组";
+  return "";
 }
 
 function renderDiagnostics(diagnostics: RoutingSummary["diagnostics"]): void {
@@ -80,11 +221,9 @@ function renderDiagnostics(diagnostics: RoutingSummary["diagnostics"]): void {
 }
 
 function renderSummary(routing: RoutingSummary): void {
-  if (!modeDirty) {
-    const radio = document.querySelector<HTMLInputElement>(
-      `input[name="routingMode"][value="${routing.mode}"]`,
-    );
-    if (radio && !radio.checked) radio.checked = true;
+  if (!modeSaving) {
+    savedMode = routing.mode;
+    restoreModeRadio();
   }
   updateModeHint(selectedMode());
   const subscriptionCount = routing.subscription_rules_count ?? 0;
@@ -97,6 +236,277 @@ function renderSummary(routing: RoutingSummary): void {
   renderDiagnostics(routing.diagnostics);
 }
 
+function currentMember(group: ProxyGroup): string {
+  if (group.type === "select") {
+    if (group.name === "GLOBAL") {
+      return (
+        selections.GLOBAL ||
+        normalizeSelection(page.status()?.config.selected ?? "") ||
+        group.proxies[0] ||
+        ""
+      );
+    }
+    return (
+      selections[group.name] ||
+      normalizeSelection(group.default_selected ?? "") ||
+      group.proxies[0] ||
+      ""
+    );
+  }
+  if (group.type === "load-balance") return "";
+  return normalizeSelection(group.default_selected ?? "") || group.proxies[0] || "";
+}
+
+function allGroups(): ProxyGroup[] {
+  const globalGroup: ProxyGroup = {
+    name: "GLOBAL",
+    type: "select",
+    proxies: globalMembers(),
+    default_selected: normalizeSelection(page.status()?.config.selected ?? "") || undefined,
+  };
+  return [globalGroup, ...groups];
+}
+
+function groupMeta(group: ProxyGroup): string {
+  if (group.type === "select") return `成员 ${group.proxies.length} 个`;
+  if (group.type === "load-balance") {
+    return `负载均衡 · ${group.strategy ?? "round-robin"}`;
+  }
+  const label = group.type === "url-test" ? "自动测速" : "自动回退";
+  const parts = [label];
+  if (group.url) parts.push(group.url);
+  if (group.interval) parts.push(`间隔 ${group.interval}s`);
+  return parts.join(" · ");
+}
+
+function filteredMembers(group: ProxyGroup): string[] {
+  if (!groupQuery || group.name.toLowerCase().includes(groupQuery)) return group.proxies;
+  return group.proxies.filter(
+    (member) =>
+      member.toLowerCase().includes(groupQuery) ||
+      memberKind(member).toLowerCase().includes(groupQuery),
+  );
+}
+
+function toggleGroup(name: string): void {
+  if (collapsed.has(name)) collapsed.delete(name);
+  else collapsed.add(name);
+  renderGroups();
+}
+
+function toggleAllGroups(): void {
+  const names = allGroups().map((group) => group.name);
+  const everyCollapsed = names.length > 0 && names.every((name) => collapsed.has(name));
+  if (everyCollapsed) collapsed.clear();
+  else for (const name of names) collapsed.add(name);
+  renderGroups();
+}
+
+function groupCard(group: ProxyGroup): HTMLElement {
+  const isCollapsed = collapsed.has(group.name);
+  const selected = currentMember(group);
+  const card = el("article");
+  card.className = isCollapsed ? "proxy-group collapsed" : "proxy-group";
+
+  const head = el("div");
+  head.className = "proxy-group-head";
+  const toggle = el("button");
+  toggle.type = "button";
+  toggle.className = "group-collapse";
+  toggle.replaceChildren(tablerIcon(isCollapsed ? "chevron-right" : "chevron-down"));
+  toggle.setAttribute("aria-expanded", String(!isCollapsed));
+  toggle.setAttribute("aria-label", `${isCollapsed ? "展开" : "收起"} ${group.name}`);
+  toggle.onclick = () => toggleGroup(group.name);
+
+  const title = el("h3");
+  title.className = "proxy-group-title";
+  title.textContent = group.name;
+  const kind = el("span");
+  kind.className = "tag";
+  kind.textContent = GROUP_TYPE_LABELS[group.type] ?? group.type;
+  head.append(toggle, title, kind);
+  card.append(head);
+
+  const currentRow = el("div");
+  currentRow.className = "proxy-group-current-row";
+  const current = el("span");
+  current.className = "proxy-group-current";
+  current.textContent =
+    group.type === "load-balance"
+      ? "当前：轮询选择"
+      : `当前：${selected || "（未选择）"}`;
+  currentRow.append(current);
+  if (selected) {
+    const meta = el("span");
+    meta.className = "proxy-group-current-meta";
+    meta.textContent = memberKind(selected);
+    currentRow.append(meta);
+  }
+  card.append(currentRow);
+
+  const meta = el("p");
+  meta.className = "proxy-group-meta";
+  meta.textContent = groupMeta(group);
+  card.append(meta);
+
+  if (isCollapsed) return card;
+
+  const members = filteredMembers(group);
+  const grid = el("div");
+  grid.className = "proxy-grid";
+  if (members.length === 0) {
+    const empty = el("span");
+    empty.className = "hint";
+    empty.textContent = groupQuery ? "没有匹配的成员" : "无可用成员";
+    grid.append(empty);
+  }
+  for (const member of members) {
+    const isSelected = member === selected;
+    const metaText = memberKind(member);
+    const tile = group.type === "select" ? el("button") : el("span");
+    if (group.type === "select") {
+      const button = tile as HTMLButtonElement;
+      button.type = "button";
+      button.disabled = selectionSaving;
+      button.setAttribute("aria-pressed", String(isSelected));
+      button.onclick = () => void chooseMember(group.name, member);
+    }
+    tile.className = [
+      "proxy-tile",
+      group.type === "select" ? "" : "readonly",
+      isSelected ? "selected" : "",
+      metaText === "策略组" ? "is-group" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    const top = el("span");
+    top.className = "proxy-tile-top";
+    const name = el("span");
+    name.className = "proxy-tile-name";
+    name.textContent = member;
+    const check = el("span");
+    check.className = "proxy-tile-check";
+    if (isSelected) check.append(tablerIcon("check"));
+    top.append(name, check);
+    const detail = el("span");
+    detail.className = "proxy-tile-meta";
+    detail.textContent = metaText;
+    tile.append(top, detail);
+    grid.append(tile);
+  }
+  card.append(grid);
+  return card;
+}
+
+function renderGroups(): void {
+  const list = byId("routingGroups");
+  list.replaceChildren();
+  const visible = allGroups().filter((group) => {
+    if (!groupQuery) return true;
+    if (group.name.toLowerCase().includes(groupQuery)) return true;
+    return filteredMembers(group).length > 0;
+  });
+  if (visible.length === 0) {
+    const empty = el("p");
+    empty.className = "muted";
+    empty.textContent = "没有匹配的策略组或节点。";
+    list.append(empty);
+  } else {
+    for (const group of visible) list.append(groupCard(group));
+  }
+  const names = allGroups().map((group) => group.name);
+  const everyCollapsed = names.length > 0 && names.every((name) => collapsed.has(name));
+  setText(byId("routingToggleAll"), everyCollapsed ? "全部展开" : "全部收起");
+}
+
+async function chooseMember(groupName: string, member: string): Promise<void> {
+  if (selectionSaving) return;
+  const next = { ...selections, [groupName]: member };
+  selectionSaving = true;
+  renderGroups();
+  setOutcome("routingResult", { tone: "info", text: "" });
+  try {
+    await api<RoutingReply>("/api/routing", {
+      method: "PUT",
+      body: JSON.stringify({ mode: savedMode, group_selections: next }),
+    });
+    selections = next;
+    setSuccess("routingResult", `已切换 ${groupName} → ${member}`);
+    await page.refresh();
+    await loadRouting(true);
+  } catch (error) {
+    setFailure("routingResult", (error as Error).message, {
+      kind: "state",
+      message: "策略组选择未保存，当前运行配置不变。",
+    });
+  } finally {
+    selectionSaving = false;
+    renderGroups();
+  }
+}
+
+function renderRules(): void {
+  const view = byId("routingRulesView");
+  const editor = byId("routingRulesEditor");
+  const editButton = byId<HTMLButtonElement>("routingEditRules");
+  view.hidden = rulesEditing;
+  editor.hidden = !rulesEditing;
+  editButton.hidden = rulesEditing;
+  setText(
+    view,
+    localRules.length > 0 ? localRules.join("\n") : "（没有本地规则，未命中规则时直连。）",
+  );
+}
+
+function startRulesEditing(): void {
+  rulesEditing = true;
+  rulesDirty = false;
+  byId<HTMLTextAreaElement>("routingRules").value = localRules.join("\n");
+  renderRules();
+  byId<HTMLTextAreaElement>("routingRules").focus();
+}
+
+function cancelRulesEditing(): void {
+  rulesEditing = false;
+  rulesDirty = false;
+  renderRules();
+}
+
+async function saveRules(): Promise<void> {
+  if (!rulesLoaded && !rulesDirty) {
+    await loadRouting(true);
+    if (!rulesLoaded) return;
+  }
+  const rules = byId<HTMLTextAreaElement>("routingRules")
+    .value.split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const button = byId<HTMLButtonElement>("routingSaveRules");
+  button.disabled = true;
+  setOutcome("routingResult", { tone: "info", text: "" });
+  try {
+    await api<RoutingReply>("/api/routing", {
+      method: "PUT",
+      body: JSON.stringify({ mode: savedMode, rules }),
+    });
+    localRules = rules;
+    rulesEditing = false;
+    rulesDirty = false;
+    setSuccess("routingResult", `已保存本地规则：${rules.length} 条`);
+    await page.refresh();
+    await loadRouting(true);
+  } catch (error) {
+    setFailure("routingResult", (error as Error).message, {
+      kind: "input",
+      message: "本地规则未保存，当前运行配置不变。",
+    });
+  } finally {
+    button.disabled = false;
+    renderRules();
+  }
+}
+
 async function loadRouting(force = false): Promise<void> {
   if (loading) return loading;
   if (rulesLoaded && !force) return;
@@ -107,8 +517,27 @@ async function loadRouting(force = false): Promise<void> {
       rulesLoaded = true;
       rulesLoadFailed = false;
       if (!rulesDirty) {
-        byId<HTMLTextAreaElement>("routingRules").value = (detail.rules || []).join("\n");
+        localRules = detail.rules || [];
+        if (rulesEditing) {
+          byId<HTMLTextAreaElement>("routingRules").value = localRules.join("\n");
+        }
       }
+      groups = (detail.proxy_groups || []).map((group) => ({
+        ...group,
+        proxies: group.proxies.map(normalizeSelection),
+        default_selected: group.default_selected
+          ? normalizeSelection(group.default_selected)
+          : undefined,
+      }));
+      selections = Object.fromEntries(
+        Object.entries(detail.group_selections || {}).map(([name, value]) => [
+          name,
+          normalizeSelection(value),
+        ]),
+      );
+      lastEndpoints = endpointNames().join("|");
+      renderRules();
+      renderGroups();
       renderSummary(detail);
     } catch (error) {
       rulesLoadFailed = true;
@@ -126,44 +555,13 @@ async function loadRouting(force = false): Promise<void> {
 
 export function renderRouting(routing: RoutingSummary | undefined): void {
   if (!routing) return;
+  const endpoints = endpointNames().join("|");
+  if (rulesLoaded && !selectionSaving && endpoints !== lastEndpoints) {
+    lastEndpoints = endpoints;
+    renderGroups();
+  }
   renderSummary(routing);
   if (!rulesLoaded && !rulesLoading && !rulesLoadFailed) {
     void loadRouting();
-  }
-}
-
-export async function saveRouting(): Promise<void> {
-  const mode = selectedMode();
-  if (!rulesLoaded && !rulesDirty) {
-    await loadRouting(true);
-    if (!rulesLoaded) return;
-  }
-  const rules = byId<HTMLTextAreaElement>("routingRules")
-    .value.split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const button = byId<HTMLButtonElement>("routingBtn");
-  button.disabled = true;
-  try {
-    const reply = await api<RoutingReply>("/api/routing", {
-      method: "PUT",
-      body: JSON.stringify({ mode, rules }),
-    });
-    rulesLoaded = true;
-    rulesLoadFailed = false;
-    rulesDirty = false;
-    modeDirty = false;
-    setSuccess(
-      "routingResult",
-      `已保存：${MODE_HINTS[reply.mode ?? mode]}`,
-    );
-    await page.refresh();
-  } catch (error) {
-    setFailure("routingResult", (error as Error).message, {
-      kind: "input",
-      message: "路由设置未保存，当前运行配置不变。",
-    });
-  } finally {
-    button.disabled = false;
   }
 }

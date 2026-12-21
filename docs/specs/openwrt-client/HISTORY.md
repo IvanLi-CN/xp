@@ -1,7 +1,32 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-21：Mihomo 策略组与规则扩展
+
+- 新增 `policy_groups.rs` 与 `routing.proxy_groups` / `routing.group_selections`：实现
+  `select`、`url-test`、`fallback`、`load-balance` 策略组与内置 `GLOBAL`，校验重名、保留名、
+  未知成员、选择越界与环；规则目标解析为策略组名、端点名或 `DIRECT`/`PROXY`/`REJECT`。
+  `global` 模式交给 `GLOBAL` 选中成员；快照为被引用端点建立独立传输池，`ResolvedTarget`
+  在连接时解析具体端点。端点刷新按名称+地址重映射组选择。
+- `routing.rs` 扩展 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
+  `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
+  支持 `no-resolve`/`src` 参数与端口范围；`FlowContext` 携带源地址/端口。
+- `GET /api/routing` 返回 `proxy_groups` 与 `group_selections`；`PUT /api/routing` 接受并热应用
+  策略组；管理页参考 Zashboard 提供“策略”/“规则”视图、模式分段选择、策略组筛选、全部收起/
+  展开与策略组卡片（组名、类型、当前成员及元信息、成员网格），`select` 组成员点击即切换并
+  立即持久化，非 `select` 组只读展示自动选择，不提供策略组定义编辑器。
+- 本地规则默认以只读文本展示，点击“编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本保存；
+  不提供图形化逐条规则配置器。
+- 验证：Linux VM `cargo test -p xp-client --all-targets` 92 passed、`clippy -D warnings` 通过；
+  musl release 构建通过；`scripts/xp-client-routing-e2e.sh` 新增策略组 select 切换阶段后 PASS；
+  Linux daemon 实测 `GET/PUT /api/routing` 返回并持久化 `proxy_groups` / `group_selections`；
+  host `tsc --noEmit`、`build-client-page --check`、style budget 与 dprint 通过。
+  浏览器实测策略组卡片筛选、全部收起/展开、Select 成员切换与模式切换均立即生效，规则视图
+  默认只读且编辑模式可进入/取消。
+
 ## 2026-12-21：路由评审修复
 
+- 管理页路由区改为模式方案卡片（全局代理/规则分流/全部直连）选择路由策略，本地规则仍以
+  Mihomo 原文文本编辑；不提供图形化逐条规则配置器。
 - 规则编译把本地与订阅列表视为同一条有序链：本地 `MATCH` 之后的订阅规则跳过并进入诊断，
   `requires_proxy` 只统计可到达规则。
 - `GET /api/status` 不再返回完整规则原文，改为缓存编译摘要并只返回计数与诊断；新增

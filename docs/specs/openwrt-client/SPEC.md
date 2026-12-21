@@ -117,7 +117,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 ### Non-goals
 
-- 取代完整 Mihomo 规则生态（proxy-groups、`RULE-SET`、`GEOIP` / `GEOSITE` provider 与脚本规则）。
+- 取代完整 Mihomo 规则生态（`RULE-SET`、`GEOIP` / `GEOSITE` provider、进程规则与脚本规则）；
+  策略组按 Mihomo 语义实现，但不提供 provider 展开、relay 链式代理与真实测速探针。
 - 在客户端内实现集群成员管理、加入/退出、Raft 复制。
 - 支持非 OpenWrt 的路由器固件作为一等目标。
 
@@ -292,7 +293,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   与 `diagnostics`，不得在每 2 秒轮询中携带完整
   规则原文；`GET /api/routing` 按需返回 `mode`、本地 `rules`、计数与诊断。`PUT /api/routing`
   接受 `{mode, rules?}`，先校验并持久化，再热应用；持久化失败不得改变运行中的策略。
-  管理页提供模式三态控件、本地规则文本框与诊断展示，订阅规则只读显示条数。
+  管理页提供模式方案卡片（图形化选择路由策略）与 Mihomo 本地规则原文编辑；规则必须通过
+  文本语法配置，不提供图形化逐条规则编辑器；订阅规则只读显示条数。
 - 端点切换必须留下可核验的状态：选中行有 `aria-current` 与不依赖颜色的视觉标记，切换结果经
   live region 播报，且该行按钮在变成“当前”后仍留在焦点顺序里，键盘焦点不因此回到页首。
 - 不可逆与高风险动作（替换端点、升级内核）必须用页内对话框列出对象与后果后再确认，
@@ -344,13 +346,26 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - `global` 的非 DNS 连接全部交给当前选中端点；`direct` 全部由 core 直接拨号（存在 `wan_iface`
   时绑定 WAN 接口）；`rule` 按本地规则、订阅规则顺序匹配，首条命中决定 `Direct` / `Proxy` /
   `Reject`，未命中时兜底 `Direct`。
-- 首版支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`DST-PORT`
-  与 `MATCH`；接受 `no-resolve` 后缀，`MATCH` 必须位于本地规则与订阅规则合并后的末尾，
-  本地 `MATCH` 之后的订阅规则跳过并进入诊断。`DOMAIN-REGEX`、`GEOIP`、
-  `GEOSITE`、`RULE-SET`、`PROCESS-*`、`AND/OR/NOT` 等不支持类型必须报告诊断，不得静默当作
-  任意目标。
-- 目标支持 `DIRECT`、`PROXY`（当前选中端点）与 `REJECT` / `REJECT-DROP`；订阅中的代理组或
-  节点名归一为 `PROXY` 并保留原标签诊断。首版不按规则选择其他端点，也不实现 proxy-groups。
+- 支持 Mihomo 规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、
+  `DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6`、`IP-SUFFIX`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`、
+  `SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`、`OR`、`NOT` 与
+  `MATCH`；接受 `no-resolve`、`src` 参数与端口范围，`MATCH` 必须位于合并规则末尾，本地
+  `MATCH` 之后的订阅规则跳过并进入诊断。`GEOIP`、`GEOSITE`、`RULE-SET`、`PROCESS-*`、
+  `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
+  必须报告诊断，不得静默当作任意目标。
+- 支持 Mihomo 策略组：`routing.proxy_groups` 定义 `select` / `url-test` / `fallback` /
+  `load-balance` 组，成员可为端点名称或 id、其他策略组、`DIRECT`、`REJECT`、`PROXY`；
+  禁止环与未知成员，`GLOBAL` 为内置策略组（全部端点、用户策略组、DIRECT、REJECT 与遗留
+  `PROXY`）。`select` 的当前成员持久化在 `routing.group_selections`，切换后热生效；`global`
+  模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
+  `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
+  仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 当前分别按首个成员/首个
+  成员/轮询成员选择，尚未执行外部 URL 探测与一致性哈希策略。
+- 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
+  策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
+  `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/
+  `load-balance` 只读展示自动选择，不在管理页编辑策略组定义；本地规则默认只读展示，点击
+  “编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本编辑，禁止图形化逐条配置规则。
 - 域名规则只依据 **Domain Association** 匹配；直接 IP、DoH/DoT 或未经过本客户端 DNS 的连接没有
   域名关联，只能匹配 IP/端口或兜底规则。`Reject` 在读取首包前关闭会话，不建立出站。
 - 规则由本地 `routing.rules` 与订阅 `routing.subscription_rules` 组成，本地规则优先；订阅失败

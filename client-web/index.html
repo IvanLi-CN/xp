@@ -67,31 +67,81 @@
     </section>
 
     <section aria-labelledby="routingTitle">
-      <h2 id="routingTitle">路由</h2>
-      <div class="stack">
-        <div class="field">
-          <span class="label" id="routingModeLabel">路由模式</span>
-          <div class="segmented" role="radiogroup" aria-labelledby="routingModeLabel">
-            <label><input type="radio" name="routingMode" value="global" checked>全局</label>
-            <label><input type="radio" name="routingMode" value="rule">规则</label>
-            <label><input type="radio" name="routingMode" value="direct">直连</label>
-          </div>
-          <span class="hint" id="routingModeHint">所有 TCP 流量都经当前选中端点转发。</span>
+      <div class="section-head">
+        <h2 id="routingTitle">路由</h2>
+        <div class="tabs" role="tablist" aria-label="路由视图">
+          <button class="tab active" id="routingTabPolicies" type="button" role="tab"
+            aria-selected="true" aria-controls="routingPoliciesPanel">策略</button>
+          <button class="tab" id="routingTabRules" type="button" role="tab"
+            aria-selected="false" aria-controls="routingRulesPanel">规则</button>
         </div>
-        <div class="field">
-          <label class="label" for="routingRules">本地规则（Mihomo 语法）</label>
-          <textarea id="routingRules" spellcheck="false"
-            placeholder="DOMAIN-SUFFIX,example.com,DIRECT&#10;MATCH,DIRECT"
-          ></textarea>
-          <span class="hint">每行一条，优先级高于订阅规则；支持 DOMAIN、DOMAIN-SUFFIX、
-            DOMAIN-KEYWORD、IP-CIDR、IP-CIDR6、DST-PORT 与 MATCH。未被本地 DNS 解析的 IP
-            无法匹配域名规则。</span>
-        </div>
-        <p class="muted" id="routingSubscription"></p>
-        <div class="row"><button class="primary" id="routingBtn">保存路由设置</button></div>
-        <div class="outcome info" id="routingDiagnostics" aria-live="polite"></div>
-        <div class="outcome info" id="routingResult" aria-live="polite"></div>
       </div>
+      <div id="routingPoliciesPanel" role="tabpanel" aria-labelledby="routingTabPolicies">
+        <div class="stack">
+          <div class="field">
+            <span class="label" id="routingModeLabel">路由模式</span>
+            <div class="mode-switch" role="radiogroup" aria-labelledby="routingModeLabel">
+              <label class="mode-option">
+                <input type="radio" name="routingMode" value="global" checked>
+                <span class="mode-title">全局</span>
+                <span class="mode-desc">全部经 GLOBAL</span>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="routingMode" value="rule">
+                <span class="mode-title">规则</span>
+                <span class="mode-desc">按规则分流</span>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="routingMode" value="direct">
+                <span class="mode-title">直连</span>
+                <span class="mode-desc">直接 WAN 出站</span>
+              </label>
+            </div>
+            <span class="hint" id="routingModeHint">当前方案：全局代理。切换后立即生效。</span>
+          </div>
+          <div class="field">
+            <div class="row between">
+              <span class="label">策略组</span>
+              <div class="row toolbar">
+                <input class="search" id="routingGroupSearch" type="search"
+                  placeholder="筛选策略组或节点" aria-label="筛选策略组或节点">
+                <button class="small" id="routingToggleAll" type="button">全部收起</button>
+              </div>
+            </div>
+            <div id="routingGroups" class="group-list"></div>
+            <span class="hint">点击 Select 策略组的成员立即切换；URLTest、Fallback、LoadBalance
+              由策略自动选择。策略组定义来自配置或订阅。</span>
+          </div>
+        </div>
+      </div>
+      <div id="routingRulesPanel" role="tabpanel" aria-labelledby="routingTabRules" hidden>
+        <div class="stack">
+          <div class="field">
+            <div class="row between">
+              <span class="label">本地规则（Mihomo 语法）</span>
+              <button class="small" id="routingEditRules" type="button">编辑本地规则</button>
+            </div>
+            <pre id="routingRulesView" class="rules-view"></pre>
+            <div id="routingRulesEditor" hidden>
+              <textarea id="routingRules" spellcheck="false"
+                placeholder="DOMAIN-SUFFIX,example.com,Proxy&#10;MATCH,DIRECT"
+              ></textarea>
+              <div class="row">
+                <button class="primary" id="routingSaveRules" type="button">保存规则</button>
+                <button id="routingCancelRules" type="button">取消</button>
+              </div>
+            </div>
+            <span class="hint">每行一条，按顺序首条命中生效，优先级高于订阅规则；目标可填策略组名、
+              端点名、DIRECT、PROXY 或 REJECT。支持 DOMAIN、DOMAIN-SUFFIX、DOMAIN-KEYWORD、
+              DOMAIN-WILDCARD、DOMAIN-REGEX、IP-CIDR/6、IP-SUFFIX、SRC-IP-CIDR/6、SRC-IP-SUFFIX、
+              DST-PORT、SRC-PORT、NETWORK、IN-TYPE、AND/OR/NOT 与 MATCH。未被本地 DNS 解析的 IP
+              无法匹配域名规则。</span>
+          </div>
+          <p class="muted" id="routingSubscription"></p>
+          <div class="outcome info" id="routingDiagnostics" aria-live="polite"></div>
+        </div>
+      </div>
+      <div class="outcome info" id="routingResult" aria-live="polite"></div>
     </section>
 
     <section>

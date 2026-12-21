@@ -288,8 +288,20 @@ terminal `MATCH` rule supplies the fallback when present.
 _Avoid_: Filter, ACL, rule line
 
 **Policy Target**:
-The outcome a routing rule selects for a flow: Direct, Proxy (the selected endpoint), or Reject.
-_Avoid_: Proxy group, node choice, policy action
+The outcome a routing rule selects for a flow: `DIRECT`, `PROXY` (the selected endpoint), `REJECT`,
+a named Policy Group, or an endpoint.
+_Avoid_: Node choice, policy action
+
+**Policy Group**:
+A named Mihomo-style collection of endpoints, other Policy Groups, `DIRECT`, or `REJECT`. A
+`select` group exposes a manually chosen member; automatic group types pick a member from the
+same list. Rules name a Policy Group and resolution walks the group graph to an endpoint.
+_Avoid_: Proxy pool, node list, strategy set
+
+**GLOBAL Policy Group**:
+The built-in `select` Policy Group containing every endpoint, user Policy Group, `DIRECT`, `REJECT`,
+and the legacy `PROXY` alias. `global` Routing Mode dials the selected member of `GLOBAL`.
+_Avoid_: Global proxy, default group
 
 **Subscription Rules**:
 The routing rules carried by the current Mihomo profile or feed, kept separate from operator-authored

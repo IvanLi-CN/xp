@@ -1,0 +1,508 @@
+//! Mihomo-style policy groups: ordered members, manual selection, and group resolution.
+//!
+//! A rule names a group; resolving that name walks the group graph until it reaches an endpoint,
+//! `DIRECT` or `REJECT`. The built-in `GLOBAL` group holds every endpoint and user group, which
+//! is what the `global` mode dials.
+
+use crate::routing::{PolicyTarget, ResolvedTarget};
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyGroup {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: GroupType,
+    #[serde(default)]
+    pub proxies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<u32>,
+    #[serde(
+        default,
+        alias = "default-selected",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_selected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub lazy: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub disable_udp: bool,
+}
+
+#[derive(Debug, Clone, Copy, Hash, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupType {
+    Select,
+    UrlTest,
+    Fallback,
+    LoadBalance,
+    Relay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyEndpoint {
+    pub id: String,
+    pub name: String,
+}
+
+pub struct PolicyContext<'a> {
+    pub endpoints: &'a [PolicyEndpoint],
+    pub selected_endpoint: Option<&'a str>,
+    pub legacy_server: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupMember {
+    Direct,
+    Proxy,
+    Reject,
+    Endpoint(String),
+    Group(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledGroup {
+    pub name: String,
+    pub kind: GroupType,
+    pub members: Vec<GroupMember>,
+    pub selected: Option<GroupMember>,
+    pub default_selected: Option<GroupMember>,
+    pub url: Option<String>,
+    pub interval: Option<u64>,
+    pub tolerance: Option<u32>,
+    pub strategy: Option<String>,
+    pub lazy: bool,
+    load_counter: Arc<AtomicUsize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompiledGroups {
+    groups: BTreeMap<String, CompiledGroup>,
+    endpoint_ids: BTreeMap<String, String>,
+}
+
+impl CompiledGroups {
+    pub fn compile(
+        configs: &[ProxyGroup],
+        selections: &BTreeMap<String, String>,
+        context: PolicyContext<'_>,
+    ) -> Result<Self> {
+        let endpoint_ids = endpoint_index(context.endpoints);
+        let group_names = collect_group_names(configs)?;
+        validate_cycles(configs, &group_names)?;
+        let mut groups = BTreeMap::new();
+        for config in configs {
+            let compiled = compile_group(config, selections, &group_names, &endpoint_ids)?;
+            groups.insert(config.name.clone(), compiled);
+        }
+        let global = compile_global(configs, selections, &groups, context, &endpoint_ids)?;
+        groups.insert("GLOBAL".to_owned(), global);
+        Ok(Self {
+            groups,
+            endpoint_ids,
+        })
+    }
+
+    pub fn lookup(&self, raw: &str) -> Option<PolicyTarget> {
+        if self.groups.contains_key(raw) {
+            return Some(PolicyTarget::Group(raw.to_owned()));
+        }
+        self.endpoint_ids
+            .get(raw)
+            .map(|id| PolicyTarget::Endpoint(id.clone()))
+    }
+
+    pub fn groups(&self) -> &BTreeMap<String, CompiledGroup> {
+        &self.groups
+    }
+
+    pub fn resolve_target(&self, target: &PolicyTarget) -> ResolvedTarget {
+        let mut visited = BTreeSet::new();
+        self.resolve_inner(target, &mut visited)
+    }
+
+    pub fn requires_proxy(&self, target: &PolicyTarget) -> bool {
+        let mut visited = BTreeSet::new();
+        self.needs_proxy(target, &mut visited)
+    }
+
+    pub fn collect_endpoints(&self, target: &PolicyTarget, out: &mut BTreeSet<String>) {
+        let mut visited = BTreeSet::new();
+        self.collect_inner(target, &mut visited, out);
+    }
+
+    fn resolve_inner(
+        &self,
+        target: &PolicyTarget,
+        visited: &mut BTreeSet<String>,
+    ) -> ResolvedTarget {
+        match target {
+            PolicyTarget::Direct => ResolvedTarget::Direct,
+            PolicyTarget::Proxy => ResolvedTarget::Proxy,
+            PolicyTarget::Reject => ResolvedTarget::Reject,
+            PolicyTarget::Endpoint(id) => ResolvedTarget::Endpoint(id.clone()),
+            PolicyTarget::Group(name) => self.resolve_group(name, visited),
+        }
+    }
+
+    fn resolve_group(&self, name: &str, visited: &mut BTreeSet<String>) -> ResolvedTarget {
+        if !visited.insert(name.to_owned()) {
+            return ResolvedTarget::Direct;
+        }
+        let Some(group) = self.groups.get(name) else {
+            return ResolvedTarget::Direct;
+        };
+        let member = choose_member(group);
+        let resolved = match member {
+            Some(GroupMember::Direct) => ResolvedTarget::Direct,
+            Some(GroupMember::Proxy) => ResolvedTarget::Proxy,
+            Some(GroupMember::Reject) => ResolvedTarget::Reject,
+            Some(GroupMember::Endpoint(id)) => ResolvedTarget::Endpoint(id.clone()),
+            Some(GroupMember::Group(child)) => self.resolve_group(child.as_str(), visited),
+            None => ResolvedTarget::Direct,
+        };
+        visited.remove(name);
+        resolved
+    }
+
+    fn needs_proxy(&self, target: &PolicyTarget, visited: &mut BTreeSet<String>) -> bool {
+        match target {
+            PolicyTarget::Direct | PolicyTarget::Reject => false,
+            PolicyTarget::Proxy | PolicyTarget::Endpoint(_) => true,
+            PolicyTarget::Group(name) => self.group_needs_proxy(name, visited),
+        }
+    }
+
+    fn group_needs_proxy(&self, name: &str, visited: &mut BTreeSet<String>) -> bool {
+        if !visited.insert(name.to_owned()) {
+            return false;
+        }
+        let Some(group) = self.groups.get(name) else {
+            return false;
+        };
+        let result = match group.kind {
+            GroupType::Select | GroupType::UrlTest | GroupType::Fallback => {
+                choose_member(group).is_some_and(|member| self.member_needs_proxy(&member, visited))
+            }
+            GroupType::LoadBalance | GroupType::Relay => group
+                .members
+                .iter()
+                .any(|member| self.member_needs_proxy(member, visited)),
+        };
+        visited.remove(name);
+        result
+    }
+
+    fn member_needs_proxy(&self, member: &GroupMember, visited: &mut BTreeSet<String>) -> bool {
+        match member {
+            GroupMember::Direct | GroupMember::Reject => false,
+            GroupMember::Proxy | GroupMember::Endpoint(_) => true,
+            GroupMember::Group(name) => self.group_needs_proxy(name, visited),
+        }
+    }
+
+    fn collect_inner(
+        &self,
+        target: &PolicyTarget,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        match target {
+            PolicyTarget::Direct | PolicyTarget::Proxy | PolicyTarget::Reject => {}
+            PolicyTarget::Endpoint(id) => {
+                out.insert(id.clone());
+            }
+            PolicyTarget::Group(name) => self.collect_group(name, visited, out),
+        }
+    }
+
+    fn collect_group(
+        &self,
+        name: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        if !visited.insert(name.to_owned()) {
+            return;
+        }
+        let Some(group) = self.groups.get(name) else {
+            return;
+        };
+        for member in &group.members {
+            match member {
+                GroupMember::Direct | GroupMember::Proxy | GroupMember::Reject => {}
+                GroupMember::Endpoint(id) => {
+                    out.insert(id.clone());
+                }
+                GroupMember::Group(child) => self.collect_group(child, visited, out),
+            }
+        }
+    }
+}
+
+fn endpoint_index(endpoints: &[PolicyEndpoint]) -> BTreeMap<String, String> {
+    let mut index = BTreeMap::new();
+    for endpoint in endpoints {
+        index.insert(endpoint.id.clone(), endpoint.id.clone());
+        index.insert(endpoint.name.clone(), endpoint.id.clone());
+    }
+    index
+}
+
+fn collect_group_names(configs: &[ProxyGroup]) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for group in configs {
+        let name = group.name.trim();
+        if name.is_empty() {
+            bail!("proxy group name is empty");
+        }
+        if matches!(
+            name.to_ascii_uppercase().as_str(),
+            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP"
+        ) {
+            bail!("proxy group name '{name}' is reserved");
+        }
+        if !names.insert(name.to_owned()) {
+            bail!("duplicate proxy group '{name}'");
+        }
+    }
+    Ok(names)
+}
+
+fn validate_cycles(configs: &[ProxyGroup], names: &BTreeSet<String>) -> Result<()> {
+    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for group in configs {
+        let mut children = Vec::new();
+        for raw in &group.proxies {
+            let member = raw.trim();
+            if names.contains(member) && member != group.name {
+                children.push(member);
+            } else if member == group.name {
+                bail!("proxy group '{}' references itself", group.name);
+            }
+        }
+        edges.insert(group.name.as_str(), children);
+    }
+    let mut visiting = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for name in names {
+        visit_group(name, &edges, &mut visiting, &mut done)?;
+    }
+    Ok(())
+}
+
+fn visit_group<'a>(
+    name: &'a str,
+    edges: &BTreeMap<&'a str, Vec<&'a str>>,
+    visiting: &mut BTreeSet<&'a str>,
+    done: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    if done.contains(name) {
+        return Ok(());
+    }
+    if !visiting.insert(name) {
+        bail!("proxy group cycle involving '{name}'");
+    }
+    if let Some(children) = edges.get(name) {
+        for child in children {
+            visit_group(child, edges, visiting, done)?;
+        }
+    }
+    visiting.remove(name);
+    done.insert(name);
+    Ok(())
+}
+
+fn compile_group(
+    config: &ProxyGroup,
+    selections: &BTreeMap<String, String>,
+    group_names: &BTreeSet<String>,
+    endpoint_ids: &BTreeMap<String, String>,
+) -> Result<CompiledGroup> {
+    if config.kind == GroupType::Relay {
+        bail!(
+            "proxy group '{}' uses relay, which is not supported by xp-client",
+            config.name
+        );
+    }
+    if config.proxies.is_empty() {
+        bail!("proxy group '{}' has no members", config.name);
+    }
+    let mut members = Vec::with_capacity(config.proxies.len());
+    for raw in &config.proxies {
+        members.push(resolve_member(
+            raw,
+            &config.name,
+            group_names,
+            endpoint_ids,
+        )?);
+    }
+    let default_selected = match &config.default_selected {
+        Some(raw) => {
+            let member = resolve_member(raw, &config.name, group_names, endpoint_ids)?;
+            ensure_member(&config.name, &members, &member)?;
+            Some(member)
+        }
+        None => None,
+    };
+    let selected = match selections.get(&config.name) {
+        Some(raw) => {
+            let member = resolve_member(raw, &config.name, group_names, endpoint_ids)?;
+            ensure_member(&config.name, &members, &member)?;
+            Some(member)
+        }
+        None => default_selected
+            .clone()
+            .or_else(|| members.first().cloned()),
+    };
+    let strategy = config.strategy.clone();
+    if config.kind == GroupType::LoadBalance
+        && let Some(strategy) = &strategy
+        && !matches!(
+            strategy.as_str(),
+            "round-robin" | "consistent-hashing" | "sticky-sessions"
+        )
+    {
+        bail!(
+            "proxy group '{}' has unknown load-balance strategy '{strategy}'",
+            config.name
+        );
+    }
+    Ok(CompiledGroup {
+        name: config.name.clone(),
+        kind: config.kind,
+        members,
+        selected,
+        default_selected,
+        url: config.url.clone(),
+        interval: config.interval,
+        tolerance: config.tolerance,
+        strategy,
+        lazy: config.lazy,
+        load_counter: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+fn compile_global(
+    configs: &[ProxyGroup],
+    selections: &BTreeMap<String, String>,
+    groups: &BTreeMap<String, CompiledGroup>,
+    context: PolicyContext<'_>,
+    endpoint_ids: &BTreeMap<String, String>,
+) -> Result<CompiledGroup> {
+    let mut members: Vec<GroupMember> = context
+        .endpoints
+        .iter()
+        .map(|endpoint| GroupMember::Endpoint(endpoint.id.clone()))
+        .collect();
+    for config in configs {
+        members.push(GroupMember::Group(config.name.clone()));
+    }
+    members.push(GroupMember::Direct);
+    members.push(GroupMember::Reject);
+    if context.legacy_server || (context.endpoints.is_empty() && configs.is_empty()) {
+        members.push(GroupMember::Proxy);
+    }
+    let default_selected = context
+        .selected_endpoint
+        .and_then(|id| endpoint_ids.get(id).cloned())
+        .map(GroupMember::Endpoint)
+        .or_else(|| {
+            if members.contains(&GroupMember::Proxy) {
+                Some(GroupMember::Proxy)
+            } else {
+                members.first().cloned()
+            }
+        });
+    let selected = match selections.get("GLOBAL") {
+        Some(raw) => {
+            let member = resolve_member(
+                raw,
+                "GLOBAL",
+                &groups.keys().cloned().collect(),
+                endpoint_ids,
+            )?;
+            ensure_member("GLOBAL", &members, &member)?;
+            Some(member)
+        }
+        None => default_selected
+            .clone()
+            .or_else(|| members.first().cloned()),
+    };
+    Ok(CompiledGroup {
+        name: "GLOBAL".to_owned(),
+        kind: GroupType::Select,
+        members,
+        selected,
+        default_selected,
+        url: None,
+        interval: None,
+        tolerance: None,
+        strategy: None,
+        lazy: false,
+        load_counter: Arc::new(AtomicUsize::new(0)),
+    })
+}
+
+fn resolve_member(
+    raw: &str,
+    owner: &str,
+    group_names: &BTreeSet<String>,
+    endpoint_ids: &BTreeMap<String, String>,
+) -> Result<GroupMember> {
+    let value = raw.trim();
+    if value.is_empty() {
+        bail!("proxy group '{owner}' has an empty member");
+    }
+    if let Some(id) = endpoint_ids.get(value) {
+        return Ok(GroupMember::Endpoint(id.clone()));
+    }
+    if group_names.contains(value) {
+        return Ok(GroupMember::Group(value.to_owned()));
+    }
+    match value.to_ascii_uppercase().as_str() {
+        "DIRECT" => Ok(GroupMember::Direct),
+        "PROXY" => Ok(GroupMember::Proxy),
+        "REJECT" | "REJECT-DROP" => Ok(GroupMember::Reject),
+        _ => bail!("proxy group '{owner}' references unknown member '{value}'"),
+    }
+}
+
+fn ensure_member(owner: &str, members: &[GroupMember], member: &GroupMember) -> Result<()> {
+    if !members.contains(member) {
+        bail!("proxy group '{owner}' selects a member outside its list");
+    }
+    Ok(())
+}
+
+fn choose_member(group: &CompiledGroup) -> Option<GroupMember> {
+    if group.members.is_empty() {
+        return None;
+    }
+    match group.kind {
+        GroupType::Select => group
+            .selected
+            .clone()
+            .or_else(|| group.default_selected.clone())
+            .or_else(|| group.members.first().cloned()),
+        GroupType::UrlTest | GroupType::Fallback | GroupType::Relay => group
+            .selected
+            .clone()
+            .or_else(|| group.members.first().cloned()),
+        GroupType::LoadBalance => {
+            let index = group.load_counter.fetch_add(1, Ordering::Relaxed) % group.members.len();
+            group.members.get(index).cloned()
+        }
+    }
+}

@@ -112,6 +112,43 @@ cat > client-direct.json <<'EOF'
 }
 EOF
 
+cat > client-rule-group-direct.json <<EOF
+{
+  "schema_version": 1,
+  "wan_iface": null,
+  "tun": { "name": "xp0", "mtu": 1420 },
+  "limits": { "max_connections": 256, "tcp_buffer_kib": 8 },
+  "dns": { "upstream": "1.1.1.1:53", "cache_entries": 512 },
+  "server": { "address": "10.99.1.2:24443", "transport": $server_json },
+  "routing": {
+    "mode": "rule",
+    "rules": ["IP-CIDR,10.99.0.0/24,Choose"],
+    "proxy_groups": [
+      { "name": "Choose", "type": "select", "proxies": ["PROXY", "DIRECT"] }
+    ],
+    "group_selections": { "Choose": "DIRECT" }
+  }
+}
+EOF
+cat > client-rule-group-proxy.json <<EOF
+{
+  "schema_version": 1,
+  "wan_iface": null,
+  "tun": { "name": "xp0", "mtu": 1420 },
+  "limits": { "max_connections": 256, "tcp_buffer_kib": 8 },
+  "dns": { "upstream": "1.1.1.1:53", "cache_entries": 512 },
+  "server": { "address": "10.99.1.2:24443", "transport": $server_json },
+  "routing": {
+    "mode": "rule",
+    "rules": ["IP-CIDR,10.99.0.0/24,Choose"],
+    "proxy_groups": [
+      { "name": "Choose", "type": "select", "proxies": ["PROXY", "DIRECT"] }
+    ],
+    "group_selections": { "Choose": "PROXY" }
+  }
+}
+EOF
+
 cat > origin.py <<'PY'
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -321,6 +358,13 @@ assert_metric rejected_flows 1
 python3 "$WORK/ctl.py" "$WORK/client.sock" prepare "$WORK/client-rule-proxy.json" >/dev/null
 expect_peer 10.99.0.1
 assert_metric proxy_flows 2
+# Policy group: a rule targets a named select group and switches member without restart.
+python3 "$WORK/ctl.py" "$WORK/client.sock" prepare "$WORK/client-rule-group-direct.json" >/dev/null
+expect_peer 10.99.1.1
+assert_metric direct_flows 3
+python3 "$WORK/ctl.py" "$WORK/client.sock" prepare "$WORK/client-rule-group-proxy.json" >/dev/null
+expect_peer 10.99.0.1
+assert_metric proxy_flows 3
 [ "$(status_pid)" = "$initial_pid" ] || { echo "core restarted during routing switches" >&2; exit 6; }
 
 echo "routing-e2e: PASS"

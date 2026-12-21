@@ -18,6 +18,7 @@ pub mod http;
 pub mod metrics;
 pub mod netstack;
 pub mod packet_io;
+pub mod policy_groups;
 pub mod privilege;
 pub mod profile;
 pub mod refresh;

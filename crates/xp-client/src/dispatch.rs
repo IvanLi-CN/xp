@@ -1,7 +1,8 @@
 //! Flow dispatch: every accepted socket becomes one routed outbound flow (ADR 0050).
 
-use crate::routing::{CompiledRouting, FlowContext, PolicyTarget, RoutingMode};
+use crate::routing::{CompiledRouting, FlowContext, ResolvedTarget, RoutingMode};
 use arc_swap::ArcSwap;
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -16,7 +17,10 @@ const DIRECT_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 pub struct RoutingSnapshot {
     pub mode: RoutingMode,
     pub rules: CompiledRouting,
-    pub pool: Option<Arc<Pool>>,
+    /// Endpoint pools keyed by endpoint id; the legacy single server uses the empty id.
+    pub pools: HashMap<String, Arc<Pool>>,
+    /// Endpoint selected for the legacy `PROXY` alias and the `GLOBAL` default.
+    pub selected_endpoint: Option<String>,
     pub wan_iface: Option<String>,
     /// Identifies the selected endpoint without resolving it, so a mode/rule-only change does
     /// not discard the DNS cache while an endpoint replacement still does.
@@ -24,14 +28,26 @@ pub struct RoutingSnapshot {
 }
 
 impl RoutingSnapshot {
-    pub fn decide(&self, context: &FlowContext<'_>) -> PolicyTarget {
-        self.rules.decide(self.mode, context)
+    pub fn decide(&self, context: &FlowContext<'_>) -> ResolvedTarget {
+        let target = self.rules.decide(self.mode, context);
+        match self.rules.resolve(&target) {
+            ResolvedTarget::Proxy => self
+                .selected_endpoint
+                .clone()
+                .map(ResolvedTarget::Endpoint)
+                .unwrap_or(ResolvedTarget::Proxy),
+            other => other,
+        }
     }
 
-    /// DNS follows the mode: direct uses the WAN directly; global and rule keep the tunnel
-    /// route, except a direct-only rule set that has no pool at all.
+    /// DNS follows the mode: direct uses the WAN directly; a policy with no endpoint pool
+    /// (all rules/groups direct or reject) also uses the WAN so it does not need a tunnel.
     fn dns_direct(&self) -> bool {
-        self.mode == RoutingMode::Direct || (self.mode == RoutingMode::Rule && self.pool.is_none())
+        self.mode == RoutingMode::Direct || self.pools.is_empty()
+    }
+
+    fn pool_for(&self, id: &str) -> Option<&Arc<Pool>> {
+        self.pools.get(id)
     }
 }
 
@@ -65,20 +81,19 @@ impl Dispatcher {
         &self,
         snapshot: &RoutingSnapshot,
         target: &Target,
-        decision: PolicyTarget,
+        decision: ResolvedTarget,
     ) -> io::Result<Flow> {
         match decision {
-            PolicyTarget::Direct => direct_connect(target, snapshot.wan_iface.as_deref()).await,
-            PolicyTarget::Proxy => {
-                let pool = snapshot
-                    .pool
-                    .as_ref()
+            ResolvedTarget::Direct => direct_connect(target, snapshot.wan_iface.as_deref()).await,
+            ResolvedTarget::Proxy => {
+                let id = snapshot
+                    .selected_endpoint
+                    .as_deref()
                     .ok_or_else(|| io::Error::other("no endpoint configured for proxy traffic"))?;
-                pool.connect(target)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))
+                connect_pool(snapshot, id, target).await
             }
-            PolicyTarget::Reject => Err(io::Error::other("flow rejected by policy")),
+            ResolvedTarget::Endpoint(id) => connect_pool(snapshot, &id, target).await,
+            ResolvedTarget::Reject => Err(io::Error::other("flow rejected by policy")),
         }
     }
 
@@ -90,14 +105,25 @@ impl Dispatcher {
             direct_connect(target, snapshot.wan_iface.as_deref()).await
         } else {
             let pool = snapshot
-                .pool
-                .as_ref()
+                .selected_endpoint
+                .as_deref()
+                .and_then(|id| snapshot.pool_for(id))
+                .or_else(|| snapshot.pools.values().next())
                 .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
             pool.connect(target)
                 .await
                 .map_err(|error| io::Error::other(error.to_string()))
         }
     }
+}
+
+async fn connect_pool(snapshot: &RoutingSnapshot, id: &str, target: &Target) -> io::Result<Flow> {
+    let pool = snapshot
+        .pool_for(id)
+        .ok_or_else(|| io::Error::other(format!("endpoint {id} has no transport pool")))?;
+    pool.connect(target)
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 async fn direct_connect(target: &Target, wan_iface: Option<&str>) -> io::Result<Flow> {

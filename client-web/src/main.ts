@@ -9,11 +9,10 @@ import { detectKind, exportEndpoints, importPaste, mountImport } from "./views/i
 import { buildMetrics } from "./views/metrics";
 import { mountEndpoints } from "./views/endpoints";
 import {
-  markModeDirty,
   markRulesDirty,
   mountRouting,
   resetRouting,
-  saveRouting,
+  selectRoutingMode,
 } from "./views/routing";
 import {
   markEveryDirty,
@@ -140,9 +139,8 @@ byId<HTMLInputElement>("subUrl").addEventListener("input", markUrlDirty);
 byId<HTMLInputElement>("subEvery").addEventListener("input", markEveryDirty);
 document
   .querySelectorAll<HTMLInputElement>('input[name="routingMode"]')
-  .forEach((input) => input.addEventListener("change", markModeDirty));
+  .forEach((input) => input.addEventListener("change", selectRoutingMode));
 byId<HTMLTextAreaElement>("routingRules").addEventListener("input", markRulesDirty);
-byId("routingBtn").onclick = () => void saveRouting();
 byId<HTMLInputElement>("upBinary").addEventListener("input", checkUpgradeForm);
 byId<HTMLInputElement>("upSha").addEventListener("input", checkUpgradeForm);
 byId("upBtn").onclick = () => void runUpgrade();

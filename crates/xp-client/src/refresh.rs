@@ -119,6 +119,7 @@ pub(crate) async fn install(
         skipped,
         policy,
         rules,
+        groups,
     } = subscription::import_text(body, &client_key)?;
     let updated_at = now_stamp();
     config.subscription = Some(SubscriptionConfig {
@@ -134,6 +135,15 @@ pub(crate) async fn install(
         preferred_selected: policy.preferred_selected,
     });
     config.routing.subscription_rules = rules.unwrap_or_default();
+    if let Some(groups) = groups {
+        let names: std::collections::BTreeSet<&str> =
+            groups.iter().map(|group| group.name.as_str()).collect();
+        config
+            .routing
+            .group_selections
+            .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+        config.routing.proxy_groups = groups;
+    }
     // A projection is authoritative about the set: an empty answer and a vanished pin are
     // both its decisions, not failures.
     let authoritative = config.projection.is_some();

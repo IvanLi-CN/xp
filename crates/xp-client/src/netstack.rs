@@ -12,7 +12,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::packet_io::PacketIo;
-use crate::routing::{FlowContext, PolicyTarget};
+use crate::routing::{FlowContext, ResolvedTarget};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::udp::UdpMetadata;
@@ -322,7 +322,7 @@ impl Netstack {
     fn accept(&mut self, dispatcher: &Arc<Dispatcher>, resolver: &Arc<Resolver>) {
         let sockets = &mut self.sockets;
         let listeners = &mut self.listeners;
-        let mut established: Vec<(SocketHandle, IpEndpoint)> = Vec::new();
+        let mut established: Vec<(SocketHandle, IpEndpoint, Option<IpEndpoint>)> = Vec::new();
         let mut dead: Vec<SocketHandle> = Vec::new();
         for handles in listeners.values_mut() {
             handles.retain(|listener| {
@@ -347,7 +347,7 @@ impl Netstack {
                     | tcp::State::FinWait1
                     | tcp::State::FinWait2 => {
                         if let Some(local) = socket.local_endpoint() {
-                            established.push((handle, local));
+                            established.push((handle, local, socket.remote_endpoint()));
                         }
                         false
                     }
@@ -362,7 +362,7 @@ impl Netstack {
         for handle in dead {
             sockets.remove(handle);
         }
-        for (handle, local) in established {
+        for (handle, local, remote) in established {
             let shared = Arc::new(ConnShared::new(self.config.buffer_bytes, self.wake.clone()));
             let target = Target::new(local.addr.to_string(), local.port);
             let domain = target
@@ -386,6 +386,8 @@ impl Netstack {
             let resolver = resolver.clone();
             let metrics = self.metrics.clone();
             let dns = local.port == DNS_PORT;
+            let src = remote.and_then(|endpoint| endpoint.addr.to_string().parse().ok());
+            let src_port = remote.map(|endpoint| endpoint.port);
             tokio::spawn(async move {
                 let stream = StackStream {
                     shared: shared.clone(),
@@ -398,7 +400,16 @@ impl Netstack {
                     .await
                     .unwrap_or(Ok(()))
                 } else {
-                    pump_flow(stream, dispatcher, target, domain, metrics.clone()).await
+                    pump_flow(
+                        stream,
+                        dispatcher,
+                        target,
+                        domain,
+                        src,
+                        src_port,
+                        metrics.clone(),
+                    )
+                    .await
                 };
                 if let Err(error) = result {
                     // A DNS-over-TCP peer that closes, or a stack clocking out an idle
@@ -583,6 +594,8 @@ async fn pump_flow(
     dispatcher: Arc<Dispatcher>,
     target: Target,
     domain: Option<String>,
+    src: Option<std::net::IpAddr>,
+    src_port: Option<u16>,
     metrics: Arc<Metrics>,
 ) -> io::Result<()> {
     let snapshot = dispatcher.snapshot();
@@ -590,8 +603,12 @@ async fn pump_flow(
         dest: target.host.parse().ok(),
         port: target.port,
         domain: domain.as_deref(),
+        src,
+        src_port,
+        network: "tcp",
+        inbound: "TUN",
     });
-    if decision == PolicyTarget::Reject {
+    if decision == ResolvedTarget::Reject {
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
@@ -603,12 +620,14 @@ async fn pump_flow(
         return Ok(());
     }
     let flow = dispatcher
-        .connect_routed(&snapshot, &target, decision)
+        .connect_routed(&snapshot, &target, decision.clone())
         .await?;
     match decision {
-        PolicyTarget::Direct => metrics.direct_flows.fetch_add(1, Ordering::Relaxed),
-        PolicyTarget::Proxy => metrics.proxy_flows.fetch_add(1, Ordering::Relaxed),
-        PolicyTarget::Reject => 0,
+        ResolvedTarget::Direct => metrics.direct_flows.fetch_add(1, Ordering::Relaxed),
+        ResolvedTarget::Proxy | ResolvedTarget::Endpoint(_) => {
+            metrics.proxy_flows.fetch_add(1, Ordering::Relaxed)
+        }
+        ResolvedTarget::Reject => 0,
     };
     let (mut flow_read, mut flow_write) = tokio::io::split(flow);
     flow_write.write_all(&first[..first_len]).await?;

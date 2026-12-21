@@ -1,10 +1,12 @@
 //! Client configuration document (ADR 0051).
 
 use crate::dispatch::RoutingSnapshot;
+use crate::policy_groups::{PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
-use crate::routing::RoutingConfig;
+use crate::routing::{CompiledRouting, RoutingConfig};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -260,7 +262,7 @@ impl ClientConfig {
             "unsupported schema_version {} (expected 1)",
             self.schema_version
         );
-        self.routing.compile_with_limit(profile.max_rules())?;
+        self.compile_routing_with(profile.max_rules())?;
         validate_iface("tun.name", &self.tun.name)?;
         anyhow::ensure!(
             (576..=9000).contains(&self.tun.mtu),
@@ -375,10 +377,37 @@ impl ClientConfig {
 
     /// Profile-aware form: the compiled rule set is the one the core will activate.
     pub fn core_can_run_with(&self, profile: ResourceProfile) -> bool {
-        let Ok(compiled) = self.routing.compile_with_limit(profile.max_rules()) else {
+        let Ok(compiled) = self.compile_routing_with(profile.max_rules()) else {
             return false;
         };
         !compiled.requires_proxy(self.routing.mode) || self.active_server().is_ok()
+    }
+
+    /// Compiles the routing document with the endpoints and selected exit that give group
+    /// members and rule targets their names.
+    pub fn compile_routing_with(&self, limit: usize) -> Result<CompiledRouting> {
+        let endpoints: Vec<PolicyEndpoint> = self
+            .endpoints
+            .iter()
+            .map(|endpoint| PolicyEndpoint {
+                id: endpoint.id.clone(),
+                name: endpoint.name.clone(),
+            })
+            .collect();
+        let selected = self.effective_selected_id();
+        let selected_ref = if selected.is_empty() {
+            None
+        } else {
+            Some(selected.as_str())
+        };
+        self.routing.compile_with_context(
+            limit,
+            PolicyContext {
+                endpoints: &endpoints,
+                selected_endpoint: selected_ref,
+                legacy_server: self.endpoints.is_empty() && self.server.is_some(),
+            },
+        )
     }
 }
 
@@ -563,22 +592,42 @@ pub async fn build_routing_snapshot(
     config: &ClientConfig,
     profile: ResourceProfile,
 ) -> Result<RoutingSnapshot> {
-    let compiled = config.routing.compile_with_limit(profile.max_rules())?;
-    let endpoint_key = config
-        .active_server()
-        .ok()
-        .map(|server| format!("{}|{}", config.effective_selected_id(), server.address));
-    let pool = if compiled.requires_proxy(config.routing.mode) {
-        let server = config.active_server()?;
-        let remote = resolve_address(config, &server.address).await?;
-        Some(Arc::new(build_pool(config, server, remote)?))
-    } else {
-        None
-    };
+    let compiled = config.compile_routing_with(profile.max_rules())?;
+    let selected_id = config.effective_selected_id();
+    let selected_endpoint = config.active_server().ok().map(|_| selected_id.clone());
+    let mut pools = HashMap::new();
+    let mut key_parts = Vec::new();
+    if compiled.requires_proxy(config.routing.mode) {
+        let mut needed = compiled.needed_endpoints(config.routing.mode);
+        if selected_id.is_empty() {
+            needed.insert(String::new());
+        } else {
+            needed.insert(selected_id.clone());
+        }
+        for id in needed {
+            let (server, label) = if id.is_empty() {
+                (config.active_server()?, String::new())
+            } else {
+                let endpoint = config
+                    .endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.id == id)
+                    .with_context(|| format!("endpoint {id} referenced by routing is missing"))?;
+                (&endpoint.server, endpoint.id.clone())
+            };
+            let remote = resolve_address(config, &server.address).await?;
+            let pool = build_pool(config, server, remote)?;
+            key_parts.push(format!("{label}={}", server.address));
+            pools.insert(id, Arc::new(pool));
+        }
+    }
+    key_parts.sort();
+    let endpoint_key = Some(format!("selected={selected_id};{}", key_parts.join(";")));
     Ok(RoutingSnapshot {
         mode: config.routing.mode,
         rules: compiled,
-        pool,
+        pools,
+        selected_endpoint,
         wan_iface: config.wan_iface.clone(),
         endpoint_key,
     })

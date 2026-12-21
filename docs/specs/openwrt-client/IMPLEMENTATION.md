@@ -12,18 +12,21 @@ README 均已明示。
 
 ## 客户端路由模式（已实现）
 
-`config.json` 新增可选 `routing {mode, rules[], subscription_rules[]}`，缺省 `global` 兼容旧文档。
-`routing.rs` 负责 Mihomo 风格解析与有序匹配，`dispatch.rs` 的 `RoutingSnapshot` / `PolicyRouter`
-负责 `Direct` / `Proxy` / `Reject`：
+`config.json` 新增可选 `routing` 块（`mode`、`rules`、`subscription_rules`、`proxy_groups`、
+`group_selections`），缺省 `global` 兼容旧文档。`routing.rs` 负责 Mihomo 风格解析与有序匹配，
+`policy_groups.rs` 负责策略组解析，`dispatch.rs` 的 `RoutingSnapshot` 负责 `Direct` / `Proxy` /
+`Reject` 与端点池选择：
 
-- `global`：非 DNS 流量走当前选中端点；`direct`：core 直接经 WAN TCP 拨号（设置 `wan_iface` 时
-  绑定接口），无端点也能启动；`rule`：本地规则优先、订阅规则随后、首条命中生效，无 `MATCH` 时
-  兜底直连。
-- 首版匹配器：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`DST-PORT`、
-  `MATCH`；接受 `no-resolve`。`MATCH` 必须在合并后的规则末尾，本地 `MATCH` 之后的订阅规则
-  跳过并进入诊断；目标为 `DIRECT` / `PROXY` / `REJECT`
-  (`REJECT-DROP` 归一为拒绝)，订阅中的代理组/节点名归一为 `PROXY` 并产生诊断。本地规则非法
-  拒绝保存；订阅非法/不支持规则跳过并进入最多 64 条诊断。规则上限按档位为 soft 4096 / hard 1024、单行 512 字节。
+- `global`：非 DNS 流量交给内置 `GLOBAL` 策略组选中的成员；`direct`：core 直接经 WAN TCP 拨号
+  （设置 `wan_iface` 时绑定接口），无端点也能启动；`rule`：本地规则优先、订阅规则随后、首条
+  命中生效，无 `MATCH` 时兜底直连。
+- 匹配器：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、`DOMAIN-REGEX`、
+  `IP-CIDR`、`IP-CIDR6`、`IP-SUFFIX`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、
+  `DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`/`OR`/`NOT`、`MATCH`；接受 `no-resolve`/
+  `src` 参数。`MATCH` 必须在合并后的规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。
+  目标为策略组名、端点名、`DIRECT`、`PROXY`（当前选中端点）、`REJECT`/`REJECT-DROP`；订阅中的
+  未知目标归一为 `PROXY` 并产生诊断。本地规则非法拒绝保存；订阅非法/不支持规则跳过并进入最多
+  64 条诊断。规则上限按档位为 soft 4096 / hard 1024、单行 512 字节。
 - `Prepare` 构造 `RoutingSnapshot`，`Activate` 原子替换；既有流保留旧快照，新流使用新快照。
   仅改变模式/规则时保留 DNS 缓存与域名映射，选中端点变化时才 `Resolver::clear()`。
 - DNS：`global` / 有池的 `rule` 经隧道 DNS-over-TCP，`direct` / 无池规则集经 WAN 直连同一
@@ -32,16 +35,30 @@ README 均已明示。
   IP/端口规则。
 - 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
   本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。
-- 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`rules_count`、`subscription_rules_count`
-  与 `diagnostics`，不再在 2 秒轮询中携带规则原文，并缓存编译摘要；`GET /api/routing` 按需返回
-  本地 `rules`；`PUT /api/routing` 先校验并持久化，再热应用模式与本地规则；
-  `client-web` 新增路由模式三态、原始规则文本框与诊断展示，首次加载时按需读取本地规则。
+- 策略组：`policy_groups.rs` 编译 `routing.proxy_groups`（`select` / `url-test` / `fallback` /
+  `load-balance`）与内置 `GLOBAL`；校验重名、保留名、未知成员、选择越界与环；成员解析为
+  端点、策略组或 `DIRECT`/`REJECT`/`PROXY`。`routing.group_selections` 保存手动选择，端点
+  刷新按名称+地址把旧 id 重映射到新 id。规则目标按组名/端点名解析，`GLOBAL` 交给 `global`
+  模式；快照为被引用的端点建立独立 `Pool`，`ResolvedTarget` 在连接时解析到具体端点。
+- 规则扩展：`routing.rs` 新增 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
+  `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
+  支持 `no-resolve`/`src` 与端口范围；`FlowContext` 携带源地址/端口与入站类型。
+- 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`rules_count`、
+  `subscription_rules_count`、`groups_count` 与 `diagnostics`，不再在 2 秒轮询中携带规则原文，
+  并缓存编译摘要；`GET /api/routing` 按需返回本地 `rules`、`proxy_groups` 与
+  `group_selections`；`PUT /api/routing`
+  先校验并持久化，再热应用模式、本地规则与策略组；`client-web` 参考 Zashboard 提供“策略”/
+  “规则”视图切换、模式分段选择、策略组筛选、全部收起/展开与策略组卡片（组名、类型、当前
+  成员及元信息、成员网格）。`select` 组成员点击即切换并立即调用 `PUT /api/routing` 持久化，
+  非 `select` 组只读展示自动选择，不在管理页编辑策略组定义。本地规则默认只读展示，点击
+  “编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本保存；不提供图形化逐条规则配置器。
 - 指标：`/api/status` 与 core metric 快照新增 `direct_flows` / `proxy_flows` /
   `rejected_flows` 计数。
 
-已知边界：不实现 `DOMAIN-REGEX`、`GEOIP`、`GEOSITE`、`RULE-SET`、`PROCESS-*`、`AND/OR/NOT`、
-proxy-groups 或按规则选择其他端点；`schema_version: 1` 的旧 core 忽略 `routing`，非 `global`
-模式降级前必须恢复兼容配置。
+已知边界：不实现 `GEOIP`、`GEOSITE`、`RULE-SET`、`PROCESS-*`、`IP-ASN`、`UID`、`DSCP`、
+`SUB-RULE` 与 `relay` 链式策略组；`url-test`/`fallback`/`load-balance` 暂按首个/首个/轮询
+成员选择，不执行外部 URL 健康探测或一致性哈希；`schema_version: 1` 的旧 core 忽略 `routing`，
+非 `global` 模式降级前必须恢复兼容配置。
 
 ## 资源档位（软路由 / 硬路由，ADR 0055）
 

@@ -27,11 +27,30 @@ export interface RoutingSummary {
   mode: RoutingMode;
   rules_count?: number;
   subscription_rules_count?: number;
+  groups_count?: number;
   diagnostics?: RoutingDiagnostic[];
+}
+
+export type GroupType = "select" | "url-test" | "fallback" | "load-balance";
+
+export interface ProxyGroup {
+  name: string;
+  type: GroupType;
+  proxies: string[];
+  url?: string;
+  interval?: number;
+  tolerance?: number;
+  default_selected?: string;
+  strategy?: string;
+  lazy?: boolean;
+  hidden?: boolean;
+  disable_udp?: boolean;
 }
 
 export interface RoutingDetail extends RoutingSummary {
   rules?: string[];
+  proxy_groups?: ProxyGroup[];
+  group_selections?: Record<string, string>;
 }
 
 export interface RoutingReply extends RoutingSummary {

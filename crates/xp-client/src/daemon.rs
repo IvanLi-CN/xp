@@ -1,21 +1,23 @@
 //! `--role daemon`: supervises the core and serves the management API.
 
-use crate::config::{
-    ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, TransportConfig, ensure_client_key,
-    validate_server,
-};
+use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, ensure_client_key};
 use crate::control::{self, GenerationState, StatusReply};
-use crate::daemon_util::{redact, reject_redacted, restart_required};
+use crate::daemon_util::{
+    create_tun, redact, reject_redacted, remap_endpoint_references, restart_required,
+    usable_endpoints,
+};
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
+use crate::policy_groups::ProxyGroup;
 use crate::privilege;
 use crate::profile::ResourceProfile;
 use crate::refresh::{self, Refresher};
-use crate::routing::{RoutingConfig, RoutingMode, RuleDiagnostic};
+use crate::routing::{RoutingMode, RuleDiagnostic};
 use crate::store;
 use crate::subscription;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
@@ -40,6 +42,7 @@ pub struct DaemonOptions {
 struct RoutingSummary {
     rules_count: usize,
     subscription_rules_count: usize,
+    groups_count: usize,
     diagnostics: Vec<RuleDiagnostic>,
 }
 
@@ -162,25 +165,15 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
     Ok(())
 }
 
-/// Creates the TUN device the core will inherit.
-#[cfg(target_os = "linux")]
-fn create_tun(config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
-    // The interface carries no kernel address on purpose: the resolver VIP must be forwarded
-    // into the stack, and a local address would make the kernel deliver those packets to
-    // itself. The packaging routes the VIP to this device instead.
-    crate::packet_io::linux::create(&config.tun.name, config.tun.mtu)
-        .with_context(|| format!("create tun {}", config.tun.name))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn create_tun(_config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
-    anyhow::bail!("the daemon role requires Linux")
-}
-
 impl DaemonState {
-    fn routing_summary(&self, routing: &RoutingConfig) -> RoutingSummary {
+    fn routing_summary(&self, config: &ClientConfig) -> RoutingSummary {
         let mut hasher = DefaultHasher::new();
-        routing.hash(&mut hasher);
+        config.routing.hash(&mut hasher);
+        config.effective_selected_id().hash(&mut hasher);
+        for endpoint in &config.endpoints {
+            endpoint.id.hash(&mut hasher);
+            endpoint.name.hash(&mut hasher);
+        }
         let key = hasher.finish();
         let mut cache = self
             .routing_cache
@@ -191,12 +184,13 @@ impl DaemonState {
         {
             return entry.summary.clone();
         }
-        let compiled = routing
-            .compile_with_limit(self.profile.max_rules())
+        let compiled = config
+            .compile_routing_with(self.profile.max_rules())
             .unwrap_or_default();
         let summary = RoutingSummary {
             rules_count: compiled.local_count,
             subscription_rules_count: compiled.subscription_count,
+            groups_count: compiled.groups.groups().len().saturating_sub(1),
             diagnostics: compiled.diagnostics,
         };
         *cache = Some(RoutingCache {
@@ -568,7 +562,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let refresh = state.refresher.snapshot(&state.config_path).await;
             let config = ClientConfig::load_unvalidated(&state.config_path)?;
             let selected = config.effective_selected_id();
-            let routing = state.routing_summary(&config.routing);
+            let routing = state.routing_summary(&config);
             Ok(json!({
                 "ok": true,
                 "version": crate::version(),
@@ -582,6 +576,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                     "mode": config.routing.mode,
                     "rules_count": routing.rules_count,
                     "subscription_rules_count": routing.subscription_rules_count,
+                    "groups_count": routing.groups_count,
                     "diagnostics": routing.diagnostics,
                 },
                 "config": {
@@ -612,13 +607,16 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
         }
         ("GET", "/api/routing") => {
             let config = ClientConfig::load_unvalidated(&state.config_path)?;
-            let summary = state.routing_summary(&config.routing);
+            let summary = state.routing_summary(&config);
             Ok(json!({
                 "ok": true,
                 "mode": config.routing.mode,
                 "rules": config.routing.rules,
+                "proxy_groups": config.routing.proxy_groups,
+                "group_selections": config.routing.group_selections,
                 "rules_count": summary.rules_count,
                 "subscription_rules_count": summary.subscription_rules_count,
+                "groups_count": summary.groups_count,
                 "diagnostics": summary.diagnostics,
             }))
         }
@@ -628,6 +626,10 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 mode: RoutingMode,
                 #[serde(default)]
                 rules: Option<Vec<String>>,
+                #[serde(default)]
+                proxy_groups: Option<Vec<ProxyGroup>>,
+                #[serde(default)]
+                group_selections: Option<BTreeMap<String, String>>,
             }
             let update: Update = request.json()?;
             let _write = state.config.lock().await;
@@ -636,6 +638,12 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             config.routing.mode = update.mode;
             if let Some(rules) = update.rules {
                 config.routing.rules = rules;
+            }
+            if let Some(groups) = update.proxy_groups {
+                config.routing.proxy_groups = groups;
+            }
+            if let Some(selections) = update.group_selections {
+                config.routing.group_selections = selections;
             }
             config.validate_with(state.profile)?;
             // Persist before touching the running core: a failed write must not leave the
@@ -647,12 +655,13 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 let _ = store::save(&state.config_path, &previous);
                 return Err(error);
             }
-            let summary = state.routing_summary(&config.routing);
+            let summary = state.routing_summary(&config);
             Ok(json!({
                 "ok": true,
                 "mode": config.routing.mode,
                 "rules_count": summary.rules_count,
                 "subscription_rules_count": summary.subscription_rules_count,
+                "groups_count": summary.groups_count,
                 "diagnostics": summary.diagnostics,
                 "applied": true,
             }))
@@ -702,20 +711,39 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             let client_key = ensure_client_key(&mut config)?;
-            let (endpoints, mut skipped, rules) = match import.kind.as_str() {
+            let (endpoints, mut skipped, rules, groups) = match import.kind.as_str() {
                 "mihomo" => {
                     let report = subscription::import_mihomo(&import.text, &client_key)?;
-                    (report.endpoints, report.skipped, report.rules)
+                    (
+                        report.endpoints,
+                        report.skipped,
+                        report.rules,
+                        report.groups,
+                    )
                 }
                 "uri" => {
                     let report = subscription::import_text(&import.text, &client_key)?;
-                    (report.endpoints, report.skipped, report.rules)
+                    (
+                        report.endpoints,
+                        report.skipped,
+                        report.rules,
+                        report.groups,
+                    )
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
-            // A share link carries no rules; importing it must not wipe the rules the current
-            // Mihomo feed installed. A Mihomo body is authoritative, including an empty list.
+            // A share link carries no rules or groups; importing it must not wipe the policy the
+            // current Mihomo feed installed. A Mihomo body is authoritative, including empty lists.
             replace_subscription_rules(&mut config, rules);
+            if let Some(groups) = groups {
+                let names: std::collections::BTreeSet<&str> =
+                    groups.iter().map(|group| group.name.as_str()).collect();
+                config
+                    .routing
+                    .group_selections
+                    .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+                config.routing.proxy_groups = groups;
+            }
             let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
             skipped.extend(dropped);
             Ok(json!({
@@ -786,7 +814,11 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                     .any(|endpoint| endpoint.id == select.id),
                 "unknown endpoint"
             );
-            config.selected = select.id;
+            config.selected = select.id.clone();
+            config
+                .routing
+                .group_selections
+                .insert("GLOBAL".to_owned(), select.id);
             state.apply_config(&config).await?;
             store::save(&state.config_path, &config)?;
             Ok(json!({"ok": true, "selected": config.selected, "applied": true}))
@@ -883,7 +915,9 @@ pub(crate) async fn apply_endpoints(
             }
         }
     }
+    let old_endpoints = config.endpoints.clone();
     config.endpoints = endpoints;
+    remap_endpoint_references(config, &old_endpoints);
     // Nothing reaches disk unless the core could start with it.
     config.validate_with(state.profile)?;
     if state.core_running().await {
@@ -908,34 +942,6 @@ pub(crate) async fn apply_endpoints(
         }
     }
     Ok(skipped)
-}
-
-/// Drops the entries the configured dial options cannot carry, so one unsupported entry
-/// does not take a whole feed down with it.
-fn usable_endpoints(
-    config: &ClientConfig,
-    endpoints: Vec<Endpoint>,
-) -> (Vec<Endpoint>, Vec<String>) {
-    // The QUIC client has no interface binding, so a feed that mixes hysteria2 with the
-    // other transports stays importable: the entries it cannot honour are reported.
-    let bound = config.wan_iface.is_some();
-    let mut kept = Vec::with_capacity(endpoints.len());
-    let mut skipped = Vec::new();
-    for endpoint in endpoints {
-        if bound && matches!(endpoint.server.transport, TransportConfig::Hysteria2 { .. }) {
-            skipped.push(format!(
-                "{}: hysteria2 needs wan_iface cleared",
-                endpoint.name
-            ));
-        } else if let Err(error) = validate_server(&endpoint.name, &endpoint.server, bound) {
-            // An entry the core would refuse must not be persisted: the next start would fail
-            // its whole document and leave the device without a tunnel or an API.
-            skipped.push(format!("{}: {error:#}", endpoint.name));
-        } else {
-            kept.push(endpoint);
-        }
-    }
-    (kept, skipped)
 }
 
 fn transport_kind(transport: &crate::config::TransportConfig) -> &'static str {

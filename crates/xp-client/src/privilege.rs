@@ -203,6 +203,10 @@ pub unsafe fn drop_to(uid: u32, gid: u32, keep_net_raw: bool) -> io::Result<()> 
 }
 
 #[cfg(not(target_os = "linux"))]
+/// Non-Linux stub for the privilege drop.
+///
+/// # Safety
+/// Always returns an error; no caller preconditions apply.
 pub unsafe fn drop_to(_uid: u32, _gid: u32, _keep_net_raw: bool) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

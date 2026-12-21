@@ -1,8 +1,11 @@
 //! Configuration redaction and restart-required helpers used by the daemon API.
 
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, Endpoint, TransportConfig, validate_server};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// Marker `redact` writes. A document carrying it back is refused, not written.
 pub(crate) const REDACTED: &str = "***";
@@ -85,4 +88,95 @@ pub(crate) fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> 
         fields.push("wan_iface");
     }
     fields
+}
+
+/// Keeps group selections and member references attached to endpoints whose ids change on a
+/// feed refresh. Names and addresses identify the same exit; a vanished endpoint is dropped from
+/// selections so the group falls back to its default instead of failing validation.
+pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints: &[Endpoint]) {
+    let old: BTreeMap<&str, (&str, &str)> = old_endpoints
+        .iter()
+        .map(|endpoint| {
+            (
+                endpoint.id.as_str(),
+                (endpoint.name.as_str(), endpoint.server.address.as_str()),
+            )
+        })
+        .collect();
+    let new: BTreeMap<(&str, &str), String> = config
+        .endpoints
+        .iter()
+        .map(|endpoint| {
+            (
+                (endpoint.name.as_str(), endpoint.server.address.as_str()),
+                endpoint.id.clone(),
+            )
+        })
+        .collect();
+    let map = |value: &str| -> Option<String> {
+        if config.endpoints.iter().any(|endpoint| endpoint.id == value) {
+            return Some(value.to_owned());
+        }
+        old.get(value).and_then(|key| new.get(key).cloned())
+    };
+    for (_, value) in config.routing.group_selections.iter_mut() {
+        if let Some(mapped) = map(value) {
+            *value = mapped;
+        }
+    }
+    for group in &mut config.routing.proxy_groups {
+        for member in &mut group.proxies {
+            if let Some(mapped) = map(member) {
+                *member = mapped;
+            }
+        }
+        if let Some(default) = &mut group.default_selected
+            && let Some(mapped) = map(default)
+        {
+            *default = mapped;
+        }
+    }
+}
+
+/// Creates the TUN device the core will inherit.
+#[cfg(target_os = "linux")]
+pub(crate) fn create_tun(config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
+    // The interface carries no kernel address on purpose: the resolver VIP must be forwarded
+    // into the stack, and a local address would make the kernel deliver those packets to
+    // itself. The packaging routes the VIP to this device instead.
+    crate::packet_io::linux::create(&config.tun.name, config.tun.mtu)
+        .with_context(|| format!("create tun {}", config.tun.name))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn create_tun(_config: &ClientConfig) -> Result<std::os::fd::OwnedFd> {
+    anyhow::bail!("the daemon role requires Linux")
+}
+
+/// Drops the entries the configured dial options cannot carry, so one unsupported entry
+/// does not take a whole feed down with it.
+pub(crate) fn usable_endpoints(
+    config: &ClientConfig,
+    endpoints: Vec<Endpoint>,
+) -> (Vec<Endpoint>, Vec<String>) {
+    // The QUIC client has no interface binding, so a feed that mixes hysteria2 with the
+    // other transports stays importable: the entries it cannot honour are reported.
+    let bound = config.wan_iface.is_some();
+    let mut kept = Vec::with_capacity(endpoints.len());
+    let mut skipped = Vec::new();
+    for endpoint in endpoints {
+        if bound && matches!(endpoint.server.transport, TransportConfig::Hysteria2 { .. }) {
+            skipped.push(format!(
+                "{}: hysteria2 needs wan_iface cleared",
+                endpoint.name
+            ));
+        } else if let Err(error) = validate_server(&endpoint.name, &endpoint.server, bound) {
+            // An entry the core would refuse must not be persisted: the next start would fail
+            // its whole document and leave the device without a tunnel or an API.
+            skipped.push(format!("{}: {error:#}", endpoint.name));
+        } else {
+            kept.push(endpoint);
+        }
+    }
+    (kept, skipped)
 }

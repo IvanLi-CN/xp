@@ -5,6 +5,7 @@
 //! dropped.
 
 use crate::config::{Endpoint, ServerConfig, TransportConfig};
+use crate::policy_groups::ProxyGroup;
 use crate::subscription_util::{
     decode_userinfo, endpoint_id, host_port, percent_decode, require_uuid,
 };
@@ -28,6 +29,8 @@ pub struct ImportReport {
     /// Present when the body was a Mihomo profile: its ordered `rules:` lines, kept as
     /// subscription rules. Share links and projections carry no rules.
     pub rules: Option<Vec<String>>,
+    /// Present when the body was a Mihomo profile with a `proxy-groups:` block.
+    pub groups: Option<Vec<ProxyGroup>>,
 }
 
 /// Parses a Mihomo profile. `client_key` fills the REALITY client private key.
@@ -52,12 +55,30 @@ pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
         }
     }
     let rules = profile_rules(&document, &mut skipped);
+    let groups = profile_groups(&document, &mut skipped);
     Ok(ImportReport {
         endpoints,
         skipped,
         policy: None,
         rules: Some(rules),
+        groups,
     })
+}
+
+fn profile_groups(document: &Value, skipped: &mut Vec<String>) -> Option<Vec<ProxyGroup>> {
+    let value = document.get("proxy-groups")?;
+    let Some(sequence) = value.as_sequence() else {
+        skipped.push("proxy-groups: not a list".into());
+        return Some(Vec::new());
+    };
+    let mut groups = Vec::new();
+    for (index, item) in sequence.iter().enumerate() {
+        match serde_yaml_ng::from_value::<ProxyGroup>(item.clone()) {
+            Ok(group) => groups.push(group),
+            Err(error) => skipped.push(format!("proxy-groups[{}]: {error}", index + 1)),
+        }
+    }
+    Some(groups)
 }
 
 fn profile_rules(document: &Value, skipped: &mut Vec<String>) -> Vec<String> {
@@ -111,6 +132,7 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
         skipped,
         policy: None,
         rules: None,
+        groups: None,
     })
 }
 
@@ -244,6 +266,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
         skipped,
         policy: Some(policy),
         rules: None,
+        groups: None,
     })
 }
 
@@ -934,5 +957,43 @@ proxies:
         assert_eq!(policy.generation.len(), 64);
         assert_eq!(policy.interval_secs, Some(86_400));
         assert_eq!(policy.preferred_selected, "endpoint-ss2022");
+    }
+    #[test]
+    fn imports_proxy_groups_from_a_mihomo_profile() {
+        let body = concat!(
+            "proxies:\n",
+            "  - name: box\n",
+            "    type: vless\n",
+            "    server: edge.example.com\n",
+            "    port: 443\n",
+            "    uuid: 11111111-2222-3333-4444-555555555555\n",
+            "    tls: true\n",
+            "    network: xhttp\n",
+            "    servername: example.com\n",
+            "    reality-opts:\n",
+            "      public-key: pubkeyA\n",
+            "      short-id: abcd\n",
+            "    xhttp-opts:\n",
+            "      path: /xp-xhttp\n",
+            "proxy-groups:\n",
+            "  - name: Proxy\n",
+            "    type: select\n",
+            "    proxies: [box, DIRECT]\n",
+            "    default-selected: box\n",
+            "  - name: Auto\n",
+            "    type: url-test\n",
+            "    proxies: [Proxy]\n",
+            "    url: https://www.gstatic.com/generate_204\n",
+            "rules:\n",
+            "  - DOMAIN-SUFFIX,example.com,Proxy\n",
+        );
+        let report = import_text(body, "k").expect("profile");
+        let groups = report.groups.expect("groups");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "Proxy");
+        assert_eq!(groups[0].kind, crate::policy_groups::GroupType::Select);
+        assert_eq!(groups[0].default_selected.as_deref(), Some("box"));
+        assert_eq!(groups[1].kind, crate::policy_groups::GroupType::UrlTest);
+        assert_eq!(report.rules.expect("rules").len(), 1);
     }
 }
