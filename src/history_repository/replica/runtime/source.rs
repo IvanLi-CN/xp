@@ -974,3 +974,7 @@ mod tests;
 #[cfg(test)]
 #[path = "source_deletion_generation_tests.rs"]
 mod deletion_generation_tests;
+
+#[cfg(test)]
+#[path = "source_adoption_tests.rs"]
+mod adoption_tests;

@@ -158,6 +158,8 @@ impl RepositoryReplicaRuntime {
             // must be cleared to re-emit every durable deletion intent in the new epoch.
             self.snapshot.local_source.deletion_marker_keys.clear();
         }
+        // The adopted epoch restarts the replay window, exactly like a live adoption.
+        self.snapshot.local_source.replay_window_cursor = None;
         let bytes = serde_json::to_vec(&self.snapshot_for_persistence())
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         if bytes.len() > MAX_RUNTIME_STATE_BYTES {

@@ -798,6 +798,7 @@ fn reload_repairs_rows_left_behind_by_a_legacy_adopted_epoch() {
         .get_mut("traffic")
         .expect("traffic stream")
         .epoch = abandoned_epoch;
+    runtime.snapshot.local_source.replay_window_cursor = Some("runtime".to_owned());
     runtime
         .persist_control_state()
         .expect("persist legacy adopted epoch");
@@ -814,18 +815,19 @@ fn reload_repairs_rows_left_behind_by_a_legacy_adopted_epoch() {
     );
     assert_eq!(summary.pending_bytes, 0);
     assert_streams_reset(&reloaded, &["runtime", "traffic", "tombstone"]);
+    let traffic = reloaded
+        .snapshot
+        .local_source
+        .streams
+        .get("traffic")
+        .expect("traffic stream");
     assert_eq!(
-        reloaded
-            .snapshot
-            .local_source
-            .streams
-            .get("traffic")
-            .expect("traffic stream")
-            .epoch,
-        0,
-        "a repaired stream follows the node epoch"
+        traffic.epoch, 0,
+        "a repaired stream drops its explicit epoch"
     );
+    assert_eq!(traffic.epoch_or(abandoned_epoch + 1), abandoned_epoch + 1);
     assert_no_deletion_markers(&reloaded);
+    assert_eq!(reloaded.snapshot.local_source.replay_window_cursor, None);
     drop(reloaded);
 
     let mut reloaded = load_source_test_runtime(temporary.path());
