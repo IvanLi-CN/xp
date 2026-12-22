@@ -8,7 +8,7 @@ use crate::resource_monitoring::Capability;
 #[test]
 fn resource_rollups_render_original_timestamps_and_quality_counts() {
     let rollup = crate::resource_monitoring::ResourceRollup {
-        node_id: "node-a".to_string(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
         bucket_start_unix_seconds: 1_765_000_020,
         expected_samples: 4,
         captured_samples: 3,
@@ -41,7 +41,7 @@ fn resource_rollups_render_original_timestamps_and_quality_counts() {
 fn replay_state_emits_each_closed_bucket_once() {
     let mut replay = MetricsReplayState::default();
     let first = crate::resource_monitoring::ResourceRollup {
-        node_id: "node-a".to_string(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
         bucket_start_unix_seconds: 1_765_000_020,
         expected_samples: 4,
         captured_samples: 4,
@@ -102,7 +102,7 @@ fn replay_state_persists_watermark_across_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("metrics-replay.json");
     let rollup = crate::resource_monitoring::ResourceRollup {
-        node_id: "node-a".to_string(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
         bucket_start_unix_seconds: 1_765_000_020,
         expected_samples: 4,
         captured_samples: 4,
@@ -137,17 +137,21 @@ fn endpoint_probe_metrics_use_observation_timestamp_and_bounded_labels() {
     render_endpoint_probe_metrics(
         &mut body,
         &[EndpointProbePoint {
-            endpoint_id: "endpoint-a".to_string(),
+            endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
             ok: true,
             skipped: false,
-            latency_ms: Some(42),
+            latency_ms: xp_test_fixtures::optional_low_latency(),
             checked_at_unix_seconds: 1_765_000_020,
         }],
     );
-    assert!(body.contains("xp_endpoint_probe_success{endpoint_id=\"endpoint-a\"} 1 1765000020000"));
-    assert!(
-        body.contains("xp_endpoint_probe_latency_ms{endpoint_id=\"endpoint-a\"} 42 1765000020000")
-    );
+    let endpoint = xp_test_fixtures::primary_endpoint_id();
+    let latency = xp_test_fixtures::optional_low_latency().unwrap();
+    assert!(body.contains(&format!(
+        "xp_endpoint_probe_success{{endpoint_id=\"{endpoint}\"}} 1 1765000020000"
+    )));
+    assert!(body.contains(&format!(
+        "xp_endpoint_probe_latency_ms{{endpoint_id=\"{endpoint}\"}} {latency} 1765000020000"
+    )));
     assert!(!body.contains("node=\""));
 }
 
@@ -159,7 +163,7 @@ fn service_monitor_metrics_use_monitor_label_and_observation_timestamp() {
         &[ServiceMonitorPoint {
             monitor_id: "monitor-a".to_string(),
             result: "success".to_string(),
-            latency_ms: Some(15),
+            latency_ms: xp_test_fixtures::optional_low_latency(),
             observed_at_unix_seconds: 1_765_000_020,
             slot_unix_seconds: 1_765_000_000,
             expected_observers: 2,
@@ -181,7 +185,7 @@ fn resource_alert_metrics_keep_bounded_labels_and_alert_timestamp() {
         &[crate::resource_monitoring::ResourceAlert {
             id: "node-a:node.cpu_busy_percent".to_string(),
             alert_type: "resource_threshold".to_string(),
-            node_id: "node-a".to_string(),
+            node_id: xp_test_fixtures::primary_node_id().to_string(),
             scope: "node".to_string(),
             metric: "cpu_busy_percent".to_string(),
             severity: "critical".to_string(),
