@@ -104,7 +104,7 @@ impl RepositoryReplicaRuntime {
             return Ok(0);
         }
         let node_epoch = self.snapshot.local_source.epoch;
-        let repaired = self
+        let matched = self
             .snapshot
             .local_source
             .streams
@@ -118,16 +118,45 @@ impl RepositoryReplicaRuntime {
                     && state.next_sequence == 0
                     && state.previous_segment_hash.is_some()
             })
-            .map(|(stream, state)| (stream.clone(), state.epoch_or(node_epoch)))
+            .map(|(stream, state)| (stream.clone(), state.epoch))
             .collect::<Vec<_>>();
-        if repaired.is_empty() {
+        if matched.is_empty() {
             return Ok(0);
         }
+        let mut repaired = Vec::with_capacity(matched.len());
+        for (stream, previous_epoch) in &matched {
+            // A stream that had its own epoch at or above the node epoch must move past that
+            // abandoned generation; every other repaired stream follows the node epoch it was
+            // adopted to.
+            let minimum_epoch = if *previous_epoch != 0 && *previous_epoch >= node_epoch {
+                previous_epoch
+                    .checked_add(1)
+                    .filter(|epoch| *epoch <= i64::MAX as u64)
+                    .ok_or(RepositoryRuntimeError::StateLimitExceeded)?
+            } else {
+                node_epoch
+            };
+            repaired.push((stream.clone(), minimum_epoch));
+        }
         let previous_snapshot = self.snapshot.clone();
-        for (stream, _) in &repaired {
+        let mut repaired_tombstone = false;
+        for ((stream, previous_epoch), (_, minimum_epoch)) in matched.iter().zip(&repaired) {
             if let Some(state) = self.snapshot.local_source.streams.get_mut(stream) {
+                state.epoch = if *previous_epoch != 0 && *previous_epoch >= node_epoch {
+                    *minimum_epoch
+                } else {
+                    0
+                };
                 state.previous_segment_hash = None;
             }
+            if stream == "tombstone" {
+                repaired_tombstone = true;
+            }
+        }
+        if repaired_tombstone {
+            // Tombstones are scoped to their source epoch, so markers left by the abandoned chain
+            // must be cleared to re-emit every durable deletion intent in the new epoch.
+            self.snapshot.local_source.deletion_marker_keys.clear();
         }
         let bytes = serde_json::to_vec(&self.snapshot_for_persistence())
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;

@@ -567,6 +567,18 @@ fn source_test_traffic_record(key: &[u8]) -> SyncRecord {
     )
 }
 
+fn source_test_tombstone_record(key: &[u8]) -> SyncRecord {
+    SyncRecord::new(
+        "node-a",
+        "node-a",
+        "runtime.v1",
+        1,
+        key.to_vec(),
+        b"{}".to_vec(),
+        true,
+    )
+}
+
 fn load_source_test_runtime(path: &std::path::Path) -> RepositoryReplicaRuntime {
     RepositoryReplicaRuntime::load(crate::state::history_repository::HistoryStorage::open(path))
         .expect("runtime")
@@ -580,6 +592,30 @@ fn source_test_quarantine(stream: &str, epoch: u64) -> crate::history_sync::Stre
         receiver_watermark: 0,
         next_epoch: epoch.saturating_add(1),
     }
+}
+
+fn assert_streams_reset(runtime: &RepositoryReplicaRuntime, streams: &[&str]) {
+    for stream in streams {
+        let state = runtime
+            .snapshot
+            .local_source
+            .streams
+            .get(*stream)
+            .expect("stream state");
+        assert_eq!(state.next_sequence, 0);
+        assert_eq!(state.previous_segment_hash, None);
+        assert!(state.pending.is_empty());
+    }
+}
+
+fn assert_no_deletion_markers(runtime: &RepositoryReplicaRuntime) {
+    assert!(
+        runtime
+            .snapshot
+            .local_source
+            .deletion_marker_keys
+            .is_empty()
+    );
 }
 
 #[test]
@@ -597,6 +633,7 @@ fn adopted_epoch_discards_the_abandoned_journal_and_starts_a_fresh_chain() {
             vec![
                 source_test_runtime_record(b"runtime:first"),
                 source_test_traffic_record(b"traffic:first"),
+                source_test_tombstone_record(b"runtime:deleted"),
             ],
             100,
             &["repo-a".to_owned()],
@@ -609,7 +646,36 @@ fn adopted_epoch_discards_the_abandoned_journal_and_starts_a_fresh_chain() {
             .source_delivery_journal_summary()
             .expect("summary")
             .pending_segments,
-        2
+        3
+    );
+    assert!(
+        !runtime
+            .snapshot
+            .local_source
+            .deletion_marker_keys
+            .is_empty(),
+        "the abandoned tombstone must arm its deletion marker"
+    );
+    drop(runtime);
+    let connection = rusqlite::Connection::open(temporary.path().join("history.sqlite3"))
+        .expect("open history database");
+    connection
+        .execute(
+            "UPDATE source_delivery_journal_state
+             SET capacity_suspended = 1, replay_stream_cursor = 'runtime'
+             WHERE singleton = 1",
+            [],
+        )
+        .expect("suspend the abandoned journal");
+    drop(connection);
+    let mut runtime = load_source_test_runtime(temporary.path());
+    assert!(
+        runtime
+            .storage
+            .source_delivery_journal_summary()
+            .expect("summary before adoption")
+            .capacity_suspended,
+        "the test must start from a suspended journal"
     );
 
     assert!(
@@ -631,23 +697,41 @@ fn adopted_epoch_discards_the_abandoned_journal_and_starts_a_fresh_chain() {
         "the abandoned chain must leave the journal with the epoch change"
     );
     assert_eq!(summary.pending_bytes, 0);
-    assert!(!summary.capacity_suspended);
-    for stream in ["runtime", "traffic"] {
-        let state = runtime
-            .snapshot
-            .local_source
-            .streams
-            .get(stream)
-            .expect("stream state");
-        assert_eq!(state.next_sequence, 0);
-        assert_eq!(
-            state.previous_segment_hash, None,
-            "a fresh chain must not carry the abandoned predecessor hash"
-        );
-        assert!(state.pending.is_empty());
-    }
+    assert!(
+        !summary.capacity_suspended,
+        "discarding the abandoned rows must clear the capacity guard"
+    );
+    assert_streams_reset(&runtime, &["runtime", "traffic", "tombstone"]);
+    assert_no_deletion_markers(&runtime);
 
-    let queued = runtime
+    drop(runtime);
+    let connection = rusqlite::Connection::open(temporary.path().join("history.sqlite3"))
+        .expect("open history database");
+    let (capacity_suspended, replay_cursor): (i64, Option<String>) = connection
+        .query_row(
+            "SELECT capacity_suspended, replay_stream_cursor
+             FROM source_delivery_journal_state WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read journal state");
+    assert_eq!(capacity_suspended, 0);
+    assert_eq!(
+        replay_cursor, None,
+        "the replay cursor must not name a drained stream"
+    );
+    drop(connection);
+
+    let mut reloaded = load_source_test_runtime(temporary.path());
+    assert_eq!(
+        reloaded.snapshot.local_source.epoch(),
+        abandoned_epoch + 1,
+        "adoption must persist the new epoch with the discarded rows"
+    );
+    assert_streams_reset(&reloaded, &["runtime", "traffic", "tombstone"]);
+    assert_no_deletion_markers(&reloaded);
+
+    let queued = reloaded
         .queue_local_source_segments_for_repositories(
             "cluster-a",
             source_identity,
@@ -685,12 +769,20 @@ fn reload_repairs_rows_left_behind_by_a_legacy_adopted_epoch() {
             vec![
                 source_test_runtime_record(b"runtime:first"),
                 source_test_traffic_record(b"traffic:first"),
+                source_test_tombstone_record(b"runtime:deleted"),
             ],
             100,
             &["repo-a".to_owned()],
         )
         .expect("queue abandoned chain");
     let abandoned_epoch = runtime.snapshot.local_source.epoch();
+    assert!(
+        !runtime
+            .snapshot
+            .local_source
+            .deletion_marker_keys
+            .is_empty()
+    );
     // Reproduce the durable state the previous adoption code left behind: the epoch moved and
     // sequences restarted, but the journal rows and predecessor hashes stayed on the old chain.
     runtime.snapshot.local_source.epoch = abandoned_epoch + 1;
@@ -700,11 +792,18 @@ fn reload_repairs_rows_left_behind_by_a_legacy_adopted_epoch() {
         state.backpressured_records = 0;
     }
     runtime
+        .snapshot
+        .local_source
+        .streams
+        .get_mut("traffic")
+        .expect("traffic stream")
+        .epoch = abandoned_epoch;
+    runtime
         .persist_control_state()
         .expect("persist legacy adopted epoch");
     drop(runtime);
 
-    let mut reloaded = load_source_test_runtime(temporary.path());
+    let reloaded = load_source_test_runtime(temporary.path());
     let summary = reloaded
         .storage
         .source_delivery_journal_summary()
@@ -714,16 +813,24 @@ fn reload_repairs_rows_left_behind_by_a_legacy_adopted_epoch() {
         "reload must discard rows from the abandoned epoch"
     );
     assert_eq!(summary.pending_bytes, 0);
-    for stream in ["runtime", "traffic"] {
-        let state = reloaded
+    assert_streams_reset(&reloaded, &["runtime", "traffic", "tombstone"]);
+    assert_eq!(
+        reloaded
             .snapshot
             .local_source
             .streams
-            .get(stream)
-            .expect("stream state");
-        assert_eq!(state.next_sequence, 0);
-        assert_eq!(state.previous_segment_hash, None);
-    }
+            .get("traffic")
+            .expect("traffic stream")
+            .epoch,
+        0,
+        "a repaired stream follows the node epoch"
+    );
+    assert_no_deletion_markers(&reloaded);
+    drop(reloaded);
+
+    let mut reloaded = load_source_test_runtime(temporary.path());
+    assert_eq!(reloaded.snapshot.local_source.epoch(), abandoned_epoch + 1);
+    assert_streams_reset(&reloaded, &["runtime", "traffic", "tombstone"]);
 
     let queued = reloaded
         .queue_local_source_segments_for_repositories(
@@ -786,9 +893,101 @@ fn adopting_an_epoch_keeps_a_quarantined_stream_until_operator_reset() {
         summary.pending_segments, 1,
         "the quarantined stream keeps its evidence row while the abandoned chain is dropped"
     );
+    let traffic_usage = runtime
+        .storage
+        .source_delivery_journal_stream_usage("traffic", abandoned_epoch + 1)
+        .expect("traffic usage");
+    assert_eq!(
+        traffic_usage.0, 1,
+        "the retained evidence row belongs to the quarantined stream"
+    );
+    assert_eq!(
+        runtime
+            .storage
+            .source_delivery_journal_stream_usage("runtime", abandoned_epoch + 1)
+            .expect("runtime usage"),
+        (0, 0),
+        "the abandoned non-quarantined row must be dropped"
+    );
     assert_eq!(
         runtime.local_source_next_sequence("traffic"),
         Some(1),
         "adoption must not reset a quarantined stream's chain"
     );
+    let preview = runtime
+        .source_stream_reset_preview("traffic")
+        .expect("reset preview");
+    assert_eq!(
+        preview.abandoned_epoch, abandoned_epoch,
+        "adoption must pin the quarantined stream's abandoned epoch"
+    );
+    assert_eq!(
+        preview.next_epoch,
+        abandoned_epoch + 1,
+        "the reset target must stay the epoch the receiver asked for"
+    );
+}
+
+#[test]
+fn legacy_repair_advances_a_stream_epoch_at_or_above_the_node_epoch() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let source_identity = source_test_identity();
+    let mut runtime = load_source_test_runtime(temporary.path());
+
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity.clone(),
+            &signing_key,
+            vec![source_test_traffic_record(b"traffic:first")],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue abandoned chain");
+    let abandoned_epoch = runtime.snapshot.local_source.epoch();
+    runtime.snapshot.local_source.epoch = abandoned_epoch + 1;
+    let traffic = runtime
+        .snapshot
+        .local_source
+        .streams
+        .get_mut("traffic")
+        .expect("traffic stream");
+    traffic.epoch = abandoned_epoch + 1;
+    traffic.next_sequence = 0;
+    traffic.pending.clear();
+    runtime
+        .persist_control_state()
+        .expect("persist legacy adopted epoch");
+    drop(runtime);
+
+    let mut reloaded = load_source_test_runtime(temporary.path());
+    assert_eq!(
+        reloaded
+            .snapshot
+            .local_source
+            .streams
+            .get("traffic")
+            .expect("traffic stream")
+            .epoch,
+        abandoned_epoch + 2,
+        "an explicit epoch at the node epoch must move past the abandoned chain"
+    );
+    let queued = reloaded
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity,
+            &signing_key,
+            vec![source_test_traffic_record(b"traffic:repaired")],
+            101,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue after repair");
+    let canonical = SignedSegment::from_wire(&queued[0].wire)
+        .expect("decode")
+        .canonical()
+        .clone();
+    assert_eq!(canonical.first_cursor().source_epoch(), abandoned_epoch + 2);
+    assert_eq!(canonical.first_cursor().sequence(), 0);
+    assert_eq!(canonical.previous_segment_hash(), None);
 }

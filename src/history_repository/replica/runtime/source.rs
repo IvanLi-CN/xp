@@ -163,6 +163,7 @@ impl RepositoryReplicaRuntime {
         }
         let previous_snapshot = self.snapshot.clone();
         let local_source = &mut self.snapshot.local_source;
+        let previous_node_epoch = local_source.epoch;
         local_source.epoch = next_epoch;
         // A new epoch starts a fresh sequence chain: every stream still on the abandoned epoch
         // restarts at 0 with no predecessor hash, or the receiver rejects the new chain as a
@@ -170,9 +171,20 @@ impl RepositoryReplicaRuntime {
         // and a stream already reset to a later epoch keeps its own chain.
         let mut reset_tombstone = false;
         for (stream, state) in &mut local_source.streams {
-            if local_source.quarantined_streams.contains_key(stream)
-                || (state.epoch != 0 && state.epoch >= next_epoch)
+            if let Some(quarantined_epoch) = local_source
+                .quarantined_streams
+                .get(stream)
+                .map(|quarantine| quarantine.quarantined_epoch)
             {
+                // The node epoch moved, so a stream without its own epoch would otherwise follow
+                // the new epoch and make the reset preview skip the abandoned generation. Pin the
+                // effective epoch the quarantine was recorded against.
+                if state.epoch == 0 {
+                    state.epoch = previous_node_epoch.max(quarantined_epoch);
+                }
+                continue;
+            }
+            if state.epoch != 0 && state.epoch >= next_epoch {
                 continue;
             }
             if stream == "tombstone" {

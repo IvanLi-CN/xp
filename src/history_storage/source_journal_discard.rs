@@ -78,7 +78,9 @@ impl HistoryStorage {
     ) -> Result<usize> {
         let mut backend = self.lock_backend();
         let Some(connection) = sqlite_connection(&mut backend)? else {
-            return Ok(0);
+            return Err(HistoryStorageError(
+                "source delivery journal requires SQLite".to_owned(),
+            ));
         };
         let transaction = connection.transaction().map_err(sqlite_error)?;
         let mut predicate_parts = Vec::with_capacity(stream_minimum_epochs.len());
