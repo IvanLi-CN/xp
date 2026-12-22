@@ -242,7 +242,8 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
   时，只要 `next_epoch` 大于当前节点 epoch，源端必须先尝试原子采用该 epoch：把节点 epoch
   推进到 `next_epoch`。有效 epoch 不小于 `next_epoch` 的非隔离流（显式 per-stream epoch
   非 0 且 `>= next_epoch`）保持自己的链；其余非隔离流（跟随节点 epoch 或显式 epoch
-  `< next_epoch`）重置为序号 0、清空前驱 hash。本次重置包含 tombstone 流时，清空
+  `< next_epoch`）重置为序号 0、清空前驱 hash，并清除显式 per-stream epoch 使其跟随新的
+  节点 epoch；同时清空 replay window cursor。本次重置包含 tombstone 流时，清空
   tombstone marker 映射（tombstone 按 epoch 生效）。采用在同一个 SQLite 事务中删除所有
   非隔离流中 `source_epoch < next_epoch` 的投递 journal 行（包括保持链的流在旧 epoch 的行；
   隔离流的行保留），并写入新的控制快照；成功后不创建本地隔离，触发流与其他非隔离流继续

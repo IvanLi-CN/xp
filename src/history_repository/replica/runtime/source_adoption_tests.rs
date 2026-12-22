@@ -155,3 +155,49 @@ fn epoch_discard_keeps_the_capacity_guard_above_the_resume_threshold() {
         "remaining usage above the resume threshold keeps the guard shut"
     );
 }
+
+#[test]
+fn legacy_repair_clears_the_replay_window_cursor() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let mut runtime =
+        RepositoryReplicaRuntime::load(HistoryStorage::open(temporary.path())).expect("runtime");
+    runtime
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            source_identity(),
+            &key,
+            vec![SyncRecord::new(
+                "node-a",
+                "node-a",
+                "runtime.v1",
+                1,
+                b"runtime:first".to_vec(),
+                b"sample".to_vec(),
+                false,
+            )],
+            100,
+            &["repo-a".to_owned()],
+        )
+        .expect("queue abandoned chain");
+    let abandoned_epoch = runtime.snapshot.local_source.epoch();
+    runtime.snapshot.local_source.epoch = abandoned_epoch + 1;
+    let state = runtime
+        .snapshot
+        .local_source
+        .streams
+        .get_mut("runtime")
+        .expect("runtime stream");
+    state.next_sequence = 0;
+    state.pending.clear();
+    runtime.snapshot.local_source.replay_window_cursor = Some("runtime".to_owned());
+
+    let discarded = runtime
+        .repair_adopted_source_epoch_state()
+        .expect("repair legacy adopted epoch");
+    assert!(discarded >= 1, "the abandoned journal row must be dropped");
+    assert_eq!(
+        runtime.snapshot.local_source.replay_window_cursor, None,
+        "legacy repair must clear the replay window cursor"
+    );
+}
