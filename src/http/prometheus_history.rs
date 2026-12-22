@@ -84,7 +84,7 @@ fn resolution_for(span_seconds: i64, requested: Option<&str>) -> &'static str {
         Some("15m") => "15m",
         Some("1h") => "1h",
         _ if span_seconds <= 14 * 24 * 60 * 60 => "1m",
-        _ if span_seconds <= 104 * 24 * 60 * 60 => "15m",
+        _ if span_seconds <= 31 * 24 * 60 * 60 => "15m",
         _ => "1h",
     }
 }
