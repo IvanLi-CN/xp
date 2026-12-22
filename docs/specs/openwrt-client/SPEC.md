@@ -92,7 +92,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `OutboundConfig` 的等价结构。
 - **Package**：管理面导入的单位，可以是一条 `vless://` / `ss://` / `hysteria2://` URI，也可以
   是订阅 URL 的解析结果。
-- **Routing Mode**：客户端对非 DNS 连接的分流模式：`global` 全走当前选中端点、`rule` 按有序规则
+- **Routing Mode**：客户端对非 DNS 连接的分流模式：`global` 全走 `GLOBAL` 策略组当前选中成员、`rule` 按有序规则
   匹配、`direct` 全部直连。
 - **Routing Rule**：一条 Mihomo 风格的匹配条件加一个 **Policy Target**；首个匹配生效，
   `MATCH` 作为列表末尾的兜底。
@@ -164,8 +164,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 ### REQ-DNS：本地 DNS 解析
 
 - core 在 UDP 53 与 TCP 53 上本地应答，不把查询透传上游。
-- 上游解析路径随模式变化：`global` 与有可用池的 `rule` 经隧道内 DNS-over-TCP 到可配置解析器
-  （默认 `1.1.1.1:53`），`direct` 与无可用池的纯直连规则集直接经 WAN TCP 连接同一解析器；
+- 上游解析路径随模式变化：`global` 经 `GLOBAL` 选中成员、有可用池的 `rule` 经当前选中端点，
+  在隧道内用 DNS-over-TCP 到可配置解析器（默认 `1.1.1.1:53`）；`direct` 与无可用池的纯直连
+  规则集直接经 WAN TCP 连接同一解析器；
   报文使用 RFC 1035 两字节长度前缀，隧道已加密，不额外套 TLS。
 - DNS 请求本身不参与路由规则匹配；需要隧道的模式在隧道不可用时返回 `SERVFAIL`，不得静默
   改走另一条路径。
@@ -183,8 +184,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 拦截的 A/AAAA 上游答案同时进入有界、带 TTL、LRU 淘汰的 **Domain Association** 表，供域名
   规则匹配；TTL 为 0 或未经过本解析器的查询不产生关联，关联表上限为 soft 4096 项、
   hard 1024 项（见 REQ-PROFILE）。
-- 选中端点改变时清空 DNS 缓存与 Domain Association，避免用上一节点看到的结果回答新节点下的
-  查询；仅切换模式或规则时保留缓存与关联。
+- 实际用于 DNS 上游的端点改变时清空 DNS 缓存与 Domain Association，避免用上一节点看到的结果
+  回答新节点下的查询；仅切换规则或为规则增加端点池而 DNS 端点未变时保留缓存与关联。
 - 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
   绑定 `wan_iface`（Linux `SO_BINDTODEVICE`）；A 与 AAAA 并行发出，各用独立 socket 以保证
   应答不串，每次最多两次尝试、5 秒超时；两条都拿到地址时优先返回 A。
@@ -243,7 +244,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `endpoints[] {id, name, server {address, transport}}`、`selected`、
   可选 `subscription {url, updated_at, interval_secs}`，以及可选 `reality_private_key`
   （客户端 X25519 私钥，首次导入时生成）与可选
-  `routing {mode, rules[], subscription_rules[]}`。
+  `routing` 包含 `mode`、`rules[]`、`subscription_rules[]`、`proxy_groups[]`、
+  `group_selections{}`、`rule_providers{}`、`geoip{}` 与 `sub_rules{}`；其中 `rule_providers`、
+  `geoip` 与 `sub_rules` 为导入后持久化的策略数据，缺失时视为空映射。
 - 缺少 `routing` 等价于 `mode: "global"` 且规则为空；`routing.mode` 只取 `global` / `rule` /
   `direct`。`rules` 是本地严格校验的规则行；`subscription_rules` 来自订阅 profile 的 `rules:`，
   不支持或非法的行跳过并进入诊断，不拒绝整份文档。规则数量上限按档位为 soft 4096 / hard 1024、单行上限 512 字节，
@@ -290,10 +293,12 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `/api/status`，页面隐藏时停止轮询。
 - 状态必须能回答“流量在不在动”：分别呈现上下行字节、入站包数与 DNS 查询/丢弃，并标注取样时刻；
   连续读取失败要显示为过期，而不是停在一个仍在更新的旧快照上。
-- `GET /api/status` 的 `routing` 对象包含 `mode`、`rules_count`、`subscription_rules_count`
-  与 `diagnostics`，不得在每 2 秒轮询中携带完整
-  规则原文；`GET /api/routing` 按需返回 `mode`、本地 `rules`、计数与诊断。`PUT /api/routing`
-  接受 `{mode, rules?}`，先校验并持久化，再热应用；持久化失败不得改变运行中的策略。
+- `GET /api/status` 的 `routing` 对象包含 `mode`、`rules_count`、`subscription_rules_count`、
+  `groups_count` 与 `diagnostics`，不得在每 2 秒轮询中携带完整
+  规则原文；`GET /api/routing` 按需返回 `mode`、本地 `rules`、`proxy_groups`、
+  `group_selections`、计数与诊断。`PUT /api/routing` 接受
+  `{mode, rules?, proxy_groups?, group_selections?}`，先校验并持久化，再热应用；持久化失败不得
+  改变运行中的策略。
   管理页提供模式方案卡片（图形化选择路由策略）与 Mihomo 本地规则原文编辑；规则必须通过
   文本语法配置，不提供图形化逐条规则编辑器；订阅规则只读显示条数。
 - 端点切换必须留下可核验的状态：选中行有 `aria-current` 与不依赖颜色的视觉标记，切换结果经
@@ -349,15 +354,16 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - 支持 `global`、`rule`、`direct` 三种模式；模式与规则由 `Prepare` / `Activate` 热切换，
   已建立连接保留原路径，不得为模式切换重启 core 或重建 TUN。
-- `global` 的非 DNS 连接全部交给当前选中端点；`direct` 全部由 core 直接拨号（存在 `wan_iface`
-  时绑定 WAN 接口）；`rule` 按本地规则、订阅规则顺序匹配，首条命中决定 `Direct` / `Proxy` /
+- `global` 的非 DNS 连接全部交给 `GLOBAL` 策略组当前选中的成员；`direct` 全部由 core 直接拨号
+  （存在 `wan_iface` 时绑定 WAN 接口）；`rule` 按本地规则、订阅规则顺序匹配，首条命中决定 `Direct` / `Proxy` /
   `Reject`，未命中时兜底 `Direct`。
 - 支持 Mihomo 规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、
   `DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6`、`IP-SUFFIX`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`、
   `SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`、`OR`、`NOT`、
-  `MATCH`、`RULE-SET`（classical / ipcidr / domain provider，支持 `no-resolve` 与逻辑组合）、
+  `MATCH`、`RULE-SET`（classical / ipcidr / domain provider，支持 `no-resolve`、`src` 与逻辑组合）、
   `GEOIP` / `SRC-GEOIP`（按导入的 GeoIP 表匹配 IP）与 `PROCESS-NAME`（按 FlowContext 的
   进程字段匹配；TUN 入口没有进程归属时不会命中）。接受 `no-resolve`、`src` 参数与端口范围，
+  `IP-SUFFIX` / `SRC-IP-SUFFIX` 按地址低位前缀位比较并同时接受 IPv4/IPv6。
   `MATCH` 必须位于合并规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。`GEOSITE`、
   `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
   必须报告诊断，不得静默当作任意目标。
@@ -367,10 +373,15 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `PROXY`）。`select` 的当前成员持久化在 `routing.group_selections`，切换后热生效；`global`
   模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
   `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
-  仍归一为 `PROXY` 并写入诊断。core 后台按组的 `url`、`interval`、`timeout` 探测成员端点：
+  仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 的池按“任一成员可能被
+  选择”准备，不依赖当前健康数据；`select`/`relay` 只按当前选中成员建池。core 后台按组的
+  `url`、`interval`、`timeout` 探测成员端点：
   经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）。
+  健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；DNS 解析与连接共享
+  同一个探测超时，探测分批并发。
   `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
-  `load-balance` 在健康成员间轮询；无健康数据或全部不健康时回退到首个/成员顺序。
+  `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；无健康数据或全部不健康时回退到
+  首个/成员顺序。快照切换继承上一代健康记录。
 - 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
   策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
   `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/

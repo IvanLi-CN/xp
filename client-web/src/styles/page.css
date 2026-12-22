@@ -402,7 +402,7 @@
   }
   button.proxy-tile { cursor: pointer; }
   button.proxy-tile:hover:not(:disabled) { border-color: var(--primary); }
-  button.proxy-tile:disabled { opacity: 0.6; cursor: wait; }
+  button.proxy-tile:disabled { opacity: 0.6; cursor: wait; pointer-events: auto; }
   .proxy-tile-top {
     display: flex;
     align-items: center;

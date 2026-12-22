@@ -38,7 +38,6 @@ let savedMode: RoutingMode = "global";
 let modeSaving = false;
 let rulesLoaded = false;
 let rulesLoading = false;
-let rulesLoadFailed = false;
 let loading: Promise<void> | null = null;
 let groups: ProxyGroup[] = [];
 let selections: Record<string, string> = {};
@@ -46,13 +45,14 @@ let localRules: string[] = [];
 let rulesEditing = false;
 let rulesDirty = false;
 let selectionSaving = false;
+let routingMutating = false;
 let lastEndpoints = "";
 let groupQuery = "";
 const collapsed = new Set<string>();
 
 export function mountRouting(context: Page): void {
   page = context;
-  byId("routingEditRules").onclick = startRulesEditing;
+  byId("routingEditRules").onclick = () => void startRulesEditing();
   byId("routingSaveRules").onclick = () => void saveRules();
   byId("routingCancelRules").onclick = cancelRulesEditing;
   byId("routingTabPolicies").onclick = () => showTab("policies");
@@ -83,7 +83,6 @@ export function resetRouting(): void {
   modeSaving = false;
   rulesLoaded = false;
   rulesLoading = false;
-  rulesLoadFailed = false;
   loading = null;
   groups = [];
   selections = {};
@@ -91,6 +90,7 @@ export function resetRouting(): void {
   rulesEditing = false;
   rulesDirty = false;
   selectionSaving = false;
+  routingMutating = false;
   lastEndpoints = "";
   groupQuery = "";
   collapsed.clear();
@@ -113,7 +113,11 @@ export function markRulesDirty(): void {
 
 /** Mode options apply immediately, like the proxy-mode switch in Zashboard. */
 export function selectRoutingMode(): void {
-  if (modeSaving) return;
+  if (modeSaving || routingMutating) {
+    restoreModeRadio();
+    updateModeHint(savedMode);
+    return;
+  }
   const mode = selectedMode();
   if (mode === savedMode) {
     updateModeHint(mode);
@@ -124,6 +128,8 @@ export function selectRoutingMode(): void {
 
 async function saveMode(mode: RoutingMode): Promise<void> {
   modeSaving = true;
+  routingMutating = true;
+  setModeRadiosDisabled(true);
   updateModeHint(mode);
   setOutcome("routingResult", { tone: "info", text: "" });
   try {
@@ -143,8 +149,17 @@ async function saveMode(mode: RoutingMode): Promise<void> {
     restoreModeRadio();
   } finally {
     modeSaving = false;
-    updateModeHint(selectedMode());
+    routingMutating = false;
+    setModeRadiosDisabled(false);
+    restoreModeRadio();
+    updateModeHint(savedMode);
   }
+}
+
+function setModeRadiosDisabled(disabled: boolean): void {
+  document.querySelectorAll<HTMLInputElement>('input[name="routingMode"]').forEach((radio) => {
+    radio.disabled = disabled;
+  });
 }
 
 function restoreModeRadio(): void {
@@ -367,7 +382,7 @@ function groupCard(group: ProxyGroup): HTMLElement {
     if (group.type === "select") {
       const button = tile as HTMLButtonElement;
       button.type = "button";
-      button.disabled = selectionSaving;
+      button.disabled = selectionSaving || routingMutating;
       button.setAttribute("aria-pressed", String(isSelected));
       button.onclick = () => void chooseMember(group.name, member);
     }
@@ -421,9 +436,10 @@ function renderGroups(): void {
 }
 
 async function chooseMember(groupName: string, member: string): Promise<void> {
-  if (selectionSaving) return;
+  if (selectionSaving || routingMutating) return;
   const next = { ...selections, [groupName]: member };
   selectionSaving = true;
+  routingMutating = true;
   renderGroups();
   setOutcome("routingResult", { tone: "info", text: "" });
   try {
@@ -442,6 +458,7 @@ async function chooseMember(groupName: string, member: string): Promise<void> {
     });
   } finally {
     selectionSaving = false;
+    routingMutating = false;
     renderGroups();
   }
 }
@@ -459,7 +476,12 @@ function renderRules(): void {
   );
 }
 
-function startRulesEditing(): void {
+async function startRulesEditing(): Promise<void> {
+  if (routingMutating) return;
+  if (!rulesLoaded) {
+    await loadRouting(true);
+    if (!rulesLoaded || routingMutating) return;
+  }
   rulesEditing = true;
   rulesDirty = false;
   byId<HTMLTextAreaElement>("routingRules").value = localRules.join("\n");
@@ -474,9 +496,10 @@ function cancelRulesEditing(): void {
 }
 
 async function saveRules(): Promise<void> {
-  if (!rulesLoaded && !rulesDirty) {
+  if (routingMutating) return;
+  if (!rulesLoaded) {
     await loadRouting(true);
-    if (!rulesLoaded) return;
+    if (!rulesLoaded || routingMutating) return;
   }
   const rules = byId<HTMLTextAreaElement>("routingRules")
     .value.split(/\r?\n/)
@@ -484,6 +507,7 @@ async function saveRules(): Promise<void> {
     .filter((line) => line.length > 0);
   const button = byId<HTMLButtonElement>("routingSaveRules");
   button.disabled = true;
+  routingMutating = true;
   setOutcome("routingResult", { tone: "info", text: "" });
   try {
     await api<RoutingReply>("/api/routing", {
@@ -502,6 +526,7 @@ async function saveRules(): Promise<void> {
       message: "本地规则未保存，当前运行配置不变。",
     });
   } finally {
+    routingMutating = false;
     button.disabled = false;
     renderRules();
   }
@@ -515,7 +540,6 @@ async function loadRouting(force = false): Promise<void> {
     try {
       const detail = await api<RoutingDetail>("/api/routing");
       rulesLoaded = true;
-      rulesLoadFailed = false;
       if (!rulesDirty) {
         localRules = detail.rules || [];
         if (rulesEditing) {
@@ -540,7 +564,6 @@ async function loadRouting(force = false): Promise<void> {
       renderGroups();
       renderSummary(detail);
     } catch (error) {
-      rulesLoadFailed = true;
       setFailure("routingResult", (error as Error).message, {
         kind: "transport",
         message: "无法读取本地路由规则，保存前请重试。",
@@ -561,7 +584,7 @@ export function renderRouting(routing: RoutingSummary | undefined): void {
     renderGroups();
   }
   renderSummary(routing);
-  if (!rulesLoaded && !rulesLoading && !rulesLoadFailed) {
+  if (!rulesLoaded && !rulesLoading) {
     void loadRouting();
   }
 }

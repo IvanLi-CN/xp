@@ -1,6 +1,6 @@
 //! Control endpoint for `--role core` (ADR 0051).
 
-use crate::config::{ClientConfig, build_routing_snapshot};
+use crate::config::{ClientConfig, build_routing_snapshot_with_health};
 use crate::dispatch::{Dispatcher, RoutingSnapshot};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::profile::ResourceProfile;
@@ -215,7 +215,8 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                 config
                     .validate_with(state.profile)
                     .map_err(|error| format!("invalid snapshot: {error:#}"))?;
-                build_routing_snapshot(&config, state.profile)
+                let health = state.dispatcher.snapshot().rules.groups.health();
+                build_routing_snapshot_with_health(&config, state.profile, Some(health))
                     .await
                     .map_err(|error| format!("{error}"))
             }

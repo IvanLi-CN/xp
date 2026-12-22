@@ -5,7 +5,7 @@ use crate::config::{ClientConfig, Endpoint, TransportConfig, validate_server};
 use anyhow::Context;
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Marker `redact` writes. A document carrying it back is refused, not written.
 pub(crate) const REDACTED: &str = "***";
@@ -113,28 +113,35 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             )
         })
         .collect();
+    let new_ids: BTreeSet<&str> = config
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.as_str())
+        .collect();
     let map = |value: &str| -> Option<String> {
-        if config.endpoints.iter().any(|endpoint| endpoint.id == value) {
+        if new_ids.contains(value) {
             return Some(value.to_owned());
         }
-        old.get(value).and_then(|key| new.get(key).cloned())
+        if let Some(key) = old.get(value) {
+            return new.get(key).cloned();
+        }
+        // Not an endpoint id in either document: a group name, DIRECT, REJECT, etc.
+        Some(value.to_owned())
     };
-    for (_, value) in config.routing.group_selections.iter_mut() {
+    config.routing.group_selections.retain(|_, value| {
         if let Some(mapped) = map(value) {
             *value = mapped;
+            true
+        } else {
+            false
         }
-    }
+    });
     for group in &mut config.routing.proxy_groups {
-        for member in &mut group.proxies {
-            if let Some(mapped) = map(member) {
-                *member = mapped;
-            }
-        }
-        if let Some(default) = &mut group.default_selected
-            && let Some(mapped) = map(default)
-        {
-            *default = mapped;
-        }
+        group.proxies = std::mem::take(&mut group.proxies)
+            .into_iter()
+            .filter_map(|member| map(&member))
+            .collect();
+        group.default_selected = group.default_selected.take().and_then(|value| map(&value));
     }
 }
 

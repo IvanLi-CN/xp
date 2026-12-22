@@ -34,6 +34,14 @@ impl DomainAssociation {
         }
         let domain = name.trim_end_matches('.').to_ascii_lowercase();
         let mut entries = self.entries.lock().expect("domains");
+        let expired: Vec<_> = entries
+            .iter()
+            .filter(|(_, entry)| entry.expires <= now)
+            .map(|(address, _)| *address)
+            .collect();
+        for address in expired {
+            entries.pop(&address);
+        }
         for address in addresses {
             // `put` promotes an existing address and evicts the least-recently-used mapping
             // at capacity, so an address that is still being dialled is not dropped randomly.
@@ -113,5 +121,25 @@ mod tests {
             association.lookup(cold).is_none(),
             "the least-recently-used mapping is the one evicted"
         );
+    }
+
+    #[test]
+    fn expired_mapping_does_not_evict_a_live_one() {
+        let association = DomainAssociation::new(2);
+        let live = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11));
+        let expiring = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12));
+        let fresh = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 13));
+        let future = Instant::now() + Duration::from_secs(60);
+        association.record("live.example", &[live], future);
+        association.record(
+            "soon.example",
+            &[expiring],
+            Instant::now() + Duration::from_millis(1),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        association.record("fresh.example", &[fresh], future);
+        assert_eq!(association.lookup(live).as_deref(), Some("live.example"));
+        assert!(association.lookup(expiring).is_none());
+        assert_eq!(association.lookup(fresh).as_deref(), Some("fresh.example"));
     }
 }

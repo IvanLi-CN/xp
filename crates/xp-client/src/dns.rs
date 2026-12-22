@@ -254,6 +254,15 @@ impl Resolver {
         let expires = Instant::now() + Duration::from_secs(u64::from(ttl));
         self.domains.record(name, &addresses, expires);
         let mut cache = self.cache.lock().expect("cache");
+        let now = Instant::now();
+        let expired: Vec<_> = cache
+            .iter()
+            .filter(|(_, entry)| entry.expires <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            cache.pop(&key);
+        }
         // `put` evicts the least-recently-used entry once the capacity is reached, so a hot
         // name survives a stream of one-off lookups instead of being dropped at random.
         cache.put((name.to_owned(), qtype), CacheEntry { addresses, expires });

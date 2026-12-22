@@ -65,3 +65,66 @@ fn share_link_import_keeps_subscription_rules() {
         vec!["MATCH,DIRECT".to_string()]
     );
 }
+
+#[test]
+fn remap_drops_vanished_endpoint_references() {
+    let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        server: crate::config::ServerConfig {
+            address: address.to_owned(),
+            transport: crate::config::TransportConfig::Hysteria2 {
+                server_name: "hy.example.com".into(),
+                auth: "secret".into(),
+                cert_pin_sha256: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        },
+    };
+    let old = vec![
+        endpoint("old-a", "A", "a.example.com:443"),
+        endpoint("old-b", "B", "b.example.com:443"),
+    ];
+    let mut next = config();
+    next.endpoints = vec![endpoint("new-a", "A", "a.example.com:443")];
+    let mut group = crate::policy_groups::ProxyGroup {
+        name: "G".into(),
+        kind: crate::policy_groups::GroupType::Select,
+        proxies: vec![
+            "old-a".into(),
+            "old-b".into(),
+            "DIRECT".into(),
+            "OtherGroup".into(),
+        ],
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: Some("old-b".into()),
+        strategy: None,
+        lazy: false,
+        hidden: false,
+        disable_udp: false,
+    };
+    group.name = "G".into();
+    next.routing.proxy_groups = vec![group];
+    next.routing.group_selections = std::collections::BTreeMap::from([
+        ("G".to_owned(), "old-b".to_owned()),
+        ("GLOBAL".to_owned(), "old-a".to_owned()),
+        ("Keep".to_owned(), "OtherGroup".to_owned()),
+    ]);
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    assert_eq!(
+        next.routing.proxy_groups[0].proxies,
+        vec!["new-a", "DIRECT", "OtherGroup"]
+    );
+    assert_eq!(next.routing.proxy_groups[0].default_selected, None);
+    assert_eq!(
+        next.routing.group_selections,
+        std::collections::BTreeMap::from([
+            ("GLOBAL".to_owned(), "new-a".to_owned()),
+            ("Keep".to_owned(), "OtherGroup".to_owned()),
+        ])
+    );
+}

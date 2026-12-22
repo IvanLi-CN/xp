@@ -1,5 +1,25 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-22：PR #587 评审整改
+
+- 快照构建：动态策略组按任一成员可能被选中来建池，`select`/`relay` 只解析当前选中端点；动态组
+  中不可解析的成员跳过建池并由健康探测标为不健康，只有确定会拨号的端点解析失败才拒绝快照。DNS
+  路径跟随实际 DNS 端点（`global` 用 `GLOBAL` 选中成员），`endpoint_key` 只绑定 DNS 端点；
+  `Activate` 继承上一代 `HealthRegistry` 并唤醒健康任务。
+- 策略组与健康：健康记录按 `(endpoint, url)` 隔离，DNS 解析与建连同享组 `timeout`，按批
+  并发探测；拒绝首尾空格的组名；`load-balance` 仅接受 `round-robin`，其他策略编译报错。
+- 规则与 provider：修正 `IP-SUFFIX` 为未掩码地址的低位前缀位匹配并支持 IPv6；实现 domain
+  provider（精确、`.suffix` 仅子域、`+.suffix` 精确加子域、通配符）；`RULE-SET` 支持 `src`
+  交换；provider 单行错误/超长行进入诊断而不中止导入；逻辑嵌套上限 16；`DOMAIN-REGEX` 保留
+  逗号/括号/转义；GeoIP 合并相邻范围后按 524,288 个范围计数，原始上限 2,000,000。
+- 订阅与缓存：`disable-udp` 按 Mihomo 字段名解析；纯文本 provider 按行读取；DNS 与 Domain
+  Association 写入前清理过期项，避免短 TTL 的 MRU 项挤掉有效 LRU 项；被拒绝的流关闭后丢弃
+  未读入站数据，避免占用连接槽直到 300 秒 idle timeout。
+- 管理页：规则编辑器只在加载成功后进入，保存前强制加载；加载失败自动重试；模式保存期间禁用
+  radio 并在结束时恢复已保存模式；模式/策略组/规则写入串行化，避免并发覆盖。
+- 端点刷新重映射删除已消失端点引用（selection、member、default_selected），保留组名与保留
+  目标；ADR 0054、SPEC、IMPLEMENTATION、GLOSSARY 与打包 README 同步修正。
+
 ## 2026-12-22：规则提供器、GeoIP 与策略组健康探测
 
 - `subscription.rs` 导入并持久化 Mihomo `rule-providers`（`classical` / `ipcidr` / `domain`）、

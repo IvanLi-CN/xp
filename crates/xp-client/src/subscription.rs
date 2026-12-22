@@ -209,7 +209,7 @@ struct RawProxyGroup {
     lazy: bool,
     #[serde(default)]
     hidden: bool,
-    #[serde(default)]
+    #[serde(rename = "disable-udp", alias = "disable_udp", default)]
     disable_udp: bool,
 }
 

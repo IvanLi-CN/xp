@@ -305,7 +305,7 @@ _Avoid_: Global proxy, default group
 
 **Subscription Rules**:
 The routing rules carried by the current Mihomo profile or feed, kept separate from operator-authored
-local rules and replaced only by a successful refresh.
+local rules and replaced only by a successful refresh or an explicit Mihomo import.
 _Avoid_: Remote policy, provider rules, inherited rules
 
 **Domain Association**:

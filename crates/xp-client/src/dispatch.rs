@@ -1,12 +1,13 @@
 //! Flow dispatch: every accepted socket becomes one routed outbound flow (ADR 0050).
 
-use crate::routing::{CompiledRouting, FlowContext, ResolvedTarget, RoutingMode};
+use crate::routing::{CompiledRouting, FlowContext, PolicyTarget, ResolvedTarget, RoutingMode};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpSocket;
+use tokio::sync::Notify;
 use xp_transport::{Flow, Pool, Target};
 
 const DIRECT_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -40,10 +41,28 @@ impl RoutingSnapshot {
         }
     }
 
-    /// DNS follows the mode: direct uses the WAN directly; a policy with no endpoint pool
-    /// (all rules/groups direct or reject) also uses the WAN so it does not need a tunnel.
-    fn dns_direct(&self) -> bool {
-        self.mode == RoutingMode::Direct || self.pools.is_empty()
+    /// Endpoint used for the DNS upstream. `None` means the WAN path. Global mode follows
+    /// the `GLOBAL` group, matching the data plane instead of using the legacy selected
+    /// endpoint; rule mode keeps using the selected endpoint when a tunnel exists.
+    pub fn dns_endpoint(&self) -> Option<String> {
+        match self.mode {
+            RoutingMode::Direct => None,
+            RoutingMode::Global => match self
+                .rules
+                .resolve(&PolicyTarget::Group("GLOBAL".to_owned()))
+            {
+                ResolvedTarget::Endpoint(id) => Some(id),
+                ResolvedTarget::Proxy => self.selected_endpoint.clone(),
+                ResolvedTarget::Direct | ResolvedTarget::Reject => None,
+            },
+            RoutingMode::Rule => {
+                if self.pools.is_empty() {
+                    None
+                } else {
+                    self.selected_endpoint.clone()
+                }
+            }
+        }
     }
 
     fn pool_for(&self, id: &str) -> Option<&Arc<Pool>> {
@@ -54,12 +73,14 @@ impl RoutingSnapshot {
 /// Wraps the shared routing snapshot so the stack and resolver depend on one type.
 pub struct Dispatcher {
     snapshot: ArcSwap<RoutingSnapshot>,
+    changed: Arc<Notify>,
 }
 
 impl Dispatcher {
     pub fn new(snapshot: RoutingSnapshot) -> Self {
         Self {
             snapshot: ArcSwap::from_pointee(snapshot),
+            changed: Arc::new(Notify::new()),
         }
     }
 
@@ -69,11 +90,16 @@ impl Dispatcher {
         let previous = self.snapshot.load_full();
         let endpoint_changed = previous.endpoint_key != snapshot.endpoint_key;
         self.snapshot.store(Arc::new(snapshot));
+        self.changed.notify_one();
         endpoint_changed
     }
 
     pub fn snapshot(&self) -> Arc<RoutingSnapshot> {
         self.snapshot.load_full()
+    }
+
+    pub fn change_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.changed)
     }
 
     /// Opens one already-decided flow using the snapshot that chose its path.
@@ -101,19 +127,15 @@ impl Dispatcher {
     /// table: the selected mode picks its path, which keeps resolution from recursing.
     pub async fn connect_dns(&self, target: &Target) -> io::Result<Flow> {
         let snapshot = self.snapshot.load_full();
-        if snapshot.dns_direct() {
-            direct_connect(target, snapshot.wan_iface.as_deref()).await
-        } else {
-            let pool = snapshot
-                .selected_endpoint
-                .as_deref()
-                .and_then(|id| snapshot.pool_for(id))
-                .or_else(|| snapshot.pools.values().next())
-                .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
-            pool.connect(target)
-                .await
-                .map_err(|error| io::Error::other(error.to_string()))
-        }
+        let Some(id) = snapshot.dns_endpoint() else {
+            return direct_connect(target, snapshot.wan_iface.as_deref()).await;
+        };
+        let pool = snapshot
+            .pool_for(&id)
+            .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
+        pool.connect(target)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 }
 

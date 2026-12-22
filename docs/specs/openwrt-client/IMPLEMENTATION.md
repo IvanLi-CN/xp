@@ -28,9 +28,12 @@ README 均已明示。
   未知目标归一为 `PROXY` 并产生诊断。本地规则非法拒绝保存；订阅非法/不支持规则跳过并进入最多
   64 条诊断。规则上限按档位为 soft 4096 / hard 1024、单行 512 字节。
 - `Prepare` 构造 `RoutingSnapshot`，`Activate` 原子替换；既有流保留旧快照，新流使用新快照。
-  仅改变模式/规则时保留 DNS 缓存与域名映射，选中端点变化时才 `Resolver::clear()`。
-- DNS：`global` / 有池的 `rule` 经隧道 DNS-over-TCP，`direct` / 无池规则集经 WAN 直连同一
-  `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA 答案写入有界（soft 4096 / hard 1024）、带 TTL 的
+  仅改变模式/规则或新增不相关端点池时保留 DNS 缓存与域名映射，实际 DNS 端点变化时才
+  `Resolver::clear()`。快照构造继承上一代 `HealthRegistry`，并只对确定选中的端点要求解析
+  成功；动态组中暂时不可解析的成员跳过建池并由健康探测标为不健康。
+- DNS：`global` 经 `GLOBAL` 选中成员、有池的 `rule` 经当前选中端点，在隧道内 DNS-over-TCP；
+  `direct` / 无池规则集经 WAN 直连同一 `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA
+  答案写入有界（soft 4096 / hard 1024）、带 TTL 的
   `IP → 域名` 关联表，域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配
   IP/端口规则。
 - 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
@@ -44,12 +47,18 @@ README 均已明示。
   `health.rs` 在 core 内后台按组 `url` / `interval` / `timeout` 探测端点，把健康与连接延迟写入
   共享 `HealthRegistry`；`fallback` 选首个健康成员，`url-test` 选健康且延迟最低成员并尊重
   `tolerance`，`load-balance` 在健康成员间轮询。探测只做经成员隧道到测试 URL 主机的 TCP 建连，
-  不发起 TLS/HTTP 请求；`max-failed-times` 尚未实现。
+  不发起 TLS/HTTP 请求；DNS 解析与建连共用组 `timeout`，按批并发探测；健康按 `(endpoint, url)`
+  隔离；`load-balance` 仅接受 `round-robin`，其他策略在编译期报错；`max-failed-times` 尚未实现。
+  `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 只按当前
+  选中成员建池。
 - 规则扩展：`routing.rs` 新增 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
   `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
   支持 `no-resolve`/`src` 与端口范围；`FlowContext` 携带源地址/端口与入站类型。
-  `RULE-SET` 支持 classical / ipcidr / domain provider 并展开为规则；`GEOIP` / `SRC-GEOIP` 按
-  导入的 GeoIP 表匹配；`PROCESS-NAME` 按 FlowContext 进程字段匹配。`routing.sub_rules` 随订阅
+  `IP-SUFFIX` 按地址低位前缀位比较并接受 IPv4/IPv6；`DOMAIN-REGEX` 保留逗号/括号/转义，
+  provider 行同样受单行 512 字节与逻辑嵌套 16 层限制。`RULE-SET` 支持 classical / ipcidr /
+  domain provider 与 `src` 参数，provider 单行错误进入诊断而不是中止导入；`GEOIP` /
+  `SRC-GEOIP` 按导入的 GeoIP 表匹配，合并相邻 CIDR 后按 524,288 个范围上限计数；
+  `PROCESS-NAME` 按 FlowContext 进程字段匹配。`routing.sub_rules` 随订阅
   保存供查看，但尚未作为 `SUB-RULE` 规则执行。
 - 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`rules_count`、
   `subscription_rules_count`、`groups_count` 与 `diagnostics`，不再在 2 秒轮询中携带规则原文，
@@ -666,7 +675,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：87 passed（Linux 实测），覆盖资源档位与上限校验、路由解析/匹配、订阅规则导入、
+- `cargo test -p xp-client`：103 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。

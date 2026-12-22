@@ -25,25 +25,31 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
 3. **规则语言范围**：支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、
    `DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6`、`IP-SUFFIX`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`、
    `SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`、`OR`、`NOT` 与
-   `MATCH`，接受 `no-resolve`/`src` 参数；`MATCH` 只能位于同一列表最后，无 `MATCH` 命中时
-   规则模式兜底为 `DIRECT`。`GEOIP`、`GEOSITE`、`RULE-SET`、`PROCESS-*`、`IP-ASN`、`UID`、
-   `DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并给出诊断。规则数量
-   上限 4096、单行 512 字节、诊断上限 64。
+   `MATCH`、`RULE-SET`、`GEOIP`/`SRC-GEOIP` 与 `PROCESS-NAME`，接受 `no-resolve`/`src` 参数；
+   `MATCH` 必须位于合并规则末尾（本地 `MATCH` 之后的订阅规则跳过并诊断），无 `MATCH` 命中时
+   规则模式兜底为 `DIRECT`。`GEOSITE`、`IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、
+   `REMATCH-NAME`、`SUB-RULE` 等暂不支持并给出诊断。规则数量上限 4096、单行 512 字节、
+   provider 单行同限、逻辑嵌套上限 16、诊断上限 64。
 4. **策略组与规则目标**：实现 Mihomo 风格的 `proxy_groups`（`select`、`url-test`、`fallback`、
    `load-balance`）与内置 `GLOBAL` 组；成员可引用端点、其他组或 `DIRECT`/`REJECT`/`PROXY`，
    禁止环和未知成员。`select` 选择持久化在 `group_selections` 并热生效；规则目标可以是策略组
    名、端点名或 `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`。`PROXY` 保留为当前选中端点别名，
-   订阅中的未知目标仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 目前
-   分别取首个成员/首个成员/轮询成员，不执行外部 URL 探测或一致性哈希；`relay` 链式组不支持。
+   订阅中的未知目标仍归一为 `PROXY` 并写入诊断。core 后台按组的 `url`/`interval`/`timeout`
+   经成员隧道探测测试 URL 主机的 TCP 端口，健康记录按 `(endpoint, url)` 隔离；`url-test` 选
+   健康且延迟最低的成员并尊重 `tolerance`，`fallback` 选首个健康成员，`load-balance` 仅支持
+   `round-robin` 轮询健康成员；无健康数据或全部不健康时回退到成员顺序；`relay` 链式组不支持。
 5. **规则来源与失败语义**：本地规则 `routing.rules` 严格校验、错误拒绝保存；Mihomo profile 的
    `rules:` 导入为 `routing.subscription_rules`，不支持/非法行跳过并进入诊断，不使订阅失败。
    生效顺序为本地规则、订阅规则、隐式 `DIRECT`。订阅刷新成功才替换订阅规则，失败保留旧集合
-   与旧规则；集群投影不携带路由规则（遵守 managed-client 契约）。
+   与旧规则；Mihomo profile 顶层 `mode` 导入到 `routing.mode`。`rule-providers`（`classical` /
+   `ipcidr` / `domain`）与 `geoip` 表在导入/刷新时拉取并持久化，provider 单行错误进入诊断；
+   集群投影不携带路由规则（遵守 managed-client 契约）。
 6. **域名关联与 DNS 路径**：域名规则只使用本地 DNS 解析器从上游答案建立的 `IP → 域名` 关联，
    带 TTL 与容量上限，不实现 SNI/HTTP Host 嗅探；直接 IP、DoH/DoT 或未经过本客户端的域名没有
-   关联，只能匹配 IP/端口规则。DNS 请求本身不参与规则：`global` 与有端点的 `rule` 经隧道 TCP
-   访问 `dns.upstream`，`direct`（及无池的规则集）经 WAN TCP 直连同一上游；端点替换时清空 DNS
-   缓存与映射，仅切换模式/规则不清空。
+   关联，只能匹配 IP/端口规则。DNS 请求本身不参与规则：`global` 经 `GLOBAL` 选中成员、有
+   端点的 `rule` 经当前选中端点，在隧道内 TCP 访问 `dns.upstream`；`direct`（及无池的规则集）
+   经 WAN TCP 直连同一上游。实际 DNS 端点改变时清空 DNS 缓存与映射，仅切换规则或新增不相关
+   端点池时保留。
 7. **配置兼容与降级**：保持 `schema_version: 1`，新增可选 `routing` 字段；旧 core 会忽略该
    字段，因此非 `global` 模式降级回不识别路由的构建前必须恢复默认配置。管理 API 增加
    `GET /api/status.routing` 与 `PUT /api/routing`，页面参考 Zashboard 提供“策略”/“规则”
@@ -52,10 +58,10 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
 
 ## 后果
 
-- 规则引擎与路由决策都在 core 进程内，无新增权限、无外部数据库或 provider 下载；配置仍由
-  daemon 持有，core 只读继承快照。
-- 策略组已覆盖 Mihomo 的命名、成员引用、`GLOBAL` 与手动选择语义，但仍不提供完整 Mihomo
-  能力集：`GEOIP`/`GEOSITE`/`RULE-SET`/进程规则、`relay` 链式组、provider 过滤展开以及
-  `url-test`/`fallback` 的真实健康探测仍需后续实现。
+- 规则引擎与路由决策都在 core 进程内，无新增权限；provider 与 GeoIP 数据由 daemon 在订阅
+  导入/刷新时拉取并写入配置，core 只读继承快照，不自行联网下载。
+- 策略组与规则已覆盖 Mihomo 的命名、成员引用、`GLOBAL`、手动选择、`RULE-SET`/`GEOIP`/
+  `PROCESS-NAME`、classical/ipcidr/domain provider 与 TCP 健康探测；仍未实现 `GEOSITE`、
+  `relay` 链式组、`SUB-RULE` 执行、`consistent-hashing`/`sticky-sessions` 与完整 HTTP 探测。
 - 配置降级不是无代价的：在非 `global` 模式下换回不支持 `routing` 的 core 会静默退回全局代理，
   运维文档必须明确先恢复 `global` 或兼容配置。

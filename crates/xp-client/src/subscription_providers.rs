@@ -75,6 +75,7 @@ pub(super) async fn fetch_rule_providers(
         {
             "classical" => RuleProviderBehavior::Classical,
             "ipcidr" => RuleProviderBehavior::Ipcidr,
+            "domain" => RuleProviderBehavior::Domain,
             other => anyhow::bail!("rule-provider '{name}' uses unsupported behavior '{other}'"),
         };
         specs.push((name.to_owned(), url.to_owned(), behavior));
@@ -121,7 +122,25 @@ async fn fetch_text_batch(
     Ok(out)
 }
 
-fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
+pub(super) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
+    let first_content = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or("");
+    // Plain-text providers are one rule per line. Feeding them to the YAML parser first
+    // folds newlines into spaces, turning the whole provider into one malformed line.
+    let yaml_wrapped = first_content.starts_with("payload:")
+        || first_content.starts_with('-')
+        || first_content.starts_with('[')
+        || first_content.starts_with('{');
+    if !yaml_wrapped {
+        return Ok(body
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect());
+    }
     let value: Value = serde_yaml_ng::from_str(body).context("parse provider yaml")?;
     let lines: Vec<String> = match &value {
         Value::Mapping(map) => {
@@ -222,9 +241,9 @@ pub(super) async fn fetch_geoip_tables(
                 cidrs.push(network.to_string());
                 total += 1;
                 anyhow::ensure!(
-                    total <= crate::routing::MAX_GEOIP_ENTRIES,
+                    total <= crate::routing::MAX_GEOIP_RAW_ENTRIES,
                     "geoip database has more than {} entries",
-                    crate::routing::MAX_GEOIP_ENTRIES
+                    crate::routing::MAX_GEOIP_RAW_ENTRIES
                 );
             }
         }

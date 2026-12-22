@@ -371,6 +371,7 @@ fn imports_proxy_groups_from_a_mihomo_profile() {
         "  - name: Auto\n",
         "    type: url-test\n",
         "    proxies: [Proxy]\n",
+        "    disable-udp: true\n",
         "    url: https://www.gstatic.com/generate_204\n",
         "rules:\n",
         "  - DOMAIN-SUFFIX,example.com,Proxy\n",
@@ -382,7 +383,17 @@ fn imports_proxy_groups_from_a_mihomo_profile() {
     assert_eq!(groups[0].kind, crate::policy_groups::GroupType::Select);
     assert_eq!(groups[0].default_selected.as_deref(), Some("box"));
     assert_eq!(groups[1].kind, crate::policy_groups::GroupType::UrlTest);
+    assert!(groups[1].disable_udp);
     assert_eq!(report.rules.expect("rules").len(), 1);
+}
+
+#[test]
+fn parses_plain_text_rule_provider_lines() {
+    let lines = super::subscription_providers::parse_rule_provider_payload(
+        "DOMAIN,one.test\nDOMAIN-SUFFIX,two.test\n# comment\n",
+    )
+    .expect("plain text provider");
+    assert_eq!(lines, vec!["DOMAIN,one.test", "DOMAIN-SUFFIX,two.test"]);
 }
 
 #[test]

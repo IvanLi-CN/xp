@@ -415,13 +415,13 @@ fn expanded_mihomo_rule_types_match_metadata() {
             "DOMAIN-REGEX,^.*\\.regex\\.test$,REJECT".into(),
             "DOMAIN-WILDCARD,*.wild.test,REJECT".into(),
             "SRC-IP-CIDR,10.0.0.0/8,REJECT".into(),
-            "IP-SUFFIX,1.2.3.0/24,REJECT".into(),
+            "IP-SUFFIX,1.2.3.4/24,REJECT".into(),
+            "IP-SUFFIX,2001:db8::/64,REJECT".into(),
             "DST-PORT,8000-8100,REJECT".into(),
             "SRC-PORT,5000,REJECT".into(),
             "NETWORK,udp,REJECT".into(),
             "AND,((DOMAIN-SUFFIX,logic.test),(DST-PORT,443)),REJECT".into(),
             "OR,((DOMAIN,one.test),(DOMAIN,two.test)),REJECT".into(),
-            "NOT,((DOMAIN,blocked.test)),REJECT".into(),
             "MATCH,DIRECT".into(),
         ],
         subscription_rules: Vec::new(),
@@ -440,16 +440,52 @@ fn expanded_mihomo_rule_types_match_metadata() {
         Some("10.1.2.3"),
         None
     )));
-    assert!(hit(&ctx("1.2.3.99", 80, None)));
+    assert!(hit(&ctx("9.2.3.4", 80, None)));
+    assert!(!hit(&ctx("1.2.3.99", 80, None)));
+    assert!(hit(&ctx("2001:db8:1:2::", 80, None)));
+    assert!(!hit(&ctx("2001:db8:1:2::1", 80, None)));
     assert!(hit(&ctx("203.0.113.1", 8050, None)));
     assert!(hit(&ctx_with("203.0.113.1", 80, None, None, Some(5000))));
-    assert!(hit(&ctx("203.0.113.1", 80, Some("logic.test"))));
+    let udp = FlowContext {
+        dest: Some("203.0.113.1".parse().expect("ip")),
+        port: 80,
+        domain: None,
+        src: None,
+        src_port: None,
+        network: "udp",
+        inbound: "TUN",
+        process: None,
+    };
+    assert!(hit(&udp));
+    assert!(!hit(&ctx("203.0.113.1", 80, Some("logic.test"))));
     assert!(hit(&ctx("203.0.113.1", 443, Some("logic.test"))));
     assert!(hit(&ctx("203.0.113.1", 80, Some("two.test"))));
-    assert!(!hit(&ctx("203.0.113.1", 80, Some("blocked.test"))));
-    assert!(hit(&ctx("203.0.113.1", 80, Some("other.test"))));
     assert_eq!(
         compiled.decide(
+            RoutingMode::Rule,
+            &ctx("203.0.113.1", 80, Some("other.test"))
+        ),
+        PolicyTarget::Direct
+    );
+    let not = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec![
+            "NOT,((DOMAIN,blocked.test)),REJECT".into(),
+            "MATCH,DIRECT".into(),
+        ],
+        ..RoutingConfig::default()
+    }
+    .compile()
+    .expect("not compiles");
+    assert_eq!(
+        not.decide(
+            RoutingMode::Rule,
+            &ctx("203.0.113.1", 80, Some("other.test"))
+        ),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        not.decide(
             RoutingMode::Rule,
             &ctx("203.0.113.1", 80, Some("blocked.test"))
         ),
@@ -476,8 +512,10 @@ fn rule_sets_geoip_and_process_rules_compile() {
     let config = RoutingConfig {
         mode: RoutingMode::Rule,
         rules: vec![
-            "RULE-SET,classical,DIRECT".into(),
+            "RULE-SET,classical,REJECT".into(),
             "RULE-SET,networks,REJECT".into(),
+            "RULE-SET,sourced,REJECT,src".into(),
+            "RULE-SET,domains,REJECT".into(),
             "GEOIP,cn,REJECT".into(),
             "PROCESS-NAME,UnityHub.exe,PROXY".into(),
             "DOMAIN-SUFFIX,*.wild.test,REJECT".into(),
@@ -502,6 +540,25 @@ fn rule_sets_geoip_and_process_rules_compile() {
                     payload: vec!["192.0.2.0/24".into()],
                 },
             ),
+            (
+                "sourced".to_owned(),
+                RuleProvider {
+                    behavior: RuleProviderBehavior::Ipcidr,
+                    payload: vec!["10.0.0.0/8".into()],
+                },
+            ),
+            (
+                "domains".to_owned(),
+                RuleProvider {
+                    behavior: RuleProviderBehavior::Domain,
+                    payload: vec![
+                        "example.org".into(),
+                        ".suffix.test".into(),
+                        "+.both.test".into(),
+                        "*.wild.test".into(),
+                    ],
+                },
+            ),
         ]),
         geoip: BTreeMap::from([("cn".to_owned(), vec!["203.0.113.0/24".into()])]),
         ..RoutingConfig::default()
@@ -509,17 +566,47 @@ fn rule_sets_geoip_and_process_rules_compile() {
     let compiled = config.compile().expect("compiles");
     assert_eq!(
         compiled.decide(RoutingMode::Rule, &ctx("198.51.100.5", 80, None)),
-        PolicyTarget::Direct
+        PolicyTarget::Reject
     );
     assert_eq!(
         compiled.decide(
             RoutingMode::Rule,
             &ctx("198.51.100.5", 80, Some("a.example.com"))
         ),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("example.org"))),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx("1.2.3.4", 80, Some("a.suffix.test"))
+        ),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("suffix.test"))),
         PolicyTarget::Direct
     );
     assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("both.test"))),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("x.both.test"))),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
         compiled.decide(RoutingMode::Rule, &ctx("192.0.2.5", 80, None)),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx_with("1.2.3.4", 80, None, Some("10.1.2.3"), None)
+        ),
         PolicyTarget::Reject
     );
     assert_eq!(
@@ -543,6 +630,24 @@ fn rule_sets_geoip_and_process_rules_compile() {
     assert_eq!(
         compiled.decide(RoutingMode::Rule, &with_process),
         PolicyTarget::Proxy
+    );
+    let spotify = FlowContext {
+        dest: Some("1.2.3.4".parse().expect("ip")),
+        port: 80,
+        domain: None,
+        src: None,
+        src_port: None,
+        network: "tcp",
+        inbound: "TUN",
+        process: Some("com.spotify.music"),
+    };
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &spotify),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, None)),
+        PolicyTarget::Direct
     );
 }
 
@@ -575,17 +680,22 @@ fn missing_rule_provider_or_geoip_is_reported_for_subscriptions() {
 
 #[test]
 fn health_probes_drive_fallback_and_url_test_selection() {
+    let url = "https://www.gstatic.com/generate_204";
     let mut fallback = group("FB", crate::policy_groups::GroupType::Fallback, &["A", "B"]);
-    fallback.url = Some("https://www.gstatic.com/generate_204".into());
+    fallback.url = Some(url.into());
     fallback.interval = Some(30);
     fallback.timeout = Some(1000);
     let mut url_test = group("UT", crate::policy_groups::GroupType::UrlTest, &["A", "B"]);
-    url_test.url = Some("https://www.gstatic.com/generate_204".into());
+    url_test.url = Some(url.into());
     url_test.interval = Some(30);
     url_test.timeout = Some(1000);
     url_test.tolerance = Some(50);
+    let mut second = group("UT2", crate::policy_groups::GroupType::UrlTest, &["A", "B"]);
+    second.url = Some("https://example.test/204".into());
+    second.interval = Some(30);
+    second.timeout = Some(1000);
     let config = RoutingConfig {
-        proxy_groups: vec![fallback, url_test],
+        proxy_groups: vec![fallback, url_test, second],
         ..RoutingConfig::default()
     };
     let compiled = config
@@ -603,8 +713,8 @@ fn health_probes_drive_fallback_and_url_test_selection() {
         compiled.resolve(&PolicyTarget::Group("FB".into())),
         ResolvedTarget::Endpoint("a".into())
     );
-    health.record("a", false, 5000);
-    health.record("b", true, 42);
+    health.record("a", url, false, 5000);
+    health.record("b", url, true, 42);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("FB".into())),
         ResolvedTarget::Endpoint("b".into())
@@ -613,18 +723,18 @@ fn health_probes_drive_fallback_and_url_test_selection() {
         compiled.resolve(&PolicyTarget::Group("UT".into())),
         ResolvedTarget::Endpoint("b".into())
     );
-    health.record("a", true, 10);
+    health.record("a", url, true, 10);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("UT".into())),
         ResolvedTarget::Endpoint("a".into())
     );
-    health.record("a", true, 50);
-    health.record("b", true, 40);
+    health.record("a", url, true, 50);
+    health.record("b", url, true, 40);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("UT".into())),
         ResolvedTarget::Endpoint("a".into())
     );
-    health.record("a", true, 100);
+    health.record("a", url, true, 100);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("UT".into())),
         ResolvedTarget::Endpoint("b".into())
@@ -632,6 +742,17 @@ fn health_probes_drive_fallback_and_url_test_selection() {
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("FB".into())),
         ResolvedTarget::Endpoint("a".into())
+    );
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT2".into())),
+        ResolvedTarget::Endpoint("a".into()),
+        "health from another test URL must not leak into UT2"
+    );
+    health.record("a", "https://example.test/204", false, 5000);
+    health.record("b", "https://example.test/204", true, 12);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT2".into())),
+        ResolvedTarget::Endpoint("b".into())
     );
     let targets = compiled.groups.probe_targets();
     assert!(
@@ -640,4 +761,155 @@ fn health_probes_drive_fallback_and_url_test_selection() {
             .any(|target| { target.endpoint_id == "a" && target.url.contains("gstatic.com") })
     );
     assert_eq!(compiled.groups.probe_interval_secs(), 30);
+}
+
+#[test]
+fn provider_bad_lines_become_diagnostics() {
+    let long_line = format!("DOMAIN,{}", "a".repeat(600));
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["RULE-SET,mixed,REJECT".into(), "MATCH,DIRECT".into()],
+        rule_providers: BTreeMap::from([(
+            "mixed".to_owned(),
+            RuleProvider {
+                behavior: RuleProviderBehavior::Classical,
+                payload: vec![
+                    "DOMAIN,ok.test".into(),
+                    "GEOSITE,cn".into(),
+                    long_line,
+                    "DOMAIN-SUFFIX,good.test".into(),
+                ],
+            },
+        )]),
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("provider errors are diagnostics");
+    assert_eq!(compiled.diagnostics.len(), 2);
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .all(|item| item.source == "provider:mixed")
+    );
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|item| item.reason.contains("unsupported rule type"))
+    );
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|item| item.reason.contains("exceeds"))
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("ok.test"))),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("a.good.test"))),
+        PolicyTarget::Reject
+    );
+}
+
+#[test]
+fn geoip_adjacent_ranges_merge_before_limit() {
+    let cidrs: Vec<String> = (0..20_000)
+        .map(|index| format!("10.{}.{}.0/24", index / 256, index % 256))
+        .collect();
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["GEOIP,big,REJECT".into(), "MATCH,DIRECT".into()],
+        geoip: BTreeMap::from([("big".to_owned(), cidrs)]),
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("merged geoip compiles");
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("10.78.31.5", 80, None)),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("10.78.32.5", 80, None)),
+        PolicyTarget::Direct
+    );
+}
+
+#[test]
+fn proxy_group_rejects_whitespace_and_unsupported_load_balance_strategy() {
+    let mut spaced = group(" Spaced", crate::policy_groups::GroupType::Select, &["A"]);
+    spaced.name = " Spaced".into();
+    let config = RoutingConfig {
+        proxy_groups: vec![spaced],
+        ..RoutingConfig::default()
+    };
+    let error = config.compile().expect_err("whitespace group name");
+    assert!(format!("{error}").contains("whitespace"), "{error}");
+
+    let mut load = group(
+        "LB",
+        crate::policy_groups::GroupType::LoadBalance,
+        &["A", "B"],
+    );
+    load.strategy = Some("consistent-hashing".into());
+    let config = RoutingConfig {
+        proxy_groups: vec![load],
+        ..RoutingConfig::default()
+    };
+    let error = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: Some("a"),
+                legacy_server: false,
+            },
+        )
+        .expect_err("unsupported strategy");
+    assert!(
+        format!("{error}").contains("unsupported load-balance strategy"),
+        "{error}"
+    );
+}
+
+#[test]
+fn domain_regex_keeps_commas_and_parentheses() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec![
+            "DOMAIN-REGEX,^ad[0-9]{1,3},(foo|bar)\\.example\\.com$,REJECT".into(),
+            "RULE-SET,regex,REJECT".into(),
+            "MATCH,DIRECT".into(),
+        ],
+        rule_providers: BTreeMap::from([(
+            "regex".to_owned(),
+            RuleProvider {
+                behavior: RuleProviderBehavior::Classical,
+                payload: vec!["DOMAIN-REGEX,^track[0-9],(one|two)\\.provider\\.test$".into()],
+            },
+        )]),
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("regex compiles");
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx("203.0.113.1", 80, Some("ad12,foo.example.com"))
+        ),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx("203.0.113.1", 80, Some("ad12,other.example.com"))
+        ),
+        PolicyTarget::Direct
+    );
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx("203.0.113.1", 80, Some("track1,one.provider.test"))
+        ),
+        PolicyTarget::Reject
+    );
 }

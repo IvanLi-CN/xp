@@ -1,12 +1,12 @@
 //! Client configuration document (ADR 0051).
 
 use crate::dispatch::RoutingSnapshot;
-use crate::policy_groups::{PolicyContext, PolicyEndpoint};
+use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
-use crate::routing::{CompiledRouting, RoutingConfig};
+use crate::routing::{CompiledRouting, PolicyTarget, ResolvedTarget, RoutingConfig, RoutingMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -592,37 +592,102 @@ pub async fn build_routing_snapshot(
     config: &ClientConfig,
     profile: ResourceProfile,
 ) -> Result<RoutingSnapshot> {
-    let compiled = config.compile_routing_with(profile.max_rules())?;
+    build_routing_snapshot_with_health(config, profile, None).await
+}
+
+/// Builds a snapshot while adopting the previous generation's health registry when supplied.
+pub(crate) async fn build_routing_snapshot_with_health(
+    config: &ClientConfig,
+    profile: ResourceProfile,
+    health: Option<Arc<HealthRegistry>>,
+) -> Result<RoutingSnapshot> {
+    let mut compiled = config.compile_routing_with(profile.max_rules())?;
+    if let Some(health) = health {
+        compiled.groups.adopt_health(health);
+    }
     let selected_id = config.effective_selected_id();
     let selected_endpoint = config.active_server().ok().map(|_| selected_id.clone());
     let mut pools = HashMap::new();
-    let mut key_parts = Vec::new();
+    let mut key_parts = BTreeMap::new();
     if compiled.requires_proxy(config.routing.mode) {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
-        if selected_id.is_empty() {
-            needed.insert(String::new());
-        } else {
+        let mut strict = compiled.required_endpoints(config.routing.mode);
+        let selected_needed = config.routing.mode == RoutingMode::Rule
+            || (config.routing.mode == RoutingMode::Global
+                && matches!(
+                    compiled.resolve(&PolicyTarget::Group("GLOBAL".to_owned())),
+                    ResolvedTarget::Proxy
+                ));
+        if selected_needed {
             needed.insert(selected_id.clone());
+            strict.insert(selected_id.clone());
         }
         for id in needed {
             let (server, label) = if id.is_empty() {
-                (config.active_server()?, String::new())
+                match config.active_server() {
+                    Ok(server) => (server, String::new()),
+                    Err(error) if strict.contains(&id) => return Err(error),
+                    Err(_) => continue,
+                }
             } else {
-                let endpoint = config
-                    .endpoints
-                    .iter()
-                    .find(|endpoint| endpoint.id == id)
-                    .with_context(|| format!("endpoint {id} referenced by routing is missing"))?;
+                let Some(endpoint) = config.endpoints.iter().find(|endpoint| endpoint.id == id)
+                else {
+                    anyhow::ensure!(
+                        !strict.contains(&id),
+                        "endpoint {id} referenced by routing is missing"
+                    );
+                    continue;
+                };
                 (&endpoint.server, endpoint.id.clone())
             };
-            let remote = resolve_address(config, &server.address).await?;
-            let pool = build_pool(config, server, remote)?;
-            key_parts.push(format!("{label}={}", server.address));
+            let remote = match resolve_address(config, &server.address).await {
+                Ok(remote) => remote,
+                Err(error) if strict.contains(&id) => {
+                    return Err(error)
+                        .with_context(|| format!("resolve endpoint {id} ({})", server.address));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "xp-client: skipping optional endpoint {id} ({}): {error}",
+                        server.address
+                    );
+                    continue;
+                }
+            };
+            let pool = match build_pool(config, server, remote) {
+                Ok(pool) => pool,
+                Err(error) if strict.contains(&id) => {
+                    return Err(error).with_context(|| format!("build endpoint {id} pool"));
+                }
+                Err(error) => {
+                    eprintln!("xp-client: skipping optional endpoint {id}: {error}");
+                    continue;
+                }
+            };
+            key_parts.insert(id.clone(), format!("{label}={}", server.address));
             pools.insert(id, Arc::new(pool));
         }
     }
-    key_parts.sort();
-    let endpoint_key = Some(format!("selected={selected_id};{}", key_parts.join(";")));
+    let dns_endpoint = match config.routing.mode {
+        RoutingMode::Direct => None,
+        RoutingMode::Global => match compiled.resolve(&PolicyTarget::Group("GLOBAL".to_owned())) {
+            ResolvedTarget::Endpoint(id) => Some(id),
+            ResolvedTarget::Proxy => selected_endpoint.clone(),
+            ResolvedTarget::Direct | ResolvedTarget::Reject => None,
+        },
+        RoutingMode::Rule => {
+            if pools.is_empty() {
+                None
+            } else {
+                selected_endpoint.clone()
+            }
+        }
+    };
+    let dns_key = dns_endpoint
+        .as_ref()
+        .map(|id| key_parts.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .unwrap_or_else(|| "direct".to_owned());
+    let endpoint_key = Some(format!("dns={dns_key}"));
     Ok(RoutingSnapshot {
         mode: config.routing.mode,
         rules: compiled,
@@ -653,300 +718,5 @@ pub(crate) fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config() -> ClientConfig {
-        ClientConfig {
-            schema_version: 1,
-            wan_iface: Some("wan".into()),
-            tun: TunConfig {
-                name: "xp0".into(),
-                mtu: 1420,
-            },
-            limits: LimitsConfig {
-                max_connections: 256,
-                tcp_buffer_kib: 8,
-            },
-            dns: DnsConfig {
-                upstream: "1.1.1.1:53".into(),
-                cache_entries: 512,
-            },
-            server: None,
-            endpoints: Vec::new(),
-            selected: String::new(),
-            subscription: None,
-            projection: None,
-            reality_private_key: None,
-            routing: RoutingConfig::default(),
-        }
-    }
-
-    fn hysteria2(address: &str) -> ServerConfig {
-        ServerConfig {
-            address: address.into(),
-            transport: TransportConfig::Hysteria2 {
-                server_name: "hy.example.com".into(),
-                auth: "secret".into(),
-                cert_pin_sha256: None,
-                obfs_password: None,
-                allow_insecure: false,
-            },
-        }
-    }
-
-    #[test]
-    fn accepts_the_shipped_document() {
-        config().validate().expect("defaults are valid");
-    }
-
-    #[test]
-    fn direct_mode_runs_without_an_endpoint_but_global_needs_one() {
-        let mut direct = config();
-        direct.routing.mode = crate::routing::RoutingMode::Direct;
-        direct.wan_iface = None;
-        direct.validate().expect("direct document is valid");
-        assert!(direct.core_can_run());
-
-        let mut global = direct;
-        global.routing.mode = crate::routing::RoutingMode::Global;
-        global
-            .validate()
-            .expect("empty set is still a valid document");
-        assert!(!global.core_can_run());
-    }
-
-    #[test]
-    fn rejects_invalid_local_rules_but_keeps_subscription_diagnostics() {
-        let mut invalid = config();
-        invalid.routing.rules = vec!["GEOIP,CN,DIRECT".into()];
-        assert!(invalid.validate().is_err());
-
-        let mut lenient = config();
-        lenient.routing.subscription_rules = vec!["GEOIP,CN,DIRECT".into()];
-        lenient.validate().expect("subscription rule is skipped");
-        let compiled = lenient.routing.compile().expect("compiles");
-        assert_eq!(compiled.diagnostics.len(), 1);
-    }
-
-    #[test]
-    fn hard_profile_rejects_settings_above_its_ceiling() {
-        let mut config = config();
-        config.limits.max_connections = 1000;
-        config
-            .validate_with(ResourceProfile::Soft)
-            .expect("soft allows the larger value");
-        let error = config
-            .validate_with(ResourceProfile::Hard)
-            .expect_err("hard must refuse it");
-        assert!(
-            format!("{error}").contains("hard profile ceiling"),
-            "{error}"
-        );
-
-        let mut rules = config;
-        rules.limits.max_connections = 256;
-        rules.routing.rules = vec!["DOMAIN,a.example,DIRECT".into(); 1025];
-        assert!(rules.validate_with(ResourceProfile::Hard).is_err());
-    }
-
-    #[test]
-    fn a_cluster_preference_fills_only_an_unpinned_choice() {
-        let mut projected = config();
-        projected.endpoints = vec![
-            Endpoint {
-                id: "a".into(),
-                name: "a".into(),
-                server: hysteria2("a.example.com:443"),
-            },
-            Endpoint {
-                id: "b".into(),
-                name: "b".into(),
-                server: hysteria2("b.example.com:443"),
-            },
-        ];
-        projected.projection = Some(ProjectionState {
-            generation: "g".into(),
-            interval_secs: Some(1800),
-            preferred_selected: "b".into(),
-        });
-        assert_eq!(
-            projected.active_server().unwrap().address,
-            "b.example.com:443"
-        );
-        assert_eq!(projected.effective_interval_secs(), Some(1800));
-
-        // The operator's own pick and cycle always win over the cluster's.
-        projected.selected = "a".into();
-        assert_eq!(
-            projected.active_server().unwrap().address,
-            "a.example.com:443"
-        );
-        projected.subscription = Some(SubscriptionConfig {
-            url: "https://feed.example.com/sub".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-            interval_secs: Some(60),
-        });
-        assert_eq!(projected.effective_interval_secs(), Some(60));
-
-        // A preference the current set cannot resolve falls back to the first endpoint.
-        projected.selected.clear();
-        projected.projection = Some(ProjectionState {
-            generation: "g".into(),
-            interval_secs: None,
-            preferred_selected: "gone".into(),
-        });
-        assert_eq!(
-            projected.active_server().unwrap().address,
-            "a.example.com:443"
-        );
-        assert_eq!(projected.effective_interval_secs(), Some(60));
-    }
-
-    #[test]
-    fn rejects_a_zero_mtu_and_a_zero_connection_cap() {
-        let mut broken = config();
-        broken.tun.mtu = 0;
-        assert!(broken.validate().is_err());
-
-        let mut broken = config();
-        broken.limits.max_connections = 0;
-        assert!(broken.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_a_tun_name_the_kernel_cannot_take() {
-        let mut broken = config();
-        broken.tun.name = "x".repeat(16);
-        assert!(broken.validate().is_err());
-
-        let mut broken = config();
-        broken.tun.name = "xp/0".into();
-        assert!(broken.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_hysteria2_while_the_wan_binding_is_set() {
-        let mut bound = config();
-        bound.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "hy".into(),
-            server: hysteria2("hy.example.com:8443"),
-        });
-        let error = bound.validate().expect_err("must reject");
-        assert!(format!("{error}").contains("wan_iface"), "{error}");
-
-        bound.wan_iface = None;
-        bound.validate().expect("valid without the binding");
-    }
-
-    #[test]
-    fn rejects_a_selection_that_does_not_resolve() {
-        let mut broken = config();
-        broken.selected = "missing".into();
-        broken.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "hy".into(),
-            server: hysteria2("hy.example.com:8443"),
-        });
-        broken.wan_iface = None;
-        assert!(broken.validate().is_err());
-    }
-
-    /// A REALITY endpoint with decodable material, so a test changes one field at a time.
-    fn reality(public_key: &str) -> ServerConfig {
-        ServerConfig {
-            address: "edge.example.com:443".into(),
-            transport: TransportConfig::Reality {
-                server_name: "edge.example.com".into(),
-                server_public_key: public_key.into(),
-                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                short_id: "0123456789abcdef".into(),
-                path: "/xp-xhttp".into(),
-                uuid: "00000000-0000-0000-0000-000000000000".into(),
-            },
-        }
-    }
-
-    #[test]
-    fn rejects_a_selection_with_no_set_to_resolve_in() {
-        let mut broken = config();
-        broken.selected = "missing".into();
-        let error = broken.validate().expect_err("must reject");
-        assert!(format!("{error}").contains("missing"), "{error}");
-    }
-
-    #[test]
-    fn rejects_key_material_the_core_cannot_decode() {
-        // A feed stores whatever its profile carried, so the decoder - not a non-empty check -
-        // is what keeps an undecodable key off disk.
-        let mut broken = config();
-        broken.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "edge".into(),
-            server: reality("pubkeyA"),
-        });
-        let error = broken.validate().expect_err("must reject the public key");
-        assert!(format!("{error}").contains("edge"), "{error}");
-
-        let mut broken = config();
-        broken.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "ss".into(),
-            server: ServerConfig {
-                address: "ss.example.com:8388".into(),
-                transport: TransportConfig::Ss2022 {
-                    server_psk: "c2hvcnQ=".into(),
-                    user_psk: "c2hvcnQ=".into(),
-                },
-            },
-        });
-        assert!(broken.validate().is_err());
-    }
-
-    #[test]
-    fn accepts_the_key_material_the_core_dials_with() {
-        let mut good = config();
-        good.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "edge".into(),
-            server: reality("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        });
-        good.validate().expect("decodable material");
-    }
-
-    #[test]
-    fn rejects_an_xhttp_path_the_core_would_refuse() {
-        let bad = TransportConfig::Reality {
-            server_name: "edge.example.com".into(),
-            server_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            short_id: "0123456789abcdef".into(),
-            path: "xp-xhttp".into(),
-            uuid: "00000000-0000-0000-0000-000000000000".into(),
-        };
-        let mut server = ServerConfig {
-            address: "edge.example.com:443".into(),
-            transport: bad,
-        };
-        let error = validate_server("edge", &server, false).expect_err("relative path");
-        assert!(format!("{error}").contains("XHTTP path"), "{error}");
-        if let TransportConfig::Reality { path, .. } = &mut server.transport {
-            path.clear();
-        }
-        assert!(validate_server("edge", &server, false).is_err());
-    }
-
-    #[test]
-    fn splits_bracketed_and_plain_addresses() {
-        assert_eq!(
-            split_host_port("[2001:db8::1]:443").expect("bracketed"),
-            ("2001:db8::1".to_owned(), 443)
-        );
-        assert_eq!(
-            split_host_port("edge.example.com:8443").expect("plain"),
-            ("edge.example.com".to_owned(), 8443)
-        );
-        assert!(split_host_port("edge.example.com").is_err());
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

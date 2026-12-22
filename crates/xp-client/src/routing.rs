@@ -7,7 +7,7 @@
 
 use crate::policy_groups::{CompiledGroups, PolicyContext, ProxyGroup};
 use anyhow::{Result, bail};
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -25,7 +25,13 @@ pub const MAX_RULE_LINE_BYTES: usize = 512;
 /// roughly nine thousand provider entries; keeping them as sets avoids counting each
 /// entry against the operator rule budget while still bounding memory.
 pub const MAX_RULE_SET_ENTRIES: usize = 16_384;
-pub const MAX_GEOIP_ENTRIES: usize = 16_384;
+/// Upper bound on merged GeoIP ranges retained per configuration. Real country tables are
+/// merged from hundreds of thousands of mmdb leaves before they reach this limit.
+pub const MAX_GEOIP_ENTRIES: usize = 524_288;
+/// Raw CIDR lines accepted while expanding a GeoIP database, before merging adjacent ranges.
+pub const MAX_GEOIP_RAW_ENTRIES: usize = 2_000_000;
+/// Nesting bound for `AND`/`OR`/`NOT` payloads.
+pub const MAX_LOGIC_DEPTH: usize = 16;
 /// Diagnostics are surfaced in status responses; keep a hostile feed from growing them without
 /// bound.
 const MAX_DIAGNOSTICS: usize = 64;
@@ -86,6 +92,7 @@ pub enum RuleProviderBehavior {
     #[default]
     Classical,
     Ipcidr,
+    Domain,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +174,8 @@ impl RoutingConfig {
         let limit = limit.min(MAX_RULES);
         let groups = CompiledGroups::compile(&self.proxy_groups, &self.group_selections, context)?;
         let geoip = compile_geoip(&self.geoip)?;
-        let rule_sets = compile_rule_sets(&self.rule_providers, &geoip)?;
+        let mut diagnostics = Vec::new();
+        let rule_sets = compile_rule_sets(&self.rule_providers, &geoip, &mut diagnostics)?;
         let compile_context = CompileContext {
             rule_sets: &rule_sets,
             geoip: &geoip,
@@ -183,7 +191,7 @@ impl RoutingConfig {
             &compile_context,
         )?;
         let remaining = limit.saturating_sub(local.len());
-        let (subscription, diagnostics) = compile_list(
+        let (subscription, subscription_diagnostics) = compile_list(
             &self.subscription_rules,
             false,
             "subscription",
@@ -192,6 +200,11 @@ impl RoutingConfig {
             &groups,
             &compile_context,
         )?;
+        for diagnostic in subscription_diagnostics {
+            if diagnostics.len() < MAX_DIAGNOSTICS {
+                diagnostics.push(diagnostic);
+            }
+        }
         let local_count = local.len();
         let subscription_count = subscription.len();
         let mut rules = local;
@@ -235,11 +248,30 @@ impl CompiledRouting {
         match mode {
             RoutingMode::Global => {
                 self.groups
-                    .collect_endpoints(&PolicyTarget::Group("GLOBAL".to_owned()), &mut endpoints);
+                    .collect_dialed(&PolicyTarget::Group("GLOBAL".to_owned()), &mut endpoints);
             }
             RoutingMode::Rule => {
                 for rule in &self.rules {
-                    self.groups.collect_endpoints(&rule.target, &mut endpoints);
+                    self.groups.collect_dialed(&rule.target, &mut endpoints);
+                }
+            }
+            RoutingMode::Direct => {}
+        }
+        endpoints
+    }
+
+    /// Endpoints whose resolution failure must fail snapshot construction: deterministic
+    /// select/relay choices, not optional members of a dynamic group.
+    pub fn required_endpoints(&self, mode: RoutingMode) -> BTreeSet<String> {
+        let mut endpoints = BTreeSet::new();
+        match mode {
+            RoutingMode::Global => {
+                self.groups
+                    .collect_required(&PolicyTarget::Group("GLOBAL".to_owned()), &mut endpoints);
+            }
+            RoutingMode::Rule => {
+                for rule in &self.rules {
+                    self.groups.collect_required(&rule.target, &mut endpoints);
                 }
             }
             RoutingMode::Direct => {}
@@ -273,6 +305,7 @@ struct CompiledRule {
 enum Matcher {
     Domain(String),
     DomainSuffix(String),
+    DomainSuffixOnly(String),
     DomainKeyword(String),
     DomainRegex(Regex),
     DomainWildcard(String),
@@ -281,7 +314,7 @@ enum Matcher {
         source: bool,
     },
     IpSuffix {
-        net: IpNet,
+        suffix: IpSuffix,
         source: bool,
     },
     Port {
@@ -295,7 +328,10 @@ enum Matcher {
         table: Arc<GeoIpTable>,
         source: bool,
     },
-    RuleSet(Arc<CompiledRuleSet>),
+    RuleSet {
+        set: Arc<CompiledRuleSet>,
+        source: bool,
+    },
     Logic(LogicOp, Vec<Matcher>),
     Match,
 }
@@ -317,6 +353,11 @@ impl Matcher {
                         && name.ends_with(suffix.as_str())
                         && name.as_bytes()[name.len() - suffix.len() - 1] == b'.')
             }),
+            Matcher::DomainSuffixOnly(suffix) => domain.is_some_and(|name| {
+                name.len() > suffix.len()
+                    && name.ends_with(suffix.as_str())
+                    && name.as_bytes()[name.len() - suffix.len() - 1] == b'.'
+            }),
             Matcher::DomainKeyword(keyword) => domain.is_some_and(|name| name.contains(keyword)),
             Matcher::DomainRegex(regex) => domain.is_some_and(|name| regex.is_match(name)),
             Matcher::DomainWildcard(pattern) => {
@@ -326,9 +367,9 @@ impl Matcher {
                 let address = if *source { context.src } else { context.dest };
                 address.is_some_and(|address| net.contains(address))
             }
-            Matcher::IpSuffix { net, source } => {
+            Matcher::IpSuffix { suffix, source } => {
                 let address = if *source { context.src } else { context.dest };
-                address.is_some_and(|address| net.contains_suffix(address))
+                address.is_some_and(|address| suffix.matches(address))
             }
             Matcher::Port { ranges, source } => {
                 let port = if *source {
@@ -347,7 +388,23 @@ impl Matcher {
                 let address = if *source { context.src } else { context.dest };
                 address.is_some_and(|address| table.contains(address))
             }
-            Matcher::RuleSet(rule_set) => rule_set.matches(context, domain),
+            Matcher::RuleSet { set, source } => {
+                if *source {
+                    let swapped = FlowContext {
+                        dest: context.src,
+                        port: context.src_port.unwrap_or(0),
+                        domain: context.domain,
+                        src: context.dest,
+                        src_port: Some(context.port),
+                        network: context.network,
+                        inbound: context.inbound,
+                        process: context.process,
+                    };
+                    set.matches(&swapped, domain)
+                } else {
+                    set.matches(context, domain)
+                }
+            }
             Matcher::Logic(op, rules) => match op {
                 LogicOp::And => rules.iter().all(|rule| rule.matches(context, domain)),
                 LogicOp::Or => rules.iter().any(|rule| rule.matches(context, domain)),
@@ -381,26 +438,30 @@ impl IpNet {
     }
 }
 
-impl IpNet {
-    fn contains_suffix(&self, address: IpAddr) -> bool {
+#[derive(Debug, Clone, Copy)]
+enum IpSuffix {
+    V4 { address: u32, bits: u8 },
+    V6 { address: u128, bits: u8 },
+}
+
+impl IpSuffix {
+    fn matches(&self, address: IpAddr) -> bool {
         match (self, address) {
-            (IpNet::V4 { network, prefix }, IpAddr::V4(address)) => {
-                let bits = *prefix;
-                let mask = if bits == 0 {
+            (IpSuffix::V4 { address, bits }, IpAddr::V4(candidate)) => {
+                let mask = if *bits == 0 {
                     0
                 } else {
-                    u32::MAX >> (32 - u32::from(bits))
+                    u32::MAX >> (32 - u32::from(*bits))
                 };
-                u32::from(address) & mask == *network & mask
+                u32::from(candidate) & mask == *address & mask
             }
-            (IpNet::V6 { network, prefix }, IpAddr::V6(address)) => {
-                let bits = *prefix;
-                let mask = if bits == 0 {
+            (IpSuffix::V6 { address, bits }, IpAddr::V6(candidate)) => {
+                let mask = if *bits == 0 {
                     0
                 } else {
-                    u128::MAX >> (128 - u128::from(bits))
+                    u128::MAX >> (128 - u128::from(*bits))
                 };
-                u128::from(address) & mask == *network & mask
+                u128::from(candidate) & mask == *address & mask
             }
             _ => false,
         }
@@ -414,91 +475,9 @@ enum LogicOp {
     Not,
 }
 
-#[derive(Debug, Clone)]
-struct PortRanges(Vec<(u16, u16)>);
-
-impl PortRanges {
-    fn parse(raw: &str) -> std::result::Result<Self, String> {
-        let mut ranges = Vec::new();
-        for part in raw
-            .split(['/', ','])
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-        {
-            let (start, end) = if let Some((start, end)) = part.split_once('-') {
-                (
-                    start
-                        .parse::<u16>()
-                        .map_err(|_| format!("invalid port range '{part}'"))?,
-                    end.parse::<u16>()
-                        .map_err(|_| format!("invalid port range '{part}'"))?,
-                )
-            } else {
-                let port = part
-                    .parse::<u16>()
-                    .map_err(|_| format!("invalid port '{part}'"))?;
-                (port, port)
-            };
-            if start == 0 || end == 0 || start > end {
-                return Err(format!("invalid port range '{part}'"));
-            }
-            ranges.push((start, end));
-        }
-        if ranges.is_empty() {
-            return Err("port rule has no ports".into());
-        }
-        Ok(Self(ranges))
-    }
-
-    fn contains(&self, port: u16) -> bool {
-        self.0
-            .iter()
-            .any(|(start, end)| (*start..=*end).contains(&port))
-    }
-}
-
-fn wildcard_matches(pattern: &str, value: &str) -> bool {
-    let pattern = pattern.as_bytes();
-    let value = value.as_bytes();
-    let (mut p, mut v) = (0usize, 0usize);
-    let (mut star, mut mark) = (usize::MAX, 0usize);
-    while v < value.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
-            p += 1;
-            v += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
-            star = p;
-            mark = v;
-            p += 1;
-        } else if star != usize::MAX {
-            p = star + 1;
-            mark += 1;
-            v = mark;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
-fn mask_v4(prefix: u8) -> u32 {
-    if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(prefix))
-    }
-}
-
-fn mask_v6(prefix: u8) -> u128 {
-    if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (128 - u32::from(prefix))
-    }
-}
+#[path = "routing_parse.rs"]
+mod routing_parse;
+use routing_parse::{PortRanges, mask_v4, mask_v6, parse_rule, wildcard_matches};
 
 fn compile_list(
     lines: &[String],
@@ -569,7 +548,7 @@ fn compile_list(
     Ok((rules, diagnostics))
 }
 
-fn push_diagnostic(
+pub(super) fn push_diagnostic(
     diagnostics: &mut Vec<RuleDiagnostic>,
     source: &str,
     line: usize,
@@ -581,361 +560,6 @@ fn push_diagnostic(
             line,
             reason,
         });
-    }
-}
-
-fn parse_rule(
-    line: &str,
-    strict_target: bool,
-    groups: &CompiledGroups,
-    context: &CompileContext<'_>,
-) -> std::result::Result<(CompiledRule, Option<String>), String> {
-    let fields = split_top_level(line);
-    let Some(kind) = fields.first() else {
-        return Err("empty rule".into());
-    };
-    let kind = kind.to_ascii_uppercase();
-    if kind == "MATCH" {
-        if fields.len() != 2 {
-            return Err("MATCH takes exactly one target".into());
-        }
-        let (target, normalized) = parse_target(fields[1], strict_target, groups)?;
-        return Ok((
-            CompiledRule {
-                matcher: Matcher::Match,
-                target,
-            },
-            normalized,
-        ));
-    }
-    if fields.len() < 3 {
-        return Err(format!("{kind} needs a payload and a target"));
-    }
-    let matcher = if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
-        parse_logic(&kind, fields[1], context, strict_target)?
-    } else {
-        parse_matcher(&kind, fields[1], &fields[3..], context, strict_target)?
-    };
-    let (target, normalized) = parse_target(fields[2], strict_target, groups)?;
-    Ok((CompiledRule { matcher, target }, normalized))
-}
-
-fn parse_matcher(
-    kind: &str,
-    payload: &str,
-    params: &[&str],
-    context: &CompileContext<'_>,
-    strict: bool,
-) -> std::result::Result<Matcher, String> {
-    match kind {
-        "DOMAIN" => Ok(Matcher::Domain(normalize_domain(payload)?)),
-        "DOMAIN-SUFFIX" => {
-            let value = payload.trim();
-            if value.contains('*') || value.contains('?') {
-                Ok(Matcher::DomainWildcard(normalize_keyword(value)?))
-            } else {
-                Ok(Matcher::DomainSuffix(normalize_suffix(value)?))
-            }
-        }
-        "DOMAIN-KEYWORD" => Ok(Matcher::DomainKeyword(normalize_keyword(payload)?)),
-        "DOMAIN-WILDCARD" => Ok(Matcher::DomainWildcard(normalize_keyword(payload)?)),
-        "DOMAIN-REGEX" => {
-            let regex = RegexBuilder::new(payload.trim())
-                .case_insensitive(true)
-                .build()
-                .map_err(|error| format!("invalid DOMAIN-REGEX: {error}"))?;
-            Ok(Matcher::DomainRegex(regex))
-        }
-        "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
-            let (source, _) = parse_ip_params(params)?;
-            let source = source || kind.starts_with("SRC-");
-            let ipv6 = kind.ends_with('6') || (!strict && payload.trim().contains(':'));
-            Ok(Matcher::Ip {
-                net: parse_ipnet(payload, ipv6)?,
-                source,
-            })
-        }
-        "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
-            let (source, _) = parse_ip_params(params)?;
-            let source = source || kind.starts_with("SRC-");
-            Ok(Matcher::IpSuffix {
-                net: parse_ipnet(payload, false)?,
-                source,
-            })
-        }
-        "DST-PORT" | "SRC-PORT" => {
-            if !params.is_empty() {
-                return Err(format!("{kind} takes no extra parameters"));
-            }
-            Ok(Matcher::Port {
-                ranges: PortRanges::parse(payload)?,
-                source: kind == "SRC-PORT",
-            })
-        }
-        "NETWORK" => {
-            let value = payload.trim().to_ascii_lowercase();
-            if value != "tcp" && value != "udp" {
-                return Err(format!("NETWORK only accepts tcp or udp, got '{payload}'"));
-            }
-            Ok(Matcher::Network(value))
-        }
-        "IN-TYPE" => {
-            let value = payload.trim();
-            if value.is_empty() {
-                return Err("IN-TYPE payload is empty".into());
-            }
-            Ok(Matcher::Inbound(value.to_owned()))
-        }
-        "PROCESS-NAME" => {
-            let value = payload.trim();
-            if value.is_empty() {
-                return Err("PROCESS-NAME payload is empty".into());
-            }
-            Ok(Matcher::ProcessName(value.to_ascii_lowercase()))
-        }
-        "GEOIP" | "SRC-GEOIP" => {
-            let (source, _) = parse_ip_params(params)?;
-            let source = source || kind == "SRC-GEOIP";
-            let country = payload.trim().to_ascii_lowercase();
-            if country.is_empty() {
-                return Err("GEOIP country is empty".into());
-            }
-            let Some(table) = context.geoip.get(&country) else {
-                return Err(format!("GEOIP country '{country}' has no loaded database"));
-            };
-            Ok(Matcher::GeoIp {
-                table: Arc::clone(table),
-                source,
-            })
-        }
-        "RULE-SET" => {
-            let name = payload.trim();
-            if name.is_empty() {
-                return Err("RULE-SET provider name is empty".into());
-            }
-            let Some(rule_set) = context.rule_sets.get(name) else {
-                return Err(format!("unknown rule-provider '{name}'"));
-            };
-            Ok(Matcher::RuleSet(Arc::clone(rule_set)))
-        }
-        other => Err(format!("unsupported rule type {other}")),
-    }
-}
-
-fn parse_ip_params(params: &[&str]) -> std::result::Result<(bool, bool), String> {
-    let mut source = false;
-    let mut no_resolve = false;
-    for param in params {
-        let value = param.trim().to_ascii_lowercase();
-        match value.as_str() {
-            "" => {}
-            "src" => source = true,
-            "no-resolve" => no_resolve = true,
-            other => return Err(format!("unknown IP rule parameter '{other}'")),
-        }
-    }
-    Ok((source, no_resolve))
-}
-
-fn parse_logic(
-    kind: &str,
-    payload: &str,
-    context: &CompileContext<'_>,
-    strict: bool,
-) -> std::result::Result<Matcher, String> {
-    let payload = payload.trim();
-    let Some(inner) = payload
-        .strip_prefix('(')
-        .and_then(|value| value.strip_suffix(')'))
-    else {
-        return Err(format!("{kind} payload must be wrapped in parentheses"));
-    };
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = None;
-    for (index, ch) in inner.char_indices() {
-        match ch {
-            '(' => {
-                if depth == 0 {
-                    start = Some(index + 1);
-                }
-                depth += 1;
-            }
-            ')' => {
-                if depth == 0 {
-                    return Err(format!("{kind} has an unmatched ')'"));
-                }
-                depth -= 1;
-                if depth == 0
-                    && let Some(begin) = start.take()
-                {
-                    parts.push(&inner[begin..index]);
-                }
-            }
-            ',' if depth == 0 => {}
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(format!("{kind} has an unmatched '('"));
-    }
-    if parts.is_empty() {
-        return Err(format!("{kind} needs at least one sub-rule"));
-    }
-    if kind == "NOT" && parts.len() != 1 {
-        return Err("NOT takes exactly one sub-rule".into());
-    }
-    let mut rules = Vec::with_capacity(parts.len());
-    for part in parts {
-        let fields = split_top_level(part);
-        let Some(sub_kind) = fields.first() else {
-            return Err(format!("{kind} contains an empty sub-rule"));
-        };
-        let sub_kind = sub_kind.to_ascii_uppercase();
-        if matches!(sub_kind.as_str(), "MATCH" | "SUB-RULE") {
-            return Err(format!("{sub_kind} is not allowed inside a logic rule"));
-        }
-        if fields.len() < 2 {
-            return Err(format!("{kind} sub-rule '{part}' has no payload"));
-        }
-        let matcher = if matches!(sub_kind.as_str(), "AND" | "OR" | "NOT") {
-            parse_logic(&sub_kind, fields[1], context, strict)?
-        } else {
-            parse_matcher(&sub_kind, fields[1], &fields[2..], context, strict)?
-        };
-        rules.push(matcher);
-    }
-    let op = match kind {
-        "AND" => LogicOp::And,
-        "OR" => LogicOp::Or,
-        _ => LogicOp::Not,
-    };
-    Ok(Matcher::Logic(op, rules))
-}
-
-fn split_top_level(line: &str) -> Vec<&str> {
-    let mut fields = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (index, ch) in line.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                fields.push(line[start..index].trim());
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    fields.push(line[start..].trim());
-    fields
-}
-
-fn parse_target(
-    raw: &str,
-    strict: bool,
-    groups: &CompiledGroups,
-) -> std::result::Result<(PolicyTarget, Option<String>), String> {
-    let value = raw.trim();
-    if value.is_empty() {
-        return Err("rule target is empty".into());
-    }
-    if let Some(target) = groups.lookup(value) {
-        return Ok((target, None));
-    }
-    match value.to_ascii_uppercase().as_str() {
-        "DIRECT" => Ok((PolicyTarget::Direct, None)),
-        "PROXY" => Ok((PolicyTarget::Proxy, None)),
-        "REJECT" | "REJECT-DROP" => Ok((PolicyTarget::Reject, None)),
-        "PASS" => Err("PASS rule target is not supported".into()),
-        // Mihomo subscriptions name proxy groups or proxy nodes. This client has one active
-        // endpoint and no groups, so every proxy target maps to it; the diagnostic surface
-        // still tells the operator that a target was normalized rather than resolved by name.
-        _ if !strict => Ok((PolicyTarget::Proxy, Some(value.to_owned()))),
-        _ => Err(format!(
-            "unsupported rule target '{value}'; expected DIRECT, PROXY, REJECT, a group or endpoint"
-        )),
-    }
-}
-
-fn normalize_domain(raw: &str) -> std::result::Result<String, String> {
-    let value = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if value.is_empty() {
-        return Err("domain is empty".into());
-    }
-    if value.chars().any(char::is_whitespace) {
-        return Err("domain contains whitespace".into());
-    }
-    Ok(value)
-}
-
-fn normalize_suffix(raw: &str) -> std::result::Result<String, String> {
-    let value = raw.trim().trim_start_matches('.').trim_end_matches('.');
-    normalize_domain(value)
-}
-
-fn normalize_keyword(raw: &str) -> std::result::Result<String, String> {
-    let value = raw.trim().to_ascii_lowercase();
-    if value.is_empty() {
-        return Err("domain keyword is empty".into());
-    }
-    if value.chars().any(char::is_whitespace) {
-        return Err("domain keyword contains whitespace".into());
-    }
-    Ok(value)
-}
-
-fn parse_ipnet(raw: &str, ipv6: bool) -> std::result::Result<IpNet, String> {
-    let (address, prefix) = match raw.split_once('/') {
-        Some((address, prefix)) => (
-            address,
-            prefix
-                .parse::<u8>()
-                .map_err(|_| format!("invalid CIDR prefix in '{raw}'"))?,
-        ),
-        None => (raw, if ipv6 { 128 } else { 32 }),
-    };
-    let address: IpAddr = address
-        .parse()
-        .map_err(|_| format!("invalid CIDR address '{address}'"))?;
-    if ipv6 {
-        let IpAddr::V6(address) = address else {
-            return Err(format!("IP-CIDR6 requires an IPv6 network: '{raw}'"));
-        };
-        if prefix > 128 {
-            return Err(format!("IPv6 prefix {prefix} is outside 0..=128"));
-        }
-        Ok(IpNet::V6 {
-            network: u128::from(address) & mask_v6(prefix),
-            prefix,
-        })
-    } else {
-        let IpAddr::V4(address) = address else {
-            return Err(format!("IP-CIDR requires an IPv4 network: '{raw}'"));
-        };
-        if prefix > 32 {
-            return Err(format!("IPv4 prefix {prefix} is outside 0..=32"));
-        }
-        Ok(IpNet::V4 {
-            network: u32::from(address) & mask_v4(prefix),
-            prefix,
-        })
-    }
-}
-
-fn parse_cidr_any(raw: &str) -> std::result::Result<IpNet, String> {
-    let raw = raw.trim();
-    let address = raw
-        .split_once('/')
-        .map(|(address, _)| address)
-        .unwrap_or(raw);
-    let ipv6 = address.contains(':');
-    if raw.contains('/') {
-        parse_ipnet(raw, ipv6)
-    } else {
-        let prefix = if ipv6 { 128 } else { 32 };
-        parse_ipnet(&format!("{raw}/{prefix}"), ipv6)
     }
 }
 
