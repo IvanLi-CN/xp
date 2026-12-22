@@ -240,7 +240,15 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
 - 源端收到该结果后只隔离对应的流：停止采集新记录、把该流从投递页与 replay 窗口中排除、
   保留未 ACK 行作为证据。其他流、tombstone 和真实 ACK 语义不变。
   `source_delivery.state` 报告 `stream_quarantined` 并列出同样的流标识。
-  源端不得删除、改写或伪 ACK 被隔离流的未确认行，也不得自动推进 epoch。
+  源端不得删除、改写或伪 ACK 已隔离流的未确认行；解除隔离只能走显式 reset，不得自动推进
+  已隔离流的 epoch。
+- 接收方首次返回 `ForkDetected { next_epoch }` 且该流尚未成为本地隔离时，源端必须采用接收方
+  给出的 epoch：把节点 epoch 推进到 `next_epoch`，把仍在旧 epoch 的非隔离流重置为序号 0、
+  清空前驱 hash、清空 tombstone marker 映射（tombstone 按 epoch 生效），并在同一个 SQLite
+  事务中删除旧 epoch 的投递 journal 行与写入新的控制快照。已隔离流的证据行保留到显式 reset。
+  采用后的新链必须满足接收方对前跳 epoch 的“序号 0、无前驱 hash”要求。旧版本已采用 epoch
+  但遗留旧 epoch 行和前驱 hash 的持久状态，必须在加载 journal 前修复（清空前驱 hash 并丢弃
+  对应旧 epoch 行）；修复失败不得继续投递。
 - 解除隔离只能通过本机签名命令 `xp-ops xp history-stream-reset`：
   预览返回被放弃 epoch、接收水位、目标 epoch、待删除行统计和指纹；
   提交要求 `--apply --yes --expected-fingerprint`。

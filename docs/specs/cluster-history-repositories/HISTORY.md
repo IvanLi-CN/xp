@@ -220,3 +220,9 @@ repair 的源端保留边界证明。
   永久 gap。已提交的旧 epoch 记录不会被删除或改写。
 - 拒绝的备选：把 quarantine 改成自动免隔离会放宽 fork 防护；删除仓库旧 epoch 记录会
   丢失唯一可核验的副本；整源 epoch 轮转会为每条流写入永久 gap。
+- 后续生产排查发现：自动采用 `ForkDetected { next_epoch }` 时只推进了 epoch 并归零序号，
+  未清空前驱 hash，也未删除旧 epoch 的 journal 行；旧行排在投递顺序最前，每轮都被接收方
+  以 `history_stream_quarantined` 拒绝，outbox 填满后进入 `journal_capacity_guard`，
+  同时旧的 `quarantined_epoch < stream_epoch` 使本地隔离记录被忽略，形成无法自动恢复的死锁。
+  修复：采用 epoch 时在同一事务中删除非隔离流的旧 epoch 行、清空前驱 hash 与 tombstone
+  marker；加载 journal 前对旧版本遗留的「序号 0 仍带前驱 hash」状态做一次性修复。
