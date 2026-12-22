@@ -59,12 +59,12 @@ _Avoid_: Inbound, listener
 **Endpoint Probe**:
 The cluster-wide observation of one endpoint's reachability and latency, taken by every
 participating Registered Cluster Node on an hourly schedule or on demand, and retained as
-Endpoint Probe History. It is not a control-plane probe and never claims Direct Connectivity.
+**Endpoint Probe History**. It is not a control-plane probe and never claims Direct Connectivity.
 _Avoid_: Mesh probe, bare "probe", health check, port test
 
 **Endpoint Probe History**:
-The retained hourly Endpoint Probe results for one endpoint, with its per-node samples and the
-participation denominator they are reported against.
+The history of hourly **Endpoint Probe** results for one endpoint, with its per-node samples and
+the participation denominator they are reported against, stored in **Observability History**.
 _Avoid_: Metrics series, uptime history, raw samples
 
 **Endpoint Canary Probe**:
@@ -105,40 +105,33 @@ An explicit request for one current voter to campaign immediately and be observe
 leader.
 _Avoid_: Target-directed transfer, forced election
 
-### Cluster History
+### Observability History
 
-**Repository**:
-A node whose Raft membership records it as holding the cluster's long-term history union, together
-with the retained records and segments that back that history.
-_Avoid_: Database, archive server
+**Observability History**:
+The long-term record of node and cluster observations stored in an external Prometheus TSDB and
+queried through XP. XP publishes and queries it but owns no retention.
+_Avoid_: History Repository, data warehouse, local history
 
-**History Record**:
-One retained observation of a subject, identified by source, epoch, stream and sequence, and
-carrying the observation time range it actually covers.
-_Avoid_: Row, sample, event
+**Replay Buffer**:
+A bounded per-node buffer of closed one-minute observation buckets retained after they are
+produced so they can be replayed with their original timestamps after a scrape outage. It is not
+long-term history.
+_Avoid_: History Repository, source outbox, archive
 
-**Observation Span**:
-The time range one History Record covers, from its observation start to its observation end. It is
-bounded by the ingestion schedule of its stream and never equal to the query window that returned it.
-_Avoid_: Retention window, sampling period
+**Observation Gap**:
+A time range in **Observability History** for which no observation exists because a node was
+down, a sample could not be captured, or no scrape was delivered. It is distinct from a zero
+value.
+_Avoid_: Missing data, error, failure
 
-**Coverage**:
-The observed and received time ranges a Repository actually holds. Coverage describes what exists;
-it is not a promise about what was measured.
-
-**Gap**:
-A time range inside a source stream for which no History Record exists. A Gap is recoverable,
-permanent or unclassified, and it is a durable signed fact rather than a transport error.
-_Avoid_: Missing data, failure, error
-
-**Completeness** (`complete` / `partial` / `local_only`):
-Whether a query result was answered from a completeness-verified Repository, from a Repository with
-a relevant permanent Gap, or only from a node's local history window.
-_Avoid_: Success, freshness
+**Query Quality** (`complete` / `partial`):
+Whether a history query result contains only observed values for the requested window or has a
+known **Observation Gap**. XP derives it from Prometheus samples and quality metrics.
+_Avoid_: Success, freshness, Repository completeness
 
 **Query Window**:
 The administrator-chosen time range a history query asks about. It is bounded by the request
-contract and is distinct from any Coverage or Gap that the answer reports.
+contract and distinct from retention or any **Observation Gap** the answer reports.
 _Avoid_: Range, selection, span
 
 ### Subscription Nodes
@@ -435,7 +428,7 @@ _Avoid_: Stats backend, metrics endpoint
 **Traffic Scope**:
 The set of **Memberships** a **Traffic Source** can attribute byte counters to, as declared by the
 data plane itself. It is not inferred from endpoint kind, reachability or subscription state.
-_Avoid_: Coverage (Repository), supported endpoints, sampling state
+_Avoid_: supported endpoints, sampling state
 
 **Uncounted Membership**:
 A current **Membership** outside its node's **Traffic Source**'s **Traffic Scope** when that source
@@ -561,7 +554,8 @@ _Avoid_: Monitored process list, sidecar set, runtime inventory
 
 **Resource Sample**:
 One bounded point-in-time reading of a node's Resource Domain and Managed Runtime Stack, taken at
-the supported 15-second sampling interval. Metrics Publication exports the current sample only.
+the supported 15-second sampling interval. Metrics Publication exports observations and closed
+one-minute rollups derived from it.
 _Avoid_: Metrics scrape, time-series point, probe result
 
 **Measurement Capability**:
@@ -573,9 +567,9 @@ _Avoid_: Best-effort zero, permission error as utilization
 ## Metrics Publication
 
 **Metrics Publication**:
-The bounded read-only export that lets an external collector scrape one node's current Resource
-Sample, together with the directory of scrape targets that each node derives from its own
-DesiredState node records. It carries no history and owns no retention.
+The bounded read-only export that lets an external collector scrape one node's observations and
+their quality metadata, together with the directory of scrape targets that each node derives from
+its own DesiredState node records. XP owns no retention.
 _Avoid_: Metrics platform, exporter stack, TSDB
 
 **Scrape Credential**:

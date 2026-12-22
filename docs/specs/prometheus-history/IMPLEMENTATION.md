@@ -1,0 +1,65 @@
+# Prometheus 可观测性历史实现状态
+
+> 当前有效规范仍以 `./SPEC.md` 为准；这里记录实现覆盖、交付进度与 rollout 相关事实。
+
+## Current Status
+
+- Implementation: in progress
+- Lifecycle: active
+- Catalog note: Phase 1 exporter and Prometheus-backed BFF landed; Web cleanup and Phase 2 removal
+  remain.
+
+## Implementation Coverage
+
+- Requirement coverage: `REQ-PROMHIST-003` and `REQ-PROMHIST-004` cover the resource minute rollup
+  family (`xp_resource_minute`, `xp_resource_samples_expected`, `xp_resource_samples_captured`),
+  runtime status gauges, Endpoint Probe metrics on `/api/metrics/endpoints`, Service Monitor metrics
+  on `/api/metrics/monitors`, Resource Alert gauges, traffic bucket deltas, TCP connection
+  totals/classes and node-level inbound unique IP counts; `REQ-PROMHIST-005` covers the disk-backed
+  60-minute resource replay state (`metrics-replay.json`); `REQ-PROMHIST-006` covers
+  Prometheus-backed resource, node history, node traffic, TCP connections, Service Monitor history
+  and Endpoint Probe history BFF queries with fixed PromQL, limits, caching and
+  `prometheus_unavailable`; `REQ-PROMHIST-007` keeps existing control and forced-state paths
+  untouched. Phase 1 keeps the existing Web UI and legacy API paths unchanged; dropped views and
+  dead code are removed in Phase 2.
+- Verification commands:
+  ```sh
+  cargo fmt --check
+  cargo clippy --lib -- -D warnings
+  cargo test --lib metrics_publication
+  cargo test --lib http::tests::prometheus_history
+  cd web && bun run typecheck
+  cd web && bun run lint
+  cd web && bun run test -- src/views/NodeDetailsPage.test.tsx src/views/UserDetailsPage.test.tsx
+  ```
+- Rollout facts: Phase 1 keeps the existing History Repository and local history stores active; the
+  BFF uses Prometheus only when `XP_PROMETHEUS_QUERY_URL` is configured, otherwise existing history
+  paths remain available.
+
+## Coverage / rollout summary
+
+- ADR 0054 records the architecture decision.
+- Existing `docs/specs/metrics-publication` remains the owner of scrape credential, target
+  discovery and bounded Resource Sample publication until Phase 2 aligns its history boundary.
+- Resource rollup export keeps a bounded watermark and rollup ring in
+  `${XP_DATA_DIR}/metrics-replay.json`; other stream buffers remain open.
+
+## Remaining Gaps
+
+- Add quality counters for streams that need expected/captured (traffic/TCP/IP currently expose
+  completeness flags).
+- Disk-backed replay buffers for streams beyond resource and Prometheus `out_of_order_time_window`
+  integration validation.
+- Remove dropped IP usage, per-user traffic and TCP subject Web views, dead panels/hooks and legacy
+  API paths in Phase 2.
+- Phase 2 repository, outbox, local history store, Raft field and ops command removal.
+
+## Related Changes
+
+- None
+
+## References
+
+- `./SPEC.md`
+- `./HISTORY.md`
+- `../../adr/0054-prometheus-observability-history.md`

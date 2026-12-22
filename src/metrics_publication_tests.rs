@@ -686,6 +686,10 @@ fn target_directory_filters_by_capability() {
             .collect::<Vec<_>>(),
         vec![
             xp_test_fixtures::primary_node_id(),
+            xp_test_fixtures::primary_node_id(),
+            xp_test_fixtures::primary_node_id(),
+            xp_test_fixtures::tertiary_node_id(),
+            xp_test_fixtures::tertiary_node_id(),
             xp_test_fixtures::tertiary_node_id()
         ]
     );
@@ -724,7 +728,7 @@ fn duplicated_address_is_dropped_whole() {
         |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
         xp_test_fixtures::primary_cluster_id(),
     );
-    assert_eq!(groups.len(), 1);
+    assert_eq!(groups.len(), 3);
     assert_eq!(
         groups[0].labels["node"],
         xp_test_fixtures::tertiary_node_id()
@@ -773,7 +777,7 @@ fn a_node_without_an_origin_is_not_a_target() {
         |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
         xp_test_fixtures::primary_cluster_id(),
     );
-    assert_eq!(groups.len(), 1);
+    assert_eq!(groups.len(), 3);
     assert_eq!(
         groups[0].labels["node"],
         xp_test_fixtures::tertiary_node_id()

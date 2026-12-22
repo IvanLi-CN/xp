@@ -10,6 +10,8 @@ use crate::metrics_publication::ScrapeAuthOutcome;
 pub(super) fn router() -> Router {
     Router::new()
         .route("/metrics", get(metrics_render))
+        .route("/metrics/endpoints", get(metrics_endpoints_render))
+        .route("/metrics/monitors", get(metrics_monitors_render))
         .route("/metrics/targets", get(metrics_targets))
 }
 
@@ -35,6 +37,46 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
         .node_traffic_report(&local_node_id, TrafficWindow::Hours24, now)
         .await;
     let mut body = crate::metrics_publication::render(snapshot.as_ref(), crate::version::VERSION);
+    crate::metrics_publication::render_runtime_status(&mut body, &runtime);
+    crate::metrics_publication::render_resource_alerts(
+        &mut body,
+        &state.resource_monitoring.alerts(),
+    );
+    let history_snapshot = state.node_history.snapshot(&local_node_id).await;
+    crate::metrics_publication::render_traffic_history(
+        &mut body,
+        history_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.traffic.as_ref()),
+        history_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.sampling.as_ref()),
+    );
+    let tcp_minute =
+        crate::tcp_connection_history::local_latest_minute(&state.config.data_dir, &local_node_id)
+            .ok()
+            .flatten();
+    crate::metrics_publication::render_tcp_connection_minute(&mut body, tcp_minute.as_ref());
+    let (ip_samples, online_stats_unavailable) = {
+        let store = state.store.lock().await;
+        let usage = store.inbound_ip_usage();
+        (
+            usage.repository_samples_for_node(&local_node_id),
+            usage.online_stats_unavailable,
+        )
+    };
+    crate::metrics_publication::render_inbound_ip_history(
+        &mut body,
+        &ip_samples,
+        online_stats_unavailable,
+    );
+    let rollups = state.resource_monitoring.recent_rollups(61).await;
+    let selected_rollups = state
+        .metrics_replay
+        .lock()
+        .map(|mut replay| replay.take_new_resource_rollups(&rollups))
+        .unwrap_or_default();
+    crate::metrics_publication::render_resource_rollups(&mut body, &selected_rollups);
     body.push_str(&crate::public_card_metrics::render(
         &runtime,
         node_rank,
@@ -71,6 +113,102 @@ async fn metrics_targets(Extension(state): Extension<AppState>, headers: HeaderM
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
         Json(groups),
+    )
+        .into_response()
+}
+
+async fn metrics_endpoints_render(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_scrape_request(&state, &headers).await {
+        return response;
+    }
+    let local_node_id = state.cluster.node_id.clone();
+    let points = {
+        let store = state.store.lock().await;
+        let mut points = Vec::new();
+        for (endpoint_id, history) in &store.state().endpoint_probe_history {
+            let sample = history
+                .hours
+                .iter()
+                .rev()
+                .find_map(|(_, hour)| hour.by_node.get(&local_node_id));
+            let Some(sample) = sample else {
+                continue;
+            };
+            let checked_at_unix_seconds = DateTime::parse_from_rfc3339(&sample.checked_at)
+                .map(|value| value.timestamp())
+                .unwrap_or_else(|_| Utc::now().timestamp());
+            points.push(crate::metrics_publication::EndpointProbePoint {
+                endpoint_id: endpoint_id.clone(),
+                ok: sample.ok,
+                skipped: sample.skipped,
+                latency_ms: sample.latency_ms,
+                checked_at_unix_seconds,
+            });
+        }
+        points.sort_by(|left, right| left.endpoint_id.cmp(&right.endpoint_id));
+        points
+    };
+    let mut body = String::new();
+    crate::metrics_publication::render_endpoint_probe_metrics(&mut body, &points);
+    prometheus_response(body)
+}
+
+async fn metrics_monitors_render(
+    Extension(state): Extension<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_scrape_request(&state, &headers).await {
+        return response;
+    }
+    let monitor_ids = {
+        let store = state.store.lock().await;
+        store
+            .state()
+            .service_monitors
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut points = Vec::new();
+    for monitor_id in monitor_ids {
+        let Ok(Some(observation)) = state.uptime.latest(&monitor_id).await else {
+            continue;
+        };
+        let result = match observation.outcome {
+            crate::uptime_monitor::ObservationOutcome::Success => "success",
+            crate::uptime_monitor::ObservationOutcome::Failure => "failure",
+            crate::uptime_monitor::ObservationOutcome::Unsupported => "unsupported",
+            crate::uptime_monitor::ObservationOutcome::Suspended => "suspended",
+        };
+        points.push(crate::metrics_publication::ServiceMonitorPoint {
+            monitor_id,
+            result: result.to_string(),
+            latency_ms: observation.latency_ms,
+            observed_at_unix_seconds: observation.observed_at_unix_seconds as i64,
+            slot_unix_seconds: observation.slot_unix_seconds as i64,
+            expected_observers: observation.expected_observer_count,
+        });
+    }
+    points.sort_by(|left, right| left.monitor_id.cmp(&right.monitor_id));
+    let mut body = String::new();
+    crate::metrics_publication::render_service_monitor_metrics(&mut body, &points);
+    prometheus_response(body)
+}
+
+fn prometheus_response(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
     )
         .into_response()
 }

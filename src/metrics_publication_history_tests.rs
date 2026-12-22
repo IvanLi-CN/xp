@@ -1,0 +1,238 @@
+//! Tests for Prometheus history exporters and replay state.
+
+use std::collections::BTreeMap;
+
+use crate::metrics_publication::*;
+use crate::resource_monitoring::Capability;
+
+#[test]
+fn resource_rollups_render_original_timestamps_and_quality_counts() {
+    let rollup = crate::resource_monitoring::ResourceRollup {
+        node_id: "node-a".to_string(),
+        bucket_start_unix_seconds: 1_765_000_020,
+        expected_samples: 4,
+        captured_samples: 3,
+        capability: Capability::Partial,
+        values: BTreeMap::from([(
+            "domain.cpu_busy_percent".to_string(),
+            crate::resource_monitoring::RollupValue {
+                min: Some(1.0),
+                mean: Some(2.0),
+                max: Some(3.0),
+                last: Some(4.0),
+                counter_delta: None,
+                capability: Capability::Supported,
+            },
+        )]),
+    };
+    let mut body = String::new();
+    render_resource_rollups(&mut body, std::slice::from_ref(&rollup));
+    assert!(body.contains("xp_resource_samples_expected 4 1765000020000"));
+    assert!(body.contains("xp_resource_samples_captured 3 1765000020000"));
+    assert!(body.contains(
+        "xp_resource_minute{metric=\"domain.cpu_busy_percent\",stat=\"last\"} 4 1765000020000"
+    ));
+    assert!(body.contains(
+        "xp_resource_minute{metric=\"domain.cpu_busy_percent\",stat=\"min\"} 1 1765000020000"
+    ));
+}
+
+#[test]
+fn replay_state_emits_each_closed_bucket_once() {
+    let mut replay = MetricsReplayState::default();
+    let first = crate::resource_monitoring::ResourceRollup {
+        node_id: "node-a".to_string(),
+        bucket_start_unix_seconds: 1_765_000_020,
+        expected_samples: 4,
+        captured_samples: 4,
+        capability: Capability::Supported,
+        values: BTreeMap::new(),
+    };
+    let second = crate::resource_monitoring::ResourceRollup {
+        bucket_start_unix_seconds: 1_765_000_080,
+        ..first.clone()
+    };
+    assert_eq!(replay.take_new_resource_rollups(&[first.clone()]).len(), 1);
+    assert!(
+        replay
+            .take_new_resource_rollups(&[first.clone()])
+            .is_empty()
+    );
+    let selected = replay.take_new_resource_rollups(&[first, second]);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].bucket_start_unix_seconds, 1_765_000_080);
+}
+
+#[test]
+fn runtime_status_renders_component_and_summary_gauges() {
+    let runtime: crate::node_runtime::LocalNodeRuntimeSnapshot =
+        serde_json::from_value(serde_json::json!({
+            "node_id": "node-a",
+            "summary": {"status": "up", "updated_at": "2026-01-01T00:00:00Z"},
+            "components": [{
+                "component": "xp",
+                "status": "up",
+                "last_ok_at": null,
+                "last_fail_at": null,
+                "down_since": null,
+                "consecutive_failures": 0,
+                "recoveries_observed": 0,
+                "restart_attempts": 0,
+                "last_restart_at": null,
+                "last_restart_fail_at": null,
+                "last_sync_at": null,
+                "current_ipv4": null,
+                "current_ipv6": null,
+                "fast_mode_until": null,
+                "last_error": null
+            }],
+            "ingress_runtime": null,
+            "recent_slots": [],
+            "events": []
+        }))
+        .unwrap();
+    let mut body = String::new();
+    render_runtime_status(&mut body, &runtime);
+    assert!(body.contains("xp_runtime_component_status{component=\"xp\",status=\"up\"} 1"));
+    assert!(body.contains("xp_runtime_summary_status{status=\"up\"} 1"));
+}
+
+#[test]
+fn replay_state_persists_watermark_across_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("metrics-replay.json");
+    let rollup = crate::resource_monitoring::ResourceRollup {
+        node_id: "node-a".to_string(),
+        bucket_start_unix_seconds: 1_765_000_020,
+        expected_samples: 4,
+        captured_samples: 4,
+        capability: Capability::Supported,
+        values: BTreeMap::new(),
+    };
+    let mut state = MetricsReplayState::load(path.clone());
+    assert_eq!(
+        state
+            .take_new_resource_rollups(std::slice::from_ref(&rollup))
+            .len(),
+        1
+    );
+    assert!(path.exists());
+
+    let mut restarted = MetricsReplayState::load(path);
+    assert!(
+        restarted
+            .take_new_resource_rollups(std::slice::from_ref(&rollup))
+            .is_empty()
+    );
+    let next = crate::resource_monitoring::ResourceRollup {
+        bucket_start_unix_seconds: 1_765_000_080,
+        ..rollup
+    };
+    assert_eq!(restarted.take_new_resource_rollups(&[next]).len(), 1);
+}
+
+#[test]
+fn endpoint_probe_metrics_use_observation_timestamp_and_bounded_labels() {
+    let mut body = String::new();
+    render_endpoint_probe_metrics(
+        &mut body,
+        &[EndpointProbePoint {
+            endpoint_id: "endpoint-a".to_string(),
+            ok: true,
+            skipped: false,
+            latency_ms: Some(42),
+            checked_at_unix_seconds: 1_765_000_020,
+        }],
+    );
+    assert!(body.contains("xp_endpoint_probe_success{endpoint_id=\"endpoint-a\"} 1 1765000020000"));
+    assert!(
+        body.contains("xp_endpoint_probe_latency_ms{endpoint_id=\"endpoint-a\"} 42 1765000020000")
+    );
+    assert!(!body.contains("node=\""));
+}
+
+#[test]
+fn service_monitor_metrics_use_monitor_label_and_observation_timestamp() {
+    let mut body = String::new();
+    render_service_monitor_metrics(
+        &mut body,
+        &[ServiceMonitorPoint {
+            monitor_id: "monitor-a".to_string(),
+            result: "success".to_string(),
+            latency_ms: Some(15),
+            observed_at_unix_seconds: 1_765_000_020,
+            slot_unix_seconds: 1_765_000_000,
+            expected_observers: 2,
+        }],
+    );
+    assert!(body.contains(
+        "xp_service_monitor_result{monitor_id=\"monitor-a\",result=\"success\"} 1 1765000020000"
+    ));
+    assert!(body.contains(
+        "xp_service_monitor_expected_observers{monitor_id=\"monitor-a\"} 2 1765000020000"
+    ));
+}
+
+#[test]
+fn resource_alert_metrics_keep_bounded_labels_and_alert_timestamp() {
+    let mut body = String::new();
+    render_resource_alerts(
+        &mut body,
+        &[crate::resource_monitoring::ResourceAlert {
+            id: "node-a:node.cpu_busy_percent".to_string(),
+            alert_type: "resource_threshold".to_string(),
+            node_id: "node-a".to_string(),
+            scope: "node".to_string(),
+            metric: "cpu_busy_percent".to_string(),
+            severity: "critical".to_string(),
+            opened_at: "2026-01-01T00:00:00Z".to_string(),
+            latest_bucket_start_unix_seconds: 1_765_000_020,
+        }],
+    );
+    assert!(body.contains(concat!(
+        "xp_resource_alert{metric=\"cpu_busy_percent\",scope=\"node\",",
+        "severity=\"critical\"} 1 1765000020000"
+    )));
+    assert!(body.contains(concat!(
+        "xp_resource_alert_opened_timestamp_seconds{metric=\"cpu_busy_percent\",",
+        "scope=\"node\",severity=\"critical\"}"
+    )));
+}
+
+#[test]
+fn traffic_metrics_render_bucket_deltas_with_original_timestamps() {
+    let traffic = crate::node_history::NodeTrafficRollupSnapshot {
+        five_minute: vec![crate::node_history::NodeTrafficBucket {
+            start_at: "2026-01-01T00:00:00Z".to_string(),
+            end_at: "2026-01-01T00:05:00Z".to_string(),
+            uplink_bytes: Some(120),
+            downlink_bytes: Some(240),
+            complete: true,
+            warnings: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let sampling =
+        crate::traffic_source::TrafficSampling::active(crate::traffic_source::TrafficSource::Xray);
+    let mut body = String::new();
+    render_traffic_history(&mut body, Some(&traffic), Some(&sampling));
+    assert!(body.contains("xp_traffic_source_state{state=\"active\"} 1"));
+    assert!(body.contains("xp_traffic_uplink_bytes_delta{resolution=\"5m\"} 120 1767225600000"));
+    assert!(body.contains("xp_traffic_bucket_complete{resolution=\"5m\"} 1 1767225600000"));
+}
+
+#[test]
+fn inbound_ip_metrics_export_node_level_counts_only() {
+    let mut body = String::new();
+    render_inbound_ip_history(
+        &mut body,
+        &[crate::inbound_ip_usage::InboundIpUsageSeriesPoint {
+            minute: "2026-01-01T00:00:00Z".to_string(),
+            count: 7,
+        }],
+        false,
+    );
+    assert!(body.contains("xp_inbound_unique_ips 7 1767225600000"));
+    assert!(body.contains("xp_inbound_online_stats_available 1"));
+    assert!(!body.contains("ip=\""));
+}

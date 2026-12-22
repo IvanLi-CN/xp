@@ -279,6 +279,24 @@ pub(super) async fn admin_get_node_resources_history(
             "resource history from must be before to",
         ));
     }
+    if let Some(client) = super::prometheus_history::client(&state) {
+        return Ok(Json(
+            super::prometheus_history::resource_history(
+                client,
+                super::prometheus_history::ResourceHistoryRequest {
+                    cluster_id: &state.cluster.cluster_id,
+                    node_id: &node_id,
+                    metric: &query.metric,
+                    role: query.role,
+                    from: query.from,
+                    to: query.to,
+                    resolution: query.resolution.as_deref(),
+                    limit,
+                },
+            )
+            .await?,
+        ));
+    }
     let selected_resolution = query
         .resolution
         .as_deref()

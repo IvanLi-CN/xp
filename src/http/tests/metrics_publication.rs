@@ -298,9 +298,18 @@ async fn target_directory_advertises_an_eligible_node() {
     let body = body_json(response).await;
     // A handler that looked the report up by the wrong key, or skipped the store, answers [].
     let groups = body.as_array().expect("target array");
-    assert_eq!(groups.len(), 1, "{body}");
+    assert_eq!(groups.len(), 3, "{body}");
     assert_eq!(groups[0]["labels"]["node"], node_id.as_str());
     assert_eq!(groups[0]["targets"][0], "node-a.fixture.test:443");
+    assert_eq!(groups[0]["labels"]["__metrics_path__"], "/api/metrics");
+    assert_eq!(
+        groups[1]["labels"]["__metrics_path__"],
+        "/api/metrics/endpoints"
+    );
+    assert_eq!(
+        groups[2]["labels"]["__metrics_path__"],
+        "/api/metrics/monitors"
+    );
 }
 
 #[tokio::test]

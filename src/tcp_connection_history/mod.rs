@@ -15,6 +15,7 @@ use crate::{
 mod collector;
 #[cfg(test)]
 mod daily_publish_tests;
+mod latest;
 mod rollup;
 #[cfg(test)]
 mod test_support;
@@ -23,6 +24,7 @@ mod wire;
 pub use collector::{
     ControlListener, ProcTcpRow, collect_full_site_minute, control_listeners, resolve_runtime_uids,
 };
+pub use latest::local_latest_minute;
 pub use rollup::{
     Point, PointSeries, Resolution, aggregate_points, floor_bucket, load_rollups, minute_series,
 };

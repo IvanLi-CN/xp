@@ -327,6 +327,7 @@ async fn sample_ring_is_bounded() {
             samples: VecDeque::with_capacity(MAX_SAMPLES),
             current: None,
             rollup: RollupAccumulator::new(),
+            recent_rollups: VecDeque::new(),
             alert_progress: HashMap::new(),
             pending_gap: None,
         })),
@@ -352,6 +353,7 @@ fn alert_policy_emits_one_open_and_one_recovery_transition() {
         samples: VecDeque::new(),
         current: None,
         rollup: RollupAccumulator::new(),
+        recent_rollups: VecDeque::new(),
         alert_progress: HashMap::new(),
         pending_gap: None,
     };
@@ -390,6 +392,7 @@ fn xp_pss_budget_alerts_at_fixed_warning_and_critical_thresholds() {
         samples: VecDeque::new(),
         current: None,
         rollup: RollupAccumulator::new(),
+        recent_rollups: VecDeque::new(),
         alert_progress: HashMap::new(),
         pending_gap: None,
     };

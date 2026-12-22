@@ -13,6 +13,7 @@ use tokio::{
 };
 use tracing::warn;
 
+mod recent_rollups;
 mod resource_monitoring_collector;
 mod resource_monitoring_logic;
 mod resource_monitoring_policy;
@@ -534,6 +535,7 @@ struct ResourceState {
     samples: VecDeque<ResourceSnapshot>,
     current: Option<ResourceSnapshot>,
     rollup: RollupAccumulator,
+    recent_rollups: VecDeque<ResourceRollup>,
     alert_progress: HashMap<String, AlertProgress>,
     pending_gap: Option<ResourceGap>,
 }
@@ -603,6 +605,7 @@ impl ResourceMonitorHandle {
                 samples: VecDeque::with_capacity(MAX_SAMPLES),
                 current: None,
                 rollup: RollupAccumulator::new(),
+                recent_rollups: VecDeque::with_capacity(61),
                 alert_progress,
                 pending_gap: None,
             })),
@@ -701,6 +704,10 @@ impl ResourceMonitorHandle {
                 rollup.node_id = state.node_id.clone();
                 rollup
             });
+            if let Some(rollup) = &rollup {
+                state.recent_rollups.push_front(rollup.clone());
+                state.recent_rollups.truncate(61);
+            }
             let alert_actions = rollup
                 .as_ref()
                 .map(|rollup| state.evaluate_alerts(rollup, &policy))

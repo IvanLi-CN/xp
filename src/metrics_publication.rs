@@ -27,8 +27,13 @@ use crate::{
     },
 };
 
+mod history;
+pub use history::*;
+
 pub const METRICS_SCRAPE_CAPABILITY: &str = "admin.metrics-scrape-v1";
 pub const METRICS_PATH: &str = "/api/metrics";
+pub const ENDPOINT_METRICS_PATH: &str = "/api/metrics/endpoints";
+pub const MONITOR_METRICS_PATH: &str = "/api/metrics/monitors";
 pub const METRICS_TARGETS_PATH: &str = "/api/metrics/targets";
 
 const TARGET_PORT: u16 = 443;
@@ -632,9 +637,40 @@ pub(crate) fn sample<T: fmt::Display>(
 /// The exposition grammar spells non-finite values `NaN`, `+Inf` and `-Inf`, while Rust's
 /// `Display` emits `inf`, `-inf` and `NaN`; a strict parser rejects the whole body over it.
 fn sample_f64(out: &mut String, name: &str, labels: &[(&str, &str)], value: f64) {
+    sample_prefix(out, name, labels);
+    out.push(' ');
+    push_f64(out, value);
+    out.push('\n');
+}
+
+fn sample_with_timestamp<T: fmt::Display>(
+    out: &mut String,
+    name: &str,
+    labels: &[(&str, &str)],
+    value: T,
+    timestamp_ms: i64,
+) {
+    use std::fmt::Write as _;
+    sample_prefix(out, name, labels);
+    let _ = writeln!(out, " {value} {timestamp_ms}");
+}
+
+fn sample_f64_with_timestamp(
+    out: &mut String,
+    name: &str,
+    labels: &[(&str, &str)],
+    value: f64,
+    timestamp_ms: i64,
+) {
     use std::fmt::Write as _;
     sample_prefix(out, name, labels);
     out.push(' ');
+    push_f64(out, value);
+    let _ = writeln!(out, " {timestamp_ms}");
+}
+
+fn push_f64(out: &mut String, value: f64) {
+    use std::fmt::Write as _;
     if value.is_nan() {
         out.push_str("NaN");
     } else if value.is_infinite() {
@@ -649,7 +685,6 @@ fn sample_f64(out: &mut String, name: &str, labels: &[(&str, &str)], value: f64)
     } else {
         let _ = write!(out, "{value}");
     }
-    out.push('\n');
 }
 
 fn sample_prefix(out: &mut String, name: &str, labels: &[(&str, &str)]) {
@@ -722,18 +757,24 @@ pub fn scrape_targets(
             continue;
         }
         let node = node_refs[0];
-        let mut labels = BTreeMap::new();
-        labels.insert("__metrics_path__".to_string(), METRICS_PATH.to_string());
-        labels.insert("__scheme__".to_string(), "https".to_string());
-        labels.insert("cluster".to_string(), cluster_id.to_string());
-        labels.insert("node".to_string(), node.node_id.clone());
-        labels.insert("node_name".to_string(), bounded_node_name(&node.node_name));
-        groups.push(ScrapeTargetGroup {
-            targets: vec![address],
-            labels,
-        });
+        for path in [METRICS_PATH, ENDPOINT_METRICS_PATH, MONITOR_METRICS_PATH] {
+            let mut labels = BTreeMap::new();
+            labels.insert("__metrics_path__".to_string(), path.to_string());
+            labels.insert("__scheme__".to_string(), "https".to_string());
+            labels.insert("cluster".to_string(), cluster_id.to_string());
+            labels.insert("node".to_string(), node.node_id.clone());
+            labels.insert("node_name".to_string(), bounded_node_name(&node.node_name));
+            groups.push(ScrapeTargetGroup {
+                targets: vec![address.clone()],
+                labels,
+            });
+        }
     }
-    groups.sort_by(|left, right| left.labels["node"].cmp(&right.labels["node"]));
+    groups.sort_by(|left, right| {
+        left.labels["node"]
+            .cmp(&right.labels["node"])
+            .then_with(|| left.labels["__metrics_path__"].cmp(&right.labels["__metrics_path__"]))
+    });
     groups
 }
 

@@ -16,8 +16,8 @@ use crate::{
     http::ApiError,
     state::history_repository::query::Completeness,
     uptime_monitor::{
-        ExpectedSlotRange, UPTIME_HISTORY_SCHEMA, UptimeHistoryPayload, current_status,
-        normalized_observer_set,
+        ExpectedSlotRange, ObservationOutcome, UPTIME_HISTORY_SCHEMA, UptimeHistoryPayload,
+        current_status, normalized_observer_set,
     },
 };
 
@@ -40,6 +40,23 @@ pub(super) async fn admin_get_service_monitor_history(
     let requested_limit = query.limit.unwrap_or(MAX_HISTORY_POINTS);
     let limit = requested_limit.clamp(1, MAX_HISTORY_POINTS);
     let (resolution, seconds) = select_resolution(query.resolution.as_deref(), start, end, limit)?;
+    if let Some(client) = super::super::prometheus_history::client(&state) {
+        return Ok(Json(
+            prometheus_service_monitor_history(
+                client,
+                &state.cluster.cluster_id,
+                &monitor_id,
+                start,
+                end,
+                &resolution,
+                seconds,
+                limit,
+                query.observer_id.as_deref(),
+                now,
+            )
+            .await?,
+        ));
+    }
     let repository = super::super::history_repository::query_service_monitor_history(
         &state,
         &monitor_id,
@@ -235,6 +252,212 @@ pub(super) async fn admin_get_service_monitor_history(
         gaps,
         skew_seconds: 0,
     }))
+}
+
+fn escape_label(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prometheus_service_monitor_history(
+    client: &crate::prometheus_query::PrometheusQueryClient,
+    cluster_id: &str,
+    monitor_id: &str,
+    start: u64,
+    end: u64,
+    resolution: &str,
+    seconds: u64,
+    limit: usize,
+    observer_filter: Option<&str>,
+    now: u64,
+) -> Result<ServiceMonitorHistoryResponse, ApiError> {
+    let selector = format!(
+        "monitor_id=\"{}\",cluster=\"{}\"",
+        escape_label(monitor_id),
+        escape_label(cluster_id)
+    );
+    let result_query = format!("xp_service_monitor_result{{{selector}}}");
+    let slot_query = format!("xp_service_monitor_slot_timestamp_seconds{{{selector}}}");
+    let expected_query = format!("xp_service_monitor_expected_observers{{{selector}}}");
+    let latency_query = format!("xp_service_monitor_latency_ms{{{selector}}}");
+    let step = seconds.max(60);
+    let (result_series, slot_series, expected_series, latency_series) = tokio::join!(
+        client.query_range(&result_query, start as i64, end as i64, step),
+        client.query_range(&slot_query, start as i64, end as i64, step),
+        client.query_range(&expected_query, start as i64, end as i64, step),
+        client.query_range(&latency_query, start as i64, end as i64, step),
+    );
+    let result_series = result_series.map_err(super::super::prometheus_history::api_error)?;
+    let slot_series = slot_series.map_err(super::super::prometheus_history::api_error)?;
+    let expected_series = expected_series.map_err(super::super::prometheus_history::api_error)?;
+    let latency_series = latency_series.map_err(super::super::prometheus_history::api_error)?;
+    let mut results = BTreeMap::<(String, i64), String>::new();
+    for series in &result_series {
+        let Some(result) = series.labels.get("result") else {
+            continue;
+        };
+        let node = series.labels.get("node").cloned().unwrap_or_default();
+        for (timestamp, value) in &series.values {
+            if *value >= 0.5 {
+                results.insert((node.clone(), timestamp.floor() as i64), result.clone());
+            }
+        }
+    }
+    let slots = super::super::prometheus_history::series_by_label(&slot_series, "node");
+    let expected = super::super::prometheus_history::series_by_label(&expected_series, "node");
+    let latency = super::super::prometheus_history::series_by_label(&latency_series, "node");
+    let mut buckets = BTreeMap::<u64, ObservationRollup>::new();
+    let mut expected_observer_counts_by_slot = BTreeMap::<u64, u32>::new();
+    let mut seen = BTreeSet::<(String, u64)>::new();
+    let mut latest_observed_at: Option<u64> = None;
+    for (node, values) in &slots {
+        if observer_filter.is_some_and(|filter| filter != node) {
+            continue;
+        }
+        for (evaluation, slot_value) in values {
+            let slot = slot_value.round().max(0.0) as u64;
+            if slot < start || slot > end || !seen.insert((node.clone(), slot)) {
+                continue;
+            }
+            let Some(result) = results.get(&(node.clone(), *evaluation)) else {
+                continue;
+            };
+            let outcome = match result.as_str() {
+                "success" => ObservationOutcome::Success,
+                "failure" => ObservationOutcome::Failure,
+                "unsupported" => ObservationOutcome::Unsupported,
+                _ => ObservationOutcome::Suspended,
+            };
+            let expected_observer_count = expected
+                .get(node)
+                .and_then(|values| values.get(evaluation))
+                .map(|value| value.round().max(1.0) as u32)
+                .unwrap_or(1);
+            let latency_ms = latency
+                .get(node)
+                .and_then(|values| values.get(evaluation))
+                .map(|value| value.max(0.0).round() as u32);
+            let observed_at = (*evaluation).max(0) as u64;
+            latest_observed_at =
+                Some(latest_observed_at.map_or(observed_at, |current| current.max(observed_at)));
+            expected_observer_counts_by_slot
+                .entry(slot)
+                .and_modify(|current| *current = (*current).max(expected_observer_count))
+                .or_insert(expected_observer_count);
+            let observation = Observation {
+                monitor_id: monitor_id.to_string(),
+                revision: 0,
+                observer_node_id: node.clone(),
+                observer_set_node_ids: Vec::new(),
+                expected_observer_count,
+                slot_unix_seconds: slot,
+                observed_at_unix_seconds: observed_at,
+                outcome,
+                error: None,
+                latency_ms,
+                status_code: None,
+                packet_loss_percent: 0,
+                ad_hoc: false,
+            };
+            let bucket_start = observed_at / seconds * seconds;
+            buckets
+                .entry(bucket_start)
+                .or_default()
+                .record(&observation);
+        }
+    }
+    let first_bucket = start / seconds * seconds;
+    let last_bucket = end / seconds * seconds;
+    let bucket_count = last_bucket
+        .saturating_sub(first_bucket)
+        .saturating_div(seconds)
+        .saturating_add(1);
+    let visible_bucket_count = bucket_count.min(u64::try_from(limit).unwrap_or(u64::MAX));
+    let visible_first_bucket = last_bucket.saturating_sub(
+        visible_bucket_count
+            .saturating_sub(1)
+            .saturating_mul(seconds),
+    );
+    let mut bucket_start = visible_first_bucket;
+    let empty_ranges = BTreeSet::new();
+    let mut missing_expected_snapshot = false;
+    let mut points = Vec::new();
+    while bucket_start <= last_bucket {
+        let mut rollup = buckets.remove(&bucket_start).unwrap_or_default();
+        let bucket_end = bucket_start
+            .saturating_add(seconds.saturating_sub(1))
+            .min(end);
+        let expected = expected_observations_in_bucket(
+            &expected_observer_counts_by_slot,
+            &empty_ranges,
+            bucket_start.max(start),
+            bucket_end,
+            observer_filter.is_some(),
+        );
+        if expected == 0 && rollup.executed > 0 {
+            missing_expected_snapshot = true;
+        }
+        rollup.expected = expected.max(rollup.executed);
+        points.push(HistoryPoint {
+            start_unix_seconds: bucket_start,
+            end_unix_seconds: bucket_end,
+            availability_percent: rollup.availability_percent(),
+            coverage_percent: rollup.coverage_percent(),
+            rollup,
+        });
+        let Some(next) = bucket_start.checked_add(seconds) else {
+            break;
+        };
+        bucket_start = next;
+    }
+    let truncated = bucket_count > u64::try_from(limit).unwrap_or(u64::MAX);
+    if truncated {
+        points.drain(..points.len().saturating_sub(limit));
+    }
+    let expected = points
+        .iter()
+        .map(|point| point.rollup.expected)
+        .sum::<u64>();
+    let executed = points
+        .iter()
+        .map(|point| point.rollup.executed)
+        .sum::<u64>();
+    let gaps = points
+        .iter()
+        .filter(|point| point.rollup.executed < point.rollup.expected)
+        .map(|point| HistoryGap {
+            start_unix_seconds: point.start_unix_seconds,
+            end_unix_seconds: point.end_unix_seconds,
+            expected: point.rollup.expected,
+            executed: point.rollup.executed,
+        })
+        .collect::<Vec<_>>();
+    let quality = if truncated || missing_expected_snapshot || !gaps.is_empty() {
+        HistoryQuality::Partial
+    } else {
+        HistoryQuality::Complete
+    };
+    Ok(ServiceMonitorHistoryResponse {
+        monitor_id: monitor_id.to_string(),
+        resolution: resolution.to_string(),
+        coverage_percent: (expected > 0).then(|| executed as f64 * 100.0 / expected as f64),
+        watermark_unix_seconds: latest_observed_at,
+        freshness_seconds: latest_observed_at.map(|observed| now.saturating_sub(observed)),
+        quality,
+        points,
+        truncated,
+        gaps,
+        skew_seconds: 0,
+    })
 }
 
 fn collect_expected_slots(

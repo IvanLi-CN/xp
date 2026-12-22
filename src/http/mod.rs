@@ -34,6 +34,7 @@ mod mihomo_import_api;
 mod mihomo_resource_route;
 mod node_delete;
 mod node_rejoin;
+mod prometheus_history;
 mod raft_admin;
 mod raft_write_error;
 mod resource_alerts;
@@ -200,6 +201,8 @@ pub struct AppState {
     pub reverse_relay: crate::reverse_relay::ReverseRelayRuntime,
     pub internal_idempotency: InternalIdempotencyLedger,
     pub admin_token_verifier: AdminTokenVerifier,
+    pub prometheus_query: Option<Arc<crate::prometheus_query::PrometheusQueryClient>>,
+    pub metrics_replay: Arc<std::sync::Mutex<crate::metrics_publication::MetricsReplayState>>,
 }
 #[derive(Debug)]
 pub struct ApiError {
@@ -1048,6 +1051,12 @@ pub fn build_router_with_mesh_telemetry(
     );
     // Handed back so a route test can publish a known sample instead of whatever the host read.
     let exported_monitor = resource_monitoring.clone();
+    let prometheus_query = crate::prometheus_query::PrometheusQueryClient::from_config(&config)
+        .expect("parse Prometheus query configuration")
+        .map(Arc::new);
+    let metrics_replay = crate::metrics_publication::MetricsReplayState::load(
+        config.data_dir.join("metrics-replay.json"),
+    );
     let app_state = AppState {
         config: Arc::new(config),
         store,
@@ -1081,6 +1090,8 @@ pub fn build_router_with_mesh_telemetry(
         reverse_relay: crate::reverse_relay::ReverseRelayRuntime::default(),
         internal_idempotency,
         admin_token_verifier: auth_state.verifier.clone(),
+        prometheus_query,
+        metrics_replay: Arc::new(std::sync::Mutex::new(metrics_replay)),
     };
     spawn_mesh_probe_worker(app_state.clone());
     spawn_mesh_public_probe_worker(app_state.clone());
@@ -2884,6 +2895,15 @@ async fn admin_get_node_history(
             .get_node(&node_id)
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
+    if let Some(client) = prometheus_history::client(&state) {
+        let history =
+            prometheus_history::node_history_snapshot(client, &state.cluster.cluster_id, &node_id)
+                .await?;
+        return Ok(Json(AdminNodeHistoryResponse {
+            node,
+            history: Some(history),
+        }));
+    }
     let history = state.node_history.snapshot(&node_id).await;
     Ok(Json(AdminNodeHistoryResponse { node, history }))
 }
@@ -2904,6 +2924,12 @@ async fn admin_get_node_traffic(
             .get_node(&node_id)
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
+    if let Some(client) = prometheus_history::client(&state) {
+        let traffic =
+            prometheus_history::traffic_report(client, &state.cluster.cluster_id, &node_id, window)
+                .await?;
+        return Ok(Json(AdminNodeTrafficResponse { node, traffic }));
+    }
     let traffic = state
         .node_history
         .node_traffic_report(&node_id, window, Utc::now())
@@ -5445,13 +5471,29 @@ async fn admin_get_endpoint_probe_history(
     Query(q): Query<EndpointProbeHistoryQuery>,
 ) -> Result<Json<AdminEndpointProbeHistoryResponse>, ApiError> {
     let hours = q.hours.unwrap_or(24).clamp(1, 24) as usize;
-    let store = state.store.lock().await;
-    if store.get_endpoint(&endpoint_id).is_none() {
-        return Err(ApiError::not_found(format!(
-            "endpoint not found: {endpoint_id}"
-        )));
-    }
     let now = Utc::now();
+    let participants = {
+        let store = state.store.lock().await;
+        if store.get_endpoint(&endpoint_id).is_none() {
+            return Err(ApiError::not_found(format!(
+                "endpoint not found: {endpoint_id}"
+            )));
+        }
+        endpoint_probe_participant_counts_for_window(&store, now, hours)
+    };
+    if let Some(client) = prometheus_history::client(&state) {
+        let response = prometheus_history::endpoint_probe_history(
+            client,
+            &state.cluster.cluster_id,
+            &endpoint_id,
+            hours,
+            now,
+            &participants,
+        )
+        .await?;
+        return Ok(Json(response));
+    }
+    let store = state.store.lock().await;
     Ok(Json(build_endpoint_probe_history_response(
         &store,
         &endpoint_id,

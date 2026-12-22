@@ -536,7 +536,7 @@
   "src/http/tests.rs": {
     "long_line_count": 3,
     "max_line_length": 142,
-    "source_lines": 10018
+    "source_lines": 10026
   },
   "src/ip_geo_db.rs": {
     "long_line_count": 2,
@@ -665,7 +665,8 @@
   },
   "src/reconcile/tests.rs": {
     "long_line_count": 8,
-    "max_line_length": 237
+    "max_line_length": 237,
+    "source_lines": 1006
   },
   "src/reverse_mesh_runtime.rs": {
     "long_line_count": 1,

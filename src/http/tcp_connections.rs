@@ -680,6 +680,35 @@ pub(super) async fn admin_get_node_tcp_connections(
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
 
+    if let Some(client) = super::prometheus_history::client(&state) {
+        let snapshot = super::prometheus_history::tcp_connection_history(
+            client,
+            &state.cluster.cluster_id,
+            &node_id,
+            window,
+            resolution,
+        )
+        .await?;
+        let report = {
+            let store = state.store.lock().await;
+            TcpConnectionUsageWindowView {
+                window_start: snapshot.window_start.to_rfc3339(),
+                window_end: snapshot.window_end.to_rfc3339(),
+                warnings: Vec::new(),
+                endpoints: build_tcp_connection_endpoint_views(&store, &node_id)
+                    .into_iter()
+                    .map(|endpoint| TcpConnectionUsageEndpointOption {
+                        endpoint_id: endpoint.endpoint_id,
+                        endpoint_tag: endpoint.endpoint_tag,
+                        port: endpoint.port,
+                    })
+                    .collect(),
+                per_endpoint_series: Vec::new(),
+            }
+        };
+        return Ok(admin_tcp_response(node, report, snapshot, compact));
+    }
+
     // 30d/90d come from a ready repository and never depend on the target node being online.
     if window.is_long_term() {
         return admin_get_node_tcp_connections_from_repository(
