@@ -48,13 +48,15 @@ README 均已明示。
   共享 `HealthRegistry`；`fallback` 选首个健康成员，`url-test` 选健康且延迟最低成员并尊重
   `tolerance`，`load-balance` 在健康成员间轮询。探测只做经成员隧道到测试 URL 主机的 TCP 建连，
   不发起 TLS/HTTP 请求；DNS 解析与建连共用组 `timeout`，按批并发探测；健康按 `(endpoint, url)`
-  隔离；`load-balance` 仅接受 `round-robin`，其他策略在编译期报错；`max-failed-times` 尚未实现。
-  `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 只按当前
-  选中成员建池。
+  隔离；`load-balance` 仅接受 `round-robin`，其他 `load-balance` 策略在编译期报错；
+  `max-failed-times` 尚未实现。
+  `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select` 只按当前选中成员
+  建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中。
 - 规则扩展：`routing.rs` 新增 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
   `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
   支持 `no-resolve`/`src` 与端口范围；`FlowContext` 携带源地址/端口与入站类型。
-  `IP-SUFFIX` 按地址低位前缀位比较并接受 IPv4/IPv6；`DOMAIN-REGEX` 保留逗号/括号/转义，
+  `IP-SUFFIX` 按地址低位前缀位比较并接受 IPv4/IPv6；`IP-CIDR`/`SRC-IP-CIDR` 也同时接受
+  IPv4/IPv6；`DOMAIN-REGEX` 保留逗号/括号/转义，
   provider 行同样受单行 512 字节与逻辑嵌套 16 层限制。`RULE-SET` 支持 classical / ipcidr /
   domain provider 与 `src` 参数，provider 单行错误进入诊断而不是中止导入；`GEOIP` /
   `SRC-GEOIP` 按导入的 GeoIP 表匹配，合并相邻 CIDR 后按 524,288 个范围上限计数；
@@ -87,8 +89,8 @@ TCP 建连而不是完整 HTTP 探测，且 `max-failed-times` 未生效；`sche
 档位是上限而不是静默裁剪：`ClientConfig::validate_with(profile)` 检查
 `limits.max_connections`、`limits.tcp_buffer_kib`、`dns.cache_entries` 与规则编译上限；
 daemon 的启动、`PUT /api/config`、`PUT /api/routing`、`PUT /api/subscription`、导入/刷新、
-`apply_config` 与 core 的 `Prepare` 都走同一校验。超限时报错包含字段、档位和上限，并提示
-`use --profile soft or lower it`。
+`apply_config` 与 core 的 `Prepare` 都走同一校验。数值上限错误包含字段、档位和上限，并提示
+`use --profile soft or lower it`；本地规则超过档位上限时报错包含规则行号和上限。
 
 | 项                          | soft  | hard |
 | --------------------------- | ----- | ---- |
@@ -113,7 +115,7 @@ runtime；`config.rs` 的 `validate_with` 与 `routing.rs` 的 `compile_with_lim
 
 agent VM 实跑（x86_64 musl）：
 
-- `cargo test -p xp-client --all-targets`：87 passed；`clippy -D warnings` 通过。
+- `cargo test -p xp-client --all-targets`：当时 87 passed；`clippy -D warnings` 通过。
 - `--profile hard` 启动 daemon：`/api/status` 返回 `"profile":"hard"`，daemon 门禁全部通过
   （热切换、升级 9.9.9、坏 checksum 拒绝、失败脚本回滚 `rolled_back=true`）。
 - `--profile hard` 启动 core 跑 `routing-e2e`：`routing-e2e: PASS`。
@@ -164,7 +166,7 @@ PROFILE=hard BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client
 - `rule` + `REJECT`：请求失败、无 origin 连接，`rejected_flows=1`。
 - 切回 `rule` + `PROXY`：正文恢复 `peer=10.99.0.1`，`proxy_flows=2`；全程 core pid 不变。
 
-- 回归：`cargo test -p xp-client` 87 passed（Linux）。
+- 回归：`cargo test -p xp-client` 当时 87 passed（Linux）。
 - 回归：`cargo clippy -p xp-client --all-targets -- -D warnings` 通过。
 - 回归：`s1-e2e`、`lan-e2e`、`protocol-e2e`、`refresh-e2e`、`daemon-test` 全部通过。
 
@@ -675,7 +677,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：103 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+- `cargo test -p xp-client`：117 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。

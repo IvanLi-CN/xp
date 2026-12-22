@@ -103,7 +103,11 @@ pub(super) fn parse_rule(
     groups: &CompiledGroups,
     context: &CompileContext<'_>,
 ) -> std::result::Result<(CompiledRule, Option<String>), String> {
-    let fields = split_rule_fields(line, true);
+    let fields = if is_domain_regex_line(line) {
+        split_domain_regex_rule(line, groups)?
+    } else {
+        split_rule_fields(line, true)
+    };
     let Some(kind) = fields.first() else {
         return Err("empty rule".into());
     };
@@ -138,7 +142,7 @@ pub(super) fn parse_matcher(
     payload: &str,
     params: &[&str],
     context: &CompileContext<'_>,
-    strict: bool,
+    _strict: bool,
 ) -> std::result::Result<Matcher, String> {
     match kind {
         "DOMAIN" => Ok(Matcher::Domain(normalize_domain(payload)?)),
@@ -162,11 +166,12 @@ pub(super) fn parse_matcher(
         "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
             let (source, _) = parse_ip_params(params)?;
             let source = source || kind.starts_with("SRC-");
-            let ipv6 = kind.ends_with('6') || (!strict && payload.trim().contains(':'));
-            Ok(Matcher::Ip {
-                net: parse_ipnet(payload, ipv6)?,
-                source,
-            })
+            let net = if kind.ends_with('6') {
+                parse_ipnet(payload, true)?
+            } else {
+                parse_ipnet_auto(payload)?
+            };
+            Ok(Matcher::Ip { net, source })
         }
         "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
             let (source, _) = parse_ip_params(params)?;
@@ -272,32 +277,72 @@ pub(super) fn parse_logic(
         return Err(format!("{kind} payload must be wrapped in parentheses"));
     };
     let mut parts = Vec::new();
-    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut start = None;
+    let mut regex_mode = false;
+    let mut regex_decided = false;
+    let mut escaped = false;
+    let mut in_class = false;
     for (index, ch) in inner.char_indices() {
+        if paren_depth == 1 && !regex_decided && ch == ',' {
+            let begin = start.unwrap_or(0);
+            regex_mode = inner[begin..index]
+                .trim()
+                .eq_ignore_ascii_case("DOMAIN-REGEX");
+            regex_decided = true;
+            continue;
+        }
+        if regex_mode {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if in_class {
+                if ch == ']' {
+                    in_class = false;
+                }
+                continue;
+            }
+            if ch == '[' {
+                in_class = true;
+                continue;
+            }
+        }
         match ch {
             '(' => {
-                if depth == 0 {
+                if paren_depth == 0 {
                     start = Some(index + 1);
+                    regex_mode = false;
+                    regex_decided = false;
+                    escaped = false;
+                    in_class = false;
                 }
-                depth += 1;
+                paren_depth += 1;
             }
             ')' => {
-                if depth == 0 {
+                if paren_depth == 0 {
                     return Err(format!("{kind} has an unmatched ')'"));
                 }
-                depth -= 1;
-                if depth == 0
+                paren_depth -= 1;
+                if paren_depth == 0
                     && let Some(begin) = start.take()
                 {
                     parts.push(&inner[begin..index]);
+                    regex_mode = false;
+                    regex_decided = false;
+                    escaped = false;
+                    in_class = false;
                 }
             }
-            ',' if depth == 0 => {}
+            ',' if paren_depth == 0 => {}
             _ => {}
         }
     }
-    if depth != 0 {
+    if paren_depth != 0 {
         return Err(format!("{kind} has an unmatched '('"));
     }
     if parts.is_empty() {
@@ -338,7 +383,27 @@ fn split_top_level(line: &str) -> Vec<&str> {
     let mut fields = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
+    let mut escaped = false;
+    let mut in_class = false;
     for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+            continue;
+        }
         match ch {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
@@ -372,6 +437,62 @@ pub(super) fn split_rule_fields(line: &str, has_target: bool) -> Vec<&str> {
         }
     }
     split_top_level(trimmed)
+}
+
+fn is_domain_regex_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("DOMAIN-REGEX"))
+        && trimmed.as_bytes().get(12) == Some(&b',')
+}
+
+fn is_known_target(value: &str, groups: &CompiledGroups) -> bool {
+    groups.lookup(value).is_some()
+        || matches!(
+            value.to_ascii_uppercase().as_str(),
+            "DIRECT" | "PROXY" | "REJECT" | "REJECT-DROP" | "PASS"
+        )
+}
+
+fn split_domain_regex_rule<'a>(
+    line: &'a str,
+    groups: &CompiledGroups,
+) -> std::result::Result<Vec<&'a str>, String> {
+    let trimmed = line.trim();
+    let rest = &trimmed[13..];
+    let tokens: Vec<&str> = rest.split(',').map(str::trim).collect();
+    let Some((last, earlier)) = tokens.split_last() else {
+        return Err("DOMAIN-REGEX needs a regex and target".into());
+    };
+    if earlier.is_empty() || last.is_empty() {
+        return Err("DOMAIN-REGEX needs a regex and target".into());
+    }
+    let known_last = is_known_target(last, groups);
+    if !known_last {
+        if earlier[1..]
+            .iter()
+            .any(|token| is_known_target(token, groups))
+        {
+            return Err("DOMAIN-REGEX has fields after its target".into());
+        }
+        if last
+            .chars()
+            .any(|ch| ch.is_whitespace() || "^$.*+?[](){}|\\".contains(ch))
+        {
+            return Err(format!(
+                "DOMAIN-REGEX has invalid or missing target '{last}'"
+            ));
+        }
+    }
+    let Some((regex, _)) = rest.rsplit_once(',') else {
+        return Err("DOMAIN-REGEX needs a regex and target".into());
+    };
+    let regex = regex.trim();
+    if regex.is_empty() {
+        return Err("DOMAIN-REGEX regex is empty".into());
+    }
+    Ok(vec!["DOMAIN-REGEX", regex, last])
 }
 
 fn parse_target(
@@ -463,6 +584,45 @@ fn parse_ipnet(raw: &str, ipv6: bool) -> std::result::Result<IpNet, String> {
             network: u32::from(address) & mask_v4(prefix),
             prefix,
         })
+    }
+}
+
+fn parse_ipnet_auto(raw: &str) -> std::result::Result<IpNet, String> {
+    let (address, prefix) = match raw.split_once('/') {
+        Some((address, prefix)) => (
+            address,
+            Some(
+                prefix
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid CIDR prefix in '{raw}'"))?,
+            ),
+        ),
+        None => (raw, None),
+    };
+    let address: IpAddr = address
+        .parse()
+        .map_err(|_| format!("invalid CIDR address '{address}'"))?;
+    match address {
+        IpAddr::V4(address) => {
+            let prefix = prefix.unwrap_or(32);
+            if prefix > 32 {
+                return Err(format!("IPv4 prefix {prefix} is outside 0..=32"));
+            }
+            Ok(IpNet::V4 {
+                network: u32::from(address) & mask_v4(prefix),
+                prefix,
+            })
+        }
+        IpAddr::V6(address) => {
+            let prefix = prefix.unwrap_or(128);
+            if prefix > 128 {
+                return Err(format!("IPv6 prefix {prefix} is outside 0..=128"));
+            }
+            Ok(IpNet::V6 {
+                network: u128::from(address) & mask_v6(prefix),
+                prefix,
+            })
+        }
     }
 }
 

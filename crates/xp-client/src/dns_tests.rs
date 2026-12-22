@@ -253,13 +253,26 @@ fn ignores_responses() {
 
 #[test]
 fn expired_answers_do_not_evict_live_entries() {
-    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 2);
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
     let address = |last| vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, last))];
-    resolver.store("live.example", TYPE_A, address(1), 60);
-    resolver.store("soon.example", TYPE_A, address(2), 1);
+    for index in 0..15 {
+        resolver.store(
+            &format!("live-{index}.example"),
+            TYPE_A,
+            address(index as u8),
+            60,
+        );
+    }
+    resolver.store("soon.example", TYPE_A, address(15), 1);
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    resolver.store("fresh.example", TYPE_A, address(3), 60);
-    assert!(resolver.lookup("live.example", TYPE_A).is_some());
+    resolver.store("fresh.example", TYPE_A, address(16), 60);
+    for index in 0..15 {
+        assert!(
+            resolver
+                .lookup(&format!("live-{index}.example"), TYPE_A)
+                .is_some()
+        );
+    }
     assert!(resolver.lookup("soon.example", TYPE_A).is_none());
     assert!(resolver.lookup("fresh.example", TYPE_A).is_some());
 }

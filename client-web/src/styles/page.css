@@ -400,8 +400,25 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
   }
-  button.proxy-tile { cursor: pointer; }
-  button.proxy-tile:hover:not(:disabled) { border-color: var(--primary); }
+  button.proxy-tile {
+    display: grid;
+    align-items: stretch;
+    justify-content: stretch;
+    height: auto;
+    padding: 0.5rem 0.625rem;
+    font: inherit;
+    font-size: 0.8125rem;
+    color: var(--fg);
+    background: var(--card);
+    border-radius: var(--radius);
+    box-shadow: none;
+    cursor: pointer;
+  }
+  button.proxy-tile:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--card);
+    border-color: var(--primary);
+  }
   button.proxy-tile:disabled { opacity: 0.6; cursor: wait; pointer-events: auto; }
   .proxy-tile-top {
     display: flex;

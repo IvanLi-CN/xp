@@ -279,28 +279,32 @@ _Avoid_: Any URL, proxied resource
 
 **Routing Mode**:
 The client's selected policy for non-DNS flows: `global` sends every flow through the selected
-endpoint, `rule` evaluates the ordered rule list, and `direct` sends every flow over the WAN.
+member of the `GLOBAL` Policy Group, `rule` evaluates the ordered rule list, and `direct` sends
+every flow over the WAN.
 _Avoid_: Proxy mode, bypass mode, transparent flag
 
 **Routing Rule**:
 One ordered Mihomo-style match condition with a Policy Target. The first matching rule wins; a
-terminal `MATCH` rule supplies the fallback when present.
+terminal `MATCH` rule supplies the fallback when present; without one, rule mode falls back to
+`DIRECT`.
 _Avoid_: Filter, ACL, rule line
 
 **Policy Target**:
-The outcome a routing rule selects for a flow: `DIRECT`, `PROXY` (the selected endpoint), `REJECT`,
-a named Policy Group, or an endpoint.
+The outcome a routing rule selects for a flow: `DIRECT`, `PROXY` (the selected endpoint), `REJECT` /
+`REJECT-DROP`, a named Policy Group, or an endpoint.
 _Avoid_: Node choice, policy action
 
 **Policy Group**:
-A named Mihomo-style collection of endpoints, other Policy Groups, `DIRECT`, or `REJECT`. A
-`select` group exposes a manually chosen member; automatic group types pick a member from the
-same list. Rules name a Policy Group and resolution walks the group graph to an endpoint.
+A named Mihomo-style collection of endpoints, other Policy Groups, `DIRECT`, `PROXY`, `REJECT`, or
+`REJECT-DROP`. A `select` group exposes a manually chosen member; automatic group types pick a
+member from the same list. Rules name a Policy Group and resolution walks the group graph to an
+endpoint.
 _Avoid_: Proxy pool, node list, strategy set
 
 **GLOBAL Policy Group**:
-The built-in `select` Policy Group containing every endpoint, user Policy Group, `DIRECT`, `REJECT`,
-and the legacy `PROXY` alias. `global` Routing Mode dials the selected member of `GLOBAL`.
+The built-in `select` Policy Group containing every endpoint, user Policy Group, `DIRECT`, and
+`REJECT`; the legacy `PROXY` alias is included only for a legacy single-server configuration.
+`global` Routing Mode dials the selected member of `GLOBAL`.
 _Avoid_: Global proxy, default group
 
 **Subscription Rules**:
@@ -328,8 +332,8 @@ sets without memory pressure.
 _Avoid_: x86 router, server
 
 **Hard Router**:
-A memory-constrained router, typically around 128 MiB RAM, that keeps working sets and
-concurrency small.
+A memory-constrained router, typically 128–255 MiB RAM (`auto` selects `hard` below 256 MiB),
+that keeps working sets and concurrency small.
 _Avoid_: Low-end, embedded mode
 
 ## DDNS

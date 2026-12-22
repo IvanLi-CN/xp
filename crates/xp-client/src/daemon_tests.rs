@@ -88,6 +88,12 @@ fn remap_drops_vanished_endpoint_references() {
     ];
     let mut next = config();
     next.endpoints = vec![endpoint("new-a", "A", "a.example.com:443")];
+    next.selected = "old-a".into();
+    next.projection = Some(crate::config::ProjectionState {
+        generation: "g".into(),
+        interval_secs: None,
+        preferred_selected: "old-b".into(),
+    });
     let mut group = crate::policy_groups::ProxyGroup {
         name: "G".into(),
         kind: crate::policy_groups::GroupType::Select,
@@ -120,6 +126,14 @@ fn remap_drops_vanished_endpoint_references() {
         vec!["new-a", "DIRECT", "OtherGroup"]
     );
     assert_eq!(next.routing.proxy_groups[0].default_selected, None);
+    assert_eq!(next.selected, "new-a");
+    assert_eq!(
+        next.projection
+            .as_ref()
+            .expect("projection")
+            .preferred_selected,
+        ""
+    );
     assert_eq!(
         next.routing.group_selections,
         std::collections::BTreeMap::from([
@@ -127,4 +141,49 @@ fn remap_drops_vanished_endpoint_references() {
             ("Keep".to_owned(), "OtherGroup".to_owned()),
         ])
     );
+}
+
+#[test]
+fn prune_removes_groups_left_empty_after_endpoint_removal() {
+    let mut next = config();
+    let old = vec![crate::config::Endpoint {
+        id: "old-a".into(),
+        name: "A".into(),
+        server: crate::config::ServerConfig {
+            address: "a.example.com:443".into(),
+            transport: crate::config::TransportConfig::Hysteria2 {
+                server_name: "hy.example.com".into(),
+                auth: "secret".into(),
+                cert_pin_sha256: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        },
+    }];
+    let group = |name: &str, members: &[&str]| crate::policy_groups::ProxyGroup {
+        name: name.into(),
+        kind: crate::policy_groups::GroupType::Select,
+        proxies: members.iter().map(|member| (*member).to_owned()).collect(),
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: false,
+        hidden: false,
+        disable_udp: false,
+    };
+    next.routing.proxy_groups = vec![group("G", &["old-a"]), group("H", &["G", "DIRECT"])];
+    next.routing.group_selections = std::collections::BTreeMap::from([
+        ("G".to_owned(), "old-a".to_owned()),
+        ("H".to_owned(), "G".to_owned()),
+    ]);
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    crate::daemon_util::prune_empty_groups(&mut next);
+    assert_eq!(next.routing.proxy_groups.len(), 1);
+    assert_eq!(next.routing.proxy_groups[0].name, "H");
+    assert_eq!(next.routing.proxy_groups[0].proxies, vec!["DIRECT"]);
+    assert!(!next.routing.group_selections.contains_key("G"));
+    assert!(!next.routing.group_selections.contains_key("H"));
 }

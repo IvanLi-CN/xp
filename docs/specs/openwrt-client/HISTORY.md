@@ -2,7 +2,7 @@
 
 ## 2026-12-22：PR #587 评审整改
 
-- 快照构建：动态策略组按任一成员可能被选中来建池，`select`/`relay` 只解析当前选中端点；动态组
+- 快照构建：动态策略组按任一成员可能被选中来建池，`select` 只解析当前选中端点；动态组
   中不可解析的成员跳过建池并由健康探测标为不健康，只有确定会拨号的端点解析失败才拒绝快照。DNS
   路径跟随实际 DNS 端点（`global` 用 `GLOBAL` 选中成员），`endpoint_key` 只绑定 DNS 端点；
   `Activate` 继承上一代 `HealthRegistry` 并唤醒健康任务。
@@ -19,13 +19,19 @@
   radio 并在结束时恢复已保存模式；模式/策略组/规则写入串行化，避免并发覆盖。
 - 端点刷新重映射删除已消失端点引用（selection、member、default_selected），保留组名与保留
   目标；ADR 0054、SPEC、IMPLEMENTATION、GLOSSARY 与打包 README 同步修正。
+- 二次评审：跳过解析失败的可选端点且不再被动态组选中；重映射 `selected` 与端点名称，空投影
+  清理悬空组引用；嵌套组健康继承外层测试 URL，健康评估不推进轮询计数；拒绝保留目标与
+  端点/策略组重名；修复逻辑嵌套限制与 `DOMAIN-REGEX` 括号切分；`IP-CIDR` 同时接受 IPv4/IPv6；
+  GeoIP 增量合并并解码标准对象记录；provider 抓取增加数量/字节/条目上限；profile 来源 URL
+  拒绝内网地址；健康探测双栈并发、支持取消；DNS 缓存仅在满时清理过期项；管理页保持端点 ID、
+  外部变更后刷新详情、修复保存后按钮禁用与 legacy `PROXY` 展示。
 
 ## 2026-12-22：规则提供器、GeoIP 与策略组健康探测
 
 - `subscription.rs` 导入并持久化 Mihomo `rule-providers`（`classical` / `ipcidr` / `domain`）、
   `geoip` 表与 `sub-rules`；`routing.rs` 支持 `RULE-SET`、`GEOIP` / `SRC-GEOIP` 与
   `PROCESS-NAME`。订阅与 provider 规则宽松接受 `IP-CIDR` 中的 IPv6 以及无前缀的裸 IP
-  （按 `/32` 或 `/128` 处理），本地规则仍保持严格校验。
+  （按 `/32` 或 `/128` 处理），本地规则仍保持严格语法校验。
 - `policy_groups.rs` 增加共享 `HealthRegistry` 与组 `timeout` 字段；core 新增 `health.rs`
   后台任务，按策略组的 `url` / `interval` / `timeout` 经成员隧道探测测试 URL 主机的 TCP
   端口。`fallback` 选择首个健康成员，`url-test` 选择健康且延迟最低成员并尊重 `tolerance`，
@@ -91,7 +97,7 @@
   原先的 `HashMap` 任意淘汰；新增 LRU 淘汰测试。
 - 文档：ADR 0055、SPEC `REQ-PROFILE`、`GLOSSARY.md` 的 Resource Profile / Soft Router /
   Hard Router、`packaging/openwrt/README.md` 的档位与运营偏好表。
-- 验证（Linux musl VM）：84 个 xp-client 单测通过；`--profile hard` 下 daemon 门禁（状态
+- 验证（Linux musl VM）：当时 84 个 xp-client 单测通过；`--profile hard` 下 daemon 门禁（状态
   `profile=hard`、升级/回滚）与 `routing-e2e` 通过；`dns.cache_entries=1024` 在 hard 档启动被
   拒并提示档位上限；同一 VM 不传 `--profile` 时 auto 解析为 `soft`，daemon 门禁通过；
   `lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 回归通过。

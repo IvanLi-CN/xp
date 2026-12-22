@@ -461,3 +461,80 @@ proxies:
     assert_eq!(groups[0].proxies, vec!["DIRECT", "hk-one"]);
     assert_eq!(groups[1].proxies, vec!["REJECT"]);
 }
+
+#[test]
+fn mixed_profile_filters_skipped_proxy_group_members() {
+    let body = format!(
+        concat!(
+            "{}\nproxy-groups:\n",
+            "  - name: Proxy\n    type: select\n",
+            "    proxies: [reality-a, vmess-a, DIRECT]\n",
+            "    default-selected: vmess-a\n"
+        ),
+        PROFILE
+    );
+    let report = import_text(&body, "k").expect("profile");
+    let groups = report.groups.expect("groups");
+    assert_eq!(groups[0].proxies, vec!["reality-a", "DIRECT"]);
+    assert_eq!(groups[0].default_selected, None);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|item| item.contains("vmess-a") && item.contains("skipped")),
+        "{:?}",
+        report.skipped
+    );
+}
+
+#[test]
+fn non_list_rules_and_proxies_are_reported() {
+    let report = import_text("proxies: not-a-list\nrules: not-a-list\n", "k").expect("profile");
+    assert!(report.endpoints.is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|item| item == "proxies: not a list")
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|item| item == "rules: not a list")
+    );
+}
+
+#[test]
+fn relay_groups_are_skipped_with_a_diagnostic() {
+    let body = format!(
+        concat!(
+            "{}\nproxy-groups:\n",
+            "  - name: Relay\n    type: relay\n",
+            "    proxies: [reality-a, ss-a]\n"
+        ),
+        PROFILE
+    );
+    let report = import_text(&body, "k").expect("profile");
+    assert!(report.groups.expect("groups").is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|item| item.contains("relay") && item.contains("not supported")),
+        "{:?}",
+        report.skipped
+    );
+}
+
+#[test]
+fn geoip_object_records_extract_country_codes() {
+    let value = serde_json::json!({
+        "country": {"iso_code": "CN"},
+        "registered_country": {"iso_code": "US"}
+    });
+    assert_eq!(
+        super::subscription_providers::geoip_codes(&value),
+        vec!["cn", "us"]
+    );
+}

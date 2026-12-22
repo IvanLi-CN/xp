@@ -446,7 +446,7 @@ impl Netstack {
                     loop {
                         match socket.recv_slice(&mut chunk) {
                             Ok(0) | Err(_) => break,
-                            Ok(_) => conn.last_seen = Instant::now(),
+                            Ok(_) => {}
                         }
                     }
                 } else {

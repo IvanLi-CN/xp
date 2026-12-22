@@ -3,7 +3,7 @@
 use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, ensure_client_key};
 use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
-    create_tun, csp_nonce, redact, reject_redacted, remap_endpoint_references,
+    create_tun, csp_nonce, prune_empty_groups, redact, reject_redacted, remap_endpoint_references,
     replace_subscription_rules, restart_required, usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
@@ -614,6 +614,8 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 "rules": config.routing.rules,
                 "proxy_groups": config.routing.proxy_groups,
                 "group_selections": config.routing.group_selections,
+                "global_proxy": config.endpoints.is_empty()
+                    && (config.server.is_some() || config.routing.proxy_groups.is_empty()),
                 "rules_count": summary.rules_count,
                 "subscription_rules_count": summary.subscription_rules_count,
                 "groups_count": summary.groups_count,
@@ -886,12 +888,24 @@ pub(crate) async fn apply_endpoints(
     authoritative: bool,
 ) -> Result<Vec<String>> {
     let (endpoints, skipped) = usable_endpoints(config, endpoints);
+    let previous_selected = if config.selected.is_empty() {
+        None
+    } else {
+        config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == config.selected)
+            .cloned()
+    };
+    let had_selected = !config.selected.is_empty();
     if endpoints.is_empty() {
         // A cluster projection may answer with no endpoint at all. That is a valid document,
         // so the set is emptied and the core is stopped instead of keeping a withdrawn exit.
         anyhow::ensure!(authoritative, "no usable endpoints found");
-        config.endpoints.clear();
+        let old_endpoints = std::mem::take(&mut config.endpoints);
         config.selected.clear();
+        remap_endpoint_references(config, &old_endpoints);
+        prune_empty_groups(config);
         config.validate_with(state.profile)?;
         // Persist first: a core restarted against the old document would dial the exit the
         // cluster just withdrew.
@@ -899,46 +913,35 @@ pub(crate) async fn apply_endpoints(
         state.stop_core().await?;
         return Ok(skipped);
     }
-    if config.selected.is_empty() && !config.prefers_projection(&endpoints) {
-        config.selected = endpoints[0].id.clone();
-    } else if !endpoints
-        .iter()
-        .any(|endpoint| endpoint.id == config.selected)
-    {
-        // A feed reorder rewrites the ordinal-based ids. The selection follows the server it
-        if authoritative {
-            // The cluster owns this set: a pin that vanished is not a reason to fail the
-            // pull. Clearing it hands the choice back to the policy order.
-            config.selected.clear();
-        } else {
-            // named, and a selection whose server is gone is an error rather than a silent switch
-            // to a different exit.
-            let previous = config
-                .endpoints
-                .iter()
-                .find(|endpoint| endpoint.id == config.selected)
-                .map(|endpoint| (endpoint.name.clone(), endpoint.server.address.clone()));
-            let Some((name, address)) = previous else {
-                anyhow::bail!(
-                    "selected endpoint {} is missing from the current set",
-                    config.selected
-                );
-            };
-            let followed = endpoints
-                .iter()
-                .find(|endpoint| endpoint.name == name && endpoint.server.address == address)
-                .map(|endpoint| endpoint.id.clone());
-            match followed {
-                Some(id) => config.selected = id,
-                None => {
-                    anyhow::bail!("selected endpoint {name} ({address}) is not in the imported set")
-                }
-            }
-        }
-    }
     let old_endpoints = config.endpoints.clone();
     config.endpoints = endpoints;
     remap_endpoint_references(config, &old_endpoints);
+    prune_empty_groups(config);
+    if config.selected.is_empty() {
+        if had_selected {
+            if !authoritative {
+                let detail = previous_selected
+                    .map(|endpoint| format!("{} ({})", endpoint.name, endpoint.server.address))
+                    .unwrap_or_else(|| "unknown endpoint".into());
+                anyhow::bail!("selected endpoint {detail} is not in the imported set");
+            }
+        } else if !config.prefers_projection(&config.endpoints) {
+            config.selected = config.endpoints[0].id.clone();
+        }
+    } else if !config
+        .endpoints
+        .iter()
+        .any(|endpoint| endpoint.id == config.selected)
+    {
+        if authoritative {
+            config.selected.clear();
+        } else {
+            anyhow::bail!(
+                "selected endpoint {} is missing from the current set",
+                config.selected
+            );
+        }
+    }
     // Nothing reaches disk unless the core could start with it.
     config.validate_with(state.profile)?;
     if state.core_running().await {

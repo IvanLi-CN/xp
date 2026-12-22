@@ -18,7 +18,7 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
 1. **模式语义与交互**：配置新增可选 `routing` 块，`mode` 取 `global` / `rule` / `direct`，
    缺省 `global` 以兼容旧文档。三模式都在 core 内由 `PolicyRouter` 决定每个新流；模式/规则
    变化通过控制协议 `Prepare` / `Activate` 热生效，不重启 core、不重建 TUN，已建立流继续使用
-   原快照。`direct` 与没有 `PROXY` 目标的规则集允许不配置可用端点。
+   原快照。`direct` 与不解析到需要拨号目标的规则集允许不配置可用端点。
 2. **直接拨号与拒绝**：`Direct` 由 core 直接建立 TCP 连接到目标地址（有 `wan_iface` 时
    `SO_BINDTODEVICE`），从主路由表经 WAN 出站，不经过 `xp-transport` 池，也不回流 TUN；
    `Reject` 在读取首包前关闭会话，不建立出站。打包侧的路由规则无需调整。
@@ -28,7 +28,7 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    `MATCH`、`RULE-SET`、`GEOIP`/`SRC-GEOIP` 与 `PROCESS-NAME`，接受 `no-resolve`/`src` 参数；
    `MATCH` 必须位于合并规则末尾（本地 `MATCH` 之后的订阅规则跳过并诊断），无 `MATCH` 命中时
    规则模式兜底为 `DIRECT`。`GEOSITE`、`IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、
-   `REMATCH-NAME`、`SUB-RULE` 等暂不支持并给出诊断。规则数量上限 4096、单行 512 字节、
+   `REMATCH-NAME`、`SUB-RULE` 等暂不支持并给出诊断。规则数量上限按档位 4096/1024、单行 512 字节、
    provider 单行同限、逻辑嵌套上限 16、诊断上限 64。
 4. **策略组与规则目标**：实现 Mihomo 风格的 `proxy_groups`（`select`、`url-test`、`fallback`、
    `load-balance`）与内置 `GLOBAL` 组；成员可引用端点、其他组或 `DIRECT`/`REJECT`/`PROXY`，

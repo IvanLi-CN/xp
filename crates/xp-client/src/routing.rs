@@ -243,6 +243,10 @@ impl CompiledRouting {
         self.groups.resolve_target(target)
     }
 
+    pub fn resolve_readonly(&self, target: &PolicyTarget) -> ResolvedTarget {
+        self.groups.resolve_target_readonly(target)
+    }
+
     pub fn needed_endpoints(&self, mode: RoutingMode) -> BTreeSet<String> {
         let mut endpoints = BTreeSet::new();
         match mode {
@@ -566,3 +570,7 @@ pub(super) fn push_diagnostic(
 #[cfg(test)]
 #[path = "routing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "routing_group_tests.rs"]
+mod group_tests;

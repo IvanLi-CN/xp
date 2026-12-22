@@ -94,40 +94,74 @@ pub(crate) fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> 
 /// feed refresh. Names and addresses identify the same exit; a vanished endpoint is dropped from
 /// selections so the group falls back to its default instead of failing validation.
 pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints: &[Endpoint]) {
-    let old: BTreeMap<&str, (&str, &str)> = old_endpoints
+    let old_by_id: BTreeMap<String, (String, String)> = old_endpoints
         .iter()
         .map(|endpoint| {
             (
-                endpoint.id.as_str(),
-                (endpoint.name.as_str(), endpoint.server.address.as_str()),
+                endpoint.id.clone(),
+                (endpoint.name.clone(), endpoint.server.address.clone()),
             )
         })
         .collect();
-    let new: BTreeMap<(&str, &str), String> = config
+    let mut old_by_name: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+    for endpoint in old_endpoints {
+        let key = (endpoint.name.clone(), endpoint.server.address.clone());
+        old_by_name
+            .entry(endpoint.name.clone())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(key));
+    }
+    let new_by_key: BTreeMap<(String, String), String> = config
         .endpoints
         .iter()
         .map(|endpoint| {
             (
-                (endpoint.name.as_str(), endpoint.server.address.as_str()),
+                (endpoint.name.clone(), endpoint.server.address.clone()),
                 endpoint.id.clone(),
             )
         })
         .collect();
-    let new_ids: BTreeSet<&str> = config
+    let new_by_name: BTreeMap<String, String> = config
         .endpoints
         .iter()
-        .map(|endpoint| endpoint.id.as_str())
+        .map(|endpoint| (endpoint.name.clone(), endpoint.id.clone()))
+        .collect();
+    let new_ids: BTreeSet<String> = config
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.clone())
         .collect();
     let map = |value: &str| -> Option<String> {
+        if let Some(key) = old_by_id.get(value) {
+            return new_by_key.get(key).cloned();
+        }
+        if let Some(Some(key)) = old_by_name.get(value) {
+            return new_by_key.get(key).cloned();
+        }
         if new_ids.contains(value) {
             return Some(value.to_owned());
         }
-        if let Some(key) = old.get(value) {
-            return new.get(key).cloned();
+        if let Some(id) = new_by_name.get(value) {
+            return Some(id.clone());
+        }
+        if old_by_name.contains_key(value) {
+            return None;
         }
         // Not an endpoint id in either document: a group name, DIRECT, REJECT, etc.
         Some(value.to_owned())
     };
+    if !config.selected.is_empty() {
+        if let Some(key) = old_by_id.get(&config.selected) {
+            config.selected = new_by_key.get(key).cloned().unwrap_or_default();
+        } else if !new_ids.contains(&config.selected) {
+            config.selected.clear();
+        }
+    }
+    if let Some(projection) = &mut config.projection
+        && !projection.preferred_selected.is_empty()
+    {
+        projection.preferred_selected = map(&projection.preferred_selected).unwrap_or_default();
+    }
     config.routing.group_selections.retain(|_, value| {
         if let Some(mapped) = map(value) {
             *value = mapped;
@@ -142,6 +176,42 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             .filter_map(|member| map(&member))
             .collect();
         group.default_selected = group.default_selected.take().and_then(|value| map(&value));
+    }
+}
+
+/// Drops policy groups left without members after endpoint references vanish, and removes
+/// references to those groups so an emptied endpoint set can still be persisted and stop the
+/// core instead of failing validation on a dangling group.
+pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
+    loop {
+        let empty: BTreeSet<String> = config
+            .routing
+            .proxy_groups
+            .iter()
+            .filter(|group| group.proxies.is_empty())
+            .map(|group| group.name.clone())
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        config
+            .routing
+            .proxy_groups
+            .retain(|group| !empty.contains(&group.name));
+        config
+            .routing
+            .group_selections
+            .retain(|name, value| !empty.contains(name) && !empty.contains(value));
+        for group in &mut config.routing.proxy_groups {
+            group.proxies.retain(|member| !empty.contains(member));
+            if group
+                .default_selected
+                .as_deref()
+                .is_some_and(|member| empty.contains(member))
+            {
+                group.default_selected = None;
+            }
+        }
     }
 }
 

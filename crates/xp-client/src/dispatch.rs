@@ -49,17 +49,23 @@ impl RoutingSnapshot {
             RoutingMode::Direct => None,
             RoutingMode::Global => match self
                 .rules
-                .resolve(&PolicyTarget::Group("GLOBAL".to_owned()))
+                .resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned()))
             {
-                ResolvedTarget::Endpoint(id) => Some(id),
-                ResolvedTarget::Proxy => self.selected_endpoint.clone(),
+                ResolvedTarget::Endpoint(id) if self.pools.contains_key(&id) => Some(id),
+                ResolvedTarget::Endpoint(_) => None,
+                ResolvedTarget::Proxy => self
+                    .selected_endpoint
+                    .clone()
+                    .filter(|id| self.pools.contains_key(id)),
                 ResolvedTarget::Direct | ResolvedTarget::Reject => None,
             },
             RoutingMode::Rule => {
                 if self.pools.is_empty() {
                     None
                 } else {
-                    self.selected_endpoint.clone()
+                    self.selected_endpoint
+                        .clone()
+                        .filter(|id| self.pools.contains_key(id))
                 }
             }
         }

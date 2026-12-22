@@ -5,6 +5,8 @@
 # the core's own direct dials follow the main route to the origin. A real xp-proxy listener
 # remains the proxy path; the origin reports the peer address so proxy and direct are distinct.
 set -eu
+exec 9>/tmp/xp-client-gates.lock
+flock 9
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
 [ -x "$BIN/xp-client" ] || { echo "missing $BIN/xp-client" >&2; exit 2; }

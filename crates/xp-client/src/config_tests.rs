@@ -341,3 +341,58 @@ async fn dynamic_group_builds_pools_and_skips_optional_bad_endpoint() {
             .expect("next snapshot");
     assert!(Arc::ptr_eq(&health, &next.rules.groups.health()));
 }
+
+#[tokio::test]
+async fn skipped_endpoint_is_not_selected_by_a_dynamic_group() {
+    let mut cfg = config();
+    cfg.wan_iface = None;
+    cfg.selected = "a".into();
+    cfg.endpoints = vec![
+        Endpoint {
+            id: "a".into(),
+            name: "A".into(),
+            server: hysteria2("127.0.0.1:24443"),
+        },
+        Endpoint {
+            id: "b".into(),
+            name: "B".into(),
+            server: hysteria2("not-a-host-port"),
+        },
+    ];
+    cfg.routing.mode = RoutingMode::Rule;
+    cfg.routing.rules = vec!["MATCH,FB".into()];
+    cfg.routing.proxy_groups = vec![crate::policy_groups::ProxyGroup {
+        name: "FB".into(),
+        kind: crate::policy_groups::GroupType::Fallback,
+        proxies: vec!["B".into(), "A".into()],
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: false,
+        hidden: false,
+        disable_udp: false,
+    }];
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    assert_eq!(
+        snapshot.rules.resolve(&PolicyTarget::Group("FB".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+}
+
+#[tokio::test]
+async fn global_legacy_proxy_builds_the_selected_endpoint_pool() {
+    let mut cfg = config();
+    cfg.wan_iface = None;
+    cfg.server = Some(hysteria2("127.0.0.1:24443"));
+    cfg.routing.mode = RoutingMode::Global;
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    assert!(snapshot.pools.contains_key(""));
+    assert_eq!(snapshot.dns_endpoint().as_deref(), Some(""));
+}

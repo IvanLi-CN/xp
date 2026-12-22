@@ -46,7 +46,9 @@ let rulesEditing = false;
 let rulesDirty = false;
 let selectionSaving = false;
 let routingMutating = false;
-let lastEndpoints = "";
+let lastRoutingKey = "";
+let globalProxy = false;
+let sessionGeneration = 0;
 let groupQuery = "";
 const collapsed = new Set<string>();
 
@@ -57,11 +59,41 @@ export function mountRouting(context: Page): void {
   byId("routingCancelRules").onclick = cancelRulesEditing;
   byId("routingTabPolicies").onclick = () => showTab("policies");
   byId("routingTabRules").onclick = () => showTab("rules");
+  const tablist = byId("routingTabPolicies").parentElement;
+  tablist?.addEventListener("keydown", (event) => {
+    const tabs = [
+      byId<HTMLButtonElement>("routingTabPolicies"),
+      byId<HTMLButtonElement>("routingTabRules"),
+    ];
+    const focused = tabs.indexOf(document.activeElement as HTMLButtonElement);
+    const current = focused < 0 ? 0 : focused;
+    let next: number;
+    switch (event.key) {
+      case "ArrowRight":
+        next = (current + 1) % tabs.length;
+        break;
+      case "ArrowLeft":
+        next = (current + tabs.length - 1) % tabs.length;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = tabs.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    tabs[next].focus();
+    showTab(next === 0 ? "policies" : "rules");
+  });
   byId<HTMLInputElement>("routingGroupSearch").addEventListener("input", () => {
     groupQuery = byId<HTMLInputElement>("routingGroupSearch").value.trim().toLowerCase();
     renderGroups();
   });
   byId("routingToggleAll").onclick = toggleAllGroups;
+  showTab("policies");
 }
 
 function showTab(tab: RoutingTab): void {
@@ -75,10 +107,13 @@ function showTab(tab: RoutingTab): void {
   rulesTab.classList.toggle("active", tab === "rules");
   policiesTab.setAttribute("aria-selected", String(tab === "policies"));
   rulesTab.setAttribute("aria-selected", String(tab === "rules"));
+  policiesTab.tabIndex = tab === "policies" ? 0 : -1;
+  rulesTab.tabIndex = tab === "rules" ? 0 : -1;
 }
 
 /** A new session must not inherit the previous operator's routing draft. */
 export function resetRouting(): void {
+  sessionGeneration += 1;
   savedMode = "global";
   modeSaving = false;
   rulesLoaded = false;
@@ -91,16 +126,21 @@ export function resetRouting(): void {
   rulesDirty = false;
   selectionSaving = false;
   routingMutating = false;
-  lastEndpoints = "";
+  lastRoutingKey = "";
+  globalProxy = false;
   groupQuery = "";
   collapsed.clear();
   const search = document.getElementById("routingGroupSearch") as HTMLInputElement | null;
   if (search) search.value = "";
   const rules = document.getElementById("routingRules") as HTMLTextAreaElement | null;
   if (rules) rules.value = "";
+  const saveButton = document.getElementById("routingSaveRules") as HTMLButtonElement | null;
+  if (saveButton) saveButton.disabled = false;
   const list = document.getElementById("routingGroups");
   if (list) list.replaceChildren();
   showTab("policies");
+  setModeRadiosDisabled(false);
+  restoreModeRadio();
   renderRules();
   setOutcome("routingResult", { tone: "info", text: "" });
   setOutcome("routingDiagnostics", { tone: "info", text: "" });
@@ -127,6 +167,7 @@ export function selectRoutingMode(): void {
 }
 
 async function saveMode(mode: RoutingMode): Promise<void> {
+  const generation = sessionGeneration;
   modeSaving = true;
   routingMutating = true;
   setModeRadiosDisabled(true);
@@ -137,22 +178,29 @@ async function saveMode(mode: RoutingMode): Promise<void> {
       method: "PUT",
       body: JSON.stringify({ mode }),
     });
+    if (generation !== sessionGeneration) return;
     savedMode = reply.mode ?? mode;
     setSuccess("routingResult", `已切换：${MODE_LABELS[savedMode]}`);
     await page.refresh();
-    await loadRouting(true);
+    if (generation !== sessionGeneration) return;
+    await loadRouting(true, true);
   } catch (error) {
-    setFailure("routingResult", (error as Error).message, {
-      kind: "state",
-      message: "路由模式未切换，当前运行配置不变。",
-    });
-    restoreModeRadio();
+    if (generation === sessionGeneration) {
+      setFailure("routingResult", (error as Error).message, {
+        kind: "state",
+        message: "路由模式未切换，当前运行配置不变。",
+      });
+      restoreModeRadio();
+    }
   } finally {
-    modeSaving = false;
-    routingMutating = false;
-    setModeRadiosDisabled(false);
-    restoreModeRadio();
-    updateModeHint(savedMode);
+    if (generation === sessionGeneration) {
+      modeSaving = false;
+      routingMutating = false;
+      setModeRadiosDisabled(false);
+      restoreModeRadio();
+      updateModeHint(savedMode);
+      renderGroups();
+    }
   }
 }
 
@@ -184,11 +232,17 @@ function updateModeHint(mode: RoutingMode): void {
   );
 }
 
-function endpointNames(): string[] {
+function endpointIds(): string[] {
   const endpoints = page.status()?.config.endpoints ?? [];
   return endpoints
-    .map((endpoint) => endpoint.name || endpoint.id)
-    .filter((name, index, all) => name.length > 0 && all.indexOf(name) === index);
+    .map((endpoint) => endpoint.id)
+    .filter((id, index, all) => id.length > 0 && all.indexOf(id) === index);
+}
+
+function endpointSignature(): string {
+  return (page.status()?.config.endpoints ?? [])
+    .map((endpoint) => `${endpoint.id}:${endpoint.name}`)
+    .join("|");
 }
 
 function endpointDisplayName(value: string): string {
@@ -198,12 +252,45 @@ function endpointDisplayName(value: string): string {
   return endpoint?.name || value;
 }
 
-function normalizeSelection(value: string): string {
-  return value ? endpointDisplayName(value) : "";
+function normalizeEndpointId(value: string): string {
+  if (!value) return "";
+  const endpoint = page.status()?.config.endpoints?.find(
+    (item) => item.id === value || item.name === value,
+  );
+  return endpoint?.id || value;
 }
 
 function globalMembers(): string[] {
-  return [...endpointNames(), ...groups.map((group) => group.name), "DIRECT", "REJECT"];
+  const members = [
+    ...endpointIds(),
+    ...groups.map((group) => group.name),
+    "DIRECT",
+    "REJECT",
+  ];
+  if (globalProxy && !members.includes("PROXY")) members.push("PROXY");
+  return members;
+}
+
+function globalDefaultMember(): string {
+  const selected = normalizeEndpointId(page.status()?.config.selected ?? "");
+  if (selected) return selected;
+  return globalProxy ? "PROXY" : "";
+}
+
+function routingKey(routing: RoutingSummary): string {
+  const diagnostics = (routing.diagnostics ?? [])
+    .map((item) => `${item.source}:${item.line}:${item.reason}`)
+    .join("|");
+  return JSON.stringify([
+    routing.mode,
+    routing.rules_count ?? 0,
+    routing.subscription_rules_count ?? 0,
+    routing.groups_count ?? 0,
+    diagnostics,
+    page.status()?.config.selected ?? "",
+    page.status()?.config.subscription?.updated_at ?? "",
+    endpointSignature(),
+  ]);
 }
 
 function memberKind(member: string): string {
@@ -256,20 +343,20 @@ function currentMember(group: ProxyGroup): string {
     if (group.name === "GLOBAL") {
       return (
         selections.GLOBAL ||
-        normalizeSelection(page.status()?.config.selected ?? "") ||
+        globalDefaultMember() ||
         group.proxies[0] ||
         ""
       );
     }
     return (
       selections[group.name] ||
-      normalizeSelection(group.default_selected ?? "") ||
+      normalizeEndpointId(group.default_selected ?? "") ||
       group.proxies[0] ||
       ""
     );
   }
   if (group.type === "load-balance") return "";
-  return normalizeSelection(group.default_selected ?? "") || group.proxies[0] || "";
+  return normalizeEndpointId(group.default_selected ?? "") || group.proxies[0] || "";
 }
 
 function allGroups(): ProxyGroup[] {
@@ -277,7 +364,7 @@ function allGroups(): ProxyGroup[] {
     name: "GLOBAL",
     type: "select",
     proxies: globalMembers(),
-    default_selected: normalizeSelection(page.status()?.config.selected ?? "") || undefined,
+    default_selected: globalDefaultMember() || undefined,
   };
   return [globalGroup, ...groups];
 }
@@ -298,6 +385,7 @@ function filteredMembers(group: ProxyGroup): string[] {
   if (!groupQuery || group.name.toLowerCase().includes(groupQuery)) return group.proxies;
   return group.proxies.filter(
     (member) =>
+      endpointDisplayName(member).toLowerCase().includes(groupQuery) ||
       member.toLowerCase().includes(groupQuery) ||
       memberKind(member).toLowerCase().includes(groupQuery),
   );
@@ -349,7 +437,7 @@ function groupCard(group: ProxyGroup): HTMLElement {
   current.textContent =
     group.type === "load-balance"
       ? "当前：轮询选择"
-      : `当前：${selected || "（未选择）"}`;
+      : `当前：${selected ? endpointDisplayName(selected) : "（未选择）"}`;
   currentRow.append(current);
   if (selected) {
     const meta = el("span");
@@ -399,7 +487,7 @@ function groupCard(group: ProxyGroup): HTMLElement {
     top.className = "proxy-tile-top";
     const name = el("span");
     name.className = "proxy-tile-name";
-    name.textContent = member;
+    name.textContent = endpointDisplayName(member);
     const check = el("span");
     check.className = "proxy-tile-check";
     if (isSelected) check.append(tablerIcon("check"));
@@ -437,6 +525,7 @@ function renderGroups(): void {
 
 async function chooseMember(groupName: string, member: string): Promise<void> {
   if (selectionSaving || routingMutating) return;
+  const generation = sessionGeneration;
   const next = { ...selections, [groupName]: member };
   selectionSaving = true;
   routingMutating = true;
@@ -447,19 +536,25 @@ async function chooseMember(groupName: string, member: string): Promise<void> {
       method: "PUT",
       body: JSON.stringify({ mode: savedMode, group_selections: next }),
     });
+    if (generation !== sessionGeneration) return;
     selections = next;
-    setSuccess("routingResult", `已切换 ${groupName} → ${member}`);
+    setSuccess("routingResult", `已切换 ${groupName} → ${endpointDisplayName(member)}`);
     await page.refresh();
-    await loadRouting(true);
+    if (generation !== sessionGeneration) return;
+    await loadRouting(true, true);
   } catch (error) {
-    setFailure("routingResult", (error as Error).message, {
-      kind: "state",
-      message: "策略组选择未保存，当前运行配置不变。",
-    });
+    if (generation === sessionGeneration) {
+      setFailure("routingResult", (error as Error).message, {
+        kind: "state",
+        message: "策略组选择未保存，当前运行配置不变。",
+      });
+    }
   } finally {
-    selectionSaving = false;
-    routingMutating = false;
-    renderGroups();
+    if (generation === sessionGeneration) {
+      selectionSaving = false;
+      routingMutating = false;
+      renderGroups();
+    }
   }
 }
 
@@ -478,9 +573,10 @@ function renderRules(): void {
 
 async function startRulesEditing(): Promise<void> {
   if (routingMutating) return;
+  const generation = sessionGeneration;
   if (!rulesLoaded) {
     await loadRouting(true);
-    if (!rulesLoaded || routingMutating) return;
+    if (generation !== sessionGeneration || !rulesLoaded || routingMutating) return;
   }
   rulesEditing = true;
   rulesDirty = false;
@@ -497,9 +593,10 @@ function cancelRulesEditing(): void {
 
 async function saveRules(): Promise<void> {
   if (routingMutating) return;
+  const generation = sessionGeneration;
   if (!rulesLoaded) {
     await loadRouting(true);
-    if (!rulesLoaded || routingMutating) return;
+    if (generation !== sessionGeneration || !rulesLoaded || routingMutating) return;
   }
   const rules = byId<HTMLTextAreaElement>("routingRules")
     .value.split(/\r?\n/)
@@ -514,31 +611,41 @@ async function saveRules(): Promise<void> {
       method: "PUT",
       body: JSON.stringify({ mode: savedMode, rules }),
     });
+    if (generation !== sessionGeneration) return;
     localRules = rules;
     rulesEditing = false;
     rulesDirty = false;
     setSuccess("routingResult", `已保存本地规则：${rules.length} 条`);
     await page.refresh();
-    await loadRouting(true);
+    if (generation !== sessionGeneration) return;
+    await loadRouting(true, true);
   } catch (error) {
-    setFailure("routingResult", (error as Error).message, {
-      kind: "input",
-      message: "本地规则未保存，当前运行配置不变。",
-    });
+    if (generation === sessionGeneration) {
+      setFailure("routingResult", (error as Error).message, {
+        kind: "input",
+        message: "本地规则未保存，当前运行配置不变。",
+      });
+    }
   } finally {
-    routingMutating = false;
-    button.disabled = false;
-    renderRules();
+    if (generation === sessionGeneration) {
+      routingMutating = false;
+      button.disabled = false;
+      renderRules();
+      renderGroups();
+    }
   }
 }
 
-async function loadRouting(force = false): Promise<void> {
+async function loadRouting(force = false, preserveResult = false): Promise<void> {
   if (loading) return loading;
   if (rulesLoaded && !force) return;
+  const generation = sessionGeneration;
   rulesLoading = true;
-  loading = (async () => {
+  let promise!: Promise<void>;
+  promise = (async () => {
     try {
       const detail = await api<RoutingDetail>("/api/routing");
+      if (generation !== sessionGeneration) return;
       rulesLoaded = true;
       if (!rulesDirty) {
         localRules = detail.rules || [];
@@ -548,40 +655,52 @@ async function loadRouting(force = false): Promise<void> {
       }
       groups = (detail.proxy_groups || []).map((group) => ({
         ...group,
-        proxies: group.proxies.map(normalizeSelection),
+        proxies: group.proxies.map(normalizeEndpointId),
         default_selected: group.default_selected
-          ? normalizeSelection(group.default_selected)
+          ? normalizeEndpointId(group.default_selected)
           : undefined,
       }));
       selections = Object.fromEntries(
         Object.entries(detail.group_selections || {}).map(([name, value]) => [
           name,
-          normalizeSelection(value),
+          normalizeEndpointId(value),
         ]),
       );
-      lastEndpoints = endpointNames().join("|");
+      globalProxy = detail.global_proxy === true;
+      lastRoutingKey = routingKey(detail);
       renderRules();
       renderGroups();
       renderSummary(detail);
     } catch (error) {
-      setFailure("routingResult", (error as Error).message, {
-        kind: "transport",
-        message: "无法读取本地路由规则，保存前请重试。",
-      });
+      if (generation !== sessionGeneration) return;
+      if (!preserveResult) {
+        setFailure("routingResult", (error as Error).message, {
+          kind: "transport",
+          message: "无法读取本地路由规则，保存前请重试。",
+        });
+      }
     } finally {
-      rulesLoading = false;
-      loading = null;
+      if (loading === promise) {
+        rulesLoading = false;
+        loading = null;
+      }
     }
   })();
-  return loading;
+  loading = promise;
+  return promise;
 }
 
 export function renderRouting(routing: RoutingSummary | undefined): void {
   if (!routing) return;
-  const endpoints = endpointNames().join("|");
-  if (rulesLoaded && !selectionSaving && endpoints !== lastEndpoints) {
-    lastEndpoints = endpoints;
-    renderGroups();
+  const key = routingKey(routing);
+  if (
+    rulesLoaded &&
+    !selectionSaving &&
+    !routingMutating &&
+    !rulesLoading &&
+    key !== lastRoutingKey
+  ) {
+    void loadRouting(true);
   }
   renderSummary(routing);
   if (!rulesLoaded && !rulesLoading) {

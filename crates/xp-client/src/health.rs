@@ -7,8 +7,9 @@
 //! live one without linking a TLS client into the core.
 
 use crate::dispatch::{Dispatcher, RoutingSnapshot};
+use crate::dns::Resolver;
 use crate::policy_groups::{HealthRegistry, ProbeTarget};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
@@ -18,16 +19,29 @@ use xp_transport::Target;
 
 const PROBE_BATCH: usize = 8;
 
-pub async fn run(dispatcher: Arc<Dispatcher>) {
+pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
     let notify = dispatcher.change_notify();
     loop {
         let snapshot = dispatcher.snapshot();
         let interval = snapshot.rules.groups.probe_interval_secs();
+        let dns_before = snapshot.dns_endpoint();
         let notified = notify.notified();
-        probe_snapshot(snapshot).await;
+        tokio::pin!(notified);
+        let probe = probe_snapshot(snapshot.clone());
+        tokio::pin!(probe);
+        let cancelled = tokio::select! {
+            _ = &mut probe => false,
+            _ = &mut notified => true,
+        };
+        if cancelled {
+            continue;
+        }
+        if snapshot.dns_endpoint() != dns_before {
+            resolver.clear();
+        }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
-            _ = notified => {}
+            _ = &mut notified => {}
         }
     }
 }
@@ -63,6 +77,7 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
         health.record(&target.endpoint_id, &target.url, false, 0);
         return;
     };
+    let pool = Arc::clone(pool);
     let started = Instant::now();
     let probe = async {
         let Ok(url) = Url::parse(&target.url) else {
@@ -72,12 +87,25 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
             return false;
         };
         let port = url.port_or_known_default().unwrap_or(443);
-        let Some(address) = resolve(host, port).await else {
+        let addresses = resolve(host, port).await;
+        if addresses.is_empty() {
             return false;
         };
-        pool.connect(&Target::new(address.ip().to_string(), port))
-            .await
-            .is_ok()
+        let mut tasks = JoinSet::new();
+        for address in addresses {
+            let pool = Arc::clone(&pool);
+            let host = address.ip().to_string();
+            tasks.spawn(async move { pool.connect(&Target::new(host, port)).await.is_ok() });
+        }
+        let mut reachable = false;
+        while let Some(result) = tasks.join_next().await {
+            if matches!(result, Ok(true)) {
+                reachable = true;
+                tasks.abort_all();
+                break;
+            }
+        }
+        reachable
     };
     let outcome = tokio::time::timeout(Duration::from_millis(target.timeout_ms), probe).await;
     let latency = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -89,9 +117,33 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
     );
 }
 
-async fn resolve(host: &str, port: u16) -> Option<std::net::SocketAddr> {
+async fn resolve(host: &str, port: u16) -> Vec<SocketAddr> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(std::net::SocketAddr::new(ip, port));
+        return vec![SocketAddr::new(ip, port)];
     }
-    lookup_host((host, port)).await.ok()?.next()
+    lookup_host((host, port))
+        .await
+        .map(|addresses| addresses.collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_accepts_bracketed_ipv6_literals() {
+        let addresses = resolve("[::1]", 53).await;
+        assert_eq!(
+            addresses,
+            vec![SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                53
+            )]
+        );
+    }
 }

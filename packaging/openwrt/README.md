@@ -44,7 +44,8 @@ router class:
 
 The profile is a ceiling, not a silent clamp for local configuration: a
 `config.json` value above the selected profile is rejected at startup, `Prepare`,
-API writes and subscription installs with the field, profile and limit named.
+API writes and subscription installs with the field, profile and limit named for numeric
+limits; local rule ceilings report the rule line and limit.
 Subscription rules above the rule ceiling are truncated with diagnostics rather
 than rejecting the whole feed. `/api/status` reports the resolved `profile`.
 Changing the profile needs a service restart; routing mode and rule changes

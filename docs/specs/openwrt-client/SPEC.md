@@ -172,7 +172,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   改走另一条路径。
 - TTL 为 0 的记录不缓存；缓存命中只公布实际剩余 TTL，夹在 1..3600 秒，不得把将过期的记录续长。
 - 上游应答必须与所问问题一致：name、qtype 与 qclass 全部匹配才可写入缓存；16 位 ID 单独不足以确认一条应答。
-- 并发解析以 64 个数据报为上限，超限的查询直接丢弃并计入 `dns_dropped`，不得无界起任务。
+- 并发解析上限按档位为 soft 64 / hard 16，超限的查询直接丢弃并计入 `dns_dropped`，不得无界起任务。
 - 缓存键把域名折叠为小写，避免大小写变体绕过缓存。
 - DNS 应答缓存与 Domain Association 都是 **LRU**：容量满时淘汰最久未被使用的一项；命中会提升
   该项为最近使用，因此热点域名与正在被连接使用的地址不会因一次性查询把容量填满而被随机挤掉。
@@ -299,7 +299,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `group_selections`、计数与诊断。`PUT /api/routing` 接受
   `{mode, rules?, proxy_groups?, group_selections?}`，先校验并持久化，再热应用；持久化失败不得
   改变运行中的策略。
-  管理页提供模式方案卡片（图形化选择路由策略）与 Mihomo 本地规则原文编辑；规则必须通过
+  管理页提供模式分段选择（图形化选择路由策略）与 Mihomo 本地规则原文编辑；规则必须通过
   文本语法配置，不提供图形化逐条规则编辑器；订阅规则只读显示条数。
 - 端点切换必须留下可核验的状态：选中行有 `aria-current` 与不依赖颜色的视觉标记，切换结果经
   live region 播报，且该行按钮在变成“当前”后仍留在焦点顺序里，键盘焦点不因此回到页首。
@@ -364,17 +364,25 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `GEOIP` / `SRC-GEOIP`（按导入的 GeoIP 表匹配 IP）与 `PROCESS-NAME`（按 FlowContext 的
   进程字段匹配；TUN 入口没有进程归属时不会命中）。接受 `no-resolve`、`src` 参数与端口范围，
   `IP-SUFFIX` / `SRC-IP-SUFFIX` 按地址低位前缀位比较并同时接受 IPv4/IPv6。
+  `IP-CIDR` / `SRC-IP-CIDR` 同时接受 IPv4 与 IPv6，`IP-CIDR6` / `SRC-IP-CIDR6` 仍要求 IPv6。
+  domain provider 行支持精确域名、`.` 仅子域、`+.` 精确加子域与 `*` / `?` 通配符。
+  规则与 provider 边界：规则上限按档位 4096/1024，单行 512 字节，逻辑嵌套 16 层，诊断最多 64 条；
+  rule-provider 总条目上限 16384，抓取最多 128 个且合计不超过 16 MiB（proxy-provider 32 个、
+  合计不超过 16 MiB）；GeoIP 合并后范围上限 524288、原始 CIDR 上限 2000000，缺失国家只影响引用
+  它的规则诊断。
   `MATCH` 必须位于合并规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。`GEOSITE`、
   `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
   必须报告诊断，不得静默当作任意目标。
 - 支持 Mihomo 策略组：`routing.proxy_groups` 定义 `select` / `url-test` / `fallback` /
   `load-balance` 组，成员可为端点名称或 id、其他策略组、`DIRECT`、`REJECT`、`PROXY`；
-  禁止环与未知成员，`GLOBAL` 为内置策略组（全部端点、用户策略组、DIRECT、REJECT 与遗留
-  `PROXY`）。`select` 的当前成员持久化在 `routing.group_selections`，切换后热生效；`global`
+  禁止环、未知成员以及端点与策略组的重名；`GLOBAL` 为内置策略组（全部端点、用户策略组、
+  `DIRECT`、`REJECT`，以及仅遗留单 `server` 配置时的 `PROXY`）。`select` 的当前成员持久化在
+  `routing.group_selections`，切换后热生效；`global`
   模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
   `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
   仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 的池按“任一成员可能被
-  选择”准备，不依赖当前健康数据；`select`/`relay` 只按当前选中成员建池。core 后台按组的
+  选择”准备，不依赖当前健康数据；`select` 只按当前选中成员建池，`relay` 链式组不支持。
+  解析失败的可选端点被排除，不会被动态组选中。core 后台按组的
   `url`、`interval`、`timeout` 探测成员端点：
   经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）。
   健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；DNS 解析与连接共享

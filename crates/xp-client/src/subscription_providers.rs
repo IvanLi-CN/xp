@@ -4,16 +4,20 @@
 //! importer hands in the parsed YAML document and request headers; this module fetches
 //! proxy providers, rule-provider payloads and the GeoIP database referenced by the rules.
 
-use crate::routing::{RuleProvider, RuleProviderBehavior};
+use crate::routing::{MAX_GEOIP_ENTRIES, MAX_RULE_SET_ENTRIES, RuleProvider, RuleProviderBehavior};
 use anyhow::{Context, Result};
 use maxminddb::{Reader as MmdbReader, WithinOptions};
 use regex::Regex;
 use serde_yaml_ng::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio::task::JoinSet;
 
 const DEFAULT_GEOIP_MMDB_URL: &str =
     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb";
+const MAX_PROXY_PROVIDERS: usize = 32;
+const MAX_RULE_PROVIDERS: usize = 128;
+const MAX_PROVIDER_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) async fn fetch_proxy_providers(
     document: &Value,
@@ -22,7 +26,13 @@ pub(super) async fn fetch_proxy_providers(
     let Some(providers) = document.get("proxy-providers").and_then(Value::as_mapping) else {
         return Ok(BTreeMap::new());
     };
+    anyhow::ensure!(
+        providers.len() <= MAX_PROXY_PROVIDERS,
+        "proxy-providers declare {} entries, over the {MAX_PROXY_PROVIDERS} limit",
+        providers.len()
+    );
     let mut resolved = BTreeMap::new();
+    let mut total_bytes = 0usize;
     for (key, spec) in providers {
         let name = key
             .as_str()
@@ -35,16 +45,25 @@ pub(super) async fn fetch_proxy_providers(
             .get("url")
             .and_then(Value::as_str)
             .with_context(|| format!("proxy-provider '{name}' has no url"))?;
-        let body = crate::fetch::fetch_text_with_headers(url, headers)
+        let body = crate::fetch::fetch_text_with_headers_public(url, headers)
             .await
             .with_context(|| format!("fetch proxy-provider '{name}'"))?;
+        total_bytes = total_bytes
+            .checked_add(body.len())
+            .context("proxy-provider total size overflow")?;
+        anyhow::ensure!(
+            total_bytes <= MAX_PROVIDER_TOTAL_BYTES,
+            "proxy-provider bodies exceed the {MAX_PROVIDER_TOTAL_BYTES} byte cap"
+        );
         let provider: Value = serde_yaml_ng::from_str(&body)
             .with_context(|| format!("parse proxy-provider '{name}'"))?;
-        let proxies = provider
-            .get("proxies")
-            .and_then(Value::as_sequence)
-            .cloned()
-            .unwrap_or_default();
+        let proxies = match provider.get("proxies") {
+            Some(value) => value
+                .as_sequence()
+                .cloned()
+                .with_context(|| format!("proxy-provider '{name}' proxies is not a list"))?,
+            None => Vec::new(),
+        };
         resolved.insert(name.to_owned(), proxies);
     }
     Ok(resolved)
@@ -57,6 +76,11 @@ pub(super) async fn fetch_rule_providers(
     let Some(providers) = document.get("rule-providers").and_then(Value::as_mapping) else {
         return Ok(BTreeMap::new());
     };
+    anyhow::ensure!(
+        providers.len() <= MAX_RULE_PROVIDERS,
+        "rule-providers declare {} entries, over the {MAX_RULE_PROVIDERS} limit",
+        providers.len()
+    );
     let mut specs = Vec::new();
     for (key, spec) in providers {
         let name = key.as_str().context("rule-provider name is not a string")?;
@@ -86,12 +110,21 @@ pub(super) async fn fetch_rule_providers(
         .collect();
     let bodies = fetch_text_batch(urls, headers).await?;
     let mut resolved = BTreeMap::new();
+    let mut total_entries = 0usize;
     for (name, _, behavior) in specs {
         let body = bodies
             .get(&name)
             .with_context(|| format!("rule-provider '{name}' was not fetched"))?;
         let payload = parse_rule_provider_payload(body)
             .with_context(|| format!("parse rule-provider '{name}'"))?;
+        total_entries = total_entries
+            .checked_add(payload.len())
+            .context("rule-provider entry count overflow")?;
+        anyhow::ensure!(
+            total_entries <= MAX_RULE_SET_ENTRIES,
+            "rule-providers have {total_entries} entries, over the \
+             {MAX_RULE_SET_ENTRIES} entry limit"
+        );
         resolved.insert(name, RuleProvider { behavior, payload });
     }
     Ok(resolved)
@@ -102,6 +135,7 @@ async fn fetch_text_batch(
     headers: &[(String, String)],
 ) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
+    let mut total_bytes = 0usize;
     for chunk in urls.chunks(6) {
         let mut tasks = JoinSet::new();
         for (name, url) in chunk {
@@ -109,13 +143,20 @@ async fn fetch_text_batch(
             let url = url.clone();
             let headers = headers.to_vec();
             tasks.spawn(async move {
-                let result = crate::fetch::fetch_text_with_headers(&url, &headers).await;
+                let result = crate::fetch::fetch_text_with_headers_public(&url, &headers).await;
                 (name, result)
             });
         }
         while let Some(joined) = tasks.join_next().await {
             let (name, result) = joined.context("provider fetch task failed")?;
             let body = result.with_context(|| format!("fetch rule-provider '{name}'"))?;
+            total_bytes = total_bytes
+                .checked_add(body.len())
+                .context("rule-provider total size overflow")?;
+            anyhow::ensure!(
+                total_bytes <= MAX_PROVIDER_TOTAL_BYTES,
+                "rule-provider bodies exceed the {MAX_PROVIDER_TOTAL_BYTES} byte cap"
+            );
             out.insert(name, body);
         }
     }
@@ -135,11 +176,17 @@ pub(super) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
         || first_content.starts_with('[')
         || first_content.starts_with('{');
     if !yaml_wrapped {
-        return Ok(body
+        let lines: Vec<String> = body
             .lines()
             .map(|line| line.trim().to_owned())
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .collect());
+            .collect();
+        anyhow::ensure!(
+            lines.len() <= MAX_RULE_SET_ENTRIES,
+            "provider has {} entries, over the {MAX_RULE_SET_ENTRIES} entry limit",
+            lines.len()
+        );
+        return Ok(lines);
     }
     let value: Value = serde_yaml_ng::from_str(body).context("parse provider yaml")?;
     let lines: Vec<String> = match &value {
@@ -162,10 +209,16 @@ pub(super) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
         Value::String(text) => text.lines().map(|line| line.trim().to_owned()).collect(),
         _ => anyhow::bail!("provider payload has an unsupported shape"),
     };
-    Ok(lines
+    let lines: Vec<String> = lines
         .into_iter()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect())
+        .collect();
+    anyhow::ensure!(
+        lines.len() <= MAX_RULE_SET_ENTRIES,
+        "provider has {} entries, over the {MAX_RULE_SET_ENTRIES} entry limit",
+        lines.len()
+    );
+    Ok(lines)
 }
 
 fn geoip_countries(lines: &[String]) -> BTreeSet<String> {
@@ -178,6 +231,183 @@ fn geoip_countries(lines: &[String]) -> BTreeSet<String> {
         }
     }
     countries
+}
+
+fn push_geoip_code(codes: &mut Vec<String>, code: &str) {
+    let code = code.to_ascii_lowercase();
+    if !code.is_empty() && !codes.contains(&code) {
+        codes.push(code);
+    }
+}
+
+pub(super) fn geoip_codes(value: &serde_json::Value) -> Vec<String> {
+    let mut codes = Vec::new();
+    match value {
+        serde_json::Value::String(code) => push_geoip_code(&mut codes, code),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(code) = item.as_str() {
+                    push_geoip_code(&mut codes, code);
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["country", "registered_country"] {
+                if let Some(code) = map
+                    .get(key)
+                    .and_then(|value| value.get("iso_code"))
+                    .and_then(|value| value.as_str())
+                {
+                    push_geoip_code(&mut codes, code);
+                }
+            }
+            if codes.is_empty()
+                && let Some(code) = map.get("iso_code").and_then(|value| value.as_str())
+            {
+                push_geoip_code(&mut codes, code);
+            }
+        }
+        _ => {}
+    }
+    codes
+}
+
+#[derive(Default)]
+struct CountryRanges {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl CountryRanges {
+    fn push(&mut self, ip: IpAddr, prefix: u8) {
+        match ip {
+            IpAddr::V4(address) => {
+                let mask = mask_v4(prefix);
+                let start = u32::from(address) & mask;
+                self.v4.push((start, start | !mask));
+            }
+            IpAddr::V6(address) => {
+                let mask = mask_v6(prefix);
+                let start = u128::from(address) & mask;
+                self.v6.push((start, start | !mask));
+            }
+        }
+    }
+
+    fn merge(&mut self) {
+        merge_ranges_v4(&mut self.v4);
+        merge_ranges_v6(&mut self.v6);
+    }
+
+    fn range_count(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
+
+    fn into_cidrs(self) -> Vec<String> {
+        let mut out = ranges_to_cidrs_v4(&self.v4);
+        out.extend(ranges_to_cidrs_v6(&self.v6));
+        out
+    }
+}
+
+fn mask_v4(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+fn mask_v6(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    }
+}
+
+fn merge_ranges_v4(ranges: &mut Vec<(u32, u32)>) {
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    *ranges = merged;
+}
+
+fn merge_ranges_v6(ranges: &mut Vec<(u128, u128)>) {
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    *ranges = merged;
+}
+
+fn ranges_to_cidrs_v4(ranges: &[(u32, u32)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for &(start, end) in ranges {
+        let end = u64::from(end);
+        let mut current = u64::from(start);
+        while current <= end {
+            let remaining = end - current + 1;
+            let max_size = if current == 0 {
+                1u64 << 32
+            } else {
+                current & current.wrapping_neg()
+            };
+            let mut size = max_size;
+            while size > remaining {
+                size >>= 1;
+            }
+            let prefix = 32 - size.trailing_zeros() as u8;
+            out.push(format!("{}/{}", Ipv4Addr::from(current as u32), prefix));
+            current += size;
+        }
+    }
+    out
+}
+
+fn ranges_to_cidrs_v6(ranges: &[(u128, u128)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for &(start, end) in ranges {
+        if start == 0 && end == u128::MAX {
+            out.push("::/0".to_owned());
+            continue;
+        }
+        let mut current = start;
+        loop {
+            let remaining = end - current + 1;
+            let max_size = if current == 0 {
+                1u128 << 127
+            } else {
+                current & current.wrapping_neg()
+            };
+            let mut size = max_size;
+            while size > remaining {
+                size >>= 1;
+            }
+            let prefix = 128 - size.trailing_zeros() as u8;
+            out.push(format!("{}/{}", Ipv6Addr::from(current), prefix));
+            if size == remaining {
+                break;
+            }
+            current += size;
+        }
+    }
+    out
 }
 
 pub(super) async fn fetch_geoip_tables(
@@ -208,13 +438,13 @@ pub(super) async fn fetch_geoip_tables(
         .and_then(|value| value.get("mmdb"))
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_GEOIP_MMDB_URL);
-    let bytes = crate::fetch::fetch_geoip_bytes(url, headers)
+    let bytes = crate::fetch::fetch_geoip_bytes_public(url, headers)
         .await
         .context("fetch geoip database")?;
     let reader = MmdbReader::from_source(bytes).context("parse geoip database")?;
-    let mut tables: BTreeMap<String, Vec<String>> = countries
+    let mut tables: BTreeMap<String, CountryRanges> = countries
         .into_iter()
-        .map(|country| (country, Vec::new()))
+        .map(|country| (country, CountryRanges::default()))
         .collect();
     let mut total = 0usize;
     for item in reader
@@ -227,18 +457,11 @@ pub(super) async fn fetch_geoip_tables(
             .decode()
             .context("decode geoip record")?
             .unwrap_or(serde_json::Value::Null);
-        let codes: Vec<String> = match value {
-            serde_json::Value::String(code) => vec![code.to_ascii_lowercase()],
-            serde_json::Value::Array(items) => items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .map(|code| code.to_ascii_lowercase())
-                .collect(),
-            _ => Vec::new(),
-        };
-        for code in codes {
-            if let Some(cidrs) = tables.get_mut(&code) {
-                cidrs.push(network.to_string());
+        let ip = network.ip();
+        let prefix = network.prefix();
+        for code in geoip_codes(&value) {
+            if let Some(ranges) = tables.get_mut(&code) {
+                ranges.push(ip, prefix);
                 total += 1;
                 anyhow::ensure!(
                     total <= crate::routing::MAX_GEOIP_RAW_ENTRIES,
@@ -248,11 +471,20 @@ pub(super) async fn fetch_geoip_tables(
             }
         }
     }
-    for (country, cidrs) in &tables {
+    let mut merged_total = 0usize;
+    let mut out = BTreeMap::new();
+    for (country, mut ranges) in tables {
+        ranges.merge();
+        let count = ranges.range_count();
+        if count == 0 {
+            continue;
+        }
+        merged_total += count;
         anyhow::ensure!(
-            !cidrs.is_empty(),
-            "GEOIP country '{country}' is not present in the database"
+            merged_total <= MAX_GEOIP_ENTRIES,
+            "geoip database has {merged_total} merged ranges, over the {MAX_GEOIP_ENTRIES} limit"
         );
+        out.insert(country, ranges.into_cidrs());
     }
-    Ok(tables)
+    Ok(out)
 }

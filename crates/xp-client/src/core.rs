@@ -58,7 +58,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     let stack = Netstack::new(stack_config, metrics.clone())?;
     let io = inherit_tun(&config)?;
     let control_task = tokio::spawn(control::serve(options.control_socket, state.clone()));
-    let health_task = tokio::spawn(crate::health::run(dispatcher.clone()));
+    let health_task = tokio::spawn(crate::health::run(dispatcher.clone(), resolver.clone()));
     let signal = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;

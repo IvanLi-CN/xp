@@ -71,9 +71,9 @@
         <h2 id="routingTitle">路由</h2>
         <div class="tabs" role="tablist" aria-label="路由视图">
           <button class="tab active" id="routingTabPolicies" type="button" role="tab"
-            aria-selected="true" aria-controls="routingPoliciesPanel">策略</button>
+            aria-selected="true" aria-controls="routingPoliciesPanel" tabindex="0">策略</button>
           <button class="tab" id="routingTabRules" type="button" role="tab"
-            aria-selected="false" aria-controls="routingRulesPanel">规则</button>
+            aria-selected="false" aria-controls="routingRulesPanel" tabindex="-1">规则</button>
         </div>
       </div>
       <div id="routingPoliciesPanel" role="tabpanel" aria-labelledby="routingTabPolicies">
@@ -123,7 +123,7 @@
             </div>
             <pre id="routingRulesView" class="rules-view"></pre>
             <div id="routingRulesEditor" hidden>
-              <textarea id="routingRules" spellcheck="false"
+              <textarea id="routingRules" spellcheck="false" aria-label="本地规则（Mihomo 语法）"
                 placeholder="DOMAIN-SUFFIX,example.com,Proxy&#10;MATCH,DIRECT"
               ></textarea>
               <div class="row">

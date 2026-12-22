@@ -609,15 +609,12 @@ pub(crate) async fn build_routing_snapshot_with_health(
     let selected_endpoint = config.active_server().ok().map(|_| selected_id.clone());
     let mut pools = HashMap::new();
     let mut key_parts = BTreeMap::new();
+    let mut skipped = std::collections::BTreeSet::new();
     if compiled.requires_proxy(config.routing.mode) {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
-        let selected_needed = config.routing.mode == RoutingMode::Rule
-            || (config.routing.mode == RoutingMode::Global
-                && matches!(
-                    compiled.resolve(&PolicyTarget::Group("GLOBAL".to_owned())),
-                    ResolvedTarget::Proxy
-                ));
+        let selected_needed =
+            config.routing.mode == RoutingMode::Rule || config.routing.mode == RoutingMode::Global;
         if selected_needed {
             needed.insert(selected_id.clone());
             strict.insert(selected_id.clone());
@@ -651,6 +648,7 @@ pub(crate) async fn build_routing_snapshot_with_health(
                         "xp-client: skipping optional endpoint {id} ({}): {error}",
                         server.address
                     );
+                    skipped.insert(id);
                     continue;
                 }
             };
@@ -661,6 +659,7 @@ pub(crate) async fn build_routing_snapshot_with_health(
                 }
                 Err(error) => {
                     eprintln!("xp-client: skipping optional endpoint {id}: {error}");
+                    skipped.insert(id);
                     continue;
                 }
             };
@@ -668,18 +667,26 @@ pub(crate) async fn build_routing_snapshot_with_health(
             pools.insert(id, Arc::new(pool));
         }
     }
+    compiled.groups.exclude_unavailable(&skipped);
     let dns_endpoint = match config.routing.mode {
         RoutingMode::Direct => None,
-        RoutingMode::Global => match compiled.resolve(&PolicyTarget::Group("GLOBAL".to_owned())) {
-            ResolvedTarget::Endpoint(id) => Some(id),
-            ResolvedTarget::Proxy => selected_endpoint.clone(),
-            ResolvedTarget::Direct | ResolvedTarget::Reject => None,
-        },
+        RoutingMode::Global => {
+            match compiled.resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned())) {
+                ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => Some(id),
+                ResolvedTarget::Endpoint(_) => None,
+                ResolvedTarget::Proxy => selected_endpoint
+                    .clone()
+                    .filter(|id| pools.contains_key(id)),
+                ResolvedTarget::Direct | ResolvedTarget::Reject => None,
+            }
+        }
         RoutingMode::Rule => {
             if pools.is_empty() {
                 None
             } else {
-                selected_endpoint.clone()
+                selected_endpoint
+                    .clone()
+                    .filter(|id| pools.contains_key(id))
             }
         }
     };

@@ -142,6 +142,7 @@ pub struct CompiledGroups {
     groups: BTreeMap<String, CompiledGroup>,
     endpoint_ids: BTreeMap<String, String>,
     health: Arc<HealthRegistry>,
+    unavailable: BTreeSet<String>,
 }
 
 impl CompiledGroups {
@@ -150,8 +151,13 @@ impl CompiledGroups {
         selections: &BTreeMap<String, String>,
         context: PolicyContext<'_>,
     ) -> Result<Self> {
-        let endpoint_ids = endpoint_index(context.endpoints);
+        let endpoint_ids = endpoint_index(context.endpoints)?;
         let group_names = collect_group_names(configs)?;
+        for name in &group_names {
+            if endpoint_ids.contains_key(name) {
+                bail!("proxy group '{name}' collides with an endpoint name or id");
+            }
+        }
         validate_cycles(configs, &group_names)?;
         let mut groups = BTreeMap::new();
         for config in configs {
@@ -164,7 +170,14 @@ impl CompiledGroups {
             groups,
             endpoint_ids,
             health: Arc::new(HealthRegistry::default()),
+            unavailable: BTreeSet::new(),
         })
+    }
+
+    /// Endpoints whose transport pool could not be built are skipped instead of being
+    /// selected later as a dead member.
+    pub fn exclude_unavailable(&mut self, unavailable: &BTreeSet<String>) {
+        self.unavailable = unavailable.clone();
     }
 
     pub fn lookup(&self, raw: &str) -> Option<PolicyTarget> {
@@ -200,7 +213,7 @@ impl CompiledGroups {
                         GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
                     )
             })
-            .filter_map(|group| group.interval)
+            .map(|group| group.interval.unwrap_or(30))
             .min()
             .unwrap_or(30)
             .clamp(5, 300)
@@ -221,6 +234,7 @@ impl CompiledGroups {
             }
             let mut endpoints = BTreeSet::new();
             self.collect_group(&group.name, &mut BTreeSet::new(), &mut endpoints);
+            endpoints.retain(|endpoint_id| !self.unavailable.contains(endpoint_id));
             for endpoint_id in endpoints {
                 if seen.insert((endpoint_id.clone(), url.to_owned())) {
                     targets.push(ProbeTarget {
@@ -236,7 +250,14 @@ impl CompiledGroups {
 
     pub fn resolve_target(&self, target: &PolicyTarget) -> ResolvedTarget {
         let mut visited = BTreeSet::new();
-        self.resolve_inner(target, &mut visited)
+        self.resolve_inner(target, &mut visited, true)
+    }
+
+    /// Side-effect-free resolution for DNS endpoint inspection and snapshot keys. A
+    /// `load-balance` group reports its current member without advancing the rotation.
+    pub fn resolve_target_readonly(&self, target: &PolicyTarget) -> ResolvedTarget {
+        let mut visited = BTreeSet::new();
+        self.resolve_inner(target, &mut visited, false)
     }
 
     pub fn requires_proxy(&self, target: &PolicyTarget) -> bool {
@@ -267,30 +288,40 @@ impl CompiledGroups {
         &self,
         target: &PolicyTarget,
         visited: &mut BTreeSet<String>,
+        advance: bool,
     ) -> ResolvedTarget {
         match target {
             PolicyTarget::Direct => ResolvedTarget::Direct,
             PolicyTarget::Proxy => ResolvedTarget::Proxy,
             PolicyTarget::Reject => ResolvedTarget::Reject,
             PolicyTarget::Endpoint(id) => ResolvedTarget::Endpoint(id.clone()),
-            PolicyTarget::Group(name) => self.resolve_group(name, visited),
+            PolicyTarget::Group(name) => self.resolve_group(name, visited, advance, None),
         }
     }
 
-    fn resolve_group(&self, name: &str, visited: &mut BTreeSet<String>) -> ResolvedTarget {
+    fn resolve_group(
+        &self,
+        name: &str,
+        visited: &mut BTreeSet<String>,
+        advance: bool,
+        inherited_url: Option<&str>,
+    ) -> ResolvedTarget {
         if !visited.insert(name.to_owned()) {
             return ResolvedTarget::Direct;
         }
         let Some(group) = self.groups.get(name) else {
             return ResolvedTarget::Direct;
         };
-        let member = self.choose_member(group);
+        let effective_url = group.url.as_deref().or(inherited_url);
+        let member = self.choose_member(group, inherited_url, advance);
         let resolved = match member {
             Some(GroupMember::Direct) => ResolvedTarget::Direct,
             Some(GroupMember::Proxy) => ResolvedTarget::Proxy,
             Some(GroupMember::Reject) => ResolvedTarget::Reject,
             Some(GroupMember::Endpoint(id)) => ResolvedTarget::Endpoint(id.clone()),
-            Some(GroupMember::Group(child)) => self.resolve_group(child.as_str(), visited),
+            Some(GroupMember::Group(child)) => {
+                self.resolve_group(child.as_str(), visited, advance, effective_url)
+            }
             None => ResolvedTarget::Direct,
         };
         visited.remove(name);
@@ -314,7 +345,7 @@ impl CompiledGroups {
         };
         let result = match group.kind {
             GroupType::Select => self
-                .choose_member(group)
+                .choose_member(group, None, false)
                 .is_some_and(|member| self.member_needs_proxy(&member, visited)),
             // A dynamic group's choice depends on live health. Assume any member may be
             // selected so the pool set is built before the first probe has run.
@@ -380,7 +411,7 @@ impl CompiledGroups {
         if let Some(group) = self.groups.get(name) {
             match group.kind {
                 GroupType::Select | GroupType::Relay => {
-                    if let Some(member) = self.choose_member(group) {
+                    if let Some(member) = self.choose_member(group, None, false) {
                         self.collect_dialed_member(&member, visited, out);
                     }
                 }
@@ -435,7 +466,7 @@ impl CompiledGroups {
         }
         if let Some(group) = self.groups.get(name)
             && matches!(group.kind, GroupType::Select | GroupType::Relay)
-            && let Some(member) = self.choose_member(group)
+            && let Some(member) = self.choose_member(group, None, false)
         {
             match member {
                 GroupMember::Endpoint(id) => {
@@ -472,13 +503,45 @@ impl CompiledGroups {
     }
 }
 
-fn endpoint_index(endpoints: &[PolicyEndpoint]) -> BTreeMap<String, String> {
+pub(crate) fn is_reserved_target_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"
+    )
+}
+
+pub(crate) fn is_builtin_member_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "PROXY" | "REJECT" | "REJECT-DROP"
+    )
+}
+
+fn endpoint_index(endpoints: &[PolicyEndpoint]) -> Result<BTreeMap<String, String>> {
     let mut index = BTreeMap::new();
+    let mut ids = BTreeSet::new();
     for endpoint in endpoints {
-        index.insert(endpoint.id.clone(), endpoint.id.clone());
-        index.insert(endpoint.name.clone(), endpoint.id.clone());
+        if endpoint.id.trim().is_empty() || endpoint.name.trim().is_empty() {
+            bail!("endpoint has an empty id or name");
+        }
+        if !ids.insert(endpoint.id.as_str()) {
+            bail!("duplicate endpoint id '{}'", endpoint.id);
+        }
+        for key in [&endpoint.id, &endpoint.name] {
+            if is_reserved_target_name(key) {
+                bail!(
+                    "endpoint '{}' uses reserved target name '{key}'",
+                    endpoint.name
+                );
+            }
+            if let Some(existing) = index.insert(key.clone(), endpoint.id.clone())
+                && existing != endpoint.id
+            {
+                bail!("endpoint name or id '{key}' collides with another endpoint");
+            }
+        }
     }
-    index
+    Ok(index)
 }
 
 fn collect_group_names(configs: &[ProxyGroup]) -> Result<BTreeSet<String>> {
@@ -713,75 +776,100 @@ fn ensure_member(owner: &str, members: &[GroupMember], member: &GroupMember) -> 
 }
 
 impl CompiledGroups {
-    fn choose_member(&self, group: &CompiledGroup) -> Option<GroupMember> {
+    fn choose_member(
+        &self,
+        group: &CompiledGroup,
+        inherited_url: Option<&str>,
+        advance: bool,
+    ) -> Option<GroupMember> {
         let mut visited = BTreeSet::new();
         visited.insert(group.name.clone());
-        self.choose_member_inner(group, &mut visited)
+        self.choose_member_inner(group, inherited_url, &mut visited, advance)
+    }
+
+    fn member_available(&self, member: &GroupMember) -> bool {
+        match member {
+            GroupMember::Endpoint(id) => !self.unavailable.contains(id),
+            _ => true,
+        }
+    }
+
+    fn available_members(group: &CompiledGroup) -> Vec<&GroupMember> {
+        group.members.iter().collect()
     }
 
     fn choose_member_inner(
         &self,
         group: &CompiledGroup,
+        inherited_url: Option<&str>,
         visited: &mut BTreeSet<String>,
+        advance: bool,
     ) -> Option<GroupMember> {
-        if group.members.is_empty() {
+        let available: Vec<&GroupMember> = Self::available_members(group)
+            .into_iter()
+            .filter(|member| self.member_available(member))
+            .collect();
+        if available.is_empty() {
             return None;
         }
+        let effective_url = group.url.as_deref().or(inherited_url);
         match group.kind {
-            GroupType::Select => group
-                .selected
-                .clone()
-                .or_else(|| group.default_selected.clone())
-                .or_else(|| group.members.first().cloned()),
+            GroupType::Select | GroupType::Relay => {
+                let selected = group
+                    .selected
+                    .clone()
+                    .or_else(|| group.default_selected.clone())
+                    .or_else(|| available.first().map(|member| (*member).clone()));
+                selected.filter(|member| self.member_available(member))
+            }
             GroupType::Fallback => {
-                for member in &group.members {
-                    if self.member_healthy(member, group.url.as_deref(), visited) {
-                        return Some(member.clone());
+                for member in &available {
+                    if self.member_healthy(member, effective_url, visited) {
+                        return Some((*member).clone());
                     }
                 }
-                group.members.first().cloned()
+                available.first().map(|member| (*member).clone())
             }
             GroupType::UrlTest => {
                 let mut best: Option<(u64, &GroupMember)> = None;
-                for member in &group.members {
-                    if let Some(latency) =
-                        self.member_latency(member, group.url.as_deref(), visited)
+                for member in &available {
+                    if let Some(latency) = self.member_latency(member, effective_url, visited)
                         && best.is_none_or(|(current, _)| latency < current)
                     {
                         best = Some((latency, member));
                     }
                 }
                 let Some((best_latency, best_member)) = best else {
-                    return group.members.first().cloned();
+                    return available.first().map(|member| (*member).clone());
                 };
                 if let Some(tolerance) = group.tolerance {
                     let current = group.selected.as_ref().or(group.default_selected.as_ref());
                     if let Some(current) = current
-                        && let Some(latency) =
-                            self.member_latency(current, group.url.as_deref(), visited)
+                        && self.member_available(current)
+                        && let Some(latency) = self.member_latency(current, effective_url, visited)
                         && latency <= best_latency.saturating_add(u64::from(tolerance))
                     {
                         return Some(current.clone());
                     }
                 }
-                Some(best_member.clone())
+                Some((*best_member).clone())
             }
-            GroupType::Relay => group
-                .selected
-                .clone()
-                .or_else(|| group.members.first().cloned()),
             GroupType::LoadBalance => {
-                let healthy: Vec<&GroupMember> = group
-                    .members
+                let healthy: Vec<&GroupMember> = available
                     .iter()
-                    .filter(|member| self.member_healthy(member, group.url.as_deref(), visited))
+                    .copied()
+                    .filter(|member| self.member_healthy(member, effective_url, visited))
                     .collect();
-                let candidates: Vec<&GroupMember> = if healthy.is_empty() {
-                    group.members.iter().collect()
+                let candidates = if healthy.is_empty() {
+                    available
                 } else {
                     healthy
                 };
-                let index = group.load_counter.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                let index = if advance {
+                    group.load_counter.fetch_add(1, Ordering::Relaxed)
+                } else {
+                    group.load_counter.load(Ordering::Relaxed)
+                } % candidates.len();
                 candidates.get(index).map(|member| (*member).clone())
             }
         }
@@ -793,6 +881,9 @@ impl CompiledGroups {
         test_url: Option<&str>,
         visited: &mut BTreeSet<String>,
     ) -> bool {
+        if !self.member_available(member) {
+            return false;
+        }
         match member {
             GroupMember::Direct | GroupMember::Proxy => true,
             GroupMember::Reject => false,
@@ -805,10 +896,9 @@ impl CompiledGroups {
                     return false;
                 }
                 let result = self.groups.get(name).is_some_and(|group| {
-                    self.choose_member_inner(group, visited)
-                        .is_some_and(|chosen| {
-                            self.member_healthy(&chosen, group.url.as_deref(), visited)
-                        })
+                    let effective = group.url.as_deref().or(test_url);
+                    self.choose_member_inner(group, effective, visited, false)
+                        .is_some_and(|chosen| self.member_healthy(&chosen, effective, visited))
                 });
                 visited.remove(name);
                 result
@@ -822,6 +912,9 @@ impl CompiledGroups {
         test_url: Option<&str>,
         visited: &mut BTreeSet<String>,
     ) -> Option<u64> {
+        if !self.member_available(member) {
+            return None;
+        }
         match member {
             GroupMember::Direct => Some(0),
             GroupMember::Proxy | GroupMember::Reject => None,
@@ -835,8 +928,9 @@ impl CompiledGroups {
                     return None;
                 }
                 let result = self.groups.get(name).and_then(|group| {
-                    let chosen = self.choose_member_inner(group, visited)?;
-                    self.member_latency(&chosen, group.url.as_deref(), visited)
+                    let effective = group.url.as_deref().or(test_url);
+                    let chosen = self.choose_member_inner(group, effective, visited, false)?;
+                    self.member_latency(&chosen, effective, visited)
                 });
                 visited.remove(name);
                 result

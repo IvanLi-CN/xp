@@ -5,7 +5,9 @@
 //! `hysteria2://` share links. Unsupported entries are reported, never silently dropped.
 
 use crate::config::{Endpoint, ServerConfig, TransportConfig};
-use crate::policy_groups::{GroupType, ProxyGroup};
+use crate::policy_groups::{
+    GroupType, ProxyGroup, is_builtin_member_name, is_reserved_target_name,
+};
 use crate::routing::{RoutingMode, RuleProvider};
 use crate::subscription_util::{
     decode_userinfo, endpoint_id, host_port, percent_decode, require_uuid,
@@ -14,7 +16,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 #[path = "subscription_providers.rs"]
@@ -94,13 +96,18 @@ fn import_mihomo_document(
     rule_providers: &BTreeMap<String, RuleProvider>,
     geoip: &BTreeMap<String, Vec<String>>,
 ) -> ImportReport {
-    let proxies = document
-        .get("proxies")
-        .and_then(Value::as_sequence)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     let mut endpoints = Vec::new();
     let mut skipped = Vec::new();
+    let proxies = match document.get("proxies") {
+        None => &[][..],
+        Some(value) => match value.as_sequence() {
+            Some(sequence) => sequence.as_slice(),
+            None => {
+                skipped.push("proxies: not a list".into());
+                &[]
+            }
+        },
+    };
     let mut ordinal = 0usize;
     for proxy in proxies {
         match proxy_to_endpoint(proxy, client_key, ordinal) {
@@ -131,7 +138,11 @@ fn import_mihomo_document(
         }
     }
     let rules = profile_rules(document, &mut skipped);
-    let groups = profile_groups(document, providers, &mut skipped);
+    let endpoint_names: BTreeSet<String> = endpoints
+        .iter()
+        .map(|endpoint| endpoint.name.clone())
+        .collect();
+    let groups = profile_groups(document, providers, &endpoint_names, &mut skipped);
     let sub_rules = profile_sub_rules(document, &mut skipped);
     let mode = profile_mode(document, &mut skipped);
     ImportReport {
@@ -248,6 +259,7 @@ fn compile_filter_patterns(
 fn profile_groups(
     document: &Value,
     providers: &BTreeMap<String, Vec<Value>>,
+    endpoint_names: &BTreeSet<String>,
     skipped: &mut Vec<String>,
 ) -> Option<Vec<ProxyGroup>> {
     let value = document.get("proxy-groups")?;
@@ -274,6 +286,13 @@ fn profile_groups(
                 continue;
             }
         };
+        if group.kind == GroupType::Relay {
+            skipped.push(format!(
+                "proxy group '{}': relay is not supported by xp-client",
+                group.name
+            ));
+            continue;
+        }
         let mut members = group.proxies;
         let filter = compile_filter_patterns(group.filter.as_ref(), "filter", &group.name, skipped);
         let exclude = compile_filter_patterns(
@@ -324,11 +343,65 @@ fn profile_groups(
             disable_udp: group.disable_udp,
         });
     }
+    let group_names: BTreeSet<String> = groups.iter().map(|group| group.name.clone()).collect();
+    for group in &mut groups {
+        let name = group.name.clone();
+        let mut kept = Vec::with_capacity(group.proxies.len());
+        for member in std::mem::take(&mut group.proxies) {
+            if endpoint_names.contains(&member)
+                || group_names.contains(&member)
+                || is_builtin_member_name(&member)
+            {
+                kept.push(member);
+            } else {
+                skipped.push(format!(
+                    "proxy group '{name}': member '{member}' was skipped"
+                ));
+            }
+        }
+        group.proxies = kept;
+        if let Some(default) = group.default_selected.as_deref()
+            && !group.proxies.iter().any(|member| member == default)
+        {
+            skipped.push(format!(
+                "proxy group '{name}': default-selected '{default}' was skipped"
+            ));
+            group.default_selected = None;
+        }
+    }
+    loop {
+        let empty: BTreeSet<String> = groups
+            .iter()
+            .filter(|group| group.proxies.is_empty())
+            .map(|group| group.name.clone())
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        for name in &empty {
+            skipped.push(format!("proxy group '{name}': no supported members remain"));
+        }
+        groups.retain(|group| !empty.contains(&group.name));
+        for group in &mut groups {
+            group.proxies.retain(|member| !empty.contains(member));
+            if group
+                .default_selected
+                .as_deref()
+                .is_some_and(|member| empty.contains(member))
+            {
+                group.default_selected = None;
+            }
+        }
+    }
     Some(groups)
 }
 
 fn profile_rules(document: &Value, skipped: &mut Vec<String>) -> Vec<String> {
-    let Some(sequence) = document.get("rules").and_then(Value::as_sequence) else {
+    let Some(value) = document.get("rules") else {
+        return Vec::new();
+    };
+    let Some(sequence) = value.as_sequence() else {
+        skipped.push("rules: not a list".into());
         return Vec::new();
     };
     let mut rules = Vec::new();
@@ -646,6 +719,9 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
         .and_then(Value::as_str)
         .ok_or("missing name")?
         .to_owned();
+    if is_reserved_target_name(&name) {
+        return Err(format!("name '{name}' is a reserved target"));
+    }
     let kind = proxy
         .get("type")
         .and_then(Value::as_str)

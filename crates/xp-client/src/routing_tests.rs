@@ -140,17 +140,21 @@ fn proxy_group_names_normalize_only_in_subscription_rules() {
 }
 
 #[test]
-fn rejects_rule_after_match_and_ipv6_in_v4_cidr() {
+fn rejects_rule_after_match_and_accepts_ipv6_cidr() {
     let after = RoutingConfig {
         rules: vec!["MATCH,DIRECT".into(), "DOMAIN,example.com,PROXY".into()],
         ..RoutingConfig::default()
     };
     assert!(after.compile().is_err());
-    let wrong = RoutingConfig {
+    let auto = RoutingConfig {
         rules: vec!["IP-CIDR,2001:db8::/32,DIRECT".into()],
         ..RoutingConfig::default()
     };
-    assert!(wrong.compile().is_err());
+    let compiled = auto.compile().expect("IP-CIDR accepts IPv6");
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("2001:db8::1", 80, None)),
+        PolicyTarget::Direct
+    );
     let v6 = RoutingConfig {
         rules: vec!["IP-CIDR6,2001:db8::/32,DIRECT".into()],
         ..RoutingConfig::default()
@@ -518,7 +522,6 @@ fn rule_sets_geoip_and_process_rules_compile() {
             "RULE-SET,domains,REJECT".into(),
             "GEOIP,cn,REJECT".into(),
             "PROCESS-NAME,UnityHub.exe,PROXY".into(),
-            "DOMAIN-SUFFIX,*.wild.test,REJECT".into(),
             "MATCH,DIRECT".into(),
         ],
         rule_providers: BTreeMap::from([
@@ -815,8 +818,8 @@ fn provider_bad_lines_become_diagnostics() {
 
 #[test]
 fn geoip_adjacent_ranges_merge_before_limit() {
-    let cidrs: Vec<String> = (0..20_000)
-        .map(|index| format!("10.{}.{}.0/24", index / 256, index % 256))
+    let cidrs: Vec<String> = (0..=524_288)
+        .map(|index| format!("10.{}.{}.0/24", (index / 65_536) % 256, (index / 256) % 256))
         .collect();
     let config = RoutingConfig {
         mode: RoutingMode::Rule,
@@ -826,11 +829,11 @@ fn geoip_adjacent_ranges_merge_before_limit() {
     };
     let compiled = config.compile().expect("merged geoip compiles");
     assert_eq!(
-        compiled.decide(RoutingMode::Rule, &ctx("10.78.31.5", 80, None)),
+        compiled.decide(RoutingMode::Rule, &ctx("10.8.0.5", 80, None)),
         PolicyTarget::Reject
     );
     assert_eq!(
-        compiled.decide(RoutingMode::Rule, &ctx("10.78.32.5", 80, None)),
+        compiled.decide(RoutingMode::Rule, &ctx("10.8.1.5", 80, None)),
         PolicyTarget::Direct
     );
 }
@@ -912,4 +915,55 @@ fn domain_regex_keeps_commas_and_parentheses() {
         ),
         PolicyTarget::Reject
     );
+}
+
+#[test]
+fn logic_depth_is_bounded_and_regex_subrules_keep_parens() {
+    let nested = |depth: usize| {
+        let mut payload = "((DOMAIN,a.test))".to_owned();
+        for _ in 1..depth {
+            payload = format!("((NOT,{payload}))");
+        }
+        format!("NOT,{payload},DIRECT")
+    };
+    let allowed = RoutingConfig {
+        rules: vec![nested(16)],
+        ..RoutingConfig::default()
+    };
+    assert!(allowed.compile().is_ok());
+    let too_deep = RoutingConfig {
+        rules: vec![nested(17)],
+        ..RoutingConfig::default()
+    };
+    let error = too_deep.compile().expect_err("depth limit");
+    assert!(format!("{error}").contains("nesting"), "{error}");
+
+    let config = RoutingConfig {
+        rules: vec![
+            "AND,((DOMAIN-REGEX,^foo\\(bar$),(DST-PORT,443)),REJECT".into(),
+            "AND,((DOMAIN-REGEX,^a[()]b$),(DST-PORT,80)),REJECT".into(),
+            "MATCH,DIRECT".into(),
+        ],
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("regex subrules compile");
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 443, Some("foo(bar"))),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("a)b"))),
+        PolicyTarget::Reject
+    );
+}
+
+#[test]
+fn domain_regex_rejects_missing_or_extra_target_fields() {
+    for line in ["DOMAIN-REGEX,^foo,bar$", "DOMAIN-REGEX,^foo$,DIRECT,extra"] {
+        let config = RoutingConfig {
+            rules: vec![line.into()],
+            ..RoutingConfig::default()
+        };
+        assert!(config.compile().is_err(), "{line}");
+    }
 }

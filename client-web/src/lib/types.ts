@@ -51,6 +51,7 @@ export interface RoutingDetail extends RoutingSummary {
   rules?: string[];
   proxy_groups?: ProxyGroup[];
   group_selections?: Record<string, string>;
+  global_proxy?: boolean;
 }
 
 export interface RoutingReply extends RoutingSummary {
