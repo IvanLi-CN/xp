@@ -187,3 +187,45 @@ fn prune_removes_groups_left_empty_after_endpoint_removal() {
     assert!(!next.routing.group_selections.contains_key("G"));
     assert!(!next.routing.group_selections.contains_key("H"));
 }
+
+#[test]
+fn prune_drops_group_selections_for_removed_members() {
+    let mut next = config();
+    next.endpoints = vec![crate::config::Endpoint {
+        id: "a".into(),
+        name: "A".into(),
+        server: crate::config::ServerConfig {
+            address: "a.example.com:443".into(),
+            transport: crate::config::TransportConfig::Hysteria2 {
+                server_name: "hy.example.com".into(),
+                auth: "secret".into(),
+                cert_pin_sha256: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        },
+    }];
+    next.routing.proxy_groups = vec![crate::policy_groups::ProxyGroup {
+        name: "G".into(),
+        kind: crate::policy_groups::GroupType::Select,
+        proxies: vec!["a".into(), "DIRECT".into()],
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: false,
+        hidden: false,
+        disable_udp: false,
+    }];
+    next.routing.group_selections = std::collections::BTreeMap::from([
+        ("G".to_owned(), "old".to_owned()),
+        ("GLOBAL".to_owned(), "a".to_owned()),
+    ]);
+    crate::daemon_util::prune_invalid_group_selections(&mut next);
+    assert_eq!(
+        next.routing.group_selections,
+        std::collections::BTreeMap::from([("GLOBAL".to_owned(), "a".to_owned())])
+    );
+}

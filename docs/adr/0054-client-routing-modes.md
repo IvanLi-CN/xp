@@ -31,13 +31,14 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    `REMATCH-NAME`、`SUB-RULE` 等暂不支持并给出诊断。规则数量上限按档位 4096/1024、单行 512 字节、
    provider 单行同限、逻辑嵌套上限 16、诊断上限 64。
 4. **策略组与规则目标**：实现 Mihomo 风格的 `proxy_groups`（`select`、`url-test`、`fallback`、
-   `load-balance`）与内置 `GLOBAL` 组；成员可引用端点、其他组或 `DIRECT`/`REJECT`/`PROXY`，
+   `load-balance`）与内置 `GLOBAL` 组；成员可引用端点、其他组或 `DIRECT`/`REJECT`/`REJECT-DROP`/`PROXY`，
    禁止环和未知成员。`select` 选择持久化在 `group_selections` 并热生效；规则目标可以是策略组
    名、端点名或 `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`。`PROXY` 保留为当前选中端点别名，
    订阅中的未知目标仍归一为 `PROXY` 并写入诊断。core 后台按组的 `url`/`interval`/`timeout`
    经成员隧道探测测试 URL 主机的 TCP 端口，健康记录按 `(endpoint, url)` 隔离；`url-test` 选
    健康且延迟最低的成员并尊重 `tolerance`，`fallback` 选首个健康成员，`load-balance` 仅支持
-   `round-robin` 轮询健康成员；无健康数据或全部不健康时回退到成员顺序；`relay` 链式组不支持。
+   `round-robin` 轮询健康成员；无健康数据或全部不健康时回退到成员顺序；组无法解析到可用
+   成员时 fail-closed 为 `REJECT`，不回落 `DIRECT`；`relay` 链式组不支持。
 5. **规则来源与失败语义**：本地规则 `routing.rules` 严格校验、错误拒绝保存；Mihomo profile 的
    `rules:` 导入为 `routing.subscription_rules`，不支持/非法行跳过并进入诊断，不使订阅失败。
    生效顺序为本地规则、订阅规则、隐式 `DIRECT`。订阅刷新成功才替换订阅规则，失败保留旧集合
@@ -52,7 +53,7 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    端点池时保留。
 7. **配置兼容与降级**：保持 `schema_version: 1`，新增可选 `routing` 字段；旧 core 会忽略该
    字段，因此非 `global` 模式降级回不识别路由的构建前必须恢复默认配置。管理 API 增加
-   `GET /api/status.routing` 与 `PUT /api/routing`，页面参考 Zashboard 提供“策略”/“规则”
+   `GET /api/status.routing`、`GET /api/routing` 与 `PUT /api/routing`，页面参考 Zashboard 提供“策略”/“规则”
    视图、模式分段选择、策略组筛选/收起与选择卡片（`select` 组成员点击即切换，非 `select`
    组只读展示）；策略内规则保持 Mihomo 原文编辑，不提供图形化逐条规则配置器。
 

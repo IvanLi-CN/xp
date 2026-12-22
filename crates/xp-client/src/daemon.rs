@@ -3,8 +3,9 @@
 use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, ensure_client_key};
 use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
-    create_tun, csp_nonce, prune_empty_groups, redact, reject_redacted, remap_endpoint_references,
-    replace_subscription_rules, restart_required, usable_endpoints,
+    create_tun, csp_nonce, prune_empty_groups, prune_invalid_group_selections, redact,
+    reject_redacted, remap_endpoint_references, replace_subscription_rules, restart_required,
+    selected_endpoint_survives, usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::policy_groups::ProxyGroup;
@@ -710,9 +711,19 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 text: String,
             }
             let import: Import = request.json()?;
-            let _write = state.config.lock().await;
-            let mut config = ClientConfig::load(&state.config_path)?;
-            let client_key = ensure_client_key(&mut config)?;
+            let client_key = {
+                let _write = state.config.lock().await;
+                let mut config = ClientConfig::load(&state.config_path)?;
+                let had_key = config
+                    .reality_private_key
+                    .as_deref()
+                    .is_some_and(|key| key.len() >= 32);
+                let key = ensure_client_key(&mut config)?;
+                if !had_key {
+                    store::save(&state.config_path, &config)?;
+                }
+                key
+            };
             let report = match import.kind.as_str() {
                 "mihomo" => {
                     subscription::import_mihomo_resolved(
@@ -732,6 +743,8 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 }
                 other => anyhow::bail!("unknown import kind {other}"),
             };
+            let _write = state.config.lock().await;
+            let mut config = ClientConfig::load(&state.config_path)?;
             let endpoints = report.endpoints;
             let mut skipped = report.skipped;
             let rules = report.rules;
@@ -760,11 +773,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                     .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
                 config.routing.proxy_groups = groups;
             }
-            if !config.selected.is_empty()
-                && !endpoints
-                    .iter()
-                    .any(|endpoint| endpoint.id == config.selected)
-            {
+            if !selected_endpoint_survives(&config, &endpoints) {
                 config.selected.clear();
             }
             let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
@@ -906,6 +915,7 @@ pub(crate) async fn apply_endpoints(
         config.selected.clear();
         remap_endpoint_references(config, &old_endpoints);
         prune_empty_groups(config);
+        prune_invalid_group_selections(config);
         config.validate_with(state.profile)?;
         // Persist first: a core restarted against the old document would dial the exit the
         // cluster just withdrew.
@@ -917,6 +927,7 @@ pub(crate) async fn apply_endpoints(
     config.endpoints = endpoints;
     remap_endpoint_references(config, &old_endpoints);
     prune_empty_groups(config);
+    prune_invalid_group_selections(config);
     if config.selected.is_empty() {
         if had_selected {
             if !authoritative {

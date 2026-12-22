@@ -27,13 +27,16 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
         let dns_before = snapshot.dns_endpoint();
         let notified = notify.notified();
         tokio::pin!(notified);
-        let probe = probe_snapshot(snapshot.clone());
+        let probe = probe_snapshot(snapshot.clone(), resolver.clone());
         tokio::pin!(probe);
         let cancelled = tokio::select! {
             _ = &mut probe => false,
             _ = &mut notified => true,
         };
         if cancelled {
+            if snapshot.dns_endpoint() != dns_before {
+                resolver.clear();
+            }
             continue;
         }
         if snapshot.dns_endpoint() != dns_before {
@@ -46,12 +49,13 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
     }
 }
 
-async fn probe_snapshot(snapshot: Arc<RoutingSnapshot>) {
+async fn probe_snapshot(snapshot: Arc<RoutingSnapshot>, resolver: Arc<Resolver>) {
     let targets = snapshot.rules.groups.probe_targets();
     if targets.is_empty() {
         return;
     }
     let health = snapshot.rules.groups.health();
+    let mut observed_dns = snapshot.dns_endpoint();
     for batch in targets.chunks(PROBE_BATCH) {
         let mut tasks = JoinSet::new();
         for target in batch {
@@ -67,6 +71,11 @@ async fn probe_snapshot(snapshot: Arc<RoutingSnapshot>) {
                 && !error.is_cancelled()
             {
                 eprintln!("xp-client: health probe task failed: {error}");
+            }
+            let current_dns = snapshot.dns_endpoint();
+            if current_dns != observed_dns {
+                resolver.clear();
+                observed_dns = current_dns;
             }
         }
     }

@@ -172,6 +172,44 @@ fn imports_a_profile_body() {
     let report = import_text(body, "k").expect("profile");
     assert_eq!(report.endpoints.len(), 1);
     assert!(report.skipped.is_empty());
+    assert_eq!(report.groups.expect("groups"), Vec::new());
+}
+
+#[test]
+fn share_link_names_must_not_be_reserved_or_blank() {
+    let reserved = import_uri(
+        "hysteria2://secret@hy.example.com:8443?sni=hy.example.com#Proxy",
+        "k",
+    )
+    .expect_err("reserved target");
+    assert!(format!("{reserved}").contains("reserved"), "{reserved}");
+    let blank = import_uri(
+        "hysteria2://secret@hy.example.com:8443?sni=hy.example.com#%20%20",
+        "k",
+    )
+    .expect_err("blank name");
+    assert!(format!("{blank}").contains("empty"), "{blank}");
+}
+
+#[test]
+fn non_string_filter_items_are_reported() {
+    let body = concat!(
+        "proxies: []\n",
+        "proxy-groups:\n",
+        "  - name: Proxy\n",
+        "    type: select\n",
+        "    proxies: [DIRECT]\n",
+        "    filter: [123]\n"
+    );
+    let report = import_text(body, "k").expect("profile");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|item| item.contains("filter[1] is not a string")),
+        "{:?}",
+        report.skipped
+    );
 }
 
 #[test]

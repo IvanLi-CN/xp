@@ -51,6 +51,9 @@ let globalProxy = false;
 let sessionGeneration = 0;
 let groupQuery = "";
 const collapsed = new Set<string>();
+let lastFocusedKey = "";
+let focusPending = false;
+let loadEpoch = 0;
 
 export function mountRouting(context: Page): void {
   page = context;
@@ -92,6 +95,10 @@ export function mountRouting(context: Page): void {
     groupQuery = byId<HTMLInputElement>("routingGroupSearch").value.trim().toLowerCase();
     renderGroups();
   });
+  byId("routingGroups").addEventListener("focusin", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.dataset.focusKey) lastFocusedKey = target.dataset.focusKey;
+  });
   byId("routingToggleAll").onclick = toggleAllGroups;
   showTab("policies");
 }
@@ -114,6 +121,7 @@ function showTab(tab: RoutingTab): void {
 /** A new session must not inherit the previous operator's routing draft. */
 export function resetRouting(): void {
   sessionGeneration += 1;
+  loadEpoch += 1;
   savedMode = "global";
   modeSaving = false;
   rulesLoaded = false;
@@ -129,6 +137,8 @@ export function resetRouting(): void {
   lastRoutingKey = "";
   globalProxy = false;
   groupQuery = "";
+  lastFocusedKey = "";
+  focusPending = false;
   collapsed.clear();
   const search = document.getElementById("routingGroupSearch") as HTMLInputElement | null;
   if (search) search.value = "";
@@ -136,11 +146,18 @@ export function resetRouting(): void {
   if (rules) rules.value = "";
   const saveButton = document.getElementById("routingSaveRules") as HTMLButtonElement | null;
   if (saveButton) saveButton.disabled = false;
+  const cancelButton = document.getElementById("routingCancelRules") as HTMLButtonElement | null;
+  if (cancelButton) cancelButton.disabled = false;
+  const editor = document.getElementById("routingRules") as HTMLTextAreaElement | null;
+  if (editor) editor.disabled = false;
   const list = document.getElementById("routingGroups");
   if (list) list.replaceChildren();
   showTab("policies");
   setModeRadiosDisabled(false);
   restoreModeRadio();
+  updateModeHint(savedMode);
+  setText(byId("routingSubscription"), "");
+  setText(byId("routingToggleAll"), "全部收起");
   renderRules();
   setOutcome("routingResult", { tone: "info", text: "" });
   setOutcome("routingDiagnostics", { tone: "info", text: "" });
@@ -168,6 +185,7 @@ export function selectRoutingMode(): void {
 
 async function saveMode(mode: RoutingMode): Promise<void> {
   const generation = sessionGeneration;
+  loadEpoch += 1;
   modeSaving = true;
   routingMutating = true;
   setModeRadiosDisabled(true);
@@ -416,6 +434,7 @@ function groupCard(group: ProxyGroup): HTMLElement {
   const toggle = el("button");
   toggle.type = "button";
   toggle.className = "group-collapse";
+  toggle.dataset.focusKey = `group:${group.name}:toggle`;
   toggle.replaceChildren(tablerIcon(isCollapsed ? "chevron-right" : "chevron-down"));
   toggle.setAttribute("aria-expanded", String(!isCollapsed));
   toggle.setAttribute("aria-label", `${isCollapsed ? "展开" : "收起"} ${group.name}`);
@@ -471,6 +490,7 @@ function groupCard(group: ProxyGroup): HTMLElement {
       const button = tile as HTMLButtonElement;
       button.type = "button";
       button.disabled = selectionSaving || routingMutating;
+      button.dataset.focusKey = `member:${group.name}:${member}`;
       button.setAttribute("aria-pressed", String(isSelected));
       button.onclick = () => void chooseMember(group.name, member);
     }
@@ -504,6 +524,11 @@ function groupCard(group: ProxyGroup): HTMLElement {
 
 function renderGroups(): void {
   const list = byId("routingGroups");
+  const active = document.activeElement as HTMLElement | null;
+  if (active && list.contains(active) && active.dataset.focusKey) {
+    lastFocusedKey = active.dataset.focusKey;
+    focusPending = true;
+  }
   list.replaceChildren();
   const visible = allGroups().filter((group) => {
     if (!groupQuery) return true;
@@ -521,11 +546,24 @@ function renderGroups(): void {
   const names = allGroups().map((group) => group.name);
   const everyCollapsed = names.length > 0 && names.every((name) => collapsed.has(name));
   setText(byId("routingToggleAll"), everyCollapsed ? "全部展开" : "全部收起");
+  if (focusPending && lastFocusedKey) {
+    const target = Array.from(list.querySelectorAll<HTMLElement>("[data-focus-key]")).find(
+      (element) => element.dataset.focusKey === lastFocusedKey,
+    );
+    if (target && !(target instanceof HTMLButtonElement && target.disabled)) {
+      target.focus();
+      focusPending = false;
+    } else if (!routingMutating) {
+      lastFocusedKey = "";
+      focusPending = false;
+    }
+  }
 }
 
 async function chooseMember(groupName: string, member: string): Promise<void> {
   if (selectionSaving || routingMutating) return;
   const generation = sessionGeneration;
+  loadEpoch += 1;
   const next = { ...selections, [groupName]: member };
   selectionSaving = true;
   routingMutating = true;
@@ -586,6 +624,7 @@ async function startRulesEditing(): Promise<void> {
 }
 
 function cancelRulesEditing(): void {
+  if (routingMutating) return;
   rulesEditing = false;
   rulesDirty = false;
   renderRules();
@@ -594,6 +633,7 @@ function cancelRulesEditing(): void {
 async function saveRules(): Promise<void> {
   if (routingMutating) return;
   const generation = sessionGeneration;
+  loadEpoch += 1;
   if (!rulesLoaded) {
     await loadRouting(true);
     if (generation !== sessionGeneration || !rulesLoaded || routingMutating) return;
@@ -603,7 +643,11 @@ async function saveRules(): Promise<void> {
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   const button = byId<HTMLButtonElement>("routingSaveRules");
+  const editor = byId<HTMLTextAreaElement>("routingRules");
+  const cancel = byId<HTMLButtonElement>("routingCancelRules");
   button.disabled = true;
+  editor.disabled = true;
+  cancel.disabled = true;
   routingMutating = true;
   setOutcome("routingResult", { tone: "info", text: "" });
   try {
@@ -630,6 +674,8 @@ async function saveRules(): Promise<void> {
     if (generation === sessionGeneration) {
       routingMutating = false;
       button.disabled = false;
+      editor.disabled = false;
+      cancel.disabled = false;
       renderRules();
       renderGroups();
     }
@@ -637,15 +683,16 @@ async function saveRules(): Promise<void> {
 }
 
 async function loadRouting(force = false, preserveResult = false): Promise<void> {
-  if (loading) return loading;
+  if (loading && !force) return loading;
   if (rulesLoaded && !force) return;
   const generation = sessionGeneration;
+  const epoch = ++loadEpoch;
   rulesLoading = true;
   let promise!: Promise<void>;
   promise = (async () => {
     try {
       const detail = await api<RoutingDetail>("/api/routing");
-      if (generation !== sessionGeneration) return;
+      if (generation !== sessionGeneration || epoch !== loadEpoch) return;
       rulesLoaded = true;
       if (!rulesDirty) {
         localRules = detail.rules || [];
@@ -672,7 +719,7 @@ async function loadRouting(force = false, preserveResult = false): Promise<void>
       renderGroups();
       renderSummary(detail);
     } catch (error) {
-      if (generation !== sessionGeneration) return;
+      if (generation !== sessionGeneration || epoch !== loadEpoch) return;
       if (!preserveResult) {
         setFailure("routingResult", (error as Error).message, {
           kind: "transport",

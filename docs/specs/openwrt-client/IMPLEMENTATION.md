@@ -51,7 +51,8 @@ README 均已明示。
   隔离；`load-balance` 仅接受 `round-robin`，其他 `load-balance` 策略在编译期报错；
   `max-failed-times` 尚未实现。
   `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select` 只按当前选中成员
-  建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中。
+  建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中；组无可用成员时
+  按 `REJECT` fail-closed，不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。
 - 规则扩展：`routing.rs` 新增 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
   `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
   支持 `no-resolve`/`src` 与端口范围；`FlowContext` 携带源地址/端口与入站类型。
@@ -90,7 +91,8 @@ TCP 建连而不是完整 HTTP 探测，且 `max-failed-times` 未生效；`sche
 `limits.max_connections`、`limits.tcp_buffer_kib`、`dns.cache_entries` 与规则编译上限；
 daemon 的启动、`PUT /api/config`、`PUT /api/routing`、`PUT /api/subscription`、导入/刷新、
 `apply_config` 与 core 的 `Prepare` 都走同一校验。数值上限错误包含字段、档位和上限，并提示
-`use --profile soft or lower it`；本地规则超过档位上限时报错包含规则行号和上限。
+`use --profile soft or lower it`；本地规则超过档位上限时报错包含 `routing.rules` 字段、
+档位名称与上限。
 
 | 项                          | soft  | hard |
 | --------------------------- | ----- | ---- |
@@ -677,7 +679,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：117 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+- `cargo test -p xp-client`：127 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。
@@ -690,7 +692,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
   uptime 反推，`reset_at` 只在同一 daemon 观察到 core 的 pid 变化时出现；daemon 门禁在升级前
   断言 `since` 有值且 `reset_at` 为 null，升级后断言 `reset_at` 有值。页面显示同一对事实。
   计数本身仍不跨进程持久化，这是选择不做闪存写放大，不是静默归零。
-- **DNS**：TTL 缓存（LRU 淘汰，命中毒提为最近使用）、剩余 TTL、问答一致性校验（name/qtype/qclass）、64 个数据报的解析并发上限
+- **DNS**：TTL 缓存（LRU 淘汰，命中提升为最近使用）、剩余 TTL、问答一致性校验（name/qtype/qclass）、按档位 soft 64 / hard 16 的解析并发上限
   与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并、
   EDNS0 缓冲协商与 A/AAAA 并行引导解析均已实现；EDNS0 侧应答自带 `OPT`（公布 1232），有效
   上限取 `min(客户端公布值, 1232)` 且不低于 512，客户端未带 `OPT` 时不添加。传输上限与报文

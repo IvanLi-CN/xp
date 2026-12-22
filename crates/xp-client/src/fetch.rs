@@ -5,7 +5,7 @@
 //! about its length still cannot grow the daemon's memory without bound.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 /// Hard cap on a subscription body. A larger feed is rejected, not truncated.
@@ -37,6 +37,19 @@ pub async fn fetch_text_with_headers_public(
     String::from_utf8(body).context("subscription is not utf-8")
 }
 
+/// Same policy as [`fetch_text_with_headers_public`], with a smaller body cap for callers
+/// that already reserved part of a shared byte budget.
+pub(crate) async fn fetch_text_with_headers_public_bounded(
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+) -> Result<String> {
+    let cap = max_bytes.min(MAX_SUBSCRIPTION_BYTES);
+    ensure!(cap > 0, "provider body cap is zero");
+    let body = fetch_bytes(url, headers, cap, FETCH_TIMEOUT, false).await?;
+    String::from_utf8(body).context("subscription is not utf-8")
+}
+
 /// Fetches the GeoIP MMDB referenced by a Mihomo profile. It has a larger cap and timeout
 /// than a subscription body because the database is several megabytes.
 pub async fn fetch_geoip_bytes_public(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
@@ -51,18 +64,31 @@ async fn fetch_bytes(
     allow_internal_initial: bool,
 ) -> Result<Vec<u8>> {
     let mut current = url::Url::parse(url).context("parse subscription url")?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("build subscription client")?;
     let deadline = tokio::time::Instant::now() + timeout;
     let mut hops = 0usize;
     loop {
-        validate_target(&current, allow_internal_initial && hops == 0).await?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             bail!("subscription request timed out");
         }
+        let resolved = match tokio::time::timeout(
+            remaining,
+            validate_target(&current, allow_internal_initial && hops == 0),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => bail!("subscription request timed out"),
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("subscription request timed out");
+        }
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if let Some((host, addresses)) = &resolved {
+            builder = builder.resolve_to_addrs(host, addresses);
+        }
+        let client = builder.build().context("build subscription client")?;
         let mut request = client.get(current.clone()).timeout(remaining);
         for (name, value) in headers {
             request = request.header(name.as_str(), value.as_str());
@@ -111,30 +137,36 @@ async fn fetch_bytes(
     }
 }
 
-async fn validate_target(url: &url::Url, allow_internal_initial: bool) -> Result<()> {
+async fn validate_target(
+    url: &url::Url,
+    allow_internal_initial: bool,
+) -> Result<Option<(String, Vec<SocketAddr>)>> {
     ensure!(
         matches!(url.scheme(), "http" | "https"),
         "subscription url must be http or https"
     );
-    if allow_internal_initial {
-        return Ok(());
-    }
     match url.host() {
         Some(url::Host::Ipv4(address)) => {
-            ensure!(
-                !is_internal_v4(address),
-                "subscription url must not target an internal address"
-            );
+            if !allow_internal_initial {
+                ensure!(
+                    !is_internal_v4(address),
+                    "subscription url must not target an internal address"
+                );
+            }
+            Ok(None)
         }
         Some(url::Host::Ipv6(address)) => {
-            ensure!(
-                !is_internal_v6(address),
-                "subscription url must not target an internal address"
-            );
+            if !allow_internal_initial {
+                ensure!(
+                    !is_internal_v6(address),
+                    "subscription url must not target an internal address"
+                );
+            }
+            Ok(None)
         }
         Some(url::Host::Domain(host)) => {
             let port = url.port_or_known_default().unwrap_or(443);
-            let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
                 .await
                 .context("resolve subscription host")?
                 .collect();
@@ -142,14 +174,16 @@ async fn validate_target(url: &url::Url, allow_internal_initial: bool) -> Result
                 !addresses.is_empty(),
                 "subscription host resolved to no address"
             );
-            ensure!(
-                !addresses.iter().any(|address| is_internal_ip(address.ip())),
-                "subscription url host resolves to an internal address"
-            );
+            if !allow_internal_initial {
+                ensure!(
+                    !addresses.iter().any(|address| is_internal_ip(address.ip())),
+                    "subscription url host resolves to an internal address"
+                );
+            }
+            Ok(Some((host.to_owned(), addresses)))
         }
         None => bail!("subscription url has no host"),
     }
-    Ok(())
 }
 
 fn is_internal_ip(address: IpAddr) -> bool {

@@ -25,6 +25,14 @@
   GeoIP 增量合并并解码标准对象记录；provider 抓取增加数量/字节/条目上限；profile 来源 URL
   拒绝内网地址；健康探测双栈并发、支持取消；DNS 缓存仅在满时清理过期项；管理页保持端点 ID、
   外部变更后刷新详情、修复保存后按钮禁用与 legacy `PROXY` 展示。
+- 三次评审：策略组无可用成员时 fail-closed 为 `REJECT`；`url-test` `tolerance` 使用运行时
+  当前成员；`select` 组自身 `url` 不参与健康判定；half-close 不再丢弃 LAN 上传；导入 provider
+  在配置锁外解析并保留 `selected` 重映射；刷新仅替换实际携带的策略字段并清理失效组选择；
+  Mihomo 缺省 `proxy-groups` 视为空集合，share-link/投影同样校验保留名与空白名，非字符串
+  filter 进入诊断；允许重复端点显示名；DNS 校验固定解析结果并受总超时约束；健康探测每批
+  清理 resolver 缓存并在取消时补清；provider 并发抓取预留字节预算；GeoIP 重复规范化键报错；
+  hard profile 规则上限错误包含字段/档位/上限；管理页修复并发加载、保存期间编辑、会话重置
+  与焦点保持，补齐 active tab/selected tile 焦点环。
 
 ## 2026-12-22：规则提供器、GeoIP 与策略组健康探测
 

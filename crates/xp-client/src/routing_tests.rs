@@ -729,13 +729,20 @@ fn health_probes_drive_fallback_and_url_test_selection() {
     health.record("a", url, true, 10);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("b".into()),
+        "b is the runtime current member and a is within tolerance"
+    );
+    health.record("b", url, true, 100);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
         ResolvedTarget::Endpoint("a".into())
     );
     health.record("a", url, true, 50);
     health.record("b", url, true, 40);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("UT".into())),
-        ResolvedTarget::Endpoint("a".into())
+        ResolvedTarget::Endpoint("a".into()),
+        "a is current and b is within tolerance"
     );
     health.record("a", url, true, 100);
     assert_eq!(
@@ -836,6 +843,19 @@ fn geoip_adjacent_ranges_merge_before_limit() {
         compiled.decide(RoutingMode::Rule, &ctx("10.8.1.5", 80, None)),
         PolicyTarget::Direct
     );
+}
+
+#[test]
+fn duplicate_normalized_geoip_keys_are_rejected() {
+    let config = RoutingConfig {
+        geoip: BTreeMap::from([
+            ("CN".to_owned(), vec!["203.0.113.0/24".to_owned()]),
+            ("cn".to_owned(), vec!["198.51.100.0/24".to_owned()]),
+        ]),
+        ..RoutingConfig::default()
+    };
+    let error = config.compile().expect_err("duplicate geoip keys");
+    assert!(format!("{error}").contains("duplicated"), "{error}");
 }
 
 #[test]

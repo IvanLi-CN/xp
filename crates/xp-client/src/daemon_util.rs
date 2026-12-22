@@ -179,6 +179,24 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
     }
 }
 
+/// True when the persisted selection is still present in `endpoints`, either by id or by
+/// the name+address identity used to remap ids across feed refreshes.
+pub(crate) fn selected_endpoint_survives(config: &ClientConfig, endpoints: &[Endpoint]) -> bool {
+    if config.selected.is_empty() {
+        return true;
+    }
+    let old = config
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.id == config.selected);
+    endpoints.iter().any(|endpoint| {
+        endpoint.id == config.selected
+            || old.is_some_and(|old| {
+                endpoint.name == old.name && endpoint.server.address == old.server.address
+            })
+    })
+}
+
 /// Drops policy groups left without members after endpoint references vanish, and removes
 /// references to those groups so an emptied endpoint set can still be persisted and stop the
 /// core instead of failing validation on a dangling group.
@@ -213,6 +231,71 @@ pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
             }
         }
     }
+}
+
+/// Drops persisted manual selections whose group or member disappeared after a feed or
+/// projection replacement. Group definitions are authoritative; a stale selection must not
+/// make the whole configuration fail validation.
+pub(crate) fn prune_invalid_group_selections(config: &mut ClientConfig) {
+    let mut endpoint_ids = BTreeMap::new();
+    for endpoint in &config.endpoints {
+        endpoint_ids.insert(endpoint.id.clone(), endpoint.id.clone());
+        endpoint_ids
+            .entry(endpoint.name.clone())
+            .or_insert_with(|| endpoint.id.clone());
+    }
+    let endpoint_id_set: BTreeSet<String> = config
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.id.clone())
+        .collect();
+    let group_names: BTreeSet<String> = config
+        .routing
+        .proxy_groups
+        .iter()
+        .map(|group| group.name.clone())
+        .collect();
+    let group_members: BTreeMap<String, Vec<String>> = config
+        .routing
+        .proxy_groups
+        .iter()
+        .map(|group| (group.name.clone(), group.proxies.clone()))
+        .collect();
+    let legacy_proxy = config.endpoints.is_empty()
+        && (config.server.is_some() || config.routing.proxy_groups.is_empty());
+    let normalize = |value: &str| -> String {
+        endpoint_ids
+            .get(value)
+            .cloned()
+            .unwrap_or_else(|| value.to_owned())
+    };
+    let is_builtin = |value: &str| {
+        matches!(
+            value.trim().to_ascii_uppercase().as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"
+        )
+    };
+    let builtin_matches = |left: &str, right: &str| {
+        is_builtin(left) && left.trim().eq_ignore_ascii_case(right.trim())
+    };
+    config.routing.group_selections.retain(|name, value| {
+        if name == "GLOBAL" {
+            let normalized = normalize(value);
+            return endpoint_id_set.contains(&normalized)
+                || group_names.contains(value)
+                || matches!(
+                    value.trim().to_ascii_uppercase().as_str(),
+                    "DIRECT" | "REJECT" | "REJECT-DROP"
+                )
+                || (legacy_proxy && value.trim().eq_ignore_ascii_case("PROXY"));
+        }
+        group_members.get(name).is_some_and(|members| {
+            let normalized = normalize(value);
+            members
+                .iter()
+                .any(|member| normalize(member) == normalized || builtin_matches(member, value))
+        })
+    });
 }
 
 /// Creates the TUN device the core will inherit.

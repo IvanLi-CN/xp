@@ -5,15 +5,12 @@
 //! `hysteria2://` share links. Unsupported entries are reported, never silently dropped.
 
 use crate::config::{Endpoint, ServerConfig, TransportConfig};
-use crate::policy_groups::{
-    GroupType, ProxyGroup, is_builtin_member_name, is_reserved_target_name,
-};
+use crate::policy_groups::{ProxyGroup, is_reserved_target_name};
 use crate::routing::{RoutingMode, RuleProvider};
 use crate::subscription_util::{
     decode_userinfo, endpoint_id, host_port, percent_decode, require_uuid,
 };
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +20,11 @@ use url::Url;
 mod subscription_providers;
 
 use subscription_providers::{fetch_geoip_tables, fetch_proxy_providers, fetch_rule_providers};
+
+#[path = "subscription_groups.rs"]
+mod subscription_groups;
+
+use subscription_groups::profile_groups;
 
 /// The only SS2022 method the native data plane serves; every other one would import a
 /// key the transport cannot derive a session from.
@@ -187,213 +189,6 @@ fn profile_sub_rules(
         sub_rules.insert(name.to_owned(), lines);
     }
     Some(sub_rules)
-}
-
-#[derive(Debug, Deserialize)]
-struct RawProxyGroup {
-    name: String,
-    #[serde(rename = "type")]
-    kind: GroupType,
-    #[serde(default)]
-    proxies: Vec<String>,
-    #[serde(rename = "use", default)]
-    use_providers: Vec<String>,
-    #[serde(default)]
-    filter: Option<Value>,
-    #[serde(rename = "exclude-filter", default)]
-    exclude_filter: Option<Value>,
-    #[serde(rename = "empty-fallback", default)]
-    empty_fallback: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    interval: Option<u64>,
-    #[serde(default)]
-    tolerance: Option<u32>,
-    #[serde(default)]
-    timeout: Option<u64>,
-    #[serde(default, alias = "default-selected")]
-    default_selected: Option<String>,
-    #[serde(default)]
-    strategy: Option<String>,
-    #[serde(default)]
-    lazy: bool,
-    #[serde(default)]
-    hidden: bool,
-    #[serde(rename = "disable-udp", alias = "disable_udp", default)]
-    disable_udp: bool,
-}
-
-fn compile_filter_patterns(
-    value: Option<&Value>,
-    field: &str,
-    group: &str,
-    skipped: &mut Vec<String>,
-) -> Option<Vec<Regex>> {
-    let Some(value) = value else {
-        return Some(Vec::new());
-    };
-    let patterns: Vec<&str> = match value {
-        Value::String(pattern) => vec![pattern.as_str()],
-        Value::Sequence(items) => items.iter().filter_map(Value::as_str).collect(),
-        _ => {
-            skipped.push(format!(
-                "proxy group '{group}': {field} is not a string or list"
-            ));
-            return None;
-        }
-    };
-    let mut compiled = Vec::with_capacity(patterns.len());
-    for pattern in patterns {
-        match Regex::new(pattern) {
-            Ok(regex) => compiled.push(regex),
-            Err(error) => {
-                skipped.push(format!("proxy group '{group}': invalid {field}: {error}"));
-                return None;
-            }
-        }
-    }
-    Some(compiled)
-}
-
-fn profile_groups(
-    document: &Value,
-    providers: &BTreeMap<String, Vec<Value>>,
-    endpoint_names: &BTreeSet<String>,
-    skipped: &mut Vec<String>,
-) -> Option<Vec<ProxyGroup>> {
-    let value = document.get("proxy-groups")?;
-    let Some(sequence) = value.as_sequence() else {
-        skipped.push("proxy-groups: not a list".into());
-        return Some(Vec::new());
-    };
-    let provider_names: BTreeMap<&str, Vec<&str>> = providers
-        .iter()
-        .map(|(name, proxies)| {
-            let names = proxies
-                .iter()
-                .filter_map(|proxy| proxy.get("name").and_then(Value::as_str))
-                .collect();
-            (name.as_str(), names)
-        })
-        .collect();
-    let mut groups = Vec::new();
-    for (index, item) in sequence.iter().enumerate() {
-        let group: RawProxyGroup = match serde_yaml_ng::from_value(item.clone()) {
-            Ok(group) => group,
-            Err(error) => {
-                skipped.push(format!("proxy-groups[{}]: {error}", index + 1));
-                continue;
-            }
-        };
-        if group.kind == GroupType::Relay {
-            skipped.push(format!(
-                "proxy group '{}': relay is not supported by xp-client",
-                group.name
-            ));
-            continue;
-        }
-        let mut members = group.proxies;
-        let filter = compile_filter_patterns(group.filter.as_ref(), "filter", &group.name, skipped);
-        let exclude = compile_filter_patterns(
-            group.exclude_filter.as_ref(),
-            "exclude-filter",
-            &group.name,
-            skipped,
-        );
-        if let (Some(filter), Some(exclude)) = (filter, exclude) {
-            for provider in &group.use_providers {
-                let Some(names) = provider_names.get(provider.as_str()) else {
-                    skipped.push(format!(
-                        "proxy group '{}': unknown proxy-provider '{provider}'",
-                        group.name
-                    ));
-                    continue;
-                };
-                for name in names {
-                    if !filter.is_empty() && !filter.iter().any(|regex| regex.is_match(name)) {
-                        continue;
-                    }
-                    if exclude.iter().any(|regex| regex.is_match(name)) {
-                        continue;
-                    }
-                    if !members.iter().any(|member| member == name) {
-                        members.push((*name).to_owned());
-                    }
-                }
-            }
-        }
-        if members.is_empty()
-            && let Some(fallback) = group.empty_fallback
-        {
-            members.push(fallback);
-        }
-        groups.push(ProxyGroup {
-            name: group.name,
-            kind: group.kind,
-            proxies: members,
-            url: group.url,
-            interval: group.interval,
-            tolerance: group.tolerance,
-            timeout: group.timeout,
-            default_selected: group.default_selected,
-            strategy: group.strategy,
-            lazy: group.lazy,
-            hidden: group.hidden,
-            disable_udp: group.disable_udp,
-        });
-    }
-    let group_names: BTreeSet<String> = groups.iter().map(|group| group.name.clone()).collect();
-    for group in &mut groups {
-        let name = group.name.clone();
-        let mut kept = Vec::with_capacity(group.proxies.len());
-        for member in std::mem::take(&mut group.proxies) {
-            if endpoint_names.contains(&member)
-                || group_names.contains(&member)
-                || is_builtin_member_name(&member)
-            {
-                kept.push(member);
-            } else {
-                skipped.push(format!(
-                    "proxy group '{name}': member '{member}' was skipped"
-                ));
-            }
-        }
-        group.proxies = kept;
-        if let Some(default) = group.default_selected.as_deref()
-            && !group.proxies.iter().any(|member| member == default)
-        {
-            skipped.push(format!(
-                "proxy group '{name}': default-selected '{default}' was skipped"
-            ));
-            group.default_selected = None;
-        }
-    }
-    loop {
-        let empty: BTreeSet<String> = groups
-            .iter()
-            .filter(|group| group.proxies.is_empty())
-            .map(|group| group.name.clone())
-            .collect();
-        if empty.is_empty() {
-            break;
-        }
-        for name in &empty {
-            skipped.push(format!("proxy group '{name}': no supported members remain"));
-        }
-        groups.retain(|group| !empty.contains(&group.name));
-        for group in &mut groups {
-            group.proxies.retain(|member| !empty.contains(member));
-            if group
-                .default_selected
-                .as_deref()
-                .is_some_and(|member| empty.contains(member))
-            {
-                group.default_selected = None;
-            }
-        }
-    }
-    Some(groups)
 }
 
 fn profile_rules(document: &Value, skipped: &mut Vec<String>) -> Vec<String> {
@@ -645,9 +440,22 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
 
 impl ProjectionEndpoint {
     fn into_endpoint(self, name: String, client_key: &str) -> Result<Endpoint, String> {
-        if self.id.is_empty() {
+        if self.id.trim().is_empty() {
             return Err(format!(
                 "{name}: the cluster sent an endpoint without an id"
+            ));
+        }
+        if name.trim().is_empty() {
+            return Err("the cluster sent an endpoint without a name".into());
+        }
+        if is_reserved_target_name(&self.id) || is_reserved_target_name(&name) {
+            let reserved = if is_reserved_target_name(&self.id) {
+                &self.id
+            } else {
+                &name
+            };
+            return Err(format!(
+                "{name}: endpoint uses reserved target name '{reserved}'"
             ));
         }
         let transport = match self.transport {
@@ -719,6 +527,9 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
         .and_then(Value::as_str)
         .ok_or("missing name")?
         .to_owned();
+    if name.trim().is_empty() {
+        return Err("name is empty".into());
+    }
     if is_reserved_target_name(&name) {
         return Err(format!("name '{name}' is a reserved target"));
     }
@@ -880,6 +691,11 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
         .map(percent_decode)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| host.clone());
+    anyhow::ensure!(!name.trim().is_empty(), "uri name is empty");
+    anyhow::ensure!(
+        !is_reserved_target_name(&name),
+        "uri name '{name}' is a reserved target"
+    );
     let address = host_port(&host, port);
     // RFC 3986 queries treat `+` as a literal, unlike form encoding's `query_pairs`, which
     // would turn a path or password containing `+` into a space.

@@ -96,6 +96,7 @@ struct ConnShared {
     from_tunnel: Mutex<Ring>,
     closed: AtomicBool,
     app_closed: AtomicBool,
+    flow_done: AtomicBool,
     /// Set when the LAN peer half-closed. It ends the LAN→tunnel copy only: the tunnel
     /// may still be returning the response.
     recv_done: AtomicBool,
@@ -116,6 +117,7 @@ impl ConnShared {
             from_tunnel: Mutex::new(Ring::new(ring_bytes)),
             closed: AtomicBool::new(false),
             app_closed: AtomicBool::new(false),
+            flow_done: AtomicBool::new(false),
             recv_done: AtomicBool::new(false),
             app_wake: Notify::new(),
             close_wake: Notify::new(),
@@ -421,6 +423,7 @@ impl Netstack {
                         eprintln!("xp-client: flow to {} failed: {error}", local.addr);
                     }
                 }
+                shared.flow_done.store(true, Ordering::Release);
                 shared.app_closed.store(true, Ordering::Release);
                 shared.close();
                 metrics.connections_active.fetch_sub(1, Ordering::Relaxed);
@@ -436,9 +439,10 @@ impl Netstack {
         for (index, conn) in self.conns.iter_mut().enumerate() {
             let socket = sockets.get_mut::<tcp::Socket>(conn.handle);
             let app_closed = conn.shared.app_closed.load(Ordering::Acquire);
+            let flow_done = conn.shared.flow_done.load(Ordering::Acquire);
             if socket.may_recv() {
                 let mut chunk = [0u8; COPY_CHUNK];
-                if app_closed {
+                if flow_done {
                     // The flow task is gone (for example a REJECT decision). Drain and drop
                     // whatever the LAN peer still sends so the ring cannot keep the socket
                     // alive until the 300-second idle timeout.

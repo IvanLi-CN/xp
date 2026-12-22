@@ -133,3 +133,147 @@ fn policy_groups_reject_reserved_endpoint_names_and_collisions() {
         .expect_err("name collision");
     assert!(format!("{error}").contains("collides"), "{error}");
 }
+
+#[test]
+fn unavailable_groups_fail_closed_instead_of_direct() {
+    let config = RoutingConfig {
+        proxy_groups: vec![group(
+            "FB",
+            crate::policy_groups::GroupType::Fallback,
+            &["a", "b"],
+        )],
+        ..RoutingConfig::default()
+    };
+    let mut compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: Some("a"),
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    compiled
+        .groups
+        .exclude_unavailable(&BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("FB".into())),
+        ResolvedTarget::Reject
+    );
+
+    let nested = RoutingConfig {
+        proxy_groups: vec![
+            group("Inner", crate::policy_groups::GroupType::Select, &["a"]),
+            group(
+                "Outer",
+                crate::policy_groups::GroupType::Fallback,
+                &["Inner"],
+            ),
+        ],
+        ..RoutingConfig::default()
+    };
+    let mut compiled = nested
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("nested groups compile");
+    compiled
+        .groups
+        .exclude_unavailable(&BTreeSet::from(["a".to_owned()]));
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("Outer".into())),
+        ResolvedTarget::Reject
+    );
+}
+
+#[test]
+fn url_test_tolerance_tracks_the_runtime_current_member() {
+    let url = "https://example.test/204";
+    let mut ut = group("UT", crate::policy_groups::GroupType::UrlTest, &["a", "b"]);
+    ut.url = Some(url.into());
+    ut.tolerance = Some(10);
+    let config = RoutingConfig {
+        proxy_groups: vec![ut],
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    let health = compiled.groups.health();
+    health.record("a", url, true, 100);
+    health.record("b", url, true, 50);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("b".into())
+    );
+    // a is now within tolerance of b, but b is the runtime current member and must stick.
+    health.record("a", url, true, 55);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("b".into())
+    );
+}
+
+#[test]
+fn select_group_url_is_not_probed_or_used_for_health() {
+    let mut inner = group(
+        "Inner",
+        crate::policy_groups::GroupType::Select,
+        &["a", "b"],
+    );
+    inner.url = Some("https://select.test/204".into());
+    let mut outer = group(
+        "Outer",
+        crate::policy_groups::GroupType::Fallback,
+        &["Inner", "DIRECT"],
+    );
+    outer.url = Some("https://outer.test/204".into());
+    let config = RoutingConfig {
+        proxy_groups: vec![inner, outer],
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    let targets = compiled.groups.probe_targets();
+    assert!(
+        targets
+            .iter()
+            .all(|target| target.url != "https://select.test/204"),
+        "{targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.endpoint_id == "a" && target.url == "https://outer.test/204"),
+        "{targets:?}"
+    );
+    compiled
+        .groups
+        .health()
+        .record("a", "https://outer.test/204", true, 12);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("Outer".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+}

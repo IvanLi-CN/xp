@@ -262,6 +262,22 @@ impl ClientConfig {
             "unsupported schema_version {} (expected 1)",
             self.schema_version
         );
+        let local_rule_count = self
+            .routing
+            .rules
+            .iter()
+            .filter(|line| {
+                let line = line.trim();
+                !line.is_empty() && !line.starts_with('#')
+            })
+            .count();
+        anyhow::ensure!(
+            local_rule_count <= profile.max_rules(),
+            "routing.rules has {local_rule_count} rules, exceeding the {} profile ceiling \
+             of {} rules; use --profile soft or lower it",
+            profile.name(),
+            profile.max_rules()
+        );
         self.compile_routing_with(profile.max_rules())?;
         validate_iface("tun.name", &self.tun.name)?;
         anyhow::ensure!(

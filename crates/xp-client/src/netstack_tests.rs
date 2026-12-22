@@ -80,3 +80,14 @@ fn sniff_accepts_bare_syn() {
     packet[33] = 0x12; // SYN + ACK
     assert_eq!(sniff_tcp(&packet), Some((443, false)));
 }
+
+#[test]
+fn tunnel_shutdown_does_not_mark_flow_task_done() {
+    let shared = Arc::new(ConnShared::new(4096, Arc::new(Notify::new())));
+    let stream = StackStream {
+        shared: shared.clone(),
+    };
+    stream.shutdown();
+    assert!(shared.app_closed.load(Ordering::Acquire));
+    assert!(!shared.flow_done.load(Ordering::Acquire));
+}

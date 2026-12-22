@@ -9,9 +9,12 @@ use crate::config::{
     ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, ProjectionState, SubscriptionConfig,
 };
 use crate::daemon::{DaemonState, apply_endpoints};
+use crate::daemon_util::{replace_subscription_rules, selected_endpoint_survives};
+use crate::routing::{RoutingMode, RuleProvider};
 use crate::subscription;
 use anyhow::Result;
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -131,9 +134,7 @@ pub(crate) async fn install(
     // contains that endpoint.
     if previous_url.as_deref() != Some(url)
         && !config.selected.is_empty()
-        && !endpoints
-            .iter()
-            .any(|endpoint| endpoint.id == config.selected)
+        && !selected_endpoint_survives(&config, &endpoints)
     {
         config.selected.clear();
     }
@@ -150,13 +151,7 @@ pub(crate) async fn install(
         interval_secs: policy.interval_secs,
         preferred_selected: policy.preferred_selected,
     });
-    config.routing.subscription_rules = rules.unwrap_or_default();
-    if let Some(mode) = mode {
-        config.routing.mode = mode;
-    }
-    config.routing.rule_providers = rule_providers.unwrap_or_default();
-    config.routing.geoip = geoip.unwrap_or_default();
-    config.routing.sub_rules = sub_rules.unwrap_or_default();
+    apply_imported_policy(&mut config, mode, rules, rule_providers, geoip, sub_rules);
     if let Some(groups) = groups {
         let names: std::collections::BTreeSet<&str> =
             groups.iter().map(|group| group.name.as_str()).collect();
@@ -178,6 +173,29 @@ pub(crate) async fn install(
         selected: config.selected.clone(),
         updated_at,
     })
+}
+
+fn apply_imported_policy(
+    config: &mut ClientConfig,
+    mode: Option<RoutingMode>,
+    rules: Option<Vec<String>>,
+    rule_providers: Option<BTreeMap<String, RuleProvider>>,
+    geoip: Option<BTreeMap<String, Vec<String>>>,
+    sub_rules: Option<BTreeMap<String, Vec<String>>>,
+) {
+    replace_subscription_rules(config, rules);
+    if let Some(mode) = mode {
+        config.routing.mode = mode;
+    }
+    if let Some(rule_providers) = rule_providers {
+        config.routing.rule_providers = rule_providers;
+    }
+    if let Some(geoip) = geoip {
+        config.routing.geoip = geoip;
+    }
+    if let Some(sub_rules) = sub_rules {
+        config.routing.sub_rules = sub_rules;
+    }
 }
 
 #[derive(Default)]
@@ -414,6 +432,60 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config() -> ClientConfig {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "tun": {"name": "xp0", "mtu": 1420},
+            "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+            "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+        }))
+        .expect("config")
+    }
+
+    #[test]
+    fn partial_refresh_preserves_existing_policy() {
+        let mut current = config();
+        current.routing.mode = RoutingMode::Rule;
+        current.routing.subscription_rules = vec!["DOMAIN,example.com,PROXY".into()];
+        current.routing.rule_providers = BTreeMap::from([(
+            "rules".to_owned(),
+            RuleProvider {
+                behavior: crate::routing::RuleProviderBehavior::Classical,
+                payload: vec!["DOMAIN,provider.example".into()],
+            },
+        )]);
+        current.routing.geoip =
+            BTreeMap::from([("cn".to_owned(), vec!["203.0.113.0/24".to_owned()])]);
+        current.routing.sub_rules = BTreeMap::from([(
+            "direct".to_owned(),
+            vec!["DOMAIN,sub.example,DIRECT".to_owned()],
+        )]);
+
+        apply_imported_policy(&mut current, None, None, None, None, None);
+        assert_eq!(current.routing.mode, RoutingMode::Rule);
+        assert_eq!(
+            current.routing.subscription_rules,
+            vec!["DOMAIN,example.com,PROXY".to_string()]
+        );
+        assert!(current.routing.rule_providers.contains_key("rules"));
+        assert!(current.routing.geoip.contains_key("cn"));
+        assert!(current.routing.sub_rules.contains_key("direct"));
+
+        apply_imported_policy(
+            &mut current,
+            Some(RoutingMode::Direct),
+            Some(Vec::new()),
+            Some(BTreeMap::new()),
+            Some(BTreeMap::new()),
+            Some(BTreeMap::new()),
+        );
+        assert_eq!(current.routing.mode, RoutingMode::Direct);
+        assert!(current.routing.subscription_rules.is_empty());
+        assert!(current.routing.rule_providers.is_empty());
+        assert!(current.routing.geoip.is_empty());
+        assert!(current.routing.sub_rules.is_empty());
+    }
 
     #[test]
     fn a_stamp_round_trips_through_the_parser() {

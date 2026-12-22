@@ -185,6 +185,10 @@ pub(super) fn compile_geoip(
     for (country, cidrs) in geoip {
         let country = country.trim().to_ascii_lowercase();
         anyhow::ensure!(!country.is_empty(), "geoip country code is empty");
+        anyhow::ensure!(
+            !compiled.contains_key(&country),
+            "geoip country code '{country}' is duplicated"
+        );
         let table = GeoIpTable::from_cidrs(cidrs)
             .map_err(|reason| anyhow::anyhow!("geoip {country}: {reason}"))?;
         merged_total += table.range_count();

@@ -136,14 +136,27 @@ async fn fetch_text_batch(
 ) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let mut total_bytes = 0usize;
-    for chunk in urls.chunks(6) {
+    let mut index = 0usize;
+    while index < urls.len() {
+        let remaining = MAX_PROVIDER_TOTAL_BYTES.saturating_sub(total_bytes);
+        anyhow::ensure!(
+            remaining > 0,
+            "rule-provider bodies exceed the {MAX_PROVIDER_TOTAL_BYTES} byte cap"
+        );
+        let max_per_fetch = remaining.clamp(1, crate::fetch::MAX_SUBSCRIPTION_BYTES);
+        let chunk_size = (remaining / max_per_fetch).clamp(1, 6);
+        let end = (index + chunk_size).min(urls.len());
+        let chunk = &urls[index..end];
+        let per_fetch = (remaining / chunk.len()).min(crate::fetch::MAX_SUBSCRIPTION_BYTES);
         let mut tasks = JoinSet::new();
         for (name, url) in chunk {
             let name = name.clone();
             let url = url.clone();
             let headers = headers.to_vec();
             tasks.spawn(async move {
-                let result = crate::fetch::fetch_text_with_headers_public(&url, &headers).await;
+                let result =
+                    crate::fetch::fetch_text_with_headers_public_bounded(&url, &headers, per_fetch)
+                        .await;
                 (name, result)
             });
         }
@@ -159,6 +172,7 @@ async fn fetch_text_batch(
             );
             out.insert(name, body);
         }
+        index = end;
     }
     Ok(out)
 }

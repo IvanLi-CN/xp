@@ -96,7 +96,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   匹配、`direct` 全部直连。
 - **Routing Rule**：一条 Mihomo 风格的匹配条件加一个 **Policy Target**；首个匹配生效，
   `MATCH` 作为列表末尾的兜底。
-- **Policy Target**：连接决策的结果：`Direct`、`Proxy`（当前选中端点）或 `Reject`。
+- **Policy Target**：连接决策的结果：`DIRECT`、`PROXY`（当前选中端点）、`REJECT`/`REJECT-DROP`、命名 Policy Group 或端点名。
 - **Domain Association**：本地 DNS 解析器从上游答案建立的有界 `IP → 域名` 关联，供域名规则匹配；
   不来自 SNI 嗅探。
 - **Subscription Snapshot**：一次拉取得到的不可变 `Package` 集合，带拉取时间与失败原因。
@@ -374,7 +374,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
   必须报告诊断，不得静默当作任意目标。
 - 支持 Mihomo 策略组：`routing.proxy_groups` 定义 `select` / `url-test` / `fallback` /
-  `load-balance` 组，成员可为端点名称或 id、其他策略组、`DIRECT`、`REJECT`、`PROXY`；
+  `load-balance` 组，成员可为端点名称或 id、其他策略组、`DIRECT`、`REJECT`/`REJECT-DROP`、`PROXY`；
   禁止环、未知成员以及端点与策略组的重名；`GLOBAL` 为内置策略组（全部端点、用户策略组、
   `DIRECT`、`REJECT`，以及仅遗留单 `server` 配置时的 `PROXY`）。`select` 的当前成员持久化在
   `routing.group_selections`，切换后热生效；`global`
@@ -382,7 +382,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
   仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 的池按“任一成员可能被
   选择”准备，不依赖当前健康数据；`select` 只按当前选中成员建池，`relay` 链式组不支持。
-  解析失败的可选端点被排除，不会被动态组选中。core 后台按组的
+  解析失败的可选端点被排除，不会被动态组选中；组无法解析到可用成员时按 `REJECT` 处理，
+  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台按组的
   `url`、`interval`、`timeout` 探测成员端点：
   经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）。
   健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；DNS 解析与连接共享

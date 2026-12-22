@@ -91,7 +91,35 @@ fn hard_profile_rejects_settings_above_its_ceiling() {
     let mut rules = config;
     rules.limits.max_connections = 256;
     rules.routing.rules = vec!["DOMAIN,a.example,DIRECT".into(); 1025];
-    assert!(rules.validate_with(ResourceProfile::Hard).is_err());
+    let error = rules
+        .validate_with(ResourceProfile::Hard)
+        .expect_err("hard rule ceiling");
+    let message = format!("{error}");
+    assert!(message.contains("routing.rules"), "{message}");
+    assert!(message.contains("hard profile ceiling"), "{message}");
+    assert!(message.contains("1024"), "{message}");
+}
+
+#[test]
+fn duplicate_endpoint_names_validate_by_unique_id() {
+    let mut config = config();
+    config.wan_iface = None;
+    config.selected = "a".into();
+    config.endpoints = vec![
+        Endpoint {
+            id: "a".into(),
+            name: "same".into(),
+            server: hysteria2("a.example.com:443"),
+        },
+        Endpoint {
+            id: "b".into(),
+            name: "same".into(),
+            server: hysteria2("b.example.com:443"),
+        },
+    ];
+    config
+        .validate()
+        .expect("duplicate display names are allowed when ids are unique");
 }
 
 #[test]
