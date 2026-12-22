@@ -1,6 +1,6 @@
 use super::super::{
-    MAX_RUNTIME_STATE_BYTES, RepositoryReplicaRuntime, RepositoryRuntimeError,
-    SourceStreamResetPreview,
+    MAX_RUNTIME_STATE_BYTES, REPOSITORY_REPLICA_KEY, RepositoryReplicaRuntime,
+    RepositoryRuntimeError, SourceStreamResetPreview,
 };
 use super::backpressure_gap_stream;
 use crate::history_sync::StreamQuarantine;
@@ -91,6 +91,98 @@ impl RepositoryReplicaRuntime {
             state.pending.clear();
         }
         true
+    }
+
+    /// Repair durable state left by an epoch adoption from before the journal discard existed:
+    /// the abandoned rows stayed queued ahead of the fresh chain, and a stream zeroed to sequence
+    /// 0 still carried the abandoned predecessor hash, so the receiver could not accept the new
+    /// chain as fresh. Only streams in that exact shape are repaired.
+    pub(crate) fn repair_adopted_source_epoch_state(
+        &mut self,
+    ) -> Result<usize, RepositoryRuntimeError> {
+        if self.snapshot.local_source.epoch == 0 {
+            return Ok(0);
+        }
+        let node_epoch = self.snapshot.local_source.epoch;
+        let matched = self
+            .snapshot
+            .local_source
+            .streams
+            .iter()
+            .filter(|(stream, state)| {
+                !self
+                    .snapshot
+                    .local_source
+                    .quarantined_streams
+                    .contains_key(*stream)
+                    && state.next_sequence == 0
+                    && state.previous_segment_hash.is_some()
+            })
+            .map(|(stream, state)| (stream.clone(), state.epoch))
+            .collect::<Vec<_>>();
+        if matched.is_empty() {
+            return Ok(0);
+        }
+        let mut repaired = Vec::with_capacity(matched.len());
+        for (stream, previous_epoch) in &matched {
+            // A stream that had its own epoch at or above the node epoch must move past that
+            // abandoned generation; every other repaired stream follows the node epoch it was
+            // adopted to.
+            let minimum_epoch = if *previous_epoch != 0 && *previous_epoch >= node_epoch {
+                previous_epoch
+                    .checked_add(1)
+                    .filter(|epoch| *epoch <= i64::MAX as u64)
+                    .ok_or(RepositoryRuntimeError::StateLimitExceeded)?
+            } else {
+                node_epoch
+            };
+            repaired.push((stream.clone(), minimum_epoch));
+        }
+        let previous_snapshot = self.snapshot.clone();
+        let mut repaired_tombstone = false;
+        for ((stream, previous_epoch), (_, minimum_epoch)) in matched.iter().zip(&repaired) {
+            if let Some(state) = self.snapshot.local_source.streams.get_mut(stream) {
+                state.epoch = if *previous_epoch != 0 && *previous_epoch >= node_epoch {
+                    *minimum_epoch
+                } else {
+                    0
+                };
+                state.previous_segment_hash = None;
+            }
+            if stream == "tombstone" {
+                repaired_tombstone = true;
+            }
+        }
+        if repaired_tombstone {
+            // Tombstones are scoped to their source epoch, so markers left by the abandoned chain
+            // must be cleared to re-emit every durable deletion intent in the new epoch.
+            self.snapshot.local_source.deletion_marker_keys.clear();
+        }
+        // The adopted epoch restarts the replay window, exactly like a live adoption.
+        self.snapshot.local_source.replay_window_cursor = None;
+        let bytes = serde_json::to_vec(&self.snapshot_for_persistence())
+            .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+        if bytes.len() > MAX_RUNTIME_STATE_BYTES {
+            self.snapshot = previous_snapshot;
+            return Err(RepositoryRuntimeError::StateLimitExceeded);
+        }
+        let result = if self.storage.is_sqlite() {
+            self.storage
+                .discard_source_delivery_journal_before_epochs(&repaired, Some(&bytes))
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
+        } else {
+            self.storage
+                .write(REPOSITORY_REPLICA_KEY, &bytes)
+                .map(|_| 0)
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
+        };
+        match result {
+            Ok(discarded) => Ok(discarded),
+            Err(error) => {
+                self.snapshot = previous_snapshot;
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn source_stream_reset_preview(

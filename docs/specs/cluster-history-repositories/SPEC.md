@@ -237,10 +237,31 @@ Issue #248 要求一个或多个节点保存完整历史，多仓库最终收敛
   业务错误码固定为 409 `history_stream_quarantined`，
   `details.quarantine` 携带 `source_node_id`、`stream`、`quarantined_epoch`、
   `receiver_watermark`、`next_epoch`。
-- 源端收到该结果后只隔离对应的流：停止采集新记录、把该流从投递页与 replay 窗口中排除、
-  保留未 ACK 行作为证据。其他流、tombstone 和真实 ACK 语义不变。
-  `source_delivery.state` 报告 `stream_quarantined` 并列出同样的流标识。
-  源端不得删除、改写或伪 ACK 被隔离流的未确认行，也不得自动推进 epoch。
+- 接收方返回 fork 检测结果（业务错误码 409 `history_stream_quarantined`，首次为内部
+  `ForkDetected`、重复为 `Quarantined`，`details.quarantine.next_epoch` 携带目标 epoch）
+  时，只要 `next_epoch` 大于当前节点 epoch，源端必须先尝试原子采用该 epoch：把节点 epoch
+  推进到 `next_epoch`。有效 epoch 不小于 `next_epoch` 的非隔离流（显式 per-stream epoch
+  非 0 且 `>= next_epoch`）保持自己的链；其余非隔离流（跟随节点 epoch 或显式 epoch
+  `< next_epoch`）重置为序号 0、清空前驱 hash，并清除显式 per-stream epoch 使其跟随新的
+  节点 epoch；同时清空 replay window cursor。本次重置包含 tombstone 流时，清空
+  tombstone marker 映射（tombstone 按 epoch 生效）。采用在同一个 SQLite 事务中删除所有
+  非隔离流中 `source_epoch < next_epoch` 的投递 journal 行（包括保持链的流在旧 epoch 的行；
+  隔离流的行保留），并写入新的控制快照；成功后不创建本地隔离，触发流与其他非隔离流继续
+  采集和投递。已隔离流不参与重置，保留其证据行，并固定其有效 epoch，使显式 reset 预览仍以
+  被隔离 epoch 为起点。采用后的新链必须满足接收方对前跳 epoch 的“序号 0、无前驱 hash”
+  要求。
+- 只有当 `next_epoch` 非前进（不大于当前节点 epoch）或采用持久化失败时，源端才把该 fork
+  按终端隔离处理：只隔离对应的流，停止采集新记录、把该流从投递页与 replay 窗口中排除、
+  保留未 ACK 行作为证据；其他非隔离流、tombstone 和真实 ACK 语义不变。已是本地隔离的流
+  不参与采用重置并保持原隔离状态。`source_delivery.state` 报告 `stream_quarantined` 并
+  列出同样的流标识。源端不得删除、改写或伪 ACK 已隔离流的未确认行；解除隔离只能走显式
+  reset，不得自动推进已隔离流的 epoch。
+- 旧版本已采用 epoch 但遗留「序号 0 仍带前驱 hash」的持久状态，必须在加载 journal 前修复：
+  只处理非隔离流，清空前驱 hash 与 replay window cursor；显式 per-stream epoch 非 0 且
+  不小于节点 epoch 的流推进到该显式 epoch + 1，其余流（显式 epoch 低于节点 epoch 或跟随
+  节点 epoch）改为跟随节点 epoch；在同一个事务中丢弃该流低于新有效 epoch 的 journal 行
+  并写入控制快照；修复包含 tombstone 流时同时清空 marker 映射。隔离流及其证据保持不变；
+  修复失败不得继续投递。
 - 解除隔离只能通过本机签名命令 `xp-ops xp history-stream-reset`：
   预览返回被放弃 epoch、接收水位、目标 epoch、待删除行统计和指纹；
   提交要求 `--apply --yes --expected-fingerprint`。
