@@ -39,7 +39,8 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    经成员隧道探测测试 URL 主机的 TCP 端口，健康记录按 `(endpoint, url)` 隔离；`url-test` 选
    健康且延迟最低的成员并尊重 `tolerance`（首次没有运行时 current 时直接选最低延迟成员，
    `tolerance` 只对已建立的运行时 current 生效），`fallback` 选首个健康成员，`load-balance` 仅支持
-   `round-robin` 轮询健康成员；无健康数据或全部不健康时回退到成员顺序；组无法解析到可用
+   `round-robin` 轮询健康成员；`url-test` 无健康数据或全部不健康时保留可用运行时 current，
+   否则取首个可用成员；`fallback`/`load-balance` 回退到成员顺序；组无法解析到可用
    成员时 fail-closed 为 `REJECT`，不回落 `DIRECT`；`relay` 链式组不支持。
 5. **规则来源与失败语义**：本地规则 `routing.rules` 严格校验、错误拒绝保存；Mihomo profile 的
    `rules:` 导入为 `routing.subscription_rules`，不支持/非法行跳过并进入诊断，不使订阅失败。

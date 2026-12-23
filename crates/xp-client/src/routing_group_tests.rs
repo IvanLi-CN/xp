@@ -306,3 +306,78 @@ fn select_group_url_is_not_probed_or_used_for_health() {
         ResolvedTarget::Endpoint("a".into())
     );
 }
+
+#[test]
+fn load_balance_readonly_resolution_is_stable() {
+    let mut lb = group(
+        "LB",
+        crate::policy_groups::GroupType::LoadBalance,
+        &["a", "b"],
+    );
+    lb.strategy = Some("round-robin".into());
+    let config = RoutingConfig {
+        proxy_groups: vec![lb],
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    let first = compiled.resolve_readonly(&PolicyTarget::Group("LB".into()));
+    let second = compiled.resolve_readonly(&PolicyTarget::Group("LB".into()));
+    assert_eq!(first, ResolvedTarget::Endpoint("a".into()));
+    assert_eq!(second, first);
+}
+
+#[test]
+fn select_group_prepares_all_fallback_endpoints() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["MATCH,S".into()],
+        proxy_groups: vec![group(
+            "S",
+            crate::policy_groups::GroupType::Select,
+            &["a", "b"],
+        )],
+        group_selections: BTreeMap::from([("S".into(), "b".into())]),
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    assert_eq!(
+        compiled.needed_endpoints(RoutingMode::Rule),
+        BTreeSet::from(["a".to_owned(), "b".to_owned()])
+    );
+}
+
+#[test]
+fn health_filter_drops_changed_endpoint_records() {
+    let health = crate::policy_groups::HealthRegistry::default();
+    health.record("a", "https://example.test/204", true, 10);
+    health.record("b", "https://example.test/204", true, 20);
+    let filtered = health.filtered(&BTreeSet::from(["a".to_owned()]));
+    assert!(
+        filtered
+            .endpoint("a", Some("https://example.test/204"))
+            .is_none()
+    );
+    assert!(
+        filtered
+            .endpoint("b", Some("https://example.test/204"))
+            .is_some()
+    );
+}

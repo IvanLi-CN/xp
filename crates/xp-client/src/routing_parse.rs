@@ -142,11 +142,15 @@ pub(super) fn parse_matcher(
     payload: &str,
     params: &[&str],
     context: &CompileContext<'_>,
-    _strict: bool,
+    strict: bool,
 ) -> std::result::Result<Matcher, String> {
     match kind {
-        "DOMAIN" => Ok(Matcher::Domain(normalize_domain(payload)?)),
+        "DOMAIN" => {
+            reject_params(kind, params, strict)?;
+            Ok(Matcher::Domain(normalize_domain(payload)?))
+        }
         "DOMAIN-SUFFIX" => {
+            reject_params(kind, params, strict)?;
             let value = payload.trim();
             if value.contains('*') || value.contains('?') {
                 Ok(Matcher::DomainWildcard(normalize_keyword(value)?))
@@ -154,9 +158,16 @@ pub(super) fn parse_matcher(
                 Ok(Matcher::DomainSuffix(normalize_suffix(value)?))
             }
         }
-        "DOMAIN-KEYWORD" => Ok(Matcher::DomainKeyword(normalize_keyword(payload)?)),
-        "DOMAIN-WILDCARD" => Ok(Matcher::DomainWildcard(normalize_keyword(payload)?)),
+        "DOMAIN-KEYWORD" => {
+            reject_params(kind, params, strict)?;
+            Ok(Matcher::DomainKeyword(normalize_keyword(payload)?))
+        }
+        "DOMAIN-WILDCARD" => {
+            reject_params(kind, params, strict)?;
+            Ok(Matcher::DomainWildcard(normalize_keyword(payload)?))
+        }
         "DOMAIN-REGEX" => {
+            reject_params(kind, params, strict)?;
             let regex = RegexBuilder::new(payload.trim())
                 .case_insensitive(true)
                 .build()
@@ -191,6 +202,7 @@ pub(super) fn parse_matcher(
             })
         }
         "NETWORK" => {
+            reject_params(kind, params, strict)?;
             let value = payload.trim().to_ascii_lowercase();
             if value != "tcp" && value != "udp" {
                 return Err(format!("NETWORK only accepts tcp or udp, got '{payload}'"));
@@ -198,6 +210,7 @@ pub(super) fn parse_matcher(
             Ok(Matcher::Network(value))
         }
         "IN-TYPE" => {
+            reject_params(kind, params, strict)?;
             let value = payload.trim();
             if value.is_empty() {
                 return Err("IN-TYPE payload is empty".into());
@@ -205,6 +218,7 @@ pub(super) fn parse_matcher(
             Ok(Matcher::Inbound(value.to_owned()))
         }
         "PROCESS-NAME" => {
+            reject_params(kind, params, strict)?;
             let value = payload.trim();
             if value.is_empty() {
                 return Err("PROCESS-NAME payload is empty".into());
@@ -257,6 +271,13 @@ fn parse_ip_params(params: &[&str]) -> std::result::Result<(bool, bool), String>
         }
     }
     Ok((source, no_resolve))
+}
+
+fn reject_params(kind: &str, params: &[&str], strict: bool) -> std::result::Result<(), String> {
+    if strict && !params.is_empty() {
+        return Err(format!("{kind} takes no extra parameters"));
+    }
+    Ok(())
 }
 
 pub(super) fn parse_logic(
@@ -470,12 +491,6 @@ fn split_domain_regex_rule<'a>(
         return Err("DOMAIN-REGEX needs a regex and target".into());
     }
     let known_last = is_known_target(last, groups);
-    if earlier[1..]
-        .iter()
-        .any(|token| is_known_target(token, groups))
-    {
-        return Err("DOMAIN-REGEX has fields after its target".into());
-    }
     if !known_last
         && strict_target
         && last

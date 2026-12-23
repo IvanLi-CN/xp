@@ -20,11 +20,12 @@ use xp_transport::Target;
 
 const PROBE_BATCH: usize = 8;
 
-type ProbeKey = (String, String, u64, u64);
+type ProbeKey = (String, String, String, u64, u64);
 
 fn probe_key(target: &ProbeTarget) -> ProbeKey {
     (
         target.endpoint_id.clone(),
+        target.endpoint_fingerprint.clone(),
         target.url.clone(),
         target.interval_secs,
         target.timeout_ms,

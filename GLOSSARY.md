@@ -303,7 +303,8 @@ _Avoid_: Proxy pool, node list, strategy set
 
 **GLOBAL Policy Group**:
 The built-in `select` Policy Group containing every endpoint, user Policy Group, `DIRECT`, and
-`REJECT`; the legacy `PROXY` alias is included only for a legacy single-server configuration.
+`REJECT`; the legacy `PROXY` alias is included for a legacy single-server configuration or when
+both endpoints and user Policy Groups are empty.
 `global` Routing Mode dials the selected member of `GLOBAL`.
 _Avoid_: Global proxy, default group
 

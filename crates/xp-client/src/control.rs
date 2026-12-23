@@ -6,6 +6,7 @@ use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::profile::ResourceProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -215,7 +216,18 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                 config
                     .validate_with(state.profile)
                     .map_err(|error| format!("invalid snapshot: {error:#}"))?;
-                let health = state.dispatcher.snapshot().rules.groups.health();
+                let previous = state.dispatcher.snapshot();
+                let next_fingerprints = config.endpoint_fingerprints();
+                let changed: BTreeSet<String> = previous
+                    .endpoint_fingerprints
+                    .keys()
+                    .chain(next_fingerprints.keys())
+                    .filter(|id| {
+                        previous.endpoint_fingerprints.get(*id) != next_fingerprints.get(*id)
+                    })
+                    .cloned()
+                    .collect();
+                let health = Arc::new(previous.rules.groups.health().filtered(&changed));
                 build_routing_snapshot_with_health(&config, state.profile, Some(health))
                     .await
                     .map_err(|error| format!("{error}"))

@@ -264,8 +264,8 @@ impl CompiledRouting {
         endpoints
     }
 
-    /// Endpoints whose resolution failure must fail snapshot construction: deterministic
-    /// select/relay choices, not optional members of a dynamic group.
+    /// Endpoints whose resolution failure must fail snapshot construction: explicit endpoint
+    /// targets. Members reached through a policy group may be skipped because groups fall back.
     pub fn required_endpoints(&self, mode: RoutingMode) -> BTreeSet<String> {
         let mut endpoints = BTreeSet::new();
         match mode {

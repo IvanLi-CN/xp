@@ -103,13 +103,10 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             )
         })
         .collect();
-    let mut old_by_name: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+    let mut old_by_name: BTreeMap<String, (String, String)> = BTreeMap::new();
     for endpoint in old_endpoints {
         let key = (endpoint.name.clone(), endpoint.server.address.clone());
-        old_by_name
-            .entry(endpoint.name.clone())
-            .and_modify(|entry| *entry = None)
-            .or_insert(Some(key));
+        old_by_name.entry(endpoint.name.clone()).or_insert(key);
     }
     let mut new_by_key = BTreeMap::new();
     let mut new_by_name = BTreeMap::new();
@@ -132,7 +129,7 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             if let Some(id) = new_by_key.get(key) {
                 return Some(id.clone());
             }
-            if matches!(old_by_name.get(&key.0), Some(Some(_)))
+            if old_by_name.get(&key.0) == Some(key)
                 && let Some(id) = new_by_name.get(&key.0)
             {
                 return Some(id.clone());
@@ -140,13 +137,10 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             return None;
         }
         if let Some(old) = old_by_name.get(value) {
-            return match old {
-                Some(key) => new_by_key
-                    .get(key)
-                    .cloned()
-                    .or_else(|| new_by_name.get(value).cloned()),
-                None => None,
-            };
+            return new_by_key
+                .get(old)
+                .cloned()
+                .or_else(|| new_by_name.get(value).cloned());
         }
         if let Some(id) = new_by_name.get(value) {
             return Some(id.clone());
@@ -183,6 +177,103 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             .collect();
         group.default_selected = group.default_selected.take().and_then(|value| map(&value));
     }
+    config.routing.rules = remap_local_rule_targets(
+        std::mem::take(&mut config.routing.rules),
+        &old_by_id,
+        &old_by_name,
+        &new_ids,
+        &map,
+    );
+}
+
+fn remap_local_rule_targets(
+    rules: Vec<String>,
+    old_by_id: &BTreeMap<String, (String, String)>,
+    old_by_name: &BTreeMap<String, (String, String)>,
+    new_ids: &BTreeSet<String>,
+    map: &impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let is_endpoint = |value: &str| {
+        old_by_id.contains_key(value) || old_by_name.contains_key(value) || new_ids.contains(value)
+    };
+    let remap = |value: &str| -> Option<String> {
+        if !is_endpoint(value) {
+            return None;
+        }
+        Some(map(value).unwrap_or_else(|| "REJECT".to_owned()))
+    };
+    rules
+        .into_iter()
+        .map(|line| remap_local_rule_line(&line, &remap))
+        .collect()
+}
+
+fn remap_local_rule_line(line: &str, remap: &impl Fn(&str) -> Option<String>) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return line.to_owned();
+    }
+    if let Some(rest) = domain_regex_rest(trimmed) {
+        if let Some((regex, target)) = rest.rsplit_once(',') {
+            let target = target.trim();
+            if let Some(new_target) = remap(target) {
+                return format!("DOMAIN-REGEX,{},{new_target}", regex.trim());
+            }
+        }
+        return trimmed.to_owned();
+    }
+    let fields = split_top_level_fields(trimmed);
+    if fields
+        .first()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("MATCH"))
+    {
+        if let Some(target) = fields.get(1).map(|value| value.trim())
+            && let Some(new_target) = remap(target)
+        {
+            return format!("MATCH,{new_target}");
+        }
+        return trimmed.to_owned();
+    }
+    if fields.len() >= 3 {
+        let target = fields[2].trim();
+        if let Some(new_target) = remap(target) {
+            let mut rebuilt = Vec::with_capacity(fields.len());
+            for (index, field) in fields.iter().enumerate() {
+                if index == 2 {
+                    rebuilt.push(new_target.clone());
+                } else {
+                    rebuilt.push((*field).trim().to_owned());
+                }
+            }
+            return rebuilt.join(",");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn domain_regex_rest(line: &str) -> Option<&str> {
+    let prefix = line.get(..12)?;
+    (prefix.eq_ignore_ascii_case("DOMAIN-REGEX") && line.as_bytes().get(12) == Some(&b','))
+        .then(|| &line[13..])
+}
+
+fn split_top_level_fields(line: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                fields.push(line[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(line[start..].trim());
+    fields
 }
 
 /// True when the persisted selection is still present in `endpoints`, either by id or by
@@ -384,5 +475,13 @@ pub(crate) fn csp_nonce() -> String {
 pub(crate) fn replace_subscription_rules(config: &mut ClientConfig, rules: Option<Vec<String>>) {
     if let Some(rules) = rules {
         config.routing.subscription_rules = rules;
+    }
+}
+
+pub(crate) fn transport_kind(transport: &TransportConfig) -> &'static str {
+    match transport {
+        TransportConfig::Reality { .. } => "reality",
+        TransportConfig::Ss2022 { .. } => "ss2022",
+        TransportConfig::Hysteria2 { .. } => "hysteria2",
     }
 }

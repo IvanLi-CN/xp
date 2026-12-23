@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeTarget {
     pub endpoint_id: String,
+    pub endpoint_fingerprint: String,
     pub url: String,
     pub interval_secs: u64,
     pub timeout_ms: u64,
@@ -45,6 +46,11 @@ impl CompiledGroups {
                     timeout_ms,
                 )) {
                     targets.push(ProbeTarget {
+                        endpoint_fingerprint: self
+                            .endpoint_fingerprints
+                            .get(&endpoint_id)
+                            .cloned()
+                            .unwrap_or_default(),
                         endpoint_id,
                         url: url.to_owned(),
                         interval_secs,

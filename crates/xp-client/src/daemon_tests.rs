@@ -198,6 +198,89 @@ fn remap_follows_same_name_and_preserves_stable_ids() {
 }
 
 #[test]
+fn remap_keeps_duplicate_endpoint_name_references() {
+    let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        server: crate::config::ServerConfig {
+            address: address.to_owned(),
+            transport: crate::config::TransportConfig::Hysteria2 {
+                server_name: "hy.example.com".into(),
+                auth: "secret".into(),
+                cert_pin_sha256: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        },
+    };
+    let old = vec![
+        endpoint("a1", "HK", "x.example.com:443"),
+        endpoint("a2", "HK", "y.example.com:443"),
+    ];
+    let mut next = config();
+    next.endpoints = vec![
+        endpoint("n1", "HK", "x.example.com:443"),
+        endpoint("n2", "HK", "y.example.com:443"),
+    ];
+    next.routing.proxy_groups = vec![crate::policy_groups::ProxyGroup {
+        name: "G".into(),
+        kind: crate::policy_groups::GroupType::Select,
+        proxies: vec!["HK".into(), "DIRECT".into()],
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: false,
+        hidden: false,
+        disable_udp: false,
+    }];
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    assert_eq!(next.routing.proxy_groups[0].proxies, vec!["n1", "DIRECT"]);
+}
+
+#[test]
+fn remap_rewrites_local_rule_endpoint_targets() {
+    let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        server: crate::config::ServerConfig {
+            address: address.to_owned(),
+            transport: crate::config::TransportConfig::Hysteria2 {
+                server_name: "hy.example.com".into(),
+                auth: "secret".into(),
+                cert_pin_sha256: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        },
+    };
+    let old = vec![
+        endpoint("old-hk", "HK", "a.example.com:443"),
+        endpoint("gone", "Gone", "g.example.com:443"),
+    ];
+    let mut next = config();
+    next.endpoints = vec![endpoint("new-hk", "HK", "b.example.com:443")];
+    next.routing.rules = vec![
+        "DOMAIN,example.com,HK".into(),
+        "DOMAIN-REGEX,^a,b$,HK".into(),
+        "MATCH,Gone".into(),
+        "MATCH,DIRECT".into(),
+    ];
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    assert_eq!(
+        next.routing.rules,
+        vec![
+            "DOMAIN,example.com,new-hk",
+            "DOMAIN-REGEX,^a,b$,new-hk",
+            "MATCH,REJECT",
+            "MATCH,DIRECT",
+        ]
+    );
+}
+
+#[test]
 fn prune_keeps_local_rule_group_fail_closed() {
     let mut next = config();
     next.routing.rules = vec!["MATCH,G".into()];

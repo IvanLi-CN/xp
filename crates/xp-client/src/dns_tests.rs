@@ -202,6 +202,39 @@ fn parses_and_echoes_the_question() {
 }
 
 #[test]
+fn rewrites_answer_ttl_to_the_clamped_cache_lifetime() {
+    let message = query("example.com", TYPE_A);
+    let parsed = parse_query(&message).expect("query");
+    let mut response = build_response(
+        &message,
+        &parsed,
+        &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        86_400,
+        UDP_LIMIT,
+    );
+    let (_, question_end) = read_name(&response, 12).expect("question");
+    let answer = question_end + 4;
+    let (_, ttl_pos) = read_name(&response, answer).expect("answer");
+    let raw_ttl = u32::from_be_bytes([
+        response[ttl_pos + 4],
+        response[ttl_pos + 5],
+        response[ttl_pos + 6],
+        response[ttl_pos + 7],
+    ]);
+    assert_eq!(raw_ttl, 86_400);
+    let (_, ttl) = parse_answers(&response, TYPE_A).expect("answers");
+    assert_eq!(ttl, MAX_TTL);
+    assert!(rewrite_answer_ttls(&mut response, ttl));
+    let rewritten = u32::from_be_bytes([
+        response[ttl_pos + 4],
+        response[ttl_pos + 5],
+        response[ttl_pos + 6],
+        response[ttl_pos + 7],
+    ]);
+    assert_eq!(rewritten, MAX_TTL);
+}
+
+#[test]
 fn builds_servfail_without_answers() {
     let message = query("example.com", TYPE_AAAA);
     let parsed = parse_query(&message).expect("query");

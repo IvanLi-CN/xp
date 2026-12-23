@@ -284,16 +284,19 @@ impl Resolver {
             .await
             .ok()
             .and_then(Result::ok);
-        let Some(response) = upstream else {
+        let Some(mut response) = upstream else {
             return build_error(query, parsed, 2);
         };
         if !answers_the_question(query, parsed, &response) {
             return build_error(query, parsed, 2);
         }
-        if let Some((addresses, ttl)) = parse_answers(&response, parsed.qtype)
-            && self.generation.load(Ordering::SeqCst) == generation
-        {
-            self.store(&parsed.name, parsed.qtype, addresses, ttl);
+        if let Some((addresses, ttl)) = parse_answers(&response, parsed.qtype) {
+            if self.generation.load(Ordering::SeqCst) == generation {
+                self.store(&parsed.name, parsed.qtype, addresses, ttl);
+            }
+            if response.len() <= limit {
+                rewrite_answer_ttls(&mut response, ttl);
+            }
         }
         if response.len() > limit {
             // Over the reply transport's ceiling the fresh answer is rebuilt from the record
@@ -740,7 +743,41 @@ fn build_truncated(query: &[u8], parsed: &Query, rcode: u8) -> Vec<u8> {
     out
 }
 
-/// Extracts A/AAAA records for `qtype` and the smallest TTL among them.
+/// Rewrites every answer TTL to the lifetime the resolver can honor, so the client's cache
+/// and the IP-to-domain association expire together.
+fn rewrite_answer_ttls(message: &mut [u8], ttl: u32) -> bool {
+    if message.len() < 12 {
+        return false;
+    }
+    let ancount = u16::from_be_bytes([message[6], message[7]]);
+    let Some((_, mut pos)) = read_name(message, 12) else {
+        return false;
+    };
+    if pos + 4 > message.len() {
+        return false;
+    }
+    pos += 4;
+    let ttl = ttl.to_be_bytes();
+    for _ in 0..ancount {
+        let Some((_, next)) = read_name(message, pos) else {
+            return false;
+        };
+        pos = next;
+        if pos + 10 > message.len() {
+            return false;
+        }
+        let rdlen = usize::from(u16::from_be_bytes([message[pos + 8], message[pos + 9]]));
+        let rdata = pos + 10;
+        if rdata + rdlen > message.len() {
+            return false;
+        }
+        message[pos + 4..pos + 8].copy_from_slice(&ttl);
+        pos = rdata + rdlen;
+    }
+    true
+}
+
+/// Extracts A/AAAA records for `qtype` and the smallest TTL among all answers.
 fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
     if message.len() < 12 {
         return None;
@@ -768,6 +805,7 @@ fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
         if rdata + rdlen > message.len() {
             return None;
         }
+        min_ttl = min_ttl.min(ttl);
         if rtype == qtype {
             match (rtype, rdlen) {
                 (TYPE_A, 4) => addresses.push(IpAddr::V4(Ipv4Addr::new(
@@ -783,7 +821,6 @@ fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
                 }
                 _ => {}
             }
-            min_ttl = min_ttl.min(ttl);
         }
         pos = rdata + rdlen;
     }

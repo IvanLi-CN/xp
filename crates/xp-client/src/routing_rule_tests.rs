@@ -86,3 +86,30 @@ fn lenient_domain_regex_maps_unknown_target_with_spaces() {
         PolicyTarget::Proxy
     );
 }
+
+#[test]
+fn domain_regex_comma_in_pattern_keeps_target() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["DOMAIN-REGEX,^a,DIRECT,b$,REJECT".into()],
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("regex with comma compiles");
+    assert_eq!(compiled.rules[0].target, PolicyTarget::Reject);
+}
+
+#[test]
+fn strict_matcher_rejects_trailing_parameters() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["DOMAIN,example.com,DIRECT,no-resolve".into()],
+        ..RoutingConfig::default()
+    };
+    let error = config
+        .compile()
+        .expect_err("trailing parameter must be rejected");
+    assert!(
+        format!("{error}").contains("takes no extra parameters"),
+        "{error}"
+    );
+}

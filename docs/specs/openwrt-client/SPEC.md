@@ -371,20 +371,22 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   规则与 provider 边界：规则上限按档位 4096/1024，单行 512 字节，逻辑嵌套 16 层，诊断最多 64 条；
   rule-provider 总条目上限 16384，抓取最多 128 个且合计不超过 16 MiB（proxy-provider 32 个、
   合计不超过 16 MiB、解析出的端点合计不超过 4096 个）；provider/GeoIP 解析总超时 120 秒，
-  订阅 YAML 拒绝 anchor/alias 展开；GeoIP 合并后范围上限 524288、原始 CIDR 上限 2000000、
-  扫描网络条目上限 2000000 且扫描不超过 30 秒，缺失国家只影响引用它的规则诊断。
+  订阅与 provider YAML 拒绝 anchor/alias 展开；GeoIP 合并后范围上限 524288、原始 CIDR 上限
+  2000000、最终展开 CIDR 上限 524288、扫描网络条目上限 2000000 且扫描不超过 30 秒，缺失国家
+  只影响引用它的规则诊断。
   `MATCH` 必须位于合并规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。`GEOSITE`、
   `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
   必须报告诊断，不得静默当作任意目标。
 - 支持 Mihomo 策略组：`routing.proxy_groups` 定义 `select` / `url-test` / `fallback` /
   `load-balance` 组，成员可为端点名称或 id、其他策略组、`DIRECT`、`REJECT`/`REJECT-DROP`、`PROXY`；
   禁止环、未知成员以及端点与策略组的重名；`GLOBAL` 为内置策略组（全部端点、用户策略组、
-  `DIRECT`、`REJECT`，以及仅遗留单 `server` 配置时的 `PROXY`）。`select` 的当前成员持久化在
+  `DIRECT`、`REJECT`，以及遗留单 `server` 配置或端点与用户策略组均为空时的 `PROXY`）。`select` 的当前成员持久化在
   `routing.group_selections`，切换后热生效；`global`
   模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
   `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
   仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 的池按“任一成员可能被
-  选择”准备，不依赖当前健康数据；`select` 只按当前选中成员建池，`relay` 链式组不支持。
+  选择”准备，不依赖当前健康数据；`select`/`relay` 也按任一成员可能被回退选择建池，
+  `relay` 链式组不支持。
   解析失败的可选端点被排除，不会被动态组选中；组无法解析到可用成员时按 `REJECT` 处理，
   不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台按组的
   `url`、`interval`、`timeout` 探测成员端点：
@@ -392,8 +394,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；DNS 解析与连接共享
   同一个探测超时，探测分批并发。
   `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
-  `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；无健康数据或全部不健康时回退到
-  首个/成员顺序。快照切换继承上一代健康记录。
+  `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；`url-test` 无健康数据或全部不健康时
+  保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 回退到成员顺序。
+  快照切换只继承 server/transport 指纹未变化端点的健康记录。
 - 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
   策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
   `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/

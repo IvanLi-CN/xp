@@ -461,3 +461,48 @@ async fn global_ignores_unused_selected_endpoint() {
         crate::dispatch::DnsRoute::Endpoint("b".into())
     );
 }
+
+#[tokio::test]
+async fn global_selected_group_fallback_builds_fallback_endpoint_pool() {
+    let mut cfg = config();
+    cfg.wan_iface = None;
+    cfg.endpoints = vec![
+        Endpoint {
+            id: "a".into(),
+            name: "A".into(),
+            server: hysteria2("127.0.0.1:24443"),
+        },
+        Endpoint {
+            id: "b".into(),
+            name: "B".into(),
+            server: hysteria2("not-a-host-port"),
+        },
+    ];
+    cfg.selected = "a".into();
+    cfg.routing.mode = RoutingMode::Global;
+    cfg.routing.proxy_groups = vec![crate::policy_groups::ProxyGroup {
+        name: "S".into(),
+        kind: crate::policy_groups::GroupType::Select,
+        proxies: vec!["B".into(), "PROXY".into()],
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: false,
+        hidden: false,
+        disable_udp: false,
+    }];
+    cfg.routing.group_selections =
+        std::collections::BTreeMap::from([("GLOBAL".into(), "S".into()), ("S".into(), "B".into())]);
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("fallback to PROXY builds the selected endpoint pool");
+    assert!(snapshot.pools.contains_key("a"));
+    assert!(!snapshot.pools.contains_key("b"));
+    assert_eq!(
+        snapshot.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint("a".into())
+    );
+}

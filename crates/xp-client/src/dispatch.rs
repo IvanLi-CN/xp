@@ -2,7 +2,7 @@
 
 use crate::routing::{CompiledRouting, FlowContext, PolicyTarget, ResolvedTarget, RoutingMode};
 use arc_swap::ArcSwap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -33,6 +33,8 @@ pub struct RoutingSnapshot {
     /// Identifies the selected endpoint without resolving it, so a mode/rule-only change does
     /// not discard the DNS cache while an endpoint replacement still does.
     pub endpoint_key: Option<String>,
+    /// Server/transport fingerprint per endpoint id, used to discard stale health state.
+    pub endpoint_fingerprints: BTreeMap<String, String>,
 }
 
 impl RoutingSnapshot {

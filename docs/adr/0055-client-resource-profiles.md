@@ -57,7 +57,7 @@ Accepted（2026-12-21）。约束 `xp-client` 的启动参数、配置上限、�
    - **两类都保持**：`profile` 是节点本地启动参数，不写入 `config.json`，不进入集群投影或 Raft；
      跨设备复制配置前确认目标档位上限；升级/回滚保持 `profile` 参数不变。
 7. **失败示例**：硬路由上配置 `dns.cache_entries=4096` 会在启动/保存时被拒绝，错误提示包含
-   `hard profile ceiling of 512` 与 `use --profile soft or lower it`，而不是悄悄降到 512。这与
+   `hard profile ceiling of 512` 与 `lower it or use a profile with a higher ceiling`，而不是悄悄降到 512。这与
    仓库 fail-closed 的配置原则一致。
 
 ## 后果

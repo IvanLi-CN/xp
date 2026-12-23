@@ -576,6 +576,27 @@ fn rejects_yaml_alias_expansion() {
 }
 
 #[test]
+fn rejects_alias_after_apostrophe_in_plain_scalar() {
+    let body = "proxies:\n  - name: Bob's node\n    type: ss\n  - *p\n";
+    let error = import_mihomo(body, "k").expect_err("alias must be rejected");
+    assert!(
+        format!("{error:#}").contains("anchors and aliases"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn rejects_rule_provider_yaml_alias_expansion() {
+    let body = "payload:\n  - &p DOMAIN,example.com\n  - *p\n";
+    let error = super::subscription_providers::parse_rule_provider_payload(body)
+        .expect_err("rule-provider alias must be rejected");
+    assert!(
+        format!("{error:#}").contains("anchors and aliases"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn skips_invalid_imported_group_names() {
     let body = r#"
 proxies:

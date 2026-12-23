@@ -6,6 +6,7 @@ use crate::profile::ResourceProfile;
 use crate::routing::{CompiledRouting, PolicyTarget, RoutingConfig, RoutingMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -144,6 +145,19 @@ fn default_path() -> String {
 }
 
 impl ClientConfig {
+    /// Server/transport fingerprint per endpoint id. Credentials are hashed so a rule-only
+    /// activation can keep health while a changed endpoint drops it.
+    pub(crate) fn endpoint_fingerprints(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for endpoint in &self.endpoints {
+            out.insert(endpoint.id.clone(), server_fingerprint(&endpoint.server));
+        }
+        if let Some(server) = &self.server {
+            out.insert(String::new(), server_fingerprint(server));
+        }
+        out
+    }
+
     /// Returns the endpoint the core should dial.
     pub fn active_server(&self) -> Result<&ServerConfig> {
         if !self.selected.is_empty() {
@@ -274,7 +288,7 @@ impl ClientConfig {
         anyhow::ensure!(
             local_rule_count <= profile.max_rules(),
             "routing.rules has {local_rule_count} rules, exceeding the {} profile ceiling \
-             of {} rules; use --profile soft or lower it",
+             of {} rules; lower it or use a profile with a higher ceiling",
             profile.name(),
             profile.max_rules()
         );
@@ -303,7 +317,7 @@ impl ClientConfig {
         anyhow::ensure!(
             self.limits.max_connections <= profile.max_connections(),
             "limits.max_connections {} exceeds the {} profile ceiling of {}; \
-             use --profile soft or lower it",
+             lower it or use a profile with a higher ceiling",
             self.limits.max_connections,
             profile.name(),
             profile.max_connections()
@@ -311,7 +325,7 @@ impl ClientConfig {
         anyhow::ensure!(
             self.limits.tcp_buffer_kib <= profile.max_tcp_buffer_kib(),
             "limits.tcp_buffer_kib {} exceeds the {} profile ceiling of {}; \
-             use --profile soft or lower it",
+             lower it or use a profile with a higher ceiling",
             self.limits.tcp_buffer_kib,
             profile.name(),
             profile.max_tcp_buffer_kib()
@@ -319,7 +333,7 @@ impl ClientConfig {
         anyhow::ensure!(
             self.dns.cache_entries <= profile.max_dns_cache_entries(),
             "dns.cache_entries {} exceeds the {} profile ceiling of {}; \
-             use --profile soft or lower it",
+             lower it or use a profile with a higher ceiling",
             self.dns.cache_entries,
             profile.name(),
             profile.max_dns_cache_entries()
@@ -425,6 +439,13 @@ impl ClientConfig {
             },
         )
     }
+}
+
+fn server_fingerprint(server: &ServerConfig) -> String {
+    let bytes = serde_json::to_vec(server).expect("serialize endpoint config");
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 fn validate_iface(field: &str, name: &str) -> Result<()> {
@@ -617,7 +638,11 @@ pub(crate) async fn build_routing_snapshot_with_health(
     profile: ResourceProfile,
     health: Option<Arc<HealthRegistry>>,
 ) -> Result<RoutingSnapshot> {
+    let endpoint_fingerprints = config.endpoint_fingerprints();
     let mut compiled = config.compile_routing_with(profile.max_rules())?;
+    compiled
+        .groups
+        .set_endpoint_fingerprints(endpoint_fingerprints.clone());
     if let Some(health) = health {
         compiled.groups.adopt_health(health);
     }
@@ -629,66 +654,83 @@ pub(crate) async fn build_routing_snapshot_with_health(
     if compiled.requires_proxy(config.routing.mode) {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
-        let selected_needed = match config.routing.mode {
-            RoutingMode::Rule => true,
-            RoutingMode::Global => compiled
-                .groups
-                .can_select_proxy(&PolicyTarget::Group("GLOBAL".to_owned())),
-            RoutingMode::Direct => false,
+        let mut selected_added = match config.routing.mode {
+            RoutingMode::Rule => {
+                needed.insert(selected_id.clone());
+                strict.insert(selected_id.clone());
+                true
+            }
+            _ => false,
         };
-        if selected_needed {
-            needed.insert(selected_id.clone());
-            strict.insert(selected_id.clone());
-        }
-        for id in needed {
-            let (server, label) = if id.is_empty() {
-                match config.active_server() {
-                    Ok(server) => (server, String::new()),
-                    Err(error) if strict.contains(&id) => return Err(error),
-                    Err(_) => continue,
-                }
-            } else {
-                let Some(endpoint) = config.endpoints.iter().find(|endpoint| endpoint.id == id)
-                else {
-                    anyhow::ensure!(
-                        !strict.contains(&id),
-                        "endpoint {id} referenced by routing is missing"
-                    );
-                    continue;
+        loop {
+            for id in std::mem::take(&mut needed) {
+                let (server, label) = if id.is_empty() {
+                    match config.active_server() {
+                        Ok(server) => (server, String::new()),
+                        Err(error) if strict.contains(&id) => return Err(error),
+                        Err(_) => continue,
+                    }
+                } else {
+                    let Some(endpoint) = config.endpoints.iter().find(|endpoint| endpoint.id == id)
+                    else {
+                        anyhow::ensure!(
+                            !strict.contains(&id),
+                            "endpoint {id} referenced by routing is missing"
+                        );
+                        continue;
+                    };
+                    (&endpoint.server, endpoint.id.clone())
                 };
-                (&endpoint.server, endpoint.id.clone())
-            };
-            let remote = match resolve_address(config, &server.address).await {
-                Ok(remote) => remote,
-                Err(error) if strict.contains(&id) => {
-                    return Err(error)
-                        .with_context(|| format!("resolve endpoint {id} ({})", server.address));
+                let remote = match resolve_address(config, &server.address).await {
+                    Ok(remote) => remote,
+                    Err(error) if strict.contains(&id) => {
+                        return Err(error).with_context(|| {
+                            format!("resolve endpoint {id} ({})", server.address)
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "xp-client: skipping optional endpoint {id} ({}): {error}",
+                            server.address
+                        );
+                        skipped.insert(id);
+                        continue;
+                    }
+                };
+                let pool = match build_pool(config, server, remote) {
+                    Ok(pool) => pool,
+                    Err(error) if strict.contains(&id) => {
+                        return Err(error).with_context(|| format!("build endpoint {id} pool"));
+                    }
+                    Err(error) => {
+                        eprintln!("xp-client: skipping optional endpoint {id}: {error}");
+                        skipped.insert(id);
+                        continue;
+                    }
+                };
+                key_parts.insert(id.clone(), format!("{label}={}", server.address));
+                pools.insert(id, Arc::new(pool));
+            }
+            compiled.groups.exclude_unavailable(&skipped);
+            if !selected_added
+                && config.routing.mode == RoutingMode::Global
+                && compiled
+                    .groups
+                    .can_select_proxy(&PolicyTarget::Group("GLOBAL".to_owned()))
+            {
+                selected_added = true;
+                if pools.contains_key(&selected_id) {
+                    break;
                 }
-                Err(error) => {
-                    eprintln!(
-                        "xp-client: skipping optional endpoint {id} ({}): {error}",
-                        server.address
-                    );
-                    skipped.insert(id);
-                    continue;
-                }
-            };
-            let pool = match build_pool(config, server, remote) {
-                Ok(pool) => pool,
-                Err(error) if strict.contains(&id) => {
-                    return Err(error).with_context(|| format!("build endpoint {id} pool"));
-                }
-                Err(error) => {
-                    eprintln!("xp-client: skipping optional endpoint {id}: {error}");
-                    skipped.insert(id);
-                    continue;
-                }
-            };
-            key_parts.insert(id.clone(), format!("{label}={}", server.address));
-            pools.insert(id, Arc::new(pool));
+                needed.insert(selected_id.clone());
+                strict.insert(selected_id.clone());
+                continue;
+            }
+            break;
         }
+    } else {
+        compiled.groups.exclude_unavailable(&skipped);
     }
-    compiled.groups.exclude_unavailable(&skipped);
     let mut snapshot = RoutingSnapshot {
         mode: config.routing.mode,
         rules: compiled,
@@ -696,6 +738,7 @@ pub(crate) async fn build_routing_snapshot_with_health(
         selected_endpoint,
         wan_iface: config.wan_iface.clone(),
         endpoint_key: None,
+        endpoint_fingerprints,
     };
     let dns_key = match snapshot.dns_route() {
         DnsRoute::Direct => "direct".to_owned(),

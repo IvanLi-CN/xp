@@ -133,12 +133,28 @@ impl HealthRegistry {
             .get(url)
             .copied()
     }
+
+    /// Copies health records for endpoints whose server/transport identity is unchanged.
+    pub fn filtered(&self, changed: &BTreeSet<String>) -> Self {
+        let endpoints = self
+            .endpoints
+            .lock()
+            .expect("health registry")
+            .iter()
+            .filter(|(endpoint_id, _)| !changed.contains(*endpoint_id))
+            .map(|(endpoint_id, records)| (endpoint_id.clone(), records.clone()))
+            .collect();
+        Self {
+            endpoints: Mutex::new(endpoints),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CompiledGroups {
     groups: BTreeMap<String, CompiledGroup>,
     endpoint_ids: BTreeMap<String, String>,
+    endpoint_fingerprints: BTreeMap<String, String>,
     health: Arc<HealthRegistry>,
     unavailable: BTreeSet<String>,
 }
@@ -167,6 +183,7 @@ impl CompiledGroups {
         Ok(Self {
             groups,
             endpoint_ids,
+            endpoint_fingerprints: BTreeMap::new(),
             health: Arc::new(HealthRegistry::default()),
             unavailable: BTreeSet::new(),
         })
@@ -195,6 +212,10 @@ impl CompiledGroups {
         Arc::clone(&self.health)
     }
 
+    pub fn set_endpoint_fingerprints(&mut self, fingerprints: BTreeMap<String, String>) {
+        self.endpoint_fingerprints = fingerprints;
+    }
+
     /// Adopts the previous generation's health records so a rule-only activation does not
     /// forget which members were reachable a moment ago.
     pub fn adopt_health(&mut self, health: Arc<HealthRegistry>) {
@@ -207,7 +228,8 @@ impl CompiledGroups {
     }
 
     /// Side-effect-free resolution for DNS endpoint inspection and snapshot keys. A
-    /// `load-balance` group reports its current member without advancing the rotation.
+    /// `load-balance` group reports its first candidate without advancing the rotation, so
+    /// the DNS upstream stays stable across flows.
     pub fn resolve_target_readonly(&self, target: &PolicyTarget) -> ResolvedTarget {
         let mut visited = BTreeSet::new();
         self.resolve_inner(target, &mut visited, false)
@@ -278,11 +300,10 @@ impl CompiledGroups {
         self.collect_dialed_inner(target, &mut visited, out);
     }
 
-    /// Endpoints selected deterministically (not through a dynamic group). Resolution
-    /// failures for these are fatal; optional dynamic members may be skipped.
+    /// Explicit endpoint targets. Resolution failures for these are fatal; members reached
+    /// through a policy group may be skipped because the group falls back.
     pub fn collect_required(&self, target: &PolicyTarget, out: &mut BTreeSet<String>) {
-        let mut visited = BTreeSet::new();
-        self.collect_required_inner(target, &mut visited, out);
+        self.collect_required_inner(target, out);
     }
 
     fn resolve_inner(
@@ -412,8 +433,11 @@ impl CompiledGroups {
         if let Some(group) = self.groups.get(name) {
             match group.kind {
                 GroupType::Select | GroupType::Relay => {
-                    if let Some(member) = self.choose_member(group, None, false) {
-                        self.collect_dialed_member(&member, visited, out);
+                    // A select member can be skipped when its pool cannot be built; the
+                    // runtime then falls back to another available member, so every
+                    // fallback-eligible endpoint needs a pool.
+                    for member in &group.members {
+                        self.collect_dialed_member(member, visited, out);
                     }
                 }
                 GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance => {
@@ -441,43 +465,14 @@ impl CompiledGroups {
         }
     }
 
-    fn collect_required_inner(
-        &self,
-        target: &PolicyTarget,
-        visited: &mut BTreeSet<String>,
-        out: &mut BTreeSet<String>,
-    ) {
+    fn collect_required_inner(&self, target: &PolicyTarget, out: &mut BTreeSet<String>) {
         match target {
             PolicyTarget::Direct | PolicyTarget::Proxy | PolicyTarget::Reject => {}
             PolicyTarget::Endpoint(id) => {
                 out.insert(id.clone());
             }
-            PolicyTarget::Group(name) => self.collect_required_group(name, visited, out),
+            PolicyTarget::Group(_) => {}
         }
-    }
-
-    fn collect_required_group(
-        &self,
-        name: &str,
-        visited: &mut BTreeSet<String>,
-        out: &mut BTreeSet<String>,
-    ) {
-        if !visited.insert(name.to_owned()) {
-            return;
-        }
-        if let Some(group) = self.groups.get(name)
-            && matches!(group.kind, GroupType::Select | GroupType::Relay)
-            && let Some(member) = self.choose_member(group, None, false)
-        {
-            match member {
-                GroupMember::Endpoint(id) => {
-                    out.insert(id);
-                }
-                GroupMember::Group(child) => self.collect_required_group(&child, visited, out),
-                GroupMember::Direct | GroupMember::Proxy | GroupMember::Reject => {}
-            }
-        }
-        visited.remove(name);
     }
 
     fn collect_group(
@@ -928,7 +923,7 @@ impl CompiledGroups {
                 let index = if advance {
                     group.load_counter.fetch_add(1, Ordering::Relaxed)
                 } else {
-                    group.load_counter.load(Ordering::Relaxed)
+                    0
                 } % candidates.len();
                 candidates.get(index).map(|member| (*member).clone())
             }

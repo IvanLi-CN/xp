@@ -38,7 +38,7 @@ let savedMode: RoutingMode = "global";
 let modeSaving = false;
 let rulesLoaded = false;
 let rulesLoading = false;
-let loading: Promise<void> | null = null;
+let loading: Promise<boolean> | null = null;
 let groups: ProxyGroup[] = [];
 let selections: Record<string, string> = {};
 let localRules: string[] = [];
@@ -210,13 +210,10 @@ async function saveMode(mode: RoutingMode): Promise<void> {
     if (generation !== sessionGeneration) return;
     savedMode = reply.mode ?? mode;
     setSuccess("routingResult", `已切换：${MODE_LABELS[savedMode]}`);
-    try {
-      await page.refresh();
-      if (generation !== sessionGeneration) return;
-      await loadRouting(true, true);
-    } catch (error) {
-      if (generation !== sessionGeneration) return;
-      setFailure("routingResult", (error as Error).message, {
+    const failure = await reloadAfterMutation();
+    if (generation !== sessionGeneration) return;
+    if (failure) {
+      setFailure("routingResult", failure, {
         kind: "state",
         message: "路由模式已切换，但刷新页面状态失败，请重试。",
       });
@@ -230,6 +227,17 @@ async function saveMode(mode: RoutingMode): Promise<void> {
       updateModeHint(savedMode);
       renderGroups();
     }
+  }
+}
+
+async function reloadAfterMutation(): Promise<string | null> {
+  try {
+    const status = await page.refresh();
+    if (!status) return "无法刷新页面状态";
+    if (!(await loadRouting(true, true))) return "无法读取路由规则";
+    return null;
+  } catch (error) {
+    return (error as Error).message;
   }
 }
 
@@ -597,13 +605,10 @@ async function chooseMember(groupName: string, member: string): Promise<void> {
     if (generation !== sessionGeneration) return;
     selections = next;
     setSuccess("routingResult", `已切换 ${groupName} → ${endpointDisplayName(member)}`);
-    try {
-      await page.refresh();
-      if (generation !== sessionGeneration) return;
-      await loadRouting(true, true);
-    } catch (error) {
-      if (generation !== sessionGeneration) return;
-      setFailure("routingResult", (error as Error).message, {
+    const failure = await reloadAfterMutation();
+    if (generation !== sessionGeneration) return;
+    if (failure) {
+      setFailure("routingResult", failure, {
         kind: "state",
         message: "策略组选择已保存，但刷新页面状态失败，请重试。",
       });
@@ -693,13 +698,10 @@ async function saveRules(): Promise<void> {
     rulesDirty = false;
     saved = true;
     setSuccess("routingResult", `已保存本地规则：${rules.length} 条`);
-    try {
-      await page.refresh();
-      if (generation !== sessionGeneration) return;
-      await loadRouting(true, true);
-    } catch (error) {
-      if (generation !== sessionGeneration) return;
-      setFailure("routingResult", (error as Error).message, {
+    const failure = await reloadAfterMutation();
+    if (generation !== sessionGeneration) return;
+    if (failure) {
+      setFailure("routingResult", failure, {
         kind: "state",
         message: "本地规则已保存，但刷新页面状态失败，请重试。",
       });
@@ -717,17 +719,17 @@ async function saveRules(): Promise<void> {
   }
 }
 
-async function loadRouting(force = false, preserveResult = false): Promise<void> {
+async function loadRouting(force = false, preserveResult = false): Promise<boolean> {
   if (loading && !force) return loading;
-  if (rulesLoaded && !force) return;
+  if (rulesLoaded && !force) return true;
   const generation = sessionGeneration;
   const epoch = ++loadEpoch;
   rulesLoading = true;
-  let promise!: Promise<void>;
+  let promise!: Promise<boolean>;
   promise = (async () => {
     try {
       const detail = await api<RoutingDetail>("/api/routing");
-      if (generation !== sessionGeneration || epoch !== loadEpoch) return;
+      if (generation !== sessionGeneration || epoch !== loadEpoch) return false;
       rulesLoaded = true;
       if (!rulesDirty) {
         localRules = detail.rules || [];
@@ -753,14 +755,17 @@ async function loadRouting(force = false, preserveResult = false): Promise<void>
       renderRules();
       renderGroups();
       renderSummary(detail);
+      return true;
     } catch (error) {
-      if (generation !== sessionGeneration || epoch !== loadEpoch) return;
+      if (generation !== sessionGeneration || epoch !== loadEpoch) return false;
+      rulesLoaded = false;
       if (!preserveResult) {
         setFailure("routingResult", (error as Error).message, {
           kind: "transport",
           message: "无法读取本地路由规则，保存前请重试。",
         });
       }
+      return false;
     } finally {
       if (loading === promise) {
         rulesLoading = false;

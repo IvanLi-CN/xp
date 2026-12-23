@@ -5,7 +5,7 @@
 //! proxy providers, rule-provider payloads and the GeoIP database referenced by the rules.
 
 use crate::routing::{MAX_GEOIP_ENTRIES, MAX_RULE_SET_ENTRIES, RuleProvider, RuleProviderBehavior};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use maxminddb::{Reader as MmdbReader, WithinOptions};
 use regex::Regex;
 use serde_yaml_ng::Value;
@@ -32,6 +32,7 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
     let mut in_double = false;
     let mut escaped = false;
     let mut block_indent: Option<usize> = None;
+    let mut flow_depth = 0usize;
     for line in body.lines() {
         let indent = line.chars().take_while(|ch| *ch == ' ').count();
         if let Some(base) = block_indent {
@@ -40,6 +41,8 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
             }
             block_indent = None;
         }
+        let mut at_node_start = !(in_single || in_double);
+        let mut in_tag = false;
         let mut prev: Option<char> = None;
         let mut chars = line.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -50,6 +53,7 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
                     escaped = true;
                 } else if ch == '"' {
                     in_double = false;
+                    prev = Some(ch);
                 }
                 continue;
             }
@@ -59,34 +63,97 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
                         chars.next();
                     } else {
                         in_single = false;
+                        prev = Some(ch);
                     }
                 }
                 continue;
             }
-            match ch {
-                '#' if prev.is_none_or(|value| value.is_whitespace()) => break,
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '&' | '*'
-                    if prev.is_none_or(|value| {
-                        value.is_whitespace() || matches!(value, ':' | '-' | ',' | '[' | '{')
-                    }) =>
-                {
-                    anyhow::bail!("YAML anchors and aliases are not supported in subscriptions");
+            if in_tag {
+                if ch.is_whitespace() {
+                    in_tag = false;
+                    at_node_start = true;
                 }
-                '|' | '>'
-                    if prev.is_none_or(|value| {
-                        value.is_whitespace() || matches!(value, ':' | '-')
-                    }) && {
+                prev = Some(ch);
+                continue;
+            }
+            if ch == '#' && prev.is_none_or(|value| value.is_whitespace()) {
+                break;
+            }
+            if ch.is_whitespace() {
+                prev = Some(ch);
+                continue;
+            }
+            if at_node_start {
+                match ch {
+                    '"' => {
+                        in_double = true;
+                        at_node_start = false;
+                    }
+                    '\'' => {
+                        in_single = true;
+                        at_node_start = false;
+                    }
+                    '&' | '*' => {
+                        bail!("YAML anchors and aliases are not supported in subscriptions");
+                    }
+                    '!' => {
+                        in_tag = true;
+                        at_node_start = false;
+                    }
+                    '[' | '{' => {
+                        flow_depth += 1;
+                        at_node_start = true;
+                    }
+                    ']' | '}' => {
+                        flow_depth = flow_depth.saturating_sub(1);
+                        at_node_start = false;
+                    }
+                    ',' if flow_depth > 0 => at_node_start = true,
+                    '-' | '?' if chars.peek().is_none_or(|value| value.is_whitespace()) => {
+                        at_node_start = true;
+                    }
+                    ':' if chars.peek().is_none_or(|value| {
+                        value.is_whitespace()
+                            || matches!(value, '[' | '{' | ',' | ']' | '}' | '*' | '&')
+                    }) =>
+                    {
+                        at_node_start = true;
+                    }
+                    '|' | '>' => {
                         let rest = chars.clone().collect::<String>();
                         let rest = rest.trim();
-                        rest.is_empty()
+                        if rest.is_empty()
                             || rest
                                 .chars()
                                 .all(|value| value == '-' || value == '+' || value.is_ascii_digit())
-                    } =>
+                        {
+                            block_indent = Some(indent);
+                            break;
+                        }
+                        at_node_start = false;
+                    }
+                    _ => at_node_start = false,
+                }
+                prev = Some(ch);
+                continue;
+            }
+            match ch {
+                ':' if chars.peek().is_none_or(|value| {
+                    value.is_whitespace()
+                        || (flow_depth > 0
+                            && matches!(value, '[' | '{' | ',' | ']' | '}' | '*' | '&'))
+                }) =>
                 {
-                    block_indent = Some(indent);
+                    at_node_start = true;
+                }
+                ',' if flow_depth > 0 => at_node_start = true,
+                ']' | '}' if flow_depth > 0 => {
+                    flow_depth = flow_depth.saturating_sub(1);
+                    at_node_start = false;
+                }
+                '[' | '{' if flow_depth > 0 => {
+                    flow_depth += 1;
+                    at_node_start = true;
                 }
                 _ => {}
             }
@@ -268,6 +335,23 @@ async fn fetch_text_batch(
     Ok(out)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geoip_cidr_expansion_respects_limit() {
+        let mut ranges = CountryRanges::default();
+        ranges.push(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24);
+        ranges.push(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0)), 24);
+        ranges.merge();
+        let error = ranges
+            .into_cidrs(1)
+            .expect_err("second CIDR must exceed the limit");
+        assert!(format!("{error}").contains("CIDR entry limit"), "{error}");
+    }
+}
+
 pub(super) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
     let first_content = body
         .lines()
@@ -293,6 +377,7 @@ pub(super) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
         );
         return Ok(lines);
     }
+    reject_yaml_aliases(body)?;
     let value: Value = serde_yaml_ng::from_str(body).context("parse provider yaml")?;
     let lines: Vec<String> = match &value {
         Value::Mapping(map) => {
@@ -408,10 +493,11 @@ impl CountryRanges {
         self.v4.len() + self.v6.len()
     }
 
-    fn into_cidrs(self) -> Vec<String> {
-        let mut out = ranges_to_cidrs_v4(&self.v4);
-        out.extend(ranges_to_cidrs_v6(&self.v6));
-        out
+    fn into_cidrs(self, limit: usize) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        ranges_to_cidrs_v4(&self.v4, &mut out, limit)?;
+        ranges_to_cidrs_v6(&self.v6, &mut out, limit)?;
+        Ok(out)
     }
 }
 
@@ -461,8 +547,20 @@ fn merge_ranges_v6(ranges: &mut Vec<(u128, u128)>) {
     *ranges = merged;
 }
 
-fn ranges_to_cidrs_v4(ranges: &[(u32, u32)]) -> Vec<String> {
-    let mut out = Vec::new();
+fn push_cidr(out: &mut Vec<String>, cidr: String, limit: usize) -> Result<()> {
+    ensure_cidr_budget(out.len(), limit)?;
+    out.push(cidr);
+    Ok(())
+}
+
+fn ensure_cidr_budget(current: usize, limit: usize) -> Result<()> {
+    if current >= limit {
+        bail!("geoip database exceeds the {MAX_GEOIP_ENTRIES} CIDR entry limit");
+    }
+    Ok(())
+}
+
+fn ranges_to_cidrs_v4(ranges: &[(u32, u32)], out: &mut Vec<String>, limit: usize) -> Result<()> {
     for &(start, end) in ranges {
         let end = u64::from(end);
         let mut current = u64::from(start);
@@ -478,18 +576,21 @@ fn ranges_to_cidrs_v4(ranges: &[(u32, u32)]) -> Vec<String> {
                 size >>= 1;
             }
             let prefix = 32 - size.trailing_zeros() as u8;
-            out.push(format!("{}/{}", Ipv4Addr::from(current as u32), prefix));
+            push_cidr(
+                out,
+                format!("{}/{}", Ipv4Addr::from(current as u32), prefix),
+                limit,
+            )?;
             current += size;
         }
     }
-    out
+    Ok(())
 }
 
-fn ranges_to_cidrs_v6(ranges: &[(u128, u128)]) -> Vec<String> {
-    let mut out = Vec::new();
+fn ranges_to_cidrs_v6(ranges: &[(u128, u128)], out: &mut Vec<String>, limit: usize) -> Result<()> {
     for &(start, end) in ranges {
         if start == 0 && end == u128::MAX {
-            out.push("::/0".to_owned());
+            push_cidr(out, "::/0".to_owned(), limit)?;
             continue;
         }
         let mut current = start;
@@ -505,14 +606,18 @@ fn ranges_to_cidrs_v6(ranges: &[(u128, u128)]) -> Vec<String> {
                 size >>= 1;
             }
             let prefix = 128 - size.trailing_zeros() as u8;
-            out.push(format!("{}/{}", Ipv6Addr::from(current), prefix));
+            push_cidr(
+                out,
+                format!("{}/{}", Ipv6Addr::from(current), prefix),
+                limit,
+            )?;
             if size == remaining {
                 break;
             }
             current += size;
         }
     }
-    out
+    Ok(())
 }
 
 pub(super) async fn fetch_geoip_tables(
@@ -590,6 +695,7 @@ pub(super) async fn fetch_geoip_tables(
         }
     }
     let mut merged_total = 0usize;
+    let mut cidr_total = 0usize;
     let mut out = BTreeMap::new();
     for (country, mut ranges) in tables {
         ranges.merge();
@@ -602,7 +708,12 @@ pub(super) async fn fetch_geoip_tables(
             merged_total <= MAX_GEOIP_ENTRIES,
             "geoip database has {merged_total} merged ranges, over the {MAX_GEOIP_ENTRIES} limit"
         );
-        out.insert(country, ranges.into_cidrs());
+        let remaining = MAX_GEOIP_ENTRIES.saturating_sub(cidr_total);
+        let cidrs = ranges
+            .into_cidrs(remaining)
+            .with_context(|| format!("expand geoip country {country}"))?;
+        cidr_total += cidrs.len();
+        out.insert(country, cidrs);
     }
     Ok(out)
 }

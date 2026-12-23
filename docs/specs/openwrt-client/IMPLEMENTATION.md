@@ -50,8 +50,8 @@ README 均已明示。
   不发起 TLS/HTTP 请求；DNS 解析与建连共用组 `timeout`，按批并发探测；健康按 `(endpoint, url)`
   隔离；`load-balance` 仅接受 `round-robin`，其他 `load-balance` 策略在编译期报错；
   `max-failed-times` 尚未实现。
-  `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select` 只按当前选中成员
-  建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中；组无可用成员时
+  `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 也按
+  任一成员可能被回退选择来建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中；组无可用成员时
   按 `REJECT` fail-closed，不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。
 - 规则扩展：`routing.rs` 新增 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
   `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
@@ -60,7 +60,8 @@ README 均已明示。
   IPv4/IPv6；`DOMAIN-REGEX` 保留逗号/括号/转义，
   provider 行同样受单行 512 字节与逻辑嵌套 16 层限制。`RULE-SET` 支持 classical / ipcidr /
   domain provider 与 `src` 参数，provider 单行错误进入诊断而不是中止导入；`GEOIP` /
-  `SRC-GEOIP` 按导入的 GeoIP 表匹配，合并相邻 CIDR 后按 524,288 个范围上限计数；
+  `SRC-GEOIP` 按导入的 GeoIP 表匹配，合并相邻 CIDR 后按 524,288 个范围上限计数，
+  最终展开的 CIDR 也限制在 524,288 个以内；
   `PROCESS-NAME` 按 FlowContext 进程字段匹配。`routing.sub_rules` 随订阅
   保存供查看，但尚未作为 `SUB-RULE` 规则执行。
 - 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`rules_count`、
@@ -91,7 +92,7 @@ TCP 建连而不是完整 HTTP 探测，且 `max-failed-times` 未生效；`sche
 `limits.max_connections`、`limits.tcp_buffer_kib`、`dns.cache_entries` 与规则编译上限；
 daemon 的启动、`PUT /api/config`、`PUT /api/routing`、`PUT /api/subscription`、导入/刷新、
 `apply_config` 与 core 的 `Prepare` 都走同一校验。数值上限错误包含字段、档位和上限，并提示
-`use --profile soft or lower it`；本地规则超过档位上限时报错包含 `routing.rules` 字段、
+`lower it or use a profile with a higher ceiling`；本地规则超过档位上限时报错包含 `routing.rules` 字段、
 档位名称与上限。
 
 | 项                          | soft  | hard |
@@ -122,7 +123,7 @@ agent VM 实跑（x86_64 musl）：
   （热切换、升级 9.9.9、坏 checksum 拒绝、失败脚本回滚 `rolled_back=true`）。
 - `--profile hard` 启动 core 跑 `routing-e2e`：`routing-e2e: PASS`。
 - 硬路由超限配置 `dns.cache_entries=1024`：启动被拒，输出
-  `hard profile ceiling of 512; use --profile soft or lower it`，退出码 1。
+  `hard profile ceiling of 512; lower it or use a profile with a higher ceiling`，退出码 1。
 - 同一 4 GiB VM 不传 `--profile`：auto 解析为 `soft`，daemon 门禁通过。
 - 回归：`lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 全部通过。
 
@@ -507,9 +508,9 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
 
 Mihomo profile 同时支持 HTTP `proxy-providers`：导入时按 provider 的 `url` 拉取
 `proxies:` 并解析为端点，`proxy-groups` 的 `use` / `filter` / `exclude-filter` /
-`empty-fallback` 展开为具体成员；provider 拉取失败按导入失败处理。订阅 YAML 拒绝
+`empty-fallback` 展开为具体成员；provider 拉取失败按导入失败处理。订阅与 provider YAML 拒绝
 anchor/alias 展开；provider 解析端点合计上限 4096 个，provider/GeoIP 解析总超时 120 秒；
-GeoIP 扫描网络条目上限 2000000 且不超过 30 秒。切换订阅 URL 时，若旧
+GeoIP 扫描网络条目上限 2000000 且不超过 30 秒，最终展开 CIDR 上限 524288。切换订阅 URL 时，若旧
 `selected` 不在新集合中则清除并按新集合重新选择，旧订阅的选中项不会阻塞新订阅应用。
 `RULE-SET`、`GEOIP` 与 `PROCESS-NAME` 按导入的 provider / GeoIP 表编译；provider 缺失或 GeoIP
 未加载时进入订阅规则诊断。

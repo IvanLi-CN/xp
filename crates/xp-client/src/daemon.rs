@@ -5,7 +5,7 @@ use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
     create_tun, csp_nonce, prune_empty_groups, prune_invalid_group_selections, redact,
     reject_redacted, remap_endpoint_references, replace_subscription_rules, restart_required,
-    selected_endpoint_survives, usable_endpoints,
+    selected_endpoint_survives, transport_kind, usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::policy_groups::ProxyGroup;
@@ -924,7 +924,9 @@ pub(crate) async fn apply_endpoints(
         // Persist first: a core restarted against the old document would dial the exit the
         // cluster just withdrew.
         store::save(&state.config_path, config)?;
-        state.stop_core().await?;
+        // Direct mode (or a direct-only rule set) can still run without endpoints; let
+        // apply_config decide whether to stop or activate the new empty projection.
+        state.apply_config(config).await?;
         return Ok(skipped);
     }
     let old_endpoints = config.endpoints.clone();
@@ -981,14 +983,6 @@ pub(crate) async fn apply_endpoints(
         }
     }
     Ok(skipped)
-}
-
-fn transport_kind(transport: &crate::config::TransportConfig) -> &'static str {
-    match transport {
-        crate::config::TransportConfig::Reality { .. } => "reality",
-        crate::config::TransportConfig::Ss2022 { .. } => "ss2022",
-        crate::config::TransportConfig::Hysteria2 { .. } => "hysteria2",
-    }
 }
 
 // Built from `client-web/` by `scripts/build-client-page.mjs`: one document with the inlined
