@@ -216,8 +216,8 @@ fn resource_alert_metrics_keep_bounded_labels_and_alert_timestamp() {
 fn traffic_metrics_render_bucket_deltas_with_original_timestamps() {
     let traffic = crate::node_history::NodeTrafficRollupSnapshot {
         five_minute: vec![crate::node_history::NodeTrafficBucket {
-            start_at: "2026-01-01T00:00:00Z".to_string(),
-            end_at: "2026-01-01T00:05:00Z".to_string(),
+            start_at: xp_test_fixtures::timestamp_at20240101_t000400000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
             uplink_bytes: Some(120),
             downlink_bytes: Some(240),
             complete: true,
@@ -225,15 +225,15 @@ fn traffic_metrics_render_bucket_deltas_with_original_timestamps() {
         }],
         cycle: Some(crate::node_history::TrafficCycleAccumulator {
             mode: "monthly".to_string(),
-            start_at: "2026-01-01T00:00:00Z".to_string(),
-            end_at: "2026-02-01T00:00:00Z".to_string(),
+            start_at: xp_test_fixtures::baseline_timestamp().to_string(),
+            end_at: xp_test_fixtures::recent_timestamp().to_string(),
             uplink_bytes: 1000,
             downlink_bytes: 2000,
             complete: true,
-            tracking_since: "2026-01-01T00:00:00Z".to_string(),
+            tracking_since: xp_test_fixtures::baseline_timestamp().to_string(),
             warnings: Vec::new(),
         }),
-        last_sample_at: Some("2026-01-01T00:00:00Z".to_string()),
+        last_sample_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
         ..Default::default()
     };
     let sampling =
@@ -241,13 +241,13 @@ fn traffic_metrics_render_bucket_deltas_with_original_timestamps() {
     let mut body = String::new();
     render_traffic_history(&mut body, Some(&traffic), Some(&sampling));
     assert!(body.contains("xp_traffic_source_state{state=\"active\"} 1"));
-    assert!(body.contains("xp_traffic_uplink_bytes_delta{resolution=\"5m\"} 120 1767225600000"));
-    assert!(body.contains("xp_traffic_bucket_complete{resolution=\"5m\"} 1 1767225600000"));
+    assert!(body.contains("xp_traffic_uplink_bytes_delta{resolution=\"5m\"} 120 1704067440000"));
+    assert!(body.contains("xp_traffic_bucket_complete{resolution=\"5m\"} 1 1704067440000"));
     assert!(body.contains(
-        "xp_traffic_cycle_start_timestamp_seconds{mode=\"monthly\"} 1767225600 1767225600000"
+        "xp_traffic_cycle_start_timestamp_seconds{mode=\"monthly\"} 1704067200 1704067200000"
     ));
     assert!(body.contains(
-        "xp_traffic_cycle_end_timestamp_seconds{mode=\"monthly\"} 1769904000 1767225600000"
+        "xp_traffic_cycle_end_timestamp_seconds{mode=\"monthly\"} 1704153600 1704067200000"
     ));
 }
 
@@ -292,13 +292,25 @@ fn replay_state_marks_overflow_and_truncates_oldest() {
 
 #[test]
 fn replay_state_emits_only_new_traffic_buckets() {
-    let bucket = |minute: i64| crate::node_history::NodeTrafficBucket {
-        start_at: chrono::DateTime::<chrono::Utc>::from_timestamp(1_765_000_000 + minute * 300, 0)
-            .unwrap()
-            .to_rfc3339(),
-        end_at: chrono::DateTime::<chrono::Utc>::from_timestamp(1_765_000_300 + minute * 300, 0)
-            .unwrap()
-            .to_rfc3339(),
+    let first_bucket = crate::node_history::NodeTrafficBucket {
+        start_at: xp_test_fixtures::timestamp_at20240101_t000400000_z().to_string(),
+        end_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
+        uplink_bytes: Some(1),
+        downlink_bytes: Some(1),
+        complete: true,
+        warnings: Vec::new(),
+    };
+    let second_bucket = crate::node_history::NodeTrafficBucket {
+        start_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
+        end_at: xp_test_fixtures::timestamp_at20240101_t000600000_z().to_string(),
+        uplink_bytes: Some(1),
+        downlink_bytes: Some(1),
+        complete: true,
+        warnings: Vec::new(),
+    };
+    let third_bucket = crate::node_history::NodeTrafficBucket {
+        start_at: xp_test_fixtures::timestamp_at20240101_t000600000_z().to_string(),
+        end_at: xp_test_fixtures::timestamp_at20240101_t000700000_z().to_string(),
         uplink_bytes: Some(1),
         downlink_bytes: Some(1),
         complete: true,
@@ -306,18 +318,22 @@ fn replay_state_emits_only_new_traffic_buckets() {
     };
     let mut replay = MetricsReplayState::default();
     let first = crate::node_history::NodeTrafficRollupSnapshot {
-        five_minute: vec![bucket(0), bucket(1)],
+        five_minute: vec![first_bucket.clone(), second_bucket.clone()],
         ..Default::default()
     };
     let selected = replay.take_new_traffic_buckets(Some(&first)).unwrap();
     assert_eq!(selected.five_minute.len(), 2);
     let second = crate::node_history::NodeTrafficRollupSnapshot {
-        five_minute: vec![bucket(0), bucket(1), bucket(2)],
+        five_minute: vec![
+            first_bucket.clone(),
+            second_bucket.clone(),
+            third_bucket.clone(),
+        ],
         ..Default::default()
     };
     let selected = replay.take_new_traffic_buckets(Some(&second)).unwrap();
     assert_eq!(selected.five_minute.len(), 1);
-    assert_eq!(selected.five_minute[0].start_at, bucket(2).start_at);
+    assert_eq!(selected.five_minute[0].start_at, third_bucket.start_at);
 }
 
 #[test]

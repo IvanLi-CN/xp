@@ -395,14 +395,14 @@ async fn tcp_connections_history_reads_prometheus_when_configured() {
     );
     assert!(!queries.iter().any(|query| query.contains("_total")));
 
-    let endpoint_id = "endpoint-deleted-in-prometheus-test".to_string();
+    let endpoint_id = xp_test_fixtures::primary_endpoint_id().to_string();
     {
         let mut store = store.lock().await;
         crate::state::DesiredStateCommand::UpsertEndpoint {
             endpoint: crate::domain::Endpoint {
-                endpoint_id: endpoint_id.clone(),
-                node_id: node_id.clone(),
-                tag: "deleted-test-tag".to_string(),
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
                 kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
                 port: 8388,
                 meta: json!({}),
@@ -412,7 +412,7 @@ async fn tcp_connections_history_reads_prometheus_when_configured() {
         .apply(store.state_mut())
         .unwrap();
         crate::state::DesiredStateCommand::DeleteEndpoint {
-            endpoint_id: endpoint_id.clone(),
+            endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
         }
         .apply(store.state_mut())
         .unwrap();
