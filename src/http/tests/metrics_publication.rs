@@ -30,6 +30,12 @@ fn scrape_app(tmp: &tempfile::TempDir, hash: String) -> axum::Router {
     scrape_app_with_monitor(tmp, hash).0
 }
 
+fn scrape_app_without_resource_worker(tmp: &tempfile::TempDir, hash: String) -> axum::Router {
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = hash;
+    super::app_with_config_without_resource_worker(tmp, ReconcileHandle::noop(), config).0
+}
+
 fn scrape_app_with_monitor(
     tmp: &tempfile::TempDir,
     hash: String,
@@ -170,7 +176,7 @@ async fn admin_token_and_missing_credential_are_rejected() {
 #[tokio::test]
 async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     let tmp = tempfile::tempdir().unwrap();
-    let app = scrape_app(&tmp, scrape_token_hash());
+    let app = scrape_app_without_resource_worker(&tmp, scrape_token_hash());
     let response = app
         .clone()
         .oneshot(get(
