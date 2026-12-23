@@ -12,22 +12,30 @@
 ## Implementation Coverage
 
 - Requirement coverage: `REQ-PROMHIST-003` and `REQ-PROMHIST-004` cover the resource minute rollup
-  family (`xp_resource_minute`, `xp_resource_samples_expected`, `xp_resource_samples_captured`),
-  runtime status gauges, Endpoint Probe metrics on `/api/metrics/endpoints`, Service Monitor metrics
-  on `/api/metrics/monitors`, Resource Alert gauges, traffic bucket deltas, TCP connection
-  totals/classes and node-level inbound unique IP counts; `REQ-PROMHIST-005` covers the disk-backed
-  60-minute resource replay state (`metrics-replay.json`); `REQ-PROMHIST-006` covers
-  Prometheus-backed resource, node history, node traffic, TCP connections, Service Monitor history
-  and Endpoint Probe history BFF queries with fixed PromQL, limits, caching and
-  `prometheus_unavailable`; `REQ-PROMHIST-007` keeps existing control and forced-state paths
-  untouched. Phase 1 keeps the existing Web UI and legacy API paths unchanged; dropped views and
-  dead code are removed in Phase 2.
+  family (`xp_resource_minute`, per-metric `xp_resource_samples_expected`,
+  `xp_resource_samples_captured` and `xp_resource_metric_capability`), runtime status gauges,
+  Endpoint Probe metrics on `/api/metrics/endpoints`, Service Monitor metrics on
+  `/api/metrics/monitors`, Resource Alert gauges, traffic bucket/cycle metrics, TCP connection
+  gauges/quality flags and node-level inbound unique IP counts.
+- `REQ-PROMHIST-005` covers bounded replay state in `${XP_DATA_DIR}/metrics-replay.json` for
+  resource minute rollups, traffic five-minute buckets and inbound-IP minutes, plus
+  `xp_metrics_replay_overflow` markers.
+- `REQ-PROMHIST-006` covers Prometheus-backed resource, node history, node traffic, TCP connections,
+  Service Monitor history and Endpoint Probe history BFF queries with fixed PromQL, bounded
+  windows/points, caching and `prometheus_unavailable`; 5xx/408/429 responses map to unavailable.
+- `REQ-PROMHIST-007` keeps existing control and forced-state paths untouched.
+- `REQ-PROMHIST-010` provides `contracts/recording-rules.yaml` for 5m/15m/1h/daily aggregation;
+  Phase 1 BFF queries use bounded raw-series range functions.
+- Phase 1 keeps the existing Web UI and legacy API paths unchanged; node-level unique IP and
+  Resource Alert admin views remain on local paths until Phase 2. Dropped views and dead code are
+  removed in Phase 2.
 - Verification commands:
   ```sh
   cargo fmt --check
   cargo clippy --lib -- -D warnings
   cargo test --lib metrics_publication
-  cargo test --lib http::tests::prometheus_history
+  cargo test --lib prometheus_history
+  cargo test --lib service_monitors::history::prometheus::prometheus_tests
   cd web && bun run typecheck
   cd web && bun run lint
   cd web && bun run test -- src/views/NodeDetailsPage.test.tsx src/views/UserDetailsPage.test.tsx
@@ -41,15 +49,14 @@
 - ADR 0054 records the architecture decision.
 - Existing `docs/specs/metrics-publication` remains the owner of scrape credential, target
   discovery and bounded Resource Sample publication until Phase 2 aligns its history boundary.
-- Resource rollup export keeps a bounded watermark and rollup ring in
-  `${XP_DATA_DIR}/metrics-replay.json`; other stream buffers remain open.
+- Recording rule templates are provided in `./contracts/recording-rules.yaml`; XP never generates
+  Prometheus scrape or rule configuration.
 
 ## Remaining Gaps
 
-- Add quality counters for streams that need expected/captured (traffic/TCP/IP currently expose
-  completeness flags).
-- Disk-backed replay buffers for streams beyond resource and Prometheus `out_of_order_time_window`
-  integration validation.
+- Add Prometheus BFF query paths for node-level unique IP trend and Resource Alert state history, or
+  keep them on legacy paths until Phase 2 as documented in `REQ-PROMHIST-002`.
+- Prometheus `out_of_order_time_window` integration validation against a real Prometheus instance.
 - Remove dropped IP usage, per-user traffic and TCP subject Web views, dead panels/hooks and legacy
   API paths in Phase 2.
 - Phase 2 repository, outbox, local history store, Raft field and ops command removal.
@@ -62,4 +69,5 @@
 
 - `./SPEC.md`
 - `./HISTORY.md`
+- `./contracts/recording-rules.yaml`
 - `../../adr/0054-prometheus-observability-history.md`

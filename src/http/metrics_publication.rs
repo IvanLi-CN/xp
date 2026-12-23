@@ -43,15 +43,6 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
         &state.resource_monitoring.alerts(),
     );
     let history_snapshot = state.node_history.snapshot(&local_node_id).await;
-    crate::metrics_publication::render_traffic_history(
-        &mut body,
-        history_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.traffic.as_ref()),
-        history_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.sampling.as_ref()),
-    );
     let tcp_minute =
         crate::tcp_connection_history::local_latest_minute(&state.config.data_dir, &local_node_id)
             .ok()
@@ -65,18 +56,41 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
             usage.online_stats_unavailable,
         )
     };
-    crate::metrics_publication::render_inbound_ip_history(
-        &mut body,
-        &ip_samples,
-        online_stats_unavailable,
-    );
     let rollups = state.resource_monitoring.recent_rollups(61).await;
-    let selected_rollups = state
+    let (filtered_traffic, filtered_ip_samples, selected_rollups, overflow_flags) = state
         .metrics_replay
         .lock()
-        .map(|mut replay| replay.take_new_resource_rollups(&rollups))
+        .map(|mut replay| {
+            let traffic = replay.take_new_traffic_buckets(
+                history_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.traffic.as_ref()),
+            );
+            let ip_samples = replay.take_new_inbound_ip_samples(&ip_samples);
+            let rollups = replay.take_new_resource_rollups(&rollups);
+            let overflow = replay.take_overflow_flags();
+            (traffic, ip_samples, rollups, overflow)
+        })
         .unwrap_or_default();
+    crate::metrics_publication::render_traffic_history(
+        &mut body,
+        filtered_traffic.as_ref(),
+        history_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.sampling.as_ref()),
+    );
+    crate::metrics_publication::render_inbound_ip_history(
+        &mut body,
+        &filtered_ip_samples,
+        online_stats_unavailable,
+    );
     crate::metrics_publication::render_resource_rollups(&mut body, &selected_rollups);
+    crate::metrics_publication::render_replay_overflow(
+        &mut body,
+        overflow_flags.0,
+        overflow_flags.1,
+        overflow_flags.2,
+    );
     body.push_str(&crate::public_card_metrics::render(
         &runtime,
         node_rank,
@@ -177,6 +191,9 @@ async fn metrics_monitors_render(
         let Ok(Some(observation)) = state.uptime.latest(&monitor_id).await else {
             continue;
         };
+        if observation.ad_hoc {
+            continue;
+        }
         let result = match observation.outcome {
             crate::uptime_monitor::ObservationOutcome::Success => "success",
             crate::uptime_monitor::ObservationOutcome::Failure => "failure",

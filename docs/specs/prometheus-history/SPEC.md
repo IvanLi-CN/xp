@@ -31,11 +31,11 @@
 
 - XP MUST treat Prometheus as the sole long-term Observability History store and MUST NOT introduce
   new long-term history storage inside XP.
-- Phase 1 MUST keep the existing History Repository running while exporter, BFF and Web switch are
-  delivered; Phase 2 removes it.
+- Phase 1 MUST keep the existing History Repository running while the exporter and Prometheus BFF
+  are delivered; Web switch and cleanup are Phase 2 work. Phase 2 removes the repository.
 - Inputs: existing history streams and node-local observations.
-- Outputs: retained history views are served from Prometheus in Phase 1; no new local history table
-  is added.
+- Outputs: retained backend history views are served from Prometheus when configured in Phase 1;
+  no new local history table is added.
 
 ### REQ-PROMHIST-002
 
@@ -47,8 +47,9 @@
 - Inputs: retained feature list.
 - Outputs: retained admin APIs and UI views; dropped views return not found or are removed from the
   UI.
-- Phase 1 may keep dropped views on the existing legacy paths while the History Repository remains;
-  Phase 2 removes them from the UI and API.
+- Phase 1 publishes node-level unique IP and Resource Alert metrics, but their admin views remain on
+  the existing local paths until Phase 2; Phase 1 keeps dropped views on legacy paths while the
+  History Repository remains. Phase 2 removes dropped views from the UI and API.
 
 ### REQ-PROMHIST-003
 
@@ -62,8 +63,8 @@
 
 ### REQ-PROMHIST-004
 
-- Every retained stream MUST publish quality metrics: capability or source state, sample timestamp,
-  expected/captured sample counts where applicable, and capture suspended state.
+- Every retained stream MUST publish its applicable quality metrics: capability or source state,
+  sample timestamp, expected/captured sample counts where applicable, and capture suspended state.
 - An unreadable measurement MUST NOT be published as zero; it MUST be omitted and described by its
   quality metric.
 - Inputs: sampler capability and capture state.
@@ -71,13 +72,14 @@
 
 ### REQ-PROMHIST-005
 
-- Each node MUST retain a disk-backed Replay Buffer of the last 60 minutes of closed one-minute
-  buckets (five-minute buckets for Traffic, hourly buckets for Endpoint Probe).
+- Each node MUST retain bounded replay state for closed resource minute rollups, traffic five-minute
+  buckets and inbound-IP minutes. Latest-observation streams (Runtime, Endpoint Probe, Service
+  Monitor and Resource Alert) re-emit their latest sample with its original timestamp.
 - After a scrape outage, the exporter MUST replay missed buckets with their original timestamps
-  before the current bucket; Prometheus MUST be configured with `out_of_order_time_window` of at
+  before the current bucket; Prometheus SHOULD be configured with `out_of_order_time_window` of at
   least one hour.
 - Host-down periods have no samples and are not replayed; buffer overflow MUST drop the oldest
-  buckets and mark affected results `partial`.
+  buckets and mark affected results `partial` via `xp_metrics_replay_overflow`.
 - Inputs: closed observation buckets and last successful scrape watermark.
 - Outputs: replayed samples that fill the gap in Prometheus.
 
@@ -92,8 +94,8 @@
 - When Prometheus is unavailable or times out, retained history APIs MUST return a structured
   `prometheus_unavailable` error without affecting real-time views, data plane, quota or ban.
 - Inputs: admin history requests and Prometheus HTTP API responses.
-- Outputs: existing JSON response shapes with `partial` or quality reasons, or
-  `prometheus_unavailable`.
+- Outputs: existing JSON response shapes with `partial` or quality reasons where the legacy shape
+  exposes them, or `prometheus_unavailable`.
 
 ### REQ-PROMHIST-007
 
@@ -107,7 +109,8 @@
 ### REQ-PROMHIST-008
 
 - Endpoint Probe and Service Monitor history MUST use `endpoint_id` and `monitor_id` respectively;
-  deleted endpoints and monitors MUST be filtered by the BFF using current and deleted registries.
+  deleted endpoints and monitors MUST be hidden by the BFF using the current registry, and deleted
+  TCP endpoints MUST be reported through `deleted_subjects`.
 - The BFF MUST NOT call Prometheus `delete_series`; TSDB physical retention until retention expiry
   is accepted and documented.
 - Inputs: registry state and Prometheus series.
@@ -126,11 +129,12 @@
 ### REQ-PROMHIST-010
 
 - XP MUST provide recording rule templates for 5m/15m/1h/daily aggregation and MUST NOT generate
-  collector configuration.
+  collector configuration. Phase 1 BFF queries use bounded raw-series range functions; operators
+  may deploy the templates for long-window retention and query cost.
 - The first release MUST assume one active Prometheus scraper per target; HA multi-scraper support
   is deferred to `out_of_order_time_window` plus idempotent replay or active/passive.
 - Inputs: Prometheus scrape configuration and templates.
-- Outputs: long-window queries use recording rules; single active scraper semantics documented.
+- Outputs: templates cover the required resolutions; single active scraper semantics documented.
 
 ## Verification
 
@@ -166,8 +170,8 @@
 
 ### VER-PROMHIST-005
 
-- Method: deletion tests remove an endpoint or monitor and query history; assert BFF hides deleted
-  identities while exporter has no `delete_series` call.
+- Method: registry tests assert deleted endpoints/monitors are hidden or return not found, TCP
+  deleted subjects are reported, and the exporter never calls `delete_series`.
 - covers: `REQ-PROMHIST-008`
 - Pass condition: deleted identity absent from response; Prometheus admin API never invoked.
 
@@ -180,7 +184,8 @@
 
 ### VER-PROMHIST-007
 
-- Method: recording rule template inspection and single-scraper configuration tests.
+- Method: recording rule template inspection test asserts the required resolutions are present;
+  single-scraper semantics are documented.
 - covers: `REQ-PROMHIST-010`
 - Pass condition: templates cover required resolutions and no generated collector config is emitted.
 

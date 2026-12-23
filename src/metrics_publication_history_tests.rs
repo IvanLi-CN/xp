@@ -27,8 +27,17 @@ fn resource_rollups_render_original_timestamps_and_quality_counts() {
     };
     let mut body = String::new();
     render_resource_rollups(&mut body, std::slice::from_ref(&rollup));
-    assert!(body.contains("xp_resource_samples_expected 4 1765000020000"));
-    assert!(body.contains("xp_resource_samples_captured 3 1765000020000"));
+    assert!(body.contains(
+        "xp_resource_samples_expected{metric=\"domain.cpu_busy_percent\"} 4 1765000020000"
+    ));
+    assert!(body.contains(
+        "xp_resource_samples_captured{metric=\"domain.cpu_busy_percent\"} 3 1765000020000"
+    ));
+    assert!(body.contains(concat!(
+        "xp_resource_metric_capability{metric=\"domain.cpu_busy_percent\",",
+        "capability=\"supported\"} 1 1765000020000"
+    )));
+    assert!(body.contains("xp_resource_rollup_capability{capability=\"partial\"} 1 1765000020000"));
     assert!(body.contains(
         "xp_resource_minute{metric=\"domain.cpu_busy_percent\",stat=\"last\"} 4 1765000020000"
     ));
@@ -214,6 +223,17 @@ fn traffic_metrics_render_bucket_deltas_with_original_timestamps() {
             complete: true,
             warnings: Vec::new(),
         }],
+        cycle: Some(crate::node_history::TrafficCycleAccumulator {
+            mode: "monthly".to_string(),
+            start_at: "2026-01-01T00:00:00Z".to_string(),
+            end_at: "2026-02-01T00:00:00Z".to_string(),
+            uplink_bytes: 1000,
+            downlink_bytes: 2000,
+            complete: true,
+            tracking_since: "2026-01-01T00:00:00Z".to_string(),
+            warnings: Vec::new(),
+        }),
+        last_sample_at: Some("2026-01-01T00:00:00Z".to_string()),
         ..Default::default()
     };
     let sampling =
@@ -223,6 +243,12 @@ fn traffic_metrics_render_bucket_deltas_with_original_timestamps() {
     assert!(body.contains("xp_traffic_source_state{state=\"active\"} 1"));
     assert!(body.contains("xp_traffic_uplink_bytes_delta{resolution=\"5m\"} 120 1767225600000"));
     assert!(body.contains("xp_traffic_bucket_complete{resolution=\"5m\"} 1 1767225600000"));
+    assert!(body.contains(
+        "xp_traffic_cycle_start_timestamp_seconds{mode=\"monthly\"} 1767225600 1767225600000"
+    ));
+    assert!(body.contains(
+        "xp_traffic_cycle_end_timestamp_seconds{mode=\"monthly\"} 1769904000 1767225600000"
+    ));
 }
 
 #[test]
@@ -239,4 +265,102 @@ fn inbound_ip_metrics_export_node_level_counts_only() {
     assert!(body.contains("xp_inbound_unique_ips 7 1767225600000"));
     assert!(body.contains("xp_inbound_online_stats_available 1"));
     assert!(!body.contains("ip=\""));
+}
+
+#[test]
+fn replay_state_marks_overflow_and_truncates_oldest() {
+    let mut replay = MetricsReplayState::default();
+    let rollups = (0..62)
+        .map(|index| crate::resource_monitoring::ResourceRollup {
+            node_id: xp_test_fixtures::primary_node_id().to_string(),
+            bucket_start_unix_seconds: 1_765_000_020 + i64::from(index) * 60,
+            expected_samples: 4,
+            captured_samples: 4,
+            capability: Capability::Supported,
+            values: BTreeMap::new(),
+        })
+        .collect::<Vec<_>>();
+    let selected = replay.take_new_resource_rollups(&rollups);
+    assert_eq!(selected.len(), 61);
+    assert_eq!(selected[0].bucket_start_unix_seconds, 1_765_000_080);
+    let (resource, traffic, inbound) = replay.take_overflow_flags();
+    assert!(resource);
+    assert!(!traffic);
+    assert!(!inbound);
+    assert!(!replay.take_overflow_flags().0);
+}
+
+#[test]
+fn replay_state_emits_only_new_traffic_buckets() {
+    let bucket = |minute: i64| crate::node_history::NodeTrafficBucket {
+        start_at: chrono::DateTime::<chrono::Utc>::from_timestamp(1_765_000_000 + minute * 300, 0)
+            .unwrap()
+            .to_rfc3339(),
+        end_at: chrono::DateTime::<chrono::Utc>::from_timestamp(1_765_000_300 + minute * 300, 0)
+            .unwrap()
+            .to_rfc3339(),
+        uplink_bytes: Some(1),
+        downlink_bytes: Some(1),
+        complete: true,
+        warnings: Vec::new(),
+    };
+    let mut replay = MetricsReplayState::default();
+    let first = crate::node_history::NodeTrafficRollupSnapshot {
+        five_minute: vec![bucket(0), bucket(1)],
+        ..Default::default()
+    };
+    let selected = replay.take_new_traffic_buckets(Some(&first)).unwrap();
+    assert_eq!(selected.five_minute.len(), 2);
+    let second = crate::node_history::NodeTrafficRollupSnapshot {
+        five_minute: vec![bucket(0), bucket(1), bucket(2)],
+        ..Default::default()
+    };
+    let selected = replay.take_new_traffic_buckets(Some(&second)).unwrap();
+    assert_eq!(selected.five_minute.len(), 1);
+    assert_eq!(selected.five_minute[0].start_at, bucket(2).start_at);
+}
+
+#[test]
+fn replay_state_caps_inbound_ip_samples_to_recent_minutes() {
+    let samples = (0..65)
+        .map(|index| crate::inbound_ip_usage::InboundIpUsageSeriesPoint {
+            minute: chrono::DateTime::<chrono::Utc>::from_timestamp(
+                1_765_000_000 + i64::from(index) * 60,
+                0,
+            )
+            .unwrap()
+            .to_rfc3339(),
+            count: 1,
+        })
+        .collect::<Vec<_>>();
+    let mut replay = MetricsReplayState::default();
+    let selected = replay.take_new_inbound_ip_samples(&samples);
+    assert_eq!(selected.len(), 60);
+    assert_eq!(selected[0].minute, samples[5].minute);
+    assert!(replay.take_new_inbound_ip_samples(&samples).is_empty());
+}
+
+#[test]
+fn replay_state_load_keeps_newest_resource_buckets() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("metrics-replay.json");
+    let rollups = (0..62)
+        .map(|index| crate::resource_monitoring::ResourceRollup {
+            node_id: xp_test_fixtures::primary_node_id().to_string(),
+            bucket_start_unix_seconds: 1_765_000_020 + i64::from(index) * 60,
+            expected_samples: 4,
+            captured_samples: 4,
+            capability: Capability::Supported,
+            values: BTreeMap::new(),
+        })
+        .collect::<Vec<_>>();
+    let payload = serde_json::json!({
+        "last_resource_bucket": 0,
+        "resource_rollups": rollups,
+    });
+    std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+    let mut replay = MetricsReplayState::load(path);
+    let selected = replay.take_new_resource_rollups(&[]);
+    assert_eq!(selected.len(), 61);
+    assert_eq!(selected[0].bucket_start_unix_seconds, 1_765_000_080);
 }

@@ -52,19 +52,22 @@ segment、ACK、反熵、回填、tombstone、恢复、仓库成员与容量，�
 5. **BFF 查询层。** XP 服务端通过可配置的 Prometheus 查询入口和凭据，以固定 PromQL
    模板、时间范围/步长/超时/缓存上限查询历史，并还原为保留功能的现有 admin API 路径和响应形状，附带
    `partial`/质量原因。Prometheus 不可达时返回结构化
-   `prometheus_unavailable`，不影响实时视图、数据面、配额/封禁。长窗口依赖 recording rules；XP
-   只提供模板，不生成采集器配置。首版按每目标一个 active scraper 设计；HA 多副本抓取同一目标时再启用
+   `prometheus_unavailable`，不影响实时视图、数据面、配额/封禁。XP 提供 5m/15m/1h/daily
+   recording rules 模板，不生成采集器配置；Phase 1 BFF 使用有界原始序列范围查询，运维可用模板降低
+   长窗口查询成本。首版按每目标一个 active scraper 设计；HA 多副本抓取同一目标时再启用
    `out_of_order_time_window` 与幂等重放或 active/passive。
 
-6. **节点故障回放缓冲。** 每节点保留最近 60 分钟闭合的 1 分钟桶（内存加有界本地文件，覆盖 XP
-   进程重启），恢复抓取后按原始时间戳重放；Prometheus 配置 `out_of_order_time_window=1h`
-   作为兜底。主机宕机期间没有采样，缺口不可追回；缓冲溢出丢弃最旧桶并标记
-   `partial`。缓冲不是历史存储，不提供查询、复制或长期保留。
+6. **节点故障回放缓冲。** 每节点在 `${XP_DATA_DIR}/metrics-replay.json` 保留有界水位和缓冲：
+   resource 保留最近 61 个闭合分钟 rollup，traffic 保留水位后的 5 分钟桶，inbound IP
+   保留最近 60 分钟；恢复抓取后按原始时间戳重放。Runtime、Endpoint Probe、Service Monitor 和
+   Resource Alert 是最新观测流，每次抓取重发带原始时间戳的最新样本。主机宕机期间没有采样，缺口不可追回；
+   缓冲溢出丢弃最旧桶并通过 `xp_metrics_replay_overflow` 标记 `partial`。缓冲不是历史存储，
+   不提供查询、复制或长期保留。
 
-7. **切换方式。** 两阶段切换，不迁移旧历史。Phase 1 扩展 exporter、BFF 和 Web，旧 History
-   Repository 继续运行；Phase 2 删除仓库代码、outbox、本地历史库、Raft 历史字段和 ops
-   命令。旧历史文件停止读写但不自动删除，留给运维确认后清理。Phase 2 引入 `history.prometheus-v1`
-   能力和 schema 升级；旧时间范围在切换后不可查。
+7. **切换方式。** 两阶段切换，不迁移旧历史。Phase 1 扩展 exporter 和 BFF，Web 保持现状，旧
+   History Repository 继续运行；Phase 2 切换并清理 Web、删除仓库代码、outbox、本地历史库、Raft
+   历史字段和 ops 命令。旧历史文件停止读写但不自动删除，留给运维确认后清理。Phase 2 引入
+   `history.prometheus-v1` 能力和 schema 升级；旧时间范围在切换后不可查。
 
 ## 备选
 

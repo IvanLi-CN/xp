@@ -681,16 +681,19 @@ pub(super) async fn admin_get_node_tcp_connections(
     };
 
     if let Some(client) = super::prometheus_history::client(&state) {
-        let snapshot = super::prometheus_history::tcp_connection_history(
+        let mut snapshot = super::prometheus_history::tcp_connection_history(
             client,
             &state.cluster.cluster_id,
             &node_id,
             window,
             resolution,
+            &query.class,
         )
         .await?;
         let report = {
             let store = state.store.lock().await;
+            snapshot.deleted_subjects =
+                super::prometheus_history::deleted_tcp_subjects(&store, &node_id);
             TcpConnectionUsageWindowView {
                 window_start: snapshot.window_start.to_rfc3339(),
                 window_end: snapshot.window_end.to_rfc3339(),

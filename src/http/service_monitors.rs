@@ -142,7 +142,7 @@ pub(super) struct HistoryQuery {
     limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum HistoryQuality {
     Complete,

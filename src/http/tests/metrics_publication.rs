@@ -123,10 +123,15 @@ async fn an_unverifiable_scrape_hash_stays_disabled() {
 }
 
 #[tokio::test]
-async fn unconfigured_node_hides_both_endpoints() {
+async fn unconfigured_node_hides_all_scrape_endpoints() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, String::new());
-    for uri in ["/api/metrics", "/api/metrics/targets"] {
+    for uri in [
+        "/api/metrics",
+        "/api/metrics/endpoints",
+        "/api/metrics/monitors",
+        "/api/metrics/targets",
+    ] {
         let response = app
             .clone()
             .oneshot(get(uri, Some(SCRAPE_TOKEN), None))
@@ -147,7 +152,12 @@ async fn admin_token_and_missing_credential_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, scrape_token_hash());
     for bearer in [None, Some(ADMIN_TOKEN), Some("wrong-scrape-token")] {
-        for uri in ["/api/metrics", "/api/metrics/targets"] {
+        for uri in [
+            "/api/metrics",
+            "/api/metrics/endpoints",
+            "/api/metrics/monitors",
+            "/api/metrics/targets",
+        ] {
             let response = app.clone().oneshot(get(uri, bearer, None)).await.unwrap();
             assert_eq!(
                 response.status(),
@@ -240,6 +250,43 @@ async fn scrape_credential_serves_the_current_resource_sample() {
 }
 
 #[tokio::test]
+async fn scrape_credential_serves_endpoint_and_monitor_paths_without_browser_cors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = scrape_app(&tmp, scrape_token_hash());
+    for uri in ["/api/metrics/endpoints", "/api/metrics/monitors"] {
+        let response = app
+            .clone()
+            .oneshot(get(uri, Some(SCRAPE_TOKEN), Some("https://xp.ivanli.cc")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8"),
+            "{uri}"
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "{uri}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn capabilities_advertise_the_scrape_surface_only_when_configured() {
     for (hash, expected) in [(String::new(), false), (scrape_token_hash(), true)] {
         let tmp = tempfile::tempdir().unwrap();
@@ -302,14 +349,19 @@ async fn target_directory_advertises_an_eligible_node() {
     assert_eq!(groups[0]["labels"]["node"], node_id.as_str());
     assert_eq!(groups[0]["targets"][0], "node-a.fixture.test:443");
     assert_eq!(groups[0]["labels"]["__metrics_path__"], "/api/metrics");
-    assert_eq!(
-        groups[1]["labels"]["__metrics_path__"],
-        "/api/metrics/endpoints"
-    );
-    assert_eq!(
-        groups[2]["labels"]["__metrics_path__"],
-        "/api/metrics/monitors"
-    );
+    for (index, path) in [
+        (0, "/api/metrics"),
+        (1, "/api/metrics/endpoints"),
+        (2, "/api/metrics/monitors"),
+    ] {
+        let labels = &groups[index]["labels"];
+        assert_eq!(labels["__metrics_path__"], path);
+        assert_eq!(labels["__scheme__"], "https");
+        assert_eq!(labels["node"], node_id.as_str());
+        assert!(labels["cluster"].as_str().is_some());
+        assert!(labels["node_name"].as_str().is_some());
+        assert_eq!(groups[index]["targets"][0], "node-a.fixture.test:443");
+    }
 }
 
 #[tokio::test]

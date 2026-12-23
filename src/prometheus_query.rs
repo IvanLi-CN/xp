@@ -20,6 +20,8 @@ use crate::config::Config;
 pub const PROMETHEUS_UNAVAILABLE_CODE: &str = "prometheus_unavailable";
 pub const PROMETHEUS_QUERY_REJECTED_CODE: &str = "prometheus_query_rejected";
 pub const MAX_QUERY_POINTS: usize = 2_000;
+const MAX_SUCCESS_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 1_024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatrixSeries {
@@ -142,7 +144,8 @@ impl PrometheusQueryClient {
         if let Some(series) = self.cached(&cache_key) {
             return Ok(series);
         }
-        let permit = tokio::time::timeout(self.timeout, self.gate.acquire())
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let permit = tokio::time::timeout_at(deadline, self.gate.acquire())
             .await
             .map_err(|_| {
                 PrometheusQueryError::Unavailable(
@@ -152,7 +155,13 @@ impl PrometheusQueryClient {
             .map_err(|_| {
                 PrometheusQueryError::Unavailable("Prometheus query gate is closed".to_string())
             })?;
-        let mut request = self.http.get(&self.endpoint).timeout(self.timeout).query(&[
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(PrometheusQueryError::Unavailable(
+                "Prometheus query timed out before request".to_string(),
+            ));
+        }
+        let mut request = self.http.get(&self.endpoint).timeout(remaining).query(&[
             ("query", promql.to_string()),
             ("start", start.to_string()),
             ("end", end.to_string()),
@@ -166,15 +175,26 @@ impl PrometheusQueryClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            let detail = body.chars().take(256).collect::<String>();
-            return Err(PrometheusQueryError::Rejected(format!(
-                "Prometheus returned HTTP {status}: {detail}"
-            )));
+            let detail = read_limited_body(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .map(|bytes| {
+                    String::from_utf8_lossy(&bytes)
+                        .chars()
+                        .take(256)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            let message = format!("Prometheus returned HTTP {status}: {detail}");
+            return if is_unavailable_status(status) {
+                Err(PrometheusQueryError::Unavailable(message))
+            } else {
+                Err(PrometheusQueryError::Rejected(message))
+            };
         }
-        let body = response.text().await.map_err(|error| {
-            PrometheusQueryError::Unavailable(format!("read Prometheus response: {error}"))
-        })?;
+        let body = read_limited_body(response, MAX_SUCCESS_BODY_BYTES)
+            .await
+            .map_err(PrometheusQueryError::InvalidResponse)?;
+        let body = String::from_utf8_lossy(&body);
         let parsed = parse_query_range_response(&body)?;
         drop(permit);
         self.remember(cache_key, parsed.clone());
@@ -214,6 +234,36 @@ impl PrometheusQueryClient {
             },
         );
     }
+}
+
+fn is_unavailable_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+async fn read_limited_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("Prometheus response exceeds {limit} bytes"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("read Prometheus response: {error}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("Prometheus response exceeds {limit} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,5 +357,31 @@ mod tests {
             parse_query_range_response(body),
             Err(PrometheusQueryError::Rejected(_))
         ));
+    }
+
+    #[test]
+    fn server_and_timeout_statuses_are_unavailable() {
+        assert!(is_unavailable_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(is_unavailable_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(is_unavailable_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(!is_unavailable_status(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn bounded_body_reader_rejects_oversized_responses() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("1234567890"))
+            .mount(&server)
+            .await;
+        let response = reqwest::get(server.uri()).await.unwrap();
+        assert!(read_limited_body(response, 4).await.is_err());
     }
 }

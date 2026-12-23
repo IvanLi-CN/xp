@@ -2,13 +2,23 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tower::util::ServiceExt;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::{ReconcileHandle, app_with_config, body_json, req_authed, test_config};
 
-fn query_response(values: &[(i64, &str)]) -> Value {
+struct DynamicResponder {
+    handler: Box<dyn Fn(&Request) -> Value + Send + Sync>,
+}
+
+impl Respond for DynamicResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json((self.handler)(request))
+    }
+}
+
+fn matrix(labels: Value, values: Vec<(i64, String)>) -> Value {
     let values = values
-        .iter()
+        .into_iter()
         .map(|(timestamp, value)| json!([timestamp, value]))
         .collect::<Vec<_>>();
     json!({
@@ -16,25 +26,99 @@ fn query_response(values: &[(i64, &str)]) -> Value {
         "data": {
             "resultType": "matrix",
             "result": [{
-                "metric": {},
+                "metric": labels,
                 "values": values
             }]
         }
     })
 }
 
+fn empty_matrix() -> Value {
+    json!({"status": "success", "data": {"resultType": "matrix", "result": []}})
+}
+
+fn query_param(request: &Request, key: &str) -> String {
+    request
+        .url
+        .query_pairs()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default()
+}
+
+fn query_text(request: &Request) -> String {
+    query_param(request, "query")
+}
+
+fn query_i64(request: &Request, key: &str) -> i64 {
+    query_param(request, key).parse().unwrap_or(0)
+}
+
+fn range_points(request: &Request, value: &str) -> Vec<(i64, String)> {
+    let start = query_i64(request, "start");
+    let end = query_i64(request, "end");
+    let step = query_i64(request, "step").max(1);
+    let mut points = Vec::new();
+    let mut timestamp = start;
+    while timestamp <= end && points.len() < 3000 {
+        points.push((timestamp, value.to_string()));
+        timestamp = timestamp.saturating_add(step);
+    }
+    points
+}
+
+fn fixed_points(values: &[(i64, &str)]) -> Vec<(i64, String)> {
+    values
+        .iter()
+        .map(|(timestamp, value)| (*timestamp, (*value).to_string()))
+        .collect()
+}
+
+async fn mount_responder(
+    mock: &MockServer,
+    handler: impl Fn(&Request) -> Value + Send + Sync + 'static,
+) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/query_range"))
+        .respond_with(DynamicResponder {
+            handler: Box::new(handler),
+        })
+        .mount(mock)
+        .await;
+}
+
 #[tokio::test]
 async fn resource_history_reads_prometheus_when_configured() {
     let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/query_range"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(query_response(&[
-            (1_765_000_020, "10"),
-            (1_765_000_080, "20"),
-        ])))
-        .expect(3)
-        .mount(&mock)
-        .await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        if query.contains("xp_resource_minute") {
+            matrix(
+                json!({}),
+                fixed_points(&[(1_765_000_020, "10"), (1_765_000_080, "20")]),
+            )
+        } else if query.contains("xp_resource_samples_captured")
+            || query.contains("xp_resource_samples_expected")
+        {
+            matrix(
+                json!({}),
+                fixed_points(&[(1_765_000_020, "4"), (1_765_000_080, "4")]),
+            )
+        } else if query.contains("xp_resource_metric_capability") {
+            matrix(
+                json!({"capability": "partial"}),
+                fixed_points(&[(1_765_000_020, "1"), (1_765_000_080, "1")]),
+            )
+        } else if query.contains("xp_metrics_replay_overflow") {
+            empty_matrix()
+        } else {
+            matrix(
+                json!({}),
+                fixed_points(&[(1_765_000_020, "1"), (1_765_000_080, "1")]),
+            )
+        }
+    })
+    .await;
 
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
@@ -62,9 +146,26 @@ async fn resource_history_reads_prometheus_when_configured() {
     assert_eq!(body["points"].as_array().unwrap().len(), 2);
     assert_eq!(body["points"][0]["value"], 10.0);
     assert_eq!(body["points"][1]["value"], 20.0);
+    assert_eq!(body["points"][0]["capability"], "partial");
 
     let requests = mock.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 6);
+    let queries = requests.iter().map(query_text).collect::<Vec<_>>();
+    for needle in [
+        "xp_resource_minute",
+        "xp_resource_samples_captured",
+        "xp_resource_samples_expected",
+        "xp_resource_metric_capability",
+        "up{",
+        "xp_metrics_replay_overflow",
+    ] {
+        assert!(
+            queries.iter().any(|query| query.contains(needle)),
+            "missing {needle} in {queries:?}"
+        );
+    }
+    assert!(queries.iter().any(|query| query.contains("stat=\"last\"")));
+    assert!(!queries.iter().any(|query| query.contains("stat=\"min\"")));
     for request in requests {
         assert_eq!(
             request
@@ -73,22 +174,134 @@ async fn resource_history_reads_prometheus_when_configured() {
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer prom-token")
         );
-        let query = request.url.query().unwrap();
-        assert!(
-            query.contains("xp_resource_minute")
-                || query.contains("xp_resource_samples_captured")
-                || query.contains("xp_resource_samples_expected")
-        );
-        assert!(!query.contains("stat=%22min%22"));
     }
 }
 
 #[tokio::test]
-async fn resource_history_reports_prometheus_unavailable_without_touching_other_views() {
+async fn resource_history_reports_scrape_gaps_as_partial() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        if query.contains("xp_resource_minute") {
+            matrix(json!({}), fixed_points(&[(1_765_000_020, "10")]))
+        } else if query.contains("up{") {
+            matrix(
+                json!({}),
+                fixed_points(&[(1_765_000_020, "1"), (1_765_000_080, "0")]),
+            )
+        } else {
+            empty_matrix()
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!(
+        concat!(
+            "/api/admin/nodes/{node_id}/resources/history?metric=cpu_busy_percent&",
+            "from=1765000020&to=1765000080&resolution=1m"
+        ),
+        node_id = node_id
+    );
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let status = response.status();
+    let body = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["quality"], "partial");
+    assert_eq!(body["gaps"][0]["reason_code"], "prometheus_scrape_gap");
+    assert_eq!(body["points"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn resource_history_reports_prometheus_unavailable_without_touching_live_views() {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
     config.prometheus_query_url = "http://127.0.0.1:1".to_string();
     config.prometheus_query_timeout_secs = 1;
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let history_uri = format!(
+        concat!(
+            "/api/admin/nodes/{node_id}/resources/history?metric=cpu_busy_percent&",
+            "from=1765000020&to=1765000080&resolution=1m"
+        ),
+        node_id = node_id
+    );
+    let response = app
+        .clone()
+        .oneshot(req_authed("GET", &history_uri))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(
+        body.pointer("/error/code").and_then(Value::as_str),
+        Some("prometheus_unavailable")
+    );
+
+    let traffic_uri = format!("/api/admin/nodes/{node_id}/traffic?window=24h");
+    let response = app
+        .clone()
+        .oneshot(req_authed("GET", &traffic_uri))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(
+        body.pointer("/error/code").and_then(Value::as_str),
+        Some("prometheus_unavailable")
+    );
+
+    let live_uri = format!("/api/admin/nodes/{node_id}/runtime");
+    let response = app.oneshot(req_authed("GET", &live_uri)).await.unwrap();
+    assert_ne!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn resource_history_does_not_accept_arbitrary_promql() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/query_range"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_matrix()))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!(
+        "/api/admin/nodes/{node_id}/resources/history?metric=up&from=1765000020&to=1765000080"
+    );
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn prometheus_http_5xx_is_reported_as_unavailable() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/query_range"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("overloaded"))
+        .mount(&mock)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
     let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
     let node_id = {
         let store = store.lock().await;
@@ -111,41 +324,36 @@ async fn resource_history_reports_prometheus_unavailable_without_touching_other_
 }
 
 #[tokio::test]
-async fn resource_history_does_not_accept_arbitrary_promql() {
-    let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/query_range"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(query_response(&[])))
-        .expect(0)
-        .mount(&mock)
-        .await;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut config = test_config(tmp.path().to_path_buf());
-    config.prometheus_query_url = mock.uri();
-    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
-    let node_id = {
-        let store = store.lock().await;
-        store.list_nodes()[0].node_id.clone()
-    };
-    let uri = format!(
-        "/api/admin/nodes/{node_id}/resources/history?metric=up&from=1765000020&to=1765000080"
-    );
-    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
 async fn tcp_connections_history_reads_prometheus_when_configured() {
     let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/query_range"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(query_response(&[
-            (1_765_000_020, "5"),
-            (1_765_000_080, "7"),
-        ])))
-        .expect(2)
-        .mount(&mock)
-        .await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        let start = query_i64(request, "start");
+        let class = query.contains("xp_tcp_connections_class");
+        let labels = if class {
+            json!({"class": "inbound"})
+        } else {
+            json!({})
+        };
+        let value = if query.contains("xp_tcp_connections_truncated")
+            || query.contains("xp_tcp_connections_partial")
+        {
+            "0"
+        } else if query.starts_with("min_over_time") {
+            if class { "2" } else { "5" }
+        } else if query.starts_with("avg_over_time") {
+            if class { "2.5" } else { "5.5" }
+        } else if query.starts_with("max_over_time") {
+            if class { "3" } else { "6" }
+        } else if query.starts_with("count_over_time") {
+            "1"
+        } else {
+            "0"
+        };
+        matrix(labels, vec![(start, value.to_string())])
+    })
+    .await;
+
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
     config.prometheus_query_url = mock.uri();
@@ -155,15 +363,66 @@ async fn tcp_connections_history_reads_prometheus_when_configured() {
         store.list_nodes()[0].node_id.clone()
     };
     let uri = format!("/api/admin/nodes/{node_id}/tcp-connections?window=24h");
-    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let response = app.clone().oneshot(req_authed("GET", &uri)).await.unwrap();
     let status = response.status();
     let body = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(body["quality"], "complete");
     assert!(
         body["total"]["points"]
             .as_array()
             .is_some_and(|points| !points.is_empty()),
+        "body: {body}"
+    );
+    assert!(
+        body["classes"]
+            .as_array()
+            .is_some_and(|classes| classes.iter().any(|class| class["class"] == "inbound")),
+        "body: {body}"
+    );
+
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 10);
+    let queries = requests.iter().map(query_text).collect::<Vec<_>>();
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.contains("xp_tcp_connections{"))
+    );
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.contains("xp_tcp_connections_class{"))
+    );
+    assert!(!queries.iter().any(|query| query.contains("_total")));
+
+    let endpoint_id = "endpoint-deleted-in-prometheus-test".to_string();
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: endpoint_id.clone(),
+                node_id: node_id.clone(),
+                tag: "deleted-test-tag".to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8388,
+                meta: json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::DeleteEndpoint {
+            endpoint_id: endpoint_id.clone(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    assert!(
+        body["deleted_subjects"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["subject"] == endpoint_id)),
         "body: {body}"
     );
 }
@@ -171,15 +430,58 @@ async fn tcp_connections_history_reads_prometheus_when_configured() {
 #[tokio::test]
 async fn node_traffic_reads_prometheus_when_configured() {
     let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/query_range"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(query_response(&[
-            (1_765_000_020, "120"),
-            (1_765_000_320, "240"),
-        ])))
-        .expect(7)
-        .mount(&mock)
-        .await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        if query.contains("xp_traffic_uplink_bytes_delta") {
+            matrix(json!({}), range_points(request, "120"))
+        } else if query.contains("xp_traffic_downlink_bytes_delta") {
+            matrix(json!({}), range_points(request, "240"))
+        } else if query.contains("xp_traffic_bucket_complete") {
+            matrix(json!({}), range_points(request, "1"))
+        } else if query.contains("xp_traffic_cycle_uplink_bytes_total") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1000".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_downlink_bytes_total") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "2000".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_complete") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1".to_string())],
+            )
+        } else if query.contains("xp_traffic_last_sample_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(
+                    query_i64(request, "start"),
+                    query_i64(request, "start").to_string(),
+                )],
+            )
+        } else if query.contains("xp_traffic_cycle_start_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1767225600".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_end_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1769904000".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_tracking_since_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1767225600".to_string())],
+            )
+        } else {
+            empty_matrix()
+        }
+    })
+    .await;
+
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
     config.prometheus_query_url = mock.uri();
@@ -188,30 +490,92 @@ async fn node_traffic_reads_prometheus_when_configured() {
         let store = store.lock().await;
         store.list_nodes()[0].node_id.clone()
     };
-    let uri = format!("/api/admin/nodes/{node_id}/traffic?window=24h");
+    let uri = format!("/api/admin/nodes/{node_id}/traffic?window=31d");
     let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
     let status = response.status();
     let body = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["traffic"]["summary"]["mode"], "cycle");
+    assert_eq!(body["traffic"]["summary"]["uplink_bytes"], 1000);
+    assert_eq!(body["traffic"]["summary"]["downlink_bytes"], 2000);
+    assert_eq!(body["traffic"]["summary"]["complete"], true);
+    assert_eq!(body["traffic"]["partial"], false);
     assert!(
         body["traffic"]["current"]
             .as_array()
             .is_some_and(|points| !points.is_empty()),
         "body: {body}"
     );
+    let requests = mock.received_requests().await.unwrap();
+    let queries = requests.iter().map(query_text).collect::<Vec<_>>();
+    assert!(queries.iter().any(|query| query.contains("offset 1s")));
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.contains("xp_traffic_cycle_start_timestamp_seconds"))
+    );
 }
 
 #[tokio::test]
 async fn node_history_reads_prometheus_when_configured() {
     let mock = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/query_range"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(query_response(&[(1_765_000_020, "120")])),
-        )
-        .expect(11)
-        .mount(&mock)
-        .await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        if query.contains("xp_runtime_component_status") {
+            matrix(
+                json!({"component": "xp", "status": "up"}),
+                range_points(request, "1"),
+            )
+        } else if query.contains("xp_traffic_uplink_bytes_delta") {
+            matrix(json!({}), range_points(request, "120"))
+        } else if query.contains("xp_traffic_downlink_bytes_delta") {
+            matrix(json!({}), range_points(request, "240"))
+        } else if query.contains("xp_traffic_bucket_complete") {
+            matrix(json!({}), range_points(request, "1"))
+        } else if query.contains("xp_traffic_cycle_uplink_bytes_total") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1000".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_downlink_bytes_total") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "2000".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_complete") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1".to_string())],
+            )
+        } else if query.contains("xp_traffic_last_sample_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(
+                    query_i64(request, "start"),
+                    query_i64(request, "start").to_string(),
+                )],
+            )
+        } else if query.contains("xp_traffic_cycle_start_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1767225600".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_end_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1769904000".to_string())],
+            )
+        } else if query.contains("xp_traffic_cycle_tracking_since_timestamp_seconds") {
+            matrix(
+                json!({}),
+                vec![(query_i64(request, "start"), "1767225600".to_string())],
+            )
+        } else {
+            empty_matrix()
+        }
+    })
+    .await;
+
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
     config.prometheus_query_url = mock.uri();
@@ -230,5 +594,20 @@ async fn node_history_reads_prometheus_when_configured() {
             .as_array()
             .is_some_and(|items| !items.is_empty()),
         "body: {body}"
+    );
+    assert_eq!(
+        body["history"]["traffic"]["cycle"]["start_at"],
+        "2026-01-01T00:00:00+00:00"
+    );
+    assert_eq!(
+        body["history"]["traffic"]["cycle"]["end_at"],
+        "2026-02-01T00:00:00+00:00"
+    );
+    let requests = mock.received_requests().await.unwrap();
+    let queries = requests.iter().map(query_text).collect::<Vec<_>>();
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.contains("xp_traffic_cycle_start_timestamp_seconds"))
     );
 }

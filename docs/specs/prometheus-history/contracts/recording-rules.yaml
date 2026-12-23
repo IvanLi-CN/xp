@@ -1,0 +1,92 @@
+# Prometheus recording rule templates for XP Observability History.
+#
+# XP does not generate collector configuration. Operators may deploy these rules to
+# keep long-window queries cheap; the BFF remains the owner of fixed query templates
+# and response quality.
+
+groups:
+  - name: xp-history-5m
+    interval: 5m
+    rules:
+      - record: xp:resource_minute_mean:5m
+        expr: avg_over_time(xp_resource_minute{stat="mean"}[5m])
+      - record: xp:resource_minute_min:5m
+        expr: min_over_time(xp_resource_minute{stat="min"}[5m])
+      - record: xp:resource_minute_max:5m
+        expr: max_over_time(xp_resource_minute{stat="max"}[5m])
+      - record: xp:resource_minute_last:5m
+        expr: last_over_time(xp_resource_minute{stat="last"}[5m])
+      - record: xp:traffic_uplink_bytes:5m
+        expr: sum_over_time(xp_traffic_uplink_bytes_delta[5m] offset 1s)
+      - record: xp:traffic_downlink_bytes:5m
+        expr: sum_over_time(xp_traffic_downlink_bytes_delta[5m] offset 1s)
+      - record: xp:tcp_connections_min:5m
+        expr: min_over_time(xp_tcp_connections[5m] offset 1s)
+      - record: xp:tcp_connections_avg:5m
+        expr: avg_over_time(xp_tcp_connections[5m] offset 1s)
+      - record: xp:tcp_connections_max:5m
+        expr: max_over_time(xp_tcp_connections[5m] offset 1s)
+
+  - name: xp-history-15m
+    interval: 15m
+    rules:
+      - record: xp:resource_minute_mean:15m
+        expr: avg_over_time(xp_resource_minute{stat="mean"}[15m])
+      - record: xp:resource_minute_min:15m
+        expr: min_over_time(xp_resource_minute{stat="min"}[15m])
+      - record: xp:resource_minute_max:15m
+        expr: max_over_time(xp_resource_minute{stat="max"}[15m])
+      - record: xp:resource_minute_last:15m
+        expr: last_over_time(xp_resource_minute{stat="last"}[15m])
+      - record: xp:tcp_connections_min:15m
+        expr: min_over_time(xp_tcp_connections[15m] offset 1s)
+      - record: xp:tcp_connections_avg:15m
+        expr: avg_over_time(xp_tcp_connections[15m] offset 1s)
+      - record: xp:tcp_connections_max:15m
+        expr: max_over_time(xp_tcp_connections[15m] offset 1s)
+
+  - name: xp-history-1h
+    interval: 1h
+    rules:
+      - record: xp:resource_minute_mean:1h
+        expr: avg_over_time(xp_resource_minute{stat="mean"}[1h])
+      - record: xp:resource_minute_min:1h
+        expr: min_over_time(xp_resource_minute{stat="min"}[1h])
+      - record: xp:resource_minute_max:1h
+        expr: max_over_time(xp_resource_minute{stat="max"}[1h])
+      - record: xp:resource_minute_last:1h
+        expr: last_over_time(xp_resource_minute{stat="last"}[1h])
+      - record: xp:traffic_uplink_bytes:1h
+        expr: sum_over_time(xp_traffic_uplink_bytes_delta[1h] offset 1s)
+      - record: xp:traffic_downlink_bytes:1h
+        expr: sum_over_time(xp_traffic_downlink_bytes_delta[1h] offset 1s)
+      - record: xp:service_monitor_success:1h
+        expr: count_over_time(xp_service_monitor_result{result="success"}[1h] offset 1s)
+      - record: xp:service_monitor_failure:1h
+        expr: count_over_time(xp_service_monitor_result{result="failure"}[1h] offset 1s)
+
+  - name: xp-history-daily
+    interval: 1d
+    rules:
+      - record: xp:resource_minute_mean:1d
+        expr: avg_over_time(xp_resource_minute{stat="mean"}[1d])
+      - record: xp:resource_minute_min:1d
+        expr: min_over_time(xp_resource_minute{stat="min"}[1d])
+      - record: xp:resource_minute_max:1d
+        expr: max_over_time(xp_resource_minute{stat="max"}[1d])
+      - record: xp:resource_minute_last:1d
+        expr: last_over_time(xp_resource_minute{stat="last"}[1d])
+      - record: xp:traffic_uplink_bytes:1d
+        expr: sum_over_time(xp_traffic_uplink_bytes_delta[1d] offset 1s)
+      - record: xp:traffic_downlink_bytes:1d
+        expr: sum_over_time(xp_traffic_downlink_bytes_delta[1d] offset 1s)
+      - record: xp:tcp_connections_min:1d
+        expr: min_over_time(xp_tcp_connections[1d] offset 1s)
+      - record: xp:tcp_connections_avg:1d
+        expr: avg_over_time(xp_tcp_connections[1d] offset 1s)
+      - record: xp:tcp_connections_max:1d
+        expr: max_over_time(xp_tcp_connections[1d] offset 1s)
+      - record: xp:service_monitor_success:1d
+        expr: count_over_time(xp_service_monitor_result{result="success"}[1d] offset 1s)
+      - record: xp:service_monitor_failure:1d
+        expr: count_over_time(xp_service_monitor_result{result="failure"}[1d] offset 1s)

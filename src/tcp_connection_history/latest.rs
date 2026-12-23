@@ -1,14 +1,99 @@
-use super::{StoredMinute, TcpConnectionHistoryError, TcpConnectionHistoryStore, floor_minute};
-use chrono::{Duration, Utc};
-use std::path::Path;
+use super::{
+    ConnectionClass, STORE_FILE, StoredMinute, TcpConnectionHistoryError, TcpConnectionHistoryStore,
+};
+use chrono::DateTime;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{collections::BTreeMap, path::Path};
+
+impl TcpConnectionHistoryStore {
+    pub fn open_read_only(data_dir: &Path) -> Result<Self, TcpConnectionHistoryError> {
+        let conn = Connection::open_with_flags(
+            data_dir.join(STORE_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_existing(data_dir: &Path) -> Result<Self, TcpConnectionHistoryError> {
+        let conn = Connection::open(data_dir.join(STORE_FILE))?;
+        Ok(Self { conn })
+    }
+
+    pub fn latest_minute(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<StoredMinute>, TcpConnectionHistoryError> {
+        let header = self
+            .conn
+            .query_row(
+                "SELECT minute_unix, total, truncated, partial, classes_observed
+                 FROM minute_header
+                 WHERE node_id = ?1
+                 ORDER BY minute_unix DESC
+                 LIMIT 1",
+                params![node_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((minute_unix, total, truncated, partial, observed)) = header else {
+            return Ok(None);
+        };
+        let Some(minute) = DateTime::from_timestamp(minute_unix, 0) else {
+            return Ok(None);
+        };
+        let classes_observed = serde_json::from_str::<Vec<String>>(&observed)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|class| ConnectionClass::parse(&class))
+            .collect::<Vec<_>>();
+        let mut stmt = self.conn.prepare(
+            "SELECT class, subject, count
+             FROM minute_subject
+             WHERE node_id = ?1 AND minute_unix = ?2",
+        )?;
+        let rows = stmt.query_map(params![node_id, minute_unix], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let (class, subject, count) = row?;
+            let Some(class) = ConnectionClass::parse(&class) else {
+                continue;
+            };
+            counts.insert((class, subject), count.max(0) as u32);
+        }
+        Ok(Some(StoredMinute {
+            minute,
+            total: total.max(0) as u32,
+            truncated: truncated != 0,
+            partial: partial != 0,
+            classes_observed,
+            counts,
+        }))
+    }
+}
 
 /// Latest recorded full-minute header for one node, used by the Prometheus exporter.
 pub fn local_latest_minute(
     data_dir: &Path,
     node_id: &str,
 ) -> Result<Option<StoredMinute>, TcpConnectionHistoryError> {
-    let store = TcpConnectionHistoryStore::open(data_dir)?;
-    let now = floor_minute(Utc::now());
-    let mut minutes = store.load_minutes(node_id, now - Duration::days(7), now)?;
-    Ok(minutes.pop())
+    if !data_dir.join(STORE_FILE).exists() {
+        return Ok(None);
+    }
+    let store = TcpConnectionHistoryStore::open_read_only(data_dir)
+        .or_else(|_| TcpConnectionHistoryStore::open_existing(data_dir))?;
+    store.latest_minute(node_id)
 }

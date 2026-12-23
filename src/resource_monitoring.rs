@@ -13,6 +13,7 @@ use tokio::{
 };
 use tracing::warn;
 
+mod capability;
 mod recent_rollups;
 mod resource_monitoring_collector;
 mod resource_monitoring_logic;
@@ -119,12 +120,6 @@ pub enum Capability {
     Supported,
     Partial,
     Unsupported,
-}
-
-impl Capability {
-    fn worst(self, other: Self) -> Self {
-        self.max(other)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

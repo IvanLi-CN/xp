@@ -11,11 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{family, sample, sample_f64, sample_f64_with_timestamp, sample_with_timestamp};
 use crate::{
+    inbound_ip_usage::InboundIpUsageSeriesPoint,
     node_history::NodeTrafficRollupSnapshot,
     node_runtime::LocalNodeRuntimeSnapshot,
     resource_monitoring::ResourceRollup,
     traffic_source::{SamplingState, TrafficSampling},
 };
+
+const RESOURCE_REPLAY_BUCKETS: usize = 61;
+const INBOUND_IP_REPLAY_MINUTES: usize = 60;
 
 /// Node-local replay watermark for closed observation buckets.
 ///
@@ -27,12 +31,23 @@ pub struct MetricsReplayState {
     path: Option<PathBuf>,
     last_resource_bucket: i64,
     resource_rollups: Vec<ResourceRollup>,
+    last_traffic_bucket: i64,
+    last_inbound_ip_minute: i64,
+    resource_overflow: bool,
+    traffic_overflow: bool,
+    inbound_ip_overflow: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedReplayState {
+    #[serde(default)]
     last_resource_bucket: i64,
+    #[serde(default)]
     resource_rollups: Vec<ResourceRollup>,
+    #[serde(default)]
+    last_traffic_bucket: i64,
+    #[serde(default)]
+    last_inbound_ip_minute: i64,
 }
 
 impl MetricsReplayState {
@@ -45,9 +60,21 @@ impl MetricsReplayState {
             last_resource_bucket: parsed
                 .as_ref()
                 .map_or(0, |state| state.last_resource_bucket),
-            resource_rollups: parsed.map_or_else(Vec::new, |state| state.resource_rollups),
+            resource_rollups: parsed
+                .as_ref()
+                .map_or_else(Vec::new, |state| state.resource_rollups.clone()),
+            last_traffic_bucket: parsed.as_ref().map_or(0, |state| state.last_traffic_bucket),
+            last_inbound_ip_minute: parsed
+                .as_ref()
+                .map_or(0, |state| state.last_inbound_ip_minute),
+            resource_overflow: false,
+            traffic_overflow: false,
+            inbound_ip_overflow: false,
         };
-        state.resource_rollups.truncate(61);
+        if state.resource_rollups.len() > RESOURCE_REPLAY_BUCKETS {
+            let drop = state.resource_rollups.len() - RESOURCE_REPLAY_BUCKETS;
+            state.resource_rollups.drain(..drop);
+        }
         state
     }
 
@@ -57,8 +84,10 @@ impl MetricsReplayState {
             merged.insert(rollup.bucket_start_unix_seconds, rollup.clone());
         }
         let mut combined = merged.into_values().collect::<Vec<_>>();
-        if combined.len() > 61 {
-            combined.drain(..combined.len() - 61);
+        if combined.len() > RESOURCE_REPLAY_BUCKETS {
+            let drop = combined.len() - RESOURCE_REPLAY_BUCKETS;
+            combined.drain(..drop);
+            self.resource_overflow = true;
         }
         self.resource_rollups = combined;
         let selected = self
@@ -79,6 +108,77 @@ impl MetricsReplayState {
         selected
     }
 
+    pub fn take_new_traffic_buckets(
+        &mut self,
+        traffic: Option<&NodeTrafficRollupSnapshot>,
+    ) -> Option<NodeTrafficRollupSnapshot> {
+        let traffic = traffic?;
+        let mut buckets = traffic
+            .five_minute
+            .iter()
+            .filter_map(|bucket| {
+                let start = parse_rfc3339_unix(&bucket.start_at)?;
+                (start > self.last_traffic_bucket).then(|| (start, bucket.clone()))
+            })
+            .collect::<Vec<_>>();
+        buckets.sort_by_key(|(start, _)| *start);
+        if self.last_traffic_bucket > 0
+            && buckets
+                .first()
+                .is_some_and(|(start, _)| *start > self.last_traffic_bucket.saturating_add(300))
+        {
+            self.traffic_overflow = true;
+        }
+        if let Some((last, _)) = buckets.last() {
+            self.last_traffic_bucket = self.last_traffic_bucket.max(*last);
+            self.persist();
+        }
+        let mut snapshot = traffic.clone();
+        snapshot.five_minute = buckets.into_iter().map(|(_, bucket)| bucket).collect();
+        Some(snapshot)
+    }
+
+    pub fn take_new_inbound_ip_samples(
+        &mut self,
+        samples: &[InboundIpUsageSeriesPoint],
+    ) -> Vec<InboundIpUsageSeriesPoint> {
+        let mut candidates = samples
+            .iter()
+            .filter_map(|sample| {
+                let minute = parse_rfc3339_unix(&sample.minute)?;
+                (minute > self.last_inbound_ip_minute).then(|| (minute, sample.clone()))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(minute, _)| *minute);
+        if candidates.len() > INBOUND_IP_REPLAY_MINUTES {
+            let drop = candidates.len() - INBOUND_IP_REPLAY_MINUTES;
+            candidates.drain(..drop);
+            if self.last_inbound_ip_minute > 0 {
+                self.inbound_ip_overflow = true;
+            }
+        }
+        if self.last_inbound_ip_minute > 0
+            && candidates
+                .first()
+                .is_some_and(|(minute, _)| *minute > self.last_inbound_ip_minute.saturating_add(60))
+        {
+            self.inbound_ip_overflow = true;
+        }
+        if let Some((last, _)) = candidates.last() {
+            self.last_inbound_ip_minute = self.last_inbound_ip_minute.max(*last);
+            self.persist();
+        }
+        candidates.into_iter().map(|(_, sample)| sample).collect()
+    }
+
+    pub fn take_overflow_flags(&mut self) -> (bool, bool, bool) {
+        (
+            std::mem::take(&mut self.resource_overflow),
+            std::mem::take(&mut self.traffic_overflow),
+            std::mem::take(&mut self.inbound_ip_overflow),
+        )
+    }
+
     fn persist(&self) {
         let Some(path) = &self.path else {
             return;
@@ -86,6 +186,8 @@ impl MetricsReplayState {
         let payload = PersistedReplayState {
             last_resource_bucket: self.last_resource_bucket,
             resource_rollups: self.resource_rollups.clone(),
+            last_traffic_bucket: self.last_traffic_bucket,
+            last_inbound_ip_minute: self.last_inbound_ip_minute,
         };
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return;
@@ -108,13 +210,15 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
         "Expected samples in one closed resource minute bucket.",
     );
     for rollup in rollups {
-        sample_with_timestamp(
-            out,
-            "xp_resource_samples_expected",
-            &[],
-            rollup.expected_samples,
-            rollup.bucket_start_unix_seconds.saturating_mul(1_000),
-        );
+        for metric in rollup.values.keys() {
+            sample_with_timestamp(
+                out,
+                "xp_resource_samples_expected",
+                &[("metric", metric.as_str())],
+                rollup.expected_samples,
+                rollup.bucket_start_unix_seconds.saturating_mul(1_000),
+            );
+        }
     }
     family(
         out,
@@ -122,11 +226,46 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
         "Captured samples in one closed resource minute bucket.",
     );
     for rollup in rollups {
+        for metric in rollup.values.keys() {
+            sample_with_timestamp(
+                out,
+                "xp_resource_samples_captured",
+                &[("metric", metric.as_str())],
+                rollup.captured_samples,
+                rollup.bucket_start_unix_seconds.saturating_mul(1_000),
+            );
+        }
+    }
+    family(
+        out,
+        "xp_resource_metric_capability",
+        "Capability of one resource metric in a closed minute bucket.",
+    );
+    for rollup in rollups {
+        for (metric, value) in &rollup.values {
+            sample_with_timestamp(
+                out,
+                "xp_resource_metric_capability",
+                &[
+                    ("metric", metric.as_str()),
+                    ("capability", value.capability.as_str()),
+                ],
+                1,
+                rollup.bucket_start_unix_seconds.saturating_mul(1_000),
+            );
+        }
+    }
+    family(
+        out,
+        "xp_resource_rollup_capability",
+        "Capability of one closed resource minute rollup.",
+    );
+    for rollup in rollups {
         sample_with_timestamp(
             out,
-            "xp_resource_samples_captured",
-            &[],
-            rollup.captured_samples,
+            "xp_resource_rollup_capability",
+            &[("capability", rollup.capability.as_str())],
+            1,
             rollup.bucket_start_unix_seconds.saturating_mul(1_000),
         );
     }
@@ -172,6 +311,27 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
             value,
             bucket.saturating_mul(1_000),
         );
+    }
+}
+
+/// Publish a one-scrape overflow marker so BFF queries can mark affected windows partial.
+pub fn render_replay_overflow(out: &mut String, resource: bool, traffic: bool, inbound_ip: bool) {
+    if !(resource || traffic || inbound_ip) {
+        return;
+    }
+    family(
+        out,
+        "xp_metrics_replay_overflow",
+        "Whether one node-local replay buffer dropped its oldest buckets on this scrape.",
+    );
+    for (stream, overflow) in [
+        ("resource", resource),
+        ("traffic", traffic),
+        ("inbound_ip", inbound_ip),
+    ] {
+        if overflow {
+            sample(out, "xp_metrics_replay_overflow", &[("stream", stream)], 1);
+        }
     }
 }
 
@@ -502,6 +662,34 @@ pub fn render_traffic_history(
                 u8::from(cycle.complete),
                 last_sample_at.saturating_mul(1_000),
             );
+            for (name, help, value) in [
+                (
+                    "xp_traffic_cycle_start_timestamp_seconds",
+                    "Unix time when the current traffic cycle started.",
+                    parse_rfc3339_unix(&cycle.start_at),
+                ),
+                (
+                    "xp_traffic_cycle_end_timestamp_seconds",
+                    "Unix time when the current traffic cycle ends.",
+                    parse_rfc3339_unix(&cycle.end_at),
+                ),
+                (
+                    "xp_traffic_cycle_tracking_since_timestamp_seconds",
+                    "Unix time when traffic tracking started for the current cycle.",
+                    parse_rfc3339_unix(&cycle.tracking_since),
+                ),
+            ] {
+                if let Some(value) = value {
+                    family(out, name, help);
+                    sample_with_timestamp(
+                        out,
+                        name,
+                        &[("mode", cycle.mode.as_str())],
+                        value,
+                        last_sample_at.saturating_mul(1_000),
+                    );
+                }
+            }
         }
     }
     let mut buckets = traffic
@@ -575,16 +763,10 @@ pub fn render_tcp_connection_minute(
     let timestamp_ms = minute.minute.timestamp().saturating_mul(1_000);
     family(
         out,
-        "xp_tcp_connections_total",
+        "xp_tcp_connections",
         "Total TCP connections observed in the latest sampled minute.",
     );
-    sample_with_timestamp(
-        out,
-        "xp_tcp_connections_total",
-        &[],
-        minute.total,
-        timestamp_ms,
-    );
+    sample_with_timestamp(out, "xp_tcp_connections", &[], minute.total, timestamp_ms);
     let mut classes = BTreeMap::<&str, u32>::new();
     for ((class, _subject), count) in &minute.counts {
         *classes.entry(class.as_str()).or_default() += *count;
@@ -636,15 +818,17 @@ pub fn render_inbound_ip_history(
     online_stats_unavailable: bool,
 ) {
     if !samples.is_empty() {
+        let mut sorted = samples
+            .iter()
+            .filter_map(|sample| parse_rfc3339_unix(&sample.minute).map(|ts| (ts, sample)))
+            .collect::<Vec<_>>();
+        sorted.sort_by_key(|(ts, _)| *ts);
         family(
             out,
             "xp_inbound_unique_ips",
             "Unique inbound client IPs observed in one minute.",
         );
-        for sample in samples {
-            let Some(timestamp) = parse_rfc3339_unix(&sample.minute) else {
-                continue;
-            };
+        for (timestamp, sample) in sorted {
             sample_with_timestamp(
                 out,
                 "xp_inbound_unique_ips",

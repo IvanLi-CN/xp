@@ -64,7 +64,8 @@ _Avoid_: Mesh probe, bare "probe", health check, port test
 
 **Endpoint Probe History**:
 The history of hourly **Endpoint Probe** results for one endpoint, with its per-node samples and
-the participation denominator they are reported against, stored in **Observability History**.
+the participation denominator they are reported against, published to **Observability History** and
+queried through the BFF. Phase 1 may read the latest local sample from DesiredState state.
 _Avoid_: Metrics series, uptime history, raw samples
 
 **Endpoint Canary Probe**:
@@ -112,10 +113,16 @@ The long-term record of node and cluster observations stored in an external Prom
 queried through XP. XP publishes and queries it but owns no retention.
 _Avoid_: History Repository, data warehouse, local history
 
+**History Repository** (legacy):
+The self-hosted Phase 1 history store that remains active until Phase 2 removes it. It is distinct
+from **Observability History**.
+_Avoid_: Observability History, Prometheus history
+
 **Replay Buffer**:
-A bounded per-node buffer of closed one-minute observation buckets retained after they are
-produced so they can be replayed with their original timestamps after a scrape outage. It is not
-long-term history.
+A bounded per-node buffer of closed observation buckets (resource minutes, traffic five-minute
+buckets and inbound-IP minutes) retained after they are produced so they can be replayed with their
+original timestamps after a scrape outage. Latest-observation streams re-emit their latest sample
+with its original timestamp. It is not long-term history.
 _Avoid_: History Repository, source outbox, archive
 
 **Observation Gap**:
@@ -126,8 +133,14 @@ _Avoid_: Missing data, error, failure
 
 **Query Quality** (`complete` / `partial`):
 Whether a history query result contains only observed values for the requested window or has a
-known **Observation Gap**. XP derives it from Prometheus samples and quality metrics.
+known **Observation Gap**. XP derives it from Prometheus samples and quality metrics. Legacy
+Phase 1 paths may also report `local_only` when a local node answers without repository coverage.
 _Avoid_: Success, freshness, Repository completeness
+
+**Completeness** (`complete` / `partial` / `local_only`):
+The legacy Phase 1 query-quality vocabulary used by **History Repository** and local history
+paths before Phase 2 removal.
+_Avoid_: Query Quality when referring to legacy repository metadata
 
 **Query Window**:
 The administrator-chosen time range a history query asks about. It is bounded by the request
