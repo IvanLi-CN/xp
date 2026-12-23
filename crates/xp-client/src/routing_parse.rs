@@ -104,7 +104,7 @@ pub(super) fn parse_rule(
     context: &CompileContext<'_>,
 ) -> std::result::Result<(CompiledRule, Option<String>), String> {
     let fields = if is_domain_regex_line(line) {
-        split_domain_regex_rule(line, groups)?
+        split_domain_regex_rule(line, groups, strict_target)?
     } else {
         split_rule_fields(line, true)
     };
@@ -458,6 +458,7 @@ fn is_known_target(value: &str, groups: &CompiledGroups) -> bool {
 fn split_domain_regex_rule<'a>(
     line: &'a str,
     groups: &CompiledGroups,
+    strict_target: bool,
 ) -> std::result::Result<Vec<&'a str>, String> {
     let trimmed = line.trim();
     let rest = &trimmed[13..];
@@ -469,21 +470,21 @@ fn split_domain_regex_rule<'a>(
         return Err("DOMAIN-REGEX needs a regex and target".into());
     }
     let known_last = is_known_target(last, groups);
-    if !known_last {
-        if earlier[1..]
-            .iter()
-            .any(|token| is_known_target(token, groups))
-        {
-            return Err("DOMAIN-REGEX has fields after its target".into());
-        }
-        if last
+    if earlier[1..]
+        .iter()
+        .any(|token| is_known_target(token, groups))
+    {
+        return Err("DOMAIN-REGEX has fields after its target".into());
+    }
+    if !known_last
+        && strict_target
+        && last
             .chars()
             .any(|ch| ch.is_whitespace() || "^$.*+?[](){}|\\".contains(ch))
-        {
-            return Err(format!(
-                "DOMAIN-REGEX has invalid or missing target '{last}'"
-            ));
-        }
+    {
+        return Err(format!(
+            "DOMAIN-REGEX has invalid or missing target '{last}'"
+        ));
     }
     let Some((regex, _)) = rest.rsplit_once(',') else {
         return Err("DOMAIN-REGEX needs a regex and target".into());

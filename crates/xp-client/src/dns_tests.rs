@@ -32,6 +32,24 @@ fn cached_answers_report_the_remaining_ttl() {
 }
 
 #[test]
+fn ttl_zero_answer_records_domain_association_without_caching() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    resolver.store(
+        "example.com",
+        TYPE_A,
+        vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
+        0,
+    );
+    assert!(resolver.lookup("example.com", TYPE_A).is_none());
+    assert_eq!(
+        resolver
+            .domain_for(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+            .as_deref(),
+        Some("example.com")
+    );
+}
+
+#[test]
 fn rejects_a_name_that_cannot_be_encoded() {
     assert!(build_query(1, "", TYPE_A).is_none());
     let long = "a".repeat(64);

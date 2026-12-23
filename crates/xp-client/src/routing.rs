@@ -397,14 +397,14 @@ impl Matcher {
                     let swapped = FlowContext {
                         dest: context.src,
                         port: context.src_port.unwrap_or(0),
-                        domain: context.domain,
+                        domain: None,
                         src: context.dest,
                         src_port: Some(context.port),
                         network: context.network,
                         inbound: context.inbound,
                         process: context.process,
                     };
-                    set.matches(&swapped, domain)
+                    set.matches(&swapped, None)
                 } else {
                     set.matches(context, domain)
                 }
@@ -552,6 +552,27 @@ fn compile_list(
     Ok((rules, diagnostics))
 }
 
+/// Whether any local rule targets `group`. Empty groups referenced by local rules are
+/// retained as a fail-closed `REJECT` group instead of making the document invalid.
+pub(crate) fn local_rules_reference_group(rules: &[String], group: &str) -> bool {
+    rules.iter().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+        let fields = routing_parse::split_rule_fields(line, true);
+        let target = if fields
+            .first()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("MATCH"))
+        {
+            fields.get(1)
+        } else {
+            fields.get(2)
+        };
+        target.is_some_and(|target| target.trim() == group)
+    })
+}
+
 pub(super) fn push_diagnostic(
     diagnostics: &mut Vec<RuleDiagnostic>,
     source: &str,
@@ -574,3 +595,7 @@ mod tests;
 #[cfg(test)]
 #[path = "routing_group_tests.rs"]
 mod group_tests;
+
+#[cfg(test)]
+#[path = "routing_rule_tests.rs"]
+mod rule_tests;

@@ -440,13 +440,16 @@ impl Netstack {
             let socket = sockets.get_mut::<tcp::Socket>(conn.handle);
             let app_closed = conn.shared.app_closed.load(Ordering::Acquire);
             let flow_done = conn.shared.flow_done.load(Ordering::Acquire);
+            if flow_done {
+                // The flow task is gone (for example a REJECT decision). Drop queued LAN
+                // bytes even when the socket can no longer receive, so TimeWait can be reaped.
+                conn.shared.to_tunnel.lock().expect("ring").clear();
+            }
             if socket.may_recv() {
                 let mut chunk = [0u8; COPY_CHUNK];
                 if flow_done {
-                    // The flow task is gone (for example a REJECT decision). Drain and drop
-                    // whatever the LAN peer still sends so the ring cannot keep the socket
-                    // alive until the 300-second idle timeout.
-                    conn.shared.to_tunnel.lock().expect("ring").clear();
+                    // Drain and drop whatever the LAN peer still sends so the ring cannot
+                    // keep the socket alive until the 300-second idle timeout.
                     loop {
                         match socket.recv_slice(&mut chunk) {
                             Ok(0) | Err(_) => break,

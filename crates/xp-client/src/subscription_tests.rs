@@ -566,6 +566,65 @@ fn relay_groups_are_skipped_with_a_diagnostic() {
 }
 
 #[test]
+fn rejects_yaml_alias_expansion() {
+    let body = "proxies:\n  - &p\n    name: a\n    type: ss\n  - *p\n";
+    let error = import_mihomo(body, "k").expect_err("alias must be rejected");
+    assert!(
+        format!("{error:#}").contains("anchors and aliases"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn skips_invalid_imported_group_names() {
+    let body = r#"
+proxies:
+  - name: node
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "serverpsk:userpsk"
+proxy-groups:
+  - name: GLOBAL
+    type: select
+    proxies: [node]
+  - name: " Spaced"
+    type: select
+    proxies: [node]
+  - name: node
+    type: select
+    proxies: [node]
+  - name: Duplicate
+    type: select
+    proxies: [node]
+  - name: Duplicate
+    type: select
+    proxies: [node]
+  - name: Good
+    type: select
+    proxies: [node]
+"#;
+    let report = import_mihomo(body, "k").expect("profile");
+    let groups = report.groups.expect("groups");
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].name, "Duplicate");
+    assert_eq!(groups[1].name, "Good");
+    for needle in [
+        "reserved",
+        "whitespace",
+        "collides with an endpoint",
+        "duplicate name",
+    ] {
+        assert!(
+            report.skipped.iter().any(|item| item.contains(needle)),
+            "missing {needle}: {:?}",
+            report.skipped
+        );
+    }
+}
+
+#[test]
 fn geoip_object_records_extract_country_codes() {
     let value = serde_json::json!({
         "country": {"iso_code": "CN"},

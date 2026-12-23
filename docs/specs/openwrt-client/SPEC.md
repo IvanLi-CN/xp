@@ -182,10 +182,12 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 查询带 EDNS0 `OPT` 记录时，应答必须带自己的 `OPT`（公布 1232），有效上限取
   `min(客户端公布值, 1232)` 且不低于 512；客户端没带 `OPT` 时不得擅自添加。
 - 拦截的 A/AAAA 上游答案同时进入有界、带 TTL、LRU 淘汰的 **Domain Association** 表，供域名
-  规则匹配；TTL 为 0 或未经过本解析器的查询不产生关联，关联表上限为 soft 4096 项、
-  hard 1024 项（见 REQ-PROFILE）。
+  规则匹配；TTL 为 0 的答案仍以最小有界 TTL 写入关联但不进入应答缓存，未经过本解析器的
+  查询不产生关联，关联表上限为 soft 4096 项、hard 1024 项（见 REQ-PROFILE）。
 - 实际用于 DNS 上游的端点改变时清空 DNS 缓存与 Domain Association，避免用上一节点看到的结果
   回答新节点下的查询；仅切换规则或为规则增加端点池而 DNS 端点未变时保留缓存与关联。
+- `global` 模式的 DNS 上游跟随 `GLOBAL` 当前成员；`GLOBAL` 解析为 `REJECT` 或无可用成员时
+  返回 `SERVFAIL`，不得回退 WAN 直连。
 - 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
   绑定 `wan_iface`（Linux `SO_BINDTODEVICE`）；A 与 AAAA 并行发出，各用独立 socket 以保证
   应答不串，每次最多两次尝试、5 秒超时；两条都拿到地址时优先返回 A。
@@ -368,8 +370,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   domain provider 行支持精确域名、`.` 仅子域、`+.` 精确加子域与 `*` / `?` 通配符。
   规则与 provider 边界：规则上限按档位 4096/1024，单行 512 字节，逻辑嵌套 16 层，诊断最多 64 条；
   rule-provider 总条目上限 16384，抓取最多 128 个且合计不超过 16 MiB（proxy-provider 32 个、
-  合计不超过 16 MiB）；GeoIP 合并后范围上限 524288、原始 CIDR 上限 2000000，缺失国家只影响引用
-  它的规则诊断。
+  合计不超过 16 MiB、解析出的端点合计不超过 4096 个）；provider/GeoIP 解析总超时 120 秒，
+  订阅 YAML 拒绝 anchor/alias 展开；GeoIP 合并后范围上限 524288、原始 CIDR 上限 2000000、
+  扫描网络条目上限 2000000 且扫描不超过 30 秒，缺失国家只影响引用它的规则诊断。
   `MATCH` 必须位于合并规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。`GEOSITE`、
   `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
   必须报告诊断，不得静默当作任意目标。

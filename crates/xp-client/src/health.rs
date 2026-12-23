@@ -9,6 +9,7 @@
 use crate::dispatch::{Dispatcher, RoutingSnapshot};
 use crate::dns::Resolver;
 use crate::policy_groups::{HealthRegistry, ProbeTarget};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,43 +20,85 @@ use xp_transport::Target;
 
 const PROBE_BATCH: usize = 8;
 
+type ProbeKey = (String, String, u64, u64);
+
+fn probe_key(target: &ProbeTarget) -> ProbeKey {
+    (
+        target.endpoint_id.clone(),
+        target.url.clone(),
+        target.interval_secs,
+        target.timeout_ms,
+    )
+}
+
 pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
     let notify = dispatcher.change_notify();
+    let mut next_due: HashMap<ProbeKey, Instant> = HashMap::new();
     loop {
         let snapshot = dispatcher.snapshot();
-        let interval = snapshot.rules.groups.probe_interval_secs();
-        let dns_before = snapshot.dns_endpoint();
+        let targets = snapshot.rules.groups.probe_targets();
+        let current_keys: HashSet<ProbeKey> = targets.iter().map(probe_key).collect();
+        next_due.retain(|key, _| current_keys.contains(key));
+        let now = Instant::now();
+        let due: Vec<ProbeTarget> = targets
+            .iter()
+            .filter(|target| {
+                next_due
+                    .get(&probe_key(target))
+                    .is_none_or(|due| *due <= now)
+            })
+            .cloned()
+            .collect();
+        for target in &due {
+            next_due.insert(
+                probe_key(target),
+                now + Duration::from_secs(target.interval_secs),
+            );
+        }
+        let dns_before = snapshot.dns_route();
         let notified = notify.notified();
         tokio::pin!(notified);
-        let probe = probe_snapshot(snapshot.clone(), resolver.clone());
+        let probe = probe_snapshot(snapshot.clone(), resolver.clone(), due.clone());
         tokio::pin!(probe);
         let cancelled = tokio::select! {
             _ = &mut probe => false,
             _ = &mut notified => true,
         };
         if cancelled {
-            if snapshot.dns_endpoint() != dns_before {
+            for target in &due {
+                next_due.remove(&probe_key(target));
+            }
+            if snapshot.dns_route() != dns_before {
                 resolver.clear();
             }
             continue;
         }
-        if snapshot.dns_endpoint() != dns_before {
+        if snapshot.dns_route() != dns_before {
             resolver.clear();
         }
+        let sleep_for = targets
+            .iter()
+            .filter_map(|target| next_due.get(&probe_key(target)))
+            .min()
+            .map(|due| due.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|| Duration::from_secs(snapshot.rules.groups.probe_interval_secs()));
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+            _ = tokio::time::sleep(sleep_for) => {}
             _ = &mut notified => {}
         }
     }
 }
 
-async fn probe_snapshot(snapshot: Arc<RoutingSnapshot>, resolver: Arc<Resolver>) {
-    let targets = snapshot.rules.groups.probe_targets();
+async fn probe_snapshot(
+    snapshot: Arc<RoutingSnapshot>,
+    resolver: Arc<Resolver>,
+    targets: Vec<ProbeTarget>,
+) {
     if targets.is_empty() {
         return;
     }
     let health = snapshot.rules.groups.health();
-    let mut observed_dns = snapshot.dns_endpoint();
+    let mut observed_dns = snapshot.dns_route();
     for batch in targets.chunks(PROBE_BATCH) {
         let mut tasks = JoinSet::new();
         for target in batch {
@@ -72,7 +115,7 @@ async fn probe_snapshot(snapshot: Arc<RoutingSnapshot>, resolver: Arc<Resolver>)
             {
                 eprintln!("xp-client: health probe task failed: {error}");
             }
-            let current_dns = snapshot.dns_endpoint();
+            let current_dns = snapshot.dns_route();
             if current_dns != observed_dns {
                 resolver.clear();
                 observed_dns = current_dns;

@@ -11,6 +11,7 @@ use regex::Regex;
 use serde_yaml_ng::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 const DEFAULT_GEOIP_MMDB_URL: &str =
@@ -18,6 +19,82 @@ const DEFAULT_GEOIP_MMDB_URL: &str =
 const MAX_PROXY_PROVIDERS: usize = 32;
 const MAX_RULE_PROVIDERS: usize = 128;
 const MAX_PROVIDER_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_PROXY_ENTRIES: usize = 4096;
+pub(super) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_GEOIP_SCANNED_NETWORKS: usize = 2_000_000;
+const GEOIP_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Rejects YAML anchors and aliases before serde_yaml_ng expands them into independent
+/// values. Provider bodies have no legitimate need for aliases, and an alias tree can grow
+/// far past the byte cap before the parser reports a value.
+pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut block_indent: Option<usize> = None;
+    for line in body.lines() {
+        let indent = line.chars().take_while(|ch| *ch == ' ').count();
+        if let Some(base) = block_indent {
+            if line.trim().is_empty() || indent > base {
+                continue;
+            }
+            block_indent = None;
+        }
+        let mut prev: Option<char> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+                continue;
+            }
+            if in_single {
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        in_single = false;
+                    }
+                }
+                continue;
+            }
+            match ch {
+                '#' if prev.is_none_or(|value| value.is_whitespace()) => break,
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '&' | '*'
+                    if prev.is_none_or(|value| {
+                        value.is_whitespace() || matches!(value, ':' | '-' | ',' | '[' | '{')
+                    }) =>
+                {
+                    anyhow::bail!("YAML anchors and aliases are not supported in subscriptions");
+                }
+                '|' | '>'
+                    if prev.is_none_or(|value| {
+                        value.is_whitespace() || matches!(value, ':' | '-')
+                    }) && {
+                        let rest = chars.clone().collect::<String>();
+                        let rest = rest.trim();
+                        rest.is_empty()
+                            || rest
+                                .chars()
+                                .all(|value| value == '-' || value == '+' || value.is_ascii_digit())
+                    } =>
+                {
+                    block_indent = Some(indent);
+                }
+                _ => {}
+            }
+            prev = Some(ch);
+        }
+    }
+    Ok(())
+}
 
 pub(super) async fn fetch_proxy_providers(
     document: &Value,
@@ -33,6 +110,7 @@ pub(super) async fn fetch_proxy_providers(
     );
     let mut resolved = BTreeMap::new();
     let mut total_bytes = 0usize;
+    let mut total_entries = 0usize;
     for (key, spec) in providers {
         let name = key
             .as_str()
@@ -55,6 +133,7 @@ pub(super) async fn fetch_proxy_providers(
             total_bytes <= MAX_PROVIDER_TOTAL_BYTES,
             "proxy-provider bodies exceed the {MAX_PROVIDER_TOTAL_BYTES} byte cap"
         );
+        reject_yaml_aliases(&body).with_context(|| format!("parse proxy-provider '{name}'"))?;
         let provider: Value = serde_yaml_ng::from_str(&body)
             .with_context(|| format!("parse proxy-provider '{name}'"))?;
         let proxies = match provider.get("proxies") {
@@ -64,6 +143,18 @@ pub(super) async fn fetch_proxy_providers(
                 .with_context(|| format!("proxy-provider '{name}' proxies is not a list"))?,
             None => Vec::new(),
         };
+        anyhow::ensure!(
+            proxies.len() <= MAX_PROXY_ENTRIES,
+            "proxy-provider '{name}' has {} proxies, over the {MAX_PROXY_ENTRIES} limit",
+            proxies.len()
+        );
+        total_entries = total_entries
+            .checked_add(proxies.len())
+            .context("proxy-provider entry count overflow")?;
+        anyhow::ensure!(
+            total_entries <= MAX_PROXY_ENTRIES,
+            "proxy-providers have {total_entries} proxies, over the {MAX_PROXY_ENTRIES} limit"
+        );
         resolved.insert(name.to_owned(), proxies);
     }
     Ok(resolved)
@@ -461,10 +552,23 @@ pub(super) async fn fetch_geoip_tables(
         .map(|country| (country, CountryRanges::default()))
         .collect();
     let mut total = 0usize;
+    let mut scanned = 0usize;
+    let started = Instant::now();
     for item in reader
         .networks(WithinOptions::default())
         .context("iterate geoip database")?
     {
+        scanned += 1;
+        anyhow::ensure!(
+            scanned <= MAX_GEOIP_SCANNED_NETWORKS,
+            "geoip database has more than {MAX_GEOIP_SCANNED_NETWORKS} networks"
+        );
+        if scanned.is_multiple_of(4096) {
+            anyhow::ensure!(
+                started.elapsed() < GEOIP_SCAN_TIMEOUT,
+                "geoip database scan exceeded {GEOIP_SCAN_TIMEOUT:?}"
+            );
+        }
         let lookup = item.context("read geoip network")?;
         let network = lookup.network().context("read geoip network range")?;
         let value: serde_json::Value = lookup

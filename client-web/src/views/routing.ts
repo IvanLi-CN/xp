@@ -185,30 +185,41 @@ export function selectRoutingMode(): void {
 
 async function saveMode(mode: RoutingMode): Promise<void> {
   const generation = sessionGeneration;
-  loadEpoch += 1;
   modeSaving = true;
   routingMutating = true;
   setModeRadiosDisabled(true);
   updateModeHint(mode);
   setOutcome("routingResult", { tone: "info", text: "" });
   try {
-    const reply = await api<RoutingReply>("/api/routing", {
-      method: "PUT",
-      body: JSON.stringify({ mode }),
-    });
+    let reply: RoutingReply;
+    try {
+      reply = await api<RoutingReply>("/api/routing", {
+        method: "PUT",
+        body: JSON.stringify({ mode }),
+      });
+    } catch (error) {
+      if (generation === sessionGeneration) {
+        setFailure("routingResult", (error as Error).message, {
+          kind: "state",
+          message: "路由模式未切换，当前运行配置不变。",
+        });
+        restoreModeRadio();
+      }
+      return;
+    }
     if (generation !== sessionGeneration) return;
     savedMode = reply.mode ?? mode;
     setSuccess("routingResult", `已切换：${MODE_LABELS[savedMode]}`);
-    await page.refresh();
-    if (generation !== sessionGeneration) return;
-    await loadRouting(true, true);
-  } catch (error) {
-    if (generation === sessionGeneration) {
+    try {
+      await page.refresh();
+      if (generation !== sessionGeneration) return;
+      await loadRouting(true, true);
+    } catch (error) {
+      if (generation !== sessionGeneration) return;
       setFailure("routingResult", (error as Error).message, {
         kind: "state",
-        message: "路由模式未切换，当前运行配置不变。",
+        message: "路由模式已切换，但刷新页面状态失败，请重试。",
       });
-      restoreModeRadio();
     }
   } finally {
     if (generation === sessionGeneration) {
@@ -455,7 +466,7 @@ function groupCard(group: ProxyGroup): HTMLElement {
   current.className = "proxy-group-current";
   current.textContent =
     group.type === "load-balance"
-      ? "当前：轮询选择"
+      ? `当前：${group.strategy && group.strategy !== "round-robin" ? group.strategy : "轮询选择"}`
       : `当前：${selected ? endpointDisplayName(selected) : "（未选择）"}`;
   currentRow.append(current);
   if (selected) {
@@ -563,28 +574,38 @@ function renderGroups(): void {
 async function chooseMember(groupName: string, member: string): Promise<void> {
   if (selectionSaving || routingMutating) return;
   const generation = sessionGeneration;
-  loadEpoch += 1;
   const next = { ...selections, [groupName]: member };
   selectionSaving = true;
   routingMutating = true;
   renderGroups();
   setOutcome("routingResult", { tone: "info", text: "" });
   try {
-    await api<RoutingReply>("/api/routing", {
-      method: "PUT",
-      body: JSON.stringify({ mode: savedMode, group_selections: next }),
-    });
+    try {
+      await api<RoutingReply>("/api/routing", {
+        method: "PUT",
+        body: JSON.stringify({ mode: savedMode, group_selections: next }),
+      });
+    } catch (error) {
+      if (generation === sessionGeneration) {
+        setFailure("routingResult", (error as Error).message, {
+          kind: "state",
+          message: "策略组选择未保存，当前运行配置不变。",
+        });
+      }
+      return;
+    }
     if (generation !== sessionGeneration) return;
     selections = next;
     setSuccess("routingResult", `已切换 ${groupName} → ${endpointDisplayName(member)}`);
-    await page.refresh();
-    if (generation !== sessionGeneration) return;
-    await loadRouting(true, true);
-  } catch (error) {
-    if (generation === sessionGeneration) {
+    try {
+      await page.refresh();
+      if (generation !== sessionGeneration) return;
+      await loadRouting(true, true);
+    } catch (error) {
+      if (generation !== sessionGeneration) return;
       setFailure("routingResult", (error as Error).message, {
         kind: "state",
-        message: "策略组选择未保存，当前运行配置不变。",
+        message: "策略组选择已保存，但刷新页面状态失败，请重试。",
       });
     }
   } finally {
@@ -628,12 +649,12 @@ function cancelRulesEditing(): void {
   rulesEditing = false;
   rulesDirty = false;
   renderRules();
+  byId<HTMLButtonElement>("routingEditRules").focus();
 }
 
 async function saveRules(): Promise<void> {
   if (routingMutating) return;
   const generation = sessionGeneration;
-  loadEpoch += 1;
   if (!rulesLoaded) {
     await loadRouting(true);
     if (generation !== sessionGeneration || !rulesLoaded || routingMutating) return;
@@ -650,24 +671,37 @@ async function saveRules(): Promise<void> {
   cancel.disabled = true;
   routingMutating = true;
   setOutcome("routingResult", { tone: "info", text: "" });
+  let saved = false;
   try {
-    await api<RoutingReply>("/api/routing", {
-      method: "PUT",
-      body: JSON.stringify({ mode: savedMode, rules }),
-    });
+    try {
+      await api<RoutingReply>("/api/routing", {
+        method: "PUT",
+        body: JSON.stringify({ mode: savedMode, rules }),
+      });
+    } catch (error) {
+      if (generation === sessionGeneration) {
+        setFailure("routingResult", (error as Error).message, {
+          kind: "input",
+          message: "本地规则未保存，当前运行配置不变。",
+        });
+      }
+      return;
+    }
     if (generation !== sessionGeneration) return;
     localRules = rules;
     rulesEditing = false;
     rulesDirty = false;
+    saved = true;
     setSuccess("routingResult", `已保存本地规则：${rules.length} 条`);
-    await page.refresh();
-    if (generation !== sessionGeneration) return;
-    await loadRouting(true, true);
-  } catch (error) {
-    if (generation === sessionGeneration) {
+    try {
+      await page.refresh();
+      if (generation !== sessionGeneration) return;
+      await loadRouting(true, true);
+    } catch (error) {
+      if (generation !== sessionGeneration) return;
       setFailure("routingResult", (error as Error).message, {
-        kind: "input",
-        message: "本地规则未保存，当前运行配置不变。",
+        kind: "state",
+        message: "本地规则已保存，但刷新页面状态失败，请重试。",
       });
     }
   } finally {
@@ -678,6 +712,7 @@ async function saveRules(): Promise<void> {
       cancel.disabled = false;
       renderRules();
       renderGroups();
+      if (saved) byId<HTMLButtonElement>("routingEditRules").focus();
     }
   }
 }

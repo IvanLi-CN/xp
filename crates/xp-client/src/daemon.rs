@@ -652,10 +652,14 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             // Persist before touching the running core: a failed write must not leave the
             // process on a policy that the next restart silently discards.
             store::save(&state.config_path, &config)?;
-            if (state.core_running().await || config.core_can_run_with(state.profile))
+            let was_running = state.core_running().await;
+            if (was_running || config.core_can_run_with(state.profile))
                 && let Err(error) = state.apply_config(&config).await
             {
                 let _ = store::save(&state.config_path, &previous);
+                if !was_running {
+                    let _ = state.stop_core().await;
+                }
                 return Err(error);
             }
             let summary = state.routing_summary(&config);

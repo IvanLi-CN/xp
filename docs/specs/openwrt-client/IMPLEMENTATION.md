@@ -32,10 +32,10 @@ README 均已明示。
   `Resolver::clear()`。快照构造继承上一代 `HealthRegistry`，并只对确定选中的端点要求解析
   成功；动态组中暂时不可解析的成员跳过建池并由健康探测标为不健康。
 - DNS：`global` 经 `GLOBAL` 选中成员、有池的 `rule` 经当前选中端点，在隧道内 DNS-over-TCP；
-  `direct` / 无池规则集经 WAN 直连同一 `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA
-  答案写入有界（soft 4096 / hard 1024）、带 TTL 的
-  `IP → 域名` 关联表，域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配
-  IP/端口规则。
+  `GLOBAL` 解析为 `REJECT` 或无可用成员时返回 `SERVFAIL`，不回退 WAN；`direct` / 无池规则集
+  经 WAN 直连同一 `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA 答案写入有界（soft 4096 /
+  hard 1024）、带 TTL 的 `IP → 域名` 关联表，TTL 0 仍以最小有界 TTL 写入关联但不进入应答缓存，
+  域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配 IP/端口规则。
 - 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
   本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。Mihomo `mode:` 导入到
   `routing.mode`，使 `mode: rule` 的订阅应用后立即按规则分流。
@@ -507,7 +507,9 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
 
 Mihomo profile 同时支持 HTTP `proxy-providers`：导入时按 provider 的 `url` 拉取
 `proxies:` 并解析为端点，`proxy-groups` 的 `use` / `filter` / `exclude-filter` /
-`empty-fallback` 展开为具体成员；provider 拉取失败按导入失败处理。切换订阅 URL 时，若旧
+`empty-fallback` 展开为具体成员；provider 拉取失败按导入失败处理。订阅 YAML 拒绝
+anchor/alias 展开；provider 解析端点合计上限 4096 个，provider/GeoIP 解析总超时 120 秒；
+GeoIP 扫描网络条目上限 2000000 且不超过 30 秒。切换订阅 URL 时，若旧
 `selected` 不在新集合中则清除并按新集合重新选择，旧订阅的选中项不会阻塞新订阅应用。
 `RULE-SET`、`GEOIP` 与 `PROCESS-NAME` 按导入的 provider / GeoIP 表编译；provider 缺失或 GeoIP
 未加载时进入订阅规则诊断。
@@ -693,7 +695,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
   断言 `since` 有值且 `reset_at` 为 null，升级后断言 `reset_at` 有值。页面显示同一对事实。
   计数本身仍不跨进程持久化，这是选择不做闪存写放大，不是静默归零。
 - **DNS**：TTL 缓存（LRU 淘汰，命中提升为最近使用）、剩余 TTL、问答一致性校验（name/qtype/qclass）、按档位 soft 64 / hard 16 的解析并发上限
-  与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、`activate` 清缓存与同名合并、
+  与 `dns_dropped`、1232 字节 TC、非 IN 的 NOTIMP、大小写折叠、实际 DNS 端点变化时清缓存与同名合并、
   EDNS0 缓冲协商与 A/AAAA 并行引导解析均已实现；EDNS0 侧应答自带 `OPT`（公布 1232），有效
   上限取 `min(客户端公布值, 1232)` 且不低于 512，客户端未带 `OPT` 时不添加。传输上限与报文
   上限分开：TCP 路径按 16 位长度前缀的框架上限（`STREAM_LIMIT`）应答，不再套用 UDP 的 1232；

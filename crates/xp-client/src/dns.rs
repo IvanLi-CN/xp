@@ -244,15 +244,17 @@ impl Resolver {
     }
 
     fn store(&self, name: &str, qtype: u16, addresses: Vec<IpAddr>, ttl: u32) {
-        if ttl == 0 {
-            // TTL 0 means "do not cache": the upstream is forcing a re-resolution.
-            return;
-        }
         let mut addresses = addresses;
         addresses.truncate(MAX_CACHED_ADDRESSES);
+        // TTL 0 means "do not cache": the upstream is forcing a re-resolution. The answer
+        // still carries IP-to-domain association for routing, with the minimum bounded TTL.
+        let cacheable = ttl != 0;
         let ttl = ttl.clamp(MIN_TTL, MAX_TTL);
         let expires = Instant::now() + Duration::from_secs(u64::from(ttl));
         self.domains.record(name, &addresses, expires);
+        if !cacheable {
+            return;
+        }
         let mut cache = self.cache.lock().expect("cache");
         if cache.len() >= cache.cap().get() {
             let now = Instant::now();

@@ -19,7 +19,10 @@ use url::Url;
 #[path = "subscription_providers.rs"]
 mod subscription_providers;
 
-use subscription_providers::{fetch_geoip_tables, fetch_proxy_providers, fetch_rule_providers};
+use subscription_providers::{
+    MAX_PROXY_ENTRIES, RESOLVE_TIMEOUT, fetch_geoip_tables, fetch_proxy_providers,
+    fetch_rule_providers, reject_yaml_aliases,
+};
 
 #[path = "subscription_groups.rs"]
 mod subscription_groups;
@@ -54,7 +57,9 @@ pub struct ImportReport {
 
 /// Parses a Mihomo profile. `client_key` fills the REALITY client private key.
 pub fn import_mihomo(text: &str, client_key: &str) -> Result<ImportReport> {
+    reject_yaml_aliases(text)?;
     let document: Value = serde_yaml_ng::from_str(text).context("parse mihomo profile")?;
+    ensure_proxy_entries(&document, &BTreeMap::new())?;
     Ok(import_mihomo_document(
         &document,
         client_key,
@@ -70,6 +75,7 @@ pub async fn import_mihomo_resolved(
     client_key: &str,
     headers: &[(String, String)],
 ) -> Result<ImportReport> {
+    reject_yaml_aliases(text)?;
     let document: Value = serde_yaml_ng::from_str(text).context("parse mihomo profile")?;
     resolve_mihomo_document(&document, client_key, headers).await
 }
@@ -79,16 +85,40 @@ async fn resolve_mihomo_document(
     client_key: &str,
     headers: &[(String, String)],
 ) -> Result<ImportReport> {
-    let providers = fetch_proxy_providers(document, headers).await?;
-    let rule_providers = fetch_rule_providers(document, headers).await?;
-    let geoip = fetch_geoip_tables(document, &rule_providers, headers).await?;
-    Ok(import_mihomo_document(
-        document,
-        client_key,
-        &providers,
-        &rule_providers,
-        &geoip,
-    ))
+    let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, async {
+        let providers = fetch_proxy_providers(document, headers).await?;
+        ensure_proxy_entries(document, &providers)?;
+        let rule_providers = fetch_rule_providers(document, headers).await?;
+        let geoip = fetch_geoip_tables(document, &rule_providers, headers).await?;
+        Ok::<ImportReport, anyhow::Error>(import_mihomo_document(
+            document,
+            client_key,
+            &providers,
+            &rule_providers,
+            &geoip,
+        ))
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("subscription provider resolution timed out after {RESOLVE_TIMEOUT:?}")
+    })??;
+    Ok(resolved)
+}
+
+fn ensure_proxy_entries(document: &Value, providers: &BTreeMap<String, Vec<Value>>) -> Result<()> {
+    let main = document
+        .get("proxies")
+        .and_then(Value::as_sequence)
+        .map_or(0, Vec::len);
+    let provider: usize = providers.values().map(Vec::len).sum();
+    let total = main
+        .checked_add(provider)
+        .context("proxy entry count overflow")?;
+    anyhow::ensure!(
+        total <= MAX_PROXY_ENTRIES,
+        "subscription has {total} proxies, over the {MAX_PROXY_ENTRIES} limit"
+    );
+    Ok(())
 }
 
 fn import_mihomo_document(
@@ -142,7 +172,7 @@ fn import_mihomo_document(
     let rules = profile_rules(document, &mut skipped);
     let endpoint_names: BTreeSet<String> = endpoints
         .iter()
-        .map(|endpoint| endpoint.name.clone())
+        .flat_map(|endpoint| [endpoint.name.clone(), endpoint.id.clone()])
         .collect();
     let groups = profile_groups(document, providers, &endpoint_names, &mut skipped);
     let sub_rules = profile_sub_rules(document, &mut skipped);
@@ -217,6 +247,7 @@ fn profile_rules(document: &Value, skipped: &mut Vec<String>) -> Vec<String> {
 pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
     let text = text.trim_start_matches('\u{feff}').trim();
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
+    reject_yaml_aliases(text)?;
     // A projection is authoritative, including when it names no endpoint at all, so it is
     // recognised before the feed shapes and never falls through to them.
     if is_projection_document(text) {
@@ -238,6 +269,7 @@ pub async fn import_text_resolved(
 ) -> Result<ImportReport> {
     let text = text.trim_start_matches('\u{feff}').trim();
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
+    reject_yaml_aliases(text)?;
     if is_projection_document(text) {
         return import_projection(text, client_key);
     }

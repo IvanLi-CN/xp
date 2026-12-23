@@ -9,8 +9,11 @@ use crate::config::{
     ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, ProjectionState, SubscriptionConfig,
 };
 use crate::daemon::{DaemonState, apply_endpoints};
-use crate::daemon_util::{replace_subscription_rules, selected_endpoint_survives};
+use crate::daemon_util::{
+    replace_subscription_rules, selected_endpoint_survives, usable_endpoints,
+};
 use crate::routing::{RoutingMode, RuleProvider};
+use crate::store;
 use crate::subscription;
 use anyhow::Result;
 use sha2::{Digest as _, Sha256};
@@ -101,23 +104,39 @@ pub(crate) async fn install(
     body: &str,
     expect_unchanged: bool,
 ) -> Result<Installed> {
+    // Provider and GeoIP resolution performs network I/O. Hold the config lock only while
+    // reading the document and re-check the feed after the fetch; otherwise every admin write
+    // waits behind a slow provider for up to the resolution deadline.
+    let client_key = {
+        let _write = state.config.lock().await;
+        let mut config = ClientConfig::load(&state.config_path)?;
+        if expect_unchanged {
+            ensure_feed_unchanged(&config, url)?;
+        }
+        let had_key = config
+            .reality_private_key
+            .as_deref()
+            .is_some_and(|key| key.len() >= 32);
+        let key = ensure_client_key(&mut config)?;
+        if !had_key {
+            store::save(&state.config_path, &config)?;
+        }
+        key
+    };
+    let report =
+        subscription::import_text_resolved(body, &client_key, &state.pull_headers()).await?;
     let _write = state.config.lock().await;
     let mut config = ClientConfig::load(&state.config_path)?;
+    if expect_unchanged {
+        // The operator may have repointed or cleared the feed while the body was in flight.
+        // Installing then would resurrect an exit set they just removed.
+        ensure_feed_unchanged(&config, url)?;
+    }
     let previous_url = config.subscription.as_ref().map(|feed| feed.url.clone());
     let interval_secs = config
         .subscription
         .as_ref()
         .and_then(|feed| feed.interval_secs);
-    if expect_unchanged {
-        // The operator may have repointed or cleared the feed while the body was in flight.
-        // Installing then would resurrect an exit set they just removed.
-        match config.subscription.as_ref() {
-            Some(feed) if feed.url == url => {}
-            Some(_) => anyhow::bail!("subscription url changed while the feed was fetching"),
-            None => anyhow::bail!("subscription was cleared while the feed was fetching"),
-        }
-    }
-    let client_key = ensure_client_key(&mut config)?;
     let subscription::ImportReport {
         endpoints,
         skipped,
@@ -128,15 +147,15 @@ pub(crate) async fn install(
         rule_providers,
         geoip,
         sub_rules,
-    } = subscription::import_text_resolved(body, &client_key, &state.pull_headers()).await?;
+    } = report;
     // Switching to another feed replaces the exit set. A pin that belonged to the previous
     // feed must not make the new subscription fail; keep it only when the new set still
     // contains that endpoint.
-    if previous_url.as_deref() != Some(url)
-        && !config.selected.is_empty()
-        && !selected_endpoint_survives(&config, &endpoints)
-    {
-        config.selected.clear();
+    if previous_url.as_deref() != Some(url) && !config.selected.is_empty() {
+        let (usable, _) = usable_endpoints(&config, endpoints.clone());
+        if !selected_endpoint_survives(&config, &usable) {
+            config.selected.clear();
+        }
     }
     let updated_at = now_stamp();
     config.subscription = Some(SubscriptionConfig {
@@ -173,6 +192,14 @@ pub(crate) async fn install(
         selected: config.selected.clone(),
         updated_at,
     })
+}
+
+fn ensure_feed_unchanged(config: &ClientConfig, url: &str) -> Result<()> {
+    match config.subscription.as_ref() {
+        Some(feed) if feed.url == url => Ok(()),
+        Some(_) => anyhow::bail!("subscription url changed while the feed was fetching"),
+        None => anyhow::bail!("subscription was cleared while the feed was fetching"),
+    }
 }
 
 fn apply_imported_policy(

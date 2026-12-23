@@ -12,6 +12,13 @@ use xp_transport::{Flow, Pool, Target};
 
 const DIRECT_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsRoute {
+    Direct,
+    Reject,
+    Endpoint(String),
+}
+
 /// One complete routing generation: mode, compiled rules, and (when needed) the selected
 /// transport pool. Replaced atomically on `Activate`; established flows keep the snapshot they
 /// were opened with.
@@ -41,31 +48,37 @@ impl RoutingSnapshot {
         }
     }
 
-    /// Endpoint used for the DNS upstream. `None` means the WAN path. Global mode follows
-    /// the `GLOBAL` group, matching the data plane instead of using the legacy selected
-    /// endpoint; rule mode keeps using the selected endpoint when a tunnel exists.
-    pub fn dns_endpoint(&self) -> Option<String> {
+    /// Path used for the DNS upstream. Global mode follows the `GLOBAL` group, matching the
+    /// data plane; a rejected or unavailable `GLOBAL` selection must not fall back to WAN.
+    pub fn dns_route(&self) -> DnsRoute {
         match self.mode {
-            RoutingMode::Direct => None,
+            RoutingMode::Direct => DnsRoute::Direct,
             RoutingMode::Global => match self
                 .rules
                 .resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned()))
             {
-                ResolvedTarget::Endpoint(id) if self.pools.contains_key(&id) => Some(id),
-                ResolvedTarget::Endpoint(_) => None,
+                ResolvedTarget::Endpoint(id) if self.pools.contains_key(&id) => {
+                    DnsRoute::Endpoint(id)
+                }
+                ResolvedTarget::Endpoint(_) => DnsRoute::Reject,
                 ResolvedTarget::Proxy => self
                     .selected_endpoint
                     .clone()
-                    .filter(|id| self.pools.contains_key(id)),
-                ResolvedTarget::Direct | ResolvedTarget::Reject => None,
+                    .filter(|id| self.pools.contains_key(id))
+                    .map(DnsRoute::Endpoint)
+                    .unwrap_or(DnsRoute::Reject),
+                ResolvedTarget::Direct => DnsRoute::Direct,
+                ResolvedTarget::Reject => DnsRoute::Reject,
             },
             RoutingMode::Rule => {
                 if self.pools.is_empty() {
-                    None
+                    DnsRoute::Direct
                 } else {
                     self.selected_endpoint
                         .clone()
                         .filter(|id| self.pools.contains_key(id))
+                        .map(DnsRoute::Endpoint)
+                        .unwrap_or(DnsRoute::Direct)
                 }
             }
         }
@@ -133,15 +146,18 @@ impl Dispatcher {
     /// table: the selected mode picks its path, which keeps resolution from recursing.
     pub async fn connect_dns(&self, target: &Target) -> io::Result<Flow> {
         let snapshot = self.snapshot.load_full();
-        let Some(id) = snapshot.dns_endpoint() else {
-            return direct_connect(target, snapshot.wan_iface.as_deref()).await;
-        };
-        let pool = snapshot
-            .pool_for(&id)
-            .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
-        pool.connect(target)
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))
+        match snapshot.dns_route() {
+            DnsRoute::Direct => direct_connect(target, snapshot.wan_iface.as_deref()).await,
+            DnsRoute::Reject => Err(io::Error::other("DNS upstream rejected by policy")),
+            DnsRoute::Endpoint(id) => {
+                let pool = snapshot
+                    .pool_for(&id)
+                    .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
+                pool.connect(target)
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))
+            }
+        }
     }
 }
 

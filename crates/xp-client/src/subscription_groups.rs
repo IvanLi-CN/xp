@@ -1,6 +1,6 @@
 //! Mihomo policy-group expansion for subscription import.
 
-use crate::policy_groups::{GroupType, ProxyGroup, is_builtin_member_name};
+use crate::policy_groups::{GroupType, ProxyGroup, is_builtin_member_name, is_reserved_group_name};
 use regex::Regex;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
@@ -114,6 +114,7 @@ pub(super) fn profile_groups(
         })
         .collect();
     let mut groups = Vec::new();
+    let mut seen_names = BTreeSet::new();
     for (index, item) in sequence.iter().enumerate() {
         let group: RawProxyGroup = match serde_yaml_ng::from_value(item.clone()) {
             Ok(group) => group,
@@ -127,6 +128,32 @@ pub(super) fn profile_groups(
                 "proxy group '{}': relay is not supported by xp-client",
                 group.name
             ));
+            continue;
+        }
+        let name = group.name.trim();
+        if name.is_empty() {
+            skipped.push(format!("proxy group '{}': name is empty", group.name));
+            continue;
+        }
+        if name != group.name {
+            skipped.push(format!(
+                "proxy group '{}': name has leading or trailing whitespace",
+                group.name
+            ));
+            continue;
+        }
+        if is_reserved_group_name(name) {
+            skipped.push(format!("proxy group '{name}': name is reserved"));
+            continue;
+        }
+        if endpoint_names.contains(name) {
+            skipped.push(format!(
+                "proxy group '{name}': name collides with an endpoint"
+            ));
+            continue;
+        }
+        if !seen_names.insert(name.to_owned()) {
+            skipped.push(format!("proxy group '{name}': duplicate name"));
             continue;
         }
         let mut members = group.proxies;

@@ -826,7 +826,14 @@ fn provider_bad_lines_become_diagnostics() {
 #[test]
 fn geoip_adjacent_ranges_merge_before_limit() {
     let cidrs: Vec<String> = (0..=524_288)
-        .map(|index| format!("10.{}.{}.0/24", (index / 65_536) % 256, (index / 256) % 256))
+        .map(|index| {
+            format!(
+                "{}.{}.{}.0/24",
+                10 + index / 65_536,
+                (index / 256) % 256,
+                index % 256
+            )
+        })
         .collect();
     let config = RoutingConfig {
         mode: RoutingMode::Rule,
@@ -836,11 +843,11 @@ fn geoip_adjacent_ranges_merge_before_limit() {
     };
     let compiled = config.compile().expect("merged geoip compiles");
     assert_eq!(
-        compiled.decide(RoutingMode::Rule, &ctx("10.8.0.5", 80, None)),
+        compiled.decide(RoutingMode::Rule, &ctx("18.0.0.5", 80, None)),
         PolicyTarget::Reject
     );
     assert_eq!(
-        compiled.decide(RoutingMode::Rule, &ctx("10.8.1.5", 80, None)),
+        compiled.decide(RoutingMode::Rule, &ctx("18.0.1.5", 80, None)),
         PolicyTarget::Direct
     );
 }

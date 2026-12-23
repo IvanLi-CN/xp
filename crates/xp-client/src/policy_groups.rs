@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "policy_probe.rs"]
+mod policy_probe;
+pub use policy_probe::ProbeTarget;
+
 #[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyGroup {
     pub name: String,
@@ -131,13 +135,6 @@ impl HealthRegistry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbeTarget {
-    pub endpoint_id: String,
-    pub url: String,
-    pub timeout_ms: u64,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct CompiledGroups {
     groups: BTreeMap<String, CompiledGroup>,
@@ -204,42 +201,6 @@ impl CompiledGroups {
         self.health = health;
     }
 
-    pub fn probe_interval_secs(&self) -> u64 {
-        self.groups
-            .values()
-            .filter(|group| group.url.is_some() && uses_test_url(group.kind))
-            .map(|group| group.interval.unwrap_or(30))
-            .min()
-            .unwrap_or(30)
-            .clamp(5, 300)
-    }
-
-    pub fn probe_targets(&self) -> Vec<ProbeTarget> {
-        let mut seen = BTreeSet::new();
-        let mut targets = Vec::new();
-        for group in self.groups.values() {
-            let Some(url) = group.url.as_deref() else {
-                continue;
-            };
-            if !uses_test_url(group.kind) {
-                continue;
-            }
-            let mut endpoints = BTreeSet::new();
-            self.collect_group(&group.name, &mut BTreeSet::new(), &mut endpoints);
-            endpoints.retain(|endpoint_id| !self.unavailable.contains(endpoint_id));
-            for endpoint_id in endpoints {
-                if seen.insert((endpoint_id.clone(), url.to_owned())) {
-                    targets.push(ProbeTarget {
-                        endpoint_id,
-                        url: url.to_owned(),
-                        timeout_ms: group.timeout.unwrap_or(5_000).clamp(500, 30_000),
-                    });
-                }
-            }
-        }
-        targets
-    }
-
     pub fn resolve_target(&self, target: &PolicyTarget) -> ResolvedTarget {
         let mut visited = BTreeSet::new();
         self.resolve_inner(target, &mut visited, true)
@@ -255,6 +216,54 @@ impl CompiledGroups {
     pub fn requires_proxy(&self, target: &PolicyTarget) -> bool {
         let mut visited = BTreeSet::new();
         self.needs_proxy(target, &mut visited)
+    }
+
+    /// Whether resolving `target` can select the legacy `PROXY` alias rather than a concrete
+    /// endpoint. Global mode only needs the legacy selected endpoint when this is true.
+    pub fn can_select_proxy(&self, target: &PolicyTarget) -> bool {
+        let mut visited = BTreeSet::new();
+        self.can_select_proxy_inner(target, &mut visited)
+    }
+
+    fn can_select_proxy_inner(
+        &self,
+        target: &PolicyTarget,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match target {
+            PolicyTarget::Proxy => true,
+            PolicyTarget::Direct | PolicyTarget::Reject | PolicyTarget::Endpoint(_) => false,
+            PolicyTarget::Group(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                let result = self.groups.get(name).is_some_and(|group| match group.kind {
+                    GroupType::Select | GroupType::Relay => self
+                        .choose_member(group, None, false)
+                        .is_some_and(|member| self.member_can_select_proxy(&member, visited)),
+                    GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance => group
+                        .members
+                        .iter()
+                        .any(|member| self.member_can_select_proxy(member, visited)),
+                });
+                visited.remove(name);
+                result
+            }
+        }
+    }
+
+    fn member_can_select_proxy(
+        &self,
+        member: &GroupMember,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match member {
+            GroupMember::Proxy => true,
+            GroupMember::Group(name) => {
+                self.can_select_proxy_inner(&PolicyTarget::Group(name.clone()), visited)
+            }
+            GroupMember::Direct | GroupMember::Reject | GroupMember::Endpoint(_) => false,
+        }
     }
 
     pub fn collect_endpoints(&self, target: &PolicyTarget, out: &mut BTreeSet<String>) {
@@ -502,6 +511,13 @@ pub(crate) fn is_reserved_target_name(name: &str) -> bool {
     )
 }
 
+pub(crate) fn is_reserved_group_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP"
+    )
+}
+
 pub(crate) fn is_builtin_member_name(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_uppercase().as_str(),
@@ -578,10 +594,7 @@ fn collect_group_names(configs: &[ProxyGroup]) -> Result<BTreeSet<String>> {
                 group.name
             );
         }
-        if matches!(
-            name.to_ascii_uppercase().as_str(),
-            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP"
-        ) {
+        if is_reserved_group_name(name) {
             bail!("proxy group name '{name}' is reserved");
         }
         if !names.insert(name.to_owned()) {
@@ -693,7 +706,10 @@ fn compile_group(
         members,
         selected: selected.clone(),
         default_selected,
-        current: Arc::new(Mutex::new(selected.clone())),
+        current: Arc::new(Mutex::new(match config.kind {
+            GroupType::Select | GroupType::Relay => selected.clone(),
+            GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance => None,
+        })),
         url: config.url.clone(),
         interval: config.interval,
         tolerance: config.tolerance,
@@ -877,21 +893,11 @@ impl CompiledGroups {
                         best = Some((latency, member));
                     }
                 }
-                let current = group
-                    .current
-                    .lock()
-                    .expect("group current")
-                    .clone()
-                    .or_else(|| group.selected.clone())
-                    .or_else(|| group.default_selected.clone());
+                let current = group.current.lock().expect("group current").clone();
                 let Some((best_latency, best_member)) = best else {
-                    let chosen = current
+                    return current
                         .filter(|member| self.member_available(member))
                         .or_else(|| available.first().map(|member| (*member).clone()));
-                    if advance && let Some(member) = &chosen {
-                        *group.current.lock().expect("group current") = Some(member.clone());
-                    }
-                    return chosen;
                 };
                 let chosen = if let Some(tolerance) = group.tolerance
                     && let Some(current) = current.as_ref()

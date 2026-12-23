@@ -221,7 +221,7 @@ PY
 cleanup() {
   kill ${CL:-} ${PX:-} ${HTTP:-} 2>/dev/null || true
   wait 2>/dev/null || true
-  ip rule del from 10.20.0.0/24 lookup 100 2>/dev/null || true
+  while ip rule del from 10.20.0.0/24 lookup 100 2>/dev/null; do :; done
   ip route flush table 100 2>/dev/null || true
   ip route del 10.99.0.1/32 2>/dev/null || true
   iptables -D FORWARD -i lan-root -j ACCEPT 2>/dev/null || true
@@ -258,6 +258,7 @@ ip -n xp-s1 addr add 10.99.1.2/24 dev veth-srv
 ip -n xp-s1 link set veth-srv up
 ip -n xp-s1 link set lo up
 ip -n xp-s1 addr add 10.99.0.1/32 dev lo
+ip route del 10.99.0.1/32 2>/dev/null || true
 ip route add 10.99.0.1/32 via 10.99.1.2 dev veth-root
 ip netns exec xp-s1 python3 "$WORK/origin.py" > http.log 2>&1 &
 HTTP=$!
@@ -293,6 +294,8 @@ for _ in $(seq 1 100); do
 done
 [ -d /sys/class/net/xp0 ] || { echo "xp0 did not appear" >&2; tail -20 client.log >&2; exit 3; }
 sysctl -qw net.ipv4.conf.xp0.rp_filter=0 2>/dev/null || true
+while ip rule del from 10.20.0.0/24 lookup 100 2>/dev/null; do :; done
+ip route flush table 100 2>/dev/null || true
 ip rule add from 10.20.0.0/24 lookup 100
 ip route add default dev xp0 table 100
 wait_for_control "$WORK/client.sock" || { echo "control socket did not become ready" >&2; tail -20 client.log >&2; exit 3; }

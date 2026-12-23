@@ -21,7 +21,8 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    原快照。`direct` 与不解析到需要拨号目标的规则集允许不配置可用端点。
 2. **直接拨号与拒绝**：`Direct` 由 core 直接建立 TCP 连接到目标地址（有 `wan_iface` 时
    `SO_BINDTODEVICE`），从主路由表经 WAN 出站，不经过 `xp-transport` 池，也不回流 TUN；
-   `Reject` 在读取首包前关闭会话，不建立出站。打包侧的路由规则无需调整。
+   `Reject` 在读取首包前关闭会话，不建立出站；`REJECT-DROP` 与 `REJECT` 等价，采用同一
+   关闭语义。打包侧的路由规则无需调整。
 3. **规则语言范围**：支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、
    `DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6`、`IP-SUFFIX`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`、
    `SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`、`OR`、`NOT` 与
@@ -36,7 +37,8 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    名、端点名或 `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`。`PROXY` 保留为当前选中端点别名，
    订阅中的未知目标仍归一为 `PROXY` 并写入诊断。core 后台按组的 `url`/`interval`/`timeout`
    经成员隧道探测测试 URL 主机的 TCP 端口，健康记录按 `(endpoint, url)` 隔离；`url-test` 选
-   健康且延迟最低的成员并尊重 `tolerance`，`fallback` 选首个健康成员，`load-balance` 仅支持
+   健康且延迟最低的成员并尊重 `tolerance`（首次没有运行时 current 时直接选最低延迟成员，
+   `tolerance` 只对已建立的运行时 current 生效），`fallback` 选首个健康成员，`load-balance` 仅支持
    `round-robin` 轮询健康成员；无健康数据或全部不健康时回退到成员顺序；组无法解析到可用
    成员时 fail-closed 为 `REJECT`，不回落 `DIRECT`；`relay` 链式组不支持。
 5. **规则来源与失败语义**：本地规则 `routing.rules` 严格校验、错误拒绝保存；Mihomo profile 的
@@ -49,7 +51,8 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    带 TTL 与容量上限，不实现 SNI/HTTP Host 嗅探；直接 IP、DoH/DoT 或未经过本客户端的域名没有
    关联，只能匹配 IP/端口规则。DNS 请求本身不参与规则：`global` 经 `GLOBAL` 选中成员、有
    端点的 `rule` 经当前选中端点，在隧道内 TCP 访问 `dns.upstream`；`direct`（及无池的规则集）
-   经 WAN TCP 直连同一上游。实际 DNS 端点改变时清空 DNS 缓存与映射，仅切换规则或新增不相关
+   经 WAN TCP 直连同一上游；`GLOBAL` 解析为 `REJECT` 或无可用成员时 DNS 返回 `SERVFAIL`，
+   不得回退 WAN。实际 DNS 端点改变时清空 DNS 缓存与映射，仅切换规则或新增不相关
    端点池时保留。
 7. **配置兼容与降级**：保持 `schema_version: 1`，新增可选 `routing` 字段；旧 core 会忽略该
    字段，因此非 `global` 模式降级回不识别路由的构建前必须恢复默认配置。管理 API 增加

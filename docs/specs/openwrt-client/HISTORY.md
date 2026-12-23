@@ -1,5 +1,24 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-23：PR #587 四次评审整改
+
+- 刷新：配置锁不再跨 provider/GeoIP 网络解析持有；解析后重新检查订阅 URL；切换 feed 时按
+  过滤后的可用端点判断 stale selection。
+- 路由与 DNS：Global 模式不再强制构建未使用的 legacy selected endpoint；`GLOBAL` 解析为
+  `REJECT` 或无可用成员时 DNS 返回 `SERVFAIL`；TTL 0 答案仍写入最小有界 Domain Association；
+  修复 `RULE-SET,...,src` 误用目的域名匹配。
+- 端点与规则：重映射保留同名换地址引用和稳定 endpoint ID，重复显示名统一 first-wins；本地
+  规则引用的空组保留为 `REJECT` fail-closed；`PUT /api/routing` 回滚停止新启动的 core；修复
+  lenient `DOMAIN-REGEX` 含空白/元字符目标与严格模式多余目标。
+- 策略组与资源边界：`url-test` 无运行时 current 时直接选最低延迟成员，tolerance 仅作用于
+  已建立 current；健康探测按组 interval 调度并保留每组 timeout；订阅 YAML 拒绝 anchor/alias，
+  端点合计上限 4096，provider/GeoIP 总超时 120 秒，GeoIP 扫描上限 2000000 网络/30 秒。
+- 管理页：模式/组/规则写入不再使初始加载失效；PUT 成功后的页面刷新失败不再误报未保存；规则
+  编辑取消/保存后焦点回到编辑按钮；load-balance 当前标签按 strategy 展示。
+- 文档与门禁：ADR 0054 定义 `REJECT-DROP`、DNS fail-closed 与 url-test tolerance 语义；
+  SPEC/IMPLEMENTATION 更新 TTL 0、provider 边界与 DNS 端点清理；打包 README 修正 profile
+  诊断描述；routing e2e 预清理遗留 rule/route。
+
 ## 2026-12-22：PR #587 评审整改
 
 - 快照构建：动态策略组按任一成员可能被选中来建池，`select` 只解析当前选中端点；动态组

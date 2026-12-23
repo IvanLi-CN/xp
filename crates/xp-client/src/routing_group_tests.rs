@@ -228,6 +228,35 @@ fn url_test_tolerance_tracks_the_runtime_current_member() {
 }
 
 #[test]
+fn url_test_without_runtime_current_picks_lowest_latency() {
+    let url = "https://example.test/204";
+    let mut ut = group("UT", crate::policy_groups::GroupType::UrlTest, &["a", "b"]);
+    ut.url = Some(url.into());
+    ut.tolerance = Some(50);
+    let config = RoutingConfig {
+        proxy_groups: vec![ut],
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    let health = compiled.groups.health();
+    health.record("a", url, true, 80);
+    health.record("b", url, true, 40);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("b".into())
+    );
+}
+
+#[test]
 fn select_group_url_is_not_probed_or_used_for_health() {
     let mut inner = group(
         "Inner",

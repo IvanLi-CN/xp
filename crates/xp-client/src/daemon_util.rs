@@ -111,51 +111,57 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             .and_modify(|entry| *entry = None)
             .or_insert(Some(key));
     }
-    let new_by_key: BTreeMap<(String, String), String> = config
-        .endpoints
-        .iter()
-        .map(|endpoint| {
-            (
-                (endpoint.name.clone(), endpoint.server.address.clone()),
-                endpoint.id.clone(),
-            )
-        })
-        .collect();
-    let new_by_name: BTreeMap<String, String> = config
-        .endpoints
-        .iter()
-        .map(|endpoint| (endpoint.name.clone(), endpoint.id.clone()))
-        .collect();
-    let new_ids: BTreeSet<String> = config
-        .endpoints
-        .iter()
-        .map(|endpoint| endpoint.id.clone())
-        .collect();
+    let mut new_by_key = BTreeMap::new();
+    let mut new_by_name = BTreeMap::new();
+    let mut new_ids = BTreeSet::new();
+    for endpoint in &config.endpoints {
+        new_by_key
+            .entry((endpoint.name.clone(), endpoint.server.address.clone()))
+            .or_insert_with(|| endpoint.id.clone());
+        // Match `endpoint_index`: duplicate display names resolve to the first endpoint.
+        new_by_name
+            .entry(endpoint.name.clone())
+            .or_insert_with(|| endpoint.id.clone());
+        new_ids.insert(endpoint.id.clone());
+    }
     let map = |value: &str| -> Option<String> {
-        if let Some(key) = old_by_id.get(value) {
-            return new_by_key.get(key).cloned();
-        }
-        if let Some(Some(key)) = old_by_name.get(value) {
-            return new_by_key.get(key).cloned();
-        }
         if new_ids.contains(value) {
             return Some(value.to_owned());
         }
+        if let Some(key) = old_by_id.get(value) {
+            if let Some(id) = new_by_key.get(key) {
+                return Some(id.clone());
+            }
+            if matches!(old_by_name.get(&key.0), Some(Some(_)))
+                && let Some(id) = new_by_name.get(&key.0)
+            {
+                return Some(id.clone());
+            }
+            return None;
+        }
+        if let Some(old) = old_by_name.get(value) {
+            return match old {
+                Some(key) => new_by_key
+                    .get(key)
+                    .cloned()
+                    .or_else(|| new_by_name.get(value).cloned()),
+                None => None,
+            };
+        }
         if let Some(id) = new_by_name.get(value) {
             return Some(id.clone());
-        }
-        if old_by_name.contains_key(value) {
-            return None;
         }
         // Not an endpoint id in either document: a group name, DIRECT, REJECT, etc.
         Some(value.to_owned())
     };
     if !config.selected.is_empty() {
-        if let Some(key) = old_by_id.get(&config.selected) {
-            config.selected = new_by_key.get(key).cloned().unwrap_or_default();
-        } else if !new_ids.contains(&config.selected) {
-            config.selected.clear();
-        }
+        config.selected = if new_ids.contains(&config.selected) {
+            config.selected.clone()
+        } else {
+            map(&config.selected)
+                .filter(|id| new_ids.contains(id))
+                .unwrap_or_default()
+        };
     }
     if let Some(projection) = &mut config.projection
         && !projection.preferred_selected.is_empty()
@@ -202,13 +208,27 @@ pub(crate) fn selected_endpoint_survives(config: &ClientConfig, endpoints: &[End
 /// core instead of failing validation on a dangling group.
 pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
     loop {
-        let empty: BTreeSet<String> = config
+        let mut empty = BTreeSet::new();
+        let mut fail_closed = BTreeSet::new();
+        for group in &config.routing.proxy_groups {
+            if group.proxies.is_empty() {
+                if crate::routing::local_rules_reference_group(&config.routing.rules, &group.name) {
+                    fail_closed.insert(group.name.clone());
+                } else {
+                    empty.insert(group.name.clone());
+                }
+            }
+        }
+        for group in &mut config.routing.proxy_groups {
+            if fail_closed.contains(&group.name) {
+                group.proxies = vec!["REJECT".to_owned()];
+                group.default_selected = None;
+            }
+        }
+        config
             .routing
-            .proxy_groups
-            .iter()
-            .filter(|group| group.proxies.is_empty())
-            .map(|group| group.name.clone())
-            .collect();
+            .group_selections
+            .retain(|name, _| !fail_closed.contains(name));
         if empty.is_empty() {
             break;
         }

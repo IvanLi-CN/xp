@@ -360,7 +360,10 @@ async fn dynamic_group_builds_pools_and_skips_optional_bad_endpoint() {
         .expect("dynamic group snapshot");
     assert!(snapshot.pools.contains_key("a"));
     assert!(!snapshot.pools.contains_key("b"));
-    assert_eq!(snapshot.dns_endpoint().as_deref(), Some("a"));
+    assert_eq!(
+        snapshot.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint("a".into())
+    );
     let health = snapshot.rules.groups.health();
     health.record("a", "https://example.test/204", true, 12);
     let next =
@@ -408,7 +411,7 @@ async fn skipped_endpoint_is_not_selected_by_a_dynamic_group() {
         .expect("snapshot");
     assert_eq!(
         snapshot.rules.resolve(&PolicyTarget::Group("FB".into())),
-        ResolvedTarget::Endpoint("a".into())
+        crate::routing::ResolvedTarget::Endpoint("a".into())
     );
 }
 
@@ -422,5 +425,39 @@ async fn global_legacy_proxy_builds_the_selected_endpoint_pool() {
         .await
         .expect("snapshot");
     assert!(snapshot.pools.contains_key(""));
-    assert_eq!(snapshot.dns_endpoint().as_deref(), Some(""));
+    assert_eq!(
+        snapshot.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint(String::new())
+    );
+}
+
+#[tokio::test]
+async fn global_ignores_unused_selected_endpoint() {
+    let mut cfg = config();
+    cfg.wan_iface = None;
+    cfg.endpoints = vec![
+        Endpoint {
+            id: "a".into(),
+            name: "A".into(),
+            server: hysteria2("not-a-host-port"),
+        },
+        Endpoint {
+            id: "b".into(),
+            name: "B".into(),
+            server: hysteria2("127.0.0.1:24443"),
+        },
+    ];
+    cfg.selected = "a".into();
+    cfg.routing.mode = RoutingMode::Global;
+    cfg.routing.group_selections =
+        std::collections::BTreeMap::from([("GLOBAL".into(), "B".into())]);
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("unused selected endpoint must not block GLOBAL");
+    assert!(snapshot.pools.contains_key("b"));
+    assert!(!snapshot.pools.contains_key("a"));
+    assert_eq!(
+        snapshot.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint("b".into())
+    );
 }

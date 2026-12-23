@@ -1,9 +1,9 @@
 //! Client configuration document (ADR 0051).
 
-use crate::dispatch::RoutingSnapshot;
+use crate::dispatch::{DnsRoute, RoutingSnapshot};
 use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
-use crate::routing::{CompiledRouting, PolicyTarget, ResolvedTarget, RoutingConfig, RoutingMode};
+use crate::routing::{CompiledRouting, PolicyTarget, RoutingConfig, RoutingMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -629,8 +629,13 @@ pub(crate) async fn build_routing_snapshot_with_health(
     if compiled.requires_proxy(config.routing.mode) {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
-        let selected_needed =
-            config.routing.mode == RoutingMode::Rule || config.routing.mode == RoutingMode::Global;
+        let selected_needed = match config.routing.mode {
+            RoutingMode::Rule => true,
+            RoutingMode::Global => compiled
+                .groups
+                .can_select_proxy(&PolicyTarget::Group("GLOBAL".to_owned())),
+            RoutingMode::Direct => false,
+        };
         if selected_needed {
             needed.insert(selected_id.clone());
             strict.insert(selected_id.clone());
@@ -684,41 +689,21 @@ pub(crate) async fn build_routing_snapshot_with_health(
         }
     }
     compiled.groups.exclude_unavailable(&skipped);
-    let dns_endpoint = match config.routing.mode {
-        RoutingMode::Direct => None,
-        RoutingMode::Global => {
-            match compiled.resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned())) {
-                ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => Some(id),
-                ResolvedTarget::Endpoint(_) => None,
-                ResolvedTarget::Proxy => selected_endpoint
-                    .clone()
-                    .filter(|id| pools.contains_key(id)),
-                ResolvedTarget::Direct | ResolvedTarget::Reject => None,
-            }
-        }
-        RoutingMode::Rule => {
-            if pools.is_empty() {
-                None
-            } else {
-                selected_endpoint
-                    .clone()
-                    .filter(|id| pools.contains_key(id))
-            }
-        }
-    };
-    let dns_key = dns_endpoint
-        .as_ref()
-        .map(|id| key_parts.get(id).cloned().unwrap_or_else(|| id.clone()))
-        .unwrap_or_else(|| "direct".to_owned());
-    let endpoint_key = Some(format!("dns={dns_key}"));
-    Ok(RoutingSnapshot {
+    let mut snapshot = RoutingSnapshot {
         mode: config.routing.mode,
         rules: compiled,
         pools,
         selected_endpoint,
         wan_iface: config.wan_iface.clone(),
-        endpoint_key,
-    })
+        endpoint_key: None,
+    };
+    let dns_key = match snapshot.dns_route() {
+        DnsRoute::Direct => "direct".to_owned(),
+        DnsRoute::Reject => "reject".to_owned(),
+        DnsRoute::Endpoint(id) => key_parts.get(&id).cloned().unwrap_or(id),
+    };
+    snapshot.endpoint_key = Some(format!("dns={dns_key}"));
+    Ok(snapshot)
 }
 
 /// Ensures the client document has a REALITY private key, generating one when absent.
