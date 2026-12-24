@@ -6,9 +6,9 @@
 //! a completed tunnel handshake to the target port is enough to separate a dead endpoint from a
 //! live one without linking a TLS client into the core.
 
-use crate::dispatch::{Dispatcher, RoutingSnapshot};
+use crate::dispatch::{Dispatcher, RoutingSnapshot, direct_connect};
 use crate::dns::Resolver;
-use crate::policy_groups::{HealthRegistry, ProbeTarget};
+use crate::policy_groups::{DIRECT_PROBE_ID, HealthRegistry, ProbeTarget};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -37,7 +37,16 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
     let mut next_due: HashMap<ProbeKey, Instant> = HashMap::new();
     loop {
         let snapshot = dispatcher.snapshot();
-        let targets = snapshot.rules.groups.probe_targets();
+        let targets: Vec<ProbeTarget> = snapshot
+            .rules
+            .groups
+            .probe_targets()
+            .into_iter()
+            .filter(|target| {
+                target.endpoint_id == DIRECT_PROBE_ID
+                    || snapshot.pools.contains_key(&target.endpoint_id)
+            })
+            .collect();
         let current_keys: HashSet<ProbeKey> = targets.iter().map(probe_key).collect();
         next_due.retain(|key, _| current_keys.contains(key));
         let now = Instant::now();
@@ -126,11 +135,16 @@ async fn probe_snapshot(
 }
 
 async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &HealthRegistry) {
-    let Some(pool) = snapshot.pools.get(&target.endpoint_id) else {
+    let direct = target.endpoint_id == DIRECT_PROBE_ID;
+    let pool = if direct {
+        None
+    } else {
+        snapshot.pools.get(&target.endpoint_id).cloned()
+    };
+    if !direct && pool.is_none() {
         health.record(&target.endpoint_id, &target.url, false, 0);
         return;
-    };
-    let pool = Arc::clone(pool);
+    }
     let started = Instant::now();
     let probe = async {
         let Ok(url) = Url::parse(&target.url) else {
@@ -146,9 +160,18 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
         };
         let mut tasks = JoinSet::new();
         for address in addresses {
-            let pool = Arc::clone(&pool);
             let host = address.ip().to_string();
-            tasks.spawn(async move { pool.connect(&Target::new(host, port)).await.is_ok() });
+            if let Some(pool) = &pool {
+                let pool = Arc::clone(pool);
+                tasks.spawn(async move { pool.connect(&Target::new(host, port)).await.is_ok() });
+            } else {
+                let wan_iface = snapshot.wan_iface.clone();
+                tasks.spawn(async move {
+                    direct_connect(&Target::new(host, port), wan_iface.as_deref())
+                        .await
+                        .is_ok()
+                });
+            }
         }
         let mut reachable = false;
         while let Some(result) = tasks.join_next().await {

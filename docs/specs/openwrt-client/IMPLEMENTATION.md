@@ -42,10 +42,12 @@ README 均已明示。
 - 策略组：`policy_groups.rs` 编译 `routing.proxy_groups`（`select` / `url-test` / `fallback` /
   `load-balance`）与内置 `GLOBAL`；校验重名、保留名、未知成员、选择越界与环；成员解析为
   端点、策略组或 `DIRECT`/`REJECT`/`PROXY`。`routing.group_selections` 保存手动选择，端点
-  刷新按名称+地址把旧 id 重映射到新 id。规则目标按组名/端点名解析，`GLOBAL` 交给 `global`
+  刷新按名称+地址把旧 id 重映射到新 id，并保留新策略组名和 `REJECT`/`REJECT-DROP` 等价选择。规则目标按组名/端点名解析，`GLOBAL` 交给 `global`
   模式；快照为被引用的端点建立独立 `Pool`，`ResolvedTarget` 在连接时解析到具体端点。
   `health.rs` 在 core 内后台按组 `url` / `interval` / `timeout` 探测端点，把健康与连接延迟写入
-  共享 `HealthRegistry`；`fallback` 选首个健康成员，`url-test` 选健康且延迟最低成员并尊重
+  共享 `HealthRegistry`；动态组缺省 `url` 使用 `http://www.gstatic.com/generate_204`；同一
+  `(endpoint, url)` 按最短 interval、最长 timeout 去重；只探测已建池的端点与 `DIRECT`，
+  `DIRECT` 通过直接拨号探测并写入健康记录；`fallback` 选首个健康成员，`url-test` 选健康且延迟最低成员并尊重
   `tolerance`，`load-balance` 在健康成员间轮询。探测只做经成员隧道到测试 URL 主机的 TCP 建连，
   不发起 TLS/HTTP 请求；DNS 解析与建连共用组 `timeout`，按批并发探测；健康按 `(endpoint, url)`
   隔离；`load-balance` 仅接受 `round-robin`，其他 `load-balance` 策略在编译期报错；
@@ -57,21 +59,25 @@ README 均已明示。
   `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
   支持 `no-resolve`/`src` 与端口范围；`FlowContext` 携带源地址/端口与入站类型。
   `IP-SUFFIX` 按地址低位前缀位比较并接受 IPv4/IPv6；`IP-CIDR`/`SRC-IP-CIDR` 也同时接受
-  IPv4/IPv6；`DOMAIN-REGEX` 保留逗号/括号/转义，
+  IPv4/IPv6；`DOMAIN-REGEX` 保留逗号/括号/转义，空表达式在顶层、逻辑子规则与 provider 行均拒绝；
   provider 行同样受单行 512 字节与逻辑嵌套 16 层限制。`RULE-SET` 支持 classical / ipcidr /
-  domain provider 与 `src` 参数，provider 单行错误进入诊断而不是中止导入；`GEOIP` /
+  domain provider 与 `src` 参数，`src` 规则集内普通与 `SRC-*` 匹配都读取源地址/端口；
+  provider 单行错误进入诊断而不是中止导入；`GEOIP` /
   `SRC-GEOIP` 按导入的 GeoIP 表匹配，合并相邻 CIDR 后按 524,288 个范围上限计数，
   最终展开的 CIDR 也限制在 524,288 个以内；
   `PROCESS-NAME` 按 FlowContext 进程字段匹配。`routing.sub_rules` 随订阅
   保存供查看，但尚未作为 `SUB-RULE` 规则执行。
-- 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`rules_count`、
+- 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`revision`、`rules_count`、
   `subscription_rules_count`、`groups_count` 与 `diagnostics`，不再在 2 秒轮询中携带规则原文，
-  并缓存编译摘要；`GET /api/routing` 按需返回本地 `rules`、`proxy_groups` 与
-  `group_selections`；`PUT /api/routing`
+  并缓存编译摘要；`GET /api/routing` 按需返回 `revision`、本地 `rules`、`proxy_groups` 与
+  `group_selections`；`PUT /api/routing` 接受
+  `{mode?, rules?, proxy_groups?, group_selections?, selected?}`，
+  缺省字段保持不变，`group_selections` 合并更新，`selected` 同步遗留选中端点；
   先校验并持久化，再热应用模式、本地规则与策略组；`client-web` 参考 Zashboard 提供“策略”/
   “规则”视图切换、模式分段选择、策略组筛选、全部收起/展开与策略组卡片（组名、类型、当前
   成员及元信息、成员网格）。`select` 组成员点击即切换并立即调用 `PUT /api/routing` 持久化，
-  非 `select` 组只读展示自动选择，不在管理页编辑策略组定义。本地规则默认只读展示，点击
+  非 `select` 组只读展示自动选择（不把配置成员标为运行时 current），不在管理页编辑策略组定义；
+  模式、规则与选择分别提交，取消规则编辑重新拉取详情，异步刷新不抢回已移走的焦点。本地规则默认只读展示，点击
   “编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本保存；不提供图形化逐条规则配置器。
 - 指标：`/api/status` 与 core metric 快照新增 `direct_flows` / `proxy_flows` /
   `rejected_flows` 计数。
@@ -509,7 +515,8 @@ node B 在 LAN 内另一台 `192.168.31.6:20016`），在第二台上放 echo �
 Mihomo profile 同时支持 HTTP `proxy-providers`：导入时按 provider 的 `url` 拉取
 `proxies:` 并解析为端点，`proxy-groups` 的 `use` / `filter` / `exclude-filter` /
 `empty-fallback` 展开为具体成员；provider 拉取失败按导入失败处理。订阅与 provider YAML 拒绝
-anchor/alias 展开；provider 解析端点合计上限 4096 个，provider/GeoIP 解析总超时 120 秒；
+anchor/alias 展开，扫描覆盖 `---` 文档标记、flow `?` key 与块标量头注释；JSON projection 先识别、
+不经过 YAML 扫描；provider 解析端点合计上限 4096 个，provider/GeoIP 解析总超时 120 秒；
 GeoIP 扫描网络条目上限 2000000 且不超过 30 秒，最终展开 CIDR 上限 524288。切换订阅 URL 时，若旧
 `selected` 不在新集合中则清除并按新集合重新选择，旧订阅的选中项不会阻塞新订阅应用。
 `RULE-SET`、`GEOIP` 与 `PROCESS-NAME` 按导入的 provider / GeoIP 表编译；provider 缺失或 GeoIP
@@ -662,14 +669,15 @@ S0 的 5.29 MiB 基线内。
 
 ### CI 门禁（GitHub Actions）
 
-`ci.yml` 的 `xp-client-gates` 作业在每次 PR 上跑七道纯代码门禁：数据面（`s1-e2e`）、
+`ci.yml` 的 `xp-client-gates` 作业在每次 PR 上跑八道纯代码门禁：数据面（`s1-e2e`）、
 LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种上游（`protocol-e2e`）、
-订阅自动刷新（`refresh-e2e`）、升级与回滚（`daemon-test`），以及包树与卸载残留（`build-openwrt-package.sh` +
-`uninstall-gate`）。前六道跑宿主构建；最后一道另建一次 `x86_64-unknown-linux-musl` 产物，
+订阅自动刷新（`refresh-e2e`）、特权降权（`privilege-gate`）、升级与回滚（`daemon-test`），
+以及包树与卸载残留（`build-openwrt-package.sh` + `uninstall-gate`）。前七道跑宿主构建；
+最后一道另建一次 `x86_64-unknown-linux-musl` 产物，
 因为设备收到的就是这个静态二进制，而它需要 `musl-tools`、`lua5.1` 与 `luac` 别名。
 真机门禁（`xp-client-device-gate.sh`）需要一台连得上的路由器，不进入 CI，仍在真机上手工执行。
 门禁直接操作 TUN、netns、`ip rule` 与 `sysctl`，
-这些就是被测对象本身，所以作业用 `sudo env BIN=… sh` 运行；前五道的构建目标是宿主平台，
+这些就是被测对象本身，所以作业用 `sudo env BIN=… sh` 运行；前七道的构建目标是宿主平台，
 因为它们不检查产物，体积与 RSS 仍以 S0 记录为准。
 
 `daemon-test` 需要一个版本号不同的二进制，而 `option_env!` 不进 Cargo 指纹，因此该作业另建
@@ -682,7 +690,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：127 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+- `cargo test -p xp-client`：160 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。

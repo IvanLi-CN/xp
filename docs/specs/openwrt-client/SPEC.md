@@ -295,11 +295,12 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `/api/status`，页面隐藏时停止轮询。
 - 状态必须能回答“流量在不在动”：分别呈现上下行字节、入站包数与 DNS 查询/丢弃，并标注取样时刻；
   连续读取失败要显示为过期，而不是停在一个仍在更新的旧快照上。
-- `GET /api/status` 的 `routing` 对象包含 `mode`、`rules_count`、`subscription_rules_count`、
+- `GET /api/status` 的 `routing` 对象包含 `mode`、`revision`、`rules_count`、`subscription_rules_count`、
   `groups_count` 与 `diagnostics`，不得在每 2 秒轮询中携带完整
-  规则原文；`GET /api/routing` 按需返回 `mode`、本地 `rules`、`proxy_groups`、
+  规则原文；`GET /api/routing` 按需返回 `mode`、`revision`、本地 `rules`、`proxy_groups`、
   `group_selections`、计数与诊断。`PUT /api/routing` 接受
-  `{mode, rules?, proxy_groups?, group_selections?}`，先校验并持久化，再热应用；持久化失败不得
+  `{mode?, rules?, proxy_groups?, group_selections?, selected?}`，缺省字段保持不变，
+  `group_selections` 合并更新，`selected` 更新遗留选中端点；先校验并持久化，再热应用；持久化失败不得
   改变运行中的策略。
   管理页提供模式分段选择（图形化选择路由策略）与 Mihomo 本地规则原文编辑；规则必须通过
   文本语法配置，不提供图形化逐条规则编辑器；订阅规则只读显示条数。
@@ -371,7 +372,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   规则与 provider 边界：规则上限按档位 4096/1024，单行 512 字节，逻辑嵌套 16 层，诊断最多 64 条；
   rule-provider 总条目上限 16384，抓取最多 128 个且合计不超过 16 MiB（proxy-provider 32 个、
   合计不超过 16 MiB、解析出的端点合计不超过 4096 个）；provider/GeoIP 解析总超时 120 秒，
-  订阅与 provider YAML 拒绝 anchor/alias 展开；GeoIP 合并后范围上限 524288、原始 CIDR 上限
+  订阅与 provider YAML 拒绝 anchor/alias 展开（扫描覆盖文档标记与 flow key，JSON projection
+  不经过 YAML 扫描）；`DOMAIN-REGEX` 空表达式在顶层、逻辑子规则与 provider 行均拒绝；
+  `RULE-SET,...,src` 中 provider 的普通与 `SRC-*` 匹配都读取源地址/端口；GeoIP 合并后范围上限 524288、原始 CIDR 上限
   2000000、最终展开 CIDR 上限 524288、扫描网络条目上限 2000000 且扫描不超过 30 秒，缺失国家
   只影响引用它的规则诊断。
   `MATCH` 必须位于合并规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。`GEOSITE`、
@@ -381,7 +384,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `load-balance` 组，成员可为端点名称或 id、其他策略组、`DIRECT`、`REJECT`/`REJECT-DROP`、`PROXY`；
   禁止环、未知成员以及端点与策略组的重名；`GLOBAL` 为内置策略组（全部端点、用户策略组、
   `DIRECT`、`REJECT`，以及遗留单 `server` 配置或端点与用户策略组均为空时的 `PROXY`）。`select` 的当前成员持久化在
-  `routing.group_selections`，切换后热生效；`global`
+  `routing.group_selections`，切换后热生效；`GLOBAL` 选择端点时同时同步遗留
+  `config.selected`，使端点页的当前项与实际选择一致；`global`
   模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
   `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
   仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 的池按“任一成员可能被
@@ -389,10 +393,13 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `relay` 链式组不支持。
   解析失败的可选端点被排除，不会被动态组选中；组无法解析到可用成员时按 `REJECT` 处理，
   不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台按组的
-  `url`、`interval`、`timeout` 探测成员端点：
+  `url`、`interval`、`timeout` 探测成员端点，动态组缺省 `url` 使用
+  `http://www.gstatic.com/generate_204`；
   经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）。
-  健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；DNS 解析与连接共享
-  同一个探测超时，探测分批并发。
+  健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；同一
+  `(endpoint, url)` 的探测按最短 interval 与最长 timeout 去重；只探测已建池的端点与
+  `DIRECT`，`DIRECT` 的 TCP 探测结果同样写入健康记录；DNS 解析与连接共享同一个探测超时，
+  探测分批并发。
   `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
   `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；`url-test` 无健康数据或全部不健康时
   保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 回退到成员顺序。
@@ -400,7 +407,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
   策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
   `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/
-  `load-balance` 只读展示自动选择，不在管理页编辑策略组定义；本地规则默认只读展示，点击
+  `load-balance` 只读展示自动选择（不把配置成员误标为运行时 current），不在管理页编辑策略组定义；
+  模式、规则与选择分别提交，不重发陈旧字段；取消规则编辑会重新拉取详情；本地规则默认只读展示，点击
   “编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本编辑，禁止图形化逐条配置规则。
 - 域名规则只依据 **Domain Association** 匹配；直接 IP、DoH/DoT 或未经过本客户端 DNS 的连接没有
   域名关联，只能匹配 IP/端口或兜底规则。`Reject` 在读取首包前关闭会话，不建立出站。

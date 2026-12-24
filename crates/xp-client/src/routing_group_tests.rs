@@ -213,14 +213,19 @@ fn url_test_tolerance_tracks_the_runtime_current_member() {
         )
         .expect("groups compile");
     let health = compiled.groups.health();
-    health.record("a", url, true, 100);
-    health.record("b", url, true, 50);
+    health.record("a", url, true, 50);
+    health.record("b", url, true, 100);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("UT".into())),
-        ResolvedTarget::Endpoint("b".into())
+        ResolvedTarget::Endpoint("a".into())
     );
-    // a is now within tolerance of b, but b is the runtime current member and must stick.
-    health.record("a", url, true, 55);
+    // b is within tolerance of the runtime current member a and must not take over yet.
+    health.record("b", url, true, 55);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("UT".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+    health.record("b", url, true, 30);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("UT".into())),
         ResolvedTarget::Endpoint("b".into())
@@ -379,5 +384,77 @@ fn health_filter_drops_changed_endpoint_records() {
         filtered
             .endpoint("b", Some("https://example.test/204"))
             .is_some()
+    );
+}
+
+#[test]
+fn probe_targets_deduplicate_shared_url_and_keep_shortest_interval() {
+    let url = "https://example.test/204";
+    let mut first = group("G1", crate::policy_groups::GroupType::UrlTest, &["a"]);
+    first.url = Some(url.into());
+    first.interval = Some(5);
+    first.timeout = Some(500);
+    let mut second = group("G2", crate::policy_groups::GroupType::UrlTest, &["a"]);
+    second.url = Some(url.into());
+    second.interval = Some(30);
+    second.timeout = Some(5000);
+    let config = RoutingConfig {
+        proxy_groups: vec![first, second],
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    let targets = compiled.groups.probe_targets();
+    let matching: Vec<_> = targets
+        .iter()
+        .filter(|target| target.endpoint_id == "a" && target.url == url)
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].interval_secs, 5);
+    assert_eq!(matching[0].timeout_ms, 5000);
+}
+
+#[test]
+fn fallback_group_uses_probed_direct_health() {
+    let url = "https://example.test/204";
+    let mut fb = group(
+        "FB",
+        crate::policy_groups::GroupType::Fallback,
+        &["DIRECT", "a"],
+    );
+    fb.url = Some(url.into());
+    let config = RoutingConfig {
+        proxy_groups: vec![fb],
+        ..RoutingConfig::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &endpoints(),
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("groups compile");
+    let health = compiled.groups.health();
+    health.record(crate::policy_groups::DIRECT_PROBE_ID, url, false, 0);
+    health.record("a", url, true, 25);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("FB".into())),
+        ResolvedTarget::Endpoint("a".into())
+    );
+    health.record(crate::policy_groups::DIRECT_PROBE_ID, url, true, 5);
+    assert_eq!(
+        compiled.resolve(&PolicyTarget::Group("FB".into())),
+        ResolvedTarget::Direct
     );
 }

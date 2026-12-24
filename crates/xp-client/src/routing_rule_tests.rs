@@ -63,6 +63,37 @@ fn source_rule_set_ignores_destination_domain() {
 }
 
 #[test]
+fn source_rule_set_source_matchers_see_the_source_address() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["RULE-SET,sourced,REJECT,src".into(), "MATCH,DIRECT".into()],
+        rule_providers: BTreeMap::from([(
+            "sourced".to_owned(),
+            RuleProvider {
+                behavior: RuleProviderBehavior::Classical,
+                payload: vec!["SRC-IP-CIDR,10.0.0.0/8".into()],
+            },
+        )]),
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("source rule set compiles");
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx_with("1.2.3.4", 80, None, Some("10.0.0.1"), Some(1234))
+        ),
+        PolicyTarget::Reject
+    );
+    assert_eq!(
+        compiled.decide(
+            RoutingMode::Rule,
+            &ctx_with("10.0.0.1", 80, None, Some("1.2.3.4"), Some(1234))
+        ),
+        PolicyTarget::Direct
+    );
+}
+
+#[test]
 fn lenient_domain_regex_maps_unknown_target_with_spaces() {
     let config = RoutingConfig {
         mode: RoutingMode::Rule,
@@ -111,5 +142,58 @@ fn strict_matcher_rejects_trailing_parameters() {
     assert!(
         format!("{error}").contains("takes no extra parameters"),
         "{error}"
+    );
+}
+
+#[test]
+fn empty_domain_regex_is_rejected_in_logic_and_providers() {
+    let logic = RoutingConfig {
+        rules: vec!["AND,((DOMAIN-REGEX,),(DST-PORT,443)),REJECT".into()],
+        ..RoutingConfig::default()
+    };
+    let error = logic.compile().expect_err("empty logic regex");
+    assert!(
+        format!("{error}").contains("DOMAIN-REGEX payload is empty"),
+        "{error}"
+    );
+    let provider = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["RULE-SET,empty,REJECT".into(), "MATCH,DIRECT".into()],
+        rule_providers: BTreeMap::from([(
+            "empty".to_owned(),
+            RuleProvider {
+                behavior: RuleProviderBehavior::Classical,
+                payload: vec!["DOMAIN-REGEX,".into()],
+            },
+        )]),
+        ..RoutingConfig::default()
+    };
+    let compiled = provider
+        .compile()
+        .expect("provider error becomes diagnostic");
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|item| item.reason.contains("DOMAIN-REGEX payload is empty")),
+        "{:?}",
+        compiled.diagnostics
+    );
+}
+
+#[test]
+fn nested_logic_domain_regex_handles_escaped_parentheses() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec![
+            "AND,((AND,((DOMAIN-REGEX,^foo\\(bar$),(DST-PORT,443))),(DST-PORT,443)),REJECT".into(),
+            "MATCH,DIRECT".into(),
+        ],
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("nested regex compiles");
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 443, Some("foo(bar"))),
+        PolicyTarget::Reject
     );
 }

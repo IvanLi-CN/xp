@@ -5,7 +5,9 @@ use crate::config::{ClientConfig, Endpoint, TransportConfig, validate_server};
 use anyhow::Context;
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 /// Marker `redact` writes. A document carrying it back is refused, not written.
 pub(crate) const REDACTED: &str = "***";
@@ -111,6 +113,12 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
     let mut new_by_key = BTreeMap::new();
     let mut new_by_name = BTreeMap::new();
     let mut new_ids = BTreeSet::new();
+    let new_groups: BTreeSet<String> = config
+        .routing
+        .proxy_groups
+        .iter()
+        .map(|group| group.name.clone())
+        .collect();
     for endpoint in &config.endpoints {
         new_by_key
             .entry((endpoint.name.clone(), endpoint.server.address.clone()))
@@ -123,6 +131,9 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
     }
     let map = |value: &str| -> Option<String> {
         if new_ids.contains(value) {
+            return Some(value.to_owned());
+        }
+        if new_groups.contains(value) {
             return Some(value.to_owned());
         }
         if let Some(key) = old_by_id.get(value) {
@@ -261,7 +272,27 @@ fn split_top_level_fields(line: &str) -> Vec<&str> {
     let mut fields = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
+    let mut escaped = false;
+    let mut in_class = false;
     for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+            continue;
+        }
         match ch {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
@@ -380,14 +411,16 @@ pub(crate) fn prune_invalid_group_selections(config: &mut ClientConfig) {
             .cloned()
             .unwrap_or_else(|| value.to_owned())
     };
-    let is_builtin = |value: &str| {
-        matches!(
-            value.trim().to_ascii_uppercase().as_str(),
-            "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"
-        )
+    let canonical_builtin = |value: &str| -> Option<&'static str> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "DIRECT" => Some("DIRECT"),
+            "REJECT" | "REJECT-DROP" => Some("REJECT"),
+            "PROXY" => Some("PROXY"),
+            _ => None,
+        }
     };
     let builtin_matches = |left: &str, right: &str| {
-        is_builtin(left) && left.trim().eq_ignore_ascii_case(right.trim())
+        canonical_builtin(left).is_some() && canonical_builtin(left) == canonical_builtin(right)
     };
     config.routing.group_selections.retain(|name, value| {
         if name == "GLOBAL" {
@@ -484,4 +517,17 @@ pub(crate) fn transport_kind(transport: &TransportConfig) -> &'static str {
         TransportConfig::Ss2022 { .. } => "ss2022",
         TransportConfig::Hysteria2 { .. } => "hysteria2",
     }
+}
+
+pub(crate) fn routing_revision(config: &ClientConfig) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    config.routing.hash(&mut hasher);
+    config.effective_selected_id().hash(&mut hasher);
+    for endpoint in &config.endpoints {
+        endpoint.id.hash(&mut hasher);
+        endpoint.name.hash(&mut hasher);
+        endpoint.server.address.hash(&mut hasher);
+        transport_kind(&endpoint.server.transport).hash(&mut hasher);
+    }
+    hasher.finish()
 }

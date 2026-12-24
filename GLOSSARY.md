@@ -315,7 +315,8 @@ _Avoid_: Remote policy, provider rules, inherited rules
 
 **Domain Association**:
 A bounded record that a destination IP was returned for a domain by the client's local DNS
-resolver, valid for the answer's lifetime. It lets domain rules match a connection without SNI
+resolver, valid for the answer's lifetime; a TTL 0 answer is recorded with the bounded minimum
+TTL so one connection can still match. It lets domain rules match a connection without SNI
 sniffing and does not claim the hostname of literal-IP or externally resolved traffic.
 _Avoid_: Fake IP, sniffed host, reverse DNS
 

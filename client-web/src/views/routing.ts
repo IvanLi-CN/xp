@@ -276,9 +276,9 @@ function endpointIds(): string[] {
     .filter((id, index, all) => id.length > 0 && all.indexOf(id) === index);
 }
 
-function endpointSignature(): string {
-  return (page.status()?.config.endpoints ?? [])
-    .map((endpoint) => `${endpoint.id}:${endpoint.name}`)
+function endpointSignature(status = page.status()): string {
+  return (status?.config.endpoints ?? [])
+    .map((endpoint) => `${endpoint.id}:${endpoint.name}:${endpoint.kind}:${endpoint.address}`)
     .join("|");
 }
 
@@ -289,12 +289,16 @@ function endpointDisplayName(value: string): string {
   return endpoint?.name || value;
 }
 
-function normalizeEndpointId(value: string): string {
+function endpointIdFor(value: string): string {
   if (!value) return "";
   const endpoint = page.status()?.config.endpoints?.find(
     (item) => item.id === value || item.name === value,
   );
-  return endpoint?.id || value;
+  return endpoint?.id ?? "";
+}
+
+function normalizeEndpointId(value: string): string {
+  return endpointIdFor(value) || value;
 }
 
 function globalMembers(): string[] {
@@ -314,19 +318,20 @@ function globalDefaultMember(): string {
   return globalProxy ? "PROXY" : "";
 }
 
-function routingKey(routing: RoutingSummary): string {
+function routingKey(routing: RoutingSummary, status = page.status()): string {
   const diagnostics = (routing.diagnostics ?? [])
     .map((item) => `${item.source}:${item.line}:${item.reason}`)
     .join("|");
   return JSON.stringify([
     routing.mode,
+    routing.revision ?? 0,
     routing.rules_count ?? 0,
     routing.subscription_rules_count ?? 0,
     routing.groups_count ?? 0,
     diagnostics,
-    page.status()?.config.selected ?? "",
-    page.status()?.config.subscription?.updated_at ?? "",
-    endpointSignature(),
+    status?.config.selected ?? "",
+    status?.config.subscription?.updated_at ?? "",
+    endpointSignature(status),
   ]);
 }
 
@@ -376,24 +381,16 @@ function renderSummary(routing: RoutingSummary): void {
 }
 
 function currentMember(group: ProxyGroup): string {
-  if (group.type === "select") {
-    if (group.name === "GLOBAL") {
-      return (
-        selections.GLOBAL ||
-        globalDefaultMember() ||
-        group.proxies[0] ||
-        ""
-      );
-    }
-    return (
-      selections[group.name] ||
-      normalizeEndpointId(group.default_selected ?? "") ||
-      group.proxies[0] ||
-      ""
-    );
+  if (group.type !== "select") return "";
+  if (group.name === "GLOBAL") {
+    return selections.GLOBAL || globalDefaultMember() || group.proxies[0] || "";
   }
-  if (group.type === "load-balance") return "";
-  return normalizeEndpointId(group.default_selected ?? "") || group.proxies[0] || "";
+  return (
+    selections[group.name] ||
+    normalizeEndpointId(group.default_selected ?? "") ||
+    group.proxies[0] ||
+    ""
+  );
 }
 
 function allGroups(): ProxyGroup[] {
@@ -472,10 +469,16 @@ function groupCard(group: ProxyGroup): HTMLElement {
   currentRow.className = "proxy-group-current-row";
   const current = el("span");
   current.className = "proxy-group-current";
-  current.textContent =
-    group.type === "load-balance"
-      ? `当前：${group.strategy && group.strategy !== "round-robin" ? group.strategy : "轮询选择"}`
-      : `当前：${selected ? endpointDisplayName(selected) : "（未选择）"}`;
+  if (group.type === "load-balance") {
+    const strategy = group.strategy && group.strategy !== "round-robin" ? group.strategy : "轮询选择";
+    current.textContent = `当前：${strategy}`;
+  } else if (group.type === "url-test") {
+    current.textContent = "当前：自动测速选择";
+  } else if (group.type === "fallback") {
+    current.textContent = "当前：自动回退选择";
+  } else {
+    current.textContent = `当前：${selected ? endpointDisplayName(selected) : "（未选择）"}`;
+  }
   currentRow.append(current);
   if (selected) {
     const meta = el("span");
@@ -547,6 +550,8 @@ function renderGroups(): void {
   if (active && list.contains(active) && active.dataset.focusKey) {
     lastFocusedKey = active.dataset.focusKey;
     focusPending = true;
+  } else if (active && active !== document.body && active !== document.documentElement) {
+    focusPending = false;
   }
   list.replaceChildren();
   const visible = allGroups().filter((group) => {
@@ -589,9 +594,16 @@ async function chooseMember(groupName: string, member: string): Promise<void> {
   setOutcome("routingResult", { tone: "info", text: "" });
   try {
     try {
+      const payload: Record<string, unknown> = {
+        group_selections: { [groupName]: member },
+      };
+      if (groupName === "GLOBAL") {
+        const endpointId = endpointIdFor(member);
+        if (endpointId) payload.selected = endpointId;
+      }
       await api<RoutingReply>("/api/routing", {
         method: "PUT",
-        body: JSON.stringify({ mode: savedMode, group_selections: next }),
+        body: JSON.stringify(payload),
       });
     } catch (error) {
       if (generation === sessionGeneration) {
@@ -655,6 +667,7 @@ function cancelRulesEditing(): void {
   rulesDirty = false;
   renderRules();
   byId<HTMLButtonElement>("routingEditRules").focus();
+  void loadRouting(true, true);
 }
 
 async function saveRules(): Promise<void> {
@@ -681,7 +694,7 @@ async function saveRules(): Promise<void> {
     try {
       await api<RoutingReply>("/api/routing", {
         method: "PUT",
-        body: JSON.stringify({ mode: savedMode, rules }),
+        body: JSON.stringify({ rules }),
       });
     } catch (error) {
       if (generation === sessionGeneration) {
@@ -724,6 +737,7 @@ async function loadRouting(force = false, preserveResult = false): Promise<boole
   if (rulesLoaded && !force) return true;
   const generation = sessionGeneration;
   const epoch = ++loadEpoch;
+  const statusSnapshot = page.status();
   rulesLoading = true;
   let promise!: Promise<boolean>;
   promise = (async () => {
@@ -751,7 +765,7 @@ async function loadRouting(force = false, preserveResult = false): Promise<boole
         ]),
       );
       globalProxy = detail.global_proxy === true;
-      lastRoutingKey = routingKey(detail);
+      lastRoutingKey = routingKey(detail, statusSnapshot);
       renderRules();
       renderGroups();
       renderSummary(detail);

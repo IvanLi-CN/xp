@@ -168,7 +168,11 @@ pub(super) fn parse_matcher(
         }
         "DOMAIN-REGEX" => {
             reject_params(kind, params, strict)?;
-            let regex = RegexBuilder::new(payload.trim())
+            let pattern = payload.trim();
+            if pattern.is_empty() {
+                return Err("DOMAIN-REGEX payload is empty".into());
+            }
+            let regex = RegexBuilder::new(pattern)
                 .case_insensitive(true)
                 .build()
                 .map_err(|error| format!("invalid DOMAIN-REGEX: {error}"))?;
@@ -298,72 +302,91 @@ pub(super) fn parse_logic(
         return Err(format!("{kind} payload must be wrapped in parentheses"));
     };
     let mut parts = Vec::new();
-    let mut paren_depth = 0usize;
-    let mut start = None;
-    let mut regex_mode = false;
-    let mut regex_decided = false;
-    let mut escaped = false;
-    let mut in_class = false;
+    struct Frame {
+        start: usize,
+        regex_mode: bool,
+        regex_decided: bool,
+        escaped: bool,
+        in_class: bool,
+    }
+    let mut frames: Vec<Frame> = Vec::new();
     for (index, ch) in inner.char_indices() {
-        if paren_depth == 1 && !regex_decided && ch == ',' {
-            let begin = start.unwrap_or(0);
-            regex_mode = inner[begin..index]
-                .trim()
-                .eq_ignore_ascii_case("DOMAIN-REGEX");
-            regex_decided = true;
+        let Some(frame) = frames.last_mut() else {
+            match ch {
+                '(' => frames.push(Frame {
+                    start: index + 1,
+                    regex_mode: false,
+                    regex_decided: false,
+                    escaped: false,
+                    in_class: false,
+                }),
+                ')' => return Err(format!("{kind} has an unmatched ')'")),
+                _ => {}
+            }
             continue;
-        }
-        if regex_mode {
-            if escaped {
-                escaped = false;
+        };
+        if frame.regex_mode {
+            if frame.escaped {
+                frame.escaped = false;
                 continue;
             }
             if ch == '\\' {
-                escaped = true;
+                frame.escaped = true;
                 continue;
             }
-            if in_class {
+            if frame.in_class {
                 if ch == ']' {
-                    in_class = false;
+                    frame.in_class = false;
                 }
                 continue;
             }
             if ch == '[' {
-                in_class = true;
+                frame.in_class = true;
                 continue;
             }
+            match ch {
+                '(' => frames.push(Frame {
+                    start: index + 1,
+                    regex_mode: true,
+                    regex_decided: true,
+                    escaped: false,
+                    in_class: false,
+                }),
+                ')' => {
+                    let closed = frames.pop().expect("frame");
+                    if frames.is_empty() {
+                        parts.push(&inner[closed.start..index]);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == ',' && !frame.regex_decided {
+            frame.regex_mode = inner[frame.start..index]
+                .trim()
+                .eq_ignore_ascii_case("DOMAIN-REGEX");
+            frame.regex_decided = true;
+            continue;
         }
         match ch {
-            '(' => {
-                if paren_depth == 0 {
-                    start = Some(index + 1);
-                    regex_mode = false;
-                    regex_decided = false;
-                    escaped = false;
-                    in_class = false;
-                }
-                paren_depth += 1;
-            }
+            '(' => frames.push(Frame {
+                start: index + 1,
+                regex_mode: false,
+                regex_decided: false,
+                escaped: false,
+                in_class: false,
+            }),
             ')' => {
-                if paren_depth == 0 {
-                    return Err(format!("{kind} has an unmatched ')'"));
-                }
-                paren_depth -= 1;
-                if paren_depth == 0
-                    && let Some(begin) = start.take()
-                {
-                    parts.push(&inner[begin..index]);
-                    regex_mode = false;
-                    regex_decided = false;
-                    escaped = false;
-                    in_class = false;
+                let closed = frames.pop().expect("frame");
+                if frames.is_empty() {
+                    parts.push(&inner[closed.start..index]);
                 }
             }
-            ',' if paren_depth == 0 => {}
             _ => {}
         }
     }
-    if paren_depth != 0 {
+    if !frames.is_empty() {
         return Err(format!("{kind} has an unmatched '('"));
     }
     if parts.is_empty() {

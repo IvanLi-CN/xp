@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "policy_probe.rs"]
 mod policy_probe;
-pub use policy_probe::ProbeTarget;
+pub(crate) use policy_probe::DIRECT_PROBE_ID;
+pub use policy_probe::{EndpointHealth, HealthRegistry, ProbeTarget};
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyGroup {
@@ -92,62 +93,6 @@ pub struct CompiledGroup {
     pub strategy: Option<String>,
     pub lazy: bool,
     load_counter: Arc<AtomicUsize>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EndpointHealth {
-    pub healthy: bool,
-    pub latency_ms: u64,
-}
-
-/// Latest probe results keyed by `(endpoint id, test url)`. The core's health task writes;
-/// group selection reads on each flow, so a dead member leaves rotation without a config
-/// reload. Groups with different test URLs therefore keep independent health state.
-#[derive(Debug, Default)]
-pub struct HealthRegistry {
-    endpoints: Mutex<BTreeMap<String, BTreeMap<String, EndpointHealth>>>,
-}
-
-impl HealthRegistry {
-    pub fn record(&self, endpoint_id: &str, url: &str, healthy: bool, latency_ms: u64) {
-        self.endpoints
-            .lock()
-            .expect("health registry")
-            .entry(endpoint_id.to_owned())
-            .or_default()
-            .insert(
-                url.to_owned(),
-                EndpointHealth {
-                    healthy,
-                    latency_ms,
-                },
-            );
-    }
-
-    pub fn endpoint(&self, endpoint_id: &str, url: Option<&str>) -> Option<EndpointHealth> {
-        let url = url?;
-        self.endpoints
-            .lock()
-            .expect("health registry")
-            .get(endpoint_id)?
-            .get(url)
-            .copied()
-    }
-
-    /// Copies health records for endpoints whose server/transport identity is unchanged.
-    pub fn filtered(&self, changed: &BTreeSet<String>) -> Self {
-        let endpoints = self
-            .endpoints
-            .lock()
-            .expect("health registry")
-            .iter()
-            .filter(|(endpoint_id, _)| !changed.contains(*endpoint_id))
-            .map(|(endpoint_id, records)| (endpoint_id.clone(), records.clone()))
-            .collect();
-        Self {
-            endpoints: Mutex::new(endpoints),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -529,7 +474,11 @@ fn uses_test_url(kind: GroupType) -> bool {
 
 fn effective_test_url<'a>(group: &'a CompiledGroup, inherited: Option<&'a str>) -> Option<&'a str> {
     if uses_test_url(group.kind) {
-        group.url.as_deref().or(inherited)
+        group
+            .url
+            .as_deref()
+            .or(inherited)
+            .or(Some(policy_probe::DEFAULT_TEST_URL))
     } else {
         inherited
     }
@@ -940,7 +889,11 @@ impl CompiledGroups {
             return false;
         }
         match member {
-            GroupMember::Direct | GroupMember::Proxy => true,
+            GroupMember::Direct => self
+                .health
+                .endpoint(policy_probe::DIRECT_PROBE_ID, test_url)
+                .is_some_and(|health| health.healthy),
+            GroupMember::Proxy => true,
             GroupMember::Reject => false,
             GroupMember::Endpoint(id) => self
                 .health
@@ -971,7 +924,11 @@ impl CompiledGroups {
             return None;
         }
         match member {
-            GroupMember::Direct => Some(0),
+            GroupMember::Direct => self
+                .health
+                .endpoint(policy_probe::DIRECT_PROBE_ID, test_url)
+                .filter(|health| health.healthy)
+                .map(|health| health.latency_ms),
             GroupMember::Proxy | GroupMember::Reject => None,
             GroupMember::Endpoint(id) => self
                 .health

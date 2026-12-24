@@ -172,7 +172,7 @@ async fn connect_pool(snapshot: &RoutingSnapshot, id: &str, target: &Target) -> 
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
-async fn direct_connect(target: &Target, wan_iface: Option<&str>) -> io::Result<Flow> {
+pub(crate) async fn direct_connect(target: &Target, wan_iface: Option<&str>) -> io::Result<Flow> {
     let ip: IpAddr = target
         .host
         .parse()

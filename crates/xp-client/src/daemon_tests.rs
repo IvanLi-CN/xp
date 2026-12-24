@@ -28,6 +28,40 @@ fn config() -> ClientConfig {
     }
 }
 
+fn endpoint(id: &str, name: &str, address: &str) -> crate::config::Endpoint {
+    crate::config::Endpoint {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        server: crate::config::ServerConfig {
+            address: address.to_owned(),
+            transport: crate::config::TransportConfig::Hysteria2 {
+                server_name: "hy.example.com".into(),
+                auth: "secret".into(),
+                cert_pin_sha256: None,
+                obfs_password: None,
+                allow_insecure: false,
+            },
+        },
+    }
+}
+
+fn select_group(name: &str, proxies: &[&str]) -> crate::policy_groups::ProxyGroup {
+    crate::policy_groups::ProxyGroup {
+        name: name.to_owned(),
+        kind: crate::policy_groups::GroupType::Select,
+        proxies: proxies.iter().map(|member| (*member).to_owned()).collect(),
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: false,
+        hidden: false,
+        disable_udp: false,
+    }
+}
+
 #[test]
 fn refuses_a_document_that_hands_the_marker_back() {
     let value = json!({ "dns": { "upstream": REDACTED } });
@@ -387,5 +421,47 @@ fn prune_drops_group_selections_for_removed_members() {
     assert_eq!(
         next.routing.group_selections,
         std::collections::BTreeMap::from([("GLOBAL".to_owned(), "a".to_owned())])
+    );
+}
+
+#[test]
+fn remap_preserves_group_names_that_were_old_endpoint_names() {
+    let old = vec![endpoint("old-hk", "HK", "a.example.com:443")];
+    let mut next = config();
+    next.routing.proxy_groups = vec![select_group("HK", &["DIRECT"]), select_group("G", &["HK"])];
+    next.routing.group_selections =
+        std::collections::BTreeMap::from([("G".to_owned(), "HK".to_owned())]);
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    assert_eq!(next.routing.proxy_groups[1].proxies, vec!["HK"]);
+    assert_eq!(
+        next.routing.group_selections.get("G").map(String::as_str),
+        Some("HK")
+    );
+}
+
+#[test]
+fn prune_accepts_canonical_reject_selection() {
+    let mut next = config();
+    next.endpoints = vec![endpoint("a", "A", "a.example.com:443")];
+    next.routing.proxy_groups = vec![select_group("G", &["REJECT-DROP", "a"])];
+    next.routing.group_selections =
+        std::collections::BTreeMap::from([("G".to_owned(), "REJECT".to_owned())]);
+    crate::daemon_util::prune_invalid_group_selections(&mut next);
+    assert_eq!(
+        next.routing.group_selections.get("G").map(String::as_str),
+        Some("REJECT")
+    );
+}
+
+#[test]
+fn remap_logic_rule_handles_escaped_parentheses() {
+    let old = vec![endpoint("old-hk", "HK", "a.example.com:443")];
+    let mut next = config();
+    next.endpoints = vec![endpoint("new-hk", "HK", "b.example.com:443")];
+    next.routing.rules = vec!["AND,((DOMAIN-REGEX,^foo\\)bar$),(DST-PORT,443)),old-hk".into()];
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    assert_eq!(
+        next.routing.rules,
+        vec!["AND,((DOMAIN-REGEX,^foo\\)bar$),(DST-PORT,443)),new-hk"]
     );
 }

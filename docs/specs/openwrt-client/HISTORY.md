@@ -1,5 +1,21 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-24：PR #587 五次评审整改
+
+- 安全与解析：YAML alias 扫描覆盖 `---` 文档标记、flow `?` key 与块标量头注释；JSON
+  projection 先识别再跳过 YAML 扫描；空 `DOMAIN-REGEX` 在逻辑子规则与 provider 行拒绝；
+  嵌套逻辑规则正确跟踪各层 regex 转义/字符类；`RULE-SET,...,src` 中 `SRC-*` 匹配读取源地址/端口。
+- 策略组与健康：动态组缺省测试 URL 为 `http://www.gstatic.com/generate_204`；按
+  `(endpoint, url)` 去重并聚合最短 interval/最长 timeout；只探测已建池端点与 `DIRECT`，
+  `DIRECT` 使用真实直接拨号健康记录；修复 tolerance 测试未真正建立 current 的缺口。
+- 端点重映射：保留与新策略组同名的旧端点名引用；`REJECT`/`REJECT-DROP` 选择等价保留；
+  本地逻辑规则切分跟踪转义与字符类，避免 regex 括号破坏目标重映射。
+- 管理面：`/api/status.routing` 与 `/api/routing` 增加 `revision`；`PUT /api/routing`
+  支持缺省字段、`group_selections` 合并与 `selected` 同步；策略、规则、选择分别提交，取消规则编辑
+  重新拉取；动态组不把配置成员标为 current；异步刷新不抢回已移走焦点；登出后的旧 status 响应丢弃。
+- 文档与门禁：修正 CI 门禁数量/列表与 `privilege-gate` 遗漏；同步 TTL 0、默认测试 URL、
+  `DIRECT` 探测与 routing API 合同。
+
 ## 2026-12-23：PR #587 四次评审整改
 
 - 刷新：配置锁不再跨 provider/GeoIP 网络解析持有；解析后重新检查订阅 URL；切换 feed 时按
@@ -21,7 +37,7 @@
 
 ## 2026-12-22：PR #587 评审整改
 
-- 快照构建：动态策略组按任一成员可能被选中来建池，`select` 只解析当前选中端点；动态组
+- 快照构建：动态策略组按任一成员可能被选中来建池，`select` 也按任一成员可能被回退选择建池；动态组
   中不可解析的成员跳过建池并由健康探测标为不健康，只有确定会拨号的端点解析失败才拒绝快照。DNS
   路径跟随实际 DNS 端点（`global` 用 `GLOBAL` 选中成员），`endpoint_key` 只绑定 DNS 端点；
   `Activate` 继承上一代 `HealthRegistry` 并唤醒健康任务。

@@ -35,6 +35,20 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
     let mut flow_depth = 0usize;
     for line in body.lines() {
         let indent = line.chars().take_while(|ch| *ch == ' ').count();
+        let line = if indent == 0
+            && let Some(rest) = line
+                .strip_prefix("---")
+                .or_else(|| line.strip_prefix("..."))
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            in_single = false;
+            in_double = false;
+            escaped = false;
+            flow_depth = 0;
+            rest
+        } else {
+            line
+        };
         if let Some(base) = block_indent {
             if line.trim().is_empty() || indent > base {
                 continue;
@@ -109,19 +123,31 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
                         at_node_start = false;
                     }
                     ',' if flow_depth > 0 => at_node_start = true,
-                    '-' | '?' if chars.peek().is_none_or(|value| value.is_whitespace()) => {
+                    '-' if chars.peek().is_none_or(|value| value.is_whitespace()) => {
+                        at_node_start = true;
+                    }
+                    '?' if chars.peek().is_none_or(|value| {
+                        value.is_whitespace()
+                            || (flow_depth > 0
+                                && matches!(value, '&' | '*' | '!' | '[' | '{' | '\'' | '"'))
+                    }) =>
+                    {
                         at_node_start = true;
                     }
                     ':' if chars.peek().is_none_or(|value| {
                         value.is_whitespace()
-                            || matches!(value, '[' | '{' | ',' | ']' | '}' | '*' | '&')
+                            || (flow_depth > 0
+                                && matches!(
+                                    value,
+                                    '[' | '{' | ',' | ']' | '}' | '*' | '&' | '\'' | '"'
+                                ))
                     }) =>
                     {
                         at_node_start = true;
                     }
                     '|' | '>' => {
                         let rest = chars.clone().collect::<String>();
-                        let rest = rest.trim();
+                        let rest = rest.split('#').next().unwrap_or("").trim();
                         if rest.is_empty()
                             || rest
                                 .chars()
@@ -141,7 +167,10 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
                 ':' if chars.peek().is_none_or(|value| {
                     value.is_whitespace()
                         || (flow_depth > 0
-                            && matches!(value, '[' | '{' | ',' | ']' | '}' | '*' | '&'))
+                            && matches!(
+                                value,
+                                '[' | '{' | ',' | ']' | '}' | '*' | '&' | '\'' | '"'
+                            ))
                 }) =>
                 {
                     at_node_start = true;

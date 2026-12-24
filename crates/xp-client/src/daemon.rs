@@ -5,7 +5,7 @@ use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
     create_tun, csp_nonce, prune_empty_groups, prune_invalid_group_selections, redact,
     reject_redacted, remap_endpoint_references, replace_subscription_rules, restart_required,
-    selected_endpoint_survives, transport_kind, usable_endpoints,
+    routing_revision, selected_endpoint_survives, transport_kind, usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::policy_groups::ProxyGroup;
@@ -19,8 +19,6 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -41,6 +39,7 @@ pub struct DaemonOptions {
 
 #[derive(Debug, Clone)]
 struct RoutingSummary {
+    revision: u64,
     rules_count: usize,
     subscription_rules_count: usize,
     groups_count: usize,
@@ -168,14 +167,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
 
 impl DaemonState {
     fn routing_summary(&self, config: &ClientConfig) -> RoutingSummary {
-        let mut hasher = DefaultHasher::new();
-        config.routing.hash(&mut hasher);
-        config.effective_selected_id().hash(&mut hasher);
-        for endpoint in &config.endpoints {
-            endpoint.id.hash(&mut hasher);
-            endpoint.name.hash(&mut hasher);
-        }
-        let key = hasher.finish();
+        let key = routing_revision(config);
         let mut cache = self
             .routing_cache
             .lock()
@@ -189,6 +181,7 @@ impl DaemonState {
             .compile_routing_with(self.profile.max_rules())
             .unwrap_or_default();
         let summary = RoutingSummary {
+            revision: key,
             rules_count: compiled.local_count,
             subscription_rules_count: compiled.subscription_count,
             groups_count: compiled.groups.groups().len().saturating_sub(1),
@@ -575,6 +568,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 "counters": state.observe_counters(core.as_ref()),
                 "routing": {
                     "mode": config.routing.mode,
+                    "revision": routing.revision,
                     "rules_count": routing.rules_count,
                     "subscription_rules_count": routing.subscription_rules_count,
                     "groups_count": routing.groups_count,
@@ -612,6 +606,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             Ok(json!({
                 "ok": true,
                 "mode": config.routing.mode,
+                "revision": summary.revision,
                 "rules": config.routing.rules,
                 "proxy_groups": config.routing.proxy_groups,
                 "group_selections": config.routing.group_selections,
@@ -626,7 +621,9 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
         ("PUT", "/api/routing") => {
             #[derive(Deserialize)]
             struct Update {
-                mode: RoutingMode,
+                mode: Option<RoutingMode>,
+                #[serde(default)]
+                selected: Option<String>,
                 #[serde(default)]
                 rules: Option<Vec<String>>,
                 #[serde(default)]
@@ -638,7 +635,12 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             let previous = config.clone();
-            config.routing.mode = update.mode;
+            if let Some(mode) = update.mode {
+                config.routing.mode = mode;
+            }
+            if let Some(selected) = update.selected {
+                config.selected = selected;
+            }
             if let Some(rules) = update.rules {
                 config.routing.rules = rules;
             }
@@ -646,7 +648,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 config.routing.proxy_groups = groups;
             }
             if let Some(selections) = update.group_selections {
-                config.routing.group_selections = selections;
+                config.routing.group_selections.extend(selections);
             }
             config.validate_with(state.profile)?;
             // Persist before touching the running core: a failed write must not leave the
@@ -666,6 +668,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             Ok(json!({
                 "ok": true,
                 "mode": config.routing.mode,
+                "revision": summary.revision,
                 "rules_count": summary.rules_count,
                 "subscription_rules_count": summary.subscription_rules_count,
                 "groups_count": summary.groups_count,

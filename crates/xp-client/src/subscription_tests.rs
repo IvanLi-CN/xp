@@ -597,6 +597,45 @@ fn rejects_rule_provider_yaml_alias_expansion() {
 }
 
 #[test]
+fn rejects_alias_after_document_marker() {
+    let body = "--- {proxies:&a [x], x:*a}";
+    let error = import_mihomo(body, "k").expect_err("alias must be rejected");
+    assert!(
+        format!("{error:#}").contains("anchors and aliases"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn rejects_alias_after_flow_key_indicator() {
+    let body = "{proxies: [{?&a x: y}]}";
+    let error = import_mihomo(body, "k").expect_err("alias must be rejected");
+    assert!(
+        format!("{error:#}").contains("anchors and aliases"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn accepts_block_scalar_header_with_comment() {
+    let body = concat!(
+        "note: | # keep\n  *literal\n",
+        "proxies:\n",
+        "  - name: a\n    type: ss\n    server: 203.0.113.10\n    port: 8388\n",
+        "    cipher: 2022-blake3-aes-128-gcm\n    password: \"serverpsk:userpsk\"\n",
+    );
+    let report = import_mihomo(body, "k").expect("block scalar content is not an alias");
+    assert_eq!(report.endpoints.len(), 1);
+}
+
+#[test]
+fn accepts_compact_projection_with_alias_like_string() {
+    let body = r#"{"schema_version":1,"generation":"g, *alias","endpoints":[]}"#;
+    let report = import_text(body, "k").expect("projection must not be scanned as YAML");
+    assert_eq!(report.policy.expect("policy").generation, "g, *alias");
+}
+
+#[test]
 fn skips_invalid_imported_group_names() {
     let body = r#"
 proxies:

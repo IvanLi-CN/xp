@@ -247,12 +247,12 @@ fn profile_rules(document: &Value, skipped: &mut Vec<String>) -> Vec<String> {
 pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
     let text = text.trim_start_matches('\u{feff}').trim();
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
-    reject_yaml_aliases(text)?;
     // A projection is authoritative, including when it names no endpoint at all, so it is
     // recognised before the feed shapes and never falls through to them.
     if is_projection_document(text) {
         return import_projection(text, client_key);
     }
+    reject_yaml_aliases(text)?;
     if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
         && is_mihomo_document(&document)
     {
@@ -269,10 +269,10 @@ pub async fn import_text_resolved(
 ) -> Result<ImportReport> {
     let text = text.trim_start_matches('\u{feff}').trim();
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
-    reject_yaml_aliases(text)?;
     if is_projection_document(text) {
         return import_projection(text, client_key);
     }
+    reject_yaml_aliases(text)?;
     if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
         && is_mihomo_document(&document)
     {

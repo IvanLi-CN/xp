@@ -25,6 +25,7 @@ export interface RoutingDiagnostic {
 
 export interface RoutingSummary {
   mode: RoutingMode;
+  revision?: number;
   rules_count?: number;
   subscription_rules_count?: number;
   groups_count?: number;
