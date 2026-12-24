@@ -72,6 +72,23 @@ async fn persists_pending_observations_before_history_delivery() {
 }
 
 #[tokio::test]
+async fn latest_scheduled_ignores_newer_ad_hoc_observations() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    handle.record(observation(60)).await.unwrap();
+    let mut ad_hoc = observation(120);
+    ad_hoc.ad_hoc = true;
+    handle.record(ad_hoc).await.unwrap();
+
+    let latest = handle.latest("monitor").await.unwrap().unwrap();
+    assert!(latest.ad_hoc);
+    assert_eq!(latest.slot_unix_seconds, 120);
+    let scheduled = handle.latest_scheduled("monitor").await.unwrap().unwrap();
+    assert!(!scheduled.ad_hoc);
+    assert_eq!(scheduled.slot_unix_seconds, 60);
+}
+
+#[tokio::test]
 async fn coalesces_skipped_slots_into_a_persisted_capture_gap() {
     let temporary = TempDir::new().unwrap();
     let handle = UptimeHandle::load(temporary.path()).unwrap();

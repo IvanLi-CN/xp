@@ -40,13 +40,14 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
     crate::metrics_publication::render_runtime_status(&mut body, &runtime);
     crate::metrics_publication::render_resource_alerts(
         &mut body,
-        &state.resource_monitoring.alerts(),
+        &state.resource_monitoring.alerts_cached().await,
     );
     let history_snapshot = state.node_history.snapshot(&local_node_id).await;
-    let tcp_minute =
-        crate::tcp_connection_history::local_latest_minute(&state.config.data_dir, &local_node_id)
-            .ok()
-            .flatten();
+    let tcp_minute = crate::tcp_connection_history::local_latest_minute_cached(
+        &state.config.data_dir,
+        &local_node_id,
+    )
+    .await;
     crate::metrics_publication::render_tcp_connection_minute(&mut body, tcp_minute.as_ref());
     let (ip_samples, online_stats_unavailable) = {
         let store = state.store.lock().await;
@@ -188,12 +189,9 @@ async fn metrics_monitors_render(
     };
     let mut points = Vec::new();
     for monitor_id in monitor_ids {
-        let Ok(Some(observation)) = state.uptime.latest(&monitor_id).await else {
+        let Ok(Some(observation)) = state.uptime.latest_scheduled(&monitor_id).await else {
             continue;
         };
-        if observation.ad_hoc {
-            continue;
-        }
         let result = match observation.outcome {
             crate::uptime_monitor::ObservationOutcome::Success => "success",
             crate::uptime_monitor::ObservationOutcome::Failure => "failure",

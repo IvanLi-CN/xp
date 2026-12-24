@@ -674,7 +674,10 @@ fn target_directory_filters_by_capability() {
             if node_id == xp_test_fixtures::secondary_node_id() {
                 Some(report(&["admin.nodes"]))
             } else {
-                Some(report(&[METRICS_SCRAPE_CAPABILITY]))
+                Some(report(&[
+                    METRICS_SCRAPE_CAPABILITY,
+                    HISTORY_METRICS_SCRAPE_CAPABILITY,
+                ]))
             }
         },
         xp_test_fixtures::primary_cluster_id(),
@@ -719,13 +722,29 @@ fn target_directory_filters_by_capability() {
 }
 
 #[test]
+fn legacy_scrape_capability_only_advertises_the_base_metrics_path() {
+    let groups = scrape_targets(
+        &[primary_node()],
+        |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
+        xp_test_fixtures::primary_cluster_id(),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].labels["__metrics_path__"], "/api/metrics");
+}
+
+#[test]
 fn duplicated_address_is_dropped_whole() {
     let mut duplicated = secondary_node();
     duplicated.api_base_url = xp_test_fixtures::primary_api_url().to_string();
     let nodes = vec![primary_node(), duplicated, tertiary_node()];
     let groups = scrape_targets(
         &nodes,
-        |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
+        |_| {
+            Some(report(&[
+                METRICS_SCRAPE_CAPABILITY,
+                HISTORY_METRICS_SCRAPE_CAPABILITY,
+            ]))
+        },
         xp_test_fixtures::primary_cluster_id(),
     );
     assert_eq!(groups.len(), 3);
@@ -774,7 +793,12 @@ fn a_node_without_an_origin_is_not_a_target() {
     let nodes = vec![originless, tertiary_node()];
     let groups = scrape_targets(
         &nodes,
-        |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
+        |_| {
+            Some(report(&[
+                METRICS_SCRAPE_CAPABILITY,
+                HISTORY_METRICS_SCRAPE_CAPABILITY,
+            ]))
+        },
         xp_test_fixtures::primary_cluster_id(),
     );
     assert_eq!(groups.len(), 3);

@@ -105,6 +105,8 @@ pub struct PersistedInboundIpUsage {
     pub latest_minute: Option<String>,
     #[serde(default)]
     pub online_stats_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sampled_minutes: Vec<u8>,
     #[serde(default)]
     pub memberships: BTreeMap<String, PersistedInboundIpMembership>,
 }
@@ -117,6 +119,7 @@ impl Default for PersistedInboundIpUsage {
             minutes_window: MINUTES_WINDOW,
             latest_minute: None,
             online_stats_unavailable: false,
+            sampled_minutes: Vec::new(),
             memberships: BTreeMap::new(),
         }
     }
@@ -204,40 +207,41 @@ impl PersistedInboundIpUsage {
             .memberships
             .values()
             .filter(|membership| membership.node_id == node_id);
-        let mut first_observed = None;
-        let mut has_records = false;
-        for record in memberships
-            .clone()
-            .flat_map(|membership| membership.ips.values())
+        let fallback_sampled = if self.sampled_minutes.len() == BITMAP_BYTES
+            && count_bitmap_bits(&self.sampled_minutes) > 0
         {
-            has_records = true;
-            let observed = parse_minute(&record.first_seen_at);
-            if first_observed.is_none_or(|current| observed.is_some_and(|value| value < current)) {
-                first_observed = observed;
-            }
-        }
-        if !has_records {
-            return Vec::new();
-        }
-        let start_index = repository_start_index(latest, first_observed);
-        let mut counts = vec![0u32; MINUTES_WINDOW - start_index];
-        for record in memberships.flat_map(|membership| membership.ips.values()) {
-            for (offset, count) in counts.iter_mut().enumerate() {
-                if get_bit(&record.bitmap, start_index + offset) {
-                    *count = count.saturating_add(1);
+            None
+        } else {
+            let mut sampled = zero_bitmap();
+            for record in memberships
+                .clone()
+                .flat_map(|membership| membership.ips.values())
+            {
+                for index in 0..MINUTES_WINDOW {
+                    if get_bit(&record.bitmap, index) {
+                        set_bit(&mut sampled, index, true);
+                    }
                 }
             }
-        }
-
-        counts
-            .into_iter()
-            .enumerate()
-            .map(|(offset, count)| InboundIpUsageSeriesPoint {
-                minute: rfc3339_minute(
-                    latest
-                        - Duration::minutes((MINUTES_WINDOW - 1 - (start_index + offset)) as i64),
-                ),
-                count,
+            Some(sampled)
+        };
+        let sampled = fallback_sampled.as_deref().unwrap_or(&self.sampled_minutes);
+        let memberships = memberships
+            .flat_map(|membership| membership.ips.values())
+            .collect::<Vec<_>>();
+        (0..MINUTES_WINDOW)
+            .filter(|index| get_bit(sampled, *index))
+            .map(|index| {
+                let count = memberships
+                    .iter()
+                    .filter(|record| get_bit(&record.bitmap, index))
+                    .count() as u32;
+                InboundIpUsageSeriesPoint {
+                    minute: rfc3339_minute(
+                        latest - Duration::minutes((MINUTES_WINDOW - 1 - index) as i64),
+                    ),
+                    count,
+                }
             })
             .collect()
     }
@@ -272,6 +276,26 @@ impl PersistedInboundIpUsage {
         }
         if self.minutes_window != MINUTES_WINDOW {
             self.minutes_window = MINUTES_WINDOW;
+            changed = true;
+        }
+        if self.sampled_minutes.len() != BITMAP_BYTES {
+            if self.sampled_minutes.is_empty() {
+                let mut sampled = zero_bitmap();
+                for record in self
+                    .memberships
+                    .values()
+                    .flat_map(|membership| membership.ips.values())
+                {
+                    for index in 0..MINUTES_WINDOW {
+                        if get_bit(&record.bitmap, index) {
+                            set_bit(&mut sampled, index, true);
+                        }
+                    }
+                }
+                self.sampled_minutes = sampled;
+            } else {
+                normalize_bitmap(&mut self.sampled_minutes);
+            }
             changed = true;
         }
 
@@ -442,6 +466,11 @@ impl PersistedInboundIpUsage {
         }
 
         changed |= self.advance_to_minute(minute);
+        normalize_bitmap(&mut self.sampled_minutes);
+        if !get_bit(&self.sampled_minutes, MINUTES_WINDOW - 1) {
+            set_bit(&mut self.sampled_minutes, MINUTES_WINDOW - 1, true);
+            changed = true;
+        }
 
         let mut known_geo_by_ip = if allow_geo_reuse {
             self.collect_known_geo_by_ip()
@@ -532,6 +561,7 @@ impl PersistedInboundIpUsage {
     fn advance_to_minute(&mut self, minute: DateTime<Utc>) -> bool {
         let Some(previous) = self.latest_minute_dt() else {
             self.latest_minute = Some(rfc3339_minute(minute));
+            self.sampled_minutes = zero_bitmap();
             return true;
         };
         let shift = minute.signed_duration_since(previous).num_minutes();
@@ -542,6 +572,7 @@ impl PersistedInboundIpUsage {
         let shift = shift as usize;
         if shift >= MINUTES_WINDOW {
             self.memberships.clear();
+            self.sampled_minutes.fill(0);
         } else {
             let mut empty_memberships = Vec::new();
             for (membership_key, membership) in &mut self.memberships {
@@ -563,6 +594,7 @@ impl PersistedInboundIpUsage {
             for membership_key in empty_memberships {
                 self.memberships.remove(&membership_key);
             }
+            shift_bitmap(&mut self.sampled_minutes, shift);
         }
 
         self.latest_minute = Some(rfc3339_minute(minute));
@@ -698,16 +730,6 @@ fn parse_minute(raw: &str) -> Option<DateTime<Utc>> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| floor_minute(dt.with_timezone(&Utc)))
-}
-
-fn repository_start_index(latest: DateTime<Utc>, first_observed: Option<DateTime<Utc>>) -> usize {
-    first_observed.map_or(0, |first_observed| {
-        let window_start = latest - Duration::minutes((MINUTES_WINDOW - 1) as i64);
-        first_observed
-            .signed_duration_since(window_start)
-            .num_minutes()
-            .clamp(0, (MINUTES_WINDOW - 1) as i64) as usize
-    })
 }
 
 fn zero_bitmap() -> Vec<u8> {
@@ -956,36 +978,7 @@ struct AggregatedLane {
     flags: Vec<bool>,
 }
 
-mod bitmap_b64 {
-    use super::{BITMAP_BYTES, STANDARD, zero_bitmap};
-    use base64::Engine as _;
-    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
-
-    pub fn serialize<S>(bitmap: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&STANDARD.encode(bitmap))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        let mut decoded = STANDARD.decode(raw.as_bytes()).map_err(D::Error::custom)?;
-        if decoded.len() < BITMAP_BYTES {
-            decoded.resize(BITMAP_BYTES, 0);
-        } else if decoded.len() > BITMAP_BYTES {
-            decoded.truncate(BITMAP_BYTES);
-        }
-        if decoded.is_empty() {
-            Ok(zero_bitmap())
-        } else {
-            Ok(decoded)
-        }
-    }
-}
+mod bitmap_b64;
 
 #[cfg(test)]
 mod tests;

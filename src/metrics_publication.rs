@@ -31,6 +31,7 @@ mod history;
 pub use history::*;
 
 pub const METRICS_SCRAPE_CAPABILITY: &str = "admin.metrics-scrape-v1";
+pub const HISTORY_METRICS_SCRAPE_CAPABILITY: &str = "admin.metrics-scrape-history-v1";
 pub const METRICS_PATH: &str = "/api/metrics";
 pub const ENDPOINT_METRICS_PATH: &str = "/api/metrics/endpoints";
 pub const MONITOR_METRICS_PATH: &str = "/api/metrics/monitors";
@@ -757,7 +758,15 @@ pub fn scrape_targets(
             continue;
         }
         let node = node_refs[0];
-        for path in [METRICS_PATH, ENDPOINT_METRICS_PATH, MONITOR_METRICS_PATH] {
+        let report = capability_report(&node.node_id);
+        let supports_history = report
+            .as_ref()
+            .is_some_and(|report| report.supports(HISTORY_METRICS_SCRAPE_CAPABILITY));
+        let mut paths = vec![METRICS_PATH];
+        if supports_history {
+            paths.extend([ENDPOINT_METRICS_PATH, MONITOR_METRICS_PATH]);
+        }
+        for path in paths {
             let mut labels = BTreeMap::new();
             labels.insert("__metrics_path__".to_string(), path.to_string());
             labels.insert("__scheme__".to_string(), "https".to_string());

@@ -257,6 +257,7 @@ pub struct Config {
         global = true,
         env = "XP_PROMETHEUS_QUERY_TOKEN",
         value_name = "TOKEN",
+        hide_env_values = true,
         default_value = ""
     )]
     pub prometheus_query_token: String,

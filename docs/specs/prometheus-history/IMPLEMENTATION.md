@@ -11,24 +11,30 @@
 
 ## Implementation Coverage
 
-- Requirement coverage: `REQ-PROMHIST-003` and `REQ-PROMHIST-004` cover the resource minute rollup
+- `REQ-PROMHIST-003` and `REQ-PROMHIST-004` cover the resource minute rollup
   family (`xp_resource_minute`, per-metric `xp_resource_samples_expected`,
   `xp_resource_samples_captured` and `xp_resource_metric_capability`), runtime status gauges,
   Endpoint Probe metrics on `/api/metrics/endpoints`, Service Monitor metrics on
-  `/api/metrics/monitors`, Resource Alert gauges, traffic bucket/cycle metrics, TCP connection
-  gauges/quality flags and node-level inbound unique IP counts.
+  `/api/metrics/monitors` (including per-slot `xp_service_monitor_expected_slot`), Resource Alert
+  gauges, traffic bucket/cycle/source-state metrics, TCP connection gauges/quality flags and
+  node-level inbound unique IP counts.
 - `REQ-PROMHIST-005` covers bounded replay state in `${XP_DATA_DIR}/metrics-replay.json` for
-  resource minute rollups, traffic five-minute buckets and inbound-IP minutes, plus
-  `xp_metrics_replay_overflow` markers.
+  resource minute rollups (61 buckets), traffic five-minute buckets (12 buckets / 60 minutes) and
+  sampled inbound-IP minutes, plus `xp_metrics_replay_overflow` markers. Resource steady-state
+  scrapes do not mark overflow; inbound-IP replay does not synthesize zeroes for unsampled gaps.
 - `REQ-PROMHIST-006` covers Prometheus-backed resource, node history, node traffic, TCP connections,
-  Service Monitor history and Endpoint Probe history BFF queries with fixed PromQL, bounded
-  windows/points, caching and `prometheus_unavailable`; 5xx/408/429 responses map to unavailable.
+  Service Monitor history and Endpoint Probe history BFF queries with fixed PromQL, closed-bucket
+  alignment, bounded windows/points, byte-bounded caching and `prometheus_unavailable`;
+  5xx/401/403/404/405/408/429 and response-body transport failures map to unavailable.
 - `REQ-PROMHIST-007` keeps existing control and forced-state paths untouched.
 - `REQ-PROMHIST-010` provides `contracts/recording-rules.yaml` for 5m/15m/1h/daily aggregation;
   Phase 1 BFF queries use bounded raw-series range functions.
 - Phase 1 keeps the existing Web UI and legacy API paths unchanged; node-level unique IP and
   Resource Alert admin views remain on local paths until Phase 2. Dropped views and dead code are
   removed in Phase 2.
+- `/api/metrics/targets` advertises `/api/metrics/endpoints` and `/api/metrics/monitors` only to
+  nodes reporting `admin.metrics-scrape-history-v1`; legacy `admin.metrics-scrape-v1` nodes keep
+  receiving only `/api/metrics`.
 - Verification commands:
   ```sh
   cargo fmt --check

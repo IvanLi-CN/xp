@@ -17,8 +17,9 @@
 ## Terms and Interfaces
 
 - `Observability History`: 存储在外部 Prometheus TSDB、由 XP 查询的长期节点与集群观测记录。
-- `Replay Buffer`: 节点保留最近 60
-  分钟闭合桶的有界缓冲，用于抓取恢复后按原始时间戳重放，不是历史存储。
+- `Replay Buffer`: 节点保留最近 60 分钟闭合桶的有界缓冲（resource 最多 61 个分钟
+  rollup、traffic 最多 12 个 5 分钟桶、inbound IP 最多 60 分钟），用于抓取恢复后按原始时间戳重放，
+  不是历史存储。
 - `Observation Gap`: 因节点宕机、采样失败或抓取未送达而不存在观测的时间范围；不等于零值。
 - `Query Quality`: `complete` 或 `partial`，表示查询窗口是否只包含已观测值。
 - Prometheus query endpoint: 节点本地配置的 Prometheus 兼容查询入口与凭据，XP 不假设其部署位置。
@@ -34,8 +35,9 @@
 - Phase 1 MUST keep the existing History Repository running while the exporter and Prometheus BFF
   are delivered; Web switch and cleanup are Phase 2 work. Phase 2 removes the repository.
 - Inputs: existing history streams and node-local observations.
-- Outputs: retained backend history views are served from Prometheus when configured in Phase 1;
-  no new local history table is added.
+- Outputs: retained backend history views are served from Prometheus when configured in Phase 1,
+  except node-level unique IP and Resource Alert admin views, which remain on local paths until
+  Phase 2; no new local history table is added.
 
 ### REQ-PROMHIST-002
 
@@ -55,9 +57,12 @@
 
 - The exporter MUST publish fixed metric families for every retained stream with explicit
   observation timestamps and bounded labels.
-- Labels MUST be limited to fixed enumerations plus `endpoint_id` on `/api/metrics/endpoints` and
-  `monitor_id` on `/api/metrics/monitors`; user, membership, IP, error text and target URL MUST NOT
-  be exported as labels.
+- Labels MUST be limited to fixed enumerations plus the existing bounded `mount` label on
+  `/api/metrics` resource families, `source` on `xp_traffic_source_state`, `endpoint_id` on
+  `/api/metrics/endpoints` and `monitor_id` on `/api/metrics/monitors`; user, membership, IP, error
+  text and target URL MUST NOT be exported as labels. Prometheus-backed Endpoint Probe history
+  returns optional `target_id`, `target_url`, `error` and `config_hash` fields empty because those
+  values are not exported.
 - Inputs: in-memory and locally sampled observations.
 - Outputs: Prometheus text exposition with original sample timestamps and fixed label sets.
 
@@ -72,14 +77,18 @@
 
 ### REQ-PROMHIST-005
 
-- Each node MUST retain bounded replay state for closed resource minute rollups, traffic five-minute
-  buckets and inbound-IP minutes. Latest-observation streams (Runtime, Endpoint Probe, Service
-  Monitor and Resource Alert) re-emit their latest sample with its original timestamp.
+- Each node MUST retain bounded replay state for closed resource minute rollups (61 buckets),
+  traffic five-minute buckets (12 buckets, 60 minutes) and inbound-IP minutes (60).
+  Latest-observation
+  streams (Runtime, Endpoint Probe, Service Monitor and Resource Alert) re-emit their latest sample
+  with its original timestamp.
 - After a scrape outage, the exporter MUST replay missed buckets with their original timestamps
   before the current bucket; Prometheus SHOULD be configured with `out_of_order_time_window` of at
   least one hour.
 - Host-down periods have no samples and are not replayed; buffer overflow MUST drop the oldest
-  buckets and mark affected results `partial` via `xp_metrics_replay_overflow`.
+  buckets and mark affected results `partial` via `xp_metrics_replay_overflow`. Resource and traffic
+  BFF queries MUST consult that marker; inbound IP replay MUST publish only sampled minutes rather
+  than synthesizing zeroes for unsampled host-down gaps.
 - Inputs: closed observation buckets and last successful scrape watermark.
 - Outputs: replayed samples that fill the gap in Prometheus.
 
@@ -89,13 +98,19 @@
   MUST NOT accept arbitrary PromQL from the browser.
 - The BFF MUST use fixed query templates, keep existing admin API paths and response shapes for
   retained features, enforce a 90-day default maximum window (configurable to retention), at most
-  2000 points per query, a 10-second timeout, a 10-second result cache and at most 4 concurrent
-  queries.
-- When Prometheus is unavailable or times out, retained history APIs MUST return a structured
-  `prometheus_unavailable` error without affecting real-time views, data plane, quota or ban.
+  2000 points per query, a 10-second total request deadline, an 8 MiB response body bound, a
+  10-second result cache with a 32 MiB byte budget and at most 4 concurrent queries. A configured
+  query token MUST NOT be sent over plaintext HTTP outside loopback.
+- When Prometheus is unavailable, times out, returns 5xx/401/403/404/405/408/429, or fails while
+  reading a response body, retained history APIs MUST return a structured `prometheus_unavailable`
+  error without affecting real-time views, data plane, quota or ban. Only query-rejection responses
+  such as 400/422 and malformed payloads map to `prometheus_query_rejected`.
 - Inputs: admin history requests and Prometheus HTTP API responses.
 - Outputs: existing JSON response shapes with `partial` or quality reasons where the legacy shape
   exposes them, or `prometheus_unavailable`.
+- `GET /api/metrics/targets` MUST advertise `/api/metrics/endpoints` and `/api/metrics/monitors`
+  only to nodes reporting `admin.metrics-scrape-history-v1`; legacy `admin.metrics-scrape-v1` nodes
+  keep only `/api/metrics` so a rolling upgrade never publishes a path an older node cannot serve.
 
 ### REQ-PROMHIST-007
 
@@ -115,6 +130,16 @@
   is accepted and documented.
 - Inputs: registry state and Prometheus series.
 - Outputs: query views hide deleted identities while raw TSDB retention remains.
+
+### VER-PROMHIST-008
+
+- Method: BFF and exporter tests assert retained views use Prometheus when configured, node-level
+  unique IP and Resource Alert admin views remain local in Phase 1, dropped views stay on legacy
+  paths, and TCP Prometheus responses keep legacy per-subject fields where Phase 1 still exposes
+  them.
+- covers: `REQ-PROMHIST-002`
+- Pass condition: retained and dropped views follow the Phase 1 matrix without dropping required
+  response fields.
 
 ### REQ-PROMHIST-009
 

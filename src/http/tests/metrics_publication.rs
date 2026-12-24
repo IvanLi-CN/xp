@@ -10,6 +10,7 @@ use super::{ReconcileHandle, TEST_ADMIN_TOKEN, app_with_config, test_config};
 
 const SCRAPE_TOKEN: &str = "metrics-scrape-token-0123456789abcdef";
 const CAPABILITY: &str = crate::metrics_publication::METRICS_SCRAPE_CAPABILITY;
+const HISTORY_CAPABILITY: &str = crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY;
 const ADMIN_TOKEN: &str = TEST_ADMIN_TOKEN;
 
 fn scrape_token_hash() -> String {
@@ -326,7 +327,7 @@ async fn target_directory_advertises_an_eligible_node() {
     };
     let report = crate::capability_evidence::NodeCapabilityReport::new(
         crate::version::VERSION,
-        vec![CAPABILITY.to_string()],
+        vec![CAPABILITY.to_string(), HISTORY_CAPABILITY.to_string()],
         xp_test_fixtures::baseline_timestamp().to_owned(),
     );
     let note =

@@ -5,6 +5,8 @@ use crate::node_history::{
     NodeTrafficBucket, NodeTrafficDailyBucket, NodeTrafficRollupSnapshot, TrafficCycleAccumulator,
 };
 use crate::node_runtime::{RuntimeComponent, RuntimeStatus};
+use crate::traffic_source::{SamplingState, TrafficSampling, TrafficSource};
+use std::collections::BTreeSet;
 
 fn parse_component(value: &str) -> Option<RuntimeComponent> {
     match value {
@@ -36,16 +38,13 @@ pub(crate) async fn node_history_snapshot(
     let node = label_escape(node_id);
     let cluster = label_escape(cluster_id);
     let selector = format!("node=\"{node}\",cluster=\"{cluster}\"");
+    let today_start = floor_step(now, 86_400);
+    let latest_sample = floor_step(now, 300);
+    let max_days = (client.max_window_seconds() / 86_400).clamp(1, 90);
+    let runtime_days = max_days.min(90);
+    let event_days = max_days.min(7);
+    let daily_days = max_days.min(90);
     let runtime_query = format!("xp_runtime_component_status{{{selector}}}");
-    let five_up = format!("xp_traffic_uplink_bytes_delta{{{selector}}}");
-    let five_down = format!("xp_traffic_downlink_bytes_delta{{{selector}}}");
-    let five_complete = format!("xp_traffic_bucket_complete{{{selector}}}");
-    let daily_up =
-        format!("sum_over_time(xp_traffic_uplink_bytes_delta{{{selector}}}[1d] offset 1s)");
-    let daily_down =
-        format!("sum_over_time(xp_traffic_downlink_bytes_delta{{{selector}}}[1d] offset 1s)");
-    let daily_complete =
-        format!("min_over_time(xp_traffic_bucket_complete{{{selector}}}[1d] offset 1s)");
     let cycle_up_query = format!("xp_traffic_cycle_uplink_bytes_total{{{selector}}}");
     let cycle_down_query = format!("xp_traffic_cycle_downlink_bytes_total{{{selector}}}");
     let cycle_complete_query = format!("xp_traffic_cycle_complete{{{selector}}}");
@@ -54,22 +53,15 @@ pub(crate) async fn node_history_snapshot(
     let cycle_end_query = format!("xp_traffic_cycle_end_timestamp_seconds{{{selector}}}");
     let tracking_since_query =
         format!("xp_traffic_cycle_tracking_since_timestamp_seconds{{{selector}}}");
-    let runtime_start = (now - 7 * 24 * 60 * 60) / 3600 * 3600;
-    let runtime_end = now / 3600 * 3600;
-    let five_start = (now - 24 * 60 * 60 + 299) / 300 * 300;
-    let five_end = now / 300 * 300;
-    let daily_start = (now - 31 * 24 * 60 * 60 + 86_399) / 86_400 * 86_400;
-    let daily_end = now / 86_400 * 86_400;
-    let daily_eval_start = daily_start.saturating_add(86_400);
-    let daily_eval_end = daily_end.saturating_add(86_400);
+    let state_query = format!("xp_traffic_source_state{{{selector}}}");
+    let runtime_daily_start = today_start.saturating_sub((runtime_days - 1) * 86_400);
+    let runtime_event_start = now.saturating_sub(event_days * 86_400);
+    let five_end = latest_sample.saturating_sub(300);
+    let five_start = five_end.saturating_sub(287 * 300);
+    let daily_start = today_start.saturating_sub((daily_days - 1) * 86_400);
     let (
-        runtime,
-        five_up,
-        five_down,
-        five_complete,
-        daily_up,
-        daily_down,
-        daily_complete,
+        runtime_daily,
+        runtime_events_series,
         cycle_up,
         cycle_down,
         cycle_complete,
@@ -77,14 +69,10 @@ pub(crate) async fn node_history_snapshot(
         cycle_start,
         cycle_end,
         tracking_since,
+        state,
     ) = tokio::join!(
-        client.query_range(&runtime_query, runtime_start, runtime_end, 3600),
-        client.query_range(&five_up, five_start, five_end, 300),
-        client.query_range(&five_down, five_start, five_end, 300),
-        client.query_range(&five_complete, five_start, five_end, 300),
-        client.query_range(&daily_up, daily_eval_start, daily_eval_end, 86_400),
-        client.query_range(&daily_down, daily_eval_start, daily_eval_end, 86_400),
-        client.query_range(&daily_complete, daily_eval_start, daily_eval_end, 86_400),
+        query_range_chunked(client, &runtime_query, runtime_daily_start, now, 3600),
+        query_range_chunked(client, &runtime_query, runtime_event_start, now, 300),
         client.query_range(&cycle_up_query, now, now, 60),
         client.query_range(&cycle_down_query, now, now, 60),
         client.query_range(&cycle_complete_query, now, now, 60),
@@ -92,68 +80,75 @@ pub(crate) async fn node_history_snapshot(
         client.query_range(&cycle_start_query, now, now, 60),
         client.query_range(&cycle_end_query, now, now, 60),
         client.query_range(&tracking_since_query, now, now, 60),
+        client.query_range(&state_query, now, now, 60),
     );
-    let runtime_series = runtime.map_err(api_error)?;
-    let five_up = series_values(&five_up.map_err(api_error)?);
-    let five_down = series_values(&five_down.map_err(api_error)?);
-    let five_complete = series_values(&five_complete.map_err(api_error)?);
-    let shift_daily = |series: Result<Vec<MatrixSeries>, PrometheusQueryError>| {
-        Ok::<_, ApiError>(
-            series_values(&series.map_err(api_error)?)
-                .into_iter()
-                .map(|(timestamp, value)| (timestamp.saturating_sub(86_400), value))
-                .collect::<BTreeMap<_, _>>(),
-        )
-    };
-    let daily_up = shift_daily(daily_up)?;
-    let daily_down = shift_daily(daily_down)?;
-    let daily_complete = shift_daily(daily_complete)?;
-    let mut per_component: BTreeMap<String, BTreeMap<i64, RuntimeStatus>> = BTreeMap::new();
-    for series in &runtime_series {
-        let Some(component) = series
-            .labels
-            .get("component")
-            .and_then(|value| parse_component(value))
-        else {
-            continue;
-        };
-        let Some(status) = series
-            .labels
-            .get("status")
-            .and_then(|value| parse_status(value))
-        else {
-            continue;
-        };
-        for (timestamp, value) in &series.values {
-            if *value >= 0.5 {
-                per_component
-                    .entry(component.as_str().to_string())
-                    .or_default()
-                    .insert(timestamp.floor() as i64, status);
+    let runtime_daily = runtime_daily?;
+    let runtime_events_series = runtime_events_series?;
+    let per_component = |series: &[MatrixSeries]| {
+        let mut out: BTreeMap<String, BTreeMap<i64, RuntimeStatus>> = BTreeMap::new();
+        for series in series {
+            let Some(component) = series
+                .labels
+                .get("component")
+                .and_then(|value| parse_component(value))
+            else {
+                continue;
+            };
+            let Some(status) = series
+                .labels
+                .get("status")
+                .and_then(|value| parse_status(value))
+            else {
+                continue;
+            };
+            for (timestamp, value) in &series.values {
+                if *value >= 0.5 {
+                    out.entry(component.as_str().to_string())
+                        .or_default()
+                        .insert(timestamp.floor() as i64, status);
+                }
             }
         }
-    }
+        out
+    };
+    let daily_per_component = per_component(&runtime_daily);
+    let event_per_component = per_component(&runtime_events_series);
     let mut daily_status: BTreeMap<String, BTreeMap<String, (RuntimeStatus, String)>> =
         BTreeMap::new();
     let mut events = Vec::new();
-    for (component_name, values) in &per_component {
+    let apply_daily =
+        |component_name: &str,
+         values: &BTreeMap<i64, RuntimeStatus>,
+         daily_status: &mut BTreeMap<String, BTreeMap<String, (RuntimeStatus, String)>>| {
+            for (timestamp, status) in values {
+                let observed_at = rfc3339(*timestamp);
+                let date = observed_at[..10].to_string();
+                let entry = daily_status.entry(date).or_default();
+                let replace = entry
+                    .get(component_name)
+                    .is_none_or(|(_, existing)| observed_at > *existing);
+                if replace {
+                    entry.insert(component_name.to_string(), (*status, observed_at));
+                }
+            }
+        };
+    for (component_name, values) in &daily_per_component {
+        apply_daily(component_name, values, &mut daily_status);
+    }
+    for (component_name, values) in &event_per_component {
+        apply_daily(component_name, values, &mut daily_status);
         let Some(component) = parse_component(component_name) else {
             continue;
         };
         let mut previous: Option<RuntimeStatus> = None;
         for (timestamp, status) in values {
             let observed_at = rfc3339(*timestamp);
-            let date = observed_at[..10].to_string();
-            daily_status
-                .entry(date)
-                .or_default()
-                .insert(component_name.clone(), (*status, observed_at.clone()));
             if let Some(from) = previous
                 && from != *status
             {
                 events.push(NodeHistoryComponentStatusEvent {
                     event_id: format!("prom:{component_name}:{timestamp}"),
-                    occurred_at: observed_at.clone(),
+                    occurred_at: observed_at,
                     component,
                     message: format!(
                         "status changed from {} to {}",
@@ -184,60 +179,109 @@ pub(crate) async fn node_history_snapshot(
         })
         .collect::<Vec<_>>();
     daily_component_status.sort_by(|left, right| left.date.cmp(&right.date));
-    events.sort_by(|left, right| left.occurred_at.cmp(&right.occurred_at));
+    events.sort_by(|left, right| right.occurred_at.cmp(&left.occurred_at));
+    events.truncate(50);
 
-    let mut five_timestamps = five_up
-        .keys()
-        .chain(five_down.keys())
-        .chain(five_complete.keys())
-        .copied()
-        .collect::<Vec<_>>();
-    five_timestamps.sort_unstable();
-    five_timestamps.dedup();
+    let five_data =
+        fetch_traffic_window(client, &selector, five_start, five_end, 300, false).await?;
+    let mut five_timestamps = BTreeSet::new();
+    five_timestamps.extend(five_data.up.keys().copied());
+    five_timestamps.extend(five_data.down.keys().copied());
+    five_timestamps.extend(five_data.complete.keys().copied());
+    five_timestamps.extend(five_data.observed.keys().copied());
     let five_minute = five_timestamps
         .into_iter()
-        .map(|timestamp| NodeTrafficBucket {
-            start_at: rfc3339(timestamp),
-            end_at: rfc3339(timestamp.saturating_add(300)),
-            uplink_bytes: five_up
-                .get(&timestamp)
-                .filter(|value| **value >= 0.0)
-                .map(|value| value.round() as u64),
-            downlink_bytes: five_down
-                .get(&timestamp)
-                .filter(|value| **value >= 0.0)
-                .map(|value| value.round() as u64),
-            complete: five_complete
-                .get(&timestamp)
-                .is_some_and(|value| *value >= 0.5),
-            warnings: Vec::new(),
+        .map(|timestamp| {
+            let present = five_data.up.contains_key(&timestamp)
+                || five_data.down.contains_key(&timestamp)
+                || five_data.complete.contains_key(&timestamp)
+                || five_data
+                    .observed
+                    .get(&timestamp)
+                    .is_some_and(|value| *value > 0.0);
+            NodeTrafficBucket {
+                start_at: rfc3339(timestamp),
+                end_at: rfc3339(timestamp.saturating_add(300)),
+                uplink_bytes: five_data
+                    .up
+                    .get(&timestamp)
+                    .copied()
+                    .filter(|value| *value >= 0.0)
+                    .map(|value| value.round() as u64),
+                downlink_bytes: five_data
+                    .down
+                    .get(&timestamp)
+                    .copied()
+                    .filter(|value| *value >= 0.0)
+                    .map(|value| value.round() as u64),
+                complete: present
+                    && five_data
+                        .complete
+                        .get(&timestamp)
+                        .is_some_and(|value| *value >= 0.5),
+                warnings: Vec::new(),
+            }
         })
         .collect::<Vec<_>>();
-    let mut daily_timestamps = daily_up
-        .keys()
-        .chain(daily_down.keys())
-        .chain(daily_complete.keys())
-        .copied()
-        .collect::<Vec<_>>();
-    daily_timestamps.sort_unstable();
-    daily_timestamps.dedup();
+    let mut daily_data = fetch_traffic_window(
+        client,
+        &selector,
+        daily_start,
+        today_start.saturating_sub(86_400),
+        86_400,
+        true,
+    )
+    .await?;
+    let current_day = fetch_current_day_traffic(client, &selector, now).await?;
+    merge_traffic_data(&mut daily_data, current_day);
+    let mut daily_timestamps = BTreeSet::new();
+    daily_timestamps.extend(daily_data.up.keys().copied());
+    daily_timestamps.extend(daily_data.down.keys().copied());
+    daily_timestamps.extend(daily_data.complete.keys().copied());
+    daily_timestamps.extend(daily_data.observed.keys().copied());
     let daily = daily_timestamps
         .into_iter()
         .map(|timestamp| {
+            let present = daily_data.up.contains_key(&timestamp)
+                || daily_data.down.contains_key(&timestamp)
+                || daily_data.complete.contains_key(&timestamp)
+                || daily_data
+                    .observed
+                    .get(&timestamp)
+                    .is_some_and(|value| *value > 0.0);
+            let observed = daily_data
+                .observed
+                .get(&timestamp)
+                .copied()
+                .unwrap_or(0.0)
+                .round() as u32;
+            let expected = if timestamp == today_start {
+                expected_closed_5m_buckets(now, timestamp)
+            } else {
+                288
+            };
             let start_at = rfc3339(timestamp);
             NodeTrafficDailyBucket {
                 date: start_at[..10].to_string(),
-                uplink_bytes: daily_up
+                uplink_bytes: daily_data
+                    .up
                     .get(&timestamp)
-                    .filter(|value| **value >= 0.0)
+                    .copied()
+                    .filter(|value| *value >= 0.0)
                     .map(|value| value.round() as u64),
-                downlink_bytes: daily_down
+                downlink_bytes: daily_data
+                    .down
                     .get(&timestamp)
-                    .filter(|value| **value >= 0.0)
+                    .copied()
+                    .filter(|value| *value >= 0.0)
                     .map(|value| value.round() as u64),
-                complete: daily_complete
-                    .get(&timestamp)
-                    .is_some_and(|value| *value >= 0.5),
+                complete: present
+                    && expected > 0
+                    && observed >= expected
+                    && daily_data
+                        .complete
+                        .get(&timestamp)
+                        .is_some_and(|value| *value >= 0.5),
                 warnings: Vec::new(),
             }
         })
@@ -253,11 +297,14 @@ pub(crate) async fn node_history_snapshot(
             })
         })
         .collect::<Vec<_>>();
-    let cycle_up = metric_value(&cycle_up.map_err(api_error)?).map(|value| value.round() as u64);
     let cycle_down =
         metric_value(&cycle_down.map_err(api_error)?).map(|value| value.round() as u64);
     let cycle_complete =
         metric_value(&cycle_complete.map_err(api_error)?).is_some_and(|value| value >= 0.5);
+    let cycle_up_series = cycle_up.map_err(api_error)?;
+    let cycle_mode = metric_labels(&cycle_up_series)
+        .and_then(|labels| labels.get("mode").cloned())
+        .unwrap_or_else(|| "monthly".to_string());
     let last_sample_at =
         metric_value(&last_sample.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
     let cycle_start_at =
@@ -266,14 +313,15 @@ pub(crate) async fn node_history_snapshot(
         metric_value(&cycle_end.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
     let tracking_since = metric_value(&tracking_since.map_err(api_error)?)
         .map(|value| rfc3339(value.round() as i64));
-    let cycle = cycle_up
+    let cycle = metric_value(&cycle_up_series)
+        .map(|value| value.round() as u64)
         .zip(cycle_down)
         .zip(cycle_start_at.zip(cycle_end_at))
         .zip(tracking_since)
         .map(
             |(((uplink_bytes, downlink_bytes), (start_at, end_at)), tracking_since)| {
                 TrafficCycleAccumulator {
-                    mode: "monthly".to_string(),
+                    mode: cycle_mode,
                     start_at,
                     end_at,
                     uplink_bytes,
@@ -284,6 +332,24 @@ pub(crate) async fn node_history_snapshot(
                 }
             },
         );
+    let sampling = metric_labels(&state.map_err(api_error)?).and_then(|labels| {
+        let state = match labels.get("state").map(String::as_str) {
+            Some("active") => SamplingState::Active,
+            Some("unavailable") => SamplingState::Unavailable,
+            Some("unsupported") => SamplingState::Unsupported,
+            _ => return None,
+        };
+        let source = match labels.get("source").map(String::as_str) {
+            Some("xray") => TrafficSource::Xray,
+            Some("xp_proxy") => TrafficSource::XpProxy,
+            _ => return None,
+        };
+        Some(TrafficSampling {
+            state,
+            source,
+            detail: None,
+        })
+    });
     Ok(NodeHistorySnapshot {
         node_id: node_id.to_string(),
         last_synced_at: Some(rfc3339(now)),
@@ -297,7 +363,7 @@ pub(crate) async fn node_history_snapshot(
             cycle,
             last_sample_at,
         }),
-        sampling: None,
+        sampling,
         user_traffic_users: Vec::new(),
     })
 }
@@ -324,9 +390,14 @@ mod tests {
             "xp:resource_minute_last:15m",
             "xp:resource_minute_last:1h",
             "xp:resource_minute_last:1d",
+            "xp:tcp_connections_class_min:5m",
+            "xp:tcp_connections_class_count:1d",
+            "xp:service_monitor_executed:1h",
+            "xp:service_monitor_expected_slots:1d",
         ] {
             assert!(rules.contains(rule), "missing {rule}");
         }
+        assert!(rules.contains("query_offset: 1m"));
     }
 
     #[test]

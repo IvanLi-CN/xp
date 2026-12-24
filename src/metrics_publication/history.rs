@@ -14,12 +14,13 @@ use crate::{
     inbound_ip_usage::InboundIpUsageSeriesPoint,
     node_history::NodeTrafficRollupSnapshot,
     node_runtime::LocalNodeRuntimeSnapshot,
-    resource_monitoring::ResourceRollup,
+    resource_monitoring::{Capability, ResourceRollup},
     traffic_source::{SamplingState, TrafficSampling},
 };
 
 const RESOURCE_REPLAY_BUCKETS: usize = 61;
 const INBOUND_IP_REPLAY_MINUTES: usize = 60;
+const TRAFFIC_REPLAY_BUCKETS: usize = 12;
 
 /// Node-local replay watermark for closed observation buckets.
 ///
@@ -73,6 +74,9 @@ impl MetricsReplayState {
         };
         if state.resource_rollups.len() > RESOURCE_REPLAY_BUCKETS {
             let drop = state.resource_rollups.len() - RESOURCE_REPLAY_BUCKETS;
+            state.resource_overflow = state.resource_rollups[..drop]
+                .iter()
+                .any(|rollup| rollup.bucket_start_unix_seconds > state.last_resource_bucket);
             state.resource_rollups.drain(..drop);
         }
         state
@@ -84,10 +88,16 @@ impl MetricsReplayState {
             merged.insert(rollup.bucket_start_unix_seconds, rollup.clone());
         }
         let mut combined = merged.into_values().collect::<Vec<_>>();
+        let previous_last = self.last_resource_bucket;
         if combined.len() > RESOURCE_REPLAY_BUCKETS {
             let drop = combined.len() - RESOURCE_REPLAY_BUCKETS;
+            if combined[..drop]
+                .iter()
+                .any(|rollup| rollup.bucket_start_unix_seconds > previous_last)
+            {
+                self.resource_overflow = true;
+            }
             combined.drain(..drop);
-            self.resource_overflow = true;
         }
         self.resource_rollups = combined;
         let selected = self
@@ -96,6 +106,13 @@ impl MetricsReplayState {
             .filter(|rollup| rollup.bucket_start_unix_seconds > self.last_resource_bucket)
             .cloned()
             .collect::<Vec<_>>();
+        if previous_last > 0
+            && selected.first().is_some_and(|rollup| {
+                rollup.bucket_start_unix_seconds > previous_last.saturating_add(60)
+            })
+        {
+            self.resource_overflow = true;
+        }
         if let Some(last) = selected
             .last()
             .map(|rollup| rollup.bucket_start_unix_seconds)
@@ -122,6 +139,13 @@ impl MetricsReplayState {
             })
             .collect::<Vec<_>>();
         buckets.sort_by_key(|(start, _)| *start);
+        if buckets.len() > TRAFFIC_REPLAY_BUCKETS {
+            let drop = buckets.len() - TRAFFIC_REPLAY_BUCKETS;
+            if self.last_traffic_bucket > 0 || drop > 0 {
+                self.traffic_overflow = true;
+            }
+            buckets.drain(..drop);
+        }
         if self.last_traffic_bucket > 0
             && buckets
                 .first()
@@ -243,16 +267,22 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
     );
     for rollup in rollups {
         for (metric, value) in &rollup.values {
-            sample_with_timestamp(
-                out,
-                "xp_resource_metric_capability",
-                &[
-                    ("metric", metric.as_str()),
-                    ("capability", value.capability.as_str()),
-                ],
-                1,
-                rollup.bucket_start_unix_seconds.saturating_mul(1_000),
-            );
+            for capability in [
+                Capability::Supported,
+                Capability::Partial,
+                Capability::Unsupported,
+            ] {
+                sample_with_timestamp(
+                    out,
+                    "xp_resource_metric_capability",
+                    &[
+                        ("metric", metric.as_str()),
+                        ("capability", capability.as_str()),
+                    ],
+                    u8::from(capability == value.capability),
+                    rollup.bucket_start_unix_seconds.saturating_mul(1_000),
+                );
+            }
         }
     }
     family(
@@ -261,13 +291,19 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
         "Capability of one closed resource minute rollup.",
     );
     for rollup in rollups {
-        sample_with_timestamp(
-            out,
-            "xp_resource_rollup_capability",
-            &[("capability", rollup.capability.as_str())],
-            1,
-            rollup.bucket_start_unix_seconds.saturating_mul(1_000),
-        );
+        for capability in [
+            Capability::Supported,
+            Capability::Partial,
+            Capability::Unsupported,
+        ] {
+            sample_with_timestamp(
+                out,
+                "xp_resource_rollup_capability",
+                &[("capability", capability.as_str())],
+                u8::from(capability == rollup.capability),
+                rollup.bucket_start_unix_seconds.saturating_mul(1_000),
+            );
+        }
     }
     let mut rows = Vec::new();
     for rollup in rollups {
@@ -337,6 +373,9 @@ pub fn render_replay_overflow(out: &mut String, resource: bool, traffic: bool, i
 
 /// Render the current runtime component status so Prometheus keeps the state timeline.
 pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapshot) {
+    let observed_at = DateTime::parse_from_rfc3339(&runtime.summary.updated_at)
+        .ok()
+        .map(|value| value.timestamp().saturating_mul(1_000));
     family(
         out,
         "xp_runtime_component_status",
@@ -345,27 +384,27 @@ pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapsho
     let mut components = runtime.components.iter().collect::<Vec<_>>();
     components.sort_by_key(|component| component.component.as_str());
     for component in components {
-        sample(
-            out,
-            "xp_runtime_component_status",
-            &[
-                ("component", component.component.as_str()),
-                ("status", component.status.as_str()),
-            ],
-            1,
-        );
+        let labels = [
+            ("component", component.component.as_str()),
+            ("status", component.status.as_str()),
+        ];
+        if let Some(observed_at) = observed_at {
+            sample_with_timestamp(out, "xp_runtime_component_status", &labels, 1, observed_at);
+        } else {
+            sample(out, "xp_runtime_component_status", &labels, 1);
+        }
     }
     family(
         out,
         "xp_runtime_summary_status",
         "Current summary status of the node runtime.",
     );
-    sample(
-        out,
-        "xp_runtime_summary_status",
-        &[("status", runtime.summary.status.as_str())],
-        1,
-    );
+    let labels = [("status", runtime.summary.status.as_str())];
+    if let Some(observed_at) = observed_at {
+        sample_with_timestamp(out, "xp_runtime_summary_status", &labels, 1, observed_at);
+    } else {
+        sample(out, "xp_runtime_summary_status", &labels, 1);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +624,20 @@ pub fn render_service_monitor_metrics(out: &mut String, points: &[ServiceMonitor
             point.observed_at_unix_seconds.saturating_mul(1_000),
         );
     }
+    family(
+        out,
+        "xp_service_monitor_expected_slot",
+        "Expected observers for one scheduled Service Monitor slot, stamped at the slot start.",
+    );
+    for point in points {
+        sample_with_timestamp(
+            out,
+            "xp_service_monitor_expected_slot",
+            &[("monitor_id", point.monitor_id.as_str())],
+            point.expected_observers,
+            point.slot_unix_seconds.saturating_mul(1_000),
+        );
+    }
 }
 
 pub fn render_traffic_history(
@@ -603,7 +656,16 @@ pub fn render_traffic_history(
             "xp_traffic_source_state",
             "Current Traffic Source sampling state.",
         );
-        sample_f64(out, "xp_traffic_source_state", &[("state", state)], 1.0);
+        let source = match sampling.source {
+            crate::traffic_source::TrafficSource::Xray => "xray",
+            crate::traffic_source::TrafficSource::XpProxy => "xp_proxy",
+        };
+        sample_f64(
+            out,
+            "xp_traffic_source_state",
+            &[("state", state), ("source", source)],
+            1.0,
+        );
     }
     let Some(traffic) = traffic else {
         return;

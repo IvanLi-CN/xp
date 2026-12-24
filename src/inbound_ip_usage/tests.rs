@@ -244,7 +244,7 @@ fn record_and_shift_bitmap_window() {
 }
 
 #[test]
-fn repository_samples_skip_unobserved_leading_minutes() {
+fn repository_samples_include_sampled_empty_minutes() {
     let mut usage = PersistedInboundIpUsage::default();
     let resolver = TestGeoLookup;
     let minute0 = chrono::DateTime::parse_from_rfc3339("2026-03-08T10:11:00Z")
@@ -257,7 +257,10 @@ fn repository_samples_skip_unobserved_leading_minutes() {
     assert!(
         usage
             .repository_samples_for_node(xp_test_fixtures::label_n1())
-            .is_empty()
+            .iter()
+            .map(|sample| sample.count)
+            .collect::<Vec<_>>()
+            == vec![0]
     );
 
     usage.record_minute_samples(
@@ -270,15 +273,47 @@ fn repository_samples_skip_unobserved_leading_minutes() {
     usage.record_minute_samples(minute2, false, &[], &resolver, true);
 
     let samples = usage.repository_samples_for_node(xp_test_fixtures::label_n1());
-    assert_eq!(samples.len(), 2);
-    assert_eq!(samples[0].minute, rfc3339_minute(minute1));
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[0].minute, rfc3339_minute(minute0));
     assert_eq!(
         samples
             .iter()
             .map(|sample| sample.count)
             .collect::<Vec<_>>(),
-        [1, 0]
+        [0, 1, 0]
     );
+}
+
+#[test]
+fn repository_samples_do_not_emit_zeroes_for_unsampled_gaps() {
+    let mut usage = PersistedInboundIpUsage::default();
+    let resolver = TestGeoLookup;
+    let minute0 = chrono::DateTime::parse_from_rfc3339("2026-03-08T10:11:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let minute1 = minute0 + Duration::minutes(1);
+    let minute8 = minute0 + Duration::minutes(8);
+    usage.record_minute_samples(
+        minute0,
+        false,
+        &[sample("u1::e1", "u1", "n1", "e1", "ep-1", &["203.0.113.7"])],
+        &resolver,
+        true,
+    );
+    usage.record_minute_samples(minute1, false, &[], &resolver, true);
+    usage.record_minute_samples(
+        minute8,
+        false,
+        &[sample("u1::e1", "u1", "n1", "e1", "ep-1", &["203.0.113.8"])],
+        &resolver,
+        true,
+    );
+    let samples = usage.repository_samples_for_node(xp_test_fixtures::label_n1());
+    assert_eq!(samples.len(), 3);
+    assert_eq!(samples[0].minute, rfc3339_minute(minute0));
+    assert_eq!(samples[1].minute, rfc3339_minute(minute1));
+    assert_eq!(samples[2].minute, rfc3339_minute(minute8));
+    assert_eq!(samples[2].count, 1);
 }
 
 #[test]

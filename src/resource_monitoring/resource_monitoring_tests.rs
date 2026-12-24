@@ -329,6 +329,7 @@ async fn sample_ring_is_bounded() {
             rollup: RollupAccumulator::new(),
             recent_rollups: VecDeque::new(),
             alert_progress: HashMap::new(),
+            active_alerts: Vec::new(),
             pending_gap: None,
         })),
         store: Arc::new(StdMutex::new(ResourceStore::memory())),
@@ -355,6 +356,7 @@ fn alert_policy_emits_one_open_and_one_recovery_transition() {
         rollup: RollupAccumulator::new(),
         recent_rollups: VecDeque::new(),
         alert_progress: HashMap::new(),
+        active_alerts: Vec::new(),
         pending_gap: None,
     };
     let policy = ResourcePolicy {
@@ -394,6 +396,7 @@ fn xp_pss_budget_alerts_at_fixed_warning_and_critical_thresholds() {
         rollup: RollupAccumulator::new(),
         recent_rollups: VecDeque::new(),
         alert_progress: HashMap::new(),
+        active_alerts: Vec::new(),
         pending_gap: None,
     };
     let mut rollup = ResourceRollup {

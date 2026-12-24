@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Timelike as _, Utc};
+use chrono::{DateTime, Utc};
 
 use super::{ApiError, AppState};
 use crate::prometheus_query::{
@@ -18,18 +18,17 @@ use crate::resource_monitoring::{
 };
 
 use super::tcp_connections::{
-    DeletedSubject, GapView, HistorySnapshot, HistoryWindow, RequestedResolution, SnapshotSeries,
+    GapView, HistorySnapshot, HistoryWindow, RequestedResolution, SnapshotSeries,
 };
-use super::{
-    AdminEndpointProbeHistoryNode, AdminEndpointProbeHistoryResponse,
-    AdminEndpointProbeHistorySlot, compute_latency_p50_p95_ms, probe_status_for_counts,
-};
-use crate::node_history::{TrafficReport, TrafficSeriesPoint, TrafficSummary, TrafficWindow};
-use crate::state::JsonSnapshotStore;
 use crate::tcp_connection_history::{ConnectionClass, Point, Resolution};
 
+mod endpoint_probe;
 mod node_history;
+mod traffic;
+pub(crate) use endpoint_probe::endpoint_probe_history;
 pub(crate) use node_history::node_history_snapshot;
+pub(crate) use traffic::traffic_report;
+use traffic::{fetch_current_day_traffic, fetch_traffic_window, merge_traffic_data};
 
 const MAX_RESOURCE_POINTS: usize = 2_000;
 
@@ -52,22 +51,6 @@ pub(super) fn api_error(error: PrometheusQueryError) -> ApiError {
 
 pub(super) fn client(state: &AppState) -> Option<&PrometheusQueryClient> {
     state.prometheus_query.as_deref()
-}
-
-pub(super) fn deleted_tcp_subjects(
-    store: &JsonSnapshotStore,
-    node_id: &str,
-) -> Vec<DeletedSubject> {
-    store
-        .state()
-        .deleted_endpoints
-        .iter()
-        .filter(|(_, record)| record.node_id == node_id)
-        .map(|(endpoint_id, _)| DeletedSubject {
-            class: ConnectionClass::Inbound.as_str().to_string(),
-            subject: endpoint_id.clone(),
-        })
-        .collect()
 }
 
 fn label_escape(value: &str) -> String {
@@ -174,7 +157,10 @@ pub(super) async fn resource_history(
     let query_start = start.max(end.saturating_sub(max_span));
     let truncated_by_budget = query_start > start;
     let aligned_start = (query_start + step as i64 - 1) / step as i64 * step as i64;
-    let aligned_end = end.div_euclid(step as i64) * step as i64;
+    if end < step as i64 {
+        return Ok(empty_resource_history(metric, role, resolution));
+    }
+    let aligned_end = end.saturating_sub(step as i64).div_euclid(step as i64) * step as i64;
     if aligned_end < aligned_start {
         return Ok(empty_resource_history(metric, role, resolution));
     }
@@ -186,12 +172,13 @@ pub(super) async fn resource_history(
     let metric_key = label_escape(&key);
     let window = format!("{step}s");
     let selector = format!("node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric_key}\"");
-    let value_query =
-        format!("avg_over_time(xp_resource_minute{{{selector},stat=\"last\"}}[{window}])");
+    let value_query = format!(
+        "avg_over_time(xp_resource_minute{{{selector},stat=\"last\"}}[{window}] offset 1s)"
+    );
     let captured_query = format!(
         concat!(
             "avg_over_time(xp_resource_samples_captured{{",
-            "node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric}\"}}[{window}])"
+            "node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric}\"}}[{window}] offset 1s)"
         ),
         node = node,
         cluster = cluster,
@@ -201,38 +188,43 @@ pub(super) async fn resource_history(
     let expected_query = format!(
         concat!(
             "avg_over_time(xp_resource_samples_expected{{",
-            "node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric}\"}}[{window}])"
+            "node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric}\"}}[{window}] offset 1s)"
         ),
         node = node,
         cluster = cluster,
         metric = metric_key.as_str(),
         window = window
     );
-    let capability_query = format!("xp_resource_metric_capability{{{selector}}}");
-    let up_query = format!("up{{node=\"{node}\",cluster=\"{cluster}\"}}");
+    let capability_query =
+        format!("last_over_time(xp_resource_metric_capability{{{selector}}}[{window}] offset 1s)");
+    let up_query =
+        format!("min_over_time(up{{node=\"{node}\",cluster=\"{cluster}\"}}[{window}] offset 1s)");
     let overflow_query = format!(
         concat!(
             "max_over_time(xp_metrics_replay_overflow{{",
-            "node=\"{node}\",cluster=\"{cluster}\",stream=\"resource\"}}[{window}])"
+            "node=\"{node}\",cluster=\"{cluster}\",stream=\"resource\"}}[{window}] offset 1s)"
         ),
         node = node,
         cluster = cluster,
         window = window
     );
+    let eval_start = aligned_start.saturating_add(step as i64);
+    let eval_end = aligned_end.saturating_add(step as i64);
     let (values, captured, expected, capabilities, up, overflow) = tokio::join!(
-        client.query_range(&value_query, aligned_start, aligned_end, step),
-        client.query_range(&captured_query, aligned_start, aligned_end, step),
-        client.query_range(&expected_query, aligned_start, aligned_end, step),
-        client.query_range(&capability_query, aligned_start, aligned_end, step),
-        client.query_range(&up_query, aligned_start, aligned_end, step),
-        client.query_range(&overflow_query, aligned_start, aligned_end, step),
+        client.query_range(&value_query, eval_start, eval_end, step),
+        client.query_range(&captured_query, eval_start, eval_end, step),
+        client.query_range(&expected_query, eval_start, eval_end, step),
+        client.query_range(&capability_query, eval_start, eval_end, step),
+        client.query_range(&up_query, eval_start, eval_end, step),
+        client.query_range(&overflow_query, eval_start, eval_end, step),
     );
-    let values = series_values(&values.map_err(api_error)?);
-    let captured = series_values(&captured.map_err(api_error)?);
-    let expected = series_values(&expected.map_err(api_error)?);
-    let capabilities = capability_values(&capabilities.map_err(api_error)?);
-    let up = series_values(&up.map_err(api_error)?);
-    let replay_overflow = series_values(&overflow.map_err(api_error)?)
+    let shift = -(step as i64);
+    let values = shift_series_values(&values.map_err(api_error)?, shift);
+    let captured = shift_series_values(&captured.map_err(api_error)?, shift);
+    let expected = shift_series_values(&expected.map_err(api_error)?, shift);
+    let capabilities = capability_values(&capabilities.map_err(api_error)?, shift);
+    let up = shift_series_values(&up.map_err(api_error)?, shift);
+    let replay_overflow = shift_series_values(&overflow.map_err(api_error)?, shift)
         .values()
         .any(|value| *value >= 0.5);
     let first_known = values
@@ -325,7 +317,40 @@ pub(super) async fn resource_history(
     })
 }
 
-fn capability_values(series: &[MatrixSeries]) -> BTreeMap<i64, Capability> {
+fn shift_series_values(series: &[MatrixSeries], shift: i64) -> BTreeMap<i64, f64> {
+    series_values(series)
+        .into_iter()
+        .map(|(timestamp, value)| (timestamp.saturating_add(shift), value))
+        .collect()
+}
+
+async fn query_range_chunked(
+    client: &PrometheusQueryClient,
+    query: &str,
+    start: i64,
+    end: i64,
+    step: u64,
+) -> Result<Vec<MatrixSeries>, ApiError> {
+    let max_points = crate::prometheus_query::MAX_QUERY_POINTS as i64;
+    let max_span = (max_points - 1).saturating_mul(step as i64);
+    let mut out = Vec::new();
+    let mut cursor = start;
+    while cursor <= end {
+        let chunk_end = cursor.saturating_add(max_span).min(end);
+        let mut series = client
+            .query_range(query, cursor, chunk_end, step)
+            .await
+            .map_err(api_error)?;
+        out.append(&mut series);
+        let Some(next) = chunk_end.checked_add(step as i64) else {
+            break;
+        };
+        cursor = next;
+    }
+    Ok(out)
+}
+
+fn capability_values(series: &[MatrixSeries], shift: i64) -> BTreeMap<i64, Capability> {
     let mut values = BTreeMap::new();
     for series in series {
         let capability = match series.labels.get("capability").map(String::as_str) {
@@ -335,7 +360,11 @@ fn capability_values(series: &[MatrixSeries]) -> BTreeMap<i64, Capability> {
         };
         for (timestamp, value) in &series.values {
             if *value >= 0.5 {
-                values.insert(timestamp.floor() as i64, capability);
+                let timestamp = (timestamp.floor() as i64).saturating_add(shift);
+                values
+                    .entry(timestamp)
+                    .and_modify(|current: &mut Capability| *current = (*current).max(capability))
+                    .or_insert(capability);
             }
         }
     }
@@ -645,6 +674,12 @@ fn rfc3339(timestamp: i64) -> String {
         .to_rfc3339()
 }
 
+fn parse_rfc3339_unix(value: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|value| value.timestamp())
+}
+
 fn metric_value(series: &[MatrixSeries]) -> Option<f64> {
     series
         .iter()
@@ -652,333 +687,28 @@ fn metric_value(series: &[MatrixSeries]) -> Option<f64> {
         .next_back()
 }
 
-pub(super) async fn traffic_report(
-    client: &PrometheusQueryClient,
-    cluster_id: &str,
-    node_id: &str,
-    window: TrafficWindow,
-) -> Result<TrafficReport, ApiError> {
-    let now = Utc::now().timestamp().max(0);
-    let end = now;
-    let (start, step, daily) = match window {
-        TrafficWindow::Hours24 => (end.saturating_sub(24 * 60 * 60), 300_u64, false),
-        TrafficWindow::Days31 => (end.saturating_sub(31 * 24 * 60 * 60), 86_400_u64, true),
-    };
-    let aligned_start = (start + step as i64 - 1) / step as i64 * step as i64;
-    let aligned_end = end / step as i64 * step as i64;
-    let node = label_escape(node_id);
-    let cluster = label_escape(cluster_id);
-    let selector = format!("node=\"{node}\",cluster=\"{cluster}\"");
-    let (uplink_query, downlink_query, complete_query, eval_start, eval_end, shift) = if daily {
-        (
-            format!("sum_over_time(xp_traffic_uplink_bytes_delta{{{selector}}}[1d] offset 1s)"),
-            format!("sum_over_time(xp_traffic_downlink_bytes_delta{{{selector}}}[1d] offset 1s)"),
-            format!("min_over_time(xp_traffic_bucket_complete{{{selector}}}[1d] offset 1s)"),
-            aligned_start.saturating_add(step as i64),
-            aligned_end.saturating_add(step as i64),
-            -(step as i64),
-        )
-    } else {
-        (
-            format!("xp_traffic_uplink_bytes_delta{{{selector}}}"),
-            format!("xp_traffic_downlink_bytes_delta{{{selector}}}"),
-            format!("xp_traffic_bucket_complete{{{selector}}}"),
-            aligned_start,
-            aligned_end,
-            0,
-        )
-    };
-    let cycle_uplink_query = format!("xp_traffic_cycle_uplink_bytes_total{{{selector}}}");
-    let cycle_downlink_query = format!("xp_traffic_cycle_downlink_bytes_total{{{selector}}}");
-    let cycle_complete_query = format!("xp_traffic_cycle_complete{{{selector}}}");
-    let last_sample_query = format!("xp_traffic_last_sample_timestamp_seconds{{{selector}}}");
-    let cycle_start_query = format!("xp_traffic_cycle_start_timestamp_seconds{{{selector}}}");
-    let cycle_end_query = format!("xp_traffic_cycle_end_timestamp_seconds{{{selector}}}");
-    let tracking_since_query =
-        format!("xp_traffic_cycle_tracking_since_timestamp_seconds{{{selector}}}");
-    let (up, down, done, cup, cdown, cdone, last, cstart, cend, ctracking) = tokio::join!(
-        client.query_range(&uplink_query, eval_start, eval_end, step),
-        client.query_range(&downlink_query, eval_start, eval_end, step),
-        client.query_range(&complete_query, eval_start, eval_end, step),
-        client.query_range(&cycle_uplink_query, now, now, 60),
-        client.query_range(&cycle_downlink_query, now, now, 60),
-        client.query_range(&cycle_complete_query, now, now, 60),
-        client.query_range(&last_sample_query, now, now, 60),
-        client.query_range(&cycle_start_query, now, now, 60),
-        client.query_range(&cycle_end_query, now, now, 60),
-        client.query_range(&tracking_since_query, now, now, 60),
-    );
-    let shift_values = |series: Result<Vec<MatrixSeries>, PrometheusQueryError>| {
-        let mut values = series_values(&series.map_err(api_error)?);
-        if shift != 0 {
-            values = values
-                .into_iter()
-                .map(|(timestamp, value)| (timestamp.saturating_add(shift), value))
-                .collect();
-        }
-        Ok::<_, ApiError>(values)
-    };
-    let uplink = shift_values(up)?;
-    let downlink = shift_values(down)?;
-    let complete = shift_values(done)?;
-    let expected_buckets = usize::try_from(
-        aligned_end
-            .saturating_sub(aligned_start)
-            .saturating_div(step as i64)
-            .saturating_add(1),
-    )
-    .unwrap_or(usize::MAX);
-    let mut current = Vec::new();
-    let mut partial = false;
-    let mut timestamp = aligned_start;
-    while timestamp <= aligned_end {
-        let up = uplink
-            .get(&timestamp)
-            .copied()
-            .filter(|value| *value >= 0.0)
-            .map(|value| value.round() as u64);
-        let down = downlink
-            .get(&timestamp)
-            .copied()
-            .filter(|value| *value >= 0.0)
-            .map(|value| value.round() as u64);
-        let bucket_complete = complete.get(&timestamp).is_some_and(|value| *value >= 0.5);
-        if up.is_none() && down.is_none() && !complete.contains_key(&timestamp) {
-            partial = true;
-            timestamp = timestamp.saturating_add(step as i64);
-            continue;
-        }
-        if up.is_none() || down.is_none() || !bucket_complete {
-            partial = true;
-        }
-        let total = up.zip(down).map(|(up, down)| up.saturating_add(down));
-        let start_at = rfc3339(timestamp);
-        let end_at = rfc3339(timestamp.saturating_add(step as i64));
-        let is_current_day = daily && start_at[..10] == rfc3339(now)[..10];
-        current.push(TrafficSeriesPoint {
-            start_at,
-            end_at,
-            uplink_bytes: up,
-            downlink_bytes: down,
-            total_bytes: total,
-            complete: bucket_complete,
-            is_current_day,
-        });
-        timestamp = timestamp.saturating_add(step as i64);
-    }
-    if current.len() < expected_buckets {
-        partial = true;
-    }
-    let cycle_up = metric_value(&cup.map_err(api_error)?).map(|value| value.round() as u64);
-    let cycle_down = metric_value(&cdown.map_err(api_error)?).map(|value| value.round() as u64);
-    let cycle_complete = metric_value(&cdone.map_err(api_error)?).is_some_and(|value| value >= 0.5);
-    let cycle_start_at =
-        metric_value(&cstart.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    let cycle_end_at =
-        metric_value(&cend.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    let tracking_since =
-        metric_value(&ctracking.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    let sum_up = current
+fn metric_labels(series: &[MatrixSeries]) -> Option<&BTreeMap<String, String>> {
+    series
         .iter()
-        .filter_map(|point| point.uplink_bytes)
-        .sum::<u64>();
-    let sum_down = current
-        .iter()
-        .filter_map(|point| point.downlink_bytes)
-        .sum::<u64>();
-    let has_cycle = cycle_up.is_some() && cycle_down.is_some();
-    let uplink_total = cycle_up.unwrap_or(sum_up);
-    let downlink_total = cycle_down.unwrap_or(sum_down);
-    let last_sample_at =
-        metric_value(&last.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    if !has_cycle {
-        partial = true;
-    }
-    let (mode, summary_start, summary_end, summary_tracking) = if has_cycle {
-        (
-            "cycle".to_string(),
-            cycle_start_at,
-            cycle_end_at,
-            tracking_since,
-        )
+        .filter_map(|series| series.values.last().map(|_| &series.labels))
+        .next_back()
+}
+
+fn floor_step(timestamp: i64, step: i64) -> i64 {
+    timestamp.div_euclid(step) * step
+}
+
+fn expected_closed_5m_buckets(now: i64, day_start: i64) -> u32 {
+    let last_closed = if now >= 300 {
+        floor_step(now - 300, 300)
     } else {
-        (
-            "rolling_30d".to_string(),
-            Some(rfc3339(aligned_start)),
-            Some(rfc3339(aligned_end.saturating_add(step as i64))),
-            current.first().map(|point| point.start_at.clone()),
-        )
+        0
     };
-    Ok(TrafficReport {
-        window: window.as_str().to_string(),
-        window_start_at: rfc3339(aligned_start),
-        window_end_at: rfc3339(aligned_end),
-        timezone: "UTC".to_string(),
-        summary: TrafficSummary {
-            mode,
-            cycle_start_at: summary_start,
-            cycle_end_at: summary_end,
-            uplink_bytes: uplink_total,
-            downlink_bytes: downlink_total,
-            total_bytes: uplink_total.saturating_add(downlink_total),
-            complete: if has_cycle {
-                cycle_complete && !partial
-            } else {
-                !partial
-            },
-            tracking_since: summary_tracking,
-        },
-        current,
-        reference: None,
-        partial,
-        sampling: None,
-        last_sample_at,
-        warnings: Vec::new(),
-    })
-}
-
-fn hour_key_for(timestamp: i64) -> String {
-    DateTime::<Utc>::from_timestamp(timestamp, 0)
-        .map(crate::endpoint_probe::format_hour_key)
-        .unwrap_or_default()
-}
-
-struct ProbeSample {
-    node_id: String,
-    ok: bool,
-    skipped: bool,
-    latency_ms: Option<u32>,
-    checked_at: String,
-}
-
-pub(super) async fn endpoint_probe_history(
-    client: &PrometheusQueryClient,
-    cluster_id: &str,
-    endpoint_id: &str,
-    hours: usize,
-    now: DateTime<Utc>,
-    participants: &BTreeMap<String, usize>,
-) -> Result<AdminEndpointProbeHistoryResponse, ApiError> {
-    let now_hour = now
-        .with_minute(0)
-        .and_then(|value| value.with_second(0))
-        .and_then(|value| value.with_nanosecond(0))
-        .unwrap_or(now);
-    let start = (now_hour - chrono::Duration::hours(hours.saturating_sub(1) as i64)).timestamp();
-    let end = now_hour.timestamp();
-    let cluster = label_escape(cluster_id);
-    let endpoint = label_escape(endpoint_id);
-    let selector = format!("endpoint_id=\"{endpoint}\",cluster=\"{cluster}\"");
-    let success_query = format!("xp_endpoint_probe_success{{{selector}}}");
-    let skipped_query = format!("xp_endpoint_probe_skipped{{{selector}}}");
-    let latency_query = format!("xp_endpoint_probe_latency_ms{{{selector}}}");
-    let checked_query = format!("xp_endpoint_probe_checked_timestamp_seconds{{{selector}}}");
-    let (success, skipped, latency, checked) = tokio::join!(
-        client.query_range(&success_query, start, end, 60),
-        client.query_range(&skipped_query, start, end, 60),
-        client.query_range(&latency_query, start, end, 60),
-        client.query_range(&checked_query, start, end, 60),
-    );
-    let success = series_by_label(&success.map_err(api_error)?, "node");
-    let skipped = series_by_label(&skipped.map_err(api_error)?, "node");
-    let latency = series_by_label(&latency.map_err(api_error)?, "node");
-    let checked = series_by_label(&checked.map_err(api_error)?, "node");
-    let mut samples_by_hour: BTreeMap<String, Vec<ProbeSample>> = BTreeMap::new();
-    for (node_id, values) in &checked {
-        let mut seen = BTreeMap::<i64, f64>::new();
-        for (evaluation, checked_at) in values {
-            if *checked_at > 0.0 {
-                seen.insert(evaluation.div_euclid(60) * 60, *checked_at);
-            }
-        }
-        for (evaluation, checked_at) in seen {
-            let checked_unix = checked_at.round() as i64;
-            let hour = hour_key_for(checked_unix);
-            let ok = success
-                .get(node_id)
-                .and_then(|values| values.get(&evaluation))
-                .is_some_and(|value| *value >= 0.5);
-            let is_skipped = skipped
-                .get(node_id)
-                .and_then(|values| values.get(&evaluation))
-                .is_some_and(|value| *value >= 0.5);
-            let latency_ms = latency
-                .get(node_id)
-                .and_then(|values| values.get(&evaluation))
-                .map(|value| value.max(0.0).round() as u32);
-            let entry = samples_by_hour.entry(hour).or_default();
-            if entry.iter().any(|sample| {
-                sample.node_id == *node_id && sample.checked_at == rfc3339(checked_unix)
-            }) {
-                continue;
-            }
-            entry.push(ProbeSample {
-                node_id: node_id.clone(),
-                ok,
-                skipped: is_skipped,
-                latency_ms,
-                checked_at: rfc3339(checked_unix),
-            });
-        }
+    if last_closed < day_start {
+        0
+    } else {
+        u32::try_from((last_closed - day_start) / 300 + 1)
+            .unwrap_or(288)
+            .min(288)
     }
-    let mut slots = Vec::with_capacity(hours);
-    for index in 0..hours {
-        let hour_dt = now_hour - chrono::Duration::hours(hours.saturating_sub(1) as i64)
-            + chrono::Duration::hours(index as i64);
-        let hour = crate::endpoint_probe::format_hour_key(hour_dt);
-        let participating_nodes = participants.get(&hour).copied().unwrap_or(0);
-        let mut entries = samples_by_hour.remove(&hour).unwrap_or_default();
-        entries.sort_by(|left, right| left.node_id.cmp(&right.node_id));
-        let mut by_node = Vec::with_capacity(entries.len());
-        for sample in &entries {
-            by_node.push(AdminEndpointProbeHistoryNode {
-                node_id: sample.node_id.clone(),
-                ok: sample.ok,
-                skipped: sample.skipped,
-                checked_at: sample.checked_at.clone(),
-                latency_ms: sample.latency_ms,
-                target_id: None,
-                target_url: None,
-                error: None,
-                config_hash: String::new(),
-            });
-        }
-        let sample_count = by_node.len();
-        let skipped_count = by_node.iter().filter(|sample| sample.skipped).count();
-        let tested_count = sample_count.saturating_sub(skipped_count);
-        let ok_count = by_node
-            .iter()
-            .filter(|sample| sample.ok && !sample.skipped)
-            .count();
-        let (p50, p95) = compute_latency_p50_p95_ms(
-            by_node
-                .iter()
-                .filter(|sample| sample.ok && !sample.skipped)
-                .filter_map(|sample| sample.latency_ms),
-        );
-        let status =
-            probe_status_for_counts(participating_nodes, sample_count, ok_count, skipped_count);
-        slots.push(AdminEndpointProbeHistorySlot {
-            hour,
-            status,
-            participating_nodes,
-            ok_count,
-            sample_count,
-            skipped_count,
-            tested_count,
-            latency_ms_p50: p50,
-            latency_ms_p95: p95,
-            by_node,
-        });
-    }
-    let participating_nodes = slots
-        .last()
-        .map(|slot| slot.participating_nodes)
-        .unwrap_or(0);
-    Ok(AdminEndpointProbeHistoryResponse {
-        endpoint_id: endpoint_id.to_string(),
-        participating_nodes,
-        expected_nodes: participating_nodes,
-        slots,
-    })
 }

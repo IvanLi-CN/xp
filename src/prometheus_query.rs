@@ -22,6 +22,8 @@ pub const PROMETHEUS_QUERY_REJECTED_CODE: &str = "prometheus_query_rejected";
 pub const MAX_QUERY_POINTS: usize = 2_000;
 const MAX_SUCCESS_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 1_024;
+const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatrixSeries {
@@ -54,6 +56,7 @@ impl std::error::Error for PrometheusQueryError {}
 struct CachedQuery {
     at: Instant,
     series: Vec<MatrixSeries>,
+    bytes: usize,
 }
 
 #[derive(Clone)]
@@ -74,10 +77,20 @@ impl PrometheusQueryClient {
         if raw.is_empty() {
             return Ok(None);
         }
+        let token = (!config.prometheus_query_token.trim().is_empty())
+            .then(|| config.prometheus_query_token.trim().to_string());
         let url =
             Url::parse(raw).map_err(|error| format!("invalid Prometheus query URL: {error}"))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("Prometheus query URL must use http or https".to_string());
+        }
+        if token.is_some()
+            && url.scheme() == "http"
+            && !url.host_str().is_some_and(is_loopback_host)
+        {
+            return Err(
+                "Prometheus query URL must use https when a query token is configured".to_string(),
+            );
         }
         if url.query().is_some() || url.fragment().is_some() {
             return Err("Prometheus query URL must not contain query or fragment".to_string());
@@ -90,8 +103,6 @@ impl PrometheusQueryClient {
             .saturating_mul(24 * 60 * 60);
         let cache_ttl = Duration::from_secs(config.prometheus_query_cache_secs.min(300));
         let max_concurrency = config.prometheus_query_max_concurrency.clamp(1, 32) as usize;
-        let token = (!config.prometheus_query_token.trim().is_empty())
-            .then(|| config.prometheus_query_token.trim().to_string());
         let http = reqwest::Client::builder()
             .user_agent(format!("xp/{}", crate::version::VERSION))
             .build()
@@ -193,7 +204,10 @@ impl PrometheusQueryClient {
         }
         let body = read_limited_body(response, MAX_SUCCESS_BODY_BYTES)
             .await
-            .map_err(PrometheusQueryError::InvalidResponse)?;
+            .map_err(|error| match error {
+                BodyReadError::TooLarge(message) => PrometheusQueryError::InvalidResponse(message),
+                BodyReadError::Transport(message) => PrometheusQueryError::Unavailable(message),
+            })?;
         let body = String::from_utf8_lossy(&body);
         let parsed = parse_query_range_response(&body)?;
         drop(permit);
@@ -208,58 +222,123 @@ impl PrometheusQueryClient {
         let now = Instant::now();
         let mut cache = self.cache.lock().ok()?;
         cache.retain(|_, entry| now.saturating_duration_since(entry.at) < self.cache_ttl);
-        cache.get(key).map(|entry| entry.series.clone())
+        let entry = cache.get_mut(key)?;
+        entry.at = now;
+        Some(entry.series.clone())
     }
 
     fn remember(&self, key: String, series: Vec<MatrixSeries>) {
+        self.remember_with_limits(key, series, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
+    }
+
+    fn remember_with_limits(
+        &self,
+        key: String,
+        series: Vec<MatrixSeries>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
         if self.cache_ttl.is_zero() {
+            return;
+        }
+        let bytes = estimated_series_bytes(&series);
+        if bytes > max_bytes {
             return;
         }
         let Ok(mut cache) = self.cache.lock() else {
             return;
         };
-        if cache.len() >= 64
-            && let Some(oldest) = cache
+        let mut total = cache.values().map(|entry| entry.bytes).sum::<usize>();
+        if let Some(existing) = cache.remove(&key) {
+            total = total.saturating_sub(existing.bytes);
+        }
+        while !cache.is_empty()
+            && (cache.len() >= max_entries || total.saturating_add(bytes) > max_bytes)
+        {
+            let Some(oldest) = cache
                 .iter()
                 .min_by_key(|(_, entry)| entry.at)
                 .map(|(key, _)| key.clone())
-        {
-            cache.remove(&oldest);
+            else {
+                break;
+            };
+            if let Some(removed) = cache.remove(&oldest) {
+                total = total.saturating_sub(removed.bytes);
+            }
         }
         cache.insert(
             key,
             CachedQuery {
                 at: Instant::now(),
                 series,
+                bytes,
             },
         );
     }
 }
 
+fn estimated_series_bytes(series: &[MatrixSeries]) -> usize {
+    series.iter().fold(0usize, |total, series| {
+        let labels = series
+            .labels
+            .iter()
+            .map(|(key, value)| key.len() + value.len() + 4)
+            .sum::<usize>();
+        total
+            .saturating_add(labels)
+            .saturating_add(series.values.len().saturating_mul(16))
+            .saturating_add(32)
+    })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn is_unavailable_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
+        || matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        )
         || status == reqwest::StatusCode::REQUEST_TIMEOUT
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+enum BodyReadError {
+    TooLarge(String),
+    Transport(String),
 }
 
 async fn read_limited_body(
     mut response: reqwest::Response,
     limit: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, BodyReadError> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
-        return Err(format!("Prometheus response exceeds {limit} bytes"));
+        return Err(BodyReadError::TooLarge(format!(
+            "Prometheus response exceeds {limit} bytes"
+        )));
     }
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| format!("read Prometheus response: {error}"))?
+        .map_err(|error| BodyReadError::Transport(format!("read Prometheus response: {error}")))?
     {
         if body.len().saturating_add(chunk.len()) > limit {
-            return Err(format!("Prometheus response exceeds {limit} bytes"));
+            return Err(BodyReadError::TooLarge(format!(
+                "Prometheus response exceeds {limit} bytes"
+            )));
         }
         body.extend_from_slice(&chunk);
     }
@@ -269,6 +348,8 @@ async fn read_limited_body(
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope {
     status: String,
+    #[serde(default, rename = "errorType", alias = "error_type")]
+    error_type: Option<String>,
     #[serde(default)]
     data: Option<MatrixData>,
     #[serde(default)]
@@ -296,11 +377,15 @@ fn parse_query_range_response(body: &str) -> Result<Vec<MatrixSeries>, Prometheu
         PrometheusQueryError::InvalidResponse(format!("decode Prometheus response: {error}"))
     })?;
     if envelope.status != "success" {
-        return Err(PrometheusQueryError::Rejected(
-            envelope
-                .error
-                .unwrap_or_else(|| format!("Prometheus status is {}", envelope.status)),
-        ));
+        let message = envelope
+            .error
+            .unwrap_or_else(|| format!("Prometheus status is {}", envelope.status));
+        return Err(match envelope.error_type.as_deref() {
+            Some("timeout" | "canceled" | "internal" | "unavailable") => {
+                PrometheusQueryError::Unavailable(message)
+            }
+            _ => PrometheusQueryError::Rejected(message),
+        });
     }
     let data = envelope.data.ok_or_else(|| {
         PrometheusQueryError::InvalidResponse("Prometheus response has no data".to_string())
@@ -368,7 +453,64 @@ mod tests {
             reqwest::StatusCode::TOO_MANY_REQUESTS
         ));
         assert!(is_unavailable_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(is_unavailable_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(is_unavailable_status(reqwest::StatusCode::FORBIDDEN));
+        assert!(is_unavailable_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(is_unavailable_status(
+            reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ));
         assert!(!is_unavailable_status(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn timeout_error_envelope_is_unavailable() {
+        let body = r#"{"status":"error","errorType":"timeout","error":"query timed out"}"#;
+        assert!(matches!(
+            parse_query_range_response(body),
+            Err(PrometheusQueryError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn cache_evicts_by_entry_and_byte_budget() {
+        let client = PrometheusQueryClient {
+            http: reqwest::Client::new(),
+            endpoint: "http://127.0.0.1:9090/api/v1/query_range".to_string(),
+            token: xp_test_fixtures::none(),
+            timeout: Duration::from_secs(1),
+            max_window_seconds: 60,
+            cache_ttl: Duration::from_secs(10),
+            gate: std::sync::Arc::new(Semaphore::new(1)),
+            cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+        };
+        let series = |count: usize| {
+            vec![MatrixSeries {
+                labels: BTreeMap::from([("k".to_string(), "v".to_string())]),
+                values: vec![(0.0, 1.0); count],
+            }]
+        };
+        client.remember_with_limits("a".to_string(), series(5), 2, 1_000);
+        client.remember_with_limits("b".to_string(), series(5), 2, 1_000);
+        client.remember_with_limits("c".to_string(), series(5), 2, 1_000);
+        assert_eq!(client.cache.lock().unwrap().len(), 2);
+        assert!(client.cache.lock().unwrap().contains_key("b"));
+        assert!(client.cache.lock().unwrap().contains_key("c"));
+
+        let client = PrometheusQueryClient {
+            cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            ..client
+        };
+        client.remember_with_limits("a".to_string(), series(1), 10, 100);
+        client.remember_with_limits("b".to_string(), series(1), 10, 100);
+        assert_eq!(client.cache.lock().unwrap().len(), 1);
+        let total = client
+            .cache
+            .lock()
+            .unwrap()
+            .values()
+            .map(|entry| entry.bytes)
+            .sum::<usize>();
+        assert!(total <= 100);
     }
 
     #[tokio::test]
@@ -383,5 +525,27 @@ mod tests {
             .await;
         let response = reqwest::get(server.uri()).await.unwrap();
         assert!(read_limited_body(response, 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_body_reader_rejects_chunked_oversized_responses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "5\r\n12345\r\n5\r\n67890\r\n0\r\n\r\n",
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let response = reqwest::get(format!("http://{address}")).await.unwrap();
+        assert!(matches!(
+            read_limited_body(response, 4).await,
+            Err(BodyReadError::TooLarge(_))
+        ));
     }
 }

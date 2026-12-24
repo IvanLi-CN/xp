@@ -58,8 +58,8 @@ segment、ACK、反熵、回填、tombstone、恢复、仓库成员与容量，�
    `out_of_order_time_window` 与幂等重放或 active/passive。
 
 6. **节点故障回放缓冲。** 每节点在 `${XP_DATA_DIR}/metrics-replay.json` 保留有界水位和缓冲：
-   resource 保留最近 61 个闭合分钟 rollup，traffic 保留水位后的 5 分钟桶，inbound IP
-   保留最近 60 分钟；恢复抓取后按原始时间戳重放。Runtime、Endpoint Probe、Service Monitor 和
+   resource 保留最近 61 个闭合分钟 rollup，traffic 保留最近 12 个 5 分钟桶（60 分钟），inbound
+   IP 保留最近 60 分钟；恢复抓取后按原始时间戳重放。Runtime、Endpoint Probe、Service Monitor 和
    Resource Alert 是最新观测流，每次抓取重发带原始时间戳的最新样本。主机宕机期间没有采样，缺口不可追回；
    缓冲溢出丢弃最旧桶并通过 `xp_metrics_replay_overflow` 标记 `partial`。缓冲不是历史存储，
    不提供查询、复制或长期保留。

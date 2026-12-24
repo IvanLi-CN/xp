@@ -3,7 +3,22 @@ use super::{
 };
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+const LATEST_CACHE_TTL: Duration = Duration::from_secs(15);
+
+struct CachedMinute {
+    at: Instant,
+    minute: Option<StoredMinute>,
+}
+
+static LATEST_CACHE: LazyLock<Mutex<HashMap<(PathBuf, String), CachedMinute>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl TcpConnectionHistoryStore {
     pub fn open_read_only(data_dir: &Path) -> Result<Self, TcpConnectionHistoryError> {
@@ -96,4 +111,32 @@ pub fn local_latest_minute(
     let store = TcpConnectionHistoryStore::open_read_only(data_dir)
         .or_else(|_| TcpConnectionHistoryStore::open_existing(data_dir))?;
     store.latest_minute(node_id)
+}
+
+/// Cached latest-minute lookup for scrape handlers; the SQLite read runs off Tokio workers.
+pub async fn local_latest_minute_cached(data_dir: &Path, node_id: &str) -> Option<StoredMinute> {
+    let key = (data_dir.to_path_buf(), node_id.to_string());
+    if let Ok(cache) = LATEST_CACHE.lock()
+        && let Some(entry) = cache.get(&key)
+        && entry.at.elapsed() < LATEST_CACHE_TTL
+    {
+        return entry.minute.clone();
+    }
+    let directory = data_dir.to_path_buf();
+    let node = node_id.to_string();
+    let minute =
+        tokio::task::spawn_blocking(move || local_latest_minute(&directory, &node).ok().flatten())
+            .await
+            .ok()
+            .flatten();
+    if let Ok(mut cache) = LATEST_CACHE.lock() {
+        cache.insert(
+            key,
+            CachedMinute {
+                at: Instant::now(),
+                minute: minute.clone(),
+            },
+        );
+    }
+    minute
 }

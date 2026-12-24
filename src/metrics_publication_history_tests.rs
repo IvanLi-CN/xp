@@ -37,6 +37,14 @@ fn resource_rollups_render_original_timestamps_and_quality_counts() {
         "xp_resource_metric_capability{metric=\"domain.cpu_busy_percent\",",
         "capability=\"supported\"} 1 1765000020000"
     )));
+    assert!(body.contains(concat!(
+        "xp_resource_metric_capability{metric=\"domain.cpu_busy_percent\",",
+        "capability=\"partial\"} 0 1765000020000"
+    )));
+    assert!(body.contains(concat!(
+        "xp_resource_metric_capability{metric=\"domain.cpu_busy_percent\",",
+        "capability=\"unsupported\"} 0 1765000020000"
+    )));
     assert!(body.contains("xp_resource_rollup_capability{capability=\"partial\"} 1 1765000020000"));
     assert!(body.contains(
         "xp_resource_minute{metric=\"domain.cpu_busy_percent\",stat=\"last\"} 4 1765000020000"
@@ -61,10 +69,15 @@ fn replay_state_emits_each_closed_bucket_once() {
         bucket_start_unix_seconds: 1_765_000_080,
         ..first.clone()
     };
-    assert_eq!(replay.take_new_resource_rollups(&[first.clone()]).len(), 1);
+    assert_eq!(
+        replay
+            .take_new_resource_rollups(std::slice::from_ref(&first))
+            .len(),
+        1
+    );
     assert!(
         replay
-            .take_new_resource_rollups(&[first.clone()])
+            .take_new_resource_rollups(std::slice::from_ref(&first))
             .is_empty()
     );
     let selected = replay.take_new_resource_rollups(&[first, second]);
@@ -102,8 +115,12 @@ fn runtime_status_renders_component_and_summary_gauges() {
         .unwrap();
     let mut body = String::new();
     render_runtime_status(&mut body, &runtime);
-    assert!(body.contains("xp_runtime_component_status{component=\"xp\",status=\"up\"} 1"));
-    assert!(body.contains("xp_runtime_summary_status{status=\"up\"} 1"));
+    assert!(
+        body.contains(
+            "xp_runtime_component_status{component=\"xp\",status=\"up\"} 1 1767225600000"
+        )
+    );
+    assert!(body.contains("xp_runtime_summary_status{status=\"up\"} 1 1767225600000"));
 }
 
 #[test]
@@ -184,6 +201,9 @@ fn service_monitor_metrics_use_monitor_label_and_observation_timestamp() {
     assert!(body.contains(
         "xp_service_monitor_expected_observers{monitor_id=\"monitor-a\"} 2 1765000020000"
     ));
+    assert!(
+        body.contains("xp_service_monitor_expected_slot{monitor_id=\"monitor-a\"} 2 1765000000000")
+    );
 }
 
 #[test]
@@ -240,7 +260,7 @@ fn traffic_metrics_render_bucket_deltas_with_original_timestamps() {
         crate::traffic_source::TrafficSampling::active(crate::traffic_source::TrafficSource::Xray);
     let mut body = String::new();
     render_traffic_history(&mut body, Some(&traffic), Some(&sampling));
-    assert!(body.contains("xp_traffic_source_state{state=\"active\"} 1"));
+    assert!(body.contains("xp_traffic_source_state{state=\"active\",source=\"xray\"} 1"));
     assert!(body.contains("xp_traffic_uplink_bytes_delta{resolution=\"5m\"} 120 1704067440000"));
     assert!(body.contains("xp_traffic_bucket_complete{resolution=\"5m\"} 1 1704067440000"));
     assert!(body.contains(
@@ -288,6 +308,152 @@ fn replay_state_marks_overflow_and_truncates_oldest() {
     assert!(!traffic);
     assert!(!inbound);
     assert!(!replay.take_overflow_flags().0);
+}
+
+#[test]
+fn replay_state_does_not_mark_steady_state_resource_overflow() {
+    let rollups = (0..61)
+        .map(|index| crate::resource_monitoring::ResourceRollup {
+            node_id: xp_test_fixtures::primary_node_id().to_string(),
+            bucket_start_unix_seconds: 1_765_000_020 + i64::from(index) * 60,
+            expected_samples: 4,
+            captured_samples: 4,
+            capability: Capability::Supported,
+            values: BTreeMap::new(),
+        })
+        .collect::<Vec<_>>();
+    let mut replay = MetricsReplayState::default();
+    assert_eq!(replay.take_new_resource_rollups(&rollups).len(), 61);
+    assert!(!replay.take_overflow_flags().0);
+    let next = crate::resource_monitoring::ResourceRollup {
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
+        bucket_start_unix_seconds: 1_765_000_020 + 61 * 60,
+        expected_samples: 4,
+        captured_samples: 4,
+        capability: Capability::Supported,
+        values: BTreeMap::new(),
+    };
+    let selected = replay.take_new_resource_rollups(&[next]);
+    assert_eq!(selected.len(), 1);
+    assert!(!replay.take_overflow_flags().0);
+}
+
+#[test]
+fn replay_state_caps_traffic_buckets_to_one_hour() {
+    let buckets = vec![
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000400000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000600000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000600000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000700000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000700000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000800000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000800000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000900000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000900000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001000000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001000000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001100000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001100000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001200000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001200000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001300000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001300000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001400000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001400000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001500000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001500000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001600000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+        crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001600000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t002100000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        },
+    ];
+    let traffic = crate::node_history::NodeTrafficRollupSnapshot {
+        five_minute: buckets,
+        ..Default::default()
+    };
+    let mut replay = MetricsReplayState::default();
+    let selected = replay.take_new_traffic_buckets(Some(&traffic)).unwrap();
+    assert_eq!(selected.five_minute.len(), 12);
+    assert!(replay.take_overflow_flags().1);
 }
 
 #[test]

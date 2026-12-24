@@ -281,6 +281,7 @@ fn advertise_scrape_capability(capabilities: &mut Vec<String>, metrics_configure
     if !metrics_configured {
         capabilities.retain(|capability| {
             capability != crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+                && capability != crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY
         });
     }
 }
@@ -293,6 +294,7 @@ mod tests {
         vec![
             "api.health".to_string(),
             crate::metrics_publication::METRICS_SCRAPE_CAPABILITY.to_string(),
+            crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY.to_string(),
         ]
     }
 
@@ -303,11 +305,17 @@ mod tests {
         assert!(configured.iter().any(|capability| {
             capability == crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
         }));
+        assert!(configured.iter().any(|capability| {
+            capability == crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY
+        }));
 
         let mut unconfigured = base();
         advertise_scrape_capability(&mut unconfigured, false);
         assert!(!unconfigured.iter().any(|capability| {
             capability == crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+        }));
+        assert!(!unconfigured.iter().any(|capability| {
+            capability == crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY
         }));
         assert!(
             unconfigured

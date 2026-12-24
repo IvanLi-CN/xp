@@ -24,7 +24,7 @@ mod wire;
 pub use collector::{
     ControlListener, ProcTcpRow, collect_full_site_minute, control_listeners, resolve_runtime_uids,
 };
-pub use latest::local_latest_minute;
+pub use latest::{local_latest_minute, local_latest_minute_cached};
 pub use rollup::{
     Point, PointSeries, Resolution, aggregate_points, floor_bucket, load_rollups, minute_series,
 };
