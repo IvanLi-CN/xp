@@ -132,10 +132,12 @@ export function TcpConnectionHistoryChart({
 	const palette = useEChartsThemePalette();
 	const classes = report.classes ?? [];
 	const totalPoints = report.total?.points ?? [];
+	const subjects = report.subjects ?? [];
 	const quality = report.quality ?? "partial";
 	const reasons = report.reasons ?? [];
 	const truncatedBuckets = report.truncated_buckets ?? [];
 	const partialBuckets = report.partial_buckets ?? [];
+	const deletedSubjects = report.deleted_subjects ?? [];
 
 	const series = useMemo<Series[]>(() => {
 		const stacked = classes.map((entry) => ({
@@ -299,6 +301,14 @@ export function TcpConnectionHistoryChart({
 						approximate
 					</Badge>
 				)}
+				{subjects.length > 0 ? (
+					<Badge variant="ghost" size="sm" className="font-normal">
+						<span className="font-semibold text-foreground">
+							{subjects.length}
+						</span>
+						subjects
+					</Badge>
+				) : null}
 			</div>
 
 			{quality !== "complete" && reasons.length > 0 ? (
@@ -327,6 +337,31 @@ export function TcpConnectionHistoryChart({
 					</span>
 				</Alert>
 			) : null}
+			{deletedSubjects.length > 0 ? (
+				<Alert tone="info" className="py-2">
+					<span>
+						{deletedSubjects.length} deleted endpoint subject
+						{deletedSubjects.length === 1 ? "" : "s"} hidden; node totals keep
+						their historical value.
+					</span>
+				</Alert>
+			) : null}
+			{report.subjects_omitted ? (
+				<Alert tone="info" className="py-2">
+					<span>
+						Subject detail was omitted at repository ingest to stay inside the
+						per-record budget; totals and classes are complete.
+					</span>
+				</Alert>
+			) : null}
+			{report.subjects_truncated ? (
+				<Alert tone="info" className="py-2">
+					<span>
+						Subject list is paginated; totals and classes are complete.
+					</span>
+				</Alert>
+			) : null}
+
 			{shouldRenderECharts() ? (
 				<ReactEChartsCore
 					echarts={echarts}

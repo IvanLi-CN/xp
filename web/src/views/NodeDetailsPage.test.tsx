@@ -406,6 +406,39 @@ describe("<NodeDetailsPage />", () => {
 		cleanup();
 		vi.restoreAllMocks();
 	});
+	it("loads IP usage on demand and switches windows", async () => {
+		setupMocks();
+		renderPage();
+		await waitFor(() => {
+			expect(fetchAdminNode).toHaveBeenCalled();
+		});
+		expect(fetchAdminNodeIpUsage).not.toHaveBeenCalled();
+		fireEvent.click(await screenByRole("tab", "IP usage"));
+		await waitFor(() => {
+			expect(fetchAdminNodeIpUsage).toHaveBeenCalledWith(
+				"admintoken",
+				fixtureCatalog.nodeId.fixture134(),
+				"24h",
+				expect.any(AbortSignal),
+			);
+		});
+		await waitFor(() => {
+			expect(
+				screen.getAllByText(fixtureCatalog.address.documentation192_0_2_30())
+					.length,
+			).toBeGreaterThan(0);
+		});
+		expect(await screenByText("IP occupancy lanes")).toBeTruthy();
+		fireEvent.click(await screenByRole("button", "7d"));
+		await waitFor(() => {
+			expect(fetchAdminNodeIpUsage).toHaveBeenLastCalledWith(
+				"admintoken",
+				fixtureCatalog.nodeId.fixture134(),
+				"7d",
+				expect.any(AbortSignal),
+			);
+		});
+	});
 	it("loads TCP connections on demand and switches windows", async () => {
 		setupMocks();
 		renderPage();
@@ -445,9 +478,9 @@ describe("<NodeDetailsPage />", () => {
 		setupMocks();
 		const page = renderPage();
 
-		fireEvent.click(await screenByRole("tab", "TCP connections"));
+		fireEvent.click(await screenByRole("tab", "IP usage"));
 		await waitFor(() => {
-			expect(fetchAdminNodeTcpConnections).toHaveBeenCalledWith(
+			expect(fetchAdminNodeIpUsage).toHaveBeenCalledWith(
 				"admintoken",
 				fixtureCatalog.nodeId.fixture134(),
 				"24h",
@@ -456,7 +489,7 @@ describe("<NodeDetailsPage />", () => {
 		});
 		fireEvent.click(await screenByRole("button", "7d"));
 		await waitFor(() => {
-			expect(fetchAdminNodeTcpConnections).toHaveBeenLastCalledWith(
+			expect(fetchAdminNodeIpUsage).toHaveBeenLastCalledWith(
 				"admintoken",
 				fixtureCatalog.nodeId.fixture134(),
 				"7d",
@@ -466,12 +499,12 @@ describe("<NodeDetailsPage />", () => {
 		mockRouteParams.nodeId = fixtureCatalog.nodeId.fixture145();
 		page.rerenderPage();
 
-		expect(await screenByRole("tab", "TCP connections")).toHaveAttribute(
+		expect(await screenByRole("tab", "IP usage")).toHaveAttribute(
 			"aria-selected",
 			"true",
 		);
 		await waitFor(() => {
-			expect(fetchAdminNodeTcpConnections).toHaveBeenLastCalledWith(
+			expect(fetchAdminNodeIpUsage).toHaveBeenLastCalledWith(
 				"admintoken",
 				fixtureCatalog.nodeId.fixture145(),
 				"7d",
@@ -526,6 +559,7 @@ describe("<NodeDetailsPage />", () => {
 			"Resources",
 			"Node metadata",
 			"Traffic",
+			"IP usage",
 			"TCP connections",
 			"Node settings",
 		]);
@@ -901,6 +935,39 @@ describe("<NodeDetailsPage />", () => {
 		});
 		fireEvent.click(await screenByRole("tab", "Node settings"));
 		expect(await screenByRole("button", "Delete node")).toBeEnabled();
+	});
+
+	it("shows online stats warning state when snapshots are unavailable", async () => {
+		setupMocks({
+			nodeIpUsage: {
+				node: {
+					node_id: fixtureCatalog.nodeId.fixture134(),
+					node_name: fixtureCatalog.nodeName.fixture135(),
+					api_base_url: fixtureCatalog.service.fixture136(),
+					access_host: fixtureCatalog.host.fixture137(),
+					quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+					quota_reset: fixtureCatalog.quota.resetNode(),
+				},
+				window: "24h",
+				geo_source: "country_is",
+				window_start: fixtureCatalog.timestamp.t20260307T010000(),
+				window_end: fixtureCatalog.timestamp.t20260308T005900(),
+				warnings: [
+					{
+						code: "online_stats_unavailable",
+						message:
+							"Xray online IP stats are unavailable; enable statsUserOnline to collect inbound IP usage.",
+					},
+				],
+				unique_ip_series: [],
+				timeline: [],
+				ips: [],
+			},
+		});
+		renderPage();
+
+		fireEvent.click(await screenByRole("tab", "IP usage"));
+		expect(await screenByText("Online snapshots are unavailable")).toBeTruthy();
 	});
 
 	it("shows mirrored history when live runtime is unavailable", async () => {

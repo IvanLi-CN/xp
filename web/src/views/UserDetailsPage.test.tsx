@@ -917,6 +917,268 @@ rules: []
 		fireEvent.click(await screenByRole("button", "Devices"));
 		expect(await screenByText("No client devices yet")).toBeTruthy();
 	});
+	it("renders usage details groups and refetches when the window changes", async () => {
+		setupMocks({
+			ipUsage: {
+				user: {
+					user_id: fixtureCatalog.identifier.userPrimary(),
+					display_name: "Ivan",
+				},
+				window: "24h",
+				partial: false,
+				unreachable_nodes: [],
+				warnings: [],
+				groups: [
+					{
+						node: {
+							node_id: fixtureCatalog.nodeId.fixture134(),
+							node_name: fixtureCatalog.nodeName.fixture135(),
+							api_base_url: fixtureCatalog.service.fixture136(),
+							access_host: fixtureCatalog.host.fixture137(),
+							quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+							quota_reset: fixtureCatalog.quota.resetNode(),
+						},
+						geo_source: "country_is",
+						window_start: fixtureCatalog.timestamp.t20260308T000000(),
+						window_end: fixtureCatalog.timestamp.t20260308T000200(),
+						warnings: [],
+						unique_ip_series: [
+							{
+								minute: fixtureCatalog.timestamp.t20260308T000000(),
+								count: 1,
+							},
+						],
+						timeline: [],
+						ips: [
+							{
+								ip: fixtureCatalog.address.documentation192_0_2_30(),
+								minutes: 1,
+								endpoint_tags: [fixtureCatalog.endpointTag.fixture41()],
+								region: "Japan / Tokyo",
+								operator: "ExampleNet",
+								last_seen_at: fixtureCatalog.timestamp.t20260308T000000(),
+							},
+						],
+					},
+					{
+						node: {
+							node_id: fixtureCatalog.nodeId.fixture258(),
+							node_name: fixtureCatalog.nodeName.fixture259(),
+							api_base_url: fixtureCatalog.service.fixture260(),
+							access_host: fixtureCatalog.host.fixture244(),
+							quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+							quota_reset: fixtureCatalog.quota.resetNode(),
+						},
+						geo_source: "country_is",
+						window_start: fixtureCatalog.timestamp.t20260308T000000(),
+						window_end: fixtureCatalog.timestamp.t20260308T000200(),
+						warnings: [],
+						unique_ip_series: [
+							{
+								minute: fixtureCatalog.timestamp.t20260308T000000(),
+								count: 1,
+							},
+						],
+						timeline: [],
+						ips: [
+							{
+								ip: fixtureCatalog.address.documentation192_0_2_143(),
+								minutes: 1,
+								endpoint_tags: ["edge-osaka"],
+								region: "Japan / Osaka",
+								operator: "CarrierNet",
+								last_seen_at: fixtureCatalog.timestamp.t20260308T000000(),
+							},
+						],
+					},
+				],
+			},
+		});
+		renderPage();
+
+		fireEvent.click(await screenByRole("button", "Usage details"));
+
+		await waitFor(() => {
+			expect(fetchAdminUserIpUsage).toHaveBeenCalledWith(
+				"admintoken",
+				fixtureCatalog.identifier.userPrimary(),
+				"24h",
+				expect.any(AbortSignal),
+			);
+		});
+		await waitFor(() => {
+			expect(
+				screen.getByText(
+					`Usage details · ${fixtureCatalog.nodeName.fixture135()}`,
+				),
+			).toBeInTheDocument();
+		});
+		expect(
+			screen.getByRole("tab", { name: fixtureCatalog.nodeName.fixture135() }),
+		).toHaveAttribute("aria-selected", "true");
+		expect(
+			screen.queryByText(
+				`Usage details · ${fixtureCatalog.nodeName.fixture259()}`,
+			),
+		).not.toBeInTheDocument();
+
+		fireEvent.click(
+			screen.getByRole("tab", { name: fixtureCatalog.nodeName.fixture259() }),
+		);
+		await waitFor(() => {
+			expect(
+				screen.getByText(
+					`Usage details · ${fixtureCatalog.nodeName.fixture259()}`,
+				),
+			).toBeInTheDocument();
+		});
+		expect(
+			screen.getByRole("tab", { name: fixtureCatalog.nodeName.fixture259() }),
+		).toHaveAttribute("aria-selected", "true");
+		expect(
+			screen.getByText("Geo enrichment uses the free country.is hosted API."),
+		).toBeInTheDocument();
+		const windowButtons = screen.getAllByRole("button", { name: "7d" });
+		fireEvent.click(windowButtons[0]);
+		await waitFor(() => {
+			expect(fetchAdminUserIpUsage).toHaveBeenCalledWith(
+				"admintoken",
+				fixtureCatalog.identifier.userPrimary(),
+				"7d",
+				expect.any(AbortSignal),
+			);
+		});
+		await waitFor(() => {
+			expect(
+				screen.getByText(
+					`Usage details · ${fixtureCatalog.nodeName.fixture259()}`,
+				),
+			).toBeInTheDocument();
+		});
+		expect(
+			screen.queryByText(
+				`Usage details · ${fixtureCatalog.nodeName.fixture135()}`,
+			),
+		).not.toBeInTheDocument();
+		expect(
+			screen.getByRole("tab", { name: fixtureCatalog.nodeName.fixture259() }),
+		).toHaveAttribute("aria-selected", "true");
+	});
+	it("disambiguates usage detail node tabs when node names repeat", async () => {
+		setupMocks({
+			ipUsage: {
+				user: {
+					user_id: fixtureCatalog.identifier.userPrimary(),
+					display_name: "Ivan",
+				},
+				window: "24h",
+				partial: false,
+				unreachable_nodes: [],
+				warnings: [],
+				groups: [
+					{
+						node: {
+							node_id: fixtureCatalog.nodeId.fixture145(),
+							node_name: fixtureCatalog.nodeName.fixture135(),
+							api_base_url: fixtureCatalog.service.fixture261(),
+							access_host: fixtureCatalog.host.fixture262(),
+							quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+							quota_reset: fixtureCatalog.quota.resetNode(),
+						},
+						geo_source: "country_is",
+						window_start: fixtureCatalog.timestamp.t20260308T000000(),
+						window_end: fixtureCatalog.timestamp.t20260308T000200(),
+						warnings: [],
+						unique_ip_series: [
+							{
+								minute: fixtureCatalog.timestamp.t20260308T000000(),
+								count: 1,
+							},
+						],
+						timeline: [],
+						ips: [],
+					},
+					{
+						node: {
+							node_id: fixtureCatalog.nodeId.fixture263(),
+							node_name: fixtureCatalog.nodeName.fixture135(),
+							api_base_url: fixtureCatalog.service.fixture264(),
+							access_host: fixtureCatalog.host.fixture265(),
+							quota_limit_bytes: fixtureCatalog.quota.usedBytes(),
+							quota_reset: fixtureCatalog.quota.resetNode(),
+						},
+						geo_source: "country_is",
+						window_start: fixtureCatalog.timestamp.t20260308T000000(),
+						window_end: fixtureCatalog.timestamp.t20260308T000200(),
+						warnings: [],
+						unique_ip_series: [
+							{
+								minute: fixtureCatalog.timestamp.t20260308T000000(),
+								count: 1,
+							},
+						],
+						timeline: [],
+						ips: [],
+					},
+				],
+			},
+		});
+		renderPage();
+
+		fireEvent.click(await screenByRole("button", "Usage details"));
+
+		await waitFor(() => {
+			expect(
+				screen.getByRole("tab", {
+					name: `${fixtureCatalog.nodeName.fixture135()} · ${fixtureCatalog.host.fixture262()}`,
+				}),
+			).toBeInTheDocument();
+		});
+		expect(
+			screen.getByRole("tab", {
+				name: `${fixtureCatalog.nodeName.fixture135()} · ${fixtureCatalog.host.fixture265()}`,
+			}),
+		).toBeInTheDocument();
+	});
+	it("shows unreachable-only empty state when all usage nodes fail", async () => {
+		setupMocks({
+			ipUsage: {
+				user: {
+					user_id: fixtureCatalog.identifier.userPrimary(),
+					display_name: "Ivan",
+				},
+				window: "24h",
+				partial: true,
+				unreachable_nodes: [fixtureCatalog.nodeId.fixture258()],
+				warnings: [],
+				groups: [],
+			},
+		});
+		renderPage();
+
+		fireEvent.click(await screenByRole("button", "Usage details"));
+		await waitFor(() => {
+			expect(
+				screen.getByText("Usage details are partial."),
+			).toBeInTheDocument();
+		});
+		expect(
+			screen.getByText(
+				`Unreachable nodes: ${fixtureCatalog.nodeId.fixture258()}`,
+			),
+		).toBeInTheDocument();
+		expect(screen.getByText("Usage details unavailable")).toBeInTheDocument();
+		expect(
+			screen.getByText(
+				"All nodes for this user's inbound IP usage are currently unreachable.",
+			),
+		).toBeInTheDocument();
+		expect(
+			screen.queryByText(
+				"This user has no active node memberships to aggregate inbound IP usage from.",
+			),
+		).not.toBeInTheDocument();
+	});
 	it("shows token-required state when admin token is missing", async () => {
 		mockReadAdminToken.mockReturnValue("");
 		setupMocks();

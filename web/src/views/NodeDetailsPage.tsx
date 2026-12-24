@@ -149,6 +149,7 @@ const NODE_DETAILS_TAB_OPTIONS: Array<{
 	{ value: "resources", label: "Resources" },
 	{ value: "metadata", label: "Node metadata" },
 	{ value: "traffic", label: "Traffic" },
+	{ value: "ipUsage", label: "IP usage" },
 	{ value: "tcpConnections", label: "TCP connections" },
 	{ value: "settings", label: "Node settings" },
 ];

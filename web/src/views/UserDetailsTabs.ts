@@ -14,4 +14,6 @@ export const USER_TAB_OPTIONS: Array<{
 	{ value: "access", label: "Access" },
 	{ value: "quotaStatus", label: "Quota status" },
 	{ value: "devices", label: "Devices" },
+	{ value: "traffic", label: "Traffic" },
+	{ value: "usageDetails", label: "Usage details" },
 ];
