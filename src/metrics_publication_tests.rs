@@ -719,6 +719,19 @@ fn target_directory_filters_by_capability() {
         groups[0].labels["node_name"],
         xp_test_fixtures::primary_node_name()
     );
+    let primary_paths = groups
+        .iter()
+        .filter(|group| group.labels["node"] == xp_test_fixtures::primary_node_id())
+        .map(|group| group.labels["__metrics_path__"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        primary_paths,
+        vec![
+            "/api/metrics",
+            "/api/metrics/endpoints",
+            "/api/metrics/monitors"
+        ]
+    );
 }
 
 #[test]

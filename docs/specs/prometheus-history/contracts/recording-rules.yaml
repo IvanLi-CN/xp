@@ -4,9 +4,11 @@
 # keep long-window queries cheap; the BFF remains the owner of fixed query templates
 # and response quality.
 #
-# Each group delays its evaluation timestamp by one minute so the exporter's closed
-# observation bucket has been scraped before the rule reads it. Range selectors are
-# therefore aligned to the bucket that ended at the scheduled evaluation time.
+# Requires Prometheus 2.53+ for `query_offset`. Each group delays its evaluation
+# timestamp by one minute so the exporter's closed observation bucket has been
+# scraped before the rule reads it. Traffic delta buckets are stamped at their closed
+# end time; range selectors are therefore aligned to the bucket that ended at the
+# delayed evaluation time.
 
 groups:
   - name: xp-history-5m
@@ -95,7 +97,7 @@ groups:
         expr: count_over_time(xp_service_monitor_result{result="suspended"}[1h])
       - record: xp:service_monitor_expected_slots:1h
         expr: >-
-          sum_over_time((max by (monitor_id)
+          sum_over_time((max by (monitor_id, cluster)
           (last_over_time(xp_service_monitor_expected_slot[60s])))[1h:60s])
 
   - name: xp-history-daily
@@ -140,5 +142,5 @@ groups:
         expr: count_over_time(xp_service_monitor_result{result="suspended"}[1d])
       - record: xp:service_monitor_expected_slots:1d
         expr: >-
-          sum_over_time((max by (monitor_id)
+          sum_over_time((max by (monitor_id, cluster)
           (last_over_time(xp_service_monitor_expected_slot[60s])))[1d:60s])

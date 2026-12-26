@@ -43,18 +43,30 @@ pub(super) async fn maybe_prometheus_response(
     } else {
         let legacy_window = TcpConnectionUsageWindow::parse(query.window.as_deref())
             .map_err(ApiError::invalid_request)?;
-        let store = state.store.lock().await;
-        let report = build_local_node_tcp_connections_report(&store, &node.node_id, legacy_window);
-        let snapshot = build_local_tcp_history(LocalHistoryRequest {
-            data_dir: &state.config.data_dir,
-            node_id: &node.node_id,
-            window,
-            resolution,
-            classes: &query.class,
-            endpoint_filter: &query.endpoint_id,
-            subjects_limit,
-            deleted: &store.state().deleted_endpoints,
-        });
+        let (report, deleted) = {
+            let store = state.store.lock().await;
+            let report =
+                build_local_node_tcp_connections_report(&store, &node.node_id, legacy_window);
+            (report, store.state().deleted_endpoints.clone())
+        };
+        let data_dir = state.config.data_dir.clone();
+        let node_id = node.node_id.clone();
+        let classes = query.class.clone();
+        let endpoint_filter = query.endpoint_id.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            build_local_tcp_history(LocalHistoryRequest {
+                data_dir: &data_dir,
+                node_id: &node_id,
+                window,
+                resolution,
+                classes: &classes,
+                endpoint_filter: &endpoint_filter,
+                subjects_limit,
+                deleted: &deleted,
+            })
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("tcp history task failed: {error}")))?;
         (report, snapshot)
     };
     snapshot.deleted_subjects = legacy_snapshot.deleted_subjects;

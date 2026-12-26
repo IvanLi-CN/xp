@@ -112,6 +112,25 @@ fn step_seconds(resolution: &str) -> u64 {
     }
 }
 
+fn resource_metric_query_labels(
+    role: Option<ResourceRole>,
+    metric: &str,
+) -> (String, Option<String>) {
+    if role.is_none()
+        && let Some(rest) = metric.strip_prefix("filesystem.")
+        && let Some((mount, field)) = rest.split_once('.')
+    {
+        return (
+            format!("filesystem.{field}"),
+            Some(crate::metrics_publication::mount_label(mount).into_owned()),
+        );
+    }
+    let key = role
+        .map(|role| format!("{}.{}", role.as_str(), metric))
+        .unwrap_or_else(|| format!("domain.{metric}"));
+    (key, None)
+}
+
 pub(super) struct ResourceHistoryRequest<'a> {
     pub cluster_id: &'a str,
     pub node_id: &'a str,
@@ -164,48 +183,33 @@ pub(super) async fn resource_history(
     if aligned_end < aligned_start {
         return Ok(empty_resource_history(metric, role, resolution));
     }
-    let key = role
-        .map(|role| format!("{}.{}", role.as_str(), metric))
-        .unwrap_or_else(|| format!("domain.{metric}"));
+    let (metric_label, mount_label) = resource_metric_query_labels(role, metric);
     let node = label_escape(node_id);
     let cluster = label_escape(cluster_id);
-    let metric_key = label_escape(&key);
+    let metric_key = label_escape(&metric_label);
     let window = format!("{step}s");
-    let selector = format!("node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric_key}\"");
+    let base_selector = format!("node=\"{node}\",cluster=\"{cluster}\"");
+    let mount_selector = mount_label
+        .as_deref()
+        .map(|mount| format!(",mount=\"{}\"", label_escape(mount)))
+        .unwrap_or_default();
+    let selector = format!("{base_selector},metric=\"{metric_key}\"{mount_selector}");
     let value_query = format!(
         "avg_over_time(xp_resource_minute{{{selector},stat=\"last\"}}[{window}] offset 1s)"
     );
-    let captured_query = format!(
-        concat!(
-            "avg_over_time(xp_resource_samples_captured{{",
-            "node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric}\"}}[{window}] offset 1s)"
-        ),
-        node = node,
-        cluster = cluster,
-        metric = metric_key.as_str(),
-        window = window
-    );
-    let expected_query = format!(
-        concat!(
-            "avg_over_time(xp_resource_samples_expected{{",
-            "node=\"{node}\",cluster=\"{cluster}\",metric=\"{metric}\"}}[{window}] offset 1s)"
-        ),
-        node = node,
-        cluster = cluster,
-        metric = metric_key.as_str(),
-        window = window
-    );
+    let captured_query =
+        format!("avg_over_time(xp_resource_samples_captured{{{selector}}}[{window}] offset 1s)");
+    let expected_query =
+        format!("avg_over_time(xp_resource_samples_expected{{{selector}}}[{window}] offset 1s)");
     let capability_query =
-        format!("last_over_time(xp_resource_metric_capability{{{selector}}}[{window}] offset 1s)");
-    let up_query =
-        format!("min_over_time(up{{node=\"{node}\",cluster=\"{cluster}\"}}[{window}] offset 1s)");
+        format!("max_over_time(xp_resource_metric_capability{{{selector}}}[{window}] offset 1s)");
+    let up_query = format!("min_over_time(up{{{base_selector}}}[{window}] offset 1s)");
     let overflow_query = format!(
         concat!(
             "max_over_time(xp_metrics_replay_overflow{{",
-            "node=\"{node}\",cluster=\"{cluster}\",stream=\"resource\"}}[{window}] offset 1s)"
+            "{base_selector},stream=\"resource\"}}[{window}] offset 1s)"
         ),
-        node = node,
-        cluster = cluster,
+        base_selector = base_selector,
         window = window
     );
     let eval_start = aligned_start.saturating_add(step as i64);
@@ -244,6 +248,7 @@ pub(super) async fn resource_history(
             let captured_samples = captured.get(&timestamp).copied().unwrap_or(0.0);
             let up_value = up.get(&timestamp).copied();
             let quality_gap = expected_samples > 0.0 && captured_samples < expected_samples;
+            let scrape_gap = up_value.is_some_and(|value| value < 0.5);
             if let Some(value) = observed {
                 if let Some(observed_at) = DateTime::<Utc>::from_timestamp(timestamp, 0) {
                     points.push(ResourceSeriesPoint {
@@ -258,11 +263,12 @@ pub(super) async fn resource_history(
                 if quality_gap {
                     push_gap(&mut gaps, timestamp, step as i64, "resource_capture_gap");
                 }
-            } else if expected_samples > 0.0 || captured_samples > 0.0 {
-                push_gap(&mut gaps, timestamp, step as i64, "resource_no_sample");
-            } else if up_value.is_some_and(|value| value < 0.5) {
+            }
+            if scrape_gap {
                 push_gap(&mut gaps, timestamp, step as i64, "prometheus_scrape_gap");
-            } else if first_known.is_some_and(|first| timestamp >= first) {
+            } else if observed.is_none() && (expected_samples > 0.0 || captured_samples > 0.0) {
+                push_gap(&mut gaps, timestamp, step as i64, "resource_no_sample");
+            } else if observed.is_none() && first_known.is_some_and(|first| timestamp >= first) {
                 let reason = if up_value.is_none() {
                     "prometheus_target_absent"
                 } else {
@@ -274,7 +280,6 @@ pub(super) async fn resource_history(
         timestamp = timestamp.saturating_add(step as i64);
     }
     let mut truncated = truncated_by_budget;
-    truncated |= aligned_start > start;
     if points.len() > limit {
         points.drain(..points.len() - limit);
         truncated = true;
@@ -441,7 +446,11 @@ pub(super) async fn tcp_connection_history(
     let query_start = start.max(end.saturating_sub(max_span));
     let truncated_by_budget = query_start > start;
     let aligned_start = (query_start + step - 1) / step * step;
-    let aligned_end = end / step * step;
+    let aligned_end = if now >= step {
+        (now - step).div_euclid(step) * step
+    } else {
+        -1
+    };
     let node = label_escape(node_id);
     let cluster = label_escape(cluster_id);
     let selector = format!("node=\"{node}\",cluster=\"{cluster}\"");
@@ -586,6 +595,15 @@ pub(super) async fn tcp_connection_history(
             .unwrap_or(0.0)
             .max(0.0)
     };
+    let total_quality = total
+        .iter()
+        .map(|point| {
+            (
+                point.bucket_start.timestamp(),
+                (point.truncated, point.partial),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut classes = Vec::new();
     for class in class_min.keys() {
         let Some(parsed) = ConnectionClass::parse(class) else {
@@ -605,6 +623,10 @@ pub(super) async fn tcp_connection_history(
                     .get(class)
                     .is_some_and(|values| values.contains_key(&evaluation))
             {
+                let (truncated, partial) = total_quality
+                    .get(&bucket_start)
+                    .copied()
+                    .unwrap_or((false, samples_actual < expected_samples));
                 points.push(Point {
                     bucket_start: DateTime::<Utc>::from_timestamp(bucket_start, 0)
                         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap()),
@@ -613,8 +635,8 @@ pub(super) async fn tcp_connection_history(
                     max: class_value(class_max.get(class), evaluation).round() as u32,
                     samples_expected: expected_samples,
                     samples_actual,
-                    truncated: false,
-                    partial: samples_actual < expected_samples,
+                    truncated,
+                    partial,
                 });
             }
             bucket_start = bucket_start.saturating_add(step);

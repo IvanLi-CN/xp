@@ -268,7 +268,7 @@ pub struct Config {
         env = "XP_PROMETHEUS_QUERY_TIMEOUT_SECS",
         value_name = "SECS",
         default_value_t = 10,
-        value_parser = clap::value_parser!(u64).range(1..=60)
+        value_parser = clap::value_parser!(u64).range(1..=10)
     )]
     pub prometheus_query_timeout_secs: u64,
 
@@ -288,7 +288,7 @@ pub struct Config {
         env = "XP_PROMETHEUS_QUERY_CACHE_SECS",
         value_name = "SECS",
         default_value_t = 10,
-        value_parser = clap::value_parser!(u64).range(0..=300)
+        value_parser = clap::value_parser!(u64).range(0..=10)
     )]
     pub prometheus_query_cache_secs: u64,
 
@@ -298,7 +298,7 @@ pub struct Config {
         env = "XP_PROMETHEUS_QUERY_MAX_CONCURRENCY",
         value_name = "N",
         default_value_t = 4,
-        value_parser = clap::value_parser!(u64).range(1..=32)
+        value_parser = clap::value_parser!(u64).range(1..=4)
     )]
     pub prometheus_query_max_concurrency: u64,
 
@@ -678,6 +678,18 @@ mod tests {
             cli.config.vless_canary_bind,
             DEFAULT_VLESS_CANARY_BIND.parse().unwrap()
         );
+    }
+
+    #[test]
+    fn rejects_prometheus_query_values_outside_contract() {
+        for (flag, value) in [
+            ("--prometheus-query-timeout-secs", "11"),
+            ("--prometheus-query-cache-secs", "11"),
+            ("--prometheus-query-max-concurrency", "5"),
+        ] {
+            let err = Cli::try_parse_from(["xp", flag, value]).unwrap_err();
+            assert!(err.to_string().contains(flag), "{flag}: {err}");
+        }
     }
 
     #[test]

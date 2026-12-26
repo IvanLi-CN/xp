@@ -29,6 +29,132 @@ fn parse_status(value: &str) -> Option<RuntimeStatus> {
     }
 }
 
+fn runtime_observations(series: &[MatrixSeries]) -> BTreeMap<String, BTreeMap<i64, RuntimeStatus>> {
+    let mut out: BTreeMap<String, BTreeMap<i64, RuntimeStatus>> = BTreeMap::new();
+    for series in series {
+        let Some(component) = series
+            .labels
+            .get("component")
+            .and_then(|value| parse_component(value))
+        else {
+            continue;
+        };
+        let Some(status) = series
+            .labels
+            .get("status")
+            .and_then(|value| parse_status(value))
+        else {
+            continue;
+        };
+        for (_, timestamp) in &series.values {
+            if *timestamp > 0.0 {
+                out.entry(component.as_str().to_string())
+                    .or_default()
+                    .insert(timestamp.floor() as i64, status);
+            }
+        }
+    }
+    out
+}
+
+fn runtime_history_views(
+    series: &[MatrixSeries],
+    runtime_start: i64,
+    event_start: i64,
+    today_start: i64,
+) -> (
+    Vec<NodeHistoryDailyComponentStatus>,
+    Vec<NodeHistoryComponentStatusEvent>,
+) {
+    let observations = runtime_observations(series);
+    let mut events = Vec::new();
+    for (component_name, values) in &observations {
+        let Some(component) = parse_component(component_name) else {
+            continue;
+        };
+        let mut previous: Option<RuntimeStatus> = None;
+        for (timestamp, status) in values {
+            if *timestamp >= event_start
+                && let Some(from) = previous
+                && from != *status
+            {
+                events.push(NodeHistoryComponentStatusEvent {
+                    event_id: format!("prom:{component_name}:{timestamp}"),
+                    occurred_at: rfc3339(*timestamp),
+                    component,
+                    message: format!(
+                        "status changed from {} to {}",
+                        from.as_str(),
+                        status.as_str()
+                    ),
+                    from_status: Some(from),
+                    to_status: Some(*status),
+                });
+            }
+            previous = Some(*status);
+        }
+    }
+    events.sort_by(|left, right| {
+        right
+            .occurred_at
+            .cmp(&left.occurred_at)
+            .then_with(|| left.event_id.cmp(&right.event_id))
+    });
+    events.truncate(50);
+
+    let mut daily = Vec::new();
+    let mut day = floor_step(runtime_start, 86_400);
+    while day <= today_start {
+        let day_end = day.saturating_add(86_399);
+        let mut components = Vec::new();
+        for (component_name, values) in &observations {
+            let Some(component) = parse_component(component_name) else {
+                continue;
+            };
+            if let Some((timestamp, status)) = values.range(..=day_end).next_back() {
+                components.push(NodeHistoryComponentDayStatus {
+                    component,
+                    status: *status,
+                    observed_at: rfc3339(*timestamp),
+                });
+            }
+        }
+        components.sort_by_key(|component| component.component);
+        if !components.is_empty() {
+            let date = rfc3339(day);
+            daily.push(NodeHistoryDailyComponentStatus {
+                date: date[..10].to_string(),
+                components,
+            });
+        }
+        let Some(next) = day.checked_add(86_400) else {
+            break;
+        };
+        day = next;
+    }
+    (daily, events)
+}
+
+fn apply_traffic_replay_overflow(
+    five_minute: &mut [NodeTrafficBucket],
+    daily: &mut [NodeTrafficDailyBucket],
+    cycle: &mut Option<TrafficCycleAccumulator>,
+) {
+    let warning = "traffic replay buffer overflowed".to_string();
+    for bucket in five_minute {
+        bucket.complete = false;
+        bucket.warnings.push(warning.clone());
+    }
+    for bucket in daily {
+        bucket.complete = false;
+        bucket.warnings.push(warning.clone());
+    }
+    if let Some(cycle) = cycle {
+        cycle.complete = false;
+        cycle.warnings.push(warning);
+    }
+}
+
 pub(crate) async fn node_history_snapshot(
     client: &PrometheusQueryClient,
     cluster_id: &str,
@@ -44,7 +170,7 @@ pub(crate) async fn node_history_snapshot(
     let runtime_days = max_days.min(90);
     let event_days = max_days.min(7);
     let daily_days = max_days.min(90);
-    let runtime_query = format!("xp_runtime_component_status{{{selector}}}");
+    let runtime_query = format!("timestamp(xp_runtime_component_status{{{selector}}})");
     let cycle_up_query = format!("xp_traffic_cycle_uplink_bytes_total{{{selector}}}");
     let cycle_down_query = format!("xp_traffic_cycle_downlink_bytes_total{{{selector}}}");
     let cycle_complete_query = format!("xp_traffic_cycle_complete{{{selector}}}");
@@ -54,14 +180,19 @@ pub(crate) async fn node_history_snapshot(
     let tracking_since_query =
         format!("xp_traffic_cycle_tracking_since_timestamp_seconds{{{selector}}}");
     let state_query = format!("xp_traffic_source_state{{{selector}}}");
-    let runtime_daily_start = today_start.saturating_sub((runtime_days - 1) * 86_400);
-    let runtime_event_start = now.saturating_sub(event_days * 86_400);
+    let overflow_query = format!(
+        "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}s])",
+        max_days.saturating_mul(86_400)
+    );
+    let runtime_daily_start =
+        floor_step(today_start.saturating_sub((runtime_days - 1) * 86_400), 300);
+    let runtime_event_start =
+        floor_step(now.saturating_sub(event_days * 86_400), 300).max(runtime_daily_start);
     let five_end = latest_sample.saturating_sub(300);
     let five_start = five_end.saturating_sub(287 * 300);
     let daily_start = today_start.saturating_sub((daily_days - 1) * 86_400);
     let (
-        runtime_daily,
-        runtime_events_series,
+        runtime_series,
         cycle_up,
         cycle_down,
         cycle_complete,
@@ -70,9 +201,9 @@ pub(crate) async fn node_history_snapshot(
         cycle_end,
         tracking_since,
         state,
+        overflow,
     ) = tokio::join!(
-        query_range_chunked(client, &runtime_query, runtime_daily_start, now, 3600),
-        query_range_chunked(client, &runtime_query, runtime_event_start, now, 300),
+        query_range_chunked(client, &runtime_query, runtime_daily_start, now, 300),
         client.query_range(&cycle_up_query, now, now, 60),
         client.query_range(&cycle_down_query, now, now, 60),
         client.query_range(&cycle_complete_query, now, now, 60),
@@ -81,106 +212,17 @@ pub(crate) async fn node_history_snapshot(
         client.query_range(&cycle_end_query, now, now, 60),
         client.query_range(&tracking_since_query, now, now, 60),
         client.query_range(&state_query, now, now, 60),
+        client.query_range(&overflow_query, now, now, 60),
     );
-    let runtime_daily = runtime_daily?;
-    let runtime_events_series = runtime_events_series?;
-    let per_component = |series: &[MatrixSeries]| {
-        let mut out: BTreeMap<String, BTreeMap<i64, RuntimeStatus>> = BTreeMap::new();
-        for series in series {
-            let Some(component) = series
-                .labels
-                .get("component")
-                .and_then(|value| parse_component(value))
-            else {
-                continue;
-            };
-            let Some(status) = series
-                .labels
-                .get("status")
-                .and_then(|value| parse_status(value))
-            else {
-                continue;
-            };
-            for (timestamp, value) in &series.values {
-                if *value >= 0.5 {
-                    out.entry(component.as_str().to_string())
-                        .or_default()
-                        .insert(timestamp.floor() as i64, status);
-                }
-            }
-        }
-        out
-    };
-    let daily_per_component = per_component(&runtime_daily);
-    let event_per_component = per_component(&runtime_events_series);
-    let mut daily_status: BTreeMap<String, BTreeMap<String, (RuntimeStatus, String)>> =
-        BTreeMap::new();
-    let mut events = Vec::new();
-    let apply_daily =
-        |component_name: &str,
-         values: &BTreeMap<i64, RuntimeStatus>,
-         daily_status: &mut BTreeMap<String, BTreeMap<String, (RuntimeStatus, String)>>| {
-            for (timestamp, status) in values {
-                let observed_at = rfc3339(*timestamp);
-                let date = observed_at[..10].to_string();
-                let entry = daily_status.entry(date).or_default();
-                let replace = entry
-                    .get(component_name)
-                    .is_none_or(|(_, existing)| observed_at > *existing);
-                if replace {
-                    entry.insert(component_name.to_string(), (*status, observed_at));
-                }
-            }
-        };
-    for (component_name, values) in &daily_per_component {
-        apply_daily(component_name, values, &mut daily_status);
-    }
-    for (component_name, values) in &event_per_component {
-        apply_daily(component_name, values, &mut daily_status);
-        let Some(component) = parse_component(component_name) else {
-            continue;
-        };
-        let mut previous: Option<RuntimeStatus> = None;
-        for (timestamp, status) in values {
-            let observed_at = rfc3339(*timestamp);
-            if let Some(from) = previous
-                && from != *status
-            {
-                events.push(NodeHistoryComponentStatusEvent {
-                    event_id: format!("prom:{component_name}:{timestamp}"),
-                    occurred_at: observed_at,
-                    component,
-                    message: format!(
-                        "status changed from {} to {}",
-                        from.as_str(),
-                        status.as_str()
-                    ),
-                    from_status: Some(from),
-                    to_status: Some(*status),
-                });
-            }
-            previous = Some(*status);
-        }
-    }
-    let mut daily_component_status = daily_status
-        .into_iter()
-        .map(|(date, components)| NodeHistoryDailyComponentStatus {
-            date,
-            components: components
-                .into_iter()
-                .filter_map(|(component, (status, observed_at))| {
-                    Some(NodeHistoryComponentDayStatus {
-                        component: parse_component(&component)?,
-                        status,
-                        observed_at,
-                    })
-                })
-                .collect(),
-        })
-        .collect::<Vec<_>>();
-    daily_component_status.sort_by(|left, right| left.date.cmp(&right.date));
-    events.sort_by(|left, right| right.occurred_at.cmp(&left.occurred_at));
-    events.truncate(50);
+    let runtime_series = runtime_series?;
+    let (daily_component_status, events) = runtime_history_views(
+        &runtime_series,
+        runtime_daily_start,
+        runtime_event_start,
+        today_start,
+    );
+    let traffic_overflow =
+        metric_value(&overflow.map_err(api_error)?).is_some_and(|value| value >= 0.5);
 
     let five_data =
         fetch_traffic_window(client, &selector, five_start, five_end, 300, false).await?;
@@ -189,7 +231,7 @@ pub(crate) async fn node_history_snapshot(
     five_timestamps.extend(five_data.down.keys().copied());
     five_timestamps.extend(five_data.complete.keys().copied());
     five_timestamps.extend(five_data.observed.keys().copied());
-    let five_minute = five_timestamps
+    let mut five_minute = five_timestamps
         .into_iter()
         .map(|timestamp| {
             let present = five_data.up.contains_key(&timestamp)
@@ -239,7 +281,7 @@ pub(crate) async fn node_history_snapshot(
     daily_timestamps.extend(daily_data.down.keys().copied());
     daily_timestamps.extend(daily_data.complete.keys().copied());
     daily_timestamps.extend(daily_data.observed.keys().copied());
-    let daily = daily_timestamps
+    let mut daily = daily_timestamps
         .into_iter()
         .map(|timestamp| {
             let present = daily_data.up.contains_key(&timestamp)
@@ -261,6 +303,17 @@ pub(crate) async fn node_history_snapshot(
                 288
             };
             let start_at = rfc3339(timestamp);
+            let complete = if timestamp == today_start && expected == 0 {
+                true
+            } else {
+                present
+                    && expected > 0
+                    && observed >= expected
+                    && daily_data
+                        .complete
+                        .get(&timestamp)
+                        .is_some_and(|value| *value >= 0.5)
+            };
             NodeTrafficDailyBucket {
                 date: start_at[..10].to_string(),
                 uplink_bytes: daily_data
@@ -275,13 +328,7 @@ pub(crate) async fn node_history_snapshot(
                     .copied()
                     .filter(|value| *value >= 0.0)
                     .map(|value| value.round() as u64),
-                complete: present
-                    && expected > 0
-                    && observed >= expected
-                    && daily_data
-                        .complete
-                        .get(&timestamp)
-                        .is_some_and(|value| *value >= 0.5),
+                complete,
                 warnings: Vec::new(),
             }
         })
@@ -313,7 +360,7 @@ pub(crate) async fn node_history_snapshot(
         metric_value(&cycle_end.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
     let tracking_since = metric_value(&tracking_since.map_err(api_error)?)
         .map(|value| rfc3339(value.round() as i64));
-    let cycle = metric_value(&cycle_up_series)
+    let mut cycle = metric_value(&cycle_up_series)
         .map(|value| value.round() as u64)
         .zip(cycle_down)
         .zip(cycle_start_at.zip(cycle_end_at))
@@ -332,6 +379,9 @@ pub(crate) async fn node_history_snapshot(
                 }
             },
         );
+    if traffic_overflow {
+        apply_traffic_replay_overflow(&mut five_minute, &mut daily, &mut cycle);
+    }
     let sampling = metric_labels(&state.map_err(api_error)?).and_then(|labels| {
         let state = match labels.get("state").map(String::as_str) {
             Some("active") => SamplingState::Active,
@@ -382,6 +432,94 @@ mod tests {
     }
 
     #[test]
+    fn runtime_history_carries_components_and_uses_original_timestamps() {
+        let day0 = 1_765_000_000_i64.div_euclid(86_400) * 86_400;
+        let day1 = day0 + 86_400;
+        let series = vec![
+            MatrixSeries {
+                labels: BTreeMap::from([
+                    ("component".to_string(), "xp".to_string()),
+                    ("status".to_string(), "up".to_string()),
+                ]),
+                values: vec![((day0 + 300) as f64, (day0 + 60) as f64)],
+            },
+            MatrixSeries {
+                labels: BTreeMap::from([
+                    ("component".to_string(), "xp".to_string()),
+                    ("status".to_string(), "down".to_string()),
+                ]),
+                values: vec![((day0 + 600) as f64, (day0 + 120) as f64)],
+            },
+            MatrixSeries {
+                labels: BTreeMap::from([
+                    ("component".to_string(), "xray".to_string()),
+                    ("status".to_string(), "up".to_string()),
+                ]),
+                values: vec![((day0 + 300) as f64, (day0 + 60) as f64)],
+            },
+        ];
+        let (daily, events) = runtime_history_views(&series, day0, day0, day1);
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].date, rfc3339(day0)[..10].to_string());
+        assert_eq!(daily[0].components.len(), 2);
+        assert!(daily[0].components.iter().any(|component| {
+            component.component == RuntimeComponent::Xp
+                && component.status == RuntimeStatus::Down
+                && component.observed_at == rfc3339(day0 + 120)
+        }));
+        assert_eq!(daily[1].date, rfc3339(day1)[..10].to_string());
+        assert_eq!(daily[1].components.len(), 2);
+        assert!(daily[1].components.iter().any(|component| {
+            component.component == RuntimeComponent::Xray
+                && component.status == RuntimeStatus::Up
+                && component.observed_at == rfc3339(day0 + 60)
+        }));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].occurred_at, rfc3339(day0 + 120));
+        assert_eq!(events[0].from_status, Some(RuntimeStatus::Up));
+        assert_eq!(events[0].to_status, Some(RuntimeStatus::Down));
+    }
+
+    #[test]
+    fn traffic_replay_overflow_marks_all_traffic_views_partial() {
+        let mut five_minute = vec![NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000400000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        }];
+        let mut daily = vec![NodeTrafficDailyBucket {
+            date: "2024-01-01".to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        }];
+        let mut cycle = Some(TrafficCycleAccumulator {
+            mode: "monthly".to_string(),
+            start_at: xp_test_fixtures::baseline_timestamp().to_string(),
+            end_at: xp_test_fixtures::recent_timestamp().to_string(),
+            uplink_bytes: 1,
+            downlink_bytes: 1,
+            complete: true,
+            tracking_since: xp_test_fixtures::baseline_timestamp().to_string(),
+            warnings: Vec::new(),
+        });
+        apply_traffic_replay_overflow(&mut five_minute, &mut daily, &mut cycle);
+        assert!(!five_minute[0].complete);
+        assert!(!daily[0].complete);
+        assert!(!cycle.as_ref().unwrap().complete);
+        assert!(
+            five_minute[0]
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("overflow"))
+        );
+    }
+
+    #[test]
     fn recording_rule_templates_cover_required_resolutions() {
         let rules =
             include_str!("../../../docs/specs/prometheus-history/contracts/recording-rules.yaml");
@@ -398,6 +536,7 @@ mod tests {
             assert!(rules.contains(rule), "missing {rule}");
         }
         assert!(rules.contains("query_offset: 1m"));
+        assert!(rules.contains("max by (monitor_id, cluster)"));
     }
 
     #[test]

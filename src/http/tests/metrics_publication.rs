@@ -288,6 +288,125 @@ async fn scrape_credential_serves_endpoint_and_monitor_paths_without_browser_cor
 }
 
 #[tokio::test]
+async fn scrape_credential_serves_seeded_endpoint_and_monitor_metrics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = scrape_token_hash();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8388,
+                meta: serde_json::json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::AppendEndpointProbeSamples {
+            hour: xp_test_fixtures::probe_hour().to_string(),
+            from_node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+            samples: vec![crate::state::EndpointProbeAppendSample {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                ok: true,
+                skipped: false,
+                checked_at: xp_test_fixtures::baseline_timestamp().to_string(),
+                latency_ms: xp_test_fixtures::optional_low_latency(),
+                target_id: None,
+                target_url: None,
+                error: None,
+                config_hash: xp_test_fixtures::primary_probe_config_hash().to_string(),
+            }],
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let monitor = crate::uptime_monitor::ServiceMonitor {
+        monitor_id: "monitor-a".to_string(),
+        name: "monitor-a".to_string(),
+        target: crate::uptime_monitor::MonitorTarget::Ping {
+            host: xp_test_fixtures::primary_host().to_string(),
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy::default(),
+        lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 0,
+    };
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::CreateServiceMonitor {
+            monitor: monitor.clone(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let uptime = crate::uptime_runtime::UptimeHandle::load(tmp.path()).unwrap();
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let slot = now / 60 * 60;
+    uptime
+        .record(crate::uptime_monitor::Observation {
+            monitor_id: "monitor-a".to_string(),
+            revision: 1,
+            observer_node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+            observer_set_node_ids: vec![xp_test_fixtures::identifier_ulid_d().to_string()],
+            expected_observer_count: 1,
+            slot_unix_seconds: slot,
+            observed_at_unix_seconds: now,
+            outcome: crate::uptime_monitor::ObservationOutcome::Success,
+            error: None,
+            latency_ms: xp_test_fixtures::optional_low_latency(),
+            status_code: None,
+            packet_loss_percent: 0,
+            ad_hoc: false,
+        })
+        .await
+        .unwrap();
+    let gap_slot = slot.saturating_sub(60);
+    uptime
+        .record_capture_gap(
+            &monitor,
+            xp_test_fixtures::identifier_ulid_d().to_string(),
+            vec![xp_test_fixtures::identifier_ulid_d().to_string()],
+            gap_slot,
+        )
+        .await
+        .unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(get("/api/metrics/endpoints", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let endpoints = body_text(response).await;
+    assert!(endpoints.contains(&format!(
+        "xp_endpoint_probe_success{{endpoint_id=\"{}\"}} 1",
+        xp_test_fixtures::primary_endpoint_id()
+    )));
+
+    let response = app
+        .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let monitors = body_text(response).await;
+    assert!(
+        monitors
+            .contains("xp_service_monitor_result{monitor_id=\"monitor-a\",result=\"success\"} 1")
+    );
+    assert!(monitors.contains(&format!(
+        "xp_service_monitor_expected_slot{{monitor_id=\"monitor-a\"}} 1 {}",
+        gap_slot.saturating_mul(1_000)
+    )));
+}
+
+#[tokio::test]
 async fn capabilities_advertise_the_scrape_surface_only_when_configured() {
     for (hash, expected) in [(String::new(), false), (scrape_token_hash(), true)] {
         let tmp = tempfile::tempdir().unwrap();

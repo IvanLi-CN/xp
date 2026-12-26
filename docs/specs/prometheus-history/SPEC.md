@@ -98,7 +98,7 @@
   MUST NOT accept arbitrary PromQL from the browser.
 - The BFF MUST use fixed query templates, keep existing admin API paths and response shapes for
   retained features, enforce a 90-day default maximum window (configurable to retention), at most
-  2000 points per query, a 10-second total request deadline, an 8 MiB response body bound, a
+  2000 points per query, a 10-second per-query deadline, an 8 MiB response body bound, a
   10-second result cache with a 32 MiB byte budget and at most 4 concurrent queries. A configured
   query token MUST NOT be sent over plaintext HTTP outside loopback.
 - When Prometheus is unavailable, times out, returns 5xx/401/403/404/405/408/429, or fails while

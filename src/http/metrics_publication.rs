@@ -7,6 +7,8 @@
 use super::*;
 use crate::metrics_publication::ScrapeAuthOutcome;
 
+const MAX_CAPTURE_GAP_EXPECTED_SLOTS_PER_MONITOR: usize = 1_000;
+
 pub(super) fn router() -> Router {
     Router::new()
         .route("/metrics", get(metrics_render))
@@ -57,7 +59,7 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
             usage.online_stats_unavailable,
         )
     };
-    let rollups = state.resource_monitoring.recent_rollups(61).await;
+    let rollups = state.resource_monitoring.recent_rollups(62).await;
     let (filtered_traffic, filtered_ip_samples, selected_rollups, overflow_flags) = state
         .metrics_replay
         .lock()
@@ -187,29 +189,96 @@ async fn metrics_monitors_render(
             .cloned()
             .collect::<Vec<_>>()
     };
+    let now = Utc::now().timestamp().max(0) as u64;
+    let lookback_start = now.saturating_sub(90 * 86_400);
     let mut points = Vec::new();
+    let mut capture_gap_slots = Vec::new();
+    let mut capture_gap_truncated = Vec::new();
     for monitor_id in monitor_ids {
-        let Ok(Some(observation)) = state.uptime.latest_scheduled(&monitor_id).await else {
-            continue;
+        if let Ok(Some(observation)) = state.uptime.latest_scheduled(&monitor_id).await {
+            let result = match observation.outcome {
+                crate::uptime_monitor::ObservationOutcome::Success => "success",
+                crate::uptime_monitor::ObservationOutcome::Failure => "failure",
+                crate::uptime_monitor::ObservationOutcome::Unsupported => "unsupported",
+                crate::uptime_monitor::ObservationOutcome::Suspended => "suspended",
+            };
+            points.push(crate::metrics_publication::ServiceMonitorPoint {
+                monitor_id: monitor_id.clone(),
+                result: result.to_string(),
+                latency_ms: observation.latency_ms,
+                observed_at_unix_seconds: observation.observed_at_unix_seconds as i64,
+                slot_unix_seconds: observation.slot_unix_seconds as i64,
+                expected_observers: observation.expected_observer_count,
+            });
+        }
+        let gaps = match state
+            .uptime
+            .capture_gaps(&monitor_id, lookback_start, now, 10_000)
+            .await
+        {
+            Ok(gaps) => gaps,
+            Err(_) => {
+                capture_gap_truncated.push(monitor_id.clone());
+                continue;
+            }
         };
-        let result = match observation.outcome {
-            crate::uptime_monitor::ObservationOutcome::Success => "success",
-            crate::uptime_monitor::ObservationOutcome::Failure => "failure",
-            crate::uptime_monitor::ObservationOutcome::Unsupported => "unsupported",
-            crate::uptime_monitor::ObservationOutcome::Suspended => "suspended",
-        };
-        points.push(crate::metrics_publication::ServiceMonitorPoint {
-            monitor_id,
-            result: result.to_string(),
-            latency_ms: observation.latency_ms,
-            observed_at_unix_seconds: observation.observed_at_unix_seconds as i64,
-            slot_unix_seconds: observation.slot_unix_seconds as i64,
-            expected_observers: observation.expected_observer_count,
-        });
+        let mut seen = std::collections::BTreeSet::new();
+        let mut truncated = gaps.len() >= 10_000;
+        for gap in gaps.into_iter().rev() {
+            let interval = u64::from(gap.range.interval_seconds).max(60);
+            let start = gap.range.start_slot_unix_seconds.max(lookback_start);
+            let end = gap.range.end_slot_unix_seconds.min(now);
+            if start > end {
+                continue;
+            }
+            let mut slot = end;
+            loop {
+                if slot >= start && slot >= gap.range.start_slot_unix_seconds {
+                    if seen.len() >= MAX_CAPTURE_GAP_EXPECTED_SLOTS_PER_MONITOR {
+                        truncated = true;
+                        break;
+                    }
+                    if seen.insert(slot) {
+                        capture_gap_slots.push(
+                            crate::metrics_publication::ServiceMonitorExpectedSlot {
+                                monitor_id: monitor_id.clone(),
+                                slot_unix_seconds: i64::try_from(slot).unwrap_or(i64::MAX),
+                                expected_observers: gap.range.observer_count(),
+                            },
+                        );
+                    }
+                }
+                if slot < start || slot < interval {
+                    break;
+                }
+                slot -= interval;
+                if slot < start {
+                    break;
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+        if truncated {
+            capture_gap_truncated.push(monitor_id);
+        }
     }
     points.sort_by(|left, right| left.monitor_id.cmp(&right.monitor_id));
+    capture_gap_slots.sort_by(|left, right| {
+        left.monitor_id
+            .cmp(&right.monitor_id)
+            .then_with(|| left.slot_unix_seconds.cmp(&right.slot_unix_seconds))
+    });
+    capture_gap_truncated.sort();
+    capture_gap_truncated.dedup();
     let mut body = String::new();
-    crate::metrics_publication::render_service_monitor_metrics(&mut body, &points);
+    crate::metrics_publication::render_service_monitor_metrics_with_capture_gaps(
+        &mut body,
+        &points,
+        &capture_gap_slots,
+        &capture_gap_truncated,
+    );
     prometheus_response(body)
 }
 

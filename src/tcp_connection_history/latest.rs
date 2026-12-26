@@ -124,19 +124,45 @@ pub async fn local_latest_minute_cached(data_dir: &Path, node_id: &str) -> Optio
     }
     let directory = data_dir.to_path_buf();
     let node = node_id.to_string();
-    let minute =
-        tokio::task::spawn_blocking(move || local_latest_minute(&directory, &node).ok().flatten())
-            .await
-            .ok()
-            .flatten();
-    if let Ok(mut cache) = LATEST_CACHE.lock() {
-        cache.insert(
-            key,
-            CachedMinute {
-                at: Instant::now(),
-                minute: minute.clone(),
-            },
-        );
+    match tokio::task::spawn_blocking(move || local_latest_minute(&directory, &node)).await {
+        Ok(Ok(minute)) => {
+            if let Ok(mut cache) = LATEST_CACHE.lock() {
+                cache.insert(
+                    key,
+                    CachedMinute {
+                        at: Instant::now(),
+                        minute: minute.clone(),
+                    },
+                );
+            }
+            minute
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to read latest TCP connection minute");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "latest TCP connection minute task failed");
+            None
+        }
     }
-    minute
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cached_latest_minute_does_not_cache_read_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(STORE_FILE), b"not a sqlite database").unwrap();
+        let node_id = xp_test_fixtures::primary_node_id();
+        assert!(
+            local_latest_minute_cached(directory.path(), node_id)
+                .await
+                .is_none()
+        );
+        let key = (directory.path().to_path_buf(), node_id.to_string());
+        assert!(!LATEST_CACHE.lock().unwrap().contains_key(&key));
+    }
 }

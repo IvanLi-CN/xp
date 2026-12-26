@@ -536,7 +536,7 @@
   "src/http/tests.rs": {
     "long_line_count": 3,
     "max_line_length": 142,
-    "source_lines": 10026
+    "source_lines": 10030
   },
   "src/ip_geo_db.rs": {
     "long_line_count": 2,

@@ -47,6 +47,10 @@ mod node_versions;
 mod platform_assets;
 #[path = "tests/prometheus_history.rs"]
 mod prometheus_history;
+#[path = "tests/prometheus_history_probe.rs"]
+mod prometheus_history_probe;
+#[path = "tests/prometheus_history_tcp.rs"]
+mod prometheus_history_tcp;
 mod resource_error;
 #[path = "tests/stale_learner_retirement.rs"]
 mod stale_learner_retirement;

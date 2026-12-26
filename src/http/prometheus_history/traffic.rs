@@ -40,27 +40,18 @@ pub(super) async fn fetch_traffic_window(
     let range = format!("{step}s");
     let (up_query, down_query) = if daily {
         (
-            format!(
-                "sum_over_time(xp_traffic_uplink_bytes_delta{{{selector}}}[{range}] offset 1s)"
-            ),
-            format!(
-                "sum_over_time(xp_traffic_downlink_bytes_delta{{{selector}}}[{range}] offset 1s)"
-            ),
+            format!("sum_over_time(xp_traffic_uplink_bytes_delta{{{selector}}}[{range}])"),
+            format!("sum_over_time(xp_traffic_downlink_bytes_delta{{{selector}}}[{range}])"),
         )
     } else {
         (
-            format!(
-                "last_over_time(xp_traffic_uplink_bytes_delta{{{selector}}}[{range}] offset 1s)"
-            ),
-            format!(
-                "last_over_time(xp_traffic_downlink_bytes_delta{{{selector}}}[{range}] offset 1s)"
-            ),
+            format!("last_over_time(xp_traffic_uplink_bytes_delta{{{selector}}}[{range}])"),
+            format!("last_over_time(xp_traffic_downlink_bytes_delta{{{selector}}}[{range}])"),
         )
     };
     let complete_query =
-        format!("min_over_time(xp_traffic_bucket_complete{{{selector}}}[{range}] offset 1s)");
-    let count_query =
-        format!("count_over_time(xp_traffic_bucket_complete{{{selector}}}[{range}] offset 1s)");
+        format!("min_over_time(xp_traffic_bucket_complete{{{selector}}}[{range}])");
+    let count_query = format!("count_over_time(xp_traffic_bucket_complete{{{selector}}}[{range}])");
     let eval_start = start.saturating_add(step);
     let eval_end = end.saturating_add(step);
     let (up, down, complete, observed) = tokio::join!(
@@ -147,14 +138,18 @@ fn build_traffic_points(
         } else {
             1
         };
-        let complete = present
-            && expected > 0
-            && observed >= expected
-            && data
-                .complete
-                .get(&timestamp)
-                .is_some_and(|value| *value >= 0.5);
-        if !present || !complete {
+        let complete = if daily && timestamp == today_start && expected == 0 {
+            true
+        } else {
+            present
+                && expected > 0
+                && observed >= expected
+                && data
+                    .complete
+                    .get(&timestamp)
+                    .is_some_and(|value| *value >= 0.5)
+        };
+        if !complete {
             partial = true;
         }
         let up = if present {
@@ -175,7 +170,8 @@ fn build_traffic_points(
         } else {
             None
         };
-        if up.is_none() || down.is_none() {
+        if !(daily && timestamp == today_start && expected == 0) && (up.is_none() || down.is_none())
+        {
             partial = true;
         }
         points.push(TrafficSeriesPoint {
@@ -214,9 +210,14 @@ fn rolling_traffic_summary(
             || daily.down.contains_key(&timestamp)
             || daily.complete.contains_key(&timestamp)
             || observed > 0;
-        if !present {
-            complete = false;
+        let expected = if timestamp == today_start {
+            expected_closed_5m_buckets(now, timestamp)
         } else {
+            288
+        };
+        if !present && expected > 0 {
+            complete = false;
+        } else if present {
             if tracking_since.is_none() {
                 tracking_since = Some(rfc3339(timestamp));
             }
@@ -230,17 +231,12 @@ fn rolling_traffic_summary(
             } else {
                 complete = false;
             }
-            let expected = if timestamp == today_start {
-                expected_closed_5m_buckets(now, timestamp)
-            } else {
-                288
-            };
-            complete &= expected > 0
-                && observed >= expected
-                && daily
-                    .complete
-                    .get(&timestamp)
-                    .is_some_and(|value| *value >= 0.5);
+            complete &= expected == 0
+                || (observed >= expected
+                    && daily
+                        .complete
+                        .get(&timestamp)
+                        .is_some_and(|value| *value >= 0.5));
         }
         timestamp = timestamp.saturating_add(86_400);
     }
@@ -262,7 +258,23 @@ pub(crate) async fn traffic_report(
     node_id: &str,
     window: TrafficWindow,
 ) -> Result<TrafficReport, ApiError> {
-    let now = Utc::now().timestamp().max(0);
+    traffic_report_at(
+        client,
+        cluster_id,
+        node_id,
+        window,
+        Utc::now().timestamp().max(0),
+    )
+    .await
+}
+
+pub(crate) async fn traffic_report_at(
+    client: &PrometheusQueryClient,
+    cluster_id: &str,
+    node_id: &str,
+    window: TrafficWindow,
+    now: i64,
+) -> Result<TrafficReport, ApiError> {
     let node = label_escape(node_id);
     let cluster = label_escape(cluster_id);
     let selector = format!("node=\"{node}\",cluster=\"{cluster}\"");
@@ -515,4 +527,62 @@ pub(crate) async fn traffic_report(
         last_sample_at,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_day_without_closed_buckets_is_not_partial() {
+        let today_start = 1_765_000_000_i64.div_euclid(86_400) * 86_400;
+        let now = today_start + 60;
+        let data = TrafficBucketData::default();
+        let (points, partial) = build_traffic_points(
+            &data,
+            today_start,
+            today_start,
+            86_400,
+            true,
+            now,
+            today_start,
+        );
+        assert_eq!(points.len(), 1);
+        assert!(points[0].complete);
+        assert!(!partial);
+
+        let mut daily = TrafficBucketData::default();
+        for offset in 0..30 {
+            let timestamp = today_start - (29 - offset) * 86_400;
+            daily.up.insert(timestamp, 1.0);
+            daily.down.insert(timestamp, 1.0);
+            daily.complete.insert(timestamp, 1.0);
+            daily.observed.insert(timestamp, 288.0);
+        }
+        let summary = rolling_traffic_summary(&daily, now, today_start);
+        assert!(summary.complete);
+    }
+
+    #[test]
+    fn current_day_marks_missing_closed_buckets_partial() {
+        let today_start = 1_765_000_000_i64.div_euclid(86_400) * 86_400;
+        let now = today_start + 600;
+        let mut data = TrafficBucketData::default();
+        data.up.insert(today_start, 1.0);
+        data.down.insert(today_start, 1.0);
+        data.complete.insert(today_start, 1.0);
+        data.observed.insert(today_start, 1.0);
+        let (points, partial) = build_traffic_points(
+            &data,
+            today_start,
+            today_start,
+            86_400,
+            true,
+            now,
+            today_start,
+        );
+        assert_eq!(points.len(), 1);
+        assert!(!points[0].complete);
+        assert!(partial);
+    }
 }

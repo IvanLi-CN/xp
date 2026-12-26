@@ -38,6 +38,17 @@ fn sample(
     }
 }
 
+fn sample_node_b(ip: &str) -> InboundIpMinuteSample {
+    InboundIpMinuteSample {
+        membership_key: "u1::e2".to_string(),
+        user_id: xp_test_fixtures::label_node1().to_owned(),
+        node_id: xp_test_fixtures::label_node2().to_owned(),
+        endpoint_id: xp_test_fixtures::label_endpoint3().to_owned(),
+        endpoint_tag: xp_test_fixtures::label_endpoint3().to_owned(),
+        ips: vec![ip.to_string()],
+    }
+}
+
 #[derive(Debug, Default)]
 struct FixedGeoLookup;
 
@@ -253,6 +264,11 @@ fn repository_samples_include_sampled_empty_minutes() {
     let minute1 = minute0 + Duration::minutes(1);
     let minute2 = minute1 + Duration::minutes(1);
 
+    assert!(
+        usage
+            .repository_samples_for_node(xp_test_fixtures::label_n1())
+            .is_empty()
+    );
     usage.record_minute_samples(minute0, false, &[], &resolver, true);
     assert!(
         usage
@@ -282,6 +298,61 @@ fn repository_samples_include_sampled_empty_minutes() {
             .collect::<Vec<_>>(),
         [0, 1, 0]
     );
+}
+
+#[test]
+fn repository_samples_isolate_nodes_after_shared_store_samples() {
+    let mut usage = PersistedInboundIpUsage::default();
+    let resolver = TestGeoLookup;
+    let minute0 = chrono::DateTime::parse_from_rfc3339("2026-03-08T10:11:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let minute1 = minute0 + Duration::minutes(1);
+    let node_a = xp_test_fixtures::label_n1().to_owned();
+    let node_b = xp_test_fixtures::label_node2().to_owned();
+    usage.record_minute_samples(
+        minute0,
+        false,
+        &[sample("u1::e1", "u1", "n1", "e1", "ep-1", &["203.0.113.7"])],
+        &resolver,
+        true,
+    );
+    usage.record_minute_samples(
+        minute1,
+        false,
+        &[sample_node_b("203.0.113.8")],
+        &resolver,
+        true,
+    );
+    let a = usage.repository_samples_for_node(&node_a);
+    let b = usage.repository_samples_for_node(&node_b);
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].minute, rfc3339_minute(minute0));
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].minute, rfc3339_minute(minute1));
+}
+
+#[test]
+fn persisted_sampled_bitmaps_accept_legacy_arrays_and_emit_base64() {
+    let legacy = serde_json::json!({
+        "schema_version": INBOUND_IP_USAGE_SCHEMA_VERSION,
+        "generated_at": "",
+        "minutes_window": MINUTES_WINDOW,
+        "sampled_minutes": vec![0u8; BITMAP_BYTES],
+        "sampled_minutes_by_node": {xp_test_fixtures::label_n1(): vec![0u8; BITMAP_BYTES]},
+        "memberships": {},
+    });
+    let parsed: PersistedInboundIpUsage = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed.sampled_minutes.len(), BITMAP_BYTES);
+    assert_eq!(
+        parsed.sampled_minutes_by_node[xp_test_fixtures::label_n1()].len(),
+        BITMAP_BYTES
+    );
+    let encoded = serde_json::to_value(&parsed).unwrap();
+    assert!(encoded["sampled_minutes"].is_string());
+    assert!(encoded["sampled_minutes_by_node"][xp_test_fixtures::label_n1()].is_string());
+    let round_trip: PersistedInboundIpUsage = serde_json::from_value(encoded).unwrap();
+    assert_eq!(round_trip, parsed);
 }
 
 #[test]

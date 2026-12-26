@@ -96,15 +96,16 @@ impl PrometheusQueryClient {
             return Err("Prometheus query URL must not contain query or fragment".to_string());
         }
         let endpoint = format!("{}/api/v1/query_range", raw.trim_end_matches('/'));
-        let timeout = Duration::from_secs(config.prometheus_query_timeout_secs.clamp(1, 60));
+        let timeout = Duration::from_secs(config.prometheus_query_timeout_secs.clamp(1, 10));
         let max_window_seconds = i64::try_from(config.prometheus_query_max_window_days)
             .unwrap_or(90)
             .clamp(1, 730)
             .saturating_mul(24 * 60 * 60);
-        let cache_ttl = Duration::from_secs(config.prometheus_query_cache_secs.min(300));
-        let max_concurrency = config.prometheus_query_max_concurrency.clamp(1, 32) as usize;
+        let cache_ttl = Duration::from_secs(config.prometheus_query_cache_secs.min(10));
+        let max_concurrency = config.prometheus_query_max_concurrency.clamp(1, 4) as usize;
         let http = reqwest::Client::builder()
             .user_agent(format!("xp/{}", crate::version::VERSION))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("build Prometheus query client: {error}"))?;
         Ok(Some(Self {
@@ -547,5 +548,38 @@ mod tests {
             read_limited_body(response, 4).await,
             Err(BodyReadError::TooLarge(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn client_does_not_follow_redirects_with_a_query_token() {
+        use clap::Parser as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let target = MockServer::start().await;
+        let redirector = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/query_range"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/api/v1/query_range", target.uri())),
+            )
+            .mount(&redirector)
+            .await;
+        let config = crate::config::Cli::try_parse_from([
+            "xp",
+            "--prometheus-query-url",
+            &redirector.uri(),
+            "--prometheus-query-token",
+            "query-secret",
+        ])
+        .unwrap()
+        .config;
+        let client = PrometheusQueryClient::from_config(&config)
+            .unwrap()
+            .unwrap();
+        let error = client.query_range("up", 0, 60, 60).await.unwrap_err();
+        assert!(matches!(error, PrometheusQueryError::Rejected(_)));
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 }

@@ -37,6 +37,7 @@ use rollup::RollupAccumulator;
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 pub const MAX_SAMPLES: usize = 240;
+const RECENT_ROLLUP_CAPACITY: usize = 62;
 pub const RESOURCE_HISTORY_SCHEMA: &str = "resource_metrics.v1";
 pub const RESOURCE_HISTORY_STREAM: &str = "resource_metrics-v1";
 pub const RESOURCE_MINUTE_PAYLOAD_LIMIT: usize = 8 * 1024; // ~2 KiB baseline, keep headroom.
@@ -402,7 +403,7 @@ impl ResourceMonitorHandle {
                 samples: VecDeque::with_capacity(MAX_SAMPLES),
                 current: None,
                 rollup: RollupAccumulator::new(),
-                recent_rollups: VecDeque::with_capacity(61),
+                recent_rollups: VecDeque::with_capacity(RECENT_ROLLUP_CAPACITY),
                 alert_progress,
                 active_alerts,
                 pending_gap: None,
@@ -504,7 +505,7 @@ impl ResourceMonitorHandle {
             });
             if let Some(rollup) = &rollup {
                 state.recent_rollups.push_front(rollup.clone());
-                state.recent_rollups.truncate(61);
+                state.recent_rollups.truncate(RECENT_ROLLUP_CAPACITY);
             }
             let alert_actions = rollup
                 .as_ref()

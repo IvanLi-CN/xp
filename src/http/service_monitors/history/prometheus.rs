@@ -16,7 +16,11 @@ struct ServiceMonitorBucketData {
 
 fn expected_slot_query(selector: &str, range: &str, offset: bool, observer_filter: bool) -> String {
     let inner = format!(
-        "max by (monitor_id) (last_over_time(xp_service_monitor_expected_slot{{{selector}}}[60s]))"
+        concat!(
+            "max by (monitor_id, cluster) ",
+            "(last_over_time(xp_service_monitor_expected_slot{{{selector}}}[60s]))"
+        ),
+        selector = selector
     );
     let value = if observer_filter {
         format!("({inner} * 0 + 1)")
@@ -258,6 +262,11 @@ pub(super) async fn prometheus_service_monitor_history(
         escape_label(monitor_id),
         escape_label(cluster_id)
     );
+    if end.saturating_sub(start) > u64::try_from(client.max_window_seconds()).unwrap_or(0) {
+        return Err(ApiError::invalid_request(
+            "service monitor history window exceeds configured maximum",
+        ));
+    }
     let step = seconds.max(60);
     let max_span = (crate::prometheus_query::MAX_QUERY_POINTS as u64 - 1).saturating_mul(step);
     let query_start = start.max(end.saturating_sub(max_span));
@@ -291,14 +300,40 @@ pub(super) async fn prometheus_service_monitor_history(
         },
     )
     .await?;
+    let observed_selector = match observer_filter {
+        Some(observer) => format!("{selector},node=\"{}\"", escape_label(observer)),
+        None => selector.clone(),
+    };
+    let observed_range = end
+        .saturating_sub(query_start)
+        .saturating_add(1)
+        .max(1)
+        .min(
+            u64::try_from(client.max_window_seconds())
+                .unwrap_or(1)
+                .max(1),
+        );
     let observed_query = format!(
-        "max_over_time(xp_service_monitor_observed_timestamp_seconds{{{selector}}}[{}s])",
-        end.saturating_sub(start).saturating_add(1).max(1)
+        concat!(
+            "max_over_time(xp_service_monitor_observed_timestamp_seconds{{",
+            "{observed_selector}}}[{observed_range}s])"
+        ),
+        observed_selector = observed_selector,
+        observed_range = observed_range
     );
-    let observed_series = client
-        .query_range(&observed_query, end as i64, end as i64, 60)
-        .await
-        .map_err(crate::http::prometheus_history::api_error)?;
+    let capture_gap_query = format!(
+        "max_over_time(xp_service_monitor_capture_gap_truncated{{{selector}}}[{observed_range}s])"
+    );
+    let (observed_series, capture_gap_series) = tokio::join!(
+        client.query_range(&observed_query, end as i64, end as i64, 60),
+        client.query_range(&capture_gap_query, end as i64, end as i64, 60),
+    );
+    let observed_series = observed_series.map_err(crate::http::prometheus_history::api_error)?;
+    let capture_gap_truncated = capture_gap_series
+        .map_err(crate::http::prometheus_history::api_error)?
+        .iter()
+        .flat_map(|series| series.values.iter())
+        .any(|(_, value)| *value >= 0.5);
     let latest_observed_at = observed_series
         .iter()
         .flat_map(|series| series.values.iter())
@@ -365,7 +400,11 @@ pub(super) async fn prometheus_service_monitor_history(
             executed: point.rollup.executed,
         })
         .collect::<Vec<_>>();
-    let quality = if truncated || missing_expected_snapshot || !gaps.is_empty() || points.is_empty()
+    let quality = if truncated
+        || missing_expected_snapshot
+        || capture_gap_truncated
+        || !gaps.is_empty()
+        || points.is_empty()
     {
         HistoryQuality::Partial
     } else {
@@ -402,6 +441,12 @@ mod prometheus_tests {
                 .find(|(name, _)| name == "query")
                 .map(|(_, value)| value.into_owned())
                 .unwrap_or_default();
+            if query.contains("xp_service_monitor_capture_gap_truncated") {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": []}
+                }));
+            }
             let start = request
                 .url
                 .query_pairs()
@@ -480,7 +525,7 @@ mod prometheus_tests {
             request.url.query_pairs().any(|(name, value)| {
                 name == "query"
                     && value.contains("xp_service_monitor_expected_slot")
-                    && value.contains("max by (monitor_id)")
+                    && value.contains("max by (monitor_id, cluster)")
                     && value.contains("[60s]")
             })
         }));
@@ -587,5 +632,118 @@ mod prometheus_tests {
             .collect::<Vec<_>>();
         assert!(queries.iter().any(|query| query.contains("[190s")));
         assert!(queries.iter().any(|query| query.contains("[151s")));
+    }
+
+    #[tokio::test]
+    async fn observer_filter_is_applied_and_oversized_window_is_rejected() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/query_range"))
+            .respond_with(EmptyResponder)
+            .mount(&mock)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::http::tests::test_config(tmp.path().to_path_buf());
+        config.prometheus_query_url = mock.uri();
+        config.prometheus_query_max_window_days = 1;
+        let client = crate::prometheus_query::PrometheusQueryClient::from_config(&config)
+            .unwrap()
+            .unwrap();
+        let start = 1_765_000_000_u64;
+        let end = start + 1_800;
+        let response = prometheus_service_monitor_history(
+            &client,
+            "cluster-a",
+            "monitor-a",
+            start,
+            end,
+            "5m",
+            300,
+            20,
+            Some("node-a"),
+            end,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.quality, HistoryQuality::Complete);
+        let requests = mock.received_requests().await.unwrap();
+        assert!(requests.iter().any(|request| {
+            request.url.query_pairs().any(|(name, value)| {
+                name == "query"
+                    && value.contains("xp_service_monitor_observed_timestamp_seconds")
+                    && value.contains("node=\"node-a\"")
+            })
+        }));
+        let err = prometheus_service_monitor_history(
+            &client,
+            "cluster-a",
+            "monitor-a",
+            start,
+            start + 2 * 86_400,
+            "1h",
+            3_600,
+            20,
+            None,
+            start + 2 * 86_400,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("maximum"));
+    }
+
+    #[tokio::test]
+    async fn capture_gap_truncation_marks_history_partial() {
+        struct TruncatedResponder;
+        impl Respond for TruncatedResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let query = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "query")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                if query.contains("xp_service_monitor_capture_gap_truncated") {
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "status": "success",
+                        "data": {"resultType": "matrix", "result": [{
+                            "metric": {"monitor_id": "monitor-a"},
+                            "values": [[1_765_000_000, "1"]]
+                        }]}
+                    }));
+                }
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": []}
+                }))
+            }
+        }
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/query_range"))
+            .respond_with(TruncatedResponder)
+            .mount(&mock)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::http::tests::test_config(tmp.path().to_path_buf());
+        config.prometheus_query_url = mock.uri();
+        let client = crate::prometheus_query::PrometheusQueryClient::from_config(&config)
+            .unwrap()
+            .unwrap();
+        let start = 1_765_000_000_u64;
+        let response = prometheus_service_monitor_history(
+            &client,
+            "cluster-a",
+            "monitor-a",
+            start,
+            start + 1_800,
+            "5m",
+            300,
+            20,
+            None,
+            start + 1_800,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.quality, HistoryQuality::Partial);
     }
 }

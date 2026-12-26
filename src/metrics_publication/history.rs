@@ -18,6 +18,9 @@ use crate::{
     traffic_source::{SamplingState, TrafficSampling},
 };
 
+mod helpers;
+use helpers::*;
+
 const RESOURCE_REPLAY_BUCKETS: usize = 61;
 const INBOUND_IP_REPLAY_MINUTES: usize = 60;
 const TRAFFIC_REPLAY_BUCKETS: usize = 12;
@@ -177,9 +180,7 @@ impl MetricsReplayState {
         if candidates.len() > INBOUND_IP_REPLAY_MINUTES {
             let drop = candidates.len() - INBOUND_IP_REPLAY_MINUTES;
             candidates.drain(..drop);
-            if self.last_inbound_ip_minute > 0 {
-                self.inbound_ip_overflow = true;
-            }
+            self.inbound_ip_overflow = true;
         }
         if self.last_inbound_ip_minute > 0
             && candidates
@@ -235,10 +236,15 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
     );
     for rollup in rollups {
         for metric in rollup.values.keys() {
+            let (metric_label, mount) = resource_rollup_metric_labels(metric);
+            let mut labels = vec![("metric", metric_label.as_str())];
+            if let Some(mount) = mount.as_deref() {
+                labels.push(("mount", mount));
+            }
             sample_with_timestamp(
                 out,
                 "xp_resource_samples_expected",
-                &[("metric", metric.as_str())],
+                &labels,
                 rollup.expected_samples,
                 rollup.bucket_start_unix_seconds.saturating_mul(1_000),
             );
@@ -251,10 +257,15 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
     );
     for rollup in rollups {
         for metric in rollup.values.keys() {
+            let (metric_label, mount) = resource_rollup_metric_labels(metric);
+            let mut labels = vec![("metric", metric_label.as_str())];
+            if let Some(mount) = mount.as_deref() {
+                labels.push(("mount", mount));
+            }
             sample_with_timestamp(
                 out,
                 "xp_resource_samples_captured",
-                &[("metric", metric.as_str())],
+                &labels,
                 rollup.captured_samples,
                 rollup.bucket_start_unix_seconds.saturating_mul(1_000),
             );
@@ -267,18 +278,21 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
     );
     for rollup in rollups {
         for (metric, value) in &rollup.values {
+            let (metric_label, mount) = resource_rollup_metric_labels(metric);
             for capability in [
                 Capability::Supported,
                 Capability::Partial,
                 Capability::Unsupported,
             ] {
+                let mut labels = vec![("metric", metric_label.as_str())];
+                if let Some(mount) = mount.as_deref() {
+                    labels.push(("mount", mount));
+                }
+                labels.push(("capability", capability.as_str()));
                 sample_with_timestamp(
                     out,
                     "xp_resource_metric_capability",
-                    &[
-                        ("metric", metric.as_str()),
-                        ("capability", capability.as_str()),
-                    ],
+                    &labels,
                     u8::from(capability == value.capability),
                     rollup.bucket_start_unix_seconds.saturating_mul(1_000),
                 );
@@ -308,6 +322,7 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
     let mut rows = Vec::new();
     for rollup in rollups {
         for (metric, value) in &rollup.values {
+            let (metric_label, mount) = resource_rollup_metric_labels(metric);
             for (stat, value) in [
                 ("min", value.min),
                 ("mean", value.mean),
@@ -317,7 +332,8 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
                 if let Some(value) = value {
                     rows.push((
                         rollup.bucket_start_unix_seconds,
-                        metric.as_str(),
+                        metric_label.clone(),
+                        mount.clone(),
                         stat,
                         value,
                     ));
@@ -331,19 +347,25 @@ pub fn render_resource_rollups(out: &mut String, rollups: &[ResourceRollup]) {
     rows.sort_by(|left, right| {
         left.0
             .cmp(&right.0)
-            .then_with(|| left.1.cmp(right.1))
-            .then_with(|| left.2.cmp(right.2))
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+            .then_with(|| left.3.cmp(right.3))
     });
     family(
         out,
         "xp_resource_minute",
         "Closed resource minute rollup values; stat is min, mean, max or last.",
     );
-    for (bucket, metric, stat, value) in rows {
+    for (bucket, metric, mount, stat, value) in rows {
+        let mut labels = vec![("metric", metric.as_str())];
+        if let Some(mount) = mount.as_deref() {
+            labels.push(("mount", mount));
+        }
+        labels.push(("stat", stat));
         sample_f64_with_timestamp(
             out,
             "xp_resource_minute",
-            &[("metric", metric), ("stat", stat)],
+            &labels,
             value,
             bucket.saturating_mul(1_000),
         );
@@ -373,7 +395,7 @@ pub fn render_replay_overflow(out: &mut String, resource: bool, traffic: bool, i
 
 /// Render the current runtime component status so Prometheus keeps the state timeline.
 pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapshot) {
-    let observed_at = DateTime::parse_from_rfc3339(&runtime.summary.updated_at)
+    let summary_observed_at = DateTime::parse_from_rfc3339(&runtime.summary.updated_at)
         .ok()
         .map(|value| value.timestamp().saturating_mul(1_000));
     family(
@@ -384,6 +406,7 @@ pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapsho
     let mut components = runtime.components.iter().collect::<Vec<_>>();
     components.sort_by_key(|component| component.component.as_str());
     for component in components {
+        let observed_at = component_observed_at_ms(component, summary_observed_at);
         let labels = [
             ("component", component.component.as_str()),
             ("status", component.status.as_str()),
@@ -400,11 +423,31 @@ pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapsho
         "Current summary status of the node runtime.",
     );
     let labels = [("status", runtime.summary.status.as_str())];
-    if let Some(observed_at) = observed_at {
+    if let Some(observed_at) = summary_observed_at {
         sample_with_timestamp(out, "xp_runtime_summary_status", &labels, 1, observed_at);
     } else {
         sample(out, "xp_runtime_summary_status", &labels, 1);
     }
+}
+
+fn component_observed_at_ms(
+    component: &crate::node_runtime::ComponentRuntimeStatus,
+    fallback: Option<i64>,
+) -> Option<i64> {
+    [
+        component.last_ok_at.as_deref(),
+        component.last_fail_at.as_deref(),
+        component.down_since.as_deref(),
+        component.last_restart_at.as_deref(),
+        component.last_restart_fail_at.as_deref(),
+        component.last_sync_at.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(parse_rfc3339_unix)
+    .max()
+    .map(|timestamp| timestamp.saturating_mul(1_000))
+    .or(fallback)
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +536,13 @@ pub struct ServiceMonitorPoint {
     pub expected_observers: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServiceMonitorExpectedSlot {
+    pub monitor_id: String,
+    pub slot_unix_seconds: i64,
+    pub expected_observers: u32,
+}
+
 /// Render the current locally evaluated Resource Alerts with bounded labels.
 pub fn render_resource_alerts(
     out: &mut String,
@@ -544,99 +594,137 @@ pub fn render_resource_alerts(
 
 /// Render the latest Service Monitor observation per monitor, stamped at its observation time.
 pub fn render_service_monitor_metrics(out: &mut String, points: &[ServiceMonitorPoint]) {
-    if points.is_empty() {
+    render_service_monitor_metrics_with_capture_gaps(out, points, &[], &[]);
+}
+
+/// Render Service Monitor observations plus capture-gap expected slots and truncation markers.
+pub fn render_service_monitor_metrics_with_capture_gaps(
+    out: &mut String,
+    points: &[ServiceMonitorPoint],
+    capture_gap_slots: &[ServiceMonitorExpectedSlot],
+    capture_gap_truncated: &[String],
+) {
+    if points.is_empty() && capture_gap_slots.is_empty() && capture_gap_truncated.is_empty() {
         return;
     }
-    family(
-        out,
-        "xp_service_monitor_result",
-        "Latest Service Monitor observation outcome.",
-    );
-    for point in points {
-        sample_with_timestamp(
-            out,
-            "xp_service_monitor_result",
-            &[
-                ("monitor_id", point.monitor_id.as_str()),
-                ("result", point.result.as_str()),
-            ],
-            1,
-            point.observed_at_unix_seconds.saturating_mul(1_000),
-        );
-    }
-    if points.iter().any(|point| point.latency_ms.is_some()) {
+    if !points.is_empty() {
         family(
             out,
-            "xp_service_monitor_latency_ms",
-            "Latest Service Monitor observation latency in milliseconds.",
+            "xp_service_monitor_result",
+            "Latest Service Monitor observation outcome.",
         );
         for point in points {
-            if let Some(latency_ms) = point.latency_ms {
-                sample_with_timestamp(
-                    out,
-                    "xp_service_monitor_latency_ms",
-                    &[("monitor_id", point.monitor_id.as_str())],
-                    latency_ms,
-                    point.observed_at_unix_seconds.saturating_mul(1_000),
-                );
+            sample_with_timestamp(
+                out,
+                "xp_service_monitor_result",
+                &[
+                    ("monitor_id", point.monitor_id.as_str()),
+                    ("result", point.result.as_str()),
+                ],
+                1,
+                point.observed_at_unix_seconds.saturating_mul(1_000),
+            );
+        }
+        if points.iter().any(|point| point.latency_ms.is_some()) {
+            family(
+                out,
+                "xp_service_monitor_latency_ms",
+                "Latest Service Monitor observation latency in milliseconds.",
+            );
+            for point in points {
+                if let Some(latency_ms) = point.latency_ms {
+                    sample_with_timestamp(
+                        out,
+                        "xp_service_monitor_latency_ms",
+                        &[("monitor_id", point.monitor_id.as_str())],
+                        latency_ms,
+                        point.observed_at_unix_seconds.saturating_mul(1_000),
+                    );
+                }
             }
         }
-    }
-    family(
-        out,
-        "xp_service_monitor_observed_timestamp_seconds",
-        "Unix time when the latest Service Monitor observation was recorded.",
-    );
-    for point in points {
-        sample_with_timestamp(
+        family(
             out,
             "xp_service_monitor_observed_timestamp_seconds",
-            &[("monitor_id", point.monitor_id.as_str())],
-            point.observed_at_unix_seconds,
-            point.observed_at_unix_seconds.saturating_mul(1_000),
+            "Unix time when the latest Service Monitor observation was recorded.",
         );
-    }
-    family(
-        out,
-        "xp_service_monitor_slot_timestamp_seconds",
-        "Unix time of the UTC slot covered by the latest Service Monitor observation.",
-    );
-    for point in points {
-        sample_with_timestamp(
+        for point in points {
+            sample_with_timestamp(
+                out,
+                "xp_service_monitor_observed_timestamp_seconds",
+                &[("monitor_id", point.monitor_id.as_str())],
+                point.observed_at_unix_seconds,
+                point.observed_at_unix_seconds.saturating_mul(1_000),
+            );
+        }
+        family(
             out,
             "xp_service_monitor_slot_timestamp_seconds",
-            &[("monitor_id", point.monitor_id.as_str())],
-            point.slot_unix_seconds,
-            point.observed_at_unix_seconds.saturating_mul(1_000),
+            "Unix time of the UTC slot covered by the latest Service Monitor observation.",
         );
-    }
-    family(
-        out,
-        "xp_service_monitor_expected_observers",
-        "Expected observers for the latest Service Monitor observation slot.",
-    );
-    for point in points {
-        sample_with_timestamp(
+        for point in points {
+            sample_with_timestamp(
+                out,
+                "xp_service_monitor_slot_timestamp_seconds",
+                &[("monitor_id", point.monitor_id.as_str())],
+                point.slot_unix_seconds,
+                point.observed_at_unix_seconds.saturating_mul(1_000),
+            );
+        }
+        family(
             out,
             "xp_service_monitor_expected_observers",
-            &[("monitor_id", point.monitor_id.as_str())],
-            point.expected_observers,
-            point.observed_at_unix_seconds.saturating_mul(1_000),
+            "Expected observers for the latest Service Monitor observation slot.",
         );
+        for point in points {
+            sample_with_timestamp(
+                out,
+                "xp_service_monitor_expected_observers",
+                &[("monitor_id", point.monitor_id.as_str())],
+                point.expected_observers,
+                point.observed_at_unix_seconds.saturating_mul(1_000),
+            );
+        }
     }
-    family(
-        out,
-        "xp_service_monitor_expected_slot",
-        "Expected observers for one scheduled Service Monitor slot, stamped at the slot start.",
-    );
-    for point in points {
-        sample_with_timestamp(
+    if !points.is_empty() || !capture_gap_slots.is_empty() {
+        family(
             out,
             "xp_service_monitor_expected_slot",
-            &[("monitor_id", point.monitor_id.as_str())],
-            point.expected_observers,
-            point.slot_unix_seconds.saturating_mul(1_000),
+            "Expected observers for one scheduled Service Monitor slot, stamped at the slot start.",
         );
+        for point in points {
+            sample_with_timestamp(
+                out,
+                "xp_service_monitor_expected_slot",
+                &[("monitor_id", point.monitor_id.as_str())],
+                point.expected_observers,
+                point.slot_unix_seconds.saturating_mul(1_000),
+            );
+        }
+        for slot in capture_gap_slots {
+            sample_with_timestamp(
+                out,
+                "xp_service_monitor_expected_slot",
+                &[("monitor_id", slot.monitor_id.as_str())],
+                slot.expected_observers,
+                slot.slot_unix_seconds.saturating_mul(1_000),
+            );
+        }
+    }
+    if !capture_gap_truncated.is_empty() {
+        family(
+            out,
+            "xp_service_monitor_capture_gap_truncated",
+            "Whether capture-gap expected slots were truncated for this monitor.",
+        );
+        for monitor_id in capture_gap_truncated {
+            sample(
+                out,
+                "xp_service_monitor_capture_gap_truncated",
+                &[("monitor_id", monitor_id.as_str())],
+                1,
+            );
+        }
     }
 }
 
@@ -680,12 +768,11 @@ pub fn render_traffic_history(
             "xp_traffic_last_sample_timestamp_seconds",
             "Unix time of the most recent traffic sample.",
         );
-        sample_with_timestamp(
+        sample(
             out,
             "xp_traffic_last_sample_timestamp_seconds",
             &[],
             last_sample_at,
-            last_sample_at.saturating_mul(1_000),
         );
         if let Some(cycle) = &traffic.cycle {
             family(
@@ -693,36 +780,33 @@ pub fn render_traffic_history(
                 "xp_traffic_cycle_uplink_bytes_total",
                 "Current traffic cycle uplink bytes.",
             );
-            sample_with_timestamp(
+            sample(
                 out,
                 "xp_traffic_cycle_uplink_bytes_total",
                 &[("mode", cycle.mode.as_str())],
                 cycle.uplink_bytes,
-                last_sample_at.saturating_mul(1_000),
             );
             family(
                 out,
                 "xp_traffic_cycle_downlink_bytes_total",
                 "Current traffic cycle downlink bytes.",
             );
-            sample_with_timestamp(
+            sample(
                 out,
                 "xp_traffic_cycle_downlink_bytes_total",
                 &[("mode", cycle.mode.as_str())],
                 cycle.downlink_bytes,
-                last_sample_at.saturating_mul(1_000),
             );
             family(
                 out,
                 "xp_traffic_cycle_complete",
                 "Whether the current traffic cycle has complete coverage.",
             );
-            sample_with_timestamp(
+            sample(
                 out,
                 "xp_traffic_cycle_complete",
                 &[("mode", cycle.mode.as_str())],
                 u8::from(cycle.complete),
-                last_sample_at.saturating_mul(1_000),
             );
             for (name, help, value) in [
                 (
@@ -743,13 +827,7 @@ pub fn render_traffic_history(
             ] {
                 if let Some(value) = value {
                     family(out, name, help);
-                    sample_with_timestamp(
-                        out,
-                        name,
-                        &[("mode", cycle.mode.as_str())],
-                        value,
-                        last_sample_at.saturating_mul(1_000),
-                    );
+                    sample(out, name, &[("mode", cycle.mode.as_str())], value);
                 }
             }
         }
@@ -759,10 +837,11 @@ pub fn render_traffic_history(
         .iter()
         .filter_map(|bucket| {
             let start = parse_rfc3339_unix(&bucket.start_at)?;
-            Some((start, bucket))
+            let end = parse_rfc3339_unix(&bucket.end_at).unwrap_or(start.saturating_add(300));
+            Some((start, end, bucket))
         })
         .collect::<Vec<_>>();
-    buckets.sort_by_key(|(start, _)| *start);
+    buckets.sort_by_key(|(start, _, _)| *start);
     if buckets.is_empty() {
         return;
     }
@@ -771,14 +850,14 @@ pub fn render_traffic_history(
         "xp_traffic_uplink_bytes_delta",
         "Uplink bytes observed in one 5-minute traffic bucket.",
     );
-    for (start, bucket) in &buckets {
+    for (_, end, bucket) in &buckets {
         if let Some(value) = bucket.uplink_bytes {
             sample_with_timestamp(
                 out,
                 "xp_traffic_uplink_bytes_delta",
                 &[("resolution", "5m")],
                 value,
-                start.saturating_mul(1_000),
+                end.saturating_mul(1_000),
             );
         }
     }
@@ -787,14 +866,14 @@ pub fn render_traffic_history(
         "xp_traffic_downlink_bytes_delta",
         "Downlink bytes observed in one 5-minute traffic bucket.",
     );
-    for (start, bucket) in &buckets {
+    for (_, end, bucket) in &buckets {
         if let Some(value) = bucket.downlink_bytes {
             sample_with_timestamp(
                 out,
                 "xp_traffic_downlink_bytes_delta",
                 &[("resolution", "5m")],
                 value,
-                start.saturating_mul(1_000),
+                end.saturating_mul(1_000),
             );
         }
     }
@@ -803,13 +882,13 @@ pub fn render_traffic_history(
         "xp_traffic_bucket_complete",
         "Whether one 5-minute traffic bucket has complete coverage.",
     );
-    for (start, bucket) in &buckets {
+    for (_, end, bucket) in &buckets {
         sample_with_timestamp(
             out,
             "xp_traffic_bucket_complete",
             &[("resolution", "5m")],
             u8::from(bucket.complete),
-            start.saturating_mul(1_000),
+            end.saturating_mul(1_000),
         );
     }
 }
@@ -911,10 +990,4 @@ pub fn render_inbound_ip_history(
         &[],
         f64::from(u8::from(!online_stats_unavailable)),
     );
-}
-
-fn parse_rfc3339_unix(value: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|value| value.timestamp())
 }
