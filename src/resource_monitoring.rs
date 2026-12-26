@@ -380,6 +380,11 @@ impl ResourceMonitorHandle {
             ResourceStore::memory()
         });
         let active_alerts = store.alerts().unwrap_or_default();
+        let recent_rollups = store
+            .recent_rollups(RECENT_ROLLUP_CAPACITY)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let alert_progress = active_alerts
             .iter()
             .map(|alert| {
@@ -403,7 +408,7 @@ impl ResourceMonitorHandle {
                 samples: VecDeque::with_capacity(MAX_SAMPLES),
                 current: None,
                 rollup: RollupAccumulator::new(),
-                recent_rollups: VecDeque::with_capacity(RECENT_ROLLUP_CAPACITY),
+                recent_rollups,
                 alert_progress,
                 active_alerts,
                 pending_gap: None,

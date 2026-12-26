@@ -134,7 +134,7 @@ _Avoid_: Missing data, error, failure
 **Query Quality** (`complete` / `partial`):
 Whether a history query result contains only observed values for the requested window or has a
 known **Observation Gap**. XP derives it from Prometheus samples and quality metrics. Legacy
-Phase 1 paths may also report `local_only` when a local node answers without repository coverage.
+Phase 1 paths report legacy `local_only` through **Completeness**, not Query Quality.
 _Avoid_: Success, freshness, Repository completeness
 
 **Completeness** (`complete` / `partial` / `local_only`):

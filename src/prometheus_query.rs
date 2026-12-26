@@ -24,6 +24,7 @@ const MAX_SUCCESS_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 1_024;
 const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RESPONSE_POINTS: usize = MAX_QUERY_POINTS * 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatrixSeries {
@@ -55,6 +56,7 @@ impl std::error::Error for PrometheusQueryError {}
 #[derive(Debug, Clone)]
 struct CachedQuery {
     at: Instant,
+    fetched_at: Instant,
     series: Vec<MatrixSeries>,
     bytes: usize,
 }
@@ -222,7 +224,7 @@ impl PrometheusQueryClient {
         }
         let now = Instant::now();
         let mut cache = self.cache.lock().ok()?;
-        cache.retain(|_, entry| now.saturating_duration_since(entry.at) < self.cache_ttl);
+        cache.retain(|_, entry| now.saturating_duration_since(entry.fetched_at) < self.cache_ttl);
         let entry = cache.get_mut(key)?;
         entry.at = now;
         Some(entry.series.clone())
@@ -242,7 +244,9 @@ impl PrometheusQueryClient {
         if self.cache_ttl.is_zero() {
             return;
         }
-        let bytes = estimated_series_bytes(&series);
+        let bytes = estimated_series_bytes(&series)
+            .saturating_add(key.len())
+            .saturating_add(std::mem::size_of::<CachedQuery>());
         if bytes > max_bytes {
             return;
         }
@@ -271,6 +275,7 @@ impl PrometheusQueryClient {
             key,
             CachedQuery {
                 at: Instant::now(),
+                fetched_at: Instant::now(),
                 series,
                 bytes,
             },
@@ -283,12 +288,23 @@ fn estimated_series_bytes(series: &[MatrixSeries]) -> usize {
         let labels = series
             .labels
             .iter()
-            .map(|(key, value)| key.len() + value.len() + 4)
+            .map(|(key, value)| {
+                std::mem::size_of::<String>()
+                    .saturating_mul(2)
+                    .saturating_add(key.len())
+                    .saturating_add(value.len())
+                    .saturating_add(48)
+            })
             .sum::<usize>();
         total
+            .saturating_add(std::mem::size_of::<MatrixSeries>())
             .saturating_add(labels)
-            .saturating_add(series.values.len().saturating_mul(16))
-            .saturating_add(32)
+            .saturating_add(
+                series
+                    .values
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(f64, f64)>()),
+            )
     })
 }
 
@@ -398,7 +414,19 @@ fn parse_query_range_response(body: &str) -> Result<Vec<MatrixSeries>, Prometheu
         )));
     }
     let mut series = Vec::with_capacity(data.result.len());
+    let mut total_points = 0usize;
     for raw in data.result {
+        if raw.values.len() > MAX_QUERY_POINTS {
+            return Err(PrometheusQueryError::InvalidResponse(format!(
+                "Prometheus series exceeds {MAX_QUERY_POINTS} points"
+            )));
+        }
+        total_points = total_points.saturating_add(raw.values.len());
+        if total_points > MAX_RESPONSE_POINTS {
+            return Err(PrometheusQueryError::InvalidResponse(format!(
+                "Prometheus response exceeds {MAX_RESPONSE_POINTS} points"
+            )));
+        }
         let mut values = Vec::with_capacity(raw.values.len());
         for (timestamp, value) in raw.values {
             let value = value.parse::<f64>().map_err(|error| {
@@ -501,8 +529,8 @@ mod tests {
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
             ..client
         };
-        client.remember_with_limits("a".to_string(), series(1), 10, 100);
-        client.remember_with_limits("b".to_string(), series(1), 10, 100);
+        client.remember_with_limits("a".to_string(), series(1), 10, 300);
+        client.remember_with_limits("b".to_string(), series(1), 10, 300);
         assert_eq!(client.cache.lock().unwrap().len(), 1);
         let total = client
             .cache
@@ -511,7 +539,57 @@ mod tests {
             .values()
             .map(|entry| entry.bytes)
             .sum::<usize>();
-        assert!(total <= 100);
+        assert!(total <= 300);
+    }
+
+    #[test]
+    fn cache_hits_do_not_extend_freshness_ttl() {
+        let client = PrometheusQueryClient {
+            http: reqwest::Client::new(),
+            endpoint: "http://127.0.0.1:9090/api/v1/query_range".to_string(),
+            token: xp_test_fixtures::none(),
+            timeout: Duration::from_secs(1),
+            max_window_seconds: 60,
+            cache_ttl: Duration::from_secs(10),
+            gate: std::sync::Arc::new(Semaphore::new(1)),
+            cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+        };
+        client.cache.lock().unwrap().insert(
+            "a".to_string(),
+            CachedQuery {
+                at: Instant::now(),
+                fetched_at: Instant::now() - Duration::from_secs(11),
+                series: Vec::new(),
+                bytes: xp_test_fixtures::number_value4(),
+            },
+        );
+        assert!(client.cached("a").is_none());
+        client.cache.lock().unwrap().insert(
+            "a".to_string(),
+            CachedQuery {
+                at: Instant::now() - Duration::from_secs(60),
+                fetched_at: Instant::now(),
+                series: Vec::new(),
+                bytes: xp_test_fixtures::number_value4(),
+            },
+        );
+        assert!(client.cached("a").is_some());
+    }
+
+    #[test]
+    fn parse_rejects_oversized_series_and_total_points() {
+        let values = (0..=MAX_QUERY_POINTS)
+            .map(|index| serde_json::json!([index, "1"]))
+            .collect::<Vec<_>>();
+        let body = serde_json::json!({
+            "status": "success",
+            "data": {"resultType": "matrix", "result": [{"metric": {}, "values": values}]}
+        })
+        .to_string();
+        assert!(matches!(
+            parse_query_range_response(&body),
+            Err(PrometheusQueryError::InvalidResponse(_))
+        ));
     }
 
     #[tokio::test]
@@ -581,5 +659,121 @@ mod tests {
         let error = client.query_range("up", 0, 60, 60).await.unwrap_err();
         assert!(matches!(error, PrometheusQueryError::Rejected(_)));
         assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn from_config_validates_urls_tokens_and_bounds() {
+        use clap::Parser as _;
+        let config = |args: &[&str]| {
+            let mut argv = vec!["xp"];
+            argv.extend_from_slice(args);
+            crate::config::Cli::try_parse_from(argv).unwrap().config
+        };
+        assert!(
+            PrometheusQueryClient::from_config(&config(&[
+                "--prometheus-query-url",
+                "ftp://prometheus.example.com",
+            ]))
+            .is_err()
+        );
+        assert!(
+            PrometheusQueryClient::from_config(&config(&[
+                "--prometheus-query-url",
+                "http://prometheus.example.com:9090",
+                "--prometheus-query-token",
+                "query-secret",
+            ]))
+            .is_err()
+        );
+        assert!(
+            PrometheusQueryClient::from_config(&config(&[
+                "--prometheus-query-url",
+                "http://127.0.0.1:9090/api/v1/query_range?x=1",
+            ]))
+            .is_err()
+        );
+        assert!(
+            PrometheusQueryClient::from_config(&config(&[
+                "--prometheus-query-url",
+                "http://127.0.0.1:9090/#fragment",
+            ]))
+            .is_err()
+        );
+        assert!(
+            PrometheusQueryClient::from_config(&config(&[
+                "--prometheus-query-url",
+                "http://127.0.0.1:9090",
+                "--prometheus-query-token",
+                "query-secret",
+            ]))
+            .unwrap()
+            .is_some()
+        );
+        for args in [
+            ["--prometheus-query-timeout-secs", "0"],
+            ["--prometheus-query-timeout-secs", "11"],
+            ["--prometheus-query-max-window-days", "0"],
+            ["--prometheus-query-max-window-days", "731"],
+            ["--prometheus-query-cache-secs", "11"],
+            ["--prometheus-query-max-concurrency", "0"],
+            ["--prometheus-query-max-concurrency", "5"],
+        ] {
+            let mut argv = vec!["xp"];
+            argv.extend_from_slice(&args);
+            assert!(
+                crate::config::Cli::try_parse_from(argv).is_err(),
+                "{args:?}"
+            );
+        }
+        let disabled = config(&[
+            "--prometheus-query-url",
+            "http://127.0.0.1:9090",
+            "--prometheus-query-cache-secs",
+            "0",
+        ]);
+        assert!(
+            PrometheusQueryClient::from_config(&disabled)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn query_range_rejects_invalid_windows_steps_and_points() {
+        use clap::Parser as _;
+        let config = crate::config::Cli::try_parse_from([
+            "xp",
+            "--prometheus-query-url",
+            "http://127.0.0.1:9090",
+            "--prometheus-query-max-window-days",
+            "2",
+        ])
+        .unwrap()
+        .config;
+        let client = PrometheusQueryClient::from_config(&config)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            client.query_range("up", -1, 60, 60).await,
+            Err(PrometheusQueryError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            client.query_range("up", 60, 0, 60).await,
+            Err(PrometheusQueryError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            client.query_range("up", 0, 60, 0).await,
+            Err(PrometheusQueryError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            client.query_range("up", 0, 2 * 86_400 + 60, 60).await,
+            Err(PrometheusQueryError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            client
+                .query_range("up", 0, MAX_QUERY_POINTS as i64 * 60, 60)
+                .await,
+            Err(PrometheusQueryError::InvalidRequest(_))
+        ));
     }
 }

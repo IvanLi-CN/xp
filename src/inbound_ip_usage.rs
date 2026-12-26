@@ -225,35 +225,27 @@ impl PersistedInboundIpUsage {
             .values()
             .map(|membership| membership.node_id.as_str())
             .collect::<BTreeSet<_>>();
-        let fallback_sampled = if node_ids.len() > 1 || self.sampled_minutes.len() != BITMAP_BYTES {
-            let mut sampled = zero_bitmap();
-            for record in memberships
-                .iter()
-                .flat_map(|membership| membership.ips.values())
-            {
-                for index in 0..MINUTES_WINDOW {
-                    if get_bit(&record.bitmap, index) {
-                        set_bit(&mut sampled, index, true);
-                    }
-                }
-            }
-            Some(sampled)
-        } else {
-            None
-        };
         let sampled = self
             .sampled_minutes_by_node
             .get(node_id)
-            .map(Vec::as_slice)
-            .or_else(|| (node_ids.len() <= 1).then_some(self.sampled_minutes.as_slice()))
-            .or(fallback_sampled.as_deref())
-            .unwrap_or(&[]);
+            .filter(|bitmap| bitmap.len() == BITMAP_BYTES)
+            .cloned()
+            .unwrap_or_else(|| {
+                let single_node_global = node_ids.len() <= 1
+                    && (node_ids.is_empty() || node_ids.contains(node_id))
+                    && self.sampled_minutes.len() == BITMAP_BYTES;
+                if single_node_global {
+                    self.sampled_minutes.clone()
+                } else {
+                    self.membership_sampled_bitmap(node_id)
+                }
+            });
         let memberships = memberships
             .into_iter()
             .flat_map(|membership| membership.ips.values())
             .collect::<Vec<_>>();
         (0..MINUTES_WINDOW)
-            .filter(|index| get_bit(sampled, *index))
+            .filter(|index| get_bit(&sampled, *index))
             .map(|index| {
                 let count = memberships
                     .iter()
@@ -267,6 +259,24 @@ impl PersistedInboundIpUsage {
                 }
             })
             .collect()
+    }
+
+    fn membership_sampled_bitmap(&self, node_id: &str) -> Vec<u8> {
+        let mut sampled = zero_bitmap();
+        for membership in self
+            .memberships
+            .values()
+            .filter(|membership| membership.node_id == node_id)
+        {
+            for record in membership.ips.values() {
+                for index in 0..MINUTES_WINDOW {
+                    if get_bit(&record.bitmap, index) {
+                        set_bit(&mut sampled, index, true);
+                    }
+                }
+            }
+        }
+        sampled
     }
     fn collect_known_geo_by_ip_surviving_shift(
         &self,
@@ -510,25 +520,46 @@ impl PersistedInboundIpUsage {
             .iter()
             .map(|sample| sample.node_id.clone())
             .collect::<BTreeSet<_>>();
-        if sampled_nodes.is_empty()
-            && existing_node_ids.len() == 1
-            && let Some(node_id) = existing_node_ids.iter().next()
-        {
-            sampled_nodes.insert((*node_id).to_string());
+        if sampled_nodes.is_empty() {
+            sampled_nodes.extend(
+                existing_node_ids
+                    .iter()
+                    .map(|node_id| (*node_id).to_string()),
+            );
         }
+        let seed_bitmaps = if self.sampled_minutes_by_node.is_empty() {
+            sampled_nodes
+                .iter()
+                .map(|node_id| {
+                    let seed = if existing_node_ids.is_empty()
+                        || (existing_node_ids.len() == 1
+                            && existing_node_ids.contains(node_id.as_str()))
+                    {
+                        self.sampled_minutes.clone()
+                    } else {
+                        self.membership_sampled_bitmap(node_id)
+                    };
+                    (node_id.clone(), seed)
+                })
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
         for node_id in sampled_nodes {
-            let seed = self.sampled_minutes_by_node.is_empty()
-                && (existing_node_ids.is_empty()
-                    || (existing_node_ids.len() == 1
-                        && existing_node_ids.contains(node_id.as_str())));
-            let seed_bitmap = seed.then(|| self.sampled_minutes.clone());
-            let bitmap = self
-                .sampled_minutes_by_node
-                .entry(node_id)
-                .or_insert_with(|| seed_bitmap.unwrap_or_else(zero_bitmap));
-            changed |= normalize_bitmap(bitmap);
-            if !get_bit(bitmap, MINUTES_WINDOW - 1) {
-                set_bit(bitmap, MINUTES_WINDOW - 1, true);
+            if let Some(bitmap) = self.sampled_minutes_by_node.get_mut(&node_id) {
+                changed |= normalize_bitmap(bitmap);
+                if !get_bit(bitmap, MINUTES_WINDOW - 1) {
+                    set_bit(bitmap, MINUTES_WINDOW - 1, true);
+                    changed = true;
+                }
+            } else {
+                let mut bitmap = seed_bitmaps
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or_else(zero_bitmap);
+                normalize_bitmap(&mut bitmap);
+                set_bit(&mut bitmap, MINUTES_WINDOW - 1, true);
+                self.sampled_minutes_by_node.insert(node_id, bitmap);
                 changed = true;
             }
         }

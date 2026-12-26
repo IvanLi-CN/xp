@@ -165,4 +165,62 @@ mod tests {
         let key = (directory.path().to_path_buf(), node_id.to_string());
         assert!(!LATEST_CACHE.lock().unwrap().contains_key(&key));
     }
+
+    #[tokio::test]
+    async fn cached_latest_minute_returns_latest_and_reuses_cache_until_ttl() {
+        let directory = tempfile::tempdir().unwrap();
+        let node_id = xp_test_fixtures::primary_node_id();
+        let minute = chrono::DateTime::parse_from_rfc3339(xp_test_fixtures::baseline_timestamp())
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let counts = BTreeMap::from([(
+            (
+                ConnectionClass::Inbound,
+                xp_test_fixtures::primary_endpoint_id().to_string(),
+            ),
+            2,
+        )]);
+        let mut store = TcpConnectionHistoryStore::open(directory.path()).unwrap();
+        store
+            .record_minute(
+                node_id,
+                minute,
+                &crate::tcp_connection_history::FullSiteMinuteSample::new(
+                    counts,
+                    false,
+                    false,
+                    vec![ConnectionClass::Inbound],
+                ),
+            )
+            .unwrap();
+        drop(store);
+        let first = local_latest_minute_cached(directory.path(), node_id)
+            .await
+            .expect("minute header is readable");
+        assert_eq!(first.minute, minute);
+        assert_eq!(first.total, 2);
+        assert_eq!(
+            first.counts.get(&(
+                ConnectionClass::Inbound,
+                xp_test_fixtures::primary_endpoint_id().to_string(),
+            )),
+            Some(&2)
+        );
+        std::fs::write(directory.path().join(STORE_FILE), b"not a sqlite database").unwrap();
+        let cached = local_latest_minute_cached(directory.path(), node_id)
+            .await
+            .expect("cached minute survives a broken read within TTL");
+        assert_eq!(cached, first);
+        let key = (directory.path().to_path_buf(), node_id.to_string());
+        if let Ok(mut cache) = LATEST_CACHE.lock()
+            && let Some(entry) = cache.get_mut(&key)
+        {
+            entry.at = Instant::now() - LATEST_CACHE_TTL - Duration::from_secs(1);
+        }
+        assert!(
+            local_latest_minute_cached(directory.path(), node_id)
+                .await
+                .is_none()
+        );
+    }
 }

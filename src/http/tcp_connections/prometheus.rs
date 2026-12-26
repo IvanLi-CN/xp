@@ -69,10 +69,42 @@ pub(super) async fn maybe_prometheus_response(
         .map_err(|error| ApiError::internal(format!("tcp history task failed: {error}")))?;
         (report, snapshot)
     };
+    let window_start = snapshot.window_start;
+    let window_end = snapshot.window_end;
+    let deleted_subjects = legacy_snapshot
+        .deleted_subjects
+        .iter()
+        .map(|subject| (subject.class.clone(), subject.subject.clone()))
+        .collect::<std::collections::BTreeSet<_>>();
     snapshot.deleted_subjects = legacy_snapshot.deleted_subjects;
-    snapshot.subjects = legacy_snapshot.subjects;
+    snapshot.subjects = legacy_snapshot
+        .subjects
+        .into_iter()
+        .filter_map(|mut subject| {
+            if deleted_subjects.contains(&(subject.class.clone(), subject.subject.clone())) {
+                return None;
+            }
+            subject.points.retain(|point| {
+                point.bucket_start >= window_start && point.bucket_start <= window_end
+            });
+            (!subject.points.is_empty()).then_some(subject)
+        })
+        .collect();
     snapshot.subjects_truncated = legacy_snapshot.subjects_truncated;
     snapshot.subjects_omitted = legacy_snapshot.subjects_omitted;
+    if window.is_long_term() {
+        for reason in legacy_snapshot.reasons {
+            if !snapshot.reasons.contains(&reason) {
+                snapshot.reasons.push(reason);
+            }
+        }
+        snapshot.gaps.extend(legacy_snapshot.gaps);
+        if legacy_snapshot.quality == "unsupported" {
+            snapshot.quality = "unsupported".to_string();
+        } else if legacy_snapshot.quality != "complete" && snapshot.quality == "complete" {
+            snapshot.quality = "partial".to_string();
+        }
+    }
     if !snapshot.deleted_subjects.is_empty()
         && !snapshot
             .reasons
@@ -86,7 +118,18 @@ pub(super) async fn maybe_prometheus_response(
         window_end: snapshot.window_end.to_rfc3339(),
         warnings: legacy_report.warnings,
         endpoints: legacy_report.endpoints,
-        per_endpoint_series: legacy_report.per_endpoint_series,
+        per_endpoint_series: legacy_report
+            .per_endpoint_series
+            .into_iter()
+            .map(|mut series| {
+                series.series.retain(|point| {
+                    DateTime::parse_from_rfc3339(&point.minute)
+                        .map(|value| value.with_timezone(&Utc))
+                        .is_ok_and(|minute| minute >= window_start && minute <= window_end)
+                });
+                series
+            })
+            .collect(),
     };
     Ok(Some(admin_tcp_response(
         node.clone(),

@@ -4,7 +4,7 @@ use crate::node_history::{
     NodeHistoryDailyComponentStatus, NodeHistoryDailyTraffic, NodeHistorySnapshot,
     NodeTrafficBucket, NodeTrafficDailyBucket, NodeTrafficRollupSnapshot, TrafficCycleAccumulator,
 };
-use crate::node_runtime::{RuntimeComponent, RuntimeStatus};
+use crate::node_runtime::{NodeRuntimeEventKind, RuntimeComponent, RuntimeStatus};
 use crate::traffic_source::{SamplingState, TrafficSampling, TrafficSource};
 use std::collections::BTreeSet;
 
@@ -27,6 +27,76 @@ fn parse_status(value: &str) -> Option<RuntimeStatus> {
         "unknown" => Some(RuntimeStatus::Unknown),
         _ => None,
     }
+}
+
+fn parse_event_kind(value: &str) -> Option<NodeRuntimeEventKind> {
+    match value {
+        "status_changed" => Some(NodeRuntimeEventKind::StatusChanged),
+        "restart_requested" => Some(NodeRuntimeEventKind::RestartRequested),
+        "restart_succeeded" => Some(NodeRuntimeEventKind::RestartSucceeded),
+        "restart_failed" => Some(NodeRuntimeEventKind::RestartFailed),
+        _ => None,
+    }
+}
+
+fn runtime_event_observations(series: &[MatrixSeries]) -> Vec<NodeHistoryComponentStatusEvent> {
+    let mut events = Vec::new();
+    for series in series {
+        let Some(component) = series
+            .labels
+            .get("component")
+            .and_then(|value| parse_component(value))
+        else {
+            continue;
+        };
+        let Some(kind) = series
+            .labels
+            .get("kind")
+            .and_then(|value| parse_event_kind(value))
+        else {
+            continue;
+        };
+        if kind == NodeRuntimeEventKind::StatusChanged {
+            continue;
+        }
+        let Some(occurred_at) = series
+            .values
+            .last()
+            .map(|(_, value)| value.round() as i64)
+            .filter(|value| *value > 0)
+        else {
+            continue;
+        };
+        let to_status = series
+            .labels
+            .get("status")
+            .and_then(|value| parse_status(value));
+        let message = match kind {
+            NodeRuntimeEventKind::StatusChanged => continue,
+            NodeRuntimeEventKind::RestartRequested => {
+                format!("{} restart requested", component.as_str())
+            }
+            NodeRuntimeEventKind::RestartSucceeded => {
+                format!("{} restart request accepted", component.as_str())
+            }
+            NodeRuntimeEventKind::RestartFailed => {
+                format!("{} restart request failed", component.as_str())
+            }
+        };
+        events.push(NodeHistoryComponentStatusEvent {
+            event_id: format!(
+                "prom:{}:{}:{occurred_at}",
+                component.as_str(),
+                kind.as_str()
+            ),
+            occurred_at: rfc3339(occurred_at),
+            component,
+            message,
+            from_status: None,
+            to_status,
+        });
+    }
+    events
 }
 
 fn runtime_observations(series: &[MatrixSeries]) -> BTreeMap<String, BTreeMap<i64, RuntimeStatus>> {
@@ -59,6 +129,7 @@ fn runtime_observations(series: &[MatrixSeries]) -> BTreeMap<String, BTreeMap<i6
 
 fn runtime_history_views(
     series: &[MatrixSeries],
+    event_series: &[MatrixSeries],
     runtime_start: i64,
     event_start: i64,
     today_start: i64,
@@ -67,7 +138,7 @@ fn runtime_history_views(
     Vec<NodeHistoryComponentStatusEvent>,
 ) {
     let observations = runtime_observations(series);
-    let mut events = Vec::new();
+    let mut events = runtime_event_observations(event_series);
     for (component_name, values) in &observations {
         let Some(component) = parse_component(component_name) else {
             continue;
@@ -100,6 +171,9 @@ fn runtime_history_views(
             .cmp(&left.occurred_at)
             .then_with(|| left.event_id.cmp(&right.event_id))
     });
+    events.retain(|event| {
+        parse_rfc3339_unix(&event.occurred_at).is_some_and(|timestamp| timestamp >= event_start)
+    });
     events.truncate(50);
 
     let mut daily = Vec::new();
@@ -111,7 +185,7 @@ fn runtime_history_views(
             let Some(component) = parse_component(component_name) else {
                 continue;
             };
-            if let Some((timestamp, status)) = values.range(..=day_end).next_back() {
+            if let Some((timestamp, status)) = values.range(day..=day_end).next_back() {
                 components.push(NodeHistoryComponentDayStatus {
                     component,
                     status: *status,
@@ -180,6 +254,10 @@ pub(crate) async fn node_history_snapshot(
     let tracking_since_query =
         format!("xp_traffic_cycle_tracking_since_timestamp_seconds{{{selector}}}");
     let state_query = format!("xp_traffic_source_state{{{selector}}}");
+    let event_query = format!("xp_runtime_component_event_timestamp_seconds{{{selector}}}");
+    let cycle_up_timestamp_query =
+        format!("timestamp(xp_traffic_cycle_uplink_bytes_total{{{selector}}})");
+    let state_timestamp_query = format!("timestamp(xp_traffic_source_state{{{selector}}})");
     let overflow_query = format!(
         "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}s])",
         max_days.saturating_mul(86_400)
@@ -202,6 +280,9 @@ pub(crate) async fn node_history_snapshot(
         tracking_since,
         state,
         overflow,
+        cycle_up_timestamp,
+        state_timestamp,
+        runtime_events,
     ) = tokio::join!(
         query_range_chunked(client, &runtime_query, runtime_daily_start, now, 300),
         client.query_range(&cycle_up_query, now, now, 60),
@@ -213,10 +294,15 @@ pub(crate) async fn node_history_snapshot(
         client.query_range(&tracking_since_query, now, now, 60),
         client.query_range(&state_query, now, now, 60),
         client.query_range(&overflow_query, now, now, 60),
+        client.query_range(&cycle_up_timestamp_query, now, now, 60),
+        client.query_range(&state_timestamp_query, now, now, 60),
+        client.query_range(&event_query, now, now, 60),
     );
     let runtime_series = runtime_series?;
+    let runtime_event_series = runtime_events.map_err(api_error)?;
     let (daily_component_status, events) = runtime_history_views(
         &runtime_series,
+        &runtime_event_series,
         runtime_daily_start,
         runtime_event_start,
         today_start,
@@ -281,6 +367,7 @@ pub(crate) async fn node_history_snapshot(
     daily_timestamps.extend(daily_data.down.keys().copied());
     daily_timestamps.extend(daily_data.complete.keys().copied());
     daily_timestamps.extend(daily_data.observed.keys().copied());
+    let mut daily_updated_at = BTreeMap::new();
     let mut daily = daily_timestamps
         .into_iter()
         .map(|timestamp| {
@@ -303,6 +390,15 @@ pub(crate) async fn node_history_snapshot(
                 288
             };
             let start_at = rfc3339(timestamp);
+            let date = start_at[..10].to_string();
+            daily_updated_at.insert(
+                date.clone(),
+                if timestamp == today_start {
+                    now
+                } else {
+                    timestamp.saturating_add(86_400)
+                },
+            );
             let complete = if timestamp == today_start && expected == 0 {
                 true
             } else {
@@ -315,7 +411,7 @@ pub(crate) async fn node_history_snapshot(
                         .is_some_and(|value| *value >= 0.5)
             };
             NodeTrafficDailyBucket {
-                date: start_at[..10].to_string(),
+                date,
                 uplink_bytes: daily_data
                     .up
                     .get(&timestamp)
@@ -340,28 +436,38 @@ pub(crate) async fn node_history_snapshot(
                 date: bucket.date.clone(),
                 uplink_bytes: bucket.uplink_bytes?,
                 downlink_bytes: bucket.downlink_bytes?,
-                updated_at: rfc3339(now),
+                updated_at: rfc3339(daily_updated_at.get(&bucket.date).copied().unwrap_or(now)),
             })
         })
         .collect::<Vec<_>>();
-    let cycle_down =
-        metric_value(&cycle_down.map_err(api_error)?).map(|value| value.round() as u64);
-    let cycle_complete =
-        metric_value(&cycle_complete.map_err(api_error)?).is_some_and(|value| value >= 0.5);
     let cycle_up_series = cycle_up.map_err(api_error)?;
-    let cycle_mode = metric_labels(&cycle_up_series)
+    let cycle_up_timestamp = cycle_up_timestamp.map_err(api_error)?;
+    let selected_cycle_up = newest_series_by_timestamp(&cycle_up_series, &cycle_up_timestamp);
+    let cycle_labels = selected_cycle_up.map(|series| &series.labels);
+    let cycle_mode = cycle_labels
         .and_then(|labels| labels.get("mode").cloned())
         .unwrap_or_else(|| "monthly".to_string());
+    let cycle_value = |series: &[MatrixSeries]| {
+        cycle_labels
+            .and_then(|labels| matching_series_value(series, labels))
+            .or_else(|| metric_value(series))
+    };
+    let cycle_down_series = cycle_down.map_err(api_error)?;
+    let cycle_down = cycle_value(&cycle_down_series).map(|value| value.round() as u64);
+    let cycle_complete =
+        cycle_value(&cycle_complete.map_err(api_error)?).is_some_and(|value| value >= 0.5);
     let last_sample_at =
         metric_value(&last_sample.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
     let cycle_start_at =
-        metric_value(&cycle_start.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
+        cycle_value(&cycle_start.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
     let cycle_end_at =
-        metric_value(&cycle_end.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    let tracking_since = metric_value(&tracking_since.map_err(api_error)?)
-        .map(|value| rfc3339(value.round() as i64));
-    let mut cycle = metric_value(&cycle_up_series)
+        cycle_value(&cycle_end.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
+    let tracking_since =
+        cycle_value(&tracking_since.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
+    let mut cycle = selected_cycle_up
+        .and_then(|series| series.values.last().map(|(_, value)| *value))
         .map(|value| value.round() as u64)
+        .or_else(|| metric_value(&cycle_up_series).map(|value| value.round() as u64))
         .zip(cycle_down)
         .zip(cycle_start_at.zip(cycle_end_at))
         .zip(tracking_since)
@@ -382,7 +488,11 @@ pub(crate) async fn node_history_snapshot(
     if traffic_overflow {
         apply_traffic_replay_overflow(&mut five_minute, &mut daily, &mut cycle);
     }
-    let sampling = metric_labels(&state.map_err(api_error)?).and_then(|labels| {
+    let state_series = state.map_err(api_error)?;
+    let state_timestamp = state_timestamp.map_err(api_error)?;
+    let selected_state = newest_series_by_timestamp(&state_series, &state_timestamp);
+    let sampling = selected_state.and_then(|series| {
+        let labels = &series.labels;
         let state = match labels.get("state").map(String::as_str) {
             Some("active") => SamplingState::Active,
             Some("unavailable") => SamplingState::Unavailable,
@@ -457,8 +567,15 @@ mod tests {
                 ]),
                 values: vec![((day0 + 300) as f64, (day0 + 60) as f64)],
             },
+            MatrixSeries {
+                labels: BTreeMap::from([
+                    ("component".to_string(), "xray".to_string()),
+                    ("status".to_string(), "up".to_string()),
+                ]),
+                values: vec![((day1 + 300) as f64, (day1 + 60) as f64)],
+            },
         ];
-        let (daily, events) = runtime_history_views(&series, day0, day0, day1);
+        let (daily, events) = runtime_history_views(&series, &[], day0, day0, day1);
         assert_eq!(daily.len(), 2);
         assert_eq!(daily[0].date, rfc3339(day0)[..10].to_string());
         assert_eq!(daily[0].components.len(), 2);
@@ -468,11 +585,11 @@ mod tests {
                 && component.observed_at == rfc3339(day0 + 120)
         }));
         assert_eq!(daily[1].date, rfc3339(day1)[..10].to_string());
-        assert_eq!(daily[1].components.len(), 2);
+        assert_eq!(daily[1].components.len(), 1);
         assert!(daily[1].components.iter().any(|component| {
             component.component == RuntimeComponent::Xray
                 && component.status == RuntimeStatus::Up
-                && component.observed_at == rfc3339(day0 + 60)
+                && component.observed_at == rfc3339(day1 + 60)
         }));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].occurred_at, rfc3339(day0 + 120));
@@ -535,12 +652,52 @@ mod tests {
         ] {
             assert!(rules.contains(rule), "missing {rule}");
         }
-        assert!(rules.contains("query_offset: 1m"));
+        assert!(
+            !rules
+                .lines()
+                .any(|line| line.trim_start().starts_with("query_offset:"))
+        );
+        assert!(rules.contains("[5m] offset 2m"));
+        assert!(rules.contains("[5m] offset 1m"));
         assert!(rules.contains("max by (monitor_id, cluster)"));
     }
 
     #[test]
     fn label_escape_quotes_backslashes_and_quotes() {
         assert_eq!(label_escape("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+    }
+
+    #[test]
+    fn newest_series_uses_underlying_timestamp() {
+        let old_labels = BTreeMap::from([
+            ("state".to_string(), "unavailable".to_string()),
+            ("source".to_string(), "xray".to_string()),
+        ]);
+        let new_labels = BTreeMap::from([
+            ("state".to_string(), "active".to_string()),
+            ("source".to_string(), "xray".to_string()),
+        ]);
+        let series = vec![
+            MatrixSeries {
+                labels: old_labels.clone(),
+                values: vec![(100.0, 1.0)],
+            },
+            MatrixSeries {
+                labels: new_labels.clone(),
+                values: vec![(100.0, 1.0)],
+            },
+        ];
+        let timestamps = vec![
+            MatrixSeries {
+                labels: old_labels,
+                values: vec![(100.0, 50.0)],
+            },
+            MatrixSeries {
+                labels: new_labels,
+                values: vec![(100.0, 90.0)],
+            },
+        ];
+        let selected = newest_series_by_timestamp(&series, &timestamps).unwrap();
+        assert_eq!(selected.labels["state"], "active");
     }
 }

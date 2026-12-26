@@ -17,9 +17,9 @@
 ## Terms and Interfaces
 
 - `Observability History`: 存储在外部 Prometheus TSDB、由 XP 查询的长期节点与集群观测记录。
-- `Replay Buffer`: 节点保留最近 60 分钟闭合桶的有界缓冲（resource 最多 61 个分钟
-  rollup、traffic 最多 12 个 5 分钟桶、inbound IP 最多 60 分钟），用于抓取恢复后按原始时间戳重放，
-  不是历史存储。
+- `Replay Buffer`: 节点保留最近 60 分钟窗口并在最旧端额外保留 1 个闭合桶用于溢出检测的有界缓冲
+  （resource 最多 61 个分钟 rollup、traffic 最多 12 个 5 分钟桶、inbound IP 最多 60 分钟），
+  用于抓取恢复后按原始时间戳重放，不是历史存储。
 - `Observation Gap`: 因节点宕机、采样失败或抓取未送达而不存在观测的时间范围；不等于零值。
 - `Query Quality`: `complete` 或 `partial`，表示查询窗口是否只包含已观测值。
 - Prometheus query endpoint: 节点本地配置的 Prometheus 兼容查询入口与凭据，XP 不假设其部署位置。
@@ -83,12 +83,16 @@
   streams (Runtime, Endpoint Probe, Service Monitor and Resource Alert) re-emit their latest sample
   with its original timestamp.
 - After a scrape outage, the exporter MUST replay missed buckets with their original timestamps
-  before the current bucket; Prometheus SHOULD be configured with `out_of_order_time_window` of at
+  before the current bucket; Prometheus MUST be configured with `out_of_order_time_window` of at
   least one hour.
 - Host-down periods have no samples and are not replayed; buffer overflow MUST drop the oldest
   buckets and mark affected results `partial` via `xp_metrics_replay_overflow`. Resource and traffic
   BFF queries MUST consult that marker; inbound IP replay MUST publish only sampled minutes rather
   than synthesizing zeroes for unsampled host-down gaps.
+- `xp_metrics_replay_overflow{stream="resource|traffic|inbound_ip"} 1` is emitted for one scrape
+  when that stream's replay buffer overflowed. The marker is a scrape-time sample without an
+  explicit observation timestamp; BFF queries use `max_over_time` over the requested window and
+  report `partial` when the marker falls inside that window.
 - Inputs: closed observation buckets and last successful scrape watermark.
 - Outputs: replayed samples that fill the gap in Prometheus.
 
@@ -101,6 +105,9 @@
   2000 points per query, a 10-second per-query deadline, an 8 MiB response body bound, a
   10-second result cache with a 32 MiB byte budget and at most 4 concurrent queries. A configured
   query token MUST NOT be sent over plaintext HTTP outside loopback.
+- `GET /api/metrics`, `GET /api/metrics/endpoints` and `GET /api/metrics/monitors` MUST accept only
+  the configured read-only scrape credential; admin tokens, login JWTs and internal signatures MUST
+  be rejected, and an unconfigured node MUST answer 404 without advertising the scrape capability.
 - When Prometheus is unavailable, times out, returns 5xx/401/403/404/405/408/429, or fails while
   reading a response body, retained history APIs MUST return a structured `prometheus_unavailable`
   error without affecting real-time views, data plane, quota or ban. Only query-rejection responses
@@ -131,16 +138,6 @@
 - Inputs: registry state and Prometheus series.
 - Outputs: query views hide deleted identities while raw TSDB retention remains.
 
-### VER-PROMHIST-008
-
-- Method: BFF and exporter tests assert retained views use Prometheus when configured, node-level
-  unique IP and Resource Alert admin views remain local in Phase 1, dropped views stay on legacy
-  paths, and TCP Prometheus responses keep legacy per-subject fields where Phase 1 still exposes
-  them.
-- covers: `REQ-PROMHIST-002`
-- Pass condition: retained and dropped views follow the Phase 1 matrix without dropping required
-  response fields.
-
 ### REQ-PROMHIST-009
 
 - The cutover MUST be two-phase and MUST NOT migrate old history: Phase 1 adds exporter and BFF
@@ -148,6 +145,11 @@
   history stores, Raft history fields, ops commands and dropped Web views.
 - Phase 2 MUST introduce capability `history.prometheus-v1`, bump schema, stop reading old history
   files without automatically deleting them, and leave cleanup to the operator.
+- Before Phase 2 starts, the operator MUST take a consistent backup of `history.sqlite3` with its
+  `-wal`/`-shm` files and any remaining local history stores, verify the Prometheus query endpoint
+  and retention, and stop history writes. Rollback requires restoring those backups together with
+  the previous XP binary; old binaries cannot read the bumped schema. The preserved history files
+  remain untouched until the operator confirms cleanup.
 - Inputs: deployment version and existing data files.
 - Outputs: new capability and schema; old history files preserved on disk.
 
@@ -157,7 +159,9 @@
   collector configuration. Phase 1 BFF queries use bounded raw-series range functions; operators
   may deploy the templates for long-window retention and query cost.
 - The first release MUST assume one active Prometheus scraper per target; HA multi-scraper support
-  is deferred to `out_of_order_time_window` plus idempotent replay or active/passive.
+  requires `out_of_order_time_window` plus idempotent replay or active/passive. Single
+  active-scraper replay of missed buckets also requires `out_of_order_time_window` of at least one
+  hour.
 - Inputs: Prometheus scrape configuration and templates.
 - Outputs: templates cover the required resolutions; single active scraper semantics documented.
 
@@ -213,6 +217,16 @@
   single-scraper semantics are documented.
 - covers: `REQ-PROMHIST-010`
 - Pass condition: templates cover required resolutions and no generated collector config is emitted.
+
+### VER-PROMHIST-008
+
+- Method: BFF and exporter tests assert retained views use Prometheus when configured, node-level
+  unique IP and Resource Alert admin views remain local in Phase 1, dropped views stay on legacy
+  paths, and TCP Prometheus responses keep legacy per-subject fields where Phase 1 still exposes
+  them.
+- covers: `REQ-PROMHIST-002`
+- Pass condition: retained and dropped views follow the Phase 1 matrix without dropping required
+  response fields.
 
 ## Related ADRs
 

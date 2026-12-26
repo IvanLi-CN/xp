@@ -76,16 +76,58 @@ async fn latest_scheduled_ignores_newer_ad_hoc_observations() {
     let temporary = TempDir::new().unwrap();
     let handle = UptimeHandle::load(temporary.path()).unwrap();
     handle.record(observation(60)).await.unwrap();
-    let mut ad_hoc = observation(120);
+    handle.record(observation(180)).await.unwrap();
+    let mut other_monitor = observation(240);
+    other_monitor.monitor_id = "other".to_owned();
+    handle.record(other_monitor).await.unwrap();
+    let mut ad_hoc = observation(300);
     ad_hoc.ad_hoc = true;
     handle.record(ad_hoc).await.unwrap();
 
     let latest = handle.latest("monitor").await.unwrap().unwrap();
     assert!(latest.ad_hoc);
-    assert_eq!(latest.slot_unix_seconds, 120);
+    assert_eq!(latest.slot_unix_seconds, 300);
     let scheduled = handle.latest_scheduled("monitor").await.unwrap().unwrap();
     assert!(!scheduled.ad_hoc);
-    assert_eq!(scheduled.slot_unix_seconds, 60);
+    assert_eq!(scheduled.slot_unix_seconds, 180);
+}
+
+#[tokio::test]
+async fn capture_gaps_limit_keeps_newest_ranges() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let monitor = ServiceMonitor {
+        monitor_id: "monitor".to_owned(),
+        name: "Example".to_owned(),
+        target: MonitorTarget::Tcping {
+            host: xp_test_fixtures::primary_host().to_owned(),
+            port: 443,
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy {
+            mode: crate::uptime_monitor::ObserverPolicyMode::Include,
+            node_ids: vec!["node".to_owned()],
+        },
+        lifecycle: MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 60,
+    };
+    assert!(
+        handle
+            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        handle
+            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 300)
+            .await
+            .unwrap()
+    );
+    let gaps = handle.capture_gaps("monitor", 0, 400, 1).await.unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].range.start_slot_unix_seconds, 300);
+    assert_eq!(gaps[0].range.end_slot_unix_seconds, 300);
 }
 
 #[tokio::test]

@@ -54,8 +54,8 @@ segment、ACK、反熵、回填、tombstone、恢复、仓库成员与容量，�
    `partial`/质量原因。Prometheus 不可达时返回结构化
    `prometheus_unavailable`，不影响实时视图、数据面、配额/封禁。XP 提供 5m/15m/1h/daily
    recording rules 模板，不生成采集器配置；Phase 1 BFF 使用有界原始序列范围查询，运维可用模板降低
-   长窗口查询成本。首版按每目标一个 active scraper 设计；HA 多副本抓取同一目标时再启用
-   `out_of_order_time_window` 与幂等重放或 active/passive。
+   长窗口查询成本。首版按每目标一个 active scraper 设计；单 active scraper 的节点故障回放依赖
+   `out_of_order_time_window` 至少 1 小时；HA 多副本抓取同一目标时还需要幂等重放或 active/passive。
 
 6. **节点故障回放缓冲。** 每节点在 `${XP_DATA_DIR}/metrics-replay.json` 保留有界水位和缓冲：
    resource 保留最近 61 个闭合分钟 rollup，traffic 保留最近 12 个 5 分钟桶（60 分钟），inbound
@@ -67,7 +67,9 @@ segment、ACK、反熵、回填、tombstone、恢复、仓库成员与容量，�
 7. **切换方式。** 两阶段切换，不迁移旧历史。Phase 1 扩展 exporter 和 BFF，Web 保持现状，旧
    History Repository 继续运行；Phase 2 切换并清理 Web、删除仓库代码、outbox、本地历史库、Raft
    历史字段和 ops 命令。旧历史文件停止读写但不自动删除，留给运维确认后清理。Phase 2 引入
-   `history.prometheus-v1` 能力和 schema 升级；旧时间范围在切换后不可查。
+   `history.prometheus-v1` 能力和 schema 升级；旧时间范围在切换后不可查。Phase 2 启动前必须备份
+   一致的 `history.sqlite3`（含 `-wal`/`-shm`）和剩余本地历史文件，并确认 Prometheus 查询入口与
+   retention；回滚必须同时恢复这些备份和旧版 XP 二进制，旧二进制不能读取升级后的 schema。
 
 ## 备选
 
@@ -92,8 +94,8 @@ segment、ACK、反熵、回填、tombstone、恢复、仓库成员与容量，�
 - Endpoint Probe 和 Service Monitor 历史在删除 endpoint/monitor 后仍物理存在于 TSDB 直到
   retention，BFF 过滤只保证查询视图；不导出 user/IP 标签避免隐私残留。
 - 告警评估、配额和封禁不依赖 Prometheus；Prometheus 故障只影响历史视图。
-- 切换不可逆：Phase 2 后旧历史不可查，旧二进制不能读取新 schema；升级前必须先部署可用的 Prometheus
-  和 recording rules。
+- 切换不可逆：Phase 2 后旧历史不可查，旧二进制不能读取新 schema；升级前必须先部署可用的
+  Prometheus，recording rules 模板可选，用于降低长窗口查询成本。
 
 ## 参考资料
 

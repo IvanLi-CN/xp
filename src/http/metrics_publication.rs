@@ -185,8 +185,9 @@ async fn metrics_monitors_render(
         store
             .state()
             .service_monitors
-            .keys()
-            .cloned()
+            .values()
+            .filter(|monitor| monitor.lifecycle != crate::uptime_monitor::MonitorLifecycle::Deleted)
+            .map(|monitor| monitor.monitor_id.clone())
             .collect::<Vec<_>>()
     };
     let now = Utc::now().timestamp().max(0) as u64;
@@ -224,7 +225,7 @@ async fn metrics_monitors_render(
         };
         let mut seen = std::collections::BTreeSet::new();
         let mut truncated = gaps.len() >= 10_000;
-        for gap in gaps.into_iter().rev() {
+        for gap in gaps {
             let interval = u64::from(gap.range.interval_seconds).max(60);
             let start = gap.range.start_slot_unix_seconds.max(lookback_start);
             let end = gap.range.end_slot_unix_seconds.min(now);

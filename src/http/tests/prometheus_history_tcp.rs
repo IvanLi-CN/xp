@@ -3,7 +3,9 @@ use serde_json::json;
 use tower::util::ServiceExt;
 use wiremock::MockServer;
 
-use super::prometheus_history::{matrix, mount_responder, query_i64, query_text, range_points};
+use super::prometheus_history::{
+    empty_matrix, matrix, mount_responder, query_i64, query_text, range_points,
+};
 use super::{ReconcileHandle, app_with_config, body_json, req_authed, test_config};
 
 #[tokio::test]
@@ -215,6 +217,147 @@ async fn tcp_connections_history_propagates_total_truncation_to_classes() {
     assert_eq!(body["quality"], "partial", "body: {body}");
     assert_eq!(
         body["classes"][0]["points"][0]["truncated"], true,
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn tcp_connections_history_clips_legacy_subjects_and_hides_deleted_endpoints() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |_| empty_matrix()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = xp_test_fixtures::identifier_ulid_d().to_string();
+    let closed = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 60;
+    let open = closed + 60;
+    let primary = xp_test_fixtures::primary_endpoint_id().to_string();
+    let secondary = xp_test_fixtures::secondary_endpoint_id().to_string();
+    {
+        let mut history =
+            crate::tcp_connection_history::TcpConnectionHistoryStore::open(tmp.path()).unwrap();
+        let mut closed_counts = std::collections::BTreeMap::new();
+        closed_counts.insert(
+            (
+                crate::tcp_connection_history::ConnectionClass::Inbound,
+                primary.clone(),
+            ),
+            3,
+        );
+        closed_counts.insert(
+            (
+                crate::tcp_connection_history::ConnectionClass::Inbound,
+                secondary.clone(),
+            ),
+            2,
+        );
+        history
+            .record_minute(
+                &node_id,
+                chrono::DateTime::from_timestamp(closed, 0).unwrap(),
+                &crate::tcp_connection_history::FullSiteMinuteSample::new(
+                    closed_counts,
+                    false,
+                    false,
+                    vec![crate::tcp_connection_history::ConnectionClass::Inbound],
+                ),
+            )
+            .unwrap();
+        let mut open_counts = std::collections::BTreeMap::new();
+        open_counts.insert(
+            (
+                crate::tcp_connection_history::ConnectionClass::Inbound,
+                secondary.clone(),
+            ),
+            1,
+        );
+        history
+            .record_minute(
+                &node_id,
+                chrono::DateTime::from_timestamp(open, 0).unwrap(),
+                &crate::tcp_connection_history::FullSiteMinuteSample::new(
+                    open_counts,
+                    false,
+                    false,
+                    vec![crate::tcp_connection_history::ConnectionClass::Inbound],
+                ),
+            )
+            .unwrap();
+    }
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8388,
+                meta: json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: xp_test_fixtures::secondary_endpoint_id().to_string(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                tag: xp_test_fixtures::secondary_endpoint_tag().to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8389,
+                meta: json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::DeleteEndpoint {
+            endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let uri = format!("/api/admin/nodes/{node_id}/tcp-connections?window=24h&resolution=1m");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    assert!(
+        body["deleted_subjects"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["subject"] == primary)),
+        "body: {body}"
+    );
+    assert!(
+        body["subjects"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["subject"] != primary)),
+        "body: {body}"
+    );
+    let secondary_series = body["subjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["subject"] == secondary)
+        .expect("secondary subject remains visible");
+    let points = secondary_series["points"].as_array().unwrap();
+    assert!(!points.is_empty(), "body: {body}");
+    let window_end = chrono::DateTime::parse_from_rfc3339(body["window_end"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    for point in points {
+        let bucket = chrono::DateTime::parse_from_rfc3339(point["bucket_start"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(
+            bucket <= window_end,
+            "point outside Prometheus window: {point}"
+        );
+    }
+    assert!(
+        body["reasons"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "empty_window")),
         "body: {body}"
     );
 }

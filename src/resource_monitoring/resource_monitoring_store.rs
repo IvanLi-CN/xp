@@ -164,6 +164,26 @@ impl ResourceStore {
         .collect()
     }
 
+    pub(super) fn recent_rollups(&self, limit: usize) -> rusqlite::Result<Vec<ResourceRollup>> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut statement = connection
+            .prepare("SELECT payload FROM resource_rollups ORDER BY bucket DESC LIMIT ?1")?;
+        let rows = statement.query_map(params![limit as i64], |row| row.get::<_, String>(0))?;
+        rows.map(|row| {
+            let payload = row?;
+            serde_json::from_str(&payload).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .collect()
+    }
+
     pub(super) fn mark_rollups_enqueued(&mut self, buckets: &[i64]) -> rusqlite::Result<()> {
         let Some(connection) = self.connection.as_mut() else {
             return Ok(());
@@ -472,6 +492,30 @@ mod tests {
         );
         let _ = ResourceStore::open(directory.path()).unwrap();
         assert!(directory.path().join("resource_metrics.sqlite3").exists());
+    }
+
+    #[test]
+    fn recent_rollups_returns_newest_first_and_survives_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        {
+            let mut store = ResourceStore::open(directory.path()).unwrap();
+            for bucket in [60_i64, 120, 180] {
+                let rollup = ResourceRollup {
+                    node_id: xp_test_fixtures::primary_node_id().to_owned(),
+                    bucket_start_unix_seconds: bucket,
+                    expected_samples: 4,
+                    captured_samples: 4,
+                    capability: Capability::Supported,
+                    values: BTreeMap::new(),
+                };
+                store.save_rollup(&rollup).unwrap();
+            }
+        }
+        let store = ResourceStore::open(directory.path()).unwrap();
+        let recent = store.recent_rollups(2).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].bucket_start_unix_seconds, 180);
+        assert_eq!(recent[1].bucket_start_unix_seconds, 120);
     }
 
     #[test]

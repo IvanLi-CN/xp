@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 
 use super::{
-    ApiError, MatrixSeries, PrometheusQueryClient, api_error, expected_closed_5m_buckets,
-    floor_step, label_escape, metric_labels, metric_value, parse_rfc3339_unix, rfc3339,
-    series_values, shift_series_values,
+    ApiError, MatrixSeries, PrometheusQueryClient, api_error, clamp_window_start,
+    expected_closed_5m_buckets, floor_step, label_escape, matching_series_value, metric_value,
+    newest_series_by_timestamp, parse_rfc3339_unix, rfc3339, series_values, shift_series_values,
 };
 use crate::node_history::{TrafficReport, TrafficSeriesPoint, TrafficSummary, TrafficWindow};
 use crate::prometheus_query::PrometheusQueryError;
@@ -75,10 +75,12 @@ pub(super) async fn fetch_current_day_traffic(
     now: i64,
 ) -> Result<TrafficBucketData, ApiError> {
     let day_start = floor_step(now, 86_400);
-    let range = format!(
-        "{}s",
-        now.saturating_sub(day_start).saturating_add(1).max(1)
-    );
+    if now <= day_start {
+        return Ok(TrafficBucketData::default());
+    }
+    // PromQL range selectors are left-open. `now - day_start` excludes the sample stamped at
+    // `day_start`, which is yesterday's final 5-minute bucket.
+    let range = format!("{}s", now.saturating_sub(day_start));
     let up_query = format!("sum_over_time(xp_traffic_uplink_bytes_delta{{{selector}}}[{range}])");
     let down_query =
         format!("sum_over_time(xp_traffic_downlink_bytes_delta{{{selector}}}[{range}])");
@@ -306,23 +308,20 @@ pub(crate) async fn traffic_report_at(
             true,
         ),
     };
+    let max_window = client.max_window_seconds();
     let mut current_data = if daily {
-        fetch_traffic_window(
-            client,
-            &selector,
-            start,
-            end.saturating_sub(86_400),
-            step,
-            true,
-        )
-        .await?
+        let current_end = end.saturating_sub(86_400);
+        let current_start = clamp_window_start(start, current_end, step, max_window);
+        fetch_traffic_window(client, &selector, current_start, current_end, step, true).await?
     } else {
-        fetch_traffic_window(client, &selector, start, end, step, false).await?
+        let current_start = clamp_window_start(start, end, step, max_window);
+        fetch_traffic_window(client, &selector, current_start, end, step, false).await?
     };
+    let reference_start = clamp_window_start(reference.0, reference.1, reference.2, max_window);
     let reference_data = fetch_traffic_window(
         client,
         &selector,
-        reference.0,
+        reference_start,
         reference.1,
         reference.2,
         reference.3,
@@ -331,15 +330,14 @@ pub(crate) async fn traffic_report_at(
     let mut summary_daily = if daily {
         current_data.clone()
     } else {
-        fetch_traffic_window(
-            client,
-            &selector,
+        let summary_end = today_start.saturating_sub(86_400);
+        let summary_start = clamp_window_start(
             today_start.saturating_sub(29 * 86_400),
-            today_start.saturating_sub(86_400),
+            summary_end,
             86_400,
-            true,
-        )
-        .await?
+            max_window,
+        );
+        fetch_traffic_window(client, &selector, summary_start, summary_end, 86_400, true).await?
     };
     if daily {
         let current_day = fetch_current_day_traffic(client, &selector, now).await?;
@@ -358,6 +356,9 @@ pub(crate) async fn traffic_report_at(
     let tracking_since_query =
         format!("xp_traffic_cycle_tracking_since_timestamp_seconds{{{selector}}}");
     let state_query = format!("xp_traffic_source_state{{{selector}}}");
+    let cycle_up_timestamp_query =
+        format!("timestamp(xp_traffic_cycle_uplink_bytes_total{{{selector}}})");
+    let state_timestamp_query = format!("timestamp(xp_traffic_source_state{{{selector}}})");
     let overflow_window = match window {
         TrafficWindow::Hours24 => "24h",
         TrafficWindow::Days31 => "31d",
@@ -366,7 +367,19 @@ pub(crate) async fn traffic_report_at(
         "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}])",
         overflow_window
     );
-    let (cup, cdown, cdone, last, cstart, cend, ctracking, state, overflow) = tokio::join!(
+    let (
+        cup,
+        cdown,
+        cdone,
+        last,
+        cstart,
+        cend,
+        ctracking,
+        state,
+        overflow,
+        cycle_up_timestamp,
+        state_timestamp,
+    ) = tokio::join!(
         client.query_range(&cycle_uplink_query, now, now, 60),
         client.query_range(&cycle_downlink_query, now, now, 60),
         client.query_range(&cycle_complete_query, now, now, 60),
@@ -376,6 +389,8 @@ pub(crate) async fn traffic_report_at(
         client.query_range(&tracking_since_query, now, now, 60),
         client.query_range(&state_query, now, now, 60),
         client.query_range(&overflow_query, now, now, 60),
+        client.query_range(&cycle_up_timestamp_query, now, now, 60),
+        client.query_range(&state_timestamp_query, now, now, 60),
     );
     let (mut current, mut partial) =
         build_traffic_points(&current_data, start, end, step, daily, now, today_start);
@@ -391,21 +406,37 @@ pub(crate) async fn traffic_report_at(
     partial |= reference_partial;
     let cup = cup.map_err(api_error)?;
     let cdown = cdown.map_err(api_error)?;
-    let cycle_mode = metric_labels(&cup)
+    let cdone = cdone.map_err(api_error)?;
+    let cstart = cstart.map_err(api_error)?;
+    let cend = cend.map_err(api_error)?;
+    let ctracking = ctracking.map_err(api_error)?;
+    let cycle_up_timestamp = cycle_up_timestamp.map_err(api_error)?;
+    let selected_cycle_up = newest_series_by_timestamp(&cup, &cycle_up_timestamp);
+    let cycle_labels = selected_cycle_up.map(|series| &series.labels);
+    let cycle_mode = cycle_labels
         .and_then(|labels| labels.get("mode").cloned())
         .unwrap_or_else(|| "monthly".to_string());
-    let cycle_up = metric_value(&cup).map(|value| value.round() as u64);
-    let cycle_down = metric_value(&cdown).map(|value| value.round() as u64);
-    let cycle_complete = metric_value(&cdone.map_err(api_error)?).is_some_and(|value| value >= 0.5);
-    let cycle_start_at =
-        metric_value(&cstart.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    let cycle_end_at =
-        metric_value(&cend.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    let tracking_since =
-        metric_value(&ctracking.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
+    let cycle_value = |series: &[MatrixSeries]| {
+        cycle_labels
+            .and_then(|labels| matching_series_value(series, labels))
+            .or_else(|| metric_value(series))
+    };
+    let cycle_up = selected_cycle_up
+        .and_then(|series| series.values.last().map(|(_, value)| *value))
+        .map(|value| value.round() as u64)
+        .or_else(|| metric_value(&cup).map(|value| value.round() as u64));
+    let cycle_down = cycle_value(&cdown).map(|value| value.round() as u64);
+    let cycle_complete = cycle_value(&cdone).is_some_and(|value| value >= 0.5);
+    let cycle_start_at = cycle_value(&cstart).map(|value| rfc3339(value.round() as i64));
+    let cycle_end_at = cycle_value(&cend).map(|value| rfc3339(value.round() as i64));
+    let tracking_since = cycle_value(&ctracking).map(|value| rfc3339(value.round() as i64));
     let last_sample_at =
         metric_value(&last.map_err(api_error)?).map(|value| rfc3339(value.round() as i64));
-    let sampling = metric_labels(&state.map_err(api_error)?).and_then(|labels| {
+    let state_series = state.map_err(api_error)?;
+    let state_timestamp = state_timestamp.map_err(api_error)?;
+    let selected_state = newest_series_by_timestamp(&state_series, &state_timestamp);
+    let sampling = selected_state.and_then(|series| {
+        let labels = &series.labels;
         let state = match labels.get("state").map(String::as_str) {
             Some("active") => SamplingState::Active,
             Some("unavailable") => SamplingState::Unavailable,
@@ -488,10 +519,13 @@ pub(crate) async fn traffic_report_at(
         partial = true;
         warnings.push("traffic replay buffer overflowed".to_string());
     }
-    if current
-        .iter()
-        .any(|point| point.uplink_bytes.is_none() || point.downlink_bytes.is_none())
-    {
+    let current_day_empty = daily && expected_closed_5m_buckets(now, today_start) == 0;
+    let is_expected_empty_point =
+        |point: &TrafficSeriesPoint| current_day_empty && point.is_current_day;
+    if current.iter().any(|point| {
+        !is_expected_empty_point(point)
+            && (point.uplink_bytes.is_none() || point.downlink_bytes.is_none())
+    }) {
         warnings.push("sampling gap in current window".to_string());
     }
     if reference_points
@@ -502,9 +536,9 @@ pub(crate) async fn traffic_report_at(
     }
     partial |= degraded
         || !summary.complete
-        || current
-            .iter()
-            .any(|point| point.uplink_bytes.is_none() || !point.complete)
+        || current.iter().any(|point| {
+            !is_expected_empty_point(point) && (point.uplink_bytes.is_none() || !point.complete)
+        })
         || reference_points
             .iter()
             .any(|point| point.uplink_bytes.is_none() || !point.complete);

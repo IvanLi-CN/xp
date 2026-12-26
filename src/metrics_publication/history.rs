@@ -428,6 +428,7 @@ pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapsho
     } else {
         sample(out, "xp_runtime_summary_status", &labels, 1);
     }
+    render_runtime_restart_events(out, runtime);
 }
 
 fn component_observed_at_ms(
@@ -687,27 +688,31 @@ pub fn render_service_monitor_metrics_with_capture_gaps(
         }
     }
     if !points.is_empty() || !capture_gap_slots.is_empty() {
+        let mut expected_slots = std::collections::BTreeMap::new();
+        for slot in capture_gap_slots {
+            expected_slots.insert(
+                (slot.monitor_id.clone(), slot.slot_unix_seconds),
+                slot.expected_observers,
+            );
+        }
+        for point in points {
+            expected_slots.insert(
+                (point.monitor_id.clone(), point.slot_unix_seconds),
+                point.expected_observers,
+            );
+        }
         family(
             out,
             "xp_service_monitor_expected_slot",
             "Expected observers for one scheduled Service Monitor slot, stamped at the slot start.",
         );
-        for point in points {
+        for ((monitor_id, slot_unix_seconds), expected_observers) in expected_slots {
             sample_with_timestamp(
                 out,
                 "xp_service_monitor_expected_slot",
-                &[("monitor_id", point.monitor_id.as_str())],
-                point.expected_observers,
-                point.slot_unix_seconds.saturating_mul(1_000),
-            );
-        }
-        for slot in capture_gap_slots {
-            sample_with_timestamp(
-                out,
-                "xp_service_monitor_expected_slot",
-                &[("monitor_id", slot.monitor_id.as_str())],
-                slot.expected_observers,
-                slot.slot_unix_seconds.saturating_mul(1_000),
+                &[("monitor_id", monitor_id.as_str())],
+                expected_observers,
+                slot_unix_seconds.saturating_mul(1_000),
             );
         }
     }

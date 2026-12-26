@@ -334,25 +334,156 @@ fn repository_samples_isolate_nodes_after_shared_store_samples() {
 
 #[test]
 fn persisted_sampled_bitmaps_accept_legacy_arrays_and_emit_base64() {
+    let mut sampled = vec![0u8; BITMAP_BYTES];
+    sampled[BITMAP_BYTES - 1] |= 0x80;
+    let mut node = vec![0u8; BITMAP_BYTES];
+    node[BITMAP_BYTES - 2] |= 0x80;
     let legacy = serde_json::json!({
         "schema_version": INBOUND_IP_USAGE_SCHEMA_VERSION,
         "generated_at": "",
         "minutes_window": MINUTES_WINDOW,
-        "sampled_minutes": vec![0u8; BITMAP_BYTES],
-        "sampled_minutes_by_node": {xp_test_fixtures::label_n1(): vec![0u8; BITMAP_BYTES]},
+        "sampled_minutes": sampled,
+        "sampled_minutes_by_node": {xp_test_fixtures::label_n1(): node},
         "memberships": {},
     });
     let parsed: PersistedInboundIpUsage = serde_json::from_value(legacy).unwrap();
     assert_eq!(parsed.sampled_minutes.len(), BITMAP_BYTES);
+    assert!(get_bit(&parsed.sampled_minutes, MINUTES_WINDOW - 1));
     assert_eq!(
         parsed.sampled_minutes_by_node[xp_test_fixtures::label_n1()].len(),
         BITMAP_BYTES
     );
+    assert!(get_bit(
+        &parsed.sampled_minutes_by_node[xp_test_fixtures::label_n1()],
+        MINUTES_WINDOW - 9
+    ));
     let encoded = serde_json::to_value(&parsed).unwrap();
     assert!(encoded["sampled_minutes"].is_string());
     assert!(encoded["sampled_minutes_by_node"][xp_test_fixtures::label_n1()].is_string());
     let round_trip: PersistedInboundIpUsage = serde_json::from_value(encoded).unwrap();
     assert_eq!(round_trip, parsed);
+}
+
+#[test]
+fn legacy_multi_node_store_seeds_per_node_sampled_history() {
+    let mut usage = PersistedInboundIpUsage::default();
+    let resolver = TestGeoLookup;
+    let minute0 = chrono::DateTime::parse_from_rfc3339("2026-03-08T10:11:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let minute1 = minute0 + Duration::minutes(1);
+    let mut global = zero_bitmap();
+    set_bit(&mut global, MINUTES_WINDOW - 1, true);
+    usage.latest_minute = Some(rfc3339_minute(minute0));
+    usage.sampled_minutes = global;
+    let mut node_a = zero_bitmap();
+    set_bit(&mut node_a, MINUTES_WINDOW - 1, true);
+    let mut node_b = zero_bitmap();
+    set_bit(&mut node_b, MINUTES_WINDOW - 2, true);
+    usage.memberships.insert(
+        "u1::e1".to_string(),
+        PersistedInboundIpMembership {
+            user_id: "u1".to_string(),
+            node_id: xp_test_fixtures::label_n1().to_owned(),
+            endpoint_id: xp_test_fixtures::label_endpoint2().to_owned(),
+            endpoint_tag: xp_test_fixtures::label_endpoint2().to_owned(),
+            ips: BTreeMap::from([(
+                "203.0.113.7".to_string(),
+                PersistedInboundIpRecord {
+                    bitmap: node_a,
+                    minutes: 1,
+                    first_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    last_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    geo: PersistedInboundIpGeo::default(),
+                },
+            )]),
+        },
+    );
+    usage.memberships.insert(
+        "u1::e2".to_string(),
+        PersistedInboundIpMembership {
+            user_id: "u1".to_string(),
+            node_id: xp_test_fixtures::label_node2().to_owned(),
+            endpoint_id: xp_test_fixtures::label_endpoint3().to_owned(),
+            endpoint_tag: xp_test_fixtures::label_endpoint3().to_owned(),
+            ips: BTreeMap::from([(
+                "203.0.113.8".to_string(),
+                PersistedInboundIpRecord {
+                    bitmap: node_b,
+                    minutes: 1,
+                    first_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    last_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    geo: PersistedInboundIpGeo::default(),
+                },
+            )]),
+        },
+    );
+    let changed = usage.record_minute_samples(
+        minute1,
+        false,
+        &[
+            sample("u1::e1", "u1", "n1", "e1", "ep-1", &["203.0.113.9"]),
+            sample_node_b("203.0.113.10"),
+        ],
+        &resolver,
+        true,
+    );
+    assert!(changed);
+    let node_a_bitmap = &usage.sampled_minutes_by_node[xp_test_fixtures::label_n1()];
+    assert!(get_bit(node_a_bitmap, MINUTES_WINDOW - 2));
+    assert!(get_bit(node_a_bitmap, MINUTES_WINDOW - 1));
+    let node_b_bitmap = &usage.sampled_minutes_by_node[xp_test_fixtures::label_node2()];
+    assert!(get_bit(node_b_bitmap, MINUTES_WINDOW - 3));
+    assert!(get_bit(node_b_bitmap, MINUTES_WINDOW - 1));
+}
+
+#[test]
+fn repository_samples_do_not_leak_global_or_invalid_bitmaps_across_nodes() {
+    let mut usage = PersistedInboundIpUsage::default();
+    let minute0 = chrono::DateTime::parse_from_rfc3339("2026-03-08T10:11:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut record_bitmap = zero_bitmap();
+    set_bit(&mut record_bitmap, MINUTES_WINDOW - 1, true);
+    usage.latest_minute = Some(rfc3339_minute(minute0));
+    usage.sampled_minutes = vec![1u8];
+    usage.memberships.insert(
+        "u1::e1".to_string(),
+        PersistedInboundIpMembership {
+            user_id: "u1".to_string(),
+            node_id: xp_test_fixtures::label_n1().to_owned(),
+            endpoint_id: xp_test_fixtures::label_endpoint2().to_owned(),
+            endpoint_tag: xp_test_fixtures::label_endpoint2().to_owned(),
+            ips: BTreeMap::from([(
+                "203.0.113.7".to_string(),
+                PersistedInboundIpRecord {
+                    bitmap: record_bitmap,
+                    minutes: 1,
+                    first_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    last_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    geo: PersistedInboundIpGeo::default(),
+                },
+            )]),
+        },
+    );
+    let node_a = usage.repository_samples_for_node(xp_test_fixtures::label_n1());
+    assert_eq!(node_a.len(), 1);
+    assert_eq!(node_a[0].count, 1);
+    assert!(
+        usage
+            .repository_samples_for_node(xp_test_fixtures::label_node2())
+            .is_empty()
+    );
+    usage.sampled_minutes = {
+        let mut bitmap = zero_bitmap();
+        set_bit(&mut bitmap, MINUTES_WINDOW - 1, true);
+        bitmap
+    };
+    assert!(
+        usage
+            .repository_samples_for_node(xp_test_fixtures::label_node2())
+            .is_empty()
+    );
 }
 
 #[test]

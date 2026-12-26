@@ -51,6 +51,8 @@ mod prometheus_history;
 mod prometheus_history_probe;
 #[path = "tests/prometheus_history_tcp.rs"]
 mod prometheus_history_tcp;
+#[path = "tests/prometheus_history_traffic.rs"]
+mod prometheus_history_traffic;
 mod resource_error;
 #[path = "tests/stale_learner_retirement.rs"]
 mod stale_learner_retirement;

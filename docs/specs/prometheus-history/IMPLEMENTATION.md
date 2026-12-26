@@ -13,7 +13,8 @@
 
 - `REQ-PROMHIST-003` and `REQ-PROMHIST-004` cover the resource minute rollup
   family (`xp_resource_minute`, per-metric `xp_resource_samples_expected`,
-  `xp_resource_samples_captured` and `xp_resource_metric_capability`), runtime status gauges,
+  `xp_resource_samples_captured` and `xp_resource_metric_capability`), runtime status gauges and
+  latest restart lifecycle event timestamps,
   Endpoint Probe metrics on `/api/metrics/endpoints`, Service Monitor metrics on
   `/api/metrics/monitors` (including per-slot `xp_service_monitor_expected_slot`), Resource Alert
   gauges, traffic bucket/cycle/source-state metrics, TCP connection gauges/quality flags and
@@ -22,13 +23,17 @@
   resource minute rollups (61 buckets), traffic five-minute buckets (12 buckets / 60 minutes) and
   sampled inbound-IP minutes, plus `xp_metrics_replay_overflow` markers. Resource steady-state
   scrapes do not mark overflow; inbound-IP replay does not synthesize zeroes for unsampled gaps.
+  Closed resource rollups are seeded back into replay state from `resource_metrics.sqlite3` on
+  restart, so a restart before the next scrape does not lose the latest closed bucket.
 - `REQ-PROMHIST-006` covers Prometheus-backed resource, node history, node traffic, TCP connections,
   Service Monitor history and Endpoint Probe history BFF queries with fixed PromQL, closed-bucket
   alignment, bounded windows/points, byte-bounded caching and `prometheus_unavailable`;
   5xx/401/403/404/405/408/429 and response-body transport failures map to unavailable.
 - `REQ-PROMHIST-007` keeps existing control and forced-state paths untouched.
 - `REQ-PROMHIST-010` provides `contracts/recording-rules.yaml` for 5m/15m/1h/daily aggregation;
-  Phase 1 BFF queries use bounded raw-series range functions.
+  Phase 1 BFF queries use bounded raw-series range functions. The template uses per-selector
+  `offset` and stays compatible with Prometheus 2.45+; bucket-start resource/TCP selectors use
+  `offset 2m`, bucket-end traffic and latest service-monitor selectors use `offset 1m`.
 - Phase 1 keeps the existing Web UI and legacy API paths unchanged; node-level unique IP and
   Resource Alert admin views remain on local paths until Phase 2. Dropped views and dead code are
   removed in Phase 2.

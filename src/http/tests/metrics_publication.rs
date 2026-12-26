@@ -215,10 +215,9 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     let body = body_text(response).await;
     assert!(body.contains("# TYPE xp_metrics_info gauge"));
     assert!(body.contains("xp_metrics_capture_suspended"));
-    // No sample has been published, so the handler must not fall back to a synthetic unsupported
-    // snapshot: that would add capability rows the contract reserves for a real sample.
-    assert!(!body.contains("xp_metrics_capability"));
-    assert!(!body.contains("xp_resource_"));
+    // The no-snapshot body is covered deterministically by
+    // `metrics_publication_tests::submission_without_snapshot_publishes_identity_only`; this route
+    // test cannot assume the background monitor has not published a sample yet.
     // Node identity travels as a scrape target label, never as a series label.
     assert!(!body.contains("node=\""));
 }
@@ -391,6 +390,7 @@ async fn scrape_credential_serves_seeded_endpoint_and_monitor_metrics() {
     )));
 
     let response = app
+        .clone()
         .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
         .await
         .unwrap();
@@ -404,6 +404,22 @@ async fn scrape_credential_serves_seeded_endpoint_and_monitor_metrics() {
         "xp_service_monitor_expected_slot{{monitor_id=\"monitor-a\"}} 1 {}",
         gap_slot.saturating_mul(1_000)
     )));
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::DeleteServiceMonitor {
+            monitor_id: "monitor-a".to_string(),
+            expected_revision: 1,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let response = app
+        .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let monitors = body_text(response).await;
+    assert!(!monitors.contains("monitor-a"), "{monitors}");
 }
 
 #[tokio::test]

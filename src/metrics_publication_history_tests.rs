@@ -132,6 +132,41 @@ fn runtime_status_renders_component_and_summary_gauges() {
 }
 
 #[test]
+fn runtime_restart_event_timestamp_is_exported() {
+    let occurred_at = xp_test_fixtures::recent_timestamp();
+    let occurred_unix = chrono::DateTime::parse_from_rfc3339(occurred_at)
+        .unwrap()
+        .timestamp();
+    let runtime: crate::node_runtime::LocalNodeRuntimeSnapshot =
+        serde_json::from_value(serde_json::json!({
+            "node_id": xp_test_fixtures::primary_node_id(),
+            "summary": {"status": "up", "updated_at": occurred_at},
+            "components": [],
+            "ingress_runtime": null,
+            "recent_slots": [],
+            "events": [{
+                "event_id": "evt-restart",
+                "occurred_at": occurred_at,
+                "component": "xray",
+                "kind": "restart_requested",
+                "message": "xray restart requested",
+                "from_status": null,
+                "to_status": "up"
+            }]
+        }))
+        .unwrap();
+    let mut body = String::new();
+    render_runtime_status(&mut body, &runtime);
+    assert!(body.contains(&format!(
+        concat!(
+            "xp_runtime_component_event_timestamp_seconds{{",
+            "component=\"xray\",kind=\"restart_requested\",status=\"up\"}} {occurred_unix}"
+        ),
+        occurred_unix = occurred_unix
+    )));
+}
+
+#[test]
 fn replay_state_persists_watermark_across_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("metrics-replay.json");
@@ -703,4 +738,53 @@ fn service_monitor_capture_gap_slots_and_truncation_render() {
     );
     assert!(body.contains("xp_service_monitor_capture_gap_truncated{monitor_id=\"monitor-a\"} 1"));
     assert!(!body.contains("xp_service_monitor_result"));
+}
+
+#[test]
+fn service_monitor_expected_slots_render_in_timestamp_order() {
+    let mut body = String::new();
+    render_service_monitor_metrics_with_capture_gaps(
+        &mut body,
+        &[ServiceMonitorPoint {
+            monitor_id: "monitor-a".to_string(),
+            result: "success".to_string(),
+            latency_ms: xp_test_fixtures::none(),
+            observed_at_unix_seconds: 1_765_000_320,
+            slot_unix_seconds: 1_765_000_300,
+            expected_observers: 2,
+        }],
+        &[
+            ServiceMonitorExpectedSlot {
+                monitor_id: "monitor-a".to_string(),
+                slot_unix_seconds: 1_765_000_000,
+                expected_observers: 1,
+            },
+            ServiceMonitorExpectedSlot {
+                monitor_id: "monitor-a".to_string(),
+                slot_unix_seconds: 1_765_000_120,
+                expected_observers: 1,
+            },
+            ServiceMonitorExpectedSlot {
+                monitor_id: "monitor-a".to_string(),
+                slot_unix_seconds: 1_765_000_300,
+                expected_observers: 1,
+            },
+        ],
+        &[],
+    );
+    let first = body
+        .find("xp_service_monitor_expected_slot{monitor_id=\"monitor-a\"} 1 1765000000000")
+        .expect("oldest slot");
+    let second = body
+        .find("xp_service_monitor_expected_slot{monitor_id=\"monitor-a\"} 1 1765000120000")
+        .expect("middle slot");
+    let latest = body
+        .find("xp_service_monitor_expected_slot{monitor_id=\"monitor-a\"} 2 1765000300000")
+        .expect("latest point overrides duplicate gap slot");
+    assert!(first < second && second < latest, "{body}");
+    assert_eq!(
+        body.matches("xp_service_monitor_expected_slot{").count(),
+        3,
+        "duplicate slot must be deduplicated: {body}"
+    );
 }

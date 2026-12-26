@@ -257,10 +257,11 @@ pub(super) async fn prometheus_service_monitor_history(
     observer_filter: Option<&str>,
     now: u64,
 ) -> Result<ServiceMonitorHistoryResponse, ApiError> {
+    let escaped_cluster = escape_label(cluster_id);
     let selector = format!(
         "monitor_id=\"{}\",cluster=\"{}\"",
         escape_label(monitor_id),
-        escape_label(cluster_id)
+        escaped_cluster
     );
     if end.saturating_sub(start) > u64::try_from(client.max_window_seconds()).unwrap_or(0) {
         return Err(ApiError::invalid_request(
@@ -324,12 +325,20 @@ pub(super) async fn prometheus_service_monitor_history(
     let capture_gap_query = format!(
         "max_over_time(xp_service_monitor_capture_gap_truncated{{{selector}}}[{observed_range}s])"
     );
-    let (observed_series, capture_gap_series) = tokio::join!(
+    let scrape_query =
+        format!("max_over_time(up{{cluster=\"{escaped_cluster}\"}}[{observed_range}s])");
+    let (observed_series, capture_gap_series, scrape_series) = tokio::join!(
         client.query_range(&observed_query, end as i64, end as i64, 60),
         client.query_range(&capture_gap_query, end as i64, end as i64, 60),
+        client.query_range(&scrape_query, end as i64, end as i64, 60),
     );
     let observed_series = observed_series.map_err(crate::http::prometheus_history::api_error)?;
     let capture_gap_truncated = capture_gap_series
+        .map_err(crate::http::prometheus_history::api_error)?
+        .iter()
+        .flat_map(|series| series.values.iter())
+        .any(|(_, value)| *value >= 0.5);
+    let scrape_available = scrape_series
         .map_err(crate::http::prometheus_history::api_error)?
         .iter()
         .flat_map(|series| series.values.iter())
@@ -403,6 +412,7 @@ pub(super) async fn prometheus_service_monitor_history(
     let quality = if truncated
         || missing_expected_snapshot
         || capture_gap_truncated
+        || !scrape_available
         || !gaps.is_empty()
         || points.is_empty()
     {
@@ -542,12 +552,44 @@ mod prometheus_tests {
         }
     }
 
+    struct HealthyEmptyResponder;
+
+    impl Respond for HealthyEmptyResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let query = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "query")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            if query.contains("max_over_time(up{") {
+                let start = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "start")
+                    .and_then(|(_, value)| value.parse::<i64>().ok())
+                    .unwrap_or(0);
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": [{
+                        "metric": {"cluster": "cluster-a", "node": "node-a"},
+                        "values": [[start, "1"]]
+                    }]}
+                }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "status": "success",
+                "data": {"resultType": "matrix", "result": []}
+            }))
+        }
+    }
+
     #[tokio::test]
-    async fn empty_buckets_do_not_force_partial_quality() {
+    async fn empty_buckets_with_healthy_scrape_are_complete() {
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/query_range"))
-            .respond_with(EmptyResponder)
+            .respond_with(HealthyEmptyResponder)
             .mount(&mock)
             .await;
         let tmp = tempfile::tempdir().unwrap();
@@ -578,6 +620,38 @@ mod prometheus_tests {
                 .iter()
                 .all(|point| point.rollup.expected == 0)
         );
+    }
+
+    #[tokio::test]
+    async fn empty_buckets_without_scrape_are_partial() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/query_range"))
+            .respond_with(EmptyResponder)
+            .mount(&mock)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::http::tests::test_config(tmp.path().to_path_buf());
+        config.prometheus_query_url = mock.uri();
+        let client = crate::prometheus_query::PrometheusQueryClient::from_config(&config)
+            .unwrap()
+            .unwrap();
+        let start = 1_765_000_000_u64;
+        let response = prometheus_service_monitor_history(
+            &client,
+            "cluster-a",
+            "monitor-a",
+            start,
+            start + 1_800,
+            "5m",
+            300,
+            20,
+            None,
+            start + 1_800,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.quality, HistoryQuality::Partial);
     }
 
     #[tokio::test]
@@ -639,7 +713,7 @@ mod prometheus_tests {
         let mock = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v1/query_range"))
-            .respond_with(EmptyResponder)
+            .respond_with(HealthyEmptyResponder)
             .mount(&mock)
             .await;
         let tmp = tempfile::tempdir().unwrap();
@@ -745,5 +819,97 @@ mod prometheus_tests {
         .await
         .unwrap();
         assert_eq!(response.quality, HistoryQuality::Partial);
+    }
+
+    #[tokio::test]
+    async fn observer_filter_excludes_other_node_series() {
+        struct FilterResponder;
+        impl Respond for FilterResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let query = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "query")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                let start = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "start")
+                    .and_then(|(_, value)| value.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let series = |labels: serde_json::Value, value: &str| {
+                    let values = vec![(start, value)];
+                    json!({"metric": labels, "values": values})
+                };
+                let result = if query.contains("xp_service_monitor_result") {
+                    vec![
+                        series(json!({"node": "node-a", "result": "success"}), "1"),
+                        series(json!({"node": "node-b", "result": "success"}), "1"),
+                    ]
+                } else if query.contains("xp_service_monitor_expected_slot") {
+                    vec![series(json!({"monitor_id": "monitor-a"}), "2")]
+                } else if query.contains("xp_service_monitor_latency_ms") {
+                    let (a, b) = if query.starts_with("sum_over_time") {
+                        ("50", "500")
+                    } else if query.starts_with("min_over_time") {
+                        ("10", "100")
+                    } else if query.starts_with("max_over_time") {
+                        ("20", "200")
+                    } else {
+                        ("1", "1")
+                    };
+                    vec![
+                        series(json!({"node": "node-a"}), a),
+                        series(json!({"node": "node-b"}), b),
+                    ]
+                } else if query.contains("xp_service_monitor_observed_timestamp_seconds") {
+                    vec![series(json!({"node": "node-a"}), "1765000060")]
+                } else if query.contains("max_over_time(up{") {
+                    vec![series(json!({"node": "node-a"}), "1")]
+                } else {
+                    Vec::new()
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": result}
+                }))
+            }
+        }
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/query_range"))
+            .respond_with(FilterResponder)
+            .mount(&mock)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::http::tests::test_config(tmp.path().to_path_buf());
+        config.prometheus_query_url = mock.uri();
+        let client = crate::prometheus_query::PrometheusQueryClient::from_config(&config)
+            .unwrap()
+            .unwrap();
+        let start = 1_765_000_000_u64;
+        let response = prometheus_service_monitor_history(
+            &client,
+            "cluster-a",
+            "monitor-a",
+            start,
+            start + 1_800,
+            "5m",
+            300,
+            20,
+            Some("node-a"),
+            start + 1_800,
+        )
+        .await
+        .unwrap();
+        let point = &response.points[0].rollup;
+        assert_eq!(point.executed, 1, "other observer must not be counted");
+        assert_eq!(point.successes, 1);
+        assert_eq!(point.expected, 2);
+        assert_eq!(point.latency_count, 1);
+        assert_eq!(point.latency_sum_ms, 50);
+        assert_eq!(point.latency_min_ms, Some(10));
+        assert_eq!(point.latency_max_ms, Some(20));
     }
 }

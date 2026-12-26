@@ -3,42 +3,76 @@ use serde_json::json;
 use tower::util::ServiceExt;
 use wiremock::MockServer;
 
-use super::prometheus_history::{
-    empty_matrix, fixed_points, matrix, mount_responder, query_i64, query_text,
-};
+use super::prometheus_history::{empty_matrix, mount_responder, query_i64, query_text};
 use super::{ReconcileHandle, app_with_config, body_json, req_authed, test_config};
+
+fn series(node: &str, points: Vec<(i64, String)>) -> serde_json::Value {
+    json!({"metric": {"node": node}, "values": points})
+}
 
 #[tokio::test]
 async fn endpoint_probe_history_includes_current_hour_and_deduplicates_node() {
     let mock = MockServer::start().await;
     mount_responder(&mock, move |request| {
         let query = query_text(request);
-        let node = xp_test_fixtures::primary_node_id();
         let start = query_i64(request, "start");
-        let checked_at = start + 60;
+        let end = query_i64(request, "end");
+        let current_hour = end.div_euclid(3_600) * 3_600;
+        let previous_hour = current_hour - 3_600;
+        let node_a = xp_test_fixtures::primary_node_id();
+        let node_b = xp_test_fixtures::secondary_node_id();
+        let checked_a = vec![
+            (start, (current_hour + 60).to_string()),
+            (start + 60, (current_hour + 120).to_string()),
+            (start + 120, (previous_hour + 120).to_string()),
+        ];
+        let checked_b = vec![(start, (current_hour + 90).to_string())];
+        let evaluations = vec![
+            (start, "1".to_string()),
+            (start + 60, "1".to_string()),
+            (start + 120, "1".to_string()),
+        ];
         if query.contains("xp_endpoint_probe_checked_timestamp_seconds") {
-            matrix(
-                json!({"node": node}),
-                fixed_points(&[
-                    (start, &checked_at.to_string()),
-                    (start + 60, &checked_at.to_string()),
-                ]),
-            )
+            json!({
+                "status": "success",
+                "data": {"resultType": "matrix", "result": [
+                    series(node_a, checked_a),
+                    series(node_b, checked_b),
+                ]}
+            })
         } else if query.contains("xp_endpoint_probe_success") {
-            matrix(
-                json!({"node": node}),
-                fixed_points(&[(start, "1"), (start + 60, "1")]),
-            )
+            json!({
+                "status": "success",
+                "data": {"resultType": "matrix", "result": [
+                    series(node_a, evaluations.clone()),
+                    series(node_b, evaluations),
+                ]}
+            })
         } else if query.contains("xp_endpoint_probe_skipped") {
-            matrix(
-                json!({"node": node}),
-                fixed_points(&[(start, "0"), (start + 60, "0")]),
-            )
+            let zeros = vec![
+                (start, "0".to_string()),
+                (start + 60, "0".to_string()),
+                (start + 120, "0".to_string()),
+            ];
+            json!({
+                "status": "success",
+                "data": {"resultType": "matrix", "result": [
+                    series(node_a, zeros.clone()),
+                    series(node_b, zeros),
+                ]}
+            })
         } else if query.contains("xp_endpoint_probe_latency_ms") {
-            matrix(
-                json!({"node": node}),
-                fixed_points(&[(start, "5"), (start + 60, "5")]),
-            )
+            json!({
+                "status": "success",
+                "data": {"resultType": "matrix", "result": [
+                    series(node_a, vec![
+                        (start, "5".to_string()),
+                        (start + 60, "5".to_string()),
+                        (start + 120, "5".to_string()),
+                    ]),
+                    series(node_b, vec![(start, "7".to_string())]),
+                ]}
+            })
         } else {
             empty_matrix()
         }
@@ -75,21 +109,47 @@ async fn endpoint_probe_history_includes_current_hour_and_deduplicates_node() {
     let status = response.status();
     let body = body_json(response).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    let slot = body["slots"]
-        .as_array()
+    let slots = body["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2);
+    let end = mock
+        .received_requests()
+        .await
         .unwrap()
         .iter()
-        .find(|slot| slot["sample_count"] == 1)
-        .expect("one slot has the deduplicated sample");
-    assert_eq!(slot["by_node"].as_array().unwrap().len(), 1);
-    assert_eq!(slot["by_node"][0]["ok"], true, "body: {body}");
-    assert_eq!(slot["by_node"][0]["skipped"], false, "body: {body}");
-    assert_eq!(slot["by_node"][0]["latency_ms"], 5, "body: {body}");
-    assert!(
-        mock.received_requests()
-            .await
+        .map(|request| query_i64(request, "end"))
+        .max()
+        .unwrap();
+    let current_hour = end.div_euclid(3_600) * 3_600;
+    let current_slot = slots
+        .iter()
+        .find(|slot| {
+            slot["hour"]
+                == crate::endpoint_probe::format_hour_key(
+                    chrono::DateTime::<chrono::Utc>::from_timestamp(current_hour, 0).unwrap(),
+                )
+        })
+        .expect("current hour slot is present");
+    assert_eq!(current_slot["sample_count"], 2, "body: {body}");
+    let by_node = current_slot["by_node"].as_array().unwrap();
+    assert_eq!(by_node.len(), 2, "body: {body}");
+    let node_a = by_node
+        .iter()
+        .find(|item| item["node_id"] == xp_test_fixtures::primary_node_id())
+        .expect("node a sample");
+    assert_eq!(node_a["ok"], true, "body: {body}");
+    assert_eq!(node_a["skipped"], false, "body: {body}");
+    assert_eq!(node_a["latency_ms"], 5, "body: {body}");
+    assert_eq!(
+        node_a["checked_at"],
+        chrono::DateTime::<chrono::Utc>::from_timestamp(current_hour + 120, 0)
             .unwrap()
-            .iter()
-            .any(|request| query_i64(request, "end") >= request_started)
+            .to_rfc3339(),
+        "body: {body}"
     );
+    let node_b = by_node
+        .iter()
+        .find(|item| item["node_id"] == xp_test_fixtures::secondary_node_id())
+        .expect("node b sample");
+    assert_eq!(node_b["latency_ms"], 7, "body: {body}");
+    assert!(end >= request_started);
 }

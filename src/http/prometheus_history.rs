@@ -28,6 +28,8 @@ mod traffic;
 pub(crate) use endpoint_probe::endpoint_probe_history;
 pub(crate) use node_history::node_history_snapshot;
 pub(crate) use traffic::traffic_report;
+#[cfg(test)]
+pub(crate) use traffic::traffic_report_at;
 use traffic::{fetch_current_day_traffic, fetch_traffic_window, merge_traffic_data};
 
 const MAX_RESOURCE_POINTS: usize = 2_000;
@@ -172,9 +174,7 @@ pub(super) async fn resource_history(
     }
     let resolution = resolution_for(end.saturating_sub(start), resolution);
     let step = step_seconds(resolution);
-    let max_span = (MAX_RESOURCE_POINTS as i64 - 1).saturating_mul(step as i64);
-    let query_start = start.max(end.saturating_sub(max_span));
-    let truncated_by_budget = query_start > start;
+    let query_start = start;
     let aligned_start = (query_start + step as i64 - 1) / step as i64 * step as i64;
     if end < step as i64 {
         return Ok(empty_resource_history(metric, role, resolution));
@@ -215,20 +215,20 @@ pub(super) async fn resource_history(
     let eval_start = aligned_start.saturating_add(step as i64);
     let eval_end = aligned_end.saturating_add(step as i64);
     let (values, captured, expected, capabilities, up, overflow) = tokio::join!(
-        client.query_range(&value_query, eval_start, eval_end, step),
-        client.query_range(&captured_query, eval_start, eval_end, step),
-        client.query_range(&expected_query, eval_start, eval_end, step),
-        client.query_range(&capability_query, eval_start, eval_end, step),
-        client.query_range(&up_query, eval_start, eval_end, step),
-        client.query_range(&overflow_query, eval_start, eval_end, step),
+        query_range_chunked(client, &value_query, eval_start, eval_end, step),
+        query_range_chunked(client, &captured_query, eval_start, eval_end, step),
+        query_range_chunked(client, &expected_query, eval_start, eval_end, step),
+        query_range_chunked(client, &capability_query, eval_start, eval_end, step),
+        query_range_chunked(client, &up_query, eval_start, eval_end, step),
+        query_range_chunked(client, &overflow_query, eval_start, eval_end, step),
     );
     let shift = -(step as i64);
-    let values = shift_series_values(&values.map_err(api_error)?, shift);
-    let captured = shift_series_values(&captured.map_err(api_error)?, shift);
-    let expected = shift_series_values(&expected.map_err(api_error)?, shift);
-    let capabilities = capability_values(&capabilities.map_err(api_error)?, shift);
-    let up = shift_series_values(&up.map_err(api_error)?, shift);
-    let replay_overflow = shift_series_values(&overflow.map_err(api_error)?, shift)
+    let values = shift_series_values(&values?, shift);
+    let captured = shift_series_values(&captured?, shift);
+    let expected = shift_series_values(&expected?, shift);
+    let capabilities = capability_values(&capabilities?, shift);
+    let up = shift_series_values(&up?, shift);
+    let replay_overflow = shift_series_values(&overflow?, shift)
         .values()
         .any(|value| *value >= 0.5);
     let first_known = values
@@ -279,7 +279,7 @@ pub(super) async fn resource_history(
         }
         timestamp = timestamp.saturating_add(step as i64);
     }
-    let mut truncated = truncated_by_budget;
+    let mut truncated = false;
     if points.len() > limit {
         points.drain(..points.len() - limit);
         truncated = true;
@@ -308,7 +308,7 @@ pub(super) async fn resource_history(
         metric: metric.to_string(),
         role,
         resolution: resolution.to_string(),
-        quality: if !gaps.is_empty() || points.is_empty() || replay_overflow {
+        quality: if !gaps.is_empty() || points.is_empty() || replay_overflow || truncated {
             "partial".to_string()
         } else {
             "complete".to_string()
@@ -664,6 +664,9 @@ pub(super) async fn tcp_connection_history(
     if !gaps.is_empty() {
         reasons.push("missing_samples".to_string());
     }
+    if total.is_empty() && !reasons.iter().any(|reason| reason == "empty_window") {
+        reasons.push("empty_window".to_string());
+    }
     let window_start = DateTime::<Utc>::from_timestamp(aligned_start, 0)
         .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
     let window_end = DateTime::<Utc>::from_timestamp(aligned_end, 0)
@@ -702,18 +705,85 @@ fn parse_rfc3339_unix(value: &str) -> Option<i64> {
         .map(|value| value.timestamp())
 }
 
-fn metric_value(series: &[MatrixSeries]) -> Option<f64> {
+pub(super) fn metric_value(series: &[MatrixSeries]) -> Option<f64> {
     series
         .iter()
         .filter_map(|series| series.values.last().map(|(_, value)| *value))
         .next_back()
 }
 
-fn metric_labels(series: &[MatrixSeries]) -> Option<&BTreeMap<String, String>> {
+fn labels_key(labels: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    labels
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Select the series whose underlying sample timestamp is newest. Instant queries return every
+/// label set still inside Prometheus' lookback window; a separate `timestamp()` query tells us
+/// which label set is the active one after a label change.
+pub(super) fn newest_series_by_timestamp<'a>(
+    series: &'a [MatrixSeries],
+    timestamps: &[MatrixSeries],
+) -> Option<&'a MatrixSeries> {
+    let newest_by_labels = timestamps
+        .iter()
+        .filter_map(|series| {
+            let (_, timestamp) = series.values.last()?;
+            Some((labels_key(&series.labels), *timestamp))
+        })
+        .fold(
+            BTreeMap::<Vec<(String, String)>, f64>::new(),
+            |mut acc, (key, timestamp)| {
+                acc.entry(key)
+                    .and_modify(|current| {
+                        if timestamp > *current {
+                            *current = timestamp;
+                        }
+                    })
+                    .or_insert(timestamp);
+                acc
+            },
+        );
+    if newest_by_labels.is_empty() {
+        return series.last();
+    }
     series
         .iter()
-        .filter_map(|series| series.values.last().map(|_| &series.labels))
-        .next_back()
+        .filter_map(|series| {
+            let timestamp = *newest_by_labels.get(&labels_key(&series.labels))?;
+            Some((timestamp, series))
+        })
+        .max_by(|left, right| {
+            left.0
+                .partial_cmp(&right.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(_, series)| series)
+}
+
+pub(super) fn matching_series_value(
+    series: &[MatrixSeries],
+    labels: &BTreeMap<String, String>,
+) -> Option<f64> {
+    series
+        .iter()
+        .find(|series| series.labels == *labels)
+        .and_then(|series| series.values.last().map(|(_, value)| *value))
+}
+
+pub(super) fn clamp_window_start(start: i64, end: i64, step: i64, max_window_seconds: i64) -> i64 {
+    if start >= end {
+        return start;
+    }
+    let step = step.max(1);
+    let max_steps = (max_window_seconds / step).max(1);
+    let span_steps = end.saturating_sub(start) / step;
+    if span_steps <= max_steps {
+        start
+    } else {
+        end.saturating_sub(max_steps.saturating_mul(step))
+    }
 }
 
 fn floor_step(timestamp: i64, step: i64) -> i64 {
