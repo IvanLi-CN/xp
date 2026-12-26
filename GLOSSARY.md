@@ -338,6 +338,27 @@ A memory-constrained router, typically 128–255 MiB RAM (`auto` selects `hard` 
 that keeps working sets and concurrency small.
 _Avoid_: Low-end, embedded mode
 
+### Desktop and Mobile Client
+
+**Client Ingress Mode**:
+The mechanism an endpoint device uses to steer local application traffic into the client data
+plane: **System Proxy Mode** directs cooperative apps to loopback HTTP/SOCKS listeners without
+privilege escalation, while **TUN Mode** captures device-wide IP datagrams through a virtual
+network interface.
+_Avoid_: Global mode, routing mode
+
+**Socket Protection**:
+The platform-level exemption applied to each upstream socket initiated by the client before packet
+transmission while **TUN Mode** is active, ensuring proxy and direct outbound traffic bypasses the
+virtual interface instead of looping back into it.
+_Avoid_: Firewall bypass, route hijack
+
+**Privileged TUN Helper**:
+A minimal elevated host component on desktop platforms without an unprivileged system VPN API; it
+owns only virtual interface creation, host route and DNS steering, and deterministic restoration
+when **TUN Mode** stops or the unprivileged client exits.
+_Avoid_: Client daemon, embedded root UI
+
 ## DDNS
 
 **DDNS Family Synchronization**:
