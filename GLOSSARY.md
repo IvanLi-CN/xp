@@ -275,6 +275,69 @@ _Avoid_: Upstream origin, cluster primary
 An External Resource eligible for access through XP's Resource Mirror.
 _Avoid_: Any URL, proxied resource
 
+### Client Routing
+
+**Routing Mode**:
+The client's selected policy for non-DNS flows: `global` sends every flow through the selected
+member of the `GLOBAL` Policy Group, `rule` evaluates the ordered rule list, and `direct` sends
+every flow over the WAN.
+_Avoid_: Proxy mode, bypass mode, transparent flag
+
+**Routing Rule**:
+One ordered Mihomo-style match condition with a Policy Target. The first matching rule wins; a
+terminal `MATCH` rule supplies the fallback when present; without one, rule mode falls back to
+`DIRECT`.
+_Avoid_: Filter, ACL, rule line
+
+**Policy Target**:
+The outcome a routing rule selects for a flow: `DIRECT`, `PROXY` (the selected endpoint), `REJECT` /
+`REJECT-DROP`, a named Policy Group, or an endpoint.
+_Avoid_: Node choice, policy action
+
+**Policy Group**:
+A named Mihomo-style collection of endpoints, other Policy Groups, `DIRECT`, `PROXY`, `REJECT`, or
+`REJECT-DROP`. A `select` group exposes a manually chosen member; automatic group types pick a
+member from the same list. Rules name a Policy Group and resolution walks the group graph to an
+endpoint.
+_Avoid_: Proxy pool, node list, strategy set
+
+**GLOBAL Policy Group**:
+The built-in `select` Policy Group containing every endpoint, user Policy Group, `DIRECT`, and
+`REJECT`; the legacy `PROXY` alias is included for a legacy single-server configuration or when
+both endpoints and user Policy Groups are empty.
+`global` Routing Mode dials the selected member of `GLOBAL`.
+_Avoid_: Global proxy, default group
+
+**Subscription Rules**:
+The routing rules carried by the current Mihomo profile or feed, kept separate from operator-authored
+local rules and replaced only by a successful refresh or an explicit Mihomo import.
+_Avoid_: Remote policy, provider rules, inherited rules
+
+**Domain Association**:
+A bounded record that a destination IP was returned for a domain by the client's local DNS
+resolver, valid for the answer's lifetime; a TTL 0 answer is recorded with the bounded minimum
+TTL so one connection can still match. It lets domain rules match a connection without SNI
+sniffing and does not claim the hostname of literal-IP or externally resolved traffic.
+_Avoid_: Fake IP, sniffed host, reverse DNS
+
+### Client Resource Profiles
+
+**Resource Profile**:
+A startup-selected resource budget for the client: `soft` for routers with ample memory and
+disk, `hard` for memory-constrained routers. It caps settings and working sets; it never rewrites
+operator configuration.
+_Avoid_: Mode, tier, performance preset
+
+**Soft Router**:
+A router with enough memory and disk to run larger caches, buffers, connection counts, and rule
+sets without memory pressure.
+_Avoid_: x86 router, server
+
+**Hard Router**:
+A memory-constrained router, typically 128–255 MiB RAM (`auto` selects `hard` below 256 MiB),
+that keeps working sets and concurrency small.
+_Avoid_: Low-end, embedded mode
+
 ## DDNS
 
 **DDNS Family Synchronization**:

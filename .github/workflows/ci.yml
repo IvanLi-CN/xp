@@ -395,12 +395,13 @@ jobs:
             cargo build --locked --release -p xp-client
           mkdir -p newbin
           cp target-999/release/xp-client newbin/xp-client-9.9.9
-      - name: data plane, LAN, protocol, refresh and privilege gates
+      - name: data plane, LAN, routing, protocol, refresh and privilege gates
         run: |
           set -eu
           BIN="$PWD/target/release"
           sudo env BIN="$BIN" sh scripts/xp-client-s1-e2e.sh
           sudo env BIN="$BIN" sh scripts/xp-client-lan-e2e.sh
+          sudo env BIN="$BIN" sh scripts/xp-client-routing-e2e.sh
           sudo env BIN="$BIN" sh scripts/xp-client-protocol-e2e.sh
           sudo env BIN="$BIN" sh scripts/xp-client-refresh-e2e.sh
           sudo env BIN="$BIN" sh scripts/xp-client-privilege-gate.sh

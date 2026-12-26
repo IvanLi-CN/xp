@@ -994,6 +994,93 @@ pub fn build_router_with_mesh_telemetry(
     mesh_telemetry: MeshTelemetryHandle,
     mesh_client: MeshAwareHttpClient,
 ) -> (Router, ResourceMonitorHandle) {
+    build_router_with_mesh_telemetry_inner(
+        config,
+        store,
+        reconcile,
+        xray_health,
+        cloudflared_health,
+        node_runtime,
+        node_history,
+        endpoint_probe,
+        node_egress_probe,
+        cluster,
+        cluster_ca_pem,
+        cluster_ca_key_pem,
+        raft,
+        raft_rpc,
+        geo_db_update,
+        mesh_telemetry,
+        mesh_client,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_router_with_mesh_telemetry_and_monitor(
+    config: Config,
+    store: Arc<Mutex<JsonSnapshotStore>>,
+    reconcile: ReconcileHandle,
+    xray_health: XrayHealthHandle,
+    cloudflared_health: CloudflaredHealthHandle,
+    node_runtime: NodeRuntimeHandle,
+    node_history: NodeHistoryHandle,
+    endpoint_probe: crate::endpoint_probe::EndpointProbeHandle,
+    node_egress_probe: NodeEgressProbeHandle,
+    cluster: ClusterMetadata,
+    cluster_ca_pem: String,
+    cluster_ca_key_pem: Option<String>,
+    raft: Arc<dyn RaftFacade>,
+    raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
+    geo_db_update: GeoDbUpdateHandle,
+    mesh_telemetry: MeshTelemetryHandle,
+    mesh_client: MeshAwareHttpClient,
+    resource_monitoring: ResourceMonitorHandle,
+) -> (Router, ResourceMonitorHandle) {
+    build_router_with_mesh_telemetry_inner(
+        config,
+        store,
+        reconcile,
+        xray_health,
+        cloudflared_health,
+        node_runtime,
+        node_history,
+        endpoint_probe,
+        node_egress_probe,
+        cluster,
+        cluster_ca_pem,
+        cluster_ca_key_pem,
+        raft,
+        raft_rpc,
+        geo_db_update,
+        mesh_telemetry,
+        mesh_client,
+        Some(resource_monitoring),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_router_with_mesh_telemetry_inner(
+    config: Config,
+    store: Arc<Mutex<JsonSnapshotStore>>,
+    reconcile: ReconcileHandle,
+    xray_health: XrayHealthHandle,
+    cloudflared_health: CloudflaredHealthHandle,
+    node_runtime: NodeRuntimeHandle,
+    node_history: NodeHistoryHandle,
+    endpoint_probe: crate::endpoint_probe::EndpointProbeHandle,
+    node_egress_probe: NodeEgressProbeHandle,
+    cluster: ClusterMetadata,
+    cluster_ca_pem: String,
+    cluster_ca_key_pem: Option<String>,
+    raft: Arc<dyn RaftFacade>,
+    raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
+    geo_db_update: GeoDbUpdateHandle,
+    mesh_telemetry: MeshTelemetryHandle,
+    mesh_client: MeshAwareHttpClient,
+    supplied_monitor: Option<ResourceMonitorHandle>,
+) -> (Router, ResourceMonitorHandle) {
     let mesh_client = mesh_client
         .with_mesh_gate_epoch(reconcile.mesh_gate(), reconcile.mesh_gate_epoch())
         .with_mesh_gate_lock(reconcile.mesh_gate_lock())
@@ -1040,12 +1127,14 @@ pub fn build_router_with_mesh_telemetry(
         MihomoResourcePolicy::load(&config.data_dir)
             .expect("parse Mihomo private CIDR deployment policy"),
     );
-    let resource_monitoring = ResourceMonitorHandle::start_with_state_and_runtime_targets(
-        &config.data_dir,
-        cluster.node_id.clone(),
-        Some(store.clone()),
-        ManagedRuntimeTargets::from(&config),
-    );
+    let resource_monitoring = supplied_monitor.unwrap_or_else(|| {
+        ResourceMonitorHandle::start_with_state_and_runtime_targets(
+            &config.data_dir,
+            cluster.node_id.clone(),
+            Some(store.clone()),
+            ManagedRuntimeTargets::from(&config),
+        )
+    });
     // Handed back so a route test can publish a known sample instead of whatever the host read.
     let exported_monitor = resource_monitoring.clone();
     let app_state = AppState {

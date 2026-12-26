@@ -1,9 +1,16 @@
 //! Client configuration document (ADR 0051).
 
+use crate::dispatch::{DnsRoute, RoutingSnapshot};
+use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
+use crate::profile::ResourceProfile;
+use crate::routing::{CompiledRouting, PolicyTarget, RoutingConfig, RoutingMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use xp_transport::{DialOptions, Hysteria2Spec, Pool, RealitySpec, Ss2022Spec, TransportSpec};
 
 /// Bounds on `subscription.interval_secs`. A router should not poll a feed every minute,
@@ -40,6 +47,9 @@ pub struct ClientConfig {
     /// Client X25519 private key for REALITY endpoints, generated on first import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_private_key: Option<String>,
+    /// Routing mode and rules. Absent in older documents, where the default is global.
+    #[serde(default)]
+    pub routing: RoutingConfig,
 }
 
 /// One endpoint imported from a subscription or a share URI.
@@ -135,6 +145,19 @@ fn default_path() -> String {
 }
 
 impl ClientConfig {
+    /// Server/transport fingerprint per endpoint id. Credentials are hashed so a rule-only
+    /// activation can keep health while a changed endpoint drops it.
+    pub(crate) fn endpoint_fingerprints(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for endpoint in &self.endpoints {
+            out.insert(endpoint.id.clone(), server_fingerprint(&endpoint.server));
+        }
+        if let Some(server) = &self.server {
+            out.insert(String::new(), server_fingerprint(server));
+        }
+        out
+    }
+
     /// Returns the endpoint the core should dial.
     pub fn active_server(&self) -> Result<&ServerConfig> {
         if !self.selected.is_empty() {
@@ -206,6 +229,15 @@ impl ClientConfig {
         Self::from_text(&text, path)
     }
 
+    /// Reads a document for a read-only surface such as `/api/status`. Writers still go
+    /// through [`load`](Self::load) and [`validate_with`](Self::validate_with); this path
+    /// avoids compiling the routing table on every status poll.
+    pub fn load_unvalidated(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    }
+
     /// Reads the snapshot the daemon passes over an inherited fd, so the core never needs
     /// read access to a file that carries credentials (ADR 0052).
     pub fn load_fd(fd: i32, origin: &Path) -> Result<Self> {
@@ -232,11 +264,35 @@ impl ClientConfig {
     /// Every writer goes through here, so a value that would fail at `Prepare` never
     /// reaches disk and never turns into an unexplained import failure.
     pub fn validate(&self) -> Result<()> {
+        self.validate_with(ResourceProfile::Soft)
+    }
+
+    /// Same checks as [`validate`], plus the ceilings of the active resource profile.
+    /// A value above the ceiling is rejected instead of being silently clamped, so an
+    /// operator who wants it chooses the matching profile.
+    pub fn validate_with(&self, profile: ResourceProfile) -> Result<()> {
         anyhow::ensure!(
             self.schema_version == 1,
             "unsupported schema_version {} (expected 1)",
             self.schema_version
         );
+        let local_rule_count = self
+            .routing
+            .rules
+            .iter()
+            .filter(|line| {
+                let line = line.trim();
+                !line.is_empty() && !line.starts_with('#')
+            })
+            .count();
+        anyhow::ensure!(
+            local_rule_count <= profile.max_rules(),
+            "routing.rules has {local_rule_count} rules, exceeding the {} profile ceiling \
+             of {} rules; lower it or use a profile with a higher ceiling",
+            profile.name(),
+            profile.max_rules()
+        );
+        self.compile_routing_with(profile.max_rules())?;
         validate_iface("tun.name", &self.tun.name)?;
         anyhow::ensure!(
             (576..=9000).contains(&self.tun.mtu),
@@ -257,6 +313,30 @@ impl ClientConfig {
             (16..=65_536).contains(&self.dns.cache_entries),
             "dns.cache_entries {} is outside 16..65536",
             self.dns.cache_entries
+        );
+        anyhow::ensure!(
+            self.limits.max_connections <= profile.max_connections(),
+            "limits.max_connections {} exceeds the {} profile ceiling of {}; \
+             lower it or use a profile with a higher ceiling",
+            self.limits.max_connections,
+            profile.name(),
+            profile.max_connections()
+        );
+        anyhow::ensure!(
+            self.limits.tcp_buffer_kib <= profile.max_tcp_buffer_kib(),
+            "limits.tcp_buffer_kib {} exceeds the {} profile ceiling of {}; \
+             lower it or use a profile with a higher ceiling",
+            self.limits.tcp_buffer_kib,
+            profile.name(),
+            profile.max_tcp_buffer_kib()
+        );
+        anyhow::ensure!(
+            self.dns.cache_entries <= profile.max_dns_cache_entries(),
+            "dns.cache_entries {} exceeds the {} profile ceiling of {}; \
+             lower it or use a profile with a higher ceiling",
+            self.dns.cache_entries,
+            profile.name(),
+            profile.max_dns_cache_entries()
         );
         let upstream = self
             .dns
@@ -318,6 +398,54 @@ impl ClientConfig {
         }
         Ok(())
     }
+
+    /// Whether the core has enough configuration to run. A direct (or direct-only rule)
+    /// document does not need an endpoint; a document that needs `PROXY` does.
+    pub fn core_can_run(&self) -> bool {
+        self.core_can_run_with(ResourceProfile::Soft)
+    }
+
+    /// Profile-aware form: the compiled rule set is the one the core will activate.
+    pub fn core_can_run_with(&self, profile: ResourceProfile) -> bool {
+        let Ok(compiled) = self.compile_routing_with(profile.max_rules()) else {
+            return false;
+        };
+        !compiled.requires_proxy(self.routing.mode) || self.active_server().is_ok()
+    }
+
+    /// Compiles the routing document with the endpoints and selected exit that give group
+    /// members and rule targets their names.
+    pub fn compile_routing_with(&self, limit: usize) -> Result<CompiledRouting> {
+        let endpoints: Vec<PolicyEndpoint> = self
+            .endpoints
+            .iter()
+            .map(|endpoint| PolicyEndpoint {
+                id: endpoint.id.clone(),
+                name: endpoint.name.clone(),
+            })
+            .collect();
+        let selected = self.effective_selected_id();
+        let selected_ref = if selected.is_empty() {
+            None
+        } else {
+            Some(selected.as_str())
+        };
+        self.routing.compile_with_context(
+            limit,
+            PolicyContext {
+                endpoints: &endpoints,
+                selected_endpoint: selected_ref,
+                legacy_server: self.endpoints.is_empty() && self.server.is_some(),
+            },
+        )
+    }
+}
+
+fn server_fingerprint(server: &ServerConfig) -> String {
+    let bytes = serde_json::to_vec(server).expect("serialize endpoint config");
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
 }
 
 fn validate_iface(field: &str, name: &str) -> Result<()> {
@@ -493,6 +621,134 @@ pub fn build_pool(
     Pool::new(spec, options).map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Builds the hot-swappable routing snapshot the core prepares and activates.
+///
+/// Only a policy that can select `PROXY` resolves and builds a transport pool. `direct` (and a
+/// direct-only rule set) can start without any configured endpoint.
+pub async fn build_routing_snapshot(
+    config: &ClientConfig,
+    profile: ResourceProfile,
+) -> Result<RoutingSnapshot> {
+    build_routing_snapshot_with_health(config, profile, None).await
+}
+
+/// Builds a snapshot while adopting the previous generation's health registry when supplied.
+pub(crate) async fn build_routing_snapshot_with_health(
+    config: &ClientConfig,
+    profile: ResourceProfile,
+    health: Option<Arc<HealthRegistry>>,
+) -> Result<RoutingSnapshot> {
+    let endpoint_fingerprints = config.endpoint_fingerprints();
+    let mut compiled = config.compile_routing_with(profile.max_rules())?;
+    compiled
+        .groups
+        .set_endpoint_fingerprints(endpoint_fingerprints.clone());
+    if let Some(health) = health {
+        compiled.groups.adopt_health(health);
+    }
+    let selected_id = config.effective_selected_id();
+    let selected_endpoint = config.active_server().ok().map(|_| selected_id.clone());
+    let mut pools = HashMap::new();
+    let mut key_parts = BTreeMap::new();
+    let mut skipped = std::collections::BTreeSet::new();
+    if compiled.requires_proxy(config.routing.mode) {
+        let mut needed = compiled.needed_endpoints(config.routing.mode);
+        let mut strict = compiled.required_endpoints(config.routing.mode);
+        let mut selected_added = match config.routing.mode {
+            RoutingMode::Rule => {
+                needed.insert(selected_id.clone());
+                strict.insert(selected_id.clone());
+                true
+            }
+            _ => false,
+        };
+        loop {
+            for id in std::mem::take(&mut needed) {
+                let (server, label) = if id.is_empty() {
+                    match config.active_server() {
+                        Ok(server) => (server, String::new()),
+                        Err(error) if strict.contains(&id) => return Err(error),
+                        Err(_) => continue,
+                    }
+                } else {
+                    let Some(endpoint) = config.endpoints.iter().find(|endpoint| endpoint.id == id)
+                    else {
+                        anyhow::ensure!(
+                            !strict.contains(&id),
+                            "endpoint {id} referenced by routing is missing"
+                        );
+                        continue;
+                    };
+                    (&endpoint.server, endpoint.id.clone())
+                };
+                let remote = match resolve_address(config, &server.address).await {
+                    Ok(remote) => remote,
+                    Err(error) if strict.contains(&id) => {
+                        return Err(error).with_context(|| {
+                            format!("resolve endpoint {id} ({})", server.address)
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "xp-client: skipping optional endpoint {id} ({}): {error}",
+                            server.address
+                        );
+                        skipped.insert(id);
+                        continue;
+                    }
+                };
+                let pool = match build_pool(config, server, remote) {
+                    Ok(pool) => pool,
+                    Err(error) if strict.contains(&id) => {
+                        return Err(error).with_context(|| format!("build endpoint {id} pool"));
+                    }
+                    Err(error) => {
+                        eprintln!("xp-client: skipping optional endpoint {id}: {error}");
+                        skipped.insert(id);
+                        continue;
+                    }
+                };
+                key_parts.insert(id.clone(), format!("{label}={}", server.address));
+                pools.insert(id, Arc::new(pool));
+            }
+            compiled.groups.exclude_unavailable(&skipped);
+            if !selected_added
+                && config.routing.mode == RoutingMode::Global
+                && compiled
+                    .groups
+                    .can_select_proxy(&PolicyTarget::Group("GLOBAL".to_owned()))
+            {
+                selected_added = true;
+                if pools.contains_key(&selected_id) {
+                    break;
+                }
+                needed.insert(selected_id.clone());
+                strict.insert(selected_id.clone());
+                continue;
+            }
+            break;
+        }
+    } else {
+        compiled.groups.exclude_unavailable(&skipped);
+    }
+    let mut snapshot = RoutingSnapshot {
+        mode: config.routing.mode,
+        rules: compiled,
+        pools,
+        selected_endpoint,
+        wan_iface: config.wan_iface.clone(),
+        endpoint_key: None,
+        endpoint_fingerprints,
+    };
+    let dns_key = match snapshot.dns_route() {
+        DnsRoute::Direct => "direct".to_owned(),
+        DnsRoute::Reject => "reject".to_owned(),
+        DnsRoute::Endpoint(id) => key_parts.get(&id).cloned().unwrap_or(id),
+    };
+    snapshot.endpoint_key = Some(format!("dns={dns_key}"));
+    Ok(snapshot)
+}
+
 /// Ensures the client document has a REALITY private key, generating one when absent.
 pub(crate) fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
     if let Some(key) = &config.reality_private_key
@@ -513,249 +769,5 @@ pub(crate) fn ensure_client_key(config: &mut ClientConfig) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config() -> ClientConfig {
-        ClientConfig {
-            schema_version: 1,
-            wan_iface: Some("wan".into()),
-            tun: TunConfig {
-                name: "xp0".into(),
-                mtu: 1420,
-            },
-            limits: LimitsConfig {
-                max_connections: 256,
-                tcp_buffer_kib: 8,
-            },
-            dns: DnsConfig {
-                upstream: "1.1.1.1:53".into(),
-                cache_entries: 512,
-            },
-            server: None,
-            endpoints: Vec::new(),
-            selected: String::new(),
-            subscription: None,
-            projection: None,
-            reality_private_key: None,
-        }
-    }
-
-    fn hysteria2(address: &str) -> ServerConfig {
-        ServerConfig {
-            address: address.into(),
-            transport: TransportConfig::Hysteria2 {
-                server_name: "hy.example.com".into(),
-                auth: "secret".into(),
-                cert_pin_sha256: None,
-                obfs_password: None,
-                allow_insecure: false,
-            },
-        }
-    }
-
-    #[test]
-    fn accepts_the_shipped_document() {
-        config().validate().expect("defaults are valid");
-    }
-
-    #[test]
-    fn a_cluster_preference_fills_only_an_unpinned_choice() {
-        let mut projected = config();
-        projected.endpoints = vec![
-            Endpoint {
-                id: "a".into(),
-                name: "a".into(),
-                server: hysteria2("a.example.com:443"),
-            },
-            Endpoint {
-                id: "b".into(),
-                name: "b".into(),
-                server: hysteria2("b.example.com:443"),
-            },
-        ];
-        projected.projection = Some(ProjectionState {
-            generation: "g".into(),
-            interval_secs: Some(1800),
-            preferred_selected: "b".into(),
-        });
-        assert_eq!(
-            projected.active_server().unwrap().address,
-            "b.example.com:443"
-        );
-        assert_eq!(projected.effective_interval_secs(), Some(1800));
-
-        // The operator's own pick and cycle always win over the cluster's.
-        projected.selected = "a".into();
-        assert_eq!(
-            projected.active_server().unwrap().address,
-            "a.example.com:443"
-        );
-        projected.subscription = Some(SubscriptionConfig {
-            url: "https://feed.example.com/sub".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-            interval_secs: Some(60),
-        });
-        assert_eq!(projected.effective_interval_secs(), Some(60));
-
-        // A preference the current set cannot resolve falls back to the first endpoint.
-        projected.selected.clear();
-        projected.projection = Some(ProjectionState {
-            generation: "g".into(),
-            interval_secs: None,
-            preferred_selected: "gone".into(),
-        });
-        assert_eq!(
-            projected.active_server().unwrap().address,
-            "a.example.com:443"
-        );
-        assert_eq!(projected.effective_interval_secs(), Some(60));
-    }
-
-    #[test]
-    fn rejects_a_zero_mtu_and_a_zero_connection_cap() {
-        let mut broken = config();
-        broken.tun.mtu = 0;
-        assert!(broken.validate().is_err());
-
-        let mut broken = config();
-        broken.limits.max_connections = 0;
-        assert!(broken.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_a_tun_name_the_kernel_cannot_take() {
-        let mut broken = config();
-        broken.tun.name = "x".repeat(16);
-        assert!(broken.validate().is_err());
-
-        let mut broken = config();
-        broken.tun.name = "xp/0".into();
-        assert!(broken.validate().is_err());
-    }
-
-    #[test]
-    fn rejects_hysteria2_while_the_wan_binding_is_set() {
-        let mut bound = config();
-        bound.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "hy".into(),
-            server: hysteria2("hy.example.com:8443"),
-        });
-        let error = bound.validate().expect_err("must reject");
-        assert!(format!("{error}").contains("wan_iface"), "{error}");
-
-        bound.wan_iface = None;
-        bound.validate().expect("valid without the binding");
-    }
-
-    #[test]
-    fn rejects_a_selection_that_does_not_resolve() {
-        let mut broken = config();
-        broken.selected = "missing".into();
-        broken.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "hy".into(),
-            server: hysteria2("hy.example.com:8443"),
-        });
-        broken.wan_iface = None;
-        assert!(broken.validate().is_err());
-    }
-
-    /// A REALITY endpoint with decodable material, so a test changes one field at a time.
-    fn reality(public_key: &str) -> ServerConfig {
-        ServerConfig {
-            address: "edge.example.com:443".into(),
-            transport: TransportConfig::Reality {
-                server_name: "edge.example.com".into(),
-                server_public_key: public_key.into(),
-                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-                short_id: "0123456789abcdef".into(),
-                path: "/xp-xhttp".into(),
-                uuid: "00000000-0000-0000-0000-000000000000".into(),
-            },
-        }
-    }
-
-    #[test]
-    fn rejects_a_selection_with_no_set_to_resolve_in() {
-        let mut broken = config();
-        broken.selected = "missing".into();
-        let error = broken.validate().expect_err("must reject");
-        assert!(format!("{error}").contains("missing"), "{error}");
-    }
-
-    #[test]
-    fn rejects_key_material_the_core_cannot_decode() {
-        // A feed stores whatever its profile carried, so the decoder - not a non-empty check -
-        // is what keeps an undecodable key off disk.
-        let mut broken = config();
-        broken.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "edge".into(),
-            server: reality("pubkeyA"),
-        });
-        let error = broken.validate().expect_err("must reject the public key");
-        assert!(format!("{error}").contains("edge"), "{error}");
-
-        let mut broken = config();
-        broken.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "ss".into(),
-            server: ServerConfig {
-                address: "ss.example.com:8388".into(),
-                transport: TransportConfig::Ss2022 {
-                    server_psk: "c2hvcnQ=".into(),
-                    user_psk: "c2hvcnQ=".into(),
-                },
-            },
-        });
-        assert!(broken.validate().is_err());
-    }
-
-    #[test]
-    fn accepts_the_key_material_the_core_dials_with() {
-        let mut good = config();
-        good.endpoints.push(Endpoint {
-            id: "a".into(),
-            name: "edge".into(),
-            server: reality("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        });
-        good.validate().expect("decodable material");
-    }
-
-    #[test]
-    fn rejects_an_xhttp_path_the_core_would_refuse() {
-        let bad = TransportConfig::Reality {
-            server_name: "edge.example.com".into(),
-            server_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            short_id: "0123456789abcdef".into(),
-            path: "xp-xhttp".into(),
-            uuid: "00000000-0000-0000-0000-000000000000".into(),
-        };
-        let mut server = ServerConfig {
-            address: "edge.example.com:443".into(),
-            transport: bad,
-        };
-        let error = validate_server("edge", &server, false).expect_err("relative path");
-        assert!(format!("{error}").contains("XHTTP path"), "{error}");
-        if let TransportConfig::Reality { path, .. } = &mut server.transport {
-            path.clear();
-        }
-        assert!(validate_server("edge", &server, false).is_err());
-    }
-
-    #[test]
-    fn splits_bracketed_and_plain_addresses() {
-        assert_eq!(
-            split_host_port("[2001:db8::1]:443").expect("bracketed"),
-            ("2001:db8::1".to_owned(), 443)
-        );
-        assert_eq!(
-            split_host_port("edge.example.com:8443").expect("plain"),
-            ("edge.example.com".to_owned(), 8443)
-        );
-        assert!(split_host_port("edge.example.com").is_err());
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

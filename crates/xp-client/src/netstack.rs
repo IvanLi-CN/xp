@@ -12,6 +12,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::packet_io::PacketIo;
+use crate::routing::{FlowContext, ResolvedTarget};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::udp::UdpMetadata;
@@ -39,9 +40,6 @@ const DNS_PORT: u16 = 53;
 /// reaches the client as SERVFAIL instead of a cancelled session with no bytes written.
 const DNS_TCP_TIMEOUT: Duration = Duration::from_secs(15);
 const DNS_TCP_MAX: usize = 4096;
-/// Datagrams the resolver may be answering at once. Each one holds a task and, on a cache
-/// miss, a tunnel flow; a LAN can send them faster than the tunnel drains them.
-const DNS_INFLIGHT: usize = 64;
 
 /// Stack parameters owned by configuration.
 #[derive(Debug, Clone)]
@@ -53,6 +51,8 @@ pub struct NetstackConfig {
     pub max_connections: usize,
     /// Per-direction buffer for one connection.
     pub buffer_bytes: usize,
+    /// Datagrams the resolver may answer at once (profile-sized).
+    pub dns_inflight: usize,
 }
 
 /// One userspace TCP/IP stack bound to one TUN device.
@@ -96,6 +96,7 @@ struct ConnShared {
     from_tunnel: Mutex<Ring>,
     closed: AtomicBool,
     app_closed: AtomicBool,
+    flow_done: AtomicBool,
     /// Set when the LAN peer half-closed. It ends the LAN→tunnel copy only: the tunnel
     /// may still be returning the response.
     recv_done: AtomicBool,
@@ -116,6 +117,7 @@ impl ConnShared {
             from_tunnel: Mutex::new(Ring::new(ring_bytes)),
             closed: AtomicBool::new(false),
             app_closed: AtomicBool::new(false),
+            flow_done: AtomicBool::new(false),
             recv_done: AtomicBool::new(false),
             app_wake: Notify::new(),
             close_wake: Notify::new(),
@@ -224,7 +226,7 @@ impl Netstack {
             udp_handle,
             dns_rx,
             dns_tx,
-            dns_permits: Arc::new(Semaphore::new(DNS_INFLIGHT)),
+            dns_permits: Arc::new(Semaphore::new(config.dns_inflight.max(1))),
             wake: Arc::new(Notify::new()),
             config,
             metrics,
@@ -322,7 +324,7 @@ impl Netstack {
     fn accept(&mut self, dispatcher: &Arc<Dispatcher>, resolver: &Arc<Resolver>) {
         let sockets = &mut self.sockets;
         let listeners = &mut self.listeners;
-        let mut established: Vec<(SocketHandle, IpEndpoint)> = Vec::new();
+        let mut established: Vec<(SocketHandle, IpEndpoint, Option<IpEndpoint>)> = Vec::new();
         let mut dead: Vec<SocketHandle> = Vec::new();
         for handles in listeners.values_mut() {
             handles.retain(|listener| {
@@ -347,7 +349,7 @@ impl Netstack {
                     | tcp::State::FinWait1
                     | tcp::State::FinWait2 => {
                         if let Some(local) = socket.local_endpoint() {
-                            established.push((handle, local));
+                            established.push((handle, local, socket.remote_endpoint()));
                         }
                         false
                     }
@@ -362,9 +364,14 @@ impl Netstack {
         for handle in dead {
             sockets.remove(handle);
         }
-        for (handle, local) in established {
+        for (handle, local, remote) in established {
             let shared = Arc::new(ConnShared::new(self.config.buffer_bytes, self.wake.clone()));
             let target = Target::new(local.addr.to_string(), local.port);
+            let domain = target
+                .host
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .and_then(|address| resolver.domain_for(address));
             self.conns.push(Conn {
                 handle,
                 shared: shared.clone(),
@@ -381,6 +388,8 @@ impl Netstack {
             let resolver = resolver.clone();
             let metrics = self.metrics.clone();
             let dns = local.port == DNS_PORT;
+            let src = remote.and_then(|endpoint| endpoint.addr.to_string().parse().ok());
+            let src_port = remote.map(|endpoint| endpoint.port);
             tokio::spawn(async move {
                 let stream = StackStream {
                     shared: shared.clone(),
@@ -393,7 +402,16 @@ impl Netstack {
                     .await
                     .unwrap_or(Ok(()))
                 } else {
-                    pump_flow(stream, dispatcher, target, metrics.clone()).await
+                    pump_flow(
+                        stream,
+                        dispatcher,
+                        target,
+                        domain,
+                        src,
+                        src_port,
+                        metrics.clone(),
+                    )
+                    .await
                 };
                 if let Err(error) = result {
                     // A DNS-over-TCP peer that closes, or a stack clocking out an idle
@@ -405,6 +423,7 @@ impl Netstack {
                         eprintln!("xp-client: flow to {} failed: {error}", local.addr);
                     }
                 }
+                shared.flow_done.store(true, Ordering::Release);
                 shared.app_closed.store(true, Ordering::Release);
                 shared.close();
                 metrics.connections_active.fetch_sub(1, Ordering::Relaxed);
@@ -419,27 +438,45 @@ impl Netstack {
         let mut dead: Vec<usize> = Vec::new();
         for (index, conn) in self.conns.iter_mut().enumerate() {
             let socket = sockets.get_mut::<tcp::Socket>(conn.handle);
+            let app_closed = conn.shared.app_closed.load(Ordering::Acquire);
+            let flow_done = conn.shared.flow_done.load(Ordering::Acquire);
+            if flow_done {
+                // The flow task is gone (for example a REJECT decision). Drop queued LAN
+                // bytes even when the socket can no longer receive, so TimeWait can be reaped.
+                conn.shared.to_tunnel.lock().expect("ring").clear();
+            }
             if socket.may_recv() {
                 let mut chunk = [0u8; COPY_CHUNK];
-                loop {
-                    let space = conn.shared.to_tunnel.lock().expect("ring").space();
-                    if space == 0 {
-                        break;
+                if flow_done {
+                    // Drain and drop whatever the LAN peer still sends so the ring cannot
+                    // keep the socket alive until the 300-second idle timeout.
+                    loop {
+                        match socket.recv_slice(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
                     }
-                    let cap = space.min(chunk.len());
-                    match socket.recv_slice(&mut chunk[..cap]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            conn.shared
-                                .to_tunnel
-                                .lock()
-                                .expect("ring")
-                                .push(&chunk[..n]);
-                            conn.last_seen = Instant::now();
-                            metrics
-                                .bytes_from_lan
-                                .fetch_add(n as u64, Ordering::Relaxed);
-                            conn.shared.app_wake.notify_waiters();
+                } else {
+                    loop {
+                        let space = conn.shared.to_tunnel.lock().expect("ring").space();
+                        if space == 0 {
+                            break;
+                        }
+                        let cap = space.min(chunk.len());
+                        match socket.recv_slice(&mut chunk[..cap]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                conn.shared
+                                    .to_tunnel
+                                    .lock()
+                                    .expect("ring")
+                                    .push(&chunk[..n]);
+                                conn.last_seen = Instant::now();
+                                metrics
+                                    .bytes_from_lan
+                                    .fetch_add(n as u64, Ordering::Relaxed);
+                                conn.shared.app_wake.notify_waiters();
+                            }
                         }
                     }
                 }
@@ -471,10 +508,7 @@ impl Netstack {
                 conn.shared.app_wake.notify_waiters();
             }
             let from_tunnel_empty = conn.shared.from_tunnel.lock().expect("ring").is_empty();
-            if conn.shared.app_closed.load(Ordering::Acquire)
-                && !conn.close_sent
-                && from_tunnel_empty
-            {
+            if app_closed && !conn.close_sent && from_tunnel_empty {
                 // FIN only after the last queued byte reached the socket; closing earlier
                 // truncates the response by whatever the ring still held.
                 socket.close();
@@ -577,8 +611,26 @@ async fn pump_flow(
     stream: StackStream,
     dispatcher: Arc<Dispatcher>,
     target: Target,
+    domain: Option<String>,
+    src: Option<std::net::IpAddr>,
+    src_port: Option<u16>,
     metrics: Arc<Metrics>,
 ) -> io::Result<()> {
+    let snapshot = dispatcher.snapshot();
+    let decision = snapshot.decide(&FlowContext {
+        dest: target.host.parse().ok(),
+        port: target.port,
+        domain: domain.as_deref(),
+        src,
+        src_port,
+        network: "tcp",
+        inbound: "TUN",
+        process: None,
+    });
+    if decision == ResolvedTarget::Reject {
+        metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
     // Dial only once the LAN side sends something: a preconnected but idle socket
     // costs buffers, not a tunnel stream.
     let mut first = [0u8; COPY_CHUNK];
@@ -587,9 +639,15 @@ async fn pump_flow(
         return Ok(());
     }
     let flow = dispatcher
-        .connect(&target)
-        .await
-        .map_err(|error| io::Error::other(error.to_string()))?;
+        .connect_routed(&snapshot, &target, decision.clone())
+        .await?;
+    match decision {
+        ResolvedTarget::Direct => metrics.direct_flows.fetch_add(1, Ordering::Relaxed),
+        ResolvedTarget::Proxy | ResolvedTarget::Endpoint(_) => {
+            metrics.proxy_flows.fetch_add(1, Ordering::Relaxed)
+        }
+        ResolvedTarget::Reject => 0,
+    };
     let (mut flow_read, mut flow_write) = tokio::io::split(flow);
     flow_write.write_all(&first[..first_len]).await?;
     let up = async {
@@ -717,6 +775,11 @@ impl Ring {
 
     fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
     }
 
     fn space(&self) -> usize {
@@ -870,87 +933,5 @@ impl TxToken for QueueTxToken<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ring_wraps_without_losing_bytes() {
-        let mut ring = Ring::new(8);
-        assert_eq!(ring.push(b"abcdef"), 6);
-        let mut out = [0u8; 4];
-        assert_eq!(ring.pop_into(&mut out), 4);
-        assert_eq!(&out, b"abcd");
-        assert_eq!(ring.push(b"ghij"), 4);
-        assert_eq!(ring.push(b"klm"), 2);
-        let mut rest = [0u8; 8];
-        assert_eq!(ring.pop_into(&mut rest), 8);
-        assert_eq!(&rest, b"efghijkl");
-    }
-
-    #[test]
-    fn ring_matches_model_under_random_ops() {
-        let mut ring = Ring::new(8);
-        let mut model: VecDeque<u8> = VecDeque::new();
-        let mut seed = 0x1234_5678u64;
-        let mut next = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (seed >> 33) as usize
-        };
-        for _ in 0..20_000 {
-            match next() % 3 {
-                0 => {
-                    let len = next() % 12;
-                    let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-                    let copied = ring.push(&data);
-                    let expected = len.min(8 - model.len());
-                    assert_eq!(copied, expected);
-                    for byte in &data[..copied] {
-                        model.push_back(*byte);
-                    }
-                }
-                1 => {
-                    let mut out = [0u8; 12];
-                    let n = ring.pop_into(&mut out);
-                    let expected = model.len().min(out.len());
-                    assert_eq!(n, expected);
-                    for byte in &out[..n] {
-                        assert_eq!(*byte, model.pop_front().unwrap());
-                    }
-                }
-                _ => {
-                    let peek = ring.peek().to_vec();
-                    let expected = model.len().min(8 - ring.head);
-                    assert_eq!(peek.len(), expected.min(model.len()));
-                    for (i, byte) in peek.iter().enumerate() {
-                        assert_eq!(*byte, model[i]);
-                    }
-                    let n = next() % (peek.len() + 1);
-                    ring.consume(n);
-                    for _ in 0..n {
-                        model.pop_front();
-                    }
-                }
-            }
-            assert_eq!(ring.len, model.len());
-        }
-    }
-
-    #[test]
-    fn sniff_accepts_bare_syn() {
-        // Minimal IPv4 + TCP SYN to port 443, no payload.
-        let mut packet = vec![0u8; 40];
-        packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
-        packet[8] = 64;
-        packet[9] = u8::from(IpProtocol::Tcp);
-        packet[12..16].copy_from_slice(&[192, 168, 1, 2]);
-        packet[16..20].copy_from_slice(&[93, 184, 216, 34]);
-        packet[20..22].copy_from_slice(&40000u16.to_be_bytes());
-        packet[22..24].copy_from_slice(&443u16.to_be_bytes());
-        packet[32] = 0x50;
-        packet[33] = 0x02; // SYN
-        assert_eq!(sniff_tcp(&packet), Some((443, true)));
-        packet[33] = 0x12; // SYN + ACK
-        assert_eq!(sniff_tcp(&packet), Some((443, false)));
-    }
-}
+#[path = "netstack_tests.rs"]
+mod tests;

@@ -574,41 +574,12 @@ impl ResourceMonitorHandle {
         state_store: Option<Arc<tokio::sync::Mutex<crate::state::JsonSnapshotStore>>>,
         runtime_targets: ManagedRuntimeTargets,
     ) -> Self {
-        let store = ResourceStore::open(data_dir).unwrap_or_else(|error| {
-            warn!(error = %error, "resource store unavailable; using memory-only monitoring");
-            ResourceStore::memory()
-        });
-        let alert_progress = store
-            .alerts()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|alert| {
-                (
-                    alert.metric,
-                    AlertProgress {
-                        severity: Some(alert.severity),
-                        streak_minutes: 1,
-                    },
-                )
-            })
-            .collect();
-        let handle = Self {
-            inner: Arc::new(RwLock::new(ResourceState {
-                node_id: node_id.clone(),
-                reader: LinuxResourceReader::with_runtime_targets(
-                    data_dir.to_path_buf(),
-                    runtime_targets,
-                ),
-                collector: CollectorState::default(),
-                samples: VecDeque::with_capacity(MAX_SAMPLES),
-                current: None,
-                rollup: RollupAccumulator::new(),
-                alert_progress,
-                pending_gap: None,
-            })),
-            store: Arc::new(StdMutex::new(store)),
+        let handle = Self::build_with_state_and_runtime_targets(
+            data_dir,
+            node_id,
             state_store,
-        };
+            runtime_targets,
+        );
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let worker = handle.clone();
             runtime.spawn(async move {

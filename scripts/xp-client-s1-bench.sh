@@ -1,5 +1,6 @@
 #!/bin/sh
 # S1 exit gates: single-flow throughput, RSS at 256 connections, 1% loss.
+# Set PROFILE=soft or PROFILE=hard to run the core under a resource profile.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/x86_64-unknown-linux-musl/release}
@@ -150,7 +151,9 @@ ip netns exec xp-s1 "$BIN/xp-proxy" --snapshot "$WORK/snapshot.json" \
     --control-socket "$WORK/px.sock" > px.log 2>&1 &
 PX=$!
 wait_for_tcp 10.99.1.2 24443 || { echo "xp-proxy did not start listening" >&2; cat px.log >&2; exit 3; }
-"$BIN/xp-client" --role core --config client.json --control-socket "$WORK/client.sock" > client.log 2>&1 &
+set -- --role core --config client.json --control-socket "$WORK/client.sock"
+[ -z "${PROFILE:-}" ] || set -- --profile "$PROFILE" "$@"
+"$BIN/xp-client" "$@" > client.log 2>&1 &
 CL=$!
 wait_for_tun xp0 || { echo "xp0 did not appear" >&2; tail -20 client.log >&2; exit 3; }
 ip route replace 10.99.0.1/32 dev xp0
