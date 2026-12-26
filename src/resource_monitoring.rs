@@ -13,12 +13,15 @@ use tokio::{
 };
 use tracing::warn;
 
+mod capability;
+mod recent_rollups;
 mod resource_monitoring_collector;
 mod resource_monitoring_logic;
 mod resource_monitoring_policy;
 mod resource_monitoring_store;
 mod resource_monitoring_targets;
 mod resource_monitoring_wire;
+mod rollup;
 mod snapshot_access;
 pub(crate) use resource_monitoring_collector::unsupported_snapshot;
 use resource_monitoring_collector::{CollectorState, LinuxResourceReader};
@@ -30,9 +33,11 @@ pub use resource_monitoring_policy::{ResourcePolicy, ResourcePolicyOverride};
 use resource_monitoring_store::ResourceStore;
 pub use resource_monitoring_store::{ResourceCapacityError, resource_history_capacity_preflight};
 pub use resource_monitoring_targets::ManagedRuntimeTargets;
+use rollup::RollupAccumulator;
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 pub const MAX_SAMPLES: usize = 240;
+const RECENT_ROLLUP_CAPACITY: usize = 62;
 pub const RESOURCE_HISTORY_SCHEMA: &str = "resource_metrics.v1";
 pub const RESOURCE_HISTORY_STREAM: &str = "resource_metrics-v1";
 pub const RESOURCE_MINUTE_PAYLOAD_LIMIT: usize = 8 * 1024; // ~2 KiB baseline, keep headroom.
@@ -118,12 +123,6 @@ pub enum Capability {
     Supported,
     Partial,
     Unsupported,
-}
-
-impl Capability {
-    fn worst(self, other: Self) -> Self {
-        self.max(other)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +285,12 @@ pub struct ResourceAlert {
     pub latest_bucket_start_unix_seconds: i64,
 }
 
+pub(super) fn refresh_active_alert_timestamps(alerts: &mut [ResourceAlert], bucket: i64) {
+    for alert in alerts {
+        alert.latest_bucket_start_unix_seconds = alert.latest_bucket_start_unix_seconds.max(bucket);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ResourceHistoryPayload {
     Rollup {
@@ -320,206 +325,6 @@ impl ResourceHistoryPayload {
     }
 }
 
-struct RollupAccumulator {
-    bucket: Option<i64>,
-    expected_samples: u32,
-    captured_samples: u32,
-    values: BTreeMap<String, RollupAccumulatorValue>,
-}
-
-#[derive(Debug, Default)]
-struct RollupAccumulatorValue {
-    min: Option<f64>,
-    sum: f64,
-    max: Option<f64>,
-    last: Option<f64>,
-    count: u32,
-    counter_sum: f64,
-    counter_reset: bool,
-    capability: Capability,
-}
-
-impl RollupAccumulator {
-    fn new() -> Self {
-        Self {
-            bucket: None,
-            expected_samples: 4,
-            captured_samples: 0,
-            values: BTreeMap::new(),
-        }
-    }
-
-    fn add(&mut self, snapshot: &ResourceSnapshot, bucket: i64) -> Option<ResourceRollup> {
-        let completed = if self.bucket.is_some() && self.bucket != Some(bucket) {
-            self.finish()
-        } else {
-            None
-        };
-        if self.bucket != Some(bucket) {
-            self.bucket = Some(bucket);
-            self.expected_samples = 4;
-            self.captured_samples = 0;
-            self.values.clear();
-        }
-        self.captured_samples = self.captured_samples.saturating_add(1);
-        self.record(
-            "domain.cpu_busy_percent",
-            snapshot.domain.cpu_busy_percent.value,
-            snapshot.domain.cpu_busy_percent.capability,
-        );
-        self.record(
-            "domain.cpu_iowait_percent",
-            snapshot.domain.cpu_iowait_percent.value,
-            snapshot.domain.cpu_iowait_percent.capability,
-        );
-        self.record(
-            "domain.memory_available_bytes",
-            snapshot
-                .domain
-                .memory_available_bytes
-                .value
-                .map(|value| value as f64),
-            snapshot.domain.memory_available_bytes.capability,
-        );
-        self.record(
-            "domain.memory_total_bytes",
-            snapshot
-                .domain
-                .memory_total_bytes
-                .value
-                .map(|value| value as f64),
-            snapshot.domain.memory_total_bytes.capability,
-        );
-        self.record(
-            "domain.load1",
-            snapshot.domain.load1.value,
-            snapshot.domain.load1.capability,
-        );
-        self.record(
-            "domain.swap_total_bytes",
-            snapshot
-                .domain
-                .swap_total_bytes
-                .value
-                .map(|value| value as f64),
-            snapshot.domain.swap_total_bytes.capability,
-        );
-        self.record(
-            "domain.swap_free_bytes",
-            snapshot
-                .domain
-                .swap_free_bytes
-                .value
-                .map(|value| value as f64),
-            snapshot.domain.swap_free_bytes.capability,
-        );
-        for filesystem in &snapshot.domain.filesystems {
-            self.record(
-                &format!("domain.filesystem.{}.used_percent", filesystem.mount),
-                filesystem.used_percent,
-                filesystem.capability,
-            );
-            self.record(
-                &format!("domain.filesystem.{}.used_inode_percent", filesystem.mount),
-                filesystem.used_inode_percent,
-                filesystem.capability,
-            );
-        }
-        for runtime in &snapshot.runtimes {
-            self.record(
-                &format!("{}.cpu_percent", runtime.role.as_str()),
-                runtime.metrics.cpu_percent.value,
-                runtime.metrics.cpu_percent.capability,
-            );
-            self.record(
-                &format!("{}.rss_bytes", runtime.role.as_str()),
-                runtime.metrics.rss_bytes.value.map(|value| value as f64),
-                runtime.metrics.rss_bytes.capability,
-            );
-            self.record(
-                &format!("{}.pss_bytes", runtime.role.as_str()),
-                runtime.metrics.pss_bytes.value.map(|value| value as f64),
-                runtime.metrics.pss_bytes.capability,
-            );
-            self.record(
-                &format!("{}.read_bytes_per_second", runtime.role.as_str()),
-                runtime.metrics.read_bytes_per_second.value,
-                runtime.metrics.read_bytes_per_second.capability,
-            );
-            self.record(
-                &format!("{}.write_bytes_per_second", runtime.role.as_str()),
-                runtime.metrics.write_bytes_per_second.value,
-                runtime.metrics.write_bytes_per_second.capability,
-            );
-            self.record(
-                &format!("{}.fd_count", runtime.role.as_str()),
-                runtime.metrics.fd_count.value.map(|value| value as f64),
-                runtime.metrics.fd_count.capability,
-            );
-            self.record(
-                &format!("{}.thread_count", runtime.role.as_str()),
-                runtime.metrics.thread_count.value.map(|value| value as f64),
-                runtime.metrics.thread_count.capability,
-            );
-        }
-        completed
-    }
-
-    fn record(&mut self, key: &str, value: Option<f64>, capability: Capability) {
-        let entry = self.values.entry(key.to_string()).or_default();
-        entry.capability = entry.capability.worst(capability);
-        let Some(value) = value else {
-            if key.ends_with("read_bytes_per_second") || key.ends_with("write_bytes_per_second") {
-                entry.counter_reset = true;
-            }
-            return;
-        };
-        entry.min = Some(entry.min.map_or(value, |current| current.min(value)));
-        entry.max = Some(entry.max.map_or(value, |current| current.max(value)));
-        entry.sum += value;
-        if key.ends_with("read_bytes_per_second") || key.ends_with("write_bytes_per_second") {
-            entry.counter_sum += value * SAMPLE_INTERVAL.as_secs_f64();
-        }
-        entry.last = Some(value);
-        entry.count = entry.count.saturating_add(1);
-    }
-
-    fn finish(&mut self) -> Option<ResourceRollup> {
-        let bucket = self.bucket?;
-        let values = self
-            .values
-            .iter()
-            .map(|(key, value)| {
-                (
-                    key.clone(),
-                    RollupValue {
-                        min: value.min,
-                        mean: (value.count > 0).then(|| value.sum / f64::from(value.count)),
-                        max: value.max,
-                        last: value.last,
-                        counter_delta: (!value.counter_reset && value.counter_sum > 0.0)
-                            .then_some(value.counter_sum),
-                        capability: value.capability,
-                    },
-                )
-            })
-            .collect();
-        Some(ResourceRollup {
-            node_id: String::new(),
-            bucket_start_unix_seconds: bucket,
-            expected_samples: self.expected_samples,
-            captured_samples: self.captured_samples,
-            capability: self
-                .values
-                .values()
-                .fold(Capability::Supported, |current, value| {
-                    current.worst(value.capability)
-                }),
-            values,
-        })
-    }
-}
-
 #[derive(Clone)]
 pub struct ResourceMonitorHandle {
     inner: Arc<RwLock<ResourceState>>,
@@ -534,7 +339,9 @@ struct ResourceState {
     samples: VecDeque<ResourceSnapshot>,
     current: Option<ResourceSnapshot>,
     rollup: RollupAccumulator,
+    recent_rollups: VecDeque<ResourceRollup>,
     alert_progress: HashMap<String, AlertProgress>,
+    active_alerts: Vec<ResourceAlert>,
     pending_gap: Option<ResourceGap>,
 }
 
@@ -672,6 +479,10 @@ impl ResourceMonitorHandle {
                 rollup.node_id = state.node_id.clone();
                 rollup
             });
+            if let Some(rollup) = &rollup {
+                state.recent_rollups.push_front(rollup.clone());
+                state.recent_rollups.truncate(RECENT_ROLLUP_CAPACITY);
+            }
             let alert_actions = rollup
                 .as_ref()
                 .map(|rollup| state.evaluate_alerts(rollup, &policy))
@@ -751,17 +562,33 @@ impl ResourceMonitorHandle {
                 }
             }
             if let Ok(mut store) = self.store.lock() {
-                for action in alert_actions {
+                for action in &alert_actions {
                     match action {
                         ResourceAlertAction::Open(alert) => {
-                            let _ = store.save_alert(&alert);
+                            let _ = store.save_alert(alert);
                         }
                         ResourceAlertAction::Recover(id) => {
-                            let _ = store.clear_alert(&id);
+                            let _ = store.clear_alert(id);
                         }
                     }
                 }
             }
+            let mut state = self.inner.write().await;
+            for action in alert_actions {
+                match action {
+                    ResourceAlertAction::Open(alert) => {
+                        state.active_alerts.retain(|current| current.id != alert.id);
+                        state.active_alerts.push(alert);
+                    }
+                    ResourceAlertAction::Recover(id) => {
+                        state.active_alerts.retain(|current| current.id != id);
+                    }
+                }
+            }
+            refresh_active_alert_timestamps(
+                &mut state.active_alerts,
+                rollup.bucket_start_unix_seconds,
+            );
         }
         let _ = snapshot;
     }
@@ -907,6 +734,10 @@ impl ResourceMonitorHandle {
             .ok()
             .and_then(|store| store.alerts().ok())
             .unwrap_or_default()
+    }
+
+    pub async fn alerts_cached(&self) -> Vec<ResourceAlert> {
+        self.inner.read().await.active_alerts.clone()
     }
 
     pub fn pending_rollups(&self, limit: usize) -> Vec<ResourceRollup> {

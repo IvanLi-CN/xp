@@ -1,13 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
 };
 
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Duration, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 
+mod bitmap;
+mod bitmap_b64;
+mod geo;
 mod warnings;
+use bitmap::*;
+use geo::*;
 pub use warnings::{InboundIpUsageWarning, build_warnings};
 
 pub const INBOUND_IP_USAGE_SCHEMA_VERSION: u32 = 1;
@@ -105,6 +110,14 @@ pub struct PersistedInboundIpUsage {
     pub latest_minute: Option<String>,
     #[serde(default)]
     pub online_stats_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "bitmap_b64")]
+    pub sampled_minutes: Vec<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "bitmap_b64::map"
+    )]
+    pub sampled_minutes_by_node: BTreeMap<String, Vec<u8>>,
     #[serde(default)]
     pub memberships: BTreeMap<String, PersistedInboundIpMembership>,
 }
@@ -117,6 +130,8 @@ impl Default for PersistedInboundIpUsage {
             minutes_window: MINUTES_WINDOW,
             latest_minute: None,
             online_stats_unavailable: false,
+            sampled_minutes: Vec::new(),
+            sampled_minutes_by_node: BTreeMap::new(),
             memberships: BTreeMap::new(),
         }
     }
@@ -203,43 +218,83 @@ impl PersistedInboundIpUsage {
         let memberships = self
             .memberships
             .values()
-            .filter(|membership| membership.node_id == node_id);
-        let mut first_observed = None;
-        let mut has_records = false;
-        for record in memberships
-            .clone()
+            .filter(|membership| membership.node_id == node_id)
+            .collect::<Vec<_>>();
+        let node_ids = self
+            .memberships
+            .values()
+            .map(|membership| membership.node_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let sampled = self
+            .sampled_minutes_by_node
+            .get(node_id)
+            .filter(|bitmap| bitmap.len() == BITMAP_BYTES)
+            .cloned()
+            .unwrap_or_else(|| {
+                let single_node_global = self.sampled_minutes_by_node.is_empty()
+                    && node_ids.len() <= 1
+                    && (node_ids.is_empty() || node_ids.contains(node_id))
+                    && self.sampled_minutes.len() == BITMAP_BYTES;
+                if single_node_global {
+                    self.sampled_minutes.clone()
+                } else {
+                    self.membership_sampled_bitmap(node_id)
+                }
+            });
+        let memberships = memberships
+            .into_iter()
             .flat_map(|membership| membership.ips.values())
+            .collect::<Vec<_>>();
+        (0..MINUTES_WINDOW)
+            .filter(|index| get_bit(&sampled, *index))
+            .map(|index| {
+                let count = memberships
+                    .iter()
+                    .filter(|record| get_bit(&record.bitmap, index))
+                    .count() as u32;
+                InboundIpUsageSeriesPoint {
+                    minute: rfc3339_minute(
+                        latest - Duration::minutes((MINUTES_WINDOW - 1 - index) as i64),
+                    ),
+                    count,
+                }
+            })
+            .collect()
+    }
+
+    fn membership_sampled_bitmap(&self, node_id: &str) -> Vec<u8> {
+        let mut sampled = zero_bitmap();
+        for membership in self
+            .memberships
+            .values()
+            .filter(|membership| membership.node_id == node_id)
         {
-            has_records = true;
-            let observed = parse_minute(&record.first_seen_at);
-            if first_observed.is_none_or(|current| observed.is_some_and(|value| value < current)) {
-                first_observed = observed;
-            }
-        }
-        if !has_records {
-            return Vec::new();
-        }
-        let start_index = repository_start_index(latest, first_observed);
-        let mut counts = vec![0u32; MINUTES_WINDOW - start_index];
-        for record in memberships.flat_map(|membership| membership.ips.values()) {
-            for (offset, count) in counts.iter_mut().enumerate() {
-                if get_bit(&record.bitmap, start_index + offset) {
-                    *count = count.saturating_add(1);
+            for record in membership.ips.values() {
+                for index in 0..MINUTES_WINDOW {
+                    if get_bit(&record.bitmap, index) {
+                        set_bit(&mut sampled, index, true);
+                    }
                 }
             }
         }
+        sampled
+    }
 
-        counts
-            .into_iter()
-            .enumerate()
-            .map(|(offset, count)| InboundIpUsageSeriesPoint {
-                minute: rfc3339_minute(
-                    latest
-                        - Duration::minutes((MINUTES_WINDOW - 1 - (start_index + offset)) as i64),
-                ),
-                count,
-            })
-            .collect()
+    fn seed_sampled_bitmap_for_node(
+        &self,
+        node_id: &str,
+        existing_node_ids: &BTreeSet<&str>,
+        legacy_global_allowed: bool,
+    ) -> Vec<u8> {
+        let global_seed = legacy_global_allowed
+            && (existing_node_ids.is_empty()
+                || (existing_node_ids.len() == 1 && existing_node_ids.contains(node_id)))
+            && self.sampled_minutes.len() == BITMAP_BYTES;
+        if global_seed {
+            self.sampled_minutes.clone()
+        } else {
+            self.membership_sampled_bitmap(node_id)
+        }
     }
     fn collect_known_geo_by_ip_surviving_shift(
         &self,
@@ -274,6 +329,31 @@ impl PersistedInboundIpUsage {
             self.minutes_window = MINUTES_WINDOW;
             changed = true;
         }
+        if self.sampled_minutes.len() != BITMAP_BYTES {
+            if self.sampled_minutes.is_empty() {
+                let mut sampled = zero_bitmap();
+                for record in self
+                    .memberships
+                    .values()
+                    .flat_map(|membership| membership.ips.values())
+                {
+                    for index in 0..MINUTES_WINDOW {
+                        if get_bit(&record.bitmap, index) {
+                            set_bit(&mut sampled, index, true);
+                        }
+                    }
+                }
+                self.sampled_minutes = sampled;
+            } else {
+                let _ = normalize_bitmap(&mut self.sampled_minutes);
+            }
+            changed = true;
+        }
+        for bitmap in self.sampled_minutes_by_node.values_mut() {
+            if normalize_bitmap(bitmap) {
+                changed = true;
+            }
+        }
 
         let before_len = self.memberships.len();
         self.memberships
@@ -287,7 +367,9 @@ impl PersistedInboundIpUsage {
             let before_ips = membership.ips.len();
             let mut empty_ips = Vec::new();
             for (ip, record) in &mut membership.ips {
-                normalize_bitmap(&mut record.bitmap);
+                if normalize_bitmap(&mut record.bitmap) {
+                    changed = true;
+                }
                 let minutes = count_bitmap_bits(&record.bitmap) as u32;
                 if record.minutes != minutes {
                     record.minutes = minutes;
@@ -309,6 +391,26 @@ impl PersistedInboundIpUsage {
         }
         for membership_key in empty_memberships {
             self.memberships.remove(&membership_key);
+        }
+        if self.sampled_minutes_by_node.is_empty() && !self.memberships.is_empty() {
+            let existing_node_ids = self
+                .memberships
+                .values()
+                .map(|membership| membership.node_id.as_str())
+                .collect::<BTreeSet<_>>();
+            let seeded = existing_node_ids
+                .iter()
+                .map(|node_id| {
+                    (
+                        (*node_id).to_string(),
+                        self.seed_sampled_bitmap_for_node(node_id, &existing_node_ids, true),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !seeded.is_empty() {
+                self.sampled_minutes_by_node = seeded;
+                changed = true;
+            }
         }
         changed
     }
@@ -442,6 +544,48 @@ impl PersistedInboundIpUsage {
         }
 
         changed |= self.advance_to_minute(minute);
+        changed |= normalize_bitmap(&mut self.sampled_minutes);
+        if !get_bit(&self.sampled_minutes, MINUTES_WINDOW - 1) {
+            set_bit(&mut self.sampled_minutes, MINUTES_WINDOW - 1, true);
+            changed = true;
+        }
+        let existing_node_ids = self
+            .memberships
+            .values()
+            .map(|membership| membership.node_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut sampled_nodes = samples
+            .iter()
+            .map(|sample| sample.node_id.clone())
+            .collect::<BTreeSet<_>>();
+        if sampled_nodes.is_empty() {
+            sampled_nodes.extend(
+                existing_node_ids
+                    .iter()
+                    .map(|node_id| (*node_id).to_string()),
+            );
+            sampled_nodes.extend(self.sampled_minutes_by_node.keys().cloned());
+        }
+        let legacy_global_allowed = self.sampled_minutes_by_node.is_empty();
+        for node_id in sampled_nodes {
+            if let Some(bitmap) = self.sampled_minutes_by_node.get_mut(&node_id) {
+                changed |= normalize_bitmap(bitmap);
+                if !get_bit(bitmap, MINUTES_WINDOW - 1) {
+                    set_bit(bitmap, MINUTES_WINDOW - 1, true);
+                    changed = true;
+                }
+            } else {
+                let mut bitmap = self.seed_sampled_bitmap_for_node(
+                    &node_id,
+                    &existing_node_ids,
+                    legacy_global_allowed,
+                );
+                normalize_bitmap(&mut bitmap);
+                set_bit(&mut bitmap, MINUTES_WINDOW - 1, true);
+                self.sampled_minutes_by_node.insert(node_id, bitmap);
+                changed = true;
+            }
+        }
 
         let mut known_geo_by_ip = if allow_geo_reuse {
             self.collect_known_geo_by_ip()
@@ -488,7 +632,9 @@ impl PersistedInboundIpUsage {
 
             for ip in unique_ips {
                 let record = membership.ips.entry(ip.clone()).or_default();
-                normalize_bitmap(&mut record.bitmap);
+                if normalize_bitmap(&mut record.bitmap) {
+                    changed = true;
+                }
                 let was_empty = record.minutes == 0;
                 let already_present = get_bit(&record.bitmap, MINUTES_WINDOW - 1);
                 if !already_present {
@@ -532,6 +678,8 @@ impl PersistedInboundIpUsage {
     fn advance_to_minute(&mut self, minute: DateTime<Utc>) -> bool {
         let Some(previous) = self.latest_minute_dt() else {
             self.latest_minute = Some(rfc3339_minute(minute));
+            self.sampled_minutes = zero_bitmap();
+            self.sampled_minutes_by_node.clear();
             return true;
         };
         let shift = minute.signed_duration_since(previous).num_minutes();
@@ -542,6 +690,8 @@ impl PersistedInboundIpUsage {
         let shift = shift as usize;
         if shift >= MINUTES_WINDOW {
             self.memberships.clear();
+            self.sampled_minutes.fill(0);
+            self.sampled_minutes_by_node.clear();
         } else {
             let mut empty_memberships = Vec::new();
             for (membership_key, membership) in &mut self.memberships {
@@ -562,6 +712,11 @@ impl PersistedInboundIpUsage {
             }
             for membership_key in empty_memberships {
                 self.memberships.remove(&membership_key);
+            }
+            shift_bitmap(&mut self.sampled_minutes, shift);
+            for bitmap in self.sampled_minutes_by_node.values_mut() {
+                normalize_bitmap(bitmap);
+                shift_bitmap(bitmap, shift);
             }
         }
 
@@ -700,178 +855,9 @@ fn parse_minute(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| floor_minute(dt.with_timezone(&Utc)))
 }
 
-fn repository_start_index(latest: DateTime<Utc>, first_observed: Option<DateTime<Utc>>) -> usize {
-    first_observed.map_or(0, |first_observed| {
-        let window_start = latest - Duration::minutes((MINUTES_WINDOW - 1) as i64);
-        first_observed
-            .signed_duration_since(window_start)
-            .num_minutes()
-            .clamp(0, (MINUTES_WINDOW - 1) as i64) as usize
-    })
-}
-
-fn zero_bitmap() -> Vec<u8> {
-    vec![0; BITMAP_BYTES]
-}
-
-fn normalize_bitmap(bitmap: &mut Vec<u8>) {
-    if bitmap.len() < BITMAP_BYTES {
-        bitmap.resize(BITMAP_BYTES, 0);
-    } else if bitmap.len() > BITMAP_BYTES {
-        bitmap.truncate(BITMAP_BYTES);
-    }
-}
-
 pub(crate) fn normalize_ip_string(raw: &str) -> Option<String> {
     raw.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
-
-// Keep geo lookups restricted to globally routable IPs. This prevents repeatedly scheduling
-// best-effort async lookups for RFC1918/CGNAT/documentation/etc addresses that can never be
-// enriched by the external geo provider.
-fn is_global_geo_ip(raw: &str) -> bool {
-    match raw.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => is_public_ipv4(ip),
-        Ok(IpAddr::V6(ip)) => is_public_ipv6(ip),
-        Err(_) => false,
-    }
-}
-
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    if ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-    {
-        return false;
-    }
-
-    let [a, b, c, _d] = ip.octets();
-
-    // 0.0.0.0/8 (also includes 0.0.0.0/32)
-    if a == 0 {
-        return false;
-    }
-
-    // RFC 6598 carrier-grade NAT: 100.64.0.0/10
-    if a == 100 && (64..=127).contains(&b) {
-        return false;
-    }
-
-    // RFC 6890 IETF Protocol Assignments: 192.0.0.0/24
-    if a == 192 && b == 0 && c == 0 {
-        return false;
-    }
-
-    // RFC 2544 benchmarking: 198.18.0.0/15
-    if a == 198 && (b == 18 || b == 19) {
-        return false;
-    }
-
-    // Reserved for future use: 240.0.0.0/4
-    if a >= 240 {
-        return false;
-    }
-
-    true
-}
-
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    // Treat IPv4-mapped/compatible addresses as IPv4 for public range checks.
-    if let Some(v4) = ip.to_ipv4() {
-        return is_public_ipv4(v4);
-    }
-
-    let segments = ip.segments();
-    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    !ip.is_loopback()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !ip.is_unique_local()
-        && !ip.is_unicast_link_local()
-        && !is_documentation
-}
-
-fn get_bit(bitmap: &[u8], index: usize) -> bool {
-    let byte_index = index / 8;
-    let bit_index = index % 8;
-    bitmap
-        .get(byte_index)
-        .map(|value| value & (1 << bit_index) != 0)
-        .unwrap_or(false)
-}
-
-fn set_bit(bitmap: &mut [u8], index: usize, value: bool) {
-    let byte_index = index / 8;
-    let bit_index = index % 8;
-    if let Some(byte) = bitmap.get_mut(byte_index) {
-        if value {
-            *byte |= 1 << bit_index;
-        } else {
-            *byte &= !(1 << bit_index);
-        }
-    }
-}
-
-fn count_bitmap_bits(bitmap: &[u8]) -> usize {
-    bitmap.iter().map(|byte| byte.count_ones() as usize).sum()
-}
-
-fn bitmap_has_any_bit_after_shift(bitmap: &[u8], shift: usize) -> bool {
-    if shift == 0 {
-        return bitmap.iter().any(|byte| *byte != 0);
-    }
-    if shift >= MINUTES_WINDOW {
-        return false;
-    }
-    let start_byte = shift / 8;
-    let start_bit = shift % 8;
-    for (index, byte) in bitmap.iter().enumerate().skip(start_byte) {
-        let mut value = *byte;
-        if index == start_byte && start_bit != 0 {
-            value &= !((1u8 << start_bit) - 1);
-        }
-        if value != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-fn shift_bitmap(bitmap: &mut Vec<u8>, shift: usize) {
-    normalize_bitmap(bitmap);
-    if shift == 0 {
-        return;
-    }
-    if shift >= MINUTES_WINDOW {
-        bitmap.fill(0);
-        return;
-    }
-
-    let old = bitmap.clone();
-    bitmap.fill(0);
-    for index in shift..MINUTES_WINDOW {
-        if get_bit(&old, index) {
-            set_bit(bitmap, index - shift, true);
-        }
-    }
-}
-
-fn extract_window_flags(bitmap: &[u8], start_index: usize, len: usize) -> Vec<bool> {
-    (0..len)
-        .map(|offset| get_bit(bitmap, start_index + offset))
-        .collect()
-}
-
-fn union_flags(target: &mut [bool], source: &[bool]) {
-    for (target_bit, source_bit) in target.iter_mut().zip(source.iter()) {
-        *target_bit = *target_bit || *source_bit;
-    }
-}
-
 fn build_segments(
     flags: &[bool],
     window_start_dt: DateTime<Utc>,
@@ -905,40 +891,6 @@ fn build_segments(
     segments
 }
 
-fn format_region(geo: &PersistedInboundIpGeo) -> String {
-    let mut parts = Vec::new();
-    if !geo.country.is_empty() {
-        parts.push(geo.country.clone());
-    }
-    if !geo.region.is_empty() {
-        if looks_like_subdivision_code(&geo.region) && !geo.city.is_empty() {
-            parts.push(format!("{} ({})", geo.city, geo.region));
-        } else {
-            parts.push(geo.region.clone());
-        }
-    } else if parts.is_empty() && !geo.city.is_empty() {
-        parts.push(geo.city.clone());
-    }
-    parts.join(" ")
-}
-
-fn looks_like_subdivision_code(raw: &str) -> bool {
-    let raw = raw.trim();
-    let len = raw.len();
-    if !(2..=3).contains(&len) {
-        return false;
-    }
-    raw.chars()
-        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
-fn geo_is_default(geo: &PersistedInboundIpGeo) -> bool {
-    geo.country.is_empty()
-        && geo.region.is_empty()
-        && geo.city.is_empty()
-        && geo.operator.is_empty()
-}
-
 #[derive(Debug, Clone)]
 struct AggregatedIp {
     flags: Vec<bool>,
@@ -954,37 +906,6 @@ struct AggregatedLane {
     endpoint_tag: String,
     ip: String,
     flags: Vec<bool>,
-}
-
-mod bitmap_b64 {
-    use super::{BITMAP_BYTES, STANDARD, zero_bitmap};
-    use base64::Engine as _;
-    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
-
-    pub fn serialize<S>(bitmap: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&STANDARD.encode(bitmap))
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        let mut decoded = STANDARD.decode(raw.as_bytes()).map_err(D::Error::custom)?;
-        if decoded.len() < BITMAP_BYTES {
-            decoded.resize(BITMAP_BYTES, 0);
-        } else if decoded.len() > BITMAP_BYTES {
-            decoded.truncate(BITMAP_BYTES);
-        }
-        if decoded.is_empty() {
-            Ok(zero_bitmap())
-        } else {
-            Ok(decoded)
-        }
-    }
 }
 
 #[cfg(test)]

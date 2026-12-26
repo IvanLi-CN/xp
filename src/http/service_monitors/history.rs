@@ -21,12 +21,18 @@ use crate::{
     },
 };
 
+mod prometheus;
+use prometheus::prometheus_service_monitor_history;
+
 pub(super) async fn admin_get_service_monitor_history(
     Extension(state): Extension<AppState>,
     Path(monitor_id): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<ServiceMonitorHistoryResponse>, ApiError> {
-    let _monitor = super::monitor_for(&state, &monitor_id).await?;
+    let monitor = super::monitor_for(&state, &monitor_id).await?;
+    if monitor.lifecycle == crate::uptime_monitor::MonitorLifecycle::Deleted {
+        return Err(ApiError::not_found("service monitor not found"));
+    }
     let now = super::now_unix_seconds();
     let end = query.to.unwrap_or(now).min(now);
     let start = query
@@ -40,6 +46,23 @@ pub(super) async fn admin_get_service_monitor_history(
     let requested_limit = query.limit.unwrap_or(MAX_HISTORY_POINTS);
     let limit = requested_limit.clamp(1, MAX_HISTORY_POINTS);
     let (resolution, seconds) = select_resolution(query.resolution.as_deref(), start, end, limit)?;
+    if let Some(client) = super::super::prometheus_history::client(&state) {
+        return Ok(Json(
+            prometheus_service_monitor_history(
+                client,
+                &state.cluster.cluster_id,
+                &monitor_id,
+                start,
+                end,
+                &resolution,
+                seconds,
+                limit,
+                query.observer_id.as_deref(),
+                now,
+            )
+            .await?,
+        ));
+    }
     let repository = super::super::history_repository::query_service_monitor_history(
         &state,
         &monitor_id,
@@ -237,6 +260,20 @@ pub(super) async fn admin_get_service_monitor_history(
     }))
 }
 
+fn escape_label(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_expected_slots(
     payload: &UptimeHistoryPayload,
     start: u64,

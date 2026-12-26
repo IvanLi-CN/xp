@@ -80,7 +80,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   `admin.metrics-scrape-v1` 能力的节点可以被广告。目标目录不做活体探测。
 - REQ-MET-ADDRESS: 目标地址由 `api_base_url` 的 origin 推导：host 与 port 原样保留，origin 省略
   端口时使用 443。协议与路径以
-  `__scheme__`、`__metrics_path__` 标签表达。同一地址出现多次时整批丢弃，不做静默合并。
+  `__scheme__`、`__metrics_path__` 标签表达，并附加保留的 `metrics_path` 标签区分同一地址的
+  多条抓取路径。同一地址出现多次时整批丢弃，不做静默合并。
 - REQ-MET-LABELS: 序列只携带 `version`、`role`、`mount`、`state`、`metric` 这些有界标签；
   `cluster` 与 `node` 只作为 scrape target 标签附加，不进入序列。用户、membership、IP、
   Endpoint 标识既不得成为序列标签，也不得成为 target 标签。

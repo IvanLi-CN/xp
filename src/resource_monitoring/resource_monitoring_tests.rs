@@ -327,7 +327,9 @@ async fn sample_ring_is_bounded() {
             samples: VecDeque::with_capacity(MAX_SAMPLES),
             current: None,
             rollup: RollupAccumulator::new(),
+            recent_rollups: VecDeque::new(),
             alert_progress: HashMap::new(),
+            active_alerts: Vec::new(),
             pending_gap: None,
         })),
         store: Arc::new(StdMutex::new(ResourceStore::memory())),
@@ -337,6 +339,44 @@ async fn sample_ring_is_bounded() {
         handle.sample_once().await;
     }
     assert_eq!(handle.inner.read().await.samples.len(), MAX_SAMPLES);
+}
+
+#[tokio::test]
+async fn recent_rollups_keep_one_extra_bucket_for_replay_overflow() {
+    let directory = tempfile::tempdir().unwrap();
+    let rollups = (0..RECENT_ROLLUP_CAPACITY)
+        .rev()
+        .map(|index| ResourceRollup {
+            node_id: xp_test_fixtures::primary_node_id().to_owned(),
+            bucket_start_unix_seconds: 1_765_000_020 + index as i64 * 60,
+            expected_samples: 4,
+            captured_samples: 4,
+            capability: Capability::Supported,
+            values: BTreeMap::new(),
+        })
+        .collect::<VecDeque<_>>();
+    let handle = ResourceMonitorHandle {
+        inner: Arc::new(RwLock::new(ResourceState {
+            node_id: xp_test_fixtures::primary_node_id().to_owned(),
+            reader: LinuxResourceReader::with_runtime_targets(
+                directory.path().to_path_buf(),
+                ManagedRuntimeTargets::default(),
+            ),
+            collector: CollectorState::default(),
+            samples: VecDeque::with_capacity(MAX_SAMPLES),
+            current: None,
+            rollup: RollupAccumulator::new(),
+            recent_rollups: rollups,
+            alert_progress: HashMap::new(),
+            active_alerts: Vec::new(),
+            pending_gap: None,
+        })),
+        store: Arc::new(StdMutex::new(ResourceStore::memory())),
+        state_store: None,
+    };
+    let selected = handle.recent_rollups(62).await;
+    assert_eq!(selected.len(), 62);
+    assert!(selected[0].bucket_start_unix_seconds < selected[61].bucket_start_unix_seconds);
 }
 
 #[test]
@@ -352,7 +392,9 @@ fn alert_policy_emits_one_open_and_one_recovery_transition() {
         samples: VecDeque::new(),
         current: None,
         rollup: RollupAccumulator::new(),
+        recent_rollups: VecDeque::new(),
         alert_progress: HashMap::new(),
+        active_alerts: Vec::new(),
         pending_gap: None,
     };
     let policy = ResourcePolicy {
@@ -378,6 +420,26 @@ fn alert_policy_emits_one_open_and_one_recovery_transition() {
 }
 
 #[test]
+fn active_alert_timestamp_advances_with_new_rollup_bucket() {
+    let opened_at = xp_test_fixtures::baseline_timestamp().to_string();
+    let mut alerts = vec![ResourceAlert {
+        id: "node-a:node.cpu_busy_percent".to_string(),
+        alert_type: "resource_threshold".to_string(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
+        scope: "node".to_string(),
+        metric: "cpu_busy_percent".to_string(),
+        severity: "critical".to_string(),
+        opened_at: opened_at.clone(),
+        latest_bucket_start_unix_seconds: 60,
+    }];
+    refresh_active_alert_timestamps(&mut alerts, 120);
+    assert_eq!(alerts[0].latest_bucket_start_unix_seconds, 120);
+    assert_eq!(alerts[0].opened_at, opened_at);
+    refresh_active_alert_timestamps(&mut alerts, 90);
+    assert_eq!(alerts[0].latest_bucket_start_unix_seconds, 120);
+}
+
+#[test]
 fn xp_pss_budget_alerts_at_fixed_warning_and_critical_thresholds() {
     let directory = tempfile::tempdir().unwrap();
     let mut state = ResourceState {
@@ -390,7 +452,9 @@ fn xp_pss_budget_alerts_at_fixed_warning_and_critical_thresholds() {
         samples: VecDeque::new(),
         current: None,
         rollup: RollupAccumulator::new(),
+        recent_rollups: VecDeque::new(),
         alert_progress: HashMap::new(),
+        active_alerts: Vec::new(),
         pending_gap: None,
     };
     let mut rollup = ResourceRollup {

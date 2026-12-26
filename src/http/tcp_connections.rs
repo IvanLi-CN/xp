@@ -32,6 +32,8 @@ use super::{
     ApiError, AppState, InternalSignatureAuth, history_repository, mesh, send_mesh_internal_read,
 };
 
+mod prometheus;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryWindow {
     Hours24,
@@ -680,6 +682,20 @@ pub(super) async fn admin_get_node_tcp_connections(
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
 
+    if let Some(response) = prometheus::maybe_prometheus_response(
+        &state,
+        &node,
+        window,
+        resolution,
+        &query,
+        subjects_limit,
+        compact,
+    )
+    .await?
+    {
+        return Ok(response);
+    }
+
     // 30d/90d come from a ready repository and never depend on the target node being online.
     if window.is_long_term() {
         return admin_get_node_tcp_connections_from_repository(
@@ -817,11 +833,24 @@ pub(super) async fn admin_get_node_tcp_connections_from_repository(
     resolution: RequestedResolution,
     params: RepositoryHistoryParams<'_>,
 ) -> Result<Response, ApiError> {
+    let compact = params.compact;
+    let (report, snapshot) =
+        load_repository_tcp_connections(state, &node, window, resolution, params).await?;
+    Ok(admin_tcp_response(node, report, snapshot, compact))
+}
+
+pub(super) async fn load_repository_tcp_connections(
+    state: &AppState,
+    node: &Node,
+    window: HistoryWindow,
+    resolution: RequestedResolution,
+    params: RepositoryHistoryParams<'_>,
+) -> Result<(TcpConnectionUsageWindowView, HistorySnapshot), ApiError> {
     let RepositoryHistoryParams {
         classes,
         endpoint_filter,
         subjects_limit,
-        compact,
+        compact: _,
     } = params;
     let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
     let start = now.saturating_sub(window.duration().num_seconds().max(0) as u64);
@@ -915,8 +944,7 @@ pub(super) async fn admin_get_node_tcp_connections_from_repository(
         .collect::<Vec<_>>();
     drop(store);
 
-    Ok(admin_tcp_response(
-        node,
+    Ok((
         TcpConnectionUsageWindowView {
             window_start: snapshot
                 .window_start
@@ -929,7 +957,6 @@ pub(super) async fn admin_get_node_tcp_connections_from_repository(
             per_endpoint_series: Vec::new(),
         },
         snapshot,
-        compact,
     ))
 }
 

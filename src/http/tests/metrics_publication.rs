@@ -10,6 +10,7 @@ use super::{ReconcileHandle, TEST_ADMIN_TOKEN, app_with_config, test_config};
 
 const SCRAPE_TOKEN: &str = "metrics-scrape-token-0123456789abcdef";
 const CAPABILITY: &str = crate::metrics_publication::METRICS_SCRAPE_CAPABILITY;
+const HISTORY_CAPABILITY: &str = crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY;
 const ADMIN_TOKEN: &str = TEST_ADMIN_TOKEN;
 
 fn scrape_token_hash() -> String {
@@ -129,10 +130,15 @@ async fn an_unverifiable_scrape_hash_stays_disabled() {
 }
 
 #[tokio::test]
-async fn unconfigured_node_hides_both_endpoints() {
+async fn unconfigured_node_hides_all_scrape_endpoints() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, String::new());
-    for uri in ["/api/metrics", "/api/metrics/targets"] {
+    for uri in [
+        "/api/metrics",
+        "/api/metrics/endpoints",
+        "/api/metrics/monitors",
+        "/api/metrics/targets",
+    ] {
         let response = app
             .clone()
             .oneshot(get(uri, Some(SCRAPE_TOKEN), None))
@@ -153,7 +159,12 @@ async fn admin_token_and_missing_credential_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let app = scrape_app(&tmp, scrape_token_hash());
     for bearer in [None, Some(ADMIN_TOKEN), Some("wrong-scrape-token")] {
-        for uri in ["/api/metrics", "/api/metrics/targets"] {
+        for uri in [
+            "/api/metrics",
+            "/api/metrics/endpoints",
+            "/api/metrics/monitors",
+            "/api/metrics/targets",
+        ] {
             let response = app.clone().oneshot(get(uri, bearer, None)).await.unwrap();
             assert_eq!(
                 response.status(),
@@ -246,6 +257,179 @@ async fn scrape_credential_serves_the_current_resource_sample() {
 }
 
 #[tokio::test]
+async fn scrape_credential_serves_endpoint_and_monitor_paths_without_browser_cors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = scrape_app(&tmp, scrape_token_hash());
+    for uri in ["/api/metrics/endpoints", "/api/metrics/monitors"] {
+        let response = app
+            .clone()
+            .oneshot(get(uri, Some(SCRAPE_TOKEN), Some("https://xp.ivanli.cc")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8"),
+            "{uri}"
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "{uri}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scrape_credential_serves_seeded_endpoint_and_monitor_metrics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = scrape_token_hash();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8388,
+                meta: serde_json::json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::AppendEndpointProbeSamples {
+            hour: xp_test_fixtures::probe_hour().to_string(),
+            from_node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+            samples: vec![crate::state::EndpointProbeAppendSample {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                ok: true,
+                skipped: false,
+                checked_at: xp_test_fixtures::baseline_timestamp().to_string(),
+                latency_ms: xp_test_fixtures::optional_low_latency(),
+                target_id: None,
+                target_url: None,
+                error: None,
+                config_hash: xp_test_fixtures::primary_probe_config_hash().to_string(),
+            }],
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let monitor = crate::uptime_monitor::ServiceMonitor {
+        monitor_id: "monitor-a".to_string(),
+        name: "monitor-a".to_string(),
+        target: crate::uptime_monitor::MonitorTarget::Ping {
+            host: xp_test_fixtures::primary_host().to_string(),
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy::default(),
+        lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 0,
+    };
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::CreateServiceMonitor {
+            monitor: monitor.clone(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let uptime = crate::uptime_runtime::UptimeHandle::load(tmp.path()).unwrap();
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let slot = now / 60 * 60;
+    uptime
+        .record(crate::uptime_monitor::Observation {
+            monitor_id: "monitor-a".to_string(),
+            revision: 1,
+            observer_node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+            observer_set_node_ids: vec![xp_test_fixtures::identifier_ulid_d().to_string()],
+            expected_observer_count: 1,
+            slot_unix_seconds: slot,
+            observed_at_unix_seconds: now,
+            outcome: crate::uptime_monitor::ObservationOutcome::Success,
+            error: None,
+            latency_ms: xp_test_fixtures::optional_low_latency(),
+            status_code: None,
+            packet_loss_percent: 0,
+            ad_hoc: false,
+        })
+        .await
+        .unwrap();
+    let gap_slot = slot.saturating_sub(60);
+    uptime
+        .record_capture_gap(
+            &monitor,
+            xp_test_fixtures::identifier_ulid_d().to_string(),
+            vec![xp_test_fixtures::identifier_ulid_d().to_string()],
+            gap_slot,
+        )
+        .await
+        .unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(get("/api/metrics/endpoints", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let endpoints = body_text(response).await;
+    assert!(endpoints.contains(&format!(
+        "xp_endpoint_probe_success{{endpoint_id=\"{}\"}} 1",
+        xp_test_fixtures::primary_endpoint_id()
+    )));
+
+    let response = app
+        .clone()
+        .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let monitors = body_text(response).await;
+    assert!(
+        monitors
+            .contains("xp_service_monitor_result{monitor_id=\"monitor-a\",result=\"success\"} 1")
+    );
+    assert!(monitors.contains(&format!(
+        "xp_service_monitor_expected_slot{{monitor_id=\"monitor-a\"}} 1 {}",
+        gap_slot.saturating_mul(1_000)
+    )));
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::DeleteServiceMonitor {
+            monitor_id: "monitor-a".to_string(),
+            expected_revision: 1,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let response = app
+        .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let monitors = body_text(response).await;
+    assert!(!monitors.contains("monitor-a"), "{monitors}");
+}
+
+#[tokio::test]
 async fn capabilities_advertise_the_scrape_surface_only_when_configured() {
     for (hash, expected) in [(String::new(), false), (scrape_token_hash(), true)] {
         let tmp = tempfile::tempdir().unwrap();
@@ -268,6 +452,63 @@ async fn capabilities_advertise_the_scrape_surface_only_when_configured() {
 }
 
 #[tokio::test]
+async fn monitor_capture_gap_lookback_uses_configured_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = scrape_token_hash();
+    config.prometheus_query_max_window_days = 365;
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let monitor = crate::uptime_monitor::ServiceMonitor {
+        monitor_id: "monitor-a".to_string(),
+        name: "monitor-a".to_string(),
+        target: crate::uptime_monitor::MonitorTarget::Ping {
+            host: xp_test_fixtures::primary_host().to_string(),
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy::default(),
+        lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 0,
+    };
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::CreateServiceMonitor {
+            monitor: monitor.clone(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let uptime = crate::uptime_runtime::UptimeHandle::load(tmp.path()).unwrap();
+    let gap_slot = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(100 * 86_400)
+        .div_euclid(60)
+        * 60;
+    uptime
+        .record_capture_gap(
+            &monitor,
+            xp_test_fixtures::identifier_ulid_d().to_string(),
+            vec![xp_test_fixtures::identifier_ulid_d().to_string()],
+            u64::try_from(gap_slot).unwrap(),
+        )
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(
+        body.contains(&format!(
+            "xp_service_monitor_expected_slot{{monitor_id=\"monitor-a\"}} 1 {}",
+            gap_slot.saturating_mul(1_000)
+        )),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn target_directory_advertises_an_eligible_node() {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
@@ -285,7 +526,7 @@ async fn target_directory_advertises_an_eligible_node() {
     };
     let report = crate::capability_evidence::NodeCapabilityReport::new(
         crate::version::VERSION,
-        vec![CAPABILITY.to_string()],
+        vec![CAPABILITY.to_string(), HISTORY_CAPABILITY.to_string()],
         xp_test_fixtures::baseline_timestamp().to_owned(),
     );
     let note =
@@ -304,9 +545,24 @@ async fn target_directory_advertises_an_eligible_node() {
     let body = body_json(response).await;
     // A handler that looked the report up by the wrong key, or skipped the store, answers [].
     let groups = body.as_array().expect("target array");
-    assert_eq!(groups.len(), 1, "{body}");
+    assert_eq!(groups.len(), 3, "{body}");
     assert_eq!(groups[0]["labels"]["node"], node_id.as_str());
     assert_eq!(groups[0]["targets"][0], "node-a.fixture.test:443");
+    assert_eq!(groups[0]["labels"]["__metrics_path__"], "/api/metrics");
+    for (index, path) in [
+        (0, "/api/metrics"),
+        (1, "/api/metrics/endpoints"),
+        (2, "/api/metrics/monitors"),
+    ] {
+        let labels = &groups[index]["labels"];
+        assert_eq!(labels["__metrics_path__"], path);
+        assert_eq!(labels["metrics_path"], path);
+        assert_eq!(labels["__scheme__"], "https");
+        assert_eq!(labels["node"], node_id.as_str());
+        assert!(labels["cluster"].as_str().is_some());
+        assert!(labels["node_name"].as_str().is_some());
+        assert_eq!(groups[index]["targets"][0], "node-a.fixture.test:443");
+    }
 }
 
 #[tokio::test]

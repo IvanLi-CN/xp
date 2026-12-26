@@ -674,7 +674,10 @@ fn target_directory_filters_by_capability() {
             if node_id == xp_test_fixtures::secondary_node_id() {
                 Some(report(&["admin.nodes"]))
             } else {
-                Some(report(&[METRICS_SCRAPE_CAPABILITY]))
+                Some(report(&[
+                    METRICS_SCRAPE_CAPABILITY,
+                    HISTORY_METRICS_SCRAPE_CAPABILITY,
+                ]))
             }
         },
         xp_test_fixtures::primary_cluster_id(),
@@ -686,6 +689,10 @@ fn target_directory_filters_by_capability() {
             .collect::<Vec<_>>(),
         vec![
             xp_test_fixtures::primary_node_id(),
+            xp_test_fixtures::primary_node_id(),
+            xp_test_fixtures::primary_node_id(),
+            xp_test_fixtures::tertiary_node_id(),
+            xp_test_fixtures::tertiary_node_id(),
             xp_test_fixtures::tertiary_node_id()
         ]
     );
@@ -700,6 +707,7 @@ fn target_directory_filters_by_capability() {
     assert_eq!(groups[0].labels["__scheme__"], "https");
     // Literal, so a changed `METRICS_PATH` that the router does not serve fails here.
     assert_eq!(groups[0].labels["__metrics_path__"], "/api/metrics");
+    assert_eq!(groups[0].labels["metrics_path"], "/api/metrics");
     assert_eq!(
         groups[0].labels["cluster"],
         xp_test_fixtures::primary_cluster_id()
@@ -712,6 +720,31 @@ fn target_directory_filters_by_capability() {
         groups[0].labels["node_name"],
         xp_test_fixtures::primary_node_name()
     );
+    let primary_paths = groups
+        .iter()
+        .filter(|group| group.labels["node"] == xp_test_fixtures::primary_node_id())
+        .map(|group| group.labels["__metrics_path__"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        primary_paths,
+        vec![
+            "/api/metrics",
+            "/api/metrics/endpoints",
+            "/api/metrics/monitors"
+        ]
+    );
+}
+
+#[test]
+fn legacy_scrape_capability_only_advertises_the_base_metrics_path() {
+    let groups = scrape_targets(
+        &[primary_node()],
+        |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
+        xp_test_fixtures::primary_cluster_id(),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].labels["__metrics_path__"], "/api/metrics");
+    assert_eq!(groups[0].labels["metrics_path"], "/api/metrics");
 }
 
 #[test]
@@ -721,10 +754,15 @@ fn duplicated_address_is_dropped_whole() {
     let nodes = vec![primary_node(), duplicated, tertiary_node()];
     let groups = scrape_targets(
         &nodes,
-        |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
+        |_| {
+            Some(report(&[
+                METRICS_SCRAPE_CAPABILITY,
+                HISTORY_METRICS_SCRAPE_CAPABILITY,
+            ]))
+        },
         xp_test_fixtures::primary_cluster_id(),
     );
-    assert_eq!(groups.len(), 1);
+    assert_eq!(groups.len(), 3);
     assert_eq!(
         groups[0].labels["node"],
         xp_test_fixtures::tertiary_node_id()
@@ -770,10 +808,15 @@ fn a_node_without_an_origin_is_not_a_target() {
     let nodes = vec![originless, tertiary_node()];
     let groups = scrape_targets(
         &nodes,
-        |_| Some(report(&[METRICS_SCRAPE_CAPABILITY])),
+        |_| {
+            Some(report(&[
+                METRICS_SCRAPE_CAPABILITY,
+                HISTORY_METRICS_SCRAPE_CAPABILITY,
+            ]))
+        },
         xp_test_fixtures::primary_cluster_id(),
     );
-    assert_eq!(groups.len(), 1);
+    assert_eq!(groups.len(), 3);
     assert_eq!(
         groups[0].labels["node"],
         xp_test_fixtures::tertiary_node_id()

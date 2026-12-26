@@ -47,6 +47,14 @@ mod mihomo_smux;
 mod node_versions;
 #[path = "tests/platform_assets.rs"]
 mod platform_assets;
+#[path = "tests/prometheus_history.rs"]
+mod prometheus_history;
+#[path = "tests/prometheus_history_probe.rs"]
+mod prometheus_history_probe;
+#[path = "tests/prometheus_history_tcp.rs"]
+mod prometheus_history_tcp;
+#[path = "tests/prometheus_history_traffic.rs"]
+mod prometheus_history_traffic;
 mod resource_error;
 #[path = "tests/stale_learner_retirement.rs"]
 mod stale_learner_retirement;
@@ -174,6 +182,12 @@ pub(super) fn test_config(data_dir: PathBuf) -> Config {
         data_dir,
         admin_token_hash: hash,
         metrics_scrape_token_hash: String::new(),
+        prometheus_query_url: String::new(),
+        prometheus_query_token: String::new(),
+        prometheus_query_timeout_secs: 10,
+        prometheus_query_max_window_days: 90,
+        prometheus_query_cache_secs: 10,
+        prometheus_query_max_concurrency: 4,
         node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
         access_host: xp_test_fixtures::label_empty().to_owned(),
         api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),

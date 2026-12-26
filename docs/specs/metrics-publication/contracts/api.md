@@ -66,6 +66,7 @@ xp_runtime_rss_bytes{role="xp"} 21495808
       "__metrics_path__": "/api/metrics",
       "__scheme__": "https",
       "cluster": "xp-ivanli",
+      "metrics_path": "/api/metrics",
       "node": "node-a"
     }
   },
@@ -75,6 +76,7 @@ xp_runtime_rss_bytes{role="xp"} 21495808
       "__metrics_path__": "/api/metrics",
       "__scheme__": "https",
       "cluster": "xp-ivanli",
+      "metrics_path": "/api/metrics",
       "node": "node-b"
     }
   }
