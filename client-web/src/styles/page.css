@@ -331,6 +331,7 @@
     cursor: pointer;
   }
   .mode-option input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .mode-option:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
   .mode-title { font-size: 0.875rem; font-weight: 600; }
   .mode-desc { font-size: 0.75rem; }
   .mode-option:has(input:checked) {

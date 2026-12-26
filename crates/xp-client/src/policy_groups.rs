@@ -445,17 +445,19 @@ impl CompiledGroups {
 }
 
 pub(crate) fn is_reserved_target_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_uppercase().as_str(),
-        "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"
-    )
+    name.trim() == policy_probe::DIRECT_PROBE_ID
+        || matches!(
+            name.trim().to_ascii_uppercase().as_str(),
+            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"
+        )
 }
 
 pub(crate) fn is_reserved_group_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_uppercase().as_str(),
-        "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP"
-    )
+    name.trim() == policy_probe::DIRECT_PROBE_ID
+        || matches!(
+            name.trim().to_ascii_uppercase().as_str(),
+            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP"
+        )
 }
 
 pub(crate) fn is_builtin_member_name(name: &str) -> bool {

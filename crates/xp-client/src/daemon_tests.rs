@@ -465,3 +465,71 @@ fn remap_logic_rule_handles_escaped_parentheses() {
         vec!["AND,((DOMAIN-REGEX,^foo\\)bar$),(DST-PORT,443)),new-hk"]
     );
 }
+
+#[test]
+fn routing_update_selected_syncs_global_selection() {
+    let mut next = config();
+    next.endpoints = vec![
+        endpoint("a", "A", "a.example.com:443"),
+        endpoint("b", "B", "b.example.com:443"),
+    ];
+    crate::daemon_util::sync_routing_selection(&mut next, Some("b".into()), None)
+        .expect("selected update");
+    assert_eq!(next.selected, "b");
+    assert_eq!(
+        next.routing
+            .group_selections
+            .get("GLOBAL")
+            .map(String::as_str),
+        Some("b")
+    );
+}
+
+#[test]
+fn routing_update_global_endpoint_syncs_selected() {
+    let mut next = config();
+    next.endpoints = vec![
+        endpoint("a", "A", "a.example.com:443"),
+        endpoint("b", "B", "b.example.com:443"),
+    ];
+    crate::daemon_util::sync_routing_selection(&mut next, None, Some("B".into()))
+        .expect("global update");
+    assert_eq!(next.selected, "b");
+    assert_eq!(
+        next.routing
+            .group_selections
+            .get("GLOBAL")
+            .map(String::as_str),
+        Some("B")
+    );
+}
+
+#[test]
+fn routing_update_rejects_conflicting_selected_and_global() {
+    let mut next = config();
+    next.endpoints = vec![
+        endpoint("a", "A", "a.example.com:443"),
+        endpoint("b", "B", "b.example.com:443"),
+    ];
+    let error =
+        crate::daemon_util::sync_routing_selection(&mut next, Some("a".into()), Some("b".into()))
+            .expect_err("conflict must be rejected");
+    assert!(format!("{error}").contains("disagree"), "{error}");
+}
+
+#[test]
+fn routing_update_global_group_keeps_selected_endpoint() {
+    let mut next = config();
+    next.endpoints = vec![endpoint("a", "A", "a.example.com:443")];
+    next.selected = "a".into();
+    crate::daemon_util::sync_routing_selection(&mut next, None, Some("G".into()))
+        .expect("group global");
+    assert_eq!(next.selected, "a");
+    assert_eq!(
+        next.routing
+            .group_selections
+            .get("GLOBAL")
+            .map(String::as_str),
+        Some("G")
+    );
+}

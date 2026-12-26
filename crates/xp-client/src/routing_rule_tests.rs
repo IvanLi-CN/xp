@@ -197,3 +197,49 @@ fn nested_logic_domain_regex_handles_escaped_parentheses() {
         PolicyTarget::Reject
     );
 }
+
+#[test]
+fn strict_logic_rules_reject_trailing_parameters() {
+    let top = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["AND,((DOMAIN,example.com)),REJECT,no-resolve".into()],
+        ..RoutingConfig::default()
+    };
+    let error = top.compile().expect_err("top-level logic params");
+    assert!(
+        format!("{error}").contains("AND takes no extra parameters"),
+        "{error}"
+    );
+    let nested = RoutingConfig {
+        mode: RoutingMode::Rule,
+        rules: vec!["AND,((AND,((DOMAIN,example.com)),no-resolve)),REJECT".into()],
+        ..RoutingConfig::default()
+    };
+    let error = nested.compile().expect_err("nested logic params");
+    assert!(
+        format!("{error}").contains("AND takes no extra parameters"),
+        "{error}"
+    );
+}
+
+#[test]
+fn lenient_domain_regex_missing_target_is_a_diagnostic() {
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        subscription_rules: vec!["DOMAIN-REGEX,^foo,bar$".into(), "MATCH,DIRECT".into()],
+        ..RoutingConfig::default()
+    };
+    let compiled = config.compile().expect("lenient compile");
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|item| item.reason.contains("invalid or missing target")),
+        "{:?}",
+        compiled.diagnostics
+    );
+    assert_eq!(
+        compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("foo"))),
+        PolicyTarget::Direct
+    );
+}

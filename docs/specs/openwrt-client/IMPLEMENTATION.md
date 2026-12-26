@@ -49,7 +49,9 @@ README 均已明示。
   `(endpoint, url)` 按最短 interval、最长 timeout 去重；只探测已建池的端点与 `DIRECT`，
   `DIRECT` 通过直接拨号探测并写入健康记录；`fallback` 选首个健康成员，`url-test` 选健康且延迟最低成员并尊重
   `tolerance`，`load-balance` 在健康成员间轮询。探测只做经成员隧道到测试 URL 主机的 TCP 建连，
-  不发起 TLS/HTTP 请求；DNS 解析与建连共用组 `timeout`，按批并发探测；健康按 `(endpoint, url)`
+  不发起 TLS/HTTP 请求；探测 URL 仅接受 `http`/`https`，解析结果含回环、私网、链路本地、
+  CGNAT 或保留地址时跳过并记为不健康；DNS 解析与建连共用组 `timeout`，按批并发探测，下一轮
+  从探测完成时间起算 interval；健康按 `(endpoint, url)`
   隔离；`load-balance` 仅接受 `round-robin`，其他 `load-balance` 策略在编译期报错；
   `max-failed-times` 尚未实现。
   `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 也按
@@ -69,10 +71,12 @@ README 均已明示。
   保存供查看，但尚未作为 `SUB-RULE` 规则执行。
 - 管理面：`GET /api/status` 的 `routing` 对象返回 `mode`、`revision`、`rules_count`、
   `subscription_rules_count`、`groups_count` 与 `diagnostics`，不再在 2 秒轮询中携带规则原文，
-  并缓存编译摘要；`GET /api/routing` 按需返回 `revision`、本地 `rules`、`proxy_groups` 与
-  `group_selections`；`PUT /api/routing` 接受
+  并缓存编译摘要；`GET /api/routing` 按需返回 `mode`、`revision`、`global_proxy`、本地
+  `rules`、`proxy_groups`、`group_selections`、`rules_count`、`subscription_rules_count`、
+  `groups_count` 与 `diagnostics`；`PUT /api/routing` 接受
   `{mode?, rules?, proxy_groups?, group_selections?, selected?}`，
-  缺省字段保持不变，`group_selections` 合并更新，`selected` 同步遗留选中端点；
+  缺省字段保持不变，`group_selections` 合并更新；`selected` 更新同步
+  `group_selections.GLOBAL`，`group_selections.GLOBAL` 指向端点时同步 `selected`，两者冲突时拒绝；
   先校验并持久化，再热应用模式、本地规则与策略组；`client-web` 参考 Zashboard 提供“策略”/
   “规则”视图切换、模式分段选择、策略组筛选、全部收起/展开与策略组卡片（组名、类型、当前
   成员及元信息、成员网格）。`select` 组成员点击即切换并立即调用 `PUT /api/routing` 持久化，
@@ -634,8 +638,9 @@ S0 的 5.29 MiB 基线内。
 - `store.rs`：进程级保存锁、每进程 staging 文件、`0600`、`sync_all`、原子 `rename` 与目录
   `fsync`。
 - `control.rs`：`Prepare` 接收完整客户端配置并构造 `RoutingSnapshot`（模式、规则与可选出站池）；
-  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；只有选中端点变化
-  才清空 DNS 缓存；`Drain` / `Rollback` 在 v1 返回 not implemented。
+  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；只有实际用于 DNS
+  上游的端点（或直连/拒绝路径）变化时才清空 DNS 缓存与 Domain Association；`Drain` /
+  `Rollback` 在 v1 返回 not implemented。
 - `client-web/`：独立管理页前端工程（Vite + TypeScript）；产物由
   `scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，每 2 秒轮询
   `/api/status`，订阅来源字段统一转义。
@@ -690,7 +695,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client`：160 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+- `cargo test -p xp-client`：167 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。

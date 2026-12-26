@@ -5,7 +5,8 @@ use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
     create_tun, csp_nonce, prune_empty_groups, prune_invalid_group_selections, redact,
     reject_redacted, remap_endpoint_references, replace_subscription_rules, restart_required,
-    routing_revision, selected_endpoint_survives, transport_kind, usable_endpoints,
+    routing_revision, selected_endpoint_survives, sync_routing_selection, transport_kind,
+    usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::policy_groups::ProxyGroup;
@@ -635,11 +636,12 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
             let previous = config.clone();
+            let global_selection = update
+                .group_selections
+                .as_ref()
+                .and_then(|selections| selections.get("GLOBAL").cloned());
             if let Some(mode) = update.mode {
                 config.routing.mode = mode;
-            }
-            if let Some(selected) = update.selected {
-                config.selected = selected;
             }
             if let Some(rules) = update.rules {
                 config.routing.rules = rules;
@@ -650,6 +652,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             if let Some(selections) = update.group_selections {
                 config.routing.group_selections.extend(selections);
             }
+            sync_routing_selection(&mut config, update.selected, global_selection)?;
             config.validate_with(state.profile)?;
             // Persist before touching the running core: a failed write must not leave the
             // process on a policy that the next restart silently discards.

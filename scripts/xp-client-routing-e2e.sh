@@ -356,7 +356,13 @@ python3 "$WORK/ctl.py" "$WORK/client.sock" prepare "$WORK/client-rule-reject.jso
 if body=$(fetch 2>/dev/null); then
   echo "reject flow unexpectedly succeeded: $body" >&2
   exit 5
+else
+  rc=$?
 fi
+case "$rc" in
+  52|56) ;;
+  *) echo "reject flow did not close promptly: curl exit $rc" >&2; exit 5 ;;
+esac
 assert_metric rejected_flows 1
 
 # Rule mode can select PROXY again after switching without restarting the core.

@@ -385,7 +385,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   禁止环、未知成员以及端点与策略组的重名；`GLOBAL` 为内置策略组（全部端点、用户策略组、
   `DIRECT`、`REJECT`，以及遗留单 `server` 配置或端点与用户策略组均为空时的 `PROXY`）。`select` 的当前成员持久化在
   `routing.group_selections`，切换后热生效；`GLOBAL` 选择端点时同时同步遗留
-  `config.selected`，使端点页的当前项与实际选择一致；`global`
+  `config.selected`，`selected` 更新也同步 `group_selections.GLOBAL`，两者冲突时拒绝，
+  使端点页的当前项与实际选择一致；`global`
   模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
   `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
   仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 的池按“任一成员可能被
@@ -395,11 +396,13 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台按组的
   `url`、`interval`、`timeout` 探测成员端点，动态组缺省 `url` 使用
   `http://www.gstatic.com/generate_204`；
-  经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）。
+  经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）；
+  测试 URL 仅接受 `http`/`https`，解析结果含回环、私网、链路本地、CGNAT 或保留地址时跳过并
+  记为不健康。
   健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；同一
   `(endpoint, url)` 的探测按最短 interval 与最长 timeout 去重；只探测已建池的端点与
   `DIRECT`，`DIRECT` 的 TCP 探测结果同样写入健康记录；DNS 解析与连接共享同一个探测超时，
-  探测分批并发。
+  探测分批并发，下一轮从探测完成时间起算 interval。
   `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
   `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；`url-test` 无健康数据或全部不健康时
   保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 回退到成员顺序。

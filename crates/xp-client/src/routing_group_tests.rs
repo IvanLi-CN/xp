@@ -117,6 +117,22 @@ fn policy_groups_reject_reserved_endpoint_names_and_collisions() {
         .expect_err("reserved name");
     assert!(format!("{error}").contains("reserved"), "{error}");
 
+    let sentinel = [crate::policy_groups::PolicyEndpoint {
+        id: crate::policy_groups::DIRECT_PROBE_ID.into(),
+        name: "DIRECT-SENTINEL".into(),
+    }];
+    let error = RoutingConfig::default()
+        .compile_with_context(
+            MAX_RULES,
+            PolicyContext {
+                endpoints: &sentinel,
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect_err("reserved probe sentinel id");
+    assert!(format!("{error}").contains("reserved"), "{error}");
+
     let collision = RoutingConfig {
         proxy_groups: vec![group("A", crate::policy_groups::GroupType::Select, &["a"])],
         ..RoutingConfig::default()

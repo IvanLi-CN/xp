@@ -129,6 +129,9 @@ pub(super) fn parse_rule(
         return Err(format!("{kind} needs a payload and a target"));
     }
     let matcher = if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
+        if strict_target && fields.len() > 3 {
+            return Err(format!("{kind} takes no extra parameters"));
+        }
         parse_logic(&kind, fields[1], context, strict_target, 0)?
     } else {
         parse_matcher(&kind, fields[1], &fields[3..], context, strict_target)?
@@ -409,6 +412,9 @@ pub(super) fn parse_logic(
             return Err(format!("{kind} sub-rule '{part}' has no payload"));
         }
         let matcher = if matches!(sub_kind.as_str(), "AND" | "OR" | "NOT") {
+            if strict && fields.len() > 2 {
+                return Err(format!("{sub_kind} takes no extra parameters"));
+            }
             parse_logic(&sub_kind, fields[1], context, strict, depth + 1)?
         } else {
             parse_matcher(&sub_kind, fields[1], &fields[2..], context, strict)?
@@ -514,12 +520,13 @@ fn split_domain_regex_rule<'a>(
         return Err("DOMAIN-REGEX needs a regex and target".into());
     }
     let known_last = is_known_target(last, groups);
-    if !known_last
-        && strict_target
-        && last
-            .chars()
-            .any(|ch| ch.is_whitespace() || "^$.*+?[](){}|\\".contains(ch))
-    {
+    let regex_meta = last.chars().any(|ch| "^$.*+?[](){}|\\".contains(ch));
+    if !known_last && regex_meta {
+        return Err(format!(
+            "DOMAIN-REGEX has invalid or missing target '{last}'"
+        ));
+    }
+    if !known_last && strict_target && last.chars().any(char::is_whitespace) {
         return Err(format!(
             "DOMAIN-REGEX has invalid or missing target '{last}'"
         ));

@@ -59,12 +59,6 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
             })
             .cloned()
             .collect();
-        for target in &due {
-            next_due.insert(
-                probe_key(target),
-                now + Duration::from_secs(target.interval_secs),
-            );
-        }
         let dns_before = snapshot.dns_route();
         let notified = notify.notified();
         tokio::pin!(notified);
@@ -82,6 +76,15 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
                 resolver.clear();
             }
             continue;
+        }
+        // A probe that outlives its interval must not become immediately due again; schedule
+        // the next round from completion, not from the start.
+        let completed = Instant::now();
+        for target in &due {
+            next_due.insert(
+                probe_key(target),
+                completed + Duration::from_secs(target.interval_secs),
+            );
         }
         if snapshot.dns_route() != dns_before {
             resolver.clear();
@@ -147,15 +150,7 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
     }
     let started = Instant::now();
     let probe = async {
-        let Ok(url) = Url::parse(&target.url) else {
-            return false;
-        };
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        let port = url.port_or_known_default().unwrap_or(443);
-        let addresses = resolve(host, port).await;
-        if addresses.is_empty() {
+        let Some(addresses) = probe_addresses(&target.url).await else {
             return false;
         };
         let mut tasks = JoinSet::new();
@@ -163,9 +158,11 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
             let host = address.ip().to_string();
             if let Some(pool) = &pool {
                 let pool = Arc::clone(pool);
+                let port = address.port();
                 tasks.spawn(async move { pool.connect(&Target::new(host, port)).await.is_ok() });
             } else {
                 let wan_iface = snapshot.wan_iface.clone();
+                let port = address.port();
                 tasks.spawn(async move {
                     direct_connect(&Target::new(host, port), wan_iface.as_deref())
                         .await
@@ -191,6 +188,24 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
         matches!(outcome, Ok(true)),
         latency,
     );
+}
+
+async fn probe_addresses(raw: &str) -> Option<Vec<SocketAddr>> {
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses = resolve(host, port).await;
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| crate::fetch::is_internal_ip(address.ip()))
+    {
+        return None;
+    }
+    Some(addresses)
 }
 
 async fn resolve(host: &str, port: u16) -> Vec<SocketAddr> {
@@ -221,5 +236,14 @@ mod tests {
                 53
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn probe_addresses_reject_internal_and_non_http_targets() {
+        assert!(probe_addresses("http://127.0.0.1:9/").await.is_none());
+        assert!(probe_addresses("http://[::1]:9/").await.is_none());
+        assert!(probe_addresses("http://10.0.0.1:80/").await.is_none());
+        assert!(probe_addresses("file:///etc/passwd").await.is_none());
+        assert!(probe_addresses("http://93.184.216.34:80/").await.is_some());
     }
 }

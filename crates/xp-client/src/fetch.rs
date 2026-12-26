@@ -186,7 +186,7 @@ async fn validate_target(
     }
 }
 
-fn is_internal_ip(address: IpAddr) -> bool {
+pub(crate) fn is_internal_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_internal_v4(address),
         IpAddr::V6(address) => is_internal_v6(address),

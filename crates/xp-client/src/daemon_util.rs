@@ -531,3 +531,43 @@ pub(crate) fn routing_revision(config: &ClientConfig) -> u64 {
     }
     hasher.finish()
 }
+
+/// Keeps the legacy selected endpoint and the built-in `GLOBAL` group in step when the
+/// routing API updates either side. A GLOBAL target that is a group or a builtin leaves the
+/// selected endpoint alone; a GLOBAL target that names an endpoint updates it.
+pub(crate) fn sync_routing_selection(
+    config: &mut ClientConfig,
+    selected: Option<String>,
+    global_selection: Option<String>,
+) -> Result<()> {
+    fn endpoint_id(config: &ClientConfig, value: &str) -> Option<String> {
+        config
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == value || endpoint.name == value)
+            .map(|endpoint| endpoint.id.clone())
+    }
+    if let (Some(selected), Some(global)) = (&selected, &global_selection)
+        && let Some(global_id) = endpoint_id(config, global)
+        && global_id != *selected
+    {
+        anyhow::bail!("selected '{selected}' and group_selections.GLOBAL '{global}' disagree");
+    }
+    if let Some(selected) = selected {
+        config.selected = selected.clone();
+        config
+            .routing
+            .group_selections
+            .insert("GLOBAL".to_owned(), selected);
+    }
+    if let Some(global) = global_selection {
+        if let Some(id) = endpoint_id(config, &global) {
+            config.selected = id;
+        }
+        config
+            .routing
+            .group_selections
+            .insert("GLOBAL".to_owned(), global);
+    }
+    Ok(())
+}

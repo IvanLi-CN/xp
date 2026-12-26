@@ -1,5 +1,17 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-26：PR #587 六次评审整改
+
+- 路由 API：`PUT /api/routing` 的 `selected` 与 `group_selections.GLOBAL` 双向同步，冲突请求拒绝；
+  `GLOBAL` 指向策略组/内置目标时保留 `selected`。
+- 健康探测：测试 URL 限制 `http`/`https` 并拒绝回环、私网、链路本地、CGNAT 与保留地址；
+  下一轮 interval 从探测完成时间起算，避免长探测立即重跑。
+- 规则解析：严格模式拒绝 `AND`/`OR`/`NOT` 顶层与嵌套子规则的尾部参数；宽松模式
+  `DOMAIN-REGEX` 缺目标且尾 token 含正则元字符时进入诊断而非截断正则。
+- 策略组：`__xp_direct__` 探测哨兵 ID 作为保留名拒绝；禁用模式单选框显示禁用态；
+  routing e2e 要求 REJECT 以 curl 52/56 快速关闭，拒绝超时。
+- 文档：补齐 `GET /api/routing` 字段、DNS 缓存清空条件、GLOBAL/selected 同步与探测 URL 合同。
+
 ## 2026-12-24：PR #587 五次评审整改
 
 - 安全与解析：YAML alias 扫描覆盖 `---` 文档标记、flow `?` key 与块标量头注释；JSON
