@@ -4,6 +4,7 @@ import { duration, stamp } from "./lib/format";
 import { ui } from "./state";
 import { renderEndpoints } from "./views/endpoints";
 import { renderMetrics } from "./views/metrics";
+import { renderRouting } from "./views/routing";
 import { renderState } from "./views/status";
 import { renderSubscription } from "./views/subscription";
 
@@ -37,5 +38,6 @@ export function renderStatus(status: ApiStatus): void {
       : "",
   );
   renderEndpoints(status.config);
+  renderRouting(status.routing);
   renderSubscription(status.config.subscription);
 }

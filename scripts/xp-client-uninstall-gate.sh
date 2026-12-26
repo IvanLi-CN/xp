@@ -153,7 +153,8 @@ start_daemon() {
 	chroot "$PRIMARY" /usr/bin/xp-client --role daemon \
 		--config /etc/xp-client/config.json \
 		--control-socket /var/run/xp-client/core.sock \
-		--listen 127.0.0.1:6170 >>"$WORK/daemon.log" 2>&1 &
+		--listen 127.0.0.1:6170 \
+		--profile auto >>"$WORK/daemon.log" 2>&1 &
 	DAEMON_PID=$!
 	i=0
 	while [ "$i" -lt 100 ]; do
@@ -227,7 +228,8 @@ expect_installed() {
 	# daemon that created the account and then spawned the core as root would look
 	# identical from /etc/passwd (ADR 0052).
 	want=$(grep '^xp-client:' "$PRIMARY/etc/passwd" | cut -d: -f3)
-	core_pid=$(pgrep -f "^/usr/bin/xp-client --role core --config /etc/xp-client/config.json" | head -n 1)
+	core_pattern="^/usr/bin/xp-client( --profile [^ ]+)? --role core --config /etc/xp-client/config.json"
+	core_pid=$(pgrep -f "$core_pattern" | head -n 1)
 	if [ -z "$core_pid" ]; then
 		fail "no core process is running"
 	fi

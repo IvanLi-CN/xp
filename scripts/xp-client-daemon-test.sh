@@ -91,7 +91,9 @@ auth="Authorization: Bearer $token"
 
 status=$(curl --noproxy '*' -sS -H "$auth" "$base/api/status")
 echo "status=$status"
-python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"]; assert s["core"]["version"]=="0.1.0"; assert s["counters"]["since"], s; assert s["counters"]["reset_at"] is None, s; print("status_ok")' "$status"
+python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"]; assert s["core"]["version"]=="0.1.0"; assert s["counters"]["since"], s; assert s["counters"]["reset_at"] is None, s; assert "rules" not in s["routing"] and "subscription_rules" not in s["routing"], s; print("status_ok")' "$status"
+routing=$(curl --noproxy '*' -sS -H "$auth" "$base/api/routing")
+python3 -c 'import json,sys; r=json.loads(sys.argv[1]); assert r["ok"] and r["mode"]=="global" and r["rules"]==[], r; print("routing_get_ok")' "$routing"
 pid1=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["core"]["pid"])' "$status")
 
 python3 - <<PY
@@ -110,6 +112,8 @@ profile = '''proxies:
     reality-opts:
       public-key: $(b64url "$server_pub")
       short-id: "0123456789abcdef"
+rules:
+  - DOMAIN,example.com,PROXY
 '''
 open("import.json", "w").write(json.dumps({"kind": "mihomo", "text": profile}))
 PY
@@ -117,6 +121,8 @@ imported=$(curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json'
     --data @import.json "$base/api/import")
 echo "import=$imported"
 selected=$(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"] and s["imported"]==1; print(s["selected"])' "$imported")
+routing=$(curl --noproxy '*' -sS -H "$auth" "$base/api/routing")
+python3 -c 'import json,sys; r=json.loads(sys.argv[1]); assert r["subscription_rules_count"]==1, r; print("routing_import_ok")' "$routing"
 curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json' \
     --data "{\"id\":\"$selected\"}" "$base/api/select" > select.json
 echo "select=$(cat select.json)"

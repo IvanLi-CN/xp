@@ -9,9 +9,15 @@ use crate::config::{
     ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, ProjectionState, SubscriptionConfig,
 };
 use crate::daemon::{DaemonState, apply_endpoints};
+use crate::daemon_util::{
+    replace_subscription_rules, selected_endpoint_survives, usable_endpoints,
+};
+use crate::routing::{RoutingMode, RuleProvider};
+use crate::store;
 use crate::subscription;
 use anyhow::Result;
 use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -98,23 +104,59 @@ pub(crate) async fn install(
     body: &str,
     expect_unchanged: bool,
 ) -> Result<Installed> {
+    // Provider and GeoIP resolution performs network I/O. Hold the config lock only while
+    // reading the document and re-check the feed after the fetch; otherwise every admin write
+    // waits behind a slow provider for up to the resolution deadline.
+    let client_key = {
+        let _write = state.config.lock().await;
+        let mut config = ClientConfig::load(&state.config_path)?;
+        if expect_unchanged {
+            ensure_feed_unchanged(&config, url)?;
+        }
+        let had_key = config
+            .reality_private_key
+            .as_deref()
+            .is_some_and(|key| key.len() >= 32);
+        let key = ensure_client_key(&mut config)?;
+        if !had_key {
+            store::save(&state.config_path, &config)?;
+        }
+        key
+    };
+    let report =
+        subscription::import_text_resolved(body, &client_key, &state.pull_headers()).await?;
     let _write = state.config.lock().await;
     let mut config = ClientConfig::load(&state.config_path)?;
+    if expect_unchanged {
+        // The operator may have repointed or cleared the feed while the body was in flight.
+        // Installing then would resurrect an exit set they just removed.
+        ensure_feed_unchanged(&config, url)?;
+    }
+    let previous_url = config.subscription.as_ref().map(|feed| feed.url.clone());
     let interval_secs = config
         .subscription
         .as_ref()
         .and_then(|feed| feed.interval_secs);
-    if expect_unchanged {
-        // The operator may have repointed or cleared the feed while the body was in flight.
-        // Installing then would resurrect an exit set they just removed.
-        match config.subscription.as_ref() {
-            Some(feed) if feed.url == url => {}
-            Some(_) => anyhow::bail!("subscription url changed while the feed was fetching"),
-            None => anyhow::bail!("subscription was cleared while the feed was fetching"),
+    let subscription::ImportReport {
+        endpoints,
+        skipped,
+        mode,
+        policy,
+        rules,
+        groups,
+        rule_providers,
+        geoip,
+        sub_rules,
+    } = report;
+    // Switching to another feed replaces the exit set. A pin that belonged to the previous
+    // feed must not make the new subscription fail; keep it only when the new set still
+    // contains that endpoint.
+    if previous_url.as_deref() != Some(url) && !config.selected.is_empty() {
+        let (usable, _) = usable_endpoints(&config, endpoints.clone());
+        if !selected_endpoint_survives(&config, &usable) {
+            config.selected.clear();
         }
     }
-    let client_key = ensure_client_key(&mut config)?;
-    let report = subscription::import_text(body, &client_key)?;
     let updated_at = now_stamp();
     config.subscription = Some(SubscriptionConfig {
         url: url.to_owned(),
@@ -123,23 +165,64 @@ pub(crate) async fn install(
     });
     // A feed without this block clears the policy: a Mihomo body must not inherit the
     // previous projection's preference or suggested cycle.
-    config.projection = report.policy.map(|policy| ProjectionState {
+    config.projection = policy.map(|policy| ProjectionState {
         generation: policy.generation,
         interval_secs: policy.interval_secs,
         preferred_selected: policy.preferred_selected,
     });
+    apply_imported_policy(&mut config, mode, rules, rule_providers, geoip, sub_rules);
+    if let Some(groups) = groups {
+        let names: std::collections::BTreeSet<&str> =
+            groups.iter().map(|group| group.name.as_str()).collect();
+        config
+            .routing
+            .group_selections
+            .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+        config.routing.proxy_groups = groups;
+    }
     // A projection is authoritative about the set: an empty answer and a vanished pin are
     // both its decisions, not failures.
     let authoritative = config.projection.is_some();
-    let dropped = apply_endpoints(state, &mut config, report.endpoints, authoritative).await?;
+    let dropped = apply_endpoints(state, &mut config, endpoints, authoritative).await?;
     // `updated_at` just moved: the timer recomputes instead of sleeping out the old deadline.
     state.refresher.replan().await;
     Ok(Installed {
         imported: config.endpoints.len(),
-        skipped: [report.skipped, dropped].concat(),
+        skipped: [skipped, dropped].concat(),
         selected: config.selected.clone(),
         updated_at,
     })
+}
+
+fn ensure_feed_unchanged(config: &ClientConfig, url: &str) -> Result<()> {
+    match config.subscription.as_ref() {
+        Some(feed) if feed.url == url => Ok(()),
+        Some(_) => anyhow::bail!("subscription url changed while the feed was fetching"),
+        None => anyhow::bail!("subscription was cleared while the feed was fetching"),
+    }
+}
+
+fn apply_imported_policy(
+    config: &mut ClientConfig,
+    mode: Option<RoutingMode>,
+    rules: Option<Vec<String>>,
+    rule_providers: Option<BTreeMap<String, RuleProvider>>,
+    geoip: Option<BTreeMap<String, Vec<String>>>,
+    sub_rules: Option<BTreeMap<String, Vec<String>>>,
+) {
+    replace_subscription_rules(config, rules);
+    if let Some(mode) = mode {
+        config.routing.mode = mode;
+    }
+    if let Some(rule_providers) = rule_providers {
+        config.routing.rule_providers = rule_providers;
+    }
+    if let Some(geoip) = geoip {
+        config.routing.geoip = geoip;
+    }
+    if let Some(sub_rules) = sub_rules {
+        config.routing.sub_rules = sub_rules;
+    }
 }
 
 #[derive(Default)]
@@ -376,6 +459,60 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config() -> ClientConfig {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "tun": {"name": "xp0", "mtu": 1420},
+            "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+            "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+        }))
+        .expect("config")
+    }
+
+    #[test]
+    fn partial_refresh_preserves_existing_policy() {
+        let mut current = config();
+        current.routing.mode = RoutingMode::Rule;
+        current.routing.subscription_rules = vec!["DOMAIN,example.com,PROXY".into()];
+        current.routing.rule_providers = BTreeMap::from([(
+            "rules".to_owned(),
+            RuleProvider {
+                behavior: crate::routing::RuleProviderBehavior::Classical,
+                payload: vec!["DOMAIN,provider.example".into()],
+            },
+        )]);
+        current.routing.geoip =
+            BTreeMap::from([("cn".to_owned(), vec!["203.0.113.0/24".to_owned()])]);
+        current.routing.sub_rules = BTreeMap::from([(
+            "direct".to_owned(),
+            vec!["DOMAIN,sub.example,DIRECT".to_owned()],
+        )]);
+
+        apply_imported_policy(&mut current, None, None, None, None, None);
+        assert_eq!(current.routing.mode, RoutingMode::Rule);
+        assert_eq!(
+            current.routing.subscription_rules,
+            vec!["DOMAIN,example.com,PROXY".to_string()]
+        );
+        assert!(current.routing.rule_providers.contains_key("rules"));
+        assert!(current.routing.geoip.contains_key("cn"));
+        assert!(current.routing.sub_rules.contains_key("direct"));
+
+        apply_imported_policy(
+            &mut current,
+            Some(RoutingMode::Direct),
+            Some(Vec::new()),
+            Some(BTreeMap::new()),
+            Some(BTreeMap::new()),
+            Some(BTreeMap::new()),
+        );
+        assert_eq!(current.routing.mode, RoutingMode::Direct);
+        assert!(current.routing.subscription_rules.is_empty());
+        assert!(current.routing.rule_providers.is_empty());
+        assert!(current.routing.geoip.is_empty());
+        assert!(current.routing.sub_rules.is_empty());
+    }
 
     #[test]
     fn a_stamp_round_trips_through_the_parser() {

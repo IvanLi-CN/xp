@@ -162,23 +162,83 @@ impl RepositoryReplicaRuntime {
             return Ok(false);
         }
         let previous_snapshot = self.snapshot.clone();
-        self.snapshot.local_source.epoch = next_epoch;
-        // A new epoch starts a fresh sequence chain, so every stream restarts at 0 and the
-        // superseded pending window is no longer deliverable under the old chain.
-        for stream in self.snapshot.local_source.streams.values_mut() {
-            stream.next_sequence = 0;
-            stream.pending.clear();
-            stream.backpressured_records = 0;
+        let local_source = &mut self.snapshot.local_source;
+        let previous_node_epoch = local_source.epoch;
+        local_source.epoch = next_epoch;
+        // A new epoch starts a fresh sequence chain: every stream still on the abandoned epoch
+        // restarts at 0 with no predecessor hash, or the receiver rejects the new chain as a
+        // non-fresh epoch jump. Quarantined streams keep their evidence until the operator reset,
+        // and a stream already reset to a later epoch keeps its own chain.
+        let mut reset_tombstone = false;
+        for (stream, state) in &mut local_source.streams {
+            if let Some(quarantined_epoch) = local_source
+                .quarantined_streams
+                .get(stream)
+                .map(|quarantine| quarantine.quarantined_epoch)
+            {
+                // The node epoch moved, so a stream without its own epoch would otherwise follow
+                // the new epoch and make the reset preview skip the abandoned generation. Pin the
+                // effective epoch the quarantine was recorded against.
+                if state.epoch == 0 {
+                    state.epoch = previous_node_epoch.max(quarantined_epoch);
+                }
+                continue;
+            }
+            if state.epoch != 0 && state.epoch >= next_epoch {
+                continue;
+            }
+            if stream == "tombstone" {
+                reset_tombstone = true;
+            }
+            state.epoch = 0;
+            state.next_sequence = 0;
+            state.previous_segment_hash = None;
+            state.pending.clear();
+            state.backpressured_records = 0;
         }
+        if reset_tombstone {
+            // Tombstones are scoped to their source epoch, so markers from the abandoned chain
+            // cannot suppress resurrection in the new epoch. Re-emit every durable deletion
+            // intent, exactly like a tombstone stream reset.
+            local_source.deletion_marker_keys.clear();
+        }
+        local_source.replay_window_cursor = None;
         let bytes = serde_json::to_vec(&self.snapshot_for_persistence())
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
         if bytes.len() > MAX_RUNTIME_STATE_BYTES {
             self.snapshot = previous_snapshot;
             return Err(RepositoryRuntimeError::StateLimitExceeded);
         }
-        if let Err(error) = self.storage.write(REPOSITORY_REPLICA_KEY, &bytes) {
+        let result = if self.storage.is_sqlite() {
+            // The abandoned chain's journal rows can never be accepted again. Leaving them queued
+            // keeps them at the head of the delivery order, replays the rejected chain on every
+            // round, and holds the capacity guard shut against the fresh epoch.
+            let abandoned = self
+                .snapshot
+                .local_source
+                .streams
+                .keys()
+                .filter(|stream| {
+                    !self
+                        .snapshot
+                        .local_source
+                        .quarantined_streams
+                        .contains_key(*stream)
+                })
+                .map(|stream| (stream.clone(), next_epoch))
+                .collect::<Vec<_>>();
+            self.storage
+                .discard_source_delivery_journal_before_epochs(&abandoned, Some(&bytes))
+                .map(|_| ())
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
+        } else {
+            self.storage
+                .write(REPOSITORY_REPLICA_KEY, &bytes)
+                .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))
+        };
+        if let Err(error) = result {
             self.snapshot = previous_snapshot;
-            return Err(RepositoryRuntimeError::Storage(error.to_string()));
+            return Err(error);
         }
         Ok(true)
     }
@@ -914,3 +974,7 @@ mod tests;
 #[cfg(test)]
 #[path = "source_deletion_generation_tests.rs"]
 mod deletion_generation_tests;
+
+#[cfg(test)]
+#[path = "source_adoption_tests.rs"]
+mod adoption_tests;

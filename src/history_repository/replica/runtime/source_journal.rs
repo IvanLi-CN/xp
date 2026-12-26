@@ -590,6 +590,7 @@ impl RepositoryReplicaRuntime {
         max_segments: usize,
         max_wire_bytes: usize,
     ) -> Result<bool, RepositoryRuntimeError> {
+        self.repair_adopted_source_epoch_state()?;
         if !self.storage.is_sqlite() {
             return Ok(true);
         }

@@ -1,5 +1,184 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2026-12-26：PR #587 六次评审整改
+
+- 路由 API：`PUT /api/routing` 的 `selected` 与 `group_selections.GLOBAL` 双向同步，冲突请求拒绝；
+  `GLOBAL` 指向策略组/内置目标时保留 `selected`。
+- 健康探测：测试 URL 限制 `http`/`https` 并拒绝回环、私网、链路本地、CGNAT 与保留地址；
+  下一轮 interval 从探测完成时间起算，避免长探测立即重跑。
+- 规则解析：严格模式拒绝 `AND`/`OR`/`NOT` 顶层与嵌套子规则的尾部参数；宽松模式
+  `DOMAIN-REGEX` 缺目标且尾 token 含正则元字符时进入诊断而非截断正则。
+- 策略组：`__xp_direct__` 探测哨兵 ID 作为保留名拒绝；禁用模式单选框显示禁用态；
+  routing e2e 要求 REJECT 以 curl 52/56 快速关闭，拒绝超时。
+- 文档：补齐 `GET /api/routing` 字段、DNS 缓存清空条件、GLOBAL/selected 同步与探测 URL 合同。
+
+## 2026-12-24：PR #587 五次评审整改
+
+- 安全与解析：YAML alias 扫描覆盖 `---` 文档标记、flow `?` key 与块标量头注释；JSON
+  projection 先识别再跳过 YAML 扫描；空 `DOMAIN-REGEX` 在逻辑子规则与 provider 行拒绝；
+  嵌套逻辑规则正确跟踪各层 regex 转义/字符类；`RULE-SET,...,src` 中 `SRC-*` 匹配读取源地址/端口。
+- 策略组与健康：动态组缺省测试 URL 为 `http://www.gstatic.com/generate_204`；按
+  `(endpoint, url)` 去重并聚合最短 interval/最长 timeout；只探测已建池端点与 `DIRECT`，
+  `DIRECT` 使用真实直接拨号健康记录；修复 tolerance 测试未真正建立 current 的缺口。
+- 端点重映射：保留与新策略组同名的旧端点名引用；`REJECT`/`REJECT-DROP` 选择等价保留；
+  本地逻辑规则切分跟踪转义与字符类，避免 regex 括号破坏目标重映射。
+- 管理面：`/api/status.routing` 与 `/api/routing` 增加 `revision`；`PUT /api/routing`
+  支持缺省字段、`group_selections` 合并与 `selected` 同步；策略、规则、选择分别提交，取消规则编辑
+  重新拉取；动态组不把配置成员标为 current；异步刷新不抢回已移走焦点；登出后的旧 status 响应丢弃。
+- 文档与门禁：修正 CI 门禁数量/列表与 `privilege-gate` 遗漏；同步 TTL 0、默认测试 URL、
+  `DIRECT` 探测与 routing API 合同。
+
+## 2026-12-23：PR #587 四次评审整改
+
+- 刷新：配置锁不再跨 provider/GeoIP 网络解析持有；解析后重新检查订阅 URL；切换 feed 时按
+  过滤后的可用端点判断 stale selection。
+- 路由与 DNS：Global 模式不再强制构建未使用的 legacy selected endpoint；`GLOBAL` 解析为
+  `REJECT` 或无可用成员时 DNS 返回 `SERVFAIL`；TTL 0 答案仍写入最小有界 Domain Association；
+  修复 `RULE-SET,...,src` 误用目的域名匹配。
+- 端点与规则：重映射保留同名换地址引用和稳定 endpoint ID，重复显示名统一 first-wins；本地
+  规则引用的空组保留为 `REJECT` fail-closed；`PUT /api/routing` 回滚停止新启动的 core；修复
+  lenient `DOMAIN-REGEX` 含空白/元字符目标与严格模式多余目标。
+- 策略组与资源边界：`url-test` 无运行时 current 时直接选最低延迟成员，tolerance 仅作用于
+  已建立 current；健康探测按组 interval 调度并保留每组 timeout；订阅 YAML 拒绝 anchor/alias，
+  端点合计上限 4096，provider/GeoIP 总超时 120 秒，GeoIP 扫描上限 2000000 网络/30 秒。
+- 管理页：模式/组/规则写入不再使初始加载失效；PUT 成功后的页面刷新失败不再误报未保存；规则
+  编辑取消/保存后焦点回到编辑按钮；load-balance 当前标签按 strategy 展示。
+- 文档与门禁：ADR 0054 定义 `REJECT-DROP`、DNS fail-closed 与 url-test tolerance 语义；
+  SPEC/IMPLEMENTATION 更新 TTL 0、provider 边界与 DNS 端点清理；打包 README 修正 profile
+  诊断描述；routing e2e 预清理遗留 rule/route。
+
+## 2026-12-22：PR #587 评审整改
+
+- 快照构建：动态策略组按任一成员可能被选中来建池，`select` 也按任一成员可能被回退选择建池；动态组
+  中不可解析的成员跳过建池并由健康探测标为不健康，只有确定会拨号的端点解析失败才拒绝快照。DNS
+  路径跟随实际 DNS 端点（`global` 用 `GLOBAL` 选中成员），`endpoint_key` 只绑定 DNS 端点；
+  `Activate` 继承上一代 `HealthRegistry` 并唤醒健康任务。
+- 策略组与健康：健康记录按 `(endpoint, url)` 隔离，DNS 解析与建连同享组 `timeout`，按批
+  并发探测；拒绝首尾空格的组名；`load-balance` 仅接受 `round-robin`，其他策略编译报错。
+- 规则与 provider：修正 `IP-SUFFIX` 为未掩码地址的低位前缀位匹配并支持 IPv6；实现 domain
+  provider（精确、`.suffix` 仅子域、`+.suffix` 精确加子域、通配符）；`RULE-SET` 支持 `src`
+  交换；provider 单行错误/超长行进入诊断而不中止导入；逻辑嵌套上限 16；`DOMAIN-REGEX` 保留
+  逗号/括号/转义；GeoIP 合并相邻范围后按 524,288 个范围计数，原始上限 2,000,000。
+- 订阅与缓存：`disable-udp` 按 Mihomo 字段名解析；纯文本 provider 按行读取；DNS 与 Domain
+  Association 写入前清理过期项，避免短 TTL 的 MRU 项挤掉有效 LRU 项；被拒绝的流关闭后丢弃
+  未读入站数据，避免占用连接槽直到 300 秒 idle timeout。
+- 管理页：规则编辑器只在加载成功后进入，保存前强制加载；加载失败自动重试；模式保存期间禁用
+  radio 并在结束时恢复已保存模式；模式/策略组/规则写入串行化，避免并发覆盖。
+- 端点刷新重映射删除已消失端点引用（selection、member、default_selected），保留组名与保留
+  目标；ADR 0054、SPEC、IMPLEMENTATION、GLOSSARY 与打包 README 同步修正。
+- 二次评审：跳过解析失败的可选端点且不再被动态组选中；重映射 `selected` 与端点名称，空投影
+  清理悬空组引用；嵌套组健康继承外层测试 URL，健康评估不推进轮询计数；拒绝保留目标与
+  端点/策略组重名；修复逻辑嵌套限制与 `DOMAIN-REGEX` 括号切分；`IP-CIDR` 同时接受 IPv4/IPv6；
+  GeoIP 增量合并并解码标准对象记录；provider 抓取增加数量/字节/条目上限；profile 来源 URL
+  拒绝内网地址；健康探测双栈并发、支持取消；DNS 缓存仅在满时清理过期项；管理页保持端点 ID、
+  外部变更后刷新详情、修复保存后按钮禁用与 legacy `PROXY` 展示。
+- 三次评审：策略组无可用成员时 fail-closed 为 `REJECT`；`url-test` `tolerance` 使用运行时
+  当前成员；`select` 组自身 `url` 不参与健康判定；half-close 不再丢弃 LAN 上传；导入 provider
+  在配置锁外解析并保留 `selected` 重映射；刷新仅替换实际携带的策略字段并清理失效组选择；
+  Mihomo 缺省 `proxy-groups` 视为空集合，share-link/投影同样校验保留名与空白名，非字符串
+  filter 进入诊断；允许重复端点显示名；DNS 校验固定解析结果并受总超时约束；健康探测每批
+  清理 resolver 缓存并在取消时补清；provider 并发抓取预留字节预算；GeoIP 重复规范化键报错；
+  hard profile 规则上限错误包含字段/档位/上限；管理页修复并发加载、保存期间编辑、会话重置
+  与焦点保持，补齐 active tab/selected tile 焦点环。
+
+## 2026-12-22：规则提供器、GeoIP 与策略组健康探测
+
+- `subscription.rs` 导入并持久化 Mihomo `rule-providers`（`classical` / `ipcidr` / `domain`）、
+  `geoip` 表与 `sub-rules`；`routing.rs` 支持 `RULE-SET`、`GEOIP` / `SRC-GEOIP` 与
+  `PROCESS-NAME`。订阅与 provider 规则宽松接受 `IP-CIDR` 中的 IPv6 以及无前缀的裸 IP
+  （按 `/32` 或 `/128` 处理），本地规则仍保持严格语法校验。
+- `policy_groups.rs` 增加共享 `HealthRegistry` 与组 `timeout` 字段；core 新增 `health.rs`
+  后台任务，按策略组的 `url` / `interval` / `timeout` 经成员隧道探测测试 URL 主机的 TCP
+  端口。`fallback` 选择首个健康成员，`url-test` 选择健康且延迟最低成员并尊重 `tolerance`，
+  `load-balance` 在健康成员间轮询；无健康数据或全部不健康时回退到成员顺序。
+- Mihomo profile 顶层 `mode` 导入到 `routing.mode`；线上订阅的 `mode: rule` 应用后直接进入
+  规则模式，不再停留在默认 `global`。
+- 线上 `?format=mihomo` 订阅解析验证：14 个端点、51 个策略组、52 条规则、38 个 rule-provider、
+  3 个 sub-rule、`geoip.cn` 6383 条；规则编译 0 条诊断。
+- 已知边界：`GEOSITE`、`IP-ASN`、`UID`、`DSCP`、`SUB-RULE`、`relay` 链式策略组未实现；
+  `load-balance` 未实现 `consistent-hashing` / `sticky-sessions`；健康探测只做 TCP 建连，
+  `max-failed-times` 未生效。
+
+## 2026-12-21：Mihomo 策略组与规则扩展
+
+- 新增 `policy_groups.rs` 与 `routing.proxy_groups` / `routing.group_selections`：实现
+  `select`、`url-test`、`fallback`、`load-balance` 策略组与内置 `GLOBAL`，校验重名、保留名、
+  未知成员、选择越界与环；规则目标解析为策略组名、端点名或 `DIRECT`/`PROXY`/`REJECT`。
+  `global` 模式交给 `GLOBAL` 选中成员；快照为被引用端点建立独立传输池，`ResolvedTarget`
+  在连接时解析具体端点。端点刷新按名称+地址重映射组选择。
+- `routing.rs` 扩展 `DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-IP-CIDR`、
+  `SRC-IP-CIDR6`、`SRC-IP-SUFFIX`、`SRC-PORT`、`NETWORK`、`IN-TYPE` 与 `AND`/`OR`/`NOT`，
+  支持 `no-resolve`/`src` 参数与端口范围；`FlowContext` 携带源地址/端口。
+- `GET /api/routing` 返回 `proxy_groups` 与 `group_selections`；`PUT /api/routing` 接受并热应用
+  策略组；管理页参考 Zashboard 提供“策略”/“规则”视图、模式分段选择、策略组筛选、全部收起/
+  展开与策略组卡片（组名、类型、当前成员及元信息、成员网格），`select` 组成员点击即切换并
+  立即持久化，非 `select` 组只读展示自动选择，不提供策略组定义编辑器。
+- 本地规则默认以只读文本展示，点击“编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本保存；
+  不提供图形化逐条规则配置器。
+- `subscription.rs` 支持 Mihomo HTTP `proxy-providers` 拉取与 `proxy-groups` 的 `use` /
+  `filter` / `exclude-filter` / `empty-fallback` 展开；切换订阅 URL 时旧 `selected` 不在新集合
+  中则清空。线上 `?format=mihomo` 订阅实测应用成功（14 个端点、51 个策略组）；
+  `RULE-SET` / `GEOIP` 仍按既有契约进入订阅规则诊断。
+- 验证：Linux VM `cargo test -p xp-client --all-targets` 92 passed、`clippy -D warnings` 通过；
+  musl release 构建通过；`scripts/xp-client-routing-e2e.sh` 新增策略组 select 切换阶段后 PASS；
+  Linux daemon 实测 `GET/PUT /api/routing` 返回并持久化 `proxy_groups` / `group_selections`；
+  host `tsc --noEmit`、`build-client-page --check`、style budget 与 dprint 通过。
+  浏览器实测策略组卡片筛选、全部收起/展开、Select 成员切换与模式切换均立即生效，规则视图
+  默认只读且编辑模式可进入/取消。
+
+## 2026-12-21：路由评审修复
+
+- 管理页路由区改为模式方案卡片（全局代理/规则分流/全部直连）选择路由策略，本地规则仍以
+  Mihomo 原文文本编辑；不提供图形化逐条规则配置器。
+- 规则编译把本地与订阅列表视为同一条有序链：本地 `MATCH` 之后的订阅规则跳过并进入诊断，
+  `requires_proxy` 只统计可到达规则。
+- `GET /api/status` 不再返回完整规则原文，改为缓存编译摘要并只返回计数与诊断；新增
+  `GET /api/routing` 按需返回本地规则，管理页首次加载时读取。
+- 单条 URI 导入不再清空现有订阅规则；`PUT /api/routing` 先原子保存再热应用，保存失败
+  不改变运行中的策略。
+- 修正 hard 档 128–255 MiB 边界、SPEC 的 Domain Association 档位上限与文档措辞；恢复
+  `xp-client-s1-bench.sh` 的 shebang。
+
+## 2026-12-21：软硬路由资源档位与 LRU 缓存
+
+- 新增 ADR 0055 与 SPEC `REQ-PROFILE`：`--profile auto|soft|hard`（缺省 auto）在启动时
+  解析；`auto` 按 `/proc/meminfo` 的 `MemTotal`（<256 MiB → hard）判定，daemon 解析后以同一
+  档位启动 core；OpenWrt UCI 新增 `option profile 'auto'` 并由 procd 传入。
+- 档位是配置与内部表上限，拒绝而不静默裁剪：soft 沿用 10000 连接 / 1024 KiB 缓冲 / 65536
+  DNS 缓存 / 4096 规则；hard 为 256 / 16 KiB / 512 / 1024，另有 Domain Association 1024、
+  DNS 在途 16、管理 API 并发 16、每进程 1 个 tokio worker。`/api/status` 返回解析后的
+  `profile`；启动、API 写入、订阅安装与 core `Prepare` 均按档位校验。
+- DNS 应答缓存与 Domain Association 改为 LRU（`lru` 0.18），命中提升为最近使用，替代
+  原先的 `HashMap` 任意淘汰；新增 LRU 淘汰测试。
+- 文档：ADR 0055、SPEC `REQ-PROFILE`、`GLOSSARY.md` 的 Resource Profile / Soft Router /
+  Hard Router、`packaging/openwrt/README.md` 的档位与运营偏好表。
+- 验证（Linux musl VM）：当时 84 个 xp-client 单测通过；`--profile hard` 下 daemon 门禁（状态
+  `profile=hard`、升级/回滚）与 `routing-e2e` 通过；`dns.cache_entries=1024` 在 hard 档启动被
+  拒并提示档位上限；同一 VM 不传 `--profile` 时 auto 解析为 `soft`，daemon 门禁通过；
+  `lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 回归通过。
+- 对比数据（2 vCPU / 4 GiB VM，默认配置，各 5 次）：soft 单流吞吐均值 144.7 Mbps、中位
+  153.7，hard 均值 140.8、中位 126.5；256 连接 RSS soft 均值 8424.8 KiB、hard 8354.4 KiB；
+  两种档位全部通过门禁。`s1-bench.sh` 支持 `PROFILE=soft|hard` 环境变量。
+
+## 2026-12-19：客户端三模式路由与 Mihomo 风格规则
+
+- 新增 ADR 0054 与 SPEC `REQ-ROUTING`。`config.json` 增加可选 `routing` 块
+  （`mode`、`rules`、`subscription_rules`），缺省 `global` 兼容旧文档；模式与规则走
+  `Prepare`/`Activate` 热切换，
+  已建立连接保留旧快照，仅端点变化清空 DNS 缓存。
+- `routing.rs` 支持 `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `IP-CIDR6` /
+  `DST-PORT` / `MATCH`，目标 `DIRECT` / `PROXY` / `REJECT`；本地规则严格校验，订阅规则
+  宽松跳过并产生诊断，代理组名归一为 `PROXY`。`GEOIP`/`GEOSITE`/`RULE-SET`/`PROCESS-*` 等
+  明确列为不支持。
+- `dispatch.rs` 改为 `RoutingSnapshot` 策略路由：`direct` 由 core 直接经 WAN TCP 拨号并可无
+  端点启动，`reject` 在读取首包前关闭。DNS 解析器维护有界 `IP → 域名` TTL 关联供域名规则；
+  上游路径按模式选择隧道或 WAN 直连，DNS 请求不参与规则。
+- Mihomo `rules:` 导入为订阅规则，刷新失败保留旧规则；集群投影不携带规则。管理面新增
+  `PUT /api/routing`、状态诊断、模式三态与原始规则文本框。
+- 验证：Linux `cargo test -p xp-client` 78 passed、clippy `-D warnings` 通过；
+  `scripts/xp-client-routing-e2e.sh` 通过（global/rule 首条/direct 无端点/REJECT/切回 PROXY，
+  全程 core pid 不变），`s1`/`lan`/`protocol`/`refresh`/`daemon` 回归门禁均通过。
+
 ## 2026-12-17：第三轮评审整改
 
 - **空投影不再拖死守护进程**：无端点文档是集群撤掉出口时的合法结果，但 `run` 起来仍无条件

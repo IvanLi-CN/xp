@@ -152,6 +152,7 @@ mod tests {
             subscription: None,
             projection: None,
             reality_private_key: None,
+            routing: crate::routing::RoutingConfig::default(),
         }
     }
 

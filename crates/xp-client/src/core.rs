@@ -1,11 +1,12 @@
 //! `--role core` assembly: TUN, stack, resolver and control endpoint.
 
+use crate::profile::ResourceProfile;
 use anyhow::Result;
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 use {
-    crate::config::{ClientConfig, build_pool, resolve_address},
+    crate::config::{ClientConfig, build_routing_snapshot},
     crate::control::{self, CoreState},
     crate::dispatch::Dispatcher,
     crate::dns::Resolver,
@@ -19,6 +20,7 @@ use {
 pub struct CoreOptions {
     pub config_path: PathBuf,
     pub control_socket: PathBuf,
+    pub profile: ResourceProfile,
 }
 
 #[cfg(target_os = "linux")]
@@ -28,17 +30,22 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         Some(fd) => ClientConfig::load_fd(fd, &options.config_path)?,
         None => ClientConfig::load(&options.config_path)?,
     };
-    let server = config.active_server()?;
-    let remote = resolve_address(&config, &server.address).await?;
-    let pool = build_pool(&config, server, remote)?;
+    config.validate_with(options.profile)?;
+
+    let snapshot = build_routing_snapshot(&config, options.profile).await?;
     let metrics = Arc::new(Metrics::new());
-    let dispatcher = Arc::new(Dispatcher::new(pool));
+    let dispatcher = Arc::new(Dispatcher::new(snapshot));
     let upstream = config.dns.upstream.parse().context("dns.upstream")?;
-    let resolver = Arc::new(Resolver::new(upstream, config.dns.cache_entries));
+    let resolver = Arc::new(Resolver::with_profile(
+        upstream,
+        config.dns.cache_entries,
+        options.profile,
+    ));
     let state = Arc::new(CoreState::new(
         metrics.clone(),
         dispatcher.clone(),
         resolver.clone(),
+        options.profile,
     ));
     let stack_config = NetstackConfig {
         address: IpAddress::v4(10, 0, 0, 1),
@@ -46,10 +53,12 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         mtu: config.tun.mtu,
         max_connections: config.limits.max_connections,
         buffer_bytes: config.limits.tcp_buffer_kib.saturating_mul(1024),
+        dns_inflight: options.profile.dns_inflight(),
     };
     let stack = Netstack::new(stack_config, metrics.clone())?;
     let io = inherit_tun(&config)?;
     let control_task = tokio::spawn(control::serve(options.control_socket, state.clone()));
+    let health_task = tokio::spawn(crate::health::run(dispatcher.clone(), resolver.clone()));
     let signal = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -59,7 +68,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = stack.run(io, dispatcher, resolver) => result.map_err(Into::into),
         _ = state.shutdown.notified() => Ok(()),
         result = control_task => {
@@ -67,7 +76,9 @@ pub async fn run(options: CoreOptions) -> Result<()> {
             Ok(())
         }
         result = signal => result,
-    }
+    };
+    health_task.abort();
+    result
 }
 
 /// Makes an orphaned core exit when the daemon dies without a clean shutdown.

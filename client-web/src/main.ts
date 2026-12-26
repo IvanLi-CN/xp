@@ -9,6 +9,12 @@ import { detectKind, exportEndpoints, importPaste, mountImport } from "./views/i
 import { buildMetrics } from "./views/metrics";
 import { mountEndpoints } from "./views/endpoints";
 import {
+  markRulesDirty,
+  mountRouting,
+  resetRouting,
+  selectRoutingMode,
+} from "./views/routing";
+import {
   markEveryDirty,
   markUrlDirty,
   mountSubscription,
@@ -23,6 +29,7 @@ const page = {
 };
 
 mountEndpoints(page);
+mountRouting(page);
 mountSubscription(page);
 mountImport(page);
 mountUpgrade(page);
@@ -39,6 +46,7 @@ function showSession(visible: boolean): void {
 function authLost(): void {
   writeToken("");
   setToken("");
+  resetRouting();
   stopPolling();
   showSession(false);
   byId("loginErr").textContent = "会话令牌无效，请重新输入。";
@@ -48,6 +56,7 @@ function authLost(): void {
 function logout(): void {
   writeToken("");
   setToken("");
+  resetRouting();
   stopPolling();
   showSession(false);
   byId("loginErr").textContent = "";
@@ -85,6 +94,7 @@ async function login(): Promise<void> {
     setToken(candidate);
     writeToken(candidate);
     showSession(true);
+    resetRouting();
     await refresh();
     // Without this a fresh login shows one snapshot and then freezes: only the page-load
     // path used to start the interval.
@@ -127,6 +137,10 @@ byId("subBtn").onclick = () => void pullSubscription();
 byId("subEveryBtn").onclick = () => void saveInterval();
 byId<HTMLInputElement>("subUrl").addEventListener("input", markUrlDirty);
 byId<HTMLInputElement>("subEvery").addEventListener("input", markEveryDirty);
+document
+  .querySelectorAll<HTMLInputElement>('input[name="routingMode"]')
+  .forEach((input) => input.addEventListener("change", selectRoutingMode));
+byId<HTMLTextAreaElement>("routingRules").addEventListener("input", markRulesDirty);
 byId<HTMLInputElement>("upBinary").addEventListener("input", checkUpgradeForm);
 byId<HTMLInputElement>("upSha").addEventListener("input", checkUpgradeForm);
 byId("upBtn").onclick = () => void runUpgrade();

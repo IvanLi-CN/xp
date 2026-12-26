@@ -3,6 +3,7 @@ import { api } from "./lib/api";
 import { byId, setText } from "./lib/dom";
 import { classify } from "./lib/errors";
 import { ago, clock } from "./lib/format";
+import { getToken } from "./lib/session";
 import { renderStatus } from "./render";
 import { ui } from "./state";
 
@@ -45,14 +46,18 @@ async function runRefresh(): Promise<ApiStatus | null> {
 }
 
 async function performRefresh(): Promise<ApiStatus | null> {
+  const token = getToken();
+  if (!token) return null;
   ui.inFlight = true;
   try {
     const status = await api<ApiStatus>("/api/status");
+    if (getToken() !== token) return null;
     ui.failedPolls = 0;
     ui.lastSample = Date.now();
     renderStatus(status);
     return status;
   } catch (error) {
+    if (getToken() !== token) return null;
     ui.failedPolls += 1;
     // #statusErr is a live region: rewriting the counter every tick would re-announce a
     // sustained outage every two seconds. Announce the transition once; the stale marker on

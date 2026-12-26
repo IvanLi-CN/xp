@@ -4,13 +4,15 @@
 //! internal address, a hard byte cap, and a whole-request timeout: a feed that lies
 //! about its length still cannot grow the daemon's memory without bound.
 
-use anyhow::{Context, Result, bail};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use anyhow::{Context, Result, bail, ensure};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 /// Hard cap on a subscription body. A larger feed is rejected, not truncated.
 pub const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GEOIP_BYTES: usize = 16 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const GEOIP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REDIRECTS: usize = 4;
 
 /// Fetches a subscription body as UTF-8 text.
@@ -21,71 +23,174 @@ pub async fn fetch_text(url: &str) -> Result<String> {
 /// Fetches with request headers. The daemon sends its device label and build; a feed that
 /// ignores them is unaffected, because both are advisory.
 pub async fn fetch_text_with_headers(url: &str, headers: &[(String, String)]) -> Result<String> {
-    let parsed = url::Url::parse(url).context("parse subscription url")?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        bail!("subscription url must be http or https");
-    }
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(redirect_policy))
-        .build()
-        .context("build subscription client")?;
-    let mut request = client.get(parsed);
-    for (name, value) in headers {
-        request = request.header(name.as_str(), value.as_str());
-    }
-    let mut response = request.send().await.context("fetch subscription")?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("subscription returned HTTP {}", status.as_u16());
-    }
-    if let Some(length) = response.content_length()
-        && length > MAX_SUBSCRIPTION_BYTES as u64
-    {
-        bail!("subscription declares {length} bytes, over the {MAX_SUBSCRIPTION_BYTES} byte cap");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("read subscription body")? {
-        if body.len() + chunk.len() > MAX_SUBSCRIPTION_BYTES {
-            bail!("subscription is over the {MAX_SUBSCRIPTION_BYTES} byte cap");
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = fetch_bytes(url, headers, MAX_SUBSCRIPTION_BYTES, FETCH_TIMEOUT, true).await?;
     String::from_utf8(body).context("subscription is not utf-8")
 }
 
-/// Per-hop redirect policy. The initial URL is the operator's choice, but every hop a
-/// feed chooses must stay on http/https, must not drop TLS, and must not aim at a
-/// literal internal address: the daemon runs as root, so a feed cannot be allowed to
-/// steer it into the router's own services. Hostnames are not resolved here, so a
-/// redirect to a name that resolves to an internal address is not caught by this check.
-fn redirect_policy(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
-    // `previous()` includes the initial URL, so `len()` counts hops plus one; the limit is
-    // reached only once a fifth URL would be followed.
-    if attempt.previous().len() > MAX_REDIRECTS {
-        return attempt.error("subscription has too many redirects");
+/// Fetches a profile-controlled resource (proxy/rule provider) that must not reach internal
+/// addresses, including through a redirect.
+pub async fn fetch_text_with_headers_public(
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<String> {
+    let body = fetch_bytes(url, headers, MAX_SUBSCRIPTION_BYTES, FETCH_TIMEOUT, false).await?;
+    String::from_utf8(body).context("subscription is not utf-8")
+}
+
+/// Same policy as [`fetch_text_with_headers_public`], with a smaller body cap for callers
+/// that already reserved part of a shared byte budget.
+pub(crate) async fn fetch_text_with_headers_public_bounded(
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+) -> Result<String> {
+    let cap = max_bytes.min(MAX_SUBSCRIPTION_BYTES);
+    ensure!(cap > 0, "provider body cap is zero");
+    let body = fetch_bytes(url, headers, cap, FETCH_TIMEOUT, false).await?;
+    String::from_utf8(body).context("subscription is not utf-8")
+}
+
+/// Fetches the GeoIP MMDB referenced by a Mihomo profile. It has a larger cap and timeout
+/// than a subscription body because the database is several megabytes.
+pub async fn fetch_geoip_bytes_public(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
+    fetch_bytes(url, headers, MAX_GEOIP_BYTES, GEOIP_TIMEOUT, false).await
+}
+
+async fn fetch_bytes(
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    timeout: Duration,
+    allow_internal_initial: bool,
+) -> Result<Vec<u8>> {
+    let mut current = url::Url::parse(url).context("parse subscription url")?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut hops = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("subscription request timed out");
+        }
+        let resolved = match tokio::time::timeout(
+            remaining,
+            validate_target(&current, allow_internal_initial && hops == 0),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => bail!("subscription request timed out"),
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("subscription request timed out");
+        }
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if let Some((host, addresses)) = &resolved {
+            builder = builder.resolve_to_addrs(host, addresses);
+        }
+        let client = builder.build().context("build subscription client")?;
+        let mut request = client.get(current.clone()).timeout(remaining);
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let mut response = request.send().await.context("fetch subscription")?;
+        let status = response.status();
+        if status.is_redirection() {
+            let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+                bail!("subscription redirect has no Location");
+            };
+            if hops >= MAX_REDIRECTS {
+                bail!("subscription has too many redirects");
+            }
+            let location = location
+                .to_str()
+                .context("subscription redirect Location is not text")?;
+            let next = current
+                .join(location)
+                .context("invalid subscription redirect")?;
+            if !matches!(next.scheme(), "http" | "https") {
+                bail!("subscription redirect must stay on http or https");
+            }
+            if current.scheme() == "https" && next.scheme() == "http" {
+                bail!("subscription redirect must not drop TLS");
+            }
+            hops += 1;
+            current = next;
+            continue;
+        }
+        if !status.is_success() {
+            bail!("subscription returned HTTP {}", status.as_u16());
+        }
+        if let Some(length) = response.content_length()
+            && length > max_bytes as u64
+        {
+            bail!("subscription declares {length} bytes, over the {max_bytes} byte cap");
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("read subscription body")? {
+            if body.len() + chunk.len() > max_bytes {
+                bail!("subscription is over the {max_bytes} byte cap");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(body);
     }
-    let url = attempt.url();
-    if !matches!(url.scheme(), "http" | "https") {
-        return attempt.error("subscription redirect must stay on http or https");
+}
+
+async fn validate_target(
+    url: &url::Url,
+    allow_internal_initial: bool,
+) -> Result<Option<(String, Vec<SocketAddr>)>> {
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "subscription url must be http or https"
+    );
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => {
+            if !allow_internal_initial {
+                ensure!(
+                    !is_internal_v4(address),
+                    "subscription url must not target an internal address"
+                );
+            }
+            Ok(None)
+        }
+        Some(url::Host::Ipv6(address)) => {
+            if !allow_internal_initial {
+                ensure!(
+                    !is_internal_v6(address),
+                    "subscription url must not target an internal address"
+                );
+            }
+            Ok(None)
+        }
+        Some(url::Host::Domain(host)) => {
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+                .await
+                .context("resolve subscription host")?
+                .collect();
+            ensure!(
+                !addresses.is_empty(),
+                "subscription host resolved to no address"
+            );
+            if !allow_internal_initial {
+                ensure!(
+                    !addresses.iter().any(|address| is_internal_ip(address.ip())),
+                    "subscription url host resolves to an internal address"
+                );
+            }
+            Ok(Some((host.to_owned(), addresses)))
+        }
+        None => bail!("subscription url has no host"),
     }
-    let dropped_tls = url.scheme() == "http"
-        && attempt
-            .previous()
-            .last()
-            .is_some_and(|previous| previous.scheme() == "https");
-    if dropped_tls {
-        return attempt.error("subscription redirect must not drop TLS");
+}
+
+pub(crate) fn is_internal_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_internal_v4(address),
+        IpAddr::V6(address) => is_internal_v6(address),
     }
-    let internal = match url.host() {
-        Some(url::Host::Ipv4(address)) => is_internal_v4(address),
-        Some(url::Host::Ipv6(address)) => is_internal_v6(address),
-        _ => false,
-    };
-    if internal {
-        return attempt.error("subscription redirect must not target an internal address");
-    }
-    attempt.follow()
 }
 
 fn is_internal_v4(address: Ipv4Addr) -> bool {
@@ -193,5 +298,16 @@ mod tests {
         // chain has to be inspected.
         let chain = format!("{error:#}");
         assert!(chain.contains("internal address"), "{chain}");
+    }
+
+    #[tokio::test]
+    async fn public_fetch_refuses_an_internal_initial_url() {
+        let error = fetch_text_with_headers_public("http://127.0.0.1:9/feed.yaml", &[])
+            .await
+            .expect_err("must reject");
+        assert!(
+            format!("{error:#}").contains("internal address"),
+            "{error:#}"
+        );
     }
 }

@@ -17,6 +17,8 @@
 - [ADR 0050：xp-transport 的按流目标 API](../../adr/0050-xp-transport-per-flow-target.md)
 - [ADR 0051：客户端配置模型与控制协议](../../adr/0051-client-config-and-control-protocol.md)
 - [ADR 0052：core 降权为独立账户，daemon 保留 root](../../adr/0052-core-privilege-split.md)
+- [ADR 0054：客户端路由模式与 Mihomo 风格规则引擎](../../adr/0054-client-routing-modes.md)
+- [ADR 0055：客户端软硬路由资源档位](../../adr/0055-client-resource-profiles.md)
 
 ## Context and Scope
 
@@ -90,6 +92,13 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `OutboundConfig` 的等价结构。
 - **Package**：管理面导入的单位，可以是一条 `vless://` / `ss://` / `hysteria2://` URI，也可以
   是订阅 URL 的解析结果。
+- **Routing Mode**：客户端对非 DNS 连接的分流模式：`global` 全走 `GLOBAL` 策略组当前选中成员、`rule` 按有序规则
+  匹配、`direct` 全部直连。
+- **Routing Rule**：一条 Mihomo 风格的匹配条件加一个 **Policy Target**；首个匹配生效，
+  `MATCH` 作为列表末尾的兜底。
+- **Policy Target**：连接决策的结果：`DIRECT`、`PROXY`（当前选中端点）、`REJECT`/`REJECT-DROP`、命名 Policy Group 或端点名。
+- **Domain Association**：本地 DNS 解析器从上游答案建立的有界 `IP → 域名` 关联，供域名规则匹配；
+  不来自 SNI 嗅探。
 - **Subscription Snapshot**：一次拉取得到的不可变 `Package` 集合，带拉取时间与失败原因。
 - **TUN Engine**：core 内从虚拟网卡读取 IP 包、按 TCP/UDP 分流、再交给出站会话的组件。
 - Interface：出站承载来自 `crates/xp-transport`（`reality_tls`、`reality_stream`、
@@ -108,7 +117,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 ### Non-goals
 
-- 取代 Mihomo 的规则引擎、DNS 与 provider 生态。
+- 取代完整 Mihomo 规则生态（`GEOSITE` provider、脚本规则、`IP-ASN`、`UID`、`DSCP` 与 relay
+  链式策略组）；策略组与规则覆盖 `RULE-SET`、`GEOIP`、`PROCESS-NAME` 及成员健康探测，
+  但不实现脚本规则与 UDP 代理。
 - 在客户端内实现集群成员管理、加入/退出、Raft 复制。
 - 支持非 OpenWrt 的路由器固件作为一等目标。
 
@@ -153,18 +164,30 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 ### REQ-DNS：本地 DNS 解析
 
 - core 在 UDP 53 与 TCP 53 上本地应答，不把查询透传上游。
-- 上游解析经隧道内 DNS-over-TCP 到可配置解析器（默认 `1.1.1.1:53`），报文使用 RFC 1035 两字节长度前缀；隧道已加密，不额外套 TLS。
-- 隧道不可用时返回 `SERVFAIL`，禁止任何明文回退。
+- 上游解析路径随模式变化：`global` 经 `GLOBAL` 选中成员、有可用池的 `rule` 经当前选中端点，
+  在隧道内用 DNS-over-TCP 到可配置解析器（默认 `1.1.1.1:53`）；`direct` 与无可用池的纯直连
+  规则集直接经 WAN TCP 连接同一解析器；
+  报文使用 RFC 1035 两字节长度前缀，隧道已加密，不额外套 TLS。
+- DNS 请求本身不参与路由规则匹配；需要隧道的模式在隧道不可用时返回 `SERVFAIL`，不得静默
+  改走另一条路径。
 - TTL 为 0 的记录不缓存；缓存命中只公布实际剩余 TTL，夹在 1..3600 秒，不得把将过期的记录续长。
 - 上游应答必须与所问问题一致：name、qtype 与 qclass 全部匹配才可写入缓存；16 位 ID 单独不足以确认一条应答。
-- 并发解析以 64 个数据报为上限，超限的查询直接丢弃并计入 `dns_dropped`，不得无界起任务。
+- 并发解析上限按档位为 soft 64 / hard 16，超限的查询直接丢弃并计入 `dns_dropped`，不得无界起任务。
 - 缓存键把域名折叠为小写，避免大小写变体绕过缓存。
+- DNS 应答缓存与 Domain Association 都是 **LRU**：容量满时淘汰最久未被使用的一项；命中会提升
+  该项为最近使用，因此热点域名与正在被连接使用的地址不会因一次性查询把容量填满而被随机挤掉。
 - 同名并发查询合并为一次上游请求；leader 失败时等待者重新选举，不得把等待者永久挂起。
 - 非 IN 查询类返回 `NOTIMP`，不得用 IN 缓存应答。
 - UDP 应答超过 1232 字节时必须截断并置 TC，让客户端改走 TCP，不得让数据报被栈静默丢弃。
 - 查询带 EDNS0 `OPT` 记录时，应答必须带自己的 `OPT`（公布 1232），有效上限取
   `min(客户端公布值, 1232)` 且不低于 512；客户端没带 `OPT` 时不得擅自添加。
-- 每次 `activate` 成功后清空缓存，避免用上一节点看到的结果回答新节点下的查询。
+- 拦截的 A/AAAA 上游答案同时进入有界、带 TTL、LRU 淘汰的 **Domain Association** 表，供域名
+  规则匹配；TTL 为 0 的答案仍以最小有界 TTL 写入关联但不进入应答缓存，未经过本解析器的
+  查询不产生关联，关联表上限为 soft 4096 项、hard 1024 项（见 REQ-PROFILE）。
+- 实际用于 DNS 上游的端点改变时清空 DNS 缓存与 Domain Association，避免用上一节点看到的结果
+  回答新节点下的查询；仅切换规则或为规则增加端点池而 DNS 端点未变时保留缓存与关联。
+- `global` 模式的 DNS 上游跟随 `GLOBAL` 当前成员；`GLOBAL` 解析为 `REJECT` 或无可用成员时
+  返回 `SERVFAIL`，不得回退 WAN 直连。
 - 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
   绑定 `wan_iface`（Linux `SO_BINDTODEVICE`）；A 与 AAAA 并行发出，各用独立 socket 以保证
   应答不串，每次最多两次尝试、5 秒超时；两条都拿到地址时优先返回 A。
@@ -222,7 +245,14 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `dns {upstream, cache_entries}`、可选旧版 `server`、
   `endpoints[] {id, name, server {address, transport}}`、`selected`、
   可选 `subscription {url, updated_at, interval_secs}`，以及可选 `reality_private_key`
-  （客户端 X25519 私钥，首次导入时生成）。
+  （客户端 X25519 私钥，首次导入时生成）与可选
+  `routing` 包含 `mode`、`rules[]`、`subscription_rules[]`、`proxy_groups[]`、
+  `group_selections{}`、`rule_providers{}`、`geoip{}` 与 `sub_rules{}`；其中 `rule_providers`、
+  `geoip` 与 `sub_rules` 为导入后持久化的策略数据，缺失时视为空映射。
+- 缺少 `routing` 等价于 `mode: "global"` 且规则为空；`routing.mode` 只取 `global` / `rule` /
+  `direct`。`rules` 是本地严格校验的规则行；`subscription_rules` 来自订阅 profile 的 `rules:`，
+  不支持或非法的行跳过并进入诊断，不拒绝整份文档。规则数量上限按档位为 soft 4096 / hard 1024、单行上限 512 字节，
+  本地规则出错必须拒绝保存/加载；订阅规则诊断最多保留 64 条。
 - 配置不写入任何集群状态。
 - 每个端点的 `transport` 携带该端点自己的凭据；REALITY 客户端私钥字段是 `private_key`，文档没有顶层 `user` 对象，也没有 `public_key`
   字段（服务端公钥字段是 `server_public_key`）。
@@ -265,6 +295,15 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `/api/status`，页面隐藏时停止轮询。
 - 状态必须能回答“流量在不在动”：分别呈现上下行字节、入站包数与 DNS 查询/丢弃，并标注取样时刻；
   连续读取失败要显示为过期，而不是停在一个仍在更新的旧快照上。
+- `GET /api/status` 的 `routing` 对象包含 `mode`、`revision`、`rules_count`、`subscription_rules_count`、
+  `groups_count` 与 `diagnostics`，不得在每 2 秒轮询中携带完整
+  规则原文；`GET /api/routing` 按需返回 `mode`、`revision`、本地 `rules`、`proxy_groups`、
+  `group_selections`、计数与诊断。`PUT /api/routing` 接受
+  `{mode?, rules?, proxy_groups?, group_selections?, selected?}`，缺省字段保持不变，
+  `group_selections` 合并更新，`selected` 更新遗留选中端点；先校验并持久化，再热应用；持久化失败不得
+  改变运行中的策略。
+  管理页提供模式分段选择（图形化选择路由策略）与 Mihomo 本地规则原文编辑；规则必须通过
+  文本语法配置，不提供图形化逐条规则编辑器；订阅规则只读显示条数。
 - 端点切换必须留下可核验的状态：选中行有 `aria-current` 与不依赖颜色的视觉标记，切换结果经
   live region 播报，且该行按钮在变成“当前”后仍留在焦点顺序里，键盘焦点不因此回到页首。
 - 不可逆与高风险动作（替换端点、升级内核）必须用页内对话框列出对象与后果后再确认，
@@ -294,6 +333,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 支持单条 URI 导入与订阅 URL 拉取，两者产出一致的 `Transport` 表示。
 - 拉取失败必须保留上一次成功的集合并标注失败原因，不得清空用户已有配置。
 - 订阅内容的解析复用既有 Mihomo 兼容面（profile/provider）语义，不新增第三套订阅格式。
+- Mihomo profile 的 HTTP `proxy-providers` 在导入/刷新时拉取并展开为端点；`proxy-groups` 的
+  `use` / `filter` / `exclude-filter` / `empty-fallback` 展开为具体成员。provider 拉取失败使本次
+  导入失败并保留旧集合；切换订阅 URL 时，旧 `selected` 不在新集合中则清除并重新选择。
 - 配置了订阅后由 daemon 按 `subscription.interval_secs` 自动刷新；该值域为 60..2_592_000 秒，
   缺省 86_400 秒，越界在加载与每次 API 写入时拒绝，`url` 必须是 http 或 https。
 - 调度以 `updated_at` 为准：`updated_at + interval` 已过、时间戳不可解析、或时间戳晚于本机
@@ -306,6 +348,103 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   管理页展示；失败时页面必须说明仍在使用上一次成功的端点。
 - 管理面必须能改刷新周期（`PUT /api/subscription`），越界值在写盘前拒绝，改后立刻重排，
   不让新周期等旧截止时间跑完；`/api/status` 还要返回 `next_due_at`，页面显示下次刷新时刻。
+- Mihomo profile 的 `rules:` 导入为 `routing.subscription_rules`；订阅刷新成功才替换该列表，
+  刷新失败保留旧端点集合与旧订阅规则。集群 `/xp-client` 投影不携带路由规则。
+- Mihomo profile 顶层 `mode: rule|global|direct` 导入为 `routing.mode`；缺少该字段时保留当前
+  模式，未知取值进入导入 `skipped` 列表而不改变现有模式。
+
+### REQ-ROUTING：三模式与 Mihomo 风格规则
+
+- 支持 `global`、`rule`、`direct` 三种模式；模式与规则由 `Prepare` / `Activate` 热切换，
+  已建立连接保留原路径，不得为模式切换重启 core 或重建 TUN。
+- `global` 的非 DNS 连接全部交给 `GLOBAL` 策略组当前选中的成员；`direct` 全部由 core 直接拨号
+  （存在 `wan_iface` 时绑定 WAN 接口）；`rule` 按本地规则、订阅规则顺序匹配，首条命中决定 `Direct` / `Proxy` /
+  `Reject`，未命中时兜底 `Direct`。
+- 支持 Mihomo 规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、
+  `DOMAIN-REGEX`、`IP-CIDR`、`IP-CIDR6`、`IP-SUFFIX`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`、
+  `SRC-IP-SUFFIX`、`DST-PORT`、`SRC-PORT`、`NETWORK`、`IN-TYPE`、`AND`、`OR`、`NOT`、
+  `MATCH`、`RULE-SET`（classical / ipcidr / domain provider，支持 `no-resolve`、`src` 与逻辑组合）、
+  `GEOIP` / `SRC-GEOIP`（按导入的 GeoIP 表匹配 IP）与 `PROCESS-NAME`（按 FlowContext 的
+  进程字段匹配；TUN 入口没有进程归属时不会命中）。接受 `no-resolve`、`src` 参数与端口范围，
+  `IP-SUFFIX` / `SRC-IP-SUFFIX` 按地址低位前缀位比较并同时接受 IPv4/IPv6。
+  `IP-CIDR` / `SRC-IP-CIDR` 同时接受 IPv4 与 IPv6，`IP-CIDR6` / `SRC-IP-CIDR6` 仍要求 IPv6。
+  domain provider 行支持精确域名、`.` 仅子域、`+.` 精确加子域与 `*` / `?` 通配符。
+  规则与 provider 边界：规则上限按档位 4096/1024，单行 512 字节，逻辑嵌套 16 层，诊断最多 64 条；
+  rule-provider 总条目上限 16384，抓取最多 128 个且合计不超过 16 MiB（proxy-provider 32 个、
+  合计不超过 16 MiB、解析出的端点合计不超过 4096 个）；provider/GeoIP 解析总超时 120 秒，
+  订阅与 provider YAML 拒绝 anchor/alias 展开（扫描覆盖文档标记与 flow key，JSON projection
+  不经过 YAML 扫描）；`DOMAIN-REGEX` 空表达式在顶层、逻辑子规则与 provider 行均拒绝；
+  `RULE-SET,...,src` 中 provider 的普通与 `SRC-*` 匹配都读取源地址/端口；GeoIP 合并后范围上限 524288、原始 CIDR 上限
+  2000000、最终展开 CIDR 上限 524288、扫描网络条目上限 2000000 且扫描不超过 30 秒，缺失国家
+  只影响引用它的规则诊断。
+  `MATCH` 必须位于合并规则末尾，本地 `MATCH` 之后的订阅规则跳过并进入诊断。`GEOSITE`、
+  `IP-ASN`、`UID`、`DSCP`、`IN-USER`、`IN-NAME`、`REMATCH-NAME`、`SUB-RULE` 等暂不支持并
+  必须报告诊断，不得静默当作任意目标。
+- 支持 Mihomo 策略组：`routing.proxy_groups` 定义 `select` / `url-test` / `fallback` /
+  `load-balance` 组，成员可为端点名称或 id、其他策略组、`DIRECT`、`REJECT`/`REJECT-DROP`、`PROXY`；
+  禁止环、未知成员以及端点与策略组的重名；`GLOBAL` 为内置策略组（全部端点、用户策略组、
+  `DIRECT`、`REJECT`，以及遗留单 `server` 配置或端点与用户策略组均为空时的 `PROXY`）。`select` 的当前成员持久化在
+  `routing.group_selections`，切换后热生效；`GLOBAL` 选择端点时同时同步遗留
+  `config.selected`，`selected` 更新也同步 `group_selections.GLOBAL`，两者冲突时拒绝，
+  使端点页的当前项与实际选择一致；`global`
+  模式交给 `GLOBAL` 选中成员，`rule` 规则目标可以是策略组名、端点名或保留目标
+  `DIRECT`/`PROXY`/`REJECT`/`REJECT-DROP`；`PROXY` 仍指向当前选中端点。订阅规则中未知目标
+  仍归一为 `PROXY` 并写入诊断。`url-test`/`fallback`/`load-balance` 的池按“任一成员可能被
+  选择”准备，不依赖当前健康数据；`select`/`relay` 也按任一成员可能被回退选择建池，
+  `relay` 链式组不支持。
+  解析失败的可选端点被排除，不会被动态组选中；组无法解析到可用成员时按 `REJECT` 处理，
+  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台按组的
+  `url`、`interval`、`timeout` 探测成员端点，动态组缺省 `url` 使用
+  `http://www.gstatic.com/generate_204`；
+  经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）；
+  测试 URL 仅接受 `http`/`https`，解析结果含回环、私网、链路本地、CGNAT 或保留地址时跳过并
+  记为不健康。
+  健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；同一
+  `(endpoint, url)` 的探测按最短 interval 与最长 timeout 去重；只探测已建池的端点与
+  `DIRECT`，`DIRECT` 的 TCP 探测结果同样写入健康记录；DNS 解析与连接共享同一个探测超时，
+  探测分批并发，下一轮从探测完成时间起算 interval。
+  `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
+  `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；`url-test` 无健康数据或全部不健康时
+  保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 回退到成员顺序。
+  快照切换只继承 server/transport 指纹未变化端点的健康记录。
+- 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
+  策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
+  `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/
+  `load-balance` 只读展示自动选择（不把配置成员误标为运行时 current），不在管理页编辑策略组定义；
+  模式、规则与选择分别提交，不重发陈旧字段；取消规则编辑会重新拉取详情；本地规则默认只读展示，点击
+  “编辑本地规则”单独进入编辑模式后以 Mihomo 原文文本编辑，禁止图形化逐条配置规则。
+- 域名规则只依据 **Domain Association** 匹配；直接 IP、DoH/DoT 或未经过本客户端 DNS 的连接没有
+  域名关联，只能匹配 IP/端口或兜底规则。`Reject` 在读取首包前关闭会话，不建立出站。
+- 规则由本地 `routing.rules` 与订阅 `routing.subscription_rules` 组成，本地规则优先；订阅失败
+  保留旧规则，一次在途刷新不得复活已清空或改指的订阅。
+
+### REQ-PROFILE：软路由与硬路由资源档位
+
+- 客户端必须提供启动参数 `--profile auto|soft|hard`（缺省 `auto`），`daemon` 与 `core` 都
+  接受；`daemon` 解析 `auto` 一次，并以解析后的 `soft` / `hard` 启动 `core`。OpenWrt 通过
+  `/etc/config/xp-client` 的 `option profile 'auto'` 由 procd 传入。
+- `auto` 读取 `/proc/meminfo` 的 `MemTotal`：小于 256 MiB 选 `hard`，否则 `soft`；读取失败按
+  `hard`。`profile` 是节点本地启动参数，不写入 `config.json`，不进入集群投影或 Raft；切换档位
+  需要重启服务，运行中的模式/规则热切换不受影响。
+- 档位是配置与内部表的**上限**，不得静默改写配置：启动、控制面 `Prepare`、API 写入与订阅安装
+  发现配置超过档位上限时必须拒绝并报告字段、档位与上限。档位上限：
+
+  | 项                          | soft  | hard |
+  | --------------------------- | ----- | ---- |
+  | `limits.max_connections`    | 10000 | 256  |
+  | `limits.tcp_buffer_kib`     | 1024  | 16   |
+  | `dns.cache_entries`         | 65536 | 512  |
+  | 编译规则                    | 4096  | 1024 |
+  | Domain Association          | 4096  | 1024 |
+  | DNS 在途请求                | 64    | 16   |
+  | 管理 API 并发连接           | 64    | 16   |
+  | tokio worker 线程（每进程） | 默认  | 1    |
+
+- 本地规则超过档位上限报错；订阅规则超上限时沿用宽松语义，达到上限后停止编译并进入诊断。
+- `/api/status` 必须返回解析后的 `profile`。
+- 运营偏好：硬路由保持随包默认值（256 连接 / 8 KiB 缓冲 / 512 DNS 缓存），不调高上限，规则
+  保持 ≤1024；软路由可按实际需要提高连接数、缓冲、缓存与规则数（上限见表）。跨设备复制配置前
+  确认目标档位上限。
 
 ### REQ-OPENWRT-PACKAGING：OpenWrt 打包
 
@@ -337,6 +476,12 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 7. OpenWrt 上安装后服务随开机启动，网页可访问；卸载后持久化文件集合与未安装前的 rootfs
    完全一致，且没有进程、TUN、`ip rule`、`table 100` 路由或 dnsmasq drop-in 残留。
 8. 管理面默认只监听回环；页面每 2 秒轮询状态，并明示 v1 只代理 TCP。
+9. 三种路由模式在真实 TUN → netstack → 出站路径上可切换：`global` 走选中端点、`direct` 由 core
+   直连且不依赖端点、`rule` 首条命中与 `REJECT` 生效；切换不重启 core，已建立连接不被打断。
+10. Mihomo profile 的 `rules:` 导入为订阅规则并显示诊断；订阅刷新失败时端点集合与订阅规则都
+    保留上一份成功内容。
+11. `--profile auto|soft|hard` 在 daemon 与 core 一致生效；`/api/status` 报告解析后的档位；
+    超过档位上限的配置在启动与 `Prepare` 被拒绝而不是静默裁剪；hard 档在随包默认配置下可启动。
 
 ## 风险（Risks）
 
@@ -347,6 +492,10 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   即可取得该用户的订阅；REQ-WEB-ADMIN 的本地认证因此是硬要求。这不构成管理员级暴露，但设备丢失
   时轮换该 token 是唯一正确的处理。
 - **OpenWrt 内存**：路由器可用内存远低于服务器，资源监控与日志必须在包内默认收敛。
+- **档位误配**：硬路由强行 `--profile soft` 会放开配置上限，可能在 128 MiB 设备上耗尽内存；
+  `auto` 依赖 `/proc/meminfo`，容器或虚拟化环境可能报告宿主机内存，需要确定性时必须显式指定档位。
+- **路由配置降级**：`schema_version: 1` 的旧 core 会忽略新增 `routing` 字段；在非 `global` 模式
+  降级到不识别路由的构建前必须恢复默认配置，否则会静默退回全局代理。
 
 ## 参考资料（References）
 

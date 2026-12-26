@@ -31,6 +31,12 @@ fn scrape_app(tmp: &tempfile::TempDir, hash: String) -> axum::Router {
     scrape_app_with_monitor(tmp, hash).0
 }
 
+fn scrape_app_without_resource_worker(tmp: &tempfile::TempDir, hash: String) -> axum::Router {
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = hash;
+    super::app_with_config_without_resource_worker(tmp, ReconcileHandle::noop(), config).0
+}
+
 fn scrape_app_with_monitor(
     tmp: &tempfile::TempDir,
     hash: String,
@@ -181,7 +187,7 @@ async fn admin_token_and_missing_credential_are_rejected() {
 #[tokio::test]
 async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     let tmp = tempfile::tempdir().unwrap();
-    let app = scrape_app(&tmp, scrape_token_hash());
+    let app = scrape_app_without_resource_worker(&tmp, scrape_token_hash());
     let response = app
         .clone()
         .oneshot(get(
@@ -215,9 +221,10 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     let body = body_text(response).await;
     assert!(body.contains("# TYPE xp_metrics_info gauge"));
     assert!(body.contains("xp_metrics_capture_suspended"));
-    // The no-snapshot body is covered deterministically by
-    // `metrics_publication_tests::submission_without_snapshot_publishes_identity_only`; this route
-    // test cannot assume the background monitor has not published a sample yet.
+    // No sample has been published, so the handler must not fall back to a synthetic unsupported
+    // snapshot: that would add capability rows the contract reserves for a real sample.
+    assert!(!body.contains("xp_metrics_capability"));
+    assert!(!body.contains("xp_resource_"));
     // Node identity travels as a scrape target label, never as a series label.
     assert!(!body.contains("node=\""));
 }

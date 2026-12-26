@@ -375,47 +375,12 @@ impl ResourceMonitorHandle {
         state_store: Option<Arc<tokio::sync::Mutex<crate::state::JsonSnapshotStore>>>,
         runtime_targets: ManagedRuntimeTargets,
     ) -> Self {
-        let store = ResourceStore::open(data_dir).unwrap_or_else(|error| {
-            warn!(error = %error, "resource store unavailable; using memory-only monitoring");
-            ResourceStore::memory()
-        });
-        let active_alerts = store.alerts().unwrap_or_default();
-        let recent_rollups = store
-            .recent_rollups(RECENT_ROLLUP_CAPACITY)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let alert_progress = active_alerts
-            .iter()
-            .map(|alert| {
-                (
-                    alert.metric.clone(),
-                    AlertProgress {
-                        severity: Some(alert.severity.clone()),
-                        streak_minutes: 1,
-                    },
-                )
-            })
-            .collect();
-        let handle = Self {
-            inner: Arc::new(RwLock::new(ResourceState {
-                node_id: node_id.clone(),
-                reader: LinuxResourceReader::with_runtime_targets(
-                    data_dir.to_path_buf(),
-                    runtime_targets,
-                ),
-                collector: CollectorState::default(),
-                samples: VecDeque::with_capacity(MAX_SAMPLES),
-                current: None,
-                rollup: RollupAccumulator::new(),
-                recent_rollups,
-                alert_progress,
-                active_alerts,
-                pending_gap: None,
-            })),
-            store: Arc::new(StdMutex::new(store)),
+        let handle = Self::build_with_state_and_runtime_targets(
+            data_dir,
+            node_id,
             state_store,
-        };
+            runtime_targets,
+        );
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let worker = handle.clone();
             runtime.spawn(async move {
