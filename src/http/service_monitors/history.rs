@@ -29,7 +29,10 @@ pub(super) async fn admin_get_service_monitor_history(
     Path(monitor_id): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<ServiceMonitorHistoryResponse>, ApiError> {
-    let _monitor = super::monitor_for(&state, &monitor_id).await?;
+    let monitor = super::monitor_for(&state, &monitor_id).await?;
+    if monitor.lifecycle == crate::uptime_monitor::MonitorLifecycle::Deleted {
+        return Err(ApiError::not_found("service monitor not found"));
+    }
     let now = super::now_unix_seconds();
     let end = query.to.unwrap_or(now).min(now);
     let start = query

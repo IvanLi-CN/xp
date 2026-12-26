@@ -43,8 +43,10 @@ segment、ACK、反熵、回填、tombstone、恢复、仓库成员与容量，�
    流量历史（当前周期配额用量继续由本地提供）、TCP per-subject 明细。
 
 4. **导出契约。** XP
-   为保留的每条流发布固定指标族，样本带真实观测时间戳；同时发布质量指标：capability/source
-   state、sample timestamp、expected/captured 计数、capture suspended。标签限定为固定枚举值；只有
+   为保留的每条流发布固定指标族，样本带观测时间戳（最新状态 gauge 使用抓取/闭合桶时间，事件值保留发生时间）；
+   同时发布质量指标：capability/source
+   state、sample timestamp、expected/captured 计数、capture suspended。标签限定为固定枚举值及
+   SPEC REQ-PROMHIST-003 允许的有界 `mount`、`source` 标签；只有
    Endpoint Probe 与 Service Monitor 历史允许 `endpoint_id` / `monitor_id`，不得导出 user、membership
    或 IP 标签。Endpoint/monitor 删除后由 BFF 按当前 registry 过滤，Prometheus 中的 series 物理保留到
    retention；不调用 `delete_series`。
@@ -53,23 +55,30 @@ segment、ACK、反熵、回填、tombstone、恢复、仓库成员与容量，�
    模板、时间范围/步长/超时/缓存上限查询历史，并还原为保留功能的现有 admin API 路径和响应形状，附带
    `partial`/质量原因。Prometheus 不可达时返回结构化
    `prometheus_unavailable`，不影响实时视图、数据面、配额/封禁。XP 提供 5m/15m/1h/daily
-   recording rules 模板，不生成采集器配置；Phase 1 BFF 使用有界原始序列范围查询，运维可用模板降低
-   长窗口查询成本。首版按每目标一个 active scraper 设计；单 active scraper 的节点故障回放依赖
+   recording rules 模板，不生成采集器配置；Phase 1 BFF 使用有界原始序列范围查询，模板只供运维
+   dashboard 或后续 BFF 使用，不延长 retention，也不降低 Phase 1 BFF 查询成本。首版按每目标一个
+   active scraper 设计；单 active scraper 的节点故障回放依赖
    `out_of_order_time_window` 至少 1 小时；HA 多副本抓取同一目标时还需要幂等重放或 active/passive。
 
-6. **节点故障回放缓冲。** 每节点在 `${XP_DATA_DIR}/metrics-replay.json` 保留有界水位和缓冲：
-   resource 保留最近 61 个闭合分钟 rollup，traffic 保留最近 12 个 5 分钟桶（60 分钟），inbound
-   IP 保留最近 60 分钟；恢复抓取后按原始时间戳重放。Runtime、Endpoint Probe、Service Monitor 和
-   Resource Alert 是最新观测流，每次抓取重发带原始时间戳的最新样本。主机宕机期间没有采样，缺口不可追回；
-   缓冲溢出丢弃最旧桶并通过 `xp_metrics_replay_overflow` 标记 `partial`。缓冲不是历史存储，
+6. **节点故障回放缓冲。** 每节点在 `${XP_DATA_DIR}/metrics-replay.json` 保留水位与 resource
+   最近 61 个闭合分钟 rollup；Phase 1 的 traffic（12 个 5 分钟桶）和 inbound IP（60 分钟）回放
+   从现有本地历史库派生，Phase 2 删除这些库前必须将两类缓冲纳入持久化或明确放弃回放。
+   Runtime、Endpoint Probe、Service Monitor、Resource Alert 和 TCP 最新闭合分钟是最新观测流，
+   每次抓取重发当前样本；Runtime status gauge 与 Resource Alert status 使用抓取/闭合桶时间，
+   事件类数值保留原始发生时间。主机宕机期间没有采样，缺口不可追回，且时间戳缺口不得产生
+   `xp_metrics_replay_overflow`；只有实际缓冲溢出丢弃最旧桶时才标记 `partial`。缓冲不是历史存储，
    不提供查询、复制或长期保留。
 
 7. **切换方式。** 两阶段切换，不迁移旧历史。Phase 1 扩展 exporter 和 BFF，Web 保持现状，旧
-   History Repository 继续运行；Phase 2 切换并清理 Web、删除仓库代码、outbox、本地历史库、Raft
+   History Repository 继续运行；Phase 1 配置 `XP_PROMETHEUS_QUERY_URL` 即显式切换保留的后端
+   历史视图到 Prometheus，未配置时保留旧路径，切换后旧时间范围在 Prometheus 数据覆盖前不可查。
+   Phase 2 切换并清理 Web、删除仓库代码、outbox、本地历史库、Raft
    历史字段和 ops 命令。旧历史文件停止读写但不自动删除，留给运维确认后清理。Phase 2 引入
    `history.prometheus-v1` 能力和 schema 升级；旧时间范围在切换后不可查。Phase 2 启动前必须备份
    一致的 `history.sqlite3`（含 `-wal`/`-shm`）和剩余本地历史文件，并确认 Prometheus 查询入口与
-   retention；回滚必须同时恢复这些备份和旧版 XP 二进制，旧二进制不能读取升级后的 schema。
+   retention；`history.sqlite3` 同时承载控制状态，备份必须停止全部 XP 写入或使用 SQLite 在线备份，
+   恢复该备份会连同控制状态回到备份时间，因此回滚必须限定在停写窗口内或单独保留并恢复控制状态。
+   回滚必须同时恢复这些备份和旧版 XP 二进制，旧二进制不能读取升级后的 schema。
 
 ## 备选
 

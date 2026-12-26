@@ -5580,9 +5580,25 @@ async fn admin_get_endpoint_probe_history(
             &participants,
         )
         .await?;
+        if state
+            .store
+            .lock()
+            .await
+            .get_endpoint(&endpoint_id)
+            .is_none()
+        {
+            return Err(ApiError::not_found(format!(
+                "endpoint not found: {endpoint_id}"
+            )));
+        }
         return Ok(Json(response));
     }
     let store = state.store.lock().await;
+    if store.get_endpoint(&endpoint_id).is_none() {
+        return Err(ApiError::not_found(format!(
+            "endpoint not found: {endpoint_id}"
+        )));
+    }
     Ok(Json(build_endpoint_probe_history_response(
         &store,
         &endpoint_id,

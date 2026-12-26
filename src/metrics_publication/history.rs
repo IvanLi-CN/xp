@@ -6,7 +6,6 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
 use super::{family, sample, sample_f64, sample_f64_with_timestamp, sample_with_timestamp};
@@ -109,13 +108,6 @@ impl MetricsReplayState {
             .filter(|rollup| rollup.bucket_start_unix_seconds > self.last_resource_bucket)
             .cloned()
             .collect::<Vec<_>>();
-        if previous_last > 0
-            && selected.first().is_some_and(|rollup| {
-                rollup.bucket_start_unix_seconds > previous_last.saturating_add(60)
-            })
-        {
-            self.resource_overflow = true;
-        }
         if let Some(last) = selected
             .last()
             .map(|rollup| rollup.bucket_start_unix_seconds)
@@ -149,13 +141,6 @@ impl MetricsReplayState {
             }
             buckets.drain(..drop);
         }
-        if self.last_traffic_bucket > 0
-            && buckets
-                .first()
-                .is_some_and(|(start, _)| *start > self.last_traffic_bucket.saturating_add(300))
-        {
-            self.traffic_overflow = true;
-        }
         if let Some((last, _)) = buckets.last() {
             self.last_traffic_bucket = self.last_traffic_bucket.max(*last);
             self.persist();
@@ -180,13 +165,6 @@ impl MetricsReplayState {
         if candidates.len() > INBOUND_IP_REPLAY_MINUTES {
             let drop = candidates.len() - INBOUND_IP_REPLAY_MINUTES;
             candidates.drain(..drop);
-            self.inbound_ip_overflow = true;
-        }
-        if self.last_inbound_ip_minute > 0
-            && candidates
-                .first()
-                .is_some_and(|(minute, _)| *minute > self.last_inbound_ip_minute.saturating_add(60))
-        {
             self.inbound_ip_overflow = true;
         }
         if let Some((last, _)) = candidates.last() {
@@ -395,9 +373,6 @@ pub fn render_replay_overflow(out: &mut String, resource: bool, traffic: bool, i
 
 /// Render the current runtime component status so Prometheus keeps the state timeline.
 pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapshot) {
-    let summary_observed_at = DateTime::parse_from_rfc3339(&runtime.summary.updated_at)
-        .ok()
-        .map(|value| value.timestamp().saturating_mul(1_000));
     family(
         out,
         "xp_runtime_component_status",
@@ -406,16 +381,11 @@ pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapsho
     let mut components = runtime.components.iter().collect::<Vec<_>>();
     components.sort_by_key(|component| component.component.as_str());
     for component in components {
-        let observed_at = component_observed_at_ms(component, summary_observed_at);
         let labels = [
             ("component", component.component.as_str()),
             ("status", component.status.as_str()),
         ];
-        if let Some(observed_at) = observed_at {
-            sample_with_timestamp(out, "xp_runtime_component_status", &labels, 1, observed_at);
-        } else {
-            sample(out, "xp_runtime_component_status", &labels, 1);
-        }
+        sample(out, "xp_runtime_component_status", &labels, 1);
     }
     family(
         out,
@@ -423,32 +393,8 @@ pub fn render_runtime_status(out: &mut String, runtime: &LocalNodeRuntimeSnapsho
         "Current summary status of the node runtime.",
     );
     let labels = [("status", runtime.summary.status.as_str())];
-    if let Some(observed_at) = summary_observed_at {
-        sample_with_timestamp(out, "xp_runtime_summary_status", &labels, 1, observed_at);
-    } else {
-        sample(out, "xp_runtime_summary_status", &labels, 1);
-    }
+    sample(out, "xp_runtime_summary_status", &labels, 1);
     render_runtime_restart_events(out, runtime);
-}
-
-fn component_observed_at_ms(
-    component: &crate::node_runtime::ComponentRuntimeStatus,
-    fallback: Option<i64>,
-) -> Option<i64> {
-    [
-        component.last_ok_at.as_deref(),
-        component.last_fail_at.as_deref(),
-        component.down_since.as_deref(),
-        component.last_restart_at.as_deref(),
-        component.last_restart_fail_at.as_deref(),
-        component.last_sync_at.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(parse_rfc3339_unix)
-    .max()
-    .map(|timestamp| timestamp.saturating_mul(1_000))
-    .or(fallback)
 }
 
 #[derive(Debug, Clone)]

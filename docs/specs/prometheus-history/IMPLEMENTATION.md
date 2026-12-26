@@ -19,21 +19,27 @@
   `/api/metrics/monitors` (including per-slot `xp_service_monitor_expected_slot`), Resource Alert
   gauges, traffic bucket/cycle/source-state metrics, TCP connection gauges/quality flags and
   node-level inbound unique IP counts.
-- `REQ-PROMHIST-005` covers bounded replay state in `${XP_DATA_DIR}/metrics-replay.json` for
-  resource minute rollups (61 buckets), traffic five-minute buckets (12 buckets / 60 minutes) and
-  sampled inbound-IP minutes, plus `xp_metrics_replay_overflow` markers. Resource steady-state
-  scrapes do not mark overflow; inbound-IP replay does not synthesize zeroes for unsampled gaps.
-  Closed resource rollups are seeded back into replay state from `resource_metrics.sqlite3` on
-  restart, so a restart before the next scrape does not lose the latest closed bucket.
+- `REQ-PROMHIST-005` covers bounded replay state with watermarks and resource minute rollups
+  (61 buckets) in `${XP_DATA_DIR}/metrics-replay.json`, plus `xp_metrics_replay_overflow` markers
+  for actual buffer overflow. Phase 1 traffic five-minute buckets (12 buckets / 60 minutes) and
+  sampled inbound-IP minutes (60) are derived from the existing local history stores; persisting
+  them before Phase 2 removes those stores remains a gap. Timestamp gaps from host-down or
+  unsampled periods do not mark overflow; inbound-IP replay does not synthesize zeroes for
+  unsampled gaps. Closed resource rollups are seeded back into replay state from
+  `resource_metrics.sqlite3` on restart, so a restart before the next scrape does not lose the
+  latest closed bucket.
 - `REQ-PROMHIST-006` covers Prometheus-backed resource, node history, node traffic, TCP connections,
   Service Monitor history and Endpoint Probe history BFF queries with fixed PromQL, closed-bucket
-  alignment, bounded windows/points, byte-bounded caching and `prometheus_unavailable`;
-  5xx/401/403/404/405/408/429 and response-body transport failures map to unavailable.
+  alignment, bounded windows/points, byte-bounded caching, `no_proxy` loopback client isolation and
+  `prometheus_unavailable`; 5xx/401/403/404/405/408/429 and response-body transport failures map
+  to unavailable. Scrape target groups carry `metrics_path` and BFF `up` queries filter by it.
 - `REQ-PROMHIST-007` keeps existing control and forced-state paths untouched.
 - `REQ-PROMHIST-010` provides `contracts/recording-rules.yaml` for 5m/15m/1h/daily aggregation;
-  Phase 1 BFF queries use bounded raw-series range functions. The template uses per-selector
-  `offset` and stays compatible with Prometheus 2.45+; bucket-start resource/TCP selectors use
-  `offset 2m`, bucket-end traffic and latest service-monitor selectors use `offset 1m`.
+  Phase 1 BFF queries use bounded raw-series range functions and do not consume the templates.
+  The templates live in the same Prometheus retention window and do not extend retention or reduce
+  Phase 1 BFF query cost. The template uses per-selector `offset` and stays compatible with
+  Prometheus 2.45+; bucket-start resource/TCP selectors use `offset 2m`, bucket-end traffic and
+  latest service-monitor selectors use `offset 1m`.
 - Phase 1 keeps the existing Web UI and legacy API paths unchanged; node-level unique IP and
   Resource Alert admin views remain on local paths until Phase 2. Dropped views and dead code are
   removed in Phase 2.
@@ -53,7 +59,8 @@
   ```
 - Rollout facts: Phase 1 keeps the existing History Repository and local history stores active; the
   BFF uses Prometheus only when `XP_PROMETHEUS_QUERY_URL` is configured, otherwise existing history
-  paths remain available.
+  paths remain available. Setting the URL switches retained backend views immediately without
+  migrating old history, so pre-enable ranges are unavailable until Prometheus has data.
 
 ## Coverage / rollout summary
 
@@ -65,6 +72,8 @@
 
 ## Remaining Gaps
 
+- Persist Phase 1 traffic and inbound-IP replay buffers before Phase 2 removes the local history
+  stores, and define the Phase 2 TCP latest-minute source without `tcp_connections.sqlite3`.
 - Add Prometheus BFF query paths for node-level unique IP trend and Resource Alert state history, or
   keep them on legacy paths until Phase 2 as documented in `REQ-PROMHIST-002`.
 - Prometheus `out_of_order_time_window` integration validation against a real Prometheus instance.

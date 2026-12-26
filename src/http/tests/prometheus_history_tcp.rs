@@ -222,6 +222,130 @@ async fn tcp_connections_history_propagates_total_truncation_to_classes() {
 }
 
 #[tokio::test]
+async fn tcp_connections_history_reports_leading_missing_buckets() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        let end = query_i64(request, "end");
+        let class = query.contains("xp_tcp_connections_class");
+        let labels = if class {
+            json!({"class": "inbound"})
+        } else {
+            json!({})
+        };
+        let value = if query.contains("xp_tcp_connections_truncated")
+            || query.contains("xp_tcp_connections_partial")
+        {
+            "0"
+        } else if query.starts_with("count_over_time") {
+            "5"
+        } else if query.starts_with("min_over_time") {
+            if class { "2" } else { "5" }
+        } else if query.starts_with("avg_over_time") {
+            if class { "2.5" } else { "5.5" }
+        } else if query.starts_with("max_over_time") {
+            if class { "3" } else { "6" }
+        } else {
+            "0"
+        };
+        matrix(labels, vec![(end, value.to_string())])
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!("/api/admin/nodes/{node_id}/tcp-connections?window=24h&resolution=1m");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    assert_eq!(body["quality"], "partial", "body: {body}");
+    assert!(
+        body["gaps"]
+            .as_array()
+            .is_some_and(|gaps| gaps.iter().any(|gap| gap["reason"] == "missing_samples")),
+        "body: {body}"
+    );
+    assert!(
+        body["reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| reason == "missing_samples")),
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn tcp_connections_history_keeps_per_endpoint_minutes_inside_last_closed_bucket() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |_| empty_matrix()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = xp_test_fixtures::identifier_ulid_d().to_string();
+    let endpoint_id = xp_test_fixtures::primary_endpoint_id().to_string();
+    let bucket_start = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(300)
+        .div_euclid(300)
+        * 300;
+    let inside_minute = bucket_start + 60;
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8388,
+                meta: json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        store
+            .record_tcp_connection_usage_samples(
+                chrono::DateTime::from_timestamp(inside_minute, 0).unwrap(),
+                true,
+                None,
+                &[crate::tcp_connection_usage::TcpConnectionMinuteSample {
+                    node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                    endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                    endpoint_tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
+                    port: 8388,
+                    count: 2,
+                }],
+            )
+            .unwrap();
+    }
+    let uri = format!("/api/admin/nodes/{node_id}/tcp-connections?window=24h&resolution=5m");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    let series = body["per_endpoint_series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["endpoint_id"] == endpoint_id)
+        .expect("endpoint series");
+    assert!(
+        series["series"]
+            .as_array()
+            .is_some_and(|points| points.iter().any(|point| {
+                point["minute"]
+                    .as_str()
+                    .and_then(|minute| chrono::DateTime::parse_from_rfc3339(minute).ok())
+                    .is_some_and(|minute| minute.timestamp() == inside_minute)
+            })),
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
 async fn tcp_connections_history_clips_legacy_subjects_and_hides_deleted_endpoints() {
     let mock = MockServer::start().await;
     mount_responder(&mock, |_| empty_matrix()).await;

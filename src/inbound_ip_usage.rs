@@ -231,7 +231,8 @@ impl PersistedInboundIpUsage {
             .filter(|bitmap| bitmap.len() == BITMAP_BYTES)
             .cloned()
             .unwrap_or_else(|| {
-                let single_node_global = node_ids.len() <= 1
+                let single_node_global = self.sampled_minutes_by_node.is_empty()
+                    && node_ids.len() <= 1
                     && (node_ids.is_empty() || node_ids.contains(node_id))
                     && self.sampled_minutes.len() == BITMAP_BYTES;
                 if single_node_global {
@@ -277,6 +278,23 @@ impl PersistedInboundIpUsage {
             }
         }
         sampled
+    }
+
+    fn seed_sampled_bitmap_for_node(
+        &self,
+        node_id: &str,
+        existing_node_ids: &BTreeSet<&str>,
+        legacy_global_allowed: bool,
+    ) -> Vec<u8> {
+        let global_seed = legacy_global_allowed
+            && (existing_node_ids.is_empty()
+                || (existing_node_ids.len() == 1 && existing_node_ids.contains(node_id)))
+            && self.sampled_minutes.len() == BITMAP_BYTES;
+        if global_seed {
+            self.sampled_minutes.clone()
+        } else {
+            self.membership_sampled_bitmap(node_id)
+        }
     }
     fn collect_known_geo_by_ip_surviving_shift(
         &self,
@@ -373,6 +391,26 @@ impl PersistedInboundIpUsage {
         }
         for membership_key in empty_memberships {
             self.memberships.remove(&membership_key);
+        }
+        if self.sampled_minutes_by_node.is_empty() && !self.memberships.is_empty() {
+            let existing_node_ids = self
+                .memberships
+                .values()
+                .map(|membership| membership.node_id.as_str())
+                .collect::<BTreeSet<_>>();
+            let seeded = existing_node_ids
+                .iter()
+                .map(|node_id| {
+                    (
+                        (*node_id).to_string(),
+                        self.seed_sampled_bitmap_for_node(node_id, &existing_node_ids, true),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !seeded.is_empty() {
+                self.sampled_minutes_by_node = seeded;
+                changed = true;
+            }
         }
         changed
     }
@@ -526,25 +564,9 @@ impl PersistedInboundIpUsage {
                     .iter()
                     .map(|node_id| (*node_id).to_string()),
             );
+            sampled_nodes.extend(self.sampled_minutes_by_node.keys().cloned());
         }
-        let seed_bitmaps = if self.sampled_minutes_by_node.is_empty() {
-            sampled_nodes
-                .iter()
-                .map(|node_id| {
-                    let seed = if existing_node_ids.is_empty()
-                        || (existing_node_ids.len() == 1
-                            && existing_node_ids.contains(node_id.as_str()))
-                    {
-                        self.sampled_minutes.clone()
-                    } else {
-                        self.membership_sampled_bitmap(node_id)
-                    };
-                    (node_id.clone(), seed)
-                })
-                .collect::<BTreeMap<_, _>>()
-        } else {
-            BTreeMap::new()
-        };
+        let legacy_global_allowed = self.sampled_minutes_by_node.is_empty();
         for node_id in sampled_nodes {
             if let Some(bitmap) = self.sampled_minutes_by_node.get_mut(&node_id) {
                 changed |= normalize_bitmap(bitmap);
@@ -553,10 +575,11 @@ impl PersistedInboundIpUsage {
                     changed = true;
                 }
             } else {
-                let mut bitmap = seed_bitmaps
-                    .get(&node_id)
-                    .cloned()
-                    .unwrap_or_else(zero_bitmap);
+                let mut bitmap = self.seed_sampled_bitmap_for_node(
+                    &node_id,
+                    &existing_node_ids,
+                    legacy_global_allowed,
+                );
                 normalize_bitmap(&mut bitmap);
                 set_bit(&mut bitmap, MINUTES_WINDOW - 1, true);
                 self.sampled_minutes_by_node.insert(node_id, bitmap);

@@ -325,8 +325,14 @@ pub(super) async fn prometheus_service_monitor_history(
     let capture_gap_query = format!(
         "max_over_time(xp_service_monitor_capture_gap_truncated{{{selector}}}[{observed_range}s])"
     );
-    let scrape_query =
-        format!("max_over_time(up{{cluster=\"{escaped_cluster}\"}}[{observed_range}s])");
+    let scrape_query = format!(
+        concat!(
+            "min_over_time(up{{cluster=\"{escaped_cluster}\",",
+            "metrics_path=\"/api/metrics/monitors\"}}[{observed_range}s])"
+        ),
+        escaped_cluster = escaped_cluster,
+        observed_range = observed_range
+    );
     let (observed_series, capture_gap_series, scrape_series) = tokio::join!(
         client.query_range(&observed_query, end as i64, end as i64, 60),
         client.query_range(&capture_gap_query, end as i64, end as i64, 60),
@@ -562,7 +568,7 @@ mod prometheus_tests {
                 .find(|(name, _)| name == "query")
                 .map(|(_, value)| value.into_owned())
                 .unwrap_or_default();
-            if query.contains("max_over_time(up{") {
+            if query.contains("min_over_time(up{") {
                 let start = request
                     .url
                     .query_pairs()
@@ -614,6 +620,19 @@ mod prometheus_tests {
         .await
         .unwrap();
         assert_eq!(response.quality, HistoryQuality::Complete);
+        assert!(
+            mock.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| {
+                    request.url.query_pairs().any(|(name, value)| {
+                        name == "query"
+                            && value.contains("min_over_time(up{")
+                            && value.contains("metrics_path=\"/api/metrics/monitors\"")
+                    })
+                })
+        );
         assert!(
             response
                 .points
@@ -865,7 +884,7 @@ mod prometheus_tests {
                     ]
                 } else if query.contains("xp_service_monitor_observed_timestamp_seconds") {
                     vec![series(json!({"node": "node-a"}), "1765000060")]
-                } else if query.contains("max_over_time(up{") {
+                } else if query.contains("min_over_time(up{") {
                     vec![series(json!({"node": "node-a"}), "1")]
                 } else {
                     Vec::new()

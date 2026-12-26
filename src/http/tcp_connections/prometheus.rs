@@ -113,6 +113,8 @@ pub(super) async fn maybe_prometheus_response(
     {
         snapshot.reasons.push("endpoint_deleted".to_string());
     }
+    let window_end_exclusive =
+        window_end + Duration::seconds(i64::from(compact_step_seconds(&snapshot.resolution)));
     let report = TcpConnectionUsageWindowView {
         window_start: snapshot.window_start.to_rfc3339(),
         window_end: snapshot.window_end.to_rfc3339(),
@@ -125,7 +127,7 @@ pub(super) async fn maybe_prometheus_response(
                 series.series.retain(|point| {
                     DateTime::parse_from_rfc3339(&point.minute)
                         .map(|value| value.with_timezone(&Utc))
-                        .is_ok_and(|minute| minute >= window_start && minute <= window_end)
+                        .is_ok_and(|minute| minute >= window_start && minute < window_end_exclusive)
                 });
                 series
             })

@@ -707,6 +707,7 @@ fn target_directory_filters_by_capability() {
     assert_eq!(groups[0].labels["__scheme__"], "https");
     // Literal, so a changed `METRICS_PATH` that the router does not serve fails here.
     assert_eq!(groups[0].labels["__metrics_path__"], "/api/metrics");
+    assert_eq!(groups[0].labels["metrics_path"], "/api/metrics");
     assert_eq!(
         groups[0].labels["cluster"],
         xp_test_fixtures::primary_cluster_id()
@@ -743,6 +744,7 @@ fn legacy_scrape_capability_only_advertises_the_base_metrics_path() {
     );
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].labels["__metrics_path__"], "/api/metrics");
+    assert_eq!(groups[0].labels["metrics_path"], "/api/metrics");
 }
 
 #[test]

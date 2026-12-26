@@ -420,6 +420,26 @@ fn alert_policy_emits_one_open_and_one_recovery_transition() {
 }
 
 #[test]
+fn active_alert_timestamp_advances_with_new_rollup_bucket() {
+    let opened_at = xp_test_fixtures::baseline_timestamp().to_string();
+    let mut alerts = vec![ResourceAlert {
+        id: "node-a:node.cpu_busy_percent".to_string(),
+        alert_type: "resource_threshold".to_string(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
+        scope: "node".to_string(),
+        metric: "cpu_busy_percent".to_string(),
+        severity: "critical".to_string(),
+        opened_at: opened_at.clone(),
+        latest_bucket_start_unix_seconds: 60,
+    }];
+    refresh_active_alert_timestamps(&mut alerts, 120);
+    assert_eq!(alerts[0].latest_bucket_start_unix_seconds, 120);
+    assert_eq!(alerts[0].opened_at, opened_at);
+    refresh_active_alert_timestamps(&mut alerts, 90);
+    assert_eq!(alerts[0].latest_bucket_start_unix_seconds, 120);
+}
+
+#[test]
 fn xp_pss_budget_alerts_at_fixed_warning_and_critical_thresholds() {
     let directory = tempfile::tempdir().unwrap();
     let mut state = ResourceState {

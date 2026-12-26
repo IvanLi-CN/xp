@@ -89,12 +89,6 @@ fn replay_state_emits_each_closed_bucket_once() {
 fn runtime_status_renders_component_and_summary_gauges() {
     let summary_at = xp_test_fixtures::baseline_timestamp();
     let component_at = xp_test_fixtures::recent_timestamp();
-    let summary_ms = chrono::DateTime::parse_from_rfc3339(summary_at)
-        .unwrap()
-        .timestamp_millis();
-    let component_ms = chrono::DateTime::parse_from_rfc3339(component_at)
-        .unwrap()
-        .timestamp_millis();
     let runtime: crate::node_runtime::LocalNodeRuntimeSnapshot =
         serde_json::from_value(serde_json::json!({
             "node_id": xp_test_fixtures::primary_node_id(),
@@ -123,12 +117,8 @@ fn runtime_status_renders_component_and_summary_gauges() {
         .unwrap();
     let mut body = String::new();
     render_runtime_status(&mut body, &runtime);
-    assert!(body.contains(&format!(
-        "xp_runtime_component_status{{component=\"xp\",status=\"up\"}} 1 {component_ms}"
-    )));
-    assert!(body.contains(&format!(
-        "xp_runtime_summary_status{{status=\"up\"}} 1 {summary_ms}"
-    )));
+    assert!(body.contains("xp_runtime_component_status{component=\"xp\",status=\"up\"} 1\n"));
+    assert!(body.contains("xp_runtime_summary_status{status=\"up\"} 1\n"));
 }
 
 #[test]
@@ -428,6 +418,88 @@ fn replay_state_does_not_mark_steady_state_resource_overflow() {
     let selected = replay.take_new_resource_rollups(&[next]);
     assert_eq!(selected.len(), 1);
     assert!(!replay.take_overflow_flags().0);
+}
+
+#[test]
+fn replay_state_does_not_mark_overflow_for_timestamp_gaps() {
+    let first = crate::resource_monitoring::ResourceRollup {
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
+        bucket_start_unix_seconds: 1_765_000_020,
+        expected_samples: 4,
+        captured_samples: 4,
+        capability: Capability::Supported,
+        values: BTreeMap::new(),
+    };
+    let mut later = first.clone();
+    later.bucket_start_unix_seconds += 600;
+    let mut replay = MetricsReplayState::default();
+    assert_eq!(replay.take_new_resource_rollups(&[first]).len(), 1);
+    assert_eq!(replay.take_new_resource_rollups(&[later]).len(), 1);
+    assert!(!replay.take_overflow_flags().0);
+
+    let first_traffic = crate::node_history::NodeTrafficRollupSnapshot {
+        five_minute: vec![crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t000400000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let later_traffic = crate::node_history::NodeTrafficRollupSnapshot {
+        five_minute: vec![crate::node_history::NodeTrafficBucket {
+            start_at: xp_test_fixtures::timestamp_at20240101_t001400000_z().to_string(),
+            end_at: xp_test_fixtures::timestamp_at20240101_t001500000_z().to_string(),
+            uplink_bytes: Some(1),
+            downlink_bytes: Some(1),
+            complete: true,
+            warnings: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let mut traffic_replay = MetricsReplayState::default();
+    assert_eq!(
+        traffic_replay
+            .take_new_traffic_buckets(Some(&first_traffic))
+            .unwrap()
+            .five_minute
+            .len(),
+        1
+    );
+    assert_eq!(
+        traffic_replay
+            .take_new_traffic_buckets(Some(&later_traffic))
+            .unwrap()
+            .five_minute
+            .len(),
+        1
+    );
+    assert!(!traffic_replay.take_overflow_flags().1);
+
+    let point = |minute: &str| crate::inbound_ip_usage::InboundIpUsageSeriesPoint {
+        minute: minute.to_string(),
+        count: 1,
+    };
+    let mut inbound_replay = MetricsReplayState::default();
+    assert_eq!(
+        inbound_replay
+            .take_new_inbound_ip_samples(&[point(
+                xp_test_fixtures::timestamp_at20240101_t000400000_z()
+            )])
+            .len(),
+        1
+    );
+    assert_eq!(
+        inbound_replay
+            .take_new_inbound_ip_samples(&[point(
+                xp_test_fixtures::timestamp_at20240101_t001400000_z()
+            )])
+            .len(),
+        1
+    );
+    assert!(!inbound_replay.take_overflow_flags().2);
 }
 
 #[test]

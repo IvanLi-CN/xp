@@ -660,6 +660,8 @@ mod tests {
         assert!(rules.contains("[5m] offset 2m"));
         assert!(rules.contains("[5m] offset 1m"));
         assert!(rules.contains("max by (monitor_id, cluster)"));
+        assert!(rules.contains("[59m:60s]"));
+        assert!(rules.contains("[23h59m:60s]"));
     }
 
     #[test]
@@ -669,35 +671,73 @@ mod tests {
 
     #[test]
     fn newest_series_uses_underlying_timestamp() {
-        let old_labels = BTreeMap::from([
+        let old_series_labels = BTreeMap::from([
+            (
+                "__name__".to_string(),
+                "xp_traffic_source_state".to_string(),
+            ),
             ("state".to_string(), "unavailable".to_string()),
             ("source".to_string(), "xray".to_string()),
         ]);
-        let new_labels = BTreeMap::from([
+        let new_series_labels = BTreeMap::from([
+            (
+                "__name__".to_string(),
+                "xp_traffic_source_state".to_string(),
+            ),
+            ("state".to_string(), "active".to_string()),
+            ("source".to_string(), "xray".to_string()),
+        ]);
+        let old_timestamp_labels = BTreeMap::from([
+            ("state".to_string(), "unavailable".to_string()),
+            ("source".to_string(), "xray".to_string()),
+        ]);
+        let new_timestamp_labels = BTreeMap::from([
             ("state".to_string(), "active".to_string()),
             ("source".to_string(), "xray".to_string()),
         ]);
         let series = vec![
             MatrixSeries {
-                labels: old_labels.clone(),
+                labels: old_series_labels,
                 values: vec![(100.0, 1.0)],
             },
             MatrixSeries {
-                labels: new_labels.clone(),
+                labels: new_series_labels,
                 values: vec![(100.0, 1.0)],
             },
         ];
         let timestamps = vec![
             MatrixSeries {
-                labels: old_labels,
+                labels: old_timestamp_labels,
                 values: vec![(100.0, 50.0)],
             },
             MatrixSeries {
-                labels: new_labels,
+                labels: new_timestamp_labels,
                 values: vec![(100.0, 90.0)],
             },
         ];
         let selected = newest_series_by_timestamp(&series, &timestamps).unwrap();
         assert_eq!(selected.labels["state"], "active");
+    }
+
+    #[test]
+    fn matching_series_value_ignores_metric_name() {
+        let labels = BTreeMap::from([
+            (
+                "__name__".to_string(),
+                "xp_traffic_cycle_uplink_bytes_total".to_string(),
+            ),
+            ("mode".to_string(), "monthly".to_string()),
+        ]);
+        let series = vec![MatrixSeries {
+            labels: BTreeMap::from([
+                (
+                    "__name__".to_string(),
+                    "xp_traffic_cycle_downlink_bytes_total".to_string(),
+                ),
+                ("mode".to_string(), "monthly".to_string()),
+            ]),
+            values: vec![(100.0, 2000.0)],
+        }];
+        assert_eq!(matching_series_value(&series, &labels), Some(2000.0));
     }
 }

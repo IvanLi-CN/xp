@@ -9,10 +9,21 @@ use super::prometheus_history::{
 use super::{ReconcileHandle, app_with_config, body_json, req_authed, test_config};
 
 async fn mount_traffic_mock(mock: &MockServer, empty_current_day: bool, with_cycle: bool) {
+    mount_traffic_mock_with(mock, empty_current_day, with_cycle, "monthly", "active").await;
+}
+
+async fn mount_traffic_mock_with(
+    mock: &MockServer,
+    empty_current_day: bool,
+    with_cycle: bool,
+    cycle_mode: &'static str,
+    sampling_state: &'static str,
+) {
     mount_responder(mock, move |request| {
         let query = query_text(request);
         let start = query_i64(request, "start");
         let end = query_i64(request, "end");
+        let timestamp_query = query.starts_with("timestamp(");
         if query.contains("xp_metrics_replay_overflow") {
             matrix(json!({}), vec![(start, "0".to_string())])
         } else if query.contains("xp_traffic_uplink_bytes_delta") {
@@ -39,39 +50,53 @@ async fn mount_traffic_mock(mock: &MockServer, empty_current_day: bool, with_cyc
                 matrix(json!({}), range_points(request, value))
             }
         } else if query.contains("xp_traffic_source_state") {
-            matrix(
-                json!({"state": "active", "source": "xray"}),
-                vec![(start, "1".to_string())],
-            )
+            let labels = if timestamp_query {
+                json!({"state": sampling_state, "source": "xray"})
+            } else {
+                json!({
+                    "__name__": "xp_traffic_source_state",
+                    "state": sampling_state,
+                    "source": "xray"
+                })
+            };
+            matrix(labels, vec![(start, "1".to_string())])
         } else if !with_cycle && query.contains("xp_traffic_cycle_") {
             empty_matrix()
         } else if query.contains("xp_traffic_cycle_uplink_bytes_total") {
-            matrix(
-                json!({"mode": "monthly"}),
-                vec![(start, "1000".to_string())],
-            )
+            let labels = if timestamp_query {
+                json!({"mode": cycle_mode})
+            } else {
+                json!({"__name__": "xp_traffic_cycle_uplink_bytes_total", "mode": cycle_mode})
+            };
+            matrix(labels, vec![(start, "1000".to_string())])
         } else if query.contains("xp_traffic_cycle_downlink_bytes_total") {
             matrix(
-                json!({"mode": "monthly"}),
+                json!({"__name__": "xp_traffic_cycle_downlink_bytes_total", "mode": cycle_mode}),
                 vec![(start, "2000".to_string())],
             )
         } else if query.contains("xp_traffic_cycle_complete") {
-            matrix(json!({"mode": "monthly"}), vec![(start, "1".to_string())])
+            matrix(
+                json!({"__name__": "xp_traffic_cycle_complete", "mode": cycle_mode}),
+                vec![(start, "1".to_string())],
+            )
         } else if query.contains("xp_traffic_last_sample_timestamp_seconds") {
             matrix(json!({}), vec![(start, end.to_string())])
         } else if query.contains("xp_traffic_cycle_start_timestamp_seconds") {
             matrix(
-                json!({"mode": "monthly"}),
+                json!({"__name__": "xp_traffic_cycle_start_timestamp_seconds", "mode": cycle_mode}),
                 vec![(start, "1767225600".to_string())],
             )
         } else if query.contains("xp_traffic_cycle_end_timestamp_seconds") {
             matrix(
-                json!({"mode": "monthly"}),
+                json!({"__name__": "xp_traffic_cycle_end_timestamp_seconds", "mode": cycle_mode}),
                 vec![(start, "1769904000".to_string())],
             )
         } else if query.contains("xp_traffic_cycle_tracking_since_timestamp_seconds") {
             matrix(
-                json!({"mode": "monthly"}),
+                json!({
+                    "__name__": "xp_traffic_cycle_tracking_since_timestamp_seconds",
+                    "mode": cycle_mode
+                }),
                 vec![(start, "1767225600".to_string())],
             )
         } else {
@@ -294,4 +319,56 @@ async fn traffic_internal_lookbacks_clamp_to_configured_window() {
             end.saturating_sub(start)
         );
     }
+}
+
+#[tokio::test]
+async fn traffic_unlimited_cycle_mode_uses_rolling_summary() {
+    let mock = MockServer::start().await;
+    mount_traffic_mock_with(&mock, false, true, "unlimited", "active").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!("/api/admin/nodes/{node_id}/traffic?window=24h");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    assert_eq!(
+        body["traffic"]["summary"]["mode"], "rolling_30d",
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn traffic_degraded_sampling_is_reported() {
+    let mock = MockServer::start().await;
+    mount_traffic_mock_with(&mock, false, false, "monthly", "unavailable").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!("/api/admin/nodes/{node_id}/traffic?window=24h");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    assert_eq!(
+        body["traffic"]["sampling"]["state"], "unavailable",
+        "body: {body}"
+    );
+    assert_eq!(body["traffic"]["partial"], true, "body: {body}");
+    assert!(
+        body["traffic"]["warnings"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| {
+                item.as_str()
+                    .is_some_and(|warning| warning.contains("traffic sampling unavailable"))
+            })),
+        "body: {body}"
+    );
 }

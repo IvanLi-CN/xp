@@ -203,7 +203,9 @@ pub(super) async fn resource_history(
         format!("avg_over_time(xp_resource_samples_expected{{{selector}}}[{window}] offset 1s)");
     let capability_query =
         format!("max_over_time(xp_resource_metric_capability{{{selector}}}[{window}] offset 1s)");
-    let up_query = format!("min_over_time(up{{{base_selector}}}[{window}] offset 1s)");
+    let up_query = format!(
+        "min_over_time(up{{{base_selector},metrics_path=\"/api/metrics\"}}[{window}] offset 1s)"
+    );
     let overflow_query = format!(
         concat!(
             "max_over_time(xp_metrics_replay_overflow{{",
@@ -231,13 +233,6 @@ pub(super) async fn resource_history(
     let replay_overflow = shift_series_values(&overflow?, shift)
         .values()
         .any(|value| *value >= 0.5);
-    let first_known = values
-        .keys()
-        .chain(captured.keys())
-        .chain(expected.keys())
-        .chain(up.keys())
-        .min()
-        .copied();
     let mut points = Vec::new();
     let mut gaps: Vec<ResourceGap> = Vec::new();
     let mut timestamp = aligned_start;
@@ -268,7 +263,7 @@ pub(super) async fn resource_history(
                 push_gap(&mut gaps, timestamp, step as i64, "prometheus_scrape_gap");
             } else if observed.is_none() && (expected_samples > 0.0 || captured_samples > 0.0) {
                 push_gap(&mut gaps, timestamp, step as i64, "resource_no_sample");
-            } else if observed.is_none() && first_known.is_some_and(|first| timestamp >= first) {
+            } else if observed.is_none() {
                 let reason = if up_value.is_none() {
                     "prometheus_target_absent"
                 } else {
@@ -284,10 +279,11 @@ pub(super) async fn resource_history(
         points.drain(..points.len() - limit);
         truncated = true;
     }
-    if let Some(visible_start) = points
-        .first()
-        .and_then(|point| point.observed_at.parse::<DateTime<Utc>>().ok())
-        .map(|time| time.timestamp())
+    if truncated
+        && let Some(visible_start) = points
+            .first()
+            .and_then(|point| point.observed_at.parse::<DateTime<Utc>>().ok())
+            .map(|time| time.timestamp())
     {
         gaps.retain(|gap| gap.to_bucket_start_unix_seconds >= visible_start);
     }
@@ -537,7 +533,6 @@ pub(super) async fn tcp_connection_history(
     let expected_samples = (step / 60).max(1) as u32;
     let mut total = Vec::new();
     let mut gaps = Vec::new();
-    let mut first_data: Option<i64> = None;
     let mut bucket_start = aligned_start;
     while bucket_start <= aligned_end {
         let evaluation = bucket_start + step;
@@ -548,7 +543,6 @@ pub(super) async fn tcp_connection_history(
             || total_avg.contains_key(&evaluation)
             || total_max.contains_key(&evaluation);
         if has_data {
-            first_data.get_or_insert(bucket_start);
             let min = total_min
                 .get(&evaluation)
                 .copied()
@@ -580,7 +574,7 @@ pub(super) async fn tcp_connection_history(
                 truncated,
                 partial,
             });
-        } else if first_data.is_some() {
+        } else {
             gaps.push(GapView {
                 start: rfc3339(bucket_start),
                 end: rfc3339(bucket_start.saturating_add(step - 1)),
@@ -715,6 +709,7 @@ pub(super) fn metric_value(series: &[MatrixSeries]) -> Option<f64> {
 fn labels_key(labels: &BTreeMap<String, String>) -> Vec<(String, String)> {
     labels
         .iter()
+        .filter(|(key, _)| key.as_str() != "__name__")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -768,7 +763,7 @@ pub(super) fn matching_series_value(
 ) -> Option<f64> {
     series
         .iter()
-        .find(|series| series.labels == *labels)
+        .find(|series| labels_key(&series.labels) == labels_key(labels))
         .and_then(|series| series.values.last().map(|(_, value)| *value))
 }
 

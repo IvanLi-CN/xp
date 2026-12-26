@@ -1,7 +1,8 @@
 use axum::http::StatusCode;
 use serde_json::json;
 use tower::util::ServiceExt;
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::prometheus_history::{empty_matrix, mount_responder, query_i64, query_text};
 use super::{ReconcileHandle, app_with_config, body_json, req_authed, test_config};
@@ -152,4 +153,66 @@ async fn endpoint_probe_history_includes_current_hour_and_deduplicates_node() {
         .expect("node b sample");
     assert_eq!(node_b["latency_ms"], 7, "body: {body}");
     assert!(end >= request_started);
+}
+
+#[tokio::test]
+async fn endpoint_probe_history_rechecks_endpoint_after_prometheus_wait() {
+    struct DelayedResponder;
+    impl Respond for DelayedResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(150))
+                .set_body_json(json!({
+                    "status": "success",
+                    "data": {"resultType": "matrix", "result": []}
+                }))
+        }
+    }
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/query_range"))
+        .respond_with(DelayedResponder)
+        .mount(&mock)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let endpoint_id = xp_test_fixtures::primary_endpoint_id().to_string();
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                node_id,
+                tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8388,
+                meta: json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let uri = format!("/api/admin/endpoints/{endpoint_id}/probe-history?hours=1");
+    let request = tokio::spawn({
+        let app = app.clone();
+        async move { app.oneshot(req_authed("GET", &uri)).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::DeleteEndpoint {
+            endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

@@ -1,8 +1,9 @@
 # Prometheus recording rule templates for XP Observability History.
 #
-# XP does not generate collector configuration. Operators may deploy these rules to
-# keep long-window queries cheap; the BFF remains the owner of fixed query templates
-# and response quality.
+# XP does not generate collector configuration. Operators may deploy these rules for
+# dashboards or future BFF use; they live in the same Prometheus retention window and
+# do not extend retention or reduce Phase 1 BFF query cost. The BFF remains the owner
+# of fixed query templates and response quality.
 #
 # Compatible with Prometheus 2.45+ (uses per-selector `offset`, not `query_offset`).
 # Resource minute and TCP minute samples are stamped at bucket start. Their selectors
@@ -96,7 +97,7 @@ groups:
       - record: xp:service_monitor_expected_slots:1h
         expr: >-
           sum_over_time((max by (monitor_id, cluster)
-          (last_over_time(xp_service_monitor_expected_slot[60s] offset 1m)))[1h:60s])
+          (last_over_time(xp_service_monitor_expected_slot[60s] offset 1m)))[59m:60s])
 
   - name: xp-history-daily
     interval: 1d
@@ -140,4 +141,4 @@ groups:
       - record: xp:service_monitor_expected_slots:1d
         expr: >-
           sum_over_time((max by (monitor_id, cluster)
-          (last_over_time(xp_service_monitor_expected_slot[60s] offset 1m)))[1d:60s])
+          (last_over_time(xp_service_monitor_expected_slot[60s] offset 1m)))[23h59m:60s])

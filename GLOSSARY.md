@@ -120,9 +120,11 @@ _Avoid_: Observability History, Prometheus history
 
 **Replay Buffer**:
 A bounded per-node buffer of closed observation buckets (resource minutes, traffic five-minute
-buckets and inbound-IP minutes) retained after they are produced so they can be replayed with their
-original timestamps after a scrape outage. Latest-observation streams re-emit their latest sample
-with its original timestamp. It is not long-term history.
+buckets and inbound-IP minutes; resource keeps one extra bucket for overflow detection) retained
+after they are produced so they can be replayed with their original timestamps after a scrape
+outage. Latest-observation streams re-emit their current samples; status gauges use scrape/rollup
+sample timestamps while event values preserve their original occurrence time. It is not long-term
+history.
 _Avoid_: History Repository, source outbox, archive
 
 **Observation Gap**:

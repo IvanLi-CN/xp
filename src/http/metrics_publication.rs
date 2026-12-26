@@ -191,7 +191,8 @@ async fn metrics_monitors_render(
             .collect::<Vec<_>>()
     };
     let now = Utc::now().timestamp().max(0) as u64;
-    let lookback_start = now.saturating_sub(90 * 86_400);
+    let lookback_days = state.config.prometheus_query_max_window_days.clamp(1, 730);
+    let lookback_start = now.saturating_sub(lookback_days.saturating_mul(86_400));
     let mut points = Vec::new();
     let mut capture_gap_slots = Vec::new();
     let mut capture_gap_truncated = Vec::new();
@@ -214,7 +215,7 @@ async fn metrics_monitors_render(
         }
         let gaps = match state
             .uptime
-            .capture_gaps(&monitor_id, lookback_start, now, 10_000)
+            .capture_gaps(&monitor_id, lookback_start, now, 10_001)
             .await
         {
             Ok(gaps) => gaps,
@@ -224,7 +225,7 @@ async fn metrics_monitors_render(
             }
         };
         let mut seen = std::collections::BTreeSet::new();
-        let mut truncated = gaps.len() >= 10_000;
+        let mut truncated = gaps.len() > 10_000;
         for gap in gaps {
             let interval = u64::from(gap.range.interval_seconds).max(60);
             let start = gap.range.start_slot_unix_seconds.max(lookback_start);

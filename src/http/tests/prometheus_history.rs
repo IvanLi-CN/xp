@@ -172,6 +172,11 @@ async fn resource_history_reads_prometheus_when_configured() {
             .iter()
             .any(|query| { query.contains("max_over_time(xp_resource_metric_capability") })
     );
+    assert!(queries.iter().any(|query| {
+        query.contains("up{")
+            && query.contains("metrics_path=\"/api/metrics\"")
+            && query.contains("min_over_time")
+    }));
     for request in requests.iter() {
         assert_eq!(query_i64(request, "start"), 1_765_000_080);
         assert_eq!(query_i64(request, "end"), 1_765_000_140);
@@ -271,6 +276,50 @@ async fn resource_history_unaligned_start_is_not_truncated() {
     assert_eq!(body["quality"], "complete", "body: {body}");
     assert_eq!(body["truncated"], false, "body: {body}");
     assert!(!body["points"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resource_history_reports_leading_missing_buckets() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        if query.contains("xp_resource_minute") {
+            matrix(json!({}), fixed_points(&[(1_765_000_140, "10")]))
+        } else if query.contains("up{") {
+            matrix(
+                json!({}),
+                fixed_points(&[(1_765_000_080, "1"), (1_765_000_140, "1")]),
+            )
+        } else {
+            empty_matrix()
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!(
+        concat!(
+            "/api/admin/nodes/{node_id}/resources/history?",
+            "metric=cpu_busy_percent&from=1765000020&to=1765000140&resolution=1m"
+        ),
+        node_id = node_id
+    );
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    assert_eq!(body["quality"], "partial", "body: {body}");
+    assert_eq!(body["points"].as_array().unwrap().len(), 1, "body: {body}");
+    assert!(
+        body["gaps"].as_array().is_some_and(|gaps| gaps
+            .iter()
+            .any(|gap| gap["reason_code"] == "resource_no_sample")),
+        "body: {body}"
+    );
 }
 
 #[tokio::test]
@@ -678,23 +727,30 @@ async fn node_history_reads_prometheus_when_configured() {
             };
             matrix(json!({}), range_points(request, value))
         } else if query.contains("xp_traffic_source_state") {
-            matrix(
-                json!({"state": "active", "source": "xray"}),
-                vec![(query_i64(request, "start"), "1".to_string())],
-            )
+            let labels = if query.starts_with("timestamp(") {
+                json!({"state": "active", "source": "xray"})
+            } else {
+                json!({"__name__": "xp_traffic_source_state", "state": "active", "source": "xray"})
+            };
+            matrix(labels, vec![(query_i64(request, "start"), "1".to_string())])
         } else if query.contains("xp_traffic_cycle_uplink_bytes_total") {
+            let labels = if query.starts_with("timestamp(") {
+                json!({"mode": "monthly"})
+            } else {
+                json!({"__name__": "xp_traffic_cycle_uplink_bytes_total", "mode": "monthly"})
+            };
             matrix(
-                json!({}),
+                labels,
                 vec![(query_i64(request, "start"), "1000".to_string())],
             )
         } else if query.contains("xp_traffic_cycle_downlink_bytes_total") {
             matrix(
-                json!({}),
+                json!({"__name__": "xp_traffic_cycle_downlink_bytes_total", "mode": "monthly"}),
                 vec![(query_i64(request, "start"), "2000".to_string())],
             )
         } else if query.contains("xp_traffic_cycle_complete") {
             matrix(
-                json!({}),
+                json!({"__name__": "xp_traffic_cycle_complete", "mode": "monthly"}),
                 vec![(query_i64(request, "start"), "1".to_string())],
             )
         } else if query.contains("xp_traffic_last_sample_timestamp_seconds") {
@@ -707,17 +763,20 @@ async fn node_history_reads_prometheus_when_configured() {
             )
         } else if query.contains("xp_traffic_cycle_start_timestamp_seconds") {
             matrix(
-                json!({}),
+                json!({"__name__": "xp_traffic_cycle_start_timestamp_seconds", "mode": "monthly"}),
                 vec![(query_i64(request, "start"), "1767225600".to_string())],
             )
         } else if query.contains("xp_traffic_cycle_end_timestamp_seconds") {
             matrix(
-                json!({}),
+                json!({"__name__": "xp_traffic_cycle_end_timestamp_seconds", "mode": "monthly"}),
                 vec![(query_i64(request, "start"), "1769904000".to_string())],
             )
         } else if query.contains("xp_traffic_cycle_tracking_since_timestamp_seconds") {
             matrix(
-                json!({}),
+                json!({
+                    "__name__": "xp_traffic_cycle_tracking_since_timestamp_seconds",
+                    "mode": "monthly"
+                }),
                 vec![(query_i64(request, "start"), "1767225600".to_string())],
             )
         } else {
@@ -880,4 +939,49 @@ fn prometheus_query_token_requires_https_outside_loopback() {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn deleted_service_monitor_history_is_not_found() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |_| empty_matrix()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let monitor = crate::uptime_monitor::ServiceMonitor {
+        monitor_id: "monitor-a".to_string(),
+        name: "monitor-a".to_string(),
+        target: crate::uptime_monitor::MonitorTarget::Ping {
+            host: xp_test_fixtures::primary_host().to_string(),
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy::default(),
+        lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 0,
+    };
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::CreateServiceMonitor {
+            monitor: monitor.clone(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::DeleteServiceMonitor {
+            monitor_id: "monitor-a".to_string(),
+            expected_revision: 1,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let response = app
+        .oneshot(req_authed(
+            "GET",
+            "/api/admin/monitors/monitor-a/history?from=1765000000&to=1765003600",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(mock.received_requests().await.unwrap().is_empty());
 }

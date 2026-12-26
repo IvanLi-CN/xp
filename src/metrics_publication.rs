@@ -771,6 +771,7 @@ pub fn scrape_targets(
             labels.insert("__metrics_path__".to_string(), path.to_string());
             labels.insert("__scheme__".to_string(), "https".to_string());
             labels.insert("cluster".to_string(), cluster_id.to_string());
+            labels.insert("metrics_path".to_string(), path.to_string());
             labels.insert("node".to_string(), node.node_id.clone());
             labels.insert("node_name".to_string(), bounded_node_name(&node.node_name));
             groups.push(ScrapeTargetGroup {

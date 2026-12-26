@@ -5,8 +5,10 @@
 ## Lifecycle / Compatibility
 
 - Active. Phase 1 is additive: exporter and Prometheus-backed BFF land while the existing History
-  Repository, local history paths and Web stay unchanged; Phase 2 switches/cleans the Web and
-  removes the repository with a schema bump and `history.prometheus-v1` capability.
+  Repository, local history paths and Web stay unchanged; configuring `XP_PROMETHEUS_QUERY_URL`
+  opts retained backend history views into Prometheus without migrating old history, so ranges
+  before Prometheus data are unavailable. Phase 2 switches/cleans the Web and removes the
+  repository with a schema bump and `history.prometheus-v1` capability.
 
 ## Replacements / Background
 

@@ -452,6 +452,63 @@ async fn capabilities_advertise_the_scrape_surface_only_when_configured() {
 }
 
 #[tokio::test]
+async fn monitor_capture_gap_lookback_uses_configured_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = scrape_token_hash();
+    config.prometheus_query_max_window_days = 365;
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let monitor = crate::uptime_monitor::ServiceMonitor {
+        monitor_id: "monitor-a".to_string(),
+        name: "monitor-a".to_string(),
+        target: crate::uptime_monitor::MonitorTarget::Ping {
+            host: xp_test_fixtures::primary_host().to_string(),
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy::default(),
+        lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 0,
+    };
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::CreateServiceMonitor {
+            monitor: monitor.clone(),
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let uptime = crate::uptime_runtime::UptimeHandle::load(tmp.path()).unwrap();
+    let gap_slot = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(100 * 86_400)
+        .div_euclid(60)
+        * 60;
+    uptime
+        .record_capture_gap(
+            &monitor,
+            xp_test_fixtures::identifier_ulid_d().to_string(),
+            vec![xp_test_fixtures::identifier_ulid_d().to_string()],
+            u64::try_from(gap_slot).unwrap(),
+        )
+        .await
+        .unwrap();
+    let response = app
+        .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(
+        body.contains(&format!(
+            "xp_service_monitor_expected_slot{{monitor_id=\"monitor-a\"}} 1 {}",
+            gap_slot.saturating_mul(1_000)
+        )),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn target_directory_advertises_an_eligible_node() {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
@@ -499,6 +556,7 @@ async fn target_directory_advertises_an_eligible_node() {
     ] {
         let labels = &groups[index]["labels"];
         assert_eq!(labels["__metrics_path__"], path);
+        assert_eq!(labels["metrics_path"], path);
         assert_eq!(labels["__scheme__"], "https");
         assert_eq!(labels["node"], node_id.as_str());
         assert!(labels["cluster"].as_str().is_some());

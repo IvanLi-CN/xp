@@ -285,6 +285,12 @@ pub struct ResourceAlert {
     pub latest_bucket_start_unix_seconds: i64,
 }
 
+pub(super) fn refresh_active_alert_timestamps(alerts: &mut [ResourceAlert], bucket: i64) {
+    for alert in alerts {
+        alert.latest_bucket_start_unix_seconds = alert.latest_bucket_start_unix_seconds.max(bucket);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ResourceHistoryPayload {
     Rollup {
@@ -579,6 +585,10 @@ impl ResourceMonitorHandle {
                     }
                 }
             }
+            refresh_active_alert_timestamps(
+                &mut state.active_alerts,
+                rollup.bucket_start_unix_seconds,
+            );
         }
         let _ = snapshot;
     }

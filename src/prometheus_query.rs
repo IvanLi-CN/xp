@@ -108,6 +108,7 @@ impl PrometheusQueryClient {
         let http = reqwest::Client::builder()
             .user_agent(format!("xp/{}", crate::version::VERSION))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|error| format!("build Prometheus query client: {error}"))?;
         Ok(Some(Self {
@@ -214,7 +215,7 @@ impl PrometheusQueryClient {
         let body = String::from_utf8_lossy(&body);
         let parsed = parse_query_range_response(&body)?;
         drop(permit);
-        self.remember(cache_key, parsed.clone());
+        self.remember(cache_key, &parsed);
         Ok(parsed)
     }
 
@@ -230,10 +231,11 @@ impl PrometheusQueryClient {
         Some(entry.series.clone())
     }
 
-    fn remember(&self, key: String, series: Vec<MatrixSeries>) {
-        self.remember_with_limits(key, series, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
+    fn remember(&self, key: String, series: &[MatrixSeries]) {
+        self.remember_with_limits_ref(key, series, MAX_CACHE_ENTRIES, MAX_CACHE_BYTES);
     }
 
+    #[cfg(test)]
     fn remember_with_limits(
         &self,
         key: String,
@@ -241,10 +243,20 @@ impl PrometheusQueryClient {
         max_entries: usize,
         max_bytes: usize,
     ) {
+        self.remember_with_limits_ref(key, &series, max_entries, max_bytes);
+    }
+
+    fn remember_with_limits_ref(
+        &self,
+        key: String,
+        series: &[MatrixSeries],
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
         if self.cache_ttl.is_zero() {
             return;
         }
-        let bytes = estimated_series_bytes(&series)
+        let bytes = estimated_series_bytes(series)
             .saturating_add(key.len())
             .saturating_add(std::mem::size_of::<CachedQuery>());
         if bytes > max_bytes {
@@ -276,7 +288,7 @@ impl PrometheusQueryClient {
             CachedQuery {
                 at: Instant::now(),
                 fetched_at: Instant::now(),
-                series,
+                series: series.to_vec(),
                 bytes,
             },
         );

@@ -15,7 +15,9 @@ impl ResourceMonitorHandle {
             warn!(error = %error, "resource store unavailable; using memory-only monitoring");
             ResourceStore::memory()
         });
-        let active_alerts = store.alerts().unwrap_or_default();
+        let mut active_alerts = store.alerts().unwrap_or_default();
+        let now_bucket = chrono::Utc::now().timestamp().div_euclid(60) * 60;
+        refresh_active_alert_timestamps(&mut active_alerts, now_bucket);
         let recent_rollups = store
             .recent_rollups(RECENT_ROLLUP_CAPACITY)
             .unwrap_or_default()
