@@ -19,6 +19,12 @@ export component MainWindow inherits Window {
     background: Theme.bg;
 
     in-out property <string> active-screen: "home";
+    private property <string> return-screen: "home";
+    private property <bool> back-consumed: false;
+    forward-focus: back-scope;
+    init => { back-scope.focus(); }
+    changed active-screen => { back-scope.focus(); }
+    changed rules-active-tab => { back-scope.focus(); }
     in-out property <string> toast-text: "";
     in-out property <string> theme-mode <=> Theme.theme-mode;
 
@@ -119,155 +125,190 @@ export component MainWindow inherits Window {
         width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
         height: root.height - root.safe-area-insets.top - root.safe-area-insets.bottom;
 
-        if root.active-screen == "home": HomeView {
+        back-scope := FocusScope {
             width: parent.width;
             height: parent.height;
-            connected: root.connected;
-            connecting: root.connecting;
-            uptime-text: root.uptime-text;
-            hero-title: root.hero-title;
-            hero-sub: root.hero-sub;
-            speed-down-text: root.speed-down-text;
-            speed-up-text: root.speed-up-text;
-            routing-mode: root.routing-mode;
-            mode-desc: root.mode-desc;
-            groups-title: root.groups-title;
-            groups-meta: root.groups-meta;
-            entry-latency-text: root.entry-latency-text;
-            entry-latency-med: root.entry-latency-med;
-            entry-has-latency: root.entry-has-latency;
-            rules-summary: root.rules-summary;
-            tun-enabled: root.tun-enabled;
-            show-tun-toggle: false;
-            ingress-sub: root.ingress-sub;
-            show-recovery-banner: root.show-recovery-banner;
-            recovery-text: root.recovery-text;
-            recovery-action: root.recovery-action;
 
-            toggle-connection => { root.toggle-connection(); }
-            select-mode(m) => { root.select-mode(m); }
-            open-groups => { root.active-screen = "groups"; }
-            open-rules => { root.active-screen = "rules"; }
-            open-settings => { root.active-screen = "settings"; }
-            open-about => { root.active-screen = "about"; }
-            toggle-ingress => { root.toggle-ingress(); }
-            recover-host => { root.recover-host(); }
-        }
+            capture-key-pressed(event) => {
+                if event.text == Key.Back {
+                    if root.active-screen == "onboard" {
+                        if root.has-endpoints {
+                            root.back-consumed = true;
+                            root.active-screen = root.return-screen;
+                            return accept;
+                        }
+                        root.back-consumed = false;
+                        return reject;
+                    }
+                    if root.active-screen != "home" {
+                        root.back-consumed = true;
+                        root.active-screen = root.active-screen == "about"
+                            ? root.return-screen : "home";
+                        return accept;
+                    }
+                    root.back-consumed = false;
+                }
+                return reject;
+            }
 
-        if root.active-screen == "groups": GroupsView {
-            width: parent.width;
-            height: parent.height;
-            groups: root.groups;
-            groups-hint: root.groups-hint;
-            all-expanded: root.all-groups-expanded;
-            search-query <=> root.group-search-query;
+            capture-key-released(event) => {
+                if event.text == Key.Back && root.back-consumed {
+                    root.back-consumed = false;
+                    return accept;
+                }
+                return reject;
+            }
 
-            go-back => { root.active-screen = "home"; }
-            search-changed(q) => { root.group-search-changed(q); }
-            toggle-all-groups => { root.toggle-all-groups(); }
-            toggle-group-expand(name) => { root.toggle-group-expand(name); }
-            select-member(g, m) => { root.select-group-member(g, m); }
-        }
+            if root.active-screen == "home": HomeView {
+                width: parent.width;
+                height: parent.height;
+                connected: root.connected;
+                connecting: root.connecting;
+                uptime-text: root.uptime-text;
+                hero-title: root.hero-title;
+                hero-sub: root.hero-sub;
+                speed-down-text: root.speed-down-text;
+                speed-up-text: root.speed-up-text;
+                routing-mode: root.routing-mode;
+                mode-desc: root.mode-desc;
+                groups-title: root.groups-title;
+                groups-meta: root.groups-meta;
+                entry-latency-text: root.entry-latency-text;
+                entry-latency-med: root.entry-latency-med;
+                entry-has-latency: root.entry-has-latency;
+                rules-summary: root.rules-summary;
+                tun-enabled: root.tun-enabled;
+                show-tun-toggle: false;
+                ingress-sub: root.ingress-sub;
+                show-recovery-banner: root.show-recovery-banner;
+                recovery-text: root.recovery-text;
+                recovery-action: root.recovery-action;
 
-        if root.active-screen == "rules": RulesView {
-            width: parent.width;
-            height: parent.height;
-            head-meta: root.rules-head-meta;
-            active-tab <=> root.rules-active-tab;
-            source-filter <=> root.rules-source-filter;
-            search-query <=> root.rule-search-query;
-            chain-count-text: root.chain-count-text;
-            shadow-warning: root.shadow-warning;
-            diagnostics: root.diagnostics;
-            rules: root.rules;
-            show-implicit-tail: root.show-implicit-tail;
-            target-chips: root.target-chips;
-            syntax-chips: root.syntax-chips;
-            raw-rules-text <=> root.raw-rules-text;
-            editor-error: root.editor-error;
-            sets-summary: root.sets-summary;
-            providers: root.providers;
-            geoip-codes: root.geoip-codes;
+                toggle-connection => { root.toggle-connection(); }
+                select-mode(m) => { root.select-mode(m); }
+                open-groups => { root.return-screen = "home"; root.active-screen = "groups"; }
+                open-rules => { root.return-screen = "home"; root.active-screen = "rules"; }
+                open-settings => { root.return-screen = "home"; root.active-screen = "settings"; }
+                open-about => { root.return-screen = "home"; root.active-screen = "about"; }
+                toggle-ingress => { root.toggle-ingress(); }
+                recover-host => { root.recover-host(); }
+            }
 
-            go-back => { root.active-screen = "home"; }
-            search-changed(q) => { root.rule-search-changed(q); }
-            source-filter-changed(f) => { root.rule-source-filter-changed(f); }
-            insert-raw-snippet(s) => { root.insert-raw-snippet(s); }
-            reset-raw-rules => { root.reset-raw-rules(); }
-            save-raw-rules(t) => { root.save-raw-rules(t); }
-        }
+            if root.active-screen == "groups": GroupsView {
+                width: parent.width;
+                height: parent.height;
+                groups: root.groups;
+                groups-hint: root.groups-hint;
+                all-expanded: root.all-groups-expanded;
+                search-query <=> root.group-search-query;
 
-        if root.active-screen == "settings": SettingsView {
-            width: parent.width;
-            height: parent.height;
-            app-version: root.app-version;
-            subscription-title: root.subscription-title;
-            subscription-meta: root.subscription-meta;
-            subscription-url-masked: root.subscription-url-masked;
-            sync-error: root.sync-error;
-            has-quota: root.has-quota;
-            quota-limits: root.quota-limits;
-            show-desktop-prefs: false;
-            launch-at-login: root.launch-at-login;
-            close-to-tray: root.close-to-tray;
-            hide-dock-icon: root.hide-dock-icon;
-            show-android-prefs: true;
-            low-memory-hard: root.low-memory-hard;
-            disallowed-app-count: root.disallowed-app-count;
-            disallowed-apps-draft <=> root.disallowed-apps-draft;
-            mixed-listen: root.mixed-listen;
-            theme-mode: root.theme-mode;
+                go-back => { root.active-screen = "home"; }
+                search-changed(q) => { root.group-search-changed(q); }
+                toggle-all-groups => { root.toggle-all-groups(); }
+                toggle-group-expand(name) => { root.toggle-group-expand(name); }
+                select-member(g, m) => { root.select-group-member(g, m); }
+            }
 
-            go-back => { root.active-screen = "home"; }
-            open-onboard => { root.active-screen = "onboard"; }
-            open-about => { root.active-screen = "about"; }
-            refresh-subscription => { root.refresh-subscription(); }
-            toggle-launch-at-login => { root.toggle-launch-at-login(); }
-            toggle-close-to-tray => { root.toggle-close-to-tray(); }
-            toggle-hide-dock => { root.toggle-hide-dock(); }
-            toggle-low-memory => { root.toggle-low-memory(); }
-            save-disallowed-apps(raw) => { root.save-disallowed-apps(raw); }
-            copy-proxy-cmd => { root.copy-proxy-cmd(); }
-            select-theme(mode) => { root.select-theme(mode); }
-        }
+            if root.active-screen == "rules": RulesView {
+                width: parent.width;
+                height: parent.height;
+                head-meta: root.rules-head-meta;
+                active-tab <=> root.rules-active-tab;
+                source-filter <=> root.rules-source-filter;
+                search-query <=> root.rule-search-query;
+                chain-count-text: root.chain-count-text;
+                shadow-warning: root.shadow-warning;
+                diagnostics: root.diagnostics;
+                rules: root.rules;
+                show-implicit-tail: root.show-implicit-tail;
+                target-chips: root.target-chips;
+                syntax-chips: root.syntax-chips;
+                raw-rules-text <=> root.raw-rules-text;
+                editor-error: root.editor-error;
+                sets-summary: root.sets-summary;
+                providers: root.providers;
+                geoip-codes: root.geoip-codes;
 
-        if root.active-screen == "onboard": OnboardView {
-            width: parent.width;
-            height: parent.height;
-            import-input <=> root.import-input;
-            error-text: root.onboard-error;
-            busy: root.onboard-busy;
-            can-go-back: root.has-endpoints;
+                go-back => { root.active-screen = "home"; }
+                search-changed(q) => { root.rule-search-changed(q); }
+                source-filter-changed(f) => { root.rule-source-filter-changed(f); }
+                insert-raw-snippet(s) => { root.insert-raw-snippet(s); }
+                reset-raw-rules => { root.reset-raw-rules(); }
+                save-raw-rules(t) => { root.save-raw-rules(t); }
+            }
 
-            go-back => { root.active-screen = "home"; }
-            submit-import(raw) => { root.submit-import(raw); }
-        }
+            if root.active-screen == "settings": SettingsView {
+                width: parent.width;
+                height: parent.height;
+                app-version: root.app-version;
+                subscription-title: root.subscription-title;
+                subscription-meta: root.subscription-meta;
+                subscription-url-masked: root.subscription-url-masked;
+                sync-error: root.sync-error;
+                has-quota: root.has-quota;
+                quota-limits: root.quota-limits;
+                show-desktop-prefs: false;
+                launch-at-login: root.launch-at-login;
+                close-to-tray: root.close-to-tray;
+                hide-dock-icon: root.hide-dock-icon;
+                show-android-prefs: true;
+                low-memory-hard: root.low-memory-hard;
+                disallowed-app-count: root.disallowed-app-count;
+                disallowed-apps-draft <=> root.disallowed-apps-draft;
+                mixed-listen: root.mixed-listen;
+                theme-mode: root.theme-mode;
 
-        if root.active-screen == "about": AboutView {
-            width: parent.width;
-            height: parent.height;
-            app-version: root.app-version;
-            profile-label: root.profile-label;
-            runtime-summary: root.runtime-summary;
+                go-back => { root.active-screen = "home"; }
+                open-onboard => { root.return-screen = "settings"; root.active-screen = "onboard"; }
+                open-about => { root.return-screen = "settings"; root.active-screen = "about"; }
+                refresh-subscription => { root.refresh-subscription(); }
+                toggle-launch-at-login => { root.toggle-launch-at-login(); }
+                toggle-close-to-tray => { root.toggle-close-to-tray(); }
+                toggle-hide-dock => { root.toggle-hide-dock(); }
+                toggle-low-memory => { root.toggle-low-memory(); }
+                save-disallowed-apps(raw) => { root.save-disallowed-apps(raw); }
+                copy-proxy-cmd => { root.copy-proxy-cmd(); }
+                select-theme(mode) => { root.select-theme(mode); }
+            }
 
-            go-back => { root.active-screen = "home"; }
-        }
+            if root.active-screen == "onboard": OnboardView {
+                width: parent.width;
+                height: parent.height;
+                import-input <=> root.import-input;
+                error-text: root.onboard-error;
+                busy: root.onboard-busy;
+                can-go-back: root.has-endpoints;
 
-        if root.toast-text != "": Rectangle {
-            y: parent.height - 46px;
-            height: 30px;
-            x: (parent.width - self.width) / 2;
-            width: min(parent.width - 32px, max(120px, toast-label.preferred-width + 26px));
-            border-radius: 15px;
-            background: Theme.fg;
+                go-back => { root.active-screen = root.return-screen; }
+                submit-import(raw) => { root.submit-import(raw); }
+            }
 
-            toast-label := Text {
-                text: root.toast-text;
-                color: Theme.bg;
-                font-size: 11.5px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            if root.active-screen == "about": AboutView {
+                width: parent.width;
+                height: parent.height;
+                app-version: root.app-version;
+                profile-label: root.profile-label;
+                runtime-summary: root.runtime-summary;
+
+                go-back => { root.active-screen = root.return-screen; }
+            }
+
+            if root.toast-text != "": Rectangle {
+                y: parent.height - 46px;
+                height: 30px;
+                x: (parent.width - self.width) / 2;
+                width: min(parent.width - 32px, max(120px, toast-label.preferred-width + 26px));
+                border-radius: 15px;
+                background: Theme.fg;
+
+                toast-label := Text {
+                    text: root.toast-text;
+                    color: Theme.bg;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
     }

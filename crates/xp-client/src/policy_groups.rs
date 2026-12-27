@@ -632,9 +632,7 @@ fn compile_group(
             ensure_member(&config.name, &members, &member)?;
             Some(member)
         }
-        None => default_selected
-            .clone()
-            .or_else(|| members.first().cloned()),
+        None => default_selected.clone(),
     };
     let strategy = config.strategy.clone();
     if config.kind == GroupType::LoadBalance
@@ -761,6 +759,12 @@ fn ensure_member(owner: &str, members: &[GroupMember], member: &GroupMember) -> 
 }
 
 impl CompiledGroups {
+    /// Side-effect-free lookup of the member currently chosen by a policy group.
+    pub(crate) fn chosen_member_readonly(&self, name: &str) -> Option<GroupMember> {
+        let group = self.groups.get(name)?;
+        self.choose_member(group, None, false)
+    }
+
     fn choose_member(
         &self,
         group: &CompiledGroup,
@@ -797,6 +801,19 @@ impl CompiledGroups {
         }
     }
 
+    fn is_empty_child_group_reject(
+        &self,
+        member: &GroupMember,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match member {
+            GroupMember::Group(child) => {
+                self.resolve_group(child.as_str(), visited, false, None) == ResolvedTarget::Reject
+            }
+            _ => false,
+        }
+    }
+
     fn choose_member_inner(
         &self,
         group: &CompiledGroup,
@@ -813,6 +830,14 @@ impl CompiledGroups {
             return None;
         }
         let effective_url = effective_test_url(group, inherited_url);
+        let first_non_empty_reject = |visited: &mut BTreeSet<String>| {
+            available
+                .iter()
+                .copied()
+                .find(|member| !self.is_empty_child_group_reject(member, visited))
+                .cloned()
+                .or_else(|| available.first().map(|member| (*member).clone()))
+        };
         match group.kind {
             GroupType::Select | GroupType::Relay => {
                 [group.selected.as_ref(), group.default_selected.as_ref()]
@@ -820,7 +845,7 @@ impl CompiledGroups {
                     .flatten()
                     .find(|member| self.member_available(member))
                     .cloned()
-                    .or_else(|| available.first().map(|member| (*member).clone()))
+                    .or_else(|| first_non_empty_reject(visited))
             }
             GroupType::Fallback => {
                 for member in &available {
@@ -828,7 +853,7 @@ impl CompiledGroups {
                         return Some((*member).clone());
                     }
                 }
-                available.first().map(|member| (*member).clone())
+                first_non_empty_reject(visited)
             }
             GroupType::UrlTest => {
                 let mut best: Option<(u64, &GroupMember)> = None;
@@ -843,7 +868,7 @@ impl CompiledGroups {
                 let Some((best_latency, best_member)) = best else {
                     return current
                         .filter(|member| self.member_available(member))
-                        .or_else(|| available.first().map(|member| (*member).clone()));
+                        .or_else(|| first_non_empty_reject(visited));
                 };
                 let chosen = if let Some(tolerance) = group.tolerance
                     && let Some(current) = current.as_ref()
@@ -952,3 +977,7 @@ impl CompiledGroups {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "policy_groups_tests.rs"]
+mod tests;

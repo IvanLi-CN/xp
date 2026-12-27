@@ -243,3 +243,86 @@ async fn ingress_mode_and_disallowed_apps_persist() {
         TransportConfig::Ss2022 { .. }
     ));
 }
+
+#[tokio::test]
+async fn mihomo_hidden_groups_and_empty_region_groups_render_cleanly() {
+    let sample = r#"
+mode: rule
+proxies:
+  - name: hk2-reality
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+proxy-groups:
+  - name: EmptyJP
+    type: select
+    hidden: true
+    proxies:
+      - REJECT
+  - name: HiddenHKPool
+    type: url-test
+    hidden: true
+    proxies:
+      - hk2-reality
+  - name: 🔒 HongKong
+    type: select
+    proxies:
+      - HiddenHKPool
+  - name: 🚀 节点选择
+    type: select
+    proxies:
+      - EmptyJP
+      - 🔒 HongKong
+rules:
+  - MATCH,🚀 节点选择
+"#;
+    let dir = ScratchDir::new("hidden-groups");
+    let path = dir.config_path();
+    let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    session.import_text_or_url(sample).await.unwrap();
+    let mut cfg = session.config().clone();
+    cfg.subscription = Some(crate::config::SubscriptionConfig {
+        url: "https://example.invalid/sub.yaml".to_owned(),
+        updated_at: "2026-12-28T00:00:00Z".to_owned(),
+        interval_secs: None,
+    });
+    crate::store::save(&path, &cfg).unwrap();
+    let session = ClientSession::load_or_init(path, ResourceProfile::Soft).unwrap();
+
+    let view = session.snapshot_view(false);
+    assert!(view.is_mihomo_feed);
+    assert!(view.groups.iter().all(|g| g.name != "EmptyJP"));
+    assert!(view.groups.iter().all(|g| g.name != "HiddenHKPool"));
+    assert!(view.target_chips.iter().all(|t| t != "EmptyJP"));
+    assert!(view.target_chips.iter().all(|t| t != "HiddenHKPool"));
+    assert!(
+        view.subscription_meta.contains("已加载 2 个策略组"),
+        "unexpected subscription_meta: {}",
+        view.subscription_meta
+    );
+    assert!(
+        view.primary_group_meta.contains("共 2 个策略组"),
+        "unexpected primary_group_meta: {}",
+        view.primary_group_meta
+    );
+
+    let main = view
+        .groups
+        .iter()
+        .find(|g| g.name == "🚀 节点选择")
+        .expect("main select group");
+    assert_eq!(main.resolution_text, "🔒 HongKong -> hk2-reality");
+    assert!(
+        main.members
+            .iter()
+            .any(|m| m.name == "🔒 HongKong" && m.selected)
+    );
+    assert!(
+        view.primary_group_meta
+            .contains("🚀 节点选择 -> 🔒 HongKong -> hk2-reality"),
+        "unexpected primary_group_meta: {}",
+        view.primary_group_meta
+    );
+}

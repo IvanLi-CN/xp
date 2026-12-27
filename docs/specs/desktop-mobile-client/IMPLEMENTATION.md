@@ -55,7 +55,9 @@
   通过 `block_on_session` 与 worker 异步 `emit_snapshot` 避免 Tokio 工作线程嵌套 `block_on`
   触发 `SIGABRT`，冷启动遵循持久化 `low_memory_hard`；`xp-client-ui` `actions_prefs.rs` 在
   `on_save_disallowed_apps` 回调前释放会话锁，且 `app_android.slint` 遵循
-  `Window.safe-area-insets` 避让状态栏与挖孔；`XpVpnService` 采用后台单线程 `ExecutorService`
+  `Window.safe-area-insets` 避让状态栏与挖孔，并通过 `FocusScope` 处理 Android `Key.Back`
+  按下/抬起成对消费及子页/标签切页焦点恢复（仅根页或未配置引导页退回桌面）；`xp-client-ui`
+  启动时未配置节点自动进入 `OnboardView`；`XpVpnService` 采用后台单线程 `ExecutorService`
   + 代次号避免主线程 ANR，在 API 34+ 传递 `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`，常驻通知提供
   应用内 `PendingIntent`「断开」按钮，使用 `10.0.0.2/30` 与 DNS `10.0.0.1`，并在
   `NetworkCallback` 中过滤 `NET_CAPABILITY_NOT_VPN` 去重防风暴；`XpTileService` 在 API 34+ 改用
@@ -107,15 +109,17 @@
   - `VER-DMC-BUILD-DEPS`：`cargo tree -p <crate> -i aws-lc-sys` 与 `rcgen` 在 `xp-client`、
     `xp-client-ui`、`xp-client-macos` 与 `xp-client-android` 均返回无匹配包；
     `xp-transport --no-default-features` 及 7 个 crate 的 `clippy --all-targets -- -D warnings`
-    零告警通过；`ui/about.slint` 内置 `AboutSlint`，`xp-client-ui` 无头软件渲染测试（1/1）与
+    零告警通过；`ui/about.slint` 内置 `AboutSlint`，`xp-client-ui`（3/3，含无头软件渲染、
+    未配置冷启动进入 `OnboardView` 及直接加载 `app_android.slint` 的 `Key.Back` 回归测试）与
     `XP.app` `--check-bundle`（`0.2.0`）通过。
   - `VER-DMC-INGRESS-PROTECT`：`xp-proxy-core`（116/116）、`xp-transport`（15/15）与
-    `xp-client`（186/186）覆盖回环混合代理（`SOCKS5`/`HTTP`）、`UDP ASSOCIATE` `0x07` 拒绝、
+    `xp-client`（189/189）覆盖回环混合代理（`SOCKS5`/`HTTP`）、`UDP ASSOCIATE` `0x07` 拒绝、
     域名规则零 DNS 命中、`no-resolve` 惰性内置 `Resolver`、`Direct` 域名拨号、共享
     `Metrics`、隧道内候选健康探测、`Hysteria2` 与 `SocketProtector` 共存、`no_proxy`
-    fail-closed 受保护拉取、进程内 `SS2022` 系统代理端到端往返、`UtunPacketIo`
-    `10.0.0.2/30 <-> 10.0.0.1/30` 隧道 DNS `DomainAssociation` + `SS2022` 端到端往返，以及
-    持久化壳偏好与 `hard` 档位切换校验。
+    fail-closed 受保护拉取、Mihomo `dialer-proxy` 链式节点过滤、`hidden: true` 内部组筛选、
+    未固定策略组跳过空 `REJECT` 子组（保留显式 `REJECT`）及首页主 `Select` 组摘要、进程内
+    `SS2022` 系统代理端到端往返、`UtunPacketIo` `10.0.0.2/30 <-> 10.0.0.1/30` 隧道 DNS
+    `DomainAssociation` + `SS2022` 端到端往返，以及持久化壳偏好与 `hard` 档位切换校验。
   - `VER-DMC-CONFIG-PROJECTION`：`xp-client` 验证 `0600` 原子 `config.json`/`device-id`、
     `X-XP-Client-Device`/`X-XP-Client-Version` 请求头、失败保留旧集合、空集合权威停流、
     `quota.limits[]` 持久化与切换 Mihomo 清空及旧版 `schema_version: 1` 兼容。
@@ -141,7 +145,9 @@
     `192.168.31.129`、`direct.xp-e2e.test` 经 `VpnService.protect(fd)` 物理 Wi-Fi 出口
     `192.168.31.181`、`rejected.xp-e2e.test` 返回 `curl (52)` 零泄露）、回桌面后 `tun0` 持续
     可用（注：三个测试域名共享单 IP `192.168.31.129` 且受 DNS 缓存影响，回桌面复测命中直连
-    `192.168.31.181`）以及测试结束清理。
+    `192.168.31.181`）以及测试结束清理。随后在同机完成线上集群 Mihomo 订阅实测（8 个直连节点、
+    36 个可见策略组、38 个规则集、`0` 诊断，`config.json` `0600` 冷启动 `355ms` 上屏且无
+    `config.json.corrupt`）。
 - 待外部环境或授权后补齐的验证：
   - Android 实机 Wi-Fi/蜂窝网络切换漫游、通知栏「断开」按钮及快捷磁贴手动交互（
     `VER-DMC-ANDROID-DEVICE` 可选扩展项）：本次 Android 13 device 测试未触发跨网切换与人工磁贴/通知操作。
@@ -183,6 +189,13 @@
   锁、JNI 待处理异常清理、API 34+ `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` 与 `XpTileService`
   `PendingIntent` 重载及通知栏「断开」操作，并在Android 13 device（Android 13 / HyperOS `V816`）
   通过真实 `xp-proxy` `SS2022` 分流与后台保活验证。
+- Android 返回手势与真实 Mihomo 配置修复（当前工作区）：修复 `app_android.slint` `Key.Back`
+  按下/抬起消费与焦点恢复（含 `alt_platform_check.rs` 无头事件分发回归测试）及 `app.slint`
+  `return-screen` 语义对齐；无节点冷启动默认进入 `OnboardView`；过滤 `dialer-proxy` 链式节点、
+  在 UI/标签/计数中隐藏 `hidden: true` 内部策略组、修复 `compile_group` 预固定首项导致未固定组
+  落入空 `REJECT` 子组的问题（通过 `chosen_member_readonly` 同步 UI 选中态与解析链）并在首页
+  `Rule` 模式下展示主 `Select` 入口策略组；已在Android 13 device 装入线上集群 Mihomo 配置并保留运行
+  供人工查验。
 
 ## References
 

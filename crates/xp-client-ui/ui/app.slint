@@ -26,6 +26,7 @@ export component MainWindow inherits Window {
     background: Theme.bg;
 
     in-out property <string> active-screen: "home";
+    private property <string> return-screen: "home";
     in-out property <string> toast-text: "";
     in-out property <string> theme-mode <=> Theme.theme-mode;
 
@@ -150,10 +151,10 @@ export component MainWindow inherits Window {
 
         toggle-connection => { root.toggle-connection(); }
         select-mode(m) => { root.select-mode(m); }
-        open-groups => { root.active-screen = "groups"; }
-        open-rules => { root.active-screen = "rules"; }
-        open-settings => { root.active-screen = "settings"; }
-        open-about => { root.active-screen = "about"; }
+        open-groups => { root.return-screen = "home"; root.active-screen = "groups"; }
+        open-rules => { root.return-screen = "home"; root.active-screen = "rules"; }
+        open-settings => { root.return-screen = "home"; root.active-screen = "settings"; }
+        open-about => { root.return-screen = "home"; root.active-screen = "about"; }
         toggle-ingress => { root.toggle-ingress(); }
         recover-host => { root.recover-host(); }
     }
@@ -217,8 +218,8 @@ export component MainWindow inherits Window {
         theme-mode: root.theme-mode;
 
         go-back => { root.active-screen = "home"; }
-        open-onboard => { root.active-screen = "onboard"; }
-        open-about => { root.active-screen = "about"; }
+        open-onboard => { root.return-screen = "settings"; root.active-screen = "onboard"; }
+        open-about => { root.return-screen = "settings"; root.active-screen = "about"; }
         refresh-subscription => { root.refresh-subscription(); }
         toggle-launch-at-login => { root.toggle-launch-at-login(); }
         toggle-close-to-tray => { root.toggle-close-to-tray(); }
@@ -235,7 +236,7 @@ export component MainWindow inherits Window {
         busy: root.onboard-busy;
         can-go-back: root.has-endpoints;
 
-        go-back => { root.active-screen = "home"; }
+        go-back => { root.active-screen = root.return-screen; }
         submit-import(raw) => { root.submit-import(raw); }
     }
 
@@ -244,7 +245,7 @@ export component MainWindow inherits Window {
         profile-label: root.profile-label;
         runtime-summary: root.runtime-summary;
 
-        go-back => { root.active-screen = "home"; }
+        go-back => { root.active-screen = root.return-screen; }
     }
 
     if root.toast-text != "": Rectangle {

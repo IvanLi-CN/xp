@@ -66,6 +66,7 @@ pub struct UiFilterState {
     pub last_bytes_up: u64,
     pub initialized_expansion: bool,
     pub initialized_disallowed_draft: bool,
+    pub initialized_screen: bool,
 }
 
 /// Coordinates the single-process `ClientSession` with the Slint `MainWindow` (and optional tray).

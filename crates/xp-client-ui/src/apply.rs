@@ -13,6 +13,12 @@ use xp_client::session_view::SessionView;
 
 /// Applies a [`SessionView`] snapshot directly into a Slint `MainWindow`.
 pub fn apply_view_to_window(win: &MainWindow, view: &SessionView, state: &mut UiFilterState) {
+    if !state.initialized_screen {
+        state.initialized_screen = true;
+        if !view.has_endpoints {
+            win.set_active_screen("onboard".into());
+        }
+    }
     if !state.initialized_expansion {
         state.initialized_expansion = true;
         if let Some(first) = view.groups.first() {

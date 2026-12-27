@@ -20,5 +20,4 @@ fn main() {
         slint_build::CompilerConfiguration::default(),
     )
     .expect("validate alternate platform Slint UI");
-    let _ = std::fs::remove_file(alt_out);
 }

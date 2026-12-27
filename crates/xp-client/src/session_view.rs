@@ -210,6 +210,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         .routing
         .proxy_groups
         .iter()
+        .filter(|g| !g.hidden)
         .map(|g| g.name.clone())
         .collect();
     if !is_mihomo_feed {
@@ -255,7 +256,12 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
     let (sub_title, sub_meta, sub_masked) = subscription_summary(
         config,
         is_mihomo_feed,
-        config.routing.proxy_groups.len(),
+        config
+            .routing
+            .proxy_groups
+            .iter()
+            .filter(|g| !g.hidden)
+            .count(),
         providers.len(),
     );
 
@@ -332,7 +338,9 @@ fn build_groups_view(
         order.push("GLOBAL".to_owned());
     }
     for group in &config.routing.proxy_groups {
-        order.push(group.name.clone());
+        if !group.hidden {
+            order.push(group.name.clone());
+        }
     }
     if config.routing.mode != RoutingMode::Global {
         order.push("GLOBAL".to_owned());
@@ -384,9 +392,9 @@ fn group_view(
     let resolved =
         compiled.resolve_target_readonly(&crate::routing::PolicyTarget::Group(group.name.clone()));
     let selected_member = if is_select {
-        group
-            .selected
-            .clone()
+        compiled
+            .chosen_member_readonly(&group.name)
+            .or_else(|| group.selected.clone())
             .or_else(|| group.default_selected.clone())
     } else {
         None
@@ -558,13 +566,18 @@ fn primary_summary(
             false,
         );
     }
+    let visible_groups = groups.iter().filter(|g| g.name != "GLOBAL").count();
     let primary_name = if config.routing.mode == RoutingMode::Global || !is_mihomo_feed {
         "GLOBAL"
     } else {
-        config
-            .routing
-            .proxy_groups
-            .first()
+        groups
+            .iter()
+            .find(|g| {
+                g.name != "GLOBAL"
+                    && g.is_select
+                    && (g.name.contains("节点选择") || g.name.contains("PROXY"))
+            })
+            .or_else(|| groups.iter().find(|g| g.name != "GLOBAL"))
             .map(|g| g.name.as_str())
             .unwrap_or("GLOBAL")
     };
@@ -581,9 +594,7 @@ fn primary_summary(
         } else if is_mihomo_feed {
             format!(
                 "{} -> {} · 共 {} 个策略组",
-                group.name,
-                group.resolution_text,
-                config.routing.proxy_groups.len()
+                group.name, group.resolution_text, visible_groups
             )
         } else {
             format!(

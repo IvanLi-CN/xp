@@ -65,6 +65,13 @@
   `XpTileService` `PendingIntent` 重载及通知栏「断开」按钮；修复点击连接时 `tokio-rt-worker`
   触发 `emit_snapshot()` 嵌套 `block_on` 的 `SIGABRT`，并通过Android 13 device 实机 `VpnService` +
   `SS2022` 分流与后台保活验证。
+- Android 返回导航与真实 Mihomo 配置体验修复：在 `app_android.slint` 补齐 `Key.Back` 成对消费
+  与焦点恢复（避免子页返回直接退出 `Activity`），对齐桌面端 `return-screen`，未配置冷启动路由
+  至 `OnboardView`；跳过 `dialer-proxy` 链式节点，在策略组列表、目标芯片和计数中过滤
+  `hidden: true` 内部组，移除 `compile_group` 预固定首项使未固定组跳过空 `REJECT` 子组并在首页
+  `Rule` 模式展示主 `Select` 入口组。已在 `agent-vm` 重编双 ABI APK 更新至Android 13 device，并通过
+  线上集群 Mihomo 订阅冷启动查验（另观测到家庭局域网 DNS 将自有 WebDAV 规则集域名解析至内网
+  IP，直接刷新会按预期触发 `fetch.rs` 防 SSRF 保护）。
 
 ## References
 

@@ -602,6 +602,13 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
     if is_reserved_target_name(&name) {
         return Err(format!("name '{name}' is a reserved target"));
     }
+    if proxy
+        .get("dialer-proxy")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err("dialer-proxy chaining is not supported".into());
+    }
     let kind = proxy
         .get("type")
         .and_then(Value::as_str)
