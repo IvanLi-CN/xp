@@ -983,3 +983,7 @@ mod adoption_tests;
 #[cfg(test)]
 #[path = "source_segment_split_tests.rs"]
 mod segment_split_tests;
+
+#[cfg(test)]
+#[path = "source_repair_gap_tests.rs"]
+mod repair_gap_tests;

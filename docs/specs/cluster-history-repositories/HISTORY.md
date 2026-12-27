@@ -233,3 +233,10 @@ repair 的源端保留边界证明。
   debug 日志，观测永远不会标记 enqueued，pending 持续增长直到 `capture_suspended`。
   修复：任意流在 `SegmentCanonicalLimit` 或 `SegmentRecordLimit` 且记录数大于 1 时二分拆分，
   使每个签名 segment 都满足 1000 条 / 192 KiB 上限；单条记录本身超限时仍拒绝并回滚。
+- 后续生产排查发现：同一投递页包含同一流多个新 epoch segment 时，
+  `local_source_receiver_repair_gaps` 在 `sequence == 0` 的早退分支前未把该流标记为已见，
+  同页后续 segment 被误判为缺失前缀，生成覆盖 `0..N-1` 的 `source_retention_expired` 永久 gap；
+  该 gap 与同页首个 segment 重叠并返回 `PermanentGap`，批次回滚后 gap 丢失、下一轮重复失败，
+  source 队列持续增长直到 `journal_capacity_guard`。修复：先记录流已见再跳过 `sequence == 0`
+  的 fresh chain 起始段；同页内该流首个 segment 为 `sequence == 0` 时不再生成修复 gap，
+  首个 segment 为 `sequence > 0` 且接收方无该 epoch 连续水位时仍按既有规则声明缺失前缀 gap。
