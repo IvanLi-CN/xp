@@ -7,7 +7,7 @@
   <string>cc.ivanli.xp.tun-helper</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Applications/XP.app/Contents/MacOS/xp-tun-helper</string>
+    <string>/Library/PrivilegedHelperTools/cc.ivanli.xp.tun-helper</string>
     <string>--socket</string>
     <string>/var/run/xp-tun-helper.sock</string>
     <string>--allowed-uid</string>

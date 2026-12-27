@@ -13,10 +13,12 @@ use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const DEFAULT_HELPER_SOCKET: &str = "/var/run/xp-tun-helper.sock";
-const TUN_ADDR: &str = "10.0.0.1";
+pub const DEFAULT_DNS_SNAPSHOT_PATH: &str = "/var/run/xp-tun-helper.dns-snapshot.json";
+const TUN_LOCAL_ADDR: &str = "10.0.0.2";
+const TUN_PEER_ADDR: &str = "10.0.0.1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -57,6 +59,10 @@ pub trait UtunAllocator: Send + Sync + 'static {
 pub trait RouteDnsOps: Send + Sync + 'static {
     fn apply(&self, utun_name: &str, mtu: u16, bypass_ips: &[IpAddr]) -> Result<()>;
     fn rollback(&self, utun_name: &str) -> Result<()>;
+    /// Recovers leftover route/DNS state persisted by a previously crashed helper process.
+    fn recover_stale(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Production macOS kernel `utun` allocator using `PF_SYSTEM` / `SYSPROTO_CONTROL`.
@@ -147,45 +153,137 @@ impl UtunAllocator for MacosKernelUtunAllocator {
     }
 }
 
-/// Production macOS route/DNS controller backed by `/sbin/ifconfig` and `/sbin/route`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsServiceSnapshot {
+    pub service: String,
+    pub servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunDnsSnapshot {
+    pub services: Vec<DnsServiceSnapshot>,
+}
+
+/// Parses `networksetup -getdnsservers <service>` output into saved servers (empty = DHCP).
+pub fn parse_dns_servers(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("There aren't any DNS Servers"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Production macOS route/DNS controller backed by `ifconfig`, `route`, and `networksetup`.
 pub struct OsRouteDnsOps {
     runner: Arc<dyn CommandRunner>,
-    bypass_ips: Mutex<Vec<IpAddr>>,
+    snapshot_path: std::path::PathBuf,
 }
 
 impl OsRouteDnsOps {
     pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
+        Self::with_snapshot_path(runner, std::path::PathBuf::from(DEFAULT_DNS_SNAPSHOT_PATH))
+    }
+
+    pub fn with_snapshot_path(
+        runner: Arc<dyn CommandRunner>,
+        snapshot_path: std::path::PathBuf,
+    ) -> Self {
         Self {
             runner,
-            bypass_ips: Mutex::new(Vec::new()),
+            snapshot_path,
         }
+    }
+
+    fn capture_dns_snapshot(&self) -> Result<TunDnsSnapshot> {
+        let raw_services = self
+            .runner
+            .run("/usr/sbin/networksetup", &["-listallnetworkservices"])?;
+        let mut services = Vec::new();
+        for service in crate::system_proxy::parse_enabled_services(&raw_services) {
+            let raw_dns = self
+                .runner
+                .run("/usr/sbin/networksetup", &["-getdnsservers", &service])?;
+            services.push(DnsServiceSnapshot {
+                service,
+                servers: parse_dns_servers(&raw_dns),
+            });
+        }
+        Ok(TunDnsSnapshot { services })
+    }
+
+    fn save_dns_snapshot(&self, snapshot: &TunDnsSnapshot) -> Result<()> {
+        use std::io::Write;
+        let dir = self
+            .snapshot_path
+            .parent()
+            .context("dns snapshot path has no parent")?;
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(".xp-tun-dns.{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(snapshot)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &self.snapshot_path)?;
+        Ok(())
+    }
+
+    fn flush_dns_cache(&self) {
+        let _ = self.runner.run("/usr/bin/dscacheutil", &["-flushcache"]);
+        let _ = self
+            .runner
+            .run("/usr/bin/killall", &["-HUP", "mDNSResponder"]);
     }
 }
 
 impl RouteDnsOps for OsRouteDnsOps {
-    fn apply(&self, utun_name: &str, mtu: u16, bypass_ips: &[IpAddr]) -> Result<()> {
+    fn apply(&self, utun_name: &str, mtu: u16, _bypass_ips: &[IpAddr]) -> Result<()> {
+        let snapshot = if self.snapshot_path.exists() {
+            let raw = std::fs::read_to_string(&self.snapshot_path)?;
+            serde_json::from_str::<TunDnsSnapshot>(&raw).context("parse dns snapshot")?
+        } else {
+            let captured = self.capture_dns_snapshot()?;
+            self.save_dns_snapshot(&captured)?;
+            captured
+        };
+
         let mtu_s = mtu.to_string();
         self.runner.run(
             "/sbin/ifconfig",
-            &[utun_name, "inet", TUN_ADDR, TUN_ADDR, "mtu", &mtu_s, "up"],
+            &[
+                utun_name,
+                "inet",
+                TUN_LOCAL_ADDR,
+                TUN_PEER_ADDR,
+                "mtu",
+                &mtu_s,
+                "up",
+            ],
         )?;
-        self.runner
-            .run("/sbin/route", &["-n", "add", "-net", "0.0.0.0/1", TUN_ADDR])?;
         self.runner.run(
             "/sbin/route",
-            &["-n", "add", "-net", "128.0.0.0/1", TUN_ADDR],
+            &["-n", "add", "-net", "0.0.0.0/1", TUN_PEER_ADDR],
         )?;
-        let mut saved = self.bypass_ips.lock().expect("bypass_ips");
-        saved.clear();
-        for ip in bypass_ips {
-            let ip_s = ip.to_string();
-            let flag = if ip.is_ipv6() { "-inet6" } else { "-inet" };
-            let _ = self.runner.run(
-                "/sbin/route",
-                &["-n", "add", flag, "-host", &ip_s, "-interface", "lo0"],
-            );
-            saved.push(*ip);
+        self.runner.run(
+            "/sbin/route",
+            &["-n", "add", "-net", "128.0.0.0/1", TUN_PEER_ADDR],
+        )?;
+        // Outbound sockets are protected with IP_BOUND_IF/IPV6_BOUND_IF; never add lo0
+        // host routes for server IPs or node reachability breaks.
+        for svc in &snapshot.services {
+            self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-setdnsservers", &svc.service, TUN_PEER_ADDR],
+            )?;
         }
+        self.flush_dns_cache();
         Ok(())
     }
 
@@ -196,13 +294,35 @@ impl RouteDnsOps for OsRouteDnsOps {
         let _ = self
             .runner
             .run("/sbin/route", &["-n", "delete", "-net", "128.0.0.0/1"]);
-        let ips = std::mem::take(&mut *self.bypass_ips.lock().expect("bypass_ips"));
-        for ip in ips {
-            let ip_s = ip.to_string();
-            let flag = if ip.is_ipv6() { "-inet6" } else { "-inet" };
-            let _ = self
-                .runner
-                .run("/sbin/route", &["-n", "delete", flag, "-host", &ip_s]);
+        if self.snapshot_path.exists() {
+            let raw = std::fs::read_to_string(&self.snapshot_path)?;
+            let snapshot: TunDnsSnapshot =
+                serde_json::from_str(&raw).context("parse dns snapshot")?;
+            for svc in &snapshot.services {
+                if svc.servers.is_empty() {
+                    let _ = self.runner.run(
+                        "/usr/sbin/networksetup",
+                        &["-setdnsservers", &svc.service, "Empty"],
+                    );
+                } else {
+                    let mut args = vec!["-setdnsservers", svc.service.as_str()];
+                    args.extend(svc.servers.iter().map(String::as_str));
+                    let _ = self.runner.run("/usr/sbin/networksetup", &args);
+                }
+            }
+            match std::fs::remove_file(&self.snapshot_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err).context("remove dns snapshot"),
+            }
+        }
+        self.flush_dns_cache();
+        Ok(())
+    }
+
+    fn recover_stale(&self) -> Result<()> {
+        if self.snapshot_path.exists() {
+            self.rollback("")?;
         }
         Ok(())
     }
@@ -317,13 +437,25 @@ pub fn run_helper_server(
     allocator: Arc<dyn UtunAllocator>,
     route_ops: Arc<dyn RouteDnsOps>,
 ) -> Result<()> {
+    let _ = route_ops.recover_stale();
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("bind helper socket {}", socket_path.display()))?;
     #[cfg(unix)]
     {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660))?;
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if is_root && let Ok(c_path) = CString::new(socket_path.as_os_str().as_bytes()) {
+            // Restrict socket strictly to allowed_uid when running as root daemon.
+            unsafe {
+                libc::chown(c_path.as_ptr(), allowed_uid, u32::MAX);
+            }
+            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+        } else {
+            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+        }
     }
     for incoming in listener.incoming() {
         let stream = match incoming {

@@ -54,15 +54,24 @@ pub fn system_if_nametoindex(name: &str) -> Option<NonZeroU32> {
     NonZeroU32::new(idx)
 }
 
+/// Builds a typed `IfIndexSocketProtector` bound to the physical uplink interface.
+pub fn build_typed_uplink_protector(
+    runner: &dyn CommandRunner,
+    lookup_index: impl Fn(&str) -> Option<NonZeroU32>,
+) -> Result<(PhysicalUplink, Arc<IfIndexSocketProtector>)> {
+    let uplink = detect_physical_uplink(runner)?;
+    let idx = lookup_index(&uplink.interface)
+        .with_context(|| format!("if_nametoindex failed for '{}'", uplink.interface))?;
+    Ok((uplink, Arc::new(IfIndexSocketProtector::new(idx.get()))))
+}
+
 /// Builds an `IP_BOUND_IF` / `IPV6_BOUND_IF` protector bound to the physical uplink.
 pub fn build_uplink_protector(
     runner: &dyn CommandRunner,
     lookup_index: impl Fn(&str) -> Option<NonZeroU32>,
 ) -> Result<(PhysicalUplink, Arc<dyn SocketProtector>)> {
-    let uplink = detect_physical_uplink(runner)?;
-    let idx = lookup_index(&uplink.interface)
-        .with_context(|| format!("if_nametoindex failed for '{}'", uplink.interface))?;
-    Ok((uplink, Arc::new(IfIndexSocketProtector::new(idx.get()))))
+    let (uplink, protector) = build_typed_uplink_protector(runner, lookup_index)?;
+    Ok((uplink, protector))
 }
 
 #[cfg(test)]

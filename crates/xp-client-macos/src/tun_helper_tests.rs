@@ -1,5 +1,6 @@
 use super::*;
 use std::os::fd::FromRawFd;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use xp_client::packet_io::PacketIo;
 use xp_client::unix_packet_io::{UnixFdPacketIo, UtunPacketIo};
@@ -126,4 +127,149 @@ async fn scm_rights_transfers_utun_fd_and_rolls_back_on_drop() {
     handle.join().unwrap().unwrap();
     assert!(ops.rolled_back.load(Ordering::SeqCst));
     let _ = std::fs::remove_file(&sock);
+}
+
+struct FakeOsRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl FakeOsRunner {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl CommandRunner for FakeOsRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+        self.calls.lock().expect("calls").push((
+            program.to_owned(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        ));
+        match (program, args) {
+            ("/usr/sbin/networksetup", ["-listallnetworkservices"]) => Ok(
+                "An asterisk (*) denotes that a network service is disabled.\n\
+                 Wi-Fi\n*Disabled\nUSB LAN\n"
+                    .to_owned(),
+            ),
+            ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]) => Ok("223.5.5.5\n".to_owned()),
+            ("/usr/sbin/networksetup", ["-getdnsservers", "USB LAN"]) => {
+                Ok("There aren't any DNS Servers set on USB LAN.\n".to_owned())
+            }
+            _ => Ok(String::new()),
+        }
+    }
+}
+
+fn scratch_snapshot(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("xp-tun-dns-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("dns-snapshot.json")
+}
+
+#[test]
+fn os_route_dns_ops_steers_dns_without_lo0_routes_and_rolls_back() {
+    let snap = scratch_snapshot("apply");
+    let runner = Arc::new(FakeOsRunner::new());
+    let ops = OsRouteDnsOps::with_snapshot_path(runner.clone(), snap.clone());
+    let bypass: Vec<IpAddr> = vec!["198.51.100.10".parse().unwrap()];
+
+    ops.apply("utun7", 1420, &bypass).unwrap();
+    assert!(snap.exists());
+
+    // Ensure no lo0 route poisoning and proper 10.0.0.2 <-> 10.0.0.1 pairing.
+    {
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|(_, a)| a.iter().any(|s| s == "lo0")));
+        assert!(calls.iter().any(|(p, a)| {
+            p == "/sbin/ifconfig"
+                && a == &vec!["utun7", "inet", "10.0.0.2", "10.0.0.1", "mtu", "1420", "up"]
+        }));
+        assert!(calls.iter().any(|(p, a)| {
+            p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "Wi-Fi", "10.0.0.1"]
+        }));
+        assert!(calls.iter().any(|(p, a)| {
+            p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "USB LAN", "10.0.0.1"]
+        }));
+    }
+
+    ops.rollback("utun7").unwrap();
+    assert!(!snap.exists());
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "Wi-Fi", "223.5.5.5"]
+    }));
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "USB LAN", "Empty"]
+    }));
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
+}
+
+#[test]
+fn os_route_dns_ops_recovers_stale_snapshot_on_startup() {
+    let snap = scratch_snapshot("recover");
+    let stale = TunDnsSnapshot {
+        services: vec![
+            DnsServiceSnapshot {
+                service: "Wi-Fi".to_owned(),
+                servers: vec!["223.5.5.5".to_owned()],
+            },
+            DnsServiceSnapshot {
+                service: "USB LAN".to_owned(),
+                servers: Vec::new(),
+            },
+        ],
+    };
+    std::fs::write(&snap, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let runner = Arc::new(FakeOsRunner::new());
+    let ops = OsRouteDnsOps::with_snapshot_path(runner.clone(), snap.clone());
+
+    ops.recover_stale().unwrap();
+    assert!(!snap.exists());
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "Wi-Fi", "223.5.5.5"]
+    }));
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "USB LAN", "Empty"]
+    }));
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
+}
+
+#[test]
+fn abrupt_eof_restores_saved_dns_snapshot() {
+    let snap = scratch_snapshot("eof");
+    let sock = scratch_sock("eof-dns");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let alloc = Arc::new(SocketpairAllocator::new());
+    let runner = Arc::new(FakeOsRunner::new());
+    let ops: Arc<dyn RouteDnsOps> = Arc::new(OsRouteDnsOps::with_snapshot_path(
+        runner.clone(),
+        snap.clone(),
+    ));
+    let my_uid = unsafe { libc::geteuid() };
+
+    let alloc_bg = Arc::clone(&alloc);
+    let ops_bg = Arc::clone(&ops);
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        handle_helper_connection(stream, my_uid, alloc_bg, ops_bg)
+    });
+
+    let (client, _fd) = TunHelperClient::open(&sock, 1420, vec![]).unwrap();
+    assert!(snap.exists());
+    drop(client);
+    handle.join().unwrap().unwrap();
+    assert!(!snap.exists());
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "Wi-Fi", "223.5.5.5"]
+    }));
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "USB LAN", "Empty"]
+    }));
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }
