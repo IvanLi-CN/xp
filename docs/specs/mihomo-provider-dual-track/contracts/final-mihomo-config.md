@@ -4,7 +4,9 @@ This document defines the owner-facing Mihomo topology that `xp` must render aft
 
 ## Region Group Graph
 
-For every managed region in `{Japan, HongKong, Taiwan, Korea, Singapore, US, Other}`, the generated region groups must obey the same one-way graph:
+By default (unless disabled via `x-xp.region-groups: false`; see `Mixin Render Directives (x-xp)`),
+for every managed region in `{Japan, HongKong, Taiwan, Korea, Singapore, US, Other}`, the generated
+region groups must obey the same one-way graph:
 
 ```text
 🌟 {Region}  --hidden fallback-->  🔒 {Region}  --visible select-->  leaf proxies
@@ -30,7 +32,8 @@ The generated system aggregate groups must obey these contracts:
 
 - `🔒 高质量` is visible and owner-facing.
 - `🔒 高质量` must be `type: select`.
-- `🔒 高质量` must include hidden region wrapper groups `🌟 {Region}`.
+- `🔒 高质量` must include hidden region wrapper groups `🌟 {Region}` by default (omitted when
+  `x-xp.region-groups: false`).
 - `🔒 高质量` must include landing groups `🛬 {base}` when present.
 - On the non-provider route, `🔒 高质量` must include raw managed reality proxies
   `{base}-reality` when present.
@@ -44,10 +47,12 @@ The generated system aggregate groups must obey these contracts:
 - `🤯 All` is hidden.
 - `🤯 All` must be `type: url-test`.
 - `🤯 All` must reference each generated `🛬 {base}` first in deterministic base order, followed
-  by hidden region wrapper groups `🌟 {Region}` in canonical region order.
+  by hidden region wrapper groups `🌟 {Region}` in canonical region order by default (omitted when
+  `x-xp.region-groups: false`).
 - `🚀 节点选择` is the visible owner-facing node selector.
 - `🚀 节点选择` must be `type: select`.
-- `🚀 节点选择` must contain hidden region wrapper groups `🌟 {Region}`.
+- `🚀 节点选择` must contain hidden region wrapper groups `🌟 {Region}` by default (omitted when
+  `x-xp.region-groups: false`).
 - `🚀 节点选择` must contain all `🛬 {base}` landing groups before direct Reality
   candidates.
 - On the non-provider route, direct Reality candidates are raw managed proxies `{base}-reality`.
@@ -71,7 +76,8 @@ The generated system-managed `proxy-groups` block must be deterministic after fi
 
 Required constraints:
 
-- The system-owned sequence must be ordered as:
+- The system-owned sequence must be ordered as (region-group blocks are omitted when
+  `x-xp.region-groups: false`):
   `🔒 高质量`
   `-> 💎 高质量`
   `-> all visible region groups in canonical region order`
@@ -134,6 +140,41 @@ Required constraints:
 - No generated system group named `🌟 节点选择` may appear.
 - `💎 节点选择` must remain the only hidden fallback wrapper for node selection.
 - User groups such as `🐟 漏网之鱼` and `🤖 AI` may reference `💎 节点选择`, but must not be rewritten to `🚀 节点选择` unless the user explicitly authored that visible selector.
+
+## Mixin Render Directives (`x-xp`)
+
+A user's `mixin_yaml` may declare a top-level `x-xp` mapping to opt out of managed region groups:
+
+```yaml
+x-xp:
+  region-groups: false
+```
+
+Required constraints:
+
+- When present, `x-xp` must be a mapping containing only string keys; `region-groups` is the only
+  accepted key and its value must be a boolean. Unknown keys, non-mapping values, or non-boolean
+  values fail validation with `400 invalid_request`.
+- Omitting `x-xp`, passing `x-xp: {}`, or setting `x-xp.region-groups: true` preserves the default
+  region-group graph unchanged.
+- `x-xp` is a render directive only: stored `mixin_yaml` retains it verbatim, and every rendered
+  Mihomo output strips `x-xp` before emitting YAML.
+- When `x-xp.region-groups` is `false`:
+  - None of the 14 managed `🔒 {Region}` or `🌟 {Region}` groups are injected, and stale region
+    groups from legacy mixins remain stripped. Ordinary custom user groups remain intact.
+  - `🔒 高质量` omits `🌟 {Region}` references while keeping `landing_groups`, `use`, direct
+    access filters, and `exclude-filter`. With zero nodes, stale `proxies` are removed; on the
+    provider route, `empty-fallback: REJECT` is set so the group stays fail-closed.
+  - `🚀 节点选择` omits `🌟 {Region}` references while keeping `landing_groups`, `💎 高质量`, and
+    direct access `use`/`filter` (or direct proxy names on the non-provider route).
+  - `🤯 All` omits `🌟 {Region}` references while keeping `landing_groups` (falling back to
+    `["DIRECT"]` when there are zero nodes).
+  - System groups `🛬 {base}`, `🛣️ {relay-base}`, `🔒 落地`, `🤯 落地`, `💎 高质量`, and
+    `💎 节点选择` retain system ownership.
+  - Exact `🌟 <region>` placeholders expand to empty without emitting dangling references.
+  - Residual `🌟 {Region}`, `🔒 {Region}`, or `🤯 {Region}` references in user `proxy-groups` or
+    `rules` are not silently stripped and fail final reference validation with
+    `400 invalid_request`.
 
 ## Provider Route Equivalence
 

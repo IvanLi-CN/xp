@@ -40,6 +40,7 @@ mod metrics_publication;
 #[path = "tests/mihomo_external_resource.rs"]
 mod mihomo_external_resource;
 mod mihomo_import_tests;
+mod mihomo_region_groups;
 #[path = "tests/mihomo_resource_route.rs"]
 mod mihomo_resource_route;
 mod mihomo_smux;

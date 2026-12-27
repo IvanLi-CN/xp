@@ -97,6 +97,10 @@
   - `💎 高质量` 是 hidden `fallback`
   - `🤯 All` 是 hidden `url-test`
   - `💎 节点选择` 是 hidden `fallback`
+- `mixin_yaml` 可选顶层 `x-xp` 渲染指令（当前仅支持布尔键 `region-groups`，默认 `true`），
+  严格校验并在最终 YAML 输出前剥离；启用 opt-out（`false`）时的完整语义见
+  [contracts/final-mihomo-config.md](./contracts/final-mihomo-config.md) 与
+  [contracts/http-apis.md](./contracts/http-apis.md)。
 - 每个系统 `🛣️ {relay-base}` 必须包含当前用户其他节点的 `*-reality`。
   排除目标、`*-chain`、`DIRECT` 和未订阅节点；provider 可追加但不能独占。
   无候选用 `[REJECT]` 与 `empty-fallback: REJECT`；不得直连或暴露 `COMPATIBLE`。
