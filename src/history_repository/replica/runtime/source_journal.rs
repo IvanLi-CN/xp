@@ -179,8 +179,8 @@ impl RepositoryReplicaRuntime {
             let cursor = signed.canonical().first_cursor();
             if cursor.source_node_id() != source_node_id
                 || cursor.source_epoch() != source_epoch
-                || cursor.sequence() == 0
                 || !seen_streams.insert(cursor.stream().to_owned())
+                || cursor.sequence() == 0
                 || receiver
                     .continuous_watermark(cursor)
                     .map_err(RepositoryRuntimeError::from)?
