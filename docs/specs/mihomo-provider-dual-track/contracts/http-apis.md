@@ -73,6 +73,9 @@ Notes:
 - 请求 `external_resources=mirror` 但用户未配置 Mihomo profile 时返回 `422 invalid_request`，避免镜像选择静默失效。
 - 当用户已配置 Mihomo profile 时，返回 provider 主配置。
 - `PUT /api/admin/users/{user_id}/subscription-mihomo-profile` 会先对最终 provider 主配置 + `/mihomo/provider/system` payload 做联合预渲染校验；任何未定义的 `proxies`、`use`、`dialer-proxy` 或 `rules` 引用都会返回 `400 invalid_request`。
+- 顶层 `x-xp` 渲染指令（当前仅支持布尔键 `region-groups`，默认 `true`）会被严格校验并在最终
+  YAML 输出前剥离；非法 `x-xp` 或 `region-groups: false` 下残留的地区组引用返回
+  `400 invalid_request`。
 - `external_resources=mirror` 是临时输出选项。仅在 Mihomo 格式有效；省略时保持原始 URL。
 - 镜像模式只改写 GeoX、`rule-providers` 和 `proxy-providers` 中的 HTTPS URL，并为缺失的 GeoX 键注入固定 MetaCubeX 资产集。镜像 provider 强制 `proxy: DIRECT`，不转发用户自定义 Header。
 - 非 HTTPS、带 URL userinfo 或带自定义 Header 的资源返回 `422 invalid_request`；原地址模式不受影响。
@@ -143,7 +146,11 @@ Response:
 - 需要管理员认证。
 - 请求体包含 `mixin_yaml`、`extra_proxies_yaml` 和 `extra_proxy_providers_yaml` 三份文档；
   保存前仍执行现有的校验、冲突检查和最终 provider 联合预渲染。
-- 成功返回 `200`，返回当前已保存的三份文档。
+- `mixin_yaml` 顶层 `x-xp` 若存在，必须是 mapping，且目前仅允许布尔键 `region-groups`（默认
+  `true`）。未知键、非 mapping 或非布尔值返回 `400 invalid_request`。当 `region-groups: false`
+  时，保存阶段仍要求用户 `proxy-groups` 和 `rules` 无残留地区组引用，否则返回
+  `400 invalid_request`。
+- 成功返回 `200`，返回当前已保存的三份文档（原样保留 `x-xp`）。
 
 写入失败时，响应统一使用 `{error:{code,message,details}}`。旧的 `invalid_request`、
 `conflict` 等校验与冲突错误保持不变；共用 Raft 写入只使用以下稳定分类：

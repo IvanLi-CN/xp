@@ -22,6 +22,13 @@ use clash_proxy::{
     ClashHysteria2Proxy, ClashProxy, ClashRealityOpts, ClashSsProxy, ClashVlessProxy,
     mihomo_smux_config, mihomo_vless_transport_config, mihomo_xhttp_share_extra_json,
 };
+mod mihomo_options;
+pub(crate) use mihomo_options::validate_mihomo_render_options;
+use mihomo_options::{
+    MihomoRenderOptions, parse_extra_proxies_yaml, parse_extra_proxy_providers_yaml,
+    parse_mixin_mapping, take_mihomo_proxies_field, take_mihomo_proxy_providers_field,
+    take_mihomo_render_options,
+};
 mod mihomo_relay;
 use mihomo_relay::{
     MihomoRelayGroup, attach_mihomo_relay_candidates, build_mihomo_relay_groups,
@@ -76,6 +83,9 @@ pub enum SubscriptionError {
         reason: String,
     },
     MihomoMixinRootNotMapping,
+    MihomoInvalidXpOptions {
+        reason: String,
+    },
     MihomoExtraProxiesParse {
         reason: String,
     },
@@ -192,6 +202,9 @@ impl std::fmt::Display for SubscriptionError {
             }
             Self::MihomoMixinRootNotMapping => {
                 write!(f, "mihomo mixin yaml root must be a mapping")
+            }
+            Self::MihomoInvalidXpOptions { reason } => {
+                write!(f, "invalid mihomo x-xp options: {reason}")
             }
             Self::MihomoExtraProxiesParse { reason } => {
                 write!(f, "mihomo extra_proxies_yaml parse error: {reason}")
@@ -388,6 +401,7 @@ pub fn build_mihomo_yaml_with_node_probes(
     )?;
     attach_mihomo_relay_candidates(&mut relay_groups, &generated, nodes, &relay_node_ids);
     let mut root = parse_mixin_mapping(&profile.mixin_yaml)?;
+    let render_options = take_mihomo_render_options(&mut root)?;
     let mixin_proxies = take_mihomo_proxies_field(&mut root)?;
     let mixin_proxy_providers = take_mihomo_proxy_providers_field(&mut root)?;
     let mut extra_proxies = mixin_proxies;
@@ -460,10 +474,16 @@ pub fn build_mihomo_yaml_with_node_probes(
             relay_group_names: &relay_group_names,
             preserved_custom_relay_group_names: &preserved_custom_relay_group_names,
         },
+        render_options,
     );
+    let region_group_names = if render_options.include_region_groups {
+        mihomo_dynamic_region_group_names(&generated_proxy_name_set, &base_region_map)
+    } else {
+        Vec::new()
+    };
     expand_mihomo_proxy_group_placeholders(
         &mut root,
-        &mihomo_dynamic_region_group_names(&generated_proxy_name_set, &base_region_map),
+        &region_group_names,
         &collect_mihomo_landing_group_names(&generated_proxy_name_set),
     );
     // Make the resulting subscription self-contained: avoid leaving template references to
@@ -607,6 +627,7 @@ fn build_mihomo_provider_roots_with_node_probes(
     let base_region_map = build_mihomo_base_region_map(nodes, node_egress_probes);
 
     let mut root = parse_mixin_mapping(&profile.mixin_yaml)?;
+    let render_options = take_mihomo_render_options(&mut root)?;
     let mixin_proxies = take_mihomo_proxies_field(&mut root)?;
     let mixin_proxy_providers = take_mihomo_proxy_providers_field(&mut root)?;
     let mut extra_proxies = mixin_proxies;
@@ -673,21 +694,29 @@ fn build_mihomo_provider_roots_with_node_probes(
             relay_group_names: &relay_group_names,
             preserved_custom_relay_group_names: &preserved_custom_relay_group_names,
         },
+        render_options,
     );
     inject_mihomo_provider_high_quality_access(&mut root, &generated_system_provider_name_set);
     let proxy_group_name_set = collect_proxy_group_names(&root);
-    normalize_user_proxy_group_order_strict(
-        &mut root,
-        &proxy_group_name_set,
-        &generated_proxy_name_set,
-        &relay_group_names,
-        &proxy_group_order_hints,
-    );
+    if render_options.include_region_groups {
+        normalize_user_proxy_group_order_strict(
+            &mut root,
+            &proxy_group_name_set,
+            &generated_proxy_name_set,
+            &relay_group_names,
+            &proxy_group_order_hints,
+        );
+    }
     normalize_mihomo_provider_proxy_group_sequence(&mut root, &relay_group_names);
     move_hidden_relay_groups_to_end(&mut root, &relay_group_names);
+    let region_group_names = if render_options.include_region_groups {
+        mihomo_dynamic_region_group_names(&generated_system_provider_name_set, &base_region_map)
+    } else {
+        Vec::new()
+    };
     expand_mihomo_proxy_group_placeholders(
         &mut root,
-        &mihomo_dynamic_region_group_names(&generated_system_provider_name_set, &base_region_map),
+        &region_group_names,
         &collect_mihomo_landing_group_names(&generated_system_provider_name_set),
     );
     dedupe_proxy_refs_in_mapping(&mut root);
@@ -1499,6 +1528,7 @@ fn inject_mihomo_proxy_groups(
     region_proxy_name_set: &std::collections::BTreeSet<String>,
     base_region_map: &std::collections::BTreeMap<String, NodeSubscriptionRegion>,
     relay_context: MihomoRelayInjectionContext<'_>,
+    render_options: MihomoRenderOptions,
 ) {
     let mut groups = match root.remove(serde_yaml::Value::String("proxy-groups".to_string())) {
         Some(serde_yaml::Value::Sequence(seq)) => seq,
@@ -1570,6 +1600,7 @@ fn inject_mihomo_proxy_groups(
         &landing_groups,
         direct_access_names.clone(),
         !direct_access_names.is_empty(),
+        render_options.include_region_groups,
     );
     inject_mihomo_relay_groups(
         &mut groups,
@@ -1577,14 +1608,21 @@ fn inject_mihomo_proxy_groups(
         relay_context.relay_groups,
         None,
     );
-    node_selector::inject_mihomo_default(&mut groups, &landing_groups, &direct_access_names);
-    inject_mihomo_region_groups(
+    node_selector::inject_mihomo_default(
         &mut groups,
-        &provider_values,
-        region_proxy_name_set,
-        base_region_map,
         &landing_groups,
+        &direct_access_names,
+        render_options.include_region_groups,
     );
+    if render_options.include_region_groups {
+        inject_mihomo_region_groups(
+            &mut groups,
+            &provider_values,
+            region_proxy_name_set,
+            base_region_map,
+            &landing_groups,
+        );
+    }
     inject_mihomo_landing_pool_group(&mut groups, &landing_groups);
     if !direct_access_names.is_empty() {
         groups.push(mihomo_url_test_group(
@@ -1607,6 +1645,7 @@ fn inject_mihomo_provider_proxy_groups(
     provider_proxy_name_set: &std::collections::BTreeSet<String>,
     base_region_map: &std::collections::BTreeMap<String, NodeSubscriptionRegion>,
     relay_context: MihomoRelayInjectionContext<'_>,
+    render_options: MihomoRenderOptions,
 ) {
     let mut groups = match root.remove(serde_yaml::Value::String("proxy-groups".to_string())) {
         Some(serde_yaml::Value::Sequence(seq)) => seq,
@@ -1682,6 +1721,7 @@ fn inject_mihomo_provider_proxy_groups(
         &landing_groups,
         Vec::new(),
         !direct_access_names.is_empty(),
+        render_options.include_region_groups,
     );
     inject_mihomo_relay_groups(
         &mut groups,
@@ -1694,14 +1734,17 @@ fn inject_mihomo_provider_proxy_groups(
         &landing_groups,
         &system_provider_values,
         &direct_access_names,
+        render_options.include_region_groups,
     );
-    inject_mihomo_provider_region_groups(
-        &mut groups,
-        &provider_values,
-        provider_proxy_name_set,
-        base_region_map,
-        &landing_groups,
-    );
+    if render_options.include_region_groups {
+        inject_mihomo_provider_region_groups(
+            &mut groups,
+            &provider_values,
+            provider_proxy_name_set,
+            base_region_map,
+            &landing_groups,
+        );
+    }
     inject_mihomo_landing_pool_group(&mut groups, &landing_groups);
     if !direct_access_names.is_empty() {
         groups.push(mihomo_provider_url_test_group(
@@ -2528,16 +2571,19 @@ fn default_all_region_group_names() -> impl Iterator<Item = String> {
         .map(|region| format!("🌟 {}", region.name))
 }
 
-fn default_all_group_names(landing_groups: &[String]) -> Vec<String> {
+fn default_all_group_names(landing_groups: &[String], include_region_groups: bool) -> Vec<String> {
     let mut names = Vec::new();
     let mut seen = std::collections::BTreeSet::<String>::new();
-    for name in landing_groups
-        .iter()
-        .cloned()
-        .chain(default_all_region_group_names())
-    {
+    for name in landing_groups.iter().cloned() {
         if seen.insert(name.clone()) {
             names.push(name);
+        }
+    }
+    if include_region_groups {
+        for name in default_all_region_group_names() {
+            if seen.insert(name.clone()) {
+                names.push(name);
+            }
         }
     }
     names
@@ -2772,6 +2818,7 @@ fn inject_mihomo_default_aggregate_groups(
     landing_groups: &[String],
     high_quality_proxies: Vec<String>,
     has_access_points: bool,
+    include_region_groups: bool,
 ) {
     const SYSTEM_AGGREGATE_GROUPS: [&str; 6] = [
         "🔒 高质量",
@@ -2803,6 +2850,7 @@ fn inject_mihomo_default_aggregate_groups(
             provider_values,
             landing_groups,
             high_quality_proxies,
+            include_region_groups,
         ),
         mihomo_fallback_group("💎 高质量", true, {
             let mut proxies = vec!["🔒 高质量".to_string()];
@@ -2817,7 +2865,7 @@ fn inject_mihomo_default_aggregate_groups(
     generated.push(mihomo_url_test_group(
         "🤯 All",
         true,
-        default_all_group_names(landing_groups),
+        default_all_group_names(landing_groups, include_region_groups),
     ));
     let insert_at = insert_at.unwrap_or(remaining.len());
     remaining.splice(insert_at..insert_at, generated);
@@ -2829,39 +2877,20 @@ fn mihomo_high_quality_group(
     provider_values: &[serde_yaml::Value],
     landing_groups: &[String],
     high_quality_proxies: Vec<String>,
+    include_region_groups: bool,
 ) -> serde_yaml::Value {
-    let mut system_proxies = default_region_wrapper_group_names().collect::<Vec<_>>();
+    let mut system_proxies = if include_region_groups {
+        default_region_wrapper_group_names().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     system_proxies.extend(landing_groups.iter().cloned());
     system_proxies.extend(high_quality_proxies);
 
-    let Some(serde_yaml::Value::Mapping(mut map)) = existing else {
-        let mut map = serde_yaml::Mapping::new();
-        map.insert(
-            serde_yaml::Value::String("name".to_string()),
-            serde_yaml::Value::String("🔒 高质量".to_string()),
-        );
-        map.insert(
-            serde_yaml::Value::String("type".to_string()),
-            serde_yaml::Value::String("select".to_string()),
-        );
-        map.insert(
-            serde_yaml::Value::String("use".to_string()),
-            serde_yaml::Value::Sequence(provider_values.to_vec()),
-        );
-        if !system_proxies.is_empty() {
-            map.insert(
-                serde_yaml::Value::String("proxies".to_string()),
-                serde_yaml::Value::Sequence(
-                    system_proxies
-                        .into_iter()
-                        .map(serde_yaml::Value::String)
-                        .collect(),
-                ),
-            );
-        }
-        return serde_yaml::Value::Mapping(map);
+    let mut map = match existing {
+        Some(serde_yaml::Value::Mapping(map)) => map,
+        _ => serde_yaml::Mapping::new(),
     };
-
     map.insert(
         serde_yaml::Value::String("name".to_string()),
         serde_yaml::Value::String("🔒 高质量".to_string()),
@@ -2884,6 +2913,14 @@ fn mihomo_high_quality_group(
                     .collect(),
             ),
         );
+    } else {
+        map.remove(serde_yaml::Value::String("proxies".to_string()));
+        if !provider_values.is_empty() {
+            map.insert(
+                serde_yaml::Value::String("empty-fallback".to_string()),
+                serde_yaml::Value::String(MIHOMO_FAIL_CLOSED_FALLBACK.to_string()),
+            );
+        }
     }
 
     serde_yaml::Value::Mapping(map)
@@ -4270,68 +4307,6 @@ fn prune_template_reference_helper_blocks(root: &mut serde_yaml::Mapping) {
             );
         }
         root.remove(&key);
-    }
-}
-
-fn parse_mixin_mapping(input: &str) -> Result<serde_yaml::Mapping, SubscriptionError> {
-    let root: serde_yaml::Value =
-        serde_yaml::from_str(input).map_err(|e| SubscriptionError::MihomoMixinParse {
-            reason: e.to_string(),
-        })?;
-    let serde_yaml::Value::Mapping(map) = root else {
-        return Err(SubscriptionError::MihomoMixinRootNotMapping);
-    };
-    Ok(map)
-}
-
-fn parse_extra_proxies_yaml(input: &str) -> Result<Vec<serde_yaml::Value>, SubscriptionError> {
-    if input.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let root: serde_yaml::Value =
-        serde_yaml::from_str(input).map_err(|e| SubscriptionError::MihomoExtraProxiesParse {
-            reason: e.to_string(),
-        })?;
-    let serde_yaml::Value::Sequence(list) = root else {
-        return Err(SubscriptionError::MihomoExtraProxiesRootNotSequence);
-    };
-    Ok(list)
-}
-
-fn parse_extra_proxy_providers_yaml(input: &str) -> Result<serde_yaml::Mapping, SubscriptionError> {
-    if input.trim().is_empty() {
-        return Ok(serde_yaml::Mapping::new());
-    }
-
-    let root: serde_yaml::Value = serde_yaml::from_str(input).map_err(|e| {
-        SubscriptionError::MihomoExtraProxyProvidersParse {
-            reason: e.to_string(),
-        }
-    })?;
-    let serde_yaml::Value::Mapping(map) = root else {
-        return Err(SubscriptionError::MihomoExtraProxyProvidersRootNotMapping);
-    };
-    Ok(map)
-}
-
-fn take_mihomo_proxies_field(
-    root: &mut serde_yaml::Mapping,
-) -> Result<Vec<serde_yaml::Value>, SubscriptionError> {
-    match root.remove(serde_yaml::Value::String("proxies".to_string())) {
-        None => Ok(Vec::new()),
-        Some(serde_yaml::Value::Sequence(list)) => Ok(list),
-        Some(_) => Err(SubscriptionError::MihomoExtraProxiesRootNotSequence),
-    }
-}
-
-fn take_mihomo_proxy_providers_field(
-    root: &mut serde_yaml::Mapping,
-) -> Result<serde_yaml::Mapping, SubscriptionError> {
-    match root.remove(serde_yaml::Value::String("proxy-providers".to_string())) {
-        None => Ok(serde_yaml::Mapping::new()),
-        Some(serde_yaml::Value::Mapping(map)) => Ok(map),
-        Some(_) => Err(SubscriptionError::MihomoExtraProxyProvidersRootNotMapping),
     }
 }
 
@@ -5727,6 +5702,8 @@ struct ClashConfig {
 mod mihomo_fail_closed_tests;
 #[cfg(test)]
 mod mihomo_interpolation_tests;
+#[cfg(test)]
+mod mihomo_region_groups_tests;
 #[cfg(test)]
 mod mihomo_relay_tests;
 mod node_selector;

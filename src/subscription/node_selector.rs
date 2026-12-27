@@ -4,8 +4,9 @@ pub(super) fn inject_mihomo_default(
     groups: &mut Vec<serde_yaml::Value>,
     landing_groups: &[String],
     direct_access_names: &[String],
+    include_region_groups: bool,
 ) {
-    let mut proxies = node_selector_proxy_names(landing_groups);
+    let mut proxies = node_selector_proxy_names(landing_groups, include_region_groups);
     proxies.extend(direct_access_names.iter().cloned());
     proxies.push("💎 高质量".to_string());
     inject_node_selector_groups(groups, proxies, !landing_groups.is_empty());
@@ -16,9 +17,10 @@ pub(super) fn inject_mihomo_provider(
     landing_groups: &[String],
     provider_values: &[serde_yaml::Value],
     direct_access_names: &[String],
+    include_region_groups: bool,
 ) {
     let mut node_selector = mihomo_select_group("🚀 节点选择", false, {
-        let mut proxies = node_selector_proxy_names(landing_groups);
+        let mut proxies = node_selector_proxy_names(landing_groups, include_region_groups);
         proxies.push("💎 高质量".to_string());
         proxies
     });
@@ -64,8 +66,15 @@ pub(super) fn provider_direct_access_names(
     names.into_iter().map(|(_, name)| name).collect()
 }
 
-fn node_selector_proxy_names(landing_groups: &[String]) -> Vec<String> {
-    let mut proxies = default_region_wrapper_group_names().collect::<Vec<_>>();
+fn node_selector_proxy_names(
+    landing_groups: &[String],
+    include_region_groups: bool,
+) -> Vec<String> {
+    let mut proxies = if include_region_groups {
+        default_region_wrapper_group_names().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     proxies.extend(landing_groups.iter().cloned());
     proxies
 }

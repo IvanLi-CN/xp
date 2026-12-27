@@ -8352,6 +8352,8 @@ fn validate_user_mihomo_profile_payload(
             "mixin_yaml must be a yaml mapping",
         ));
     };
+    crate::subscription::validate_mihomo_render_options(&mixin_map)
+        .map_err(|err| ApiError::invalid_request(err.to_string()))?;
     if mixin_map.contains_key(serde_yaml::Value::String("proxies".to_string()))
         && !req.extra_proxies_yaml.trim().is_empty()
     {

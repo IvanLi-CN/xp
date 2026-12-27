@@ -85,6 +85,7 @@ fn map_subscription_render_error(err: subscription::SubscriptionError) -> ApiErr
         | other @ subscription::SubscriptionError::MihomoReservedProxyNameConflict { .. }
         | other @ subscription::SubscriptionError::MihomoExtraProxyConflict { .. }
         | other @ subscription::SubscriptionError::MihomoExtraProxyProviderConflict { .. }
+        | other @ subscription::SubscriptionError::MihomoInvalidXpOptions { .. }
         | other @ subscription::SubscriptionError::MihomoInvalidFinalConfigReference { .. } => {
             ApiError::invalid_request(other.to_string())
         }

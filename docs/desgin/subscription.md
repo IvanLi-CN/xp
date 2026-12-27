@@ -173,6 +173,9 @@ MVP 建议输出“可直接导入”的最小 YAML：
   - `extra_proxies_yaml`（可空；非空时 root 必须是 sequence）
   - `extra_proxy_providers_yaml`（可空；非空时 root 必须是 mapping）
 - 保存 profile 时，`mixin_yaml` / `extra_proxies_yaml` / `extra_proxy_providers_yaml` 按原样分别存储。
+- `mixin_yaml` 可选支持顶层 `x-xp` 渲染指令（不新增 profile 字段或 DTO）：目前仅允许布尔键
+  `region-groups`（默认 `true`），未知键、非 mapping 或非布尔值会返回 `400 invalid_request`。
+  `x-xp` 在存储时原样保留，在最终 Mihomo YAML 输出前剥离。
 - `PUT /api/admin/users/{user_id}/subscription-mihomo-profile` 只做 YAML 结构校验与“最终 provider 主配置 + system payload”联合预渲染校验；服务端不自动抽取、不自动规范化，也不隐式修复 legacy 引用。
 
 ### 6.2 Provider-only delivery
@@ -190,7 +193,8 @@ Provider 方案将系统生成的代理放入 `xp-system-generated`，主配置�
 
 用户 `mixin_yaml` 的 `proxy-groups[*].proxies` 可以使用两个保留占位项：
 
-- `🌟 <region>`：展开为当前用户可用的隐藏地区组，例如 `🌟 Japan`、`🌟 Singapore`。
+- `🌟 <region>`：展开为当前用户可用的隐藏地区组，例如 `🌟 Japan`、`🌟 Singapore`；当
+  `x-xp.region-groups: false` 时展开为空，不产生悬空引用。
 - `🛬 <node>`：展开为当前用户每个实际落地节点的组，例如 `🛬 Tokyo-A`、`🛬 Singapore-B`。
 
 占位项只在最终订阅渲染时展开；保存 profile 时保留原始文本。展开结果保留模板中其他字面量及其相对顺序。未订阅节点不得出现在任何展开结果中。
@@ -239,6 +243,10 @@ proxy-groups:
 系统只生成以下分组：
 
 - 地区组：可见的 `🔒 {Japan|HongKong|Taiwan|Korea|Singapore|US|Other}` 与隐藏的 `🌟 {Region}`。
+  当 `x-xp.region-groups: false` 时跳过这 14 个地区组注入，并从 `🔒 高质量`、`🚀 节点选择` 与
+  `🤯 All` 中移除 `🌟 {Region}` 引用；保留 `🛬 {base}` 与直连 filter（0 节点时 `🤯 All` 回落
+  `["DIRECT"]`，provider 路由的 `🔒 高质量` 去除陈旧 `proxies` 并设置
+  `empty-fallback: REJECT`）。
 - 落地组：每个节点一个 `🛬 {base}`、原有的 `🔒 落地` `url-test` 汇总组，以及隐藏的 `🤯 落地` `url-test` 接入点汇总组。
 - 聚合组：`🔒 高质量`、`💎 高质量`、`🚀 节点选择`、`💎 节点选择`、`🤯 落地` 与 `🤯 All`。
 - 中转组：按 `Node.access_host` 聚合的隐藏 `🛣️ {relay-base}`。
@@ -260,10 +268,11 @@ proxy-groups:
 #### 6.4.1 渲染流程
 
 1. 读取并保留用户 profile 中的 `mixin_yaml`、`extra_proxies_yaml` 与 `extra_proxy_providers_yaml`。
-2. 生成系统 proxy、landing、relay、地区和聚合分组。
-3. 将 `🌟 <region>` 与 `🛬 <node>` 展开为当前订阅实际存在的分组名。
-4. 合并用户扩展、系统 provider 和最终分组。
-5. 在最终主配置与 system provider payload 合并视图上执行引用校验。
+2. 解析并剥离 `mixin_yaml` 顶层 `x-xp` 指令（严格校验 `region-groups` 布尔键），确保不会写入最终 YAML。
+3. 生成系统 proxy、landing、relay、聚合分组，以及（默认启用时）地区分组。
+4. 将 `🌟 <region>` 与 `🛬 <node>` 展开为当前订阅实际存在的分组名（禁用地区组时 `🌟 <region>` 为空）。
+5. 合并用户扩展、系统 provider 和最终分组。
+6. 在最终主配置与 system provider payload 合并视图上执行引用校验。
 
 渲染保留现有 legacy relay/region 引用的兼容归一化，但不修改用户存储值；占位项展开后，坏引用在最终校验阶段显式失败。
 
