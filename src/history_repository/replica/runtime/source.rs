@@ -460,9 +460,10 @@ impl RepositoryReplicaRuntime {
                             now_unix_seconds,
                         ) {
                             Ok(segment) => break segment,
-                            Err(ProtocolError::SegmentCanonicalLimit { .. })
-                                if stream == "tombstone" && end - start > 1 =>
-                            {
+                            Err(
+                                ProtocolError::SegmentCanonicalLimit { .. }
+                                | ProtocolError::SegmentRecordLimit { .. },
+                            ) if end - start > 1 => {
                                 end = start + (end - start) / 2;
                             }
                             Err(error) => return Err(error.into()),
@@ -978,3 +979,7 @@ mod deletion_generation_tests;
 #[cfg(test)]
 #[path = "source_adoption_tests.rs"]
 mod adoption_tests;
+
+#[cfg(test)]
+#[path = "source_segment_split_tests.rs"]
+mod segment_split_tests;

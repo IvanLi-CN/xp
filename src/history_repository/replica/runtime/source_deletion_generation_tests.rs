@@ -20,7 +20,7 @@ fn rejected_capture_does_not_hide_deletions_from_retry() {
     let key = signing_key();
     let identity = identity(&key);
     let mut source = load(directory.path());
-    let records = (0..1001)
+    let mut records = (0..1001)
         .map(|index| {
             SyncRecord::new(
                 "node-a",
@@ -33,6 +33,17 @@ fn rejected_capture_does_not_hide_deletions_from_retry() {
             )
         })
         .collect::<Vec<_>>();
+    // One record alone exceeds the canonical segment limit, so the capture cannot be split
+    // and must fail without remembering the earlier deletion markers.
+    records[1000] = SyncRecord::new(
+        "node-a",
+        "node-a",
+        "traffic.v1",
+        1,
+        b"node-history:user:9999:".to_vec(),
+        vec![b'x'; 200_000],
+        true,
+    );
     assert!(
         source
             .queue_local_source_segments("cluster-a", identity.clone(), &key, &records, 100)
