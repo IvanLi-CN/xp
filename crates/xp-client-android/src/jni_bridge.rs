@@ -14,6 +14,7 @@ use xp_client::profile::ResourceProfile;
 #[unsafe(no_mangle)]
 pub extern "C" fn android_main(app: slint::android::AndroidApp) {
     use crate::AndroidPlatformHooks;
+    use slint::ComponentHandle;
     use xp_client_ui::{MainWindow, UiController, UiOptions};
 
     let data_dir = app

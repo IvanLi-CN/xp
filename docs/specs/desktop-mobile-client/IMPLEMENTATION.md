@@ -47,14 +47,15 @@
   `/Library/PrivilegedHelperTools`（`root:wheel 0755`）；`packaging/macos/` 与
   `scripts/macos/{build-app,run-app,render-cask}` 提供 `.app` 与 Homebrew Cask 打包；未在自动
   测试中修改宿主真实代理/路由/DNS/Keychain）。
-- `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主与 JNI 全链路接线，待 NDK 构建与真机验证
-  （`crates/xp-client-android` 无条件编译 `jni_bridge.rs` 与 `AndroidPlatformHooks`，由
-  `UiController` 通过 `MainActivity` JNI 回调拉起 VPN 授权/启停/重载与剪贴板；
+- `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主、JNI 全链路接线与 `agent-vm` Android
+  NDK/Gradle 双 ABI APK 构建，待真机/模拟器运行时验证（`crates/xp-client-android` 无条件编译
+  `jni_bridge.rs` 与 `AndroidPlatformHooks`，由 `UiController` 通过 `MainActivity` JNI
+  回调拉起 VPN 授权/启停/重载与剪贴板；`android_main` 补齐 `slint::ComponentHandle` 导入；
   `SingleProcessAndroidEngine` 透传 `connecting` 与 `mtu` 并在冷启动遵循持久化
   `low_memory_hard`；`XpVpnService` 采用后台单线程 `ExecutorService` + 代次号避免主线程 ANR，
   使用 `10.0.0.2/30` 与 DNS `10.0.0.1`，并在 `NetworkCallback` 中过滤 `NET_CAPABILITY_NOT_VPN`
-  去重防风暴；补齐 `ic_launcher.xml` 与 `proguard-rules.pro`；当前 macOS 构建机缺少
-  `cargo-ndk`、`ANDROID_NDK_HOME` 与 `gradle`）。
+  去重防风暴；补齐 `ic_launcher.xml` 与 `proguard-rules.pro`；已在 `agent-vm` 跑通
+  `scripts/android/build-apk.sh`（`--locked --release`）与 `gradle assembleDebug`）。
 - `REQ-DMC-CONFIG-SUB`：已完成核心与 macOS/Android 接线（`ProjectionDocument`/`ProjectionState`
   补齐 `quota{}` 反序列化、持久化缓存与切换 Mihomo 时清空；`ClientConfig` 保持
   `schema_version: 1` 兼容并支持可选 `ingress` 块；`store::ensure_device_id` 落地原子 `0600`
@@ -118,15 +119,20 @@
     `SCM_RIGHTS` fd 移交、无 `lo0` 错误路由、`10.0.0.2 <-> 10.0.0.1` 系统 DNS 接管/回滚与
     启动陈旧快照恢复、`helper_install` 提权脚本与取消错误映射以及 `LaunchAgents` 启停；
     `scripts/macos/build-app.sh`、`render-cask.sh`、`bash -n` 与 `plutil -lint` 通过。
-  - `VER-DMC-ANDROID-DEVICE`（宿主单测子集）：`xp-client-android`（5/5，含宿主编译的
-    `jni_bridge.rs`）验证 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks`
+  - `VER-DMC-ANDROID-DEVICE`（宿主单测与 APK 打包子集）：`xp-client-android`（5/5，含宿主
+    编译的 `jni_bridge.rs`）验证 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks`
     启停/恢复/排除列表重载/剪贴板委托、持久化 `low_memory_hard` 冷启动继承、单进程 Activity
     解绑/重绑与 `onRevoke` 生命周期及 `AndroidManifest.xml` 无 `android:process` 子进程与
-    应用图标声明。
+    应用图标声明；已在 `agent-vm`（Ubuntu 24.04.5 LTS，Rust `1.96.0`，`cargo-ndk 4.1.2`，
+    NDK `27.2.12479018`，SDK 35，Gradle `8.11.1`）通过 `scripts/android/build-apk.sh`
+    （`--locked --release`）与 `gradle assembleDebug`，产出包含
+    `lib/arm64-v8a/libxp_client_android.so`、`lib/x86_64/libxp_client_android.so`、
+    `classes.dex` 与 `AndroidManifest.xml` 的 `target/android/app-release-unsigned.apk`（45M）
+    与 `target/android/app-debug.apk`（45M）。
 - 待外部环境或授权后补齐的验证：
-  - Android 交叉编译（`scripts/android/build-apk.sh`）与 API 26+ 真机/模拟器验证
-    （`VER-DMC-ANDROID-DEVICE`）：当前 macOS 构建机缺少 `cargo-ndk`、`ANDROID_NDK_HOME` 与
-    `gradle`。
+  - API 26+ Android 真机/模拟器 `VpnService` 运行时验证（`VER-DMC-ANDROID-DEVICE` 运行时子集）：
+    真实 `VpnService.prepare`/`protect(fd)`、`NetworkCallback` 漫游、快捷磁贴与 Slint
+    `NativeActivity` 交互尚未在 Android 设备或模拟器上运行。
   - macOS 真实 `networksetup` Wi-Fi 系统代理切换与崩溃恢复、root `launchd` `xp-tun-helper`
     实机 `utun` 路由/DNS 切换及真实 Keychain 弹窗验证（`VER-DMC-MACOS-HOST`）：自动化测试未
     修改宿主网络或 Keychain。
@@ -144,13 +150,19 @@
   `net_route` 上联保护。
 - Commit `92ef98c4`：Android 单进程 `VpnService` 宿主与规范同步（新增 `crates/xp-client-android`、
   `android/` Kotlin/Gradle 工程与 `scripts/android/build-apk.sh`）。
-- 客户端基本功能加固（当前工作区）：分离 `bootstrap_upstream` 与隧道内 `dns.upstream`、
-  持久化终端壳偏好与动态 `ResourceProfile`、将 `ClientRuntime` 切至 `10.0.0.1/30` 并新增
-  `SS2022` 系统代理与 `UtunPacketIo` TUN+DNS 端到端测试；`xp-client-ui` 双端 `.slint`
-  编译检查与完整偏好/钩子接线；修复 macOS `OsRouteDnsOps` `lo0` 路由与 DNS 接管/回滚、
-  补齐 `LaunchAgents`、`helper_install` 与物理上联监听；补齐 Android 宿主编译 JNI、
-  `AndroidPlatformHooks`、`XpVpnService` 异步启动、`NET_CAPABILITY_NOT_VPN` 过滤、应用图标与
-  ProGuard 规则。
+- Commit `82c468d2` / `7e401740` / `03a39e18` / `311d889d`：客户端基本功能加固（分离
+  `bootstrap_upstream` 与隧道内 `dns.upstream`、持久化终端壳偏好与动态 `ResourceProfile`、
+  将 `ClientRuntime` 切至 `10.0.0.1/30` 并新增 `SS2022` 系统代理与 `UtunPacketIo` TUN+DNS
+  端到端测试；`xp-client-ui` 双端 `.slint` 编译检查与完整偏好/钩子接线；修复 macOS
+  `OsRouteDnsOps` `lo0` 路由与 DNS 接管/回滚、补齐 `LaunchAgents`、`helper_install` 与
+  物理上联监听；补齐 Android 宿主编译 JNI、`AndroidPlatformHooks`、`XpVpnService` 异步启动、
+  `NET_CAPABILITY_NOT_VPN` 过滤、应用图标与 ProGuard 规则）。
+- Android `bindgen` 锁定与 APK 构建验证（当前工作区）：在 `Cargo.lock` 将 `bindgen 0.73.2`
+  的 `prettyplease` 依赖升级为 `0.3.1`（匹配 `syn 3.0.10`，保留 `prost-build` 等使用的
+  `0.2.37`），`scripts/android/build-apk.sh` 增加 `--target aarch64-linux-android`
+  `aws-lc-sys` 隔离校验、`ANDROID_JAR` 自动探测与 `cargo ndk ... build --locked`，修复
+  `jni_bridge.rs` `android_main` 缺少 `slint::ComponentHandle` 导入，并在 `agent-vm` 完成
+  `arm64-v8a` / `x86_64` 双 ABI release 与 debug APK 构建校验。
 
 ## References
 
