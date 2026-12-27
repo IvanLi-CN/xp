@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use xp_client::config::ClientIngressMode;
+use xp_client::session::ClientSession;
 use xp_transport::SocketProtector;
 
 /// Host-provided integration hooks invoked by [`crate::UiController`].
@@ -15,9 +16,10 @@ pub trait PlatformHooks: Send + Sync + 'static {
         None
     }
 
-    /// Called after `ClientSession::connect` succeeds (e.g. apply system proxy or attach `utun`).
+    /// Called after `ClientSession::connect` succeeds while holding the session lock.
     fn on_after_connect(
         &self,
+        _session: &mut ClientSession,
         _mode: ClientIngressMode,
         _mixed_listen: Option<std::net::SocketAddr>,
     ) -> anyhow::Result<()> {
