@@ -26,7 +26,24 @@
 
 ## Related Changes
 
-- None
+- Commit `04642117`：提交 ADR `0056`/`0057`、`GLOSSARY.md` 术语及本主题初始规范。
+- 交互设计稿迭代至方向 A「静谧青岚」v5 并获批准：去除「保护 / 安全 / 智能」等包装词，补齐
+  Mihomo 策略组 DAG（含 `GLOBAL`）、无损本地原始规则编辑器、`rule-providers`、诊断视图与
+  `MATCH` 遮蔽提示。
+- Commit `94ddd7b3`（第 1 阶段核心底座）：隔离 `xp-transport/server` 依赖与 `tokio-rustls`
+  纯 `ring` 特性，新增 `xp-proxy-core::socket_protect` 与 `Hysteria2`
+  `connect_with_protector`，落地 `xp-client` 的 `fetch_protected.rs`、`local_proxy.rs`、
+  `runtime.rs` 及 `ProjectionQuota` 持久化缓存。
+- Commit `1f950a51`（第 2 阶段共享 UI 与 macOS 系统代理）：新增 `xp-client-ui`（Slint
+  `1.19.1` 共享界面、`AboutSlint` 署名与 `SystemTrayIcon`）与 `xp-client-macos`（免提权
+  `networksetup` 系统代理快照保存/恢复、Keychain 封装与 `.app`/Cask 打包脚本），导出
+  `xp-client` 的 `unix_packet_io.rs` 与 `session.rs`。
+- Commit `7d88e8a3`（第 3 阶段 macOS `Privileged TUN Helper`）：拆分 `xp-client-ui` 的
+  `actions.rs`，新增 `xp-tun-helper`、`scm_rights.rs`、`net_route.rs`、`dock.rs` 与
+  `launchd` plist，经 `SCM_RIGHTS` 将 `utun` fd 移交主进程并在断开时确定性回滚。
+- Android 单进程 `VpnService` 宿主：新增 `crates/xp-client-android`、`android/` Kotlin/Gradle
+  工程与 `scripts/android/build-apk.sh`，保持 `MainActivity`、`XpVpnService` 与
+  `XpTileService` 共享默认应用进程。
 
 ## References
 

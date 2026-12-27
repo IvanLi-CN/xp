@@ -3,7 +3,7 @@
 /// Hides or shows the application icon in the macOS Dock at runtime.
 #[cfg(target_os = "macos")]
 pub fn set_dock_icon_hidden(hidden: bool) {
-    use std::ffi::{CStr, c_void};
+    use std::ffi::c_void;
 
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
@@ -18,24 +18,12 @@ pub fn set_dock_icon_hidden(hidden: bool) {
     // NSApplicationActivationPolicyRegular = 0, Accessory = 1.
     let policy: isize = if hidden { 1 } else { 0 };
     unsafe {
-        let cls = objc_getClass(
-            CStr::from_bytes_with_nul(b"NSApplication\0")
-                .unwrap()
-                .as_ptr(),
-        );
+        let cls = objc_getClass(c"NSApplication".as_ptr());
         if cls.is_null() {
             return;
         }
-        let shared_sel = sel_registerName(
-            CStr::from_bytes_with_nul(b"sharedApplication\0")
-                .unwrap()
-                .as_ptr(),
-        );
-        let set_policy_sel = sel_registerName(
-            CStr::from_bytes_with_nul(b"setActivationPolicy:\0")
-                .unwrap()
-                .as_ptr(),
-        );
+        let shared_sel = sel_registerName(c"sharedApplication".as_ptr());
+        let set_policy_sel = sel_registerName(c"setActivationPolicy:".as_ptr());
         let msg_shared: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
         let app = msg_shared(cls, shared_sel);

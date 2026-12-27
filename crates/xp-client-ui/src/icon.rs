@@ -22,10 +22,8 @@ pub fn tray_icon_image(connected: bool) -> slint::Image {
                 let n1 = ((x as f32 - 10.5).powi(2) + (y as f32 - 20.5).powi(2)).sqrt() <= 3.0;
                 let n2 = ((x as f32 - 20.5).powi(2) + (y as f32 - 10.5).powi(2)).sqrt() <= 3.0;
                 let line = ((x as f32 - 10.5) + (y as f32 - 20.5)).abs() <= 1.35
-                    && x >= 10
-                    && x <= 21
-                    && y >= 10
-                    && y <= 21;
+                    && (10..=21).contains(&x)
+                    && (10..=21).contains(&y);
                 if n1 || n2 || line {
                     pixels[idx] = slint::Rgba8Pixel::new(0xf5, 0xfb, 0xfb, 0xff);
                 } else {

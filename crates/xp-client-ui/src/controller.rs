@@ -524,10 +524,12 @@ impl UiController {
                 if let Some(win) = w.upgrade() {
                     let mut text = win.get_raw_rules_text().to_string();
                     let snip = snippet.as_str();
-                    if !text.is_empty() && !text.ends_with('\n') && !text.ends_with(',') {
-                        if snip.contains(',') {
-                            text.push('\n');
-                        }
+                    if !text.is_empty()
+                        && !text.ends_with('\n')
+                        && !text.ends_with(',')
+                        && snip.contains(',')
+                    {
+                        text.push('\n');
                     }
                     text.push_str(snip);
                     f.lock().expect("filters").draft_raw_rules = Some(text.clone());

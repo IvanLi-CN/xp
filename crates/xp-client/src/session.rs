@@ -376,11 +376,11 @@ impl ClientSession {
     async fn commit_config(&mut self, candidate: ClientConfig) -> Result<()> {
         candidate.validate_with(self.profile)?;
         store::save(&self.config_path, &candidate)?;
-        if let Some(runtime) = &self.runtime {
-            if let Err(error) = runtime.reload(&candidate).await {
-                let _ = store::save(&self.config_path, &self.config);
-                return Err(error);
-            }
+        if let Some(runtime) = &self.runtime
+            && let Err(error) = runtime.reload(&candidate).await
+        {
+            let _ = store::save(&self.config_path, &self.config);
+            return Err(error);
         }
         self.config = candidate;
         Ok(())
