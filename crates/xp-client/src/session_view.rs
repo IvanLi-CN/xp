@@ -23,6 +23,13 @@ pub struct SessionView {
     pub ingress_mode: ClientIngressMode,
     pub mixed_listen: SocketAddr,
     pub disallowed_apps: Vec<String>,
+    pub theme_mode: String,
+    pub launch_at_login: bool,
+    pub close_to_tray: bool,
+    pub hide_dock_icon: bool,
+    pub low_memory_hard: bool,
+    pub bootstrap_dns: String,
+    pub tunnel_dns: String,
     pub has_endpoints: bool,
     pub is_mihomo_feed: bool,
     pub endpoint_count: usize,
@@ -262,6 +269,17 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         ingress_mode: ingress.mode,
         mixed_listen: ingress.mixed_listen,
         disallowed_apps: ingress.disallowed_apps,
+        theme_mode: ingress.theme_mode,
+        launch_at_login: ingress.launch_at_login,
+        close_to_tray: ingress.close_to_tray,
+        hide_dock_icon: ingress.hide_dock_icon,
+        low_memory_hard: ingress.low_memory_hard,
+        bootstrap_dns: config
+            .dns
+            .bootstrap_upstream
+            .clone()
+            .unwrap_or_else(|| config.dns.upstream.clone()),
+        tunnel_dns: config.dns.upstream.clone(),
         has_endpoints: !config.endpoints.is_empty() || config.server.is_some(),
         is_mihomo_feed,
         endpoint_count: config.endpoints.len(),

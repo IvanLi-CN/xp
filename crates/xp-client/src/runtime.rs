@@ -61,6 +61,7 @@ pub struct ClientRuntime {
     state: Mutex<RuntimeState>,
     pending: Mutex<Option<PendingSnapshot>>,
     protector: Mutex<Option<Arc<dyn SocketProtector>>>,
+    bootstrap_dns: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     metrics: Arc<Metrics>,
@@ -80,12 +81,16 @@ impl ClientRuntime {
             options.protector.clone(),
         )
         .await?;
-        let upstream = snapshot.dns_upstream;
+        let bootstrap_dns = snapshot.dns_upstream;
+        let tunnel_dns: SocketAddr =
+            config.dns.upstream.parse().with_context(|| {
+                format!("dns.upstream {} is not host:port", config.dns.upstream)
+            })?;
         let active_protector = snapshot.protector.clone();
         let metrics = Arc::new(Metrics::new());
         let dispatcher = Arc::new(Dispatcher::new(snapshot));
         let resolver = Arc::new(Resolver::with_profile(
-            upstream,
+            tunnel_dns,
             config.dns.cache_entries,
             options.profile,
         ));
@@ -114,6 +119,7 @@ impl ClientRuntime {
             state: Mutex::new(RuntimeState::Active),
             pending: Mutex::new(None),
             protector: Mutex::new(active_protector),
+            bootstrap_dns,
             dispatcher,
             resolver,
             metrics,
@@ -215,7 +221,7 @@ impl ClientRuntime {
         self.detach_packet_io();
         let stack_config = NetstackConfig {
             address: IpAddress::v4(10, 0, 0, 1),
-            prefix_len: 32,
+            prefix_len: 30,
             mtu: tun.mtu,
             max_connections: config.limits.max_connections,
             buffer_bytes: config.limits.tcp_buffer_kib.saturating_mul(1024),
@@ -240,7 +246,7 @@ impl ClientRuntime {
     pub fn fetch_options(&self) -> FetchOptions {
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
-            dns_upstream: Some(self.resolver.upstream_addr()),
+            dns_upstream: Some(self.bootstrap_dns),
         }
     }
 

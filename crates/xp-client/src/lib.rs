@@ -16,6 +16,7 @@ mod domain_association;
 pub mod fetch;
 pub mod health;
 pub mod http;
+pub mod ingress_config;
 pub mod local_proxy;
 pub mod metrics;
 pub mod netstack;
@@ -34,3 +35,6 @@ mod subscription_util;
 #[cfg(unix)]
 pub mod unix_packet_io;
 pub mod upgrade;
+
+#[cfg(test)]
+mod e2e_client_tests;

@@ -34,11 +34,15 @@ pub struct ClientSession {
 
 impl ClientSession {
     /// Loads an existing `schema_version: 1` document or creates safe terminal defaults.
-    pub fn load_or_init(config_path: PathBuf, profile: ResourceProfile) -> Result<Self> {
+    pub fn load_or_init(config_path: PathBuf, default_profile: ResourceProfile) -> Result<Self> {
+        let mut profile = default_profile;
         let config = if config_path.exists() {
             let mut loaded = ClientConfig::load(&config_path)?;
             if loaded.ingress.is_none() {
                 loaded.ingress = Some(ClientIngressConfig::default());
+            }
+            if loaded.ingress.as_ref().is_some_and(|i| i.low_memory_hard) {
+                profile = ResourceProfile::Hard;
             }
             loaded
         } else {
@@ -201,6 +205,43 @@ impl ClientSession {
         Ok(count)
     }
 
+    pub fn ingress_config(&self) -> ClientIngressConfig {
+        self.config.ingress.clone().unwrap_or_default()
+    }
+
+    /// Updates optional terminal shell preferences atomically without restarting the runtime.
+    pub fn update_ingress_prefs<F>(&mut self, edit: F) -> Result<()>
+    where
+        F: FnOnce(&mut ClientIngressConfig),
+    {
+        let mut candidate = self.config.clone();
+        let mut ingress = candidate.ingress.unwrap_or_default();
+        edit(&mut ingress);
+        candidate.ingress = Some(ingress);
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    /// Switches `ResourceProfile` (`soft`/`hard`), persisting and restarting active runtime.
+    pub async fn set_resource_profile(&mut self, profile: ResourceProfile) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let mut ingress = candidate.ingress.unwrap_or_default();
+        ingress.low_memory_hard = profile == ResourceProfile::Hard;
+        candidate.ingress = Some(ingress);
+        candidate.validate_with(profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.profile = profile;
+        self.config = candidate;
+        if self.runtime.is_some() {
+            let protector = self.protector.clone();
+            self.disconnect().await;
+            self.connect(protector).await?;
+        }
+        Ok(())
+    }
+
     /// Updates terminal ingress mode (`SystemProxy` or `Tun`) and saves atomically.
     pub async fn set_ingress_mode(&mut self, mode: ClientIngressMode) -> Result<()> {
         let mut candidate = self.config.clone();
@@ -262,7 +303,7 @@ impl ClientSession {
             .map(ClientRuntime::fetch_options)
             .unwrap_or_else(|| crate::fetch::FetchOptions {
                 protector: self.protector.clone(),
-                dns_upstream: candidate.dns.upstream.parse().ok(),
+                dns_upstream: candidate.dns.effective_bootstrap_addr().ok(),
             });
         let headers = self.pull_headers();
         let (source_url, body) =
@@ -444,6 +485,7 @@ fn default_terminal_config(profile: ResourceProfile) -> ClientConfig {
         limits,
         dns: DnsConfig {
             upstream: "1.1.1.1:53".to_owned(),
+            bootstrap_upstream: Some("223.5.5.5:53".to_owned()),
             cache_entries: match profile {
                 ResourceProfile::Soft => 4096,
                 ResourceProfile::Hard => 512,

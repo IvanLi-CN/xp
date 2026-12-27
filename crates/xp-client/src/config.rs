@@ -1,6 +1,8 @@
 //! Client configuration document (ADR 0051).
 
 use crate::dispatch::{DnsRoute, RoutingSnapshot};
+use crate::ingress_config::validate_ingress_config;
+pub use crate::ingress_config::{ClientIngressConfig, ClientIngressMode};
 use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
 use crate::routing::{CompiledRouting, PolicyTarget, RoutingConfig, RoutingMode};
@@ -56,40 +58,6 @@ pub struct ClientConfig {
     /// Routing mode and rules. Absent in older documents, where the default is global.
     #[serde(default)]
     pub routing: RoutingConfig,
-}
-
-/// How an endpoint device steers local traffic into the data plane (ADR 0057).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ClientIngressMode {
-    #[default]
-    SystemProxy,
-    Tun,
-}
-
-/// Optional terminal-device settings stored without breaking router `schema_version: 1`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientIngressConfig {
-    #[serde(default)]
-    pub mode: ClientIngressMode,
-    #[serde(default = "default_mixed_listen")]
-    pub mixed_listen: SocketAddr,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disallowed_apps: Vec<String>,
-}
-
-impl Default for ClientIngressConfig {
-    fn default() -> Self {
-        Self {
-            mode: ClientIngressMode::SystemProxy,
-            mixed_listen: default_mixed_listen(),
-            disallowed_apps: Vec::new(),
-        }
-    }
-}
-
-fn default_mixed_listen() -> SocketAddr {
-    "127.0.0.1:7890".parse().expect("default mixed listen")
 }
 
 /// One endpoint imported from a subscription or a share URI.
@@ -180,7 +148,26 @@ pub struct LimitsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsConfig {
     pub upstream: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_upstream: Option<String>,
     pub cache_entries: usize,
+}
+
+impl DnsConfig {
+    /// Returns the DNS endpoint used for direct/protected bootstrap lookups.
+    pub fn effective_bootstrap_addr(&self) -> Result<SocketAddr> {
+        let raw = self
+            .bootstrap_upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.upstream.as_str());
+        let addr = raw
+            .parse::<SocketAddr>()
+            .with_context(|| format!("dns bootstrap upstream {raw} is not host:port"))?;
+        anyhow::ensure!(addr.port() != 0, "dns bootstrap upstream port is 0");
+        Ok(addr)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,25 +415,17 @@ impl ClientConfig {
             "dns.upstream {} is loopback",
             upstream
         );
+        let bootstrap = self.dns.effective_bootstrap_addr()?;
+        anyhow::ensure!(
+            !bootstrap.ip().is_loopback() || self.dns.bootstrap_upstream.is_some(),
+            "dns.bootstrap_upstream {} is loopback",
+            bootstrap
+        );
         if let Some(iface) = &self.wan_iface {
             validate_iface("wan_iface", iface)?;
         }
         if let Some(ingress) = &self.ingress {
-            anyhow::ensure!(
-                ingress.mixed_listen.ip().is_loopback(),
-                "ingress.mixed_listen {} must be a loopback address",
-                ingress.mixed_listen
-            );
-            anyhow::ensure!(
-                ingress.mixed_listen.port() != 0,
-                "ingress.mixed_listen port is 0"
-            );
-            for app in &ingress.disallowed_apps {
-                anyhow::ensure!(
-                    !app.trim().is_empty(),
-                    "ingress.disallowed_apps contains an empty entry"
-                );
-            }
+            validate_ingress_config(ingress)?;
         }
         if let Some(server) = &self.server {
             validate_server("server", server)?;
@@ -648,20 +627,31 @@ pub(crate) async fn resolve_address_protected(
         return Ok(addr);
     }
     let (host, port) = split_host_port(address)?;
-    let upstream: SocketAddr = config
-        .dns
-        .upstream
-        .parse()
-        .with_context(|| format!("dns.upstream {} is not host:port", config.dns.upstream))?;
-    let addresses = crate::dns::resolve_host_protected(&host, upstream, protector)
-        .await
-        .with_context(|| format!("resolve {host}"))?;
-    let address = *addresses
-        .first()
-        .with_context(|| format!("no address for {host}"))?;
-    // This is the only lookup that leaves the tunnel, so it is the only one recorded.
-    eprintln!("xp-client: bootstrap {host} -> {address} via {upstream}");
-    Ok(SocketAddr::new(address, port))
+    let upstream = config.dns.effective_bootstrap_addr()?;
+    match crate::dns::resolve_host_protected(&host, upstream, protector).await {
+        Ok(addresses) => {
+            let address = *addresses
+                .first()
+                .with_context(|| format!("no address for {host}"))?;
+            // This is the only lookup that leaves the tunnel, so it is the only one recorded.
+            eprintln!("xp-client: bootstrap {host} -> {address} via {upstream}");
+            Ok(SocketAddr::new(address, port))
+        }
+        Err(udp_err)
+            if protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some() =>
+        {
+            // Terminal System Proxy Mode may fall back to the OS resolver when UDP bootstrap
+            // DNS is unreachable; OpenWrt router and TUN modes stay strictly protected.
+            let resolved = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .with_context(|| format!("resolve {host} (bootstrap failed: {udp_err})"))?
+                .next()
+                .with_context(|| format!("no address for {host}"))?;
+            eprintln!("xp-client: bootstrap {host} -> {resolved} via system resolver");
+            Ok(resolved)
+        }
+        Err(udp_err) => Err(udp_err).with_context(|| format!("resolve {host}")),
+    }
 }
 
 fn config_protector(
@@ -768,11 +758,7 @@ pub async fn build_routing_snapshot_with_protector(
     explicit_protector: Option<Arc<dyn SocketProtector>>,
 ) -> Result<RoutingSnapshot> {
     let protector = config_protector(config, explicit_protector.as_ref())?;
-    let dns_upstream: SocketAddr = config
-        .dns
-        .upstream
-        .parse()
-        .with_context(|| format!("dns.upstream {} is not host:port", config.dns.upstream))?;
+    let dns_upstream = config.dns.effective_bootstrap_addr()?;
     let endpoint_fingerprints = config.endpoint_fingerprints();
     let mut compiled = config.compile_routing_with(profile.max_rules())?;
     compiled

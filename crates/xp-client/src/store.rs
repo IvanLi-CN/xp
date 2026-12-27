@@ -172,6 +172,7 @@ mod tests {
             },
             dns: DnsConfig {
                 upstream: "1.1.1.1:53".into(),
+                bootstrap_upstream: None,
                 cache_entries: 512,
             },
             server: None,

@@ -18,6 +18,7 @@ fn direct_config(rules: Vec<String>, mode: RoutingMode) -> ClientConfig {
         },
         dns: DnsConfig {
             upstream: "1.1.1.1:53".into(),
+            bootstrap_upstream: None,
             cache_entries: 128,
         },
         server: None,
