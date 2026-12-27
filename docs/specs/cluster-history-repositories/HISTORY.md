@@ -238,4 +238,5 @@ repair 的源端保留边界证明。
   同页后续 segment 被误判为缺失前缀，生成覆盖 `0..N-1` 的 `source_retention_expired` 永久 gap；
   该 gap 与同页首个 segment 重叠并返回 `PermanentGap`，批次回滚后 gap 丢失、下一轮重复失败，
   source 队列持续增长直到 `journal_capacity_guard`。修复：先记录流已见再跳过 `sequence == 0`
-  的 fresh chain 起始段，从序号 0 开始的流不再生成修复 gap。
+  的 fresh chain 起始段；同页内该流首个 segment 为 `sequence == 0` 时不再生成修复 gap，
+  首个 segment 为 `sequence > 0` 且接收方无该 epoch 连续水位时仍按既有规则声明缺失前缀 gap。
