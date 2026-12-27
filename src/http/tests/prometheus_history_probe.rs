@@ -139,7 +139,7 @@ async fn endpoint_probe_history_includes_current_hour_and_deduplicates_node() {
         .map(|request| query_i64(request, "end"))
         .max()
         .unwrap();
-    let current_hour = end.div_euclid(3_600) * 3_600;
+    let current_hour = (end - 1).div_euclid(3_600) * 3_600;
     let current_slot = slots
         .iter()
         .find(|slot| {
