@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Timelike as _, Utc};
 
@@ -28,7 +28,7 @@ pub(crate) async fn endpoint_probe_history(
     endpoint_id: &str,
     hours: usize,
     now: DateTime<Utc>,
-    participants: &BTreeMap<String, usize>,
+    participants: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<AdminEndpointProbeHistoryResponse, ApiError> {
     let now_hour = now
         .with_minute(0)
@@ -36,7 +36,11 @@ pub(crate) async fn endpoint_probe_history(
         .and_then(|value| value.with_nanosecond(0))
         .unwrap_or(now);
     let start = (now_hour - chrono::Duration::hours(hours.saturating_sub(1) as i64)).timestamp();
-    let end = now.timestamp();
+    let end = now
+        .timestamp()
+        .div_euclid(60)
+        .saturating_mul(60)
+        .saturating_add(60);
     let cluster = label_escape(cluster_id);
     let endpoint = label_escape(endpoint_id);
     let selector = format!("endpoint_id=\"{endpoint}\",cluster=\"{cluster}\"");
@@ -62,6 +66,12 @@ pub(crate) async fn endpoint_probe_history(
             }
             let checked_unix = checked_at.round() as i64;
             let hour = hour_key_for(checked_unix);
+            if !participants
+                .get(&hour)
+                .is_some_and(|nodes| nodes.contains(node_id))
+            {
+                continue;
+            }
             let ok = success
                 .get(node_id)
                 .and_then(|values| values.get(evaluation))
@@ -70,10 +80,14 @@ pub(crate) async fn endpoint_probe_history(
                 .get(node_id)
                 .and_then(|values| values.get(evaluation))
                 .is_some_and(|value| *value >= 0.5);
-            let latency_ms = latency
-                .get(node_id)
-                .and_then(|values| values.get(evaluation))
-                .map(|value| value.max(0.0).round() as u32);
+            let latency_ms = if ok && !is_skipped {
+                latency
+                    .get(node_id)
+                    .and_then(|values| values.get(evaluation))
+                    .map(|value| value.max(0.0).round() as u32)
+            } else {
+                None
+            };
             let checked_at = rfc3339(checked_unix);
             let entry = samples_by_hour.entry(hour).or_default();
             if entry
@@ -99,7 +113,7 @@ pub(crate) async fn endpoint_probe_history(
         let hour_dt = now_hour - chrono::Duration::hours(hours.saturating_sub(1) as i64)
             + chrono::Duration::hours(index as i64);
         let hour = crate::endpoint_probe::format_hour_key(hour_dt);
-        let participating_nodes = participants.get(&hour).copied().unwrap_or(0);
+        let participating_nodes = participants.get(&hour).map(BTreeSet::len).unwrap_or(0);
         let entries = samples_by_hour.remove(&hour).unwrap_or_default();
         let mut by_node = Vec::with_capacity(entries.len());
         for sample in entries.values() {

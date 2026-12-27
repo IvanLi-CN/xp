@@ -410,6 +410,8 @@ async fn join_cluster(config: xp::config::Config, join_token: String) -> Result<
 async fn run_server(config: xp::config::Config) -> Result<()> {
     xp::mihomo_policy::MihomoResourcePolicy::validate_environment()
         .context("validate Mihomo private CIDR deployment policy")?;
+    xp::prometheus_query::PrometheusQueryClient::from_config(&config)
+        .map_err(|error| anyhow::anyhow!("invalid Prometheus query configuration: {error}"))?;
     // An unusable scrape hash disables the surface silently: the node answers 404 and stays out of
     // every target directory, which reads exactly like "nobody configured it".
     xp::metrics_publication::warn_if_scrape_hash_unusable(&config);

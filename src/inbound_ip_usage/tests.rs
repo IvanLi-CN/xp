@@ -432,9 +432,11 @@ fn legacy_multi_node_store_seeds_per_node_sampled_history() {
     let node_a_bitmap = &usage.sampled_minutes_by_node[xp_test_fixtures::label_n1()];
     assert!(get_bit(node_a_bitmap, MINUTES_WINDOW - 2));
     assert!(get_bit(node_a_bitmap, MINUTES_WINDOW - 1));
+    assert!(!get_bit(node_a_bitmap, MINUTES_WINDOW - 3));
     let node_b_bitmap = &usage.sampled_minutes_by_node[xp_test_fixtures::label_node2()];
     assert!(get_bit(node_b_bitmap, MINUTES_WINDOW - 3));
     assert!(get_bit(node_b_bitmap, MINUTES_WINDOW - 1));
+    assert!(!get_bit(node_b_bitmap, MINUTES_WINDOW - 2));
 }
 
 #[test]
@@ -520,6 +522,74 @@ fn legacy_json_normalize_seeds_per_node_sampled_history() {
     assert_eq!(node_b_samples.len(), 1);
     assert_eq!(node_b_samples[0].minute, rfc3339_minute(minute0));
     assert_eq!(node_b_samples[0].count, 1);
+}
+
+#[test]
+fn normalize_prunes_stale_node_before_seeding_sampled_history() {
+    let minute0 = chrono::DateTime::parse_from_rfc3339("2026-03-08T10:11:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut node_a = zero_bitmap();
+    set_bit(&mut node_a, MINUTES_WINDOW - 1, true);
+    let mut node_b = zero_bitmap();
+    set_bit(&mut node_b, MINUTES_WINDOW - 2, true);
+    let mut usage = PersistedInboundIpUsage {
+        latest_minute: Some(rfc3339_minute(minute0)),
+        ..PersistedInboundIpUsage::default()
+    };
+    {
+        let mut global = zero_bitmap();
+        set_bit(&mut global, MINUTES_WINDOW - 1, true);
+        set_bit(&mut global, MINUTES_WINDOW - 2, true);
+        usage.sampled_minutes = global;
+    }
+    usage.memberships.insert(
+        "u1::e1".to_string(),
+        PersistedInboundIpMembership {
+            user_id: "u1".to_string(),
+            node_id: xp_test_fixtures::label_n1().to_owned(),
+            endpoint_id: xp_test_fixtures::label_endpoint2().to_owned(),
+            endpoint_tag: xp_test_fixtures::label_endpoint2().to_owned(),
+            ips: BTreeMap::from([(
+                "203.0.113.7".to_string(),
+                PersistedInboundIpRecord {
+                    bitmap: node_a,
+                    minutes: 1,
+                    first_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    last_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    geo: PersistedInboundIpGeo::default(),
+                },
+            )]),
+        },
+    );
+    usage.memberships.insert(
+        "u1::e2".to_string(),
+        PersistedInboundIpMembership {
+            user_id: "u1".to_string(),
+            node_id: xp_test_fixtures::label_node2().to_owned(),
+            endpoint_id: xp_test_fixtures::label_endpoint3().to_owned(),
+            endpoint_tag: xp_test_fixtures::label_endpoint3().to_owned(),
+            ips: BTreeMap::from([(
+                "203.0.113.8".to_string(),
+                PersistedInboundIpRecord {
+                    bitmap: node_b,
+                    minutes: 1,
+                    first_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    last_seen_at: xp_test_fixtures::timestamp_at20260308_t101100_z().to_owned(),
+                    geo: PersistedInboundIpGeo::default(),
+                },
+            )]),
+        },
+    );
+    let allowed = BTreeSet::from(["u1::e1".to_string()]);
+    assert!(usage.normalize(&allowed));
+    let bitmap = &usage.sampled_minutes_by_node[xp_test_fixtures::label_n1()];
+    assert!(get_bit(bitmap, MINUTES_WINDOW - 1));
+    assert!(!get_bit(bitmap, MINUTES_WINDOW - 2));
+    assert!(!get_bit(&usage.sampled_minutes, MINUTES_WINDOW - 2));
+    let samples = usage.repository_samples_for_node(xp_test_fixtures::label_n1());
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].minute, rfc3339_minute(minute0));
 }
 
 #[test]

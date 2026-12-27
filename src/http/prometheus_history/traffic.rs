@@ -359,13 +359,15 @@ pub(crate) async fn traffic_report_at(
     let cycle_up_timestamp_query =
         format!("timestamp(xp_traffic_cycle_uplink_bytes_total{{{selector}}})");
     let state_timestamp_query = format!("timestamp(xp_traffic_source_state{{{selector}}})");
-    let overflow_window = match window {
-        TrafficWindow::Hours24 => "24h",
-        TrafficWindow::Days31 => "31d",
-    };
+    let overflow_window_end = match window {
+        TrafficWindow::Hours24 => end.saturating_add(300),
+        TrafficWindow::Days31 => today_start.saturating_add(86_400),
+    }
+    .min(now);
+    let overflow_window_seconds = overflow_window_end.saturating_sub(start).max(60);
     let overflow_query = format!(
-        "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}])",
-        overflow_window
+        "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}s])",
+        overflow_window_seconds
     );
     let (
         cup,
@@ -388,7 +390,12 @@ pub(crate) async fn traffic_report_at(
         client.query_range(&cycle_end_query, now, now, 60),
         client.query_range(&tracking_since_query, now, now, 60),
         client.query_range(&state_query, now, now, 60),
-        client.query_range(&overflow_query, now, now, 60),
+        client.query_range(
+            &overflow_query,
+            overflow_window_end,
+            overflow_window_end,
+            60,
+        ),
         client.query_range(&cycle_up_timestamp_query, now, now, 60),
         client.query_range(&state_timestamp_query, now, now, 60),
     );
@@ -516,7 +523,11 @@ pub(crate) async fn traffic_report_at(
         }
     }
     if replay_overflow {
+        summary.complete = false;
         partial = true;
+        for point in current.iter_mut().chain(reference_points.iter_mut()) {
+            point.complete = false;
+        }
         warnings.push("traffic replay buffer overflowed".to_string());
     }
     let current_day_empty = daily && expected_closed_5m_buckets(now, today_start) == 0;

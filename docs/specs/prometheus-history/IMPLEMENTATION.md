@@ -27,7 +27,8 @@
   unsampled periods do not mark overflow; inbound-IP replay does not synthesize zeroes for
   unsampled gaps. Closed resource rollups are seeded back into replay state from
   `resource_metrics.sqlite3` on restart, so a restart before the next scrape does not lose the
-  latest closed bucket.
+  latest closed bucket. Service Monitor capture-gap expected slots are emitted only for the last
+  90 minutes; older gaps set `xp_service_monitor_capture_gap_truncated`.
 - `REQ-PROMHIST-006` covers Prometheus-backed resource, node history, node traffic, TCP connections,
   Service Monitor history and Endpoint Probe history BFF queries with fixed PromQL, closed-bucket
   alignment, bounded windows/points, byte-bounded caching, `no_proxy` loopback client isolation and
@@ -66,7 +67,10 @@
 
 - ADR 0054 records the architecture decision.
 - Existing `docs/specs/metrics-publication` remains the owner of scrape credential, target
-  discovery and bounded Resource Sample publication until Phase 2 aligns its history boundary.
+  discovery, bounded Resource Sample publication and the scrape endpoints that carry the bounded
+  history observation families; `prometheus-history` owns the history query/export contracts.
+- Operators MUST configure Prometheus `out_of_order_time_window` of at least two hours for
+  single-active-scraper replay; HA multi-scraper support needs idempotent replay or active/passive.
 - Recording rule templates are provided in `./contracts/recording-rules.yaml`; XP never generates
   Prometheus scrape or rule configuration.
 

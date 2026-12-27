@@ -2,12 +2,17 @@
 
 ## Current State
 
-- `GET /api/metrics` 渲染本节点当前 Resource Sample 的 Prometheus text 0.0.4，实现在
-  `src/metrics_publication.rs`；只读进程内快照，不触发 SQLite、Rollup、History 或 Mesh。
+- `GET /api/metrics` 渲染本节点当前 Resource Sample 与节点级历史/状态指标族的 Prometheus text
+  0.0.4，实现在 `src/metrics_publication.rs` 与 `src/metrics_publication/history.rs`；基础
+  Resource Sample 只读进程内快照，Phase 1 历史指标可读有界 replay state 与本地历史只读缓存。
+- `GET /api/metrics/endpoints` 与 `GET /api/metrics/monitors` 发布 Endpoint Probe 与 Service
+  Monitor 的最新观测；`/api/metrics/targets` 向报告 `admin.metrics-scrape-history-v1` 的节点
+  额外广告这两条路径，并为每条路径保留 `metrics_path` 标签。
 - `GET /api/metrics/targets` 由 DesiredState Node、已注册 `api_base_url` 与
-  `admin.metrics-scrape-v1` 能力上报推导 HTTP SD 目录，不做活体探测；同一地址多节点整批丢弃。
+  `admin.metrics-scrape-v1` 能力上报推导 HTTP SD 目录，不做活体探测；同一节点 origin 多节点
+  整批丢弃。
 - scrape 凭据存放在 `XP_METRICS_SCRAPE_TOKEN_HASH`，由 `xp-ops metrics-token show|set`
-  维护。未配置时两个端点返回 404，`/api/capabilities` 与内部能力文档都不列出
+  维护。未配置时所有 scrape 端点返回 404，`/api/capabilities` 与内部能力文档都不列出
   `admin.metrics-scrape-v1`，该节点也不会出现在任何目标目录里。
 - `/api/metrics*` 跳过浏览器 CORS 中间件，凭据校验以 `SHA-256(token)` 摘要缓存 60 秒、
   容量 4 条；繁忙时 503 `metrics_auth_busy`，从不降级放行。

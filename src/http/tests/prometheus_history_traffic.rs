@@ -9,7 +9,15 @@ use super::prometheus_history::{
 use super::{ReconcileHandle, app_with_config, body_json, req_authed, test_config};
 
 async fn mount_traffic_mock(mock: &MockServer, empty_current_day: bool, with_cycle: bool) {
-    mount_traffic_mock_with(mock, empty_current_day, with_cycle, "monthly", "active").await;
+    mount_traffic_mock_with(
+        mock,
+        empty_current_day,
+        with_cycle,
+        "monthly",
+        "active",
+        "0",
+    )
+    .await;
 }
 
 async fn mount_traffic_mock_with(
@@ -18,6 +26,7 @@ async fn mount_traffic_mock_with(
     with_cycle: bool,
     cycle_mode: &'static str,
     sampling_state: &'static str,
+    overflow: &'static str,
 ) {
     mount_responder(mock, move |request| {
         let query = query_text(request);
@@ -25,7 +34,7 @@ async fn mount_traffic_mock_with(
         let end = query_i64(request, "end");
         let timestamp_query = query.starts_with("timestamp(");
         if query.contains("xp_metrics_replay_overflow") {
-            matrix(json!({}), vec![(start, "0".to_string())])
+            matrix(json!({}), vec![(start, overflow.to_string())])
         } else if query.contains("xp_traffic_uplink_bytes_delta") {
             if empty_current_day && start == end {
                 empty_matrix()
@@ -324,7 +333,7 @@ async fn traffic_internal_lookbacks_clamp_to_configured_window() {
 #[tokio::test]
 async fn traffic_unlimited_cycle_mode_uses_rolling_summary() {
     let mock = MockServer::start().await;
-    mount_traffic_mock_with(&mock, false, true, "unlimited", "active").await;
+    mount_traffic_mock_with(&mock, false, true, "unlimited", "active", "0").await;
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
     config.prometheus_query_url = mock.uri();
@@ -345,7 +354,7 @@ async fn traffic_unlimited_cycle_mode_uses_rolling_summary() {
 #[tokio::test]
 async fn traffic_degraded_sampling_is_reported() {
     let mock = MockServer::start().await;
-    mount_traffic_mock_with(&mock, false, false, "monthly", "unavailable").await;
+    mount_traffic_mock_with(&mock, false, false, "monthly", "unavailable", "0").await;
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
     config.prometheus_query_url = mock.uri();
@@ -371,4 +380,49 @@ async fn traffic_degraded_sampling_is_reported() {
             })),
         "body: {body}"
     );
+}
+
+#[tokio::test]
+async fn traffic_replay_overflow_marks_summary_and_points_incomplete() {
+    let mock = MockServer::start().await;
+    mount_traffic_mock_with(&mock, false, true, "monthly", "active", "1").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!("/api/admin/nodes/{node_id}/traffic?window=24h");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    let body = body_json(response).await;
+    assert_eq!(body["traffic"]["partial"], true, "body: {body}");
+    assert_eq!(
+        body["traffic"]["summary"]["complete"], false,
+        "body: {body}"
+    );
+    assert!(
+        body["traffic"]["current"]
+            .as_array()
+            .is_some_and(|points| points.iter().all(|point| point["complete"] == false)),
+        "body: {body}"
+    );
+    assert!(
+        body["traffic"]["reference"]
+            .as_array()
+            .is_some_and(|points| points.iter().all(|point| point["complete"] == false)),
+        "body: {body}"
+    );
+    let requests = mock.received_requests().await.unwrap();
+    let overflow = requests
+        .iter()
+        .find(|request| query_text(request).contains("xp_metrics_replay_overflow"))
+        .expect("overflow query");
+    assert!(
+        query_text(overflow).contains("[86400s]"),
+        "{}",
+        query_text(overflow)
+    );
+    assert_eq!(query_i64(overflow, "start"), query_i64(overflow, "end"));
 }

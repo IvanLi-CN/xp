@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 mod bitmap;
 mod bitmap_b64;
+mod cleanup;
 mod geo;
 mod warnings;
 use bitmap::*;
@@ -321,6 +322,13 @@ impl PersistedInboundIpUsage {
 
     pub fn normalize(&mut self, allowed_membership_keys: &BTreeSet<String>) -> bool {
         let mut changed = false;
+        let global_missing = self.sampled_minutes.is_empty();
+        let pre_prune_node_count = self
+            .memberships
+            .values()
+            .map(|membership| membership.node_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
         if self.schema_version != INBOUND_IP_USAGE_SCHEMA_VERSION {
             self.schema_version = INBOUND_IP_USAGE_SCHEMA_VERSION;
             changed = true;
@@ -330,21 +338,7 @@ impl PersistedInboundIpUsage {
             changed = true;
         }
         if self.sampled_minutes.len() != BITMAP_BYTES {
-            if self.sampled_minutes.is_empty() {
-                let mut sampled = zero_bitmap();
-                for record in self
-                    .memberships
-                    .values()
-                    .flat_map(|membership| membership.ips.values())
-                {
-                    for index in 0..MINUTES_WINDOW {
-                        if get_bit(&record.bitmap, index) {
-                            set_bit(&mut sampled, index, true);
-                        }
-                    }
-                }
-                self.sampled_minutes = sampled;
-            } else {
+            if !global_missing {
                 let _ = normalize_bitmap(&mut self.sampled_minutes);
             }
             changed = true;
@@ -358,8 +352,22 @@ impl PersistedInboundIpUsage {
         let before_len = self.memberships.len();
         self.memberships
             .retain(|membership_key, _| allowed_membership_keys.contains(membership_key));
-        if self.memberships.len() != before_len {
+        let memberships_pruned = self.memberships.len() != before_len;
+        if memberships_pruned {
             changed = true;
+        }
+        if memberships_pruned {
+            let surviving_nodes = self
+                .memberships
+                .values()
+                .map(|membership| membership.node_id.clone())
+                .collect::<BTreeSet<_>>();
+            let before_bitmaps = self.sampled_minutes_by_node.len();
+            self.sampled_minutes_by_node
+                .retain(|node_id, _| surviving_nodes.contains(node_id));
+            if self.sampled_minutes_by_node.len() != before_bitmaps {
+                changed = true;
+            }
         }
 
         let mut empty_memberships = Vec::new();
@@ -392,18 +400,71 @@ impl PersistedInboundIpUsage {
         for membership_key in empty_memberships {
             self.memberships.remove(&membership_key);
         }
+        if global_missing || self.sampled_minutes.len() != BITMAP_BYTES {
+            let mut sampled = zero_bitmap();
+            for record in self
+                .memberships
+                .values()
+                .flat_map(|membership| membership.ips.values())
+            {
+                for index in 0..MINUTES_WINDOW {
+                    if get_bit(&record.bitmap, index) {
+                        set_bit(&mut sampled, index, true);
+                    }
+                }
+            }
+            self.sampled_minutes = sampled;
+            changed = true;
+        }
+        if memberships_pruned && !global_missing && self.sampled_minutes.len() == BITMAP_BYTES {
+            let surviving_nodes = self
+                .memberships
+                .values()
+                .map(|membership| membership.node_id.as_str())
+                .collect::<BTreeSet<_>>();
+            let mut sampled = zero_bitmap();
+            for record in self
+                .memberships
+                .values()
+                .flat_map(|membership| membership.ips.values())
+            {
+                for index in 0..MINUTES_WINDOW {
+                    if get_bit(&record.bitmap, index) {
+                        set_bit(&mut sampled, index, true);
+                    }
+                }
+            }
+            for (node_id, bitmap) in &self.sampled_minutes_by_node {
+                if surviving_nodes.contains(node_id.as_str()) && bitmap.len() == BITMAP_BYTES {
+                    for index in 0..MINUTES_WINDOW {
+                        if get_bit(bitmap, index) {
+                            set_bit(&mut sampled, index, true);
+                        }
+                    }
+                }
+            }
+            if sampled != self.sampled_minutes {
+                self.sampled_minutes = sampled;
+                changed = true;
+            }
+        }
         if self.sampled_minutes_by_node.is_empty() && !self.memberships.is_empty() {
             let existing_node_ids = self
                 .memberships
                 .values()
                 .map(|membership| membership.node_id.as_str())
                 .collect::<BTreeSet<_>>();
+            let legacy_global_allowed = global_missing || pre_prune_node_count <= 1;
             let seeded = existing_node_ids
                 .iter()
                 .map(|node_id| {
                     (
                         (*node_id).to_string(),
-                        self.seed_sampled_bitmap_for_node(node_id, &existing_node_ids, true),
+                        self.seed_sampled_bitmap_for_node(
+                            node_id,
+                            &existing_node_ids,
+                            legacy_global_allowed,
+                        ),
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -559,12 +620,14 @@ impl PersistedInboundIpUsage {
             .map(|sample| sample.node_id.clone())
             .collect::<BTreeSet<_>>();
         if sampled_nodes.is_empty() {
-            sampled_nodes.extend(
-                existing_node_ids
-                    .iter()
-                    .map(|node_id| (*node_id).to_string()),
-            );
-            sampled_nodes.extend(self.sampled_minutes_by_node.keys().cloned());
+            let mut known_nodes = existing_node_ids
+                .iter()
+                .map(|node_id| (*node_id).to_string())
+                .collect::<BTreeSet<_>>();
+            known_nodes.extend(self.sampled_minutes_by_node.keys().cloned());
+            if known_nodes.len() <= 1 {
+                sampled_nodes.extend(known_nodes);
+            }
         }
         let legacy_global_allowed = self.sampled_minutes_by_node.is_empty();
         for node_id in sampled_nodes {
@@ -910,3 +973,5 @@ struct AggregatedLane {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_sampled;

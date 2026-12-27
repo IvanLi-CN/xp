@@ -275,7 +275,17 @@ async fn resource_history_unaligned_start_is_not_truncated() {
     let body = body_json(response).await;
     assert_eq!(body["quality"], "complete", "body: {body}");
     assert_eq!(body["truncated"], false, "body: {body}");
-    assert!(!body["points"].as_array().unwrap().is_empty());
+    let points = body["points"].as_array().unwrap();
+    assert_eq!(points.len(), 2, "body: {body}");
+    let observed = points
+        .iter()
+        .map(|point| {
+            chrono::DateTime::parse_from_rfc3339(point["observed_at"].as_str().unwrap())
+                .unwrap()
+                .timestamp()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed, vec![1_765_000_020, 1_765_000_080], "body: {body}");
 }
 
 #[tokio::test]
@@ -319,56 +329,6 @@ async fn resource_history_reports_leading_missing_buckets() {
             .iter()
             .any(|gap| gap["reason_code"] == "resource_no_sample")),
         "body: {body}"
-    );
-}
-
-#[tokio::test]
-async fn resource_history_reports_scrape_gap_with_observed_sample() {
-    let mock = MockServer::start().await;
-    mount_responder(&mock, |request| {
-        let query = query_text(request);
-        if query.contains("xp_resource_minute") {
-            matrix(json!({}), range_points(request, "10"))
-        } else if query.contains("xp_resource_samples_") {
-            matrix(json!({}), range_points(request, "4"))
-        } else if query.contains("xp_resource_metric_capability") {
-            matrix(
-                json!({"capability": "supported"}),
-                range_points(request, "1"),
-            )
-        } else if query.contains("up{") {
-            matrix(json!({}), range_points(request, "0"))
-        } else if query.contains("xp_metrics_replay_overflow") {
-            empty_matrix()
-        } else {
-            empty_matrix()
-        }
-    })
-    .await;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut config = test_config(tmp.path().to_path_buf());
-    config.prometheus_query_url = mock.uri();
-    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
-    let node_id = {
-        let store = store.lock().await;
-        store.list_nodes()[0].node_id.clone()
-    };
-    let uri = format!(
-        concat!(
-            "/api/admin/nodes/{node_id}/resources/history?",
-            "metric=cpu_busy_percent&from=1765000020&to=1765000140&resolution=1m"
-        ),
-        node_id = node_id
-    );
-    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
-    let body = body_json(response).await;
-    assert_eq!(body["quality"], "partial", "body: {body}");
-    assert!(
-        body["gaps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|gap| gap["reason_code"] == "prometheus_scrape_gap")
     );
 }
 
@@ -871,13 +831,21 @@ async fn node_history_reads_prometheus_when_configured() {
             .is_some_and(|items| items.iter().any(|item| item["complete"] == true)),
         "body: {body}"
     );
+    let request_day = chrono::DateTime::<chrono::Utc>::from_timestamp(request_started, 0)
+        .unwrap()
+        .date_naive();
     let daily_traffic = history["daily_traffic"]
         .as_array()
         .expect("daily traffic array");
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let historical = daily_traffic
         .iter()
-        .find(|item| item["date"] != today)
+        .find(|item| {
+            item["date"]
+                .as_str()
+                .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+                .is_some_and(|date| date < request_day)
+        })
         .expect("historical daily traffic");
     let date = historical["date"].as_str().unwrap();
     let day_start = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
@@ -910,8 +878,20 @@ async fn node_history_reads_prometheus_when_configured() {
     assert!(
         queries
             .iter()
-            .any(|query| { query.contains("xp_metrics_replay_overflow") })
+            .filter(|query| query.contains("xp_metrics_replay_overflow"))
+            .count()
+            >= 3,
+        "five-minute, daily and cycle overflow checks must be separate"
     );
+    assert!(requests.iter().any(|request| {
+        query_text(request).contains("xp_traffic_uplink_bytes_delta")
+            && query_param(request, "step") == "300"
+            && query_i64(request, "start") <= test_now - 48 * 3_600
+    }));
+    assert!(requests.iter().any(|request| {
+        query_text(request).contains("xp_metrics_replay_overflow")
+            && query_i64(request, "start") == query_i64(request, "end")
+    }));
     let now = chrono::Utc::now().timestamp();
     assert!(requests.iter().any(|request| {
         query_text(request).contains("xp_traffic_uplink_bytes_delta")

@@ -120,19 +120,24 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 ### 1.3.2 指标抓取（Metrics Publication）
 
 供外部采集器使用的只读出口，只接受集群 scrape 凭据；admin token、登录 JWT 与内部签名一律
-不接受，响应也不带浏览器 CORS 头。未配置 `XP_METRICS_SCRAPE_TOKEN_HASH` 时两个端点都返回
-404 `metrics_publication_disabled`。
+不接受，响应也不带浏览器 CORS 头。未配置 `XP_METRICS_SCRAPE_TOKEN_HASH` 时所有 scrape 端点
+都返回 404 `metrics_publication_disabled`。
 
 - `GET /api/metrics`：当前 Resource Sample 的 Prometheus text 0.0.4，全部为 gauge；
   不可读的 measurement 整条省略，由对应 `xp_metrics_capability`/`xp_runtime_capability`
   记为 0，不发布零值；尚无快照时只发布 `xp_metrics_info` 与
-  `xp_metrics_capture_suspended`，不合成任何 capability 行。
+  `xp_metrics_capture_suspended`，不合成任何 capability 行。响应同时追加有界的历史/状态
+  指标族（resource rollup、runtime、alert、traffic、TCP latest、inbound IP 与 replay overflow）。
+- `GET /api/metrics/endpoints`：本节点最新 Endpoint Probe 观测。
+- `GET /api/metrics/monitors`：本节点最新 Service Monitor 观测与 capture gap expected slots。
 - `GET /api/metrics/targets`：HTTP SD 目录，节点需同时具备 DesiredState 记录、已注册的
   HTTPS `api_base_url` 与 `admin.metrics-scrape-v1`（非 HTTPS origin 不进目录，也不被
   改写成 `__scheme__=https`）；地址取 `api_base_url` 的 host 与 port（origin 省略端口时
-  用 443），以 `__scheme__`/`__metrics_path__` 标签表达抓取参数。
+  用 443），以 `__scheme__`/`__metrics_path__` 与保留的 `metrics_path` 标签表达抓取参数。
+  报告 `admin.metrics-scrape-history-v1` 的节点额外发布 `/api/metrics/endpoints` 与
+  `/api/metrics/monitors`。
 
-本出口只提供瞬时值：Rollup、历史区间与留存都不经过它。完整指标族与错误码见
+本出口只提供只读 pull 指标：不提供历史区间查询、回填或长期留存。完整指标族与错误码见
 `docs/specs/metrics-publication/contracts/api.md`。
 
 ### 1.3.3 状态卡片指标（Status Card Metrics）

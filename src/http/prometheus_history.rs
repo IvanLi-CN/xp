@@ -120,7 +120,7 @@ fn resource_metric_query_labels(
 ) -> (String, Option<String>) {
     if role.is_none()
         && let Some(rest) = metric.strip_prefix("filesystem.")
-        && let Some((mount, field)) = rest.split_once('.')
+        && let Some((mount, field)) = rest.rsplit_once('.')
     {
         return (
             format!("filesystem.{field}"),
@@ -172,14 +172,32 @@ pub(super) async fn resource_history(
             "resource history window exceeds configured maximum",
         ));
     }
+    let requested_resolution = resolution;
     let resolution = resolution_for(end.saturating_sub(start), resolution);
     let step = step_seconds(resolution);
+    if requested_resolution.is_some_and(|value| matches!(value, "1m" | "15m" | "1h")) {
+        let point_count = end
+            .saturating_sub(start)
+            .saturating_div(step as i64)
+            .saturating_add(1);
+        if point_count > MAX_RESOURCE_POINTS as i64 {
+            return Err(ApiError::invalid_request(
+                "resource history resolution exceeds the point budget",
+            ));
+        }
+    }
     let query_start = start;
-    let aligned_start = (query_start + step as i64 - 1) / step as i64 * step as i64;
+    let aligned_start = align_up_step(query_start, step as i64)
+        .ok_or_else(|| ApiError::invalid_request("resource history timestamp is out of range"))?;
     if end < step as i64 {
         return Ok(empty_resource_history(metric, role, resolution));
     }
-    let aligned_end = end.saturating_sub(step as i64).div_euclid(step as i64) * step as i64;
+    let live_query = to.is_none() || end >= now.saturating_sub(step as i64);
+    let settle_steps = if live_query { 2 } else { 1 };
+    let aligned_end = end
+        .saturating_sub(step as i64 * settle_steps)
+        .div_euclid(step as i64)
+        * step as i64;
     if aligned_end < aligned_start {
         return Ok(empty_resource_history(metric, role, resolution));
     }
@@ -214,8 +232,12 @@ pub(super) async fn resource_history(
         base_selector = base_selector,
         window = window
     );
-    let eval_start = aligned_start.saturating_add(step as i64);
-    let eval_end = aligned_end.saturating_add(step as i64);
+    let eval_start = aligned_start
+        .checked_add(step as i64)
+        .ok_or_else(|| ApiError::invalid_request("resource history timestamp is out of range"))?;
+    let eval_end = aligned_end
+        .checked_add(step as i64)
+        .ok_or_else(|| ApiError::invalid_request("resource history timestamp is out of range"))?;
     let (values, captured, expected, capabilities, up, overflow) = tokio::join!(
         query_range_chunked(client, &value_query, eval_start, eval_end, step),
         query_range_chunked(client, &captured_query, eval_start, eval_end, step),
@@ -438,12 +460,12 @@ pub(super) async fn tcp_connection_history(
         Some(Resolution::FiveMinute) => 300,
         Some(Resolution::Daily) => 86_400,
     };
-    let max_span = (crate::prometheus_query::MAX_QUERY_POINTS as i64 - 1).saturating_mul(step);
-    let query_start = start.max(end.saturating_sub(max_span));
+    let max_window = client.max_window_seconds();
+    let query_start = start.max(end.saturating_sub(max_window));
     let truncated_by_budget = query_start > start;
-    let aligned_start = (query_start + step - 1) / step * step;
-    let aligned_end = if now >= step {
-        (now - step).div_euclid(step) * step
+    let aligned_start = align_up_step(query_start, step).unwrap_or(query_start);
+    let aligned_end = if now >= step.saturating_mul(2) {
+        (now - step.saturating_mul(2)).div_euclid(step) * step
     } else {
         -1
     };
@@ -474,6 +496,7 @@ pub(super) async fn tcp_connection_history(
     let eval_start = aligned_start.saturating_add(step);
     let eval_end = aligned_end.saturating_add(step);
     if aligned_end < aligned_start {
+        let empty_end = aligned_start.max(aligned_end);
         return Ok(HistorySnapshot {
             window: window.as_str().to_string(),
             resolution: match resolved {
@@ -483,7 +506,7 @@ pub(super) async fn tcp_connection_history(
             },
             window_start: DateTime::<Utc>::from_timestamp(aligned_start, 0)
                 .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap()),
-            window_end: DateTime::<Utc>::from_timestamp(aligned_end, 0)
+            window_end: DateTime::<Utc>::from_timestamp(empty_end, 0)
                 .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap()),
             quality: "partial".to_string(),
             reasons: vec!["empty_window".to_string()],
@@ -509,27 +532,51 @@ pub(super) async fn tcp_connection_history(
         class_max,
         class_count,
     ) = tokio::join!(
-        client.query_range(&total_min_query, eval_start, eval_end, step as u64),
-        client.query_range(&total_avg_query, eval_start, eval_end, step as u64),
-        client.query_range(&total_max_query, eval_start, eval_end, step as u64),
-        client.query_range(&total_count_query, eval_start, eval_end, step as u64),
-        client.query_range(&total_truncated_query, eval_start, eval_end, step as u64),
-        client.query_range(&total_partial_query, eval_start, eval_end, step as u64),
-        client.query_range(&class_min_query, eval_start, eval_end, step as u64),
-        client.query_range(&class_avg_query, eval_start, eval_end, step as u64),
-        client.query_range(&class_max_query, eval_start, eval_end, step as u64),
-        client.query_range(&class_count_query, eval_start, eval_end, step as u64),
+        query_range_chunked(client, &total_min_query, eval_start, eval_end, step as u64),
+        query_range_chunked(client, &total_avg_query, eval_start, eval_end, step as u64),
+        query_range_chunked(client, &total_max_query, eval_start, eval_end, step as u64),
+        query_range_chunked(
+            client,
+            &total_count_query,
+            eval_start,
+            eval_end,
+            step as u64
+        ),
+        query_range_chunked(
+            client,
+            &total_truncated_query,
+            eval_start,
+            eval_end,
+            step as u64
+        ),
+        query_range_chunked(
+            client,
+            &total_partial_query,
+            eval_start,
+            eval_end,
+            step as u64
+        ),
+        query_range_chunked(client, &class_min_query, eval_start, eval_end, step as u64),
+        query_range_chunked(client, &class_avg_query, eval_start, eval_end, step as u64),
+        query_range_chunked(client, &class_max_query, eval_start, eval_end, step as u64),
+        query_range_chunked(
+            client,
+            &class_count_query,
+            eval_start,
+            eval_end,
+            step as u64
+        ),
     );
-    let total_min = series_values(&total_min.map_err(api_error)?);
-    let total_avg = series_values(&total_avg.map_err(api_error)?);
-    let total_max = series_values(&total_max.map_err(api_error)?);
-    let total_count = series_values(&total_count.map_err(api_error)?);
-    let total_truncated = series_values(&total_truncated.map_err(api_error)?);
-    let total_partial = series_values(&total_partial.map_err(api_error)?);
-    let class_min = series_by_label(&class_min.map_err(api_error)?, "class");
-    let class_avg = series_by_label(&class_avg.map_err(api_error)?, "class");
-    let class_max = series_by_label(&class_max.map_err(api_error)?, "class");
-    let class_count = series_by_label(&class_count.map_err(api_error)?, "class");
+    let total_min = series_values(&total_min?);
+    let total_avg = series_values(&total_avg?);
+    let total_max = series_values(&total_max?);
+    let total_count = series_values(&total_count?);
+    let total_truncated = series_values(&total_truncated?);
+    let total_partial = series_values(&total_partial?);
+    let class_min = series_by_label(&class_min?, "class");
+    let class_avg = series_by_label(&class_avg?, "class");
+    let class_max = series_by_label(&class_max?, "class");
+    let class_count = series_by_label(&class_count?, "class");
     let expected_samples = (step / 60).max(1) as u32;
     let mut total = Vec::new();
     let mut gaps = Vec::new();
@@ -785,6 +832,16 @@ fn floor_step(timestamp: i64, step: i64) -> i64 {
     timestamp.div_euclid(step) * step
 }
 
+fn align_up_step(timestamp: i64, step: i64) -> Option<i64> {
+    let step = step.max(1);
+    let remainder = timestamp.rem_euclid(step);
+    if remainder == 0 {
+        Some(timestamp)
+    } else {
+        timestamp.checked_add(step - remainder)
+    }
+}
+
 fn expected_closed_5m_buckets(now: i64, day_start: i64) -> u32 {
     let last_closed = if now >= 300 {
         floor_step(now - 300, 300)
@@ -797,5 +854,18 @@ fn expected_closed_5m_buckets(now: i64, day_start: i64) -> u32 {
         u32::try_from((last_closed - day_start) / 300 + 1)
             .unwrap_or(288)
             .min(288)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filesystem_metric_labels_split_the_last_dot() {
+        let (metric, mount) =
+            resource_metric_query_labels(None, "filesystem./mnt/disk.1.used_percent");
+        assert_eq!(metric, "filesystem.used_percent");
+        assert_eq!(mount.as_deref(), Some("/mnt/disk.1"));
     }
 }

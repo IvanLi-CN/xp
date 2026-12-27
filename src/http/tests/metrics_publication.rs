@@ -72,6 +72,154 @@ async fn body_text(response: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn scrape_renders_persisted_runtime_restart_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now();
+    let occurred_unix = now.timestamp();
+    let persisted = serde_json::json!({
+        "schema_version": 1,
+        "node_id": xp_test_fixtures::identifier_ulid_d(),
+        "components": [],
+        "ingress_runtime": null,
+        "slots": [],
+        "events": [{
+            "event_id": "event-1",
+            "occurred_at": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "component": "xray",
+            "kind": "restart_requested",
+            "message": "restart requested",
+            "to_status": "up"
+        }]
+    });
+    std::fs::write(
+        tmp.path().join("service_runtime.json"),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+    let app = scrape_app(&tmp, scrape_token_hash());
+    let response = app
+        .oneshot(get("/api/metrics", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(
+        body.contains(&format!(
+            "xp_runtime_component_event_timestamp_seconds{{\
+            component=\"xray\",kind=\"restart_requested\",status=\"up\"}} {occurred_unix}\n"
+        )),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn scrape_renders_all_retained_runtime_restart_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now();
+    let newest = now.timestamp();
+    let older = (now - chrono::Duration::seconds(1_000)).timestamp();
+    let events = (0..51)
+        .map(|index| {
+            let occurred = if index == 50 {
+                now
+            } else {
+                now - chrono::Duration::seconds(1_000)
+            };
+            serde_json::json!({
+                "event_id": format!("event-{index}"),
+                "occurred_at": occurred.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "component": "xray",
+                "kind": "restart_requested",
+                "message": "restart requested",
+                "to_status": "up"
+            })
+        })
+        .collect::<Vec<_>>();
+    let persisted = serde_json::json!({
+        "schema_version": 1,
+        "node_id": xp_test_fixtures::identifier_ulid_d(),
+        "components": [],
+        "ingress_runtime": null,
+        "slots": [],
+        "events": events
+    });
+    std::fs::write(
+        tmp.path().join("service_runtime.json"),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+    let app = scrape_app(&tmp, scrape_token_hash());
+    let response = app
+        .oneshot(get("/api/metrics", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    let expected = format!(
+        concat!(
+            "xp_runtime_component_event_timestamp_seconds{{",
+            "component=\"xray\",kind=\"restart_requested\",status=\"up\"}} {newest}\n"
+        ),
+        newest = newest
+    );
+    assert!(
+        body.contains(&expected),
+        "newest retained event missing (older={older}): {body}"
+    );
+}
+
+#[tokio::test]
+async fn head_scrape_does_not_consume_replay_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let replay = serde_json::json!({
+        "last_resource_bucket": 0,
+        "resource_rollups": [{
+            "node_id": xp_test_fixtures::primary_node_id(),
+            "bucket_start_unix_seconds": 1_765_000_020,
+            "expected_samples": 4,
+            "captured_samples": 4,
+            "capability": "supported",
+            "values": {
+                "domain.cpu_busy_percent": {
+                    "min": 1.0,
+                    "mean": 2.0,
+                    "max": 3.0,
+                    "last": 4.0,
+                    "counter_delta": null,
+                    "capability": "supported"
+                }
+            }
+        }]
+    });
+    std::fs::write(
+        tmp.path().join("metrics-replay.json"),
+        serde_json::to_vec(&replay).unwrap(),
+    )
+    .unwrap();
+    let app = scrape_app_without_resource_worker(&tmp, scrape_token_hash());
+    let head = Request::builder()
+        .method(Method::HEAD)
+        .uri("/api/metrics")
+        .header(header::AUTHORIZATION, format!("Bearer {SCRAPE_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(head).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_text(response).await.is_empty());
+
+    let response = app
+        .oneshot(get("/api/metrics", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(
+        body.contains("xp_resource_rollup_capability{capability=\"supported\"} 1 1765000020000"),
+        "HEAD consumed replay state: {body}"
+    );
+}
+
+#[tokio::test]
 async fn a_padded_admin_hash_is_not_a_credential() {
     let tmp = tempfile::tempdir().unwrap();
     let mut config = test_config(tmp.path().to_path_buf());
@@ -479,9 +627,14 @@ async fn monitor_capture_gap_lookback_uses_configured_window() {
         .unwrap();
     }
     let uptime = crate::uptime_runtime::UptimeHandle::load(tmp.path()).unwrap();
-    let gap_slot = chrono::Utc::now()
+    let old_gap_slot = chrono::Utc::now()
         .timestamp()
         .saturating_sub(100 * 86_400)
+        .div_euclid(60)
+        * 60;
+    let recent_gap_slot = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(600)
         .div_euclid(60)
         * 60;
     uptime
@@ -489,7 +642,16 @@ async fn monitor_capture_gap_lookback_uses_configured_window() {
             &monitor,
             xp_test_fixtures::identifier_ulid_d().to_string(),
             vec![xp_test_fixtures::identifier_ulid_d().to_string()],
-            u64::try_from(gap_slot).unwrap(),
+            u64::try_from(old_gap_slot).unwrap(),
+        )
+        .await
+        .unwrap();
+    uptime
+        .record_capture_gap(
+            &monitor,
+            xp_test_fixtures::identifier_ulid_d().to_string(),
+            vec![xp_test_fixtures::identifier_ulid_d().to_string()],
+            u64::try_from(recent_gap_slot).unwrap(),
         )
         .await
         .unwrap();
@@ -502,8 +664,12 @@ async fn monitor_capture_gap_lookback_uses_configured_window() {
     assert!(
         body.contains(&format!(
             "xp_service_monitor_expected_slot{{monitor_id=\"monitor-a\"}} 1 {}",
-            gap_slot.saturating_mul(1_000)
+            recent_gap_slot.saturating_mul(1_000)
         )),
+        "{body}"
+    );
+    assert!(
+        body.contains("xp_service_monitor_capture_gap_truncated{monitor_id=\"monitor-a\"} 1"),
         "{body}"
     );
 }
@@ -592,4 +758,104 @@ async fn target_directory_is_an_empty_json_array_without_eligible_nodes() {
         Some("no-store")
     );
     assert_eq!(body_json(response).await, Value::Array(Vec::new()));
+}
+
+#[tokio::test]
+async fn scrape_skips_endpoint_probe_sample_with_invalid_checked_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = scrape_token_hash();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertEndpoint {
+            endpoint: crate::domain::Endpoint {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+                tag: xp_test_fixtures::primary_endpoint_tag().to_string(),
+                kind: crate::domain::EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+                port: 8388,
+                meta: serde_json::json!({}),
+            },
+            expected: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::AppendEndpointProbeSamples {
+            hour: xp_test_fixtures::probe_hour().to_string(),
+            from_node_id: xp_test_fixtures::identifier_ulid_d().to_string(),
+            samples: vec![crate::state::EndpointProbeAppendSample {
+                endpoint_id: xp_test_fixtures::primary_endpoint_id().to_string(),
+                ok: true,
+                skipped: false,
+                checked_at: "not-a-timestamp".to_string(),
+                latency_ms: xp_test_fixtures::optional_low_latency(),
+                target_id: None,
+                target_url: None,
+                error: None,
+                config_hash: xp_test_fixtures::primary_probe_config_hash().to_string(),
+            }],
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let response = app
+        .oneshot(get("/api/metrics/endpoints", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_text(response).await.is_empty());
+}
+
+#[tokio::test]
+async fn scrape_marks_monitor_truncated_when_latest_observation_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.metrics_scrape_token_hash = scrape_token_hash();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let monitor = crate::uptime_monitor::ServiceMonitor {
+        monitor_id: "monitor-a".to_string(),
+        name: "monitor-a".to_string(),
+        target: crate::uptime_monitor::MonitorTarget::Ping {
+            host: xp_test_fixtures::primary_host().to_string(),
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy::default(),
+        lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 0,
+    };
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::CreateServiceMonitor { monitor }
+            .apply(store.state_mut())
+            .unwrap();
+    }
+    let now = chrono::Utc::now().timestamp().max(0);
+    let connection = rusqlite::Connection::open(tmp.path().join("uptime.sqlite3")).unwrap();
+    connection
+        .execute(
+            "INSERT INTO uptime_observations
+             (id, monitor_id, revision, observer_node_id, slot_unix_seconds,
+              observed_at_unix_seconds, ad_hoc, enqueued, payload)
+             VALUES (?1, ?2, 1, ?3, ?4, ?4, 0, 0, ?5)",
+            rusqlite::params![
+                "bad-observation",
+                "monitor-a",
+                xp_test_fixtures::identifier_ulid_d(),
+                now,
+                b"not-json",
+            ],
+        )
+        .unwrap();
+    let response = app
+        .oneshot(get("/api/metrics/monitors", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(
+        body.contains("xp_service_monitor_capture_gap_truncated{monitor_id=\"monitor-a\"} 1"),
+        "{body}"
+    );
 }

@@ -1,7 +1,7 @@
 use super::{
     ConnectionClass, STORE_FILE, StoredMinute, TcpConnectionHistoryError, TcpConnectionHistoryStore,
 };
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -38,15 +38,16 @@ impl TcpConnectionHistoryStore {
         &self,
         node_id: &str,
     ) -> Result<Option<StoredMinute>, TcpConnectionHistoryError> {
+        let current_minute = Utc::now().timestamp().div_euclid(60) * 60;
         let header = self
             .conn
             .query_row(
                 "SELECT minute_unix, total, truncated, partial, classes_observed
                  FROM minute_header
-                 WHERE node_id = ?1
+                 WHERE node_id = ?1 AND minute_unix < ?2
                  ORDER BY minute_unix DESC
                  LIMIT 1",
-                params![node_id],
+                params![node_id, current_minute],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -222,5 +223,32 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn latest_minute_ignores_the_open_current_minute() {
+        let directory = tempfile::tempdir().unwrap();
+        let node_id = xp_test_fixtures::primary_node_id();
+        let current_minute = Utc::now().timestamp().div_euclid(60) * 60;
+        let closed_minute = current_minute - 60;
+        let mut store = TcpConnectionHistoryStore::open(directory.path()).unwrap();
+        for minute in [closed_minute, current_minute] {
+            store
+                .record_minute(
+                    node_id,
+                    DateTime::from_timestamp(minute, 0).unwrap(),
+                    &crate::tcp_connection_history::FullSiteMinuteSample::new(
+                        BTreeMap::new(),
+                        false,
+                        false,
+                        Vec::new(),
+                    ),
+                )
+                .unwrap();
+        }
+        let latest = local_latest_minute(directory.path(), node_id)
+            .unwrap()
+            .expect("closed minute");
+        assert_eq!(latest.minute.timestamp(), closed_minute);
     }
 }

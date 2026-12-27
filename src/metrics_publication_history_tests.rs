@@ -261,7 +261,7 @@ fn resource_alert_metrics_keep_bounded_labels_and_alert_timestamp() {
     )));
     assert!(body.contains(concat!(
         "xp_resource_alert_opened_timestamp_seconds{metric=\"cpu_busy_percent\",",
-        "scope=\"node\",severity=\"critical\"}"
+        "scope=\"node\",severity=\"critical\"} 1767225600 1765000020000"
     )));
 }
 

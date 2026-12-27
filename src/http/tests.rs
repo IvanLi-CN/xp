@@ -51,6 +51,8 @@ mod platform_assets;
 mod prometheus_history;
 #[path = "tests/prometheus_history_probe.rs"]
 mod prometheus_history_probe;
+#[path = "tests/prometheus_history_resource.rs"]
+mod prometheus_history_resource;
 #[path = "tests/prometheus_history_tcp.rs"]
 mod prometheus_history_tcp;
 #[path = "tests/prometheus_history_traffic.rs"]

@@ -62,7 +62,9 @@
   observation timestamps and bounded labels.
 - Labels MUST be limited to fixed enumerations plus the existing bounded `mount` label on
   `/api/metrics` resource families, `source` on `xp_traffic_source_state`, `endpoint_id` on
-  `/api/metrics/endpoints` and `monitor_id` on `/api/metrics/monitors`; user, membership, IP, error
+  `/api/metrics/endpoints` and `monitor_id` on `/api/metrics/monitors`; the bounded history/status
+  label set also includes `metric`, `stat`, `capability`, `component`, `status`, `kind`, `scope`,
+  `severity`, `mode`, `resolution`, `class`, `stream`, and `result`. User, membership, IP, error
   text and target URL MUST NOT be exported as labels. Prometheus-backed Endpoint Probe history
   returns optional `target_id`, `target_url`, `error` and `config_hash` fields empty because those
   values are not exported.
@@ -93,7 +95,9 @@
   the in-memory collector, and scrape outages produce observation gaps.
 - After a scrape outage, the exporter MUST replay missed buckets with their original timestamps
   before the current bucket; Prometheus MUST be configured with `out_of_order_time_window` of at
-  least one hour.
+  least two hours. Service Monitor capture-gap expected slots MUST be emitted only for the last 90
+  minutes; older gaps MUST set `xp_service_monitor_capture_gap_truncated` instead of emitting
+  samples older than the out-of-order window.
 - Host-down periods have no samples and are not replayed; timestamp gaps from host-down or
   unsampled periods MUST NOT emit `xp_metrics_replay_overflow`. Buffer overflow MUST drop the
   oldest buckets and mark affected results `partial` via `xp_metrics_replay_overflow`. Resource and
@@ -119,7 +123,8 @@
   the configured read-only scrape credential; admin tokens, login JWTs and internal signatures MUST
   be rejected, and an unconfigured node MUST answer 404 without advertising the scrape capability.
 - When Prometheus is unavailable, times out, returns 5xx/401/403/404/405/408/429, or fails while
-  reading a response body, retained history APIs MUST return a structured `prometheus_unavailable`
+  reading a response body with a transport error, retained history APIs MUST return a structured
+  `prometheus_unavailable`
   error without affecting real-time views, data plane, quota or ban. Only query-rejection responses
   such as 400/422 and malformed payloads map to `prometheus_query_rejected`.
 - Inputs: admin history requests and Prometheus HTTP API responses.
@@ -178,8 +183,8 @@
   BFF query cost.
 - The first release MUST assume one active Prometheus scraper per target; HA multi-scraper support
   requires `out_of_order_time_window` plus idempotent replay or active/passive. Single
-  active-scraper replay of missed buckets also requires `out_of_order_time_window` of at least one
-  hour.
+  active-scraper replay of missed buckets also requires `out_of_order_time_window` of at least two
+  hours.
 - Inputs: Prometheus scrape configuration and templates.
 - Outputs: templates cover the required resolutions; single active scraper semantics documented.
 

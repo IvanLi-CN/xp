@@ -37,13 +37,14 @@ fn expected_slot_query(selector: &str, range: &str, offset: bool, observer_filte
 fn service_monitor_queries(
     selector: &str,
     range: &str,
+    expected_range: &str,
     offset: bool,
     observer_filter: bool,
 ) -> [String; 6] {
     let suffix = if offset { " offset 1s" } else { "" };
     [
         format!("count_over_time(xp_service_monitor_result{{{selector}}}[{range}]{suffix})"),
-        expected_slot_query(selector, range, offset, observer_filter),
+        expected_slot_query(selector, expected_range, offset, observer_filter),
         format!("count_over_time(xp_service_monitor_latency_ms{{{selector}}}[{range}]{suffix})"),
         format!("sum_over_time(xp_service_monitor_latency_ms{{{selector}}}[{range}]{suffix})"),
         format!("min_over_time(xp_service_monitor_latency_ms{{{selector}}}[{range}]{suffix})"),
@@ -163,7 +164,8 @@ async fn fetch_service_monitor_buckets(
     }
     if let (Some(first), Some(last)) = (full_first, full_last) {
         let range = format!("{step}s");
-        let queries = service_monitor_queries(selector, &range, true, observer_filter.is_some());
+        let queries =
+            service_monitor_queries(selector, &range, &range, true, observer_filter.is_some());
         let results = tokio::join!(
             client.query_range(
                 &queries[0],
@@ -218,7 +220,24 @@ async fn fetch_service_monitor_buckets(
     }
     for (bucket_start, lo, hi) in partial {
         let range = format!("{}s", hi.saturating_sub(lo).saturating_add(1).max(1));
-        let queries = service_monitor_queries(selector, &range, false, observer_filter.is_some());
+        let expected_span = if hi > lo {
+            hi - lo
+        } else if lo % 60 == 0 {
+            1
+        } else {
+            0
+        };
+        let expected_range = format!("{}s", expected_span.max(1));
+        let mut queries = service_monitor_queries(
+            selector,
+            &range,
+            &expected_range,
+            false,
+            observer_filter.is_some(),
+        );
+        if expected_span == 0 {
+            queries[1] = "vector(0)".to_string();
+        }
         let results = tokio::join!(
             client.query_range(&queries[0], hi as i64, hi as i64, 60),
             client.query_range(&queries[1], hi as i64, hi as i64, 60),
@@ -255,6 +274,7 @@ pub(super) async fn prometheus_service_monitor_history(
     seconds: u64,
     limit: usize,
     observer_filter: Option<&str>,
+    observer_nodes: &[String],
     now: u64,
 ) -> Result<ServiceMonitorHistoryResponse, ApiError> {
     let escaped_cluster = escape_label(cluster_id);
@@ -344,11 +364,27 @@ pub(super) async fn prometheus_service_monitor_history(
         .iter()
         .flat_map(|series| series.values.iter())
         .any(|(_, value)| *value >= 0.5);
-    let scrape_available = scrape_series
-        .map_err(crate::http::prometheus_history::api_error)?
-        .iter()
-        .flat_map(|series| series.values.iter())
-        .any(|(_, value)| *value >= 0.5);
+    let scrape_series = scrape_series.map_err(crate::http::prometheus_history::api_error)?;
+    let effective_observers = match observer_filter {
+        Some(observer) => vec![observer],
+        None => observer_nodes.iter().map(String::as_str).collect(),
+    };
+    let scrape_available = if effective_observers.is_empty() {
+        scrape_series
+            .iter()
+            .flat_map(|series| series.values.iter())
+            .any(|(_, value)| *value >= 0.5)
+    } else {
+        effective_observers.iter().all(|observer| {
+            scrape_series.iter().any(|series| {
+                series
+                    .labels
+                    .get("node")
+                    .is_some_and(|node| node == observer)
+                    && series.values.iter().any(|(_, value)| *value >= 0.5)
+            })
+        })
+    };
     let latest_observed_at = observed_series
         .iter()
         .flat_map(|series| series.values.iter())
@@ -441,6 +477,10 @@ pub(super) async fn prometheus_service_monitor_history(
 }
 
 #[cfg(test)]
+#[path = "prometheus_tests_observer.rs"]
+mod prometheus_observer_tests;
+
+#[cfg(test)]
 mod prometheus_tests {
     use super::*;
     use serde_json::json;
@@ -518,6 +558,7 @@ mod prometheus_tests {
             300,
             20,
             None,
+            &[],
             end,
         )
         .await
@@ -615,6 +656,7 @@ mod prometheus_tests {
             300,
             20,
             None,
+            &[],
             start + 1_800,
         )
         .await
@@ -666,6 +708,7 @@ mod prometheus_tests {
             300,
             20,
             None,
+            &[],
             start + 1_800,
         )
         .await
@@ -699,6 +742,7 @@ mod prometheus_tests {
             300,
             20,
             None,
+            &[],
             end,
         )
         .await
@@ -754,6 +798,7 @@ mod prometheus_tests {
             300,
             20,
             Some("node-a"),
+            &[],
             end,
         )
         .await
@@ -777,6 +822,7 @@ mod prometheus_tests {
             3_600,
             20,
             None,
+            &[],
             start + 2 * 86_400,
         )
         .await
@@ -833,6 +879,7 @@ mod prometheus_tests {
             300,
             20,
             None,
+            &[],
             start + 1_800,
         )
         .await
@@ -918,6 +965,7 @@ mod prometheus_tests {
             300,
             20,
             Some("node-a"),
+            &[],
             start + 1_800,
         )
         .await

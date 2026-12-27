@@ -4569,6 +4569,12 @@ async fn admin_delete_node(
     if !deleted {
         return Err(ApiError::not_found(format!("node not found: {node_id}")));
     }
+    {
+        let mut store = state.store.lock().await;
+        if let Err(error) = store.clear_node_inbound_ip_usage(&node_id) {
+            tracing::warn!(%error, %node_id, "failed to clear inbound IP usage for removed node");
+        }
+    }
     drop(_membership_operation_guard);
     let cleanup = membership_removal_cleanup(&state);
     match crate::raft_membership_guard::finalize_remove_node_cleanup_once(
@@ -5380,6 +5386,29 @@ fn endpoint_probe_participant_counts_for_window(
     counts
 }
 
+fn endpoint_probe_participant_sets_for_window(
+    store: &JsonSnapshotStore,
+    now: chrono::DateTime<Utc>,
+    hours: usize,
+) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+    let now_hour = now
+        .with_minute(0)
+        .and_then(|v| v.with_second(0))
+        .and_then(|v| v.with_nanosecond(0))
+        .unwrap_or(now);
+    let start = now_hour - chrono::Duration::hours(hours.saturating_sub(1) as i64);
+    let mut sets = BTreeMap::new();
+    for i in 0..hours {
+        let hour_dt = start + chrono::Duration::hours(i as i64);
+        let hour_key = crate::endpoint_probe::format_hour_key(hour_dt);
+        sets.insert(
+            hour_key.clone(),
+            store.endpoint_probe_participants_for_hour(&hour_key),
+        );
+    }
+    sets
+}
+
 fn build_endpoint_probe_summary(
     store: &JsonSnapshotStore,
     endpoint_id: &str,
@@ -5568,7 +5597,7 @@ async fn admin_get_endpoint_probe_history(
                 "endpoint not found: {endpoint_id}"
             )));
         }
-        endpoint_probe_participant_counts_for_window(&store, now, hours)
+        endpoint_probe_participant_sets_for_window(&store, now, hours)
     };
     if let Some(client) = prometheus_history::client(&state) {
         let response = prometheus_history::endpoint_probe_history(

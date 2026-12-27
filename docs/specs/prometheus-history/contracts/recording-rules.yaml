@@ -28,6 +28,30 @@ groups:
         expr: sum_over_time(xp_traffic_uplink_bytes_delta[5m] offset 1m)
       - record: xp:traffic_downlink_bytes:5m
         expr: sum_over_time(xp_traffic_downlink_bytes_delta[5m] offset 1m)
+      - record: xp:service_monitor_executed:5m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result[5m] offset 1m))
+      - record: xp:service_monitor_success:5m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="success"}[5m] offset 1m))
+      - record: xp:service_monitor_failure:5m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="failure"}[5m] offset 1m))
+      - record: xp:service_monitor_unsupported:5m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="unsupported"}[5m] offset 1m))
+      - record: xp:service_monitor_suspended:5m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="suspended"}[5m] offset 1m))
+      - record: xp:service_monitor_expected_slots:5m
+        expr: >-
+          sum_over_time((max by (monitor_id, cluster)
+          (last_over_time(xp_service_monitor_expected_slot[60s] offset 1m)))[4m:60s])
       - record: xp:tcp_connections_min:5m
         expr: min_over_time(xp_tcp_connections[5m] offset 2m)
       - record: xp:tcp_connections_avg:5m
@@ -54,6 +78,34 @@ groups:
         expr: max_over_time(xp_resource_minute{stat="max"}[15m] offset 2m)
       - record: xp:resource_minute_last:15m
         expr: last_over_time(xp_resource_minute{stat="last"}[15m] offset 2m)
+      - record: xp:traffic_uplink_bytes:15m
+        expr: sum_over_time(xp_traffic_uplink_bytes_delta[15m] offset 1m)
+      - record: xp:traffic_downlink_bytes:15m
+        expr: sum_over_time(xp_traffic_downlink_bytes_delta[15m] offset 1m)
+      - record: xp:service_monitor_executed:15m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result[15m] offset 1m))
+      - record: xp:service_monitor_success:15m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="success"}[15m] offset 1m))
+      - record: xp:service_monitor_failure:15m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="failure"}[15m] offset 1m))
+      - record: xp:service_monitor_unsupported:15m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="unsupported"}[15m] offset 1m))
+      - record: xp:service_monitor_suspended:15m
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="suspended"}[15m] offset 1m))
+      - record: xp:service_monitor_expected_slots:15m
+        expr: >-
+          sum_over_time((max by (monitor_id, cluster)
+          (last_over_time(xp_service_monitor_expected_slot[60s] offset 1m)))[14m:60s])
       - record: xp:tcp_connections_min:15m
         expr: min_over_time(xp_tcp_connections[15m] offset 2m)
       - record: xp:tcp_connections_avg:15m
@@ -84,16 +136,40 @@ groups:
         expr: sum_over_time(xp_traffic_uplink_bytes_delta[1h] offset 1m)
       - record: xp:traffic_downlink_bytes:1h
         expr: sum_over_time(xp_traffic_downlink_bytes_delta[1h] offset 1m)
+      - record: xp:tcp_connections_min:1h
+        expr: min_over_time(xp_tcp_connections[1h] offset 2m)
+      - record: xp:tcp_connections_avg:1h
+        expr: avg_over_time(xp_tcp_connections[1h] offset 2m)
+      - record: xp:tcp_connections_max:1h
+        expr: max_over_time(xp_tcp_connections[1h] offset 2m)
+      - record: xp:tcp_connections_class_min:1h
+        expr: min_over_time(xp_tcp_connections_class[1h] offset 2m)
+      - record: xp:tcp_connections_class_avg:1h
+        expr: avg_over_time(xp_tcp_connections_class[1h] offset 2m)
+      - record: xp:tcp_connections_class_max:1h
+        expr: max_over_time(xp_tcp_connections_class[1h] offset 2m)
+      - record: xp:tcp_connections_class_count:1h
+        expr: count_over_time(xp_tcp_connections_class[1h] offset 2m)
       - record: xp:service_monitor_executed:1h
-        expr: count_over_time(xp_service_monitor_result[1h] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result[1h] offset 1m))
       - record: xp:service_monitor_success:1h
-        expr: count_over_time(xp_service_monitor_result{result="success"}[1h] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="success"}[1h] offset 1m))
       - record: xp:service_monitor_failure:1h
-        expr: count_over_time(xp_service_monitor_result{result="failure"}[1h] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="failure"}[1h] offset 1m))
       - record: xp:service_monitor_unsupported:1h
-        expr: count_over_time(xp_service_monitor_result{result="unsupported"}[1h] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="unsupported"}[1h] offset 1m))
       - record: xp:service_monitor_suspended:1h
-        expr: count_over_time(xp_service_monitor_result{result="suspended"}[1h] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="suspended"}[1h] offset 1m))
       - record: xp:service_monitor_expected_slots:1h
         expr: >-
           sum_over_time((max by (monitor_id, cluster)
@@ -129,15 +205,25 @@ groups:
       - record: xp:tcp_connections_class_count:1d
         expr: count_over_time(xp_tcp_connections_class[1d] offset 2m)
       - record: xp:service_monitor_executed:1d
-        expr: count_over_time(xp_service_monitor_result[1d] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result[1d] offset 1m))
       - record: xp:service_monitor_success:1d
-        expr: count_over_time(xp_service_monitor_result{result="success"}[1d] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="success"}[1d] offset 1m))
       - record: xp:service_monitor_failure:1d
-        expr: count_over_time(xp_service_monitor_result{result="failure"}[1d] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="failure"}[1d] offset 1m))
       - record: xp:service_monitor_unsupported:1d
-        expr: count_over_time(xp_service_monitor_result{result="unsupported"}[1d] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="unsupported"}[1d] offset 1m))
       - record: xp:service_monitor_suspended:1d
-        expr: count_over_time(xp_service_monitor_result{result="suspended"}[1d] offset 1m)
+        expr: >-
+          sum by (monitor_id, cluster)
+          (count_over_time(xp_service_monitor_result{result="suspended"}[1d] offset 1m))
       - record: xp:service_monitor_expected_slots:1d
         expr: >-
           sum_over_time((max by (monitor_id, cluster)

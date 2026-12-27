@@ -972,7 +972,7 @@ pub(super) struct TcpConnectionUsageQuery {
     pub(super) series: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct AdminNodeTcpConnectionsResponse {
     node: Node,
     warnings: Vec<TcpConnectionUsageWarning>,

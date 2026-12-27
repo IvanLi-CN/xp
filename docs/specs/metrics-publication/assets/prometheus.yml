@@ -21,9 +21,10 @@ scrape_configs:
         authorization:
           type: Bearer
           credentials_file: /etc/prometheus/xp-metrics-token
-    # The directory advertises __scheme__=https and __metrics_path__=/api/metrics per target, and
-    # attaches cluster/node as target labels: the exporter's own series carry no node identity. The
-    # same read-only credential authenticates the scrape itself.
+    # The directory advertises __scheme__=https, __metrics_path__ and a retained metrics_path per
+    # target, and attaches cluster/node/node_name as target labels: the exporter's own series carry
+    # no node identity. History-capable nodes also advertise /api/metrics/endpoints and
+    # /api/metrics/monitors. The same read-only credential authenticates the scrape itself.
     authorization:
       type: Bearer
       credentials_file: /etc/prometheus/xp-metrics-token

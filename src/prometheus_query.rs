@@ -76,15 +76,21 @@ pub struct PrometheusQueryClient {
 impl PrometheusQueryClient {
     pub fn from_config(config: &Config) -> Result<Option<Self>, String> {
         let raw = config.prometheus_query_url.trim();
-        if raw.is_empty() {
-            return Ok(None);
-        }
         let token = (!config.prometheus_query_token.trim().is_empty())
             .then(|| config.prometheus_query_token.trim().to_string());
+        if raw.is_empty() {
+            if token.is_some() {
+                return Err("Prometheus query token requires a query URL".to_string());
+            }
+            return Ok(None);
+        }
         let url =
             Url::parse(raw).map_err(|error| format!("invalid Prometheus query URL: {error}"))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("Prometheus query URL must use http or https".to_string());
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("Prometheus query URL must not contain userinfo".to_string());
         }
         if token.is_some()
             && url.scheme() == "http"
@@ -190,15 +196,18 @@ impl PrometheusQueryClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let detail = read_limited_body(response, MAX_ERROR_BODY_BYTES)
-                .await
-                .map(|bytes| {
-                    String::from_utf8_lossy(&bytes)
-                        .chars()
-                        .take(256)
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
+            let detail = match read_limited_body(response, MAX_ERROR_BODY_BYTES).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .take(256)
+                    .collect::<String>(),
+                Err(BodyReadError::Transport(message)) => {
+                    return Err(PrometheusQueryError::Unavailable(format!(
+                        "Prometheus returned HTTP {status}: {message}"
+                    )));
+                }
+                Err(BodyReadError::TooLarge(_)) => String::new(),
+            };
             let message = format!("Prometheus returned HTTP {status}: {detail}");
             return if is_unavailable_status(status) {
                 Err(PrometheusQueryError::Unavailable(message))
@@ -212,8 +221,7 @@ impl PrometheusQueryClient {
                 BodyReadError::TooLarge(message) => PrometheusQueryError::InvalidResponse(message),
                 BodyReadError::Transport(message) => PrometheusQueryError::Unavailable(message),
             })?;
-        let body = String::from_utf8_lossy(&body);
-        let parsed = parse_query_range_response(&body)?;
+        let parsed = parse_query_range_bytes(&body)?;
         drop(permit);
         self.remember(cache_key, &parsed);
         Ok(parsed)
@@ -387,18 +395,24 @@ struct ApiEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct MatrixData {
-    #[serde(default, rename = "resultType", alias = "result_type")]
+    #[serde(rename = "resultType", alias = "result_type")]
     result_type: String,
-    #[serde(default)]
     result: Vec<RawSeries>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawSeries {
-    #[serde(default)]
     metric: BTreeMap<String, String>,
-    #[serde(default)]
     values: Vec<(f64, String)>,
+}
+
+fn parse_query_range_bytes(body: &[u8]) -> Result<Vec<MatrixSeries>, PrometheusQueryError> {
+    let body = std::str::from_utf8(body).map_err(|error| {
+        PrometheusQueryError::InvalidResponse(format!(
+            "Prometheus response is not valid UTF-8: {error}"
+        ))
+    })?;
+    parse_query_range_response(body)
 }
 
 fn parse_query_range_response(body: &str) -> Result<Vec<MatrixSeries>, PrometheusQueryError> {
@@ -483,6 +497,27 @@ mod tests {
             parse_query_range_response(body),
             Err(PrometheusQueryError::Rejected(_))
         ));
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_and_missing_matrix_fields() {
+        assert!(matches!(
+            parse_query_range_bytes(&[0xff]),
+            Err(PrometheusQueryError::InvalidResponse(_))
+        ));
+        for body in [
+            r#"{"status":"success","data":{"resultType":"matrix"}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{}]}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{}}]}}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_query_range_response(body),
+                    Err(PrometheusQueryError::InvalidResponse(_))
+                ),
+                "{body}"
+            );
+        }
     }
 
     #[test]
@@ -604,6 +639,55 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn parse_rejects_total_points_over_response_budget() {
+        let values = vec![serde_json::json!([0, "1"]); MAX_QUERY_POINTS];
+        let result = (0..=MAX_RESPONSE_POINTS / MAX_QUERY_POINTS)
+            .map(|_| serde_json::json!({"metric": {}, "values": values}))
+            .collect::<Vec<_>>();
+        let body = serde_json::json!({
+            "status": "success",
+            "data": {"resultType": "matrix", "result": result}
+        })
+        .to_string();
+        assert!(matches!(
+            parse_query_range_response(&body),
+            Err(PrometheusQueryError::InvalidResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn error_body_transport_failure_is_unavailable() {
+        use clap::Parser as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let response = concat!(
+                "HTTP/1.1 400 Bad Request\r\n",
+                "Content-Length: 100\r\n\r\n",
+                "short",
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let config = crate::config::Cli::try_parse_from([
+            "xp",
+            "--prometheus-query-url",
+            &format!("http://{address}"),
+        ])
+        .unwrap()
+        .config;
+        let client = PrometheusQueryClient::from_config(&config)
+            .unwrap()
+            .unwrap();
+        let error = client.query_range("up", 0, 60, 60).await.unwrap_err();
+        assert!(matches!(error, PrometheusQueryError::Unavailable(_)));
+    }
+
     #[tokio::test]
     async fn bounded_body_reader_rejects_oversized_responses() {
         use wiremock::matchers::method;
@@ -685,6 +769,20 @@ mod tests {
             PrometheusQueryClient::from_config(&config(&[
                 "--prometheus-query-url",
                 "ftp://prometheus.example.com",
+            ]))
+            .is_err()
+        );
+        assert!(
+            PrometheusQueryClient::from_config(&config(&[
+                "--prometheus-query-token",
+                "query-secret",
+            ]))
+            .is_err()
+        );
+        assert!(
+            PrometheusQueryClient::from_config(&config(&[
+                "--prometheus-query-url",
+                "https://user:secret@prometheus.example.com",
             ]))
             .is_err()
         );

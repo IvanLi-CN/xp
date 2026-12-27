@@ -6,7 +6,7 @@ use crate::node_history::{
 };
 use crate::node_runtime::{NodeRuntimeEventKind, RuntimeComponent, RuntimeStatus};
 use crate::traffic_source::{SamplingState, TrafficSampling, TrafficSource};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn parse_component(value: &str) -> Option<RuntimeComponent> {
     match value {
@@ -40,7 +40,7 @@ fn parse_event_kind(value: &str) -> Option<NodeRuntimeEventKind> {
 }
 
 fn runtime_event_observations(series: &[MatrixSeries]) -> Vec<NodeHistoryComponentStatusEvent> {
-    let mut events = Vec::new();
+    let mut events = BTreeMap::new();
     for series in series {
         let Some(component) = series
             .labels
@@ -59,14 +59,6 @@ fn runtime_event_observations(series: &[MatrixSeries]) -> Vec<NodeHistoryCompone
         if kind == NodeRuntimeEventKind::StatusChanged {
             continue;
         }
-        let Some(occurred_at) = series
-            .values
-            .last()
-            .map(|(_, value)| value.round() as i64)
-            .filter(|value| *value > 0)
-        else {
-            continue;
-        };
         let to_status = series
             .labels
             .get("status")
@@ -83,20 +75,29 @@ fn runtime_event_observations(series: &[MatrixSeries]) -> Vec<NodeHistoryCompone
                 format!("{} restart request failed", component.as_str())
             }
         };
-        events.push(NodeHistoryComponentStatusEvent {
-            event_id: format!(
+        for (_, value) in &series.values {
+            let occurred_at = value.round() as i64;
+            if occurred_at <= 0 {
+                continue;
+            }
+            let event_id = format!(
                 "prom:{}:{}:{occurred_at}",
                 component.as_str(),
                 kind.as_str()
-            ),
-            occurred_at: rfc3339(occurred_at),
-            component,
-            message,
-            from_status: None,
-            to_status,
-        });
+            );
+            events
+                .entry(event_id.clone())
+                .or_insert_with(|| NodeHistoryComponentStatusEvent {
+                    event_id,
+                    occurred_at: rfc3339(occurred_at),
+                    component,
+                    message: message.clone(),
+                    from_status: None,
+                    to_status,
+                });
+        }
     }
-    events
+    events.into_values().collect()
 }
 
 fn runtime_observations(series: &[MatrixSeries]) -> BTreeMap<String, BTreeMap<i64, RuntimeStatus>> {
@@ -209,20 +210,24 @@ fn runtime_history_views(
     (daily, events)
 }
 
-fn apply_traffic_replay_overflow(
-    five_minute: &mut [NodeTrafficBucket],
-    daily: &mut [NodeTrafficDailyBucket],
-    cycle: &mut Option<TrafficCycleAccumulator>,
-) {
+fn mark_five_minute_replay_overflow(five_minute: &mut [NodeTrafficBucket]) {
     let warning = "traffic replay buffer overflowed".to_string();
     for bucket in five_minute {
         bucket.complete = false;
         bucket.warnings.push(warning.clone());
     }
+}
+
+fn mark_daily_replay_overflow(daily: &mut [NodeTrafficDailyBucket]) {
+    let warning = "traffic replay buffer overflowed".to_string();
     for bucket in daily {
         bucket.complete = false;
         bucket.warnings.push(warning.clone());
     }
+}
+
+fn mark_cycle_replay_overflow(cycle: &mut Option<TrafficCycleAccumulator>) {
+    let warning = "traffic replay buffer overflowed".to_string();
     if let Some(cycle) = cycle {
         cycle.complete = false;
         cycle.warnings.push(warning);
@@ -258,17 +263,23 @@ pub(crate) async fn node_history_snapshot(
     let cycle_up_timestamp_query =
         format!("timestamp(xp_traffic_cycle_uplink_bytes_total{{{selector}}})");
     let state_timestamp_query = format!("timestamp(xp_traffic_source_state{{{selector}}})");
-    let overflow_query = format!(
-        "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}s])",
-        max_days.saturating_mul(86_400)
-    );
     let runtime_daily_start =
         floor_step(today_start.saturating_sub((runtime_days - 1) * 86_400), 300);
     let runtime_event_start =
         floor_step(now.saturating_sub(event_days * 86_400), 300).max(runtime_daily_start);
     let five_end = latest_sample.saturating_sub(300);
-    let five_start = five_end.saturating_sub(287 * 300);
+    let five_start = five_end
+        .saturating_sub(587 * 300)
+        .max(five_end.saturating_sub(client.max_window_seconds()));
     let daily_start = today_start.saturating_sub((daily_days - 1) * 86_400);
+    let five_overflow_query = format!(
+        "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}s])",
+        now.saturating_sub(five_start).max(60)
+    );
+    let daily_overflow_query = format!(
+        "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}s])",
+        now.saturating_sub(daily_start).max(60)
+    );
     let (
         runtime_series,
         cycle_up,
@@ -279,7 +290,8 @@ pub(crate) async fn node_history_snapshot(
         cycle_end,
         tracking_since,
         state,
-        overflow,
+        five_overflow,
+        daily_overflow,
         cycle_up_timestamp,
         state_timestamp,
         runtime_events,
@@ -293,13 +305,14 @@ pub(crate) async fn node_history_snapshot(
         client.query_range(&cycle_end_query, now, now, 60),
         client.query_range(&tracking_since_query, now, now, 60),
         client.query_range(&state_query, now, now, 60),
-        client.query_range(&overflow_query, now, now, 60),
+        client.query_range(&five_overflow_query, now, now, 60),
+        client.query_range(&daily_overflow_query, now, now, 60),
         client.query_range(&cycle_up_timestamp_query, now, now, 60),
         client.query_range(&state_timestamp_query, now, now, 60),
-        client.query_range(&event_query, now, now, 60),
+        query_range_chunked(client, &event_query, runtime_event_start, now, 60),
     );
     let runtime_series = runtime_series?;
-    let runtime_event_series = runtime_events.map_err(api_error)?;
+    let runtime_event_series = runtime_events?;
     let (daily_component_status, events) = runtime_history_views(
         &runtime_series,
         &runtime_event_series,
@@ -307,8 +320,10 @@ pub(crate) async fn node_history_snapshot(
         runtime_event_start,
         today_start,
     );
-    let traffic_overflow =
-        metric_value(&overflow.map_err(api_error)?).is_some_and(|value| value >= 0.5);
+    let five_overflow =
+        metric_value(&five_overflow.map_err(api_error)?).is_some_and(|value| value >= 0.5);
+    let daily_overflow =
+        metric_value(&daily_overflow.map_err(api_error)?).is_some_and(|value| value >= 0.5);
 
     let five_data =
         fetch_traffic_window(client, &selector, five_start, five_end, 300, false).await?;
@@ -485,8 +500,30 @@ pub(crate) async fn node_history_snapshot(
                 }
             },
         );
-    if traffic_overflow {
-        apply_traffic_replay_overflow(&mut five_minute, &mut daily, &mut cycle);
+    let cycle_overflow = if let Some(cycle) = cycle.as_ref() {
+        let cycle_start = parse_rfc3339_unix(&cycle.start_at).unwrap_or(now);
+        let query = format!(
+            "max_over_time(xp_metrics_replay_overflow{{{selector},stream=\"traffic\"}}[{}s])",
+            now.saturating_sub(cycle_start)
+                .min(client.max_window_seconds())
+                .max(60)
+        );
+        let series = client
+            .query_range(&query, now, now, 60)
+            .await
+            .map_err(api_error)?;
+        metric_value(&series).is_some_and(|value| value >= 0.5)
+    } else {
+        false
+    };
+    if five_overflow {
+        mark_five_minute_replay_overflow(&mut five_minute);
+    }
+    if daily_overflow {
+        mark_daily_replay_overflow(&mut daily);
+    }
+    if cycle_overflow {
+        mark_cycle_replay_overflow(&mut cycle);
     }
     let state_series = state.map_err(api_error)?;
     let state_timestamp = state_timestamp.map_err(api_error)?;
@@ -598,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn traffic_replay_overflow_marks_all_traffic_views_partial() {
+    fn traffic_replay_overflow_marks_each_view_independently() {
         let mut five_minute = vec![NodeTrafficBucket {
             start_at: xp_test_fixtures::timestamp_at20240101_t000400000_z().to_string(),
             end_at: xp_test_fixtures::timestamp_at20240101_t000500000_z().to_string(),
@@ -624,15 +661,55 @@ mod tests {
             tracking_since: xp_test_fixtures::baseline_timestamp().to_string(),
             warnings: Vec::new(),
         });
-        apply_traffic_replay_overflow(&mut five_minute, &mut daily, &mut cycle);
+        mark_five_minute_replay_overflow(&mut five_minute);
         assert!(!five_minute[0].complete);
-        assert!(!daily[0].complete);
-        assert!(!cycle.as_ref().unwrap().complete);
+        assert!(daily[0].complete);
+        assert!(cycle.as_ref().unwrap().complete);
         assert!(
             five_minute[0]
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("overflow"))
+        );
+        mark_daily_replay_overflow(&mut daily);
+        assert!(!daily[0].complete);
+        assert!(!daily[0].warnings.is_empty());
+        assert!(cycle.as_ref().unwrap().complete);
+        mark_cycle_replay_overflow(&mut cycle);
+        assert!(!cycle.as_ref().unwrap().complete);
+        assert!(
+            cycle
+                .as_ref()
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("overflow"))
+        );
+    }
+
+    #[test]
+    fn runtime_event_observations_expands_all_range_samples() {
+        let first = 1_765_000_000_i64;
+        let second = first + 300;
+        let series = vec![MatrixSeries {
+            labels: BTreeMap::from([
+                ("component".to_string(), "xray".to_string()),
+                ("kind".to_string(), "restart_requested".to_string()),
+                ("status".to_string(), "up".to_string()),
+            ]),
+            values: vec![(first as f64, first as f64), (second as f64, second as f64)],
+        }];
+        let events = runtime_event_observations(&series);
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.occurred_at == rfc3339(first))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.occurred_at == rfc3339(second))
         );
     }
 
@@ -645,9 +722,30 @@ mod tests {
             "xp:resource_minute_last:15m",
             "xp:resource_minute_last:1h",
             "xp:resource_minute_last:1d",
+            "xp:traffic_uplink_bytes:5m",
+            "xp:traffic_uplink_bytes:15m",
+            "xp:traffic_uplink_bytes:1h",
+            "xp:traffic_uplink_bytes:1d",
+            "xp:tcp_connections_min:5m",
+            "xp:tcp_connections_min:15m",
+            "xp:tcp_connections_min:1h",
+            "xp:tcp_connections_min:1d",
             "xp:tcp_connections_class_min:5m",
+            "xp:tcp_connections_class_min:15m",
+            "xp:tcp_connections_class_min:1h",
+            "xp:tcp_connections_class_min:1d",
             "xp:tcp_connections_class_count:1d",
+            "xp:service_monitor_executed:5m",
+            "xp:service_monitor_executed:15m",
             "xp:service_monitor_executed:1h",
+            "xp:service_monitor_executed:1d",
+            "xp:service_monitor_success:5m",
+            "xp:service_monitor_success:15m",
+            "xp:service_monitor_success:1h",
+            "xp:service_monitor_success:1d",
+            "xp:service_monitor_expected_slots:5m",
+            "xp:service_monitor_expected_slots:15m",
+            "xp:service_monitor_expected_slots:1h",
             "xp:service_monitor_expected_slots:1d",
         ] {
             assert!(rules.contains(rule), "missing {rule}");
@@ -660,8 +758,15 @@ mod tests {
         assert!(rules.contains("[5m] offset 2m"));
         assert!(rules.contains("[5m] offset 1m"));
         assert!(rules.contains("max by (monitor_id, cluster)"));
+        assert!(rules.contains("[4m:60s]"));
+        assert!(rules.contains("[14m:60s]"));
         assert!(rules.contains("[59m:60s]"));
         assert!(rules.contains("[23h59m:60s]"));
+        assert!(rules.contains("sum by (monitor_id, cluster)"));
+        assert!(!rules.lines().any(|line| {
+            line.trim_start()
+                .starts_with("expr: count_over_time(xp_service_monitor_result")
+        }));
     }
 
     #[test]

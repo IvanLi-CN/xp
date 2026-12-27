@@ -289,7 +289,7 @@ async fn tcp_connections_history_keeps_per_endpoint_minutes_inside_last_closed_b
     let endpoint_id = xp_test_fixtures::primary_endpoint_id().to_string();
     let bucket_start = chrono::Utc::now()
         .timestamp()
-        .saturating_sub(300)
+        .saturating_sub(900)
         .div_euclid(300)
         * 300;
     let inside_minute = bucket_start + 60;
@@ -346,6 +346,42 @@ async fn tcp_connections_history_keeps_per_endpoint_minutes_inside_last_closed_b
 }
 
 #[tokio::test]
+async fn tcp_connections_history_clamps_to_configured_max_window() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |_| empty_matrix()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    config.prometheus_query_max_window_days = 1;
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!("/api/admin/nodes/{node_id}/tcp-connections?window=7d&resolution=5m");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(
+        body["reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| reason == "window_truncated")),
+        "body: {body}"
+    );
+    let max_window = 86_400;
+    for request in mock.received_requests().await.unwrap() {
+        let start = query_i64(&request, "start");
+        let end = query_i64(&request, "end");
+        assert!(
+            end.saturating_sub(start) <= max_window,
+            "{} span {} exceeds {max_window}",
+            query_text(&request),
+            end.saturating_sub(start)
+        );
+    }
+}
+
+#[tokio::test]
 async fn tcp_connections_history_clips_legacy_subjects_and_hides_deleted_endpoints() {
     let mock = MockServer::start().await;
     mount_responder(&mock, |_| empty_matrix()).await;
@@ -354,7 +390,7 @@ async fn tcp_connections_history_clips_legacy_subjects_and_hides_deleted_endpoin
     config.prometheus_query_url = mock.uri();
     let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
     let node_id = xp_test_fixtures::identifier_ulid_d().to_string();
-    let closed = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 60;
+    let closed = chrono::Utc::now().timestamp().div_euclid(60) * 60 - 120;
     let open = closed + 60;
     let primary = xp_test_fixtures::primary_endpoint_id().to_string();
     let secondary = xp_test_fixtures::secondary_endpoint_id().to_string();
@@ -482,6 +518,162 @@ async fn tcp_connections_history_clips_legacy_subjects_and_hides_deleted_endpoin
         body["reasons"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item == "empty_window")),
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn tcp_connections_history_daily_empty_window_has_ordered_bounds() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |_| empty_matrix()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!("/api/admin/nodes/{node_id}/tcp-connections?window=24h&resolution=daily");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let window_start = chrono::DateTime::parse_from_rfc3339(body["window_start"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let window_end = chrono::DateTime::parse_from_rfc3339(body["window_end"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(window_start <= window_end, "body: {body}");
+    assert!(
+        body["reasons"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "empty_window")),
+        "body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn tcp_connections_history_chunks_seven_day_five_minute_window() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        let class = query.contains("xp_tcp_connections_class");
+        let labels = if class {
+            json!({"class": "inbound"})
+        } else {
+            json!({})
+        };
+        let value = if query.contains("xp_tcp_connections_truncated")
+            || query.contains("xp_tcp_connections_partial")
+        {
+            "0"
+        } else if query.starts_with("count_over_time") {
+            "5"
+        } else if query.starts_with("min_over_time") {
+            if class { "2" } else { "5" }
+        } else if query.starts_with("avg_over_time") {
+            if class { "2.5" } else { "5.5" }
+        } else if query.starts_with("max_over_time") {
+            if class { "3" } else { "6" }
+        } else {
+            "0"
+        };
+        matrix(labels, range_points(request, value))
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let node_id = {
+        let store = store.lock().await;
+        store.list_nodes()[0].node_id.clone()
+    };
+    let uri = format!("/api/admin/nodes/{node_id}/tcp-connections?window=7d&resolution=5m");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["quality"], "complete", "body: {body}");
+    assert_eq!(body["truncated"], false, "body: {body}");
+    assert!(
+        !body["reasons"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "window_truncated")),
+        "body: {body}"
+    );
+    let requests = mock.received_requests().await.unwrap();
+    assert!(
+        requests.len() > 10,
+        "7-day five-minute queries must be chunked: {}",
+        requests.len()
+    );
+}
+
+#[tokio::test]
+async fn tcp_connections_history_remote_short_window_degrades_when_target_unreachable() {
+    let mock = MockServer::start().await;
+    mount_responder(&mock, |request| {
+        let query = query_text(request);
+        let class = query.contains("xp_tcp_connections_class");
+        let labels = if class {
+            json!({"class": "inbound"})
+        } else {
+            json!({})
+        };
+        let value = if query.contains("xp_tcp_connections_truncated")
+            || query.contains("xp_tcp_connections_partial")
+        {
+            "0"
+        } else if query.starts_with("count_over_time") {
+            "5"
+        } else if query.starts_with("min_over_time") {
+            if class { "2" } else { "5" }
+        } else if query.starts_with("avg_over_time") {
+            if class { "2.5" } else { "5.5" }
+        } else if query.starts_with("max_over_time") {
+            if class { "3" } else { "6" }
+        } else {
+            "0"
+        };
+        matrix(labels, range_points(request, value))
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = test_config(tmp.path().to_path_buf());
+    config.prometheus_query_url = mock.uri();
+    let (app, store, _monitor) = app_with_config(&tmp, ReconcileHandle::noop(), config);
+    let remote_id = xp_test_fixtures::secondary_node_id().to_string();
+    {
+        let mut store = store.lock().await;
+        store.state_mut().nodes.insert(
+            remote_id.clone(),
+            crate::domain::Node {
+                node_id: xp_test_fixtures::secondary_node_id().to_string(),
+                node_name: xp_test_fixtures::secondary_node_name().to_string(),
+                access_host: xp_test_fixtures::secondary_host().to_string(),
+                api_base_url: xp_test_fixtures::url_loopback1().to_string(),
+                quota_limit_bytes: 0,
+                quota_reset: crate::domain::NodeQuotaReset::default(),
+            },
+        );
+    }
+    let uri = format!("/api/admin/nodes/{remote_id}/tcp-connections?window=24h");
+    let response = app.oneshot(req_authed("GET", &uri)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(
+        body["total"]["points"]
+            .as_array()
+            .is_some_and(|points| !points.is_empty()),
+        "body: {body}"
+    );
+    assert_eq!(body["subjects_omitted"], true, "body: {body}");
+    assert_eq!(body["quality"], "partial", "body: {body}");
+    assert!(
+        body["reasons"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "target_node_unreachable")),
         "body: {body}"
     );
 }

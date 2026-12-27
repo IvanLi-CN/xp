@@ -65,7 +65,9 @@ _Avoid_: Mesh probe, bare "probe", health check, port test
 **Endpoint Probe History**:
 The history of hourly **Endpoint Probe** results for one endpoint, with its per-node samples and
 the participation denominator they are reported against, published to **Observability History** and
-queried through the BFF. Phase 1 may read the latest local sample from DesiredState state.
+queried through the BFF. Phase 1 reads the participation denominator from DesiredState state for
+Prometheus-backed history; the endpoint probe summary and local fallback retain their local
+state/history paths.
 _Avoid_: Metrics series, uptime history, raw samples
 
 **Endpoint Canary Probe**:

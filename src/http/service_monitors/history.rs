@@ -47,6 +47,7 @@ pub(super) async fn admin_get_service_monitor_history(
     let limit = requested_limit.clamp(1, MAX_HISTORY_POINTS);
     let (resolution, seconds) = select_resolution(query.resolution.as_deref(), start, end, limit)?;
     if let Some(client) = super::super::prometheus_history::client(&state) {
+        let observer_nodes = super::observer_node_ids(&state, &monitor).await;
         return Ok(Json(
             prometheus_service_monitor_history(
                 client,
@@ -58,6 +59,7 @@ pub(super) async fn admin_get_service_monitor_history(
                 seconds,
                 limit,
                 query.observer_id.as_deref(),
+                &observer_nodes,
                 now,
             )
             .await?,

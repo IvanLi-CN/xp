@@ -647,6 +647,12 @@ and both endpoints accept only the cluster scrape credential.
    The second directory is optional redundancy: both list the same cluster with identical labels,
    so Prometheus collapses them to one target each.
 
+   Each eligible node advertises `/api/metrics`; nodes reporting
+   `admin.metrics-scrape-history-v1` also advertise `/api/metrics/endpoints` and
+   `/api/metrics/monitors`. Every target carries the retained `metrics_path` label so the three
+   paths on one address stay distinct after relabeling. Two nodes sharing the same `api_base_url`
+   origin still drop all targets for that origin.
+
 4. Verify both endpoints with the plaintext token, never the hash:
 
    ```bash
