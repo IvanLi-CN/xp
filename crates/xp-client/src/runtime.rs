@@ -1,0 +1,292 @@
+//! Cross-platform in-process client runtime for desktop and mobile shells (ADR 0056).
+
+use crate::config::{ClientConfig, TunConfig, build_routing_snapshot_with_protector};
+use crate::dispatch::Dispatcher;
+use crate::dns::Resolver;
+use crate::fetch::FetchOptions;
+use crate::local_proxy::{self, LocalProxyHandle};
+use crate::metrics::{Metrics, MetricsSnapshot};
+use crate::netstack::{Netstack, NetstackConfig};
+use crate::packet_io::PacketIo;
+use crate::profile::ResourceProfile;
+use anyhow::{Context, Result};
+use smoltcp::wire::IpAddress;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::task::JoinHandle;
+use xp_transport::SocketProtector;
+
+/// Generation state mirrored from the OpenWrt control surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeState {
+    Idle,
+    Prepared,
+    Active,
+    Stopped,
+    Rejected,
+}
+
+/// Startup options for an embedded [`ClientRuntime`].
+#[derive(Debug, Clone)]
+pub struct RuntimeOptions {
+    pub profile: ResourceProfile,
+    pub protector: Option<Arc<dyn SocketProtector>>,
+    pub local_proxy_listen: Option<SocketAddr>,
+}
+
+/// Read-only status snapshot exposed to Slint UI layers (never contains credentials).
+#[derive(Debug, Clone)]
+pub struct RuntimeStatus {
+    pub version: &'static str,
+    pub profile: ResourceProfile,
+    pub state: RuntimeState,
+    pub generation: u64,
+    pub local_proxy_addr: Option<SocketAddr>,
+    pub tun_attached: bool,
+    pub metrics: MetricsSnapshot,
+}
+
+struct PendingSnapshot {
+    generation: u64,
+    snapshot: crate::dispatch::RoutingSnapshot,
+}
+
+/// Embeddable single-process client engine shared by desktop and mobile apps.
+pub struct ClientRuntime {
+    profile: ResourceProfile,
+    generation: AtomicU64,
+    next_prepared: AtomicU64,
+    state: Mutex<RuntimeState>,
+    pending: Mutex<Option<PendingSnapshot>>,
+    protector: Mutex<Option<Arc<dyn SocketProtector>>>,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    health_task: Mutex<Option<JoinHandle<()>>>,
+    local_proxy: Mutex<Option<LocalProxyHandle>>,
+    local_proxy_addr: Option<SocketAddr>,
+    tun_task: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
+}
+
+impl ClientRuntime {
+    pub async fn start(config: &ClientConfig, options: RuntimeOptions) -> Result<Self> {
+        config.validate_with(options.profile)?;
+        let snapshot = build_routing_snapshot_with_protector(
+            config,
+            options.profile,
+            None,
+            options.protector.clone(),
+        )
+        .await?;
+        let upstream = snapshot.dns_upstream;
+        let active_protector = snapshot.protector.clone();
+        let metrics = Arc::new(Metrics::new());
+        let dispatcher = Arc::new(Dispatcher::new(snapshot));
+        let resolver = Arc::new(Resolver::with_profile(
+            upstream,
+            config.dns.cache_entries,
+            options.profile,
+        ));
+        let health_task = tokio::spawn(crate::health::run(
+            Arc::clone(&dispatcher),
+            Arc::clone(&resolver),
+        ));
+        let (local_proxy, local_proxy_addr) = match options.local_proxy_listen {
+            Some(listen) => {
+                let handle = local_proxy::spawn(
+                    listen,
+                    Arc::clone(&dispatcher),
+                    Arc::clone(&resolver),
+                    Arc::clone(&metrics),
+                )
+                .await?;
+                let addr = handle.local_addr();
+                (Some(handle), Some(addr))
+            }
+            None => (None, None),
+        };
+        Ok(Self {
+            profile: options.profile,
+            generation: AtomicU64::new(1),
+            next_prepared: AtomicU64::new(2),
+            state: Mutex::new(RuntimeState::Active),
+            pending: Mutex::new(None),
+            protector: Mutex::new(active_protector),
+            dispatcher,
+            resolver,
+            metrics,
+            health_task: Mutex::new(Some(health_task)),
+            local_proxy: Mutex::new(local_proxy),
+            local_proxy_addr,
+            tun_task: Mutex::new(None),
+        })
+    }
+
+    pub fn local_proxy_addr(&self) -> Option<SocketAddr> {
+        self.local_proxy_addr
+    }
+
+    pub fn dispatcher(&self) -> Arc<Dispatcher> {
+        Arc::clone(&self.dispatcher)
+    }
+
+    pub fn resolver(&self) -> Arc<Resolver> {
+        Arc::clone(&self.resolver)
+    }
+
+    pub fn metrics(&self) -> Arc<Metrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Stages a validated configuration snapshot and returns its monotonic generation.
+    pub async fn prepare(&self, config: &ClientConfig) -> Result<u64> {
+        if let Err(error) = config.validate_with(self.profile) {
+            *self.state.lock().expect("state") = RuntimeState::Rejected;
+            return Err(error);
+        }
+        let health = self.dispatcher.snapshot().rules.groups.health();
+        let protector = self.protector.lock().expect("protector").clone();
+        let snapshot = match build_routing_snapshot_with_protector(
+            config,
+            self.profile,
+            Some(health),
+            protector,
+        )
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                *self.state.lock().expect("state") = RuntimeState::Rejected;
+                return Err(error);
+            }
+        };
+        let generation = self.next_prepared.fetch_add(1, Ordering::SeqCst);
+        *self.pending.lock().expect("pending") = Some(PendingSnapshot {
+            generation,
+            snapshot,
+        });
+        *self.state.lock().expect("state") = RuntimeState::Prepared;
+        Ok(generation)
+    }
+
+    /// Activates the exact staged generation; stale generations fail closed.
+    pub fn activate(&self, generation: u64) -> Result<u64> {
+        let mut pending_guard = self.pending.lock().expect("pending");
+        let Some(staged) = pending_guard.as_ref() else {
+            anyhow::bail!("no snapshot is prepared for activation");
+        };
+        if staged.generation != generation {
+            let current = staged.generation;
+            anyhow::bail!("generation {generation} is stale: snapshot {current} is pending");
+        }
+        let staged = pending_guard.take().expect("checked pending");
+        if self.dispatcher.replace(staged.snapshot) {
+            self.resolver.clear();
+        }
+        self.generation.store(generation, Ordering::SeqCst);
+        *self.state.lock().expect("state") = RuntimeState::Active;
+        Ok(generation)
+    }
+
+    /// Convenience helper combining [`prepare`](Self::prepare) and [`activate`](Self::activate).
+    pub async fn reload(&self, config: &ClientConfig) -> Result<u64> {
+        let generation = self.prepare(config).await?;
+        self.activate(generation)
+    }
+
+    /// Rebuilds pools and clears stale DNS state after a physical network change or wakeup.
+    pub async fn notify_network_changed(
+        &self,
+        config: &ClientConfig,
+        protector: Option<Arc<dyn SocketProtector>>,
+    ) -> Result<u64> {
+        *self.protector.lock().expect("protector") = protector;
+        self.resolver.clear();
+        self.reload(config).await
+    }
+
+    /// Attaches a platform packet I/O handle (Android `tunFd`, macOS `utun`, or memory pair).
+    pub fn attach_packet_io<P>(&self, io: P, tun: &TunConfig, config: &ClientConfig) -> Result<()>
+    where
+        P: PacketIo + Send + 'static,
+    {
+        self.detach_packet_io();
+        let stack_config = NetstackConfig {
+            address: IpAddress::v4(10, 0, 0, 1),
+            prefix_len: 32,
+            mtu: tun.mtu,
+            max_connections: config.limits.max_connections,
+            buffer_bytes: config.limits.tcp_buffer_kib.saturating_mul(1024),
+            dns_inflight: self.profile.dns_inflight(),
+        };
+        let stack =
+            Netstack::new(stack_config, Arc::clone(&self.metrics)).context("create netstack")?;
+        let dispatcher = Arc::clone(&self.dispatcher);
+        let resolver = Arc::clone(&self.resolver);
+        let handle = tokio::spawn(stack.run(io, dispatcher, resolver));
+        *self.tun_task.lock().expect("tun task") = Some(handle);
+        Ok(())
+    }
+
+    pub fn detach_packet_io(&self) {
+        if let Some(handle) = self.tun_task.lock().expect("tun task").take() {
+            handle.abort();
+        }
+    }
+
+    /// Returns protected `no_proxy` fetch options matching this runtime's active protector.
+    pub fn fetch_options(&self) -> FetchOptions {
+        FetchOptions {
+            protector: self.protector.lock().expect("protector").clone(),
+            dns_upstream: Some(self.resolver.upstream_addr()),
+        }
+    }
+
+    /// Returns advisory device-reporting headers backed by an atomic `device-id` file.
+    pub fn pull_headers(&self, config_path: &Path) -> Result<Vec<(String, String)>> {
+        let device_id = crate::store::ensure_device_id(config_path)?;
+        Ok(vec![
+            ("x-xp-client-device".to_owned(), device_id),
+            (
+                "x-xp-client-version".to_owned(),
+                crate::version().to_owned(),
+            ),
+        ])
+    }
+
+    pub fn status(&self) -> RuntimeStatus {
+        let tun_attached = self
+            .tun_task
+            .lock()
+            .expect("tun task")
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        RuntimeStatus {
+            version: crate::version(),
+            profile: self.profile,
+            state: *self.state.lock().expect("state"),
+            generation: self.generation.load(Ordering::SeqCst),
+            local_proxy_addr: self.local_proxy_addr,
+            tun_attached,
+            metrics: self.metrics.snapshot(),
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        *self.state.lock().expect("state") = RuntimeState::Stopped;
+        self.detach_packet_io();
+        if let Some(handle) = self.health_task.lock().expect("health").take() {
+            handle.abort();
+        }
+        let proxy = self.local_proxy.lock().expect("local proxy").take();
+        if let Some(proxy) = proxy {
+            proxy.shutdown().await;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

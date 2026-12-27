@@ -22,6 +22,7 @@ fn config() -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        ingress: None,
         routing: RoutingConfig::default(),
     }
 }
@@ -141,6 +142,7 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         generation: "g".into(),
         interval_secs: Some(1800),
         preferred_selected: "b".into(),
+        quota: None,
     });
     assert_eq!(
         projected.active_server().unwrap().address,
@@ -167,6 +169,7 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         generation: "g".into(),
         interval_secs: None,
         preferred_selected: "gone".into(),
+        quota: None,
     });
     assert_eq!(
         projected.active_server().unwrap().address,
@@ -198,15 +201,14 @@ fn rejects_a_tun_name_the_kernel_cannot_take() {
 }
 
 #[test]
-fn rejects_hysteria2_while_the_wan_binding_is_set() {
+fn allows_hysteria2_while_the_wan_binding_is_set() {
     let mut bound = config();
     bound.endpoints.push(Endpoint {
         id: "a".into(),
         name: "hy".into(),
         server: hysteria2("hy.example.com:8443"),
     });
-    let error = bound.validate().expect_err("must reject");
-    assert!(format!("{error}").contains("wan_iface"), "{error}");
+    bound.validate().expect("protected hysteria2 is valid");
 
     bound.wan_iface = None;
     bound.validate().expect("valid without the binding");
@@ -301,12 +303,12 @@ fn rejects_an_xhttp_path_the_core_would_refuse() {
         address: "edge.example.com:443".into(),
         transport: bad,
     };
-    let error = validate_server("edge", &server, false).expect_err("relative path");
+    let error = validate_server("edge", &server).expect_err("relative path");
     assert!(format!("{error}").contains("XHTTP path"), "{error}");
     if let TransportConfig::Reality { path, .. } = &mut server.transport {
         path.clear();
     }
-    assert!(validate_server("edge", &server, false).is_err());
+    assert!(validate_server("edge", &server).is_err());
 }
 
 #[test]

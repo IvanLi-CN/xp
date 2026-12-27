@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
-use xp_transport::Target;
+use xp_transport::{InterfaceSocketProtector, SocketProtector, Target};
 
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
@@ -128,6 +128,35 @@ impl Resolver {
 
     pub fn domain_for(&self, address: IpAddr) -> Option<String> {
         self.domains.lookup(address)
+    }
+
+    pub fn upstream_addr(&self) -> SocketAddr {
+        self.upstream
+    }
+
+    /// Resolves `name` via this resolver's cache and controlled upstream (`dns_route()`).
+    pub async fn resolve_ip(&self, name: &str, dispatcher: &Dispatcher) -> Option<IpAddr> {
+        let folded = name.trim_end_matches('.').to_ascii_lowercase();
+        if folded.is_empty() {
+            return None;
+        }
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            if let Some((addresses, _)) = self.lookup(&folded, qtype)
+                && let Some(first) = addresses.first().copied()
+            {
+                return Some(first);
+            }
+        }
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            let query = build_query(next_query_id(), &folded, qtype)?;
+            let response = self.answer(&query, dispatcher, STREAM_LIMIT).await?;
+            if let Some((addresses, _)) = parse_answers(&response, qtype)
+                && let Some(first) = addresses.first().copied()
+            {
+                return Some(first);
+            }
+        }
+        None
     }
 
     /// Answers from the cache alone, without taking an upstream permit.
@@ -362,17 +391,31 @@ impl Resolver {
 ///
 /// The router's own resolver points back at this client, so a bootstrapping lookup
 /// through `getaddrinfo` would close a loop on itself. Queries go straight to
-/// `upstream` in plaintext and, on Linux, leave through `bind_iface`.
+/// `upstream` in plaintext and leave through `bind_iface` when configured.
 pub async fn resolve_host(
     name: &str,
     upstream: SocketAddr,
     bind_iface: Option<&str>,
 ) -> io::Result<Vec<IpAddr>> {
+    let protector = match bind_iface {
+        Some(iface) => Some(InterfaceSocketProtector::new(iface)?),
+        None => None,
+    };
+    let protector = protector.as_ref().map(|item| item as &dyn SocketProtector);
+    resolve_host_protected(name, upstream, protector).await
+}
+
+/// Resolves `name` over plaintext UDP protected by `protector` before sending.
+pub async fn resolve_host_protected(
+    name: &str,
+    upstream: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<Vec<IpAddr>> {
     // Both families are asked at once. This lookup gates the first dial, and asking A then
     // AAAA spends a whole upstream timeout on every AAAA-only name.
     let (first, second) = tokio::join!(
-        probe(name, upstream, bind_iface, TYPE_A),
-        probe(name, upstream, bind_iface, TYPE_AAAA),
+        probe(name, upstream, protector, TYPE_A),
+        probe(name, upstream, protector, TYPE_AAAA),
     );
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {name}"));
     for result in [first, second] {
@@ -392,16 +435,16 @@ pub async fn resolve_host(
 async fn probe(
     name: &str,
     upstream: SocketAddr,
-    bind_iface: Option<&str>,
+    protector: Option<&dyn SocketProtector>,
     qtype: u16,
 ) -> io::Result<Vec<IpAddr>> {
-    let socket = bootstrap_socket(upstream, bind_iface).await?;
+    let socket = bootstrap_socket(upstream, protector).await?;
     query_plain(&socket, name, qtype).await
 }
 
 async fn bootstrap_socket(
     upstream: SocketAddr,
-    iface: Option<&str>,
+    protector: Option<&dyn SocketProtector>,
 ) -> io::Result<tokio::net::UdpSocket> {
     let bind: SocketAddr = if upstream.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -409,47 +452,18 @@ async fn bootstrap_socket(
         SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
     };
     let socket = std::net::UdpSocket::bind(bind)?;
-    if let Some(iface) = iface {
-        bind_device(&socket, iface)?;
+    if let Some(protector) = protector {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            protector.protect_fd(socket.as_raw_fd(), upstream.is_ipv6())?;
+        }
+        #[cfg(not(unix))]
+        protector.protect_none()?;
     }
     socket.set_nonblocking(true)?;
     socket.connect(upstream)?;
     tokio::net::UdpSocket::from_std(socket)
-}
-
-#[cfg(target_os = "linux")]
-fn bind_device(socket: &std::net::UdpSocket, iface: &str) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let name = iface.as_bytes();
-    if name.is_empty() || name.len() >= 16 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid interface name",
-        ));
-    }
-    // SAFETY: the option value is a readable slice of `name` and its length is passed
-    // alongside; the fd is valid for the duration of the call.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            name.as_ptr().cast(),
-            name.len() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn bind_device(_socket: &std::net::UdpSocket, _iface: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "binding a socket to an interface requires Linux",
-    ))
 }
 
 async fn query_plain(

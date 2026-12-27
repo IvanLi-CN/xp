@@ -4,7 +4,7 @@
 //! with `proxy-groups:` expansion), a cluster projection, and `vless://`, `ss://`,
 //! `hysteria2://` share links. Unsupported entries are reported, never silently dropped.
 
-use crate::config::{Endpoint, ServerConfig, TransportConfig};
+use crate::config::{Endpoint, ProjectionQuota, ServerConfig, TransportConfig};
 use crate::policy_groups::{ProxyGroup, is_reserved_target_name};
 use crate::routing::{RoutingMode, RuleProvider};
 use crate::subscription_util::{
@@ -75,21 +75,38 @@ pub async fn import_mihomo_resolved(
     client_key: &str,
     headers: &[(String, String)],
 ) -> Result<ImportReport> {
+    import_mihomo_resolved_with_options(
+        text,
+        client_key,
+        headers,
+        &crate::fetch::FetchOptions::default(),
+    )
+    .await
+}
+
+/// Protected variant of [`import_mihomo_resolved`].
+pub async fn import_mihomo_resolved_with_options(
+    text: &str,
+    client_key: &str,
+    headers: &[(String, String)],
+    fetch_options: &crate::fetch::FetchOptions,
+) -> Result<ImportReport> {
     reject_yaml_aliases(text)?;
     let document: Value = serde_yaml_ng::from_str(text).context("parse mihomo profile")?;
-    resolve_mihomo_document(&document, client_key, headers).await
+    resolve_mihomo_document(&document, client_key, headers, fetch_options).await
 }
 
 async fn resolve_mihomo_document(
     document: &Value,
     client_key: &str,
     headers: &[(String, String)],
+    fetch_options: &crate::fetch::FetchOptions,
 ) -> Result<ImportReport> {
     let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, async {
-        let providers = fetch_proxy_providers(document, headers).await?;
+        let providers = fetch_proxy_providers(document, headers, fetch_options).await?;
         ensure_proxy_entries(document, &providers)?;
-        let rule_providers = fetch_rule_providers(document, headers).await?;
-        let geoip = fetch_geoip_tables(document, &rule_providers, headers).await?;
+        let rule_providers = fetch_rule_providers(document, headers, fetch_options).await?;
+        let geoip = fetch_geoip_tables(document, &rule_providers, headers, fetch_options).await?;
         Ok::<ImportReport, anyhow::Error>(import_mihomo_document(
             document,
             client_key,
@@ -267,6 +284,22 @@ pub async fn import_text_resolved(
     client_key: &str,
     headers: &[(String, String)],
 ) -> Result<ImportReport> {
+    import_text_resolved_with_options(
+        text,
+        client_key,
+        headers,
+        &crate::fetch::FetchOptions::default(),
+    )
+    .await
+}
+
+/// Protected variant of [`import_text_resolved`].
+pub async fn import_text_resolved_with_options(
+    text: &str,
+    client_key: &str,
+    headers: &[(String, String)],
+    fetch_options: &crate::fetch::FetchOptions,
+) -> Result<ImportReport> {
     let text = text.trim_start_matches('\u{feff}').trim();
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
     if is_projection_document(text) {
@@ -276,7 +309,7 @@ pub async fn import_text_resolved(
     if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
         && is_mihomo_document(&document)
     {
-        return resolve_mihomo_document(&document, client_key, headers).await;
+        return resolve_mihomo_document(&document, client_key, headers, fetch_options).await;
     }
     import_share_links(text, client_key)
 }
@@ -338,6 +371,7 @@ pub struct ProjectionPolicy {
     pub generation: String,
     pub interval_secs: Option<u64>,
     pub preferred_selected: String,
+    pub quota: Option<ProjectionQuota>,
 }
 
 /// True when the body is the client projection rather than a feed or share links.
@@ -359,6 +393,8 @@ struct ProjectionDocument {
     endpoints: Vec<ProjectionEndpoint>,
     #[serde(default)]
     policy: Option<ProjectionPolicyDocument>,
+    #[serde(default)]
+    quota: Option<ProjectionQuota>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -456,6 +492,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
             .as_ref()
             .and_then(|policy| policy.preferred_selected.clone())
             .unwrap_or_default(),
+        quota: document.quota,
     };
     Ok(ImportReport {
         endpoints,

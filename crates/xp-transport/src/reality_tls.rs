@@ -1,30 +1,38 @@
 use crate::reality_stream::TlsStream;
 use anyhow::{Result, anyhow};
 use bytes::BytesMut;
+#[cfg(feature = "server")]
 use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng};
+#[cfg(feature = "server")]
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
+#[cfg(feature = "server")]
 use rustls::{
     SignatureScheme,
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
 };
+#[cfg(feature = "server")]
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+#[cfg(feature = "server")]
 use tokio::time::{Duration, timeout};
 
+#[cfg(feature = "server")]
 use xp_proxy_core::{
-    reality::{
-        AuthenticatedClientHello, RealityClientHelloConfig, build_client_hello, build_server_hello,
-        derive_client_handshake_keys,
-    },
+    reality::{AuthenticatedClientHello, build_server_hello},
+    tls13::derive_handshake_traffic_keys,
+};
+use xp_proxy_core::{
+    reality::{RealityClientHelloConfig, build_client_hello, derive_client_handshake_keys},
     tls_hello::{parse_client_hello, parse_server_hello},
     tls13::{
         Tls13CipherSuite, Tls13RecordReader, Tls13RecordWriter, derive_application_traffic_keys,
-        derive_handshake_traffic_keys, finished_verify_data, verify_finished,
+        finished_verify_data, verify_finished,
     },
 };
 
+#[cfg(feature = "server")]
 type HmacSha512 = Hmac<Sha512>;
 
 struct WireReader {
@@ -66,6 +74,7 @@ impl WireReader {
     }
 }
 
+#[cfg(feature = "server")]
 pub async fn accept(
     hello: Vec<u8>,
     buffered: Vec<u8>,
@@ -272,6 +281,7 @@ async fn read_server_finished(
     }
 }
 
+#[cfg(feature = "server")]
 fn choose_cipher_suite(offered: &[u16]) -> Result<u16> {
     for preferred in [0x1301, 0x1302] {
         if offered.contains(&preferred) {
@@ -283,6 +293,7 @@ fn choose_cipher_suite(offered: &[u16]) -> Result<u16> {
     ))
 }
 
+#[cfg(feature = "server")]
 fn parse_server_hello_for_transcript(record: &[u8]) -> Result<Vec<u8>> {
     if record.len() < 9 || record[0] != 0x16 {
         return Err(anyhow!("generated ServerHello record is malformed"));
@@ -306,6 +317,7 @@ fn build_handshake_message(message_type: u8, body: &[u8]) -> Vec<u8> {
     message
 }
 
+#[cfg(feature = "server")]
 fn build_encrypted_extensions(alpn: &[String]) -> Vec<u8> {
     // Xray's REALITY TLS server acknowledges SNI in the EncryptedExtensions
     // flight, then negotiates h2 when it was offered by the client.
@@ -319,6 +331,7 @@ fn build_encrypted_extensions(alpn: &[String]) -> Vec<u8> {
     build_handshake_message(8, &body)
 }
 
+#[cfg(feature = "server")]
 fn build_certificate_message(certificate: &[u8]) -> Result<Vec<u8>> {
     let certificate_length = u32::try_from(certificate.len())
         .map_err(|_| anyhow!("REALITY certificate is too large"))?;
@@ -335,6 +348,7 @@ fn build_certificate_message(certificate: &[u8]) -> Result<Vec<u8>> {
     Ok(build_handshake_message(11, &body))
 }
 
+#[cfg(feature = "server")]
 fn build_certificate_verify_message(signature: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(4 + signature.len());
     body.extend_from_slice(&[0x08, 0x07]);
@@ -343,6 +357,7 @@ fn build_certificate_verify_message(signature: &[u8]) -> Vec<u8> {
     build_handshake_message(15, &body)
 }
 
+#[cfg(feature = "server")]
 fn build_certificate_verify(
     key_pair: &KeyPair,
     suite: Tls13CipherSuite,
@@ -364,6 +379,7 @@ fn build_certificate_verify(
     Ok(signer.sign(&message)?)
 }
 
+#[cfg(feature = "server")]
 async fn read_client_finished(
     wire: &mut WireReader,
     reader: &mut Tls13RecordReader,
@@ -398,6 +414,7 @@ async fn read_client_finished(
     }
 }
 
+#[cfg(feature = "server")]
 fn application_stream(
     wire: WireReader,
     application_keys: xp_proxy_core::tls13::Tls13TrafficKeys,
@@ -410,6 +427,7 @@ fn application_stream(
     )
 }
 
+#[cfg(feature = "server")]
 fn replace_certificate_signature(
     certificate: &mut [u8],
     auth_key: [u8; 32],
@@ -433,6 +451,7 @@ fn replace_certificate_signature(
     Ok(())
 }
 
+#[cfg(feature = "server")]
 fn der_child_range(input: &[u8], sequence: usize, child: usize) -> Result<(usize, usize)> {
     let (_, _value_end) = der_value_range(input, sequence)?;
     let mut cursor = der_payload_start(input, sequence)?;
@@ -446,6 +465,7 @@ fn der_child_range(input: &[u8], sequence: usize, child: usize) -> Result<(usize
     unreachable!()
 }
 
+#[cfg(feature = "server")]
 fn der_payload_start(input: &[u8], start: usize) -> Result<usize> {
     let length_start = start
         .checked_add(1)
@@ -464,6 +484,7 @@ fn der_payload_start(input: &[u8], start: usize) -> Result<usize> {
     }
 }
 
+#[cfg(feature = "server")]
 fn der_value_range(input: &[u8], start: usize) -> Result<(usize, usize)> {
     let length_start = start
         .checked_add(1)
@@ -500,15 +521,20 @@ fn der_value_range(input: &[u8], start: usize) -> Result<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "server")]
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::time::{Duration, timeout};
+    #[cfg(feature = "server")]
     use x25519_dalek::{PublicKey, StaticSecret};
+    #[cfg(feature = "server")]
     use xp_proxy_core::reality::{
         RealityClientHelloConfig, authenticate_client_hello_with_policy, build_client_hello,
     };
+    #[cfg(feature = "server")]
     use xp_proxy_core::tls_hello::parse_client_hello;
 
+    #[cfg(feature = "server")]
     #[test]
     fn reality_certificate_signature_is_replaced_with_authenticator() {
         let key_pair = KeyPair::generate_for(&PKCS_ED25519).unwrap();
@@ -522,6 +548,7 @@ mod tests {
         assert_eq!(parsed.signature_value.data.len(), 64);
     }
 
+    #[cfg(feature = "server")]
     #[tokio::test]
     async fn unread_application_data_does_not_block_reverse_tls_writes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -583,6 +610,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "server")]
     #[tokio::test]
     async fn authenticated_reality_acceptor_emits_tls_server_flight() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

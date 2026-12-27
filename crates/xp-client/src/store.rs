@@ -125,6 +125,34 @@ fn restrict(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Returns a stable device label stored atomically beside `config_path` (mode 0600).
+pub fn ensure_device_id(config_path: &Path) -> Result<String> {
+    let _guard = SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = config_path.with_file_name("device-id");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            restrict(&path)?;
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let directory = path.parent().context("device-id path has no parent")?;
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("create {}", directory.display()))?;
+    let id = crate::refresh::new_device_id(&path);
+    let temp = directory.join(format!(".device-id.{}.tmp", std::process::id()));
+    let payload = format!("{id}\n");
+    if let Err(error) =
+        stage(&temp, payload.as_bytes()).and_then(|()| publish(&temp, &path, directory))
+    {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +180,7 @@ mod tests {
             subscription: None,
             projection: None,
             reality_private_key: None,
+            ingress: None,
             routing: crate::routing::RoutingConfig::default(),
         }
     }

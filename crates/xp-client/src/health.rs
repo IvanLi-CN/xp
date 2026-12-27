@@ -150,25 +150,29 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
     }
     let started = Instant::now();
     let probe = async {
-        let Some(addresses) = probe_addresses(&target.url).await else {
+        let Some((host, port)) = parse_probe_target(&target.url) else {
+            return false;
+        };
+        if let Some(pool) = &pool {
+            // Pass the hostname through the candidate tunnel itself: never resolve it on the
+            // host DNS (avoids leaks/poisoning in System Proxy mode and avoids deadlocking
+            // fallback/url-test switching when the default DNS endpoint is down in TUN mode).
+            return pool.connect(&Target::new(host, port)).await.is_ok();
+        }
+        let Some(addresses) = resolve_direct_probe(&host, port, snapshot).await else {
             return false;
         };
         let mut tasks = JoinSet::new();
         for address in addresses {
+            let protector = snapshot.protector.clone();
+            let dns_upstream = snapshot.dns_upstream;
             let host = address.ip().to_string();
-            if let Some(pool) = &pool {
-                let pool = Arc::clone(pool);
-                let port = address.port();
-                tasks.spawn(async move { pool.connect(&Target::new(host, port)).await.is_ok() });
-            } else {
-                let wan_iface = snapshot.wan_iface.clone();
-                let port = address.port();
-                tasks.spawn(async move {
-                    direct_connect(&Target::new(host, port), wan_iface.as_deref())
-                        .await
-                        .is_ok()
-                });
-            }
+            let port = address.port();
+            tasks.spawn(async move {
+                direct_connect(&Target::new(host, port), protector.as_deref(), dns_upstream)
+                    .await
+                    .is_ok()
+            });
         }
         let mut reachable = false;
         while let Some(result) = tasks.join_next().await {
@@ -190,14 +194,68 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
     );
 }
 
-async fn probe_addresses(raw: &str) -> Option<Vec<SocketAddr>> {
+#[cfg(test)]
+pub(crate) fn probe_url_is_allowed(raw: &str) -> bool {
+    parse_probe_target(raw).is_some()
+}
+
+fn parse_probe_target(raw: &str) -> Option<(String, u16)> {
     let url = Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let host = url.host_str()?;
+    let host = url
+        .host_str()?
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or_else(|| url.host_str().unwrap_or_default());
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && crate::fetch::is_internal_ip(ip)
+    {
+        return None;
+    }
     let port = url.port_or_known_default().unwrap_or(443);
-    let addresses = resolve(host, port).await;
+    Some((host.to_owned(), port))
+}
+
+async fn resolve_direct_probe(
+    host: &str,
+    port: u16,
+    snapshot: &RoutingSnapshot,
+) -> Option<Vec<SocketAddr>> {
+    let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else if snapshot.protector.is_some() {
+        crate::dns::resolve_host_protected(
+            host,
+            snapshot.dns_upstream,
+            snapshot.protector.as_deref(),
+        )
+        .await
+        .ok()?
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect()
+    } else {
+        resolve(host, port).await
+    };
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| crate::fetch::is_internal_ip(address.ip()))
+    {
+        return None;
+    }
+    Some(addresses)
+}
+
+#[cfg(test)]
+async fn probe_addresses(raw: &str) -> Option<Vec<SocketAddr>> {
+    let (host, port) = parse_probe_target(raw)?;
+    let addresses = resolve(&host, port).await;
     if addresses.is_empty()
         || addresses
             .iter()

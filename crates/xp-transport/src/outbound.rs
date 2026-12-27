@@ -32,6 +32,7 @@ use xp_proxy_core::{
         ClientError as Hysteria2ClientError,
     },
     reality::RealityClientHelloConfig,
+    socket_protect::{InterfaceSocketProtector, SocketProtector},
     ss2022::{ClientConfig as Ss2022ClientConfig, SsAddress, connect_tcp as ss2022_connect_tcp},
     vless::encode_tcp_request,
 };
@@ -131,9 +132,23 @@ pub enum TransportSpec {
 /// Options that apply to every dial the pool makes.
 #[derive(Debug, Clone, Default)]
 pub struct DialOptions {
-    /// Binds outbound sockets to this interface. Requires `CAP_NET_RAW` on Linux and is used by
-    /// the client so its own upstream traffic never re-enters the TUN device.
+    /// Binds outbound sockets to this interface (legacy helper mapped to
+    /// [`InterfaceSocketProtector`]).
     pub bind_iface: Option<String>,
+    /// Explicit cross-platform outbound socket protector (takes precedence over `bind_iface`).
+    pub protector: Option<Arc<dyn SocketProtector>>,
+}
+
+impl DialOptions {
+    pub fn effective_protector(&self) -> io::Result<Option<Arc<dyn SocketProtector>>> {
+        if let Some(protector) = &self.protector {
+            return Ok(Some(Arc::clone(protector)));
+        }
+        match self.bind_iface.as_deref() {
+            Some(iface) => Ok(Some(Arc::new(InterfaceSocketProtector::new(iface)?))),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Errors surfaced at the library boundary.
@@ -155,7 +170,7 @@ pub type Flow = Box<dyn DuplexStream>;
 /// One bounded transport pool per configured upstream.
 pub struct Pool {
     kind: Kind,
-    options: DialOptions,
+    protector: Option<Arc<dyn SocketProtector>>,
 }
 
 enum Kind {
@@ -172,9 +187,12 @@ enum Kind {
 
 impl Pool {
     pub fn new(spec: TransportSpec, options: DialOptions) -> Result<Self, TransportError> {
+        let protector = options
+            .effective_protector()
+            .map_err(|error| TransportError::Connect(error.to_string()))?;
         let kind = match spec {
             TransportSpec::Reality(spec) => Kind::Reality(Box::new(
-                RealityPool::new(*spec, options.bind_iface.clone())
+                RealityPool::new(*spec, protector.clone())
                     .map_err(|error| TransportError::Connect(error.to_string()))?,
             )),
             TransportSpec::Ss2022(spec) => {
@@ -193,7 +211,7 @@ impl Pool {
                 peer: Mutex::new(Hysteria2Peer::default()),
             },
         };
-        Ok(Self { kind, options })
+        Ok(Self { kind, protector })
     }
 
     /// Opens one flow to `target`, sharing the pool's transport where the protocol allows it.
@@ -207,7 +225,7 @@ impl Pool {
             Kind::Ss2022 { spec, config } => {
                 let stream = tokio::time::timeout(
                     TCP_DIAL_TIMEOUT,
-                    dial_tcp(spec.remote, self.options.bind_iface.as_deref()),
+                    dial_tcp(spec.remote, self.protector.as_deref()),
                 )
                 .await
                 .map_err(|_| TransportError::Connect("ss2022 dial timed out".into()))?
@@ -222,12 +240,7 @@ impl Pool {
                 Ok(Box::new(session))
             }
             Kind::Hysteria2 { spec, peer } => {
-                if self.options.bind_iface.is_some() {
-                    return Err(TransportError::Connect(
-                        "bind_iface is not supported for hysteria2".into(),
-                    ));
-                }
-                connect_hysteria2(spec, peer, target)
+                connect_hysteria2(spec, peer, self.protector.as_ref(), target)
                     .await
                     .map(|stream| Box::new(stream) as Flow)
             }
@@ -244,43 +257,41 @@ impl Pool {
     }
 }
 
-/// Binds the upstream socket to `iface` before connecting when one is configured.
-async fn dial_tcp(remote: SocketAddr, iface: Option<&str>) -> io::Result<TcpStream> {
-    let Some(iface) = iface else {
+/// Protects the upstream socket before connecting when a protector is configured.
+async fn dial_tcp(
+    remote: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<TcpStream> {
+    let Some(protector) = protector else {
         let stream = TcpStream::connect(remote).await?;
         stream.set_nodelay(true)?;
         return Ok(stream);
     };
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(remote),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    #[cfg(unix)]
     {
-        let socket = socket2::Socket::new(
-            socket2::Domain::for_address(remote),
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )?;
-        socket.bind_device(Some(iface.as_bytes()))?;
-        socket.set_nonblocking(true)?;
-        match socket.connect(&remote.into()) {
-            Ok(()) => {}
-            Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
-            Err(error) => return Err(error),
-        }
-        let stream = TcpStream::from_std(socket.into())?;
-        stream.writable().await?;
-        if let Some(error) = stream.take_error()? {
-            return Err(error);
-        }
-        stream.set_nodelay(true)?;
-        Ok(stream)
+        use std::os::fd::AsRawFd;
+        protector.protect_fd(socket.as_raw_fd(), remote.is_ipv6())?;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = (remote, iface);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "bind_iface requires Linux",
-        ))
+    #[cfg(not(unix))]
+    protector.protect_none()?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(&remote.into()) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(error) => return Err(error),
     }
+    let stream = TcpStream::from_std(socket.into())?;
+    stream.writable().await?;
+    if let Some(error) = stream.take_error()? {
+        return Err(error);
+    }
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
 #[derive(Default)]
@@ -297,6 +308,7 @@ impl Hysteria2Peer {
     async fn client(
         &mut self,
         spec: &Hysteria2Spec,
+        protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<Arc<Hysteria2Client>, TransportError> {
         if let Some(client) = &self.client
             && !client.is_closed()
@@ -313,7 +325,7 @@ impl Hysteria2Peer {
         self.retry_at = Some(Instant::now() + HYSTERIA2_RETRY_DELAY);
         let result = tokio::time::timeout(
             HYSTERIA2_DIAL_TIMEOUT,
-            Hysteria2Client::connect(
+            Hysteria2Client::connect_with_protector(
                 Hysteria2ClientConfig {
                     server: spec.remote,
                     server_name: spec.server_name.clone(),
@@ -323,6 +335,7 @@ impl Hysteria2Peer {
                     obfs_password: spec.obfs_password.clone(),
                 },
                 &spec.auth,
+                protector.as_deref(),
             ),
         )
         .await;
@@ -353,6 +366,7 @@ impl Hysteria2Peer {
 async fn connect_hysteria2(
     spec: &Hysteria2Spec,
     peer: &Mutex<Hysteria2Peer>,
+    protector: Option<&Arc<dyn SocketProtector>>,
     target: &Target,
 ) -> Result<Hysteria2Flow, TransportError> {
     let authority = target.authority();
@@ -364,7 +378,7 @@ async fn connect_hysteria2(
                 tokio::time::sleep_until(retry_at.into()).await;
             }
         }
-        let client = match peer.lock().await.client(spec).await {
+        let client = match peer.lock().await.client(spec, protector.cloned()).await {
             Ok(client) => client,
             // A rejected credential is not a transport failure: retrying it turns an
             // operator's mistake into an endless reconnect instead of a clear answer.
@@ -473,7 +487,7 @@ impl Drop for Lease {
 
 struct RealityPool {
     spec: RealitySpec,
-    bind_iface: Option<String>,
+    protector: Option<Arc<dyn SocketProtector>>,
     public_key: [u8; 32],
     private_key: [u8; 32],
     short_id: Vec<u8>,
@@ -484,7 +498,7 @@ struct RealityPool {
 }
 
 impl RealityPool {
-    fn new(spec: RealitySpec, bind_iface: Option<String>) -> AnyResult<Self> {
+    fn new(spec: RealitySpec, protector: Option<Arc<dyn SocketProtector>>) -> AnyResult<Self> {
         let material = reality_material(&spec.server_public_key, &spec.private_key, &spec.short_id)
             .map_err(|error| anyhow!("{error}"))?;
         xp_proxy_core::XhttpConfig {
@@ -496,7 +510,7 @@ impl RealityPool {
         .map_err(anyhow::Error::msg)?;
         Ok(Self {
             spec,
-            bind_iface,
+            protector,
             public_key: material.public_key,
             private_key: material.private_key,
             short_id: material.short_id,
@@ -578,7 +592,7 @@ impl RealityPool {
     }
 
     async fn dial_transport(&self) -> AnyResult<Transport> {
-        let tcp = dial_tcp(self.spec.remote, self.bind_iface.as_deref()).await?;
+        let tcp = dial_tcp(self.spec.remote, self.protector.as_deref()).await?;
         let tls = reality_tls::connect(
             tcp,
             RealityClientHelloConfig {

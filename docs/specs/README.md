@@ -84,7 +84,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details first |
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
 | Managed client         | active     | in progress    | [Spec][67] | -          | devices page  |
-| Desktop/mobile client  | active     | not started    | [Spec][68] | -          | macOS/Android |
+| Desktop/mobile client  | active     | in progress    | [Spec][68] | -          | macOS/Android |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md

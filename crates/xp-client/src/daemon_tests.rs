@@ -24,6 +24,7 @@ fn config() -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        ingress: None,
         routing: crate::routing::RoutingConfig::default(),
     }
 }
@@ -127,6 +128,7 @@ fn remap_drops_vanished_endpoint_references() {
         generation: "g".into(),
         interval_secs: None,
         preferred_selected: "old-b".into(),
+        quota: None,
     });
     let mut group = crate::policy_groups::ProxyGroup {
         name: "G".into(),

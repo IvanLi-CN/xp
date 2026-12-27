@@ -182,21 +182,26 @@ pub(super) fn parse_matcher(
             Ok(Matcher::DomainRegex(regex))
         }
         "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "SRC-IP-CIDR6" => {
-            let (source, _) = parse_ip_params(params)?;
+            let (source, no_resolve) = parse_ip_params(params)?;
             let source = source || kind.starts_with("SRC-");
             let net = if kind.ends_with('6') {
                 parse_ipnet(payload, true)?
             } else {
                 parse_ipnet_auto(payload)?
             };
-            Ok(Matcher::Ip { net, source })
+            Ok(Matcher::Ip {
+                net,
+                source,
+                no_resolve,
+            })
         }
         "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
-            let (source, _) = parse_ip_params(params)?;
+            let (source, no_resolve) = parse_ip_params(params)?;
             let source = source || kind.starts_with("SRC-");
             Ok(Matcher::IpSuffix {
                 suffix: parse_ip_suffix(payload)?,
                 source,
+                no_resolve,
             })
         }
         "DST-PORT" | "SRC-PORT" => {
@@ -233,7 +238,7 @@ pub(super) fn parse_matcher(
             Ok(Matcher::ProcessName(value.to_ascii_lowercase()))
         }
         "GEOIP" | "SRC-GEOIP" => {
-            let (source, _) = parse_ip_params(params)?;
+            let (source, no_resolve) = parse_ip_params(params)?;
             let source = source || kind == "SRC-GEOIP";
             let country = payload.trim().to_ascii_lowercase();
             if country.is_empty() {
@@ -245,10 +250,11 @@ pub(super) fn parse_matcher(
             Ok(Matcher::GeoIp {
                 table: Arc::clone(table),
                 source,
+                no_resolve,
             })
         }
         "RULE-SET" => {
-            let (source, _) = parse_ip_params(params)?;
+            let (source, no_resolve) = parse_ip_params(params)?;
             let name = payload.trim();
             if name.is_empty() {
                 return Err("RULE-SET provider name is empty".into());
@@ -259,6 +265,7 @@ pub(super) fn parse_matcher(
             Ok(Matcher::RuleSet {
                 set: Arc::clone(rule_set),
                 source,
+                no_resolve,
             })
         }
         other => Err(format!("unsupported rule type {other}")),

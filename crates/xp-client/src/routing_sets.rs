@@ -51,6 +51,10 @@ impl IpRanges {
             IpAddr::V6(address) => range_contains_v6(&self.v6, u128::from(address)),
         }
     }
+
+    fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
 }
 
 fn merge_ranges_v4(ranges: &mut Vec<(u32, u32)>) {
@@ -127,11 +131,43 @@ pub(super) struct CompiledRuleSet {
     suffixes: HashSet<String>,
     keywords: Vec<String>,
     ips: IpRanges,
-    geoip: Vec<(Arc<GeoIpTable>, bool)>,
+    geoip: Vec<(Arc<GeoIpTable>, bool, bool)>,
     other: Vec<Matcher>,
 }
 
 impl CompiledRuleSet {
+    pub(super) fn matches_without_dest(
+        &self,
+        context: &FlowContext<'_>,
+        domain: Option<&str>,
+    ) -> bool {
+        if let Some(domain) = domain {
+            if self.domains.contains(domain) || suffix_in_set(&self.suffixes, domain) {
+                return true;
+            }
+            if self.keywords.iter().any(|keyword| domain.contains(keyword)) {
+                return true;
+            }
+        }
+        if self.geoip.iter().any(|(table, source, _)| {
+            *source && context.src.is_some_and(|address| table.contains(address))
+        }) {
+            return true;
+        }
+        self.other.iter().any(|matcher| {
+            !matcher.needs_dest_resolve(context, domain) && matcher.matches(context, domain)
+        })
+    }
+
+    pub(super) fn has_resolvable_dest(&self) -> bool {
+        !self.ips.is_empty()
+            || self
+                .geoip
+                .iter()
+                .any(|(_, source, no_resolve)| !source && !no_resolve)
+            || self.other.iter().any(Matcher::has_resolvable_dest)
+    }
+
     pub(super) fn matches(&self, context: &FlowContext<'_>, domain: Option<&str>) -> bool {
         if let Some(domain) = domain {
             if self.domains.contains(domain) || suffix_in_set(&self.suffixes, domain) {
@@ -147,7 +183,7 @@ impl CompiledRuleSet {
         {
             return true;
         }
-        if self.geoip.iter().any(|(table, source)| {
+        if self.geoip.iter().any(|(table, source, _)| {
             let address = if *source { context.src } else { context.dest };
             address.is_some_and(|address| table.contains(address))
         }) {
@@ -264,8 +300,16 @@ pub(super) fn compile_rule_sets(
                         set.suffixes.insert(suffix);
                     }
                     Matcher::DomainKeyword(keyword) => set.keywords.push(keyword),
-                    Matcher::Ip { net, source: false } => set.ips.push(net),
-                    Matcher::GeoIp { table, source } => set.geoip.push((table, source)),
+                    Matcher::Ip {
+                        net,
+                        source: false,
+                        no_resolve: false,
+                    } => set.ips.push(net),
+                    Matcher::GeoIp {
+                        table,
+                        source,
+                        no_resolve,
+                    } => set.geoip.push((table, source, no_resolve)),
                     other => set.other.push(other),
                 }
             }

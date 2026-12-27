@@ -5,31 +5,42 @@
 
 ## Current Status
 
-- Implementation: not started
+- Implementation: in progress
 - Lifecycle: active
 - Catalog note: macOS/Android
 
 ## Implementation Coverage
 
-- `REQ-DMC-RUNTIME`：未开始（计划隔离 `xp-transport` 服务端 `reality_tls::accept` 及其专属依赖
-  `rustls/aws_lc_rs` 与 `rcgen`，并在 `crates/xp-client` 提取同进程 `ClientRuntime`）。
+- `REQ-DMC-RUNTIME`：进行中（已完成第 1 阶段底座：`crates/xp-transport` 通过 `server` feature
+  隔离 `reality_tls::accept`、`rustls/aws_lc_rs` 与 `rcgen`，`xp-client` 依赖树已消除
+  `aws-lc-sys` 与 `rcgen`；`crates/xp-client/src/runtime.rs` 提供同进程 `ClientRuntime` 的
+  `start`/`prepare`/`activate`/`reload`/`notify_network_changed`/`attach_packet_io`/
+  `detach_packet_io`/`fetch_options`/`pull_headers`/`status`/`shutdown`；macOS 与 Android 宿主
+  装配待第 2–4 阶段落地）。
 - `REQ-DMC-UI-LICENSE`：未开始（计划新增共享 Slint crate，统一界面与顶层「关于」页
   `AboutSlint` 署名组件）。
-- `REQ-DMC-LOCAL-PROXY`：未开始（计划在 `crates/xp-client` 新增回环 `HTTP/SOCKS5` 混合代理
-  入口，保留 `routing_parse.rs`/`routing.rs` 的 `no-resolve` 语义、补齐内置 `Resolver` 惰性
-  解析、`direct_connect` 域名直连及共享 `Metrics` 记账）。
-- `REQ-DMC-SOCKET-PROTECT`：未开始（计划在 `xp-transport` / `xp-proxy-core` / `xp-client`
-  抽象统一 `SocketProtector`，覆盖 `Hysteria2` QUIC UDP 与 `fetch.rs` 的 `no_proxy` 受保护
-  拉取，解除 `config.rs` 中 `Hysteria2` 绑定互斥，并调整 `health.rs` 使代理成员探测直接经
-  候选隧道传主机名、仅 `DIRECT` 探测走受保护直连解析）。
+- `REQ-DMC-LOCAL-PROXY`：已完成核心实现（`crates/xp-client/src/local_proxy.rs` 落地回环
+  `SOCKS5 CONNECT`、`HTTP/1.1 CONNECT` 与普通 HTTP 混合代理，显式以 `0x07` 拒绝
+  `UDP ASSOCIATE`；`routing_parse.rs`/`routing.rs` 保留 `no-resolve` 并由
+  `CompiledRouting::decide_async` 按规则顺序惰性调用受控 `Resolver`；
+  `dispatch::direct_connect` 支持受保护域名拨号并共享 `Metrics` 记账）。
+- `REQ-DMC-SOCKET-PROTECT`：进行中（已完成协议栈底座：`xp-proxy-core::socket_protect` 提供
+  `SocketProtector`、`FnSocketProtector`、`InterfaceSocketProtector` 与
+  `IfIndexSocketProtector`，覆盖 `xp-transport` TCP、`xp-proxy-core` `Hysteria2` QUIC UDP
+  （`Client::connect_with_protector`）、`xp-client` 引导 DNS、`direct_connect` 及
+  `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；解除 `config.rs`/`daemon_util.rs`
+  中 `Hysteria2` 与 `wan_iface` 互斥；`health.rs` 代理成员探测直接经候选隧道传主机名、仅
+  `DIRECT` 探测走受保护直连解析；Android `VpnService.protect(fd)` JNI 与 macOS `utun` 物理
+  网卡切换联动待第 3–4 阶段落地）。
 - `REQ-DMC-MACOS`：未开始（计划提供 macOS `.app` 菜单栏打包脚本、Homebrew Cask 配方、
   `networksetup` 系统代理快照管理器及经 `SCM_RIGHTS` 移交 `utun` fd 的可选
   `Privileged TUN Helper`）。
 - `REQ-DMC-ANDROID`：未开始（计划新增 `cargo-ndk` 构建流与单应用进程内共享
   `ClientRuntime` 的薄 Kotlin/Gradle `VpnService` 前台服务宿主工程）。
-- `REQ-DMC-CONFIG-SUB`：未开始（`crates/xp-client` 虽已落地投影 `endpoints`/`policy` 与
-  Mihomo 订阅解析，但当前 `ProjectionDocument` 与 `ProjectionState` 丢弃了 `quota{}`；需补齐
-  反序列化、持久化缓存及切换 Mihomo 时清空，并接入向后兼容的终端配置存储与 Keychain 封装）。
+- `REQ-DMC-CONFIG-SUB`：进行中（已完成底座部分：`ProjectionDocument`/`ProjectionState` 补齐
+  `quota{}` 反序列化、持久化缓存与切换 Mihomo 时清空；`ClientConfig` 兼容可选 `ingress`
+  回环地址校验与既有配置缺省加载；`store::ensure_device_id` 落地原子 `0600` 持久化；macOS
+  Keychain 与 Android Keystore 凭据封装待第 2–3 阶段落地）。
 
 ## Planned Delivery Phases
 
@@ -68,11 +79,31 @@
 
 ## Remaining Gaps
 
-- 全部 `VER-DMC-*` 验证项尚未运行，待各实现阶段落地后补充命令与证据记录。
+- 已在第 1 阶段通过验证：
+  - `VER-DMC-SERVER-DEPS`：`cargo tree -p xp-client -i aws-lc-sys` 与 `rcgen` 均返回无匹配包；
+    `cargo clippy -p xp-transport --no-default-features --all-targets -- -D warnings` 通过。
+  - `VER-DMC-NO-RESOLVE`：`xp-client` 的
+    `local_proxy::tests::lazy_no_resolve_honors_domain_first_and_flag` 等测试通过（176/176）。
+  - `VER-DMC-SOCKET-PROTECT` 协议栈层：`xp-proxy-core`（116/116，含 `socket_protect` 与
+    `Hysteria2` fail-closed 单测）、`xp-transport`（15/15）与 `xp-client` 受保护 DNS、
+    `direct_connect`、`fetch` 及 `health` 探测单测通过；平台级 Android `protect(fd)` 与
+    macOS `utun` 物理网卡切换联动待第 3–4 阶段补齐。
+  - `LocalProxy` 混合代理、`ClientRuntime` 生命周期与 `ProjectionQuota` 持久化缓存测试均在
+    `xp-client` 通过。
+  - `xp-proxy` 单测 59/60 通过（失败项
+    `ss2022_tests::udp_failed_association_setup_releases_its_pending_slot` 仅因开发机 Clash fake-IP
+    将 `does-not-exist.invalid` 解析至 `198.18.16.246`，与本阶段改动无关）。
+- 待第 2–4 阶段落地并验证：`VER-DMC-MACOS-PROXY-RESTORE`、`VER-DMC-ANDROID-LIFECYCLE`、
+  `VER-DMC-MACOS-HELPER-TEARDOWN`、`VER-DMC-SLINT-ATTRIBUTION`、Keychain/Keystore 凭据封装
+  及 `VER-DMC-SOCKET-PROTECT` 的平台宿主集成验证。
 
 ## Related Changes
 
-- None
+- Commit `04642117`：提交 ADR `0056`/`0057`、`GLOSSARY.md` 术语及本主题初始规范。
+- 第 1 阶段核心底座（工作区待提交）：隔离 `xp-transport/server` 依赖，新增
+  `xp-proxy-core::socket_protect` 与 `Hysteria2` `connect_with_protector`，落地
+  `xp-client` 的 `fetch_protected.rs`、`local_proxy.rs`、`runtime.rs` 及 `ProjectionQuota`
+  持久化缓存。
 
 ## References
 

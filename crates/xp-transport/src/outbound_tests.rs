@@ -112,7 +112,7 @@ async fn a_completed_flow_holds_and_then_releases_its_lease() {
     let reality = read_tests::pooling(vec![vec![0, 0, 7]]).await;
     let pool = Pool {
         kind: Kind::Reality(Box::new(reality)),
-        options: DialOptions::default(),
+        protector: None,
     };
     let mut flow = timeout(
         Duration::from_secs(5),
