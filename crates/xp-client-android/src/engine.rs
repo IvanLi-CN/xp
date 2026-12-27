@@ -103,7 +103,23 @@ impl SingleProcessAndroidEngine {
             .enable_all()
             .build()
             .context("build android tokio runtime")?;
-        let session = ClientSession::load_or_init(config_path, profile)?;
+        let (session, startup_error) =
+            match ClientSession::load_or_init(config_path.clone(), profile) {
+                Ok(session) => (session, None),
+                Err(err) if config_path.exists() => {
+                    let corrupt_path = config_path.with_extension("json.corrupt");
+                    if std::fs::rename(&config_path, &corrupt_path).is_err() {
+                        let _ = std::fs::remove_file(&config_path);
+                    }
+                    eprintln!("xp-client-android quarantined corrupt config: {err}");
+                    let fallback = ClientSession::load_or_init(config_path, profile)?;
+                    (
+                        fallback,
+                        Some(format!("配置文件异常，已回退默认配置：{err}")),
+                    )
+                }
+                Err(err) => return Err(err),
+            };
         Ok(Self {
             rt,
             session: Arc::new(AsyncMutex::new(session)),
@@ -112,7 +128,7 @@ impl SingleProcessAndroidEngine {
             ui_observer: Mutex::new(None),
             connecting: Mutex::new(false),
             revoked: Mutex::new(false),
-            last_error: Mutex::new(None),
+            last_error: Mutex::new(startup_error),
         })
     }
 
@@ -243,6 +259,14 @@ impl SingleProcessAndroidEngine {
         self.last_error.lock().expect("last_error").clone()
     }
 
+    fn block_on_session<F: std::future::Future>(&self, fut: F) -> F::Output {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| self.rt.handle().block_on(fut))
+        } else {
+            self.rt.block_on(fut)
+        }
+    }
+
     /// Starts (or replaces) the tunnel using an owned `tunFd` and `VpnService.protect`.
     pub fn start_vpn_with_fd(&self, tun_fd: OwnedFd, protect: ProtectFn) -> Result<()> {
         let protector: Arc<dyn SocketProtector> = Arc::new(AndroidSocketProtector::new(protect));
@@ -250,7 +274,7 @@ impl SingleProcessAndroidEngine {
         *self.revoked.lock().expect("revoked") = false;
         *self.connecting.lock().expect("connecting") = true;
         self.emit_snapshot();
-        let result = self.rt.block_on(async {
+        let result = self.block_on_session(async {
             let mut guard = self.session.lock().await;
             guard.set_ingress_mode(ClientIngressMode::Tun).await?;
             guard.connect(Some(protector)).await?;
@@ -272,7 +296,7 @@ impl SingleProcessAndroidEngine {
     /// Stops the active VPN tunnel cleanly and clears cached socket protector.
     pub fn stop_vpn(&self) {
         *self.connecting.lock().expect("connecting") = false;
-        self.rt.block_on(async {
+        self.block_on_session(async {
             let mut guard = self.session.lock().await;
             guard.detach_packet_io();
             guard.disconnect().await;
@@ -290,7 +314,7 @@ impl SingleProcessAndroidEngine {
     /// Refreshes outbound pools and DNS cache on Wi-Fi / cellular network transitions.
     pub fn on_network_changed(&self) {
         let protector = self.active_protector.lock().expect("protector").clone();
-        self.rt.block_on(async {
+        self.block_on_session(async {
             let mut guard = self.session.lock().await;
             let _ = guard.notify_network_changed(protector).await;
         });
@@ -298,8 +322,7 @@ impl SingleProcessAndroidEngine {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.rt
-            .block_on(async { self.session.lock().await.is_connected() })
+        self.block_on_session(async { self.session.lock().await.is_connected() })
     }
 
     pub fn is_revoked(&self) -> bool {
@@ -311,7 +334,7 @@ impl SingleProcessAndroidEngine {
     }
 
     pub fn status_payload(&self) -> AndroidStatusPayload {
-        let (connected, mtu, disallowed_apps) = self.rt.block_on(async {
+        let (connected, mtu, disallowed_apps) = self.block_on_session(async {
             let guard = self.session.lock().await;
             let apps = guard
                 .config()
@@ -339,10 +362,18 @@ impl SingleProcessAndroidEngine {
         let observer = self.ui_observer.lock().expect("observer").clone();
         let connecting = *self.connecting.lock().expect("connecting");
         if let Some(cb) = observer {
-            let view = self
-                .rt
-                .block_on(async { self.session.lock().await.snapshot_view(connecting) });
-            cb(&view);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let session = Arc::clone(&self.session);
+                self.rt.spawn(async move {
+                    let view = session.lock().await.snapshot_view(connecting);
+                    cb(&view);
+                });
+            } else {
+                let view = self
+                    .rt
+                    .block_on(async { self.session.lock().await.snapshot_view(connecting) });
+                cb(&view);
+            }
         }
     }
 }

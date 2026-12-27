@@ -58,6 +58,13 @@
   `scripts/android/build-apk.sh`（`--target aarch64-linux-android` 依赖隔离、`ANDROID_JAR`
   自动探测、`--locked`），并在 `agent-vm` 完成 `arm64-v8a` / `x86_64` 双 ABI release 与
   debug APK 构建。
+- Android 真机问题修复与Android 13 device 验证：升级 `agent-vm` NDK 至 `30.0.16248370`（Clang 21）
+  以满足 `skia-bindings v0.157.0` 对 `std::__ndk1::__hash_memory` 的链接要求并在构建脚本加入
+  NDK r30+ 与 `llvm-nm` C++ ABI 符号门禁；补齐 `Window.safe-area-insets`、损坏配置隔离回退、
+  JNI 异常清理、`XPClient` 日志、API 34+ `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` 与
+  `XpTileService` `PendingIntent` 重载及通知栏「断开」按钮；修复点击连接时 `tokio-rt-worker`
+  触发 `emit_snapshot()` 嵌套 `block_on` 的 `SIGABRT`，并通过Android 13 device 实机 `VpnService` +
+  `SS2022` 分流与后台保活验证。
 
 ## References
 

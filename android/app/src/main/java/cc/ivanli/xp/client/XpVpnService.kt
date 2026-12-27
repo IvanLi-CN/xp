@@ -5,14 +5,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -21,6 +24,7 @@ import org.json.JSONObject
 /** Foreground VpnService running in the default app process sharing ClientRuntime. */
 class XpVpnService : VpnService() {
     companion object {
+        private const val TAG = "XPClient"
         const val ACTION_START = "cc.ivanli.xp.client.START_VPN"
         const val ACTION_STOP = "cc.ivanli.xp.client.STOP_VPN"
         const val ACTION_RELOAD = "cc.ivanli.xp.client.RELOAD_VPN"
@@ -40,12 +44,18 @@ class XpVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
+        Log.i(TAG, "XpVpnService.onStartCommand action=$action")
         if (action == ACTION_STOP) {
             sessionGen.incrementAndGet()
             teardown()
             return START_NOT_STICKY
         }
-        startForeground(NOTIF_ID, buildNotification("正在连接…"))
+        val notif = buildNotification("正在连接…")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
         // Idempotent: ensures engine exists if started from TileService or Always-on VPN.
         NativeBridge.nativeInit(File(filesDir, "config.json").absolutePath, false)
         val gen = sessionGen.incrementAndGet()
@@ -115,11 +125,17 @@ class XpVpnService : VpnService() {
             }
         }
 
-        val pfd = builder.establish() ?: return false
+        val pfd = builder.establish()
+        if (pfd == null) {
+            Log.e(TAG, "VpnService.Builder.establish() returned null")
+            return false
+        }
         tunInterface = pfd
         // Hand ownership of a duped descriptor to Rust while keeping pfd open for lifecycle.
         val dupFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
-        return NativeBridge.nativeStartVpn(this, dupFd)
+        val ok = NativeBridge.nativeStartVpn(this, dupFd)
+        Log.i(TAG, "nativeStartVpn result=$ok mtu=$mtu")
+        return ok
     }
 
     private fun registerNetworkCallback(gen: Long) {
@@ -174,6 +190,7 @@ class XpVpnService : VpnService() {
     }
 
     private fun teardown() {
+        Log.i(TAG, "XpVpnService.teardown")
         closeTunnelOnly()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -194,12 +211,23 @@ class XpVpnService : VpnService() {
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val stopIntent = Intent(this, XpVpnService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopAction = Notification.Action.Builder(null, "断开", stopPi).build()
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("XP")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setOngoing(true)
             .setContentIntent(pi)
+            .addAction(stopAction)
             .build()
     }
 

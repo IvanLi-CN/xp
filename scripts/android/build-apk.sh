@@ -14,6 +14,13 @@ if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
   exit 2
 fi
 
+NDK_REV="$(awk -F= '/^Pkg\.Revision/ {gsub(/[[:space:]]/, "", $2); print $2}' "$ANDROID_NDK_HOME/source.properties" 2>/dev/null || true)"
+NDK_MAJOR="${NDK_REV%%.*}"
+if [[ -z "$NDK_MAJOR" || ! "$NDK_MAJOR" =~ ^[0-9]+$ || "$NDK_MAJOR" -lt 30 ]]; then
+  echo "error: ANDROID_NDK_HOME must be NDK r30+ (found '${NDK_REV:-unknown}'); skia-bindings prebuilts require NDK r30+ libc++ for std::__ndk1::__hash_memory" >&2
+  exit 2
+fi
+
 if [[ -z "${ANDROID_JAR:-}" ]]; then
   ANDROID_SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [[ -n "$ANDROID_SDK_DIR" && -d "$ANDROID_SDK_DIR/platforms" ]]; then
@@ -49,6 +56,26 @@ cargo ndk \
   -t x86_64 \
   -o android/app/src/main/jniLibs \
   build --locked --release -p xp-client-android
+
+# Fail fast if any C++ standard library / ABI symbol remains unresolved in the linked .so.
+LLVM_NM="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -mindepth 3 -maxdepth 3 -name llvm-nm 2>/dev/null | head -n 1 || true)"
+if [[ -z "$LLVM_NM" || ! -x "$LLVM_NM" ]]; then
+  echo "error: llvm-nm not found under $ANDROID_NDK_HOME/toolchains/llvm/prebuilt" >&2
+  exit 2
+fi
+for abi in arm64-v8a x86_64; do
+  so="android/app/src/main/jniLibs/${abi}/libxp_client_android.so"
+  if [[ ! -f "$so" ]]; then
+    echo "error: expected native library missing: $so" >&2
+    exit 1
+  fi
+  undef_cpp="$("$LLVM_NM" -Du "$so" | grep -v '@LIBC' | grep -E '(_ZNSt|_ZSt|__cxa_)' || true)"
+  if [[ -n "$undef_cpp" ]]; then
+    echo "error: unresolved C++ ABI symbols in $so:" >&2
+    echo "$undef_cpp" >&2
+    exit 1
+  fi
+done
 
 cd "$REPO_ROOT/android"
 if [[ -x "./gradlew" ]]; then

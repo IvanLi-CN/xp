@@ -47,15 +47,20 @@
   `/Library/PrivilegedHelperTools`（`root:wheel 0755`）；`packaging/macos/` 与
   `scripts/macos/{build-app,run-app,render-cask}` 提供 `.app` 与 Homebrew Cask 打包；未在自动
   测试中修改宿主真实代理/路由/DNS/Keychain）。
-- `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主、JNI 全链路接线与 `agent-vm` Android
-  NDK/Gradle 双 ABI APK 构建，待真机/模拟器运行时验证（`crates/xp-client-android` 无条件编译
-  `jni_bridge.rs` 与 `AndroidPlatformHooks`，由 `UiController` 通过 `MainActivity` JNI
-  回调拉起 VPN 授权/启停/重载与剪贴板；`android_main` 补齐 `slint::ComponentHandle` 导入；
-  `SingleProcessAndroidEngine` 透传 `connecting` 与 `mtu` 并在冷启动遵循持久化
-  `low_memory_hard`；`XpVpnService` 采用后台单线程 `ExecutorService` + 代次号避免主线程 ANR，
-  使用 `10.0.0.2/30` 与 DNS `10.0.0.1`，并在 `NetworkCallback` 中过滤 `NET_CAPABILITY_NOT_VPN`
-  去重防风暴；补齐 `ic_launcher.xml` 与 `proguard-rules.pro`；已在 `agent-vm` 跑通
-  `scripts/android/build-apk.sh`（`--locked --release`）与 `gradle assembleDebug`）。
+- `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主、JNI 全链路接线、NDK r30 双 ABI APK 构建与
+  Android 13 device 真机运行验证（`crates/xp-client-android` 无条件编译 `jni_bridge.rs` 与
+  `AndroidPlatformHooks`，由 `UiController` 通过 `MainActivity` JNI 回调拉起 VPN 授权、启停、
+  重载与剪贴板，并在 `jni_bridge.rs` 中清理待处理 Java 异常及输出 `nativeStartVpn` 错误日志；
+  `SingleProcessAndroidEngine` 隔离损坏 `config.json` 为 `config.json.corrupt` 并回退默认配置，
+  通过 `block_on_session` 与 worker 异步 `emit_snapshot` 避免 Tokio 工作线程嵌套 `block_on`
+  触发 `SIGABRT`，冷启动遵循持久化 `low_memory_hard`；`xp-client-ui` `actions_prefs.rs` 在
+  `on_save_disallowed_apps` 回调前释放会话锁，且 `app_android.slint` 遵循
+  `Window.safe-area-insets` 避让状态栏与挖孔；`XpVpnService` 采用后台单线程 `ExecutorService`
+  + 代次号避免主线程 ANR，在 API 34+ 传递 `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`，常驻通知提供
+  应用内 `PendingIntent`「断开」按钮，使用 `10.0.0.2/30` 与 DNS `10.0.0.1`，并在
+  `NetworkCallback` 中过滤 `NET_CAPABILITY_NOT_VPN` 去重防风暴；`XpTileService` 在 API 34+ 改用
+  `PendingIntent` 版 `startActivityAndCollapse`；`scripts/android/build-apk.sh` 强制 NDK r30+
+  与 `llvm-nm` 未定义 C++ ABI 符号检查）。
 - `REQ-DMC-CONFIG-SUB`：已完成核心与 macOS/Android 接线（`ProjectionDocument`/`ProjectionState`
   补齐 `quota{}` 反序列化、持久化缓存与切换 Mihomo 时清空；`ClientConfig` 保持
   `schema_version: 1` 兼容并支持可选 `ingress` 块；`store::ensure_device_id` 落地原子 `0600`
@@ -119,20 +124,27 @@
     `SCM_RIGHTS` fd 移交、无 `lo0` 错误路由、`10.0.0.2 <-> 10.0.0.1` 系统 DNS 接管/回滚与
     启动陈旧快照恢复、`helper_install` 提权脚本与取消错误映射以及 `LaunchAgents` 启停；
     `scripts/macos/build-app.sh`、`render-cask.sh`、`bash -n` 与 `plutil -lint` 通过。
-  - `VER-DMC-ANDROID-DEVICE`（宿主单测与 APK 打包子集）：`xp-client-android`（5/5，含宿主
-    编译的 `jni_bridge.rs`）验证 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks`
-    启停/恢复/排除列表重载/剪贴板委托、持久化 `low_memory_hard` 冷启动继承、单进程 Activity
-    解绑/重绑与 `onRevoke` 生命周期及 `AndroidManifest.xml` 无 `android:process` 子进程与
-    应用图标声明；已在 `agent-vm`（Ubuntu 24.04.5 LTS，Rust `1.96.0`，`cargo-ndk 4.1.2`，
-    NDK `27.2.12479018`，SDK 35，Gradle `8.11.1`）通过 `scripts/android/build-apk.sh`
-    （`--locked --release`）与 `gradle assembleDebug`，产出包含
-    `lib/arm64-v8a/libxp_client_android.so`、`lib/x86_64/libxp_client_android.so`、
-    `classes.dex` 与 `AndroidManifest.xml` 的 `target/android/app-release-unsigned.apk`（45M）
-    与 `target/android/app-debug.apk`（45M）。
+  - `VER-DMC-ANDROID-DEVICE`（已通过构建门禁与 Android 13 device 核心真机链路）：`xp-client-android`（7/7）
+    覆盖 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks` 启停/恢复/排除列表重载/
+    剪贴板委托、持久化 `low_memory_hard` 冷启动继承、损坏 `config.json` 隔离回退默认配置、
+    Tokio worker 线程调用 `PlatformHooks`（含已挂载 `ui_observer` 与无回调回退 `stop_vpn`）无
+    嵌套 `block_on` panic、单进程 Activity 解绑/重绑与 `onRevoke` 生命周期及
+    `AndroidManifest.xml` 无 `android:process` 子进程声明；已在 `agent-vm`（Ubuntu 24.04.5 LTS，
+    Rust `1.96.0`，`cargo-ndk 4.1.2`，NDK `30.0.16248370` Clang 21，SDK 35，Gradle `8.11.1`）
+    通过 `scripts/android/build-apk.sh`（含 NDK r30+ 与 `llvm-nm` 未定义 C++ ABI 符号门禁）与
+    `gradle assembleDebug` 产出双 ABI APK（45M/45M，零 Kotlin 弃用告警）。并在Android 13 device
+    （`arm64-v8a`，HyperOS `V816` / Android 13 API 33，`arm64-v8a`）完成实机端到端校验：单进程
+    冷启动（`PROCESSES_AFTER_LAUNCH=1`，`PROCESSES_WITH_VPN=1`，`config.json` `0600`）、Slint
+    `Skia (OpenGL)` 触控拉起 `VpnService.prepare`/`onActivityResult` 与 `tun0`
+    （`10.0.0.2/30`，DNS `10.0.0.1`，`mtu=1420`）、`xp_vpn_channel` 前台通知、真实 `xp-proxy`
+    `SS2022` 三域名规则分流（`proxied.xp-e2e.test` 经 Mac `xp-proxy` 出口
+    `192.168.31.129`、`direct.xp-e2e.test` 经 `VpnService.protect(fd)` 物理 Wi-Fi 出口
+    `192.168.31.181`、`rejected.xp-e2e.test` 返回 `curl (52)` 零泄露）、回桌面后 `tun0` 持续
+    可用（注：三个测试域名共享单 IP `192.168.31.129` 且受 DNS 缓存影响，回桌面复测命中直连
+    `192.168.31.181`）以及测试结束清理。
 - 待外部环境或授权后补齐的验证：
-  - API 26+ Android 真机/模拟器 `VpnService` 运行时验证（`VER-DMC-ANDROID-DEVICE` 运行时子集）：
-    真实 `VpnService.prepare`/`protect(fd)`、`NetworkCallback` 漫游、快捷磁贴与 Slint
-    `NativeActivity` 交互尚未在 Android 设备或模拟器上运行。
+  - Android 实机 Wi-Fi/蜂窝网络切换漫游、通知栏「断开」按钮及快捷磁贴手动交互（
+    `VER-DMC-ANDROID-DEVICE` 可选扩展项）：本次 Android 13 device 测试未触发跨网切换与人工磁贴/通知操作。
   - macOS 真实 `networksetup` Wi-Fi 系统代理切换与崩溃恢复、root `launchd` `xp-tun-helper`
     实机 `utun` 路由/DNS 切换及真实 Keychain 弹窗验证（`VER-DMC-MACOS-HOST`）：自动化测试未
     修改宿主网络或 Keychain。
@@ -157,12 +169,20 @@
   `OsRouteDnsOps` `lo0` 路由与 DNS 接管/回滚、补齐 `LaunchAgents`、`helper_install` 与
   物理上联监听；补齐 Android 宿主编译 JNI、`AndroidPlatformHooks`、`XpVpnService` 异步启动、
   `NET_CAPABILITY_NOT_VPN` 过滤、应用图标与 ProGuard 规则）。
-- Android `bindgen` 锁定与 APK 构建验证（当前工作区）：在 `Cargo.lock` 将 `bindgen 0.73.2`
-  的 `prettyplease` 依赖升级为 `0.3.1`（匹配 `syn 3.0.10`，保留 `prost-build` 等使用的
-  `0.2.37`），`scripts/android/build-apk.sh` 增加 `--target aarch64-linux-android`
-  `aws-lc-sys` 隔离校验、`ANDROID_JAR` 自动探测与 `cargo ndk ... build --locked`，修复
-  `jni_bridge.rs` `android_main` 缺少 `slint::ComponentHandle` 导入，并在 `agent-vm` 完成
-  `arm64-v8a` / `x86_64` 双 ABI release 与 debug APK 构建校验。
+- Android `bindgen` 锁定与 APK 构建验证：在 `Cargo.lock` 将 `bindgen 0.73.2` 的 `prettyplease`
+  依赖升级为 `0.3.1`（匹配 `syn 3.0.10`，保留 `prost-build` 等使用的 `0.2.37`），
+  `scripts/android/build-apk.sh` 增加 `--target aarch64-linux-android` `aws-lc-sys` 隔离校验、
+  `ANDROID_JAR` 自动探测与 `cargo ndk ... build --locked`，修复 `jni_bridge.rs` `android_main`
+  缺少 `slint::ComponentHandle` 导入。
+- Android 真机加固与Android 13 device 端到端验证（当前工作区）：针对 `skia-bindings v0.157.0` 预编译
+  库依赖 NDK r30 Clang 21 `std::__ndk1::__hash_memory` 的问题，在
+  `scripts/android/build-apk.sh` 强制 NDK r30+ 与 `llvm-nm` 未定义 C++ ABI 符号门禁；修复
+  `app_android.slint` `Window.safe-area-insets` 避让、损坏 `config.json` 隔离回退默认配置、
+  Tokio worker 线程调用 `emit_snapshot()` 嵌套 `block_on` 导致的 `SIGABRT`（新增
+  `block_on_session` 与异步 `emit_snapshot` 并补充回归单测）、`actions_prefs.rs` 提前释放会话
+  锁、JNI 待处理异常清理、API 34+ `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` 与 `XpTileService`
+  `PendingIntent` 重载及通知栏「断开」操作，并在Android 13 device（Android 13 / HyperOS `V816`）
+  通过真实 `xp-proxy` `SS2022` 分流与后台保活验证。
 
 ## References
 

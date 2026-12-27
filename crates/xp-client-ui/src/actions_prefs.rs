@@ -269,12 +269,10 @@ fn bind_shell_pref_callbacks(
             r.spawn(async move {
                 let mut guard = s.lock().await;
                 let was_connected = guard.is_connected();
-                let res = guard
-                    .set_disallowed_apps(apps)
-                    .await
-                    .and_then(|()| h.on_disallowed_apps_changed(was_connected));
+                let save_res = guard.set_disallowed_apps(apps).await;
                 let view = guard.snapshot_view(false);
                 drop(guard);
+                let res = save_res.and_then(|()| h.on_disallowed_apps_changed(was_connected));
                 dispatch_view(w.clone(), t, f, view);
                 match res {
                     Ok(()) => toast_on_ui(w, "已保存分应用排除列表"),

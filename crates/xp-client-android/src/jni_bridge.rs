@@ -158,9 +158,11 @@ fn call_void_method(
     let mut attach = jvm
         .attach_current_thread()
         .map_err(|e| anyhow::anyhow!("jni attach: {e}"))?;
-    attach
-        .call_method(target, method, "()V", &[])
-        .map_err(|e| anyhow::anyhow!("MainActivity.{method} failed: {e}"))?;
+    let res = attach.call_method(target, method, "()V", &[]);
+    if res.is_err() {
+        clear_pending_exception(&mut attach);
+    }
+    res.map_err(|e| anyhow::anyhow!("MainActivity.{method} failed: {e}"))?;
     Ok(())
 }
 
@@ -176,10 +178,19 @@ fn call_string_method(
     let j_text = attach
         .new_string(arg)
         .map_err(|e| anyhow::anyhow!("jni new_string: {e}"))?;
-    attach
-        .call_method(target, method, "(Ljava/lang/String;)V", &[(&j_text).into()])
-        .map_err(|e| anyhow::anyhow!("MainActivity.{method} failed: {e}"))?;
+    let res = attach.call_method(target, method, "(Ljava/lang/String;)V", &[(&j_text).into()]);
+    if res.is_err() {
+        clear_pending_exception(&mut attach);
+    }
+    res.map_err(|e| anyhow::anyhow!("MainActivity.{method} failed: {e}"))?;
     Ok(())
+}
+
+fn clear_pending_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -205,17 +216,22 @@ pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeStartVpn(
         let mut attach = jvm
             .attach_current_thread()
             .map_err(|e| io::Error::other(format!("jni attach: {e}")))?;
-        let val = attach
-            .call_method(&service_ref, "protect", "(I)Z", &[raw_fd.into()])
-            .map_err(|e| io::Error::other(format!("VpnService.protect call failed: {e}")))?;
-        val.z()
+        let val = attach.call_method(&service_ref, "protect", "(I)Z", &[raw_fd.into()]);
+        if val.is_err() {
+            clear_pending_exception(&mut attach);
+        }
+        val.map_err(|e| io::Error::other(format!("VpnService.protect call failed: {e}")))?
+            .z()
             .map_err(|e| io::Error::other(format!("VpnService.protect return type: {e}")))
     });
     // Safety: Kotlin detached a freshly duped ParcelFileDescriptor for exclusive Rust ownership.
     let owned_fd = unsafe { OwnedFd::from_raw_fd(tun_fd) };
     match engine.start_vpn_with_fd(owned_fd, protect_fn) {
         Ok(()) => 1,
-        Err(_) => 0,
+        Err(err) => {
+            eprintln!("xp-client-android start_vpn_with_fd failed: {err:#}");
+            0
+        }
     }
 }
 

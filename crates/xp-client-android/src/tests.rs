@@ -212,3 +212,76 @@ fn android_engine_honors_persisted_low_memory_hard_profile() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn corrupt_config_quarantines_and_falls_back_to_defaults() {
+    let dir = scratch_dir("corrupt");
+    let cfg_path = dir.join("config.json");
+    std::fs::write(&cfg_path, "{ not valid json").unwrap();
+
+    let engine =
+        SingleProcessAndroidEngine::new(cfg_path.clone(), ResourceProfile::Soft).expect("fallback");
+    assert!(cfg_path.with_extension("json.corrupt").exists());
+    assert!(
+        engine
+            .last_error()
+            .as_deref()
+            .is_some_and(|msg| msg.contains("已回退默认配置"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hooks_invoked_on_tokio_worker_with_attached_ui_observer_do_not_panic() {
+    use crate::AndroidPlatformHooks;
+    use crate::engine::HostVpnCallbacks;
+    use xp_client_ui::PlatformHooks;
+
+    let dir = scratch_dir("nested-rt");
+    let engine = Arc::new(
+        SingleProcessAndroidEngine::new(dir.join("config.json"), ResourceProfile::Soft)
+            .expect("engine"),
+    );
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_cb = Arc::clone(&seen);
+    engine.attach_ui_observer(Arc::new(move |_view| {
+        seen_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    engine.set_host_callbacks(HostVpnCallbacks {
+        start_vpn: Arc::new(|| Ok(())),
+        stop_vpn: Arc::new(|| Ok(())),
+        reload_vpn: Arc::new(|| Ok(())),
+        copy_text: Arc::new(|_| Ok(())),
+    });
+
+    let hooks = Arc::new(AndroidPlatformHooks::new(Arc::clone(&engine)));
+    let handle = engine.runtime_handle();
+    let hooks_worker = Arc::clone(&hooks);
+    handle
+        .block_on(handle.spawn(async move {
+            hooks_worker
+                .handle_connection_toggle(false)
+                .unwrap()
+                .unwrap();
+            hooks_worker.on_disallowed_apps_changed(true).unwrap();
+            hooks_worker.on_recover_host_state().unwrap();
+            hooks_worker
+                .handle_connection_toggle(true)
+                .unwrap()
+                .unwrap();
+        }))
+        .expect("worker task must not panic");
+
+    engine.clear_host_callbacks();
+    let hooks_fallback = Arc::clone(&hooks);
+    handle
+        .block_on(handle.spawn(async move {
+            hooks_fallback
+                .handle_connection_toggle(true)
+                .unwrap()
+                .unwrap();
+        }))
+        .expect("fallback stop_vpn on worker must not panic");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
