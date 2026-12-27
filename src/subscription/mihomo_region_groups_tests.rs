@@ -148,8 +148,8 @@ rules:
         let direct_root: Value = serde_yaml::from_str(&direct_yaml).unwrap();
         assert!(provider_root.get("x-xp").is_none());
         assert!(direct_root.get("x-xp").is_none());
-        provider_outputs.push(provider_root);
-        direct_outputs.push(direct_root);
+        provider_outputs.push(provider_yaml);
+        direct_outputs.push(direct_yaml);
     }
 
     assert_eq!(provider_outputs[1], provider_outputs[0]);
@@ -182,6 +182,10 @@ proxy-groups:
       - "🌟 <region>"
       - "🛬 <node>"
       - "DIRECT"
+  - name: "RegionOnly"
+    type: select
+    proxies:
+      - "🌟 <region>"
   - name: "🔒 Japan"
     type: select
     proxies: ["DIRECT"]
@@ -305,6 +309,7 @@ rules:
             group_proxy_names(&root, "🎵 Spotify"),
             vec!["💎 节点选择", "🛬 Tokyo-A", "🛬 Tokyo-B", "DIRECT"]
         );
+        assert_eq!(group_proxy_names(&root, "RegionOnly"), vec!["DIRECT"]);
     }
 }
 
@@ -405,6 +410,7 @@ proxy-groups:
     proxies: ["🌟 Japan"]
 rules: []
 "#,
+            "",
             "🌟 Japan",
         ),
         (
@@ -416,6 +422,7 @@ proxy-groups:
     proxies: ["🔒 US"]
 rules: []
 "#,
+            "",
             "🔒 US",
         ),
         (
@@ -427,6 +434,7 @@ proxy-groups:
     proxies: ["🤯 Japan"]
 rules: []
 "#,
+            "",
             "🤯 Japan",
         ),
         (
@@ -435,6 +443,7 @@ rules: []
 rules:
   - MATCH,🌟 Japan
 "#,
+            "",
             "🌟 Japan",
         ),
         (
@@ -443,14 +452,43 @@ rules:
 rules:
   - MATCH,🔒 US
 "#,
+            "",
+            "🔒 US",
+        ),
+        (
+            "x-xp:\n  region-groups: false\nrules: []\n",
+            concat!(
+                "- name: custom-dialer-jp\n",
+                "  type: ss\n",
+                "  server: custom.example.com\n",
+                "  port: 443\n",
+                "  cipher: 2022-blake3-aes-128-gcm\n",
+                "  password: \"abc:def\"\n",
+                "  udp: true\n",
+                "  dialer-proxy: 🌟 Japan\n",
+            ),
+            "🌟 Japan",
+        ),
+        (
+            "x-xp:\n  region-groups: false\nrules: []\n",
+            concat!(
+                "- name: custom-dialer-us\n",
+                "  type: ss\n",
+                "  server: custom.example.com\n",
+                "  port: 443\n",
+                "  cipher: 2022-blake3-aes-128-gcm\n",
+                "  password: \"abc:def\"\n",
+                "  udp: true\n",
+                "  dialer-proxy: 🔒 US\n",
+            ),
             "🔒 US",
         ),
     ];
 
-    for (mixin_yaml, expected_target) in cases {
+    for (mixin_yaml, extra_proxies_yaml, expected_target) in cases {
         let profile = UserMihomoProfile {
             mixin_yaml: mixin_yaml.to_string(),
-            extra_proxies_yaml: String::new(),
+            extra_proxies_yaml: extra_proxies_yaml.to_string(),
             extra_proxy_providers_yaml: String::new(),
         };
         let err = build_mihomo_provider_yaml_with_node_probes(
@@ -482,6 +520,7 @@ fn x_xp_invalid_schema_is_rejected_on_both_routes() {
         "x-xp: false\nport: 0\n",
         "x-xp: []\nport: 0\n",
         "x-xp: \"off\"\nport: 0\n",
+        "x-xp:\n  123: false\nport: 0\n",
         "x-xp:\n  region_groups: false\nport: 0\n",
         "x-xp:\n  unknown: true\nport: 0\n",
         "x-xp:\n  region-groups: \"false\"\nport: 0\n",

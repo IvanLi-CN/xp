@@ -4,7 +4,9 @@ This document defines the owner-facing Mihomo topology that `xp` must render aft
 
 ## Region Group Graph
 
-For every managed region in `{Japan, HongKong, Taiwan, Korea, Singapore, US, Other}`, the generated region groups must obey the same one-way graph:
+By default (unless disabled via `x-xp.region-groups: false`; see `Mixin Render Directives (x-xp)`),
+for every managed region in `{Japan, HongKong, Taiwan, Korea, Singapore, US, Other}`, the generated
+region groups must obey the same one-way graph:
 
 ```text
 🌟 {Region}  --hidden fallback-->  🔒 {Region}  --visible select-->  leaf proxies
@@ -30,7 +32,8 @@ The generated system aggregate groups must obey these contracts:
 
 - `🔒 高质量` is visible and owner-facing.
 - `🔒 高质量` must be `type: select`.
-- `🔒 高质量` must include hidden region wrapper groups `🌟 {Region}`.
+- `🔒 高质量` must include hidden region wrapper groups `🌟 {Region}` by default (omitted when
+  `x-xp.region-groups: false`).
 - `🔒 高质量` must include landing groups `🛬 {base}` when present.
 - On the non-provider route, `🔒 高质量` must include raw managed reality proxies
   `{base}-reality` when present.
@@ -44,10 +47,12 @@ The generated system aggregate groups must obey these contracts:
 - `🤯 All` is hidden.
 - `🤯 All` must be `type: url-test`.
 - `🤯 All` must reference each generated `🛬 {base}` first in deterministic base order, followed
-  by hidden region wrapper groups `🌟 {Region}` in canonical region order.
+  by hidden region wrapper groups `🌟 {Region}` in canonical region order by default (omitted when
+  `x-xp.region-groups: false`).
 - `🚀 节点选择` is the visible owner-facing node selector.
 - `🚀 节点选择` must be `type: select`.
-- `🚀 节点选择` must contain hidden region wrapper groups `🌟 {Region}`.
+- `🚀 节点选择` must contain hidden region wrapper groups `🌟 {Region}` by default (omitted when
+  `x-xp.region-groups: false`).
 - `🚀 节点选择` must contain all `🛬 {base}` landing groups before direct Reality
   candidates.
 - On the non-provider route, direct Reality candidates are raw managed proxies `{base}-reality`.
@@ -71,7 +76,8 @@ The generated system-managed `proxy-groups` block must be deterministic after fi
 
 Required constraints:
 
-- The system-owned sequence must be ordered as:
+- The system-owned sequence must be ordered as (region-group blocks are omitted when
+  `x-xp.region-groups: false`):
   `🔒 高质量`
   `-> 💎 高质量`
   `-> all visible region groups in canonical region order`

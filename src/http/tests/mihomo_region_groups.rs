@@ -229,3 +229,76 @@ async fn subscription_render_returns_400_for_stored_invalid_x_xp() {
     let body = body_json(res).await;
     assert_eq!(body["error"]["code"], "invalid_request");
 }
+
+#[tokio::test]
+async fn provider_and_mirror_routes_honor_x_xp_region_groups_false() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixtures = setup_subscription_fixtures(&tmp, &app).await;
+    let user_id = fixtures.user_id.clone();
+    let token = fixtures.subscription_token.clone();
+    let mixin = r#"x-xp:
+  region-groups: false
+port: 0
+rule-providers:
+  ads:
+    type: http
+    behavior: domain
+    url: https://rules.example/ads.yaml
+rules:
+  - MATCH,💎 节点选择
+"#;
+
+    let put_res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "PUT",
+            &format!("/api/admin/users/{user_id}/subscription-mihomo-profile"),
+            json!({
+                "mixin_yaml": mixin,
+                "extra_proxies_yaml": "",
+                "extra_proxy_providers_yaml": "",
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+
+    for (uri, expect_mirror) in [
+        (format!("/api/sub/{token}/mihomo/provider"), false),
+        (
+            format!("/api/sub/{token}?format=mihomo&external_resources=mirror"),
+            true,
+        ),
+    ] {
+        let res = app.clone().oneshot(req("GET", &uri)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "uri={uri}");
+        let yaml: YamlValue = serde_yaml::from_str(&body_text(res).await).unwrap();
+        assert!(yaml.get("x-xp").is_none(), "uri={uri} must strip x-xp");
+        let group_names = yaml
+            .get("proxy-groups")
+            .and_then(YamlValue::as_sequence)
+            .expect("proxy-groups must exist")
+            .iter()
+            .filter_map(|g| g.get("name").and_then(YamlValue::as_str))
+            .collect::<Vec<_>>();
+        assert!(
+            !group_names
+                .iter()
+                .any(|name| REGION_GROUP_NAMES.contains(name)),
+            "uri={uri} must omit region groups: {group_names:?}"
+        );
+        let rule_url = yaml["rule-providers"]["ads"]["url"]
+            .as_str()
+            .expect("rule provider url must remain");
+        if expect_mirror {
+            assert!(
+                rule_url.contains("/api/mihomo/resources/"),
+                "mirror route must rewrite url: {rule_url}"
+            );
+        } else {
+            assert_eq!(rule_url, "https://rules.example/ads.yaml");
+        }
+    }
+}

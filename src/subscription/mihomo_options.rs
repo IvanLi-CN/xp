@@ -64,7 +64,7 @@ pub(super) fn take_mihomo_render_options(
     root: &mut serde_yaml::Mapping,
 ) -> Result<MihomoRenderOptions, SubscriptionError> {
     let key = serde_yaml::Value::String(MIHOMO_XP_OPTIONS_KEY.to_string());
-    let Some(value) = root.remove(&key) else {
+    let Some(value) = root.shift_remove(&key) else {
         return Ok(MihomoRenderOptions::default());
     };
     parse_mihomo_render_options_value(&value)
