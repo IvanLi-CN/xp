@@ -1,6 +1,6 @@
 //! Process-wide Android engine shared across Activity, VpnService, and TileService.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -63,7 +63,21 @@ pub struct AndroidStatusPayload {
     pub version: String,
     pub connected: bool,
     pub revoked: bool,
+    pub mtu: u32,
     pub disallowed_apps: Vec<String>,
+}
+
+/// Callback invoking a host Android action without arguments.
+pub type HostActionFn = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+/// Callback copying text onto the Android clipboard.
+pub type HostCopyFn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+/// Host callbacks registered by `MainActivity` so Slint UI drives `XpVpnService`.
+pub struct HostVpnCallbacks {
+    pub start_vpn: HostActionFn,
+    pub stop_vpn: HostActionFn,
+    pub reload_vpn: HostActionFn,
+    pub copy_text: HostCopyFn,
 }
 
 /// UI observer notified when VPN state changes; detaching never stops the active tunnel.
@@ -76,8 +90,11 @@ pub struct SingleProcessAndroidEngine {
     rt: Runtime,
     session: Arc<AsyncMutex<ClientSession>>,
     active_protector: Mutex<Option<Arc<dyn SocketProtector>>>,
+    host_callbacks: Mutex<Option<HostVpnCallbacks>>,
     ui_observer: Mutex<Option<UiObserver>>,
+    connecting: Mutex<bool>,
     revoked: Mutex<bool>,
+    last_error: Mutex<Option<String>>,
 }
 
 impl SingleProcessAndroidEngine {
@@ -91,8 +108,11 @@ impl SingleProcessAndroidEngine {
             rt,
             session: Arc::new(AsyncMutex::new(session)),
             active_protector: Mutex::new(None),
+            host_callbacks: Mutex::new(None),
             ui_observer: Mutex::new(None),
+            connecting: Mutex::new(false),
             revoked: Mutex::new(false),
+            last_error: Mutex::new(None),
         })
     }
 
@@ -129,11 +149,107 @@ impl SingleProcessAndroidEngine {
         *self.ui_observer.lock().expect("observer") = None;
     }
 
+    /// Registers `MainActivity` callbacks used by [`crate::AndroidPlatformHooks`].
+    pub fn set_host_callbacks(&self, callbacks: HostVpnCallbacks) {
+        *self.host_callbacks.lock().expect("host_callbacks") = Some(callbacks);
+    }
+
+    /// Clears `MainActivity` callbacks on `Activity.onDestroy()` without stopping VPN.
+    pub fn clear_host_callbacks(&self) {
+        *self.host_callbacks.lock().expect("host_callbacks") = None;
+    }
+
+    pub fn request_host_start_vpn(&self) -> Result<()> {
+        let cb = self
+            .host_callbacks
+            .lock()
+            .expect("host_callbacks")
+            .as_ref()
+            .map(|c| Arc::clone(&c.start_vpn));
+        let Some(start) = cb else {
+            bail!("Android Activity 尚未就绪，无法启动 VPN");
+        };
+        *self.connecting.lock().expect("connecting") = true;
+        *self.last_error.lock().expect("last_error") = None;
+        self.emit_snapshot();
+        if let Err(err) = start() {
+            *self.connecting.lock().expect("connecting") = false;
+            *self.last_error.lock().expect("last_error") = Some(err.to_string());
+            self.emit_snapshot();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn request_host_stop_vpn(&self) -> Result<()> {
+        let cb = self
+            .host_callbacks
+            .lock()
+            .expect("host_callbacks")
+            .as_ref()
+            .map(|c| Arc::clone(&c.stop_vpn));
+        let Some(stop) = cb else {
+            self.stop_vpn();
+            return Ok(());
+        };
+        stop()
+    }
+
+    pub fn request_host_reload_vpn(&self) -> Result<()> {
+        let cb = self
+            .host_callbacks
+            .lock()
+            .expect("host_callbacks")
+            .as_ref()
+            .map(|c| Arc::clone(&c.reload_vpn));
+        let Some(reload) = cb else {
+            return Ok(());
+        };
+        *self.connecting.lock().expect("connecting") = true;
+        self.emit_snapshot();
+        if let Err(err) = reload() {
+            *self.connecting.lock().expect("connecting") = false;
+            *self.last_error.lock().expect("last_error") = Some(err.to_string());
+            self.emit_snapshot();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn request_host_copy_text(&self, text: &str) -> Result<()> {
+        let cb = self
+            .host_callbacks
+            .lock()
+            .expect("host_callbacks")
+            .as_ref()
+            .map(|c| Arc::clone(&c.copy_text));
+        let Some(copy) = cb else {
+            bail!("Android Activity 尚未就绪，无法复制");
+        };
+        copy(text)
+    }
+
+    pub fn on_vpn_permission_denied(&self, message: &str) {
+        *self.connecting.lock().expect("connecting") = false;
+        *self.last_error.lock().expect("last_error") = Some(message.to_owned());
+        self.emit_snapshot();
+    }
+
+    pub fn clear_revoked(&self) {
+        *self.revoked.lock().expect("revoked") = false;
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().expect("last_error").clone()
+    }
+
     /// Starts (or replaces) the tunnel using an owned `tunFd` and `VpnService.protect`.
     pub fn start_vpn_with_fd(&self, tun_fd: OwnedFd, protect: ProtectFn) -> Result<()> {
         let protector: Arc<dyn SocketProtector> = Arc::new(AndroidSocketProtector::new(protect));
         *self.active_protector.lock().expect("protector") = Some(Arc::clone(&protector));
         *self.revoked.lock().expect("revoked") = false;
+        *self.connecting.lock().expect("connecting") = true;
+        self.emit_snapshot();
         let result = self.rt.block_on(async {
             let mut guard = self.session.lock().await;
             guard.set_ingress_mode(ClientIngressMode::Tun).await?;
@@ -142,16 +258,20 @@ impl SingleProcessAndroidEngine {
             guard.attach_packet_io(packet_io)?;
             Ok::<(), anyhow::Error>(())
         });
-        if result.is_err() {
+        *self.connecting.lock().expect("connecting") = false;
+        if let Err(err) = result {
+            *self.last_error.lock().expect("last_error") = Some(err.to_string());
             self.stop_vpn();
-            return result;
+            return Err(err);
         }
+        *self.last_error.lock().expect("last_error") = None;
         self.emit_snapshot();
         Ok(())
     }
 
     /// Stops the active VPN tunnel cleanly and clears cached socket protector.
     pub fn stop_vpn(&self) {
+        *self.connecting.lock().expect("connecting") = false;
         self.rt.block_on(async {
             let mut guard = self.session.lock().await;
             guard.detach_packet_io();
@@ -186,8 +306,12 @@ impl SingleProcessAndroidEngine {
         *self.revoked.lock().expect("revoked")
     }
 
+    pub fn is_connecting(&self) -> bool {
+        *self.connecting.lock().expect("connecting")
+    }
+
     pub fn status_payload(&self) -> AndroidStatusPayload {
-        let (connected, disallowed_apps) = self.rt.block_on(async {
+        let (connected, mtu, disallowed_apps) = self.rt.block_on(async {
             let guard = self.session.lock().await;
             let apps = guard
                 .config()
@@ -195,12 +319,14 @@ impl SingleProcessAndroidEngine {
                 .as_ref()
                 .map(|i| i.disallowed_apps.clone())
                 .unwrap_or_default();
-            (guard.is_connected(), apps)
+            let mtu = u32::try_from(guard.config().tun.mtu).unwrap_or(1420);
+            (guard.is_connected(), mtu, apps)
         });
         AndroidStatusPayload {
             version: xp_client::version().to_owned(),
             connected,
             revoked: *self.revoked.lock().expect("revoked"),
+            mtu,
             disallowed_apps,
         }
     }
@@ -211,10 +337,11 @@ impl SingleProcessAndroidEngine {
 
     fn emit_snapshot(&self) {
         let observer = self.ui_observer.lock().expect("observer").clone();
+        let connecting = *self.connecting.lock().expect("connecting");
         if let Some(cb) = observer {
             let view = self
                 .rt
-                .block_on(async { self.session.lock().await.snapshot_view(false) });
+                .block_on(async { self.session.lock().await.snapshot_view(connecting) });
             cb(&view);
         }
     }

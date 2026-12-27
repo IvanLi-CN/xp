@@ -41,9 +41,16 @@
 - Commit `7d88e8a3`（第 3 阶段 macOS `Privileged TUN Helper`）：拆分 `xp-client-ui` 的
   `actions.rs`，新增 `xp-tun-helper`、`scm_rights.rs`、`net_route.rs`、`dock.rs` 与
   `launchd` plist，经 `SCM_RIGHTS` 将 `utun` fd 移交主进程并在断开时确定性回滚。
-- Android 单进程 `VpnService` 宿主：新增 `crates/xp-client-android`、`android/` Kotlin/Gradle
-  工程与 `scripts/android/build-apk.sh`，保持 `MainActivity`、`XpVpnService` 与
-  `XpTileService` 共享默认应用进程。
+- Commit `92ef98c4`（Android 单进程 `VpnService` 宿主）：新增 `crates/xp-client-android`、
+  `android/` Kotlin/Gradle 工程与 `scripts/android/build-apk.sh`，保持 `MainActivity`、
+  `XpVpnService` 与 `XpTileService` 共享默认应用进程。
+- 客户端基本功能加固：分离引导 DNS（默认 `223.5.5.5:53`）与隧道内 DNS（默认 `1.1.1.1:53`）
+  并持久化桌面/移动端壳偏好；通过 `SS2022` 端到端测试验证系统代理与 `UtunPacketIo`
+  `10.0.0.2/30 <-> 10.0.0.1/30` DNS 域名关联分流；`xp-client-ui` 在每次构建校验双端 `.slint`
+  入口；macOS 修复 `OsRouteDnsOps` 的 `lo0` 路由毒化并补齐系统 DNS 快照接管/回滚、
+  `PrivilegedHelperTools` 安装闭环、`LaunchAgents` 与物理上联切换监听；Android 补齐宿主编译
+  JNI 桥接、`AndroidPlatformHooks`、后台 `ExecutorService` 建连、`NET_CAPABILITY_NOT_VPN`
+  网络回调去重、矢量图标与 ProGuard 规则。
 
 ## References
 

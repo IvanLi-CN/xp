@@ -1,10 +1,13 @@
 //! Android single-process engine shared by Activity, VpnService, and TileService (ADR 0056).
 
+pub mod android_hooks;
 pub mod engine;
-#[cfg(target_os = "android")]
 pub mod jni_bridge;
 
-pub use engine::{AndroidSocketProtector, AndroidStatusPayload, SingleProcessAndroidEngine};
+pub use android_hooks::AndroidPlatformHooks;
+pub use engine::{
+    AndroidSocketProtector, AndroidStatusPayload, HostVpnCallbacks, SingleProcessAndroidEngine,
+};
 
 #[cfg(test)]
 mod tests;

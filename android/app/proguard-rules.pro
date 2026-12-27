@@ -1,0 +1,3 @@
+-keep class cc.ivanli.xp.client.MainActivity { *; }
+-keep class cc.ivanli.xp.client.XpVpnService { *; }
+-keep class cc.ivanli.xp.client.NativeBridge { *; }

@@ -8,6 +8,12 @@ object NativeBridge {
 
     external fun nativeInit(configPath: String, hardProfile: Boolean)
 
+    external fun nativeAttachActivity(activity: MainActivity)
+
+    external fun nativeDetachActivity(activity: MainActivity)
+
+    external fun nativeOnVpnPermissionDenied(message: String)
+
     external fun nativeStartVpn(service: XpVpnService, tunFd: Int): Boolean
 
     external fun nativeStopVpn()

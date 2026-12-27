@@ -110,4 +110,105 @@ fn manifest_enforces_single_default_process_without_vpn_subprocess() {
         !text.contains("android:process"),
         "Android components must share the default app process (ADR 0056)"
     );
+    assert!(text.contains("android:icon=\"@drawable/ic_launcher\""));
+}
+
+#[test]
+fn android_hooks_delegate_toggle_recover_reload_and_copy() {
+    use crate::AndroidPlatformHooks;
+    use crate::engine::HostVpnCallbacks;
+    use std::sync::Mutex;
+    use xp_client_ui::PlatformHooks;
+
+    let dir = scratch_dir("hooks");
+    let engine = Arc::new(
+        SingleProcessAndroidEngine::new(dir.join("config.json"), ResourceProfile::Soft)
+            .expect("engine"),
+    );
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (e1, e2, e3, e4) = (
+        Arc::clone(&events),
+        Arc::clone(&events),
+        Arc::clone(&events),
+        Arc::clone(&events),
+    );
+    engine.set_host_callbacks(HostVpnCallbacks {
+        start_vpn: Arc::new(move || {
+            e1.lock().unwrap().push("start".to_owned());
+            Ok(())
+        }),
+        stop_vpn: Arc::new(move || {
+            e2.lock().unwrap().push("stop".to_owned());
+            Ok(())
+        }),
+        reload_vpn: Arc::new(move || {
+            e3.lock().unwrap().push("reload".to_owned());
+            Ok(())
+        }),
+        copy_text: Arc::new(move |s| {
+            e4.lock().unwrap().push(format!("copy:{s}"));
+            Ok(())
+        }),
+    });
+
+    let hooks = AndroidPlatformHooks::new(Arc::clone(&engine));
+    hooks.handle_connection_toggle(false).unwrap().unwrap();
+    assert!(engine.is_connecting());
+    engine.on_vpn_permission_denied("未授予 VPN 权限");
+    assert!(!engine.is_connecting());
+    assert_eq!(engine.last_error().as_deref(), Some("未授予 VPN 权限"));
+
+    hooks.handle_connection_toggle(true).unwrap().unwrap();
+    hooks.on_recover_host_state().unwrap();
+    hooks.on_disallowed_apps_changed(false).unwrap();
+    hooks.on_disallowed_apps_changed(true).unwrap();
+    hooks
+        .on_copy_text("export ALL_PROXY=socks5://127.0.0.1:7890")
+        .unwrap();
+
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "start",
+            "stop",
+            "start",
+            "reload",
+            "copy:export ALL_PROXY=socks5://127.0.0.1:7890",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn android_engine_honors_persisted_low_memory_hard_profile() {
+    let dir = scratch_dir("hard");
+    let cfg_path = dir.join("config.json");
+    let engine =
+        SingleProcessAndroidEngine::new(cfg_path.clone(), ResourceProfile::Soft).expect("engine");
+    engine.runtime_handle().block_on(async {
+        let session = engine.session();
+        let mut s = session.lock().await;
+        let mut small = s.config().clone();
+        small.limits.max_connections = 64;
+        small.limits.tcp_buffer_kib = 8;
+        small.dns.cache_entries = 256;
+        xp_client::store::save(&cfg_path, &small).unwrap();
+        *s = xp_client::session::ClientSession::load_or_init(
+            cfg_path.clone(),
+            ResourceProfile::Soft,
+        )
+        .unwrap();
+        s.set_resource_profile(ResourceProfile::Hard).await.unwrap();
+    });
+    drop(engine);
+
+    let reloaded = SingleProcessAndroidEngine::new(cfg_path, ResourceProfile::Soft).unwrap();
+    reloaded.runtime_handle().block_on(async {
+        assert_eq!(
+            reloaded.session().lock().await.profile(),
+            ResourceProfile::Hard
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

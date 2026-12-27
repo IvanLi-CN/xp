@@ -11,6 +11,7 @@
          VpnService, and TileService access one in-process ClientRuntime (ADR 0056). -->
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_launcher"
         android:label="XP"
         android:supportsRtl="true">
 

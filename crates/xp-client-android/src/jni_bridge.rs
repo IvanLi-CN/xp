@@ -1,6 +1,6 @@
-//! JNI exports and Slint `android_main` entrypoint (compiled only for `target_os = "android"`).
+//! JNI exports (host-compiled on all targets) and Android Slint `android_main`.
 
-use crate::engine::{ProtectFn, SingleProcessAndroidEngine};
+use crate::engine::{HostVpnCallbacks, ProtectFn, SingleProcessAndroidEngine};
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jstring};
@@ -9,10 +9,13 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use xp_client::profile::ResourceProfile;
-use xp_client_ui::{MainWindow, UiController, UiOptions};
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "C" fn android_main(app: slint::android::AndroidApp) {
+    use crate::AndroidPlatformHooks;
+    use xp_client_ui::{MainWindow, UiController, UiOptions};
+
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("."));
@@ -24,11 +27,12 @@ pub extern "C" fn android_main(app: slint::android::AndroidApp) {
     let Ok(win) = MainWindow::new() else {
         return;
     };
+    let hooks = Arc::new(AndroidPlatformHooks::new(Arc::clone(&engine)));
     let controller = UiController::new(
         &win,
         engine.session(),
         engine.runtime_handle(),
-        None,
+        Some(hooks),
         UiOptions {
             show_recovery_banner: engine.is_revoked(),
             recovery_text: "系统已撤销 VPN 授权".to_owned(),
@@ -73,6 +77,108 @@ pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeInit(
         ResourceProfile::Soft
     };
     let _ = SingleProcessAndroidEngine::global(PathBuf::from(String::from(path_str)), profile);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeAttachActivity(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    activity: JObject<'_>,
+) {
+    let Some(engine) = SingleProcessAndroidEngine::get_global() else {
+        return;
+    };
+    let Ok(jvm) = env.get_java_vm() else {
+        return;
+    };
+    let Ok(activity_ref): Result<GlobalRef, _> = env.new_global_ref(activity) else {
+        return;
+    };
+    let jvm = Arc::new(jvm);
+    let start_vpn = {
+        let jvm = Arc::clone(&jvm);
+        let act = activity_ref.clone();
+        Arc::new(move || call_void_method(&jvm, &act, "requestStartVpnFromUi"))
+    };
+    let stop_vpn = {
+        let jvm = Arc::clone(&jvm);
+        let act = activity_ref.clone();
+        Arc::new(move || call_void_method(&jvm, &act, "requestStopVpnFromUi"))
+    };
+    let reload_vpn = {
+        let jvm = Arc::clone(&jvm);
+        let act = activity_ref.clone();
+        Arc::new(move || call_void_method(&jvm, &act, "requestReloadVpnFromUi"))
+    };
+    let copy_text = {
+        let jvm = Arc::clone(&jvm);
+        let act = activity_ref;
+        Arc::new(move |text: &str| call_string_method(&jvm, &act, "copyTextToClipboard", text))
+    };
+    engine.set_host_callbacks(HostVpnCallbacks {
+        start_vpn,
+        stop_vpn,
+        reload_vpn,
+        copy_text,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeDetachActivity(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    _activity: JObject<'_>,
+) {
+    if let Some(engine) = SingleProcessAndroidEngine::get_global() {
+        engine.clear_host_callbacks();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeOnVpnPermissionDenied(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    message: JString<'_>,
+) {
+    let text = env
+        .get_string(&message)
+        .map(String::from)
+        .unwrap_or_else(|_| "未授予 VPN 权限".to_owned());
+    if let Some(engine) = SingleProcessAndroidEngine::get_global() {
+        engine.on_vpn_permission_denied(&text);
+    }
+}
+
+fn call_void_method(
+    jvm: &Arc<jni::JavaVM>,
+    target: &GlobalRef,
+    method: &str,
+) -> anyhow::Result<()> {
+    let mut attach = jvm
+        .attach_current_thread()
+        .map_err(|e| anyhow::anyhow!("jni attach: {e}"))?;
+    attach
+        .call_method(target, method, "()V", &[])
+        .map_err(|e| anyhow::anyhow!("MainActivity.{method} failed: {e}"))?;
+    Ok(())
+}
+
+fn call_string_method(
+    jvm: &Arc<jni::JavaVM>,
+    target: &GlobalRef,
+    method: &str,
+    arg: &str,
+) -> anyhow::Result<()> {
+    let mut attach = jvm
+        .attach_current_thread()
+        .map_err(|e| anyhow::anyhow!("jni attach: {e}"))?;
+    let j_text = attach
+        .new_string(arg)
+        .map_err(|e| anyhow::anyhow!("jni new_string: {e}"))?;
+    attach
+        .call_method(target, method, "(Ljava/lang/String;)V", &[(&j_text).into()])
+        .map_err(|e| anyhow::anyhow!("MainActivity.{method} failed: {e}"))?;
+    Ok(())
 }
 
 #[unsafe(no_mangle)]

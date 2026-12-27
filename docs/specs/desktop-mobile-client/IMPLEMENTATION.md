@@ -17,9 +17,11 @@
   依赖树均已消除 `aws-lc-sys` 与 `rcgen`；`crates/xp-client/src/runtime.rs` 提供同进程
   `ClientRuntime`，`session.rs` 与 `unix_packet_io.rs` 提供共享会话与 Unix fd 数据面）。
 - `REQ-DMC-UI-LICENSE`：已完成实现，待真机/窗口截图验证（`crates/xp-client-ui` 基于 Slint
-  `1.19.1` 提供统一界面与平台钩子，`ui/about.slint` 顶层「关于」页内置官方 `AboutSlint` 组件并
-  展示构建版本；界面文案清零「保护 / 安全 / 智能」等包装词，无默认本地管理 HTTP 端口；无头
-  软件渲染测试通过，真实窗口截图尚未取得逐次授权）。
+  `1.19.1` 提供统一界面与平台钩子，`build.rs` 每次构建同时校验 `app.slint` 与
+  `app_android.slint`，`ui/about.slint` 顶层「关于」页内置官方 `AboutSlint` 组件并展示构建版本；
+  `theme_mode`、`close_to_tray`、`hide_dock_icon`、`launch_at_login` 与 `low_memory_hard` 均通过
+  `ingress` 块持久化落盘并联动宿主钩子；界面文案清零「保护 / 安全 / 智能」等包装词，无默认本地
+  管理 HTTP 端口；无头软件渲染测试通过，真实窗口截图尚未取得逐次授权）。
 - `REQ-DMC-LOCAL-PROXY`：已完成核心实现（`crates/xp-client/src/local_proxy.rs` 落地回环
   `SOCKS5 CONNECT`、`HTTP/1.1 CONNECT` 与普通 HTTP 混合代理，显式以 `0x07` 拒绝
   `UDP ASSOCIATE`；`routing_parse.rs`/`routing.rs` 保留 `no-resolve` 并由
@@ -29,22 +31,30 @@
   `SocketProtector`、`FnSocketProtector`、`InterfaceSocketProtector` 与
   `IfIndexSocketProtector`，覆盖 `xp-transport` TCP、`xp-proxy-core` `Hysteria2` QUIC UDP
   （`Client::connect_with_protector`）、引导 DNS、`direct_connect` 及
-  `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；解除 `config.rs`/`daemon_util.rs`
-  中 `Hysteria2` 与 `wan_iface` 互斥；`health.rs` 代理成员探测直接经候选隧道传主机名、仅
-  `DIRECT` 探测走受保护直连解析；macOS `net_route` `IfIndexSocketProtector` 与 Android
-  `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待真实 Wi-Fi/
-  Android 设备联调）。
+  `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；终端 `DnsConfig` 分离
+  `bootstrap_upstream`（默认 `223.5.5.5:53`，仅终端无保护系统代理模式允许回退系统解析器）与
+  隧道内 `upstream`（默认 `1.1.1.1:53`）；解除 `config.rs`/`daemon_util.rs` 中 `Hysteria2` 与
+  `wan_iface` 互斥；`health.rs` 代理成员探测直接经候选隧道传主机名、仅 `DIRECT` 探测走受保护
+  直连解析；macOS `net_route` `IfIndexSocketProtector`（含 3 秒物理上联变化监听与连接池刷新）
+  与 Android `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待
+  真实 Wi-Fi/Android 设备联调）。
 - `REQ-DMC-MACOS`：已完成代码与本地打包，待实机提权与窗口验证（`crates/xp-client-macos` 落地
-  `SystemTrayIcon` 菜单栏常驻与关窗隐藏、Dock 策略切换、`networksetup` 系统代理快照保存与
-  恢复、`keychain.rs` 凭据封装、`xp-tun-helper` 最小化 `launchd` helper 经 `SCM_RIGHTS` 移交
-  `utun` fd 与断连回滚；`packaging/macos/` 与 `scripts/macos/{build-app,run-app,render-cask}`
-  提供 `.app` 与 Homebrew Cask 打包；未在自动测试中修改宿主真实代理/路由/DNS/Keychain）。
-- `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主代码，待 NDK 构建与真机验证
-  （`crates/xp-client-android` 提供 `SingleProcessAndroidEngine`、`AndroidSocketProtector` 与
-  JNI `android_main`，`android/` Gradle 工程包含无 `android:process` 的 `MainActivity`、
-  `XpVpnService`（含 `onStartCommand` 幂等 `nativeInit`、`onRevoke` 与 `NetworkCallback`）及
-  `XpTileService`，`scripts/android/build-apk.sh` 提供 `cargo-ndk` 构建流与 `aws-lc-sys`
-  防泄漏门禁；当前 macOS 构建机缺少 `cargo-ndk`、`ANDROID_NDK_HOME` 与 `gradle`）。
+  `SystemTrayIcon` 菜单栏常驻与关窗隐藏、Dock 策略切换、`LaunchAgents` 开机自启、
+  `networksetup` 系统代理快照保存与恢复、`keychain.rs` 凭据封装、`xp-tun-helper` 最小化
+  `launchd` helper 经 `SCM_RIGHTS` 移交 `utun` fd；`OsRouteDnsOps` 采用 `10.0.0.2 <-> 10.0.0.1`
+  点对点地址，移除错误的 `lo0` 主机路由，并在 `apply`/`rollback`/启动恢复中快照并接管还原系统
+  DNS；`helper_install.rs` 与 `scripts/macos/{install,uninstall}-tun-helper.sh` 将 helper 安装至
+  `/Library/PrivilegedHelperTools`（`root:wheel 0755`）；`packaging/macos/` 与
+  `scripts/macos/{build-app,run-app,render-cask}` 提供 `.app` 与 Homebrew Cask 打包；未在自动
+  测试中修改宿主真实代理/路由/DNS/Keychain）。
+- `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主与 JNI 全链路接线，待 NDK 构建与真机验证
+  （`crates/xp-client-android` 无条件编译 `jni_bridge.rs` 与 `AndroidPlatformHooks`，由
+  `UiController` 通过 `MainActivity` JNI 回调拉起 VPN 授权/启停/重载与剪贴板；
+  `SingleProcessAndroidEngine` 透传 `connecting` 与 `mtu` 并在冷启动遵循持久化
+  `low_memory_hard`；`XpVpnService` 采用后台单线程 `ExecutorService` + 代次号避免主线程 ANR，
+  使用 `10.0.0.2/30` 与 DNS `10.0.0.1`，并在 `NetworkCallback` 中过滤 `NET_CAPABILITY_NOT_VPN`
+  去重防风暴；补齐 `ic_launcher.xml` 与 `proguard-rules.pro`；当前 macOS 构建机缺少
+  `cargo-ndk`、`ANDROID_NDK_HOME` 与 `gradle`）。
 - `REQ-DMC-CONFIG-SUB`：已完成核心与 macOS/Android 接线（`ProjectionDocument`/`ProjectionState`
   补齐 `quota{}` 反序列化、持久化缓存与切换 Mihomo 时清空；`ClientConfig` 保持
   `schema_version: 1` 兼容并支持可选 `ingress` 块；`store::ensure_device_id` 落地原子 `0600`
@@ -94,19 +104,25 @@
     零告警通过；`ui/about.slint` 内置 `AboutSlint`，`xp-client-ui` 无头软件渲染测试（1/1）与
     `XP.app` `--check-bundle`（`0.2.0`）通过。
   - `VER-DMC-INGRESS-PROTECT`：`xp-proxy-core`（116/116）、`xp-transport`（15/15）与
-    `xp-client`（183/183）覆盖回环混合代理（`SOCKS5`/`HTTP`）、`UDP ASSOCIATE` `0x07` 拒绝、
+    `xp-client`（186/186）覆盖回环混合代理（`SOCKS5`/`HTTP`）、`UDP ASSOCIATE` `0x07` 拒绝、
     域名规则零 DNS 命中、`no-resolve` 惰性内置 `Resolver`、`Direct` 域名拨号、共享
-    `Metrics`、隧道内候选健康探测、`Hysteria2` 与 `SocketProtector` 共存及 `no_proxy`
-    fail-closed 受保护拉取。
+    `Metrics`、隧道内候选健康探测、`Hysteria2` 与 `SocketProtector` 共存、`no_proxy`
+    fail-closed 受保护拉取、进程内 `SS2022` 系统代理端到端往返、`UtunPacketIo`
+    `10.0.0.2/30 <-> 10.0.0.1/30` 隧道 DNS `DomainAssociation` + `SS2022` 端到端往返，以及
+    持久化壳偏好与 `hard` 档位切换校验。
   - `VER-DMC-CONFIG-PROJECTION`：`xp-client` 验证 `0600` 原子 `config.json`/`device-id`、
     `X-XP-Client-Device`/`X-XP-Client-Version` 请求头、失败保留旧集合、空集合权威停流、
     `quota.limits[]` 持久化与切换 Mihomo 清空及旧版 `schema_version: 1` 兼容。
-  - `VER-DMC-MACOS-HOST`（宿主自动化子集）：`xp-client-macos`（5/5）验证 mock runner 下的
-    `networksetup` 快照保存/恢复、`net_route` 接口解析、`xp-tun-helper` 对端 UID 拒绝及
-    `SCM_RIGHTS` fd 移交与断连回滚；`scripts/macos/build-app.sh` 与 `render-cask.sh` 通过。
-  - `VER-DMC-ANDROID-DEVICE`（宿主单测子集）：`xp-client-android`（3/3）验证
-    `AndroidSocketProtector` fail-closed、单进程 Activity 解绑/重绑与 `onRevoke` 生命周期及
-    `AndroidManifest.xml` 无 `android:process` 子进程。
+  - `VER-DMC-MACOS-HOST`（宿主自动化子集）：`xp-client-macos`（11/11）验证 mock runner 下的
+    `networksetup` 快照保存/恢复、`net_route` 接口解析、`xp-tun-helper` 对端 UID 拒绝、
+    `SCM_RIGHTS` fd 移交、无 `lo0` 错误路由、`10.0.0.2 <-> 10.0.0.1` 系统 DNS 接管/回滚与
+    启动陈旧快照恢复、`helper_install` 提权脚本与取消错误映射以及 `LaunchAgents` 启停；
+    `scripts/macos/build-app.sh`、`render-cask.sh`、`bash -n` 与 `plutil -lint` 通过。
+  - `VER-DMC-ANDROID-DEVICE`（宿主单测子集）：`xp-client-android`（5/5，含宿主编译的
+    `jni_bridge.rs`）验证 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks`
+    启停/恢复/排除列表重载/剪贴板委托、持久化 `low_memory_hard` 冷启动继承、单进程 Activity
+    解绑/重绑与 `onRevoke` 生命周期及 `AndroidManifest.xml` 无 `android:process` 子进程与
+    应用图标声明。
 - 待外部环境或授权后补齐的验证：
   - Android 交叉编译（`scripts/android/build-apk.sh`）与 API 26+ 真机/模拟器验证
     （`VER-DMC-ANDROID-DEVICE`）：当前 macOS 构建机缺少 `cargo-ndk`、`ANDROID_NDK_HOME` 与
@@ -126,8 +142,15 @@
   打包脚本。
 - Commit `7d88e8a3`：第 3 阶段 macOS `Privileged TUN Helper`、`SCM_RIGHTS` `utun` fd 移交与
   `net_route` 上联保护。
-- Android 单进程 `VpnService` 宿主与规范同步：新增 `crates/xp-client-android`、`android/`
-  Kotlin/Gradle 工程与 `scripts/android/build-apk.sh`。
+- Commit `92ef98c4`：Android 单进程 `VpnService` 宿主与规范同步（新增 `crates/xp-client-android`、
+  `android/` Kotlin/Gradle 工程与 `scripts/android/build-apk.sh`）。
+- 客户端基本功能加固（当前工作区）：分离 `bootstrap_upstream` 与隧道内 `dns.upstream`、
+  持久化终端壳偏好与动态 `ResourceProfile`、将 `ClientRuntime` 切至 `10.0.0.1/30` 并新增
+  `SS2022` 系统代理与 `UtunPacketIo` TUN+DNS 端到端测试；`xp-client-ui` 双端 `.slint`
+  编译检查与完整偏好/钩子接线；修复 macOS `OsRouteDnsOps` `lo0` 路由与 DNS 接管/回滚、
+  补齐 `LaunchAgents`、`helper_install` 与物理上联监听；补齐 Android 宿主编译 JNI、
+  `AndroidPlatformHooks`、`XpVpnService` 异步启动、`NET_CAPABILITY_NOT_VPN` 过滤、应用图标与
+  ProGuard 规则。
 
 ## References
 
