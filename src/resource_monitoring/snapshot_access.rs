@@ -15,15 +15,21 @@ impl ResourceMonitorHandle {
             warn!(error = %error, "resource store unavailable; using memory-only monitoring");
             ResourceStore::memory()
         });
-        let alert_progress = store
-            .alerts()
+        let mut active_alerts = store.alerts().unwrap_or_default();
+        let now_bucket = chrono::Utc::now().timestamp().div_euclid(60) * 60;
+        refresh_active_alert_timestamps(&mut active_alerts, now_bucket);
+        let recent_rollups = store
+            .recent_rollups(RECENT_ROLLUP_CAPACITY)
             .unwrap_or_default()
             .into_iter()
+            .collect();
+        let alert_progress = active_alerts
+            .iter()
             .map(|alert| {
                 (
-                    alert.metric,
+                    alert.metric.clone(),
                     AlertProgress {
-                        severity: Some(alert.severity),
+                        severity: Some(alert.severity.clone()),
                         streak_minutes: 1,
                     },
                 )
@@ -40,7 +46,9 @@ impl ResourceMonitorHandle {
                 samples: VecDeque::with_capacity(MAX_SAMPLES),
                 current: None,
                 rollup: RollupAccumulator::new(),
+                recent_rollups,
                 alert_progress,
+                active_alerts,
                 pending_gap: None,
             })),
             store: Arc::new(StdMutex::new(store)),

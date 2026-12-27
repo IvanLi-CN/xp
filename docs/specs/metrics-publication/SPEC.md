@@ -17,6 +17,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 ### Goals
 
 - 以 Prometheus text exposition 0.0.4 发布本节点当前 Resource Sample 的固定指标族。
+- 在 `/api/metrics`、`/api/metrics/endpoints` 和 `/api/metrics/monitors` 发布保留的可观测性历史
+  观测指标族；指标族、标签与质量语义由 `docs/specs/prometheus-history/SPEC.md` 定义。
 - 由集群的 DesiredState 节点记录与能力上报发布 scrape 目标目录，供 `http_sd_configs` 消费。
 - 提供独立于 admin token 的只读、可撤销、集群绑定的 scrape 凭据。
 - 让 systemd、OpenRC 与官方单镜像容器三种形态暴露相同端点、错误码与同名同义的指标族；实际
@@ -24,30 +26,35 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 
 ### Non-goals
 
-- 不成为 TSDB：不向采集器提供 Rollup、历史区间查询或长期留存。
+- 不成为 TSDB：不向采集器提供历史区间查询、回填或长期留存；历史查询由 XP 的 Prometheus BFF
+  访问外部 Prometheus 完成。
 - 不接受任意 label、任意进程选择、任意 PromQL 式查询或脚本执行。
 - 不新增常驻进程、不新增 XP 控制的 root 采集器、不以 `remote_write` 为主路径。
-- 不暴露用户、membership、IP、Endpoint 级序列。
-- 不改变 Resource Monitoring 的采样、Rollup、告警与 History Repository 契约。
+- 不暴露用户、membership 或 IP 级 live 序列；历史 Endpoint Probe / Service Monitor 的有界
+  `endpoint_id` / `monitor_id` 标签按 prometheus-history SPEC。
+- 不改变 Resource Monitoring 的采样、Rollup、告警与 Phase 1 History Repository 本地实现。
 
 ## 范围（Scope）
 
 ### In scope
 
-- `GET /api/metrics`：本节点指标渲染。
+- `GET /api/metrics`：本节点当前 Resource Sample 与节点级历史/状态指标渲染。
+- `GET /api/metrics/endpoints`：Endpoint Probe 最新观测渲染。
+- `GET /api/metrics/monitors`：Service Monitor 最新观测与 capture gap expected slots 渲染。
 - `GET /api/metrics/targets`：集群 scrape 目标目录（HTTP SD）。
 - 只读 scrape 凭据的校验、摘要缓存与撤销。
-- `admin.metrics-scrape-v1` 能力上报与 SD 过滤。
+- `admin.metrics-scrape-v1` 与 `admin.metrics-scrape-history-v1` 能力上报与 SD 过滤。
 - 文档资产：接入说明、可复制的 `prometheus.yml` 片段、一个 dashboard JSON。
 
 ### Out of scope
 
-- Service Monitor 可用性、配额周期用量、TCP 连接数的指标化（各自独立主题）。
+- 配额周期用量、封禁与数据面强制状态（不进入本主题指标）。
 - 多集群共用一个采集器的聚合入口。
 - Grafana datasource 模板、provisioning 自动化、告警规则仓库化。
 - 容器节点缺少已注册 `api_base_url` 时的兜底采集入口。
-- 从 History Repository 回放历史到 Prometheus；`xp_history_*` 与回放规则只做预留约定。
-- 用户、membership、IP、Endpoint 级序列的导出，无论 live 还是回放。
+- 旧 History Repository 历史迁移到 Prometheus；迁移、Phase 2 删除与旧历史边界由 ADR 0054 与
+  prometheus-history SPEC 负责。
+- 用户、membership、IP 级 live 序列的导出。
 
 ## Related ADRs
 
@@ -59,15 +66,19 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 ### MUST
 
 - REQ-MET-RENDER: `GET /api/metrics` 必须以 `text/plain; version=0.0.4` 返回本节点当前
-  Resource Sample 的固定指标族。渲染只读取进程内快照，不得触发 SQLite 聚合、Rollup 计算、
-  History 投递、Mesh 请求或新的采样。
+  Resource Sample 的固定指标族以及节点级历史/状态指标族。基础 Resource Sample 渲染只读取
+  进程内快照；Phase 1 历史指标可读取进程内有界 replay state 与仍保留的本地历史只读缓存。
+  渲染不得触发新的采样、Rollup 写入、History 投递、History Repository/Mesh 请求或长期历史写入。
 - REQ-MET-TARGETS: `GET /api/metrics/targets` 必须以 HTTP SD 文档返回集群 scrape 目标。每个
-  节点一个对象，标签携带该节点身份与抓取参数。
-- REQ-MET-AUTH: 两个端点只接受 scrape 凭据。admin token、登录 JWT 与内部签名一律不接受。
-  未配置 scrape 凭据哈希时两个端点都返回 404，不回退到 admin 认证。
+  可抓节点按其能力输出一个或多个对象：基础对象指向 `/api/metrics`；报告
+  `admin.metrics-scrape-history-v1` 的节点另输出 `/api/metrics/endpoints` 与
+  `/api/metrics/monitors`。每个对象标签携带该节点身份、`__scheme__`、`__metrics_path__` 与
+  保留的 `metrics_path`。
+- REQ-MET-AUTH: 所有 scrape 端点只接受 scrape 凭据。admin token、登录 JWT 与内部签名一律不接受。
+  未配置 scrape 凭据哈希时所有 scrape 端点都返回 404，不回退到 admin 认证。
   只有本 build 能校验的 argon2id PHC 才算已配置：算法为 argon2id，`m<=4096`、`t<=3`、`p=1`，
   `v=19` 或缺省（`v=16` 也接受），salt 与 digest 长度满足校验。其它取值按未配置处理：启动时
-  warn，两个端点 404，节点撤回 `admin.metrics-scrape-v1` 并从 scrape 目标目录消失。
+  warn，所有 scrape 端点 404，节点撤回 `admin.metrics-scrape-v1` 并从 scrape 目标目录消失。
   与 `XP_ADMIN_TOKEN_HASH` 逐字相同的哈希不算已配置：节点启动时 warn 并按未配置发布（404）。
   无论提交的是该哈希还是 admin 明文，`xp-ops metrics-token set` 都拒绝写入：argon2id 每次
   加盐，重新哈希同一明文得到的字符串不同，所以只有比对明文才能拦住这条路径。采集器因此不会
@@ -77,23 +88,33 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   该缓存只存在于进程内，用于避免重复 Argon2 开销；凭据哈希在启动时读取，因此轮换需要重启节点，
   重启后旧凭据立即失效。
 - REQ-MET-ADVERTISE: 只有同时具备 DesiredState Node 记录、合法注册 `api_base_url` 与
-  `admin.metrics-scrape-v1` 能力的节点可以被广告。目标目录不做活体探测。
+  `admin.metrics-scrape-v1` 能力的节点可以被广告基础 `/api/metrics` 目标；报告
+  `admin.metrics-scrape-history-v1` 的节点额外广告 `/api/metrics/endpoints` 与
+  `/api/metrics/monitors`。目标目录不做活体探测。
 - REQ-MET-ADDRESS: 目标地址由 `api_base_url` 的 origin 推导：host 与 port 原样保留，origin 省略
   端口时使用 443。协议与路径以
-  `__scheme__`、`__metrics_path__` 标签表达。同一地址出现多次时整批丢弃，不做静默合并。
-- REQ-MET-LABELS: 序列只携带 `version`、`role`、`mount`、`state`、`metric` 这些有界标签；
-  `cluster` 与 `node` 只作为 scrape target 标签附加，不进入序列。用户、membership、IP、
-  Endpoint 标识既不得成为序列标签，也不得成为 target 标签。
+  `__scheme__`、`__metrics_path__` 标签表达，并附加保留的 `metrics_path` 标签区分同一地址的
+  多条抓取路径。同一节点 origin 被多个节点声明时整批丢弃这些节点的目标，不做静默合并；
+  同一节点的多个路径不视为重复地址。
+- REQ-MET-LABELS: 序列标签限定为有界集合：基础族使用 `version`、`role`、`mount`、`state`、
+  `metric`；历史/状态族按 prometheus-history SPEC 使用 `metric`、`stat`、`capability`、
+  `mount`、`component`、`status`、`kind`、`scope`、`severity`、`source`、`mode`、
+  `resolution`、`class`、`stream`、`result`，以及仅在对应路径上的 `endpoint_id` /
+  `monitor_id`。`cluster`、`node`、`node_name` 与 `metrics_path` 只作为 scrape target 标签附加，
+  不进入序列。
+  用户、membership、IP 标识既不得成为序列标签，也不得成为 target 标签。
 - REQ-MET-ABSENCE: 不可读的 measurement 不得发布为 0；必须省略该序列，并由对应 capability
   序列表达其可读性。
-- REQ-MET-QUALITY: 必须发布采样时间戳与 capture suspension 状态，使采集器能区分“值为 0”与
-  “没有样本”。有快照时必须发布采样时间戳；尚无快照时省略该序列而不是合成时间戳，
-  capture suspension 状态始终发布。
-- REQ-MET-NO-HISTORY: 不得发布 Rollup、分钟桶、历史点或采集器可回填的历史接口。
+- REQ-MET-QUALITY: 基础 Resource Sample 必须发布采样时间戳与 capture suspension 状态，使采集器
+  能区分“值为 0”与“没有样本”。有快照时必须发布采样时间戳；尚无快照时省略该序列而不是合成
+  时间戳，capture suspension 状态始终发布。历史流质量指标（capability/source state、
+  expected/captured、capture gap 与 replay overflow）按 prometheus-history SPEC 发布。
+- REQ-MET-NO-HISTORY: 不得提供历史查询、回放、回填或 TSDB 接口；本主题只发布 Prometheus pull
+  指标，历史观测指标族按 prometheus-history SPEC 定义。
 - REQ-MET-STATE: 本主题不写入 Raft。凭据哈希、校验缓存与目标目录都是节点本地运行态。
 - REQ-MET-DEPLOY: systemd、OpenRC 与官方单镜像容器节点必须暴露相同端点、错误码和同名同义的
   指标族；实际出现的族取决于该节点的 measurement 可读性，族集合因此可以不同。
-- REQ-MET-CORS: 两个端点不得返回浏览器 CORS 头，也不得进入 PWA 静态资源或 Service Worker
+- REQ-MET-CORS: 所有 scrape 端点不得返回浏览器 CORS 头，也不得进入 PWA 静态资源或 Service Worker
   缓存。
 
 ### SHOULD
@@ -110,22 +131,23 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 ### Core flows
 
 - 采集器每 60 秒拉取任一节点的目标目录，得到当前全部可抓节点及其标签，然后按标签逐个抓取
-  `/api/metrics`。
+  各自 `__metrics_path__`。
 - 节点加入或重入后，其目标在下一次目标目录拉取后出现；节点被驱逐后，其目标消失，采集器按
   自身规则判定序列 stale。
-- 采集器只读取瞬时 gauge；趋势、`rate`、聚合与留存全部由采集器侧完成。
+- 采集器读取当前与有界历史观测 gauge；趋势、`rate`、聚合与留存全部由采集器/Prometheus 完成，
+  XP 不提供历史查询。
 - 运维轮换凭据时逐节点替换哈希并重启，最后更新采集器凭据；先改采集器会反向留出同样的窗口，
   即尚未重启的节点拒绝新明文。摘要缓存不跨进程，重启后旧凭据立即失效；未重启的节点继续接受
   旧凭据。
 
 ### Edge cases / errors
 
-- 未配置凭据哈希：两个端点 404，目标目录不出现该节点。
+- 未配置凭据哈希：所有 scrape 端点 404，目标目录不出现该节点。
 - 凭据错误或缺失：401；与未配置区分，便于定位配置漂移。
 - 校验缓存繁忙：503 `metrics_auth_busy`，采集器本轮抓取失败，不影响 XP 其他功能。
 - 快照尚未产生（节点刚启动）：只发布 `xp_metrics_info` 与 `xp_metrics_capture_suspended`，
   不发布零值序列。
-- 两个节点注册了同一 `api_base_url`：该地址的整批目标被丢弃，并在节点日志记录原因。
+- 两个节点注册了同一 `api_base_url` origin：该 origin 的整批目标被丢弃，并在节点日志记录原因。
 - 节点能力串未上报（滚动升级中）：该节点不进目标目录，不产生 `up=0` 噪音。
 - `resource_domain` 为 `cgroup` 的容器节点：族名与语义相同，measurement 覆盖不同，不可读的
   族整条省略而不是以 0 出现。
@@ -159,14 +181,17 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   不可读情形可区分。
 - Given 集群包含两台可抓节点，When 请求 `/api/metrics/targets`，Then 返回两个对象，地址为
   `<host>:<port>`（origin 省略端口时为 443）且带 `__scheme__=https`、
-  `__metrics_path__=/api/metrics`。
+  `__metrics_path__=/api/metrics`、`metrics_path=/api/metrics`。
+- Given 某节点报告 `admin.metrics-scrape-history-v1`，When 请求 `/api/metrics/targets`，Then
+  该节点额外返回 `/api/metrics/endpoints` 与 `/api/metrics/monitors` 两个对象，各带对应
+  `metrics_path`。
 - Given 某节点注册的 `api_base_url` 带非 443 端口，When 请求 `/api/metrics/targets`，Then 该
   节点地址沿用注册端口。
 - Given 某节点未上报 `admin.metrics-scrape-v1`，When 请求 `/api/metrics/targets`，Then 该
   节点不出现在结果中。
 - Given 未配置 scrape 凭据哈希，When 请求任一端点，Then 返回 404。
-- Given 使用 admin token 请求任一端点，When 令牌有效，Then 仍返回 401。
-- Given 两个节点注册了相同 `api_base_url`，When 请求目标目录，Then 该地址不出现在结果中。
+- Given 使用 admin token 请求任一 scrape 端点，When 令牌有效，Then 仍返回 401。
+- Given 两个节点注册了相同 `api_base_url` origin，When 请求目标目录，Then 该 origin 不出现在结果中。
 - Given 官方单镜像容器节点、systemd 节点或 OpenRC 节点，When 采集器抓取其指标，Then 端点可达，
   共同族的 HELP/TYPE 文本与标签形状一致，且响应体不超过冻结上界；不比较族数量。
 
@@ -187,7 +212,8 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
   固定摘要缓存命中直接放行，以及验证门占满时返回 `Busy` 而不放行。
 - VER-MET-TARGETS (REQ-MET-TARGETS, REQ-MET-ADVERTISE, REQ-MET-ADDRESS): 目标目录测试覆盖
   能力过滤、地址推导（含 IPv6 方括号与省略端口时的 443）、非 HTTPS 与空 origin 不被广告、
-  重复地址整批丢弃。
+  重复 origin 整批丢弃，以及 `admin.metrics-scrape-history-v1` 节点的三条路径与 `metrics_path`
+  标签。
 - VER-MET-DEPLOY (REQ-MET-DEPLOY): CI 常驻门禁。容器形态在 `docker-smoke` 应用里用官方镜像
   启动后断言；systemd 形态在 `rust` 作业里以 transient 服务单元与
   `EnvironmentFile=-/etc/xp/xp.env` 启动同一二进制；OpenRC 形态在 `debian:trixie` 容器里
@@ -197,12 +223,13 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
   `Cache-Control: no-store`；响应体 ≤ 46592 字节；目标目录为 JSON 数组。
   128 MiB/no-swap `resource-evidence` 门禁以该 commit 的 SHA 运行并要求通过。
 - VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS,
-  REQ-MET-LABELS): 单元测试断言固定族顺序、`# TYPE` 唯一，以及每条序列的标签名都落在有界集合
-  内；路由测试断言两端点无 CORS 头，并断言 `Cache-Control: no-store`。
+  REQ-MET-LABELS): 单元测试断言基础族固定顺序、`# TYPE` 唯一，以及每条序列的标签名都落在有界
+  集合内；历史族标签由 prometheus-history 导出器测试覆盖。路由测试断言所有 scrape 端点无
+  CORS 头，并断言 `Cache-Control: no-store`。
 - VER-MET-BOUNDARY (REQ-MET-NO-HISTORY, REQ-MET-STATE): `families_are_ordered_and_declared_once`
-  以相等而非子集比较声明序列，任何新增（含 `xp_history_*`）或重排都会失败；`scrape_targets`
-  只接收 `&[Node]`、能力闭包与 cluster id，没有 Store、Raft 或历史句柄参数，因此目标目录是
-  纯函数式的节点本地派生结果。
+  以相等而非子集比较基础渲染器声明序列，任何新增或重排都会失败；历史族由 prometheus-history
+  测试覆盖。`scrape_targets` 只接收 `&[Node]`、能力闭包与 cluster id，没有 Store、Raft 或历史
+  句柄参数，因此目标目录是纯函数式的节点本地派生结果。
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 
@@ -235,7 +262,7 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 
 - `docs/ops/README.md`: 采集器接入与凭据轮换流程。
 - `docs/ops/env/xp.env.example`: `XP_METRICS_SCRAPE_TOKEN_HASH`。
-- `docs/desgin/api.md`: 两个端点的契约摘要。
+- `docs/desgin/api.md`: scrape 端点与目标目录的契约摘要。
 - `GLOSSARY.md`: Metrics Publication 术语。
 - `docs/specs/README.md`: 主题目录条目。
 

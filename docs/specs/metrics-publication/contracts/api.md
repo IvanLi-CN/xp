@@ -1,7 +1,8 @@
 # Metrics Publication API contract
 
-两个端点都在 `/api/metrics` 只读层。它们只接受 scrape 凭据；admin token、登录 JWT 与内部
-签名一律不接受；响应不带浏览器 CORS 头。
+`/api/metrics` 只读层提供 `GET /api/metrics`、`GET /api/metrics/endpoints`、
+`GET /api/metrics/monitors` 与 `GET /api/metrics/targets` 四个端点。所有 scrape 端点只接受
+scrape 凭据；admin token、登录 JWT 与内部签名一律不接受；响应不带浏览器 CORS 头。
 
 ## 凭据
 
@@ -9,9 +10,9 @@
 - 只有本 build 能校验的 argon2id PHC 才算已配置：算法为 argon2id，`m<=4096`、`t<=3`、`p=1`，
   `v=19` 或缺省（`v=16` 也接受），salt 与 digest 长度满足校验。更便宜的 in-profile 哈希
   （如 `m=1024,t=1,p=1`）按自身参数校验，发布继续开启。不可解析或超出范围的取值一律按未配置
-  处理：启动时 warn，两个端点 404，节点撤回 `admin.metrics-scrape-v1` 并从目标目录消失。
+  处理：启动时 warn，所有 scrape 端点 404，节点撤回 `admin.metrics-scrape-v1` 并从目标目录消失。
 - 认证头：`Authorization: Bearer <明文 token>`。客户端只发送明文，绝不发送哈希。
-- 与 `XP_ADMIN_TOKEN_HASH` 逐字相同的值不算已配置：节点启动时 warn，两个端点按未配置返回
+- 与 `XP_ADMIN_TOKEN_HASH` 逐字相同的值不算已配置：节点启动时 warn，所有 scrape 端点按未配置返回
   404。`xp-ops metrics-token set` 对逐字相同的哈希、以及用 `--token`/`--token-stdin` 提交的
   admin 明文都返回 `invalid_input`，且不写文件；重新哈希同一明文得到的字符串不同，所以比对
   明文是唯一能拦住它的位置。
@@ -54,6 +55,43 @@ xp_metrics_capture_suspended 0
 xp_runtime_rss_bytes{role="xp"} 21495808
 ```
 
+基础 Resource Sample 之后还会追加节点级历史与状态指标族（固定标签与时间戳语义见
+`docs/specs/prometheus-history/SPEC.md`）：
+
+- `xp_resource_minute`、`xp_resource_samples_expected`、`xp_resource_samples_captured`、
+  `xp_resource_metric_capability`、`xp_resource_rollup_capability`
+- `xp_runtime_component_status`、`xp_runtime_summary_status`、
+  `xp_runtime_component_event_timestamp_seconds`
+- `xp_resource_alert`、`xp_resource_alert_opened_timestamp_seconds`
+- `xp_traffic_source_state`、`xp_traffic_last_sample_timestamp_seconds`、
+  `xp_traffic_cycle_*`、`xp_traffic_uplink_bytes_delta`、`xp_traffic_downlink_bytes_delta`、
+  `xp_traffic_bucket_complete`
+- `xp_tcp_connections`、`xp_tcp_connections_class`、`xp_tcp_connections_truncated`、
+  `xp_tcp_connections_partial`
+- `xp_inbound_unique_ips`、`xp_inbound_online_stats_available`
+- `xp_metrics_replay_overflow{stream="resource|traffic|inbound_ip"}`
+
+## GET /api/metrics/endpoints
+
+`200 text/plain; version=0.0.4; charset=utf-8`，带 `Cache-Control: no-store`。只发布本节点最新
+Endpoint Probe 观测：
+
+- `xp_endpoint_probe_success{endpoint_id}`、`xp_endpoint_probe_skipped{endpoint_id}`
+- `xp_endpoint_probe_latency_ms{endpoint_id}`、
+  `xp_endpoint_probe_checked_timestamp_seconds{endpoint_id}`
+
+## GET /api/metrics/monitors
+
+`200 text/plain; version=0.0.4; charset=utf-8`，带 `Cache-Control: no-store`。只发布本节点
+Service Monitor 最新观测与 capture gap expected slots：
+
+- `xp_service_monitor_result{monitor_id,result}`、`xp_service_monitor_latency_ms{monitor_id}`
+- `xp_service_monitor_observed_timestamp_seconds{monitor_id}`、
+  `xp_service_monitor_slot_timestamp_seconds{monitor_id}`、
+  `xp_service_monitor_expected_observers{monitor_id}`、
+  `xp_service_monitor_expected_slot{monitor_id}`
+- `xp_service_monitor_capture_gap_truncated{monitor_id}`
+
 ## GET /api/metrics/targets
 
 `200 application/json`, `Cache-Control: no-store`
@@ -66,7 +104,9 @@ xp_runtime_rss_bytes{role="xp"} 21495808
       "__metrics_path__": "/api/metrics",
       "__scheme__": "https",
       "cluster": "xp-ivanli",
-      "node": "node-a"
+      "metrics_path": "/api/metrics",
+      "node": "node-a",
+      "node_name": "node-a"
     }
   },
   {
@@ -75,7 +115,9 @@ xp_runtime_rss_bytes{role="xp"} 21495808
       "__metrics_path__": "/api/metrics",
       "__scheme__": "https",
       "cluster": "xp-ivanli",
-      "node": "node-b"
+      "metrics_path": "/api/metrics",
+      "node": "node-b",
+      "node_name": "node-b"
     }
   }
 ]
@@ -85,7 +127,11 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   用 `443`。
 - 目标只包含同时满足三条的节点：DesiredState Node 记录、合法注册 `api_base_url`、
   `admin.metrics-scrape-v1` 能力。目录不做活体探测。
-- 同一地址出现多次时，该地址的全部目标被丢弃，原因写节点日志。
+- 报告 `admin.metrics-scrape-history-v1` 的节点额外返回 `/api/metrics/endpoints` 与
+  `/api/metrics/monitors` 两个目标对象，标签形状与上面相同，只替换 `__metrics_path__` 与
+  `metrics_path`。
+- 同一节点 origin 被多个节点声明时，该 origin 的全部目标被丢弃，原因写节点日志；同一节点的
+  多条路径不视为重复地址。
 
 ## 指标族
 
@@ -139,6 +185,11 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   前缀（如 `memory_bytes`、`swap_free_bytes`、`pss_bytes`）；filesystem 的四个取值另带
   `mount`。同一个 measurement 只对应一个 `metric` 取值。
 - `state`：`managed`、`not_managed`。
+- 历史与状态族额外使用有界取值：`metric`、`stat`（`min`/`mean`/`max`/`last`）、
+  `capability`（`supported`/`partial`/`unsupported`）、`mount`、`component`、`status`、
+  `kind`、`scope`、`severity`、`source`、`mode`、`resolution`、`class`、`stream`、`result`；
+  `endpoint_id` 只出现在 `/api/metrics/endpoints`，`monitor_id` 只出现在
+  `/api/metrics/monitors`。
 
 ## 渲染规则
 
@@ -151,6 +202,9 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   `write_bytes_per_second`、`fd_count`、`thread_count`）。`xp_metrics_capability` 内先按
   measurement 名称输出 domain 行，再按 `mount`、measurement 名称输出 filesystem 行；其余族的
   每条序列都是单值。上文的样本块是节选，不是连续输出。
+- 历史与状态族在基础 Resource Sample 之后按 prometheus-history 导出器顺序追加；其数量受
+  有界 replay state（61 个 resource 分钟桶、12 个 traffic 5 分钟桶、60 个 inbound IP 分钟、
+  1 个 TCP 分钟）和当前 monitor/endpoint 集合约束。
 - `_total` 后缀只用于计数器；本主题没有计数器，因此所有指标都是 gauge。
 - 标签值转义 `\\`、`"`、`\n`；measurement 缺失即整条序列缺失。
 - 序列数有结构性上限 128：五个运行时角色加两个 filesystem 时 108 条，四个角色加一个
@@ -163,20 +217,12 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   永不触发截断。有限 `f64` 在绝对值 ≥ 1e18 或非零且 < 1e-4 时改用指数形式（exposition 同样
   接受），因此任何一条序列都不会在两端把上界花在数字位上。`mount` 取 265 字节、状态标签取
   `not_managed` 且每个值取最宽形式时实测 13543 字节，低于 13.5 KiB（13824 字节）的资源渲染冻结上界；
-  `/api/metrics` 追加状态卡片指标后的总响应上界为 46592 字节。
+  无历史回放数据时，`/api/metrics` 追加状态卡片指标后的总响应上界为 46592 字节；有历史
+  replay state 时，响应另受 prometheus-history SPEC 的有界桶数与抓取超时约束。
 
-## 历史导出预留
+## 历史导出边界
 
-本主题不实现历史导出。以下三条在本主题冻结，供后续从 History Repository 回放时遵守，避免与
-live 序列合流后静默算错。
-
-1. `xp_history_*` 命名空间为回放与导入保留，永不复用 `xp_resource_*` 或 `xp_runtime_*`。
-   live 序列不带 `node`，回放序列必须带 `node`，同名 metric 的两种标签形状会让 `sum by`
-   把同一分钟计算两次。
-2. 回放系列必须带显式 `node` 与 `source`；同一时间窗内不得同时存在两个 `source`，dashboard
-   的变量查询与聚合必须带 `source` 过滤。
-3. 缺桶保持缺失，不写 0；完整性用 `xp_history_bucket_expected_samples` 与
-   `xp_history_bucket_captured_samples` 表达，与 live 的 capability 序列同构。
-
-运维边界：回放不得挂在 `/api/metrics` 或复用 scrape 凭据。那把只读凭据的撤销半径从当前快照
-扩大到全部历史。回放使用独立端点与独立凭据，或完全离线地用 `promtool tsdb create-blocks-from` 生成块后人工导入。
+ADR 0054 与 `docs/specs/prometheus-history/SPEC.md` 定义保留的可观测性历史导出。Phase 1 在
+上述 scrape 端点发布有界历史/状态指标族与质量指标，不提供历史区间查询、回填或任意 PromQL
+入口；浏览器侧的历史读取仍由 XP 的固定模板 Prometheus BFF 提供。旧 History Repository 历史
+不迁移，Phase 2 的切换、备份与清理按 prometheus-history SPEC 执行。

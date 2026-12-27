@@ -18,10 +18,7 @@ use crate::{
     control_plane_mesh::{MeshAwareHttpClient, peer_target_from_node},
     cycle::{CycleTimeZone, current_cycle_window_at},
     domain::{Node, NodeQuotaReset, User, UserQuotaReset},
-    node_runtime::{
-        LocalNodeRuntimeSnapshot, NodeRuntimeEventKind, NodeRuntimeHandle, RuntimeComponent,
-        RuntimeStatus,
-    },
+    node_runtime::{LocalNodeRuntimeSnapshot, NodeRuntimeHandle, RuntimeComponent, RuntimeStatus},
     state::{
         JsonSnapshotStore,
         history_repository::{HistoryStorage, NODE_HISTORY_KEY},
@@ -1940,9 +1937,6 @@ fn record_daily_components(
         .map(|event| (event.event_id.clone(), event.clone()))
         .collect::<BTreeMap<_, _>>();
     for event in runtime.events {
-        if event.kind != NodeRuntimeEventKind::StatusChanged {
-            continue;
-        }
         by_id.insert(
             event.event_id.clone(),
             NodeHistoryComponentStatusEvent {
@@ -2254,7 +2248,8 @@ mod tests {
     #[path = "node_history_merge_tests.rs"]
     mod merge_tests;
     use crate::node_runtime::{
-        ComponentRuntimeStatus, NodeRuntimeEvent, NodeRuntimeSummary, RuntimeSummaryStatus,
+        ComponentRuntimeStatus, NodeRuntimeEvent, NodeRuntimeEventKind, NodeRuntimeSummary,
+        RuntimeSummaryStatus,
     };
     use std::fs;
 

@@ -56,6 +56,7 @@ fn capabilities_for(metrics_scrape_configured: bool) -> ApiCapabilitiesResponse 
     if !metrics_scrape_configured {
         capabilities.retain(|capability| {
             *capability != crate::metrics_publication::METRICS_SCRAPE_CAPABILITY
+                && *capability != crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY
         });
     }
     let fingerprint = capability_fingerprint();
@@ -92,6 +93,7 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "admin.alerts",
         "admin.resource-monitoring",
         crate::metrics_publication::METRICS_SCRAPE_CAPABILITY,
+        crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY,
         crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY,
         crate::tcp_connection_history::REPOSITORY_CAPABILITY,
         "admin.config",
@@ -190,6 +192,11 @@ mod tests {
         assert!(
             response
                 .capabilities
+                .contains(&crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY)
+        );
+        assert!(
+            response
+                .capabilities
                 .contains(&"admin.endpoint-mihomo-smux")
         );
         assert!(
@@ -256,6 +263,11 @@ mod tests {
             !disabled
                 .capabilities
                 .contains(&crate::metrics_publication::METRICS_SCRAPE_CAPABILITY)
+        );
+        assert!(
+            !disabled
+                .capabilities
+                .contains(&crate::metrics_publication::HISTORY_METRICS_SCRAPE_CAPABILITY)
         );
     }
 }

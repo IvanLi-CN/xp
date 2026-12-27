@@ -3889,6 +3889,13 @@ impl JsonSnapshotStore {
         Ok(())
     }
 
+    pub fn clear_node_inbound_ip_usage(&mut self, node_id: &str) -> Result<(), StoreError> {
+        if self.inbound_ip_usage.clear_node(node_id) {
+            self.save_inbound_ip_usage()?;
+        }
+        Ok(())
+    }
+
     pub fn record_tcp_connection_usage_samples(
         &mut self,
         minute: chrono::DateTime<chrono::Utc>,

@@ -244,6 +244,65 @@ pub struct Config {
     pub metrics_scrape_token_hash: String,
 
     #[arg(
+        long = "prometheus-query-url",
+        global = true,
+        env = "XP_PROMETHEUS_QUERY_URL",
+        value_name = "URL",
+        default_value = ""
+    )]
+    pub prometheus_query_url: String,
+
+    #[arg(
+        long = "prometheus-query-token",
+        global = true,
+        env = "XP_PROMETHEUS_QUERY_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true,
+        default_value = ""
+    )]
+    pub prometheus_query_token: String,
+
+    #[arg(
+        long = "prometheus-query-timeout-secs",
+        global = true,
+        env = "XP_PROMETHEUS_QUERY_TIMEOUT_SECS",
+        value_name = "SECS",
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u64).range(1..=10)
+    )]
+    pub prometheus_query_timeout_secs: u64,
+
+    #[arg(
+        long = "prometheus-query-max-window-days",
+        global = true,
+        env = "XP_PROMETHEUS_QUERY_MAX_WINDOW_DAYS",
+        value_name = "DAYS",
+        default_value_t = 90,
+        value_parser = clap::value_parser!(u64).range(1..=730)
+    )]
+    pub prometheus_query_max_window_days: u64,
+
+    #[arg(
+        long = "prometheus-query-cache-secs",
+        global = true,
+        env = "XP_PROMETHEUS_QUERY_CACHE_SECS",
+        value_name = "SECS",
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u64).range(0..=10)
+    )]
+    pub prometheus_query_cache_secs: u64,
+
+    #[arg(
+        long = "prometheus-query-max-concurrency",
+        global = true,
+        env = "XP_PROMETHEUS_QUERY_MAX_CONCURRENCY",
+        value_name = "N",
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u64).range(1..=4)
+    )]
+    pub prometheus_query_max_concurrency: u64,
+
+    #[arg(
         long,
         global = true,
         env = "XP_NODE_NAME",
@@ -619,6 +678,18 @@ mod tests {
             cli.config.vless_canary_bind,
             DEFAULT_VLESS_CANARY_BIND.parse().unwrap()
         );
+    }
+
+    #[test]
+    fn rejects_prometheus_query_values_outside_contract() {
+        for (flag, value) in [
+            ("--prometheus-query-timeout-secs", "11"),
+            ("--prometheus-query-cache-secs", "11"),
+            ("--prometheus-query-max-concurrency", "5"),
+        ] {
+            let err = Cli::try_parse_from(["xp", flag, value]).unwrap_err();
+            assert!(err.to_string().contains(flag), "{flag}: {err}");
+        }
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub mod managed_default_endpoints;
 mod mesh_gate_body;
 pub mod mesh_telemetry;
 pub mod metrics_publication;
+#[cfg(test)]
+mod metrics_publication_history_tests;
 pub mod mihomo_import;
 pub mod mihomo_policy;
 pub mod mihomo_redact;
@@ -37,6 +39,7 @@ pub mod node_history;
 pub mod node_runtime;
 mod openrc_process;
 pub mod ops;
+pub mod prometheus_query;
 pub mod protocol;
 pub mod public_card_metrics;
 pub mod public_ip_probe;

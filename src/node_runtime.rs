@@ -112,6 +112,17 @@ pub enum NodeRuntimeEventKind {
     RestartFailed,
 }
 
+impl NodeRuntimeEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StatusChanged => "status_changed",
+            Self::RestartRequested => "restart_requested",
+            Self::RestartSucceeded => "restart_succeeded",
+            Self::RestartFailed => "restart_failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeRuntimeSummary {
     pub status: RuntimeSummaryStatus,

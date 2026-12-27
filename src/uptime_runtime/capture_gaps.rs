@@ -124,7 +124,7 @@ impl UptimeHandle {
              WHERE monitor_id = ?1
                AND end_slot_unix_seconds >= ?2
                AND start_slot_unix_seconds <= ?3
-             ORDER BY end_slot_unix_seconds, id LIMIT ?4",
+             ORDER BY end_slot_unix_seconds DESC, id DESC LIMIT ?4",
         )?;
         statement
             .query_map(

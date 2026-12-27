@@ -5,7 +5,10 @@
 
 ## 变更记录（Change log）
 
-- 2026-12-15: 创建主题，冻结两个端点、指标命名、有界标签、凭据与错误码语义。
+- 2026-12-15: 创建主题，冻结 scrape 端点、指标命名、有界标签、凭据与错误码语义。
+- 2026-12-27: 按 ADR 0054 扩展 `/api/metrics` 的有界历史/状态指标族，并新增
+  `/api/metrics/endpoints`、`/api/metrics/monitors` 与 `admin.metrics-scrape-history-v1`
+  多路径目标；`metrics_path` 目标标签区分同一节点的抓取路径。
 - 2026-12-15: 修订 `resource-monitoring`、`node-service-observability`、`node-history-fallback`
   三处 Non-goals，各自保留原有黑名单并只为本主题的有界只读抓取出口加例外；三处继续禁止外部
   TSDB、Loki、云监控与采集器托管，抓取出口只发布当前 Resource Sample。

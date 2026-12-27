@@ -28,6 +28,7 @@ const AD_HOC_CONCURRENCY: usize = 4;
 const AD_HOC_RUNS_PER_MINUTE: u8 = 10;
 mod capture_gaps;
 mod draft;
+mod queries;
 mod scheduler;
 pub use capture_gaps::PendingCaptureGap;
 pub use draft::{
@@ -428,28 +429,6 @@ impl UptimeHandle {
         )?;
         rows.collect()
     }
-    pub async fn latest(&self, monitor_id: &str) -> Result<Option<Observation>, rusqlite::Error> {
-        let runtime = self.inner.lock().await;
-        runtime
-            .connection
-            .query_row(
-                "SELECT payload FROM uptime_observations
-                 WHERE monitor_id = ?1 ORDER BY observed_at_unix_seconds DESC, id DESC LIMIT 1",
-                [monitor_id],
-                |row| {
-                    let payload: Vec<u8> = row.get(0)?;
-                    serde_json::from_slice(&payload).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Blob,
-                            Box::new(error),
-                        )
-                    })
-                },
-            )
-            .optional()
-    }
-
     pub async fn prune_enqueued_before(
         &self,
         before_unix_seconds: u64,

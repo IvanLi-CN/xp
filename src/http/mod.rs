@@ -34,6 +34,7 @@ mod mihomo_import_api;
 mod mihomo_resource_route;
 mod node_delete;
 mod node_rejoin;
+mod prometheus_history;
 mod raft_admin;
 mod raft_write_error;
 mod resource_alerts;
@@ -200,6 +201,8 @@ pub struct AppState {
     pub reverse_relay: crate::reverse_relay::ReverseRelayRuntime,
     pub internal_idempotency: InternalIdempotencyLedger,
     pub admin_token_verifier: AdminTokenVerifier,
+    pub prometheus_query: Option<Arc<crate::prometheus_query::PrometheusQueryClient>>,
+    pub metrics_replay: Arc<std::sync::Mutex<crate::metrics_publication::MetricsReplayState>>,
 }
 #[derive(Debug)]
 pub struct ApiError {
@@ -1137,6 +1140,12 @@ fn build_router_with_mesh_telemetry_inner(
     });
     // Handed back so a route test can publish a known sample instead of whatever the host read.
     let exported_monitor = resource_monitoring.clone();
+    let prometheus_query = crate::prometheus_query::PrometheusQueryClient::from_config(&config)
+        .expect("parse Prometheus query configuration")
+        .map(Arc::new);
+    let metrics_replay = crate::metrics_publication::MetricsReplayState::load(
+        config.data_dir.join("metrics-replay.json"),
+    );
     let app_state = AppState {
         config: Arc::new(config),
         store,
@@ -1170,6 +1179,8 @@ fn build_router_with_mesh_telemetry_inner(
         reverse_relay: crate::reverse_relay::ReverseRelayRuntime::default(),
         internal_idempotency,
         admin_token_verifier: auth_state.verifier.clone(),
+        prometheus_query,
+        metrics_replay: Arc::new(std::sync::Mutex::new(metrics_replay)),
     };
     spawn_mesh_probe_worker(app_state.clone());
     spawn_mesh_public_probe_worker(app_state.clone());
@@ -2973,6 +2984,15 @@ async fn admin_get_node_history(
             .get_node(&node_id)
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
+    if let Some(client) = prometheus_history::client(&state) {
+        let history =
+            prometheus_history::node_history_snapshot(client, &state.cluster.cluster_id, &node_id)
+                .await?;
+        return Ok(Json(AdminNodeHistoryResponse {
+            node,
+            history: Some(history),
+        }));
+    }
     let history = state.node_history.snapshot(&node_id).await;
     Ok(Json(AdminNodeHistoryResponse { node, history }))
 }
@@ -2993,6 +3013,12 @@ async fn admin_get_node_traffic(
             .get_node(&node_id)
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
+    if let Some(client) = prometheus_history::client(&state) {
+        let traffic =
+            prometheus_history::traffic_report(client, &state.cluster.cluster_id, &node_id, window)
+                .await?;
+        return Ok(Json(AdminNodeTrafficResponse { node, traffic }));
+    }
     let traffic = state
         .node_history
         .node_traffic_report(&node_id, window, Utc::now())
@@ -4543,6 +4569,12 @@ async fn admin_delete_node(
     if !deleted {
         return Err(ApiError::not_found(format!("node not found: {node_id}")));
     }
+    {
+        let mut store = state.store.lock().await;
+        if let Err(error) = store.clear_node_inbound_ip_usage(&node_id) {
+            tracing::warn!(%error, %node_id, "failed to clear inbound IP usage for removed node");
+        }
+    }
     drop(_membership_operation_guard);
     let cleanup = membership_removal_cleanup(&state);
     match crate::raft_membership_guard::finalize_remove_node_cleanup_once(
@@ -5354,6 +5386,29 @@ fn endpoint_probe_participant_counts_for_window(
     counts
 }
 
+fn endpoint_probe_participant_sets_for_window(
+    store: &JsonSnapshotStore,
+    now: chrono::DateTime<Utc>,
+    hours: usize,
+) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+    let now_hour = now
+        .with_minute(0)
+        .and_then(|v| v.with_second(0))
+        .and_then(|v| v.with_nanosecond(0))
+        .unwrap_or(now);
+    let start = now_hour - chrono::Duration::hours(hours.saturating_sub(1) as i64);
+    let mut sets = BTreeMap::new();
+    for i in 0..hours {
+        let hour_dt = start + chrono::Duration::hours(i as i64);
+        let hour_key = crate::endpoint_probe::format_hour_key(hour_dt);
+        sets.insert(
+            hour_key.clone(),
+            store.endpoint_probe_participants_for_hour(&hour_key),
+        );
+    }
+    sets
+}
+
 fn build_endpoint_probe_summary(
     store: &JsonSnapshotStore,
     endpoint_id: &str,
@@ -5534,13 +5589,45 @@ async fn admin_get_endpoint_probe_history(
     Query(q): Query<EndpointProbeHistoryQuery>,
 ) -> Result<Json<AdminEndpointProbeHistoryResponse>, ApiError> {
     let hours = q.hours.unwrap_or(24).clamp(1, 24) as usize;
+    let now = Utc::now();
+    let participants = {
+        let store = state.store.lock().await;
+        if store.get_endpoint(&endpoint_id).is_none() {
+            return Err(ApiError::not_found(format!(
+                "endpoint not found: {endpoint_id}"
+            )));
+        }
+        endpoint_probe_participant_sets_for_window(&store, now, hours)
+    };
+    if let Some(client) = prometheus_history::client(&state) {
+        let response = prometheus_history::endpoint_probe_history(
+            client,
+            &state.cluster.cluster_id,
+            &endpoint_id,
+            hours,
+            now,
+            &participants,
+        )
+        .await?;
+        if state
+            .store
+            .lock()
+            .await
+            .get_endpoint(&endpoint_id)
+            .is_none()
+        {
+            return Err(ApiError::not_found(format!(
+                "endpoint not found: {endpoint_id}"
+            )));
+        }
+        return Ok(Json(response));
+    }
     let store = state.store.lock().await;
     if store.get_endpoint(&endpoint_id).is_none() {
         return Err(ApiError::not_found(format!(
             "endpoint not found: {endpoint_id}"
         )));
     }
-    let now = Utc::now();
     Ok(Json(build_endpoint_probe_history_response(
         &store,
         &endpoint_id,

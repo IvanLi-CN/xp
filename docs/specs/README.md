@@ -84,6 +84,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Endpoint panel tabs    | active     | complete       | [Spec][62] | -          | details first |
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
 | Managed client         | active     | in progress    | [Spec][67] | -          | devices page  |
+| Prometheus history     | active     | in progress    | [Spec][68] | -          | Phase 1       |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md
@@ -152,5 +153,6 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 [65]: metrics-publication/SPEC.md
 [66]: openwrt-client/SPEC.md
 [67]: managed-client/SPEC.md
+[68]: prometheus-history/SPEC.md
 
 | XP 运维 Skill | active | 项目内维护与 runtime 审计 | [SPEC](xp-infra-skill/SPEC.md) | - |
