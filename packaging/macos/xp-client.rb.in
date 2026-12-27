@@ -1,0 +1,19 @@
+cask "xp-client" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/IvanLi-CN/xp/releases/download/v#{version}/XP-#{version}-macos.zip"
+  name "XP"
+  desc "Desktop proxy and rule routing client powered by Slint and xp-client"
+  homepage "https://github.com/IvanLi-CN/xp"
+
+  depends_on macos: ">= :ventura"
+
+  app "XP.app"
+
+  # Unsigned / ad-hoc releases retain macOS quarantine by design.
+  # Users verify the release checksum and approve first launch via Gatekeeper.
+  zap trash: [
+    "~/Library/Application Support/xp-client",
+  ]
+end

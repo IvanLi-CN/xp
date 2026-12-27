@@ -1,0 +1,85 @@
+export component AppTray inherits SystemTrayIcon {
+    in property <string> status-label: "未连接";
+    in property <string> route-summary: "";
+    in property <string> rules-summary: "";
+    in property <bool> connected: false;
+    in property <string> routing-mode: "rule";
+    in property <bool> tun-enabled: false;
+    in property <image> tray-icon;
+
+    callback toggle-connection();
+    callback select-mode(string);
+    callback toggle-ingress();
+    callback open-window();
+    callback open-groups();
+    callback open-rules();
+    callback open-about();
+    callback copy-proxy-cmd();
+    callback quit-app();
+
+    icon: root.tray-icon;
+    tooltip: "XP · " + root.status-label;
+
+    Menu {
+        MenuItem {
+            title: root.status-label;
+            enabled: false;
+        }
+        MenuItem {
+            title: root.connected ? "断开连接" : "连接代理";
+            activated => { root.toggle-connection(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "规则分流";
+            checkable: true;
+            checked: root.routing-mode == "rule";
+            activated => { root.select-mode("rule"); }
+        }
+        MenuItem {
+            title: "全局代理";
+            checkable: true;
+            checked: root.routing-mode == "global";
+            activated => { root.select-mode("global"); }
+        }
+        MenuItem {
+            title: "全部直连";
+            checkable: true;
+            checked: root.routing-mode == "direct";
+            activated => { root.select-mode("direct"); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: root.tun-enabled ? "TUN 模式（已开启）" : "TUN 模式（当前为系统代理）";
+            checkable: true;
+            checked: root.tun-enabled;
+            activated => { root.toggle-ingress(); }
+        }
+        MenuItem {
+            title: "策略组 · " + root.route-summary;
+            activated => { root.open-groups(); }
+        }
+        MenuItem {
+            title: "分流规则 · " + root.rules-summary;
+            activated => { root.open-rules(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "打开主窗口";
+            activated => { root.open-window(); }
+        }
+        MenuItem {
+            title: "复制代理命令";
+            activated => { root.copy-proxy-cmd(); }
+        }
+        MenuItem {
+            title: "关于 XP";
+            activated => { root.open-about(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "退出";
+            activated => { root.quit-app(); }
+        }
+    }
+}

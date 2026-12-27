@@ -1,0 +1,125 @@
+import { ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { IconBack, IconRoute } from "icons.slint";
+
+export component OnboardView inherits Rectangle {
+    in-out property <string> import-input: "";
+    in property <string> error-text: "";
+    in property <bool> busy: false;
+    in property <bool> can-go-back: false;
+
+    callback go-back();
+    callback submit-import(string);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: 46px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 14px;
+                alignment: start;
+
+                if root.can-go-back: Rectangle {
+                    width: 72px;
+                    height: 32px;
+                    y: 7px;
+                    border-radius: 8px;
+                    background: back-ta.has-hover ? Theme.surface-alt : transparent;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        spacing: 3px;
+                        IconBack { tint: Theme.fg; icon-size: 16px; y: 8px; }
+                        Text {
+                            text: "返回";
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 650;
+                            vertical-alignment: center;
+                        }
+                    }
+                    back-ta := TouchArea { clicked => { root.go-back(); } }
+                }
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 22px;
+                padding-right: 22px;
+                padding-top: 28px;
+                padding-bottom: 24px;
+                spacing: 14px;
+
+                HorizontalLayout {
+                    spacing: 9px;
+                    alignment: start;
+                    IconRoute { tint: Theme.accent; icon-size: 24px; y: 2px; }
+                    Text {
+                        text: "添加订阅，开始连接";
+                        color: Theme.fg;
+                        font-size: 20px;
+                        font-weight: 700;
+                    }
+                }
+
+                Text {
+                    text: "支持粘贴 Mihomo 订阅 URL/YAML、XP 托管投影 URL/JSON 或分享链接，自动识别格式。";
+                    color: Theme.fg-soft;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+
+                TextEdit {
+                    height: 150px;
+                    text <=> root.import-input;
+                }
+
+                if root.error-text != "": Rectangle {
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.danger.with-alpha(0.35);
+                    background: Theme.danger-soft;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text {
+                            text: root.error-text;
+                            color: Theme.danger;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 40px;
+                    border-radius: 10px;
+                    background: root.busy ? Theme.surface-alt : Theme.accent;
+                    Text {
+                        text: root.busy ? "导入中…" : "导入并开始连接";
+                        color: root.busy ? Theme.fg-soft : Theme.accent-fg;
+                        font-size: 13px;
+                        font-weight: 650;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        enabled: !root.busy;
+                        clicked => { root.submit-import(root.import-input); }
+                    }
+                }
+
+                Text {
+                    text: "配置仅保存在本机私有目录（0600），可随时替换或清空。";
+                    color: Theme.fg-faint;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

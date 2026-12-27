@@ -1,0 +1,415 @@
+//! macOS system proxy snapshot manager (`networksetup` / `scutil`) with crash recovery.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+/// Abstraction over macOS CLI tools so unit tests never mutate live host networking.
+pub trait CommandRunner: Send + Sync + 'static {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String>;
+}
+
+/// Real OS command runner invoking absolute system paths (`/usr/sbin/networksetup`, etc.).
+#[derive(Default)]
+pub struct OsCommandRunner;
+
+impl CommandRunner for OsCommandRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("spawn {program}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("{program} {:?} failed: {}", args, stderr.trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyEndpointSnapshot {
+    pub enabled: bool,
+    pub server: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceProxySnapshot {
+    pub service: String,
+    pub http: ProxyEndpointSnapshot,
+    pub https: ProxyEndpointSnapshot,
+    pub socks: ProxyEndpointSnapshot,
+    pub bypass_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemProxySnapshot {
+    pub services: Vec<ServiceProxySnapshot>,
+}
+
+/// Saves, applies, restores, and recovers macOS system proxy settings atomically.
+pub struct MacosSystemProxyManager {
+    snapshot_path: PathBuf,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl MacosSystemProxyManager {
+    pub fn new(snapshot_path: PathBuf, runner: Arc<dyn CommandRunner>) -> Self {
+        Self {
+            snapshot_path,
+            runner,
+        }
+    }
+
+    pub fn snapshot_path(&self) -> &Path {
+        &self.snapshot_path
+    }
+
+    pub fn has_stale_snapshot(&self) -> bool {
+        self.snapshot_path.exists()
+    }
+
+    /// Captures active network service proxies to disk (`0600`) before enabling `listen`.
+    pub fn enable_for(&self, listen: SocketAddr) -> Result<()> {
+        if !self.snapshot_path.exists() {
+            let snapshot = self.capture_snapshot()?;
+            save_snapshot_atomic(&self.snapshot_path, &snapshot)?;
+        }
+        let snapshot = load_snapshot(&self.snapshot_path)?;
+        let host = listen.ip().to_string();
+        let port = listen.port().to_string();
+        for svc in &snapshot.services {
+            let name = svc.service.as_str();
+            self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-setwebproxy", name, &host, &port],
+            )?;
+            self.runner
+                .run("/usr/sbin/networksetup", &["-setwebproxystate", name, "on"])?;
+            self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-setsecurewebproxy", name, &host, &port],
+            )?;
+            self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-setsecurewebproxystate", name, "on"],
+            )?;
+            self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-setsocksfirewallproxy", name, &host, &port],
+            )?;
+            self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-setsocksfirewallproxystate", name, "on"],
+            )?;
+            self.runner.run(
+                "/usr/sbin/networksetup",
+                &[
+                    "-setproxybypassdomains",
+                    name,
+                    "127.0.0.1",
+                    "localhost",
+                    "*.local",
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Restores the exact saved system proxy state and removes the snapshot file.
+    pub fn disable_and_restore(&self) -> Result<()> {
+        if !self.snapshot_path.exists() {
+            return Ok(());
+        }
+        let snapshot = load_snapshot(&self.snapshot_path)?;
+        for svc in &snapshot.services {
+            let name = svc.service.as_str();
+            restore_proxy_entry(
+                self.runner.as_ref(),
+                name,
+                "-setwebproxy",
+                "-setwebproxystate",
+                &svc.http,
+            )?;
+            restore_proxy_entry(
+                self.runner.as_ref(),
+                name,
+                "-setsecurewebproxy",
+                "-setsecurewebproxystate",
+                &svc.https,
+            )?;
+            restore_proxy_entry(
+                self.runner.as_ref(),
+                name,
+                "-setsocksfirewallproxy",
+                "-setsocksfirewallproxystate",
+                &svc.socks,
+            )?;
+            if svc.bypass_domains.is_empty() {
+                self.runner.run(
+                    "/usr/sbin/networksetup",
+                    &["-setproxybypassdomains", name, "Empty"],
+                )?;
+            } else {
+                let mut args = vec!["-setproxybypassdomains", name];
+                let refs: Vec<&str> = svc.bypass_domains.iter().map(String::as_str).collect();
+                args.extend(refs);
+                self.runner.run("/usr/sbin/networksetup", &args)?;
+            }
+        }
+        match std::fs::remove_file(&self.snapshot_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).context("remove proxy snapshot"),
+        }
+    }
+
+    /// Recovers a leftover snapshot after an unclean exit (`SIGKILL` / crash).
+    pub fn recover_stale_snapshot(&self) -> Result<()> {
+        self.disable_and_restore()
+    }
+
+    fn capture_snapshot(&self) -> Result<SystemProxySnapshot> {
+        let raw_services = self
+            .runner
+            .run("/usr/sbin/networksetup", &["-listallnetworkservices"])?;
+        let mut services = Vec::new();
+        for service in parse_enabled_services(&raw_services) {
+            let http = parse_proxy_info(
+                &self
+                    .runner
+                    .run("/usr/sbin/networksetup", &["-getwebproxy", &service])?,
+            );
+            let https = parse_proxy_info(
+                &self
+                    .runner
+                    .run("/usr/sbin/networksetup", &["-getsecurewebproxy", &service])?,
+            );
+            let socks = parse_proxy_info(&self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-getsocksfirewallproxy", &service],
+            )?);
+            let bypass_raw = self.runner.run(
+                "/usr/sbin/networksetup",
+                &["-getproxybypassdomains", &service],
+            )?;
+            let bypass_domains = parse_bypass_domains(&bypass_raw);
+            services.push(ServiceProxySnapshot {
+                service,
+                http,
+                https,
+                socks,
+                bypass_domains,
+            });
+        }
+        Ok(SystemProxySnapshot { services })
+    }
+}
+
+fn restore_proxy_entry(
+    runner: &dyn CommandRunner,
+    service: &str,
+    set_cmd: &str,
+    state_cmd: &str,
+    entry: &ProxyEndpointSnapshot,
+) -> Result<()> {
+    if !entry.server.is_empty() {
+        let port = entry.port.to_string();
+        runner.run(
+            "/usr/sbin/networksetup",
+            &[set_cmd, service, &entry.server, &port],
+        )?;
+    }
+    let state = if entry.enabled { "on" } else { "off" };
+    runner.run("/usr/sbin/networksetup", &[state_cmd, service, state])?;
+    Ok(())
+}
+
+pub fn parse_enabled_services(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("An asterisk") && !line.starts_with('*')
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+pub fn parse_proxy_info(output: &str) -> ProxyEndpointSnapshot {
+    let mut enabled = false;
+    let mut server = String::new();
+    let mut port = 0u16;
+    for line in output.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Enabled" => enabled = val.eq_ignore_ascii_case("Yes"),
+            "Server" => server = val.to_owned(),
+            "Port" => port = val.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    ProxyEndpointSnapshot {
+        enabled,
+        server,
+        port,
+    }
+}
+
+pub fn parse_bypass_domains(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("There aren't any bypass domains"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn save_snapshot_atomic(path: &Path, snapshot: &SystemProxySnapshot) -> Result<()> {
+    let dir = path.parent().context("snapshot path has no parent")?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".proxy-snapshot.{}.tmp", std::process::id()));
+    let data = serde_json::to_vec_pretty(snapshot)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(&data)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn load_snapshot(path: &Path) -> Result<SystemProxySnapshot> {
+    let raw = std::fs::read_to_string(path)?;
+    serde_json::from_str(&raw).context("parse proxy snapshot")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct FakeRunner {
+        state: Mutex<BTreeMap<String, String>>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeRunner {
+        fn new() -> Self {
+            let mut state = BTreeMap::new();
+            state.insert(
+                "listallnetworkservices".to_owned(),
+                "An asterisk (*) denotes that a network service is disabled.\n\
+                 Wi-Fi\n*Disabled Ethernet\nUSB LAN\n"
+                    .to_owned(),
+            );
+            state.insert(
+                "http:Wi-Fi".to_owned(),
+                "Enabled: Yes\nServer: proxy.corp.local\nPort: 3128\n".to_owned(),
+            );
+            state.insert(
+                "https:Wi-Fi".to_owned(),
+                "Enabled: No\nServer: \nPort: 0\n".to_owned(),
+            );
+            state.insert(
+                "socks:Wi-Fi".to_owned(),
+                "Enabled: No\nServer: \nPort: 0\n".to_owned(),
+            );
+            state.insert("bypass:Wi-Fi".to_owned(), "*.internal\n".to_owned());
+            state.insert(
+                "http:USB LAN".to_owned(),
+                "Enabled: No\nServer: \nPort: 0\n".to_owned(),
+            );
+            state.insert(
+                "https:USB LAN".to_owned(),
+                "Enabled: No\nServer: \nPort: 0\n".to_owned(),
+            );
+            state.insert(
+                "socks:USB LAN".to_owned(),
+                "Enabled: No\nServer: \nPort: 0\n".to_owned(),
+            );
+            state.insert(
+                "bypass:USB LAN".to_owned(),
+                "There aren't any bypass domains set on USB LAN.\n".to_owned(),
+            );
+            Self {
+                state: Mutex::new(state),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            let map = self.state.lock().expect("state");
+            match args {
+                ["-listallnetworkservices"] => Ok(map["listallnetworkservices"].clone()),
+                ["-getwebproxy", s] => Ok(map[&format!("http:{s}")].clone()),
+                ["-getsecurewebproxy", s] => Ok(map[&format!("https:{s}")].clone()),
+                ["-getsocksfirewallproxy", s] => Ok(map[&format!("socks:{s}")].clone()),
+                ["-getproxybypassdomains", s] => Ok(map[&format!("bypass:{s}")].clone()),
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn enables_and_restores_exact_prior_proxy_snapshot() {
+        let dir = std::env::temp_dir().join(format!("xp-macos-proxy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("proxy-snapshot.json");
+        let runner = Arc::new(FakeRunner::new());
+        let mgr = MacosSystemProxyManager::new(snap_path.clone(), runner.clone());
+
+        let listen: SocketAddr = "127.0.0.1:7890".parse().unwrap();
+        mgr.enable_for(listen).unwrap();
+        assert!(mgr.has_stale_snapshot());
+
+        // Simulate restart seeing stale snapshot and restoring exact prior state.
+        let recovered = MacosSystemProxyManager::new(snap_path.clone(), runner.clone());
+        assert!(recovered.has_stale_snapshot());
+        recovered.recover_stale_snapshot().unwrap();
+        assert!(!recovered.has_stale_snapshot());
+
+        let calls = runner.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| {
+            c == &vec!["-setwebproxy", "Wi-Fi", "proxy.corp.local", "3128"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        }));
+        assert!(calls.iter().any(|c| {
+            c == &vec!["-setwebproxystate", "Wi-Fi", "on"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        }));
+        assert!(calls.iter().any(|c| {
+            c == &vec!["-setproxybypassdomains", "USB LAN", "Empty"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,60 @@
+export struct GroupMemberItem {
+    name: string,
+    raw-id: string,
+    meta: string,
+    latency-text: string,
+    latency-med: bool,
+    has-latency: bool,
+    selected: bool,
+}
+
+export struct PolicyGroupItem {
+    name: string,
+    kind-label: string,
+    is-select: bool,
+    is-global-active: bool,
+    expanded: bool,
+    resolution-text: string,
+    latency-text: string,
+    latency-med: bool,
+    has-latency: bool,
+    auto-note: string,
+    members: [GroupMemberItem],
+}
+
+export struct RuleRowItem {
+    ordinal: int,
+    source-label: string,
+    is-local: bool,
+    rule-type: string,
+    payload: string,
+    sub-note: string,
+    flags: string,
+    target: string,
+    target-kind: string, // "group" | "direct" | "reject"
+    shadowed: bool,
+}
+
+export struct RuleDiagnosticItem {
+    source: string,
+    line: int,
+    reason: string,
+}
+
+export struct RuleProviderItem {
+    name: string,
+    behavior: string,
+    entries: int,
+    ref-count: int,
+}
+
+export struct SyntaxChipItem {
+    label: string,
+    snippet: string,
+}
+
+export struct QuotaLimitItem {
+    node-id: string,
+    limit-text: string,
+    reset-text: string,
+}

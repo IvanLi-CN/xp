@@ -1,0 +1,490 @@
+import { Theme } from "theme.slint";
+import {
+    IconChevronRight,
+    IconPower,
+    IconRoute,
+    IconRules,
+    IconSliders,
+    ToggleSwitch,
+} from "icons.slint";
+
+export component HomeView inherits Rectangle {
+    in property <bool> connected: false;
+    in property <bool> connecting: false;
+    in property <string> uptime-text: "未连接";
+    in property <string> hero-title: "未连接";
+    in property <string> hero-sub: "点击开启代理连接";
+    in property <string> speed-down-text: "0 B/s";
+    in property <string> speed-up-text: "0 B/s";
+    in property <string> routing-mode: "rule";
+    in property <string> mode-desc: "";
+    in property <string> groups-title: "策略组";
+    in property <string> groups-meta: "";
+    in property <string> entry-latency-text: "";
+    in property <bool> entry-latency-med: false;
+    in property <bool> entry-has-latency: false;
+    in property <string> rules-summary: "";
+    in property <bool> tun-enabled: false;
+    in property <bool> show-tun-toggle: true;
+    in property <string> ingress-sub: "";
+    in property <bool> show-recovery-banner: false;
+    in property <string> recovery-text: "上次退出未还原系统代理";
+    in property <string> recovery-action: "恢复默认";
+
+    callback toggle-connection();
+    callback select-mode(string);
+    callback open-groups();
+    callback open-rules();
+    callback open-settings();
+    callback open-about();
+    callback toggle-ingress();
+    callback recover-host();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        // Top Bar
+        Rectangle {
+            height: 46px;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 7px;
+                        background: Theme.accent;
+                        y: 11px;
+                        IconRoute {
+                            tint: Theme.accent-fg;
+                            icon-size: 14px;
+                            x: 5px;
+                            y: 5px;
+                        }
+                    }
+
+                    Text {
+                        text: "XP";
+                        color: Theme.fg;
+                        font-size: 14px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.connected ? root.uptime-text : "未连接";
+                        color: Theme.fg-soft;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+
+                    Rectangle {
+                        width: 44px;
+                        height: 28px;
+                        border-radius: 8px;
+                        y: 9px;
+                        background: about-ta.has-hover ? Theme.surface-alt : transparent;
+                        Text {
+                            text: "关于";
+                            color: Theme.fg-soft;
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        about-ta := TouchArea { clicked => { root.open-about(); } }
+                    }
+
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 9px;
+                        y: 7px;
+                        background: gear-ta.has-hover ? Theme.surface-alt : transparent;
+                        IconSliders {
+                            tint: Theme.fg-soft;
+                            icon-size: 16px;
+                            x: 8px;
+                            y: 8px;
+                        }
+                        gear-ta := TouchArea { clicked => { root.open-settings(); } }
+                    }
+                }
+            }
+        }
+
+        // Recovery Banner (when stale system proxy snapshot or VPN revoke occurred)
+        if root.show-recovery-banner: Rectangle {
+            height: 44px;
+            background: transparent;
+            Rectangle {
+                x: 16px;
+                y: 2px;
+                width: parent.width - 32px;
+                height: 36px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.warn.with-alpha(0.3);
+                background: Theme.warn-soft;
+
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 7px;
+                    alignment: space-between;
+                    Text {
+                        text: root.recovery-text;
+                        color: Theme.fg;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        width: 66px;
+                        height: 24px;
+                        y: 6px;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.surface;
+                        Text {
+                            text: root.recovery-action;
+                            color: Theme.fg;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { clicked => { root.recover-host(); } }
+                    }
+                }
+            }
+        }
+
+        // Centerpiece Orb Hero
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 230px;
+            background: transparent;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 116px;
+                        height: 116px;
+                        border-radius: 58px;
+                        border-width: 1px;
+                        border-color: root.connected ? Theme.ring-outer : Theme.line;
+                        background: root.connected ? Theme.accent-soft : transparent;
+
+                        Rectangle {
+                            width: 84px;
+                            height: 84px;
+                            x: 16px;
+                            y: 16px;
+                            border-radius: 42px;
+                            border-width: root.connected ? 0px : 1px;
+                            border-color: Theme.line;
+                            background: root.connected ? Theme.accent : Theme.surface;
+                            opacity: root.connecting ? 0.72 : 1.0;
+                            drop-shadow-blur: root.connected ? 20px : 12px;
+                            drop-shadow-offset-y: 6px;
+                            drop-shadow-color: root.connected
+                                ? Theme.accent.with-alpha(0.28)
+                                : rgba(18, 32, 38, 0.10);
+
+                            IconPower {
+                                tint: root.connected ? Theme.accent-fg : Theme.fg-soft;
+                                icon-size: 28px;
+                                x: 28px;
+                                y: 28px;
+                            }
+
+                            TouchArea {
+                                clicked => { root.toggle-connection(); }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.hero-title;
+                    color: Theme.fg;
+                    font-size: 20px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.hero-sub;
+                    color: Theme.fg-soft;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 18px;
+                    opacity: root.connected ? 1.0 : 0.0;
+
+                    Text {
+                        text: "下行 " + root.speed-down-text;
+                        color: Theme.fg-soft;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "上行 " + root.speed-up-text;
+                        color: Theme.fg-soft;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                }
+            }
+        }
+
+        // Bottom Controls
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 16px;
+            spacing: 11px;
+
+            // Routing Mode Segmented Switch
+            VerticalLayout {
+                spacing: 6px;
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 10px;
+                    background: Theme.surface-alt;
+
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 3px;
+
+                        for item in [
+                            { id: "rule", label: "规则分流" },
+                            { id: "global", label: "全局代理" },
+                            { id: "direct", label: "全部直连" },
+                        ]: Rectangle {
+                            border-radius: 8px;
+                            background: root.routing-mode == item.id
+                                ? Theme.surface : transparent;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: item.label;
+                                color: root.routing-mode == item.id ? Theme.fg : Theme.fg-soft;
+                                font-size: 12.5px;
+                                font-weight: root.routing-mode == item.id ? 650 : 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea {
+                                clicked => { root.select-mode(item.id); }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.mode-desc;
+                    color: Theme.fg-soft;
+                    font-size: 11.5px;
+                    horizontal-alignment: center;
+                }
+            }
+
+            // Grouped Navigation Entries
+            Rectangle {
+                border-radius: 13px;
+                border-width: 1px;
+                border-color: Theme.line;
+                background: Theme.surface;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0px;
+
+                    // Policy Groups Row
+                    Rectangle {
+                        height: 58px;
+                        background: grp-ta.has-hover ? Theme.surface-hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 13px;
+                            padding-right: 12px;
+                            spacing: 10px;
+
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                y: 13px;
+                                border-radius: 9px;
+                                background: Theme.accent-soft;
+                                IconRoute {
+                                    tint: Theme.accent;
+                                    icon-size: 16px;
+                                    x: 8px;
+                                    y: 8px;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: root.groups-title;
+                                    color: Theme.fg;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: root.groups-meta;
+                                    color: Theme.fg-soft;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: end;
+
+                                if root.entry-has-latency: Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    y: 25px;
+                                    border-radius: 3.5px;
+                                    background: root.entry-latency-med ? Theme.warn : Theme.ok;
+                                }
+
+                                Text {
+                                    text: root.entry-latency-text;
+                                    color: Theme.fg-soft;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                IconChevronRight {
+                                    tint: Theme.fg-soft;
+                                    icon-size: 14px;
+                                    y: 22px;
+                                }
+                            }
+                        }
+
+                        grp-ta := TouchArea { clicked => { root.open-groups(); } }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.line; }
+
+                    // Routing Rules Row
+                    Rectangle {
+                        height: 58px;
+                        background: rul-ta.has-hover ? Theme.surface-hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 13px;
+                            padding-right: 12px;
+                            spacing: 10px;
+
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                y: 13px;
+                                border-radius: 9px;
+                                background: Theme.accent-soft;
+                                IconRules {
+                                    tint: Theme.accent;
+                                    icon-size: 16px;
+                                    x: 8px;
+                                    y: 8px;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "分流规则";
+                                    color: Theme.fg;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.rules-summary;
+                                    color: Theme.fg-soft;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            IconChevronRight {
+                                tint: Theme.fg-soft;
+                                icon-size: 14px;
+                                y: 22px;
+                            }
+                        }
+
+                        rul-ta := TouchArea { clicked => { root.open-rules(); } }
+                    }
+                }
+            }
+
+            // Desktop Ingress Toggle Footer
+            if root.show-tun-toggle: Rectangle {
+                height: 44px;
+                background: transparent;
+
+                Rectangle { height: 1px; y: 0px; width: parent.width; background: Theme.line; }
+
+                HorizontalLayout {
+                    y: 8px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 1px;
+                        Text {
+                            text: "TUN 模式";
+                            color: Theme.fg;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.ingress-sub;
+                            color: Theme.fg-soft;
+                            font-size: 11px;
+                        }
+                    }
+
+                    ToggleSwitch {
+                        checked: root.tun-enabled;
+                        y: 6px;
+                        toggled => { root.toggle-ingress(); }
+                    }
+                }
+            }
+        }
+    }
+}
