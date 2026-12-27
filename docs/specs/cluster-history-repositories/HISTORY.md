@@ -227,3 +227,9 @@ repair 的源端保留边界证明。
   修复：采用 epoch 时在同一事务中删除非隔离流的旧 epoch 行、清空前驱 hash，重置 tombstone 流
   时清空 marker 映射，并为已隔离流固定被放弃的 epoch；加载 journal 前对旧版本遗留的非隔离流
   「序号 0 仍带前驱 hash」状态做一次性修复，同时清理其旧行、replay cursor 和 tombstone marker。
+- 后续生产排查发现：source 采集只在 tombstone 流上按 192 KiB canonical 上限拆分批次，
+  其他流直接返回 `SegmentCanonicalLimit`；uptime 一次取 512 条观测（约 225 KiB）再加最多
+  512 条 capture gap（同流最多 1024 条，超过 1000 条记录上限）时每个采集周期都失败且仅记录
+  debug 日志，观测永远不会标记 enqueued，pending 持续增长直到 `capture_suspended`。
+  修复：任意流在 `SegmentCanonicalLimit` 或 `SegmentRecordLimit` 且记录数大于 1 时二分拆分，
+  使每个签名 segment 都满足 1000 条 / 192 KiB 上限；单条记录本身超限时仍拒绝并回滚。
