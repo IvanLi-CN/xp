@@ -16,6 +16,14 @@ pub trait PlatformHooks: Send + Sync + 'static {
         None
     }
 
+    /// Optional platform override for connect/disconnect (used by Android `VpnService`).
+    ///
+    /// Returning `Some(result)` skips direct in-process `ClientSession::connect`/`disconnect`
+    /// so the platform service owns VPN consent, foreground notification, and `tunFd`.
+    fn handle_connection_toggle(&self, _currently_connected: bool) -> Option<anyhow::Result<()>> {
+        None
+    }
+
     /// Called after `ClientSession::connect` succeeds while holding the session lock.
     fn on_after_connect(
         &self,
@@ -38,6 +46,16 @@ pub trait PlatformHooks: Send + Sync + 'static {
 
     /// Called when the user toggles Dock icon visibility on macOS.
     fn on_set_dock_hidden(&self, _hidden: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Called when the user toggles launch-at-login on desktop hosts.
+    fn on_set_launch_at_login(&self, _enabled: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Called after Android per-app exclusion list changes while tunnel state is known.
+    fn on_disallowed_apps_changed(&self, _currently_connected: bool) -> anyhow::Result<()> {
         Ok(())
     }
 

@@ -41,6 +41,26 @@ pub(crate) fn spawn_toggle_connection(
     tray: OptionalTray,
 ) {
     rt.spawn(async move {
+        let (is_connected, pending_view) = {
+            let guard = session.lock().await;
+            (guard.is_connected(), guard.snapshot_view(true))
+        };
+        dispatch_view(
+            window.clone(),
+            tray.clone(),
+            Arc::clone(&filters),
+            pending_view,
+        );
+
+        if let Some(res) = hooks.handle_connection_toggle(is_connected) {
+            if let Err(err) = res {
+                let view = session.lock().await.snapshot_view(false);
+                dispatch_view(window.clone(), tray, filters, view);
+                toast_on_ui(window, &format!("操作失败：{err}"));
+            }
+            return;
+        }
+
         let mut guard = session.lock().await;
         let res = if guard.is_connected() {
             let hook_res = hooks.on_before_disconnect();
@@ -117,6 +137,13 @@ pub(crate) fn spawn_toggle_ingress(
     tray: OptionalTray,
 ) {
     rt.spawn(async move {
+        let pending_view = session.lock().await.snapshot_view(true);
+        dispatch_view(
+            window.clone(),
+            tray.clone(),
+            Arc::clone(&filters),
+            pending_view,
+        );
         let mut guard = session.lock().await;
         let current = guard
             .config()

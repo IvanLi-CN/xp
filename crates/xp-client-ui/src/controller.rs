@@ -65,6 +65,7 @@ pub struct UiFilterState {
     pub last_bytes_down: u64,
     pub last_bytes_up: u64,
     pub initialized_expansion: bool,
+    pub initialized_disallowed_draft: bool,
 }
 
 /// Coordinates the single-process `ClientSession` with the Slint `MainWindow` (and optional tray).
@@ -610,193 +611,14 @@ impl UiController {
                 });
             });
         }
-        {
-            let (s, r, f, w, t) = (
-                Arc::clone(&self.session),
-                self.rt.clone(),
-                Arc::clone(&self.filters),
-                self.window.clone(),
-                tray_weak.clone(),
-            );
-            window.on_refresh_subscription(move || {
-                let s = Arc::clone(&s);
-                let f = Arc::clone(&f);
-                let w = w.clone();
-                let t = t.clone();
-                r.spawn(async move {
-                    let mut guard = s.lock().await;
-                    let res = guard.refresh_subscription().await;
-                    let view = guard.snapshot_view(false);
-                    drop(guard);
-                    dispatch_view(w.clone(), t, f, view);
-                    match res {
-                        Ok(n) => toast_on_ui(w, &format!("已更新订阅（{n} 个节点）")),
-                        Err(err) => toast_on_ui(w, &format!("更新失败：{err}")),
-                    }
-                });
-            });
-        }
-        {
-            let (s, r, f, w, t) = (
-                Arc::clone(&self.session),
-                self.rt.clone(),
-                Arc::clone(&self.filters),
-                self.window.clone(),
-                tray_weak.clone(),
-            );
-            window.on_submit_import(move |raw| {
-                let s = Arc::clone(&s);
-                let f = Arc::clone(&f);
-                let w = w.clone();
-                let t = t.clone();
-                let text = raw.to_string();
-                {
-                    let mut fg = f.lock().expect("filters");
-                    fg.onboard_busy = true;
-                    fg.onboard_error.clear();
-                }
-                r.spawn(async move {
-                    let mut guard = s.lock().await;
-                    let res = guard.import_text_or_url(&text).await;
-                    let view = guard.snapshot_view(false);
-                    drop(guard);
-                    match res {
-                        Ok(count) => {
-                            {
-                                let mut fg = f.lock().expect("filters");
-                                fg.onboard_busy = false;
-                                fg.onboard_error.clear();
-                                fg.draft_raw_rules = None;
-                            }
-                            dispatch_view(w.clone(), t, f, view);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(win) = w.upgrade() {
-                                    win.set_active_screen("home".into());
-                                    win.set_toast_text(format!("已导入 {count} 个节点").into());
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            {
-                                let mut fg = f.lock().expect("filters");
-                                fg.onboard_busy = false;
-                                fg.onboard_error = format!("{err:#}");
-                            }
-                            dispatch_view(w, t, f, view);
-                        }
-                    }
-                });
-            });
-        }
-        {
-            let (f, w) = (Arc::clone(&self.filters), self.window.clone());
-            window.on_toggle_launch_at_login(move || {
-                let mut fg = f.lock().expect("filters");
-                fg.launch_at_login = !fg.launch_at_login;
-                if let Some(win) = w.upgrade() {
-                    win.set_launch_at_login(fg.launch_at_login);
-                }
-            });
-        }
-        {
-            let (f, w) = (Arc::clone(&self.filters), self.window.clone());
-            window.on_toggle_close_to_tray(move || {
-                let mut fg = f.lock().expect("filters");
-                fg.close_to_tray = !fg.close_to_tray;
-                if let Some(win) = w.upgrade() {
-                    win.set_close_to_tray(fg.close_to_tray);
-                }
-            });
-        }
-        {
-            let (h, f, w) = (
-                Arc::clone(&self.hooks),
-                Arc::clone(&self.filters),
-                self.window.clone(),
-            );
-            window.on_toggle_hide_dock(move || {
-                let next = {
-                    let mut fg = f.lock().expect("filters");
-                    fg.hide_dock_icon = !fg.hide_dock_icon;
-                    fg.hide_dock_icon
-                };
-                let _ = h.on_set_dock_hidden(next);
-                if let Some(win) = w.upgrade() {
-                    win.set_hide_dock_icon(next);
-                }
-            });
-        }
-        {
-            let (f, w) = (Arc::clone(&self.filters), self.window.clone());
-            window.on_toggle_low_memory(move || {
-                let next = {
-                    let mut fg = f.lock().expect("filters");
-                    fg.low_memory_hard = !fg.low_memory_hard;
-                    fg.low_memory_hard
-                };
-                if let Some(win) = w.upgrade() {
-                    win.set_low_memory_hard(next);
-                }
-            });
-        }
-        {
-            let (s, r, f, w, t) = (
-                Arc::clone(&self.session),
-                self.rt.clone(),
-                Arc::clone(&self.filters),
-                self.window.clone(),
-                tray_weak,
-            );
-            window.on_save_disallowed_apps(move |raw| {
-                let apps: Vec<String> = raw
-                    .split([',', '\n', ';'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                let s = Arc::clone(&s);
-                let f = Arc::clone(&f);
-                let w = w.clone();
-                let t = t.clone();
-                r.spawn(async move {
-                    let mut guard = s.lock().await;
-                    let res = guard.set_disallowed_apps(apps).await;
-                    let view = guard.snapshot_view(false);
-                    drop(guard);
-                    dispatch_view(w.clone(), t, f, view);
-                    match res {
-                        Ok(()) => toast_on_ui(w, "已保存分应用排除列表"),
-                        Err(err) => toast_on_ui(w, &format!("保存失败：{err}")),
-                    }
-                });
-            });
-        }
-        {
-            let (s, r, h, w) = (
-                Arc::clone(&self.session),
-                self.rt.clone(),
-                Arc::clone(&self.hooks),
-                self.window.clone(),
-            );
-            window.on_copy_proxy_cmd(move || {
-                let s = Arc::clone(&s);
-                let h = Arc::clone(&h);
-                let w = w.clone();
-                r.spawn(async move {
-                    let addr = s.lock().await.mixed_listen();
-                    let cmd = format!("export ALL_PROXY=socks5://{addr}");
-                    let _ = h.on_copy_text(&cmd);
-                    toast_on_ui(w, "已复制终端代理命令");
-                });
-            });
-        }
-        {
-            let w = self.window.clone();
-            window.on_select_theme(move |mode| {
-                if let Some(win) = w.upgrade() {
-                    win.set_theme_mode(mode);
-                }
-            });
-        }
+        crate::actions_prefs::bind_prefs_and_import_callbacks(
+            window,
+            Arc::clone(&self.session),
+            self.rt.clone(),
+            Arc::clone(&self.hooks),
+            Arc::clone(&self.filters),
+            self.window.clone(),
+            tray_weak,
+        );
     }
 }

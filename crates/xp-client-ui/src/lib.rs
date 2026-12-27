@@ -3,6 +3,7 @@
 slint::include_modules!();
 
 mod actions;
+mod actions_prefs;
 pub mod apply;
 pub mod controller;
 #[cfg(not(target_os = "android"))]

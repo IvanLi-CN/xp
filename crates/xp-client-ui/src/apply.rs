@@ -271,7 +271,7 @@ fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilter
     win.set_geoip_codes(ModelRc::from(Rc::new(VecModel::from(geos))));
 }
 
-fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &UiFilterState) {
+fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilterState) {
     win.set_subscription_title(view.subscription_title.clone().into());
     win.set_subscription_meta(view.subscription_meta.clone().into());
     win.set_subscription_url_masked(view.subscription_url_masked.clone().into());
@@ -287,11 +287,22 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &UiFilterSt
         })
         .collect();
     win.set_quota_limits(ModelRc::from(Rc::new(VecModel::from(quota_items))));
-    win.set_close_to_tray(state.close_to_tray);
-    win.set_hide_dock_icon(state.hide_dock_icon);
-    win.set_launch_at_login(state.launch_at_login);
-    win.set_low_memory_hard(state.low_memory_hard);
+    state.close_to_tray = view.close_to_tray;
+    state.hide_dock_icon = view.hide_dock_icon;
+    state.launch_at_login = view.launch_at_login;
+    state.low_memory_hard = view.low_memory_hard;
+    if win.get_theme_mode().as_str() != view.theme_mode {
+        win.set_theme_mode(view.theme_mode.clone().into());
+    }
+    win.set_close_to_tray(view.close_to_tray);
+    win.set_hide_dock_icon(view.hide_dock_icon);
+    win.set_launch_at_login(view.launch_at_login);
+    win.set_low_memory_hard(view.low_memory_hard);
     win.set_disallowed_app_count(view.disallowed_apps.len() as i32);
+    if !state.initialized_disallowed_draft {
+        state.initialized_disallowed_draft = true;
+        win.set_disallowed_apps_draft(view.disallowed_apps.join(", ").into());
+    }
     win.set_mixed_listen(view.mixed_listen.to_string().into());
     win.set_onboard_error(state.onboard_error.clone().into());
     win.set_onboard_busy(state.onboard_busy);
