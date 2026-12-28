@@ -22,6 +22,11 @@ const TYPE_OPT: u16 = 41;
 const TYPE_SVCB: u16 = 64;
 const TYPE_HTTPS: u16 = 65;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+const BOOTSTRAP_UDP_TIMEOUT: Duration = Duration::from_millis(1_500);
+const BOOTSTRAP_TCP_TIMEOUT: Duration = Duration::from_millis(2_500);
+const ALIDNS_BOOTSTRAP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53);
+const DNSPOD_BOOTSTRAP: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(119, 29, 29, 29)), 53);
 /// Floor of a stored lifetime. It is 1 s rather than a comfort value: a record with TTL 0 is
 /// not cached at all, and any larger floor would serve a failover or DDNS record past the
 /// lifetime its authority asked for.
@@ -439,16 +444,107 @@ pub async fn resolve_host_protected(
     Err(last)
 }
 
-/// One family's plaintext probe, on its own socket so the two joins cannot read each other's
-/// answer.
+/// One family's plaintext probe, retrying over protected TCP and secondary public DNS.
 async fn probe(
     name: &str,
     upstream: SocketAddr,
     protector: Option<&dyn SocketProtector>,
     qtype: u16,
 ) -> io::Result<Vec<IpAddr>> {
+    match probe_once(name, upstream, protector, qtype).await {
+        Ok(addrs) => Ok(addrs),
+        Err(err)
+            if upstream == ALIDNS_BOOTSTRAP
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::InvalidInput
+                ) =>
+        {
+            probe_once(name, DNSPOD_BOOTSTRAP, protector, qtype).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn probe_once(
+    name: &str,
+    upstream: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+    qtype: u16,
+) -> io::Result<Vec<IpAddr>> {
     let socket = bootstrap_socket(upstream, protector).await?;
-    query_plain(&socket, name, qtype).await
+    match query_plain(&socket, name, qtype).await? {
+        PlainOutcome::Answers(addrs) => Ok(addrs),
+        PlainOutcome::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{name} has no record"),
+        )),
+        PlainOutcome::RetryTcp => query_tcp_protected(name, upstream, protector, qtype).await,
+    }
+}
+
+enum PlainOutcome {
+    Answers(Vec<IpAddr>),
+    NotFound,
+    RetryTcp,
+}
+
+async fn query_tcp_protected(
+    name: &str,
+    upstream: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+    qtype: u16,
+) -> io::Result<Vec<IpAddr>> {
+    let query = build_query(next_query_id(), name, qtype)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
+    let parsed = parse_query(&query)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
+    let socket = if upstream.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    if let Some(protector) = protector {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            protector.protect_fd(socket.as_raw_fd(), upstream.is_ipv6())?;
+        }
+        #[cfg(not(unix))]
+        protector.protect_none()?;
+    }
+    tokio::time::timeout(BOOTSTRAP_TCP_TIMEOUT, async move {
+        let mut stream = socket.connect(upstream).await?;
+        let len = u16::try_from(query.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "query too long"))?;
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(&query).await?;
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).await?;
+        let size = usize::from(u16::from_be_bytes(len_buf));
+        if size < 12 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short tcp dns"));
+        }
+        let mut response = vec![0u8; size];
+        stream.read_exact(&mut response).await?;
+        if !answers_the_question(&query, &parsed, &response) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "dns mismatch"));
+        }
+        match response[3] & 0x0f {
+            3 => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name} has no record"),
+            )),
+            0 => scan_answers(&response, qtype)
+                .map(|(addresses, _)| addresses)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad dns answer")),
+            rcode => Err(io::Error::other(format!("dns upstream rcode {rcode}"))),
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns tcp upstream timed out"))?
 }
 
 async fn bootstrap_socket(
@@ -479,33 +575,36 @@ async fn query_plain(
     socket: &tokio::net::UdpSocket,
     name: &str,
     qtype: u16,
-) -> io::Result<Vec<IpAddr>> {
+) -> io::Result<PlainOutcome> {
     let query = build_query(next_query_id(), name, qtype)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
     let parsed = parse_query(&query)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
     let mut buf = [0u8; 1500];
-    let mut last = io::Error::new(io::ErrorKind::TimedOut, "dns upstream did not answer");
     for _ in 0..2 {
         socket.send(&query).await?;
-        match tokio::time::timeout(UPSTREAM_TIMEOUT, socket.recv(&mut buf)).await {
-            Ok(Ok(size)) => {
-                let response = &buf[..size];
-                // The 16-bit id alone is not an answer: a same-id datagram for another name
-                // or a SERVFAIL/empty reply must not end the retry loop or be dialed as data.
-                if !answers_the_question(&query, &parsed, response) || response[3] & 0x0f != 0 {
-                    continue;
-                }
-                if let Some((addresses, _)) = parse_answers(response, qtype) {
-                    return Ok(addresses);
-                }
+        if let Ok(Ok(size)) =
+            tokio::time::timeout(BOOTSTRAP_UDP_TIMEOUT, socket.recv(&mut buf)).await
+        {
+            let response = &buf[..size];
+            if !answers_the_question(&query, &parsed, response) {
                 continue;
             }
-            Ok(Err(error)) => last = error,
-            Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"),
+            if response[2] & 0x02 != 0 {
+                return Ok(PlainOutcome::RetryTcp);
+            }
+            match response[3] & 0x0f {
+                3 => return Ok(PlainOutcome::NotFound),
+                0 => {
+                    if let Some((addresses, _)) = scan_answers(response, qtype) {
+                        return Ok(PlainOutcome::Answers(addresses));
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    Err(last)
+    Ok(PlainOutcome::RetryTcp)
 }
 
 fn build_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
@@ -800,8 +899,13 @@ fn rewrite_answer_ttls(message: &mut [u8], ttl: u32) -> bool {
     true
 }
 
-/// Extracts A/AAAA records for `qtype` and the smallest TTL among all answers.
+/// Extracts A/AAAA records for `qtype` and minimum TTL; rejects empty answers.
 fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
+    scan_answers(message, qtype).filter(|(addresses, _)| !addresses.is_empty())
+}
+
+/// Validates every RR and extracts A/AAAA records for `qtype`, preserving valid NODATA.
+fn scan_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
     if message.len() < 12 {
         return None;
     }
@@ -847,11 +951,7 @@ fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
         }
         pos = rdata + rdlen;
     }
-    if addresses.is_empty() {
-        None
-    } else {
-        Some((addresses, min_ttl.min(MAX_TTL)))
-    }
+    Some((addresses, min_ttl.min(MAX_TTL)))
 }
 
 #[cfg(test)]

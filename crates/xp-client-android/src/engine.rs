@@ -90,6 +90,7 @@ pub struct SingleProcessAndroidEngine {
     rt: Runtime,
     session: Arc<AsyncMutex<ClientSession>>,
     active_protector: Mutex<Option<Arc<dyn SocketProtector>>>,
+    reserved_local_proxy: Mutex<Option<std::net::TcpListener>>,
     host_callbacks: Mutex<Option<HostVpnCallbacks>>,
     ui_observer: Mutex<Option<UiObserver>>,
     connecting: Mutex<bool>,
@@ -124,6 +125,7 @@ impl SingleProcessAndroidEngine {
             rt,
             session: Arc::new(AsyncMutex::new(session)),
             active_protector: Mutex::new(None),
+            reserved_local_proxy: Mutex::new(None),
             host_callbacks: Mutex::new(None),
             ui_observer: Mutex::new(None),
             connecting: Mutex::new(false),
@@ -267,8 +269,28 @@ impl SingleProcessAndroidEngine {
         }
     }
 
+    /// Reserves a loopback HTTP/SOCKS5 listener port for `VpnService.Builder.setHttpProxy`.
+    pub fn reserve_local_proxy_port(&self) -> Result<u16> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .context("bind Android VPN loopback HTTP proxy")?;
+        let port = listener
+            .local_addr()
+            .context("loopback proxy local_addr")?
+            .port();
+        *self
+            .reserved_local_proxy
+            .lock()
+            .expect("reserved_local_proxy") = Some(listener);
+        Ok(port)
+    }
+
     /// Starts (or replaces) the tunnel using an owned `tunFd` and `VpnService.protect`.
     pub fn start_vpn_with_fd(&self, tun_fd: OwnedFd, protect: ProtectFn) -> Result<()> {
+        let reserved_proxy = self
+            .reserved_local_proxy
+            .lock()
+            .expect("reserved_local_proxy")
+            .take();
         let protector: Arc<dyn SocketProtector> = Arc::new(AndroidSocketProtector::new(protect));
         *self.active_protector.lock().expect("protector") = Some(Arc::clone(&protector));
         *self.revoked.lock().expect("revoked") = false;
@@ -278,6 +300,9 @@ impl SingleProcessAndroidEngine {
             let mut guard = self.session.lock().await;
             guard.set_ingress_mode(ClientIngressMode::Tun).await?;
             guard.connect(Some(protector)).await?;
+            if let Some(listener) = reserved_proxy {
+                guard.attach_local_proxy(listener)?;
+            }
             let packet_io = UnixFdPacketIo::new(tun_fd).context("wrap Android tunFd")?;
             guard.attach_packet_io(packet_io)?;
             Ok::<(), anyhow::Error>(())
@@ -296,6 +321,10 @@ impl SingleProcessAndroidEngine {
     /// Stops the active VPN tunnel cleanly and clears cached socket protector.
     pub fn stop_vpn(&self) {
         *self.connecting.lock().expect("connecting") = false;
+        *self
+            .reserved_local_proxy
+            .lock()
+            .expect("reserved_local_proxy") = None;
         self.block_on_session(async {
             let mut guard = self.session.lock().await;
             guard.detach_packet_io();

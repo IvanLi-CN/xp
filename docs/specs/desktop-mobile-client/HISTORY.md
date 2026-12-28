@@ -70,16 +70,26 @@
   未配置冷启动路由至 `OnboardView`；跳过 `dialer-proxy` 链式节点，在策略组列表、目标芯片和计数中
   过滤 `hidden: true` 内部组，移除 `compile_group` 预固定首项使未固定组跳过空 `REJECT` 子组并在
   首页 `Rule` 模式展示主 `Select` 入口组。
-- REALITY H2 断流风暴、Rule 模式 DNS 故障转移与 ColorOS 字体修复：根因定位为 `health.rs` 丢弃
-  未读 XHTTP H2 流触发 `xp-proxy` `h2` 的 `too_many_resets` `GOAWAY`（并把离线 Reality 误报为
-  健康），叠加 `RealityPool` 缺少 `PING` 心跳与 `GOAWAY`/IO 坏连接摘除、`Rule` 模式隧道 DNS
-  固定至离线首节点以及转发 `QTYPE 65`（`HTTPS`）导致浏览器尝试 UDP:443 QUIC；另在 `SessionView`
-  复用运行态 `CompiledRouting`/`HealthRegistry` 避免 1 Hz 全量重编并展示 `https://` 探测延迟。
-  在Android 16 device（`arm64-v8a`，ColorOS / Android 16 API 36）实机排查确认 `fontique 0.12` 仅
-  登记 `zh-Hant` 作为 `Hani` 回退，而 ColorOS `SysSans-Hant-Regular.ttf` 缺少简体专属字；在
-  `NativeBridge.kt` 加载原生库前设置 `SLINT_FONT_PATH`（优先 `Roboto` 与简体/泛 CJK 字体）并由
-  `resolve_android_slint_font_path` 单元测试固化。已在Android 16 device通过线上 Mihomo 配置
-  实测（`tun0` `VALIDATED`，Google/GitHub/YouTube 逾 `24 MB` 流量，零 `too_many_resets`）。
+- Commit `9ca69cc5`（REALITY H2 断流风暴、Rule 模式 DNS 故障转移与 ColorOS 字体修复）：根因定位为
+  `health.rs` 丢弃未读 XHTTP H2 流触发 `xp-proxy` `h2` 的 `too_many_resets` `GOAWAY`（并把离线
+  Reality 误报为健康），叠加 `RealityPool` 缺少 `PING` 心跳与 `GOAWAY`/IO 坏连接摘除、`Rule`
+  模式隧道 DNS 固定至离线首节点以及转发 `QTYPE 65`（`HTTPS`）导致浏览器尝试 UDP:443 QUIC；另在
+  `SessionView` 复用运行态 `CompiledRouting`/`HealthRegistry` 避免 1 Hz 全量重编并展示
+  `https://` 探测延迟。在Android 16 device（`arm64-v8a`，ColorOS / Android 16 API 36）实机排查确认
+  `fontique 0.12` 仅登记 `zh-Hant` 作为 `Hani` 回退，而 ColorOS `SysSans-Hant-Regular.ttf`
+  缺少简体专属字；在 `NativeBridge.kt` 加载原生库前设置 `SLINT_FONT_PATH`（优先 `Roboto` 与
+  简体/泛 CJK 字体）并由 `resolve_android_slint_font_path` 单元测试固化。已在Android 16 device
+  通过线上 Mihomo 配置实测（`tun0` `VALIDATED`，Google/GitHub/YouTube 逾 `24 MB` 流量，零
+  `too_many_resets`）。
+- Android VPN 回环 `HttpProxy` 覆盖与并行引导 DNS 修复：在Android 16 device核验出口 IP 时发现
+  底层 Wi-Fi 手动代理（`192.0.2.20:8888`）导致 Chrome 绕过选中节点命中 `LocalAreaNetwork`
+  直连规则，同时顺序未去重的 UDP 引导 DNS 对 IPv4-only 节点 `AAAA` `NODATA` 持续重试，造成启动
+  阻塞 `46.3s` 并跳过 `proxy-b`。通过在 API 29+ `VpnService.Builder.setHttpProxy` 注册预绑定
+  的 `127.0.0.1:0` 回环混合代理，并为引导 DNS 增加 `NODATA`/`NXDOMAIN` 短路、受保护 TCP:53 与
+  备用公网 DNS 回退及 `JoinSet` 并行去重解析，启动缩至 `~2.0s–3.8s`，`proxy-a`、
+  `proxy-b` 与国内 `DIRECT` 出口 IP 在 `tun0` 与 Chrome 均与所选节点一致且零旁路连接；另实测
+  记录 `CC` 配置中 `💎 节点选择`（`fallback`）在冷启动探活超时或单次抖动时会按 Mihomo 语义临时
+  回退至 `🤯 落地` 并在下轮 30s 探活成功后切回。
 
 ## References
 

@@ -137,6 +137,18 @@ impl ClientSession {
         }
     }
 
+    /// Attaches a pre-bound loopback mixed proxy listener to the active runtime.
+    pub fn attach_local_proxy(
+        &self,
+        listener: std::net::TcpListener,
+    ) -> Result<std::net::SocketAddr> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .context("runtime must be started before attaching local proxy")?;
+        runtime.attach_local_proxy(listener)
+    }
+
     /// Updates outbound protection and rebuilds pools after Wi-Fi/cellular roaming or wake.
     pub async fn notify_network_changed(
         &mut self,

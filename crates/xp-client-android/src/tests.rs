@@ -325,3 +325,40 @@ fn android_font_fallback_prefers_simplified_chinese_over_traditional_subset() {
     );
     let _ = std::fs::remove_dir_all(&aosp);
 }
+
+#[test]
+fn reserve_local_proxy_port_attaches_loopback_listener_to_vpn_session() {
+    let dir = scratch_dir("local-proxy-handoff");
+    let engine = SingleProcessAndroidEngine::new(dir.join("config.json"), ResourceProfile::Soft)
+        .expect("engine");
+    engine.runtime_handle().block_on(async {
+        engine
+            .session()
+            .lock()
+            .await
+            .import_text_or_url(MIHOMO_SAMPLE)
+            .await
+            .unwrap();
+    });
+
+    let port = engine.reserve_local_proxy_port().expect("reserve port");
+    assert!(port > 0);
+    let (tun_fd, _peer) = dgram_pair();
+    engine
+        .start_vpn_with_fd(tun_fd, Arc::new(|_fd| Ok(true)))
+        .expect("start vpn");
+    let addr = engine
+        .runtime_handle()
+        .block_on(async { engine.session().lock().await.active_local_proxy_addr() });
+    assert_eq!(
+        addr,
+        Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+    );
+
+    engine.stop_vpn();
+    let after = engine
+        .runtime_handle()
+        .block_on(async { engine.session().lock().await.active_local_proxy_addr() });
+    assert_eq!(after, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

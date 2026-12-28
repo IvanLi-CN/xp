@@ -230,6 +230,23 @@ fn clear_pending_exception(env: &mut JNIEnv<'_>) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeReserveLocalProxyPort(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jint {
+    let Some(engine) = SingleProcessAndroidEngine::get_global() else {
+        return 0;
+    };
+    match engine.reserve_local_proxy_port() {
+        Ok(port) => jint::from(port),
+        Err(err) => {
+            eprintln!("xp-client-android reserve_local_proxy_port failed: {err:#}");
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeStartVpn(
     env: JNIEnv<'_>,
     _class: JClass<'_>,

@@ -67,7 +67,7 @@ pub struct ClientRuntime {
     metrics: Arc<Metrics>,
     health_task: Mutex<Option<JoinHandle<()>>>,
     local_proxy: Mutex<Option<LocalProxyHandle>>,
-    local_proxy_addr: Option<SocketAddr>,
+    local_proxy_addr: Mutex<Option<SocketAddr>>,
     tun_task: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
 }
 
@@ -125,13 +125,32 @@ impl ClientRuntime {
             metrics,
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
-            local_proxy_addr,
+            local_proxy_addr: Mutex::new(local_proxy_addr),
             tun_task: Mutex::new(None),
         })
     }
 
     pub fn local_proxy_addr(&self) -> Option<SocketAddr> {
-        self.local_proxy_addr
+        *self.local_proxy_addr.lock().expect("local proxy addr")
+    }
+
+    /// Attaches a pre-bound loopback mixed proxy listener to this running runtime.
+    pub fn attach_local_proxy(&self, listener: std::net::TcpListener) -> Result<SocketAddr> {
+        let _guard = tokio::runtime::Handle::try_current()
+            .context("attach_local_proxy requires active Tokio runtime")?;
+        if let Some(prev) = self.local_proxy.lock().expect("local proxy").take() {
+            tokio::spawn(prev.shutdown());
+        }
+        let handle = local_proxy::spawn_with_listener(
+            listener,
+            Arc::clone(&self.dispatcher),
+            Arc::clone(&self.resolver),
+            Arc::clone(&self.metrics),
+        )?;
+        let addr = handle.local_addr();
+        *self.local_proxy.lock().expect("local proxy") = Some(handle);
+        *self.local_proxy_addr.lock().expect("local proxy addr") = Some(addr);
+        Ok(addr)
     }
 
     pub fn dispatcher(&self) -> Arc<Dispatcher> {
@@ -274,7 +293,7 @@ impl ClientRuntime {
             profile: self.profile,
             state: *self.state.lock().expect("state"),
             generation: self.generation.load(Ordering::SeqCst),
-            local_proxy_addr: self.local_proxy_addr,
+            local_proxy_addr: *self.local_proxy_addr.lock().expect("local proxy addr"),
             tun_attached,
             metrics: self.metrics.snapshot(),
         }
@@ -287,6 +306,7 @@ impl ClientRuntime {
             handle.abort();
         }
         let proxy = self.local_proxy.lock().expect("local proxy").take();
+        *self.local_proxy_addr.lock().expect("local proxy addr") = None;
         if let Some(proxy) = proxy {
             proxy.shutdown().await;
         }

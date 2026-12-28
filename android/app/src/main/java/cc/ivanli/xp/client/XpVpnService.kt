@@ -10,6 +10,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -122,6 +123,20 @@ class XpVpnService : VpnService() {
                 if (pkg.isNotBlank() && pkg != packageName) {
                     runCatching { builder.addDisallowedApplication(pkg) }
                 }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val proxyPort = NativeBridge.nativeReserveLocalProxyPort()
+            if (proxyPort in 1..65535) {
+                builder.setHttpProxy(
+                    ProxyInfo.buildDirectProxy(
+                        "127.0.0.1",
+                        proxyPort,
+                        listOf("localhost", "127.0.0.1", "::1"),
+                    ),
+                )
+                Log.i(TAG, "configured VPN loopback HTTP proxy 127.0.0.1:$proxyPort")
             }
         }
 

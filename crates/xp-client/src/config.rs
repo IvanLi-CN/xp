@@ -623,11 +623,22 @@ pub(crate) async fn resolve_address_protected(
     address: &str,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
+    let upstream = config.dns.effective_bootstrap_addr()?;
+    let allow_system =
+        protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
+    resolve_address_with_upstream(address, upstream, protector, allow_system).await
+}
+
+async fn resolve_address_with_upstream(
+    address: &str,
+    upstream: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+    allow_system_fallback: bool,
+) -> Result<SocketAddr> {
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Ok(addr);
     }
     let (host, port) = split_host_port(address)?;
-    let upstream = config.dns.effective_bootstrap_addr()?;
     match crate::dns::resolve_host_protected(&host, upstream, protector).await {
         Ok(addresses) => {
             let address = *addresses
@@ -637,11 +648,7 @@ pub(crate) async fn resolve_address_protected(
             eprintln!("xp-client: bootstrap {host} -> {address} via {upstream}");
             Ok(SocketAddr::new(address, port))
         }
-        Err(udp_err)
-            if protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some() =>
-        {
-            // Terminal System Proxy Mode may fall back to the OS resolver when UDP bootstrap
-            // DNS is unreachable; OpenWrt router and TUN modes stay strictly protected.
+        Err(udp_err) if allow_system_fallback => {
             let resolved = tokio::net::lookup_host((host.as_str(), port))
                 .await
                 .with_context(|| format!("resolve {host} (bootstrap failed: {udp_err})"))?
@@ -779,6 +786,10 @@ pub async fn build_routing_snapshot_with_protector(
     let mut pools = HashMap::new();
     let mut key_parts = BTreeMap::new();
     let mut skipped = std::collections::BTreeSet::new();
+    let allow_system =
+        protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
+    let mut resolved_cache: HashMap<String, std::result::Result<SocketAddr, String>> =
+        HashMap::new();
     if compiled.requires_proxy(config.routing.mode) {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
@@ -793,7 +804,45 @@ pub async fn build_routing_snapshot_with_protector(
             _ => false,
         };
         loop {
-            for id in std::mem::take(&mut needed) {
+            let ids: Vec<String> = std::mem::take(&mut needed).into_iter().collect();
+            let mut to_resolve = std::collections::BTreeSet::new();
+            for id in &ids {
+                let server = if id.is_empty() {
+                    config.active_server().ok()
+                } else {
+                    config
+                        .endpoints
+                        .iter()
+                        .find(|e| e.id == *id)
+                        .map(|e| &e.server)
+                };
+                if let Some(server) = server
+                    && !resolved_cache.contains_key(&server.address)
+                {
+                    to_resolve.insert(server.address.clone());
+                }
+            }
+            let mut join_set = tokio::task::JoinSet::new();
+            for addr in to_resolve {
+                let prot = protector.clone();
+                join_set.spawn(async move {
+                    let res = resolve_address_with_upstream(
+                        &addr,
+                        dns_upstream,
+                        prot.as_deref(),
+                        allow_system,
+                    )
+                    .await
+                    .map_err(|err| format!("{err:#}"));
+                    (addr, res)
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((addr, res)) = joined {
+                    resolved_cache.insert(addr, res);
+                }
+            }
+            for id in ids {
                 let (server, label) = if id.is_empty() {
                     match config.active_server() {
                         Ok(server) => (server, String::new()),
@@ -811,25 +860,26 @@ pub async fn build_routing_snapshot_with_protector(
                     };
                     (&endpoint.server, endpoint.id.clone())
                 };
-                let remote =
-                    match resolve_address_protected(config, &server.address, protector.as_deref())
-                        .await
-                    {
-                        Ok(remote) => remote,
-                        Err(error) if strict.contains(&id) => {
-                            return Err(error).with_context(|| {
-                                format!("resolve endpoint {id} ({})", server.address)
-                            });
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                "xp-client: skipping optional endpoint {id} ({}): {error}",
-                                server.address
-                            );
-                            skipped.insert(id);
-                            continue;
-                        }
-                    };
+                let remote = match resolved_cache.get(&server.address) {
+                    Some(Ok(remote)) => *remote,
+                    Some(Err(msg)) if strict.contains(&id) => {
+                        return Err(anyhow::anyhow!("{msg}")).with_context(|| {
+                            format!("resolve endpoint {id} ({})", server.address)
+                        });
+                    }
+                    Some(Err(msg)) => {
+                        eprintln!(
+                            "xp-client: skipping optional endpoint {id} ({}): {msg}",
+                            server.address
+                        );
+                        skipped.insert(id);
+                        continue;
+                    }
+                    None => {
+                        skipped.insert(id);
+                        continue;
+                    }
+                };
                 let pool = match build_pool_with_protector(server, remote, protector.clone()) {
                     Ok(pool) => pool,
                     Err(error) if strict.contains(&id) => {

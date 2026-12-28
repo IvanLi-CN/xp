@@ -52,6 +52,41 @@ pub async fn spawn(
         .await
         .with_context(|| format!("bind local proxy {listen}"))?;
     let addr = listener.local_addr().context("local proxy local_addr")?;
+    Ok(spawn_tokio_listener(
+        listener, addr, dispatcher, resolver, metrics,
+    ))
+}
+
+/// Adopts an already-bound loopback-only listener and spawns its accept loop.
+pub fn spawn_with_listener(
+    std_listener: std::net::TcpListener,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+) -> Result<LocalProxyHandle> {
+    let addr = std_listener
+        .local_addr()
+        .context("local proxy local_addr")?;
+    ensure!(
+        addr.ip().is_loopback(),
+        "local proxy listen {addr} must be a loopback address"
+    );
+    std_listener
+        .set_nonblocking(true)
+        .context("set local proxy listener nonblocking")?;
+    let listener = TcpListener::from_std(std_listener).context("adopt local proxy listener")?;
+    Ok(spawn_tokio_listener(
+        listener, addr, dispatcher, resolver, metrics,
+    ))
+}
+
+fn spawn_tokio_listener(
+    listener: TcpListener,
+    addr: SocketAddr,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+) -> LocalProxyHandle {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         loop {
@@ -75,11 +110,11 @@ pub async fn spawn(
             }
         }
     });
-    Ok(LocalProxyHandle {
+    LocalProxyHandle {
         addr,
         stop_tx,
         task,
-    })
+    }
 }
 
 struct ActiveConnGuard<'a>(&'a Metrics);
