@@ -272,6 +272,27 @@ pub(super) async fn admin_list_service_monitors(
         super::history_repository::query_service_monitor_histories(&state, &windows).await;
     let mut items = Vec::with_capacity(selected.len());
     for (monitor, repository) in selected.into_iter().zip(repositories) {
+        let observer_node_ids = monitor.observer_policy.resolve(&all_node_ids);
+        // The status window is read on its own so a large 6h history can never truncate the
+        // newest observations and make the list disagree with `/status`.
+        let status_observations = state
+            .uptime
+            .observations(
+                &monitor.monitor_id,
+                now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2)),
+                now,
+                MAX_HISTORY_POINTS.saturating_mul(32),
+            )
+            .await
+            .map_err(storage_error)?;
+        let snapshot = status::monitor_status_snapshot_from_parts(
+            &monitor,
+            now,
+            capture,
+            observer_node_ids,
+            repository.as_ref(),
+            &status_observations,
+        );
         let observations = state
             .uptime
             .observations(
@@ -285,15 +306,6 @@ pub(super) async fn admin_list_service_monitors(
             )
             .await
             .map_err(storage_error)?;
-        let observer_node_ids = monitor.observer_policy.resolve(&all_node_ids);
-        let snapshot = status::monitor_status_snapshot_from_parts(
-            &monitor,
-            now,
-            capture,
-            observer_node_ids,
-            repository.as_ref(),
-            &observations,
-        );
         let latest = state
             .uptime
             .latest(&monitor.monitor_id)

@@ -33,10 +33,10 @@ impl UptimeHandle {
         let mut runtime = self.inner.lock().await;
         runtime.refresh_capture_state()?;
         let interval_seconds = i64::from(monitor.interval_seconds);
-        let previous_end = i64::try_from(slot_unix_seconds)
-            .unwrap_or(i64::MAX)
-            .saturating_sub(interval_seconds);
-        let existing_id: Option<String> = runtime
+        let slot = i64::try_from(slot_unix_seconds).unwrap_or(i64::MAX);
+        let previous_end = slot.saturating_sub(interval_seconds);
+        let next_start = slot.saturating_add(interval_seconds);
+        let previous_id: Option<String> = runtime
             .connection
             .query_row(
                 "SELECT id FROM uptime_capture_gaps
@@ -55,14 +55,63 @@ impl UptimeHandle {
                 |row| row.get(0),
             )
             .optional()?;
-        if let Some(id) = existing_id {
-            return runtime
-                .connection
-                .execute(
+        let next_id: Option<String> = runtime
+            .connection
+            .query_row(
+                "SELECT id FROM uptime_capture_gaps
+                 WHERE monitor_id = ?1 AND revision = ?2 AND observer_node_id = ?3
+                   AND interval_seconds = ?4 AND observer_set_node_ids_json = ?5
+                   AND enqueued = 0 AND start_slot_unix_seconds = ?6
+                 ORDER BY id ASC LIMIT 1",
+                params![
+                    monitor.monitor_id,
+                    i64::try_from(monitor.revision).unwrap_or(i64::MAX),
+                    observer_node_id,
+                    interval_seconds,
+                    observer_set_node_ids_json,
+                    next_start,
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match (previous_id, next_id) {
+            (Some(previous), Some(next)) => {
+                // A delayed boundary gap can arrive after the following slot's gap row already
+                // exists; fold the middle slot into a single range instead of leaving two
+                // adjacent rows.
+                let next_end: i64 = runtime.connection.query_row(
+                    "SELECT end_slot_unix_seconds FROM uptime_capture_gaps WHERE id = ?1",
+                    [&next],
+                    |row| row.get(0),
+                )?;
+                runtime.connection.execute(
                     "UPDATE uptime_capture_gaps SET end_slot_unix_seconds = ?2 WHERE id = ?1",
-                    params![id, i64::try_from(slot_unix_seconds).unwrap_or(i64::MAX)],
-                )
-                .map(|changed| changed == 1);
+                    params![previous, next_end],
+                )?;
+                runtime
+                    .connection
+                    .execute("DELETE FROM uptime_capture_gaps WHERE id = ?1", [&next])?;
+                return Ok(true);
+            }
+            (Some(previous), None) => {
+                return runtime
+                    .connection
+                    .execute(
+                        "UPDATE uptime_capture_gaps SET end_slot_unix_seconds = ?2 WHERE id = ?1",
+                        params![previous, slot],
+                    )
+                    .map(|changed| changed == 1);
+            }
+            (None, Some(next)) => {
+                return runtime
+                    .connection
+                    .execute(
+                        "UPDATE uptime_capture_gaps SET start_slot_unix_seconds = ?2 WHERE id = ?1",
+                        params![next, slot],
+                    )
+                    .map(|changed| changed == 1);
+            }
+            (None, None) => {}
         }
         if runtime.capture_gaps_suspended
             || runtime.pending_capture_gap_count()? >= MAX_PENDING_CAPTURE_GAPS

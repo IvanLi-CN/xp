@@ -30,14 +30,7 @@ pub(crate) async fn query_service_monitor_histories(
         .collect::<Vec<_>>();
     let queries = requests
         .iter()
-        .map(|request| {
-            HistoryQuery::new(
-                request.start_unix_seconds,
-                request.end_unix_seconds,
-                request.page_size,
-            )
-            .ok()
-        })
+        .map(|request| monitor_history_query(request).ok())
         .collect::<Vec<_>>();
     let valid = queries
         .iter()
@@ -58,6 +51,7 @@ pub(crate) async fn query_service_monitor_histories(
     else {
         return results;
     };
+    let mut pending = Vec::new();
     for (index, answer) in local_answers {
         let Ok(local_response) = answer else {
             continue;
@@ -65,20 +59,52 @@ pub(crate) async fn query_service_monitor_histories(
         let Some(query) = queries[index].clone() else {
             continue;
         };
-        results[index] = if local_selection::local_repository_covers(
+        if local_selection::local_repository_covers(
             state,
             &local_response,
             &requests[index],
             local_is_ready,
         ) {
-            Some(local_response)
+            results[index] = Some(local_response);
         } else {
-            select_peer_repository_response(state, &query, &requests[index], local_response, &peers)
-                .await
-                .ok()
-        };
+            pending.push((index, query, local_response));
+        }
+    }
+    // Every uncovered window asks its peers concurrently, so a list read does not serialize one
+    // full peer fan-out per monitor.
+    let peers = peers.as_slice();
+    let fallbacks = futures_util::future::join_all(pending.into_iter().map(
+        |(index, query, local_response)| {
+            let request = &requests[index];
+            async move {
+                let response =
+                    select_peer_repository_response(state, &query, request, local_response, peers)
+                        .await
+                        .ok();
+                (index, response)
+            }
+        },
+    ))
+    .await;
+    for (index, response) in fallbacks {
+        results[index] = response;
     }
     results
+}
+
+/// Builds the local replica query for one monitor window with the same scoping the internal
+/// single-query handler applies: page cursor, subject (monitor) filter and schema filter.
+fn monitor_history_query(
+    request: &RepositoryHistoryQuery,
+) -> Result<HistoryQuery, crate::state::history_repository::query::QueryError> {
+    HistoryQuery::new(
+        request.start_unix_seconds,
+        request.end_unix_seconds,
+        request.page_size,
+    )
+    .and_then(|query| query.with_page_cursor(request.page_cursor.as_deref()))
+    .and_then(|query| query.with_subject_node_id(request.subject_node_id.as_deref()))
+    .and_then(|query| query.with_schema_id(request.schema_id.as_deref()))
 }
 
 /// Runs every valid local replica query under one gate permit, one replica lock and one prepare
@@ -197,4 +223,25 @@ pub(crate) async fn select_peer_repository_response(
             .ok_or_else(|| ApiError::internal("local history response is unavailable"))?,
     };
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_monitor_query_keeps_the_subject_and_schema_scope() {
+        let request = RepositoryHistoryQuery {
+            start_unix_seconds: 100,
+            end_unix_seconds: 200,
+            page_size: 1_000,
+            page_cursor: Some("10".to_owned()),
+            subject_node_id: Some(xp_test_fixtures::identifier_ulid_a().to_owned()),
+            schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
+        };
+        let query = monitor_history_query(&request).expect("valid monitor query");
+        assert_eq!(query.subject_node_id(), request.subject_node_id.as_deref());
+        assert_eq!(query.schema_id(), request.schema_id.as_deref());
+        assert_eq!(query.page_offset().expect("page offset"), 10);
+    }
 }

@@ -19,8 +19,12 @@
 
 - scheduler 使用 UTC 对齐 Slot、每节点 32 个计划并发和 skip missed tick；不补跑
   重启前的 Slot，也不自动重试。每个到期的 Monitor 在独立 task 中等待并发许可，
-  tick 循环不被等待阻塞；许可只等到该 UTC Slot 边界，边界仍耗尽时才记录持久化
-  capture gap。
+  tick 循环不被等待阻塞；deadline 以 tick 采样的 `Instant` 为锚点，许可只等到该
+  UTC Slot 边界，边界或之后取得的许可不会被使用，边界仍耗尽时才记录持久化
+  capture gap。执行后的 Observation 若 `observed_at` 已跨入下一 Slot，也不记录旧
+  Slot 的观测，而是记 capture gap。历史 rollup 仍按 `observed_at` 归桶，
+  `interval_seconds` 大于五分钟且并发饱和时，实际执行可能落入后续五分钟桶，
+  这是已知的饱和限制。
 - HTTP/HTTPS 使用无代理 client，最多 3 跳 redirect；每一跳都重新解析并拒绝
   非公网地址，并把全部解析地址固定到 client，使连接器逐地址尝试（同族连接超时
   在地址间均分，整族仍受 5 秒约束）。HTTPS 不允许协议降级。
@@ -46,6 +50,7 @@
 - 每个 node 使用 `${XP_DATA_DIR}/uptime.sqlite3` 的 WAL-backed pending store。
   计划检查只在 Repository 已 ready 且 capture store 可接受记录时开始；否则每个已知计划 Slot
   写入可合并的连续 gap range，并通过相同签名 stream 投递，历史因此呈现 coverage gap。
+  gap 合并同时检查前、后相邻 Slot，延迟到达的边界 gap 不会留下两行相邻范围。
 - pending observation backlog 在 80%（64 MiB 或 100,000 条的任一限制）进入
   `capture_suspended`，低于 60% 才恢复；压缩 gap range backlog 也按 100,000 条、同一
   80%/60% 水位进入和恢复。该状态会停止新检查，不会丢弃已执行结果或静默吞掉缺口。
@@ -71,11 +76,13 @@
   不随当前 allowlist 改写。monitor list 摘要的 `status`、`stale` 与 `quality`
   复用同一份合并观测，其中 `status` 与 `quality` 共享完整 Slot 判定；`quality` 在
   Repository 未配置或只返回本地观测时保持 `local_only`。monitor list 只做一次
-  Repository 批量状态读取（一次 query gate 与 replica 锁），只有 `recent_6h` 仍只汇总
-  本节点最近六小时的 scheduled Observation。
+  本地 Repository 批量状态读取（一次 query gate 与 replica 锁）；本地未覆盖的窗口
+  并发向 ready peer 查询。状态窗口单独读取本地 Observation，`recent_6h` 另读本节点
+  最近六小时的 scheduled Observation，因此六小时数据量不会截断状态窗口。
 - Web 注册一级“Service monitoring”导航以及 overview、new、edit、detail routes。
   overview 在在线时每 30 秒刷新，并以状态、6h uptime、五分钟连续性格带和最近检查
-  组成 uptime roster；列表里的 6h 统计始终标注为本地，不随 history `quality` 改变。
+  组成 uptime roster；列表里的 6h 检查计数标注为 `local checks`，不随 history
+  `quality` 改变。
   detail status 每 15 秒、history 每 30 秒刷新。
 - 详情页展示 capture/quality 横幅、状态、availability/coverage/latency 图、
   Observer 矩阵和 ad-hoc 操作。远端 ICMP capability 未知时显示 `Unknown`，不会把

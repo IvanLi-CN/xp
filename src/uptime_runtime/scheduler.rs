@@ -25,6 +25,7 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
+            let tick_instant = Instant::now();
             let utc_now = Utc::now();
             let now = u64::try_from(utc_now.timestamp()).unwrap_or_default();
             let now_millis = utc_now.timestamp_millis();
@@ -66,7 +67,8 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                     ));
                     continue;
                 }
-                let slot_deadline = slot_deadline(now_millis, now, monitor.interval_seconds);
+                let slot_deadline =
+                    slot_deadline(tick_instant, now_millis, now, monitor.interval_seconds);
                 tokio::spawn(run_due_monitor(
                     uptime,
                     monitor,
@@ -93,7 +95,10 @@ pub(super) async fn run_due_monitor(
     slot_deadline: Instant,
     permits: Arc<Semaphore>,
 ) {
-    let Some(permit) = acquire_slot_permit(&permits, slot_deadline).await else {
+    let slot_end_unix_seconds =
+        slot_unix_seconds.saturating_add(u64::from(monitor.interval_seconds));
+    let permit = acquire_slot_permit(&permits, slot_deadline).await;
+    let Some(permit) = permit.filter(|_| slot_is_open(slot_end_unix_seconds)) else {
         tracing::debug!(
             monitor_id = %monitor.monitor_id,
             "uptime scheduled concurrency stayed exhausted through the slot"
@@ -118,6 +123,22 @@ pub(super) async fn run_due_monitor(
             false,
         )
         .await;
+    if observation.observed_at_unix_seconds >= slot_end_unix_seconds {
+        drop(_permit);
+        tracing::debug!(
+            monitor_id = %monitor.monitor_id,
+            "uptime check started after the slot boundary; recording a capture gap"
+        );
+        record_capture_gap(
+            uptime,
+            monitor,
+            observation.observer_node_id,
+            observation.observer_set_node_ids,
+            slot_unix_seconds,
+        )
+        .await;
+        return;
+    }
     if let Err(error) = uptime.record(observation).await {
         tracing::debug!(error = %error, "persist uptime observation failed");
     }
@@ -160,9 +181,14 @@ pub(super) fn slot_remaining_millis(now_millis: i64, slot_end_unix_seconds: u64)
     u64::try_from(end_millis.saturating_sub(now_millis).max(0)).unwrap_or_default()
 }
 
-fn slot_deadline(now_millis: i64, slot_unix_seconds: u64, interval_seconds: u32) -> Instant {
+pub(super) fn slot_deadline(
+    tick_instant: Instant,
+    now_millis: i64,
+    slot_unix_seconds: u64,
+    interval_seconds: u32,
+) -> Instant {
     let slot_end_unix_seconds = slot_unix_seconds.saturating_add(u64::from(interval_seconds));
-    Instant::now() + Duration::from_millis(slot_remaining_millis(now_millis, slot_end_unix_seconds))
+    tick_instant + Duration::from_millis(slot_remaining_millis(now_millis, slot_end_unix_seconds))
 }
 
 /// Waits for a scheduled-concurrency permit until the UTC slot boundary. Monitors that are due in
@@ -172,10 +198,23 @@ pub(super) async fn acquire_slot_permit(
     permits: &Arc<Semaphore>,
     slot_deadline: Instant,
 ) -> Option<OwnedSemaphorePermit> {
-    tokio::time::timeout_at(slot_deadline, permits.clone().acquire_owned())
+    let permit = tokio::time::timeout_at(slot_deadline, permits.clone().acquire_owned())
         .await
         .ok()?
-        .ok()
+        .ok()?;
+    // `timeout_at` polls the inner future before its timer, so a permit that is already free or
+    // released at/after the deadline can still come back as `Ok`. Never let a slot start after
+    // its boundary.
+    if Instant::now() >= slot_deadline {
+        return None;
+    }
+    Some(permit)
+}
+
+/// Guards against a wall-clock step between the tick and permit acquisition: the observation
+/// must not be labeled with a slot whose UTC range already closed.
+fn slot_is_open(slot_end_unix_seconds: u64) -> bool {
+    u64::try_from(Utc::now().timestamp()).unwrap_or_default() < slot_end_unix_seconds
 }
 
 async fn repository_capture_ready(state: &AppState) -> bool {

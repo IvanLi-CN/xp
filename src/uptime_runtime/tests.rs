@@ -125,6 +125,47 @@ async fn coalesces_skipped_slots_into_a_persisted_capture_gap() {
 }
 
 #[tokio::test]
+async fn coalesces_a_delayed_gap_into_both_adjacent_ranges() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let monitor = ServiceMonitor {
+        monitor_id: "monitor".to_owned(),
+        name: "Example".to_owned(),
+        target: MonitorTarget::Tcping {
+            host: xp_test_fixtures::primary_host().to_owned(),
+            port: 443,
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy {
+            mode: crate::uptime_monitor::ObserverPolicyMode::Include,
+            node_ids: vec!["node".to_owned()],
+        },
+        lifecycle: MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 60,
+    };
+    for slot in [60, 180] {
+        assert!(
+            handle
+                .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], slot)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(handle.pending_capture_gaps(10).await.unwrap().len(), 2);
+    assert!(
+        handle
+            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+            .await
+            .unwrap()
+    );
+    let pending = handle.pending_capture_gaps(10).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].range.start_slot_unix_seconds, 60);
+    assert_eq!(pending[0].range.end_slot_unix_seconds, 180);
+}
+
+#[tokio::test]
 async fn suspends_capture_when_the_gap_backlog_reaches_its_high_watermark() {
     let temporary = TempDir::new().unwrap();
     let handle = UptimeHandle::load(temporary.path()).unwrap();
@@ -506,6 +547,28 @@ fn slot_remaining_millis_ends_at_the_utc_slot_boundary() {
     assert_eq!(scheduler::slot_remaining_millis(60_250, 120), 59_750);
     assert_eq!(scheduler::slot_remaining_millis(60_999, 120), 59_001);
     assert_eq!(scheduler::slot_remaining_millis(120_001, 120), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slot_deadline_anchors_to_the_captured_tick_instant() {
+    let tick_instant = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        scheduler::slot_deadline(tick_instant, 60_250, 60, 60),
+        tick_instant + Duration::from_millis(59_750)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_slot_deadline_does_not_hand_out_a_free_permit() {
+    let permits = Arc::new(Semaphore::new(1));
+    let deadline = tokio::time::Instant::now();
+    assert!(
+        scheduler::acquire_slot_permit(&permits, deadline)
+            .await
+            .is_none()
+    );
+    assert_eq!(permits.available_permits(), 1);
 }
 
 #[tokio::test(start_paused = true)]
