@@ -184,6 +184,7 @@ impl UiController {
             let (w, h) = (win_weak.clone(), Arc::clone(&hooks));
             tray.on_open_window(move || {
                 if let Some(win) = w.upgrade() {
+                    win.window().set_minimized(false);
                     let _ = win.show();
                     h.on_present_window();
                 }
@@ -196,6 +197,7 @@ impl UiController {
                 "groups" => tray.on_open_groups(move || {
                     if let Some(win) = w.upgrade() {
                         win.set_active_screen("groups".into());
+                        win.window().set_minimized(false);
                         let _ = win.show();
                         h.on_present_window();
                     }
@@ -203,6 +205,7 @@ impl UiController {
                 "rules" => tray.on_open_rules(move || {
                     if let Some(win) = w.upgrade() {
                         win.set_active_screen("rules".into());
+                        win.window().set_minimized(false);
                         let _ = win.show();
                         h.on_present_window();
                     }
@@ -210,6 +213,7 @@ impl UiController {
                 _ => tray.on_open_about(move || {
                     if let Some(win) = w.upgrade() {
                         win.set_active_screen("about".into());
+                        win.window().set_minimized(false);
                         let _ = win.show();
                         h.on_present_window();
                     }

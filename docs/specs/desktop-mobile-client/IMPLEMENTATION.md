@@ -38,12 +38,14 @@
   直连解析；macOS `net_route` `IfIndexSocketProtector`（含 3 秒物理上联变化监听与连接池刷新）
   与 Android `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待
   真实 Wi-Fi/Android 设备联调）。
-- `REQ-DMC-MACOS`：已完成代码加固、打包、隔离沙盒 E2E 冒烟与 root `xp-tun-helper` 实机安装校验，
-  待关闭其他 TUN 后验证完整 `utun` 接管与窗口截图（`crates/xp-client-macos` 落地
-  `SystemTrayIcon` 菜单栏常驻、关窗隐藏、托盘与重开前台激活（`activateIgnoringOtherApps` +
-  `applicationShouldHandleReopen:hasVisibleWindows:` + `LSMultipleInstancesProhibited`）、
-  Dock 策略切换、`LaunchAgents` 开机自启（自定义 `--config` 与沙盒参数下跳过写入）、损坏
-  `config.json` 隔离回退默认配置、`SIGINT`/`SIGTERM` 清理退出、
+- `REQ-DMC-MACOS`：已完成代码加固、打包、隔离沙盒 E2E 冒烟、Dock 重开崩溃修复与 root
+  `xp-tun-helper` 实机安装校验，待关闭其他 TUN 后验证完整 `utun` 接管与窗口截图
+  （`crates/xp-client-macos` 落地 `SystemTrayIcon` 菜单栏常驻、关窗隐藏、托盘与重开前台激活
+  （`activateIgnoringOtherApps` + `applicationShouldHandleReopen:hasVisibleWindows:` 返回 `NO`
+  且窗口恢复交由 Slint/winit + `LSMultipleInstancesProhibited` + 禁用 AppKit
+  `NSPersistentUIRestorer` 状态恢复）、Dock 策略切换、`LaunchAgents` 开机自启（自定义
+  `--config` 与沙盒参数下跳过写入）、损坏 `config.json` 隔离回退默认配置、异步
+  `SIGINT`/`SIGTERM` 清理退出（避免 Tokio 工作线程嵌套 `block_on`）、
   `networksetup -listnetworkserviceorder` 活跃物理硬件服务解析（排除 `Tailscale` 等空设备虚拟
   服务）、`keychain.rs` `security -i` stdin 传密（无 `argv` 泄密）与 `delete_secret`、
   `xp-tun-helper` 最小化 `launchd` helper 经 `SCM_RIGHTS` 移交 `utun` fd；`TUN Mode` 上行绑定
@@ -171,7 +173,11 @@
     `--tun-helper-status` 返回 `active: false`；在 foreign VPN `utun9`（`198.18.0.1`）
     运行下探测 `open_tun` 立即返回 `route_apply_failed`，`1.1.1.1` 与 `128.0.0.1` 瞬时均
     保持 `utun9 -> 198.18.0.1` 零闪断，`Wi-Fi` 代理（`Enabled: No`）、DNS（`223.5.5.5`）
-    与快照文件均未改动。
+    与快照文件均未改动。修复 Dock 重开崩溃后复测：`"hide_dock_icon": false` 下连续 5 次
+    AppleEvent `reopen` 与 `open -a` 保持单 PID 且统一日志零
+    `NSInvalidArgumentException`/`HIExceptions`；在存在 CrashReporter 异常退出历史 plist
+    条件下重跑 `macos_smoke.py`（含 2 次 `reopen`），无阻塞弹窗并完整通过
+    `PROXY`/`DIRECT`/`REJECT`/`SIGTERM`（`0.25s`）与宿主零改动校验。
   - `VER-DMC-ANDROID-DEVICE`（已通过构建门禁与多机型真机链路）：`xp-client-android`（9/9）
     覆盖 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks` 启停/恢复/排除列表重载/
     剪贴板委托、持久化 `low_memory_hard` 冷启动继承、损坏 `config.json` 隔离回退默认配置、
@@ -292,15 +298,25 @@
   及自定义 `--config` 跳过写入 `LaunchAgents`；新增 `scripts/macos/generate-app-icon.py`、
   `CFBundleIconFile=AppIcon`、`LSMultipleInstancesProhibited=true` 与 `build-app.sh --archive`
   归档。已在 `macOS 15.7.9 (x86_64)` 通过打包校验与隔离沙盒 `open -a XP.app` 冒烟测试。
-- macOS 分流 `utun` 冲突防护、BSD `route delete` 归属校验与 root helper 实机安装（当前工作区）：
-  在 `net_route.rs` 新增 `parse_route_lookup` 与 `detect_foreign_tun_route`，识别 `default` 仍
-  指向物理网卡但 `1.1.1.1`/`128.0.0.1` 被他人 `utun*` 接管的情况；在 `tun_helper.rs` 新增
-  `RouteDnsOps::preflight()`（分配 `utun` 前拒绝冲突且不触发 `rollback`）与
-  `delete_owned_split_route()`（仅在 `route -n get` 证明归属 `10.0.0.1`/自身 `utun` 时执行
+- macOS 分流 `utun` 冲突防护、BSD `route delete` 归属校验与 root helper 实机安装（Commit
+  `c7c0b27b`）：在 `net_route.rs` 新增 `parse_route_lookup` 与 `detect_foreign_tun_route`，识别
+  `default` 仍指向物理网卡但 `1.1.1.1`/`128.0.0.1` 被他人 `utun*` 接管的情况；在
+  `tun_helper.rs` 新增 `RouteDnsOps::preflight()`（分配 `utun` 前拒绝冲突且不触发 `rollback`）
+  与 `delete_owned_split_route()`（仅在 `route -n get` 证明归属 `10.0.0.1`/自身 `utun` 时执行
   `route delete`，规避 macOS BSD `route delete` 忽略不匹配网关误删 `utun9`）；新增
   `TunHelperClient::status`、`--install-tun-helper`、`--tun-helper-status` 与
   `install-tun-helper.sh` 非 TTY `osascript` 回退。完成 `cc.ivanli.xp.tun-helper` 实机授权
   安装与零闪断 `utun9` 冲突拒绝验证，并复核Android 16 device 1 小时漫游存活。
+- macOS 15 Dock 重开 `SIGABRT`、窗口恢复弹窗与异步信号清理修复（当前工作区）：定位用户点 Dock
+  图标闪退（`app PID`）根因——`dock::activate_foreground_app()` 对 `[NSApp windows][0]`
+  （macOS 15 状态栏 / 输入法内部窗口）调用 `deminiaturize:` 抛出
+  `NSInvalidArgumentException` 并跨 FFI 解栈跳过 `winit` `EventHandler` `RefCell` 的 `Drop`，
+  下一帧触发 `SIGABRT`。修复改为仅调用 `activateIgnoringOtherApps:` 并使 `handle_reopen` 返回
+  `OBJC_NO`（`ObjCBool` 适配 `arm64`/`x86_64`），窗口恢复统一经 Slint `set_minimized(false)` +
+  `show()` 交由 `winit`；在 `MainWindow::new()` 前调用 `disable_window_state_restoration()`
+  （`ApplePersistenceIgnoreState=YES`、`NSQuitAlwaysKeepsWindows=NO`）防止异常退出历史触发阻塞
+  模态框；将 `SIGINT`/`SIGTERM` 清理改为 `Send` 安全的 `cleanup_before_exit_async` 避免嵌套
+  `rt.block_on`。已通过 5 次连续 `reopen` 与保留 CrashReporter plist 的全套 `macos_smoke.py`。
 
 ## References
 

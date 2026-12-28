@@ -38,7 +38,63 @@ pub fn set_dock_icon_hidden(hidden: bool) {
     }
 }
 
-/// Brings the app to the foreground and deminiaturizes/orders front its first window.
+/// Opts out of AppKit automatic window restoration before `NSApplication` launches.
+///
+/// `XP.app` manages a single Slint window backed by `config.json`; disabling AppKit persistence
+/// prevents macOS from blocking launches with a modal "Reopen windows?" dialog after crashes.
+#[cfg(target_os = "macos")]
+pub fn disable_window_state_restoration() {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    unsafe {
+        let defaults_cls = objc_getClass(c"NSUserDefaults".as_ptr());
+        let string_cls = objc_getClass(c"NSString".as_ptr());
+        if defaults_cls.is_null() || string_cls.is_null() {
+            return;
+        }
+        let msg_id: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_utf8: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let msg_set_bool: extern "C" fn(*mut c_void, *mut c_void, ObjCBool, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let defaults = msg_id(
+            defaults_cls,
+            sel_registerName(c"standardUserDefaults".as_ptr()),
+        );
+        if defaults.is_null() {
+            return;
+        }
+        let str_sel = sel_registerName(c"stringWithUTF8String:".as_ptr());
+        let set_sel = sel_registerName(c"setBool:forKey:".as_ptr());
+
+        let ignore_key = msg_utf8(string_cls, str_sel, c"ApplePersistenceIgnoreState".as_ptr());
+        if !ignore_key.is_null() {
+            msg_set_bool(defaults, set_sel, OBJC_YES, ignore_key);
+        }
+        let keep_key = msg_utf8(string_cls, str_sel, c"NSQuitAlwaysKeepsWindows".as_ptr());
+        if !keep_key.is_null() {
+            msg_set_bool(defaults, set_sel, OBJC_NO, keep_key);
+        }
+    }
+}
+
+/// Activates the app in the foreground without touching internal AppKit windows.
+///
+/// Window deminiaturization and ordering are delegated to Slint/winit so internal
+/// `NSStatusBarWindow` / `TUINSWindow` entries in `[NSApp windows]` never receive
+/// `deminiaturize:` (which throws `NSInvalidArgumentException` on macOS 15).
 #[cfg(target_os = "macos")]
 pub fn activate_foreground_app() {
     use std::ffi::c_void;
@@ -60,13 +116,7 @@ pub fn activate_foreground_app() {
         }
         let msg_id: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const ());
-        let msg_activate: extern "C" fn(*mut c_void, *mut c_void, bool) =
-            std::mem::transmute(objc_msgSend as *const ());
-        let msg_count: extern "C" fn(*mut c_void, *mut c_void) -> usize =
-            std::mem::transmute(objc_msgSend as *const ());
-        let msg_at: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        let msg_obj: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        let msg_activate: extern "C" fn(*mut c_void, *mut c_void, ObjCBool) =
             std::mem::transmute(objc_msgSend as *const ());
 
         let app = msg_id(cls, sel_registerName(c"sharedApplication".as_ptr()));
@@ -76,31 +126,25 @@ pub fn activate_foreground_app() {
         msg_activate(
             app,
             sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
-            true,
-        );
-        let windows = msg_id(app, sel_registerName(c"windows".as_ptr()));
-        if windows.is_null() {
-            return;
-        }
-        if msg_count(windows, sel_registerName(c"count".as_ptr())) == 0 {
-            return;
-        }
-        let first = msg_at(windows, sel_registerName(c"objectAtIndex:".as_ptr()), 0);
-        if first.is_null() {
-            return;
-        }
-        msg_obj(
-            first,
-            sel_registerName(c"deminiaturize:".as_ptr()),
-            std::ptr::null_mut(),
-        );
-        msg_obj(
-            first,
-            sel_registerName(c"makeKeyAndOrderFront:".as_ptr()),
-            std::ptr::null_mut(),
+            OBJC_YES,
         );
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+type ObjCBool = bool;
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+type ObjCBool = std::ffi::c_schar;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const OBJC_YES: ObjCBool = true;
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const OBJC_YES: ObjCBool = 1;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const OBJC_NO: ObjCBool = false;
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const OBJC_NO: ObjCBool = 0;
 
 #[cfg(target_os = "macos")]
 static REOPEN_CALLBACK: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync + 'static>> =
@@ -114,22 +158,23 @@ extern "C" fn handle_reopen(
     this: *mut std::ffi::c_void,
     cmd: *mut std::ffi::c_void,
     sender: *mut std::ffi::c_void,
-    has_visible_windows: i8,
-) -> i8 {
+    has_visible_windows: ObjCBool,
+) -> ObjCBool {
     let prev = PREV_REOPEN_IMP.load(std::sync::atomic::Ordering::Acquire);
     if !prev.is_null() {
         let prev_fn: extern "C" fn(
             *mut std::ffi::c_void,
             *mut std::ffi::c_void,
             *mut std::ffi::c_void,
-            i8,
-        ) -> i8 = unsafe { std::mem::transmute(prev) };
+            ObjCBool,
+        ) -> ObjCBool = unsafe { std::mem::transmute(prev) };
         let _ = prev_fn(this, cmd, sender, has_visible_windows);
     }
     if let Some(cb) = REOPEN_CALLBACK.get() {
         cb();
     }
-    1
+    // Return NO so AppKit does not run default window reopening on status-bar/IME windows.
+    OBJC_NO
 }
 
 #[cfg(target_os = "macos")]
@@ -227,6 +272,9 @@ pub fn install_reopen_handler(on_reopen: Arc<dyn Fn() + Send + Sync + 'static>) 
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_dock_icon_hidden(_hidden: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn disable_window_state_restoration() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn activate_foreground_app() {}

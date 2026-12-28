@@ -231,29 +231,50 @@ fn helper_socket_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_HELPER_SOCKET))
 }
 
+async fn cleanup_before_exit_async(
+    session: &Arc<AsyncMutex<ClientSession>>,
+    proxy_mgr: &MacosSystemProxyManager,
+    active_helper: &Mutex<Option<TunHelperClient>>,
+    sandbox_host: bool,
+    cleanup_done: &Mutex<bool>,
+) {
+    let should_run = {
+        let mut done = cleanup_done.lock().expect("cleanup");
+        if *done {
+            false
+        } else {
+            *done = true;
+            true
+        }
+    };
+    if !should_run {
+        return;
+    }
+    let helper = active_helper.lock().expect("helper").take();
+    if let Some(helper) = helper {
+        let _ = helper.close();
+    }
+    if !sandbox_host {
+        let _ = proxy_mgr.disable_and_restore();
+    }
+    session.lock().await.disconnect().await;
+}
+
 fn cleanup_before_exit(
     rt: &tokio::runtime::Handle,
     session: &Arc<AsyncMutex<ClientSession>>,
     proxy_mgr: &MacosSystemProxyManager,
     active_helper: &Mutex<Option<TunHelperClient>>,
-    demo_mode: bool,
+    sandbox_host: bool,
     cleanup_done: &Mutex<bool>,
 ) {
-    let mut done = cleanup_done.lock().expect("cleanup");
-    if *done {
-        return;
-    }
-    *done = true;
-    drop(done);
-    if let Some(helper) = active_helper.lock().expect("helper").take() {
-        let _ = helper.close();
-    }
-    if !demo_mode {
-        let _ = proxy_mgr.disable_and_restore();
-    }
-    rt.block_on(async {
-        session.lock().await.disconnect().await;
-    });
+    rt.block_on(cleanup_before_exit_async(
+        session,
+        proxy_mgr,
+        active_helper,
+        sandbox_host,
+        cleanup_done,
+    ));
 }
 
 fn main() -> Result<()> {
@@ -362,6 +383,7 @@ fn main() -> Result<()> {
         cleanup_done: Arc::clone(&cleanup_done),
     });
 
+    dock::disable_window_state_restoration();
     let win = MainWindow::new()?;
     let tray = AppTray::new()?;
     let mut controller = UiController::new(
@@ -422,14 +444,7 @@ fn main() -> Result<()> {
             }
             #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
-            cleanup_before_exit(
-                &tokio::runtime::Handle::current(),
-                &s,
-                &p,
-                &h.active_helper,
-                sandbox_host,
-                &c,
-            );
+            cleanup_before_exit_async(&s, &p, &h.active_helper, sandbox_host, &c).await;
             let _ = slint::invoke_from_event_loop(|| {
                 let _ = slint::quit_event_loop();
             });
@@ -442,6 +457,7 @@ fn main() -> Result<()> {
         let w = reopen_win.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(win) = w.upgrade() {
+                win.window().set_minimized(false);
                 let _ = win.show();
             }
             dock::activate_foreground_app();

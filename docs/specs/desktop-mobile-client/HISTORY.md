@@ -102,14 +102,22 @@
   `--no-host-network`、`--connect-on-start`、`generate-app-icon.py` 与 `build-app.sh --archive`，
   在 `macOS 15.7.9 (x86_64)` 不触碰宿主真实代理/Keychain/提权服务的前提下完成
   `open -a XP.app` 端到端冒烟验证。
-- macOS 分流 `utun` 冲突防护与 root `xp-tun-helper` 实机安装：首次安装实机探测发现 foreign VPN
-  `utun9`（`198.18.0.1`）在 `default` 仍指向 `en0` 时接管分流路由，且 macOS BSD
-  `/sbin/route -n delete -net 128.0.0.0/1 10.0.0.1` 忽略不匹配网关导致失败分支 `rollback`
-  短暂误删 `128.0/1`（约 2 秒自动恢复）。随后在 `net_route.rs` 与 `tun_helper.rs` 补齐只读
-  `RouteDnsOps::preflight()`、`detect_foreign_tun_route` 与基于 `route -n get` 归属核验的
-  `delete_owned_split_route`，重新授权安装 `cc.ivanli.xp.tun-helper` 后复测 `open_tun` 返回
-  `route_apply_failed` 且 `1.1.1.1`/`128.0.0.1` 瞬时均保持 `utun9 -> 198.18.0.1` 零闪断；
-  同步复核Android 16 device外出 1 小时后 `app PID` 与 `tun0` 持续健康。
+- Commit `c7c0b27b`（macOS 分流 `utun` 冲突防护与 root `xp-tun-helper` 实机安装）：首次安装
+  实机探测发现 foreign VPN `utun9`（`198.18.0.1`）在 `default` 仍指向 `en0` 时接管分流
+  路由，且 macOS BSD `/sbin/route -n delete -net 128.0.0.0/1 10.0.0.1` 忽略不匹配网关导致
+  失败分支 `rollback` 短暂误删 `128.0/1`（约 2 秒自动恢复）。随后在 `net_route.rs` 与
+  `tun_helper.rs` 补齐只读 `RouteDnsOps::preflight()`、`detect_foreign_tun_route` 与基于
+  `route -n get` 归属核验的 `delete_owned_split_route`，重新授权安装
+  `cc.ivanli.xp.tun-helper` 后复测 `open_tun` 返回 `route_apply_failed` 且
+  `1.1.1.1`/`128.0.0.1` 瞬时均保持 `utun9 -> 198.18.0.1` 零闪断；同步复核Android 16 device
+  外出 1 小时后 `app PID` 与 `tun0` 持续健康。
+- macOS 15 Dock 重开 `SIGABRT`、状态恢复弹窗与异步信号清理修复：用户手动打开 `XP.app` 后点击
+  Dock 图标闪退（`app PID`），通过崩溃报告偏移与统一日志确认根因为 `activate_foreground_app`
+  对 `[NSApp windows][0]`（状态栏 / 输入法内部窗口）调用 `deminiaturize:` 抛出
+  `NSInvalidArgumentException`，跨 FFI 解栈跳过 `winit` `EventHandler` `RefCell` 释放并在
+  148ms 后 `SIGABRT`；同时在审计中发现 `SIGINT`/`SIGTERM` 任务调用了 `rt.block_on`，并在复现
+  崩溃后观察到 CrashReporter 残留 plist 触发 AppKit 阻塞式重开弹窗。全部修复并通过 5 次连续
+  Dock `reopen` 与保留残留 plist 的 `macos_smoke.py` 端到端回归。
 
 ## References
 
