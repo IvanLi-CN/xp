@@ -101,13 +101,52 @@ pub fn install_helper_with_admin_prompt(
     Ok(())
 }
 
-/// Opens the helper socket, optionally prompting once to install the bundled daemon.
+/// Returns true when the installed helper binary is missing or differs from the bundled copy.
+pub fn installed_helper_needs_update(bundled: &Path, installed: &Path) -> bool {
+    let Ok(bundled_bytes) = std::fs::read(bundled) else {
+        return false;
+    };
+    match std::fs::read(installed) {
+        Ok(installed_bytes) => bundled_bytes != installed_bytes,
+        Err(_) => true,
+    }
+}
+
+fn wait_for_helper_open(
+    socket_path: &Path,
+    mtu: u16,
+    bypass_ips: &[IpAddr],
+) -> Result<(TunHelperClient, OwnedFd)> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(ok) = TunHelperClient::open(socket_path, mtu, bypass_ips.to_vec()) {
+            return Ok(ok);
+        }
+        if Instant::now() >= deadline {
+            bail!("TUN helper 已安装但未能连接 {}", socket_path.display());
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Opens the helper socket, optionally prompting once to install or upgrade the bundled daemon.
 pub fn ensure_helper_and_open(
     socket_path: &Path,
     mtu: u16,
     bypass_ips: Vec<IpAddr>,
     allow_install_prompt: bool,
 ) -> Result<(TunHelperClient, OwnedFd)> {
+    if allow_install_prompt
+        && socket_path == Path::new(crate::tun_helper::DEFAULT_HELPER_SOCKET)
+        && let Some(helper_src) = find_bundled_helper()
+    {
+        let installed = Path::new(INSTALLED_HELPER_PATH);
+        if installed.exists() && installed_helper_needs_update(&helper_src, installed) {
+            let uid = unsafe { libc::geteuid() };
+            install_helper_with_admin_prompt(&OsCommandRunner, &helper_src, socket_path, uid)?;
+            return wait_for_helper_open(socket_path, mtu, &bypass_ips);
+        }
+    }
     let first_err = match TunHelperClient::open(socket_path, mtu, bypass_ips.clone()) {
         Ok(ok) => return Ok(ok),
         Err(err) => err,
@@ -121,16 +160,7 @@ pub fn ensure_helper_and_open(
     };
     let uid = unsafe { libc::geteuid() };
     install_helper_with_admin_prompt(&OsCommandRunner, &helper_src, socket_path, uid)?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Ok(ok) = TunHelperClient::open(socket_path, mtu, bypass_ips.clone()) {
-            return Ok(ok);
-        }
-        if Instant::now() >= deadline {
-            bail!("TUN helper 已安装但未能连接 {}", socket_path.display());
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
+    wait_for_helper_open(socket_path, mtu, &bypass_ips)
 }
 
 fn should_offer_install(err: &anyhow::Error) -> bool {
@@ -197,5 +227,21 @@ mod tests {
         )
         .expect_err("must report cancel");
         assert!(err.to_string().contains("已取消管理员授权"), "{err}");
+    }
+
+    #[test]
+    fn installed_helper_update_check_compares_binary_bytes() {
+        let dir = std::env::temp_dir().join(format!("xp-helper-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundled = dir.join("bundled");
+        let installed = dir.join("installed");
+        std::fs::write(&bundled, b"helper-v2").unwrap();
+        assert!(installed_helper_needs_update(&bundled, &installed));
+        std::fs::write(&installed, b"helper-v1").unwrap();
+        assert!(installed_helper_needs_update(&bundled, &installed));
+        std::fs::write(&installed, b"helper-v2").unwrap();
+        assert!(!installed_helper_needs_update(&bundled, &installed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

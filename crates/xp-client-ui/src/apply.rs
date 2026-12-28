@@ -328,10 +328,16 @@ pub fn apply_view_to_tray(tray: &crate::AppTray, view: &SessionView) {
     } else {
         "未连接"
     };
+    let want_tun = view.ingress_mode == ClientIngressMode::Tun;
     tray.set_status_label(status.into());
     tray.set_connected(view.connected);
+    tray.set_connecting(view.connecting);
+    // Toggle through a transient value so native macOS CheckMenuItem checkmarks resync
+    // when a click flips the OS widget before a failed or pending switch keeps the old value.
+    tray.set_routing_mode("".into());
     tray.set_routing_mode(mode_str.into());
-    tray.set_tun_enabled(view.ingress_mode == ClientIngressMode::Tun);
+    tray.set_tun_enabled(!want_tun);
+    tray.set_tun_enabled(want_tun);
     tray.set_route_summary(view.primary_group_meta.clone().into());
     tray.set_rules_summary(view.rules_head_meta.clone().into());
     tray.set_tray_icon(crate::icon::tray_icon_image(view.connected));

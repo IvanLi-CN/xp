@@ -137,14 +137,14 @@ pub(crate) fn spawn_toggle_ingress(
     tray: OptionalTray,
 ) {
     rt.spawn(async move {
-        let pending_view = session.lock().await.snapshot_view(true);
+        let mut guard = session.lock().await;
+        let pending_view = guard.snapshot_view(true);
         dispatch_view(
             window.clone(),
             tray.clone(),
             Arc::clone(&filters),
             pending_view,
         );
-        let mut guard = session.lock().await;
         let current = guard
             .config()
             .ingress
@@ -167,9 +167,18 @@ pub(crate) fn spawn_toggle_ingress(
             if res.is_ok() {
                 let listen = guard.active_local_proxy_addr();
                 res = hooks.on_after_connect(&mut guard, next, listen);
-                if res.is_err() {
-                    guard.disconnect().await;
-                    let _ = guard.set_ingress_mode(current).await;
+            }
+        }
+        if res.is_err() {
+            guard.disconnect().await;
+            let _ = guard.set_ingress_mode(current).await;
+            if was_connected {
+                let prev_prot = hooks.protector_for(current);
+                if guard.connect(prev_prot).await.is_ok() {
+                    let listen = guard.active_local_proxy_addr();
+                    if hooks.on_after_connect(&mut guard, current, listen).is_err() {
+                        guard.disconnect().await;
+                    }
                 }
             }
         }

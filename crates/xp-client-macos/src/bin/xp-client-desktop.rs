@@ -135,6 +135,11 @@ impl PlatformHooks for MacosHostHooks {
                 )?;
                 let utun_io = UtunPacketIo::new(utun_fd, usize::from(mtu))?;
                 session.attach_packet_io(utun_io)?;
+                // Keep 127.0.0.1:7890 listening (without enabling system proxy) so existing
+                // proxy-aware clients and mid-switch pools do not hit ECONNREFUSED in TUN mode.
+                if let Ok(listener) = std::net::TcpListener::bind(session.mixed_listen()) {
+                    let _ = session.attach_local_proxy(listener);
+                }
                 *self.active_helper.lock().expect("helper") = Some(helper);
                 *self.active_uplink.lock().expect("active_uplink") = Some(uplink);
             }

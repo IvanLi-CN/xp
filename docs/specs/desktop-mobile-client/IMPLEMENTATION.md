@@ -51,10 +51,17 @@
   `xp-tun-helper` 最小化 `launchd` helper 经 `SCM_RIGHTS` 移交 `utun` fd；`TUN Mode` 上行绑定
   失败或检测到其他分流 `utun*`（即使 `default` 仍指向物理网卡）时均通过
   `FailClosedSocketProtector` 与 `RouteDnsOps::preflight()` 提前拒绝建链且不分配 `utun`；
-  `OsRouteDnsOps` 采用 `10.0.0.2 <-> 10.0.0.1` 点对点地址，所有 `route -n delete` 均经
-  `delete_owned_split_route` 先通过 `route -n get` 校验归属 `10.0.0.1`/自身 `utun`（规避
-  macOS BSD `route delete` 忽略不匹配网关误删他人分流路由），移除错误的 `lo0` 主机路由，并在
-  `apply`/`rollback`/启动恢复中快照并接管还原活跃硬件服务 DNS；`helper_install.rs`、
+  `OsRouteDnsOps` 采用 `10.0.0.2 <-> 10.0.0.1`（`netmask 255.255.255.252`）点对点地址，安装
+  Darwin 安全的 8 段非零前缀路由（`1.0.0.0/8`..`128.0.0.0/1`，规避 `0.0.0.0/1` 在 XNU 基数树
+  碰撞 `0.0.0.0/0` 导致 `IP_BOUND_IF` 返回 `ENETUNREACH`）；DNS 改为通过
+  `macos_dns::ScDynamicStoreDnsRegistrar` 向 `SCDynamicStore` 写入非作用域临时通配解析器
+  （随连接/进程退出 `CFRelease` 自动撤除），仅在 `recover_stale()` 保留旧版
+  `dns-snapshot.json` 恢复兼容；所有 `route -n delete` 均经 `delete_owned_split_route` 先通过
+  `route -n get` 校验归属 `10.0.0.1`/自身 `utun`（规避 macOS BSD `route delete` 忽略不匹配
+  网关误删他人分流路由）并移除错误的 `lo0` 主机路由；`TUN Mode` 下同步尽力监听
+  `127.0.0.1:7890`（不启系统代理）保持既有代理客户端连续性；`helper_install.rs` 自动检测已
+  安装 helper 二进制差异并在启动 `TUN Mode` 时提示升级，`xp-client-ui` 在切换期间锁定菜单并
+  强制重同步原生 `CheckMenuItem` 勾选态、任意失败步骤回退并恢复原已连接模式；
   `--install-tun-helper`/`--tun-helper-status` 与 `scripts/macos/{install,uninstall}-tun-helper.sh`
   （非 TTY 回退 `osascript`）将 helper 安装至 `/Library/PrivilegedHelperTools`（`root:wheel
   0755`）；`scripts/macos/generate-app-icon.py` 与 `build-app.sh --release --archive` 生成
@@ -307,8 +314,8 @@
   `TunHelperClient::status`、`--install-tun-helper`、`--tun-helper-status` 与
   `install-tun-helper.sh` 非 TTY `osascript` 回退。完成 `cc.ivanli.xp.tun-helper` 实机授权
   安装与零闪断 `utun9` 冲突拒绝验证，并复核Android 16 device 1 小时漫游存活。
-- macOS 15 Dock 重开 `SIGABRT`、窗口恢复弹窗与异步信号清理修复（当前工作区）：定位用户点 Dock
-  图标闪退（`app PID`）根因——`dock::activate_foreground_app()` 对 `[NSApp windows][0]`
+- macOS 15 Dock 重开 `SIGABRT`、窗口恢复弹窗与异步信号清理修复（Commit `2e80536c`）：定位用户点
+  Dock 图标闪退（`app PID`）根因——`dock::activate_foreground_app()` 对 `[NSApp windows][0]`
   （macOS 15 状态栏 / 输入法内部窗口）调用 `deminiaturize:` 抛出
   `NSInvalidArgumentException` 并跨 FFI 解栈跳过 `winit` `EventHandler` `RefCell` 的 `Drop`，
   下一帧触发 `SIGABRT`。修复改为仅调用 `activateIgnoringOtherApps:` 并使 `handle_reopen` 返回
@@ -317,6 +324,21 @@
   （`ApplePersistenceIgnoreState=YES`、`NSQuitAlwaysKeepsWindows=NO`）防止异常退出历史触发阻塞
   模态框；将 `SIGINT`/`SIGTERM` 清理改为 `Send` 安全的 `cleanup_before_exit_async` 避免嵌套
   `rt.block_on`。已通过 5 次连续 `reopen` 与保留 CrashReporter plist 的全套 `macos_smoke.py`。
+- macOS `TUN Mode` 断网、10s 连接延迟与菜单栏勾选失步修复（当前工作区）：经实时统一日志与内核
+  日志定位，（1）`0.0.0.0/1` 与 `default`（`0.0.0.0/0`）在 Darwin IPv4 radix tree 键冲突，使
+  `IP_BOUND_IF = en0` 出站返回 `error: 51`（`ENETUNREACH`）；改用 8 段非零前缀路由
+  `1.0.0.0/8`..`128.0.0.0/1` 及 `netmask 255.255.255.252`。（2）`networksetup -setdnsservers`
+  将 `10.0.0.1` 绑定至 `en0` 作用域导致 `mDNSResponder` 未向 `utun` 发任何 `:53` 包；新增
+  `crates/xp-client-macos/src/macos_dns.rs` 通过 `SCDynamicStoreAddTemporaryValue` 注册非
+  作用域临时通配解析器，并保留旧版 `dns-snapshot.json` 的 `recover_stale()` 兼容清理。
+  （3）`Netstack::new` 补充默认路由以回传非 `10.0.0.0/30` 源 IP 流量，`xp-client-desktop` 在
+  `TUN Mode` 尽力保留 `127.0.0.1:7890` 回环监听，`helper_install.rs` 支持二进制差异自动提示
+  升级。（4）`resolve_host_protected` 改为并发查询 `A`/`AAAA` 并在 `A` 非空返回时即时短路
+  （消除 `AAAA` 超时导致的约 `9s` 停滞），`tray.slint`/`apply.rs`/`actions.rs` 在切换中禁用
+  变更项、强制重同步 `CheckMenuItem` 勾选态并在任意切换失败时回退重连原模式。已通过 4 个
+  客户端 crate 全量测试（`xp-client` 201/201、`xp-client-macos` 22/22、`xp-client-android`
+  9/9、`xp-client-ui` 3/3）、隔离冒烟与 root `xp-tun-helper` 升级核验（SHA-256
+  `78470848...59a194`）；实机开启 `TUN Mode` 待主人手动复测。
 
 ## References
 

@@ -129,6 +129,38 @@ async fn scm_rights_transfers_utun_fd_and_rolls_back_on_drop() {
     let _ = std::fs::remove_file(&sock);
 }
 
+struct RecordingDnsLease(Arc<AtomicBool>);
+
+impl Drop for RecordingDnsLease {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+struct RecordingDnsRegistrar {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl RecordingDnsRegistrar {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            dropped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl TemporaryDnsRegistrar for RecordingDnsRegistrar {
+    fn register(&self, utun_name: &str, servers: &[&str]) -> Result<Box<dyn Send>> {
+        self.calls.lock().expect("dns calls").push((
+            utun_name.to_owned(),
+            servers.iter().map(|s| (*s).to_owned()).collect(),
+        ));
+        Ok(Box::new(RecordingDnsLease(Arc::clone(&self.dropped))))
+    }
+}
+
 struct FakeOsRunner {
     calls: Mutex<Vec<(String, Vec<String>)>>,
 }
@@ -148,11 +180,9 @@ impl CommandRunner for FakeOsRunner {
             args.iter().map(|s| (*s).to_owned()).collect(),
         ));
         match (program, args) {
-            ("/usr/sbin/networksetup", ["-listallnetworkservices"]) => Ok(
-                "An asterisk (*) denotes that a network service is disabled.\n\
-                 Wi-Fi\n*Disabled\nUSB LAN\n"
-                    .to_owned(),
-            ),
+            ("/sbin/route", ["-n", "get", _]) => {
+                Ok("  gateway: 10.0.0.1\n  interface: utun7\n".to_owned())
+            }
             ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]) => Ok("223.5.5.5\n".to_owned()),
             ("/usr/sbin/networksetup", ["-getdnsservers", "USB LAN"]) => {
                 Ok("There aren't any DNS Servers set on USB LAN.\n".to_owned())
@@ -173,37 +203,63 @@ fn scratch_snapshot(tag: &str) -> std::path::PathBuf {
 fn os_route_dns_ops_steers_dns_without_lo0_routes_and_rolls_back() {
     let snap = scratch_snapshot("apply");
     let runner = Arc::new(FakeOsRunner::new());
-    let ops = OsRouteDnsOps::with_snapshot_path(runner.clone(), snap.clone());
+    let registrar = Arc::new(RecordingDnsRegistrar::new());
+    let ops = OsRouteDnsOps::with_registrar(runner.clone(), snap.clone(), registrar.clone());
     let bypass: Vec<IpAddr> = vec!["198.51.100.10".parse().unwrap()];
 
     ops.apply("utun7", 1420, &bypass).unwrap();
-    assert!(snap.exists());
+    assert!(!snap.exists());
 
-    // Ensure no lo0 route poisoning and proper 10.0.0.2 <-> 10.0.0.1 pairing.
+    // Ensure Darwin-safe 8 sub-ranges (no 0.0.0.0/1, no lo0) and SCDynamicStore DNS lease.
     {
         let calls = runner.calls.lock().unwrap();
         assert!(!calls.iter().any(|(_, a)| a.iter().any(|s| s == "lo0")));
+        assert!(!calls.iter().any(|(p, _)| p == "/usr/sbin/networksetup"));
         assert!(calls.iter().any(|(p, a)| {
             p == "/sbin/ifconfig"
-                && a == &vec!["utun7", "inet", "10.0.0.2", "10.0.0.1", "mtu", "1420", "up"]
+                && a == &vec![
+                    "utun7",
+                    "inet",
+                    "10.0.0.2",
+                    "10.0.0.1",
+                    "netmask",
+                    "255.255.255.252",
+                    "mtu",
+                    "1420",
+                    "up",
+                ]
         }));
-        assert!(calls.iter().any(|(p, a)| {
-            p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "Wi-Fi", "10.0.0.1"]
+        assert!(!calls.iter().any(|(p, a)| {
+            p == "/sbin/route" && a == &vec!["-n", "add", "-net", "0.0.0.0/1", "10.0.0.1"]
         }));
-        assert!(calls.iter().any(|(p, a)| {
-            p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "USB LAN", "10.0.0.1"]
-        }));
+        for &(cidr, _) in DARWIN_TUN_IPV4_ROUTES {
+            assert!(
+                calls.iter().any(|(p, a)| {
+                    p == "/sbin/route" && a == &vec!["-n", "add", "-net", cidr, "10.0.0.1"]
+                }),
+                "missing route add {cidr}"
+            );
+        }
+        let dns_calls = registrar.calls.lock().unwrap();
+        assert_eq!(
+            dns_calls.as_slice(),
+            &[("utun7".to_owned(), vec!["10.0.0.1".to_owned()])]
+        );
+        assert!(!registrar.dropped.load(Ordering::SeqCst));
     }
 
     ops.rollback("utun7").unwrap();
-    assert!(!snap.exists());
+    assert!(registrar.dropped.load(Ordering::SeqCst));
     let calls = runner.calls.lock().unwrap();
-    assert!(calls.iter().any(|(p, a)| {
-        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "Wi-Fi", "223.5.5.5"]
-    }));
-    assert!(calls.iter().any(|(p, a)| {
-        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "USB LAN", "Empty"]
-    }));
+    for &(cidr, _) in DARWIN_TUN_IPV4_ROUTES {
+        assert!(
+            calls.iter().any(|(p, a)| {
+                p == "/sbin/route" && a == &vec!["-n", "delete", "-net", cidr, "10.0.0.1"]
+            }),
+            "missing route delete {cidr}"
+        );
+    }
+    assert!(!calls.iter().any(|(p, _)| p == "/usr/sbin/networksetup"));
     let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }
 
@@ -245,9 +301,11 @@ fn abrupt_eof_restores_saved_dns_snapshot() {
     let listener = UnixListener::bind(&sock).unwrap();
     let alloc = Arc::new(SocketpairAllocator::new());
     let runner = Arc::new(FakeOsRunner::new());
-    let ops: Arc<dyn RouteDnsOps> = Arc::new(OsRouteDnsOps::with_snapshot_path(
+    let registrar = Arc::new(RecordingDnsRegistrar::new());
+    let ops: Arc<dyn RouteDnsOps> = Arc::new(OsRouteDnsOps::with_registrar(
         runner.clone(),
         snap.clone(),
+        registrar.clone(),
     ));
     let my_uid = unsafe { libc::geteuid() };
 
@@ -259,17 +317,21 @@ fn abrupt_eof_restores_saved_dns_snapshot() {
     });
 
     let (client, _fd) = TunHelperClient::open(&sock, 1420, vec![]).unwrap();
-    assert!(snap.exists());
+    assert!(!snap.exists());
+    assert!(!registrar.dropped.load(Ordering::SeqCst));
     drop(client);
     handle.join().unwrap().unwrap();
-    assert!(!snap.exists());
+    assert!(registrar.dropped.load(Ordering::SeqCst));
     let calls = runner.calls.lock().unwrap();
-    assert!(calls.iter().any(|(p, a)| {
-        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "Wi-Fi", "223.5.5.5"]
-    }));
-    assert!(calls.iter().any(|(p, a)| {
-        p == "/usr/sbin/networksetup" && a == &vec!["-setdnsservers", "USB LAN", "Empty"]
-    }));
+    assert!(!calls.iter().any(|(p, _)| p == "/usr/sbin/networksetup"));
+    for &(cidr, _) in DARWIN_TUN_IPV4_ROUTES {
+        assert!(
+            calls.iter().any(|(p, a)| {
+                p == "/sbin/route" && a == &vec!["-n", "delete", "-net", cidr, "10.0.0.1"]
+            }),
+            "missing route delete {cidr}"
+        );
+    }
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }
@@ -285,19 +347,12 @@ impl CommandRunner for OrderDnsRunner {
             args.iter().map(|s| (*s).to_owned()).collect(),
         ));
         match (program, args) {
-            ("/usr/sbin/networksetup", ["-listnetworkserviceorder"]) => {
-                Ok("(1) PPPoE\n(Hardware Port: USB LAN, Device: en7)\n\n\
-                 (2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n\
-                 (3) Tailscale\n(Hardware Port: io.tailscale.ipn.macsys, Device: )\n"
-                    .to_owned())
-            }
             ("/sbin/route", ["-n", "get", "default"]) => {
                 Ok("  gateway: 192.168.1.1\n  interface: en0\n".to_owned())
             }
-            ("/sbin/route", ["-n", "get", "1.1.1.1" | "128.0.0.1"]) => {
+            ("/sbin/route", ["-n", "get", _]) => {
                 Ok("  gateway: 10.0.0.1\n  interface: utun7\n".to_owned())
             }
-            ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]) => Ok("1.1.1.1\n".to_owned()),
             _ => Ok(String::new()),
         }
     }
@@ -309,7 +364,8 @@ fn os_route_dns_ops_clears_stale_split_routes_and_targets_active_service() {
     let runner = Arc::new(OrderDnsRunner {
         calls: Mutex::new(Vec::new()),
     });
-    let ops = OsRouteDnsOps::with_snapshot_path(runner.clone(), snap.clone());
+    let registrar = Arc::new(RecordingDnsRegistrar::new());
+    let ops = OsRouteDnsOps::with_registrar(runner.clone(), snap.clone(), registrar.clone());
     ops.apply("utun7", 1420, &[]).unwrap();
 
     let calls = runner.calls.lock().unwrap();
@@ -322,18 +378,15 @@ fn os_route_dns_ops_clears_stale_split_routes_and_targets_active_service() {
     let add_pos = calls
         .iter()
         .position(|(p, a)| {
-            p == "/sbin/route" && a == &vec!["-n", "add", "-net", "0.0.0.0/1", "10.0.0.1"]
+            p == "/sbin/route" && a == &vec!["-n", "add", "-net", "1.0.0.0/8", "10.0.0.1"]
         })
-        .expect("0.0.0.0/1 add");
+        .expect("1.0.0.0/8 add");
     assert!(del_pos < add_pos);
-    let dns_targets: Vec<&str> = calls
-        .iter()
-        .filter(|(p, a)| {
-            p == "/usr/sbin/networksetup" && a.first().map(String::as_str) == Some("-setdnsservers")
-        })
-        .map(|(_, a)| a[1].as_str())
-        .collect();
-    assert_eq!(dns_targets, vec!["Wi-Fi"]);
+    assert!(!calls.iter().any(|(p, a)| {
+        p == "/sbin/route" && a == &vec!["-n", "add", "-net", "0.0.0.0/1", "10.0.0.1"]
+    }));
+    assert!(!calls.iter().any(|(p, _)| p == "/usr/sbin/networksetup"));
+    assert_eq!(registrar.calls.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }
 
@@ -366,9 +419,11 @@ fn os_route_dns_ops_refuses_foreign_split_tun_without_clobbering_routes() {
     let runner = Arc::new(ForeignTunRunner {
         calls: Mutex::new(Vec::new()),
     });
-    let ops: Arc<dyn RouteDnsOps> = Arc::new(OsRouteDnsOps::with_snapshot_path(
+    let registrar = Arc::new(RecordingDnsRegistrar::new());
+    let ops: Arc<dyn RouteDnsOps> = Arc::new(OsRouteDnsOps::with_registrar(
         runner.clone(),
         snap.clone(),
+        registrar.clone(),
     ));
     let my_uid = unsafe { libc::geteuid() };
 
@@ -386,6 +441,7 @@ fn os_route_dns_ops_refuses_foreign_split_tun_without_clobbering_routes() {
     handle.join().unwrap().unwrap();
     assert!(alloc.peer.lock().unwrap().is_none());
     assert!(!snap.exists());
+    assert!(registrar.calls.lock().unwrap().is_empty());
 
     // Direct rollback and stale recovery must never delete foreign routes either.
     ops.rollback("utun7").unwrap();

@@ -4,6 +4,7 @@
 //! unprivileged peer via `SCM_RIGHTS`, and rolls back deterministically on disconnect.
 //! Zero packets ever cross the control socket and zero arbitrary commands are accepted.
 
+use crate::macos_dns::{ScDynamicStoreDnsRegistrar, TemporaryDnsRegistrar};
 use crate::scm_rights::{recv_json_with_optional_fd, send_json_with_optional_fd, verify_peer_uid};
 use crate::system_proxy::CommandRunner;
 use anyhow::{Context, Result, bail};
@@ -13,12 +14,28 @@ use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_HELPER_SOCKET: &str = "/var/run/xp-tun-helper.sock";
 pub const DEFAULT_DNS_SNAPSHOT_PATH: &str = "/var/run/xp-tun-helper.dns-snapshot.json";
 const TUN_LOCAL_ADDR: &str = "10.0.0.2";
 const TUN_PEER_ADDR: &str = "10.0.0.1";
+const TUN_NETMASK: &str = "255.255.255.252";
+/// Non-zero-key IPv4 sub-ranges covering `1.0.0.0`..`255.255.255.255`.
+///
+/// Using `0.0.0.0/1` collides with `0.0.0.0/0` in Darwin's IPv4 radix tree and breaks
+/// `IP_BOUND_IF` scoped lookups with `ENETUNREACH` (os error 51).
+pub const DARWIN_TUN_IPV4_ROUTES: &[(&str, &str)] = &[
+    ("1.0.0.0/8", "1.1.1.1"),
+    ("2.0.0.0/7", "2.0.0.1"),
+    ("4.0.0.0/6", "4.0.0.1"),
+    ("8.0.0.0/5", "8.8.8.8"),
+    ("16.0.0.0/4", "16.0.0.1"),
+    ("32.0.0.0/3", "32.0.0.1"),
+    ("64.0.0.0/2", "64.0.0.1"),
+    ("128.0.0.0/1", "128.0.0.1"),
+];
+const LEGACY_SPLIT_ROUTE: (&str, &str) = ("0.0.0.0/1", "0.5.5.5");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -178,10 +195,12 @@ pub fn parse_dns_servers(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// Production macOS route/DNS controller backed by `ifconfig`, `route`, and `networksetup`.
+/// Production macOS route/DNS controller backed by `ifconfig`, `route`, and `SCDynamicStore`.
 pub struct OsRouteDnsOps {
     runner: Arc<dyn CommandRunner>,
     snapshot_path: std::path::PathBuf,
+    dns_registrar: Arc<dyn TemporaryDnsRegistrar>,
+    active_dns_lease: Mutex<Option<Box<dyn Send>>>,
 }
 
 impl OsRouteDnsOps {
@@ -193,47 +212,24 @@ impl OsRouteDnsOps {
         runner: Arc<dyn CommandRunner>,
         snapshot_path: std::path::PathBuf,
     ) -> Self {
+        Self::with_registrar(
+            runner,
+            snapshot_path,
+            Arc::new(ScDynamicStoreDnsRegistrar),
+        )
+    }
+
+    pub fn with_registrar(
+        runner: Arc<dyn CommandRunner>,
+        snapshot_path: std::path::PathBuf,
+        dns_registrar: Arc<dyn TemporaryDnsRegistrar>,
+    ) -> Self {
         Self {
             runner,
             snapshot_path,
+            dns_registrar,
+            active_dns_lease: Mutex::new(None),
         }
-    }
-
-    fn capture_dns_snapshot(&self) -> Result<TunDnsSnapshot> {
-        let mut services = Vec::new();
-        for service in crate::system_proxy::resolve_target_services(self.runner.as_ref())? {
-            let raw_dns = self
-                .runner
-                .run("/usr/sbin/networksetup", &["-getdnsservers", &service])?;
-            services.push(DnsServiceSnapshot {
-                service,
-                servers: parse_dns_servers(&raw_dns),
-            });
-        }
-        Ok(TunDnsSnapshot { services })
-    }
-
-    fn save_dns_snapshot(&self, snapshot: &TunDnsSnapshot) -> Result<()> {
-        use std::io::Write;
-        let dir = self
-            .snapshot_path
-            .parent()
-            .context("dns snapshot path has no parent")?;
-        std::fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!(".xp-tun-dns.{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(snapshot)?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &self.snapshot_path)?;
-        Ok(())
     }
 
     fn flush_dns_cache(&self) {
@@ -300,15 +296,6 @@ impl RouteDnsOps for OsRouteDnsOps {
             );
         }
 
-        let snapshot = if self.snapshot_path.exists() {
-            let raw = std::fs::read_to_string(&self.snapshot_path)?;
-            serde_json::from_str::<TunDnsSnapshot>(&raw).context("parse dns snapshot")?
-        } else {
-            let captured = self.capture_dns_snapshot()?;
-            self.save_dns_snapshot(&captured)?;
-            captured
-        };
-
         let mtu_s = mtu.to_string();
         self.runner.run(
             "/sbin/ifconfig",
@@ -317,6 +304,8 @@ impl RouteDnsOps for OsRouteDnsOps {
                 "inet",
                 TUN_LOCAL_ADDR,
                 TUN_PEER_ADDR,
+                "netmask",
+                TUN_NETMASK,
                 "mtu",
                 &mtu_s,
                 "up",
@@ -324,41 +313,44 @@ impl RouteDnsOps for OsRouteDnsOps {
         )?;
         let _ = delete_owned_split_route(
             self.runner.as_ref(),
-            "1.1.1.1",
-            "0.0.0.0/1",
+            LEGACY_SPLIT_ROUTE.1,
+            LEGACY_SPLIT_ROUTE.0,
             Some(utun_name),
         );
-        let _ = delete_owned_split_route(
-            self.runner.as_ref(),
-            "128.0.0.1",
-            "128.0.0.0/1",
-            Some(utun_name),
-        );
-        self.runner.run(
-            "/sbin/route",
-            &["-n", "add", "-net", "0.0.0.0/1", TUN_PEER_ADDR],
-        )?;
-        self.runner.run(
-            "/sbin/route",
-            &["-n", "add", "-net", "128.0.0.0/1", TUN_PEER_ADDR],
-        )?;
-        // Outbound sockets are protected with IP_BOUND_IF/IPV6_BOUND_IF; never add lo0
-        // host routes for server IPs or node reachability breaks.
-        for svc in &snapshot.services {
-            self.runner.run(
-                "/usr/sbin/networksetup",
-                &["-setdnsservers", &svc.service, TUN_PEER_ADDR],
-            )?;
+        for &(cidr, probe_ip) in DARWIN_TUN_IPV4_ROUTES {
+            let _ = delete_owned_split_route(self.runner.as_ref(), probe_ip, cidr, Some(utun_name));
         }
+        // Install Darwin-safe non-zero-key sub-ranges (never 0.0.0.0/1) so IP_BOUND_IF
+        // scoped lookups continue matching 0.0.0.0/0 on the physical uplink interface.
+        for &(cidr, _) in DARWIN_TUN_IPV4_ROUTES {
+            self.runner
+                .run("/sbin/route", &["-n", "add", "-net", cidr, TUN_PEER_ADDR])?;
+        }
+        // Register an unscoped temporary catch-all resolver so mDNSResponder routes DNS
+        // through utun instead of scoping queries to Wi-Fi (en0).
+        let lease = self.dns_registrar.register(utun_name, &[TUN_PEER_ADDR])?;
+        *self.active_dns_lease.lock().expect("dns_lease") = Some(lease);
         self.flush_dns_cache();
         Ok(())
     }
 
     fn rollback(&self, utun_name: &str) -> Result<()> {
+        let had_lease = self
+            .active_dns_lease
+            .lock()
+            .expect("dns_lease")
+            .take()
+            .is_some();
         let own = (!utun_name.is_empty()).then_some(utun_name);
-        let del_low = delete_owned_split_route(self.runner.as_ref(), "1.1.1.1", "0.0.0.0/1", own);
-        let del_high =
-            delete_owned_split_route(self.runner.as_ref(), "128.0.0.1", "128.0.0.0/1", own);
+        let mut del_any = delete_owned_split_route(
+            self.runner.as_ref(),
+            LEGACY_SPLIT_ROUTE.1,
+            LEGACY_SPLIT_ROUTE.0,
+            own,
+        );
+        for &(cidr, probe_ip) in DARWIN_TUN_IPV4_ROUTES {
+            del_any |= delete_owned_split_route(self.runner.as_ref(), probe_ip, cidr, own);
+        }
         let had_snapshot = self.snapshot_path.exists();
         if had_snapshot {
             let raw = std::fs::read_to_string(&self.snapshot_path)?;
@@ -382,7 +374,7 @@ impl RouteDnsOps for OsRouteDnsOps {
                 Err(err) => return Err(err).context("remove dns snapshot"),
             }
         }
-        if had_snapshot || del_low || del_high {
+        if had_lease || had_snapshot || del_any {
             self.flush_dns_cache();
         }
         Ok(())

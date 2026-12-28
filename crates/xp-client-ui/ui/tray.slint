@@ -3,6 +3,7 @@ export component AppTray inherits SystemTrayIcon {
     in property <string> route-summary: "";
     in property <string> rules-summary: "";
     in property <bool> connected: false;
+    in property <bool> connecting: false;
     in property <string> routing-mode: "rule";
     in property <bool> tun-enabled: false;
     in property <image> tray-icon;
@@ -26,7 +27,8 @@ export component AppTray inherits SystemTrayIcon {
             enabled: false;
         }
         MenuItem {
-            title: root.connected ? "断开连接" : "连接代理";
+            title: root.connecting ? "请稍候…" : (root.connected ? "断开连接" : "连接代理");
+            enabled: !root.connecting;
             activated => { root.toggle-connection(); }
         }
         MenuSeparator {}
@@ -34,18 +36,21 @@ export component AppTray inherits SystemTrayIcon {
             title: "规则分流";
             checkable: true;
             checked: root.routing-mode == "rule";
+            enabled: !root.connecting;
             activated => { root.select-mode("rule"); }
         }
         MenuItem {
             title: "全局代理";
             checkable: true;
             checked: root.routing-mode == "global";
+            enabled: !root.connecting;
             activated => { root.select-mode("global"); }
         }
         MenuItem {
             title: "全部直连";
             checkable: true;
             checked: root.routing-mode == "direct";
+            enabled: !root.connecting;
             activated => { root.select-mode("direct"); }
         }
         MenuSeparator {}
@@ -53,6 +58,7 @@ export component AppTray inherits SystemTrayIcon {
             title: root.tun-enabled ? "TUN 模式（已开启）" : "TUN 模式（当前为系统代理）";
             checkable: true;
             checked: root.tun-enabled;
+            enabled: !root.connecting;
             activated => { root.toggle-ingress(); }
         }
         MenuItem {
