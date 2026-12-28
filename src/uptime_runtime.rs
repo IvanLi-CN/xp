@@ -29,6 +29,7 @@ const AD_HOC_RUNS_PER_MINUTE: u8 = 10;
 mod capture_gaps;
 mod draft;
 mod http_client;
+mod observations;
 mod scheduler;
 pub use capture_gaps::PendingCaptureGap;
 pub use draft::{
@@ -161,6 +162,12 @@ impl UptimeHandle {
         )?;
         draft::initialize_idempotency_tables(&connection)?;
         migrate_observation_idempotency(&connection)?;
+        // Delivery claims are process-local; rows left claimed by a crashed cycle return to
+        // pending so the next cycle delivers their ranges.
+        connection.execute(
+            "UPDATE uptime_capture_gaps SET enqueued = 0 WHERE enqueued = 2",
+            [],
+        )?;
         let mut runtime = UptimeRuntime {
             connection,
             capture_suspended: false,
@@ -392,42 +399,6 @@ impl UptimeHandle {
         }
         transaction.commit()?;
         runtime.refresh_capture_state()
-    }
-    pub async fn observations(
-        &self,
-        monitor_id: &str,
-        start_unix_seconds: u64,
-        end_unix_seconds: u64,
-        limit: usize,
-    ) -> Result<Vec<Observation>, rusqlite::Error> {
-        let runtime = self.inner.lock().await;
-        let mut statement = runtime.connection.prepare(
-            "SELECT payload FROM uptime_observations
-             WHERE monitor_id = ?1
-               AND observed_at_unix_seconds >= ?2
-               AND observed_at_unix_seconds <= ?3
-             ORDER BY observed_at_unix_seconds, id
-             LIMIT ?4",
-        )?;
-        let rows = statement.query_map(
-            params![
-                monitor_id,
-                i64::try_from(start_unix_seconds).unwrap_or(i64::MAX),
-                i64::try_from(end_unix_seconds).unwrap_or(i64::MAX),
-                i64::try_from(limit).unwrap_or(i64::MAX),
-            ],
-            |row| {
-                let payload: Vec<u8> = row.get(0)?;
-                serde_json::from_slice(&payload).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Blob,
-                        Box::new(error),
-                    )
-                })
-            },
-        )?;
-        rows.collect()
     }
     pub async fn latest(&self, monitor_id: &str) -> Result<Option<Observation>, rusqlite::Error> {
         let runtime = self.inner.lock().await;

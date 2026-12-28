@@ -180,6 +180,76 @@ fn a_source_backpressure_gap_makes_a_fully_covered_query_partial() {
 }
 
 #[test]
+fn a_monitor_scoped_query_keeps_observer_stream_gaps() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let identity = RepositoryNodeIdentity::new(
+        RepositoryNodeId::try_from("node-b".to_owned()).expect("node id"),
+        Ed25519PublicKey::from_bytes(key.verifying_key().to_bytes()).expect("signing key"),
+        X25519PublicKey::from_bytes([12; 32]).expect("relay key"),
+    )
+    .expect("identity");
+    let segment = CanonicalSegment::new(
+        "cluster-a",
+        Cursor::new("node-b", 7, crate::uptime_monitor::UPTIME_HISTORY_STREAM, 0).expect("cursor"),
+        vec![SyncRecord::new(
+            "monitor-a",
+            "node-b",
+            crate::uptime_monitor::UPTIME_HISTORY_SCHEMA,
+            1,
+            b"observation".to_vec(),
+            b"payload".to_vec(),
+            false,
+        )],
+        None,
+        100,
+        100,
+    )
+    .expect("segment")
+    .sign(&key)
+    .expect("signature");
+    let mut runtime =
+        RepositoryReplicaRuntime::load(open_storage_with_subject_indexes(temporary.path()))
+            .expect("runtime");
+    runtime
+        .receive_wire(
+            "cluster-a",
+            &identity,
+            &segment.wire_bytes().expect("wire"),
+            101,
+        )
+        .expect("repository accepts uptime observation");
+    runtime
+        .merge_replica_gaps(&[RepositoryReplicaGap {
+            source_node_id: "node-b".to_owned(),
+            source_epoch: 7,
+            stream: crate::uptime_monitor::UPTIME_HISTORY_STREAM.to_owned(),
+            first_sequence: 1,
+            last_sequence: 1,
+            start_unix_seconds: 100,
+            end_unix_seconds: 100,
+            permanent: true,
+            reason: None,
+        }])
+        .expect("merge observer stream gap");
+
+    let response = runtime
+        .query(
+            "repository-a",
+            HistoryQuery::new(100, 100, 10)
+                .expect("query")
+                .with_subject_node_id(Some("monitor-a"))
+                .expect("monitor subject filter")
+                .with_schema_id(Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA))
+                .expect("uptime schema filter"),
+            LocalQueryMetadata::current_window(101),
+        )
+        .expect("monitor query");
+    assert_eq!(response.plan().completeness(), Completeness::Partial);
+    assert_eq!(response.plan().gaps().len(), 1);
+}
+
+#[test]
 fn an_incomplete_aggregate_for_another_subject_does_not_degrade_this_query() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let key = SigningKey::from_bytes(&[11; 32]);

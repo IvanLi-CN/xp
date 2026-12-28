@@ -295,7 +295,7 @@ pub(super) async fn admin_list_service_monitors(
         );
         let observations = state
             .uptime
-            .observations(
+            .recent_observations(
                 &monitor.monitor_id,
                 now.saturating_sub(
                     RECENT_SUMMARY_BUCKET_SECONDS

@@ -186,6 +186,14 @@ impl SourceRecordBatch {
         Ok(())
     }
 
+    pub(super) async fn release_uptime_capture_gaps(&self, state: &AppState) -> anyhow::Result<()> {
+        state
+            .uptime
+            .release_capture_gaps(&self.uptime_capture_gap_ids)
+            .await?;
+        Ok(())
+    }
+
     pub(super) fn mark_resources_enqueued(&self, state: &AppState) {
         state
             .resource_monitoring
@@ -232,11 +240,6 @@ pub(super) async fn source_records(
         Vec::new()
     } else {
         state.uptime.pending(512).await?
-    };
-    let pending_uptime_capture_gaps = if uptime_quarantined {
-        Vec::new()
-    } else {
-        state.uptime.pending_capture_gaps(512).await?
     };
     let pending_resource_rollups = if resource_quarantined {
         Vec::new()
@@ -396,23 +399,6 @@ pub(super) async fn source_records(
             false,
         )?);
     }
-    for pending in &pending_uptime_capture_gaps {
-        let payload = crate::uptime_monitor::UptimeHistoryPayload::from_capture_gap(
-            pending.monitor_id.clone(),
-            pending.revision,
-            pending.observer_node_id.clone(),
-            pending.range.clone(),
-        );
-        records.push(source_record_with_key_for_subject(
-            crate::uptime_monitor::UPTIME_HISTORY_SCHEMA,
-            &pending.monitor_id,
-            &pending.observer_node_id,
-            pending.range.end_slot_unix_seconds,
-            pending.id.as_bytes().to_vec(),
-            serde_json::to_value(payload)?,
-            false,
-        )?);
-    }
     let resource_rollup_buckets = pending_resource_rollups
         .iter()
         .map(|rollup| rollup.bucket_start_unix_seconds)
@@ -489,6 +475,47 @@ pub(super) async fn source_records(
             false,
         )?);
     }
+    // Claim the pending capture gaps only after every other record is built so an earlier
+    // failure cannot leave them claimed; the claim freezes their ranges while the segment is
+    // queued, and any error below returns them to pending.
+    let pending_uptime_capture_gaps = if uptime_quarantined {
+        Vec::new()
+    } else {
+        state.uptime.claim_pending_capture_gaps(512).await?
+    };
+    let gap_records = (|| -> anyhow::Result<Vec<SyncRecord>> {
+        let mut gap_records = Vec::with_capacity(pending_uptime_capture_gaps.len());
+        for pending in &pending_uptime_capture_gaps {
+            let payload = crate::uptime_monitor::UptimeHistoryPayload::from_capture_gap(
+                pending.monitor_id.clone(),
+                pending.revision,
+                pending.observer_node_id.clone(),
+                pending.range.clone(),
+            );
+            gap_records.push(source_record_with_key_for_subject(
+                crate::uptime_monitor::UPTIME_HISTORY_SCHEMA,
+                &pending.monitor_id,
+                &pending.observer_node_id,
+                pending.range.end_slot_unix_seconds,
+                pending.id.as_bytes().to_vec(),
+                serde_json::to_value(payload)?,
+                false,
+            )?);
+        }
+        Ok(gap_records)
+    })();
+    let gap_records = match gap_records {
+        Ok(gap_records) => gap_records,
+        Err(error) => {
+            let ids = pending_uptime_capture_gaps
+                .iter()
+                .map(|pending| pending.id.clone())
+                .collect::<Vec<_>>();
+            let _ = state.uptime.release_capture_gaps(&ids).await;
+            return Err(error);
+        }
+    };
+    records.extend(gap_records);
     Ok(SourceRecordBatch {
         records: Some(records),
         deletion_markers,

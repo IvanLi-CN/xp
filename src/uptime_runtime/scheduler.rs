@@ -25,8 +25,10 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let tick_instant = Instant::now();
+            // Sample the wall clock first so a preemption between the two calls can only make
+            // the deadline late, never early; the slot-boundary guards reject late starts.
             let utc_now = Utc::now();
+            let tick_instant = Instant::now();
             let now = u64::try_from(utc_now.timestamp()).unwrap_or_default();
             let now_millis = utc_now.timestamp_millis();
             let (monitors, all_observer_node_ids) = {
@@ -98,7 +100,8 @@ pub(super) async fn run_due_monitor(
     let slot_end_unix_seconds =
         slot_unix_seconds.saturating_add(u64::from(monitor.interval_seconds));
     let permit = acquire_slot_permit(&permits, slot_deadline).await;
-    let Some(permit) = permit.filter(|_| slot_is_open(slot_end_unix_seconds)) else {
+    let Some(permit) = permit.filter(|_| slot_is_open(slot_unix_seconds, slot_end_unix_seconds))
+    else {
         tracing::debug!(
             monitor_id = %monitor.monitor_id,
             "uptime scheduled concurrency stayed exhausted through the slot"
@@ -123,11 +126,15 @@ pub(super) async fn run_due_monitor(
             false,
         )
         .await;
-    if observation.observed_at_unix_seconds >= slot_end_unix_seconds {
+    if !slot_contains(
+        slot_unix_seconds,
+        slot_end_unix_seconds,
+        observation.observed_at_unix_seconds,
+    ) {
         drop(_permit);
         tracing::debug!(
             monitor_id = %monitor.monitor_id,
-            "uptime check started after the slot boundary; recording a capture gap"
+            "uptime check ran outside its slot; recording a capture gap"
         );
         record_capture_gap(
             uptime,
@@ -212,9 +219,21 @@ pub(super) async fn acquire_slot_permit(
 }
 
 /// Guards against a wall-clock step between the tick and permit acquisition: the observation
-/// must not be labeled with a slot whose UTC range already closed.
-fn slot_is_open(slot_end_unix_seconds: u64) -> bool {
-    u64::try_from(Utc::now().timestamp()).unwrap_or_default() < slot_end_unix_seconds
+/// must not be labeled with a slot whose UTC range already closed or has not started yet.
+fn slot_is_open(slot_unix_seconds: u64, slot_end_unix_seconds: u64) -> bool {
+    slot_contains(
+        slot_unix_seconds,
+        slot_end_unix_seconds,
+        u64::try_from(Utc::now().timestamp()).unwrap_or_default(),
+    )
+}
+
+pub(super) fn slot_contains(
+    slot_unix_seconds: u64,
+    slot_end_unix_seconds: u64,
+    now_unix_seconds: u64,
+) -> bool {
+    (slot_unix_seconds..slot_end_unix_seconds).contains(&now_unix_seconds)
 }
 
 async fn repository_capture_ready(state: &AppState) -> bool {

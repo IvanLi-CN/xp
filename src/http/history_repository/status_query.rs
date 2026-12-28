@@ -25,7 +25,7 @@ pub(crate) async fn query_service_monitor_histories(
             page_size: 1_000,
             page_cursor: None,
             subject_node_id: Some(window.monitor_id.to_owned()),
-            schema_id: None,
+            schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
         })
         .collect::<Vec<_>>();
     let queries = requests
@@ -235,13 +235,12 @@ mod tests {
             start_unix_seconds: 100,
             end_unix_seconds: 200,
             page_size: 1_000,
-            page_cursor: Some("10".to_owned()),
+            page_cursor: None,
             subject_node_id: Some(xp_test_fixtures::identifier_ulid_a().to_owned()),
             schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
         };
         let query = monitor_history_query(&request).expect("valid monitor query");
         assert_eq!(query.subject_node_id(), request.subject_node_id.as_deref());
         assert_eq!(query.schema_id(), request.schema_id.as_deref());
-        assert_eq!(query.page_offset().expect("page offset"), 10);
     }
 }

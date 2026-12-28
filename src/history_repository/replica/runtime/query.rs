@@ -40,19 +40,13 @@ impl RepositoryReplicaRuntime {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|cursor| {
-                    query
-                        .subject_node_id()
-                        .is_none_or(|subject_node_id| cursor.source_node_id() == subject_node_id)
+                    stream_matches_query(&query, cursor.source_node_id(), cursor.stream())
                 })
                 .map(watermark_from_cursor)
                 .collect::<Result<Vec<_>, _>>()?;
             let mut gaps = self
                 .all_prefix_aware_gaps()
-                .filter(|gap| {
-                    query
-                        .subject_node_id()
-                        .is_none_or(|subject_node_id| gap.source_node_id == subject_node_id)
-                })
+                .filter(|gap| stream_matches_query(&query, &gap.source_node_id, &gap.stream))
                 .map(|gap| {
                     QueryGap::new_with_reason(
                         gap.start_unix_seconds,
@@ -211,4 +205,25 @@ impl RepositoryReplicaRuntime {
             .cloned()
             .collect())
     }
+}
+
+/// Whether a stream's gaps or watermarks can affect a query. Node-subject schemas publish each
+/// node's stream under that node's id; uptime records carry the monitor id as their subject
+/// while their stream belongs to the observer node, so every observer stream of the uptime schema
+/// is relevant to a monitor-scoped query.
+fn stream_matches_query(query: &HistoryQuery, source_node_id: &str, stream: &str) -> bool {
+    if let Some(schema_stream) = query.schema_id().and_then(source_stream_for_schema)
+        && stream != schema_stream
+    {
+        return false;
+    }
+    let Some(subject_node_id) = query.subject_node_id() else {
+        return true;
+    };
+    if query.schema_id() == Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA)
+        || (query.schema_id().is_none() && stream == crate::uptime_monitor::UPTIME_HISTORY_STREAM)
+    {
+        return true;
+    }
+    source_node_id == subject_node_id
 }

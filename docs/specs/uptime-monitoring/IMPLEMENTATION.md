@@ -50,13 +50,15 @@
 - 每个 node 使用 `${XP_DATA_DIR}/uptime.sqlite3` 的 WAL-backed pending store。
   计划检查只在 Repository 已 ready 且 capture store 可接受记录时开始；否则每个已知计划 Slot
   写入可合并的连续 gap range，并通过相同签名 stream 投递，历史因此呈现 coverage gap。
-  gap 合并同时检查前、后相邻 Slot，延迟到达的边界 gap 不会留下两行相邻范围。
+  gap 合并同时检查前、后相邻 pending Slot；已被当前投递批次领取（claimed）的 gap range
+  保持冻结，延迟到达的边界 gap 另起 pending 行，不会留下重叠或重复投递的范围。
 - pending observation backlog 在 80%（64 MiB 或 100,000 条的任一限制）进入
   `capture_suspended`，低于 60% 才恢复；压缩 gap range backlog 也按 100,000 条、同一
   80%/60% 水位进入和恢复。该状态会停止新检查，不会丢弃已执行结果或静默吞掉缺口。
 - worker 将 `service_monitor_observation.v1` 作为
-  `service_monitor_observation-v1` signed Source Delivery stream 投递；ack 后才标记
-  本地 observation 已入队。
+  `service_monitor_observation-v1` signed Source Delivery stream 投递；本地 observation
+  仅在 segment 成功入队后才标记已入队。pending gap range 在生成 segment 前于同一事务内
+  领取（claimed），未入队或进程重启时回到 pending。
 - History Repository 沿用现有 SQLite row store、签名 cursor/ack 和 fork isolation。
   retention 将 uptime payload 合并为 minute、five-minute、hour bucket，并保留
   expected/executed/outcome、错误统计和可合并 latency histogram。

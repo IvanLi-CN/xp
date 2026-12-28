@@ -647,6 +647,7 @@ pub(super) async fn query_history_repository(
     )
     .and_then(|query| query.with_page_cursor(request.page_cursor.as_deref()))
     .and_then(|query| query.with_subject_node_id(request.subject_node_id.as_deref()))
+    .and_then(|query| query.with_schema_id(request.schema_id.as_deref()))
     .map_err(|error| ApiError::invalid_request(error.to_string()))?;
     let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
     let (ready_repository_ids, peers) = worker::ready_repository_peers(state)
@@ -747,7 +748,7 @@ pub(super) async fn query_service_monitor_history(
             page_size: 1_000,
             page_cursor: None,
             subject_node_id: Some(monitor_id.to_owned()),
-            schema_id: None,
+            schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
         },
     )
     .await
