@@ -204,6 +204,30 @@ impl Netstack {
                 .expect("one stack address fits");
         });
         iface.set_any_ip(true);
+        match config.address {
+            IpAddress::Ipv4(v4) => {
+                let o = v4.octets();
+                let peer = smoltcp::wire::Ipv4Address::new(
+                    o[0],
+                    o[1],
+                    o[2],
+                    if o[3] == 2 { 1 } else { 2 },
+                );
+                iface
+                    .routes_mut()
+                    .add_default_ipv4_route(peer)
+                    .map_err(|error| io::Error::other(format!("default v4 route: {error}")))?;
+            }
+            IpAddress::Ipv6(v6) => {
+                let mut o = v6.octets();
+                o[15] = if o[15] == 2 { 1 } else { 2 };
+                let peer = smoltcp::wire::Ipv6Address::from_octets(o);
+                iface
+                    .routes_mut()
+                    .add_default_ipv6_route(peer)
+                    .map_err(|error| io::Error::other(format!("default v6 route: {error}")))?;
+            }
+        }
         let mut sockets = SocketSet::new(Vec::with_capacity(config.max_connections + 1));
         let udp_handle = {
             let rx =

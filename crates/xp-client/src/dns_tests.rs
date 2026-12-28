@@ -430,3 +430,67 @@ async fn resolve_host_protected_returns_promptly_on_aaaa_nodata() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn resolve_host_protected_returns_ipv4_without_waiting_for_stalled_aaaa() {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let addr = udp.local_addr().expect("udp addr");
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((size, peer)) = udp.recv_from(&mut buf).await {
+            let req = &buf[..size];
+            if parse_query(req).map(|q| q.qtype) == Some(TYPE_A) {
+                let resp = reply_for_query(req, Ipv4Addr::new(198, 51, 100, 77));
+                let _ = udp.send_to(&resp, peer).await;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let addrs = resolve_host_protected("fast.example", addr, None)
+        .await
+        .expect("ipv4 short-circuit");
+    assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "elapsed {:?}",
+        started.elapsed()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn resolve_host_protected_falls_back_to_aaaa_when_a_is_empty() {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let addr = udp.local_addr().expect("udp addr");
+    let v6: IpAddr = "2001:db8::77".parse().expect("v6");
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((size, peer)) = udp.recv_from(&mut buf).await {
+            let req = &buf[..size];
+            let parsed = parse_query(req).expect("parse query");
+            let resp = if parsed.qtype == TYPE_AAAA {
+                build_response(req, &parsed, &[v6], 60, UDP_LIMIT)
+            } else {
+                build_response(req, &parsed, &[], 60, UDP_LIMIT)
+            };
+            let _ = udp.send_to(&resp, peer).await;
+        }
+    });
+
+    let started = Instant::now();
+    let addrs = resolve_host_protected("v6only.example", addr, None)
+        .await
+        .expect("aaaa fallback");
+    assert_eq!(addrs, vec![v6]);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "elapsed {:?}",
+        started.elapsed()
+    );
+    server.abort();
+}

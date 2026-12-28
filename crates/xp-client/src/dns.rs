@@ -425,23 +425,38 @@ pub async fn resolve_host_protected(
     upstream: SocketAddr,
     protector: Option<&dyn SocketProtector>,
 ) -> io::Result<Vec<IpAddr>> {
-    // Both families are asked at once. This lookup gates the first dial, and asking A then
-    // AAAA spends a whole upstream timeout on every AAAA-only name.
-    let (first, second) = tokio::join!(
-        probe(name, upstream, protector, TYPE_A),
-        probe(name, upstream, protector, TYPE_AAAA),
-    );
-    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("no address for {name}"));
-    for result in [first, second] {
-        match result {
-            Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
-            Ok(_) => {
-                last = io::Error::new(io::ErrorKind::NotFound, format!("{name} has no address"))
+    // Ask both families at once, but return as soon as A yields an address so a stalled AAAA
+    // lookup cannot add multi-second timeouts on IPv4-capable networks. Never let an early AAAA
+    // skip a still-pending A lookup on IPv4-only hosts.
+    let a_fut = probe(name, upstream, protector, TYPE_A);
+    let aaaa_fut = probe(name, upstream, protector, TYPE_AAAA);
+    tokio::pin!(a_fut, aaaa_fut);
+    let mut aaaa_result: Option<io::Result<Vec<IpAddr>>> = None;
+    let a_result = loop {
+        tokio::select! {
+            res = &mut a_fut => break res,
+            res = &mut aaaa_fut, if aaaa_result.is_none() => {
+                aaaa_result = Some(res);
             }
-            Err(error) => last = error,
         }
+    };
+    if let Ok(addresses) = a_result
+        && !addresses.is_empty()
+    {
+        return Ok(addresses);
     }
-    Err(last)
+    let second = match aaaa_result {
+        Some(res) => res,
+        None => aaaa_fut.await,
+    };
+    match second {
+        Ok(addresses) if !addresses.is_empty() => Ok(addresses),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{name} has no address"),
+        )),
+        Err(error) => Err(error),
+    }
 }
 
 /// One family's plaintext probe, retrying over protected TCP and secondary public DNS.

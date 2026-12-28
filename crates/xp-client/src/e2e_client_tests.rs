@@ -566,3 +566,136 @@ async fn tun_utun_dns_domain_association_routes_via_ss2022() {
     ss_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
+    let dir = scratch_dir("tun-lan-src");
+    let (ss_addr, ss_task) = spawn_ss2022_server(None).await;
+    let session =
+        ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
+    let mut cfg = session.config().clone();
+    cfg.dns.upstream = "198.51.100.53:53".to_owned();
+    cfg.dns.bootstrap_upstream = Some("198.51.100.53:53".to_owned());
+    cfg.endpoints = vec![ss_endpoint(ss_addr)];
+    cfg.selected = "ep-ss-e2e".to_owned();
+    cfg.routing.mode = RoutingMode::Rule;
+    cfg.routing.rules = vec![
+        "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
+        "MATCH,REJECT".to_owned(),
+    ];
+    let mut ingress = cfg.ingress.unwrap_or_default();
+    ingress.mode = ClientIngressMode::Tun;
+    cfg.ingress = Some(ingress);
+    crate::store::save(session.config_path(), &cfg).unwrap();
+
+    let mut session =
+        ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
+    session.connect(None).await.expect("connect tun");
+    let (utun_fd, peer_fd) = dgram_pair();
+    set_nonblocking(&peer_fd);
+    let utun_io = UtunPacketIo::new(utun_fd, 1420).expect("UtunPacketIo");
+    session.attach_packet_io(utun_io).expect("attach packet io");
+
+    // Client source 192.0.2.20/24 sits outside Netstack's 10.0.0.1/30 subnet.
+    let mut dev = VecDevice {
+        rx: VecDeque::new(),
+        tx: VecDeque::new(),
+    };
+    let start = Instant::now();
+    let mut iface = Interface::new(
+        IfaceConfig::new(HardwareAddress::Ip),
+        &mut dev,
+        SmolInstant::ZERO,
+    );
+    iface.update_ip_addrs(|addrs| {
+        addrs
+            .push(IpCidr::new(IpAddress::v4(192, 0, 2, 20), 24))
+            .unwrap();
+    });
+    iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1))
+        .unwrap();
+    let mut sockets = SocketSet::new(vec![]);
+    let udp_h = sockets.add(udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+    ));
+    let tcp_h = sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 4096]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    ));
+
+    // Phase 1: AnyIP UDP DNS query to 223.6.6.6:53 from 192.0.2.20.
+    {
+        let u = sockets.get_mut::<udp::Socket>(udp_h);
+        u.bind(53001).unwrap();
+        let query = build_dns_query(0x5353, "lan.proxied.test");
+        u.send_slice(&query, IpEndpoint::new(IpAddress::v4(223, 6, 6, 6), 53))
+            .unwrap();
+    }
+    let mut dns_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !dns_ok {
+        let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+        iface.poll(now, &mut dev, &mut sockets);
+        pump_utun_peer(&peer_fd, &mut dev);
+        let u = sockets.get_mut::<udp::Socket>(udp_h);
+        if let Ok((data, _)) = u.recv()
+            && data.len() >= 4
+            && data[data.len() - 4..] == FAKE_ORIGIN_IP
+        {
+            dns_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(dns_ok, "expected AnyIP DNS reply to 192.0.2.20");
+
+    // Phase 2: TCP HTTP request from 192.0.2.20 -> 198.51.100.42:8080.
+    {
+        let t = sockets.get_mut::<tcp::Socket>(tcp_h);
+        t.connect(
+            iface.context(),
+            IpEndpoint::new(
+                IpAddress::Ipv4(Ipv4Address::from_octets(FAKE_ORIGIN_IP)),
+                8080,
+            ),
+            40002,
+        )
+        .unwrap();
+    }
+    let mut sent = false;
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+        iface.poll(now, &mut dev, &mut sockets);
+        pump_utun_peer(&peer_fd, &mut dev);
+        let t = sockets.get_mut::<tcp::Socket>(tcp_h);
+        if !sent && t.can_send() {
+            t.send_slice(b"GET / HTTP/1.1\r\nHost: lan.proxied.test\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            sent = true;
+        }
+        if t.can_recv() {
+            let mut tmp = [0u8; 512];
+            if let Ok(n) = t.recv_slice(&mut tmp) {
+                received.extend_from_slice(&tmp[..n]);
+            }
+        }
+        if String::from_utf8_lossy(&received).contains("tun-ss2022-ok") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let resp_text = String::from_utf8_lossy(&received);
+    assert!(
+        resp_text.contains("tun-ss2022-ok"),
+        "expected tun-ss2022-ok for 192.0.2.20 source, got: {resp_text}"
+    );
+
+    session.disconnect().await;
+    ss_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
