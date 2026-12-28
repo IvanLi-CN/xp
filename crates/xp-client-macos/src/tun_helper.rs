@@ -14,6 +14,7 @@ use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_HELPER_SOCKET: &str = "/var/run/xp-tun-helper.sock";
@@ -212,11 +213,7 @@ impl OsRouteDnsOps {
         runner: Arc<dyn CommandRunner>,
         snapshot_path: std::path::PathBuf,
     ) -> Self {
-        Self::with_registrar(
-            runner,
-            snapshot_path,
-            Arc::new(ScDynamicStoreDnsRegistrar),
-        )
+        Self::with_registrar(runner, snapshot_path, Arc::new(ScDynamicStoreDnsRegistrar))
     }
 
     pub fn with_registrar(
@@ -388,16 +385,27 @@ impl RouteDnsOps for OsRouteDnsOps {
     }
 }
 
+type ActiveSession = Arc<Mutex<Option<(u64, String)>>>;
+
 struct RollbackGuard {
-    utun_name: Option<String>,
+    session: Option<(u64, String)>,
+    active_session: ActiveSession,
     ops: Arc<dyn RouteDnsOps>,
 }
 
 impl Drop for RollbackGuard {
     fn drop(&mut self) {
-        if let Some(name) = self.utun_name.take() {
+        if let Some((id, name)) = self.session.take() {
             let _ = self.ops.rollback(&name);
+            clear_active_session(&self.active_session, id);
         }
+    }
+}
+
+fn clear_active_session(active_session: &ActiveSession, id: u64) {
+    let mut guard = active_session.lock().expect("active_session");
+    if guard.as_ref().is_some_and(|(cur, _)| *cur == id) {
+        *guard = None;
     }
 }
 
@@ -407,6 +415,24 @@ pub fn handle_helper_connection(
     allowed_uid: u32,
     allocator: Arc<dyn UtunAllocator>,
     route_ops: Arc<dyn RouteDnsOps>,
+) -> Result<()> {
+    handle_helper_connection_shared(
+        stream,
+        allowed_uid,
+        allocator,
+        route_ops,
+        Arc::new(Mutex::new(None)),
+        Arc::new(AtomicU64::new(1)),
+    )
+}
+
+fn handle_helper_connection_shared(
+    stream: UnixStream,
+    allowed_uid: u32,
+    allocator: Arc<dyn UtunAllocator>,
+    route_ops: Arc<dyn RouteDnsOps>,
+    active_session: ActiveSession,
+    next_id: Arc<AtomicU64>,
 ) -> Result<()> {
     let raw_fd = stream.as_raw_fd();
     if let Err(err) = verify_peer_uid(raw_fd, allowed_uid) {
@@ -419,7 +445,8 @@ pub fn handle_helper_connection(
     }
 
     let mut guard = RollbackGuard {
-        utun_name: None,
+        session: None,
+        active_session: Arc::clone(&active_session),
         ops: Arc::clone(&route_ops),
     };
     loop {
@@ -444,15 +471,22 @@ pub fn handle_helper_connection(
         };
         match req {
             HelperRequest::OpenTun { mtu, bypass_ips } => {
-                if guard.utun_name.is_some() {
-                    let resp = HelperResponse::Error {
-                        code: "already_open".to_owned(),
-                        message: "a utun session is already active".to_owned(),
-                    };
-                    send_response(raw_fd, &resp, None)?;
-                    continue;
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut active = active_session.lock().expect("active_session");
+                    if active.is_some() {
+                        let resp = HelperResponse::Error {
+                            code: "already_open".to_owned(),
+                            message: "a utun session is already active".to_owned(),
+                        };
+                        drop(active);
+                        send_response(raw_fd, &resp, None)?;
+                        continue;
+                    }
+                    *active = Some((id, String::new()));
                 }
                 if let Err(err) = route_ops.preflight() {
+                    clear_active_session(&active_session, id);
                     let resp = HelperResponse::Error {
                         code: "route_apply_failed".to_owned(),
                         message: format!("{err:#}"),
@@ -460,9 +494,27 @@ pub fn handle_helper_connection(
                     send_response(raw_fd, &resp, None)?;
                     continue;
                 }
-                let (utun_fd, utun_name) = allocator.allocate(mtu)?;
+                let (utun_fd, utun_name) = match allocator.allocate(mtu) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        clear_active_session(&active_session, id);
+                        let resp = HelperResponse::Error {
+                            code: "utun_alloc_failed".to_owned(),
+                            message: format!("{err:#}"),
+                        };
+                        send_response(raw_fd, &resp, None)?;
+                        continue;
+                    }
+                };
+                {
+                    let mut active = active_session.lock().expect("active_session");
+                    if active.as_ref().is_some_and(|(cur, _)| *cur == id) {
+                        *active = Some((id, utun_name.clone()));
+                    }
+                }
                 if let Err(err) = route_ops.apply(&utun_name, mtu, &bypass_ips) {
                     let _ = route_ops.rollback(&utun_name);
+                    clear_active_session(&active_session, id);
                     let resp = HelperResponse::Error {
                         code: "route_apply_failed".to_owned(),
                         message: format!("{err:#}"),
@@ -470,20 +522,26 @@ pub fn handle_helper_connection(
                     send_response(raw_fd, &resp, None)?;
                     continue;
                 }
-                guard.utun_name = Some(utun_name.clone());
+                guard.session = Some((id, utun_name.clone()));
                 let resp = HelperResponse::Opened { utun_name, mtu };
                 send_response(raw_fd, &resp, Some(utun_fd.as_raw_fd()))?;
             }
             HelperRequest::Status => {
-                let resp = HelperResponse::Status {
-                    active: guard.utun_name.is_some(),
-                    utun_name: guard.utun_name.clone(),
+                let (active, utun_name) = {
+                    let cur = active_session.lock().expect("active_session");
+                    match cur.as_ref() {
+                        Some((_, name)) if !name.is_empty() => (true, Some(name.clone())),
+                        Some(_) => (true, None),
+                        None => (false, None),
+                    }
                 };
+                let resp = HelperResponse::Status { active, utun_name };
                 send_response(raw_fd, &resp, None)?;
             }
             HelperRequest::CloseTun => {
-                if let Some(name) = guard.utun_name.take() {
+                if let Some((id, name)) = guard.session.take() {
                     let _ = route_ops.rollback(&name);
+                    clear_active_session(&active_session, id);
                 }
                 send_response(raw_fd, &HelperResponse::Closed, None)?;
                 return Ok(());
@@ -498,7 +556,7 @@ fn send_response(raw_fd: i32, resp: &HelperResponse, fd: Option<i32>) -> Result<
     Ok(())
 }
 
-/// Binds and serves the helper Unix domain socket synchronously.
+/// Binds and serves the helper Unix domain socket concurrently for status queries.
 pub fn run_helper_server(
     socket_path: &Path,
     allowed_uid: u32,
@@ -525,17 +583,27 @@ pub fn run_helper_server(
             std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    let active_session: ActiveSession = Arc::new(Mutex::new(None));
+    let next_id = Arc::new(AtomicU64::new(1));
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(s) => s,
             Err(_) => continue,
         };
-        let _ = handle_helper_connection(
-            stream,
-            allowed_uid,
-            Arc::clone(&allocator),
-            Arc::clone(&route_ops),
-        );
+        let allocator = Arc::clone(&allocator);
+        let route_ops = Arc::clone(&route_ops);
+        let active_session = Arc::clone(&active_session);
+        let next_id = Arc::clone(&next_id);
+        std::thread::spawn(move || {
+            let _ = handle_helper_connection_shared(
+                stream,
+                allowed_uid,
+                allocator,
+                route_ops,
+                active_session,
+                next_id,
+            );
+        });
     }
     Ok(())
 }

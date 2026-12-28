@@ -324,21 +324,37 @@
   （`ApplePersistenceIgnoreState=YES`、`NSQuitAlwaysKeepsWindows=NO`）防止异常退出历史触发阻塞
   模态框；将 `SIGINT`/`SIGTERM` 清理改为 `Send` 安全的 `cleanup_before_exit_async` 避免嵌套
   `rt.block_on`。已通过 5 次连续 `reopen` 与保留 CrashReporter plist 的全套 `macos_smoke.py`。
-- macOS `TUN Mode` 断网、10s 连接延迟与菜单栏勾选失步修复（当前工作区）：经实时统一日志与内核
-  日志定位，（1）`0.0.0.0/1` 与 `default`（`0.0.0.0/0`）在 Darwin IPv4 radix tree 键冲突，使
-  `IP_BOUND_IF = en0` 出站返回 `error: 51`（`ENETUNREACH`）；改用 8 段非零前缀路由
-  `1.0.0.0/8`..`128.0.0.0/1` 及 `netmask 255.255.255.252`。（2）`networksetup -setdnsservers`
-  将 `10.0.0.1` 绑定至 `en0` 作用域导致 `mDNSResponder` 未向 `utun` 发任何 `:53` 包；新增
-  `crates/xp-client-macos/src/macos_dns.rs` 通过 `SCDynamicStoreAddTemporaryValue` 注册非
-  作用域临时通配解析器，并保留旧版 `dns-snapshot.json` 的 `recover_stale()` 兼容清理。
-  （3）`Netstack::new` 补充默认路由以回传非 `10.0.0.0/30` 源 IP 流量，`xp-client-desktop` 在
-  `TUN Mode` 尽力保留 `127.0.0.1:7890` 回环监听，`helper_install.rs` 支持二进制差异自动提示
-  升级。（4）`resolve_host_protected` 改为并发查询 `A`/`AAAA` 并在 `A` 非空返回时即时短路
-  （消除 `AAAA` 超时导致的约 `9s` 停滞），`tray.slint`/`apply.rs`/`actions.rs` 在切换中禁用
-  变更项、强制重同步 `CheckMenuItem` 勾选态并在任意切换失败时回退重连原模式。已通过 4 个
-  客户端 crate 全量测试（`xp-client` 201/201、`xp-client-macos` 22/22、`xp-client-android`
-  9/9、`xp-client-ui` 3/3）、隔离冒烟与 root `xp-tun-helper` 升级核验（SHA-256
-  `78470848...59a194`）；实机开启 `TUN Mode` 待主人手动复测。
+- macOS `TUN Mode` 断网、10s 连接延迟与菜单栏勾选失步修复（Commit `c6aca08a` / `3eac3d8e`）：
+  经实时统一日志与内核日志定位，（1）`0.0.0.0/1` 与 `default`（`0.0.0.0/0`）在 Darwin IPv4
+  radix tree 键冲突，使 `IP_BOUND_IF = en0` 出站返回 `error: 51`（`ENETUNREACH`）；改用 8 段
+  非零前缀路由 `1.0.0.0/8`..`128.0.0.0/1` 及 `netmask 255.255.255.252`。
+  （2）`networksetup -setdnsservers` 将 `10.0.0.1` 绑定至 `en0` 作用域导致 `mDNSResponder`
+  未向 `utun` 发任何 `:53` 包；新增 `crates/xp-client-macos/src/macos_dns.rs` 通过
+  `SCDynamicStoreAddTemporaryValue` 注册非作用域临时通配解析器，并保留旧版
+  `dns-snapshot.json` 的 `recover_stale()` 兼容清理。（3）`Netstack::new` 补充默认路由以回传
+  非 `10.0.0.0/30` 源 IP 流量，`xp-client-desktop` 在 `TUN Mode` 尽力保留 `127.0.0.1:7890`
+  回环监听，`helper_install.rs` 支持二进制差异自动提示升级。（4）`resolve_host_protected`
+  改为并发查询 `A`/`AAAA` 并在 `A` 非空返回时即时短路（消除 `AAAA` 超时导致的约 `9s` 停滞），
+  `tray.slint`/`apply.rs`/`actions.rs` 在切换中禁用变更项、强制重同步 `CheckMenuItem`
+  勾选态并在任意切换失败时回退重连原模式。
+- 复刻 Mihomo 官方策略组健康检查、`Direct` 域名直连解析、滚动日志与并发 helper 状态查询：
+  经核对上游 `MetaCubeX/mihomo`（`Meta` 分支 `adapter/outboundgroup/`、
+  `adapter/provider/healthcheck.go`、`adapter/adapter.go`）与 `app PID` 内核日志定位断流
+  根因——此前 `lazy` 缺省 `false`、`interval` 缺省 `30s`、跨组 `.min()` 拍平周期且缺少
+  `onDialFailed` 与初始 `alive = true`；同时上游路由切换调用 `resolver.clear()` 误清空了
+  `DomainAssociation`，`Direct` 域名误拨隧道 `1.1.1.1` 返回的海外 GeoDNS IP。修复涵盖：
+  （1）`policy_groups.rs`/`policy_probe.rs`/`subscription_groups.rs`/`health.rs` 严格对齐
+  `lazy: true`、`interval: 300s`、`max-failed-times: 5`、`alive_for_url` 默认 `true`、启动首测
+  + `touch` 懒探活、仅探测直接成员当前出口（并发 10，移除探测重试与冷启动屏障）以及
+  `onDialFailed`/`onDialSuccess` 触发重测。（2）`dns.rs` 新增 `clear_cache()`，在
+  `health.rs`/`runtime.rs` 切换上游路由时保留未过期的 `DomainAssociation`。（3）`dispatch.rs`/
+  `netstack.rs`/`local_proxy.rs` 对已知域名命中 `Direct` 优先经受保护引导 DNS 解析直连，仅在
+  解析失败时回退既有 IP。（4）新增 `client_log.rs`（`0700` 目录/`0600` 文件、2 MiB 单备份轮转，
+  未初始化时回退 stderr）接入 `xp-client-desktop`（`~/Library/Logs/xp-client/xp-client.log`），
+  并将 `tun_helper.rs::run_helper_server` 改为多线程共享会话状态以支持 `TUN` 活跃期非阻塞
+  `--tun-helper-status` 与 `already_open` 拒绝。已通过 4 个客户端 crate 测试（`xp-client`
+  207/207、`xp-client-macos` 23/23、`xp-client-android` 9/9、`xp-client-ui` 3/3）及
+  `check-style-budget.py`。
 
 ## References
 

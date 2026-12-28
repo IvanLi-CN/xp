@@ -111,6 +111,9 @@ impl PlatformHooks for MacosHostHooks {
                 }
                 if let Some(listen) = mixed_listen {
                     self.proxy_mgr.enable_for(listen)?;
+                    xp_client::client_log::info(format!(
+                        "connected mode=system_proxy listen={listen}"
+                    ));
                 }
             }
             ClientIngressMode::Tun => {
@@ -127,12 +130,20 @@ impl PlatformHooks for MacosHostHooks {
                 };
                 let mtu = u16::try_from(session.config().tun.mtu).unwrap_or(1420);
                 let bypass_ips = collect_bypass_ips(session);
-                let (helper, utun_fd) = helper_install::ensure_helper_and_open(
+                let uplink_iface = uplink.0.clone();
+                let (helper, utun_fd) = match helper_install::ensure_helper_and_open(
                     &self.helper_socket,
                     mtu,
                     bypass_ips,
                     true,
-                )?;
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        xp_client::client_log::warn(format!("TUN helper open failed: {err:#}"));
+                        return Err(err);
+                    }
+                };
+                let utun_name = helper.utun_name().to_owned();
                 let utun_io = UtunPacketIo::new(utun_fd, usize::from(mtu))?;
                 session.attach_packet_io(utun_io)?;
                 // Keep 127.0.0.1:7890 listening (without enabling system proxy) so existing
@@ -140,6 +151,9 @@ impl PlatformHooks for MacosHostHooks {
                 if let Ok(listener) = std::net::TcpListener::bind(session.mixed_listen()) {
                     let _ = session.attach_local_proxy(listener);
                 }
+                xp_client::client_log::info(format!(
+                    "connected mode=tun utun={utun_name} uplink={uplink_iface} mtu={mtu}"
+                ));
                 *self.active_helper.lock().expect("helper") = Some(helper);
                 *self.active_uplink.lock().expect("active_uplink") = Some(uplink);
             }
@@ -151,7 +165,10 @@ impl PlatformHooks for MacosHostHooks {
         *self.pending_uplink.lock().expect("pending_uplink") = None;
         *self.active_uplink.lock().expect("active_uplink") = None;
         if let Some(helper) = self.active_helper.lock().expect("helper").take() {
+            xp_client::client_log::info(format!("disconnecting utun={}", helper.utun_name()));
             let _ = helper.close();
+        } else {
+            xp_client::client_log::info("disconnecting proxy session");
         }
         if self.sandbox_host {
             return Ok(());
@@ -333,7 +350,8 @@ fn main() -> Result<()> {
 
     let demo_mode = args.demo_fixture.is_some();
     let sandbox_host = demo_mode || args.no_host_network;
-    let skip_launch_agent = sandbox_host || args.config.is_some();
+    let is_custom_config = args.config.is_some();
+    let skip_launch_agent = sandbox_host || is_custom_config;
     let (config_path, session, startup_warning) = if let Some(demo_dir) = &args.demo_fixture {
         let (path, session) = rt.block_on(demo_fixture::seed_demo_session(demo_dir))?;
         (path, session, None)
@@ -353,6 +371,33 @@ fn main() -> Result<()> {
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
+    }
+
+    let log_path = if !sandbox_host && !is_custom_config {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join("Library/Logs/xp-client/xp-client.log")
+    } else {
+        config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("xp-client.log")
+    };
+    let _ = xp_client::client_log::init_log_file(
+        log_path,
+        xp_client::client_log::DEFAULT_MAX_LOG_BYTES,
+    );
+    xp_client::client_log::info(format!(
+        "startup version={} profile={} mode={:?} sandbox={} config={}",
+        xp_client::version(),
+        session.profile().name(),
+        session.ingress_config().mode,
+        sandbox_host,
+        config_path.display()
+    ));
+    if let Some(warning) = &startup_warning {
+        xp_client::client_log::warn(format!("startup warning: {warning}"));
     }
 
     let initial_prefs = session.ingress_config();
@@ -514,6 +559,11 @@ fn spawn_uplink_watcher(
                 continue;
             }
             protector.set_interface_index(new_idx.get());
+            xp_client::client_log::info(format!(
+                "uplink changed: {iface} ({prev_idx}) -> {} ({})",
+                uplink.interface,
+                new_idx.get()
+            ));
             {
                 let mut guard = active_uplink.lock().expect("active_uplink");
                 if let Some(entry) = guard.as_mut() {

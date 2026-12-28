@@ -459,3 +459,45 @@ fn os_route_dns_ops_refuses_foreign_split_tun_without_clobbering_routes() {
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }
+
+#[test]
+fn concurrent_status_and_duplicate_open_work_while_tun_active() {
+    let sock = scratch_sock("concurrent");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let alloc = Arc::new(SocketpairAllocator::new());
+    let ops = Arc::new(RecordingRouteOps::new());
+    let my_uid = unsafe { libc::geteuid() };
+    let active: ActiveSession = Arc::new(Mutex::new(None));
+    let next_id = Arc::new(AtomicU64::new(1));
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let (stream, _) = listener.accept().unwrap();
+            let alloc = Arc::clone(&alloc);
+            let ops = Arc::clone(&ops);
+            let active = Arc::clone(&active);
+            let next_id = Arc::clone(&next_id);
+            workers.push(std::thread::spawn(move || {
+                handle_helper_connection_shared(stream, my_uid, alloc, ops, active, next_id)
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let (client, _fd) = TunHelperClient::open(&sock, 1420, vec![]).unwrap();
+    let status = TunHelperClient::status(&sock).expect("status while active");
+    assert_eq!(status, (true, Some("utun99".to_owned())));
+
+    let dup_err = TunHelperClient::open(&sock, 1420, vec![]).expect_err("duplicate open");
+    assert!(dup_err.to_string().contains("already_open"), "{dup_err}");
+
+    client.close().unwrap();
+    let after = TunHelperClient::status(&sock).expect("status after close");
+    assert_eq!(after, (false, None));
+
+    server_handle.join().unwrap();
+    let _ = std::fs::remove_file(&sock);
+}
