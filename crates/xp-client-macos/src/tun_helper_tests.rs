@@ -294,6 +294,9 @@ impl CommandRunner for OrderDnsRunner {
             ("/sbin/route", ["-n", "get", "default"]) => {
                 Ok("  gateway: 192.168.1.1\n  interface: en0\n".to_owned())
             }
+            ("/sbin/route", ["-n", "get", "1.1.1.1" | "128.0.0.1"]) => {
+                Ok("  gateway: 10.0.0.1\n  interface: utun7\n".to_owned())
+            }
             ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]) => Ok("1.1.1.1\n".to_owned()),
             _ => Ok(String::new()),
         }
@@ -312,7 +315,9 @@ fn os_route_dns_ops_clears_stale_split_routes_and_targets_active_service() {
     let calls = runner.calls.lock().unwrap();
     let del_pos = calls
         .iter()
-        .position(|(p, a)| p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "0.0.0.0/1"])
+        .position(|(p, a)| {
+            p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "0.0.0.0/1", "10.0.0.1"]
+        })
         .expect("stale 0.0.0.0/1 delete");
     let add_pos = calls
         .iter()
@@ -329,5 +334,72 @@ fn os_route_dns_ops_clears_stale_split_routes_and_targets_active_service() {
         .map(|(_, a)| a[1].as_str())
         .collect();
     assert_eq!(dns_targets, vec!["Wi-Fi"]);
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
+}
+
+struct ForeignTunRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl CommandRunner for ForeignTunRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+        self.calls.lock().expect("calls").push((
+            program.to_owned(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        ));
+        match (program, args) {
+            ("/sbin/route", ["-n", "get", "1.1.1.1" | "128.0.0.1"]) => {
+                Ok("  gateway: 198.18.0.1\n  interface: utun9\n".to_owned())
+            }
+            ("/sbin/route", ["-n", "delete", ..]) => bail!("not in table"),
+            _ => Ok(String::new()),
+        }
+    }
+}
+
+#[test]
+fn os_route_dns_ops_refuses_foreign_split_tun_without_clobbering_routes() {
+    let snap = scratch_snapshot("foreign-tun");
+    let sock = scratch_sock("foreign-tun");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let alloc = Arc::new(SocketpairAllocator::new());
+    let runner = Arc::new(ForeignTunRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    let ops: Arc<dyn RouteDnsOps> = Arc::new(OsRouteDnsOps::with_snapshot_path(
+        runner.clone(),
+        snap.clone(),
+    ));
+    let my_uid = unsafe { libc::geteuid() };
+
+    let alloc_bg = Arc::clone(&alloc);
+    let ops_bg = Arc::clone(&ops);
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        handle_helper_connection(stream, my_uid, alloc_bg, ops_bg)
+    });
+
+    let err = TunHelperClient::open(&sock, 1420, vec![]).expect_err("must refuse utun9");
+    let msg = err.to_string();
+    assert!(msg.contains("route_apply_failed"), "{msg}");
+    assert!(msg.contains("utun9"), "{msg}");
+    handle.join().unwrap().unwrap();
+    assert!(alloc.peer.lock().unwrap().is_none());
+    assert!(!snap.exists());
+
+    // Direct rollback and stale recovery must never delete foreign routes either.
+    ops.rollback("utun7").unwrap();
+    ops.recover_stale().unwrap();
+
+    let calls = runner.calls.lock().unwrap();
+    assert!(!calls.iter().any(|(p, _)| p == "/usr/sbin/networksetup"));
+    assert!(!calls.iter().any(|(p, _)| p == "/usr/bin/dscacheutil"));
+    assert!(!calls.iter().any(|(p, _)| p == "/usr/bin/killall"));
+    assert!(
+        !calls
+            .iter()
+            .any(|(p, a)| p == "/sbin/route" && a.iter().any(|s| s == "delete"))
+    );
+    let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }

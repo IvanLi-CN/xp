@@ -34,6 +34,12 @@ struct Args {
     /// Trigger connection immediately after opening the main window.
     #[arg(long)]
     connect_on_start: bool,
+    /// Install and bootstrap the bundled root-owned `xp-tun-helper` LaunchDaemon.
+    #[arg(long)]
+    install_tun_helper: bool,
+    /// Query the installed `xp-tun-helper` daemon status and exit.
+    #[arg(long)]
+    tun_helper_status: bool,
     /// Print bundle verification metadata as JSON and exit without opening a window.
     #[arg(long)]
     check_bundle: bool,
@@ -64,6 +70,19 @@ impl PlatformHooks for MacosHostHooks {
         let runner = OsCommandRunner;
         match net_route::build_typed_uplink_protector(&runner, net_route::system_if_nametoindex) {
             Ok((uplink, protector)) => {
+                let own_peer: IpAddr = "10.0.0.1".parse().expect("valid peer");
+                if let Ok(Some((iface, gw))) =
+                    net_route::detect_foreign_tun_route(&runner, None, own_peer)
+                {
+                    let gw_note = gw.map(|ip| format!(" -> {ip}")).unwrap_or_default();
+                    let reason = format!(
+                        "检测到其他 TUN 虚拟网卡正在接管系统路由（{iface}{gw_note}），\
+                         请先关闭其他 VPN/代理的 TUN 模式后再开启 XP TUN"
+                    );
+                    *self.pending_uplink.lock().expect("pending_uplink") =
+                        Some(Err(reason.clone()));
+                    return Some(Arc::new(net_route::FailClosedSocketProtector::new(reason)));
+                }
                 let idx = protector.interface_index();
                 *self.pending_uplink.lock().expect("pending_uplink") =
                     Some(Ok((uplink.interface, idx, Arc::clone(&protector))));
@@ -239,6 +258,49 @@ fn cleanup_before_exit(
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.install_tun_helper {
+        use anyhow::Context;
+        let sock = helper_socket_path();
+        let helper_src = helper_install::find_bundled_helper()
+            .context("未找到内置 xp-tun-helper，请先运行 build-app.sh")?;
+        let uid = unsafe { libc::geteuid() };
+        helper_install::install_helper_with_admin_prompt(
+            &OsCommandRunner,
+            &helper_src,
+            &sock,
+            uid,
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (active, utun_name) = loop {
+            match TunHelperClient::status(&sock) {
+                Ok(status) => break status,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let report = serde_json::json!({
+            "installed": true,
+            "socket": sock.display().to_string(),
+            "active": active,
+            "utun_name": utun_name,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    if args.tun_helper_status {
+        let sock = helper_socket_path();
+        let (active, utun_name) = TunHelperClient::status(&sock)?;
+        let report = serde_json::json!({
+            "socket": sock.display().to_string(),
+            "active": active,
+            "utun_name": utun_name,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

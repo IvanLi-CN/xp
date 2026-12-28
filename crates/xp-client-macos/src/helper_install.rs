@@ -138,7 +138,7 @@ fn should_offer_install(err: &anyhow::Error) -> bool {
     text.contains("No such file or directory") || text.contains("Connection refused")
 }
 
-fn find_bundled_helper() -> Option<PathBuf> {
+pub fn find_bundled_helper() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let sibling = exe.parent()?.join("xp-tun-helper");
     sibling.is_file().then_some(sibling)

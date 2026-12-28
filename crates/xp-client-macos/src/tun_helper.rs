@@ -57,6 +57,10 @@ pub trait UtunAllocator: Send + Sync + 'static {
 
 /// Applies and deterministically rolls back split routes and DNS for the active `utun`.
 pub trait RouteDnsOps: Send + Sync + 'static {
+    /// Checks host routing prerequisites before allocating a `utun` descriptor.
+    fn preflight(&self) -> Result<()> {
+        Ok(())
+    }
     fn apply(&self, utun_name: &str, mtu: u16, bypass_ips: &[IpAddr]) -> Result<()>;
     fn rollback(&self, utun_name: &str) -> Result<()>;
     /// Recovers leftover route/DNS state persisted by a previously crashed helper process.
@@ -240,8 +244,62 @@ impl OsRouteDnsOps {
     }
 }
 
+fn delete_owned_split_route(
+    runner: &dyn CommandRunner,
+    probe_ip: &str,
+    cidr: &str,
+    own_utun: Option<&str>,
+) -> bool {
+    let Ok(out) = runner.run("/sbin/route", &["-n", "get", probe_ip]) else {
+        return false;
+    };
+    let Some((iface, gateway)) = crate::net_route::parse_route_lookup(&out) else {
+        return false;
+    };
+    let own_peer: IpAddr = TUN_PEER_ADDR.parse().expect("valid peer");
+    let matches_iface = own_utun
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| s == iface);
+    if gateway != Some(own_peer) && !matches_iface {
+        return false;
+    }
+    runner
+        .run(
+            "/sbin/route",
+            &["-n", "delete", "-net", cidr, TUN_PEER_ADDR],
+        )
+        .is_ok()
+}
+
 impl RouteDnsOps for OsRouteDnsOps {
+    fn preflight(&self) -> Result<()> {
+        let own_peer: IpAddr = TUN_PEER_ADDR.parse().expect("valid peer");
+        if let Some((iface, gateway)) =
+            crate::net_route::detect_foreign_tun_route(self.runner.as_ref(), None, own_peer)?
+        {
+            let gw = gateway.map(|ip| format!(" -> {ip}")).unwrap_or_default();
+            bail!(
+                "检测到其他 TUN 虚拟网卡正在接管系统路由（{iface}{gw}），\
+                 请先关闭其他 VPN/代理的 TUN 模式后再开启 XP TUN"
+            );
+        }
+        Ok(())
+    }
+
     fn apply(&self, utun_name: &str, mtu: u16, _bypass_ips: &[IpAddr]) -> Result<()> {
+        let own_peer: IpAddr = TUN_PEER_ADDR.parse().expect("valid peer");
+        if let Some((iface, gateway)) = crate::net_route::detect_foreign_tun_route(
+            self.runner.as_ref(),
+            Some(utun_name),
+            own_peer,
+        )? {
+            let gw = gateway.map(|ip| format!(" -> {ip}")).unwrap_or_default();
+            bail!(
+                "检测到其他 TUN 虚拟网卡正在接管系统路由（{iface}{gw}），\
+                 请先关闭其他 VPN/代理的 TUN 模式后再开启 XP TUN"
+            );
+        }
+
         let snapshot = if self.snapshot_path.exists() {
             let raw = std::fs::read_to_string(&self.snapshot_path)?;
             serde_json::from_str::<TunDnsSnapshot>(&raw).context("parse dns snapshot")?
@@ -264,12 +322,18 @@ impl RouteDnsOps for OsRouteDnsOps {
                 "up",
             ],
         )?;
-        let _ = self
-            .runner
-            .run("/sbin/route", &["-n", "delete", "-net", "0.0.0.0/1"]);
-        let _ = self
-            .runner
-            .run("/sbin/route", &["-n", "delete", "-net", "128.0.0.0/1"]);
+        let _ = delete_owned_split_route(
+            self.runner.as_ref(),
+            "1.1.1.1",
+            "0.0.0.0/1",
+            Some(utun_name),
+        );
+        let _ = delete_owned_split_route(
+            self.runner.as_ref(),
+            "128.0.0.1",
+            "128.0.0.0/1",
+            Some(utun_name),
+        );
         self.runner.run(
             "/sbin/route",
             &["-n", "add", "-net", "0.0.0.0/1", TUN_PEER_ADDR],
@@ -290,14 +354,13 @@ impl RouteDnsOps for OsRouteDnsOps {
         Ok(())
     }
 
-    fn rollback(&self, _utun_name: &str) -> Result<()> {
-        let _ = self
-            .runner
-            .run("/sbin/route", &["-n", "delete", "-net", "0.0.0.0/1"]);
-        let _ = self
-            .runner
-            .run("/sbin/route", &["-n", "delete", "-net", "128.0.0.0/1"]);
-        if self.snapshot_path.exists() {
+    fn rollback(&self, utun_name: &str) -> Result<()> {
+        let own = (!utun_name.is_empty()).then_some(utun_name);
+        let del_low = delete_owned_split_route(self.runner.as_ref(), "1.1.1.1", "0.0.0.0/1", own);
+        let del_high =
+            delete_owned_split_route(self.runner.as_ref(), "128.0.0.1", "128.0.0.0/1", own);
+        let had_snapshot = self.snapshot_path.exists();
+        if had_snapshot {
             let raw = std::fs::read_to_string(&self.snapshot_path)?;
             let snapshot: TunDnsSnapshot =
                 serde_json::from_str(&raw).context("parse dns snapshot")?;
@@ -319,7 +382,9 @@ impl RouteDnsOps for OsRouteDnsOps {
                 Err(err) => return Err(err).context("remove dns snapshot"),
             }
         }
-        self.flush_dns_cache();
+        if had_snapshot || del_low || del_high {
+            self.flush_dns_cache();
+        }
         Ok(())
     }
 
@@ -391,6 +456,14 @@ pub fn handle_helper_connection(
                     let resp = HelperResponse::Error {
                         code: "already_open".to_owned(),
                         message: "a utun session is already active".to_owned(),
+                    };
+                    send_response(raw_fd, &resp, None)?;
+                    continue;
+                }
+                if let Err(err) = route_ops.preflight() {
+                    let resp = HelperResponse::Error {
+                        code: "route_apply_failed".to_owned(),
+                        message: format!("{err:#}"),
                     };
                     send_response(raw_fd, &resp, None)?;
                     continue;
@@ -505,6 +578,23 @@ impl TunHelperClient {
 
     pub fn utun_name(&self) -> &str {
         &self.utun_name
+    }
+
+    /// Queries the helper daemon without allocating a `utun` descriptor.
+    pub fn status(socket_path: &Path) -> Result<(bool, Option<String>)> {
+        let stream = UnixStream::connect(socket_path)
+            .with_context(|| format!("connect helper socket {}", socket_path.display()))?;
+        let encoded = serde_json::to_vec(&HelperRequest::Status)?;
+        send_json_with_optional_fd(stream.as_raw_fd(), &encoded, None)?;
+        let (bytes, _) = recv_json_with_optional_fd(stream.as_raw_fd())?;
+        let resp: HelperResponse = serde_json::from_slice(&bytes)?;
+        match resp {
+            HelperResponse::Status { active, utun_name } => Ok((active, utun_name)),
+            HelperResponse::Error { code, message } => {
+                bail!("helper error ({code}): {message}")
+            }
+            other => bail!("unexpected helper status response: {other:?}"),
+        }
     }
 
     /// Requests graceful teardown and route/DNS rollback.

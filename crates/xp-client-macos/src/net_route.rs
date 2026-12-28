@@ -15,8 +15,8 @@ pub struct PhysicalUplink {
     pub gateway: Option<IpAddr>,
 }
 
-/// Parses `route -n get default` output, refusing virtual `utun*` or loopback interfaces.
-pub fn parse_default_route(output: &str) -> Result<PhysicalUplink> {
+/// Extracts `(interface, gateway)` from `route -n get <dest>` output.
+pub fn parse_route_lookup(output: &str) -> Option<(String, Option<IpAddr>)> {
     let mut interface = None;
     let mut gateway = None;
     for line in output.lines() {
@@ -30,7 +30,13 @@ pub fn parse_default_route(output: &str) -> Result<PhysicalUplink> {
             gateway = rest.trim().parse::<IpAddr>().ok();
         }
     }
-    let iface = interface.context("default route output has no interface")?;
+    interface.map(|iface| (iface, gateway))
+}
+
+/// Parses `route -n get default` output, refusing virtual `utun*` or loopback interfaces.
+pub fn parse_default_route(output: &str) -> Result<PhysicalUplink> {
+    let (iface, gateway) =
+        parse_route_lookup(output).context("default route output has no interface")?;
     if iface.starts_with("utun") {
         bail!(
             "default route points at virtual interface '{iface}' \
@@ -44,6 +50,29 @@ pub fn parse_default_route(output: &str) -> Result<PhysicalUplink> {
         interface: iface,
         gateway,
     })
+}
+
+/// Detects another active split-route `utun*` even when `default` still points at Ethernet/Wi-Fi.
+pub fn detect_foreign_tun_route(
+    runner: &dyn CommandRunner,
+    own_utun: Option<&str>,
+    own_peer: IpAddr,
+) -> Result<Option<(String, Option<IpAddr>)>> {
+    for target in ["1.1.1.1", "128.0.0.1"] {
+        let Ok(out) = runner.run("/sbin/route", &["-n", "get", target]) else {
+            continue;
+        };
+        let Some((iface, gateway)) = parse_route_lookup(&out) else {
+            continue;
+        };
+        if iface.starts_with("utun")
+            && own_utun != Some(iface.as_str())
+            && gateway != Some(own_peer)
+        {
+            return Ok(Some((iface, gateway)));
+        }
+    }
+    Ok(None)
 }
 
 /// Looks up the active physical interface using `route -n get default`.
@@ -163,5 +192,49 @@ destination: default
             let err = protector.protect_none().unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         }
+    }
+
+    struct LookupRunner {
+        low: &'static str,
+        high: &'static str,
+    }
+
+    impl CommandRunner for LookupRunner {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<String> {
+            match args {
+                ["-n", "get", "1.1.1.1"] => Ok(self.low.to_owned()),
+                ["-n", "get", "128.0.0.1"] => Ok(self.high.to_owned()),
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn detects_foreign_split_tun_even_when_default_route_is_physical() {
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        let clash = LookupRunner {
+            low: "  gateway: 198.18.0.1\n  interface: utun9\n",
+            high: "  gateway: 198.18.0.1\n  interface: utun9\n",
+        };
+        let found = detect_foreign_tun_route(&clash, Some("utun7"), peer)
+            .unwrap()
+            .expect("must detect utun9");
+        assert_eq!(found.0, "utun9");
+        assert_eq!(found.1, "198.18.0.1".parse().ok());
+
+        let own = LookupRunner {
+            low: "  gateway: 10.0.0.1\n  interface: utun7\n",
+            high: "  gateway: 10.0.0.1\n  interface: utun7\n",
+        };
+        assert!(
+            detect_foreign_tun_route(&own, Some("utun7"), peer)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            detect_foreign_tun_route(&own, None, peer)
+                .unwrap()
+                .is_none()
+        );
     }
 }

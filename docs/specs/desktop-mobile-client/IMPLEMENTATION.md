@@ -38,21 +38,26 @@
   直连解析；macOS `net_route` `IfIndexSocketProtector`（含 3 秒物理上联变化监听与连接池刷新）
   与 Android `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待
   真实 Wi-Fi/Android 设备联调）。
-- `REQ-DMC-MACOS`：已完成代码加固、打包与隔离沙盒 E2E 冒烟，待实机提权与窗口验证
-  （`crates/xp-client-macos` 落地 `SystemTrayIcon` 菜单栏常驻、关窗隐藏、托盘与重开前台激活
-  （`activateIgnoringOtherApps` + `applicationShouldHandleReopen:hasVisibleWindows:` +
-  `LSMultipleInstancesProhibited`）、Dock 策略切换、`LaunchAgents` 开机自启（自定义 `--config`
-  与沙盒参数下跳过写入）、损坏 `config.json` 隔离回退默认配置、`SIGINT`/`SIGTERM` 清理退出、
+- `REQ-DMC-MACOS`：已完成代码加固、打包、隔离沙盒 E2E 冒烟与 root `xp-tun-helper` 实机安装校验，
+  待关闭其他 TUN 后验证完整 `utun` 接管与窗口截图（`crates/xp-client-macos` 落地
+  `SystemTrayIcon` 菜单栏常驻、关窗隐藏、托盘与重开前台激活（`activateIgnoringOtherApps` +
+  `applicationShouldHandleReopen:hasVisibleWindows:` + `LSMultipleInstancesProhibited`）、
+  Dock 策略切换、`LaunchAgents` 开机自启（自定义 `--config` 与沙盒参数下跳过写入）、损坏
+  `config.json` 隔离回退默认配置、`SIGINT`/`SIGTERM` 清理退出、
   `networksetup -listnetworkserviceorder` 活跃物理硬件服务解析（排除 `Tailscale` 等空设备虚拟
   服务）、`keychain.rs` `security -i` stdin 传密（无 `argv` 泄密）与 `delete_secret`、
   `xp-tun-helper` 最小化 `launchd` helper 经 `SCM_RIGHTS` 移交 `utun` fd；`TUN Mode` 上行绑定
-  失败时通过 `FailClosedSocketProtector` 拒绝建链并阻止打开 `utun`；`OsRouteDnsOps` 采用
-  `10.0.0.2 <-> 10.0.0.1` 点对点地址、先清理陈旧 `0.0.0.0/1`/`128.0.0.0/1` 再添加路由、
-  移除错误的 `lo0` 主机路由，并在 `apply`/`rollback`/启动恢复中快照并接管还原活跃硬件服务
-  DNS；`helper_install.rs` 与 `scripts/macos/{install,uninstall}-tun-helper.sh` 将 helper 安装至
-  `/Library/PrivilegedHelperTools`（`root:wheel 0755`）；`scripts/macos/generate-app-icon.py`
-  与 `build-app.sh --release --archive` 生成 `AppIcon.icns`、`XP.app` 与 zip 归档并配合
-  `render-cask.sh` 输出 Homebrew Cask；未在自动测试中修改宿主真实代理/路由/DNS/Keychain）。
+  失败或检测到其他分流 `utun*`（即使 `default` 仍指向物理网卡）时均通过
+  `FailClosedSocketProtector` 与 `RouteDnsOps::preflight()` 提前拒绝建链且不分配 `utun`；
+  `OsRouteDnsOps` 采用 `10.0.0.2 <-> 10.0.0.1` 点对点地址，所有 `route -n delete` 均经
+  `delete_owned_split_route` 先通过 `route -n get` 校验归属 `10.0.0.1`/自身 `utun`（规避
+  macOS BSD `route delete` 忽略不匹配网关误删他人分流路由），移除错误的 `lo0` 主机路由，并在
+  `apply`/`rollback`/启动恢复中快照并接管还原活跃硬件服务 DNS；`helper_install.rs`、
+  `--install-tun-helper`/`--tun-helper-status` 与 `scripts/macos/{install,uninstall}-tun-helper.sh`
+  （非 TTY 回退 `osascript`）将 helper 安装至 `/Library/PrivilegedHelperTools`（`root:wheel
+  0755`）；`scripts/macos/generate-app-icon.py` 与 `build-app.sh --release --archive` 生成
+  `AppIcon.icns`、`XP.app` 与 zip 归档并配合 `render-cask.sh` 输出 Homebrew Cask；未在自动
+  测试中修改宿主真实代理/路由/DNS/Keychain）。
 - `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主、JNI 全链路接线、NDK r30 双 ABI APK 构建与
   Android 13 device 真机运行验证（`crates/xp-client-android` 无条件编译 `jni_bridge.rs` 与
   `AndroidPlatformHooks`，由 `UiController` 通过 `MainActivity` JNI 回调拉起 VPN 授权、启停、
@@ -142,22 +147,31 @@
   - `VER-DMC-CONFIG-PROJECTION`：`xp-client` 验证 `0600` 原子 `config.json`/`device-id`、
     `X-XP-Client-Device`/`X-XP-Client-Version` 请求头、失败保留旧集合、空集合权威停流、
     `quota.limits[]` 持久化与切换 Mihomo 清空及旧版 `schema_version: 1` 兼容。
-  - `VER-DMC-MACOS-HOST`（宿主自动化与隔离沙盒冒烟子集）：`xp-client-macos`（19/19）验证 mock
-    runner 下的 `networksetup -listnetworkserviceorder` 活跃物理服务解析（跳过 `Tailscale` 与
-    禁用项）、快照保存/恢复、`FailClosedSocketProtector` 与 `utun*` 提示、`security -i` stdin
-    凭据读写删（无 `argv` 泄密）与控制字符拒绝、损坏 `config.json` 隔离回退、reopen selector
-    类型编码校验、`xp-tun-helper` 对端 UID 拒绝、`SCM_RIGHTS` fd 移交、无 `lo0` 错误路由、
-    陈旧分流路由预清理、`10.0.0.2 <-> 10.0.0.1` 系统 DNS 接管/回滚与启动陈旧快照恢复、
+  - `VER-DMC-MACOS-HOST`（宿主自动化、沙盒冒烟与 root helper 实机安装子集）：`xp-client-macos`
+    （21/21）验证 mock runner 下的 `networksetup -listnetworkserviceorder` 活跃物理服务解析
+    （跳过 `Tailscale` 与禁用项）、快照保存/恢复、`FailClosedSocketProtector` 与 `utun*` 提示、
+    跨分流 `utun` 检测（`detect_foreign_tun_route`）、`security -i` stdin 凭据读写删（无 `argv`
+    泄密）与控制字符拒绝、损坏 `config.json` 隔离回退、reopen selector 类型编码校验、
+    `xp-tun-helper` 对端 UID 拒绝、`SCM_RIGHTS` fd 移交、无 `lo0` 错误路由、归属校验后清理
+    陈旧 `10.0.0.1` 分流路由、`preflight` 在分配 `utun` 前拒绝冲突且 `rollback`/`recover_stale`
+    零误删他人 `route delete`、`10.0.0.2 <-> 10.0.0.1` 系统 DNS 接管/回滚与启动陈旧快照恢复、
     `helper_install` 提权脚本与取消错误映射以及 `LaunchAgents` 启停；`build-app.sh --release
-    --archive`、`generate-app-icon.py`（`AppIcon.icns` `394K`、`icns` 魔数）、`plutil -lint`
+    --archive`、`generate-app-icon.py`（`AppIcon.icns`、`icns` 魔数）、`plutil -lint`
     （`CFBundleIconFile=AppIcon`、`LSMultipleInstancesProhibited=true`）、`codesign --verify
-    --deep --strict`、`XP-0.2.0-macos.zip`（`7.9M`）与 `render-cask.sh`（`ruby -c`）均通过；
-    在 `macOS 15.7.9 (x86_64)` 以 `open -a target/macos/XP.app --args --config ...
+    --deep --strict`、`XP-0.2.0-macos.zip` 与 `render-cask.sh`（`ruby -c`）均通过；在
+    `macOS 15.7.9 (x86_64)` 以 `open -a target/macos/XP.app --args --config ...
     --no-host-network --connect-on-start` 完成隔离沙盒冒烟：单 PID `50122`、二次 `open -a`
     保持同 PID、HTTP `PROXY` 经真实 `xp-proxy` `SS2022`（`200` / `65536 B` / 经中继
     `66034 B`）、SOCKS5h `DIRECT`（`200` / `65536 B` / 经中继 `0 B`）、HTTP `REJECT`
     （`403` / 零源站命中）、`SIGTERM` `0.05s` 优雅退出，且 `Wi-Fi` 代理与 `LaunchAgents`
-    均未被改动。
+    均未被改动。经主人授权完成 root `launchd` `cc.ivanli.xp.tun-helper` 实机安装：
+    `/Library/PrivilegedHelperTools/cc.ivanli.xp.tun-helper`（`root:wheel 0755`，与 `XP.app`
+    内置二进制 SHA-256 一致）、`/Library/LaunchDaemons/cc.ivanli.xp.tun-helper.plist`
+    （`root:wheel 0644`）、`/var/run/xp-tun-helper.sock`（`0600 <allowed_uid>`）、
+    `--tun-helper-status` 返回 `active: false`；在 foreign VPN `utun9`（`198.18.0.1`）
+    运行下探测 `open_tun` 立即返回 `route_apply_failed`，`1.1.1.1` 与 `128.0.0.1` 瞬时均
+    保持 `utun9 -> 198.18.0.1` 零闪断，`Wi-Fi` 代理（`Enabled: No`）、DNS（`223.5.5.5`）
+    与快照文件均未改动。
   - `VER-DMC-ANDROID-DEVICE`（已通过构建门禁与多机型真机链路）：`xp-client-android`（9/9）
     覆盖 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks` 启停/恢复/排除列表重载/
     剪贴板委托、持久化 `low_memory_hard` 冷启动继承、损坏 `config.json` 隔离回退默认配置、
@@ -191,11 +205,14 @@
     - Wi-Fi ↔ 5G NR 漫游与息屏保活：关闭 Wi-Fi 切至 `ccmni2`（`CELLULAR|VPN`、`VALIDATED`）
       后 `tun0` 与 Chrome 均保持 `<proxy-exit-a>`；切回 Wi-Fi `Wi-Fi` 后触发物理网络句柄切换并在
       `232ms` 内重解析 4 个唯一域名（零重复跳过）；`45s` `Dozing` 息屏后单进程与 `tun0` 存活，
-      唤醒即恢复 `<proxy-exit-a>`。
+      唤醒即恢复 `<proxy-exit-a>`。后续带机外出并返回重连 `Wi-Fi` 后核查：`app PID` 持续存活
+      `01:00:25`（`RSS ~159 MiB`），`tun0`（`10.0.0.2/30`、`HttpProxy: [127.0.0.1] 33269`）
+      保持 `VALIDATED`，经回环代理请求 `http://api.ipify.org/` 返回 `200 OK`
+      （`<proxy-exit-hkg>`，`CF-RAY: ...-HKG`）。
 - 待外部环境或授权后补齐的验证：
-  - macOS 真实 `networksetup` Wi-Fi 系统代理切换与崩溃恢复、root `launchd` `xp-tun-helper`
-    实机 `utun` 路由/DNS 切换及真实 Keychain 弹窗验证（`VER-DMC-MACOS-HOST`）：自动化测试未
-    修改宿主网络或 Keychain。
+  - macOS 真实 `networksetup` Wi-Fi 系统代理切换与崩溃恢复、关闭 foreign VPN `utun9`
+    后的 `xp-tun-helper` 完整 `utun` 路由/DNS 接管与真实 Keychain 弹窗验证
+    （`VER-DMC-MACOS-HOST`）：自动化测试与本次验证未修改宿主网络、其他 TUN 或 Keychain。
   - macOS 真实 WindowServer 界面截图（`XP.app` 主窗口 / 菜单栏）：需主人逐次明确授权
     `target_program` 与 `capture_scope`。
 
@@ -265,8 +282,8 @@
   常开时 `activeInstance` 即时刷新；`XpVpnService.kt` 改用基于 `VALIDATED` 与传输优先级的物理
   网络表追踪 Wi-Fi ↔ 5G 切换并在建链/断开时联动磁贴。已在Android 16 device完成 4 项真机闭环
   验收。
-- macOS 桌面端加固、`AppIcon.icns` 打包与隔离沙盒 E2E 冒烟（当前工作区）：针对审计发现的 6
-  项缺口落地修复——`TUN Mode` 上行探测失败改用 `FailClosedSocketProtector` 阻断建链；
+- macOS 桌面端加固、`AppIcon.icns` 打包与隔离沙盒 E2E 冒烟（Commit `86d3e62f`）：针对审计发现的
+  6 项缺口落地修复——`TUN Mode` 上行探测失败改用 `FailClosedSocketProtector` 阻断建链；
   `networksetup -listnetworkserviceorder` 仅选中活跃物理硬件服务（跳过 `Tailscale` 等空设备
   虚拟服务）并在 `route -n add` 前清理陈旧 `0.0.0.0/1`/`128.0.0.0/1`；`MacosKeychain` 改为
   `security -i` stdin 传密并补齐 `delete_secret` 与单测；`xp-client-ui`/`dock.rs` 补齐托盘
@@ -275,6 +292,15 @@
   及自定义 `--config` 跳过写入 `LaunchAgents`；新增 `scripts/macos/generate-app-icon.py`、
   `CFBundleIconFile=AppIcon`、`LSMultipleInstancesProhibited=true` 与 `build-app.sh --archive`
   归档。已在 `macOS 15.7.9 (x86_64)` 通过打包校验与隔离沙盒 `open -a XP.app` 冒烟测试。
+- macOS 分流 `utun` 冲突防护、BSD `route delete` 归属校验与 root helper 实机安装（当前工作区）：
+  在 `net_route.rs` 新增 `parse_route_lookup` 与 `detect_foreign_tun_route`，识别 `default` 仍
+  指向物理网卡但 `1.1.1.1`/`128.0.0.1` 被他人 `utun*` 接管的情况；在 `tun_helper.rs` 新增
+  `RouteDnsOps::preflight()`（分配 `utun` 前拒绝冲突且不触发 `rollback`）与
+  `delete_owned_split_route()`（仅在 `route -n get` 证明归属 `10.0.0.1`/自身 `utun` 时执行
+  `route delete`，规避 macOS BSD `route delete` 忽略不匹配网关误删 `utun9`）；新增
+  `TunHelperClient::status`、`--install-tun-helper`、`--tun-helper-status` 与
+  `install-tun-helper.sh` 非 TTY `osascript` 回退。完成 `cc.ivanli.xp.tun-helper` 实机授权
+  安装与零闪断 `utun9` 冲突拒绝验证，并复核Android 16 device 1 小时漫游存活。
 
 ## References
 

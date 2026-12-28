@@ -95,12 +95,21 @@
   刷新；`XpVpnService.kt` 在 `onLost` 置空句柄导致 Wi-Fi → 5G 切换跳过
   `nativeOnNetworkChanged()`。全部修复并补齐 `config.rs` 按 hostname 去重缓存后，在Android 16 设备 Android 16版通过通知「断开」、快捷磁贴热态常开翻转、Wi-Fi ↔ 5G NR 漫游与 `45s` `Dozing` 息屏、
   以及 `rule` + `proxy-b` 连续 `4–34s` 零回退（全为 `<proxy-exit-b>`）验收。
-- macOS 桌面端加固、图标归档与沙盒 E2E 冒烟：修复 `TUN Mode` 上行探测失败吞错导致的回环
-  风险（改为 `FailClosedSocketProtector`）、`networksetup` 全量扫描误触 `Tailscale` 虚拟服务
-  与缺少陈旧分流路由清理、Keychain `-w` 命令行泄密、缺少 `AppIcon.icns`/单实例/重开前台激活、
-  以及损坏配置启动退出与缺 `SIGTERM` 清理；补齐 `--no-host-network`、`--connect-on-start`、
-  `generate-app-icon.py` 与 `build-app.sh --archive`，在 `macOS 15.7.9 (x86_64)` 不触碰宿主
-  真实代理/Keychain/提权服务的前提下完成 `open -a XP.app` 端到端冒烟验证。
+- Commit `86d3e62f`（macOS 桌面端加固、图标归档与沙盒 E2E 冒烟）：修复 `TUN Mode` 上行探测
+  失败吞错导致的回环风险（改为 `FailClosedSocketProtector`）、`networksetup` 全量扫描误触
+  `Tailscale` 虚拟服务与缺少陈旧分流路由清理、Keychain `-w` 命令行泄密、缺少
+  `AppIcon.icns`/单实例/重开前台激活、以及损坏配置启动退出与缺 `SIGTERM` 清理；补齐
+  `--no-host-network`、`--connect-on-start`、`generate-app-icon.py` 与 `build-app.sh --archive`，
+  在 `macOS 15.7.9 (x86_64)` 不触碰宿主真实代理/Keychain/提权服务的前提下完成
+  `open -a XP.app` 端到端冒烟验证。
+- macOS 分流 `utun` 冲突防护与 root `xp-tun-helper` 实机安装：首次安装实机探测发现 foreign VPN
+  `utun9`（`198.18.0.1`）在 `default` 仍指向 `en0` 时接管分流路由，且 macOS BSD
+  `/sbin/route -n delete -net 128.0.0.0/1 10.0.0.1` 忽略不匹配网关导致失败分支 `rollback`
+  短暂误删 `128.0/1`（约 2 秒自动恢复）。随后在 `net_route.rs` 与 `tun_helper.rs` 补齐只读
+  `RouteDnsOps::preflight()`、`detect_foreign_tun_route` 与基于 `route -n get` 归属核验的
+  `delete_owned_split_route`，重新授权安装 `cc.ivanli.xp.tun-helper` 后复测 `open_tun` 返回
+  `route_apply_failed` 且 `1.1.1.1`/`128.0.0.1` 瞬时均保持 `utun9 -> 198.18.0.1` 零闪断；
+  同步复核Android 16 device外出 1 小时后 `app PID` 与 `tun0` 持续健康。
 
 ## References
 
