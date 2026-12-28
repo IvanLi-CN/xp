@@ -459,42 +459,50 @@ async fn open_routed(
         process: None,
     };
     let (decision, resolved_dest) = snapshot
-        .decide_async(context, |host| {
+        .decide_routed_async(context, |host| {
             let resolver = Arc::clone(resolver);
             let dispatcher = Arc::clone(dispatcher);
             async move { resolver.resolve_ip(&host, &dispatcher).await }
         })
         .await;
-    match decision {
+    let dial_target = Target::new(target.host_string(), target.port());
+    match &decision.target {
         ResolvedTarget::Reject => {
             metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
             None
         }
         ResolvedTarget::Direct => {
             metrics.direct_flows.fetch_add(1, Ordering::Relaxed);
-            let dial_host = resolved_dest
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| target.host_string());
-            dispatcher
-                .connect_routed(
-                    &snapshot,
-                    &Target::new(dial_host, target.port()),
-                    ResolvedTarget::Direct,
-                )
+            match dispatcher
+                .connect_routed_flow(&snapshot, &dial_target, &decision, resolved_dest)
                 .await
-                .ok()
+            {
+                Ok(flow) => Some(flow),
+                Err(err) => {
+                    crate::client_log::warn(format!(
+                        "{inbound} direct dial to {}:{} failed: {err}",
+                        dial_target.host, dial_target.port
+                    ));
+                    None
+                }
+            }
         }
-        other => {
+        _ => {
             metrics.proxy_flows.fetch_add(1, Ordering::Relaxed);
             // Always preserve the original hostname for proxied upstreams.
-            dispatcher
-                .connect_routed(
-                    &snapshot,
-                    &Target::new(target.host_string(), target.port()),
-                    other,
-                )
+            match dispatcher
+                .connect_routed_flow(&snapshot, &dial_target, &decision, None)
                 .await
-                .ok()
+            {
+                Ok(flow) => Some(flow),
+                Err(err) => {
+                    crate::client_log::warn(format!(
+                        "{inbound} proxy dial to {}:{} failed: {err}",
+                        dial_target.host, dial_target.port
+                    ));
+                    None
+                }
+            }
         }
     }
 }

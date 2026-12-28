@@ -1,5 +1,6 @@
 //! Flow dispatch: every accepted socket becomes one routed outbound flow (ADR 0050).
 
+use crate::policy_groups::RouteDecision;
 use crate::routing::{CompiledRouting, FlowContext, PolicyTarget, ResolvedTarget, RoutingMode};
 use arc_swap::ArcSwap;
 use std::collections::{BTreeMap, HashMap};
@@ -48,6 +49,12 @@ impl RoutingSnapshot {
         self.resolve_policy_target(&target)
     }
 
+    /// Evaluates routing rules on real traffic, touching visited groups for lazy health checks.
+    pub fn decide_routed(&self, context: &FlowContext<'_>) -> RouteDecision {
+        let target = self.rules.decide(self.mode, context);
+        self.resolve_policy_decision(&target)
+    }
+
     /// Evaluates rules with controlled lazy DNS resolution for non-`no-resolve` IP/GEOIP rules.
     pub async fn decide_async<F, Fut>(
         &self,
@@ -62,6 +69,20 @@ impl RoutingSnapshot {
         (self.resolve_policy_target(&target), dest)
     }
 
+    /// Same as [`decide_async`](Self::decide_async) but touches groups for passive dial tracking.
+    pub async fn decide_routed_async<F, Fut>(
+        &self,
+        context: FlowContext<'_>,
+        resolve: F,
+    ) -> (RouteDecision, Option<IpAddr>)
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Option<IpAddr>>,
+    {
+        let (target, dest) = self.rules.decide_async(self.mode, context, resolve).await;
+        (self.resolve_policy_decision(&target), dest)
+    }
+
     fn resolve_policy_target(&self, target: &PolicyTarget) -> ResolvedTarget {
         match self.rules.resolve(target) {
             ResolvedTarget::Proxy => self
@@ -71,6 +92,18 @@ impl RoutingSnapshot {
                 .unwrap_or(ResolvedTarget::Proxy),
             other => other,
         }
+    }
+
+    fn resolve_policy_decision(&self, target: &PolicyTarget) -> RouteDecision {
+        let mut decision = self.rules.resolve_with_chain(target);
+        if decision.target == ResolvedTarget::Proxy {
+            decision.target = self
+                .selected_endpoint
+                .clone()
+                .map(ResolvedTarget::Endpoint)
+                .unwrap_or(ResolvedTarget::Proxy);
+        }
+        decision
     }
 
     /// Path used for the DNS upstream. Global mode follows the `GLOBAL` group, matching the
@@ -183,19 +216,70 @@ impl Dispatcher {
         target: &Target,
         decision: ResolvedTarget,
     ) -> io::Result<Flow> {
-        match decision {
+        self.connect_routed_flow(
+            snapshot,
+            target,
+            &RouteDecision {
+                target: decision,
+                dynamic_groups: Vec::new(),
+            },
+            None,
+        )
+        .await
+    }
+
+    /// Opens one routed flow, reporting dial outcomes to dynamic groups and honoring local DNS.
+    pub async fn connect_routed_flow(
+        &self,
+        snapshot: &RoutingSnapshot,
+        target: &Target,
+        decision: &RouteDecision,
+        fallback_direct_ip: Option<IpAddr>,
+    ) -> io::Result<Flow> {
+        match &decision.target {
             ResolvedTarget::Direct => {
-                direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream).await
+                direct_connect_with_fallback(
+                    target,
+                    fallback_direct_ip,
+                    snapshot.protector.as_deref(),
+                    snapshot.dns_upstream,
+                )
+                .await
             }
             ResolvedTarget::Proxy => {
                 let id = snapshot
                     .selected_endpoint
                     .as_deref()
                     .ok_or_else(|| io::Error::other("no endpoint configured for proxy traffic"))?;
-                connect_pool(snapshot, id, target).await
+                let res = connect_pool(snapshot, id, target).await;
+                self.record_dial_result(snapshot, &decision.dynamic_groups, &res);
+                res
             }
-            ResolvedTarget::Endpoint(id) => connect_pool(snapshot, &id, target).await,
+            ResolvedTarget::Endpoint(id) => {
+                let res = connect_pool(snapshot, id, target).await;
+                self.record_dial_result(snapshot, &decision.dynamic_groups, &res);
+                res
+            }
             ResolvedTarget::Reject => Err(io::Error::other("flow rejected by policy")),
+        }
+    }
+
+    fn record_dial_result(
+        &self,
+        snapshot: &RoutingSnapshot,
+        dynamic_groups: &[String],
+        res: &io::Result<Flow>,
+    ) {
+        if dynamic_groups.is_empty() {
+            return;
+        }
+        match res {
+            Ok(_) => snapshot.rules.groups.on_dial_success(dynamic_groups),
+            Err(err) => snapshot.rules.groups.on_dial_failed(
+                dynamic_groups,
+                &err.to_string(),
+                std::time::Instant::now(),
+            ),
         }
     }
 
@@ -257,6 +341,15 @@ pub(crate) async fn direct_connect(
     protector: Option<&dyn SocketProtector>,
     dns_upstream: SocketAddr,
 ) -> io::Result<Flow> {
+    direct_connect_with_fallback(target, None, protector, dns_upstream).await
+}
+
+pub(crate) async fn direct_connect_with_fallback(
+    target: &Target,
+    fallback_ip: Option<IpAddr>,
+    protector: Option<&dyn SocketProtector>,
+    dns_upstream: SocketAddr,
+) -> io::Result<Flow> {
     let host = target
         .host
         .strip_prefix('[')
@@ -264,15 +357,29 @@ pub(crate) async fn direct_connect(
         .unwrap_or(&target.host);
     let addresses: Vec<SocketAddr> = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, target.port)],
-        Err(_) if protector.is_some() => {
-            let ips = crate::dns::resolve_host_protected(host, dns_upstream, protector).await?;
-            ips.into_iter()
-                .map(|ip| SocketAddr::new(ip, target.port))
-                .collect()
+        Err(_) => {
+            let resolved = if protector.is_some() {
+                crate::dns::resolve_host_protected(host, dns_upstream, protector)
+                    .await
+                    .map(|ips| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, target.port))
+                            .collect::<Vec<_>>()
+                    })
+            } else {
+                tokio::net::lookup_host((host, target.port))
+                    .await
+                    .map(|iter| iter.collect::<Vec<_>>())
+            };
+            match resolved {
+                Ok(list) if !list.is_empty() => list,
+                Ok(_) | Err(_) if fallback_ip.is_some() => {
+                    vec![SocketAddr::new(fallback_ip.unwrap(), target.port)]
+                }
+                Ok(_) => Vec::new(),
+                Err(err) => return Err(err),
+            }
         }
-        Err(_) => tokio::net::lookup_host((host, target.port))
-            .await?
-            .collect(),
     };
     if addresses.is_empty() {
         return Err(io::Error::new(

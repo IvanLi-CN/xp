@@ -297,6 +297,10 @@ impl CompiledRouting {
         self.groups.resolve_target(target)
     }
 
+    pub fn resolve_with_chain(&self, target: &PolicyTarget) -> crate::policy_groups::RouteDecision {
+        self.groups.resolve_target_with_chain(target)
+    }
+
     pub fn resolve_readonly(&self, target: &PolicyTarget) -> ResolvedTarget {
         self.groups.resolve_target_readonly(target)
     }

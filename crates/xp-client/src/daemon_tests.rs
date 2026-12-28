@@ -58,7 +58,8 @@ fn select_group(name: &str, proxies: &[&str]) -> crate::policy_groups::ProxyGrou
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }
@@ -146,7 +147,8 @@ fn remap_drops_vanished_endpoint_references() {
         timeout: None,
         default_selected: Some("old-b".into()),
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     };
@@ -216,7 +218,8 @@ fn remap_follows_same_name_and_preserves_stable_ids() {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }];
@@ -269,7 +272,8 @@ fn remap_keeps_duplicate_endpoint_name_references() {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }];
@@ -331,7 +335,8 @@ fn prune_keeps_local_rule_group_fail_closed() {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }];
@@ -367,7 +372,8 @@ fn prune_removes_groups_left_empty_after_endpoint_removal() {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     };
@@ -412,7 +418,8 @@ fn prune_drops_group_selections_for_removed_members() {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }];

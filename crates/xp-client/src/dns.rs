@@ -133,6 +133,12 @@ impl Resolver {
         self.domains.clear();
     }
 
+    /// Drops cached DNS answers while keeping live IP-to-domain associations intact.
+    pub fn clear_cache(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.cache.lock().expect("cache").clear();
+    }
+
     pub fn domain_for(&self, address: IpAddr) -> Option<String> {
         self.domains.lookup(address)
     }

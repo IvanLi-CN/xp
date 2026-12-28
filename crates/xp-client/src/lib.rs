@@ -5,6 +5,7 @@ pub fn version() -> &'static str {
     option_env!("XP_CLIENT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+pub mod client_log;
 pub mod config;
 pub mod control;
 pub mod core;

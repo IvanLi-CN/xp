@@ -393,20 +393,23 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   选择”准备，不依赖当前健康数据；`select`/`relay` 也按任一成员可能被回退选择建池，
   `relay` 链式组不支持。
   解析失败的可选端点被排除，不会被动态组选中；组无法解析到可用成员时按 `REJECT` 处理，
-  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台按组的
-  `url`、`interval`、`timeout` 探测成员端点，动态组缺省 `url` 使用
-  `http://www.gstatic.com/generate_204`；
-  经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）；
-  测试 URL 仅接受 `http`/`https`，解析结果含回环、私网、链路本地、CGNAT 或保留地址时跳过并
-  记为不健康。
-  健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；同一
-  `(endpoint, url)` 的探测按最短 interval 与最长 timeout 去重；只探测已建池的端点与
-  `DIRECT`，`DIRECT` 的 TCP 探测结果同样写入健康记录；DNS 解析与连接共享同一个探测超时，
-  探测分批并发，下一轮从探测完成时间起算 interval。
-  `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
-  `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；`url-test` 无健康数据或全部不健康时
-  保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 回退到成员顺序。
-  快照切换只继承 server/transport 指纹未变化端点的健康记录。
+  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台遵循官方 Mihomo
+  `HealthCheck` 语义：动态组缺省 `url` 使用 `http://www.gstatic.com/generate_204`，缺省
+  `interval` 为 `300s`，缺省 `lazy` 为 `true`，缺省 `timeout` 为 `5000ms`，缺省
+  `max-failed-times` 为 `5`；每个动态组独立按自身 `interval` 与 `lazy` 调度（启动时执行首测，
+  后续周期仅在过去一个 `interval` 内有真实业务流量 `touch` 过该组时执行），仅探测自身直接成员
+  的当前解析出口（不递归拍平子组，也不让短周期未使用组拖快其他组的周期）；探测经成员隧道向
+  测试 URL 发起真实 HTTP/HTTPS `HEAD` 请求（单次结果写入 `alive` 与延迟，无探测重试、无冷启动
+  阻塞屏障）；未探测过的成员默认 `alive = true`（`AliveForTestUrl` 语义），仅延迟读取要求
+  已测通记录；真实业务拨号监听 `onDialFailed`/`onDialSuccess`（成功清零；`connection refused`
+  立即触发该组健康检查；其余失败在 `timeout` 窗口内达到 `max-failed-times` 次后触发，超出窗口
+  则重置计数）。测试 URL 仅接受 `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、
+  CGNAT 或保留地址时跳过并记为不健康；健康记录按 `(endpoint, url)` 隔离，同一批次内重复
+  `(endpoint, url)` 按最大 timeout 去重，并发上限为 10，下一轮从探测完成时间起算 interval。
+  `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个 `alive` 成员；
+  `load-balance` 仅支持 `round-robin` 并在 `alive` 成员间轮询；`url-test` 无已测通延迟数据时
+  保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 全不可用时回退到
+  成员顺序。快照切换只继承 server/transport 指纹未变化端点的健康记录。
 - 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
   策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
   `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/

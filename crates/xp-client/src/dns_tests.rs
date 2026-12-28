@@ -50,6 +50,19 @@ fn ttl_zero_answer_records_domain_association_without_caching() {
 }
 
 #[test]
+fn clear_cache_preserves_domain_association_until_ttl() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    resolver.store("cn.example", TYPE_A, vec![ip], 120);
+    assert!(resolver.lookup("cn.example", TYPE_A).is_some());
+    resolver.clear_cache();
+    assert!(resolver.lookup("cn.example", TYPE_A).is_none());
+    assert_eq!(resolver.domain_for(ip).as_deref(), Some("cn.example"));
+    resolver.clear();
+    assert!(resolver.domain_for(ip).is_none());
+}
+
+#[test]
 fn rejects_a_name_that_cannot_be_encoded() {
     assert!(build_query(1, "", TYPE_A).is_none());
     let long = "a".repeat(64);

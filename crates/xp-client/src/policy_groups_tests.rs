@@ -12,7 +12,8 @@ fn group(name: &str, kind: GroupType, proxies: &[&str]) -> ProxyGroup {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }

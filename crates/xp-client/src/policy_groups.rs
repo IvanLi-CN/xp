@@ -13,8 +13,14 @@ use std::sync::{Arc, Mutex};
 
 #[path = "policy_probe.rs"]
 mod policy_probe;
-pub(crate) use policy_probe::DIRECT_PROBE_ID;
-pub use policy_probe::{EndpointHealth, HealthRegistry, ProbeTarget};
+use policy_probe::GroupRuntime;
+pub(crate) use policy_probe::{
+    DEFAULT_MAX_FAILED_TIMES, DEFAULT_PROBE_INTERVAL_SECS, DIRECT_PROBE_ID, default_group_lazy,
+    is_builtin_member_name, is_reserved_group_name, is_reserved_target_name,
+};
+pub use policy_probe::{
+    EndpointHealth, GroupProbeSpec, HealthRegistry, ProbeTarget, RouteDecision,
+};
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyGroup {
@@ -39,8 +45,14 @@ pub struct ProxyGroup {
     pub default_selected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_group_lazy")]
     pub lazy: bool,
+    #[serde(
+        default,
+        alias = "max-failed-times",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_failed_times: Option<u32>,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -92,6 +104,8 @@ pub struct CompiledGroup {
     pub timeout: Option<u64>,
     pub strategy: Option<String>,
     pub lazy: bool,
+    pub max_failed_times: u32,
+    runtime: Arc<GroupRuntime>,
     load_counter: Arc<AtomicUsize>,
 }
 
@@ -444,29 +458,6 @@ impl CompiledGroups {
     }
 }
 
-pub(crate) fn is_reserved_target_name(name: &str) -> bool {
-    name.trim() == policy_probe::DIRECT_PROBE_ID
-        || matches!(
-            name.trim().to_ascii_uppercase().as_str(),
-            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"
-        )
-}
-
-pub(crate) fn is_reserved_group_name(name: &str) -> bool {
-    name.trim() == policy_probe::DIRECT_PROBE_ID
-        || matches!(
-            name.trim().to_ascii_uppercase().as_str(),
-            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP"
-        )
-}
-
-pub(crate) fn is_builtin_member_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_uppercase().as_str(),
-        "DIRECT" | "PROXY" | "REJECT" | "REJECT-DROP"
-    )
-}
-
 fn uses_test_url(kind: GroupType) -> bool {
     matches!(
         kind,
@@ -660,6 +651,11 @@ fn compile_group(
         timeout: config.timeout,
         strategy,
         lazy: config.lazy,
+        max_failed_times: config
+            .max_failed_times
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_FAILED_TIMES),
+        runtime: Arc::new(GroupRuntime::default()),
         load_counter: Arc::new(AtomicUsize::new(0)),
     })
 }
@@ -722,7 +718,9 @@ fn compile_global(
         tolerance: None,
         timeout: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: DEFAULT_MAX_FAILED_TIMES,
+        runtime: Arc::new(GroupRuntime::default()),
         load_counter: Arc::new(AtomicUsize::new(0)),
     })
 }
@@ -918,14 +916,10 @@ impl CompiledGroups {
         match member {
             GroupMember::Direct => self
                 .health
-                .endpoint(policy_probe::DIRECT_PROBE_ID, test_url)
-                .is_some_and(|health| health.healthy),
+                .alive_for_url(policy_probe::DIRECT_PROBE_ID, test_url),
             GroupMember::Proxy => true,
             GroupMember::Reject => false,
-            GroupMember::Endpoint(id) => self
-                .health
-                .endpoint(id, test_url)
-                .is_some_and(|health| health.healthy),
+            GroupMember::Endpoint(id) => self.health.alive_for_url(id, test_url),
             GroupMember::Group(name) => {
                 if !visited.insert(name.clone()) {
                     return false;

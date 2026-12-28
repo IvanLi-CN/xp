@@ -432,12 +432,16 @@ fn group_view(
     let (latency_text, latency_med, has_latency) = format_latency(lat_opt);
     let auto_note = match group.kind {
         GroupType::UrlTest => {
-            let interval = group.interval.unwrap_or(30);
+            let interval = group
+                .interval
+                .unwrap_or(crate::policy_groups::DEFAULT_PROBE_INTERVAL_SECS);
             let tol = group.tolerance.unwrap_or(0);
             format!("URLTest · {interval}s · 容差 {tol}ms · 自动探测选择")
         }
         GroupType::Fallback => {
-            let interval = group.interval.unwrap_or(30);
+            let interval = group
+                .interval
+                .unwrap_or(crate::policy_groups::DEFAULT_PROBE_INTERVAL_SECS);
             format!("Fallback · {interval}s · 自动回退选择")
         }
         GroupType::LoadBalance => "LoadBalance · round-robin · 自动轮询".to_owned(),

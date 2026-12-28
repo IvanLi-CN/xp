@@ -347,3 +347,72 @@ async fn lazy_no_resolve_honors_domain_first_and_flag() {
     assert_eq!(dest, Some("198.51.100.42".parse().unwrap()));
     assert_eq!(lookups.load(Ordering::SeqCst), 1);
 }
+
+#[derive(Debug)]
+struct NoopProtector;
+
+impl xp_transport::SocketProtector for NoopProtector {
+    #[cfg(unix)]
+    fn protect_fd(&self, _fd: std::os::fd::RawFd, _is_ipv6: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn spawn_mock_a_dns(ip: std::net::Ipv4Addr) -> SocketAddr {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock dns");
+    let addr = sock.local_addr().expect("mock dns addr");
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            if n < 12 {
+                continue;
+            }
+            let mut pos = 12usize;
+            while pos < n && buf[pos] != 0 {
+                pos += 1 + usize::from(buf[pos]);
+            }
+            if pos + 5 > n {
+                continue;
+            }
+            let qtype = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
+            let qend = pos + 5;
+            let mut resp = Vec::with_capacity(qend + 16);
+            resp.extend_from_slice(&buf[..2]);
+            resp.extend_from_slice(&0x8180u16.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&(if qtype == 1 { 1u16 } else { 0u16 }).to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&buf[12..qend]);
+            if qtype == 1 {
+                resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                resp.extend_from_slice(&ip.octets());
+            }
+            let _ = sock.send_to(&resp, peer).await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn direct_domain_dial_prefers_bootstrap_dns_over_tunnel_fallback_ip() {
+    let echo = echo_server().await;
+    let mock_dns = spawn_mock_a_dns(std::net::Ipv4Addr::LOCALHOST).await;
+    let protector = NoopProtector;
+    // Unreachable TEST-NET-2 IP simulates an overseas GeoDNS result from the tunnel resolver.
+    let blackhole: IpAddr = "198.51.100.1".parse().unwrap();
+    let mut flow = crate::dispatch::direct_connect_with_fallback(
+        &Target::new("cn.example", echo.port()),
+        Some(blackhole),
+        Some(&protector),
+        mock_dns,
+    )
+    .await
+    .expect("must connect via bootstrap DNS loopback instead of blackhole");
+    flow.write_all(b"cn-ok").await.unwrap();
+    let mut out = [0u8; 5];
+    flow.read_exact(&mut out).await.unwrap();
+    assert_eq!(&out, b"cn-ok");
+}

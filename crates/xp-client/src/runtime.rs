@@ -208,7 +208,7 @@ impl ClientRuntime {
         }
         let staged = pending_guard.take().expect("checked pending");
         if self.dispatcher.replace(staged.snapshot) {
-            self.resolver.clear();
+            self.resolver.clear_cache();
         }
         self.generation.store(generation, Ordering::SeqCst);
         *self.state.lock().expect("state") = RuntimeState::Active;
@@ -228,7 +228,7 @@ impl ClientRuntime {
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<u64> {
         *self.protector.lock().expect("protector") = protector;
-        self.resolver.clear();
+        self.resolver.clear_cache();
         self.reload(config).await
     }
 
