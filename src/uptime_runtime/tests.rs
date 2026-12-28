@@ -458,19 +458,24 @@ fn scheduled_monitor_requires_exact_slot_and_active_lifecycle() {
 async fn http_client_tries_every_resolved_address_not_only_the_last() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let live = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0_u8; 1024];
-        let _ = stream.read(&mut request).await;
-        let _ = stream
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
-            .await;
-        let _ = stream.shutdown().await;
-    });
+    async fn serve_once() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        live
+    }
+
     // The unreachable address is last on purpose: overriding one address per `resolve` call kept
     // only the last override, so the live address must be tried first by the connector.
+    let live = serve_once().await;
     let dead = SocketAddr::from(([127, 0, 0, 2], live.port()));
     let client =
         http_client::build_http_client("monitor.invalid", &[live, dead], Duration::from_secs(5))
@@ -481,7 +486,26 @@ async fn http_client_tries_every_resolved_address_not_only_the_last() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 200);
-    server.await.unwrap();
+
+    // The live address is last here: the connector must fall back to it after the dead one fails.
+    let live = serve_once().await;
+    let dead = SocketAddr::from(([127, 0, 0, 2], live.port()));
+    let client =
+        http_client::build_http_client("monitor.invalid", &[dead, live], Duration::from_secs(5))
+            .unwrap();
+    let response = client
+        .get(format!("http://monitor.invalid:{}/", live.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+}
+
+#[test]
+fn slot_remaining_millis_ends_at_the_utc_slot_boundary() {
+    assert_eq!(scheduler::slot_remaining_millis(60_250, 120), 59_750);
+    assert_eq!(scheduler::slot_remaining_millis(60_999, 120), 59_001);
+    assert_eq!(scheduler::slot_remaining_millis(120_001, 120), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -492,22 +516,65 @@ async fn scheduled_permit_wait_is_bounded_by_the_slot_boundary() {
         tokio::time::sleep(Duration::from_secs(5)).await;
         drop(held);
     });
-    let slot_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let started = tokio::time::Instant::now();
+    let slot_deadline = started + Duration::from_secs(60);
     assert!(
         scheduler::acquire_slot_permit(&permits, slot_deadline)
             .await
             .is_some()
     );
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
     release.await.unwrap();
 
     let held = permits.clone().acquire_owned().await.unwrap();
-    let slot_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let started = tokio::time::Instant::now();
+    let slot_deadline = started + Duration::from_secs(60);
     assert!(
         scheduler::acquire_slot_permit(&permits, slot_deadline)
             .await
             .is_none()
     );
+    assert_eq!(started.elapsed(), Duration::from_secs(60));
     drop(held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_permit_exhaustion_records_a_capture_gap_at_the_slot_boundary() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let monitor = ServiceMonitor {
+        monitor_id: "monitor".to_owned(),
+        name: "Example".to_owned(),
+        target: MonitorTarget::Tcping {
+            host: xp_test_fixtures::primary_host().to_owned(),
+            port: 443,
+        },
+        interval_seconds: 60,
+        observer_policy: crate::uptime_monitor::ObserverPolicy {
+            mode: crate::uptime_monitor::ObserverPolicyMode::Include,
+            node_ids: vec!["node".to_owned()],
+        },
+        lifecycle: MonitorLifecycle::Active,
+        revision: 1,
+        revision_effective_at_unix_seconds: 60,
+    };
+    let permits = Arc::new(Semaphore::new(0));
+    let started = tokio::time::Instant::now();
+    scheduler::run_due_monitor(
+        handle.clone(),
+        monitor,
+        "node".to_owned(),
+        vec!["node".to_owned()],
+        60,
+        started + Duration::from_secs(60),
+        permits,
+    )
+    .await;
+    assert_eq!(started.elapsed(), Duration::from_secs(60));
+    let gaps = handle.capture_gaps("monitor", 0, 180, 10).await.unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
+    assert_eq!(gaps[0].range.end_slot_unix_seconds, 60);
 }
 
 #[cfg(target_os = "linux")]

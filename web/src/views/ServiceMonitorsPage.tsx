@@ -50,7 +50,7 @@ function qualityLabel(quality: ServiceMonitorSummary["quality"]): string {
 
 function historyDetail(monitor: ServiceMonitorSummary): string {
 	const rolling = monitor.recent_6h;
-	const checks = `${rolling.executed}/${rolling.expected} checks`;
+	const checks = `${rolling.executed}/${rolling.expected} local checks`;
 	if (monitor.quality !== "complete") {
 		return `${checks} · ${qualityLabel(monitor.quality)}`;
 	}

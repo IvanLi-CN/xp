@@ -6,7 +6,7 @@ use axum::{
 };
 
 use crate::{
-    state::history_repository::query::Completeness,
+    state::history_repository::{query::Completeness, replica::RepositoryHistoryQueryResponse},
     uptime_monitor::{
         CurrentStatus, Observation, ServiceMonitor, UPTIME_HISTORY_SCHEMA, UptimeHistoryPayload,
         status_is_stale,
@@ -36,8 +36,57 @@ pub(super) async fn monitor_status_snapshot(
     capture: CaptureState,
 ) -> Result<MonitorStatusSnapshot, ApiError> {
     let observer_node_ids = super::observer_node_ids(state, monitor).await;
+    let start = now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2));
+    let repository = super::super::history_repository::query_service_monitor_history(
+        state,
+        &monitor.monitor_id,
+        start,
+        now,
+    )
+    .await
+    .ok();
+    let local_observations = state
+        .uptime
+        .observations(
+            &monitor.monitor_id,
+            start,
+            now,
+            super::MAX_HISTORY_POINTS.saturating_mul(32),
+        )
+        .await
+        .map_err(super::storage_error)?;
+    Ok(monitor_status_snapshot_from_parts(
+        monitor,
+        now,
+        capture,
+        observer_node_ids,
+        repository.as_ref(),
+        &local_observations,
+    ))
+}
+
+/// Shared by the status endpoint and the monitor list: merges repository records with local
+/// observations, then decides the current status from the newest complete slot. `quality` stays
+/// `local_only` when no repository history is configured; an incomplete latest slot only
+/// downgrades readable repository history to `partial`.
+pub(super) fn monitor_status_snapshot_from_parts(
+    monitor: &ServiceMonitor,
+    now: u64,
+    capture: CaptureState,
+    observer_node_ids: Vec<String>,
+    repository: Option<&RepositoryHistoryQueryResponse>,
+    local_observations: &[Observation],
+) -> MonitorStatusSnapshot {
+    let start = now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2));
+    let local_in_window = local_observations
+        .iter()
+        .filter(|observation| {
+            observation.observed_at_unix_seconds >= start
+                && observation.observed_at_unix_seconds <= now
+        })
+        .cloned();
     let (mut quality, latest_by_observer, recent_observations) =
-        latest_observations_for_status(state, monitor, now).await?;
+        merged_status_observations(monitor, repository, local_in_window);
     let latest = observer_node_ids
         .iter()
         .filter_map(|node_id| latest_by_observer.get(node_id))
@@ -57,17 +106,17 @@ pub(super) async fn monitor_status_snapshot(
     );
     let (status, latest_slot_complete) =
         latest_complete_slot_status(recent_observations, capture, now, monitor.interval_seconds);
-    if !latest_slot_complete {
+    if !latest_slot_complete && quality != HistoryQuality::LocalOnly {
         quality = HistoryQuality::Partial;
     }
-    Ok(MonitorStatusSnapshot {
+    MonitorStatusSnapshot {
         quality,
         latest,
         latest_by_observer,
         observer_node_ids,
         status,
         stale,
-    })
+    }
 }
 
 pub(super) async fn admin_get_service_monitor_status(
@@ -118,30 +167,19 @@ pub(super) async fn admin_get_service_monitor_status(
     }))
 }
 
-async fn latest_observations_for_status(
-    state: &AppState,
+fn merged_status_observations(
     monitor: &ServiceMonitor,
-    now: u64,
-) -> Result<
-    (
-        HistoryQuality,
-        BTreeMap<String, Observation>,
-        Vec<Observation>,
-    ),
-    ApiError,
-> {
+    repository: Option<&RepositoryHistoryQueryResponse>,
+    local_observations: impl IntoIterator<Item = Observation>,
+) -> (
+    HistoryQuality,
+    BTreeMap<String, Observation>,
+    Vec<Observation>,
+) {
     let mut latest_by_observer = BTreeMap::new();
     let mut observations_by_key = BTreeMap::new();
     let mut quality = HistoryQuality::LocalOnly;
-    let start = now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2));
-    if let Ok(repository) = super::super::history_repository::query_service_monitor_history(
-        state,
-        &monitor.monitor_id,
-        start,
-        now,
-    )
-    .await
-    {
+    if let Some(repository) = repository {
         quality = history_quality(repository.plan().completeness());
         if repository.records_truncated() {
             quality = HistoryQuality::Partial;
@@ -169,17 +207,7 @@ async fn latest_observations_for_status(
             }
         }
     }
-    for observation in state
-        .uptime
-        .observations(
-            &monitor.monitor_id,
-            start,
-            now,
-            super::MAX_HISTORY_POINTS.saturating_mul(32),
-        )
-        .await
-        .map_err(super::storage_error)?
-    {
+    for observation in local_observations {
         insert_status_observation(
             &mut latest_by_observer,
             &mut observations_by_key,
@@ -187,11 +215,11 @@ async fn latest_observations_for_status(
             observation,
         );
     }
-    Ok((
+    (
         quality,
         latest_by_observer,
         observations_by_key.into_values().collect(),
-    ))
+    )
 }
 
 fn insert_status_observation(

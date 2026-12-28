@@ -18,9 +18,12 @@
 ## Execution and safety
 
 - scheduler 使用 UTC 对齐 Slot、每节点 32 个计划并发和 skip missed tick；不补跑
-  重启前的 Slot，也不自动重试。
+  重启前的 Slot，也不自动重试。每个到期的 Monitor 在独立 task 中等待并发许可，
+  tick 循环不被等待阻塞；许可只等到该 UTC Slot 边界，边界仍耗尽时才记录持久化
+  capture gap。
 - HTTP/HTTPS 使用无代理 client，最多 3 跳 redirect；每一跳都重新解析并拒绝
-  非公网地址。HTTPS 不允许协议降级。
+  非公网地址，并把全部解析地址固定到 client，使连接器逐地址尝试（同族连接超时
+  在地址间均分，整族仍受 5 秒约束）。HTTPS 不允许协议降级。
 - HTTP 连接超时为 5 秒，总超时为 10 秒；literal body matcher 最多读取 64 KiB，
   配置值最多 256 bytes。
 - TCPING 只运行一次 Tokio TCP connect 并立即关闭。
@@ -63,13 +66,17 @@
   schema 共同使用 internally-tagged `target.kind`
   wire shape。每个持久化 Observation 都带有 UTC Slot 的 Observer Set 快照；Repository
   status 读取按 observer 保留的最新 Observation 供矩阵展示，但总状态仅聚合最新、同 revision
-  且完整的 Observer Set Slot；缺失、不同 Slot 或不同快照均返回 `unknown`/`partial`。历史分母
-  不随当前 allowlist 改写。monitor list 摘要的 `status`、`stale` 与 `quality` 复用同一份
-  合并观测与完整 Slot 判定；只有 `recent_6h` 仍只汇总本节点最近六小时的 scheduled
-  Observation。
+  且完整的 Observer Set Slot；缺失、不同 Slot 或不同快照时总状态为 `unknown`，
+  可读的 Repository 历史同时把 `quality` 降为 `partial`。历史分母
+  不随当前 allowlist 改写。monitor list 摘要的 `status`、`stale` 与 `quality`
+  复用同一份合并观测，其中 `status` 与 `quality` 共享完整 Slot 判定；`quality` 在
+  Repository 未配置或只返回本地观测时保持 `local_only`。monitor list 只做一次
+  Repository 批量状态读取（一次 query gate 与 replica 锁），只有 `recent_6h` 仍只汇总
+  本节点最近六小时的 scheduled Observation。
 - Web 注册一级“Service monitoring”导航以及 overview、new、edit、detail routes。
   overview 在在线时每 30 秒刷新，并以状态、6h uptime、五分钟连续性格带和最近检查
-  组成 uptime roster；detail status 每 15 秒、history 每 30 秒刷新。
+  组成 uptime roster；列表里的 6h 统计始终标注为本地，不随 history `quality` 改变。
+  detail status 每 15 秒、history 每 30 秒刷新。
 - 详情页展示 capture/quality 横幅、状态、availability/coverage/latency 图、
   Observer 矩阵和 ad-hoc 操作。远端 ICMP capability 未知时显示 `Unknown`，不会把
   本机自检结果投射到远端节点。

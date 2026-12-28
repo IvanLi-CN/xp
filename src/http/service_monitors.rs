@@ -142,7 +142,7 @@ pub(super) struct HistoryQuery {
     limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum HistoryQuality {
     Complete,
@@ -233,9 +233,16 @@ pub(super) async fn admin_list_service_monitors(
     Extension(state): Extension<AppState>,
     Query(query): Query<MonitorListQuery>,
 ) -> Result<Json<Items<ServiceMonitorSummary>>, ApiError> {
-    let monitors = {
+    let (monitors, all_node_ids) = {
         let store = state.store.lock().await;
-        store.list_service_monitors()
+        (
+            store.list_service_monitors(),
+            store
+                .list_nodes()
+                .into_iter()
+                .map(|node| node.node_id)
+                .collect::<Vec<_>>(),
+        )
     };
     let now = now_unix_seconds();
     let capture = state.uptime.capture_state().await.map_err(storage_error)?;
@@ -252,20 +259,19 @@ pub(super) async fn admin_list_service_monitors(
                     .is_some_and(|kind| kind != &monitor.target.kind())
         })
         .collect::<Vec<_>>();
-    let snapshots = futures_util::future::join_all(
-        selected
-            .iter()
-            .map(|monitor| status::monitor_status_snapshot(&state, monitor, now, capture)),
-    )
-    .await;
+    let windows = selected
+        .iter()
+        .map(|monitor| super::history_repository::MonitorHistoryWindow {
+            monitor_id: &monitor.monitor_id,
+            start_unix_seconds: now
+                .saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2)),
+            end_unix_seconds: now,
+        })
+        .collect::<Vec<_>>();
+    let repositories =
+        super::history_repository::query_service_monitor_histories(&state, &windows).await;
     let mut items = Vec::with_capacity(selected.len());
-    for (monitor, snapshot) in selected.into_iter().zip(snapshots) {
-        let snapshot = snapshot?;
-        let latest = state
-            .uptime
-            .latest(&monitor.monitor_id)
-            .await
-            .map_err(storage_error)?;
+    for (monitor, repository) in selected.into_iter().zip(repositories) {
         let observations = state
             .uptime
             .observations(
@@ -277,6 +283,20 @@ pub(super) async fn admin_list_service_monitors(
                 now,
                 MAX_HISTORY_POINTS.saturating_mul(32),
             )
+            .await
+            .map_err(storage_error)?;
+        let observer_node_ids = monitor.observer_policy.resolve(&all_node_ids);
+        let snapshot = status::monitor_status_snapshot_from_parts(
+            &monitor,
+            now,
+            capture,
+            observer_node_ids,
+            repository.as_ref(),
+            &observations,
+        );
+        let latest = state
+            .uptime
+            .latest(&monitor.monitor_id)
             .await
             .map_err(storage_error)?;
         let recent_6h =

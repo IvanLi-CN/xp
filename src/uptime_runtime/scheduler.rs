@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::Utc;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Duration, Instant, MissedTickBehavior},
@@ -10,9 +11,13 @@ use crate::{
     uptime_monitor::{MonitorLifecycle, ServiceMonitor, slot_for},
 };
 
+use super::UptimeHandle;
+
 const SCHEDULED_CONCURRENCY: usize = 32;
 
 /// Runs only exact UTC slots. Delayed ticks and restart gaps intentionally do not cause catch-up.
+/// Each due monitor waits for its scheduled-concurrency permit in its own task, so a full wave
+/// never blocks the one-second tick loop or the next slot.
 pub(crate) fn spawn_uptime_worker(state: AppState) {
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(SCHEDULED_CONCURRENCY));
@@ -20,8 +25,9 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let tick = Instant::now();
-            let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
+            let utc_now = Utc::now();
+            let now = u64::try_from(utc_now.timestamp()).unwrap_or_default();
+            let now_millis = utc_now.timestamp_millis();
             let (monitors, all_observer_node_ids) = {
                 let store = state.store.lock().await;
                 (
@@ -51,65 +57,117 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                 let observer_node_id = state.cluster.node_id.clone();
                 let observer_set_node_ids = monitor.observer_policy.resolve(&all_observer_node_ids);
                 if !repository_ready || !capture_ready {
-                    match uptime
-                        .record_capture_gap(&monitor, observer_node_id, observer_set_node_ids, now)
-                        .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => tracing::warn!(
-                            monitor_id = %monitor.monitor_id,
-                            "uptime capture gap backlog is suspended"
-                        ),
-                        Err(error) => {
-                            tracing::debug!(error = %error, "persist uptime capture gap failed")
-                        }
-                    }
+                    tokio::spawn(record_capture_gap(
+                        uptime,
+                        monitor,
+                        observer_node_id,
+                        observer_set_node_ids,
+                        now,
+                    ));
                     continue;
                 }
-                let slot_deadline = tick + Duration::from_secs(u64::from(monitor.interval_seconds));
-                let Some(permit) = acquire_slot_permit(&permits, slot_deadline).await else {
-                    tracing::debug!(
-                        monitor_id = %monitor.monitor_id,
-                        "uptime scheduled concurrency stayed exhausted through the slot"
-                    );
-                    match uptime
-                        .record_capture_gap(&monitor, observer_node_id, observer_set_node_ids, now)
-                        .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => tracing::warn!(
-                            monitor_id = %monitor.monitor_id,
-                            "uptime capture gap backlog is suspended"
-                        ),
-                        Err(error) => {
-                            tracing::debug!(error = %error, "persist uptime capacity gap failed")
-                        }
-                    }
-                    continue;
-                };
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let observation = uptime
-                        .run(
-                            &monitor,
-                            observer_node_id,
-                            observer_set_node_ids,
-                            now,
-                            false,
-                        )
-                        .await;
-                    if let Err(error) = uptime.record(observation).await {
-                        tracing::debug!(error = %error, "persist uptime observation failed");
-                    }
-                });
+                let slot_deadline = slot_deadline(now_millis, now, monitor.interval_seconds);
+                tokio::spawn(run_due_monitor(
+                    uptime,
+                    monitor,
+                    observer_node_id,
+                    observer_set_node_ids,
+                    now,
+                    slot_deadline,
+                    permits.clone(),
+                ));
             }
         }
     });
 }
 
-/// Waits for a scheduled-concurrency permit until the slot's next boundary. Monitors that are
-/// due in the same slot queue behind the per-node concurrency cap instead of being dropped;
-/// only a slot that still has no permit at its boundary becomes a persisted capture gap.
+/// Runs one due monitor: waits for a scheduled-concurrency permit until the UTC slot boundary,
+/// then executes the check; a monitor that still has no permit at the boundary persists a
+/// capture gap for the slot instead of being dropped silently.
+pub(super) async fn run_due_monitor(
+    uptime: UptimeHandle,
+    monitor: ServiceMonitor,
+    observer_node_id: String,
+    observer_set_node_ids: Vec<String>,
+    slot_unix_seconds: u64,
+    slot_deadline: Instant,
+    permits: Arc<Semaphore>,
+) {
+    let Some(permit) = acquire_slot_permit(&permits, slot_deadline).await else {
+        tracing::debug!(
+            monitor_id = %monitor.monitor_id,
+            "uptime scheduled concurrency stayed exhausted through the slot"
+        );
+        record_capture_gap(
+            uptime,
+            monitor,
+            observer_node_id,
+            observer_set_node_ids,
+            slot_unix_seconds,
+        )
+        .await;
+        return;
+    };
+    let _permit = permit;
+    let observation = uptime
+        .run(
+            &monitor,
+            observer_node_id,
+            observer_set_node_ids,
+            slot_unix_seconds,
+            false,
+        )
+        .await;
+    if let Err(error) = uptime.record(observation).await {
+        tracing::debug!(error = %error, "persist uptime observation failed");
+    }
+}
+
+async fn record_capture_gap(
+    uptime: UptimeHandle,
+    monitor: ServiceMonitor,
+    observer_node_id: String,
+    observer_set_node_ids: Vec<String>,
+    slot_unix_seconds: u64,
+) {
+    match uptime
+        .record_capture_gap(
+            &monitor,
+            observer_node_id,
+            observer_set_node_ids,
+            slot_unix_seconds,
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            monitor_id = %monitor.monitor_id,
+            "uptime capture gap backlog is suspended"
+        ),
+        Err(error) => {
+            tracing::debug!(error = %error, "persist uptime capture gap failed")
+        }
+    }
+}
+
+/// Milliseconds from `now_millis` until the UTC slot ending at `slot_end_unix_seconds` closes.
+/// The permit wait never crosses into the next slot, so a late observation cannot carry the old
+/// slot together with an `observed_at` inside the following slot.
+pub(super) fn slot_remaining_millis(now_millis: i64, slot_end_unix_seconds: u64) -> u64 {
+    let end_millis = i64::try_from(slot_end_unix_seconds)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    u64::try_from(end_millis.saturating_sub(now_millis).max(0)).unwrap_or_default()
+}
+
+fn slot_deadline(now_millis: i64, slot_unix_seconds: u64, interval_seconds: u32) -> Instant {
+    let slot_end_unix_seconds = slot_unix_seconds.saturating_add(u64::from(interval_seconds));
+    Instant::now() + Duration::from_millis(slot_remaining_millis(now_millis, slot_end_unix_seconds))
+}
+
+/// Waits for a scheduled-concurrency permit until the UTC slot boundary. Monitors that are due in
+/// the same slot queue behind the per-node concurrency cap instead of being dropped; only a slot
+/// that still has no permit at its boundary becomes a persisted capture gap.
 pub(super) async fn acquire_slot_permit(
     permits: &Arc<Semaphore>,
     slot_deadline: Instant,
