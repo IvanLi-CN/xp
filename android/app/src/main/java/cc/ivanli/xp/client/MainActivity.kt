@@ -1,11 +1,14 @@
 package cc.ivanli.xp.client
 
+import android.Manifest
 import android.app.Activity
 import android.app.NativeActivity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import java.io.File
@@ -15,6 +18,7 @@ class MainActivity : NativeActivity() {
     companion object {
         private const val TAG = "XPClient"
         private const val REQ_VPN_CONSENT = 4102
+        private const val REQ_POST_NOTIFICATIONS = 4103
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -23,6 +27,20 @@ class MainActivity : NativeActivity() {
         NativeBridge.nativeInit(cfg, false)
         NativeBridge.nativeAttachActivity(this)
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            window?.decorView?.post { requestNotificationPermissionIfNeeded() }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        Log.i(TAG, "requesting POST_NOTIFICATIONS runtime permission")
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
     }
 
     override fun onDestroy() {

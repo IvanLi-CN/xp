@@ -788,7 +788,7 @@ pub async fn build_routing_snapshot_with_protector(
     let mut skipped = std::collections::BTreeSet::new();
     let allow_system =
         protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
-    let mut resolved_cache: HashMap<String, std::result::Result<SocketAddr, String>> =
+    let mut resolved_cache: HashMap<String, std::result::Result<std::net::IpAddr, String>> =
         HashMap::new();
     if compiled.requires_proxy(config.routing.mode) {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
@@ -817,29 +817,35 @@ pub async fn build_routing_snapshot_with_protector(
                         .map(|e| &e.server)
                 };
                 if let Some(server) = server
-                    && !resolved_cache.contains_key(&server.address)
+                    && server.address.parse::<SocketAddr>().is_err()
+                    && let Ok((host, _)) = split_host_port(&server.address)
                 {
-                    to_resolve.insert(server.address.clone());
+                    let key = host.to_ascii_lowercase();
+                    if !resolved_cache.contains_key(&key) {
+                        to_resolve.insert(key);
+                    }
                 }
             }
             let mut join_set = tokio::task::JoinSet::new();
-            for addr in to_resolve {
+            for host in to_resolve {
                 let prot = protector.clone();
                 join_set.spawn(async move {
+                    let probe_addr = format!("{host}:443");
                     let res = resolve_address_with_upstream(
-                        &addr,
+                        &probe_addr,
                         dns_upstream,
                         prot.as_deref(),
                         allow_system,
                     )
                     .await
+                    .map(|sa| sa.ip())
                     .map_err(|err| format!("{err:#}"));
-                    (addr, res)
+                    (host, res)
                 });
             }
             while let Some(joined) = join_set.join_next().await {
-                if let Ok((addr, res)) = joined {
-                    resolved_cache.insert(addr, res);
+                if let Ok((host, res)) = joined {
+                    resolved_cache.insert(host, res);
                 }
             }
             for id in ids {
@@ -860,24 +866,44 @@ pub async fn build_routing_snapshot_with_protector(
                     };
                     (&endpoint.server, endpoint.id.clone())
                 };
-                let remote = match resolved_cache.get(&server.address) {
-                    Some(Ok(remote)) => *remote,
-                    Some(Err(msg)) if strict.contains(&id) => {
-                        return Err(anyhow::anyhow!("{msg}")).with_context(|| {
-                            format!("resolve endpoint {id} ({})", server.address)
-                        });
-                    }
-                    Some(Err(msg)) => {
-                        eprintln!(
-                            "xp-client: skipping optional endpoint {id} ({}): {msg}",
-                            server.address
-                        );
-                        skipped.insert(id);
-                        continue;
-                    }
-                    None => {
-                        skipped.insert(id);
-                        continue;
+                let remote = if let Ok(literal) = server.address.parse::<SocketAddr>() {
+                    literal
+                } else {
+                    let (host, port) = match split_host_port(&server.address) {
+                        Ok(pair) => pair,
+                        Err(error) if strict.contains(&id) => {
+                            return Err(error).with_context(|| {
+                                format!("resolve endpoint {id} ({})", server.address)
+                            });
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "xp-client: skipping optional endpoint {id} ({}): {error}",
+                                server.address
+                            );
+                            skipped.insert(id);
+                            continue;
+                        }
+                    };
+                    match resolved_cache.get(&host.to_ascii_lowercase()) {
+                        Some(Ok(ip)) => SocketAddr::new(*ip, port),
+                        Some(Err(msg)) if strict.contains(&id) => {
+                            return Err(anyhow::anyhow!("{msg}")).with_context(|| {
+                                format!("resolve endpoint {id} ({})", server.address)
+                            });
+                        }
+                        Some(Err(msg)) => {
+                            eprintln!(
+                                "xp-client: skipping optional endpoint {id} ({}): {msg}",
+                                server.address
+                            );
+                            skipped.insert(id);
+                            continue;
+                        }
+                        None => {
+                            skipped.insert(id);
+                            continue;
+                        }
                     }
                 };
                 let pool = match build_pool_with_protector(server, remote, protector.clone()) {

@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
@@ -40,8 +41,9 @@ class XpVpnService : VpnService() {
     private val sessionGen = AtomicLong(0L)
     private var tunInterface: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val physicalNetworks = ConcurrentHashMap<Long, NetworkCapabilities>()
     @Volatile
-    private var lastNetworkHandle: Long? = null
+    private var preferredPhysicalHandle: Long? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
@@ -59,6 +61,7 @@ class XpVpnService : VpnService() {
         }
         // Idempotent: ensures engine exists if started from TileService or Always-on VPN.
         NativeBridge.nativeInit(File(filesDir, "config.json").absolutePath, false)
+        XpTileService.requestSync(this)
         val gen = sessionGen.incrementAndGet()
         val isReload = action == ACTION_RELOAD
         vpnExecutor.execute {
@@ -85,6 +88,7 @@ class XpVpnService : VpnService() {
             mainHandler.post {
                 if (sessionGen.get() == gen) {
                     updateNotification("已连接")
+                    XpTileService.requestSync(this)
                 }
             }
         }
@@ -95,6 +99,7 @@ class XpVpnService : VpnService() {
         sessionGen.incrementAndGet()
         NativeBridge.nativeOnRevoke()
         teardown()
+        XpTileService.requestSync(this)
         super.onRevoke()
     }
 
@@ -155,30 +160,37 @@ class XpVpnService : VpnService() {
 
     private fun registerNetworkCallback(gen: Long) {
         unregisterNetworkCallback()
-        lastNetworkHandle = null
+        physicalNetworks.clear()
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        @Suppress("DEPRECATION")
+        for (network in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(network) ?: continue
+            if (isPhysicalInternet(caps)) {
+                physicalNetworks[network.networkHandle] = caps
+            }
+        }
+        preferredPhysicalHandle = pickPreferredPhysicalHandle()
+        Log.i(TAG, "XpVpnService initial physical network handle=$preferredPhysicalHandle")
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val handle = network.networkHandle
-                val prev = lastNetworkHandle
-                lastNetworkHandle = handle
-                if (prev == null || prev == handle) return
-                vpnExecutor.execute {
-                    if (sessionGen.get() == gen) {
-                        NativeBridge.nativeOnNetworkChanged()
-                    }
+                val caps = cm.getNetworkCapabilities(network) ?: return
+                if (!isPhysicalInternet(caps)) return
+                physicalNetworks[network.networkHandle] = caps
+                reconcilePhysicalNetwork(gen)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (isPhysicalInternet(caps)) {
+                    physicalNetworks[network.networkHandle] = caps
+                } else {
+                    physicalNetworks.remove(network.networkHandle)
                 }
+                reconcilePhysicalNetwork(gen)
             }
 
             override fun onLost(network: Network) {
-                if (lastNetworkHandle == network.networkHandle) {
-                    lastNetworkHandle = null
-                }
-                vpnExecutor.execute {
-                    if (sessionGen.get() == gen) {
-                        NativeBridge.nativeOnNetworkChanged()
-                    }
-                }
+                physicalNetworks.remove(network.networkHandle)
+                reconcilePhysicalNetwork(gen)
             }
         }
         val req = NetworkRequest.Builder()
@@ -187,6 +199,48 @@ class XpVpnService : VpnService() {
             .build()
         cm.registerNetworkCallback(req, cb)
         networkCallback = cb
+    }
+
+    private fun isPhysicalInternet(caps: NetworkCapabilities): Boolean {
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    }
+
+    private fun pickPreferredPhysicalHandle(): Long? {
+        var bestHandle: Long? = null
+        var bestScore = Int.MIN_VALUE
+        for ((handle, caps) in physicalNetworks) {
+            val validated = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                100
+            } else {
+                0
+            }
+            val transport = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 30
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 20
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 10
+                else -> 1
+            }
+            val score = validated + transport
+            if (score > bestScore) {
+                bestScore = score
+                bestHandle = handle
+            }
+        }
+        return bestHandle
+    }
+
+    private fun reconcilePhysicalNetwork(gen: Long) {
+        val next = pickPreferredPhysicalHandle() ?: return
+        val prev = preferredPhysicalHandle
+        if (next == prev) return
+        preferredPhysicalHandle = next
+        Log.i(TAG, "XpVpnService physical network switched prev=$prev next=$next")
+        vpnExecutor.execute {
+            if (sessionGen.get() == gen) {
+                NativeBridge.nativeOnNetworkChanged()
+            }
+        }
     }
 
     private fun unregisterNetworkCallback() {
@@ -208,6 +262,7 @@ class XpVpnService : VpnService() {
         Log.i(TAG, "XpVpnService.teardown")
         closeTunnelOnly()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        XpTileService.requestSync(this)
         stopSelf()
     }
 
@@ -240,6 +295,8 @@ class XpVpnService : VpnService() {
             .setContentTitle("XP")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setContentIntent(pi)
             .addAction(stopAction)

@@ -62,6 +62,8 @@ impl SocketProtector for AndroidSocketProtector {
 pub struct AndroidStatusPayload {
     pub version: String,
     pub connected: bool,
+    #[serde(default)]
+    pub connecting: bool,
     pub revoked: bool,
     pub mtu: u32,
     pub disallowed_apps: Vec<String>,
@@ -377,6 +379,7 @@ impl SingleProcessAndroidEngine {
         AndroidStatusPayload {
             version: xp_client::version().to_owned(),
             connected,
+            connecting: *self.connecting.lock().expect("connecting"),
             revoked: *self.revoked.lock().expect("revoked"),
             mtu,
             disallowed_apps,

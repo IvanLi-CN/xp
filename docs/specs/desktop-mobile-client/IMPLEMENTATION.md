@@ -118,19 +118,21 @@
     未配置冷启动进入 `OnboardView` 及直接加载 `app_android.slint` 的 `Key.Back` 回归测试）与
     `XP.app` `--check-bundle`（`0.2.0`）通过。
   - `VER-DMC-INGRESS-PROTECT`：`xp-proxy-core`（116/116）、`xp-transport`（17/17，含 `GOAWAY`
-    坏连接摘除与 35 次完成探测零 `too_many_resets` 回归）与 `xp-client`（196/196）覆盖回环混合
+    坏连接摘除与 35 次完成探测零 `too_many_resets` 回归）与 `xp-client`（198/198）覆盖回环混合
     代理（`SOCKS5`/`HTTP` 及预绑定 `spawn_with_listener` 移交）、`UDP ASSOCIATE` `0x07` 拒绝、
     域名规则零 DNS 命中、`no-resolve` 惰性内置 `Resolver`、`Direct` 域名拨号、共享 `Metrics`、
-    隧道内真实 HTTP/HTTPS `HEAD` + `END_STREAM` 健康探测、`RealityPool` XMUX 并发/心跳（`4`
-    连接 × `16` 并发、`10s` `PING`、OS TCP keepalive）及坏连接重拨、`Rule` 模式健康感知
-    `dns_route()` 与 `1.8s` 备用节点池故障转移（不回退直连）、`SVCB`/`HTTPS`（`QTYPE 64`/`65`）
-    即时空 `NOERROR`、引导 DNS `AAAA` `NODATA` 短路与受保护 TCP:53/备用 DNS 回退、并行去重
-    节点解析、运行态 `SessionView` 复用 `CompiledRouting`/`HealthRegistry` 与 `https://`
-    探测延迟展示、`Hysteria2` 与 `SocketProtector` 共存、`no_proxy` fail-closed 受保护拉取、
-    Mihomo `dialer-proxy` 链式节点过滤、`hidden: true` 内部组筛选、未固定策略组跳过空
-    `REJECT` 子组（保留显式 `REJECT`）及首页主 `Select` 组摘要、进程内 `SS2022` 系统代理
-    端到端往返、`UtunPacketIo` `10.0.0.2/30 <-> 10.0.0.1/30` 隧道 DNS `DomainAssociation` +
-    `SS2022` 端到端往返，以及持久化壳偏好与 `hard` 档位切换校验。
+    隧道内真实 HTTP/HTTPS `HEAD` + `END_STREAM` 健康探测、流式并发探测与冷启动/健康节点单次
+    确认重试、仅限手动固定 `Select` 组参与的冷启动优先级屏障（消除 `Fallback` 瞬时抢占）、
+    `RealityPool` XMUX 并发/心跳（`4` 连接 × `16` 并发、`10s` `PING`、OS TCP keepalive）及坏
+    连接重拨、`Rule` 模式健康感知 `dns_route()` 与 `1.8s` 备用节点池故障转移（不回退直连）、
+    `SVCB`/`HTTPS`（`QTYPE 64`/`65`）即时空 `NOERROR`、引导 DNS `AAAA` `NODATA` 短路与受保护
+    TCP:53/备用 DNS 回退、按 hostname 并行去重节点解析、运行态 `SessionView` 复用
+    `CompiledRouting`/`HealthRegistry` 与 `https://` 探测延迟展示、`Hysteria2` 与
+    `SocketProtector` 共存、`no_proxy` fail-closed 受保护拉取、Mihomo `dialer-proxy` 链式节点
+    过滤、`hidden: true` 内部组筛选、未固定策略组跳过空 `REJECT` 子组（保留显式 `REJECT`）及
+    首页主 `Select` 组摘要、进程内 `SS2022` 系统代理端到端往返、`UtunPacketIo`
+    `10.0.0.2/30 <-> 10.0.0.1/30` 隧道 DNS `DomainAssociation` + `SS2022` 端到端往返，以及
+    持久化壳偏好与 `hard` 档位切换校验。
   - `VER-DMC-CONFIG-PROJECTION`：`xp-client` 验证 `0600` 原子 `config.json`/`device-id`、
     `X-XP-Client-Device`/`X-XP-Client-Version` 请求头、失败保留旧集合、空集合权威停流、
     `quota.limits[]` 持久化与切换 Mihomo 清空及旧版 `schema_version: 1` 兼容。
@@ -161,11 +163,19 @@
     VPN 启动由 `46.3s` 降至 `~2.0s–3.8s` 且全部节点域名并行解析无跳过；在 `wlan0` 保留手动
     `HttpProxy: [192.0.2.20] 8888` 条件下，`tun0` 注册 `HttpProxy: [127.0.0.1] <port>`
     并通过 `VALIDATED` 校验，本机 `8888` 零旁路连接；交叉核验出口 IP：`proxy-a`（`rule`
-    模式）下 `tun0` 与 Chrome 均为 `<proxy-exit-a>`，`proxy-b`（`global` 模式）下 `tun0` 与
-    Chrome 均为 `<proxy-exit-b>`，国内直连 `cip.cc` 为 `<direct-exit>`（直连宽带）。
+    模式）下 `tun0` 与 Chrome 均为 `<proxy-exit-a>`，`proxy-b`（`global` 及 `rule` 模式
+    `t=4/8/12/18/26/34s` 轮询）下 `tun0` 与 Chrome 均为 `<proxy-exit-b>`（零回退抖动），国内
+    直连 `cip.cc` 为 `<direct-exit>`（直连宽带）。另在同一设备完成系统集成闭环验证：
+    - 通知权限与「断开」：冷启动弹出 `POST_NOTIFICATIONS` 授权框，授权后常驻 `id=1001` 通知
+      （`category=service`、`vis=PUBLIC`），展开卡片点击「断开」即触发 `ACTION_STOP` 销毁
+      `tun0` 并移除通知。
+    - 控制中心快捷磁贴：添加 `XpTileService` 后热态面板常开连续点击完成 `XP · 已连接` →
+      `XP · 未连接` → `XP · 已连接` 实时翻转与隧道启停。
+    - Wi-Fi ↔ 5G NR 漫游与息屏保活：关闭 Wi-Fi 切至 `ccmni2`（`CELLULAR|VPN`、`VALIDATED`）
+      后 `tun0` 与 Chrome 均保持 `<proxy-exit-a>`；切回 Wi-Fi `Wi-Fi` 后触发物理网络句柄切换并在
+      `232ms` 内重解析 4 个唯一域名（零重复跳过）；`45s` `Dozing` 息屏后单进程与 `tun0` 存活，
+      唤醒即恢复 `<proxy-exit-a>`。
 - 待外部环境或授权后补齐的验证：
-  - Android 实机 Wi-Fi/蜂窝网络切换漫游、通知栏「断开」按钮及快捷磁贴手动交互（
-    `VER-DMC-ANDROID-DEVICE` 可选扩展项）：本次 Android 13 device 测试未触发跨网切换与人工磁贴/通知操作。
   - macOS 真实 `networksetup` Wi-Fi 系统代理切换与崩溃恢复、root `launchd` `xp-tun-helper`
     实机 `utun` 路由/DNS 切换及真实 Keychain 弹窗验证（`VER-DMC-MACOS-HOST`）：自动化测试未
     修改宿主网络或 Keychain。
@@ -222,14 +232,22 @@
   `jni_bridge.rs` 在加载 Rust 库前设置 `SLINT_FONT_PATH` 规避 ColorOS `SysSans-Hant` 漏显简体字。
   已通过线上 `CC` 配置压测（`W2_HTTPS 18/18`、`Q65_HTTPS` 空 `NOERROR`、零 `too_many_resets`）与
   Android 16 device（Android 16 / API 36）实机验证。
-- Android VPN 回环 `HttpProxy` 覆盖与并行引导 DNS 修复（当前工作区）：在 `local_proxy.rs`/
-  `runtime.rs`/`session.rs` 增加预绑定回环监听器移交，在 `engine.rs`/`jni_bridge.rs`/
-  `NativeBridge.kt`/`XpVpnService.kt` 于 API 29+ `builder.establish()` 前预留 `127.0.0.1:0`
-  并调用 `setHttpProxy`，消除底层 Wi-Fi 代理旁路节点分流；在 `dns.rs` 对 `AAAA` `NODATA` 与
-  `NXDOMAIN` 即时短路、收紧引导 UDP 超时至 `1.5s` 并补齐受保护 TCP:53 与备用公网 DNS 回退，在
-  `config.rs` 以 `JoinSet` 并行去重解析端点地址。Android 16 device实机验证 `proxy-a`、
-  `proxy-b` 与国内 `DIRECT` 出口 IP 分别对齐 `<proxy-exit-a>`、`<proxy-exit-b>` 与
-  `<direct-exit>`，零 Wi-Fi 代理旁路。
+- Android VPN 回环 `HttpProxy` 覆盖与并行引导 DNS 修复（Commit `56fb5444`）：在
+  `local_proxy.rs`/`runtime.rs`/`session.rs` 增加预绑定回环监听器移交，在 `engine.rs`/
+  `jni_bridge.rs`/`NativeBridge.kt`/`XpVpnService.kt` 于 API 29+ `builder.establish()` 前预留
+  `127.0.0.1:0` 并调用 `setHttpProxy`，消除底层 Wi-Fi 代理旁路节点分流；在 `dns.rs` 对 `AAAA`
+  `NODATA` 与 `NXDOMAIN` 即时短路、收紧引导 UDP 超时至 `1.5s` 并补齐受保护 TCP:53 与备用公网
+  DNS 回退，在 `config.rs` 以 `JoinSet` 并行去重解析端点地址。Android 16 device实机验证
+  `proxy-a`、`proxy-b` 与国内 `DIRECT` 出口 IP 分别对齐 `<proxy-exit-a>`、
+  `<proxy-exit-b>` 与 `<direct-exit>`，零 Wi-Fi 代理旁路。
+- Fallback 冷探活防抖与 Android 通知/磁贴/漫游修复（当前工作区）：`policy_probe.rs` 仅将手动
+  固定（`selected.is_some()`）的非 `GLOBAL` `Select` 组纳入优先探测集合，`health.rs` 改为
+  `16` 并发流式 `JoinSet`、对冷启动/健康节点增加单次确认重试，并在冷启动屏障期间缓冲非优先
+  结果；`config.rs` 改按小写 hostname 缓存并复用引导解析结果；`MainActivity.kt` 在 API 33+
+  申请 `POST_NOTIFICATIONS`；`XpTileService.kt` 补充 `nativeInit`、`connecting` 状态及面板
+  常开时 `activeInstance` 即时刷新；`XpVpnService.kt` 改用基于 `VALIDATED` 与传输优先级的物理
+  网络表追踪 Wi-Fi ↔ 5G 切换并在建链/断开时联动磁贴。已在Android 16 device完成 4 项真机闭环
+  验收。
 
 ## References
 

@@ -9,7 +9,7 @@
 use crate::dispatch::{Dispatcher, RoutingSnapshot, direct_connect};
 use crate::dns::Resolver;
 use crate::policy_groups::{DIRECT_PROBE_ID, HealthRegistry, ProbeTarget};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use url::Url;
 use xp_transport::{Flow, Pool, Target};
 
-const PROBE_BATCH: usize = 8;
+const PROBE_CONCURRENCY: usize = 16;
 
 type ProbeKey = (String, String, String, u64, u64);
 
@@ -112,33 +112,141 @@ async fn probe_snapshot(
         return;
     }
     let health = snapshot.rules.groups.health();
+    let priority_ids = snapshot.rules.groups.active_selected_endpoints();
     let mut observed_dns = snapshot.dns_route();
-    for batch in targets.chunks(PROBE_BATCH) {
-        let mut tasks = JoinSet::new();
-        for target in batch {
-            let snapshot = snapshot.clone();
-            let health = health.clone();
-            let target = target.clone();
-            tasks.spawn(async move {
-                probe_one(&snapshot, &target, &health).await;
-            });
-        }
-        while let Some(result) = tasks.join_next().await {
-            if let Err(error) = result
-                && !error.is_cancelled()
-            {
-                eprintln!("xp-client: health probe task failed: {error}");
-            }
+    let snap = Arc::clone(&snapshot);
+    run_probe_schedule(
+        &health,
+        targets,
+        &priority_ids,
+        move |target, retry_on_first_fail| {
+            let snap = Arc::clone(&snap);
+            async move { probe_target_with_retry(&snap, &target, retry_on_first_fail).await }
+        },
+        || {
             let current_dns = snapshot.dns_route();
             if current_dns != observed_dns {
                 resolver.clear();
                 observed_dns = current_dns;
             }
+        },
+    )
+    .await;
+}
+
+async fn run_probe_schedule<F, Fut>(
+    health: &HealthRegistry,
+    targets: Vec<ProbeTarget>,
+    priority_ids: &BTreeSet<String>,
+    probe_fn: F,
+    mut on_published: impl FnMut(),
+) where
+    F: Fn(ProbeTarget, bool) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (bool, u64)> + Send + 'static,
+{
+    let probe_fn = Arc::new(probe_fn);
+    let mut pending_priority = targets
+        .iter()
+        .filter(|t| {
+            priority_ids.contains(&t.endpoint_id)
+                && health.endpoint(&t.endpoint_id, Some(&t.url)).is_none()
+        })
+        .count();
+    let mut deferred: Vec<(String, String, bool, u64)> = Vec::new();
+    let mut iter = targets.into_iter();
+    let mut tasks = JoinSet::new();
+
+    let spawn_next = |tasks: &mut JoinSet<_>, target: ProbeTarget| {
+        let is_priority_cold = priority_ids.contains(&target.endpoint_id)
+            && health
+                .endpoint(&target.endpoint_id, Some(&target.url))
+                .is_none();
+        let retry_on_first_fail = target.endpoint_id != DIRECT_PROBE_ID
+            && health
+                .endpoint(&target.endpoint_id, Some(&target.url))
+                .is_none_or(|h| h.healthy);
+        let probe_fn = Arc::clone(&probe_fn);
+        tasks.spawn(async move {
+            let (healthy, latency) = probe_fn(target.clone(), retry_on_first_fail).await;
+            (
+                target.endpoint_id,
+                target.url,
+                is_priority_cold,
+                healthy,
+                latency,
+            )
+        });
+    };
+
+    for _ in 0..PROBE_CONCURRENCY {
+        let Some(target) = iter.next() else { break };
+        spawn_next(&mut tasks, target);
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Some(next_target) = iter.next() {
+            spawn_next(&mut tasks, next_target);
         }
+        let (endpoint_id, url, is_priority_cold, healthy, latency) = match result {
+            Ok(item) => item,
+            Err(error) => {
+                if !error.is_cancelled() {
+                    eprintln!("xp-client: health probe task failed: {error}");
+                }
+                continue;
+            }
+        };
+        if is_priority_cold || pending_priority == 0 {
+            health.record(&endpoint_id, &url, healthy, latency);
+            if is_priority_cold && pending_priority > 0 {
+                pending_priority -= 1;
+            }
+            if pending_priority == 0 && !deferred.is_empty() {
+                for (id, durl, dhealthy, dlatency) in deferred.drain(..) {
+                    health.record(&id, &durl, dhealthy, dlatency);
+                }
+            }
+            on_published();
+        } else {
+            deferred.push((endpoint_id, url, healthy, latency));
+        }
+    }
+    if !deferred.is_empty() {
+        for (id, durl, dhealthy, dlatency) in deferred.drain(..) {
+            health.record(&id, &durl, dhealthy, dlatency);
+        }
+        on_published();
     }
 }
 
-async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &HealthRegistry) {
+async fn run_with_retry<F, Fut>(retry_on_first_fail: bool, mut attempt: F) -> (bool, u64)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (bool, u64)>,
+{
+    let first = attempt().await;
+    if first.0 || !retry_on_first_fail {
+        return first;
+    }
+    attempt().await
+}
+
+async fn probe_target_with_retry(
+    snapshot: &RoutingSnapshot,
+    target: &ProbeTarget,
+    retry_on_first_fail: bool,
+) -> (bool, u64) {
+    let direct = target.endpoint_id == DIRECT_PROBE_ID;
+    let has_pool = !direct && snapshot.pools.contains_key(&target.endpoint_id);
+    if !direct && !has_pool {
+        return (false, 0);
+    }
+    run_with_retry(retry_on_first_fail && has_pool, || {
+        execute_probe(snapshot, target)
+    })
+    .await
+}
+
+async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> (bool, u64) {
     let direct = target.endpoint_id == DIRECT_PROBE_ID;
     let pool = if direct {
         None
@@ -146,8 +254,7 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
         snapshot.pools.get(&target.endpoint_id).cloned()
     };
     if !direct && pool.is_none() {
-        health.record(&target.endpoint_id, &target.url, false, 0);
-        return;
+        return (false, 0);
     }
     let started = Instant::now();
     let probe = async {
@@ -188,12 +295,7 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
     };
     let outcome = tokio::time::timeout(Duration::from_millis(target.timeout_ms), probe).await;
     let latency = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    health.record(
-        &target.endpoint_id,
-        &target.url,
-        matches!(outcome, Ok(true)),
-        latency,
-    );
+    (matches!(outcome, Ok(true)), latency)
 }
 
 fn probe_tls_connector() -> Option<tokio_rustls::TlsConnector> {
@@ -421,5 +523,161 @@ mod tests {
         .await;
         server_task.await.expect("server task");
         assert!(ok);
+    }
+
+    #[tokio::test]
+    async fn cold_or_healthy_probe_retries_once_before_marking_unhealthy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let (ok, latency) = run_with_retry(true, || {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            async move { if n == 0 { (false, 5000) } else { (true, 420) } }
+        })
+        .await;
+        assert!(ok);
+        assert_eq!(latency, 420);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let attempts2 = AtomicUsize::new(0);
+        let (ok2, _) = run_with_retry(true, || {
+            attempts2.fetch_add(1, Ordering::SeqCst);
+            async { (false, 5000) }
+        })
+        .await;
+        assert!(!ok2);
+        assert_eq!(attempts2.load(Ordering::SeqCst), 2);
+
+        let attempts3 = AtomicUsize::new(0);
+        let (ok3, _) = run_with_retry(false, || {
+            attempts3.fetch_add(1, Ordering::SeqCst);
+            async { (false, 5000) }
+        })
+        .await;
+        assert!(!ok3);
+        assert_eq!(attempts3.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn priority_cold_gate_prevents_fast_secondary_from_preempting_selected_fallback_primary()
+    {
+        use crate::policy_groups::{
+            CompiledGroups, GroupType, PolicyContext, PolicyEndpoint, ProxyGroup,
+        };
+        use crate::routing::{PolicyTarget, ResolvedTarget};
+        use std::collections::BTreeMap;
+
+        let url = "https://www.gstatic.com/generate_204";
+        let endpoints = vec![
+            PolicyEndpoint {
+                id: "ep_fast".into(),
+                name: "fast".into(),
+            },
+            PolicyEndpoint {
+                id: "ep_slow".into(),
+                name: "slow".into(),
+            },
+        ];
+        let mk = |name: &str, kind: GroupType, proxies: &[&str], u: Option<&str>| ProxyGroup {
+            name: name.into(),
+            kind,
+            proxies: proxies.iter().map(|s| (*s).into()).collect(),
+            url: u.map(str::to_owned),
+            interval: Some(30),
+            tolerance: Some(0),
+            timeout: Some(5000),
+            default_selected: None,
+            strategy: None,
+            lazy: false,
+            hidden: false,
+            disable_udp: false,
+        };
+        let groups = vec![
+            mk("Sel", GroupType::Select, &["ep_fast", "ep_slow"], None),
+            mk("UnpinnedRegion", GroupType::Select, &["ep_fast"], None),
+            mk(
+                "Auto",
+                GroupType::UrlTest,
+                &["ep_fast", "ep_slow"],
+                Some(url),
+            ),
+            mk("FB", GroupType::Fallback, &["Sel", "Auto"], Some(url)),
+        ];
+        let selections = BTreeMap::from([("Sel".to_owned(), "ep_slow".to_owned())]);
+        let compiled = CompiledGroups::compile(
+            &groups,
+            &selections,
+            PolicyContext {
+                endpoints: &endpoints,
+                selected_endpoint: Some("ep_slow"),
+                legacy_server: false,
+            },
+        )
+        .expect("compile");
+        let health = compiled.health();
+        let priority: BTreeSet<String> = compiled.active_selected_endpoints();
+        assert!(priority.contains("ep_slow"));
+        assert!(!priority.contains("ep_fast"));
+
+        let targets = compiled.probe_targets();
+        assert_eq!(targets[0].endpoint_id, "ep_slow");
+
+        let mut dipped_to_fast = false;
+        run_probe_schedule(
+            &health,
+            targets.clone(),
+            &priority,
+            |target, _| async move {
+                if target.endpoint_id == "ep_fast" {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    (true, 40)
+                } else {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    (true, 180)
+                }
+            },
+            || {
+                let chosen = compiled.resolve_target_readonly(&PolicyTarget::Group("FB".into()));
+                if chosen == ResolvedTarget::Endpoint("ep_fast".into()) {
+                    dipped_to_fast = true;
+                }
+            },
+        )
+        .await;
+        assert!(!dipped_to_fast, "must not preempt cold selected primary");
+        assert_eq!(
+            compiled.resolve_target_readonly(&PolicyTarget::Group("FB".into())),
+            ResolvedTarget::Endpoint("ep_slow".into())
+        );
+
+        let compiled_fail = CompiledGroups::compile(
+            &groups,
+            &selections,
+            PolicyContext {
+                endpoints: &endpoints,
+                selected_endpoint: Some("ep_slow"),
+                legacy_server: false,
+            },
+        )
+        .expect("compile fail");
+        let health_fail = compiled_fail.health();
+        run_probe_schedule(
+            &health_fail,
+            targets,
+            &priority,
+            |target, _| async move {
+                if target.endpoint_id == "ep_fast" {
+                    (true, 40)
+                } else {
+                    (false, 5000)
+                }
+            },
+            || {},
+        )
+        .await;
+        assert_eq!(
+            compiled_fail.resolve_target_readonly(&PolicyTarget::Group("FB".into())),
+            ResolvedTarget::Endpoint("ep_fast".into())
+        );
     }
 }

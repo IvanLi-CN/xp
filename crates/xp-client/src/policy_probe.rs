@@ -189,6 +189,48 @@ impl CompiledGroups {
             .clamp(5, 300)
     }
 
+    /// Returns concrete endpoints explicitly pinned by non-GLOBAL `Select` groups.
+    pub fn active_selected_endpoints(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for group in self.groups.values() {
+            if group.kind != super::GroupType::Select
+                || group.name == "GLOBAL"
+                || group.selected.is_none()
+            {
+                continue;
+            }
+            let mut visited = BTreeSet::new();
+            self.collect_selected_endpoint(&group.name, &mut visited, &mut out);
+        }
+        out
+    }
+
+    fn collect_selected_endpoint(
+        &self,
+        name: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        if !visited.insert(name.to_owned()) {
+            return;
+        }
+        if let Some(group) = self.groups.get(name)
+            && group.kind == super::GroupType::Select
+            && let Some(member) = self.choose_member_inner(group, None, visited, false)
+        {
+            match member {
+                GroupMember::Endpoint(id) => {
+                    out.insert(id);
+                }
+                GroupMember::Group(child) => {
+                    self.collect_selected_endpoint(&child, visited, out);
+                }
+                GroupMember::Direct | GroupMember::Proxy | GroupMember::Reject => {}
+            }
+        }
+        visited.remove(name);
+    }
+
     pub fn probe_targets(&self) -> Vec<ProbeTarget> {
         let mut specs: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
         for group in self.groups.values() {
@@ -213,7 +255,8 @@ impl CompiledGroups {
                     .or_insert((interval_secs, timeout_ms));
             }
         }
-        specs
+        let priority = self.active_selected_endpoints();
+        let mut targets: Vec<ProbeTarget> = specs
             .into_iter()
             .map(
                 |((endpoint_id, url), (interval_secs, timeout_ms))| ProbeTarget {
@@ -228,7 +271,23 @@ impl CompiledGroups {
                     timeout_ms,
                 },
             )
-            .collect()
+            .collect();
+        targets.sort_by(|a, b| {
+            let rank = |id: &str| {
+                if priority.contains(id) {
+                    0u8
+                } else if id == DIRECT_PROBE_ID {
+                    2u8
+                } else {
+                    1u8
+                }
+            };
+            rank(&a.endpoint_id)
+                .cmp(&rank(&b.endpoint_id))
+                .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+                .then_with(|| a.url.cmp(&b.url))
+        });
+        targets
     }
 
     fn collect_probe_members(

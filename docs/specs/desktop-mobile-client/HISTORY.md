@@ -81,15 +81,20 @@
   简体/泛 CJK 字体）并由 `resolve_android_slint_font_path` 单元测试固化。已在Android 16 device
   通过线上 Mihomo 配置实测（`tun0` `VALIDATED`，Google/GitHub/YouTube 逾 `24 MB` 流量，零
   `too_many_resets`）。
-- Android VPN 回环 `HttpProxy` 覆盖与并行引导 DNS 修复：在Android 16 device核验出口 IP 时发现
-  底层 Wi-Fi 手动代理（`192.0.2.20:8888`）导致 Chrome 绕过选中节点命中 `LocalAreaNetwork`
-  直连规则，同时顺序未去重的 UDP 引导 DNS 对 IPv4-only 节点 `AAAA` `NODATA` 持续重试，造成启动
-  阻塞 `46.3s` 并跳过 `proxy-b`。通过在 API 29+ `VpnService.Builder.setHttpProxy` 注册预绑定
-  的 `127.0.0.1:0` 回环混合代理，并为引导 DNS 增加 `NODATA`/`NXDOMAIN` 短路、受保护 TCP:53 与
-  备用公网 DNS 回退及 `JoinSet` 并行去重解析，启动缩至 `~2.0s–3.8s`，`proxy-a`、
-  `proxy-b` 与国内 `DIRECT` 出口 IP 在 `tun0` 与 Chrome 均与所选节点一致且零旁路连接；另实测
-  记录 `CC` 配置中 `💎 节点选择`（`fallback`）在冷启动探活超时或单次抖动时会按 Mihomo 语义临时
-  回退至 `🤯 落地` 并在下轮 30s 探活成功后切回。
+- Commit `56fb5444`（Android VPN 回环 `HttpProxy` 覆盖与并行引导 DNS 修复）：在Android 16 设备 Android 16 device核验出口 IP 时发现底层 Wi-Fi 手动代理（`192.0.2.20:8888`）导致 Chrome 绕过选中节点
+  命中 `LocalAreaNetwork` 直连规则，同时顺序未去重的 UDP 引导 DNS 对 IPv4-only 节点 `AAAA`
+  `NODATA` 持续重试，造成启动阻塞 `46.3s` 并跳过 `proxy-b`。通过在 API 29+
+  `VpnService.Builder.setHttpProxy` 注册预绑定的 `127.0.0.1:0` 回环混合代理，并为引导 DNS
+  增加 `NODATA`/`NXDOMAIN` 短路、受保护 TCP:53 与备用公网 DNS 回退及 `JoinSet` 并行去重解析，
+  启动缩至 `~2.0s–3.8s`，`proxy-a`、`proxy-b` 与国内 `DIRECT` 出口 IP 在 `tun0` 与
+  Chrome 均与所选节点一致且零旁路连接。
+- Fallback 冷探活防抖与 Android 通知/磁贴/漫游真机验收：定位 4 处真实缺陷——`health.rs`
+  固定 `chunks(8)` 队头阻塞与 `active_selected_endpoints()` 混入未固定地区 `Select` 组导致
+  `proxy-a` 抢占 `proxy-b`；`MainActivity.kt` 未在 Android 13+ 申请
+  `POST_NOTIFICATIONS`；`XpTileService.kt` 缺少 `nativeInit`、`connecting` 感知与常开面板
+  刷新；`XpVpnService.kt` 在 `onLost` 置空句柄导致 Wi-Fi → 5G 切换跳过
+  `nativeOnNetworkChanged()`。全部修复并补齐 `config.rs` 按 hostname 去重缓存后，在Android 16 设备 Android 16版通过通知「断开」、快捷磁贴热态常开翻转、Wi-Fi ↔ 5G NR 漫游与 `45s` `Dozing` 息屏、
+  以及 `rule` + `proxy-b` 连续 `4–34s` 零回退（全为 `<proxy-exit-b>`）验收。
 
 ## References
 

@@ -154,8 +154,11 @@ fn android_hooks_delegate_toggle_recover_reload_and_copy() {
     let hooks = AndroidPlatformHooks::new(Arc::clone(&engine));
     hooks.handle_connection_toggle(false).unwrap().unwrap();
     assert!(engine.is_connecting());
+    assert!(engine.status_payload().connecting);
+    assert!(engine.status_json().contains("\"connecting\":true"));
     engine.on_vpn_permission_denied("未授予 VPN 权限");
     assert!(!engine.is_connecting());
+    assert!(!engine.status_payload().connecting);
     assert_eq!(engine.last_error().as_deref(), Some("未授予 VPN 权限"));
 
     hooks.handle_connection_toggle(true).unwrap().unwrap();
