@@ -280,3 +280,58 @@ fn on_dial_failed_matches_max_failed_times_window_and_connection_refused() {
         BTreeSet::from(["FB".to_owned()])
     );
 }
+
+#[tokio::test]
+async fn direct_probe_requires_http_response_not_bare_tcp_accept() {
+    let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bare listener");
+    let bare_addr = bare_listener.local_addr().expect("bare addr");
+    let bare_task = tokio::spawn(async move {
+        let (mut socket, _) = bare_listener.accept().await.expect("accept bare");
+        let _ = socket.shutdown().await;
+    });
+    let dns = "1.1.1.1:53".parse().unwrap();
+    assert!(
+        !probe_direct_address(
+            bare_addr,
+            "http://example.com/generate_204",
+            "example.com",
+            None,
+            dns,
+        )
+        .await
+    );
+    bare_task.await.expect("bare task");
+
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind http listener");
+    let http_addr = http_listener.local_addr().expect("http addr");
+    let http_task = tokio::spawn(async move {
+        let (mut socket, _) = http_listener.accept().await.expect("accept http");
+        let mut req = Vec::new();
+        socket.read_to_end(&mut req).await.expect("read req");
+        assert!(
+            req.starts_with(b"HEAD /generate_204 HTTP/1.1\r\n"),
+            "unexpected request: {}",
+            String::from_utf8_lossy(&req)
+        );
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("write response");
+        let _ = socket.shutdown().await;
+    });
+    assert!(
+        probe_direct_address(
+            http_addr,
+            "http://example.com/generate_204",
+            "example.com",
+            None,
+            dns,
+        )
+        .await
+    );
+    http_task.await.expect("http task");
+}

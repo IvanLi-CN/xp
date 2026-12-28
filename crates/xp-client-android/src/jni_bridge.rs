@@ -56,6 +56,10 @@ pub extern "C" fn android_main(app: slint::android::AndroidApp) {
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("."));
+    let _ = xp_client::client_log::init_log_file(
+        data_dir.join("xp-client.log"),
+        xp_client::client_log::DEFAULT_MAX_LOG_BYTES,
+    );
     let config_path = data_dir.join("config.json");
     let _ = slint::android::init(app);
     let Ok(engine) = SingleProcessAndroidEngine::global(config_path, ResourceProfile::Soft) else {
@@ -113,7 +117,16 @@ pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeInit(
     } else {
         ResourceProfile::Soft
     };
-    let _ = SingleProcessAndroidEngine::global(PathBuf::from(String::from(path_str)), profile);
+    let cfg_path = PathBuf::from(String::from(path_str));
+    if let Some(dir) = cfg_path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        let _ = xp_client::client_log::init_log_file(
+            dir.join("xp-client.log"),
+            xp_client::client_log::DEFAULT_MAX_LOG_BYTES,
+        );
+    }
+    let _ = SingleProcessAndroidEngine::global(cfg_path, profile);
 }
 
 #[unsafe(no_mangle)]

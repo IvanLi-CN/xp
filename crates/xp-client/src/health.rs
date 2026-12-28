@@ -129,7 +129,14 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
         let batch = collect_due_batch(&snapshot, &mut next_due, now);
         if !batch.targets.is_empty() {
             let dns_before = snapshot.dns_route();
-            let before = snapshot_group_targets(&snapshot, &batch.active_groups);
+            let all_dynamic_groups: BTreeSet<String> = snapshot
+                .rules
+                .groups
+                .group_probe_specs()
+                .into_iter()
+                .map(|s| s.group_name)
+                .collect();
+            let before = snapshot_group_targets(&snapshot, &all_dynamic_groups);
             let probe = probe_batch(snapshot.clone(), batch.targets.clone());
             tokio::pin!(probe);
             let cancelled = tokio::select! {
@@ -277,12 +284,17 @@ async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> (boo
         for address in addresses {
             let protector = snapshot.protector.clone();
             let dns_upstream = snapshot.dns_upstream;
-            let host = address.ip().to_string();
-            let port = address.port();
+            let raw_url = target.url.clone();
+            let tls_host = host.clone();
             tasks.spawn(async move {
-                direct_connect(&Target::new(host, port), protector.as_deref(), dns_upstream)
-                    .await
-                    .is_ok()
+                probe_direct_address(
+                    address,
+                    &raw_url,
+                    &tls_host,
+                    protector.as_deref(),
+                    dns_upstream,
+                )
+                .await
             });
         }
         let mut reachable = false;
@@ -298,6 +310,20 @@ async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> (boo
     let outcome = tokio::time::timeout(Duration::from_millis(target.timeout_ms), probe).await;
     let latency = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     (matches!(outcome, Ok(true)), latency)
+}
+
+pub(crate) async fn probe_direct_address(
+    address: SocketAddr,
+    raw_url: &str,
+    host: &str,
+    protector: Option<&dyn xp_transport::SocketProtector>,
+    dns_upstream: SocketAddr,
+) -> bool {
+    let target = Target::new(address.ip().to_string(), address.port());
+    let Ok(flow) = direct_connect(&target, protector, dns_upstream).await else {
+        return false;
+    };
+    probe_http_flow(flow, raw_url, host).await
 }
 
 fn probe_tls_connector() -> Option<tokio_rustls::TlsConnector> {

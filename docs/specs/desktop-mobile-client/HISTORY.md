@@ -132,6 +132,13 @@
   `onDialFailed`/`onDialSuccess` 被动触发重测（移除探测重试与冷启动屏障）；新增
   `Resolver::clear_cache()` 保留 `DomainAssociation`；修复 `Direct` 域名经引导 DNS 直连拨号；
   新增 `0600` 滚动日志 `client_log.rs` 与 `xp-tun-helper` 并发状态查询。
+- `DIRECT` 探测对齐、Android 滚动日志接线与Android 16 设备真机发布包复核：将 `health.rs` 中 `DIRECT`
+  健康探测由裸 TCP 建连对齐为完整 TLS/HTTP `HEAD`（`probe_direct_address`）并补齐全部动态组
+  的间接切换日志；在 `jni_bridge.rs` 接入 `<files_dir>/xp-client.log` 滚动日志并在
+  `.gitignore` 忽略 Android 生成产物。经 NDK r30 构建并签名双 ABI release APK 后原位覆盖安装
+  至Android 16 设备 `arm64-v8a`（`arm64-v8a`），实测单进程、`tun0` `VALIDATED`、回环 `HttpProxy`、
+  `PROXY`/`DIRECT`/`REJECT` 路由及返回桌面后台保活全部通过且零异常；macOS `TUN Mode` 国内
+  分流稳定性调优延后至后续阶段，`System Proxy Mode` 已实机验证可用。
 
 ## References
 
