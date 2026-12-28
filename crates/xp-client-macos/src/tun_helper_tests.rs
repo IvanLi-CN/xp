@@ -273,3 +273,61 @@ fn abrupt_eof_restores_saved_dns_snapshot() {
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }
+
+struct OrderDnsRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl CommandRunner for OrderDnsRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+        self.calls.lock().expect("calls").push((
+            program.to_owned(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        ));
+        match (program, args) {
+            ("/usr/sbin/networksetup", ["-listnetworkserviceorder"]) => {
+                Ok("(1) PPPoE\n(Hardware Port: USB LAN, Device: en7)\n\n\
+                 (2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n\
+                 (3) Tailscale\n(Hardware Port: io.tailscale.ipn.macsys, Device: )\n"
+                    .to_owned())
+            }
+            ("/sbin/route", ["-n", "get", "default"]) => {
+                Ok("  gateway: 192.168.1.1\n  interface: en0\n".to_owned())
+            }
+            ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]) => Ok("1.1.1.1\n".to_owned()),
+            _ => Ok(String::new()),
+        }
+    }
+}
+
+#[test]
+fn os_route_dns_ops_clears_stale_split_routes_and_targets_active_service() {
+    let snap = scratch_snapshot("stale-order");
+    let runner = Arc::new(OrderDnsRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    let ops = OsRouteDnsOps::with_snapshot_path(runner.clone(), snap.clone());
+    ops.apply("utun7", 1420, &[]).unwrap();
+
+    let calls = runner.calls.lock().unwrap();
+    let del_pos = calls
+        .iter()
+        .position(|(p, a)| p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "0.0.0.0/1"])
+        .expect("stale 0.0.0.0/1 delete");
+    let add_pos = calls
+        .iter()
+        .position(|(p, a)| {
+            p == "/sbin/route" && a == &vec!["-n", "add", "-net", "0.0.0.0/1", "10.0.0.1"]
+        })
+        .expect("0.0.0.0/1 add");
+    assert!(del_pos < add_pos);
+    let dns_targets: Vec<&str> = calls
+        .iter()
+        .filter(|(p, a)| {
+            p == "/usr/sbin/networksetup" && a.first().map(String::as_str) == Some("-setdnsservers")
+        })
+        .map(|(_, a)| a[1].as_str())
+        .collect();
+    assert_eq!(dns_targets, vec!["Wi-Fi"]);
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
+}

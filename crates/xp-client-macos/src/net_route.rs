@@ -31,7 +31,13 @@ pub fn parse_default_route(output: &str) -> Result<PhysicalUplink> {
         }
     }
     let iface = interface.context("default route output has no interface")?;
-    if iface.starts_with("utun") || iface.starts_with("lo") {
+    if iface.starts_with("utun") {
+        bail!(
+            "default route points at virtual interface '{iface}' \
+             (close other TUN VPNs before enabling XP TUN mode)"
+        );
+    }
+    if iface.starts_with("lo") {
         bail!("default route points at non-physical interface '{iface}'");
     }
     Ok(PhysicalUplink {
@@ -74,6 +80,38 @@ pub fn build_uplink_protector(
     Ok((uplink, protector))
 }
 
+/// Fail-closed protector used when physical uplink detection fails in TUN mode.
+#[derive(Debug, Clone)]
+pub struct FailClosedSocketProtector {
+    reason: String,
+}
+
+impl FailClosedSocketProtector {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl SocketProtector for FailClosedSocketProtector {
+    #[cfg(unix)]
+    fn protect_fd(&self, _fd: std::os::fd::RawFd, _is_ipv6: bool) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            self.reason.clone(),
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn protect_none(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            self.reason.clone(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,8 +143,25 @@ destination: default
     #[test]
     fn rejects_utun_or_loopback_default_route() {
         let utun = "   interface: utun4\n";
-        assert!(parse_default_route(utun).is_err());
+        let err = parse_default_route(utun).unwrap_err().to_string();
+        assert!(err.contains("utun4") && err.contains("TUN"), "{err}");
         let lo = "   interface: lo0\n";
         assert!(parse_default_route(lo).is_err());
+    }
+
+    #[test]
+    fn fail_closed_protector_blocks_outbound_sockets() {
+        let protector = FailClosedSocketProtector::new("utun4 active");
+        #[cfg(unix)]
+        {
+            let err = protector.protect_fd(7, false).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("utun4 active"));
+        }
+        #[cfg(not(unix))]
+        {
+            let err = protector.protect_none().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
     }
 }

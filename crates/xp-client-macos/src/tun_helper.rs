@@ -196,11 +196,8 @@ impl OsRouteDnsOps {
     }
 
     fn capture_dns_snapshot(&self) -> Result<TunDnsSnapshot> {
-        let raw_services = self
-            .runner
-            .run("/usr/sbin/networksetup", &["-listallnetworkservices"])?;
         let mut services = Vec::new();
-        for service in crate::system_proxy::parse_enabled_services(&raw_services) {
+        for service in crate::system_proxy::resolve_target_services(self.runner.as_ref())? {
             let raw_dns = self
                 .runner
                 .run("/usr/sbin/networksetup", &["-getdnsservers", &service])?;
@@ -267,6 +264,12 @@ impl RouteDnsOps for OsRouteDnsOps {
                 "up",
             ],
         )?;
+        let _ = self
+            .runner
+            .run("/sbin/route", &["-n", "delete", "-net", "0.0.0.0/1"]);
+        let _ = self
+            .runner
+            .run("/sbin/route", &["-n", "delete", "-net", "128.0.0.0/1"]);
         self.runner.run(
             "/sbin/route",
             &["-n", "add", "-net", "0.0.0.0/1", TUN_PEER_ADDR],

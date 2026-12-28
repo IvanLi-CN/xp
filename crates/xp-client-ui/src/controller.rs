@@ -181,33 +181,37 @@ impl UiController {
             });
         }
         {
-            let w = win_weak.clone();
+            let (w, h) = (win_weak.clone(), Arc::clone(&hooks));
             tray.on_open_window(move || {
                 if let Some(win) = w.upgrade() {
                     let _ = win.show();
+                    h.on_present_window();
                 }
             });
         }
         for (target_screen, cb) in [("groups", "groups"), ("rules", "rules"), ("about", "about")] {
             let _ = target_screen;
-            let w = win_weak.clone();
+            let (w, h) = (win_weak.clone(), Arc::clone(&hooks));
             match cb {
                 "groups" => tray.on_open_groups(move || {
                     if let Some(win) = w.upgrade() {
                         win.set_active_screen("groups".into());
                         let _ = win.show();
+                        h.on_present_window();
                     }
                 }),
                 "rules" => tray.on_open_rules(move || {
                     if let Some(win) = w.upgrade() {
                         win.set_active_screen("rules".into());
                         let _ = win.show();
+                        h.on_present_window();
                     }
                 }),
                 _ => tray.on_open_about(move || {
                     if let Some(win) = w.upgrade() {
                         win.set_active_screen("about".into());
                         let _ = win.show();
+                        h.on_present_window();
                     }
                 }),
             }

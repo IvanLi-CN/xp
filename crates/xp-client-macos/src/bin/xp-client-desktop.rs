@@ -14,7 +14,7 @@ use xp_client::unix_packet_io::UtunPacketIo;
 use xp_client_macos::launch_agent::MacosLaunchAgent;
 use xp_client_macos::system_proxy::{MacosSystemProxyManager, OsCommandRunner};
 use xp_client_macos::tun_helper::{DEFAULT_HELPER_SOCKET, TunHelperClient};
-use xp_client_macos::{demo_fixture, dock, helper_install, net_route};
+use xp_client_macos::{demo_fixture, dock, helper_install, load_or_recover_session, net_route};
 use xp_client_ui::{AppTray, MainWindow, PlatformHooks, UiController, UiOptions};
 use xp_proxy_core::socket_protect::IfIndexSocketProtector;
 use xp_transport::SocketProtector;
@@ -28,6 +28,12 @@ struct Args {
     /// Run isolated offline demo fixture inside this directory without touching host network.
     #[arg(long)]
     demo_fixture: Option<PathBuf>,
+    /// Skip host networksetup, LaunchAgent, Dock, and TUN helper mutations.
+    #[arg(long)]
+    no_host_network: bool,
+    /// Trigger connection immediately after opening the main window.
+    #[arg(long)]
+    connect_on_start: bool,
     /// Print bundle verification metadata as JSON and exit without opening a window.
     #[arg(long)]
     check_bundle: bool,
@@ -39,9 +45,11 @@ struct MacosHostHooks {
     proxy_mgr: Arc<MacosSystemProxyManager>,
     helper_socket: PathBuf,
     active_helper: Mutex<Option<TunHelperClient>>,
-    pending_uplink: Mutex<Option<ActiveUplink>>,
+    pending_uplink: Mutex<Option<std::result::Result<ActiveUplink, String>>>,
     active_uplink: Arc<Mutex<Option<ActiveUplink>>>,
-    demo_mode: bool,
+    sandbox_host: bool,
+    no_host_network: bool,
+    skip_launch_agent: bool,
     rt: tokio::runtime::Handle,
     session: Arc<AsyncMutex<ClientSession>>,
     cleanup_done: Arc<Mutex<bool>>,
@@ -49,7 +57,7 @@ struct MacosHostHooks {
 
 impl PlatformHooks for MacosHostHooks {
     fn protector_for(&self, mode: ClientIngressMode) -> Option<Arc<dyn SocketProtector>> {
-        if self.demo_mode || mode != ClientIngressMode::Tun {
+        if self.sandbox_host || mode != ClientIngressMode::Tun {
             *self.pending_uplink.lock().expect("pending_uplink") = None;
             return None;
         }
@@ -58,12 +66,13 @@ impl PlatformHooks for MacosHostHooks {
             Ok((uplink, protector)) => {
                 let idx = protector.interface_index();
                 *self.pending_uplink.lock().expect("pending_uplink") =
-                    Some((uplink.interface, idx, Arc::clone(&protector)));
+                    Some(Ok((uplink.interface, idx, Arc::clone(&protector))));
                 Some(protector)
             }
-            Err(_) => {
-                *self.pending_uplink.lock().expect("pending_uplink") = None;
-                None
+            Err(err) => {
+                let reason = format!("无法绑定物理上行网卡以保护 TUN 流量：{err}");
+                *self.pending_uplink.lock().expect("pending_uplink") = Some(Err(reason.clone()));
+                Some(Arc::new(net_route::FailClosedSocketProtector::new(reason)))
             }
         }
     }
@@ -74,18 +83,29 @@ impl PlatformHooks for MacosHostHooks {
         mode: ClientIngressMode,
         mixed_listen: Option<SocketAddr>,
     ) -> Result<()> {
-        if self.demo_mode {
-            return Ok(());
-        }
         match mode {
             ClientIngressMode::SystemProxy => {
                 *self.pending_uplink.lock().expect("pending_uplink") = None;
                 *self.active_uplink.lock().expect("active_uplink") = None;
+                if self.sandbox_host {
+                    return Ok(());
+                }
                 if let Some(listen) = mixed_listen {
                     self.proxy_mgr.enable_for(listen)?;
                 }
             }
             ClientIngressMode::Tun => {
+                if self.sandbox_host {
+                    if self.no_host_network {
+                        anyhow::bail!("TUN mode is disabled under --no-host-network");
+                    }
+                    return Ok(());
+                }
+                let uplink = match self.pending_uplink.lock().expect("pending_uplink").take() {
+                    Some(Ok(uplink)) => uplink,
+                    Some(Err(reason)) => anyhow::bail!("{reason}"),
+                    None => anyhow::bail!("无法绑定物理上行网卡：缺少上行保护器"),
+                };
                 let mtu = u16::try_from(session.config().tun.mtu).unwrap_or(1420);
                 let bypass_ips = collect_bypass_ips(session);
                 let (helper, utun_fd) = helper_install::ensure_helper_and_open(
@@ -97,8 +117,7 @@ impl PlatformHooks for MacosHostHooks {
                 let utun_io = UtunPacketIo::new(utun_fd, usize::from(mtu))?;
                 session.attach_packet_io(utun_io)?;
                 *self.active_helper.lock().expect("helper") = Some(helper);
-                let uplink = self.pending_uplink.lock().expect("pending_uplink").take();
-                *self.active_uplink.lock().expect("active_uplink") = uplink;
+                *self.active_uplink.lock().expect("active_uplink") = Some(uplink);
             }
         }
         Ok(())
@@ -110,28 +129,28 @@ impl PlatformHooks for MacosHostHooks {
         if let Some(helper) = self.active_helper.lock().expect("helper").take() {
             let _ = helper.close();
         }
-        if self.demo_mode {
+        if self.sandbox_host {
             return Ok(());
         }
         self.proxy_mgr.disable_and_restore()
     }
 
     fn on_recover_host_state(&self) -> Result<()> {
-        if self.demo_mode {
+        if self.sandbox_host {
             return Ok(());
         }
         self.proxy_mgr.recover_stale_snapshot()
     }
 
     fn on_set_dock_hidden(&self, hidden: bool) -> Result<()> {
-        if !self.demo_mode {
+        if !self.sandbox_host {
             dock::set_dock_icon_hidden(hidden);
         }
         Ok(())
     }
 
     fn on_set_launch_at_login(&self, enabled: bool) -> Result<()> {
-        if !self.demo_mode {
+        if !self.skip_launch_agent {
             let exe = std::env::current_exe()?;
             MacosLaunchAgent::default_for_user().set_enabled(enabled, &exe)?;
         }
@@ -150,13 +169,17 @@ impl PlatformHooks for MacosHostHooks {
         Ok(())
     }
 
+    fn on_present_window(&self) {
+        dock::activate_foreground_app();
+    }
+
     fn on_quit_requested(&self) {
         cleanup_before_exit(
             &self.rt,
             &self.session,
             &self.proxy_mgr,
             &self.active_helper,
-            self.demo_mode,
+            self.sandbox_host,
             &self.cleanup_done,
         );
         let _ = slint::quit_event_loop();
@@ -221,12 +244,15 @@ fn main() -> Result<()> {
         .build()?;
 
     let demo_mode = args.demo_fixture.is_some();
-    let (config_path, session) = if let Some(demo_dir) = &args.demo_fixture {
-        rt.block_on(demo_fixture::seed_demo_session(demo_dir))?
+    let sandbox_host = demo_mode || args.no_host_network;
+    let skip_launch_agent = sandbox_host || args.config.is_some();
+    let (config_path, session, startup_warning) = if let Some(demo_dir) = &args.demo_fixture {
+        let (path, session) = rt.block_on(demo_fixture::seed_demo_session(demo_dir))?;
+        (path, session, None)
     } else {
         let path = args.config.unwrap_or_else(default_config_path);
-        let session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft)?;
-        (path, session)
+        let (session, warning) = load_or_recover_session(path.clone(), ResourceProfile::Soft)?;
+        (path, session, warning)
     };
 
     if args.check_bundle {
@@ -235,18 +261,19 @@ fn main() -> Result<()> {
             "profile": session.profile().name(),
             "config_path": config_path.display().to_string(),
             "demo_mode": demo_mode,
+            "no_host_network": args.no_host_network,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
     let initial_prefs = session.ingress_config();
-    if !demo_mode {
+    if !sandbox_host {
         dock::set_dock_icon_hidden(initial_prefs.hide_dock_icon);
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = MacosLaunchAgent::default_for_user()
-                .set_enabled(initial_prefs.launch_at_login, &exe);
-        }
+    }
+    if !skip_launch_agent && let Ok(exe) = std::env::current_exe() {
+        let _ =
+            MacosLaunchAgent::default_for_user().set_enabled(initial_prefs.launch_at_login, &exe);
     }
 
     let snapshot_path = config_path.with_file_name("proxy-snapshot.json");
@@ -254,7 +281,7 @@ fn main() -> Result<()> {
         snapshot_path,
         Arc::new(OsCommandRunner),
     ));
-    let has_stale = !demo_mode && proxy_mgr.has_stale_snapshot();
+    let has_stale = !sandbox_host && proxy_mgr.has_stale_snapshot();
 
     let session = Arc::new(AsyncMutex::new(session));
     let cleanup_done = Arc::new(Mutex::new(false));
@@ -265,7 +292,9 @@ fn main() -> Result<()> {
         active_helper: Mutex::new(None),
         pending_uplink: Mutex::new(None),
         active_uplink: Arc::clone(&active_uplink),
-        demo_mode,
+        sandbox_host,
+        no_host_network: args.no_host_network,
+        skip_launch_agent,
         rt: rt.handle().clone(),
         session: Arc::clone(&session),
         cleanup_done: Arc::clone(&cleanup_done),
@@ -288,9 +317,12 @@ fn main() -> Result<()> {
     );
     controller.attach_tray(&tray);
     controller.refresh_now();
+    if let Some(warning) = startup_warning {
+        win.set_toast_text(warning.into());
+    }
     let _timer = controller.spawn_periodic_refresh();
 
-    if !demo_mode {
+    if !sandbox_host {
         spawn_uplink_watcher(rt.handle().clone(), Arc::clone(&session), active_uplink);
     }
 
@@ -304,7 +336,7 @@ fn main() -> Result<()> {
         }
     });
 
-    // Cleanly restore host proxy / helper state on SIGINT.
+    // Cleanly restore host proxy / helper state on SIGINT and SIGTERM.
     {
         let rt_handle = rt.handle().clone();
         let s = Arc::clone(&session);
@@ -312,13 +344,28 @@ fn main() -> Result<()> {
         let h = Arc::clone(&hooks);
         let c = Arc::clone(&cleanup_done);
         rt_handle.spawn(async move {
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            #[cfg(unix)]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(sig) = sigterm.as_mut() {
+                        let _ = sig.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+            #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
             cleanup_before_exit(
                 &tokio::runtime::Handle::current(),
                 &s,
                 &p,
                 &h.active_helper,
-                demo_mode,
+                sandbox_host,
                 &c,
             );
             let _ = slint::invoke_from_event_loop(|| {
@@ -328,13 +375,31 @@ fn main() -> Result<()> {
     }
 
     win.show()?;
+    let reopen_win = win.as_weak();
+    dock::install_reopen_handler(Arc::new(move || {
+        let w = reopen_win.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = w.upgrade() {
+                let _ = win.show();
+            }
+            dock::activate_foreground_app();
+        });
+    }));
+    if args.connect_on_start {
+        let connect_win = win.as_weak();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(win) = connect_win.upgrade() {
+                win.invoke_toggle_connection();
+            }
+        });
+    }
     let result = slint::run_event_loop_until_quit();
     cleanup_before_exit(
         rt.handle(),
         &session,
         &proxy_mgr,
         &hooks.active_helper,
-        demo_mode,
+        sandbox_host,
         &cleanup_done,
     );
     result?;

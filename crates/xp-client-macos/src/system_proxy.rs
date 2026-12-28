@@ -11,6 +11,10 @@ use std::sync::Arc;
 /// Abstraction over macOS CLI tools so unit tests never mutate live host networking.
 pub trait CommandRunner: Send + Sync + 'static {
     fn run(&self, program: &str, args: &[&str]) -> Result<String>;
+
+    fn run_stdin(&self, program: &str, args: &[&str], _stdin_data: &str) -> Result<String> {
+        self.run(program, args)
+    }
 }
 
 /// Real OS command runner invoking absolute system paths (`/usr/sbin/networksetup`, etc.).
@@ -23,6 +27,30 @@ impl CommandRunner for OsCommandRunner {
             .args(args)
             .output()
             .with_context(|| format!("spawn {program}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("{program} {:?} failed: {}", args, stderr.trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn run_stdin(&self, program: &str, args: &[&str], stdin_data: &str) -> Result<String> {
+        use std::process::Stdio;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawn {program}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stdin_data.as_bytes())
+                .with_context(|| format!("write stdin to {program}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .with_context(|| format!("wait for {program}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!("{program} {:?} failed: {}", args, stderr.trim());
@@ -175,11 +203,8 @@ impl MacosSystemProxyManager {
     }
 
     fn capture_snapshot(&self) -> Result<SystemProxySnapshot> {
-        let raw_services = self
-            .runner
-            .run("/usr/sbin/networksetup", &["-listallnetworkservices"])?;
         let mut services = Vec::new();
-        for service in parse_enabled_services(&raw_services) {
+        for service in resolve_target_services(self.runner.as_ref())? {
             let http = parse_proxy_info(
                 &self
                     .runner
@@ -239,6 +264,66 @@ pub fn parse_enabled_services(output: &str) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// Parses `networksetup -listnetworkserviceorder` into enabled `(service_name, device)` pairs.
+/// Skips disabled entries (`(*) ...`), empty devices, and virtual `utun*`/`lo*` interfaces.
+pub fn parse_network_service_order(output: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut current_name: Option<String> = None;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("An asterisk") {
+            continue;
+        }
+        if line.starts_with("(*)") {
+            current_name = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('(')
+            && let Some((index, name)) = rest.split_once(')')
+            && !index.is_empty()
+            && index.bytes().all(|b| b.is_ascii_digit())
+        {
+            let trimmed = name.trim();
+            current_name = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            continue;
+        }
+        if let Some(name) = current_name.as_ref()
+            && line.starts_with("(Hardware Port:")
+            && let Some((_, after_device)) = line.rsplit_once("Device:")
+        {
+            let device = after_device.trim_end_matches(')').trim();
+            if !device.is_empty() && !device.starts_with("utun") && !device.starts_with("lo") {
+                entries.push((name.clone(), device.to_owned()));
+            }
+            current_name = None;
+        }
+    }
+    entries
+}
+
+/// Resolves target hardware-backed macOS network services for proxy and DNS mutations.
+/// Prefers services bound to the active physical uplink, else all ordered hardware services.
+pub fn resolve_target_services(runner: &dyn CommandRunner) -> Result<Vec<String>> {
+    if let Ok(order_raw) = runner.run("/usr/sbin/networksetup", &["-listnetworkserviceorder"]) {
+        let ordered = parse_network_service_order(&order_raw);
+        if !ordered.is_empty() {
+            if let Ok(uplink) = crate::net_route::detect_physical_uplink(runner) {
+                let matched: Vec<String> = ordered
+                    .iter()
+                    .filter(|(_, dev)| dev == &uplink.interface)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                if !matched.is_empty() {
+                    return Ok(matched);
+                }
+            }
+            return Ok(ordered.into_iter().map(|(name, _)| name).collect());
+        }
+    }
+    let raw_services = runner.run("/usr/sbin/networksetup", &["-listallnetworkservices"])?;
+    Ok(parse_enabled_services(&raw_services))
 }
 
 pub fn parse_proxy_info(output: &str) -> ProxyEndpointSnapshot {
@@ -411,5 +496,82 @@ mod tests {
                 .collect::<Vec<_>>()
         }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const SAMPLE_SERVICE_ORDER: &str = "\
+An asterisk (*) denotes that a network service is disabled.
+(1) PPPoE
+(Hardware Port: USB 10/100/1000 LAN, Device: en7)
+
+(2) USB 10/100/1000 LAN
+(Hardware Port: USB 10/100/1000 LAN, Device: en7)
+
+(3) OpenStick ECM+ACM
+(Hardware Port: OpenStick ECM+ACM, Device: en8)
+
+(4) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+
+(*) Old Ethernet
+(Hardware Port: Ethernet, Device: en9)
+
+(5) iPhone USB
+(Hardware Port: iPhone USB, Device: en6)
+
+(6) Thunderbolt Bridge
+(Hardware Port: Thunderbolt Bridge, Device: bridge0)
+
+(7) Tailscale
+(Hardware Port: io.tailscale.ipn.macsys, Device: )
+";
+
+    struct OrderRunner {
+        route_out: Result<String>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CommandRunner for OrderRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            match (program, args) {
+                ("/usr/sbin/networksetup", ["-listnetworkserviceorder"]) => {
+                    Ok(SAMPLE_SERVICE_ORDER.to_owned())
+                }
+                ("/sbin/route", ["-n", "get", "default"]) => match &self.route_out {
+                    Ok(s) => Ok(s.clone()),
+                    Err(e) => bail!("{e}"),
+                },
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn resolves_only_active_physical_service_and_skips_tailscale() {
+        let parsed = parse_network_service_order(SAMPLE_SERVICE_ORDER);
+        assert_eq!(parsed.len(), 6);
+        assert!(!parsed.iter().any(|(name, _)| name == "Tailscale"));
+        assert!(!parsed.iter().any(|(name, _)| name == "Old Ethernet"));
+
+        let runner = OrderRunner {
+            route_out: Ok("  gateway: 192.168.1.1\n  interface: en0\n".to_owned()),
+            calls: Mutex::new(Vec::new()),
+        };
+        assert_eq!(resolve_target_services(&runner).unwrap(), vec!["Wi-Fi"]);
+    }
+
+    #[test]
+    fn falls_back_to_hardware_ordered_services_when_default_route_missing() {
+        let runner = OrderRunner {
+            route_out: Err(anyhow::anyhow!("no default route")),
+            calls: Mutex::new(Vec::new()),
+        };
+        let services = resolve_target_services(&runner).unwrap();
+        assert!(services.contains(&"Wi-Fi".to_owned()));
+        assert!(services.contains(&"PPPoE".to_owned()));
+        assert!(!services.contains(&"Tailscale".to_owned()));
     }
 }

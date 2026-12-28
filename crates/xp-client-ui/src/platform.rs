@@ -64,6 +64,9 @@ pub trait PlatformHooks: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Called after a window is shown from the tray to bring the app foreground.
+    fn on_present_window(&self) {}
+
     /// Called when the user triggers Quit from the tray menu.
     fn on_quit_requested(&self) {}
 }

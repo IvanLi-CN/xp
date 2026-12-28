@@ -38,15 +38,21 @@
   直连解析；macOS `net_route` `IfIndexSocketProtector`（含 3 秒物理上联变化监听与连接池刷新）
   与 Android `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待
   真实 Wi-Fi/Android 设备联调）。
-- `REQ-DMC-MACOS`：已完成代码与本地打包，待实机提权与窗口验证（`crates/xp-client-macos` 落地
-  `SystemTrayIcon` 菜单栏常驻与关窗隐藏、Dock 策略切换、`LaunchAgents` 开机自启、
-  `networksetup` 系统代理快照保存与恢复、`keychain.rs` 凭据封装、`xp-tun-helper` 最小化
-  `launchd` helper 经 `SCM_RIGHTS` 移交 `utun` fd；`OsRouteDnsOps` 采用 `10.0.0.2 <-> 10.0.0.1`
-  点对点地址，移除错误的 `lo0` 主机路由，并在 `apply`/`rollback`/启动恢复中快照并接管还原系统
+- `REQ-DMC-MACOS`：已完成代码加固、打包与隔离沙盒 E2E 冒烟，待实机提权与窗口验证
+  （`crates/xp-client-macos` 落地 `SystemTrayIcon` 菜单栏常驻、关窗隐藏、托盘与重开前台激活
+  （`activateIgnoringOtherApps` + `applicationShouldHandleReopen:hasVisibleWindows:` +
+  `LSMultipleInstancesProhibited`）、Dock 策略切换、`LaunchAgents` 开机自启（自定义 `--config`
+  与沙盒参数下跳过写入）、损坏 `config.json` 隔离回退默认配置、`SIGINT`/`SIGTERM` 清理退出、
+  `networksetup -listnetworkserviceorder` 活跃物理硬件服务解析（排除 `Tailscale` 等空设备虚拟
+  服务）、`keychain.rs` `security -i` stdin 传密（无 `argv` 泄密）与 `delete_secret`、
+  `xp-tun-helper` 最小化 `launchd` helper 经 `SCM_RIGHTS` 移交 `utun` fd；`TUN Mode` 上行绑定
+  失败时通过 `FailClosedSocketProtector` 拒绝建链并阻止打开 `utun`；`OsRouteDnsOps` 采用
+  `10.0.0.2 <-> 10.0.0.1` 点对点地址、先清理陈旧 `0.0.0.0/1`/`128.0.0.0/1` 再添加路由、
+  移除错误的 `lo0` 主机路由，并在 `apply`/`rollback`/启动恢复中快照并接管还原活跃硬件服务
   DNS；`helper_install.rs` 与 `scripts/macos/{install,uninstall}-tun-helper.sh` 将 helper 安装至
-  `/Library/PrivilegedHelperTools`（`root:wheel 0755`）；`packaging/macos/` 与
-  `scripts/macos/{build-app,run-app,render-cask}` 提供 `.app` 与 Homebrew Cask 打包；未在自动
-  测试中修改宿主真实代理/路由/DNS/Keychain）。
+  `/Library/PrivilegedHelperTools`（`root:wheel 0755`）；`scripts/macos/generate-app-icon.py`
+  与 `build-app.sh --release --archive` 生成 `AppIcon.icns`、`XP.app` 与 zip 归档并配合
+  `render-cask.sh` 输出 Homebrew Cask；未在自动测试中修改宿主真实代理/路由/DNS/Keychain）。
 - `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主、JNI 全链路接线、NDK r30 双 ABI APK 构建与
   Android 13 device 真机运行验证（`crates/xp-client-android` 无条件编译 `jni_bridge.rs` 与
   `AndroidPlatformHooks`，由 `UiController` 通过 `MainActivity` JNI 回调拉起 VPN 授权、启停、
@@ -136,11 +142,22 @@
   - `VER-DMC-CONFIG-PROJECTION`：`xp-client` 验证 `0600` 原子 `config.json`/`device-id`、
     `X-XP-Client-Device`/`X-XP-Client-Version` 请求头、失败保留旧集合、空集合权威停流、
     `quota.limits[]` 持久化与切换 Mihomo 清空及旧版 `schema_version: 1` 兼容。
-  - `VER-DMC-MACOS-HOST`（宿主自动化子集）：`xp-client-macos`（11/11）验证 mock runner 下的
-    `networksetup` 快照保存/恢复、`net_route` 接口解析、`xp-tun-helper` 对端 UID 拒绝、
-    `SCM_RIGHTS` fd 移交、无 `lo0` 错误路由、`10.0.0.2 <-> 10.0.0.1` 系统 DNS 接管/回滚与
-    启动陈旧快照恢复、`helper_install` 提权脚本与取消错误映射以及 `LaunchAgents` 启停；
-    `scripts/macos/build-app.sh`、`render-cask.sh`、`bash -n` 与 `plutil -lint` 通过。
+  - `VER-DMC-MACOS-HOST`（宿主自动化与隔离沙盒冒烟子集）：`xp-client-macos`（19/19）验证 mock
+    runner 下的 `networksetup -listnetworkserviceorder` 活跃物理服务解析（跳过 `Tailscale` 与
+    禁用项）、快照保存/恢复、`FailClosedSocketProtector` 与 `utun*` 提示、`security -i` stdin
+    凭据读写删（无 `argv` 泄密）与控制字符拒绝、损坏 `config.json` 隔离回退、reopen selector
+    类型编码校验、`xp-tun-helper` 对端 UID 拒绝、`SCM_RIGHTS` fd 移交、无 `lo0` 错误路由、
+    陈旧分流路由预清理、`10.0.0.2 <-> 10.0.0.1` 系统 DNS 接管/回滚与启动陈旧快照恢复、
+    `helper_install` 提权脚本与取消错误映射以及 `LaunchAgents` 启停；`build-app.sh --release
+    --archive`、`generate-app-icon.py`（`AppIcon.icns` `394K`、`icns` 魔数）、`plutil -lint`
+    （`CFBundleIconFile=AppIcon`、`LSMultipleInstancesProhibited=true`）、`codesign --verify
+    --deep --strict`、`XP-0.2.0-macos.zip`（`7.9M`）与 `render-cask.sh`（`ruby -c`）均通过；
+    在 `macOS 15.7.9 (x86_64)` 以 `open -a target/macos/XP.app --args --config ...
+    --no-host-network --connect-on-start` 完成隔离沙盒冒烟：单 PID `50122`、二次 `open -a`
+    保持同 PID、HTTP `PROXY` 经真实 `xp-proxy` `SS2022`（`200` / `65536 B` / 经中继
+    `66034 B`）、SOCKS5h `DIRECT`（`200` / `65536 B` / 经中继 `0 B`）、HTTP `REJECT`
+    （`403` / 零源站命中）、`SIGTERM` `0.05s` 优雅退出，且 `Wi-Fi` 代理与 `LaunchAgents`
+    均未被改动。
   - `VER-DMC-ANDROID-DEVICE`（已通过构建门禁与多机型真机链路）：`xp-client-android`（9/9）
     覆盖 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks` 启停/恢复/排除列表重载/
     剪贴板委托、持久化 `low_memory_hard` 冷启动继承、损坏 `config.json` 隔离回退默认配置、
@@ -240,7 +257,7 @@
   DNS 回退，在 `config.rs` 以 `JoinSet` 并行去重解析端点地址。Android 16 device实机验证
   `proxy-a`、`proxy-b` 与国内 `DIRECT` 出口 IP 分别对齐 `<proxy-exit-a>`、
   `<proxy-exit-b>` 与 `<direct-exit>`，零 Wi-Fi 代理旁路。
-- Fallback 冷探活防抖与 Android 通知/磁贴/漫游修复（当前工作区）：`policy_probe.rs` 仅将手动
+- Fallback 冷探活防抖与 Android 通知/磁贴/漫游修复（Commit `0c28b2d5`）：`policy_probe.rs` 仅将手动
   固定（`selected.is_some()`）的非 `GLOBAL` `Select` 组纳入优先探测集合，`health.rs` 改为
   `16` 并发流式 `JoinSet`、对冷启动/健康节点增加单次确认重试，并在冷启动屏障期间缓冲非优先
   结果；`config.rs` 改按小写 hostname 缓存并复用引导解析结果；`MainActivity.kt` 在 API 33+
@@ -248,6 +265,16 @@
   常开时 `activeInstance` 即时刷新；`XpVpnService.kt` 改用基于 `VALIDATED` 与传输优先级的物理
   网络表追踪 Wi-Fi ↔ 5G 切换并在建链/断开时联动磁贴。已在Android 16 device完成 4 项真机闭环
   验收。
+- macOS 桌面端加固、`AppIcon.icns` 打包与隔离沙盒 E2E 冒烟（当前工作区）：针对审计发现的 6
+  项缺口落地修复——`TUN Mode` 上行探测失败改用 `FailClosedSocketProtector` 阻断建链；
+  `networksetup -listnetworkserviceorder` 仅选中活跃物理硬件服务（跳过 `Tailscale` 等空设备
+  虚拟服务）并在 `route -n add` 前清理陈旧 `0.0.0.0/1`/`128.0.0.0/1`；`MacosKeychain` 改为
+  `security -i` stdin 传密并补齐 `delete_secret` 与单测；`xp-client-ui`/`dock.rs` 补齐托盘
+  前台激活与 `applicationShouldHandleReopen:hasVisibleWindows:` 重开回调；`xp-client-desktop`
+  补齐损坏 `config.json` 隔离回退、`--no-host-network`/`--connect-on-start`、`SIGTERM` 清理
+  及自定义 `--config` 跳过写入 `LaunchAgents`；新增 `scripts/macos/generate-app-icon.py`、
+  `CFBundleIconFile=AppIcon`、`LSMultipleInstancesProhibited=true` 与 `build-app.sh --archive`
+  归档。已在 `macOS 15.7.9 (x86_64)` 通过打包校验与隔离沙盒 `open -a XP.app` 冒烟测试。
 
 ## References
 

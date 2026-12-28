@@ -5,12 +5,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR="$REPO_ROOT/target/macos"
 PROFILE="debug"
+ARCHIVE=0
 BUNDLE_BINS=("xp-client-desktop")
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
       PROFILE="release"
+      shift
+      ;;
+    --archive)
+      ARCHIVE=1
       shift
       ;;
     --out-dir)
@@ -29,10 +34,11 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 2
 fi
 
-VERSION="$(python3 - <<'PY'
+VERSION="$(python3 - "$REPO_ROOT/crates/xp-client-macos/Cargo.toml" <<'PY'
+import sys
 import tomllib
 from pathlib import Path
-data = tomllib.loads(Path("crates/xp-client-macos/Cargo.toml").read_text(encoding="utf-8"))
+data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 print(data["package"]["version"])
 PY
 )"
@@ -58,6 +64,8 @@ for bin in "${BUNDLE_BINS[@]}"; do
   chmod 755 "$APP_DIR/Contents/MacOS/$bin"
 done
 
+python3 "$SCRIPT_DIR/generate-app-icon.py" "$APP_DIR/Contents/Resources/AppIcon.icns"
+
 sed "s/@VERSION@/$VERSION/g" "$REPO_ROOT/packaging/macos/Info.plist.in" \
   > "$APP_DIR/Contents/Info.plist"
 
@@ -67,3 +75,11 @@ codesign --verify --deep --strict "$APP_DIR"
 "$APP_DIR/Contents/MacOS/xp-client-desktop" --check-bundle
 
 echo "Built and verified: $APP_DIR"
+
+if [[ "$ARCHIVE" -eq 1 ]]; then
+  ZIP_PATH="$OUT_DIR/XP-$VERSION-macos.zip"
+  rm -f "$ZIP_PATH"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+  shasum -a 256 "$ZIP_PATH"
+  echo "Archived: $ZIP_PATH"
+fi

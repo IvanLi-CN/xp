@@ -88,13 +88,19 @@
   增加 `NODATA`/`NXDOMAIN` 短路、受保护 TCP:53 与备用公网 DNS 回退及 `JoinSet` 并行去重解析，
   启动缩至 `~2.0s–3.8s`，`proxy-a`、`proxy-b` 与国内 `DIRECT` 出口 IP 在 `tun0` 与
   Chrome 均与所选节点一致且零旁路连接。
-- Fallback 冷探活防抖与 Android 通知/磁贴/漫游真机验收：定位 4 处真实缺陷——`health.rs`
-  固定 `chunks(8)` 队头阻塞与 `active_selected_endpoints()` 混入未固定地区 `Select` 组导致
-  `proxy-a` 抢占 `proxy-b`；`MainActivity.kt` 未在 Android 13+ 申请
+- Commit `0c28b2d5`（Fallback 冷探活防抖与 Android 通知/磁贴/漫游真机验收）：定位 4 处真实
+  缺陷——`health.rs` 固定 `chunks(8)` 队头阻塞与 `active_selected_endpoints()` 混入未固定地区
+  `Select` 组导致 `proxy-a` 抢占 `proxy-b`；`MainActivity.kt` 未在 Android 13+ 申请
   `POST_NOTIFICATIONS`；`XpTileService.kt` 缺少 `nativeInit`、`connecting` 感知与常开面板
   刷新；`XpVpnService.kt` 在 `onLost` 置空句柄导致 Wi-Fi → 5G 切换跳过
   `nativeOnNetworkChanged()`。全部修复并补齐 `config.rs` 按 hostname 去重缓存后，在Android 16 设备 Android 16版通过通知「断开」、快捷磁贴热态常开翻转、Wi-Fi ↔ 5G NR 漫游与 `45s` `Dozing` 息屏、
   以及 `rule` + `proxy-b` 连续 `4–34s` 零回退（全为 `<proxy-exit-b>`）验收。
+- macOS 桌面端加固、图标归档与沙盒 E2E 冒烟：修复 `TUN Mode` 上行探测失败吞错导致的回环
+  风险（改为 `FailClosedSocketProtector`）、`networksetup` 全量扫描误触 `Tailscale` 虚拟服务
+  与缺少陈旧分流路由清理、Keychain `-w` 命令行泄密、缺少 `AppIcon.icns`/单实例/重开前台激活、
+  以及损坏配置启动退出与缺 `SIGTERM` 清理；补齐 `--no-host-network`、`--connect-on-start`、
+  `generate-app-icon.py` 与 `build-app.sh --archive`，在 `macOS 15.7.9 (x86_64)` 不触碰宿主
+  真实代理/Keychain/提权服务的前提下完成 `open -a XP.app` 端到端冒烟验证。
 
 ## References
 

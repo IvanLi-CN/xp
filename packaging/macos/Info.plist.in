@@ -9,6 +9,8 @@
   <string>XP</string>
   <key>CFBundleExecutable</key>
   <string>xp-client-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>cc.ivanli.xp.client</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -21,6 +23,8 @@
   <string>@VERSION@</string>
   <key>CFBundleVersion</key>
   <string>@VERSION@</string>
+  <key>LSMultipleInstancesProhibited</key>
+  <true/>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
