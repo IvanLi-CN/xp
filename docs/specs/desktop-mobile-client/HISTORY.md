@@ -65,13 +65,21 @@
   `XpTileService` `PendingIntent` 重载及通知栏「断开」按钮；修复点击连接时 `tokio-rt-worker`
   触发 `emit_snapshot()` 嵌套 `block_on` 的 `SIGABRT`，并通过Android 13 device 实机 `VpnService` +
   `SS2022` 分流与后台保活验证。
-- Android 返回导航与真实 Mihomo 配置体验修复：在 `app_android.slint` 补齐 `Key.Back` 成对消费
-  与焦点恢复（避免子页返回直接退出 `Activity`），对齐桌面端 `return-screen`，未配置冷启动路由
-  至 `OnboardView`；跳过 `dialer-proxy` 链式节点，在策略组列表、目标芯片和计数中过滤
-  `hidden: true` 内部组，移除 `compile_group` 预固定首项使未固定组跳过空 `REJECT` 子组并在首页
-  `Rule` 模式展示主 `Select` 入口组。已在 `agent-vm` 重编双 ABI APK 更新至Android 13 device，并通过
-  线上集群 Mihomo 订阅冷启动查验（另观测到家庭局域网 DNS 将自有 WebDAV 规则集域名解析至内网
-  IP，直接刷新会按预期触发 `fetch.rs` 防 SSRF 保护）。
+- Commit `1a08af05`（Android 返回导航与真实 Mihomo 配置体验修复）：在 `app_android.slint` 补齐
+  `Key.Back` 成对消费与焦点恢复（避免子页返回直接退出 `Activity`），对齐桌面端 `return-screen`，
+  未配置冷启动路由至 `OnboardView`；跳过 `dialer-proxy` 链式节点，在策略组列表、目标芯片和计数中
+  过滤 `hidden: true` 内部组，移除 `compile_group` 预固定首项使未固定组跳过空 `REJECT` 子组并在
+  首页 `Rule` 模式展示主 `Select` 入口组。
+- REALITY H2 断流风暴、Rule 模式 DNS 故障转移与 ColorOS 字体修复：根因定位为 `health.rs` 丢弃
+  未读 XHTTP H2 流触发 `xp-proxy` `h2` 的 `too_many_resets` `GOAWAY`（并把离线 Reality 误报为
+  健康），叠加 `RealityPool` 缺少 `PING` 心跳与 `GOAWAY`/IO 坏连接摘除、`Rule` 模式隧道 DNS
+  固定至离线首节点以及转发 `QTYPE 65`（`HTTPS`）导致浏览器尝试 UDP:443 QUIC；另在 `SessionView`
+  复用运行态 `CompiledRouting`/`HealthRegistry` 避免 1 Hz 全量重编并展示 `https://` 探测延迟。
+  在Android 16 device（`arm64-v8a`，ColorOS / Android 16 API 36）实机排查确认 `fontique 0.12` 仅
+  登记 `zh-Hant` 作为 `Hani` 回退，而 ColorOS `SysSans-Hant-Regular.ttf` 缺少简体专属字；在
+  `NativeBridge.kt` 加载原生库前设置 `SLINT_FONT_PATH`（优先 `Roboto` 与简体/泛 CJK 字体）并由
+  `resolve_android_slint_font_path` 单元测试固化。已在Android 16 device通过线上 Mihomo 配置
+  实测（`tun0` `VALIDATED`，Google/GitHub/YouTube 逾 `24 MB` 流量，零 `too_many_resets`）。
 
 ## References
 

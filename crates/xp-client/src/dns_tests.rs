@@ -327,3 +327,16 @@ fn expired_answers_do_not_evict_live_entries() {
     assert!(resolver.lookup("soon.example", TYPE_A).is_none());
     assert!(resolver.lookup("fresh.example", TYPE_A).is_some());
 }
+
+#[test]
+fn svcb_and_https_queries_return_instant_empty_noerror() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    for qtype in [TYPE_SVCB, TYPE_HTTPS] {
+        let q = query("example.com", qtype);
+        let resp = resolver
+            .cached(&q, UDP_LIMIT)
+            .expect("cached empty NOERROR");
+        assert_eq!(resp[3] & 0x0F, 0, "expected NOERROR for qtype {qtype}");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0, "ancount=0");
+    }
+}

@@ -6,9 +6,45 @@ use jni::objects::{GlobalRef, JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jstring};
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xp_client::profile::ResourceProfile;
+
+pub const LATIN_FONT_CANDIDATES: &[&str] = &[
+    "Roboto-Regular.ttf",
+    "RobotoFlex-Regular.ttf",
+    "RobotoStatic-Regular.ttf",
+    "DroidSans.ttf",
+];
+
+pub const CJK_HANS_FONT_CANDIDATES: &[&str] = &[
+    "SysSans-Hans-Regular.ttf",
+    "MiSansVF.ttf",
+    "MiSans-Regular.ttf",
+    "HarmonyOS_Sans_SC_Regular.ttf",
+    "NotoSansCJK-Regular.ttc",
+    "NotoSansSC-Regular.otf",
+    "DroidSansFallback.ttf",
+];
+
+/// Mirrors `NativeBridge.configureSlintFontPath()` so fontique picks a Simplified-Chinese /
+/// Pan-CJK font ahead of OEM `zh-Hant`-only subsets (e.g. ColorOS `SysSans-Hant-Regular.ttf`).
+pub fn resolve_android_slint_font_path(fonts_dir: &Path) -> Option<String> {
+    let pick = |candidates: &[&str]| {
+        candidates
+            .iter()
+            .map(|name| fonts_dir.join(name))
+            .find(|path| path.is_file())
+            .map(|path| path.to_string_lossy().into_owned())
+    };
+    let cjk = pick(CJK_HANS_FONT_CANDIDATES)?;
+    let mut parts = Vec::with_capacity(2);
+    if let Some(latin) = pick(LATIN_FONT_CANDIDATES) {
+        parts.push(latin);
+    }
+    parts.push(cjk);
+    Some(parts.join(":"))
+}
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]

@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 use xp_transport::{Flow, Pool, SocketProtector, Target};
 
 const DIRECT_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RULE_DNS_PRIMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_800);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsRoute {
@@ -97,12 +98,42 @@ impl RoutingSnapshot {
             RoutingMode::Rule => {
                 if self.pools.is_empty() {
                     DnsRoute::Direct
+                } else if let Some(id) = self.rules.groups.preferred_rule_dns_endpoint(&self.pools)
+                {
+                    DnsRoute::Endpoint(id)
                 } else {
-                    self.selected_endpoint
+                    let health = self.rules.groups.health();
+                    let pick_healthy_if_bad = |id: String| {
+                        if health.is_known_unhealthy(&id) {
+                            let mut keys: Vec<&String> = self.pools.keys().collect();
+                            keys.sort();
+                            keys.into_iter()
+                                .find(|cand| health.is_known_healthy(cand))
+                                .cloned()
+                                .unwrap_or(id)
+                        } else {
+                            id
+                        }
+                    };
+                    if let Some(id) = self.rules.default_match_endpoint(&self.pools) {
+                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
+                    } else if let Some(id) = self
+                        .selected_endpoint
                         .clone()
                         .filter(|id| self.pools.contains_key(id))
-                        .map(DnsRoute::Endpoint)
-                        .unwrap_or(DnsRoute::Direct)
+                    {
+                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
+                    } else {
+                        let mut keys: Vec<&String> = self.pools.keys().collect();
+                        keys.sort();
+                        keys.iter()
+                            .copied()
+                            .find(|cand| health.is_known_healthy(cand))
+                            .or_else(|| keys.first().copied())
+                            .cloned()
+                            .map(DnsRoute::Endpoint)
+                            .unwrap_or(DnsRoute::Direct)
+                    }
                 }
             }
         }
@@ -181,9 +212,32 @@ impl Dispatcher {
                 let pool = snapshot
                     .pool_for(&id)
                     .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
-                pool.connect(target)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))
+                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 {
+                    let primary_err =
+                        match tokio::time::timeout(RULE_DNS_PRIMARY_TIMEOUT, pool.connect(target))
+                            .await
+                        {
+                            Ok(Ok(flow)) => return Ok(flow),
+                            Ok(Err(error)) => error.to_string(),
+                            Err(_) => format!("DNS upstream {id} timed out"),
+                        };
+                    if let Some(backup_id) = snapshot
+                        .rules
+                        .groups
+                        .backup_rule_dns_endpoint(&snapshot.pools, &id)
+                        && let Some(backup_pool) = snapshot.pool_for(&backup_id)
+                    {
+                        return backup_pool
+                            .connect(target)
+                            .await
+                            .map_err(|error| io::Error::other(error.to_string()));
+                    }
+                    Err(io::Error::other(primary_err))
+                } else {
+                    pool.connect(target)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string()))
+                }
             }
         }
     }

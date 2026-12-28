@@ -220,6 +220,21 @@ impl RoutingConfig {
 }
 
 impl CompiledRouting {
+    /// Resolves the `MATCH` rule target to a live endpoint id, when present.
+    pub fn default_match_endpoint<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<String> {
+        let rule = self
+            .rules
+            .iter()
+            .find(|rule| matches!(rule.matcher, Matcher::Match))?;
+        match self.groups.resolve_target_readonly(&rule.target) {
+            ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn decide(&self, mode: RoutingMode, context: &FlowContext<'_>) -> PolicyTarget {
         match mode {
             RoutingMode::Direct => PolicyTarget::Direct,

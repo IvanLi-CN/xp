@@ -19,6 +19,8 @@ use xp_transport::{InterfaceSocketProtector, SocketProtector, Target};
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
+const TYPE_SVCB: u16 = 64;
+const TYPE_HTTPS: u16 = 65;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Floor of a stored lifetime. It is 1 s rather than a comfort value: a record with TTL 0 is
 /// not cached at all, and any larger floor would serve a failover or DDNS record past the
@@ -169,6 +171,9 @@ impl Resolver {
         if parsed.qclass != CLASS_IN {
             return Some(build_error(query, &parsed, 4));
         }
+        if parsed.qtype == TYPE_SVCB || parsed.qtype == TYPE_HTTPS {
+            return Some(build_response(query, &parsed, &[], 60, limit));
+        }
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
             return None;
         }
@@ -191,6 +196,9 @@ impl Resolver {
             // Answering a non-IN class from the IN cache would hand back a record the
             // client never asked for.
             return Some(build_error(query, &parsed, 4));
+        }
+        if parsed.qtype == TYPE_SVCB || parsed.qtype == TYPE_HTTPS {
+            return Some(build_response(query, &parsed, &[], 60, limit));
         }
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
             return Some(self.forward(query, &parsed, dispatcher, limit).await);
@@ -383,6 +391,7 @@ impl Resolver {
         }
         let mut response = vec![0u8; size];
         flow.read_exact(&mut response).await?;
+        let _ = flow.shutdown().await;
         Ok(response)
     }
 }

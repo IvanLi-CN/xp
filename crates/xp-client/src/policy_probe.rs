@@ -47,6 +47,41 @@ impl HealthRegistry {
             .copied()
     }
 
+    pub fn is_known_healthy(&self, endpoint_id: &str) -> bool {
+        self.endpoints
+            .lock()
+            .expect("health registry")
+            .get(endpoint_id)
+            .is_some_and(|records| records.values().any(|health| health.healthy))
+    }
+
+    pub fn is_known_unhealthy(&self, endpoint_id: &str) -> bool {
+        self.endpoints
+            .lock()
+            .expect("health registry")
+            .get(endpoint_id)
+            .is_some_and(|records| {
+                !records.is_empty() && records.values().all(|health| !health.healthy)
+            })
+    }
+
+    pub fn any_healthy_latency(&self, endpoint_id: &str) -> Option<u64> {
+        let guard = self.endpoints.lock().expect("health registry");
+        let records = guard.get(endpoint_id)?;
+        for preferred in ["https://www.gstatic.com/generate_204", DEFAULT_TEST_URL] {
+            if let Some(health) = records.get(preferred)
+                && health.healthy
+            {
+                return Some(health.latency_ms);
+            }
+        }
+        records
+            .values()
+            .filter(|health| health.healthy)
+            .map(|health| health.latency_ms)
+            .min()
+    }
+
     /// Copies health records for endpoints whose server/transport identity is unchanged.
     pub fn filtered(&self, changed: &BTreeSet<String>) -> Self {
         let endpoints = self
@@ -73,6 +108,77 @@ pub struct ProbeTarget {
 }
 
 impl CompiledGroups {
+    /// Picks the active endpoint of the primary Mihomo entry group for `Rule`-mode DNS.
+    pub fn preferred_rule_dns_endpoint<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<String> {
+        let is_primary = |name: &str| {
+            name != "GLOBAL" && (name.contains("节点选择") || name.eq_ignore_ascii_case("PROXY"))
+        };
+        let is_fallback = |name: &str| {
+            name != "GLOBAL" && (name.contains("漏网之鱼") || name.eq_ignore_ascii_case("FINAL"))
+        };
+        let mut first_candidate: Option<String> = None;
+        for predicate in [
+            is_primary as fn(&str) -> bool,
+            is_fallback as fn(&str) -> bool,
+        ] {
+            for name in self.groups.keys() {
+                if !predicate(name) {
+                    continue;
+                }
+                if let crate::routing::ResolvedTarget::Endpoint(id) =
+                    self.resolve_target_readonly(&crate::routing::PolicyTarget::Group(name.clone()))
+                    && pools.contains_key(&id)
+                {
+                    if !self.health.is_known_unhealthy(&id) {
+                        return Some(id);
+                    }
+                    if first_candidate.is_none() {
+                        first_candidate = Some(id);
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<&String> = pools.keys().collect();
+        keys.sort();
+        if let Some(id) = keys.into_iter().find(|id| self.health.is_known_healthy(id)) {
+            return Some(id.clone());
+        }
+        first_candidate
+    }
+
+    /// Picks a backup endpoint for `Rule`-mode DNS when `exclude_id` fails to connect.
+    pub fn backup_rule_dns_endpoint<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+        exclude_id: &str,
+    ) -> Option<String> {
+        if let Some(id) = self
+            .preferred_rule_dns_endpoint(pools)
+            .filter(|id| id != exclude_id)
+        {
+            return Some(id);
+        }
+        let mut candidates: Vec<&String> = pools
+            .keys()
+            .filter(|id| id.as_str() != exclude_id)
+            .collect();
+        candidates.sort();
+        candidates
+            .iter()
+            .copied()
+            .find(|id| self.health.is_known_healthy(id))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|id| !self.health.is_known_unhealthy(id))
+            })
+            .cloned()
+    }
+
     pub fn probe_interval_secs(&self) -> u64 {
         self.groups
             .values()

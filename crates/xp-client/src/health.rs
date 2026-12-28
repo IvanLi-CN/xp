@@ -11,12 +11,13 @@ use crate::dns::Resolver;
 use crate::policy_groups::{DIRECT_PROBE_ID, HealthRegistry, ProbeTarget};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::lookup_host;
 use tokio::task::JoinSet;
 use url::Url;
-use xp_transport::Target;
+use xp_transport::{Flow, Pool, Target};
 
 const PROBE_BATCH: usize = 8;
 
@@ -154,10 +155,11 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
             return false;
         };
         if let Some(pool) = &pool {
-            // Pass the hostname through the candidate tunnel itself: never resolve it on the
-            // host DNS (avoids leaks/poisoning in System Proxy mode and avoids deadlocking
-            // fallback/url-test switching when the default DNS endpoint is down in TUN mode).
-            return pool.connect(&Target::new(host, port)).await.is_ok();
+            // Pass the hostname through the candidate tunnel and complete a real HTTP HEAD
+            // exchange with clean shutdown: dropping an unread XHTTP H2 stream emits
+            // RST_STREAM(CANCEL) while pending_accept on the server, triggering
+            // GOAWAY(ENHANCE_YOUR_CALM, too_many_resets).
+            return probe_pool_url(pool, &target.url, &host, port).await;
         }
         let Some(addresses) = resolve_direct_probe(&host, port, snapshot).await else {
             return false;
@@ -192,6 +194,95 @@ async fn probe_one(snapshot: &RoutingSnapshot, target: &ProbeTarget, health: &He
         matches!(outcome, Ok(true)),
         latency,
     );
+}
+
+fn probe_tls_connector() -> Option<tokio_rustls::TlsConnector> {
+    static CONNECTOR: OnceLock<Option<tokio_rustls::TlsConnector>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .ok()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Some(tokio_rustls::TlsConnector::from(Arc::new(config)))
+        })
+        .clone()
+}
+
+async fn probe_pool_url(pool: &Pool, raw_url: &str, host: &str, port: u16) -> bool {
+    let Ok(flow) = pool.connect(&Target::new(host.to_owned(), port)).await else {
+        return false;
+    };
+    probe_http_flow(flow, raw_url, host).await
+}
+
+async fn probe_http_flow(mut flow: Flow, raw_url: &str, host: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url) else {
+        let _ = flow.shutdown().await;
+        return false;
+    };
+    let path = match url.query() {
+        Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
+        _ if url.path().is_empty() => "/".to_owned(),
+        _ => url.path().to_owned(),
+    };
+    let req = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: xp-client\r\n\
+         Connection: close\r\n\r\n"
+    );
+    if url.scheme() == "https" {
+        if host.parse::<IpAddr>().is_ok() {
+            let _ = flow.shutdown().await;
+            let mut byte = [0u8; 1];
+            return flow.read(&mut byte).await.is_ok();
+        }
+        let Some(connector) = probe_tls_connector() else {
+            let _ = flow.shutdown().await;
+            return false;
+        };
+        let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.to_owned()) else {
+            let _ = flow.shutdown().await;
+            return false;
+        };
+        let Ok(mut tls) = connector.connect(server_name, flow).await else {
+            return false;
+        };
+        if tls.write_all(req.as_bytes()).await.is_err() || tls.flush().await.is_err() {
+            let _ = tls.shutdown().await;
+            return false;
+        }
+        let ok = read_http_head_and_drain(&mut tls).await;
+        let _ = tls.shutdown().await;
+        return ok;
+    }
+    if flow.write_all(req.as_bytes()).await.is_err() {
+        let _ = flow.shutdown().await;
+        return false;
+    }
+    let _ = flow.shutdown().await;
+    read_http_head_and_drain(&mut flow).await
+}
+
+async fn read_http_head_and_drain<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> bool {
+    let mut head = [0u8; 64];
+    let n = match stream.read(&mut head).await {
+        Ok(n) if n > 0 => n,
+        _ => return false,
+    };
+    let ok = head[..n].starts_with(b"HTTP/");
+    let mut drained = n;
+    let mut scratch = [0u8; 512];
+    while drained < 4096 {
+        match stream.read(&mut scratch).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => drained += read,
+        }
+    }
+    ok
 }
 
 #[cfg(test)]
@@ -303,5 +394,32 @@ mod tests {
         assert!(probe_addresses("http://10.0.0.1:80/").await.is_none());
         assert!(probe_addresses("file:///etc/passwd").await.is_none());
         assert!(probe_addresses("http://93.184.216.34:80/").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_http_flow_sends_head_and_shuts_down_before_returning() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut req = Vec::new();
+            server.read_to_end(&mut req).await.expect("client EOF");
+            assert!(
+                req.starts_with(b"HEAD /generate_204 HTTP/1.1\r\n"),
+                "unexpected request: {}",
+                String::from_utf8_lossy(&req)
+            );
+            server
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write response");
+            server.shutdown().await.expect("server EOF");
+        });
+        let ok = probe_http_flow(
+            Box::new(client),
+            "http://www.gstatic.com/generate_204",
+            "www.gstatic.com",
+        )
+        .await;
+        server_task.await.expect("server task");
+        assert!(ok);
     }
 }

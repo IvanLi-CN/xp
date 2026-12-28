@@ -698,7 +698,14 @@ pub(crate) fn build_pool_with_protector(
             short_id: short_id.clone(),
             path: path.clone(),
             uuid: uuid.parse().context("reality uuid")?,
-            xmux: xp_transport::XmuxSettings::default(),
+            xmux: xp_transport::XmuxSettings {
+                max_connections: 4,
+                max_concurrency: 16,
+                c_max_reuse_times: 0,
+                h_max_request_times: 128,
+                h_max_reusable_secs: 300,
+                h_keep_alive_period: 10,
+            },
         })),
         TransportConfig::Ss2022 {
             server_psk,
@@ -778,7 +785,9 @@ pub async fn build_routing_snapshot_with_protector(
         let mut selected_added = match config.routing.mode {
             RoutingMode::Rule => {
                 needed.insert(selected_id.clone());
-                strict.insert(selected_id.clone());
+                if config.routing.proxy_groups.is_empty() {
+                    strict.insert(selected_id.clone());
+                }
                 true
             }
             _ => false,

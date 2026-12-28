@@ -73,6 +73,7 @@ async fn released_slots_wake_all_waiters_before_their_first_notification_poll() 
     let occupied = [0, 1].map(|_| Lease {
         transport: transport.clone(),
         notify: pool.notify.clone(),
+        reused: true,
     });
     // A blocking barrier inside an async hook can starve the runtime when both waiters land
     // on the same worker, so record arrival through a non-blocking channel instead.
@@ -150,4 +151,138 @@ async fn a_completed_flow_holds_and_then_releases_its_lease() {
         0,
         "a dropped flow must release its lease"
     );
+}
+
+fn test_reality_pool(max_connections: u16) -> RealityPool {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    RealityPool::new(
+        RealitySpec {
+            remote: "127.0.0.1:1".parse().unwrap(),
+            server_name: "example.test".into(),
+            server_public_key: encode(&[9; 32]),
+            private_key: encode(&[7; 32]),
+            short_id: "aaaaaaaaaaaaaaaa".into(),
+            path: "/xp-xhttp".into(),
+            uuid: uuid::Uuid::new_v4(),
+            xmux: XmuxSettings {
+                max_connections,
+                ..Default::default()
+            },
+        },
+        None,
+    )
+    .expect("pool")
+}
+
+#[tokio::test]
+async fn goaway_marks_transport_dead_and_prunes_from_pool() {
+    let pool = test_reality_pool(1);
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server).await.expect("server");
+        if let Some(Ok((_req, _resp))) = conn.accept().await {
+            conn.graceful_shutdown();
+            let _ = conn.accept().await;
+        }
+        drop(conn);
+    });
+    let (sender, conn) = h2::client::Builder::new()
+        .handshake(client)
+        .await
+        .expect("client");
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let dead = Arc::new(AtomicBool::new(false));
+    let transport = Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+        created: Instant::now(),
+        dead: dead.clone(),
+        driver: driver.abort_handle(),
+    });
+    pool.transports.lock().await.push(transport.clone());
+
+    let mut flow = pool
+        .connect(&Target::new("example.test", 80))
+        .await
+        .expect("first stream");
+    let mut buf = [0u8; 8];
+    let _ = timeout(Duration::from_secs(2), flow.read(&mut buf)).await;
+    drop(flow);
+    let _ = server_task.await;
+    // Allow driver/GOAWAY to propagate, then attempt a new stream on the closed transport.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = pool.connect(&Target::new("example.test", 80)).await;
+    assert!(
+        dead.load(Ordering::SeqCst),
+        "GOAWAY/closed transport must be marked dead"
+    );
+    assert!(
+        !pool.reusable(&transport),
+        "dead transport must not be reused"
+    );
+}
+
+#[tokio::test]
+async fn thirty_five_completed_h2_probes_do_not_trigger_too_many_resets() {
+    let pool = test_reality_pool(1);
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server).await.expect("server");
+        while let Some(Ok((req, mut resp))) = conn.accept().await {
+            tokio::spawn(async move {
+                let mut body = req.into_body();
+                while let Some(Ok(chunk)) = body.data().await {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                let http_resp = http::Response::builder()
+                    .status(200)
+                    .body(())
+                    .expect("resp");
+                let mut send = resp.send_response(http_resp, false).expect("send head");
+                let payload = b"\x00\x00HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+                let _ = send.send_data(Bytes::from_static(payload), true);
+            });
+        }
+    });
+    let (sender, conn) = h2::client::Builder::new()
+        .handshake(client)
+        .await
+        .expect("client");
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let dead = Arc::new(AtomicBool::new(false));
+    pool.transports.lock().await.push(Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+        created: Instant::now(),
+        dead: dead.clone(),
+        driver: driver.abort_handle(),
+    }));
+
+    let req = b"HEAD /generate_204 HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+    for idx in 0..35 {
+        let mut flow = pool
+            .connect(&Target::new("example.test", 80))
+            .await
+            .unwrap_or_else(|e| panic!("probe {idx} connect failed: {e}"));
+        flow.write_all(req).await.expect("write HEAD");
+        flow.shutdown().await.expect("shutdown");
+        let mut out = Vec::new();
+        timeout(Duration::from_secs(2), flow.read_to_end(&mut out))
+            .await
+            .expect("read probe")
+            .expect("probe eof");
+        assert!(out.starts_with(b"HTTP/"), "probe {idx} bad reply: {out:?}");
+    }
+    let _follow = pool
+        .connect(&Target::new("example.test", 80))
+        .await
+        .expect("36th stream must succeed without too_many_resets");
+    assert!(!dead.load(Ordering::SeqCst));
 }

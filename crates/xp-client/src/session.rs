@@ -440,12 +440,12 @@ impl ClientSession {
 
     /// Produces a credential-free UI view snapshot from current config and live runtime.
     pub fn snapshot_view(&self, connecting: bool) -> SessionView {
-        let (health_arc, metrics) = match &self.runtime {
-            Some(runtime) => (
-                Some(runtime.dispatcher().snapshot().rules.groups.health()),
-                runtime.metrics().snapshot(),
-            ),
-            None => (None, zero_metrics()),
+        let live_snapshot = self.runtime.as_ref().map(|rt| rt.dispatcher().snapshot());
+        let live_routing = live_snapshot.as_deref().map(|snapshot| &snapshot.rules);
+        let health_arc = live_routing.map(|rules| rules.groups.health());
+        let metrics = match &self.runtime {
+            Some(runtime) => runtime.metrics().snapshot(),
+            None => zero_metrics(),
         };
         let connected_seconds = self
             .connected_since
@@ -457,6 +457,7 @@ impl ClientSession {
             connected: self.runtime.is_some(),
             connecting,
             connected_seconds,
+            live_routing,
             health: health_arc.as_deref(),
             last_sync_error: self.last_sync_error.as_deref(),
             metrics,

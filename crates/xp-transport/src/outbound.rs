@@ -262,8 +262,12 @@ async fn dial_tcp(
     remote: SocketAddr,
     protector: Option<&dyn SocketProtector>,
 ) -> io::Result<TcpStream> {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(10));
     let Some(protector) = protector else {
         let stream = TcpStream::connect(remote).await?;
+        let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
         stream.set_nodelay(true)?;
         return Ok(stream);
     };
@@ -272,6 +276,7 @@ async fn dial_tcp(
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
+    let _ = socket.set_tcp_keepalive(&keepalive);
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -477,6 +482,7 @@ impl Drop for Transport {
 struct Lease {
     transport: Arc<Transport>,
     notify: Arc<Notify>,
+    reused: bool,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -544,8 +550,8 @@ impl RealityPool {
             let available = transports.iter().find(|t| {
                 self.reusable(t) && (limit == 0 || t.active.load(Ordering::SeqCst) < limit)
             });
-            let transport = if let Some(transport) = available {
-                Some(transport.clone())
+            let (transport, reused) = if let Some(transport) = available {
+                (Some(transport.clone()), true)
             } else if transports.len() < self.spec.xmux.max_connections as usize {
                 let dialed =
                     tokio::time::timeout(REALITY_DIAL_TIMEOUT, self.dial_transport()).await;
@@ -567,9 +573,9 @@ impl RealityPool {
                     }
                 };
                 transports.push(transport.clone());
-                Some(transport)
+                (Some(transport), false)
             } else {
-                None
+                (None, false)
             };
             if let Some(transport) = transport {
                 transport.active.fetch_add(1, Ordering::SeqCst);
@@ -577,6 +583,7 @@ impl RealityPool {
                 return Ok(Lease {
                     transport,
                     notify: self.notify.clone(),
+                    reused,
                 });
             }
             drop(transports);
@@ -626,7 +633,7 @@ impl RealityPool {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(period as u64)).await;
                         tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
+                            std::time::Duration::from_secs(5),
                             ping.ping(h2::Ping::opaque()),
                         )
                         .await??;
@@ -653,8 +660,50 @@ impl RealityPool {
     }
 
     async fn connect(&self, target: &Target) -> AnyResult<H2Flow> {
-        let lease = self.lease().await?;
-        let mut sender = lease.transport.sender.clone().ready().await?;
+        for attempt in 0..2 {
+            let lease = self.lease().await?;
+            match self.try_open_h2_stream(&lease, target).await {
+                Ok((response, send)) => {
+                    let dead = lease.transport.dead.clone();
+                    let notify = self.notify.clone();
+                    return Ok(H2Flow {
+                        read: H2Read {
+                            response: Some(response),
+                            body: None,
+                            buffered: Bytes::new(),
+                            release: 0,
+                            header: [0; 2],
+                            header_len: 0,
+                            dead,
+                            notify,
+                        },
+                        write: H2Write { send },
+                        _lease: lease,
+                    });
+                }
+                Err(error) => {
+                    lease.transport.dead.store(true, Ordering::SeqCst);
+                    self.notify.notify_one();
+                    if attempt == 0 && lease.reused {
+                        drop(lease);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Err(anyhow!("reality connect failed after retry"))
+    }
+
+    async fn try_open_h2_stream(
+        &self,
+        lease: &Lease,
+        target: &Target,
+    ) -> AnyResult<(h2::client::ResponseFuture, h2::SendStream<Bytes>)> {
+        let mut sender =
+            tokio::time::timeout(REALITY_DIAL_TIMEOUT, lease.transport.sender.clone().ready())
+                .await
+                .map_err(|_| anyhow!("h2 sender ready timed out"))??;
         let uri = format!(
             "https://{}{}/?x_padding={}",
             self.spec.server_name,
@@ -668,19 +717,13 @@ impl RealityPool {
             .body(())?;
         let (response, mut send) = sender.send_request(request, false)?;
         let header = encode_tcp_request(self.spec.uuid, (target.bare_host(), target.port), &[])?;
-        send_bytes(&mut send, Bytes::from(header)).await?;
-        Ok(H2Flow {
-            read: H2Read {
-                response: Some(response),
-                body: None,
-                buffered: Bytes::new(),
-                release: 0,
-                header: [0; 2],
-                header_len: 0,
-            },
-            write: H2Write { send },
-            _lease: lease,
-        })
+        tokio::time::timeout(
+            REALITY_DIAL_TIMEOUT,
+            send_bytes(&mut send, Bytes::from(header)),
+        )
+        .await
+        .map_err(|_| anyhow!("h2 header upload timed out"))??;
+        Ok((response, send))
     }
 }
 
@@ -715,9 +758,18 @@ struct H2Read {
     /// VLESS response header, consumed before any payload is exposed.
     header: [u8; 2],
     header_len: usize,
+    dead: Arc<AtomicBool>,
+    notify: Arc<Notify>,
 }
 
 impl H2Read {
+    fn check_h2_conn_error(&self, error: &h2::Error) {
+        if error.is_go_away() || error.is_io() {
+            self.dead.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
+        }
+    }
+
     /// Waits for the HTTP response and installs its body exactly once.
     fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Some(response) = self.response.as_mut() else {
@@ -726,6 +778,7 @@ impl H2Read {
         match Pin::new(response).poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => {
+                self.check_h2_conn_error(&error);
                 self.response = None;
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)))
             }
@@ -758,6 +811,7 @@ impl H2Read {
                     )));
                 }
                 Poll::Ready(Some(Err(error))) => {
+                    self.check_h2_conn_error(&error);
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)));
                 }
                 Poll::Ready(Some(Ok(mut chunk))) => {
@@ -817,6 +871,8 @@ impl AsyncRead for H2Read {
             body,
             buffered,
             release,
+            dead,
+            notify,
             ..
         } = this;
         let body = body.as_mut().expect("the body is installed before payload");
@@ -838,6 +894,10 @@ impl AsyncRead for H2Read {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(error))) => {
+                    if error.is_go_away() || error.is_io() {
+                        dead.store(true, Ordering::SeqCst);
+                        notify.notify_one();
+                    }
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)));
                 }
                 Poll::Ready(Some(Ok(chunk))) => {

@@ -126,6 +126,7 @@ pub struct ViewInputs<'a> {
     pub connected: bool,
     pub connecting: bool,
     pub connected_seconds: u64,
+    pub live_routing: Option<&'a crate::routing::CompiledRouting>,
     pub health: Option<&'a HealthRegistry>,
     pub last_sync_error: Option<&'a str>,
     pub metrics: MetricsSnapshot,
@@ -151,25 +152,30 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
             (ep.id.clone(), label.to_owned())
         })
         .collect();
-    let policy_endpoints: Vec<PolicyEndpoint> = config
-        .endpoints
-        .iter()
-        .map(|ep| PolicyEndpoint {
-            id: ep.id.clone(),
-            name: ep.name.clone(),
-        })
-        .collect();
-    let selected_id = config.effective_selected_id();
-    let ctx = PolicyContext {
-        endpoints: &policy_endpoints,
-        selected_endpoint: (!selected_id.is_empty()).then_some(selected_id.as_str()),
-        legacy_server: config.server.is_some(),
+    let compiled = if inputs.live_routing.is_none() {
+        let policy_endpoints: Vec<PolicyEndpoint> = config
+            .endpoints
+            .iter()
+            .map(|ep| PolicyEndpoint {
+                id: ep.id.clone(),
+                name: ep.name.clone(),
+            })
+            .collect();
+        let selected_id = config.effective_selected_id();
+        let ctx = PolicyContext {
+            endpoints: &policy_endpoints,
+            selected_endpoint: (!selected_id.is_empty()).then_some(selected_id.as_str()),
+            legacy_server: config.server.is_some(),
+        };
+        config
+            .routing
+            .compile_with_context(inputs.profile.max_rules(), ctx)
+            .ok()
+    } else {
+        None
     };
-    let compiled = config
-        .routing
-        .compile_with_context(inputs.profile.max_rules(), ctx)
-        .ok();
-    let groups_compiled = compiled.as_ref().map(|c| &c.groups);
+    let active_routing = inputs.live_routing.or(compiled.as_ref());
+    let groups_compiled = active_routing.map(|c| &c.groups);
     let is_mihomo_feed = config.projection.is_none()
         && (!config.routing.proxy_groups.is_empty()
             || !config.routing.subscription_rules.is_empty()
@@ -184,8 +190,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
     );
     let (rules, local_count, sub_count, local_match_line, has_match_rule, ref_counts) =
         build_rule_rows(&config.routing, &endpoint_names);
-    let diagnostics = compiled
-        .as_ref()
+    let diagnostics = active_routing
         .map(|c| c.diagnostics.clone())
         .unwrap_or_default();
 
@@ -538,11 +543,13 @@ fn lookup_latency(
     url: Option<&str>,
 ) -> Option<u64> {
     let registry = health?;
-    let probe_url = url.unwrap_or("http://www.gstatic.com/generate_204");
-    registry
-        .endpoint(endpoint_id, Some(probe_url))
-        .filter(|h| h.healthy)
-        .map(|h| h.latency_ms)
+    match url {
+        Some(probe_url) => registry
+            .endpoint(endpoint_id, Some(probe_url))
+            .filter(|h| h.healthy)
+            .map(|h| h.latency_ms),
+        None => registry.any_healthy_latency(endpoint_id),
+    }
 }
 
 fn format_latency(lat: Option<u64>) -> (String, bool, bool) {

@@ -285,3 +285,43 @@ fn hooks_invoked_on_tokio_worker_with_attached_ui_observer_do_not_panic() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn android_font_fallback_prefers_simplified_chinese_over_traditional_subset() {
+    let dir = scratch_dir("fonts-coloros");
+    for name in [
+        "Roboto-Regular.ttf",
+        "SysSans-Hant-Regular.ttf",
+        "SysSans-Hans-Regular.ttf",
+    ] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    let resolved = crate::jni_bridge::resolve_android_slint_font_path(&dir).expect("font path");
+    assert_eq!(
+        resolved,
+        format!(
+            "{}:{}",
+            dir.join("Roboto-Regular.ttf").display(),
+            dir.join("SysSans-Hans-Regular.ttf").display()
+        )
+    );
+    assert!(!resolved.contains("SysSans-Hant-Regular.ttf"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let aosp = scratch_dir("fonts-aosp");
+    for name in ["RobotoFlex-Regular.ttf", "NotoSansCJK-Regular.ttc"] {
+        std::fs::write(aosp.join(name), b"").unwrap();
+    }
+    assert_eq!(
+        crate::jni_bridge::resolve_android_slint_font_path(&aosp).as_deref(),
+        Some(
+            format!(
+                "{}:{}",
+                aosp.join("RobotoFlex-Regular.ttf").display(),
+                aosp.join("NotoSansCJK-Regular.ttc").display()
+            )
+            .as_str()
+        )
+    );
+    let _ = std::fs::remove_dir_all(&aosp);
+}
