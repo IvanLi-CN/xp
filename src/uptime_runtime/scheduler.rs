@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use tokio::{
-    sync::Semaphore,
-    time::{Duration, MissedTickBehavior},
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{Duration, Instant, MissedTickBehavior},
 };
 
 use crate::{
@@ -20,6 +20,7 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
+            let tick = Instant::now();
             let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
             let (monitors, all_observer_node_ids) = {
                 let store = state.store.lock().await;
@@ -65,10 +66,11 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                     }
                     continue;
                 }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                let slot_deadline = tick + Duration::from_secs(u64::from(monitor.interval_seconds));
+                let Some(permit) = acquire_slot_permit(&permits, slot_deadline).await else {
                     tracing::debug!(
                         monitor_id = %monitor.monitor_id,
-                        "uptime scheduled concurrency is exhausted"
+                        "uptime scheduled concurrency stayed exhausted through the slot"
                     );
                     match uptime
                         .record_capture_gap(&monitor, observer_node_id, observer_set_node_ids, now)
@@ -103,6 +105,19 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
             }
         }
     });
+}
+
+/// Waits for a scheduled-concurrency permit until the slot's next boundary. Monitors that are
+/// due in the same slot queue behind the per-node concurrency cap instead of being dropped;
+/// only a slot that still has no permit at its boundary becomes a persisted capture gap.
+pub(super) async fn acquire_slot_permit(
+    permits: &Arc<Semaphore>,
+    slot_deadline: Instant,
+) -> Option<OwnedSemaphorePermit> {
+    tokio::time::timeout_at(slot_deadline, permits.clone().acquire_owned())
+        .await
+        .ok()?
+        .ok()
 }
 
 async fn repository_capture_ready(state: &AppState) -> bool {

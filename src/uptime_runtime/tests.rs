@@ -454,6 +454,62 @@ fn scheduled_monitor_requires_exact_slot_and_active_lifecycle() {
     ));
 }
 
+#[tokio::test]
+async fn http_client_tries_every_resolved_address_not_only_the_last() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 1024];
+        let _ = stream.read(&mut request).await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await;
+        let _ = stream.shutdown().await;
+    });
+    // The unreachable address is last on purpose: overriding one address per `resolve` call kept
+    // only the last override, so the live address must be tried first by the connector.
+    let dead = SocketAddr::from(([127, 0, 0, 2], live.port()));
+    let client =
+        http_client::build_http_client("monitor.invalid", &[live, dead], Duration::from_secs(5))
+            .unwrap();
+    let response = client
+        .get(format!("http://monitor.invalid:{}/", live.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_permit_wait_is_bounded_by_the_slot_boundary() {
+    let permits = Arc::new(Semaphore::new(1));
+    let held = permits.clone().acquire_owned().await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(held);
+    });
+    let slot_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    assert!(
+        scheduler::acquire_slot_permit(&permits, slot_deadline)
+            .await
+            .is_some()
+    );
+    release.await.unwrap();
+
+    let held = permits.clone().acquire_owned().await.unwrap();
+    let slot_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    assert!(
+        scheduler::acquire_slot_permit(&permits, slot_deadline)
+            .await
+            .is_none()
+    );
+    drop(held);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn validates_icmp_echo_reply_sequence() {

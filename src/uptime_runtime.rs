@@ -28,6 +28,7 @@ const AD_HOC_CONCURRENCY: usize = 4;
 const AD_HOC_RUNS_PER_MINUTE: u8 = 10;
 mod capture_gaps;
 mod draft;
+mod http_client;
 mod scheduler;
 pub use capture_gaps::PendingCaptureGap;
 pub use draft::{
@@ -707,17 +708,7 @@ async fn execute_http(
         let remaining = Duration::from_secs(u64::from(DEFAULT_TOTAL_TIMEOUT_SECONDS))
             .checked_sub(started.elapsed())
             .ok_or(ObservationError::TotalTimeout)?;
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(u64::from(
-                DEFAULT_CONNECT_TIMEOUT_SECONDS,
-            )))
-            .timeout(remaining)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy();
-        for address in addresses {
-            builder = builder.resolve(host, address);
-        }
-        let client = builder.build().map_err(|_| ObservationError::Internal)?;
+        let client = http_client::build_http_client(host, &addresses, remaining)?;
         let request = match method {
             HttpMethod::Get => client.get(url.clone()),
             HttpMethod::Head => client.head(url.clone()),

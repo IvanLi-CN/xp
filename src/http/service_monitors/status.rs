@@ -8,50 +8,39 @@ use axum::{
 use crate::{
     state::history_repository::query::Completeness,
     uptime_monitor::{
-        Observation, ServiceMonitor, UPTIME_HISTORY_SCHEMA, UptimeHistoryPayload, status_is_stale,
+        CurrentStatus, Observation, ServiceMonitor, UPTIME_HISTORY_SCHEMA, UptimeHistoryPayload,
+        status_is_stale,
     },
+    uptime_runtime::CaptureState,
 };
 
 use super::history::{latest_complete_slot_status, status_for};
 use super::{ApiError, AppState, HistoryQuality, ObserverStatus, ServiceMonitorStatusResponse};
 
-pub(super) async fn admin_get_service_monitor_status(
-    Extension(state): Extension<AppState>,
-    Path(monitor_id): Path<String>,
-) -> Result<Json<ServiceMonitorStatusResponse>, ApiError> {
-    let monitor = super::monitor_for(&state, &monitor_id).await?;
-    let now = super::now_unix_seconds();
-    let capture = state
-        .uptime
-        .capture_state()
-        .await
-        .map_err(super::storage_error)?;
-    let observer_node_ids = super::observer_node_ids(&state, &monitor).await;
+pub(super) struct MonitorStatusSnapshot {
+    pub(super) quality: HistoryQuality,
+    pub(super) latest: Option<Observation>,
+    pub(super) latest_by_observer: BTreeMap<String, Observation>,
+    pub(super) observer_node_ids: Vec<String>,
+    pub(super) status: CurrentStatus,
+    pub(super) stale: bool,
+}
+
+/// Computes the cluster-wide monitor status from the merged repository and local observations of
+/// the newest complete slot. The status endpoint and the monitor list share this so a list entry
+/// never reports one node's local probe result as the cluster status.
+pub(super) async fn monitor_status_snapshot(
+    state: &AppState,
+    monitor: &ServiceMonitor,
+    now: u64,
+    capture: CaptureState,
+) -> Result<MonitorStatusSnapshot, ApiError> {
+    let observer_node_ids = super::observer_node_ids(state, monitor).await;
     let (mut quality, latest_by_observer, recent_observations) =
-        latest_observations_for_status(&state, &monitor, now).await?;
-    let observers = observer_node_ids
-        .into_iter()
-        .map(|node_id| {
-            let latest = latest_by_observer.get(&node_id).cloned();
-            let stale = status_is_stale(
-                latest
-                    .as_ref()
-                    .map(|observation| observation.observed_at_unix_seconds),
-                now,
-                monitor.interval_seconds,
-            );
-            ObserverStatus {
-                state: status_for(latest.clone().into_iter().collect(), capture, stale),
-                latest,
-                icmp_supported: (node_id == state.cluster.node_id)
-                    .then(crate::uptime_runtime::icmp_supported),
-                node_id,
-            }
-        })
-        .collect::<Vec<_>>();
-    let latest = observers
+        latest_observations_for_status(state, monitor, now).await?;
+    let latest = observer_node_ids
         .iter()
-        .filter_map(|observer| observer.latest.as_ref())
+        .filter_map(|node_id| latest_by_observer.get(node_id))
         .max_by_key(|observation| {
             (
                 observation.observed_at_unix_seconds,
@@ -71,15 +60,60 @@ pub(super) async fn admin_get_service_monitor_status(
     if !latest_slot_complete {
         quality = HistoryQuality::Partial;
     }
+    Ok(MonitorStatusSnapshot {
+        quality,
+        latest,
+        latest_by_observer,
+        observer_node_ids,
+        status,
+        stale,
+    })
+}
+
+pub(super) async fn admin_get_service_monitor_status(
+    Extension(state): Extension<AppState>,
+    Path(monitor_id): Path<String>,
+) -> Result<Json<ServiceMonitorStatusResponse>, ApiError> {
+    let monitor = super::monitor_for(&state, &monitor_id).await?;
+    let now = super::now_unix_seconds();
+    let capture = state
+        .uptime
+        .capture_state()
+        .await
+        .map_err(super::storage_error)?;
+    let snapshot = monitor_status_snapshot(&state, &monitor, now, capture).await?;
+    let observers = snapshot
+        .observer_node_ids
+        .iter()
+        .cloned()
+        .map(|node_id| {
+            let latest = snapshot.latest_by_observer.get(&node_id).cloned();
+            let stale = status_is_stale(
+                latest
+                    .as_ref()
+                    .map(|observation| observation.observed_at_unix_seconds),
+                now,
+                monitor.interval_seconds,
+            );
+            ObserverStatus {
+                state: status_for(latest.clone().into_iter().collect(), capture, stale),
+                latest,
+                icmp_supported: (node_id == state.cluster.node_id)
+                    .then(crate::uptime_runtime::icmp_supported),
+                node_id,
+            }
+        })
+        .collect::<Vec<_>>();
     Ok(Json(ServiceMonitorStatusResponse {
-        freshness_seconds: latest
+        freshness_seconds: snapshot
+            .latest
             .as_ref()
             .map(|observation| now.saturating_sub(observation.observed_at_unix_seconds)),
-        stale,
-        status,
+        stale: snapshot.stale,
+        status: snapshot.status,
         monitor_id,
         capture,
-        quality,
+        quality: snapshot.quality,
         observers,
     }))
 }

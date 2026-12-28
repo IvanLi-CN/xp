@@ -15,7 +15,7 @@ use crate::{
     uptime_monitor::{
         CurrentStatus, MAX_HISTORY_POINTS, MonitorKind, MonitorLifecycle, MonitorTarget,
         Observation, ObservationError, ObservationOutcome, ObservationRollup, ObserverPolicy,
-        ObserverPolicyMode, ServiceMonitor, next_slot, status_is_stale,
+        ObserverPolicyMode, ServiceMonitor, next_slot,
     },
     uptime_runtime::{AdHocRun, AdHocRunState, CaptureState},
 };
@@ -30,7 +30,7 @@ pub(super) use draft::{
     admin_internal_create_monitor_draft_test as draft_create,
     admin_internal_get_monitor_draft_test as draft_status,
 };
-use history::{recent_history_summary, status_for};
+use history::recent_history_summary;
 
 const OBSERVATION_BUDGET_PER_MINUTE: u64 = 300;
 const RECENT_SUMMARY_BUCKET_SECONDS: u64 = 5 * 60;
@@ -239,20 +239,28 @@ pub(super) async fn admin_list_service_monitors(
     };
     let now = now_unix_seconds();
     let capture = state.uptime.capture_state().await.map_err(storage_error)?;
-    let quality = HistoryQuality::LocalOnly;
-    let mut items = Vec::new();
-    for monitor in monitors {
-        if query
-            .lifecycle
-            .as_ref()
-            .is_some_and(|lifecycle| lifecycle != &monitor.lifecycle)
-            || query
-                .kind
+    let selected = monitors
+        .into_iter()
+        .filter(|monitor| {
+            !query
+                .lifecycle
                 .as_ref()
-                .is_some_and(|kind| kind != &monitor.target.kind())
-        {
-            continue;
-        }
+                .is_some_and(|lifecycle| lifecycle != &monitor.lifecycle)
+                && !query
+                    .kind
+                    .as_ref()
+                    .is_some_and(|kind| kind != &monitor.target.kind())
+        })
+        .collect::<Vec<_>>();
+    let snapshots = futures_util::future::join_all(
+        selected
+            .iter()
+            .map(|monitor| status::monitor_status_snapshot(&state, monitor, now, capture)),
+    )
+    .await;
+    let mut items = Vec::with_capacity(selected.len());
+    for (monitor, snapshot) in selected.into_iter().zip(snapshots) {
+        let snapshot = snapshot?;
         let latest = state
             .uptime
             .latest(&monitor.monitor_id)
@@ -273,18 +281,11 @@ pub(super) async fn admin_list_service_monitors(
             .map_err(storage_error)?;
         let recent_6h =
             recent_history_summary(&monitor, capture, now, latest.as_ref(), observations);
-        let stale = status_is_stale(
-            latest
-                .as_ref()
-                .map(|observation| observation.observed_at_unix_seconds),
-            now,
-            monitor.interval_seconds,
-        );
         items.push(ServiceMonitorSummary {
-            stale,
-            status: status_for(latest.into_iter().collect(), capture, stale),
+            stale: snapshot.stale,
+            status: snapshot.status,
             monitor,
-            quality,
+            quality: snapshot.quality,
             recent_6h,
         });
     }

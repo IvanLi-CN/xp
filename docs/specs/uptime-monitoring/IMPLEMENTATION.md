@@ -64,7 +64,9 @@
   wire shape。每个持久化 Observation 都带有 UTC Slot 的 Observer Set 快照；Repository
   status 读取按 observer 保留的最新 Observation 供矩阵展示，但总状态仅聚合最新、同 revision
   且完整的 Observer Set Slot；缺失、不同 Slot 或不同快照均返回 `unknown`/`partial`。历史分母
-  不随当前 allowlist 改写。
+  不随当前 allowlist 改写。monitor list 摘要的 `status`、`stale` 与 `quality` 复用同一份
+  合并观测与完整 Slot 判定；只有 `recent_6h` 仍只汇总本节点最近六小时的 scheduled
+  Observation。
 - Web 注册一级“Service monitoring”导航以及 overview、new、edit、detail routes。
   overview 在在线时每 30 秒刷新，并以状态、6h uptime、五分钟连续性格带和最近检查
   组成 uptime roster；detail status 每 15 秒、history 每 30 秒刷新。
