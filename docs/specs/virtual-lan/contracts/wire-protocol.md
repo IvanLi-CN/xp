@@ -14,17 +14,28 @@
   `0x03` MUX，不与 Xray 或 Mihomo 现有流量碰撞）。
   - 客户端可在 VLESS 请求头后紧随管线化发送 `CLIENT_HELLO`，随后等待服务端先返回标准 2 字节
     VLESS 响应前缀 `[0x00, 0x00]`（与 `xhttp_h2.rs` 一致）及 `SERVER_CHALLENGE`。
-  - 长驻组网流必须豁免 XMUX 的 `h_max_reusable_secs` 与 `h_max_request_times` 主动轮换；若因对
-    端或中间链路断开，客户端按有界退避重连。
-  - `xhttp_h2` 受理存量 H2 连接上新开的 `0x04` 流时，必须查询**实时 `VlanHubRegistry` /
-    `TrafficContext` 快照**完成鉴权，严禁依赖 TCP accept 时按值克隆的旧 `users` 列表。
+  - 客户端 `0x04` 组网流使用独立 REALITY + XHTTP 连接，绕开 `RealityPool` 的 XMUX 复用池；服务
+    端 `xhttp_h2.rs` 对已鉴权 `0x04` 流完全绕开 `StreamOneSession::try_open_stream` 且不持有
+    `SessionPermit`（彻底豁免 `max_concurrency`、`c_max_reuse_times`、`h_max_request_times`
+    与 `h_max_reusable_secs`，避免长驻组网流饿死普通代理流），同时限制单连接最多 `4` 条并发未
+    认证握手流与 Hub 容量硬上限；若因对端或中间链路断开，客户端按有界退避重连。
+  - `xhttp_h2` 受理存量 H2 连接上新开的 `0x04` 流时，必须查询 `VlanHubRegistry` 内部持有的单一
+    原子已提交快照（`ArcSwap`，含 `cluster_id`、`node_id`、`uuid -> user_id`、已授权
+    `(user_id, endpoint_id)` 成员集与 `virtual_lans` 转发表；仅在 `manager.activate()` /
+    `commit()` 成功后整体切换）完成鉴权，严禁依赖 TCP accept 时克隆的旧 `users`，也严禁读取
+    `start_snapshot_listeners` 在 `commit()` 前预先同步至 `TrafficContext` 的未提交成员集
+    （`TrafficContext` 仅承担 `uplink`/`downlink` 计数）。
 - **`Hysteria2`**：在已完成 `HTTP/3 /auth -> 233` 鉴权的 QUIC 连接上，客户端发起一条专用双向
   QUIC 流，首帧写入 varint 帧类型 `FRAME_TYPE_XP_VLAN = 0x402`，紧随 varint 长度前缀编码的
   `vlan_id`。必须扩展 `crates/xp-transport/src/hysteria2_h3.rs` 的
-  `H3DispatchConnection::poll_accept_bidi` 与 `0x401` 并列劫持 `0x402` 流并移交至等待 `auth`
-  状态的专用处理器，消除 `/auth -> 233` 后的 `H3` 交接竞态。禁止使用 Hysteria2 QUIC Datagram
-  承载三层组网报文，因为其现行 `MAX_DATAGRAM_FRAME_SIZE = 1200` 低于 IPv6 最小链路 MTU
-  （`1280` 字节）。
+  `<H3DispatchConnection as h3::quic::Connection<Bytes>>::poll_accept_bidi` 与 `0x401` 并列劫
+  持 `0x402` 流写入每连接独立通道（容量 `16` 匹配单 Hub 上限以容纳 `/auth` 后突发重连）；同时
+  `crates/xp-proxy/src/hysteria2_listener.rs` 的 `0x402` 消费端必须将 **`/auth` 前排队流严格限
+  制为最多 `4` 条**（超限直接丢弃/重置以防未认证内存耗尽），并等待
+  `auth_rx.wait_for(|v| v.is_some())`（受 `10s` `AUTHENTICATION_GRACE` 约束），不可沿用
+  `relay_hijacked` 未认证即 `continue` 丢流的做法，从而消除 `/auth -> 233` 后的交接竞态。禁止
+  使用 Hysteria2 QUIC Datagram 承载三层组网报文，因为其现行 `MAX_DATAGRAM_FRAME_SIZE = 1200`
+  低于 IPv6 最小链路 MTU（`1280` 字节）。
 
 ## 2. 四步 Ed25519 挑战-应答握手
 
@@ -35,7 +46,10 @@
    `[proto_ver: u8 (1)][vlan_id_len: u16 BE][vlan_id: UTF-8][peer_public_key: 32B]`
    `[client_nonce: 32B]`
 2. `SERVER_CHALLENGE`（`0x11`）：`[server_nonce: 32B]`
-   - **新建连接 vs 活跃会话的 `Quota Ban` 语义**：
+   - **新建连接 vs 活跃会话与快照提交时序（`Quota Ban` / 撤权）**：
+     - `VlanHubRegistry::reconcile_snapshot` 必须严格在 `manager.activate()`（`commit()`）成
+       功后调用，禁止在 `commit()` 前推送 `peer_revoked`/`vlan_removed`，确保候选快照失败回滚
+       不误踢健康会话；
      - 新建连接时，`ProxySnapshot.memberships` 已省略被禁的 `(user_id, endpoint_id)`
        （`traffic.rs`），外层鉴权直接 fail-closed 拒连（`xhttp_h2` 回 HTTP `400`，
        `hysteria2_listener` 在 `/auth` 阶段排除该用户），不发送 `[0x00, 0x00]` 也不区分封禁与
@@ -43,10 +57,17 @@
      - 新建连接外层 **Effective Membership** 合法但组网未获准、已吊销或协议违例时，Hub 发送
        `ERROR_CLOSE`（`0x04`，携带 `peer_revoked`、`vlan_removed` 或 `protocol_error`）后关
        流；
-     - **已建立的活跃组网会话**在后续 `ProxySnapshot` 移除其 `(user_id, endpoint_id)`
-       **Effective Membership**（触发 **Quota Ban** 或成员撤回）时，`VlanHubRegistry` 主动发送
-       `ERROR_CLOSE(membership_banned)` 并关闭流。
+     - **活跃 `VLESS XHTTP` 长会话**（存量 H2 连接不受 listener accept 循环替换影响）在
+       `commit()` 后由 `VlanHubRegistry` 立即主动发送 `ERROR_CLOSE`（`membership_banned` /
+       `peer_revoked` / `vlan_removed`）并关流；
+     - **活跃 `Hysteria2` QUIC 会话**依 `AGENTS.md` 由 `replace_listeners` 的
+       `runtime.stop_all()`（`endpoint.close(0, b"shutdown")`）重绑断开，客户端重连至已提交新
+       快照后立即收到 `0x402` 握手期 `ERROR_CLOSE`（撤权/移除）或外层 `/auth` 非 `233` 拒绝
+       （**Quota Ban** / 成员撤回）。
 3. `CLIENT_AUTH`（`0x12`）：`[signature: 64B]`
+   - 统一在 `crates/xp-proxy-core` 复用既有 `ring = "0.17"`（`Ed25519KeyPair::from_seed_unchecked`
+     与 `UnparsedPublicKey::new(&ED25519, ...)`），客户端私钥存储为 32B 原始 seed 的无填充
+     base64url（43 个 ASCII 字符）。
    - 使用设备 Ed25519 私钥对规范 transcript 签名，字节布局严格固定为：原始 15 字节 ASCII 域标签
      `b"xp-vlan-auth-v1"`（无长度前缀）+ 5 个 `u16 BE` 长度前缀 UTF-8 字符串（`cluster_id`、
      `hub_node_id`、`endpoint_id`、`vlan_id`、`user_id`）+ 3 个原始定长 32 字节字段
@@ -115,4 +136,7 @@
   `runtime_protocol_mismatch` 拒绝。
 - 降级回不含 Virtual LAN 的旧版 `xp` 前，必须先冻结变更、移除全部 **Virtual LAN** 配置并执行
   `xp-ops xp prepare-virtual-lan-downgrade --apply --yes`（基于 Raft snapshot 与 purge）；若仍存在
-  不兼容状态、快照或 WAL，拦截并报告 `virtual_lan_downgrade_not_ready`。
+  不兼容状态、快照或 WAL，HTTP 返回 `409`（`error.code == "virtual_lan_downgrade_not_ready"`），
+  `xp-ops xp prepare-virtual-lan-downgrade` 与 `src/ops/upgrade/control_cutover.rs`（覆盖
+  `version < 5` 及省略探针 `None`）均以退出码 `7` 与前缀 `virtual_lan_downgrade_not_ready:` 阻
+  断。

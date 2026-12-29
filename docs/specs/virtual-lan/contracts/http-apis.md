@@ -51,10 +51,15 @@
 - `virtual_ipv4_cidr` / `virtual_ipv6_cidr` 与 `virtual_ipv4` / `virtual_ipv6` 均允许为 `null`，
   但至少一个地址族非空，且本机 `virtual_ip*` 与所属 `virtual_ip*_cidr` 必须同族匹配。
 - `hub_endpoint_ids` 仅收录该用户在 `hub_node_id` 上持有 **Membership** 且实际可用的承载端点
-  （仅限 `VLESS + REALITY + XHTTP` 与 `Hysteria2`，排除 `vision_tcp`、`SS2022`、空 `access_host`
-  及 `Unsupported` 条目），按确定性键 `(protocol_priority: XHTTP=0 < Hysteria2=1, endpoint_id asc)`
-  排序以保证 `generation` 稳定。若该数组为空，客户端必须挂起并卸载该专网接口与路由、标记
+  （仅限 `VLESS + REALITY + XHTTP` 与 `Hysteria2`，排除 `vision_tcp`、`SS2022`、实际拨号主机为
+  空的条目——与 `src/http/subscription_routes.rs` 一致，`Hysteria2` 取
+  `advertise_host.unwrap_or(node.access_host)`，其余取 `node.access_host`——及 `Unsupported` 条
+  目），按确定性键 `(protocol_priority: XHTTP=0 < Hysteria2=1, endpoint_id asc)` 排序以保证
+  `generation` 稳定。若该数组为空，客户端必须挂起并卸载该专网接口与路由、标记
   `missing_hub_membership` 降级状态，不得空转黑洞。
+- 投影 JSON 的自身 `exported_subnets[]` 固定为 `{ cidr, snat_mode }`（控制面可选的 `label` 仅
+  投影至其他成员的 `remote_subnets[].label`，缺省回退至导出 Peer 的 `name`），保证
+  `projection-v1-vlan.json` 严格键断言无歧义。
 - `snat_mode` 仅取 `masquerade`（默认）或 `preserve_source`。
 
 ## 3. 多节点 **Peer Candidate** 登记与扇出聚合
@@ -80,6 +85,12 @@
   - 可改字段：`name`、`payload_mtu`（`1280..=1400`）、`hub_node_id`（实时校验
     `ingress.vlan-hub-v1`，亦作为永久失联 Hub 的迁移退场路径），以及新增此前未启用的第二地址族
     CIDR；缩容或变更已启用地址族的 CIDR 返回 `400`。
+  - 新增第二地址族 CIDR 时，控制面按 `peer_id asc` 顺序为全部存量 Peer 原子补配新 CIDR 内最低
+    未占用主机地址（主机容量不足时返回 `409`）。
+  - 迁移 `hub_node_id` 时仅强制校验新 Hub 实时 `ingress.vlan-hub-v1`（不阻断存量 Peer 用户在
+    新 Hub 暂缺兼容 **Membership** 的迁移），响应附加
+    `peers_missing_hub_membership: [peer_id, ...]`，受影响 Peer 进入 `missing_hub_membership`
+    降级态。
 - `DELETE /api/admin/virtual-lans/{vlan_id}`
 - `POST /api/admin/virtual-lans/{vlan_id}/peers`
   - 请求体：`{ user_id, public_key, name?, virtual_ipv4?, virtual_ipv6?, exported_subnets? }`，
@@ -93,13 +104,22 @@
 - `DELETE /api/admin/virtual-lans/{vlan_id}/peers/{peer_id}`：仅将该设备移出指定 **Virtual LAN**。
 - `POST /api/admin/users/{user_id}/vlan-peers/revoke-key`：按 `public_key` 原子吊销该设备在全部
   **Virtual LAN** 中的准入记录，无需轮换 `User.subscription_token`。
-- `DeleteNode` 的 Hub 引用校验必须下沉至 `src/state.rs` 状态机层，统一覆盖 `admin_delete_node`、
-  `unreachable_voter_eviction.rs` 与 `stale_learner_retirement.rs`。
+- 节点删除的 Hub 引用校验必须下沉至 `src/state/membership_operation.rs` 的
+  `BeginMembershipOperation { kind: RemoveNode }`（在任何 Raft 成员移出前返回
+  `virtual_lan_hub_assigned`，统一覆盖 `admin_delete_node`、`unreachable_voter_eviction.rs`、
+  `stale_learner_retirement.rs` 与 `membership_restore.rs`），在 `src/state.rs` `DeleteNode` 保
+  留纵深校验，并新增 `ensure_virtual_lan_hub_mutation_is_allowed` 拒绝在活跃 `RemoveNode` 期间
+  指派目标节点为 Hub（`NodeLifecycleOperationActive`）。
 
 ## 5. 结构化错误码
 
 HTTP 接口统一返回 `ApiError::new(code, status, message)` JSON；`xp-ops` CLI 以
-`<code>: <detail>` 前缀输出（运行时守卫退出码 `2`，降级预检退出码 `7`）：
+`<code>: <detail>` 前缀输出（运行时守卫退出码 `2`，降级预检退出码 `7`）。新增 `DomainError`
+变体（`VirtualLanHubAssigned`、`UserMissingHubMembership`、`PeerKeyOwnedByOtherUser`、
+`VirtualCidrOverlap` 与 `SubnetFamilyMismatch`）必须同步在 `src/http/mod.rs`
+（`impl From<StoreError> for ApiError`）与 `src/raft/app.rs`（`fn map_store_error`）中显式映射
+（参照 `ResourcePolicyConflict -> "revision_conflict"`），确保 Leader 直连与 Follower 转发的
+Raft 写请求均返回下列精确错误码而非泛型 `"conflict"` / `"invalid_request"`：
 
 - `coordinated_upgrade_required`（HTTP `409`）：当前集群任一在线 Raft Voter 未上报
   `admin.virtual-lan-v1`。
@@ -111,7 +131,12 @@ HTTP 接口统一返回 `ApiError::new(code, status, message)` JSON；`xp-ops` C
   `xray` 运行时。
 - `virtual_lan_state_unreadable`（CLI `2`）：`xp-ops` 运行时切换预检无法读取持久化状态。
 - `virtual_lan_downgrade_not_ready`（HTTP `409` / CLI `7`）：降级前 Raft 状态、快照或 WAL 仍含
-  专网数据（对齐 `hysteria2_downgrade_not_ready`）。
+  专网数据。`POST /api/admin/_internal/raft/prepare-virtual-lan-downgrade` 显式返回
+  `ApiError::new("virtual_lan_downgrade_not_ready", StatusCode::CONFLICT, ...)`；
+  `xp-ops xp prepare-virtual-lan-downgrade` 显式映射该 `409` 与残留错误为退出码 `7` 与前缀
+  `virtual_lan_downgrade_not_ready:`（不走 `internal_json_request` 泛化退出码 `5`）；
+  `src/ops/upgrade/control_cutover.rs` 扩展为拦截 `version < 5` 与省略探针 `None`，同样返回
+  退出码 `7` 与前缀 `virtual_lan_downgrade_not_ready:`。
 - `user_missing_hub_membership`（HTTP `409`）：审批加入时该用户在目标 Hub 无兼容可用端点成员。
 - `peer_key_owned_by_other_user`（HTTP `409`）：同一 `public_key` 已被集群中另一 `User` 绑定。
 - `virtual_cidr_overlap`（HTTP `409`）：同族 `virtual_ip*_cidr` 或同专网 `exported_subnets` 重

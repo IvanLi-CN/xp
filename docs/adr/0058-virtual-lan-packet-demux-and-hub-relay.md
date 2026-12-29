@@ -40,12 +40,23 @@ Accepted（2026-12-27）。扩展 [ADR 0046](0046-tun-entry-as-packet-seam.md)�
 2. **`xp-proxy` Hub 多路复用承载、协议 v5 与降级守卫**：每个 **Virtual LAN** 锚定一台宿主机托管且
    运行 `xp-proxy` 的集群节点（**Virtual LAN Hub**），复用既有监听端口且零新增公网端口：
    - `VLESS + REALITY + XHTTP`：复用 `POST <configured_path>` 与标准 UUID 鉴权，以保留命令字节
-     `0x04`（`XP_VLAN_MUX`）携带 `vlan_id` 发起组网流；
+     `0x04`（`XP_VLAN_MUX`）携带 `vlan_id` 发起组网流；客户端走独立连接，服务端授权 `0x04` 流
+     完全绕开 `StreamOneSession::try_open_stream` 且不持有 `SessionPermit`，彻底豁免 XMUX
+     的 `max_concurrency`、`c_max_reuse_times`、`h_max_request_times` 与 `h_max_reusable_secs`
+     （受每连接最多 `4` 条未认证握手流与 Hub 容量上限约束）。
    - `Hysteria2`：在已鉴权 QUIC 连接上使用专用双向流 `FRAME_TYPE_XP_VLAN = 0x402`，在
-     `crates/xp-transport/src/hysteria2_h3.rs` 中与 `0x401` 并列劫持移交并等待 `auth` 状态以
-     消除 `/auth -> 233` 后的交接竞态；严禁使用 `1200` 字节上限的 QUIC Datagram 承载 L3 报文。
-   - `VLESS` 流在存量 H2 连接上新开时必须查询实时 `VlanHubRegistry` / `TrafficContext`（而非
-     accept 时克隆的旧 `users`），并豁免 XMUX 主动轮换限制。
+     `crates/xp-transport/src/hysteria2_h3.rs` 的
+     `<H3DispatchConnection as h3::quic::Connection<Bytes>>::poll_accept_bidi` 中与 `0x401` 并
+     列劫持移交至每连接独立通道（容量 `16` 以匹配单 Hub 上限并容纳 `/auth` 后突发重连），并在
+     `crates/xp-proxy/src/hysteria2_listener.rs` 中将 `/auth` 前排队的未认证 `0x402` 流严格限
+     定为最多 `4` 条（超限直接丢弃/重置），等待 `auth_rx.wait_for(|v| v.is_some())`（受 `10s`
+     `AUTHENTICATION_GRACE` 约束）以消除 `/auth -> 233` 后的交接竞态；严禁使用 `1200` 字节上
+     限的 QUIC Datagram 承载 L3 报文。
+   - `VLESS` 流在存量 H2 连接上新开时必须查询 `VlanHubRegistry` 内部持有的单一原子已提交快照
+     （`ArcSwap`：含 `cluster_id`、`node_id`、`uuid -> user_id`、已授权 `(user_id, endpoint_id)`
+     成员集合与 `virtual_lans` 转发表，仅在 `manager.activate()` / `commit()` 成功后更新），
+     严禁读取 TCP accept 时克隆的旧 `users` 或 `start_snapshot_listeners` 在 `commit()` 前预先
+     写入 `TrafficContext` 的未提交成员集（`TrafficContext` 仅承担 `uplink`/`downlink` 计数）。
    - 帧头包含版本号、标志位及 `src_peer_slot` / `dst_peer_slot` 供二期 P2P 演进预留。
    - `ProxySnapshot` 扩展 `cluster_id`、`node_id` 与 `virtual_lans` 必须将
      `CONTROL_PROTOCOL_VERSION` 递增至 **`5`**，沿用 `pair_cutover_required` 与
@@ -55,27 +66,36 @@ Accepted（2026-12-27）。扩展 [ADR 0046](0046-tun-entry-as-packet-seam.md)�
      返回 `coordinated_upgrade_required`）；数据面能力 `ingress.vlan-hub-v1` 严格绑定
      `!is_container_runtime() && allows_native_proxy()`，仅在所选 **`hub_node_id`** 上执行实时预
      检且禁止回退 24 小时旧报告（不满足返回 `hub_node_not_eligible`）。含容器 follower 或 `Xray`
-     节点的混合集群仍可在合格的宿主机 `xp-proxy` 节点上创建 **Virtual LAN**。被引用节点禁止删除
-     （校验下沉至 `src/state.rs` `PersistedState` 并覆盖 `delete_endpoints=true` 及驱逐/退役路径）
-     与切换 `xray`（`virtual_lan_hub_assigned` / `virtual_lan_state_unreadable`）。降级回旧版前必
-     须执行 `xp-ops xp prepare-virtual-lan-downgrade --apply --yes`
+     节点的混合集群仍可在合格的宿主机 `xp-proxy` 节点上创建 **Virtual LAN**。节点删除拦截下沉
+     至 `src/state/membership_operation.rs` 的 `BeginMembershipOperation { kind: RemoveNode }`
+     （在移出 Raft voter/learner 前即返回 `virtual_lan_hub_assigned`，统一覆盖管理端删除、
+     驱逐、退役与恢复路径），并在 `src/state.rs` `DeleteNode` 保留纵深校验；同时新增
+     `ensure_virtual_lan_hub_mutation_is_allowed` 与 `ensure_endpoint_mutation_is_allowed` 并
+     列拒绝在活跃 `RemoveNode` 期间将目标节点指派为 Hub（`NodeLifecycleOperationActive`）。
+     切换 `xray` 同样拒绝（`virtual_lan_hub_assigned` / `virtual_lan_state_unreadable`）。降
+     级回旧版前必须执行 `xp-ops xp prepare-virtual-lan-downgrade --apply --yes`
      （`virtual_lan_downgrade_not_ready`）。
 3. **`VlanHubRegistry` RPF、主动踢除与配额归属**：Hub 在每专网隔离路由表内按 `dst_ip` 最长前缀投
    递并严格丢弃未命中或跨专网报文（禁止回退宿主公网路由）。发包前执行同族反向路径校验（`src_ip` 须
    等于 Peer 虚拟 IP 或获批 **Exported Subnet**）。成功转发的 `L3_PACKET` 净荷字节计入发送方承载端
    点的 `uplink` 与接收方承载端点的 `downlink`（`(user_id, endpoint_id)` **Membership**；不含
-   12B 帧头、心跳与丢弃帧）。与普通代理流允许自然结束不同，针对组网长会话，新建被禁连接在外层鉴权
-   阶段直接 fail-closed 拒连，而**已建立的活跃会话**在 **Quota Ban**、Membership 移除或公钥吊销
-   激活时由 `VlanHubRegistry` 主动发送 `ERROR_CLOSE`（`membership_banned` / `peer_revoked` /
-   `vlan_removed`）并断开。受 64 MiB 节点预算约束，限定每 Hub 最多 `16` 个专网、每专网 `64`
-   Peer、每 Peer `16` 导出子网及 `256` 帧 / `512 KiB` drop-oldest 队列。
+   12B 帧头、心跳与丢弃帧）。`VlanHubRegistry::reconcile_snapshot` 仅在
+   `manager.activate()`（`commit()`）成功后执行，避免候选快照失败回滚误踢健康会话：针对新建连接，
+   被禁 **Membership** 在外层鉴权阶段 fail-closed 拒连；针对存量活跃会话，存活的 `VLESS XHTTP` 流
+   由 `VlanHubRegistry` 立即主动发送 `ERROR_CLOSE`（`membership_banned` / `peer_revoked` /
+   `vlan_removed`）并断开，而 `Hysteria2` 连接按 `AGENTS.md` 由 `replace_listeners` 的
+   `stop_all()`（`endpoint.close(0, b"shutdown")`）重绑断开，客户端重连到已提交新快照后立即收
+   到握手期 `ERROR_CLOSE`（撤权/移除）或外层 `/auth` 非 `233` 拒绝（**Quota Ban** / 成员撤
+   回）。受 64 MiB 节点预算约束，限定每 Hub 最多 `16` 个专网、每专网 `64` Peer、每 Peer `16` 导
+   出子网及 `256` 帧 / `512 KiB` drop-oldest 队列。
 4. **Linux / OpenWrt 物理子网导出特权边界（限定扩展 ADR 0046 / 0052）**：仅 Linux / OpenWrt
    `xp-client` 可承担 **Exported Subnet** 转发，macOS 严禁导出物理子网。`core` 仍保持完全降权
    （`xp-client` 账户，零 `CAP_NET_ADMIN`）；root `daemon` 负责创建带 `virtual_ip*` 的 `xpv*` 接
    口（补齐 `packet_io/linux.rs` 内核配地址能力），递增 `crates/xp-client/src/control.rs`
-   `PROTOCOL_VERSION` 至 `2` 并抽离共享 Unix `scm_rights` 帧编解码，以 **`SCM_RIGHTS`**
-   （`AttachVlanTun` / `DetachVlanTun`）在运行期动态交付与撤销 `xpvN` fd，同时由 `daemon` 持有
-   主 fd 跨 `core` 升级自动重挂，无需重启 `core` 或中断 `xp0`。
+   `PROTOCOL_VERSION` 至 `2` 并抽离带 `max_frame_bytes` 参数的共享 Unix `scm_rights` 帧编解码
+   （macOS Helper 保持 `16 KiB`，OpenWrt `control.rs` 保持 `1 MiB` 以承载完整 `Prepare` 快
+   照），以 **`SCM_RIGHTS`**（`AttachVlanTun` / `DetachVlanTun`）在运行期动态交付与撤销 `xpvN`
+   fd，同时由 `daemon` 持有主 fd 跨 `core` 升级自动重挂，无需重启 `core` 或中断 `xp0`。
    - **OpenWrt `fw4` 与双栈策略路由共存**：`90-xp-client-firewall` 仅首装执行，因此安装包与升级/
      启动钩子均须幂等确保匹配 `xpv+` 的独立 UCI 防火墙 zone `xp_vlan`（与 `lan` 双向 `forward`，
      `masq='0'`，原有 `xp` zone 不变），并同步更新 `xp-client-uninstall` 清理 `xp_vlan` 及其转
@@ -85,11 +105,12 @@ Accepted（2026-12-27）。扩展 [ADR 0046](0046-tun-entry-as-packet-seam.md)�
      `net.ipv6.conf.all.forwarding=1`），避免局域网出站与 `preserve_source` 回包被劫入 `xp0`，不
      改动 `table 100` 与 `xp-client-routing`。
    - **子网 NAT 隔离表**：当存在导出子网时，root `daemon` 启用内核转发并独占管理
-     **`table inet xp_client_vlan`** nftables 表（`postrouting masquerade` 必须同时匹配
-     `(iifname xpvN, saddr <virtual_cidr>, daddr <exported_cidr>)`，防止不同专网混用
-     `masquerade` 与 `preserve_source` 时串扰；在无 `fw4` 的普通 Linux 上同时补齐
-     `xpv* <-> exported_cidr` 与 `established,related` 的 `forward` 放行），停止或撤权时确定性
-     移除 `pref 5200`（IPv4/IPv6）、`table 101` 与该 nftables 表。
+     **`table inet xp_client_vlan`** nftables 表（同地址族 `postrouting masquerade` 匹配
+     `(iifname xpvN, daddr <exported_cidr>, oifname != xpvN)`，依靠每专网独立 `xpvN` 隔离不同
+     专网混用 `masquerade` 与 `preserve_source` 并支持站到站 `exported_A -> exported_B` 转发
+     的 SNAT；在无 `fw4` 的普通 Linux 上同时补齐 `xpv* <-> exported_cidr` 与
+     `established,related` 的 `forward` 放行），停止或撤权时确定性移除 `pref 5200`（IPv4/
+     IPv6）、`table 101` 与该 nftables 表。
 
 ## 备选方案
 

@@ -11,30 +11,39 @@
 
 ## Implementation Coverage
 
-- `REQ-VLAN-CONTROL-DOMAIN`：未开始（计划在 `src/domain/`、`src/state.rs`（`PersistedState` 与
-  `DeleteNode` 拦截）、`src/http/join_capability.rs`、`src/ops/` 与 Web Admin 新增双栈
-  **Virtual LAN**、**Virtual LAN Peer** 状态、地址池互斥与单用户公钥归属校验、拆分式
-  `admin.virtual-lan-v1` / 实时 `ingress.vlan-hub-v1` 预检、`prepare-virtual-lan-downgrade` 与
-  `xp-proxy` Hub 守卫）。
-- `REQ-VLAN-ENROLL-PROJECTION`：未开始（计划在 `crates/xp-client` 实现 `config.json` 密钥存储、
-  `daemon.rs` `redact`/`reject_redacted` 与公钥头上报，在 `src/http/` 新增多节点 **Peer
-  Candidate** 扇出聚合、手动录入、单设备跨专网吊销并同步 `managed-client` 投影契约与双夹具断言）。
-- `REQ-VLAN-HUB-RELAY`：未开始（计划在 `crates/xp-transport`（`hysteria2_h3.rs`）、
-  `crates/xp-proxy-core`（`vless.rs`、`control.rs`）、`crates/xp-proxy` 与
-  `src/native_proxy_supervisor.rs` 递增 `CONTROL_PROTOCOL_VERSION = 5`，落地 VLESS `0x04` /
-  Hysteria2 `0x402` 复用流、挑战握手、12 字节帧头、RPF、`VlanHubRegistry` 实时鉴权/主动撤权断
-  流、队列背压与 `L3_PACKET` 净荷记账）。
+- `REQ-VLAN-CONTROL-DOMAIN`：未开始（计划在 `src/domain/`、`src/state.rs`、`src/state/`
+  （`membership_operation.rs` 的 `BeginMembershipOperation { kind: RemoveNode }` 与
+  `ensure_virtual_lan_hub_mutation_is_allowed` 拦截及 `DeleteNode` 纵深校验）、
+  `src/http/mod.rs`（`From<StoreError>`）与 `src/raft/app.rs`（`map_store_error` 显式错误码
+  映射）、`src/http/join_capability.rs`、`src/ops/`（含 `control_cutover.rs` `version < 5` 拦
+  截与 `prepare-virtual-lan-downgrade` 退出码 `7` 显式映射）与 Web Admin 新增双栈 **Virtual
+  LAN**、**Virtual LAN Peer** 状态、地址池互斥与单用户公钥归属校验、拆分式
+  `admin.virtual-lan-v1` / 实时 `ingress.vlan-hub-v1` 预检与 `xp-proxy` Hub 守卫）。
+- `REQ-VLAN-ENROLL-PROJECTION`：未开始（计划在 `crates/xp-proxy-core` 复用 `ring = "0.17"` 实
+  现 Ed25519 32B seed 密钥编解码，并将 `xp-proxy-core` 从 `crates/xp-client/Cargo.toml`
+  `[dev-dependencies]` 提至 `[dependencies]`，在 `crates/xp-client` 实现 `config.json` 密钥存
+  储、`daemon_util.rs` `redact` 键列表扩充（复用既有 `reject_redacted`）与公钥头上报，在
+  `src/http/` 新增多节点 **Peer Candidate** 扇出聚合、手动录入、单设备跨专网吊销并同步
+  `managed-client` 投影契约与双夹具断言）。
+- `REQ-VLAN-HUB-RELAY`：未开始（计划在 `crates/xp-transport`（`hysteria2_h3.rs` `0x402` 容量
+  `16` 通道）、`crates/xp-proxy-core`（`vless.rs`、`control.rs`）、`crates/xp-proxy`
+  （`xhttp_h2.rs` 绕开 `StreamOneSession`、`hysteria2_listener.rs` `/auth` 前限 `4` 条并等待
+  `auth_rx`、`VlanHubRegistry` `ArcSwap` 原子已提交快照）与 `src/native_proxy_supervisor.rs`
+  递增 `CONTROL_PROTOCOL_VERSION = 5`，落地复用流、挑战握手、12 字节帧头、RPF、提交后
+  `VlanHubRegistry::reconcile_snapshot` 主动断流、队列背压与 `L3_PACKET` 净荷记账）。
 - `REQ-VLAN-PACKET-DEMUX`：未开始（计划基于已落地的 `xp-proxy-core::socket_protect` 与
   `crates/xp-client/src/unix_packet_io.rs`，在 `crates/xp-client` 实现独立于 `ClientSession`
-  `connect`/`disconnect` 的 `VlanManager` / `VlanRouter`、`control.rs` v2 + 共享 `scm_rights`
-  （`AttachVlanTun` / `DetachVlanTun`）热挂载、`packet_io/linux.rs` 配地址，以及
+  `connect`/`disconnect` 的 `VlanManager` / `VlanRouter`、`control.rs` v2 + 按
+  `max_frame_bytes` 参数化的共享 `scm_rights`（macOS `16 KiB` / OpenWrt `1 MiB`、
+  `AttachVlanTun` / `DetachVlanTun`）热挂载、`packet_io/linux.rs` 配地址，以及
   `packaging/openwrt` 的 `xp_vlan`（`xpv+`）zone 升级/卸载迁移、双栈 `pref 5200 lookup 101` 路
   由豁免与隔离 `table inet xp_client_vlan` 导出转发）。
 - `REQ-VLAN-MACOS-MOUNT`：未开始（计划基于已落地的 `crates/xp-client-ui`（`platform.rs` 组网钩
   子与 Slint 视图）、`ClientRuntime` / `ClientSession`、`local_proxy.rs` 与
-  `crates/xp-client-macos`（`tun_helper.rs` 多会话 + `delete_owned_vlan_route`、`net_route.rs`
-  `&[String]` 排除集合、`system_proxy.rs` 原始白名单合并 + `update_bypass_domains`、`keychain.rs`
-  锁定 fail-closed 与 `bin/xp-client-desktop.rs`）落地逐网段增量挂载、零 DNS 最高优先级保护豁免
+  `crates/xp-client-macos`（`tun_helper.rs` 多会话 + `delete_owned_vlan_route` + 独立
+  `rollback_vlan`、`net_route.rs` `&[String]` 排除集合（`preflight`/`apply` 与桌面入口）、
+  `system_proxy.rs` 原始白名单合并 + 无快照 no-op 的 `update_bypass_domains`、`keychain.rs` 锁
+  定 fail-closed 与 `bin/xp-client-desktop.rs`）落地逐网段增量挂载、零 DNS 最高优先级保护豁免
   及冲突护栏）。
 
 ## Coverage / rollout summary
@@ -42,24 +51,38 @@
 - **主干基线对齐**：`desktop-mobile-client`（PR #594，`3ff134f8`）已合入 `origin/main`；
   `GLOSSARY.md` 与 `docs/specs/README.md`（`[68]` / `[69]`）已完成对齐无冲突。
 - **无循环依赖的四阶段实施顺序**：
-  1. `src/` 与 `web/`：`PersistedState` 领域模型、状态机 `DeleteNode` 拦截、
-     `join_capability.rs` 两层能力检查、Raft 降级预检（`prepare-virtual-lan-downgrade`）、多节点
-     候选扇出聚合、Web Admin 组网管理页以及 `managed-client/SPEC.md` / `projection-v1.json` +
-     `projection-v1-vlan.json` / `client_projection_tests.rs` 投影同步；
+  1. `src/` 与 `web/`：`PersistedState` 领域模型、
+     `src/state/membership_operation.rs` `BeginMembershipOperation { kind: RemoveNode }` 与
+     `ensure_virtual_lan_hub_mutation_is_allowed` 拦截（及 `DeleteNode` 纵深校验）、
+     `src/http/mod.rs`（`From<StoreError>`）与 `src/raft/app.rs`（`map_store_error`）显式错
+     误码映射、`join_capability.rs` 两层能力检查、Raft 降级预检
+     （`prepare-virtual-lan-downgrade` 显式 `409` / 退出码 `7` 及 `control_cutover.rs`
+     `version < 5` 拦截）、多节点候选扇出聚合、Web Admin 组网管理页以及
+     `managed-client/SPEC.md` / `projection-v1.json` 与 `projection-v1-vlan.json` /
+     `client_projection_tests.rs` 投影同步；
   2. `crates/xp-transport`、`crates/xp-proxy-core`、`crates/xp-proxy`、
-     `src/native_proxy_supervisor.rs` 与 `src/ops/`：协议 v5 升级、VLESS `0x04`（`vless.rs`）/
-     Hysteria2 `0x402`（`hysteria2_h3.rs`）复用锚点、四步挑战握手、`VlanHubRegistry`（实时鉴
-     权、RPF、主动断流、背压与净荷记账）及 `xp-ops` 守卫；
-  3. `crates/xp-client` 与 `packaging/openwrt/`：复用已落地的 `SocketProtector` 与
-     `UtunPacketIo`，实现独立于 `ClientRuntime` 的 `VlanManager` / `VlanRouter`、`control.rs` v2
-     与共享 `scm_rights` 热挂载、`packet_io/linux.rs` 配地址、`daemon.rs` 私钥脱敏与
-     `core_can_run_with`，以及 OpenWrt `xp_vlan` zone（首装/升级/卸载）、双栈
-     `pref 5200 lookup 101` 与 `table inet xp_client_vlan` 子网导出；
+     `src/native_proxy_supervisor.rs` 与 `src/ops/`：复用 `xp-proxy-core` 既有 `ring = "0.17"`
+     实现 Ed25519、协议 v5 升级、VLESS `0x04`（`vless.rs`、`xhttp_h2.rs` 绕开
+     `StreamOneSession`）/ Hysteria2 `0x402`（`hysteria2_h3.rs` 容量 `16` 通道与
+     `hysteria2_listener.rs` `/auth` 前限 `4` 条并等待 `auth_rx`）复用锚点、四步挑战握手、
+     `VlanHubRegistry`（`ArcSwap` 原子已提交快照含 `uuid -> user_id`、提交后调
+     `reconcile_snapshot`、RPF、主动断流、背压与净荷记账至 `TrafficContext`）及 `xp-ops` 守
+     卫；
+  3. `crates/xp-client` 与 `packaging/openwrt/`：将 `xp-proxy-core` 提至
+     `crates/xp-client/Cargo.toml` `[dependencies]` 复用 `ring = "0.17"` Ed25519 与线协议编
+     解码，复用已落地的 `SocketProtector` 与 `UtunPacketIo`，实现独立于 `ClientRuntime` 的
+     `VlanManager` / `VlanRouter`、`control.rs` v2 与按 `max_frame_bytes` 参数化的共享
+     `scm_rights`（`16 KiB` / `1 MiB`）热挂载、`packet_io/linux.rs` 配地址、`daemon_util.rs`
+     `redact` 键列表更新与 `core_can_run_with`，以及 OpenWrt `xp_vlan` zone（首装/升级/卸载）、
+     双栈 `pref 5200 lookup 101` 与 `table inet xp_client_vlan` 子网导出；
   4. `crates/xp-client-macos`（含 `bin/xp-client-desktop.rs`）与 `crates/xp-client-ui`
      （`platform.rs` 与 Slint 多虚拟局域网视图）：扩展 `tun_helper.rs` 多会话 /
-     `HelperResponse::Status` 与双栈 `delete_owned_vlan_route`、`net_route.rs` `&[String]` 排除
-     集合、`keychain.rs` 锁定 fail-closed、`MacosSystemProxyManager` 原始 `bypass_domains` 合并
-     与 `update_bypass_domains`、`local_proxy.rs`（含挂起避让网段）显式保护豁免及冲突护栏。
+     `HelperResponse::Status`、双栈 `delete_owned_vlan_route` 与独立 `rollback_vlan`、
+     `net_route.rs` `&[String]` 排除集合（覆盖 `tun_helper.rs` `preflight`/`apply` 与桌面入
+     口）、`keychain.rs` 锁定 fail-closed、`MacosSystemProxyManager` 原始 `bypass_domains` 合并、
+     更新 `enable_for(&self, listen, extra_bypass_domains)` 签名（含桌面调用点与单测）与无快照
+     no-op 的 `update_bypass_domains`、`local_proxy.rs`（含挂起避让网段与已解析 IP 字面量强制
+     覆盖）显式保护豁免及冲突护栏。
 - **部署契约联动**：实现阶段推进协议 v5 与新增宿主机切换/降级守卫时，须同步更新 `AGENTS.md` 与
   `docs/ops/README.md`。
 
@@ -68,9 +91,11 @@
 - **协议 v5 成对升级与 Raft 降级**：`ProxySnapshot` 增加 `virtual_lans` 会将
   `CONTROL_PROTOCOL_VERSION` 升至 `5`，`xp` 与 `xp-proxy` 必须成对替换与回滚；降级旧版 `xp` 前
   须先清空专网配置并运行 `xp-ops xp prepare-virtual-lan-downgrade --apply --yes`。
-- **Hysteria2 重绑与会话连续性**：现网 `replace_listeners` 在 `Activate` 时会重建 Hysteria2
-  监听导致在途 QUIC 组网流短暂重连（VLESS XHTTP 仅在用户被 **Quota Ban**、吊销或端口配置变动
-  时由 `VlanHubRegistry` 断开）。
+- **Hysteria2 重绑与会话连续性**：现网 `replace_listeners` 在 `commit()` 前会调用
+  `runtime.stop_all()` 关闭 Hysteria2 QUIC 监听，导致在途 QUIC 组网会话断开（不会在旧连接上直
+  接发出 `ERROR_CLOSE`）；重连到已提交新快照后立即收到握手期 `ERROR_CLOSE`（撤权/移除）或外层
+  `/auth` 非 `233` 拒绝（**Quota Ban** / 成员撤回），而存活的 `VLESS XHTTP` 组网流则在
+  `commit()` 后直接收到 `ERROR_CLOSE`。
 - **路径 MTU 与封装开销**：默认净有效载荷 MTU `1380` 字节（`1280..=1400`）直接应用于每专网
   TUN 接口以保障 IPv6 最小 MTU 与 MSS 收敛，避免使用 `1200` 字节上限的 Hysteria2 Datagram。
 - **macOS 持久状态恢复与实验性全局 TUN**：`utunN`、组网路由与 `SCDynamicStore` 临时通配 DNS

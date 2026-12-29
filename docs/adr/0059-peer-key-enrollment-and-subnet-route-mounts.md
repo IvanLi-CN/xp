@@ -29,12 +29,17 @@ Accepted（2026-12-27；2026-12-29 对齐 `desktop-mobile-client` 主干基线�
 
 1. **单订阅 Ed25519 密钥对上报、多节点候选聚合与即时撤权**：
    - 客户端仍仅配置一条 `subscription_token` URL，不成为 Raft 成员或 **DesiredState Node**。
-   - **私钥存放**：macOS 经既有 `crates/xp-client-macos/src/keychain.rs`（`security -i` stdin
-     传密，无 `argv` 泄密，account 固定 `"vlan-peer-ed25519-key"`）持久化；钥匙串锁定或读取失
-     败时必须 fail-closed 报错阻断，严禁回退 `0600` 文件重新生成新密钥导致身份变更（`0600` 文
-     件回退仅限隔离测试或沙盒 `--config` 模式）。OpenWrt 存于 `config.json` 以复用既有
-     `CONFIG_FD_ENV` 继承描述符交付降权 `core`，且同步更新 `daemon.rs` 的 `redact` /
-     `reject_redacted` 防止经控制页泄露或覆盖。
+   - **私钥存放与密码学依赖**：统一在 `crates/xp-proxy-core` 复用既有 `ring = "0.17"` 实现
+     Ed25519 生成、签名与验签（`Ed25519KeyPair::from_seed_unchecked` 与
+     `UnparsedPublicKey::new(&ED25519, ...)`），不在 `xp-client` / `xp-proxy` / `xp-transport` /
+     `xp-client-macos` / `xp-client-android` 新引 `ed25519-dalek`；私钥统一以 32 字节原始 seed
+     的无填充 base64url（43 个 ASCII 字符）持久化。macOS 经既有
+     `crates/xp-client-macos/src/keychain.rs`（`security -i` stdin 传密，无 `argv` 泄密，
+     account 固定 `"vlan-peer-ed25519-key"`）持久化；钥匙串锁定或读取失败时必须 fail-closed 报
+     错阻断，严禁回退 `0600` 文件重新生成新密钥导致身份变更（`0600` 文件回退仅限隔离测试或沙盒
+     `--config` 模式）。OpenWrt 存于 `config.json` 以复用既有 `CONFIG_FD_ENV` 继承描述符交付降权
+     `core`，且同步更新 `crates/xp-client/src/daemon_util.rs` 的 `redact` 键列表（直接复用既有
+     递归 `reject_redacted`）防止经控制页泄露或覆盖。
    - 拉取投影时附带 `X-XP-Client-Peer-Key`（32B 原始公钥无填充 base64url）、可选
      `X-XP-Client-Peer-Name` 与 `X-XP-Client-Version`。无有效公钥头时响应省略 `virtual_lans`
      保持 `schema_version: 1` 旧契约；有合法公钥头时返回权威 `virtual_lans[]`（纳入
@@ -68,7 +73,9 @@ Accepted（2026-12-27；2026-12-29 对齐 `desktop-mobile-client` 主干基线�
      `route -n add/delete [-inet6] -net <cidr> -interface <utunN>`，不重建 `utunN` 亦不中断其余
      网段连接；因现网 `delete_owned_split_route` 仅支持 IPv4 且硬编码网关 `10.0.0.1`，组网路由须
      新增双栈严格接口校验的 `delete_owned_vlan_route`（必须满足
-     `entry.interface == own_utun_name`），严禁误删他方 VPN 的重叠路由。
+     `entry.interface == own_utun_name`），严禁误删他方 VPN 的重叠路由；`vlan:<vlan_id>` 会话须
+     使用独立的 `rollback_vlan(utun_name, owned_cidrs)` 清理路径，不得复用会无条件撤销全局
+     `active_dns_lease` 与 `snapshot_path` 的 `OsRouteDnsOps::rollback`。
    - **分层恢复语义**：主进程退出或 `SIGKILL` 触发控制 socket `EOF` 时，各会话的
      `RollbackGuard` 立即释放易失的 `utunN`、组网内核路由及全局 TUN 的临时 `SCDynamicStore`
      DNS 租约（`CFRelease`）；宿主机异常断电重启后内核路由与临时 DNS 已自然消失，冷启动自检负责
@@ -81,19 +88,25 @@ Accepted（2026-12-27；2026-12-29 对齐 `desktop-mobile-client` 主干基线�
      与 macOS **TUN Mode** 下的尽力监听 `127.0.0.1:7890`）在评估 **Routing Mode** 前仅对**字面
      量 IP 目标**匹配活跃挂载或避让挂起的组网网段（零 DNS 查询，避免 `ALL_PROXY` 环境变量把局
      域网流量送入公网代理）；在 `rule` 模式下若未标 `no-resolve` 的规则已触发惰性受控解析且结果
-     命中上述网段，亦转交直连/组网；在 `global` 模式下域名目标维持零本地 DNS 查询。
+     命中上述网段，必须**强制覆盖 `Proxy` 或 `Reject` 规则决策**并**直接拨号已解析的 `IpAddr`
+     字面量**（不得把原始域名传给 `protector = None` 的 `direct_connect_with_fallback`，避免
+     `dispatch.rs` 回退宿主明文 `lookup_host`）；在 `global` 模式下域名目标维持零本地 DNS 查询。
    - 当本地混合代理拨号命中活跃挂载或避让挂起的组网 CIDR 时，构成桌面端 `SocketProtector`
      fail-closed 规则的**唯一显式豁免**：跳过 `IP_BOUND_IF` / `IPV6_BOUND_IF` 物理口绑定，由宿主
      路由表直接送入对应专网的 `utunN`（避让挂起时则自然落入物理局域网直连）。
    - `MacosSystemProxyManager` 必须保留并合并原始 `svc.bypass_domains`、基础本地项
      `["127.0.0.1", "localhost", "*.local"]` 及活跃/挂起避让的组网 CIDR，并提供不覆盖
-     `proxy-snapshot.json` 的增量 `update_bypass_domains` 方法。
+     `proxy-snapshot.json` 的增量 `update_bypass_domains` 方法；当 **System Proxy Mode** 关闭
+     （`!snapshot_path.exists()`）时，`update_bypass_domains` 必须为 no-op（不得在无快照时写
+     入 `networksetup -setproxybypassdomains`，避免日后开启系统代理时将组网 CIDR 误捕获为原始
+     白名单），由 `ClientSession` 内存维护期望集合并在开启时传入 `enable_for`。
    - **本地同网段自动避让（含全局 TUN 网段）**：按完整前缀相交判定（相等、子网与超网均视为重叠，
      涵盖 `virtual_cidr` 重叠），除物理活跃网卡直连子网外，当 **TUN Mode** 开启时还须把全局代理
      TUN 点对点网段 `10.0.0.0/30`（`10.0.0.2 <-> 10.0.0.1`）纳入避让保护以防劫持 `10.0.0.1`
      解析器 VIP；重叠项自动从内核路由挂载挂起并在 UI 标记避让，但**保留在 `bypass_domains` 中**
      确保本地直连不误入公网代理；同时 `net_route::detect_foreign_tun_route` 必须改为接受 Helper
-     自持的 `utun` 名称集合（`&[String]`），避免误拦截全局 **TUN Mode** 预检。离开重叠网络后自
+     自持的 `utun` 名称集合（`&[String]`，覆盖 `tun_helper.rs` 的 `preflight`/`apply` 与
+     `xp-client-desktop.rs`），避免误拦截全局 **TUN Mode** 预检。离开重叠网络后自
      动恢复挂载。
    - **跨专网重名子网互斥**：不同 **Virtual LAN** 允许声明重叠物理导出子网，本地同一时刻仅挂载其
      中一个，开启冲突项时提示确认后原子切换。首期不改写 `/etc/resolver/*` 提供 Split DNS。

@@ -75,30 +75,42 @@
   所选 **`hub_node_id`** 上执行实时预检，不得回退至 24 小时历史能力报告（容器、`Xray`、不可达或
   缺失返回 `hub_node_not_eligible` HTTP `409`）。含容器 follower 或 `Xray` 节点的混合集群仍可
   在合格 `xp-proxy` 宿主节点上创建 **Virtual LAN**；`PATCH` 变更 `hub_node_id` 亦用于永久失联
-  Hub 迁移退场。
+  Hub 迁移退场（允许存量 Peer 在新 Hub 暂缺兼容 **Membership** 并进入
+  `missing_hub_membership` 降级态，响应附带 `peers_missing_hub_membership`）；`PATCH` 新增此前
+  未启用的第二地址族 CIDR 时按 `peer_id asc` 为存量 Peer 原子补配最低未占用主机地址（容量不
+  足返回 `409`）。
 - 审批加入某 **Virtual LAN** 时，控制面必须校验目标 `User` 在 `hub_node_id` 上至少持有一个兼容的
   `VLESS + REALITY + XHTTP` 或 `Hysteria2` **Membership**（否则返回 `user_missing_hub_membership`）；
   若该用户事后被撤回全部 Hub **Membership** 或承载端点被删除，既有 Peer 记录不得阻塞管理端撤权操作，
   而是进入不可连接降级态并由 Hub 实时断开其会话。
-- 当某节点仍被任一 **Virtual LAN** 引用为 `hub_node_id` 时，节点删除校验必须在 `src/state.rs` 状
-  态机层统一拦截（覆盖 `admin_delete_node`、`delete_endpoints=true`、`unreachable_voter_eviction.rs`
-  与 `stale_learner_retirement.rs`），以及宿主机 `xp-ops runtime switch --to xray`、
+- 当某节点仍被任一 **Virtual LAN** 引用为 `hub_node_id` 时，节点删除校验必须在
+  `src/state/membership_operation.rs` 的 `BeginMembershipOperation { kind: RemoveNode }` 阶段即
+  返回 `virtual_lan_hub_assigned` 拦截（在移出任何 Raft 成员前阻断 `admin_delete_node`、
+  `delete_endpoints=true`、`unreachable_voter_eviction.rs`、`stale_learner_retirement.rs` 与
+  `membership_restore.rs`），在 `src/state.rs` `DeleteNode` 保留纵深校验，并新增
+  `ensure_virtual_lan_hub_mutation_is_allowed` 拒绝在活跃 `RemoveNode` 期间将目标节点指派为
+  Hub（`NodeLifecycleOperationActive`）。宿主机 `xp-ops runtime switch --to xray`、
   `xp-ops deploy --runtime xray` 必须在停止任何服务前 fail-closed 拒绝并返回
   `virtual_lan_hub_assigned`；持久化状态不可读时返回 `virtual_lan_state_unreadable`。
 - 降级回不含 Virtual LAN 支持的旧版 `xp` 前，必须先冻结写入、删除全部 **Virtual LAN** 并运行本机签
   名 `xp-ops xp prepare-virtual-lan-downgrade --apply --yes`（基于 Raft snapshot 与 purge）；若仍含
-  不兼容状态、快照或 WAL，必须阻断降级并返回 `virtual_lan_downgrade_not_ready`。
+  不兼容状态、快照或 WAL，HTTP 返回 `409`（`error.code == "virtual_lan_downgrade_not_ready"`），
+  `xp-ops xp prepare-virtual-lan-downgrade` 与 `src/ops/upgrade/control_cutover.rs`（拦截
+  `version < 5` 与省略探针 `None`）均返回退出码 `7` 与前缀 `virtual_lan_downgrade_not_ready:`。
 - Inputs：管理员提交的拓扑、公钥准入、子网白名单、节点删除/运行时切换及降级预检请求。
 - Outputs：满足地址互斥、单用户公钥归属与运行时守卫的 `PersistedState` 变更或结构化错误码。
 
 ### REQ-VLAN-ENROLL-PROJECTION
 
 - 客户端不得要求用户配置第二条组网专属 URL 或手动粘贴每设备独立 Token；客户端首次启动必须生成并持
-  久化本机 Ed25519 密钥对（私钥永不出本机）：macOS 经既有 `crates/xp-client-macos/src/keychain.rs`
-  （`security -i` stdin 传密，account `"vlan-peer-ed25519-key"`）持久化，钥匙串锁定或读取失败时
-  必须 fail-closed 报错阻断，不得回退 `0600` 文件重生成新密钥（`0600` 回退仅限隔离测试或沙盒
-  `--config` 模式）；OpenWrt 存入 `config.json` 并沿用 `CONFIG_FD_ENV` 继承描述符交付降权 `core`，
-  且同步在 `daemon.rs` 的 `redact` / `reject_redacted` 中遮蔽私钥并拒绝占位符覆写。
+  久化本机 Ed25519 密钥对（统一在 `crates/xp-proxy-core` 复用既有 `ring = "0.17"`，不向客户端或
+  `xp-proxy` 新引 `ed25519-dalek`；私钥以 32B 原始 seed 的无填充 base64url 43 字符保存，永不出
+  本机）：macOS 经既有 `crates/xp-client-macos/src/keychain.rs`（`security -i` stdin 传密，
+  account `"vlan-peer-ed25519-key"`）持久化，钥匙串锁定或读取失败时必须 fail-closed 报错阻断，
+  不得回退 `0600` 文件重生成新密钥（`0600` 回退仅限隔离测试或沙盒 `--config` 模式）；OpenWrt 存入
+  `config.json` 并沿用 `CONFIG_FD_ENV` 继承描述符交付降权 `core`，且同步更新
+  `crates/xp-client/src/daemon_util.rs` 的 `redact` 键列表（复用既有递归 `reject_redacted`）以遮
+  蔽私钥并拒绝占位符覆写。
 - 每次请求 `GET /api/sub/{subscription_token}/xp-client` 时，客户端携带 `X-XP-Client-Peer-Key`
   （32 字节原始公钥无填充 base64url）、可选 `X-XP-Client-Peer-Name`（去除空白最多 64 字符）与
   `X-XP-Client-Version`；缺失或畸形请求头不得导致订阅拉取失败。客户端界面必须提供手动刷新订阅入口。
@@ -113,13 +125,17 @@
 - 投影兼容合同（`schema_version: 1`）：未携带或携带畸形 `X-XP-Client-Peer-Key` 时，响应必须省略
   顶层 `virtual_lans` 字段以保持既有五键契约不变；携带合法 `X-XP-Client-Peer-Key` 时必须包含
   `virtual_lans[]`（可能为 `[]`）并将完整渲染文档纳入 `generation` SHA-256 摘要，返回按
-  `(user_id, public_key)` 过滤的权威清单（`hub_endpoint_ids` 仅含可用 XHTTP/Hysteria2 端点并按
-  `(XHTTP < Hysteria2, endpoint_id asc)` 确定性排序）。
+  `(user_id, public_key)` 过滤的权威清单（`hub_endpoint_ids` 仅含实际拨号主机非空的可用 XHTTP /
+  Hysteria2 端点——`Hysteria2` 取 `advertise_host.unwrap_or(node.access_host)`——并按
+  `(XHTTP < Hysteria2, endpoint_id asc)` 确定性排序；自身 `exported_subnets[]` 固定为
+  `{ cidr, snat_mode }`，可选 `label` 仅投影至他方 `remote_subnets[].label`）。
 - 权威撤权与快速收敛：成功拉取的投影若移除了原已接入的 **Virtual LAN** 或远端网段（含返回 `[]`），
   客户端必须先原子更新缓存，再立即断开对应 Hub 会话并卸载多余路由；若 Hub 主动返回 `peer_revoked`
   或 `vlan_removed` 终止帧，客户端必须停止重连、卸载对应本地路由并触发一次有界刷新（最小冷却
-  `30s`）；收到 `membership_banned` 时挂起并卸载该专网，按 `30s..=300s` 退避重试。拉取网络失败时
-  保留上一份已获准拓扑继续运行。
+  `30s`）；收到 `membership_banned`，或全部 `hub_endpoint_ids` **连续 `2` 轮**均遭外层鉴权显式
+  拒绝（因 `xhttp_h2.rs` 将全部 `open_stream` 错误统一映射为 HTTP `400`，避免单次偶发帧错误误拆
+  路由；含 Hysteria2 `/auth` 非 `233`）时，挂起并卸载该专网，按 `30s..=300s` 退避重试（并触发
+  最小冷却 `30s` 的有界刷新）。拉取网络失败时保留上一份已获准拓扑继续运行。
 - **独立生命周期归属**：`VlanRouter` / `VlanManager` 必须作为 `ClientSession` 上独立于
   `ClientRuntime`（`connect` / `disconnect`）的平级子系统运行（并经 `PlatformHooks` 专用组网钩子
   协调宿主状态），且同步更新 OpenWrt `core_can_run_with`：未选公网代理出口（如 `selected` 为空或
@@ -137,13 +153,23 @@
   与 `runtime_protocol_mismatch`）。仅节点处于 `xp-proxy` 运行时时才可下发 Hub 表项。
 - `xp-proxy` 必须复用既有监听端口受理组网会话，不得新增任何公网 TCP/UDP 端口：
   - `VLESS + REALITY + XHTTP`：扩展 `crates/xp-proxy-core/src/vless.rs` 放行保留命令字节 `0x04`
-    （`XP_VLAN_MUX`）携带 `vlan_id` 与端口 `0`；客户端可管线化发送 `CLIENT_HELLO`，服务端外层鉴
-    权通过后先回 `[0x00, 0x00]` 再发送握手帧；组网长流豁免 XMUX 主动轮换，且存量 H2 连接新开
-    `0x04` 流必须查询实时 `VlanHubRegistry` / `TrafficContext`（而非 accept 时克隆的旧 `users`）；
+    （`XP_VLAN_MUX`）携带 `vlan_id` 与端口 `0`；客户端走独立连接绕开 `RealityPool` XMUX 复用池，
+    可管线化发送 `CLIENT_HELLO`，服务端外层鉴权通过后先回 `[0x00, 0x00]` 再发送握手帧；服务端
+    `xhttp_h2.rs` 对已鉴权 `0x04` 流完全绕开 `StreamOneSession::try_open_stream` 且不持有
+    `SessionPermit`（彻底豁免 `max_concurrency`、`c_max_reuse_times`、`h_max_request_times` 与
+    `h_max_reusable_secs`，并限制单连接最多 `4` 条未认证握手流）；存量 H2 连接新开 `0x04` 流必须
+    查询 `VlanHubRegistry` 在 `commit()` 成功后原子切换的单一已提交快照（`ArcSwap`，含
+    `cluster_id`、`node_id`、`uuid -> user_id`、已授权 `(user_id, endpoint_id)` 成员集与
+    `virtual_lans` 转发表；严禁读 accept 时克隆的旧 `users` 或 `start_snapshot_listeners` 预提
+    交写入 `TrafficContext` 的未提交成员集）；
   - `Hysteria2`：在已鉴权 QUIC 连接上打开专用双向流 `FRAME_TYPE_XP_VLAN = 0x402` 并携带 `vlan_id`；
-    在 `crates/xp-transport/src/hysteria2_h3.rs` 中与 `0x401` 并列劫持并等待 `auth` 状态以消除
-    `/auth -> 233` 后的交接竞态；严禁使用 `MAX_DATAGRAM_FRAME_SIZE = 1200` 的 QUIC Datagram 承载
-    L3 报文。
+    在 `crates/xp-transport/src/hysteria2_h3.rs` 的
+    `<H3DispatchConnection as h3::quic::Connection<Bytes>>::poll_accept_bidi` 中与 `0x401` 并列
+    劫持写入每连接独立通道（容量 `16` 匹配单 Hub 上限以容纳 `/auth` 后突发重连），并在
+    `crates/xp-proxy/src/hysteria2_listener.rs` 中将 `/auth` 前排队流严格限制为最多 `4` 条（超
+    限直接丢弃/重置），等待 `auth_rx.wait_for(|v| v.is_some())`（受 `10s`
+    `AUTHENTICATION_GRACE` 约束）以消除 `/auth -> 233` 后的交接竞态；严禁使用
+    `MAX_DATAGRAM_FRAME_SIZE = 1200` 的 QUIC Datagram 承载 L3 报文。
 - Hub 握手与数据期统一采用 12 字节定长二进制帧头（`frame_len`、`version_flags`、`frame_type`、
   `src_peer_slot`、`dst_peer_slot`），并严格执行四步 Ed25519 挑战-应答（详见
   [wire-protocol.md](./contracts/wire-protocol.md)）：外层 `vlan_id` 与 `CLIENT_HELLO.vlan_id` 不
@@ -159,10 +185,13 @@
   投递至在线目标 Peer，严禁跨专网转发或回退宿主公网默认路由。
 - 计费口径仅统计成功转发的 `L3_PACKET` 净荷字节（不含 12B 帧头、心跳、RPF 丢弃、畸形与
   `drop-oldest` 帧）：受理 Peer A 帧计其 `(user_A, endpoint_A)` `uplink`，写出 Peer B 流计其
-  `(user_B, endpoint_B)` `downlink`。`VlanHubRegistry` 必须在 **Quota Ban**、**Membership** 移
-  除或 Peer 吊销生效时主动向已建立的活跃组网长会话发送 `ERROR_CLOSE`（`membership_banned` /
-  `peer_revoked` / `vlan_removed`）并断开。针对 Hysteria2 全量 listener 重绑触发的短暂断连，客
-  户端按退避自动重连。
+  `(user_B, endpoint_B)` `downlink`。`VlanHubRegistry::reconcile_snapshot` 必须严格在
+  `manager.activate()`（`commit()`）成功后运行（确保候选快照失败回滚不误踢健康会话）：对存量存
+  活的 `VLESS XHTTP` 组网长会话在 **Quota Ban**、**Membership** 移除或 Peer 吊销生效时立即主动
+  发送 `ERROR_CLOSE`（`membership_banned` / `peer_revoked` / `vlan_removed`）并断开；对
+  `Hysteria2` 会话，按 `AGENTS.md` 由 `replace_listeners` 的 `runtime.stop_all()`
+  （`endpoint.close(0, b"shutdown")`）重绑断开，客户端重连至已提交新快照后立即收到 `0x402` 握手
+  期 `ERROR_CLOSE`（撤权/移除）或外层 `/auth` 非 `233` 拒绝（**Quota Ban** / 成员撤回）。
 - 受 64 MiB 节点内存预算约束，Hub 必须执行硬上限：单节点最多 `16` 个专网、每专网最多 `64` 个 Peer、
   每 Peer 最多 `16` 条导出子网；每 Peer 发送队列上限 `256` 帧或 `512 KiB` 并采用 **drop-oldest**
   拥塞丢弃；心跳间隔 `25s`，空闲超时 `75s`；默认净有效载荷 MTU `1380` 字节（范围 `1280..=1400`）。
@@ -186,9 +215,11 @@
 - 物理子网导出仅限 Linux / OpenWrt `xp-client`，macOS 客户端必须拒绝激活任何物理子网转发。在
   Linux / OpenWrt 上，`core` 必须继续保持降权运行（`xp-client` 账户，零 `CAP_NET_ADMIN`）；root
   `daemon` 负责创建带 `virtual_ip*` 的 `xpv*` 接口（补齐 `crates/xp-client/src/packet_io/linux.rs`
-  配地址能力），将 `crates/xp-client/src/control.rs` `PROTOCOL_VERSION` 递增至 `2` 并抽离共享
-  Unix `scm_rights` 编解码，以 **`SCM_RIGHTS`**（`AttachVlanTun` / `DetachVlanTun`）运行期动态交
-  付与撤销 `xpvN` fd，并由 `daemon` 持有主 fd 跨 `core` 升级自动重挂，无需重启 `core` 或中断 `xp0`。
+  配地址能力），将 `crates/xp-client/src/control.rs` `PROTOCOL_VERSION` 递增至 `2` 并抽离按
+  `max_frame_bytes` 参数化的共享 Unix `scm_rights` 编解码（macOS Helper 保持 `16 KiB`，OpenWrt
+  `control.rs` 保持 `1 MiB` 以承载完整 `Prepare` 快照），以 **`SCM_RIGHTS`**（`AttachVlanTun` /
+  `DetachVlanTun`）运行期动态交付与撤销 `xpvN` fd，并由 `daemon` 持有主 fd 跨 `core` 升级自动重
+  挂，无需重启 `core` 或中断 `xp0`。
   - **OpenWrt `fw4` 升级/卸载与双栈策略路由共存**：`90-xp-client-firewall` 仅在首装运行，安装包与
     升级/启动钩子均必须幂等确保匹配通配设备 `xpv+` 的独立 UCI 防火墙 zone `xp_vlan`（与 `lan` 双向
     `forward`，`masq='0'`，既有 `xp` zone 不变），并同步更新 `xp-client-uninstall` 清理
@@ -198,9 +229,10 @@
     需开启 `net.ipv6.conf.all.forwarding=1`），并检查与 `br-lan`、OpenWrt `dns_vip` / `vip_source`
     （如 `10.99.0.9/32`、`10.99.0.2/32`）的网段冲突。
   - **子网 NAT 隔离表**：存在导出子网时，root `daemon` 启用内核转发并独占管理
-    **`table inet xp_client_vlan`** nftables 表（`postrouting masquerade` 必须同时匹配
-    `(iifname xpvN, saddr <virtual_cidr>, daddr <exported_cidr>)`，避免多专网混用 `masquerade` 与
-    `preserve_source` 时误改写；无 `fw4` 的普通 Linux 同时配置 `xpv* <-> exported_cidr` 与
+    **`table inet xp_client_vlan`** nftables 表（同地址族 `postrouting masquerade` 匹配
+    `(iifname xpvN, daddr <exported_cidr>, oifname != xpvN)`，依靠每专网独立 `xpvN` 隔离不同专
+    网混用 `masquerade` 与 `preserve_source` 并保障站到站 `exported_A -> exported_B` 在
+    `masquerade` 下正确 SNAT；无 `fw4` 的普通 Linux 同时配置 `xpv* <-> exported_cidr` 与
     `established,related` 的 `forward` 放行），停止或撤权时确定性清除 `pref 5200`（双栈）、
     `table 101`、`xpv*` 与该表。
 - Inputs：每专网 `PacketIo` 读写的 IPv4/IPv6 数据报、Hub 下行帧与子网 `snat_mode` 策略。
@@ -227,29 +259,38 @@
     `SCDynamicStore` 全局通配 DNS（`ScDynamicStoreDnsRegistrar`）或写入 `/etc/resolver/*`**；
   - 若同时开启全局代理 **TUN Mode**，公网代理继续持有其独立 `utun`，与各专网 `utunN` 凭最长前缀路
     由共存，避免 XNU 缺少 `RTA_PREFSRC` 引发错选源 IP；且 `net_route::detect_foreign_tun_route`
-    必须改为接受 Helper 自持的 `utun` 名称集合（`&[String]`，同步更新 `xp-client-desktop.rs`），避
-    免误阻断全局 **TUN Mode** 预检。
+    必须改为接受 Helper 自持的 `utun` 名称集合（`&[String]`，同步更新 `tun_helper.rs` 的
+    `preflight`/`apply` 与 `xp-client-desktop.rs`），避免误阻断全局 **TUN Mode** 预检。
 - 运行期开关单个 **Subnet Route Mount** 时，主进程向 Helper 发送该专网的声明式活跃网段集，Helper
   仅对差集增量执行 `route -n add/delete [-inet6] -net <cidr> -interface <utunN>`，**不得重建
   `utunN` 或中断其余网段连接**；因现网 `delete_owned_split_route` 仅支持 IPv4 且硬编码网关
   `10.0.0.1`，组网路由删除必须实现双栈严格接口校验的 `delete_owned_vlan_route`（必须满足
-  `entry.interface == own_utun_name`），严禁误删其他 VPN 的重叠路由。分层恢复契约：主进程正常退
-  出、崩溃或 `SIGKILL` 触发控制 socket `EOF` 时，对应会话的 `RollbackGuard` 立即卸载易失内核路
-  由并释放 `utunN`（全局 TUN 同步经 `CFRelease` 撤除临时 `SCDynamicStore` DNS 租约）；宿主机断
-  电重启后易失路由与临时 DNS 已自然消失，冷启动自检负责精确恢复持久化在 `SCPreferences` 中的
-  `MacosSystemProxyManager` `SystemProxySnapshot`（含原始 `bypass_domains` / `ExceptionsList`）
-  以及 `OsRouteDnsOps::recover_stale()` 兼容的 `/var/run/xp-tun-helper.dns-snapshot.json`。
+  `entry.interface == own_utun_name`），严禁误删其他 VPN 的重叠路由；`vlan:<vlan_id>` 会话必须
+  走独立的 `rollback_vlan(utun_name, owned_cidrs)` 清理路径，不得复用会无条件撤销全局
+  `active_dns_lease`、`DARWIN_TUN_IPV4_ROUTES` 与 `snapshot_path` 的 `OsRouteDnsOps::rollback`。
+  分层恢复契约：主进程正常退出、崩溃或 `SIGKILL` 触发控制 socket `EOF` 时，对应会话的
+  `RollbackGuard` 立即卸载易失内核路由并释放 `utunN`（全局 TUN 同步经 `CFRelease` 撤除临时
+  `SCDynamicStore` DNS 租约）；宿主机断电重启后易失路由与临时 DNS 已自然消失，冷启动自检负责精确
+  恢复持久化在 `SCPreferences` 中的 `MacosSystemProxyManager` `SystemProxySnapshot`（含原始
+  `bypass_domains` / `ExceptionsList`）以及 `OsRouteDnsOps::recover_stale()` 兼容的
+  `/var/run/xp-tun-helper.dns-snapshot.json`。
 - 所有活跃挂载及因本地重叠而挂起避让的 **Subnet Route Mount** 网段享有高于系统代理与任意
   **Routing Mode** 的最高优先级，同时严格遵守零 DNS 原则：
   - `MacosSystemProxyManager` 必须保留并合并原始 `svc.bypass_domains`、基础本地项
     `["127.0.0.1", "localhost", "*.local"]` 及活跃/避让挂起的组网 CIDR，并提供不覆盖
-    `proxy-snapshot.json` 的增量 `update_bypass_domains` 方法，退出或卸载时按
+    `proxy-snapshot.json` 的增量 `update_bypass_domains` 方法；**System Proxy Mode** 关闭
+    （`!snapshot_path.exists()`）时，`update_bypass_domains` 必须为 no-op（不得在无快照时调用
+    `networksetup -setproxybypassdomains`），由 `ClientSession` 内存持有并在开启系统代理时传入
+    `enable_for(&self, listen: SocketAddr, extra_bypass_domains: &[String])`（同步更新
+    `bin/xp-client-desktop.rs` 调用点与 `system_proxy.rs` 单测），退出或卸载时按
     `SystemProxySnapshot` 精确还原；
   - 既有 `local_proxy.rs`（同时服务 **System Proxy Mode** 与 macOS **TUN Mode** 下尽力监听的
     `127.0.0.1:7890`）在评估 **Routing Mode** 前，仅对**字面量 IP 目标**匹配活跃挂载或避让挂起
     的组网网段（零 DNS 查询，避免 `ALL_PROXY` 环境变量把重叠局域网送入公网代理）；在 `rule` 模式
-    下若未标 `no-resolve` 的规则已触发惰性受控 `Resolver` 解析且结果命中上述网段，同样转交；在
-    `global` 模式下域名目标维持零本地 DNS 查询，不额外发起解析；
+    下若未标 `no-resolve` 的规则已触发惰性受控 `Resolver` 解析且结果命中上述网段，必须**强制覆
+    盖 `Proxy` 或 `Reject` 规则决策**并**直接拨号已解析的 `IpAddr` 字面量**（不得把原始域名传给
+    `protector = None` 的 `direct_connect_with_fallback`，以防触发 `dispatch.rs` 宿主明文
+    `lookup_host`）；在 `global` 模式下域名目标维持零本地 DNS 查询，不额外发起解析；
   - 当本地混合代理拨号命中活跃挂载或避让挂起的组网 CIDR 时，作为 `SocketProtector` fail-closed 策
     略的**唯一显式豁免**，必须跳过 `IP_BOUND_IF` / `IPV6_BOUND_IF` 物理口绑定，使内核按路由表送入
     对应专网的 `utunN`（避让挂起时则自然落入物理局域网直连）。
@@ -274,13 +315,19 @@
   `admin.virtual-lan-v1` 返回 `409 coordinated_upgrade_required`；不可达且无 `<= 24h` 报告返
   回 `503 staged_join_capability_unavailable`；混合集群含容器/`Xray` Voter 但目标 Hub 合格时放
   行；目标 Hub 为容器/`Xray`/不可达返回 `409 hub_node_not_eligible` 且不回退 24h 旧报告）、
-  `PATCH hub_node_id` 迁移、`user_missing_hub_membership` 审批拒绝与事后撤回成员不阻塞、
-  `src/state.rs` 层 `DeleteNode` 拦截（覆盖 `delete_endpoints=true`、驱逐与退役路径）及
-  `xp-ops runtime switch --to xray` 拒绝、降级预检 `prepare-virtual-lan-downgrade`、删除 `User`
-  级联清理、内部扇出 `/api/admin/_internal/virtual-lans/candidates`（`5s`/`1 MiB`、未知
-  `user_id` 返回 `404`、部分失联降级）、手动录入公钥、`hub_endpoint_ids` 过滤与确定性排序、
-  OpenWrt `config.json` 密钥存储与 `daemon.rs` `redact`/`reject_redacted`、无公钥头
-  `projection-v1.json` 与带公钥头 `projection-v1-vlan.json` 双夹具断言及 `generation` 变更检测。
+  `PATCH hub_node_id` 迁移（返回 `peers_missing_hub_membership`）、`PATCH` 新增第二地址族自动
+  补配、`user_missing_hub_membership` 审批拒绝与事后撤回成员不阻塞、
+  `BeginMembershipOperation { kind: RemoveNode }` 拦截（在移出 Raft 成员前返回
+  `virtual_lan_hub_assigned`，覆盖 `delete_endpoints=true`、驱逐、退役与恢复路径）及活跃
+  `RemoveNode` 期间并发指派 Hub 拒绝、
+  `xp-ops runtime switch --to xray` 拒绝、降级预检 `prepare-virtual-lan-downgrade`（HTTP `409`
+  `virtual_lan_downgrade_not_ready` / CLI 退出码 `7`）与 `control_cutover.rs` `version < 5` 拦
+  截、删除 `User` 级联清理、内部扇出 `/api/admin/_internal/virtual-lans/candidates`（`5s`/
+  `1 MiB`、未知 `user_id` 返回 `404`、部分失联降级）、手动录入公钥、`hub_endpoint_ids` 过滤（含
+  Hysteria2 `advertise_host`）与确定性排序、OpenWrt `config.json` 32B seed 存储与
+  `daemon_util.rs` `redact`/`reject_redacted`、无公钥头 `projection-v1.json` 与带公钥头
+  `projection-v1-vlan.json`（自身 `exported_subnets` 不含 `label`）双夹具断言及 `generation` 变
+  更检测。
 - covers: `REQ-VLAN-CONTROL-DOMAIN`, `REQ-VLAN-ENROLL-PROJECTION`
 - Pass condition：所有约束违例 100% 返回规定 HTTP 状态码/CLI 退出码与结构化错误码；跨节点候选去重
   聚合审批可用；双夹具各自通过严格键比对；`GET /api/config` 不泄露 OpenWrt 私钥。
@@ -289,14 +336,18 @@
 
 - Method：启动真实 `xp-proxy`（`CONTROL_PROTOCOL_VERSION = 5`，快照含 `cluster_id`/`node_id`）
   加载两个 **Virtual LAN** 快照，复用既有 `VLESS + REALITY + XHTTP`（命令 `0x04` 管线化
-  `CLIENT_HELLO`、`[0x00, 0x00]` 响应前缀、XMUX 豁免及存量 H2 连接实时查 `VlanHubRegistry`）与
-  `Hysteria2`（双向流 `0x402` 消除 `/auth` 后交接竞态）端口，以统一 12 字节帧头接入多用户客户端，
-  验证：① 错误私钥签名、外层未鉴权流量及外层/内层 `vlan_id` 不一致拒连；② 伪造 `src_ip`、跨专网
-  互访、公网逃逸包、client slot 覆写及内层 IP 长度不符拦截；③ 传输 `1380` 字节 IPv6 满载报文及
-  `PING`/`PONG` 8B token 回显；④ 慢接收 Peer 触发 `256` 帧 / `512 KiB` drop-oldest 不影响其他
-  Peer；⑤ 转发 `L3_PACKET` 净荷的 `uplink`/`downlink` 精确归属（排除 12B 头/心跳/丢弃），以及新建
-  被禁连接外层 fail-closed 拒连与活跃会话被 **Quota Ban** / 吊销主动下发 `membership_banned` /
-  `peer_revoked` 断连（客户端按退避/冷却收口）。
+  `CLIENT_HELLO`、`[0x00, 0x00]` 响应前缀、客户端独立连接及服务端完全绕开 `StreamOneSession`
+  且在 `max_concurrency: 1` 下不饿死普通代理流、存量 H2 连接严格查 `VlanHubRegistry` `ArcSwap`
+  已提交快照而非未提交 `TrafficContext` 成员集）与 `Hysteria2`（双向流 `0x402`、通道容量 `16`
+  支撑 `/auth` 后突发、`/auth` 前超 `4` 条有界拒流与 `auth_rx` 等待消除交接竞态）端口，以统一 12 字节帧头接入多用户客户端，验证：① 错误私钥签名、
+  外层未鉴权流量及外层/内层 `vlan_id` 不一致拒连；② 伪造 `src_ip`、跨专网互访、公网逃逸包、
+  client slot 覆写及内层 IP 长度不符拦截；③ 传输 `1380` 字节 IPv6 满载报文及 `PING`/`PONG` 8B
+  token 回显；④ 慢接收 Peer 触发 `256` 帧 / `512 KiB` drop-oldest 不影响其他 Peer；⑤ 转发
+  `L3_PACKET` 净荷的 `uplink`/`downlink` 精确归属（排除 12B 头/心跳/丢弃），候选快照失败回滚不
+  误踢健康会话，新建被禁连接外层 fail-closed 拒连，存活 `VLESS XHTTP` 会话在 `commit()` 后主动
+  收到 `membership_banned` / `peer_revoked`，`Hysteria2` 会话重绑断开重连后立即收到 `0x402` 握手
+  期 `ERROR_CLOSE`（撤权/移除）或 `/auth` 非 `233` 拒绝（**Quota Ban**），客户端均按退避/冷却收
+  口。
 - covers: `REQ-VLAN-HUB-RELAY`
 - Pass condition：零新增公网端口；违例/畸形帧 100% 丢弃并计数；`1380` 字节 IPv6 报文端到端完整；
   慢对端不引发内存失控；配额记账与新建/活跃封禁语义完全一致。
@@ -310,11 +361,11 @@
   fail-closed；在 Linux 隔离网络命名空间（`agent-vm`）中模拟 `fw4` 默认拒绝 forward 链（含存量升
   级补建 `xp_vlan`/`xpv+` zone 与 `xp-client-uninstall` 清理）及
   `ip rule pref 5215 iif br-lan lookup 100`，验证非特权 `core` 经 `control.rs` v2 `SCM_RIGHTS`
-  （`AttachVlanTun`/`DetachVlanTun`）
-  热挂载及跨 `core` 升级自动重挂 `xpv*`、双栈 `ip -4/-6 rule pref 5200 lookup 101`（含
-  `virtual_ip*_cidr`）、两专网同导出网段混用 `masquerade` 与 `preserve_source` 无串扰（匹配
-  `(iifname xpvN, saddr, daddr)`）、本机 `virtual_ip*` ping 及 `10.99.0.9/32`/`br-lan` 冲突检测，
-  同时断言 macOS 构建拒绝子网导出。
+  （`1 MiB` `Prepare` 快照不截断、`AttachVlanTun`/`DetachVlanTun`）热挂载及跨 `core` 升级自动
+  重挂 `xpv*`、双栈 `ip -4/-6 rule pref 5200 lookup 101`（含 `virtual_ip*_cidr`）、两专网同导出
+  网段混用 `masquerade` 与 `preserve_source` 无串扰以及站到站 `exported_A -> exported_B` 在
+  `masquerade` 模式下正确 SNAT（匹配 `(iifname xpvN, daddr <exported_cidr>, oifname != xpvN)`）、
+  本机 `virtual_ip*` ping 及 `10.99.0.9/32`/`br-lan` 冲突检测，同时断言 macOS 构建拒绝子网导出。
 - covers: `REQ-VLAN-PACKET-DEMUX`
 - Pass condition：双栈组网 TCP/UDP/真 `ping` 与导出端 `virtual_ip*` 均双向可达；`br-lan` 出站与
   `preserve_source` 回包不被 `pref 5215` 劫持或被 `fw4` 拒绝；`core` 零 `CAP_NET_ADMIN` 且升级/
@@ -326,15 +377,17 @@
 - Method：在单元状态机与真实 macOS 宿主上验证：① 仅开组网网段时不注入 `DARWIN_TUN_IPV4_ROUTES` 或
   默认覆盖路由、不注册 `SCDynamicStore` 全局通配 DNS 或写入 `/etc/resolver/*`；② `tun_helper.rs`
   多会话（`proxy` 与两个 `vlan:<id>` 共存）、`HelperResponse::Status` 多会话返回、
-  `detect_foreign_tun_route(&[String])` 排除自身组网 `utunN`；③ **并发挂载两个不同 `virtual_cidr`
-  的 Virtual LAN 并同时开启全局代理 TUN Mode**，抓包验证各接口 `src_ip` 严格匹配所属 `virtual_ip`
-  且通过 Hub RPF；④ 开关单条异地网段路由不重建 `utunN`、不断开其余活跃 TCP 流，且双栈
-  `delete_owned_vlan_route`（`-inet6` / `-interface <utunN>` 严格接口匹配）不误删他方 VPN 重叠
-  路由；⑤ **System Proxy Mode**（含 `global` 及 `ALL_PROXY`）与 **TUN Mode** `127.0.0.1:7890`
-  下验证字面量 IP（含活跃与避让挂起网段）最高优先级且豁免 `IP_BOUND_IF`、`global` 域名零额外本地
-  DNS 查询、`rule` 模式已解析 IP 转交组网；⑥ `MacosSystemProxyManager` 保留合并原始
-  `bypass_domains` 与 `update_bypass_domains` 增量更新，并实测 IPv4/IPv6 CIDR 在 `ExceptionsList`
-  / `NO_PROXY` 中的兼容性；⑦ 物理子网相等/子网/超网重叠（含 `virtual_cidr` 与全局 TUN
+  `detect_foreign_tun_route(&[String])`（覆盖 `preflight`/`apply` 与桌面入口）排除自身组网
+  `utunN` 且关闭单一专网 `rollback_vlan` 不撤除全局 DNS 租约；③ **并发挂载两个不同
+  `virtual_cidr` 的 Virtual LAN 并同时开启全局代理 TUN Mode**，抓包验证各接口 `src_ip` 严格匹
+  配所属 `virtual_ip` 且通过 Hub RPF；④ 开关单条异地网段路由不重建 `utunN`、不断开其余活跃 TCP
+  流，且双栈 `delete_owned_vlan_route`（`-inet6` / `-interface <utunN>` 严格接口匹配）不误删
+  他方 VPN 重叠路由；⑤ **System Proxy Mode**（含 `global` 及 `ALL_PROXY`）与 **TUN Mode**
+  `127.0.0.1:7890` 下验证字面量 IP（含活跃与避让挂起网段）最高优先级且豁免 `IP_BOUND_IF`、
+  `global` 域名零额外本地 DNS 查询、`rule` 模式已解析 IP 命中时强制覆盖 `Proxy`/`Reject` 并直
+  拨 `IpAddr` 字面量（无宿主明文 `lookup_host`）；⑥ `MacosSystemProxyManager` 保留合并原始
+  `bypass_domains`、`update_bypass_domains` 在系统代理关闭时为 no-op 不污染快照，并实测
+  IPv4/IPv6 CIDR 在 `ExceptionsList` / `NO_PROXY` 中的兼容性；⑦ 物理子网相等/子网/超网重叠（含 `virtual_cidr` 与全局 TUN
   `10.0.0.0/30`）自动挂起并保留 `bypass_domains`、跨专网重叠互斥切换；⑧ `keychain.rs` stdin 私钥
   读写无 `argv` 泄密且锁定时 fail-closed 不回退 `0600`；⑨ `SIGKILL` 后 `EOF` 清理 `utunN`/路由与
   临时 `SCDynamicStore` 租约，模拟重启后恢复 `SystemProxySnapshot` 与
