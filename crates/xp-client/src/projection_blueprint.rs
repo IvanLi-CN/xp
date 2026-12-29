@@ -661,16 +661,20 @@ pub(crate) fn sync_projection_blueprint(
         return;
     };
     if endpoints.is_empty() {
-        config.routing.mode = crate::routing::RoutingMode::Global;
+        if config.routing.mode != crate::routing::RoutingMode::Direct {
+            config.routing.mode = crate::routing::RoutingMode::Global;
+            config.routing.group_selections.clear();
+        } else {
+            config
+                .routing
+                .group_selections
+                .retain(|name, _| name == "GLOBAL");
+        }
         config.routing.subscription_rules.clear();
         config.routing.proxy_groups.clear();
         config.routing.rule_providers.clear();
         config.routing.geoip.clear();
         config.routing.sub_rules.clear();
-        config
-            .routing
-            .group_selections
-            .retain(|name, _| name == "GLOBAL");
         return;
     }
     let preferred_ref = (!projection.preferred_selected.is_empty())

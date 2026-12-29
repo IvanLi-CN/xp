@@ -3,10 +3,10 @@
 use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, ensure_client_key};
 use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
-    create_tun, csp_nonce, prune_empty_groups, prune_invalid_group_selections, redact,
-    reject_redacted, remap_endpoint_references, replace_subscription_rules, restart_required,
-    routing_revision, selected_endpoint_survives, sync_routing_selection, transport_kind,
-    usable_endpoints,
+    apply_imported_report, create_tun, csp_nonce, fetch_options_for_config, prune_empty_groups,
+    prune_invalid_group_selections, redact, reject_redacted, remap_endpoint_references,
+    restart_required, routing_revision, selected_endpoint_survives, sync_routing_selection,
+    transport_kind, usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::policy_groups::ProxyGroup;
@@ -721,7 +721,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 text: String,
             }
             let import: Import = request.json()?;
-            let client_key = {
+            let (client_key, fetch_options) = {
                 let _write = state.config.lock().await;
                 let mut config = ClientConfig::load(&state.config_path)?;
                 let had_key = config
@@ -732,7 +732,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 if !had_key {
                     store::save(&state.config_path, &config)?;
                 }
-                key
+                (key, fetch_options_for_config(&config))
             };
             let report = match import.kind.as_str() {
                 "mihomo" => {
@@ -744,10 +744,11 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                     .await?
                 }
                 "uri" => {
-                    subscription::import_text_resolved(
+                    subscription::import_text_resolved_with_options(
                         &import.text,
                         &client_key,
                         &state.pull_headers(),
+                        &fetch_options,
                     )
                     .await?
                 }
@@ -755,38 +756,12 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             };
             let _write = state.config.lock().await;
             let mut config = ClientConfig::load(&state.config_path)?;
-            let endpoints = report.endpoints;
-            let mut skipped = report.skipped;
-            let rules = report.rules;
-            let groups = report.groups;
-            // A share link carries no rules or groups; importing it must not wipe the policy the
-            // current Mihomo feed installed. A Mihomo body is authoritative, including empty lists.
-            if let Some(mode) = report.mode {
-                config.routing.mode = mode;
-            }
-            replace_subscription_rules(&mut config, rules);
-            if let Some(rule_providers) = report.rule_providers {
-                config.routing.rule_providers = rule_providers;
-            }
-            if let Some(geoip) = report.geoip {
-                config.routing.geoip = geoip;
-            }
-            if let Some(sub_rules) = report.sub_rules {
-                config.routing.sub_rules = sub_rules;
-            }
-            if let Some(groups) = groups {
-                let names: std::collections::BTreeSet<&str> =
-                    groups.iter().map(|group| group.name.as_str()).collect();
-                config
-                    .routing
-                    .group_selections
-                    .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
-                config.routing.proxy_groups = groups;
-            }
-            if !selected_endpoint_survives(&config, &endpoints) {
+            let authoritative = report.policy.is_some();
+            if !selected_endpoint_survives(&config, &report.endpoints) {
                 config.selected.clear();
             }
-            let dropped = apply_endpoints(state, &mut config, endpoints, false).await?;
+            let (endpoints, mut skipped) = apply_imported_report(&mut config, report);
+            let dropped = apply_endpoints(state, &mut config, endpoints, authoritative).await?;
             skipped.extend(dropped);
             Ok(json!({
                 "ok": true,

@@ -661,7 +661,7 @@ fn malformed_projection_endpoint_is_skipped_without_breaking_blueprint_groups() 
 }
 
 #[test]
-fn empty_projection_resets_mode_to_global_so_core_stops() {
+fn empty_projection_resets_mode_to_global_clears_global_pin_and_preserves_direct() {
     let empty_doc = serde_json::json!({
         "schema_version": 1,
         "generation": "g-empty",
@@ -670,22 +670,50 @@ fn empty_projection_resets_mode_to_global_so_core_stops() {
         "quota": { "read_only": true, "usage_included": false, "limits": [] }
     })
     .to_string();
+    let make_cfg = |mode: crate::routing::RoutingMode| {
+        let mut cfg: crate::config::ClientConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "tun": {"name": "xp0", "mtu": 1420},
+            "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+            "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+        }))
+        .expect("config");
+        cfg.routing.mode = mode;
+        cfg.routing
+            .group_selections
+            .insert("GLOBAL".to_owned(), "DIRECT".to_owned());
+        cfg.projection = Some(crate::config::ProjectionState {
+            generation: "g-prev".to_owned(),
+            interval_secs: Some(3600),
+            preferred_selected: String::new(),
+            quota: None,
+        });
+        cfg
+    };
+
+    // Non-Direct mode resets to Global and clears GLOBAL -> DIRECT so the core stops.
     let report = crate::subscription::import_projection(&empty_doc, "client-key").expect("import");
-    assert_eq!(report.mode, Some(crate::routing::RoutingMode::Global));
-    let mut cfg: crate::config::ClientConfig = serde_json::from_value(serde_json::json!({
-        "schema_version": 1,
-        "tun": {"name": "xp0", "mtu": 1420},
-        "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
-        "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
-    }))
-    .expect("config");
-    cfg.routing.mode = report.mode.unwrap();
+    assert_eq!(report.mode, None);
+    let mut cfg = make_cfg(crate::routing::RoutingMode::Rule);
+    let (endpoints, _) = crate::daemon_util::apply_imported_report(&mut cfg, report);
+    assert!(endpoints.is_empty());
     cfg.endpoints.clear();
     cfg.selected.clear();
+    assert_eq!(cfg.routing.mode, crate::routing::RoutingMode::Global);
+    assert!(!cfg.routing.group_selections.contains_key("GLOBAL"));
     assert!(
         !cfg.core_can_run_with(crate::profile::ResourceProfile::Soft),
-        "empty projection must make core_can_run_with false so daemon stops core"
+        "empty projection must make core_can_run_with false even when GLOBAL was DIRECT"
     );
+
+    // Explicit Direct mode is preserved on empty projection.
+    let report = crate::subscription::import_projection(&empty_doc, "client-key").expect("import");
+    let mut direct_cfg = make_cfg(crate::routing::RoutingMode::Direct);
+    let _ = crate::daemon_util::apply_imported_report(&mut direct_cfg, report);
+    direct_cfg.endpoints.clear();
+    direct_cfg.selected.clear();
+    assert_eq!(direct_cfg.routing.mode, crate::routing::RoutingMode::Direct);
+    assert!(direct_cfg.core_can_run_with(crate::profile::ResourceProfile::Soft));
 }
 
 #[test]

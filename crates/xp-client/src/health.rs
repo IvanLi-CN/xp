@@ -112,18 +112,33 @@ fn collect_due_batch(
     batch
 }
 
+async fn wait_snapshot_changed(
+    dispatcher: &Dispatcher,
+    notify: &tokio::sync::Notify,
+    current: &Arc<RoutingSnapshot>,
+) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !Arc::ptr_eq(&dispatcher.snapshot(), current) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
     let notify = dispatcher.change_notify();
     let mut next_due: HashMap<GroupScheduleKey, Instant> = HashMap::new();
     let mut pending_rechecks = RecheckQueue::default();
     loop {
         let snapshot = dispatcher.snapshot();
+        pending_rechecks.retain_valid(&snapshot);
         let health = snapshot.rules.groups.health();
         let urgent_notify = health.urgent_notify();
-        let notified = notify.notified();
         let urgent_notified = urgent_notify.notified();
-        tokio::pin!(notified, urgent_notified);
-        notified.as_mut().enable();
+        tokio::pin!(urgent_notified);
         urgent_notified.as_mut().enable();
 
         let now = Instant::now();
@@ -151,10 +166,9 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
                     }
                     false
                 }
-                _ = &mut notified => true,
+                _ = wait_snapshot_changed(&dispatcher, &notify, &snapshot) => true,
             };
             if cancelled {
-                pending_rechecks.clear();
                 for name in &batch.urgent_groups {
                     snapshot.rules.groups.finish_urgent_group(name);
                 }
@@ -193,9 +207,7 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
             .unwrap_or_else(|| Duration::from_secs(snapshot.rules.groups.probe_interval_secs()));
         tokio::select! {
             _ = tokio::time::sleep(sleep_for) => {}
-            _ = &mut notified => {
-                pending_rechecks.clear();
-            }
+            _ = wait_snapshot_changed(&dispatcher, &notify, &snapshot) => {}
             _ = &mut urgent_notified => {}
         }
     }
@@ -203,9 +215,8 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
 
 /// Fast confirmation rechecks waiting for their due time.
 ///
-/// A configuration or subscription reload replaces the endpoint set, so every queued
-/// recheck is dropped with [`RecheckQueue::clear`]: probing a target that no longer exists
-/// would only record health for a stale endpoint.
+/// On reload, [`RecheckQueue::retain_valid`] drops targets that were removed or changed
+/// fingerprint while preserving pending confirmation rechecks for unchanged groups.
 #[derive(Default)]
 struct RecheckQueue {
     entries: BTreeMap<(String, String), (Instant, ProbeTarget)>,
@@ -266,6 +277,23 @@ impl RecheckQueue {
         }
     }
 
+    /// Retains only rechecks whose `(endpoint_id, url, endpoint_fingerprint)` still matches
+    /// a static reachable target in `snapshot`.
+    fn retain_valid(&mut self, snapshot: &RoutingSnapshot) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let valid = snapshot.rules.groups.static_probe_target_keys();
+        self.entries.retain(|(endpoint_id, url), (_, target)| {
+            valid.contains(&(
+                endpoint_id.clone(),
+                url.clone(),
+                target.endpoint_fingerprint.clone(),
+            ))
+        });
+    }
+
+    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
     }

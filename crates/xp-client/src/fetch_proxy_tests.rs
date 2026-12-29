@@ -282,3 +282,102 @@ async fn origin_http_404_keeps_cached_proxy_pool_and_overall_timeout_stops_retri
         "{timeout_err:#}"
     );
 }
+
+#[tokio::test]
+async fn origin_tcp_reset_does_not_blacklist_healthy_proxy_for_later_fetches() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = listener.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/reset") {
+                    drop(socket);
+                    return;
+                }
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let proxy = spawn_ss_proxy(origin).await;
+    let fetcher = ExternalFetcher::new(
+        Vec::new(),
+        FetchOptions::default(),
+        vec![ss_endpoint(proxy)],
+    );
+    assert_eq!(
+        fetcher
+            .fetch_text_bounded("http://rules.example.invalid/ok1", 1024)
+            .await
+            .expect("ok1"),
+        "ok"
+    );
+    assert!(
+        fetcher
+            .fetch_text_bounded("http://rules.example.invalid/reset", 1024)
+            .await
+            .is_err(),
+        "reset must fail"
+    );
+    assert!(
+        fetcher.proxy_state.lock().await.cached.is_some(),
+        "origin reset must keep cached proxy"
+    );
+    assert!(
+        !fetcher.proxy_state.lock().await.failed_indices.contains(&0),
+        "origin reset must not blacklist healthy proxy"
+    );
+    assert_eq!(
+        fetcher
+            .fetch_text_bounded("http://rules.example.invalid/ok2", 1024)
+            .await
+            .expect("ok2 must reuse the same proxy"),
+        "ok"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_fetches_reuse_cached_proxy_discovered_by_sibling() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = listener.local_addr().expect("origin addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let live = ss_endpoint(spawn_ss_proxy(origin).await);
+    let fetcher = Arc::new(ExternalFetcher::new(
+        Vec::new(),
+        FetchOptions::default(),
+        vec![dead_ss_endpoint(), live],
+    ));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..4 {
+        let fetcher = Arc::clone(&fetcher);
+        tasks.spawn(async move {
+            fetcher
+                .fetch_text_bounded(&format!("http://rules.example.invalid/p{i}"), 1024)
+                .await
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        assert_eq!(res.expect("task").expect("fetch"), "ok");
+    }
+    let state = fetcher.proxy_state.lock().await;
+    assert_eq!(state.cached.as_ref().map(|(i, _)| *i), Some(1));
+    assert!(state.failed_indices.contains(&0));
+    assert!(!state.failed_indices.contains(&1));
+}

@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::{DnsConfig, LimitsConfig, TunConfig};
-use crate::daemon_util::REDACTED;
+use crate::daemon_util::{REDACTED, replace_subscription_rules};
 
 fn config() -> ClientConfig {
     ClientConfig {

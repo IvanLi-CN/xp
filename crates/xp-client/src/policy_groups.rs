@@ -799,7 +799,7 @@ impl CompiledGroups {
         }
     }
 
-    fn is_empty_child_group_reject(
+    pub(super) fn is_empty_child_group_reject(
         &self,
         member: &GroupMember,
         visited: &mut BTreeSet<String>,

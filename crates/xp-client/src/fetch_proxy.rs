@@ -23,6 +23,22 @@ const PROXY_GEOIP_TIMEOUT: Duration = Duration::from_secs(90);
 const PROXY_POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BOOTSTRAP_DNS: &str = "1.1.1.1:53";
 
+enum FetchFailure {
+    Terminal(anyhow::Error),
+    Proxy(anyhow::Error),
+    Origin(anyhow::Error),
+}
+
+#[cfg(test)]
+impl FetchFailure {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Terminal(err) | Self::Proxy(err) | Self::Origin(err) => err,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn fetch_bytes_via_pool(
     pool: &Pool,
     url: &str,
@@ -30,13 +46,29 @@ pub(crate) async fn fetch_bytes_via_pool(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    let mut current = url::Url::parse(url).context("parse resource url")?;
+    fetch_bytes_via_pool_classified(pool, url, headers, max_bytes, timeout)
+        .await
+        .map_err(FetchFailure::into_anyhow)
+}
+
+async fn fetch_bytes_via_pool_classified(
+    pool: &Pool,
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, FetchFailure> {
+    let mut current = url::Url::parse(url)
+        .context("parse resource url")
+        .map_err(FetchFailure::Terminal)?;
     let deadline = tokio::time::Instant::now() + timeout;
     let mut hops = 0usize;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            bail!("proxied resource request timed out");
+            return Err(FetchFailure::Origin(anyhow::anyhow!(
+                "proxied resource request timed out"
+            )));
         }
         let (status, location, body) = match tokio::time::timeout(
             remaining,
@@ -45,23 +77,36 @@ pub(crate) async fn fetch_bytes_via_pool(
         .await
         {
             Ok(result) => result?,
-            Err(_) => bail!("proxied resource request timed out"),
+            Err(_) => {
+                return Err(FetchFailure::Origin(anyhow::anyhow!(
+                    "proxied resource request timed out"
+                )));
+            }
         };
         if (300..400).contains(&status) {
             let Some(location) = location else {
-                bail!("resource redirect has no Location");
+                return Err(FetchFailure::Terminal(anyhow::anyhow!(
+                    "resource redirect has no Location"
+                )));
             };
             if hops >= MAX_REDIRECTS {
-                bail!("resource has too many redirects");
+                return Err(FetchFailure::Terminal(anyhow::anyhow!(
+                    "resource has too many redirects"
+                )));
             }
             let next = current
                 .join(&location)
-                .context("invalid resource redirect")?;
+                .context("invalid resource redirect")
+                .map_err(FetchFailure::Terminal)?;
             if !matches!(next.scheme(), "http" | "https") {
-                bail!("resource redirect must stay on http or https");
+                return Err(FetchFailure::Terminal(anyhow::anyhow!(
+                    "resource redirect must stay on http or https"
+                )));
             }
             if current.scheme() == "https" && next.scheme() == "http" {
-                bail!("resource redirect must not drop TLS");
+                return Err(FetchFailure::Terminal(anyhow::anyhow!(
+                    "resource redirect must not drop TLS"
+                )));
             }
             hops += 1;
             current = next;
@@ -76,22 +121,27 @@ async fn fetch_once_via_pool(
     url: &url::Url,
     headers: &[(String, String)],
     max_bytes: usize,
-) -> Result<(u16, Option<String>, Vec<u8>)> {
+) -> std::result::Result<(u16, Option<String>, Vec<u8>), FetchFailure> {
     let scheme = url.scheme();
-    ensure!(
-        matches!(scheme, "http" | "https"),
-        "resource url must be http or https"
-    );
-    let host = url.host_str().context("resource url has no host")?;
+    if !matches!(scheme, "http" | "https") {
+        return Err(FetchFailure::Terminal(anyhow::anyhow!(
+            "resource url must be http or https"
+        )));
+    }
+    let host = url
+        .host_str()
+        .context("resource url has no host")
+        .map_err(FetchFailure::Terminal)?;
     let bare_host = host
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
-    if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        ensure!(
-            !is_internal_ip(ip),
+    if let Ok(ip) = bare_host.parse::<IpAddr>()
+        && is_internal_ip(ip)
+    {
+        return Err(FetchFailure::Terminal(anyhow::anyhow!(
             "resource url must not target an internal address"
-        );
+        )));
     }
     let port = url.port_or_known_default().unwrap_or(443);
     let authority = if bare_host.contains(':') {
@@ -115,23 +165,43 @@ async fn fetch_once_via_pool(
     }
     let request = request
         .body(http_body_util::Empty::<hyper::body::Bytes>::new())
-        .context("build proxied request")?;
-    let flow = pool
-        .connect(&Target::new(bare_host.to_owned(), port))
-        .await
-        .map_err(|err| anyhow::anyhow!("proxy tunnel failed: {err}"))?;
-    if scheme == "https" {
-        let connector = crate::fetch::fetch_protected::tls_connector()?;
+        .context("build proxied request")
+        .map_err(FetchFailure::Terminal)?;
+    let flow = match pool.connect(&Target::new(bare_host.to_owned(), port)).await {
+        Ok(flow) => flow,
+        Err(xp_transport::TransportError::TargetRejected(msg)) => {
+            return Err(FetchFailure::Origin(anyhow::anyhow!(
+                "target rejected: {msg}"
+            )));
+        }
+        Err(err) => {
+            return Err(FetchFailure::Proxy(anyhow::anyhow!(
+                "proxy tunnel failed: {err}"
+            )));
+        }
+    };
+    let result = if scheme == "https" {
+        let connector =
+            crate::fetch::fetch_protected::tls_connector().map_err(FetchFailure::Terminal)?;
         let server_name = rustls::pki_types::ServerName::try_from(bare_host.to_owned())
-            .context("invalid TLS server name")?;
+            .context("invalid TLS server name")
+            .map_err(FetchFailure::Terminal)?;
         let tls = connector
             .connect(server_name, flow)
             .await
-            .context("proxied TLS handshake failed")?;
+            .context("proxied TLS handshake failed")
+            .map_err(FetchFailure::Origin)?;
         crate::fetch::fetch_protected::send_http1(TokioIo::new(tls), request, max_bytes).await
     } else {
         crate::fetch::fetch_protected::send_http1(TokioIo::new(flow), request, max_bytes).await
-    }
+    };
+    result.map_err(|err| {
+        if is_terminal_policy_error(&err) || is_origin_http_error(&err) {
+            FetchFailure::Terminal(err)
+        } else {
+            FetchFailure::Origin(err)
+        }
+    })
 }
 
 pub(crate) struct ExternalFetcher {
@@ -274,34 +344,51 @@ impl ExternalFetcher {
             bail!("direct fetch failed and no proxy endpoints are available");
         }
         let mut last_err = anyhow::anyhow!("all proxy endpoints failed");
-        let mut tried_cached = None;
-        if let Some((idx, pool)) = self.proxy_state.lock().await.cached.clone() {
-            tried_cached = Some(idx);
-            let budget = self.bounded_timeout(timeout)?;
-            match fetch_bytes_via_pool(&pool, url, &self.headers, max_bytes, budget).await {
-                Ok(body) => return Ok(body),
-                Err(err) if is_terminal_policy_error(&err) || is_origin_http_error(&err) => {
-                    return Err(err);
-                }
-                Err(err) => {
-                    last_err = err;
-                    let mut state = self.proxy_state.lock().await;
-                    if state.cached.as_ref().is_some_and(|(i, _)| *i == idx) {
-                        state.cached = None;
+        let mut tried_local: BTreeSet<usize> = BTreeSet::new();
+        loop {
+            let cached = {
+                let state = self.proxy_state.lock().await;
+                state
+                    .cached
+                    .clone()
+                    .filter(|(cid, _)| !tried_local.contains(cid))
+            };
+            if let Some((cid, pool)) = cached {
+                tried_local.insert(cid);
+                let budget = self.bounded_timeout(timeout)?;
+                match fetch_bytes_via_pool_classified(&pool, url, &self.headers, max_bytes, budget)
+                    .await
+                {
+                    Ok(body) => {
+                        self.proxy_state.lock().await.failed_indices.remove(&cid);
+                        return Ok(body);
                     }
-                    state.failed_indices.insert(idx);
+                    Err(FetchFailure::Terminal(err)) => {
+                        self.proxy_state.lock().await.failed_indices.remove(&cid);
+                        return Err(err);
+                    }
+                    Err(FetchFailure::Origin(err)) => {
+                        last_err = err;
+                        continue;
+                    }
+                    Err(FetchFailure::Proxy(err)) => {
+                        last_err = err;
+                        let mut state = self.proxy_state.lock().await;
+                        if state.cached.as_ref().is_some_and(|(i, _)| *i == cid) {
+                            state.cached = None;
+                        }
+                        state.failed_indices.insert(cid);
+                        continue;
+                    }
                 }
             }
-        }
-        let mut attempted = 0usize;
-        while attempted < self.endpoints.len() {
             let Some(idx) = ({
                 let mut state = self.proxy_state.lock().await;
                 let mut picked = None;
                 for _ in 0..self.endpoints.len() {
                     let candidate = state.next_index % self.endpoints.len();
                     state.next_index = state.next_index.wrapping_add(1);
-                    if Some(candidate) == tried_cached || state.failed_indices.contains(&candidate)
+                    if tried_local.contains(&candidate) || state.failed_indices.contains(&candidate)
                     {
                         continue;
                     }
@@ -312,7 +399,7 @@ impl ExternalFetcher {
             }) else {
                 break;
             };
-            attempted += 1;
+            tried_local.insert(idx);
             let budget = self.bounded_timeout(timeout)?;
             let endpoint = &self.endpoints[idx];
             let pool = match self.build_pool(endpoint, budget).await {
@@ -324,16 +411,30 @@ impl ExternalFetcher {
                 }
             };
             let budget = self.bounded_timeout(timeout)?;
-            match fetch_bytes_via_pool(&pool, url, &self.headers, max_bytes, budget).await {
+            match fetch_bytes_via_pool_classified(&pool, url, &self.headers, max_bytes, budget)
+                .await
+            {
                 Ok(body) => {
-                    self.proxy_state.lock().await.cached = Some((idx, pool));
+                    let mut state = self.proxy_state.lock().await;
+                    state.failed_indices.remove(&idx);
+                    state.cached = Some((idx, pool));
                     return Ok(body);
                 }
-                Err(err) if is_terminal_policy_error(&err) || is_origin_http_error(&err) => {
-                    self.proxy_state.lock().await.cached = Some((idx, pool));
+                Err(FetchFailure::Terminal(err)) => {
+                    let mut state = self.proxy_state.lock().await;
+                    state.failed_indices.remove(&idx);
+                    state.cached = Some((idx, pool));
                     return Err(err);
                 }
-                Err(err) => {
+                Err(FetchFailure::Origin(err)) => {
+                    last_err = err;
+                    let mut state = self.proxy_state.lock().await;
+                    state.failed_indices.remove(&idx);
+                    if state.cached.is_none() {
+                        state.cached = Some((idx, pool));
+                    }
+                }
+                Err(FetchFailure::Proxy(err)) => {
                     last_err = err;
                     self.proxy_state.lock().await.failed_indices.insert(idx);
                 }

@@ -191,10 +191,11 @@ impl HealthRegistry {
         {
             return health.healthy;
         }
-        if records.is_empty() {
+        let mut measured = records.values().filter_map(|entry| entry.as_public());
+        let Some(first) = measured.next() else {
             return true;
-        }
-        records.values().any(|health| health.healthy)
+        };
+        first.healthy || measured.any(|health| health.healthy)
     }
 
     pub fn is_known_healthy(&self, endpoint_id: &str) -> bool {
@@ -215,7 +216,14 @@ impl HealthRegistry {
             .expect("health registry")
             .get(endpoint_id)
             .is_some_and(|records| {
-                !records.is_empty() && records.values().all(|health| !health.healthy)
+                let mut saw_measured = false;
+                for public in records.values().filter_map(|entry| entry.as_public()) {
+                    saw_measured = true;
+                    if public.healthy {
+                        return false;
+                    }
+                }
+                saw_measured
             })
     }
 
@@ -597,16 +605,31 @@ impl CompiledGroups {
                 GroupMember::Group(child) => {
                     let mut visited = BTreeSet::new();
                     visited.insert(group.name.clone());
-                    match self.resolve_group(child, &mut visited, false, Some(url)) {
-                        ResolvedTarget::Endpoint(id) if !self.unavailable.contains(&id) => {
-                            seen.insert((id, url.to_owned()));
+                    if group.kind != super::GroupType::Fallback
+                        && !self.member_healthy(member, Some(url), &mut visited)
+                    {
+                        visited.clear();
+                        visited.insert(group.name.clone());
+                        self.collect_recovery_targets(member, url, &mut visited, &mut seen);
+                        continue;
+                    }
+                    visited.clear();
+                    visited.insert(group.name.clone());
+                    match self.resolve_group_with_url(child, &mut visited, url) {
+                        (ResolvedTarget::Endpoint(id), leaf_url)
+                            if !self.unavailable.contains(&id) =>
+                        {
+                            seen.insert((id, leaf_url.to_owned()));
                         }
-                        ResolvedTarget::Direct => {
-                            seen.insert((DIRECT_PROBE_ID.to_owned(), url.to_owned()));
+                        (ResolvedTarget::Direct, leaf_url) => {
+                            seen.insert((DIRECT_PROBE_ID.to_owned(), leaf_url.to_owned()));
                         }
-                        ResolvedTarget::Endpoint(_)
-                        | ResolvedTarget::Proxy
-                        | ResolvedTarget::Reject => {}
+                        (
+                            ResolvedTarget::Endpoint(_)
+                            | ResolvedTarget::Proxy
+                            | ResolvedTarget::Reject,
+                            _,
+                        ) => {}
                     }
                 }
                 GroupMember::Endpoint(_) | GroupMember::Proxy | GroupMember::Reject => {}
@@ -625,6 +648,61 @@ impl CompiledGroups {
                 timeout_ms,
             })
             .collect()
+    }
+
+    fn resolve_group_with_url<'a>(
+        &'a self,
+        name: &str,
+        visited: &mut BTreeSet<String>,
+        inherited_url: &'a str,
+    ) -> (ResolvedTarget, &'a str) {
+        if !visited.insert(name.to_owned()) {
+            return (ResolvedTarget::Reject, inherited_url);
+        }
+        let result = match self.groups.get(name) {
+            Some(group) => {
+                let effective =
+                    effective_test_url(group, Some(inherited_url)).unwrap_or(inherited_url);
+                match self.choose_member_inner(group, Some(effective), visited, false) {
+                    Some(GroupMember::Direct) => (ResolvedTarget::Direct, effective),
+                    Some(GroupMember::Proxy) => (ResolvedTarget::Proxy, effective),
+                    Some(GroupMember::Reject) | None => (ResolvedTarget::Reject, effective),
+                    Some(GroupMember::Endpoint(id)) => (ResolvedTarget::Endpoint(id), effective),
+                    Some(GroupMember::Group(child)) => {
+                        self.resolve_group_with_url(&child, visited, effective)
+                    }
+                }
+            }
+            None => (ResolvedTarget::Reject, inherited_url),
+        };
+        visited.remove(name);
+        result
+    }
+
+    /// Collects every static `(endpoint_id, test_url, fingerprint)` reachable from any dynamic
+    /// group, used to retain only still-valid entries in `RecheckQueue` across reloads.
+    pub fn static_probe_target_keys(&self) -> BTreeSet<(String, String, String)> {
+        let mut out = BTreeSet::new();
+        for spec in self.group_probe_specs() {
+            let Some(group) = self.groups.get(&spec.group_name) else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            visited.insert(group.name.clone());
+            for member in &group.members {
+                self.collect_recovery_targets(member, &spec.url, &mut visited, &mut seen);
+            }
+            for (endpoint_id, target_url) in seen {
+                let fp = self
+                    .endpoint_fingerprints
+                    .get(&endpoint_id)
+                    .cloned()
+                    .unwrap_or_default();
+                out.insert((endpoint_id, target_url, fp));
+            }
+        }
+        out
     }
 
     fn collect_recovery_targets(
@@ -653,6 +731,12 @@ impl CompiledGroups {
                             .into_iter()
                             .flatten()
                             .find(|m| self.member_available(m))
+                            .or_else(|| {
+                                child.members.iter().find(|m| {
+                                    self.member_available(m)
+                                        && !self.is_empty_child_group_reject(m, visited)
+                                })
+                            })
                             .or_else(|| child.members.iter().find(|m| self.member_available(m)));
                         if let Some(branch) = chosen {
                             self.collect_recovery_targets(branch, child_url, visited, out);

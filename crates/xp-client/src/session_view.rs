@@ -243,7 +243,9 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
             "本地 {local_count} 条前置 · 订阅 {sub_count} 条 · 规则集 {} 个",
             providers.len()
         )
-    } else if config.projection.is_some() && (!groups.is_empty() || sub_count > 0) {
+    } else if config.projection.is_some()
+        && (!config.routing.proxy_groups.is_empty() || sub_count > 0)
+    {
         format!(
             "本地 {local_count} 条前置 · 内置策略 {sub_count} 条 · 规则集 {} 个",
             providers.len()

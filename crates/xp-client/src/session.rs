@@ -1,11 +1,12 @@
 //! Stateful in-process session manager shared by desktop and mobile shells (ADR 0056).
 
 use crate::config::{
-    ClientConfig, ClientIngressConfig, ClientIngressMode, DnsConfig, LimitsConfig, ProjectionState,
+    ClientConfig, ClientIngressConfig, ClientIngressMode, DnsConfig, LimitsConfig,
     SubscriptionConfig, TunConfig, ensure_client_key,
 };
 use crate::daemon_util::{
-    prune_empty_groups, prune_invalid_group_selections, remap_endpoint_references, usable_endpoints,
+    apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
+    remap_endpoint_references, usable_endpoints,
 };
 use crate::metrics::MetricsSnapshot;
 use crate::packet_io::PacketIo;
@@ -357,77 +358,16 @@ impl ClientSession {
         )
         .await?;
         let authoritative = report.policy.is_some();
-        let (usable, _dropped) = usable_endpoints(&candidate, report.endpoints);
+        let (endpoints, _skipped) = apply_imported_report(&mut candidate, report);
+        let (usable, _dropped) = if authoritative {
+            (endpoints, Vec::new())
+        } else {
+            usable_endpoints(&candidate, endpoints)
+        };
         if !authoritative && usable.is_empty() {
             anyhow::bail!("subscription yielded no supported endpoints");
         }
         let old_endpoints = std::mem::replace(&mut candidate.endpoints, usable);
-        if let Some(policy) = report.policy {
-            let was_projection = candidate.projection.is_some();
-            candidate.projection = Some(ProjectionState {
-                generation: policy.generation,
-                interval_secs: policy.interval_secs,
-                preferred_selected: policy.preferred_selected,
-                quota: policy.quota,
-            });
-            if let Some(mode) = report.mode {
-                candidate.routing.mode = mode;
-            }
-            if let Some(rules) = report.rules {
-                candidate.routing.subscription_rules = rules;
-            }
-            if let Some(groups) = report.groups {
-                let names: std::collections::BTreeSet<&str> =
-                    groups.iter().map(|group| group.name.as_str()).collect();
-                candidate
-                    .routing
-                    .group_selections
-                    .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
-                candidate.routing.proxy_groups = groups;
-            }
-            if let Some(providers) = report.rule_providers {
-                if was_projection && !providers.is_empty() {
-                    crate::projection_blueprint::merge_projection_rule_providers(
-                        &mut candidate.routing.rule_providers,
-                        providers,
-                    );
-                } else {
-                    candidate.routing.rule_providers = providers;
-                }
-            } else if !was_projection {
-                candidate.routing.rule_providers.clear();
-            }
-            if let Some(geoip) = report.geoip {
-                candidate.routing.geoip = geoip;
-            } else if !was_projection {
-                candidate.routing.geoip.clear();
-            }
-            if let Some(sub_rules) = report.sub_rules {
-                candidate.routing.sub_rules = sub_rules;
-            }
-            let live = candidate.endpoints.clone();
-            crate::projection_blueprint::sync_projection_blueprint(&mut candidate, &live);
-        } else {
-            candidate.projection = None;
-            if let Some(mode) = report.mode {
-                candidate.routing.mode = mode;
-            }
-            if let Some(rules) = report.rules {
-                candidate.routing.subscription_rules = rules;
-            }
-            if let Some(groups) = report.groups {
-                candidate.routing.proxy_groups = groups;
-            }
-            if let Some(providers) = report.rule_providers {
-                candidate.routing.rule_providers = providers;
-            }
-            if let Some(geoip) = report.geoip {
-                candidate.routing.geoip = geoip;
-            }
-            if let Some(sub_rules) = report.sub_rules {
-                candidate.routing.sub_rules = sub_rules;
-            }
-        }
 
         remap_endpoint_references(&mut candidate, &old_endpoints);
         prune_empty_groups(&mut candidate);

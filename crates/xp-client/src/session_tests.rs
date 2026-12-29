@@ -548,3 +548,146 @@ async fn projection_endpoints_carry_node_identity_into_the_config() {
     assert_eq!(endpoint.node_id.as_deref(), Some("n3"));
     assert_eq!(endpoint.node_name.as_deref(), Some("us3"));
 }
+
+#[tokio::test]
+async fn local_rules_targeting_blueprint_groups_survive_node_removal_and_empty_projection() {
+    let dir = ScratchDir::new("proj-local-rule-deps");
+    let mut session =
+        ClientSession::load_or_init(dir.config_path(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g1",
+            &[
+                ("us3-ss", "n3", "us3", "ss2022"),
+                ("hk2-ss", "n2", "hk2", "ss2022"),
+            ],
+        ))
+        .await
+        .unwrap();
+    session
+        .save_local_rules_raw("DOMAIN-SUFFIX,work.example,🛬 hk2\nMATCH,🚀 节点选择")
+        .await
+        .unwrap();
+
+    // Node hk2 removed -> 🛬 hk2 becomes a fail-closed REJECT group.
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g2",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    let hk2 = session
+        .config()
+        .routing
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🛬 hk2")
+        .expect("referenced hk2 group kept fail-closed");
+    assert_eq!(hk2.proxies, vec!["REJECT"]);
+
+    // Empty projection -> referenced groups stay fail-closed and summary says no rules.
+    session
+        .import_text_or_url_offline(&projection_with_nodes("g3", &[]))
+        .await
+        .unwrap();
+    assert!(session.config().endpoints.is_empty());
+    let main = session
+        .config()
+        .routing
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🚀 节点选择")
+        .expect("referenced main group kept fail-closed");
+    assert_eq!(main.proxies, vec!["REJECT"]);
+}
+
+#[tokio::test]
+async fn active_projection_refresh_preserves_explicit_mode_and_empty_view_summary() {
+    let dir = ScratchDir::new("proj-mode-keep");
+    let mut session =
+        ClientSession::load_or_init(dir.config_path(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g1",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.config().routing.mode, RoutingMode::Rule);
+
+    session.set_routing_mode(RoutingMode::Direct).await.unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g2",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.config().routing.mode, RoutingMode::Direct);
+
+    // Empty projection preserves Direct mode and renders the empty-projection summary.
+    session
+        .import_text_or_url_offline(&projection_with_nodes("g3", &[]))
+        .await
+        .unwrap();
+    assert_eq!(session.config().routing.mode, RoutingMode::Direct);
+    let view = session.snapshot_view(false);
+    assert!(
+        view.rules_summary.contains("托管投影无订阅规则"),
+        "unexpected rules_summary: {}",
+        view.rules_summary
+    );
+}
+
+#[tokio::test]
+async fn switching_from_projection_to_share_link_or_clash_clears_blueprint_and_resets_mode() {
+    let dir = ScratchDir::new("proj-to-raw-clash");
+    let mut session =
+        ClientSession::load_or_init(dir.config_path(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g1",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.config().routing.mode, RoutingMode::Rule);
+    assert!(!session.config().routing.proxy_groups.is_empty());
+
+    // Switching to raw share links clears blueprint policy and resets Rule -> Global.
+    let ss_uri = "ss://MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206QVFFQkFRRUJBUUVCQVFFQkFRRUJBUT09\
+                  OkFnSUNBZ0lDQWdJQ0FnSUNBZ0lDQWc9PQ==@1.example.com:8388#raw-ss";
+    session.import_text_or_url_offline(ss_uri).await.unwrap();
+    assert!(session.config().projection.is_none());
+    assert!(session.config().routing.proxy_groups.is_empty());
+    assert!(session.config().routing.subscription_rules.is_empty());
+    assert_eq!(session.config().routing.mode, RoutingMode::Global);
+
+    // Re-enter projection, then switch to proxy-only Clash YAML.
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g2",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.config().routing.mode, RoutingMode::Rule);
+    let clash_yaml = concat!(
+        "proxies:\n",
+        "  - name: clash-ss\n",
+        "    type: ss\n",
+        "    server: 1.example.com\n",
+        "    port: 8388\n",
+        "    cipher: 2022-blake3-aes-128-gcm\n",
+        "    password: \"AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg==\"\n",
+    );
+    session
+        .import_text_or_url_offline(clash_yaml)
+        .await
+        .unwrap();
+    assert!(session.config().projection.is_none());
+    assert!(session.config().routing.proxy_groups.is_empty());
+    assert!(session.config().routing.subscription_rules.is_empty());
+    assert_eq!(session.config().routing.mode, RoutingMode::Global);
+}

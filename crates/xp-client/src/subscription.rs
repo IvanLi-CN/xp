@@ -520,7 +520,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
     };
     let (mode, rules, groups, rule_providers, geoip, sub_rules) = if endpoints.is_empty() {
         (
-            Some(RoutingMode::Global),
+            None,
             Some(Vec::new()),
             Some(Vec::new()),
             Some(BTreeMap::new()),

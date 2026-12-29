@@ -770,3 +770,191 @@ fn recheck_queue_removes_targets_resolved_by_earlier_probe() {
     let ids: Vec<&str> = targets.iter().map(|t| t.endpoint_id.as_str()).collect();
     assert_eq!(ids, vec!["ep_b"]);
 }
+
+#[test]
+fn debounced_failure_on_second_url_does_not_clear_known_unhealthy_or_revive_third_url() {
+    let url_a = "https://a.example/generate_204";
+    let url_b = "https://b.example/generate_204";
+    let url_c = "https://c.example/generate_204";
+    let health = crate::policy_groups::HealthRegistry::default();
+    health.record("ep", url_a, false, 4_000);
+    assert!(health.is_known_unhealthy("ep"));
+    assert!(!health.alive_for_url("ep", Some(url_c)));
+
+    assert!(health.record_probe("ep", url_b, false, 4_000));
+    assert!(
+        health.alive_for_url("ep", Some(url_b)),
+        "url_b itself stays debounced"
+    );
+    assert!(
+        health.is_known_unhealthy("ep"),
+        "debounced failure on url_b must not clear confirmed-unhealthy state"
+    );
+    assert!(
+        !health.alive_for_url("ep", Some(url_c)),
+        "debounced failure on url_b must not revive unrelated untested url_c"
+    );
+}
+
+#[test]
+fn active_nested_group_probes_use_child_test_url_so_outer_fallback_can_fail_over() {
+    let outer_url = "https://outer.example/generate_204";
+    let inner_url = "https://inner.example/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "ep_inner".into(),
+            name: "inner".into(),
+        },
+        PolicyEndpoint {
+            id: "ep_backup".into(),
+            name: "backup".into(),
+        },
+    ];
+    let groups = vec![
+        mk_group(
+            "Inner",
+            GroupType::Fallback,
+            &["ep_inner"],
+            Some(inner_url),
+            Some(60),
+        ),
+        mk_group(
+            "Outer",
+            GroupType::Fallback,
+            &["Inner", "ep_backup"],
+            Some(outer_url),
+            Some(300),
+        ),
+    ];
+    let compiled = CompiledGroups::compile(
+        &groups,
+        &BTreeMap::new(),
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("ep_inner"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile");
+    compiled.health().record("ep_inner", inner_url, true, 50);
+    let targets: BTreeSet<(String, String)> = compiled
+        .direct_probe_targets_for_group("Outer")
+        .into_iter()
+        .map(|t| (t.endpoint_id, t.url))
+        .collect();
+    assert!(
+        targets.contains(&("ep_inner".to_owned(), inner_url.to_owned())),
+        "active nested group must be probed under child test_url: {targets:?}"
+    );
+    assert!(
+        !targets.contains(&("ep_inner".to_owned(), outer_url.to_owned())),
+        "active nested group must not be probed under outer test_url: {targets:?}"
+    );
+}
+
+#[test]
+fn url_test_expands_unhealthy_lazy_fallback_child_for_recovery() {
+    let url = "https://www.gstatic.com/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "us3-rel".into(),
+            name: "us3-rel".into(),
+        },
+        PolicyEndpoint {
+            id: "us3-hy2".into(),
+            name: "us3-hy2".into(),
+        },
+        PolicyEndpoint {
+            id: "hk2-rel".into(),
+            name: "hk2-rel".into(),
+        },
+    ];
+    let groups = vec![
+        mk_group(
+            "🛬 us3",
+            GroupType::Fallback,
+            &["us3-rel", "us3-hy2"],
+            Some(url),
+            Some(60),
+        ),
+        mk_group(
+            "🛬 hk2",
+            GroupType::Fallback,
+            &["hk2-rel"],
+            Some(url),
+            Some(60),
+        ),
+        mk_group(
+            "🔒 落地",
+            GroupType::UrlTest,
+            &["🛬 us3", "🛬 hk2"],
+            Some(url),
+            Some(300),
+        ),
+    ];
+    let compiled = CompiledGroups::compile(
+        &groups,
+        &BTreeMap::new(),
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("us3-rel"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile");
+    compiled.health().record("us3-rel", url, false, 4_000);
+    compiled.health().record("us3-hy2", url, false, 4_000);
+    compiled.health().record("hk2-rel", url, true, 50);
+    let ids: BTreeSet<String> = compiled
+        .direct_probe_targets_for_group("🔒 落地")
+        .into_iter()
+        .map(|t| t.endpoint_id)
+        .collect();
+    assert!(ids.contains("us3-rel"), "{ids:?}");
+    assert!(ids.contains("us3-hy2"), "{ids:?}");
+    assert!(ids.contains("hk2-rel"), "{ids:?}");
+}
+
+#[test]
+fn recheck_queue_retain_valid_keeps_unchanged_and_drops_removed_or_changed_fp() {
+    let url = "https://www.gstatic.com/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "ep_keep".into(),
+            name: "keep".into(),
+        },
+        PolicyEndpoint {
+            id: "ep_changed".into(),
+            name: "changed".into(),
+        },
+    ];
+    let mut snap = empty_snapshot(
+        vec![mk_group(
+            "FB",
+            GroupType::Fallback,
+            &["ep_keep", "ep_changed"],
+            Some(url),
+            Some(300),
+        )],
+        endpoints,
+    );
+    snap.rules.groups.set_endpoint_fingerprints(BTreeMap::from([
+        ("ep_keep".to_owned(), "fp-1".to_owned()),
+        ("ep_changed".to_owned(), "fp-new".to_owned()),
+    ]));
+    let now = Instant::now();
+    let mut queue = RecheckQueue::default();
+    let mut keep = probe_target("ep_keep", url);
+    keep.endpoint_fingerprint = "fp-1".to_owned();
+    let mut changed = probe_target("ep_changed", url);
+    changed.endpoint_fingerprint = "fp-old".to_owned();
+    let gone = probe_target("ep_gone", url);
+    queue.schedule(keep, now);
+    queue.schedule(changed, now);
+    queue.schedule(gone, now);
+    queue.retain_valid(&snap);
+    let mut targets = Vec::new();
+    queue.merge_due(&mut targets, now + Duration::from_secs(1));
+    let ids: Vec<&str> = targets.iter().map(|t| t.endpoint_id.as_str()).collect();
+    assert_eq!(ids, vec!["ep_keep"]);
+}

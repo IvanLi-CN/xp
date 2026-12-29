@@ -1,6 +1,8 @@
 //! Configuration redaction and restart-required helpers used by the daemon API.
 
-use crate::config::{ClientConfig, Endpoint, TransportConfig, validate_server};
+use crate::config::{ClientConfig, Endpoint, ProjectionState, TransportConfig, validate_server};
+use crate::policy_groups::{GroupType, ProxyGroup};
+use crate::routing::{RoutingMode, RuleProvider, RuleProviderBehavior};
 #[cfg(target_os = "linux")]
 use anyhow::Context;
 use anyhow::Result;
@@ -8,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Marker `redact` writes. A document carrying it back is refused, not written.
 pub(crate) const REDACTED: &str = "***";
@@ -501,6 +504,247 @@ pub(crate) fn replace_subscription_rules(config: &mut ClientConfig, rules: Optio
     if let Some(rules) = rules {
         config.routing.subscription_rules = rules;
     }
+}
+
+/// Builds protected `FetchOptions` matching the node's `wan_iface` and bootstrap DNS.
+pub(crate) fn fetch_options_for_config(config: &ClientConfig) -> crate::fetch::FetchOptions {
+    let protector = config.wan_iface.as_deref().and_then(|iface| {
+        xp_transport::InterfaceSocketProtector::new(iface)
+            .ok()
+            .map(|p| Arc::new(p) as Arc<dyn xp_transport::SocketProtector>)
+    });
+    crate::fetch::FetchOptions {
+        protector,
+        dns_upstream: config.dns.effective_bootstrap_addr().ok(),
+        skip_builtin_external_fetch: false,
+    }
+}
+
+/// Keeps local rules valid when a refresh or projection withdrawal drops groups, rule
+/// providers, or GeoIP tables those local rules reference.
+pub(crate) fn preserve_local_rule_dependencies(
+    config: &mut ClientConfig,
+    previous_groups: &[ProxyGroup],
+    previous_providers: &BTreeMap<String, RuleProvider>,
+    previous_geoip: &BTreeMap<String, Vec<String>>,
+) {
+    let live_groups: BTreeSet<String> = config
+        .routing
+        .proxy_groups
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    let mut missing_groups = BTreeSet::new();
+    for group in previous_groups {
+        if !live_groups.contains(&group.name)
+            && crate::routing::local_rules_reference_group(&config.routing.rules, &group.name)
+        {
+            missing_groups.insert(group.name.clone());
+        }
+    }
+    for name in missing_groups {
+        config.routing.group_selections.remove(&name);
+        config.routing.proxy_groups.push(ProxyGroup {
+            name,
+            kind: GroupType::Select,
+            proxies: vec!["REJECT".to_owned()],
+            url: None,
+            interval: None,
+            tolerance: None,
+            timeout: None,
+            default_selected: None,
+            strategy: None,
+            lazy: true,
+            max_failed_times: None,
+            hidden: false,
+            disable_udp: false,
+        });
+    }
+    let mut rule_sets = BTreeSet::new();
+    let mut geoip_codes = BTreeSet::new();
+    for line in &config.routing.rules {
+        collect_local_matcher_deps(line, &mut rule_sets, &mut geoip_codes);
+    }
+    for name in rule_sets {
+        if !config.routing.rule_providers.contains_key(&name)
+            && previous_providers.contains_key(&name)
+        {
+            config.routing.rule_providers.insert(
+                name,
+                RuleProvider {
+                    behavior: RuleProviderBehavior::Classical,
+                    payload: Vec::new(),
+                },
+            );
+        }
+    }
+    for code in geoip_codes {
+        if !config.routing.geoip.contains_key(&code) && previous_geoip.contains_key(&code) {
+            config.routing.geoip.insert(code, Vec::new());
+        }
+    }
+}
+
+fn collect_local_matcher_deps(
+    raw: &str,
+    rule_sets: &mut BTreeSet<String>,
+    geoip_codes: &mut BTreeSet<String>,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return;
+    }
+    let fields = split_top_level_fields(trimmed);
+    let Some(kind) = fields.first() else {
+        return;
+    };
+    let kind_upper = kind.to_ascii_uppercase();
+    match kind_upper.as_str() {
+        "RULE-SET" => {
+            if let Some(name) = fields.get(1).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                rule_sets.insert(name.to_owned());
+            }
+        }
+        "GEOIP" | "SRC-GEOIP" => {
+            if let Some(code) = fields.get(1).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+                geoip_codes.insert(code.to_ascii_lowercase());
+            }
+        }
+        "AND" | "OR" | "NOT" => {
+            if let Some(expr) = fields.get(1) {
+                let inner = expr
+                    .trim()
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(expr.trim());
+                for part in split_top_level_fields(inner) {
+                    let sub = part
+                        .trim()
+                        .strip_prefix('(')
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(part.trim());
+                    collect_local_matcher_deps(sub, rule_sets, geoip_codes);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Applies an imported subscription or `/xp-client` projection report onto `config` with
+/// consistent mode preservation, blueprint cleanup on feed switches, and local-rule safety.
+pub(crate) fn apply_imported_report(
+    config: &mut ClientConfig,
+    report: crate::subscription::ImportReport,
+) -> (Vec<Endpoint>, Vec<String>) {
+    let was_projection = config.projection.is_some();
+    let prev_endpoints_empty = config.endpoints.is_empty();
+    let prev_groups = config.routing.proxy_groups.clone();
+    let prev_providers = config.routing.rule_providers.clone();
+    let prev_geoip = config.routing.geoip.clone();
+    let crate::subscription::ImportReport {
+        endpoints,
+        skipped,
+        mode,
+        policy,
+        rules,
+        groups,
+        rule_providers,
+        geoip,
+        sub_rules,
+    } = report;
+    let is_projection = policy.is_some();
+    config.projection = policy.map(|p| ProjectionState {
+        generation: p.generation,
+        interval_secs: p.interval_secs,
+        preferred_selected: p.preferred_selected,
+        quota: p.quota,
+    });
+    if is_projection {
+        if (!was_projection || prev_endpoints_empty)
+            && let Some(mode) = mode
+        {
+            config.routing.mode = mode;
+        }
+        replace_subscription_rules(config, rules);
+        if let Some(groups) = groups {
+            let names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+            config
+                .routing
+                .group_selections
+                .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+            config.routing.proxy_groups = groups;
+        }
+        if let Some(providers) = rule_providers {
+            if was_projection && !providers.is_empty() {
+                crate::projection_blueprint::merge_projection_rule_providers(
+                    &mut config.routing.rule_providers,
+                    providers,
+                );
+            } else {
+                config.routing.rule_providers = providers;
+            }
+        } else if !was_projection {
+            config.routing.rule_providers.clear();
+        }
+        if let Some(geoip) = geoip {
+            config.routing.geoip = geoip;
+        } else if !was_projection {
+            config.routing.geoip.clear();
+        }
+        if let Some(sub_rules) = sub_rules {
+            config.routing.sub_rules = sub_rules;
+        }
+        let (usable, pre_dropped) = usable_endpoints(config, endpoints);
+        crate::projection_blueprint::sync_projection_blueprint(config, &usable);
+        preserve_local_rule_dependencies(config, &prev_groups, &prev_providers, &prev_geoip);
+        return (usable, [skipped, pre_dropped].concat());
+    }
+    if let Some(rules) = rules {
+        config.routing.subscription_rules = rules;
+    } else if was_projection {
+        config.routing.subscription_rules.clear();
+    }
+    if let Some(groups) = groups {
+        let names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        config
+            .routing
+            .group_selections
+            .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+        config.routing.proxy_groups = groups;
+    } else if was_projection {
+        config
+            .routing
+            .group_selections
+            .retain(|name, _| name == "GLOBAL");
+        config.routing.proxy_groups.clear();
+    }
+    if let Some(providers) = rule_providers {
+        config.routing.rule_providers = providers;
+    } else if was_projection {
+        config.routing.rule_providers.clear();
+    }
+    if let Some(geoip) = geoip {
+        config.routing.geoip = geoip;
+    } else if was_projection {
+        config.routing.geoip.clear();
+    }
+    if let Some(sub_rules) = sub_rules {
+        config.routing.sub_rules = sub_rules;
+    } else if was_projection {
+        config.routing.sub_rules.clear();
+    }
+    if let Some(mode) = mode {
+        config.routing.mode = mode;
+    } else if was_projection
+        && config.routing.mode == RoutingMode::Rule
+        && config.routing.subscription_rules.is_empty()
+        && config.routing.rules.is_empty()
+    {
+        config.routing.mode = RoutingMode::Global;
+    }
+    preserve_local_rule_dependencies(config, &prev_groups, &prev_providers, &prev_geoip);
+    (endpoints, skipped)
 }
 
 pub(crate) fn transport_kind(transport: &TransportConfig) -> &'static str {
