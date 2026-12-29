@@ -606,6 +606,8 @@ fn due_rechecks_merge_into_the_batch_and_future_ones_wait() {
     assert_eq!(ids, vec!["due", "other"]);
     let merged = targets.iter().find(|t| t.endpoint_id == "due").unwrap();
     assert_eq!(merged.timeout_ms, 9_000, "the longer timeout wins");
+    assert_eq!(queue.next_due(), Some(now), "kept until batch completes");
+    queue.remove_targets(&targets);
     assert_eq!(queue.next_due(), Some(now + Duration::from_secs(2)));
 
     // Nothing due: the batch is untouched.
@@ -783,8 +785,8 @@ fn debounced_failure_on_second_url_does_not_clear_known_unhealthy_or_revive_thir
 
     assert!(health.record_probe("ep", url_b, false, 4_000));
     assert!(
-        health.alive_for_url("ep", Some(url_b)),
-        "url_b itself stays debounced"
+        !health.alive_for_url("ep", Some(url_b)),
+        "failed probe on url_b must not revive endpoint confirmed dead on url_a"
     );
     assert!(
         health.is_known_unhealthy("ep"),
@@ -794,6 +796,9 @@ fn debounced_failure_on_second_url_does_not_clear_known_unhealthy_or_revive_thir
         !health.alive_for_url("ep", Some(url_c)),
         "debounced failure on url_b must not revive unrelated untested url_c"
     );
+    health.record_probe("ep2", url_b, true, 20);
+    assert!(health.record_probe("ep2", url_b, false, 4_000));
+    assert!(health.alive_for_url("ep2", Some(url_b)));
 }
 
 #[test]

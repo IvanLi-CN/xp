@@ -244,6 +244,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
             providers.len()
         )
     } else if config.projection.is_some()
+        && !config.endpoints.is_empty()
         && (!config.routing.proxy_groups.is_empty() || sub_count > 0)
     {
         format!(

@@ -527,6 +527,7 @@ pub(crate) fn preserve_local_rule_dependencies(
     previous_groups: &[ProxyGroup],
     previous_providers: &BTreeMap<String, RuleProvider>,
     previous_geoip: &BTreeMap<String, Vec<String>>,
+    incoming_endpoints: &[Endpoint],
 ) {
     let live_groups: BTreeSet<String> = config
         .routing
@@ -534,9 +535,15 @@ pub(crate) fn preserve_local_rule_dependencies(
         .iter()
         .map(|g| g.name.clone())
         .collect();
+    let mut live_endpoint_refs: BTreeSet<&str> = BTreeSet::new();
+    for endpoint in incoming_endpoints {
+        live_endpoint_refs.insert(endpoint.id.as_str());
+        live_endpoint_refs.insert(endpoint.name.as_str());
+    }
     let mut missing_groups = BTreeSet::new();
     for group in previous_groups {
         if !live_groups.contains(&group.name)
+            && !live_endpoint_refs.contains(group.name.as_str())
             && crate::routing::local_rules_reference_group(&config.routing.rules, &group.name)
         {
             missing_groups.insert(group.name.clone());
@@ -556,7 +563,7 @@ pub(crate) fn preserve_local_rule_dependencies(
             strategy: None,
             lazy: true,
             max_failed_times: None,
-            hidden: false,
+            hidden: true,
             disable_udp: false,
         });
     }
@@ -578,9 +585,20 @@ pub(crate) fn preserve_local_rule_dependencies(
             );
         }
     }
+    let mut live_geoip: BTreeSet<String> = config
+        .routing
+        .geoip
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    let prev_geoip: BTreeSet<String> = previous_geoip
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
     for code in geoip_codes {
-        if !config.routing.geoip.contains_key(&code) && previous_geoip.contains_key(&code) {
-            config.routing.geoip.insert(code, Vec::new());
+        if !live_geoip.contains(&code) && prev_geoip.contains(&code) {
+            config.routing.geoip.insert(code.clone(), Vec::new());
+            live_geoip.insert(code);
         }
     }
 }
@@ -661,7 +679,7 @@ pub(crate) fn apply_imported_report(
         quota: p.quota,
     });
     if is_projection {
-        if (!was_projection || prev_endpoints_empty)
+        if (!was_projection || (prev_endpoints_empty && config.routing.mode != RoutingMode::Direct))
             && let Some(mode) = mode
         {
             config.routing.mode = mode;
@@ -697,7 +715,13 @@ pub(crate) fn apply_imported_report(
         }
         let (usable, pre_dropped) = usable_endpoints(config, endpoints);
         crate::projection_blueprint::sync_projection_blueprint(config, &usable);
-        preserve_local_rule_dependencies(config, &prev_groups, &prev_providers, &prev_geoip);
+        preserve_local_rule_dependencies(
+            config,
+            &prev_groups,
+            &prev_providers,
+            &prev_geoip,
+            &usable,
+        );
         return (usable, [skipped, pre_dropped].concat());
     }
     if let Some(rules) = rules {
@@ -743,7 +767,13 @@ pub(crate) fn apply_imported_report(
     {
         config.routing.mode = RoutingMode::Global;
     }
-    preserve_local_rule_dependencies(config, &prev_groups, &prev_providers, &prev_geoip);
+    preserve_local_rule_dependencies(
+        config,
+        &prev_groups,
+        &prev_providers,
+        &prev_geoip,
+        &endpoints,
+    );
     (endpoints, skipped)
 }
 

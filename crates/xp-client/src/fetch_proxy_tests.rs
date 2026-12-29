@@ -381,3 +381,59 @@ async fn concurrent_fetches_reuse_cached_proxy_discovered_by_sibling() {
     assert!(state.failed_indices.contains(&0));
     assert!(!state.failed_indices.contains(&1));
 }
+
+#[tokio::test]
+async fn unproven_broken_ss2022_psk_proxy_and_terminal_error_are_not_cached() {
+    let origin = spawn_origin(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+    )
+    .await;
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bad ss");
+    let bad_addr = bad_listener.local_addr().expect("bad ss addr");
+    let bad_cfg = Arc::new(SsServerConfig {
+        server_psk: decode_psk_b64(SERVER_PSK_B64).expect("server psk"),
+        users: vec![ServerUser {
+            user_id: "u-mismatch".to_owned(),
+            psk: decode_psk_b64(SERVER_PSK_B64).expect("different psk"),
+        }],
+    });
+    let replay = Arc::new(ReplayCache::new(32, Duration::from_secs(60)));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = bad_listener.accept().await {
+            let cfg = Arc::clone(&bad_cfg);
+            let replay = Arc::clone(&replay);
+            tokio::spawn(async move {
+                let _ = accept_tcp(stream, &cfg, &replay).await;
+            });
+        }
+    });
+    let live_addr = spawn_ss_proxy(origin).await;
+    let mut bad_ep = ss_endpoint(bad_addr);
+    bad_ep.id = "ep-bad-psk".to_owned();
+    let fetcher = ExternalFetcher::new(
+        Vec::new(),
+        FetchOptions::default(),
+        vec![bad_ep, ss_endpoint(live_addr)],
+    );
+    let body = fetcher
+        .fetch_text_bounded("http://rules.example.invalid/ok", 1024)
+        .await
+        .expect("live proxy must succeed after 0-RTT PSK mismatch");
+    assert_eq!(body, "ok");
+    let state = fetcher.proxy_state.lock().await;
+    assert_eq!(state.cached.as_ref().map(|(i, _)| *i), Some(1));
+    assert!(!state.failed_indices.contains(&0));
+    drop(state);
+
+    let terminal_fetcher = ExternalFetcher::new(
+        Vec::new(),
+        FetchOptions::default(),
+        vec![ss_endpoint(live_addr)],
+    );
+    let err = terminal_fetcher
+        .fetch_via_fallback_pools("http://127.0.0.1:9/secret", 1024, Duration::from_secs(2))
+        .await
+        .expect_err("internal address must fail as terminal");
+    assert!(format!("{err:#}").contains("internal address"), "{err:#}");
+    assert!(terminal_fetcher.proxy_state.lock().await.cached.is_none());
+}

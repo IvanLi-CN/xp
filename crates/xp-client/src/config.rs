@@ -488,6 +488,13 @@ impl ClientConfig {
         let Ok(compiled) = self.compile_routing_with(profile.max_rules()) else {
             return false;
         };
+        if self.projection.is_some()
+            && self.endpoints.is_empty()
+            && self.server.is_none()
+            && self.routing.mode != RoutingMode::Direct
+        {
+            return false;
+        }
         !compiled.requires_proxy(self.routing.mode) || self.active_server().is_ok()
     }
 

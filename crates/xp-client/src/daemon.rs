@@ -736,10 +736,11 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
             };
             let report = match import.kind.as_str() {
                 "mihomo" => {
-                    subscription::import_mihomo_resolved(
+                    subscription::import_mihomo_resolved_with_options(
                         &import.text,
                         &client_key,
                         &state.pull_headers(),
+                        &fetch_options,
                     )
                     .await?
                 }

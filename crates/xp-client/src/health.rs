@@ -235,31 +235,30 @@ impl RecheckQueue {
             .or_insert((due, target));
     }
 
-    /// Moves every due recheck into `targets`, merging with targets already in the batch.
-    fn merge_due(&mut self, targets: &mut Vec<ProbeTarget>, now: Instant) {
-        let due_keys: Vec<(String, String)> = self
+    /// Copies every due recheck into `targets`, merging with targets already in the batch.
+    /// Entries stay queued until `remove_targets` runs after the batch completes.
+    fn merge_due(&self, targets: &mut Vec<ProbeTarget>, now: Instant) {
+        let due_targets: Vec<((String, String), ProbeTarget)> = self
             .entries
             .iter()
             .filter(|(_, (due, _))| *due <= now)
-            .map(|(key, _)| key.clone())
+            .map(|(key, (_, target))| (key.clone(), target.clone()))
             .collect();
-        if due_keys.is_empty() {
+        if due_targets.is_empty() {
             return;
         }
         let mut merged: BTreeMap<(String, String), ProbeTarget> = targets
             .drain(..)
             .map(|target| ((target.endpoint_id.clone(), target.url.clone()), target))
             .collect();
-        for key in due_keys {
-            if let Some((_, target)) = self.entries.remove(&key) {
-                merged
-                    .entry(key)
-                    .and_modify(|existing| {
-                        existing.timeout_ms = existing.timeout_ms.max(target.timeout_ms);
-                        existing.interval_secs = existing.interval_secs.min(target.interval_secs);
-                    })
-                    .or_insert(target);
-            }
+        for (key, target) in due_targets {
+            merged
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.timeout_ms = existing.timeout_ms.max(target.timeout_ms);
+                    existing.interval_secs = existing.interval_secs.min(target.interval_secs);
+                })
+                .or_insert(target);
         }
         *targets = merged.into_values().collect();
     }

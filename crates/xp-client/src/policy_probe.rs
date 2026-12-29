@@ -187,7 +187,7 @@ impl HealthRegistry {
             return true;
         };
         if let Some(u) = url
-            && let Some(health) = records.get(u)
+            && let Some(health) = records.get(u).and_then(|entry| entry.as_public())
         {
             return health.healthy;
         }

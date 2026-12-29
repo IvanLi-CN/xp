@@ -21,6 +21,7 @@ const DIRECT_GEOIP_TIMEOUT: Duration = Duration::from_secs(15);
 const PROXY_RULE_TIMEOUT: Duration = Duration::from_secs(20);
 const PROXY_GEOIP_TIMEOUT: Duration = Duration::from_secs(90);
 const PROXY_POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_BOOTSTRAP_DNS: &str = "1.1.1.1:53";
 
 enum FetchFailure {
@@ -70,9 +71,10 @@ async fn fetch_bytes_via_pool_classified(
                 "proxied resource request timed out"
             )));
         }
+        let connect_timeout = remaining.min(PROXY_TUNNEL_CONNECT_TIMEOUT);
         let (status, location, body) = match tokio::time::timeout(
             remaining,
-            fetch_once_via_pool(pool, &current, headers, max_bytes),
+            fetch_once_via_pool(pool, &current, headers, max_bytes, connect_timeout),
         )
         .await
         {
@@ -121,6 +123,7 @@ async fn fetch_once_via_pool(
     url: &url::Url,
     headers: &[(String, String)],
     max_bytes: usize,
+    connect_timeout: Duration,
 ) -> std::result::Result<(u16, Option<String>, Vec<u8>), FetchFailure> {
     let scheme = url.scheme();
     if !matches!(scheme, "http" | "https") {
@@ -167,16 +170,26 @@ async fn fetch_once_via_pool(
         .body(http_body_util::Empty::<hyper::body::Bytes>::new())
         .context("build proxied request")
         .map_err(FetchFailure::Terminal)?;
-    let flow = match pool.connect(&Target::new(bare_host.to_owned(), port)).await {
-        Ok(flow) => flow,
-        Err(xp_transport::TransportError::TargetRejected(msg)) => {
+    let flow = match tokio::time::timeout(
+        connect_timeout,
+        pool.connect(&Target::new(bare_host.to_owned(), port)),
+    )
+    .await
+    {
+        Ok(Ok(flow)) => flow,
+        Ok(Err(xp_transport::TransportError::TargetRejected(msg))) => {
             return Err(FetchFailure::Origin(anyhow::anyhow!(
                 "target rejected: {msg}"
             )));
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             return Err(FetchFailure::Proxy(anyhow::anyhow!(
                 "proxy tunnel failed: {err}"
+            )));
+        }
+        Err(_) => {
+            return Err(FetchFailure::Proxy(anyhow::anyhow!(
+                "proxy tunnel connect timed out"
             )));
         }
     };
@@ -421,18 +434,10 @@ impl ExternalFetcher {
                     return Ok(body);
                 }
                 Err(FetchFailure::Terminal(err)) => {
-                    let mut state = self.proxy_state.lock().await;
-                    state.failed_indices.remove(&idx);
-                    state.cached = Some((idx, pool));
                     return Err(err);
                 }
                 Err(FetchFailure::Origin(err)) => {
                     last_err = err;
-                    let mut state = self.proxy_state.lock().await;
-                    state.failed_indices.remove(&idx);
-                    if state.cached.is_none() {
-                        state.cached = Some((idx, pool));
-                    }
                 }
                 Err(FetchFailure::Proxy(err)) => {
                     last_err = err;
