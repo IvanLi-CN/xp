@@ -5,26 +5,22 @@
 
 ## Current Status
 
-- Implementation: not started
+- Implementation: in progress
 - Lifecycle: active
 - Catalog note: L3 + macOS
 
 ## Implementation Coverage
 
-- `REQ-VLAN-CONTROL-DOMAIN`：未开始（计划在 `src/domain/`、`src/state.rs`、`src/state/`
-  （`membership_operation.rs` 的 `BeginMembershipOperation { kind: RemoveNode }` 与
-  `ensure_virtual_lan_hub_mutation_is_allowed` 拦截及 `DeleteNode` 纵深校验）、
-  `src/http/mod.rs`（`From<StoreError>`）与 `src/raft/app.rs`（`map_store_error` 显式错误码
-  映射）、`src/http/join_capability.rs`、`src/ops/`（含 `control_cutover.rs` `version < 5` 拦
-  截与 `prepare-virtual-lan-downgrade` 退出码 `7` 显式映射）与 Web Admin 新增双栈 **Virtual
-  LAN**、**Virtual LAN Peer** 状态、地址池互斥与单用户公钥归属校验、拆分式
-  `admin.virtual-lan-v1` / 实时 `ingress.vlan-hub-v1` 预检与 `xp-proxy` Hub 守卫）。
-- `REQ-VLAN-ENROLL-PROJECTION`：未开始（计划在 `crates/xp-proxy-core` 复用 `ring = "0.17"` 实
-  现 Ed25519 32B seed 密钥编解码，并将 `xp-proxy-core` 从 `crates/xp-client/Cargo.toml`
-  `[dev-dependencies]` 提至 `[dependencies]`，在 `crates/xp-client` 实现 `config.json` 密钥存
-  储、`daemon_util.rs` `redact` 键列表扩充（复用既有 `reject_redacted`）与公钥头上报，在
-  `src/http/` 新增多节点 **Peer Candidate** 扇出聚合、手动录入、单设备跨专网吊销并同步
-  `managed-client` 投影契约与双夹具断言）。
+- `REQ-VLAN-CONTROL-DOMAIN`：已完成 Phase 1（`src/domain/virtual_lan.rs`、`src/state/virtual_lan.rs`、
+  `src/state/membership_operation.rs`、`src/http/virtual_lan_routes.rs`、
+  `src/http/virtual_lan_downgrade.rs`、`src/raft/virtual_lan_downgrade.rs`、
+  `src/ops/virtual_lan_downgrade.rs`、`src/ops/upgrade/control_cutover.rs`、`src/http/mod.rs`、
+  `src/raft/app.rs`、`src/http/join_capability.rs` 与 `web/src/views/VirtualLan*` 管理端控制台与
+  `ui_demo` 模型）；待 Phase 2 接通宿主机 `ingress.vlan-hub-v1` 运行时能力上报。
+- `REQ-VLAN-ENROLL-PROJECTION`：控制面与投影端已完成 Phase 1（`src/vlan_candidates.rs`、
+  `src/http/virtual_lan_routes.rs`、`src/http/virtual_lan_projection.rs`、
+  `src/http/subscription_routes.rs`、`docs/specs/managed-client/SPEC.md`、`projection-v1-vlan.json`
+  与 `src/http/client_projection_tests.rs`）；客户端密钥生成与头上报待 Phase 3。
 - `REQ-VLAN-HUB-RELAY`：未开始（计划在 `crates/xp-transport`（`hysteria2_h3.rs` `0x402` 容量
   `16` 通道）、`crates/xp-proxy-core`（`vless.rs`、`control.rs`）、`crates/xp-proxy`
   （`xhttp_h2.rs` 绕开 `StreamOneSession`、`hysteria2_listener.rs` `/auth` 前限 `4` 条并等待
@@ -51,13 +47,13 @@
 - **主干基线对齐**：`desktop-mobile-client`（PR #594，`3ff134f8`）已合入 `origin/main`；
   `GLOSSARY.md` 与 `docs/specs/README.md`（`[68]` / `[69]`）已完成对齐无冲突。
 - **无循环依赖的四阶段实施顺序**：
-  1. `src/` 与 `web/`：`PersistedState` 领域模型、
+  1. **已完成** — `src/` 与 `web/`：`PersistedState` 领域模型、
      `src/state/membership_operation.rs` `BeginMembershipOperation { kind: RemoveNode }` 与
      `ensure_virtual_lan_hub_mutation_is_allowed` 拦截（及 `DeleteNode` 纵深校验）、
      `src/http/mod.rs`（`From<StoreError>`）与 `src/raft/app.rs`（`map_store_error`）显式错
      误码映射、`join_capability.rs` 两层能力检查、Raft 降级预检
      （`prepare-virtual-lan-downgrade` 显式 `409` / 退出码 `7` 及 `control_cutover.rs`
-     `version < 5` 拦截）、多节点候选扇出聚合、Web Admin 组网管理页以及
+     `version < 5` 拦截）、多节点候选扇出聚合、Web Admin 组网管理页与 `ui_demo` 支持以及
      `managed-client/SPEC.md` / `projection-v1.json` 与 `projection-v1-vlan.json` /
      `client_projection_tests.rs` 投影同步；
   2. `crates/xp-transport`、`crates/xp-proxy-core`、`crates/xp-proxy`、

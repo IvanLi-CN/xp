@@ -147,4 +147,63 @@ describe("demo API model", () => {
 		);
 		expect(missing.status).toBe(404);
 	});
+
+	it("supports stateful virtual lan crud, candidates, and key revocation", async () => {
+		const api = createDemoApi(DEFAULT_DEMO_CONTROLS);
+		const listRes = await api.handle(
+			new Request("https://demo.example/api/admin/virtual-lans"),
+		);
+		expect(listRes.status).toBe(200);
+		const list = (await listRes.json()) as {
+			items: Array<{ vlan_id: string; peer_count: number }>;
+		};
+		expect(list.items.some((item) => item.vlan_id === "vlan-home")).toBe(true);
+
+		const candRes = await api.handle(
+			new Request("https://demo.example/api/admin/virtual-lans/candidates"),
+		);
+		const cands = (await candRes.json()) as {
+			items: Array<{ user_id: string; public_key: string }>;
+			partial: boolean;
+		};
+		expect(cands.items.length).toBeGreaterThanOrEqual(1);
+		expect(cands.partial).toBe(false);
+
+		const candidate = cands.items[0];
+		const enrollRes = await api.handle(
+			new Request(
+				"https://demo.example/api/admin/virtual-lans/vlan-home/peers",
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						user_id: candidate.user_id,
+						public_key: candidate.public_key,
+						name: "Studio",
+					}),
+				},
+			),
+		);
+		expect(enrollRes.status).toBe(200);
+		const enrolled = (await enrollRes.json()) as {
+			peer: { peer_id: string; virtual_ipv4: string; virtual_ipv6: string };
+		};
+		expect(enrolled.peer.virtual_ipv4).toBe("100.64.10.3");
+		expect(enrolled.peer.virtual_ipv6).toBe("fd7a:115c:a1e0:10::3");
+
+		const revokeRes = await api.handle(
+			new Request(
+				`https://demo.example/api/admin/users/${candidate.user_id}/vlan-peers/revoke-key`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ public_key: candidate.public_key }),
+				},
+			),
+		);
+		expect(revokeRes.status).toBe(200);
+		expect((await revokeRes.json()).revoked_peer_ids).toEqual([
+			enrolled.peer.peer_id,
+		]);
+	});
 });
