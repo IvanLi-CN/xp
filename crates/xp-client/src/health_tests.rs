@@ -335,3 +335,19 @@ async fn direct_probe_requires_http_response_not_bare_tcp_accept() {
     );
     http_task.await.expect("http task");
 }
+
+#[tokio::test]
+async fn https_literal_ip_probe_rejects_bare_tcp_eof() {
+    let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bare listener");
+    let bare_addr = bare_listener.local_addr().expect("bare addr");
+    let bare_task = tokio::spawn(async move {
+        let (mut socket, _) = bare_listener.accept().await.expect("accept bare");
+        let _ = socket.shutdown().await;
+    });
+    let dns = "1.1.1.1:53".parse().unwrap();
+    let url = format!("https://127.0.0.1:{}/generate_204", bare_addr.port());
+    assert!(!probe_direct_address(bare_addr, &url, "127.0.0.1", None, dns).await);
+    bare_task.await.expect("bare task");
+}

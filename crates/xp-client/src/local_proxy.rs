@@ -89,6 +89,7 @@ fn spawn_tokio_listener(
 ) -> LocalProxyHandle {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
+        let mut handlers = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -98,10 +99,11 @@ fn spawn_tokio_listener(
                     let dispatcher = Arc::clone(&dispatcher);
                     let resolver = Arc::clone(&resolver);
                     let metrics = Arc::clone(&metrics);
-                    tokio::spawn(async move {
+                    handlers.spawn(async move {
                         let _ = handle_client(stream, peer, dispatcher, resolver, metrics).await;
                     });
                 }
+                Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
                         break;
@@ -109,6 +111,9 @@ fn spawn_tokio_listener(
                 }
             }
         }
+        drop(listener);
+        handlers.abort_all();
+        while handlers.join_next().await.is_some() {}
     });
     LocalProxyHandle {
         addr,
@@ -560,8 +565,7 @@ async fn relay_counted_with_prefix(
         }
         io::Result::Ok(())
     };
-    let (r1, r2) = tokio::join!(c2u, u2c);
-    r1.and(r2)
+    tokio::try_join!(c2u, u2c).map(|((), ())| ())
 }
 
 #[cfg(test)]

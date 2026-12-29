@@ -365,16 +365,15 @@ async fn probe_http_flow(mut flow: Flow, raw_url: &str, host: &str) -> bool {
          Connection: close\r\n\r\n"
     );
     if url.scheme() == "https" {
-        if host.parse::<IpAddr>().is_ok() {
-            let _ = flow.shutdown().await;
-            let mut byte = [0u8; 1];
-            return flow.read(&mut byte).await.is_ok();
-        }
         let Some(connector) = probe_tls_connector() else {
             let _ = flow.shutdown().await;
             return false;
         };
-        let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.to_owned()) else {
+        let clean_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let Ok(server_name) = rustls::pki_types::ServerName::try_from(clean_host.to_owned()) else {
             let _ = flow.shutdown().await;
             return false;
         };

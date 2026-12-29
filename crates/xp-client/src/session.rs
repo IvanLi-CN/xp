@@ -412,17 +412,22 @@ impl ClientSession {
 
         let imported = candidate.endpoints.len();
         candidate.validate_with(self.profile)?;
-        store::save(&self.config_path, &candidate)?;
-        self.config = candidate;
 
         // Authoritative empty projection persists first, then stops the runtime (REQ-MC-EMPTY).
-        if authoritative && self.config.endpoints.is_empty() {
+        if authoritative && candidate.endpoints.is_empty() {
+            store::save(&self.config_path, &candidate)?;
+            self.config = candidate;
             self.disconnect().await;
             return Ok(0);
         }
-        if let Some(runtime) = &self.runtime {
-            runtime.reload(&self.config).await?;
+        store::save(&self.config_path, &candidate)?;
+        if let Some(runtime) = &self.runtime
+            && let Err(error) = runtime.reload(&candidate).await
+        {
+            let _ = store::save(&self.config_path, &self.config);
+            return Err(error);
         }
+        self.config = candidate;
         Ok(imported)
     }
 

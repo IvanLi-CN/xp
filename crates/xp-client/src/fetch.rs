@@ -160,12 +160,19 @@ async fn fetch_bytes(
             if let Some((host, addresses)) = &resolved {
                 builder = builder.resolve_to_addrs(host, addresses);
             }
-            let client = builder.build().context("build subscription client")?;
+            let client = builder
+                .build()
+                .map_err(reqwest::Error::without_url)
+                .context("build subscription client")?;
             let mut request = client.get(current.clone()).timeout(remaining);
             for (name, value) in headers {
                 request = request.header(name.as_str(), value.as_str());
             }
-            let mut response = request.send().await.context("fetch subscription")?;
+            let mut response = request
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("fetch subscription")?;
             let status = response.status();
             if status.is_redirection() {
                 let location = response
@@ -184,7 +191,12 @@ async fn fetch_bytes(
                     bail!("subscription declares {length} bytes, over the {max_bytes} byte cap");
                 }
                 let mut body = Vec::new();
-                while let Some(chunk) = response.chunk().await.context("read subscription body")? {
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+                    .context("read subscription body")?
+                {
                     if body.len() + chunk.len() > max_bytes {
                         bail!("subscription is over the {max_bytes} byte cap");
                     }
@@ -389,5 +401,26 @@ mod tests {
             format!("{error:#}").contains("internal address"),
             "{error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn reqwest_error_redacts_subscription_token_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let secret_url = format!("http://127.0.0.1:{port}/api/sub/secret-sub-token-999/xp-client");
+        let error = fetch_bytes(
+            &secret_url,
+            &[],
+            1024,
+            Duration::from_secs(2),
+            true,
+            &FetchOptions::default(),
+        )
+        .await
+        .expect_err("closed port must fail");
+        let rendered = format!("{error:#}");
+        assert!(!rendered.contains("secret-sub-token-999"), "{rendered}");
+        assert!(!rendered.contains("/api/sub/"), "{rendered}");
     }
 }

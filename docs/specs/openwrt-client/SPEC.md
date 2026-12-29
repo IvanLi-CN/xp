@@ -184,8 +184,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 拦截的 A/AAAA 上游答案同时进入有界、带 TTL、LRU 淘汰的 **Domain Association** 表，供域名
   规则匹配；TTL 为 0 的答案仍以最小有界 TTL 写入关联但不进入应答缓存，未经过本解析器的
   查询不产生关联，关联表上限为 soft 4096 项、hard 1024 项（见 REQ-PROFILE）。
-- 实际用于 DNS 上游的端点改变时清空 DNS 缓存与 Domain Association，避免用上一节点看到的结果
-  回答新节点下的查询；仅切换规则或为规则增加端点池而 DNS 端点未变时保留缓存与关联。
+- 实际用于 DNS 上游的端点改变时清空 DNS 应答缓存（`Resolver::clear_cache()`），同时保留未过期的
+  Domain Association 条目，避免用上一节点看到的应答回答新节点查询，同时不中断活跃域名规则关联；
+  仅切换规则或为规则增加端点池而 DNS 端点未变时保留全部缓存与关联。
 - `global` 模式的 DNS 上游跟随 `GLOBAL` 当前成员；`GLOBAL` 解析为 `REJECT` 或无可用成员时
   返回 `SERVFAIL`，不得回退 WAN 直连。
 - 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
@@ -199,11 +200,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 客户端到代理服务器的连接必须绑定配置的 WAN 接口（`SO_BINDTODEVICE`），不得回流进 TUN。
 - 服务器地址为域名时，引导解析走 REQ-DNS 描述的绑定路径、明文、仅针对该主机名，并写入日志。
 - WAN 接口名变更后必须重建出站池并重新解析服务器地址，不得沿用旧绑定。
-- QUIC 客户端没有 `SO_BINDTODEVICE`，因此 hysteria2 要求 `wan_iface` 未设置；两者同时设置时 `ClientConfig::validate`
-  拒绝整份文档，错误为 `<label>: hysteria2 cannot run with wan_iface set; clear wan_iface to use it`。
-- 导入遇到 hysteria2 且 `wan_iface` 已设置时，跳过该端点并列入 `skipped`，
-  原因为 `<name>: hysteria2 needs wan_iface cleared`。
-- 包内默认配置设置 `wan_iface: "wan"`；操作方使用 hysteria2 前必须显式清空该字段。
+- 出站 socket 保护（`SocketProtector`）已覆盖 `hysteria2` QUIC UDP socket；配置 `wan_iface` 时，
+  包括 `hysteria2` 在内的出站连接同样按 `SO_BINDTODEVICE` 绑定到该接口，不再拒绝共存。
 
 ### REQ-PLANE-SPLIT：控制面与数据面分离
 
@@ -470,7 +468,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 ## 验收标准（Acceptance Criteria）
 
 1. musl 构建产物在 S0 记录中给出体积与 RSS 数字，且可由命令复现。
-2. `xp-client` 的出站在主机上对真实 Xray 服务端完成 REALITY、SS2022、Hysteria2 三种连接；hysteria2 仅在 `wan_iface` 未设置时适用。
+2. `xp-client` 的出站在主机上对真实 Xray 服务端完成 REALITY、SS2022、Hysteria2 三种连接；设置
+   `wan_iface` 时，三者的出站 socket 均通过 `SocketProtector`（`SO_BINDTODEVICE`）绑定至该接口。
 3. REALITY 双端互通由仓库内测试覆盖：真实客户端发起的 ClientHello 被本项目监听接受。
 4. 主机 TUN 形态下，浏览器流量经客户端出站可用；不可用协议显式报错。
 5. 管理面导入一条 URI 后，配置原子落盘，刷新页面后选择保持不变。

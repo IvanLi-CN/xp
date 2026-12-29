@@ -120,6 +120,26 @@ async fn health_probe_passes_hostname_directly_through_candidate_pool() {
     ));
 }
 
+#[tokio::test]
+async fn start_failure_on_occupied_port_does_not_leak_health_task() {
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = occupied.local_addr().unwrap();
+    let cfg = base_config();
+    let err = ClientRuntime::start(
+        &cfg,
+        RuntimeOptions {
+            profile: ResourceProfile::Soft,
+            protector: None,
+            local_proxy_listen: Some(addr),
+        },
+    )
+    .await
+    .err()
+    .expect("occupied port must fail");
+    assert!(format!("{err:#}").contains("bind local proxy"), "{err:#}");
+    drop(occupied);
+}
+
 #[test]
 fn projection_quota_persists_roundtrip_and_clears_on_mihomo() {
     let fixture = include_str!("../../../docs/specs/managed-client/fixtures/projection-v1.json");

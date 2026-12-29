@@ -326,3 +326,73 @@ rules:
         view.primary_group_meta
     );
 }
+
+#[tokio::test]
+async fn failed_import_reload_rolls_back_disk_and_keeps_memory_config() {
+    let initial = r#"
+mode: rule
+dns:
+  nameserver:
+    - 127.0.0.1:9
+proxies:
+  - name: InitialSS
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+rules:
+  - MATCH,InitialSS
+"#;
+    let bad_reload = r#"
+mode: rule
+proxies:
+  - name: BrokenHost
+    type: ss
+    server: unresolvable.invalid
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+rules:
+  - MATCH,BrokenHost
+"#;
+    let dir = ScratchDir::new("atomic-import");
+    let path = dir.config_path();
+    let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    session.import_text_or_url(initial).await.unwrap();
+    let mut cfg = session.config().clone();
+    cfg.dns.bootstrap_upstream = Some("127.0.0.1:9".to_owned());
+    crate::store::save(&path, &cfg).unwrap();
+    let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    // Point the active runtime at unreachable loopback DNS so reload fails resolving hostname.
+    let prot = xp_transport::socket_protector_fn(|_fd, _v6| {
+        Err(std::io::Error::other("mock dns blocked"))
+    });
+    session
+        .connect(Some(prot))
+        .await
+        .expect("connect literal ip");
+    let orig_ids: Vec<String> = session
+        .config()
+        .endpoints
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+
+    let err = session
+        .import_text_or_url(bad_reload)
+        .await
+        .expect_err("reload failure must abort import");
+    assert!(!err.to_string().is_empty());
+    let mem_ids: Vec<String> = session
+        .config()
+        .endpoints
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+    assert_eq!(mem_ids, orig_ids);
+    let saved = crate::config::ClientConfig::load(&path).unwrap();
+    let disk_ids: Vec<String> = saved.endpoints.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(disk_ids, orig_ids);
+    session.disconnect().await;
+}

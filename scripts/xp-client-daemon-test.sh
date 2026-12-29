@@ -91,7 +91,7 @@ auth="Authorization: Bearer $token"
 
 status=$(curl --noproxy '*' -sS -H "$auth" "$base/api/status")
 echo "status=$status"
-python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"]; assert s["core"]["version"]=="0.1.0"; assert s["counters"]["since"], s; assert s["counters"]["reset_at"] is None, s; assert "rules" not in s["routing"] and "subscription_rules" not in s["routing"], s; print("status_ok")' "$status"
+python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["ok"]; assert s["core"]["version"]=="0.2.0"; assert s["counters"]["since"], s; assert s["counters"]["reset_at"] is None, s; assert "rules" not in s["routing"] and "subscription_rules" not in s["routing"], s; print("status_ok")' "$status"
 routing=$(curl --noproxy '*' -sS -H "$auth" "$base/api/routing")
 python3 -c 'import json,sys; r=json.loads(sys.argv[1]); assert r["ok"] and r["mode"]=="global" and r["rules"]==[], r; print("routing_get_ok")' "$routing"
 pid1=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["core"]["pid"])' "$status")

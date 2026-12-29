@@ -416,3 +416,73 @@ async fn direct_domain_dial_prefers_bootstrap_dns_over_tunnel_fallback_ip() {
     flow.read_exact(&mut out).await.unwrap();
     assert_eq!(&out, b"cn-ok");
 }
+
+#[tokio::test]
+async fn shutdown_aborts_active_client_handlers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let hold_task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        std::future::pending::<()>().await;
+        drop(sock);
+    });
+
+    let cfg = direct_config(Vec::new(), RoutingMode::Direct);
+    let (proxy, metrics) = start_proxy(&cfg).await;
+    let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    client
+        .write_all(
+            format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut hdr = [0u8; 64];
+    let n = client.read(&mut hdr).await.unwrap();
+    assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+    accepted_rx.await.unwrap();
+    assert_eq!(metrics.snapshot().connections_active, 1);
+
+    tokio::time::timeout(Duration::from_secs(2), proxy.shutdown())
+        .await
+        .expect("shutdown must abort active handlers promptly");
+    assert_eq!(metrics.snapshot().connections_active, 0);
+    hold_task.abort();
+}
+
+#[tokio::test]
+async fn relay_error_cancels_idle_sibling_direction() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let rst_task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let std_sock = sock.into_std().unwrap();
+        let s2 = socket2::Socket::from(std_sock);
+        let _ = s2.set_linger(Some(Duration::ZERO));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(s2);
+    });
+
+    let cfg = direct_config(Vec::new(), RoutingMode::Direct);
+    let (proxy, metrics) = start_proxy(&cfg).await;
+    let _client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let mut client = _client;
+    client
+        .write_all(
+            format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut hdr = [0u8; 64];
+    let n = client.read(&mut hdr).await.unwrap();
+    assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+    rst_task.await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while metrics.snapshot().connections_active != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(metrics.snapshot().connections_active, 0);
+    proxy.shutdown().await;
+}

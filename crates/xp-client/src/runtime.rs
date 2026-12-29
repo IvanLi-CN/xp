@@ -94,10 +94,6 @@ impl ClientRuntime {
             config.dns.cache_entries,
             options.profile,
         ));
-        let health_task = tokio::spawn(crate::health::run(
-            Arc::clone(&dispatcher),
-            Arc::clone(&resolver),
-        ));
         let (local_proxy, local_proxy_addr) = match options.local_proxy_listen {
             Some(listen) => {
                 let handle = local_proxy::spawn(
@@ -112,6 +108,10 @@ impl ClientRuntime {
             }
             None => (None, None),
         };
+        let health_task = tokio::spawn(crate::health::run(
+            Arc::clone(&dispatcher),
+            Arc::clone(&resolver),
+        ));
         Ok(Self {
             profile: options.profile,
             generation: AtomicU64::new(1),
