@@ -1,16 +1,84 @@
-//! Health probe target selection for policy groups.
+//! Health probe target selection and Mihomo-faithful group runtime state.
 
 use super::{CompiledGroups, GroupMember, effective_test_url, uses_test_url};
+use crate::routing::ResolvedTarget;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 pub(super) const DEFAULT_TEST_URL: &str = "http://www.gstatic.com/generate_204";
+pub const DEFAULT_PROBE_INTERVAL_SECS: u64 = 300;
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_MAX_FAILED_TIMES: u32 = 5;
 pub(crate) const DIRECT_PROBE_ID: &str = "__xp_direct__";
+
+pub fn default_group_lazy() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EndpointHealth {
     pub healthy: bool,
     pub latency_ms: u64,
+}
+
+/// Resolution result carrying visited dynamic groups for `onDialFailed` / `onDialSuccess`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteDecision {
+    pub target: ResolvedTarget,
+    pub dynamic_groups: Vec<String>,
+}
+
+/// Per-group passive failure-window state mirroring Mihomo `GroupBase`.
+#[derive(Debug, Default)]
+pub(super) struct GroupRuntime {
+    fail_window: Mutex<(u32, Option<Instant>)>,
+    failed_testing: AtomicBool,
+}
+
+impl GroupRuntime {
+    pub(super) fn on_dial_success(&self) {
+        if !self.failed_testing.load(Ordering::Acquire) {
+            self.fail_window.lock().expect("fail_window").0 = 0;
+        }
+    }
+
+    /// Records one dial failure and returns true if this call claimed an urgent recheck.
+    pub(super) fn on_dial_failure(
+        &self,
+        now: Instant,
+        timeout: Duration,
+        max_failed_times: u32,
+        immediate: bool,
+    ) -> bool {
+        let should_trigger = if immediate {
+            true
+        } else {
+            let mut window = self.fail_window.lock().expect("fail_window");
+            window.0 = window.0.saturating_add(1);
+            if window.0 == 1 {
+                window.1 = Some(now);
+                false
+            } else if window
+                .1
+                .is_some_and(|first| now.saturating_duration_since(first) > timeout)
+            {
+                window.0 = 0;
+                window.1 = None;
+                false
+            } else {
+                window.0 >= max_failed_times.max(1)
+            }
+        };
+        should_trigger && !self.failed_testing.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn finish_urgent(&self) {
+        *self.fail_window.lock().expect("fail_window") = (0, None);
+        self.failed_testing.store(false, Ordering::Release);
+    }
 }
 
 /// Latest probe results keyed by `(endpoint id, test url)`. The core's health task writes;
@@ -19,6 +87,9 @@ pub struct EndpointHealth {
 #[derive(Debug, Default)]
 pub struct HealthRegistry {
     endpoints: Mutex<BTreeMap<String, BTreeMap<String, EndpointHealth>>>,
+    group_touches: Mutex<BTreeMap<String, Instant>>,
+    urgent_groups: Mutex<BTreeSet<String>>,
+    urgent_notify: Notify,
 }
 
 impl HealthRegistry {
@@ -47,6 +118,58 @@ impl HealthRegistry {
             .copied()
     }
 
+    /// Mirrors Mihomo `AliveForTestUrl`: untested proxies default to `true`.
+    pub fn alive_for_url(&self, endpoint_id: &str, url: Option<&str>) -> bool {
+        let guard = self.endpoints.lock().expect("health registry");
+        let Some(records) = guard.get(endpoint_id) else {
+            return true;
+        };
+        if let Some(u) = url
+            && let Some(health) = records.get(u)
+        {
+            return health.healthy;
+        }
+        if records.is_empty() {
+            return true;
+        }
+        records.values().any(|health| health.healthy)
+    }
+
+    pub fn is_known_healthy(&self, endpoint_id: &str) -> bool {
+        self.endpoints
+            .lock()
+            .expect("health registry")
+            .get(endpoint_id)
+            .is_some_and(|records| records.values().any(|health| health.healthy))
+    }
+
+    pub fn is_known_unhealthy(&self, endpoint_id: &str) -> bool {
+        self.endpoints
+            .lock()
+            .expect("health registry")
+            .get(endpoint_id)
+            .is_some_and(|records| {
+                !records.is_empty() && records.values().all(|health| !health.healthy)
+            })
+    }
+
+    pub fn any_healthy_latency(&self, endpoint_id: &str) -> Option<u64> {
+        let guard = self.endpoints.lock().expect("health registry");
+        let records = guard.get(endpoint_id)?;
+        for preferred in ["https://www.gstatic.com/generate_204", DEFAULT_TEST_URL] {
+            if let Some(health) = records.get(preferred)
+                && health.healthy
+            {
+                return Some(health.latency_ms);
+            }
+        }
+        records
+            .values()
+            .filter(|health| health.healthy)
+            .map(|health| health.latency_ms)
+            .min()
+    }
+
     /// Copies health records for endpoints whose server/transport identity is unchanged.
     pub fn filtered(&self, changed: &BTreeSet<String>) -> Self {
         let endpoints = self
@@ -57,9 +180,44 @@ impl HealthRegistry {
             .filter(|(endpoint_id, _)| !changed.contains(*endpoint_id))
             .map(|(endpoint_id, records)| (endpoint_id.clone(), records.clone()))
             .collect();
+        let group_touches = self.group_touches.lock().expect("group_touches").clone();
         Self {
             endpoints: Mutex::new(endpoints),
+            group_touches: Mutex::new(group_touches),
+            urgent_groups: Mutex::new(BTreeSet::new()),
+            urgent_notify: Notify::new(),
         }
+    }
+
+    pub fn touch_group(&self, group_name: &str, now: Instant) {
+        self.group_touches
+            .lock()
+            .expect("group_touches")
+            .insert(group_name.to_owned(), now);
+    }
+
+    pub fn was_group_touched_within(&self, group_name: &str, now: Instant, win: Duration) -> bool {
+        self.group_touches
+            .lock()
+            .expect("group_touches")
+            .get(group_name)
+            .is_some_and(|last| now.saturating_duration_since(*last) < win)
+    }
+
+    pub fn request_urgent_group(&self, group_name: &str) {
+        self.urgent_groups
+            .lock()
+            .expect("urgent_groups")
+            .insert(group_name.to_owned());
+        self.urgent_notify.notify_one();
+    }
+
+    pub fn take_urgent_groups(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *self.urgent_groups.lock().expect("urgent_groups"))
+    }
+
+    pub fn urgent_notify(&self) -> &Notify {
+        &self.urgent_notify
     }
 }
 
@@ -72,19 +230,228 @@ pub struct ProbeTarget {
     pub timeout_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupProbeSpec {
+    pub group_name: String,
+    pub url: String,
+    pub interval_secs: u64,
+    pub timeout_ms: u64,
+    pub lazy: bool,
+}
+
+pub(crate) fn is_reserved_target_name(name: &str) -> bool {
+    name.trim() == DIRECT_PROBE_ID
+        || matches!(
+            name.trim().to_ascii_uppercase().as_str(),
+            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PROXY"
+        )
+}
+
+pub(crate) fn is_reserved_group_name(name: &str) -> bool {
+    name.trim() == DIRECT_PROBE_ID
+        || matches!(
+            name.trim().to_ascii_uppercase().as_str(),
+            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP"
+        )
+}
+
+pub(crate) fn is_builtin_member_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "PROXY" | "REJECT" | "REJECT-DROP"
+    )
+}
+
 impl CompiledGroups {
+    /// Resolves `target` on real traffic, touching visited groups and collecting dynamic ones.
+    pub fn resolve_target_with_chain(
+        &self,
+        target: &crate::routing::PolicyTarget,
+    ) -> RouteDecision {
+        let mut visited = BTreeSet::new();
+        let mut dynamic_groups = Vec::new();
+        let now = Instant::now();
+        let resolved = match target {
+            crate::routing::PolicyTarget::Direct => ResolvedTarget::Direct,
+            crate::routing::PolicyTarget::Proxy => ResolvedTarget::Proxy,
+            crate::routing::PolicyTarget::Reject => ResolvedTarget::Reject,
+            crate::routing::PolicyTarget::Endpoint(id) => ResolvedTarget::Endpoint(id.clone()),
+            crate::routing::PolicyTarget::Group(name) => {
+                self.resolve_group_touch(name, &mut visited, &mut dynamic_groups, now, None)
+            }
+        };
+        RouteDecision {
+            target: resolved,
+            dynamic_groups,
+        }
+    }
+
+    fn resolve_group_touch(
+        &self,
+        name: &str,
+        visited: &mut BTreeSet<String>,
+        dynamic_groups: &mut Vec<String>,
+        now: Instant,
+        inherited_url: Option<&str>,
+    ) -> ResolvedTarget {
+        if !visited.insert(name.to_owned()) {
+            return ResolvedTarget::Reject;
+        }
+        let Some(group) = self.groups.get(name) else {
+            return ResolvedTarget::Reject;
+        };
+        self.health.touch_group(&group.name, now);
+        if uses_test_url(group.kind) {
+            dynamic_groups.push(group.name.clone());
+        }
+        let effective_url = effective_test_url(group, inherited_url);
+        let member = self.choose_member(group, inherited_url, true);
+        let resolved = match member {
+            Some(GroupMember::Direct) => ResolvedTarget::Direct,
+            Some(GroupMember::Proxy) => ResolvedTarget::Proxy,
+            Some(GroupMember::Reject) => ResolvedTarget::Reject,
+            Some(GroupMember::Endpoint(id)) => ResolvedTarget::Endpoint(id.clone()),
+            Some(GroupMember::Group(child)) => self.resolve_group_touch(
+                child.as_str(),
+                visited,
+                dynamic_groups,
+                now,
+                effective_url,
+            ),
+            None => ResolvedTarget::Reject,
+        };
+        visited.remove(name);
+        resolved
+    }
+
+    pub fn on_dial_success(&self, dynamic_groups: &[String]) {
+        for name in dynamic_groups {
+            if let Some(group) = self.groups.get(name) {
+                group.runtime.on_dial_success();
+            }
+        }
+    }
+
+    pub fn on_dial_failed(&self, dynamic_groups: &[String], err_msg: &str, now: Instant) {
+        let immediate = err_msg.to_ascii_lowercase().contains("connection refused");
+        for name in dynamic_groups {
+            let Some(group) = self.groups.get(name) else {
+                continue;
+            };
+            let timeout_ms = group
+                .timeout
+                .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS)
+                .clamp(500, 30_000);
+            let triggered = group.runtime.on_dial_failure(
+                now,
+                Duration::from_millis(timeout_ms),
+                group.max_failed_times,
+                immediate,
+            );
+            if triggered {
+                let reason = if immediate {
+                    "connection refused"
+                } else {
+                    "max-failed-times reached"
+                };
+                crate::client_log::warn(format!(
+                    "group '{name}' triggered health check ({reason})"
+                ));
+                self.health.request_urgent_group(&group.name);
+            }
+        }
+    }
+
+    pub fn finish_urgent_group(&self, group_name: &str) {
+        if let Some(group) = self.groups.get(group_name) {
+            group.runtime.finish_urgent();
+        }
+    }
+
+    /// Picks the active endpoint of the primary Mihomo entry group for `Rule`-mode DNS.
+    pub fn preferred_rule_dns_endpoint<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<String> {
+        let is_primary = |name: &str| {
+            name != "GLOBAL" && (name.contains("节点选择") || name.eq_ignore_ascii_case("PROXY"))
+        };
+        let is_fallback = |name: &str| {
+            name != "GLOBAL" && (name.contains("漏网之鱼") || name.eq_ignore_ascii_case("FINAL"))
+        };
+        let mut first_candidate: Option<String> = None;
+        for predicate in [
+            is_primary as fn(&str) -> bool,
+            is_fallback as fn(&str) -> bool,
+        ] {
+            for name in self.groups.keys() {
+                if !predicate(name) {
+                    continue;
+                }
+                if let ResolvedTarget::Endpoint(id) =
+                    self.resolve_target_readonly(&crate::routing::PolicyTarget::Group(name.clone()))
+                    && pools.contains_key(&id)
+                {
+                    if !self.health.is_known_unhealthy(&id) {
+                        return Some(id);
+                    }
+                    if first_candidate.is_none() {
+                        first_candidate = Some(id);
+                    }
+                }
+            }
+        }
+        let mut keys: Vec<&String> = pools.keys().collect();
+        keys.sort();
+        if let Some(id) = keys.into_iter().find(|id| self.health.is_known_healthy(id)) {
+            return Some(id.clone());
+        }
+        first_candidate
+    }
+
+    /// Picks a backup endpoint for `Rule`-mode DNS when `exclude_id` fails to connect.
+    pub fn backup_rule_dns_endpoint<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+        exclude_id: &str,
+    ) -> Option<String> {
+        if let Some(id) = self
+            .preferred_rule_dns_endpoint(pools)
+            .filter(|id| id != exclude_id)
+        {
+            return Some(id);
+        }
+        let mut candidates: Vec<&String> = pools
+            .keys()
+            .filter(|id| id.as_str() != exclude_id)
+            .collect();
+        candidates.sort();
+        candidates
+            .iter()
+            .copied()
+            .find(|id| self.health.is_known_healthy(id))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|id| !self.health.is_known_unhealthy(id))
+            })
+            .cloned()
+    }
+
     pub fn probe_interval_secs(&self) -> u64 {
         self.groups
             .values()
             .filter(|group| uses_test_url(group.kind))
-            .map(|group| group.interval.unwrap_or(30))
+            .map(|group| group.interval.unwrap_or(DEFAULT_PROBE_INTERVAL_SECS))
             .min()
-            .unwrap_or(30)
+            .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS)
             .clamp(5, 300)
     }
 
-    pub fn probe_targets(&self) -> Vec<ProbeTarget> {
-        let mut specs: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+    /// Returns independent per-group health check specs matching Mihomo `HealthCheck`.
+    pub fn group_probe_specs(&self) -> Vec<GroupProbeSpec> {
+        let mut specs = Vec::new();
         for group in self.groups.values() {
             if !uses_test_url(group.kind) {
                 continue;
@@ -92,22 +459,106 @@ impl CompiledGroups {
             let Some(url) = effective_test_url(group, None) else {
                 continue;
             };
-            let interval_secs = group.interval.unwrap_or(30).clamp(5, 300);
-            let timeout_ms = group.timeout.unwrap_or(5_000).clamp(500, 30_000);
-            let mut members = BTreeSet::new();
-            self.collect_probe_members(&group.name, &mut BTreeSet::new(), &mut members);
-            members.retain(|id| id == DIRECT_PROBE_ID || !self.unavailable.contains(id));
-            for endpoint_id in members {
-                specs
-                    .entry((endpoint_id, url.to_owned()))
-                    .and_modify(|(interval, timeout)| {
-                        *interval = (*interval).min(interval_secs);
-                        *timeout = (*timeout).max(timeout_ms);
-                    })
-                    .or_insert((interval_secs, timeout_ms));
-            }
+            let interval_secs = group.interval.unwrap_or(DEFAULT_PROBE_INTERVAL_SECS).max(5);
+            let timeout_ms = group
+                .timeout
+                .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS)
+                .clamp(500, 30_000);
+            specs.push(GroupProbeSpec {
+                group_name: group.name.clone(),
+                url: url.to_owned(),
+                interval_secs,
+                timeout_ms,
+                lazy: group.lazy,
+            });
         }
         specs
+    }
+
+    pub fn should_run_periodic_probe(&self, group_name: &str, now: Instant) -> bool {
+        let Some(group) = self.groups.get(group_name) else {
+            return false;
+        };
+        if !group.lazy {
+            return true;
+        }
+        let interval_secs = group.interval.unwrap_or(DEFAULT_PROBE_INTERVAL_SECS).max(5);
+        self.health
+            .was_group_touched_within(group_name, now, Duration::from_secs(interval_secs))
+    }
+
+    /// Resolves only `group.members` (direct members) without touching child groups.
+    pub fn direct_probe_targets_for_group(&self, group_name: &str) -> Vec<ProbeTarget> {
+        let Some(group) = self.groups.get(group_name) else {
+            return Vec::new();
+        };
+        if !uses_test_url(group.kind) {
+            return Vec::new();
+        }
+        let Some(url) = effective_test_url(group, None) else {
+            return Vec::new();
+        };
+        let interval_secs = group.interval.unwrap_or(DEFAULT_PROBE_INTERVAL_SECS).max(5);
+        let timeout_ms = group
+            .timeout
+            .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS)
+            .clamp(500, 30_000);
+        let mut seen = BTreeSet::new();
+        for member in &group.members {
+            match member {
+                GroupMember::Direct => {
+                    seen.insert(DIRECT_PROBE_ID.to_owned());
+                }
+                GroupMember::Endpoint(id) if !self.unavailable.contains(id) => {
+                    seen.insert(id.clone());
+                }
+                GroupMember::Group(child) => {
+                    let mut visited = BTreeSet::new();
+                    visited.insert(group.name.clone());
+                    match self.resolve_group(child, &mut visited, false, Some(url)) {
+                        ResolvedTarget::Endpoint(id) if !self.unavailable.contains(&id) => {
+                            seen.insert(id);
+                        }
+                        ResolvedTarget::Direct => {
+                            seen.insert(DIRECT_PROBE_ID.to_owned());
+                        }
+                        ResolvedTarget::Endpoint(_)
+                        | ResolvedTarget::Proxy
+                        | ResolvedTarget::Reject => {}
+                    }
+                }
+                GroupMember::Endpoint(_) | GroupMember::Proxy | GroupMember::Reject => {}
+            }
+        }
+        seen.into_iter()
+            .map(|endpoint_id| ProbeTarget {
+                endpoint_fingerprint: self
+                    .endpoint_fingerprints
+                    .get(&endpoint_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                endpoint_id,
+                url: url.to_owned(),
+                interval_secs,
+                timeout_ms,
+            })
+            .collect()
+    }
+
+    pub fn probe_targets(&self) -> Vec<ProbeTarget> {
+        let mut merged: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+        for spec in self.group_probe_specs() {
+            for target in self.direct_probe_targets_for_group(&spec.group_name) {
+                merged
+                    .entry((target.endpoint_id, target.url))
+                    .and_modify(|(interval, timeout)| {
+                        *interval = (*interval).min(target.interval_secs);
+                        *timeout = (*timeout).max(target.timeout_ms);
+                    })
+                    .or_insert((target.interval_secs, target.timeout_ms));
+            }
+        }
+        merged
             .into_iter()
             .map(
                 |((endpoint_id, url), (interval_secs, timeout_ms))| ProbeTarget {
@@ -123,32 +574,5 @@ impl CompiledGroups {
                 },
             )
             .collect()
-    }
-
-    fn collect_probe_members(
-        &self,
-        name: &str,
-        visited: &mut BTreeSet<String>,
-        out: &mut BTreeSet<String>,
-    ) {
-        if !visited.insert(name.to_owned()) {
-            return;
-        }
-        let Some(group) = self.groups.get(name) else {
-            return;
-        };
-        for member in &group.members {
-            match member {
-                GroupMember::Direct => {
-                    out.insert(DIRECT_PROBE_ID.to_owned());
-                }
-                GroupMember::Endpoint(id) => {
-                    out.insert(id.clone());
-                }
-                GroupMember::Group(child) => self.collect_probe_members(child, visited, out),
-                GroupMember::Proxy | GroupMember::Reject => {}
-            }
-        }
-        visited.remove(name);
     }
 }

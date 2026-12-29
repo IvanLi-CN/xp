@@ -1,0 +1,29 @@
+import { Palette } from "std-widgets.slint";
+
+// Direction A (calm mist-teal) semantic palette.
+export global Theme {
+    in-out property <string> theme-mode: "auto"; // "auto" | "light" | "dark"
+    out property <bool> is-dark: theme-mode == "dark"
+        ? true
+        : (theme-mode == "light" ? false : Palette.color-scheme == ColorScheme.dark);
+
+    out property <color> bg: is-dark ? #10161b : #f3f7f7;
+    out property <color> surface: is-dark ? #172027 : #ffffff;
+    out property <color> surface-alt: is-dark ? #212c35 : #e8eff0;
+    out property <color> surface-hover: is-dark ? #1d2830 : #edf4f5;
+    out property <color> fg: is-dark ? #eaf2f4 : #122026;
+    out property <color> fg-soft: is-dark ? #a0b4be : #4c5f68;
+    out property <color> fg-faint: is-dark ? #849aa5 : #596d76;
+    out property <color> accent: is-dark ? #38c2d4 : #176b75;
+    out property <color> accent-hover: is-dark ? #56d1e1 : #135962;
+    out property <color> accent-fg: is-dark ? #09181c : #f5fbfb;
+    out property <color> accent-soft: is-dark ? rgba(56, 194, 212, 0.16) : rgba(23, 107, 117, 0.11);
+    out property <color> ok: is-dark ? #5cd79c : #156643;
+    out property <color> ok-soft: is-dark ? rgba(80, 209, 146, 0.15) : rgba(27, 126, 83, 0.12);
+    out property <color> warn: is-dark ? #f2c35c : #865100;
+    out property <color> warn-soft: is-dark ? rgba(240, 188, 77, 0.15) : rgba(217, 148, 22, 0.14);
+    out property <color> danger: is-dark ? #f88980 : #a82016;
+    out property <color> danger-soft: is-dark ? rgba(245, 122, 112, 0.16) : rgba(180, 35, 24, 0.11);
+    out property <color> line: is-dark ? rgba(234, 242, 244, 0.10) : rgba(18, 32, 38, 0.10);
+    out property <color> ring-outer: is-dark ? rgba(56, 194, 212, 0.20) : rgba(23, 107, 117, 0.16);
+}

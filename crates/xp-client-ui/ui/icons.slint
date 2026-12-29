@@ -1,0 +1,221 @@
+import { Theme } from "theme.slint";
+
+export component IconRoute inherits Rectangle {
+    in property <color> tint: Theme.accent;
+    in property <length> icon-size: 16px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        fill: transparent;
+        commands: "M 8.5 15.8 C 11.7 14.2 12.3 9.6 15.5 8.0";
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        fill: transparent;
+        commands: "M 6 14.5 A 2.5 2.5 0 1 0 6 19.5 A 2.5 2.5 0 1 0 6 14.5 Z";
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        fill: transparent;
+        commands: "M 18 4.5 A 2.5 2.5 0 1 0 18 9.5 A 2.5 2.5 0 1 0 18 4.5 Z";
+    }
+}
+
+export component IconPower inherits Rectangle {
+    in property <color> tint: Theme.fg;
+    in property <length> icon-size: 28px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        fill: transparent;
+        commands: "M 12 3 L 12 11.5 M 17.66 6.34 A 8 8 0 1 1 6.34 6.34";
+    }
+}
+
+export component IconRules inherits Rectangle {
+    in property <color> tint: Theme.accent;
+    in property <length> icon-size: 16px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        fill: transparent;
+        commands: "M 4 6 L 20 6 M 7 12 L 17 12 M 10 18 L 14 18";
+    }
+}
+
+export component IconSliders inherits Rectangle {
+    in property <color> tint: Theme.fg-soft;
+    in property <length> icon-size: 16px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.75px;
+        fill: transparent;
+        commands: "M 4 7 L 10 7 M 14 7 L 20 7 M 4 17 L 6 17 M 10 17 L 20 17";
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.75px;
+        fill: transparent;
+        commands: "M 12 5 A 2 2 0 1 0 12 9 A 2 2 0 1 0 12 5 Z";
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.75px;
+        fill: transparent;
+        commands: "M 8 15 A 2 2 0 1 0 8 19 A 2 2 0 1 0 8 15 Z";
+    }
+}
+
+export component IconBack inherits Rectangle {
+    in property <color> tint: Theme.fg;
+    in property <length> icon-size: 16px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        fill: transparent;
+        commands: "M 15 6 L 9 12 L 15 18";
+    }
+}
+
+export component IconChevronRight inherits Rectangle {
+    in property <color> tint: Theme.fg-soft;
+    in property <length> icon-size: 14px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        fill: transparent;
+        commands: "M 9 6 L 15 12 L 9 18";
+    }
+}
+
+export component IconChevronDown inherits Rectangle {
+    in property <color> tint: Theme.fg-soft;
+    in property <length> icon-size: 14px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        fill: transparent;
+        commands: "M 6 9 L 12 15 L 18 9";
+    }
+}
+
+export component IconCheck inherits Rectangle {
+    in property <color> tint: Theme.accent;
+    in property <length> icon-size: 13px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 2.1px;
+        fill: transparent;
+        commands: "M 5 12 L 10 17 L 20 7";
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled();
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Theme.accent : Theme.surface-alt;
+    animate background { duration: 160ms; }
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #ffffff;
+        y: 2px;
+        x: root.checked ? 18px : 2px;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: rgba(0, 0, 0, 0.22);
+        animate x { duration: 160ms; }
+    }
+
+    TouchArea {
+        clicked => { root.toggled(); }
+    }
+}

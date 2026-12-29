@@ -1,6 +1,8 @@
 //! Mihomo policy-group expansion for subscription import.
 
-use crate::policy_groups::{GroupType, ProxyGroup, is_builtin_member_name, is_reserved_group_name};
+use crate::policy_groups::{
+    GroupType, ProxyGroup, default_group_lazy, is_builtin_member_name, is_reserved_group_name,
+};
 use regex::Regex;
 use serde::Deserialize;
 use serde_yaml_ng::Value;
@@ -33,8 +35,10 @@ struct RawProxyGroup {
     default_selected: Option<String>,
     #[serde(default)]
     strategy: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_group_lazy")]
     lazy: bool,
+    #[serde(rename = "max-failed-times", alias = "max_failed_times", default)]
+    max_failed_times: Option<u32>,
     #[serde(default)]
     hidden: bool,
     #[serde(rename = "disable-udp", alias = "disable_udp", default)]
@@ -202,6 +206,7 @@ pub(super) fn profile_groups(
             default_selected: group.default_selected,
             strategy: group.strategy,
             lazy: group.lazy,
+            max_failed_times: group.max_failed_times.filter(|&n| n > 0),
             hidden: group.hidden,
             disable_udp: group.disable_udp,
         });

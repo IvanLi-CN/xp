@@ -7,6 +7,9 @@ edition = "2024"
 members = [
   ".",
   "crates/xp-client",
+  "crates/xp-client-ui",
+  "crates/xp-client-macos",
+  "crates/xp-client-android",
   "crates/xp-proxy-core",
   "crates/xp-proxy",
   "crates/xp-transport",

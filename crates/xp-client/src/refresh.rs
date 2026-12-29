@@ -169,6 +169,7 @@ pub(crate) async fn install(
         generation: policy.generation,
         interval_secs: policy.interval_secs,
         preferred_selected: policy.preferred_selected,
+        quota: policy.quota,
     });
     apply_imported_policy(&mut config, mode, rules, rule_providers, geoip, sub_rules);
     if let Some(groups) = groups {

@@ -1,6 +1,8 @@
 //! Client configuration document (ADR 0051).
 
 use crate::dispatch::{DnsRoute, RoutingSnapshot};
+use crate::ingress_config::validate_ingress_config;
+pub use crate::ingress_config::{ClientIngressConfig, ClientIngressMode};
 use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
 use crate::routing::{CompiledRouting, PolicyTarget, RoutingConfig, RoutingMode};
@@ -11,7 +13,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use xp_transport::{DialOptions, Hysteria2Spec, Pool, RealitySpec, Ss2022Spec, TransportSpec};
+use xp_transport::{
+    DialOptions, Hysteria2Spec, InterfaceSocketProtector, Pool, RealitySpec, SocketProtector,
+    Ss2022Spec, TransportSpec,
+};
 
 /// Bounds on `subscription.interval_secs`. A router should not poll a feed every minute,
 /// and a month is the longest gap that still picks up a repaired feed.
@@ -47,6 +52,9 @@ pub struct ClientConfig {
     /// Client X25519 private key for REALITY endpoints, generated on first import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_private_key: Option<String>,
+    /// Optional desktop/mobile ingress settings. Absent on OpenWrt documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<ClientIngressConfig>,
     /// Routing mode and rules. Absent in older documents, where the default is global.
     #[serde(default)]
     pub routing: RoutingConfig,
@@ -86,6 +94,43 @@ pub struct ProjectionState {
     /// The endpoint the cluster prefers, used only while the operator pinned none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub preferred_selected: String,
+    /// Read-only cluster quota limits persisted for cold-start display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<ProjectionQuota>,
+}
+
+/// Read-only quota metadata carried by `/api/sub/{token}/xp-client`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionQuota {
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub usage_included: bool,
+    #[serde(default)]
+    pub limits: Vec<ProjectionQuotaLimit>,
+}
+
+/// Per-node quota ceiling displayed read-only by clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionQuotaLimit {
+    pub node_id: String,
+    pub quota_limit_bytes: u64,
+    pub quota_reset: ProjectedQuotaReset,
+}
+
+/// Mirrors the cluster `NodeQuotaReset` wire contract without cross-crate dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", rename_all = "snake_case")]
+pub enum ProjectedQuotaReset {
+    Unlimited {
+        #[serde(default)]
+        tz_offset_minutes: Option<i16>,
+    },
+    Monthly {
+        day_of_month: u8,
+        #[serde(default)]
+        tz_offset_minutes: Option<i16>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,7 +148,26 @@ pub struct LimitsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsConfig {
     pub upstream: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_upstream: Option<String>,
     pub cache_entries: usize,
+}
+
+impl DnsConfig {
+    /// Returns the DNS endpoint used for direct/protected bootstrap lookups.
+    pub fn effective_bootstrap_addr(&self) -> Result<SocketAddr> {
+        let raw = self
+            .bootstrap_upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.upstream.as_str());
+        let addr = raw
+            .parse::<SocketAddr>()
+            .with_context(|| format!("dns bootstrap upstream {raw} is not host:port"))?;
+        anyhow::ensure!(addr.port() != 0, "dns bootstrap upstream port is 0");
+        Ok(addr)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,15 +415,23 @@ impl ClientConfig {
             "dns.upstream {} is loopback",
             upstream
         );
+        let bootstrap = self.dns.effective_bootstrap_addr()?;
+        anyhow::ensure!(
+            !bootstrap.ip().is_loopback() || self.dns.bootstrap_upstream.is_some(),
+            "dns.bootstrap_upstream {} is loopback",
+            bootstrap
+        );
         if let Some(iface) = &self.wan_iface {
             validate_iface("wan_iface", iface)?;
         }
-        let bound = self.wan_iface.is_some();
+        if let Some(ingress) = &self.ingress {
+            validate_ingress_config(ingress)?;
+        }
         if let Some(server) = &self.server {
-            validate_server("server", server, bound)?;
+            validate_server("server", server)?;
         }
         for endpoint in &self.endpoints {
-            validate_server(&endpoint.name, &endpoint.server, bound)?;
+            validate_server(&endpoint.name, &endpoint.server)?;
         }
         if let Some(subscription) = &self.subscription {
             // A feed that cannot be fetched or scheduled would be persisted and then fail
@@ -464,7 +536,7 @@ fn validate_iface(field: &str, name: &str) -> Result<()> {
 
 /// Checks one endpoint in isolation. Imports use it to drop a single entry the core would
 /// refuse instead of persisting a document the next start cannot load.
-pub(crate) fn validate_server(label: &str, server: &ServerConfig, bound: bool) -> Result<()> {
+pub(crate) fn validate_server(label: &str, server: &ServerConfig) -> Result<()> {
     let (host, port) =
         split_host_port(&server.address).with_context(|| format!("{label} address"))?;
     anyhow::ensure!(port != 0, "{label}: port is 0");
@@ -515,12 +587,6 @@ pub(crate) fn validate_server(label: &str, server: &ServerConfig, bound: bool) -
                 !server_name.trim().is_empty(),
                 "{label}: server_name is empty"
             );
-            // The QUIC client cannot bind its socket to the WAN interface, so the
-            // binding configured for the other transports cannot be honoured here.
-            anyhow::ensure!(
-                !bound,
-                "{label}: hysteria2 cannot run with wan_iface set; clear wan_iface to use it"
-            );
         }
     }
     Ok(())
@@ -548,24 +614,64 @@ pub fn split_host_port(address: &str) -> Result<(String, u16)> {
 /// query to `dns.upstream` bound to the WAN interface: the router's own resolver points
 /// back at this client, so the system resolver cannot answer this lookup.
 pub async fn resolve_address(config: &ClientConfig, address: &str) -> Result<SocketAddr> {
+    let protector = config_protector(config, None)?;
+    resolve_address_protected(config, address, protector.as_deref()).await
+}
+
+pub(crate) async fn resolve_address_protected(
+    config: &ClientConfig,
+    address: &str,
+    protector: Option<&dyn SocketProtector>,
+) -> Result<SocketAddr> {
+    let upstream = config.dns.effective_bootstrap_addr()?;
+    let allow_system =
+        protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
+    resolve_address_with_upstream(address, upstream, protector, allow_system).await
+}
+
+async fn resolve_address_with_upstream(
+    address: &str,
+    upstream: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+    allow_system_fallback: bool,
+) -> Result<SocketAddr> {
     if let Ok(addr) = address.parse::<SocketAddr>() {
         return Ok(addr);
     }
     let (host, port) = split_host_port(address)?;
-    let upstream: SocketAddr = config
-        .dns
-        .upstream
-        .parse()
-        .with_context(|| format!("dns.upstream {} is not host:port", config.dns.upstream))?;
-    let addresses = crate::dns::resolve_host(&host, upstream, config.wan_iface.as_deref())
-        .await
-        .with_context(|| format!("resolve {host}"))?;
-    let address = *addresses
-        .first()
-        .with_context(|| format!("no address for {host}"))?;
-    // This is the only lookup that leaves the tunnel, so it is the only one recorded.
-    eprintln!("xp-client: bootstrap {host} -> {address} via {upstream}");
-    Ok(SocketAddr::new(address, port))
+    match crate::dns::resolve_host_protected(&host, upstream, protector).await {
+        Ok(addresses) => {
+            let address = *addresses
+                .first()
+                .with_context(|| format!("no address for {host}"))?;
+            // This is the only lookup that leaves the tunnel, so it is the only one recorded.
+            eprintln!("xp-client: bootstrap {host} -> {address} via {upstream}");
+            Ok(SocketAddr::new(address, port))
+        }
+        Err(udp_err) if allow_system_fallback => {
+            let resolved = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .with_context(|| format!("resolve {host} (bootstrap failed: {udp_err})"))?
+                .next()
+                .with_context(|| format!("no address for {host}"))?;
+            eprintln!("xp-client: bootstrap {host} -> {resolved} via system resolver");
+            Ok(resolved)
+        }
+        Err(udp_err) => Err(udp_err).with_context(|| format!("resolve {host}")),
+    }
+}
+
+fn config_protector(
+    config: &ClientConfig,
+    explicit: Option<&Arc<dyn SocketProtector>>,
+) -> Result<Option<Arc<dyn SocketProtector>>> {
+    if let Some(protector) = explicit {
+        return Ok(Some(Arc::clone(protector)));
+    }
+    match config.wan_iface.as_deref() {
+        Some(iface) => Ok(Some(Arc::new(InterfaceSocketProtector::new(iface)?))),
+        None => Ok(None),
+    }
 }
 
 /// Builds the outbound pool for the configured transport.
@@ -573,6 +679,15 @@ pub fn build_pool(
     config: &ClientConfig,
     server: &ServerConfig,
     remote: SocketAddr,
+) -> Result<Pool> {
+    let protector = config_protector(config, None)?;
+    build_pool_with_protector(server, remote, protector)
+}
+
+pub(crate) fn build_pool_with_protector(
+    server: &ServerConfig,
+    remote: SocketAddr,
+    protector: Option<Arc<dyn SocketProtector>>,
 ) -> Result<Pool> {
     let spec = match &server.transport {
         TransportConfig::Reality {
@@ -590,7 +705,14 @@ pub fn build_pool(
             short_id: short_id.clone(),
             path: path.clone(),
             uuid: uuid.parse().context("reality uuid")?,
-            xmux: xp_transport::XmuxSettings::default(),
+            xmux: xp_transport::XmuxSettings {
+                max_connections: 4,
+                max_concurrency: 16,
+                c_max_reuse_times: 0,
+                h_max_request_times: 128,
+                h_max_reusable_secs: 300,
+                h_keep_alive_period: 10,
+            },
         })),
         TransportConfig::Ss2022 {
             server_psk,
@@ -616,7 +738,8 @@ pub fn build_pool(
         }),
     };
     let options = DialOptions {
-        bind_iface: config.wan_iface.clone(),
+        bind_iface: None,
+        protector,
     };
     Pool::new(spec, options).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -629,7 +752,7 @@ pub async fn build_routing_snapshot(
     config: &ClientConfig,
     profile: ResourceProfile,
 ) -> Result<RoutingSnapshot> {
-    build_routing_snapshot_with_health(config, profile, None).await
+    build_routing_snapshot_with_protector(config, profile, None, None).await
 }
 
 /// Builds a snapshot while adopting the previous generation's health registry when supplied.
@@ -638,6 +761,18 @@ pub(crate) async fn build_routing_snapshot_with_health(
     profile: ResourceProfile,
     health: Option<Arc<HealthRegistry>>,
 ) -> Result<RoutingSnapshot> {
+    build_routing_snapshot_with_protector(config, profile, health, None).await
+}
+
+/// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].
+pub async fn build_routing_snapshot_with_protector(
+    config: &ClientConfig,
+    profile: ResourceProfile,
+    health: Option<Arc<HealthRegistry>>,
+    explicit_protector: Option<Arc<dyn SocketProtector>>,
+) -> Result<RoutingSnapshot> {
+    let protector = config_protector(config, explicit_protector.as_ref())?;
+    let dns_upstream = config.dns.effective_bootstrap_addr()?;
     let endpoint_fingerprints = config.endpoint_fingerprints();
     let mut compiled = config.compile_routing_with(profile.max_rules())?;
     compiled
@@ -651,19 +786,69 @@ pub(crate) async fn build_routing_snapshot_with_health(
     let mut pools = HashMap::new();
     let mut key_parts = BTreeMap::new();
     let mut skipped = std::collections::BTreeSet::new();
+    let allow_system =
+        protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
+    let mut resolved_cache: HashMap<String, std::result::Result<std::net::IpAddr, String>> =
+        HashMap::new();
     if compiled.requires_proxy(config.routing.mode) {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
         let mut selected_added = match config.routing.mode {
             RoutingMode::Rule => {
                 needed.insert(selected_id.clone());
-                strict.insert(selected_id.clone());
+                if config.routing.proxy_groups.is_empty() {
+                    strict.insert(selected_id.clone());
+                }
                 true
             }
             _ => false,
         };
         loop {
-            for id in std::mem::take(&mut needed) {
+            let ids: Vec<String> = std::mem::take(&mut needed).into_iter().collect();
+            let mut to_resolve = std::collections::BTreeSet::new();
+            for id in &ids {
+                let server = if id.is_empty() {
+                    config.active_server().ok()
+                } else {
+                    config
+                        .endpoints
+                        .iter()
+                        .find(|e| e.id == *id)
+                        .map(|e| &e.server)
+                };
+                if let Some(server) = server
+                    && server.address.parse::<SocketAddr>().is_err()
+                    && let Ok((host, _)) = split_host_port(&server.address)
+                {
+                    let key = host.to_ascii_lowercase();
+                    if !resolved_cache.contains_key(&key) {
+                        to_resolve.insert(key);
+                    }
+                }
+            }
+            let mut join_set = tokio::task::JoinSet::new();
+            for host in to_resolve {
+                let prot = protector.clone();
+                join_set.spawn(async move {
+                    let probe_addr = format!("{host}:443");
+                    let res = resolve_address_with_upstream(
+                        &probe_addr,
+                        dns_upstream,
+                        prot.as_deref(),
+                        allow_system,
+                    )
+                    .await
+                    .map(|sa| sa.ip())
+                    .map_err(|err| format!("{err:#}"));
+                    (host, res)
+                });
+            }
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok((host, res)) = joined {
+                    resolved_cache.insert(host, res);
+                }
+            }
+            for id in ids {
                 let (server, label) = if id.is_empty() {
                     match config.active_server() {
                         Ok(server) => (server, String::new()),
@@ -681,23 +866,47 @@ pub(crate) async fn build_routing_snapshot_with_health(
                     };
                     (&endpoint.server, endpoint.id.clone())
                 };
-                let remote = match resolve_address(config, &server.address).await {
-                    Ok(remote) => remote,
-                    Err(error) if strict.contains(&id) => {
-                        return Err(error).with_context(|| {
-                            format!("resolve endpoint {id} ({})", server.address)
-                        });
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "xp-client: skipping optional endpoint {id} ({}): {error}",
-                            server.address
-                        );
-                        skipped.insert(id);
-                        continue;
+                let remote = if let Ok(literal) = server.address.parse::<SocketAddr>() {
+                    literal
+                } else {
+                    let (host, port) = match split_host_port(&server.address) {
+                        Ok(pair) => pair,
+                        Err(error) if strict.contains(&id) => {
+                            return Err(error).with_context(|| {
+                                format!("resolve endpoint {id} ({})", server.address)
+                            });
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "xp-client: skipping optional endpoint {id} ({}): {error}",
+                                server.address
+                            );
+                            skipped.insert(id);
+                            continue;
+                        }
+                    };
+                    match resolved_cache.get(&host.to_ascii_lowercase()) {
+                        Some(Ok(ip)) => SocketAddr::new(*ip, port),
+                        Some(Err(msg)) if strict.contains(&id) => {
+                            return Err(anyhow::anyhow!("{msg}")).with_context(|| {
+                                format!("resolve endpoint {id} ({})", server.address)
+                            });
+                        }
+                        Some(Err(msg)) => {
+                            eprintln!(
+                                "xp-client: skipping optional endpoint {id} ({}): {msg}",
+                                server.address
+                            );
+                            skipped.insert(id);
+                            continue;
+                        }
+                        None => {
+                            skipped.insert(id);
+                            continue;
+                        }
                     }
                 };
-                let pool = match build_pool(config, server, remote) {
+                let pool = match build_pool_with_protector(server, remote, protector.clone()) {
                     Ok(pool) => pool,
                     Err(error) if strict.contains(&id) => {
                         return Err(error).with_context(|| format!("build endpoint {id} pool"));
@@ -737,6 +946,8 @@ pub(crate) async fn build_routing_snapshot_with_health(
         pools,
         selected_endpoint,
         wan_iface: config.wan_iface.clone(),
+        protector,
+        dns_upstream,
         endpoint_key: None,
         endpoint_fingerprints,
     };

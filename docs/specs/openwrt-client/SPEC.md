@@ -184,8 +184,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 拦截的 A/AAAA 上游答案同时进入有界、带 TTL、LRU 淘汰的 **Domain Association** 表，供域名
   规则匹配；TTL 为 0 的答案仍以最小有界 TTL 写入关联但不进入应答缓存，未经过本解析器的
   查询不产生关联，关联表上限为 soft 4096 项、hard 1024 项（见 REQ-PROFILE）。
-- 实际用于 DNS 上游的端点改变时清空 DNS 缓存与 Domain Association，避免用上一节点看到的结果
-  回答新节点下的查询；仅切换规则或为规则增加端点池而 DNS 端点未变时保留缓存与关联。
+- 实际用于 DNS 上游的端点改变时清空 DNS 应答缓存（`Resolver::clear_cache()`），同时保留未过期的
+  Domain Association 条目，避免用上一节点看到的应答回答新节点查询，同时不中断活跃域名规则关联；
+  仅切换规则或为规则增加端点池而 DNS 端点未变时保留全部缓存与关联。
 - `global` 模式的 DNS 上游跟随 `GLOBAL` 当前成员；`GLOBAL` 解析为 `REJECT` 或无可用成员时
   返回 `SERVFAIL`，不得回退 WAN 直连。
 - 服务器地址是域名时，引导解析由 core 直接向 `dns.upstream` 发明文 UDP 查询，socket
@@ -199,11 +200,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 客户端到代理服务器的连接必须绑定配置的 WAN 接口（`SO_BINDTODEVICE`），不得回流进 TUN。
 - 服务器地址为域名时，引导解析走 REQ-DNS 描述的绑定路径、明文、仅针对该主机名，并写入日志。
 - WAN 接口名变更后必须重建出站池并重新解析服务器地址，不得沿用旧绑定。
-- QUIC 客户端没有 `SO_BINDTODEVICE`，因此 hysteria2 要求 `wan_iface` 未设置；两者同时设置时 `ClientConfig::validate`
-  拒绝整份文档，错误为 `<label>: hysteria2 cannot run with wan_iface set; clear wan_iface to use it`。
-- 导入遇到 hysteria2 且 `wan_iface` 已设置时，跳过该端点并列入 `skipped`，
-  原因为 `<name>: hysteria2 needs wan_iface cleared`。
-- 包内默认配置设置 `wan_iface: "wan"`；操作方使用 hysteria2 前必须显式清空该字段。
+- 出站 socket 保护（`SocketProtector`）已覆盖 `hysteria2` QUIC UDP socket；配置 `wan_iface` 时，
+  包括 `hysteria2` 在内的出站连接同样按 `SO_BINDTODEVICE` 绑定到该接口，不再拒绝共存。
 
 ### REQ-PLANE-SPLIT：控制面与数据面分离
 
@@ -393,20 +391,23 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   选择”准备，不依赖当前健康数据；`select`/`relay` 也按任一成员可能被回退选择建池，
   `relay` 链式组不支持。
   解析失败的可选端点被排除，不会被动态组选中；组无法解析到可用成员时按 `REJECT` 处理，
-  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台按组的
-  `url`、`interval`、`timeout` 探测成员端点，动态组缺省 `url` 使用
-  `http://www.gstatic.com/generate_204`；
-  经成员隧道对测试 URL 主机的端口建立 TCP 连接，记录健康与连接延迟（不发起 TLS/HTTP 请求）；
-  测试 URL 仅接受 `http`/`https`，解析结果含回环、私网、链路本地、CGNAT 或保留地址时跳过并
-  记为不健康。
-  健康记录按 `(endpoint, url)` 隔离，避免不同测试 URL 的策略组互相覆盖；同一
-  `(endpoint, url)` 的探测按最短 interval 与最长 timeout 去重；只探测已建池的端点与
-  `DIRECT`，`DIRECT` 的 TCP 探测结果同样写入健康记录；DNS 解析与连接共享同一个探测超时，
-  探测分批并发，下一轮从探测完成时间起算 interval。
-  `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个健康成员；
-  `load-balance` 仅支持 `round-robin` 并在健康成员间轮询；`url-test` 无健康数据或全部不健康时
-  保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 回退到成员顺序。
-  快照切换只继承 server/transport 指纹未变化端点的健康记录。
+  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台遵循官方 Mihomo
+  `HealthCheck` 语义：动态组缺省 `url` 使用 `http://www.gstatic.com/generate_204`，缺省
+  `interval` 为 `300s`，缺省 `lazy` 为 `true`，缺省 `timeout` 为 `5000ms`，缺省
+  `max-failed-times` 为 `5`；每个动态组独立按自身 `interval` 与 `lazy` 调度（启动时执行首测，
+  后续周期仅在过去一个 `interval` 内有真实业务流量 `touch` 过该组时执行），仅探测自身直接成员
+  的当前解析出口（不递归拍平子组，也不让短周期未使用组拖快其他组的周期）；探测经成员隧道向
+  测试 URL 发起真实 HTTP/HTTPS `HEAD` 请求（单次结果写入 `alive` 与延迟，无探测重试、无冷启动
+  阻塞屏障）；未探测过的成员默认 `alive = true`（`AliveForTestUrl` 语义），仅延迟读取要求
+  已测通记录；真实业务拨号监听 `onDialFailed`/`onDialSuccess`（成功清零；`connection refused`
+  立即触发该组健康检查；其余失败在 `timeout` 窗口内达到 `max-failed-times` 次后触发，超出窗口
+  则重置计数）。测试 URL 仅接受 `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、
+  CGNAT 或保留地址时跳过并记为不健康；健康记录按 `(endpoint, url)` 隔离，同一批次内重复
+  `(endpoint, url)` 按最大 timeout 去重，并发上限为 10，下一轮从探测完成时间起算 interval。
+  `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个 `alive` 成员；
+  `load-balance` 仅支持 `round-robin` 并在 `alive` 成员间轮询；`url-test` 无已测通延迟数据时
+  保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 全不可用时回退到
+  成员顺序。快照切换只继承 server/transport 指纹未变化端点的健康记录。
 - 管理页参考 Zashboard：路由区分“策略”与“规则”两个视图；“策略”视图提供模式分段选择、
   策略组筛选与全部收起/展开，每个策略组卡片显示组名、类型、当前成员及其元信息、成员网格；
   `select` 组（含 `GLOBAL`）点击成员立即切换并持久化，`url-test`/`fallback`/
@@ -467,7 +468,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 ## 验收标准（Acceptance Criteria）
 
 1. musl 构建产物在 S0 记录中给出体积与 RSS 数字，且可由命令复现。
-2. `xp-client` 的出站在主机上对真实 Xray 服务端完成 REALITY、SS2022、Hysteria2 三种连接；hysteria2 仅在 `wan_iface` 未设置时适用。
+2. `xp-client` 的出站在主机上对真实 Xray 服务端完成 REALITY、SS2022、Hysteria2 三种连接；设置
+   `wan_iface` 时，三者的出站 socket 均通过 `SocketProtector`（`SO_BINDTODEVICE`）绑定至该接口。
 3. REALITY 双端互通由仓库内测试覆盖：真实客户端发起的 ClientHello 被本项目监听接受。
 4. 主机 TUN 形态下，浏览器流量经客户端出站可用；不可用协议显式报错。
 5. 管理面导入一条 URI 后，配置原子落盘，刷新页面后选择保持不变。

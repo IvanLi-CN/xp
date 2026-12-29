@@ -44,16 +44,21 @@ README 均已明示。
   端点、策略组或 `DIRECT`/`REJECT`/`PROXY`。`routing.group_selections` 保存手动选择，端点
   刷新按名称+地址把旧 id 重映射到新 id，并保留新策略组名和 `REJECT`/`REJECT-DROP` 等价选择。规则目标按组名/端点名解析，`GLOBAL` 交给 `global`
   模式；快照为被引用的端点建立独立 `Pool`，`ResolvedTarget` 在连接时解析到具体端点。
-  `health.rs` 在 core 内后台按组 `url` / `interval` / `timeout` 探测端点，把健康与连接延迟写入
-  共享 `HealthRegistry`；动态组缺省 `url` 使用 `http://www.gstatic.com/generate_204`；同一
-  `(endpoint, url)` 按最短 interval、最长 timeout 去重；只探测已建池的端点与 `DIRECT`，
-  `DIRECT` 通过直接拨号探测并写入健康记录；`fallback` 选首个健康成员，`url-test` 选健康且延迟最低成员并尊重
-  `tolerance`，`load-balance` 在健康成员间轮询。探测只做经成员隧道到测试 URL 主机的 TCP 建连，
-  不发起 TLS/HTTP 请求；探测 URL 仅接受 `http`/`https`，解析结果含回环、私网、链路本地、
-  CGNAT 或保留地址时跳过并记为不健康；DNS 解析与建连共用组 `timeout`，按批并发探测，下一轮
-  从探测完成时间起算 interval；健康按 `(endpoint, url)`
-  隔离；`load-balance` 仅接受 `round-robin`，其他 `load-balance` 策略在编译期报错；
-  `max-failed-times` 尚未实现。
+  `health.rs` 与 `policy_probe.rs` 在 core 内按官方 Mihomo `HealthCheck` 语义调度每个动态组：
+  缺省 `url` 为 `http://www.gstatic.com/generate_204`，缺省 `interval` 为 `300s`，缺省
+  `lazy` 为 `true`，缺省 `max-failed-times` 为 `5`；启动首测后仅在组被真实业务流量 `touch`
+  时执行周期探测，且仅探测直接成员当前解析出的出口（并发上限 10、同批次去重，不递归拍平子组）；
+  经成员隧道发送真实 HTTP/HTTPS `HEAD` 并干净收尾，未探测成员 `alive_for_url` 默认 `true`；
+  `dispatch.rs` 经 `RouteDecision` 回报真实拨号成败驱动 `onDialFailed`/`onDialSuccess`
+  （`connection refused` 立即触发，`timeout` 窗口内达到 `max-failed-times` 次触发该组重测）；
+  `DIRECT` 通过受保护直接拨号探测并写入健康记录；`fallback` 选首个 `alive` 成员，
+  `url-test` 选已测通延迟最低成员并尊重 `tolerance`，`load-balance` 在 `alive` 成员间轮询；
+  探测 URL 仅接受 `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、CGNAT 或保留地址
+  时跳过并记为不健康；健康按 `(endpoint, url)` 隔离，上一轮完成时间起算 interval；
+  `load-balance` 仅接受 `round-robin`，其他策略在编译期报错。
+  上游 DNS 路由或快照切换时调用 `Resolver::clear_cache()` 仅刷新应答缓存，保留未过期的
+  `IP → 域名` 关联表；已知域名命中 `Direct` 时优先经受保护引导 DNS 解析直连，避免误拨
+  隧道解析返回的海外 GeoDNS 地址。
   `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 也按
   任一成员可能被回退选择来建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中；组无可用成员时
   按 `REJECT` fail-closed，不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。
@@ -87,9 +92,8 @@ README 均已明示。
   `rejected_flows` 计数。
 
 已知边界：不实现 `GEOSITE`、`IP-ASN`、`UID`、`DSCP`、`SUB-RULE` 与 `relay` 链式策略组；
-`load-balance` 只做健康成员轮询，未实现 `consistent-hashing` / `sticky-sessions`；健康探测是
-TCP 建连而不是完整 HTTP 探测，且 `max-failed-times` 未生效；`schema_version: 1` 的旧 core 忽略
-`routing`，非 `global` 模式降级前必须恢复兼容配置。
+`load-balance` 只做健康成员轮询，未实现 `consistent-hashing` / `sticky-sessions`；
+`schema_version: 1` 的旧 core 忽略 `routing`，非 `global` 模式降级前必须恢复兼容配置。
 
 ## 资源档位（软路由 / 硬路由，ADR 0055）
 

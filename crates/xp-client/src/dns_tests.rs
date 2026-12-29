@@ -50,6 +50,19 @@ fn ttl_zero_answer_records_domain_association_without_caching() {
 }
 
 #[test]
+fn clear_cache_preserves_domain_association_until_ttl() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    resolver.store("cn.example", TYPE_A, vec![ip], 120);
+    assert!(resolver.lookup("cn.example", TYPE_A).is_some());
+    resolver.clear_cache();
+    assert!(resolver.lookup("cn.example", TYPE_A).is_none());
+    assert_eq!(resolver.domain_for(ip).as_deref(), Some("cn.example"));
+    resolver.clear();
+    assert!(resolver.domain_for(ip).is_none());
+}
+
+#[test]
 fn rejects_a_name_that_cannot_be_encoded() {
     assert!(build_query(1, "", TYPE_A).is_none());
     let long = "a".repeat(64);
@@ -326,4 +339,171 @@ fn expired_answers_do_not_evict_live_entries() {
     }
     assert!(resolver.lookup("soon.example", TYPE_A).is_none());
     assert!(resolver.lookup("fresh.example", TYPE_A).is_some());
+}
+
+#[test]
+fn svcb_and_https_queries_return_instant_empty_noerror() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    for qtype in [TYPE_SVCB, TYPE_HTTPS] {
+        let q = query("example.com", qtype);
+        let resp = resolver
+            .cached(&q, UDP_LIMIT)
+            .expect("cached empty NOERROR");
+        assert_eq!(resp[3] & 0x0F, 0, "expected NOERROR for qtype {qtype}");
+        assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 0, "ancount=0");
+    }
+}
+
+fn reply_for_query(req: &[u8], a_ip: Ipv4Addr) -> Vec<u8> {
+    let parsed = parse_query(req).expect("parse query");
+    if parsed.qtype == TYPE_A {
+        build_response(req, &parsed, &[IpAddr::V4(a_ip)], 60, UDP_LIMIT)
+    } else {
+        build_response(req, &parsed, &[], 60, UDP_LIMIT)
+    }
+}
+
+#[tokio::test]
+async fn resolve_host_protected_falls_back_to_tcp_when_udp_times_out() {
+    use std::sync::atomic::AtomicUsize;
+
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind silent udp");
+    let addr = udp.local_addr().expect("udp addr");
+    let tcp = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind tcp on same port");
+    let tcp_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = tcp.accept().await else {
+                break;
+            };
+            let mut len_buf = [0u8; 2];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                continue;
+            }
+            let mut req = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+            if stream.read_exact(&mut req).await.is_err() {
+                continue;
+            }
+            let resp = reply_for_query(&req, Ipv4Addr::new(203, 0, 113, 77));
+            let rlen = u16::try_from(resp.len()).expect("len");
+            let _ = stream.write_all(&rlen.to_be_bytes()).await;
+            let _ = stream.write_all(&resp).await;
+        }
+    });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let protector = xp_transport::socket_protector_fn(move |_fd, _v6| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let addrs = resolve_host_protected("node.example", addr, Some(protector.as_ref()))
+        .await
+        .expect("tcp fallback");
+    assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))]);
+    assert!(
+        calls.load(Ordering::SeqCst) >= 4,
+        "protector must cover UDP and TCP sockets"
+    );
+    drop(udp);
+    tcp_task.abort();
+}
+
+#[tokio::test]
+async fn resolve_host_protected_returns_promptly_on_aaaa_nodata() {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let addr = udp.local_addr().expect("udp addr");
+    let server = tokio::spawn(async move {
+        let mut seen = std::collections::HashSet::new();
+        let mut buf = [0u8; 1500];
+        while let Ok((size, peer)) = udp.recv_from(&mut buf).await {
+            let req = &buf[..size];
+            let qtype = parse_query(req).map(|q| q.qtype).unwrap_or(0);
+            if seen.insert(qtype) {
+                let resp = reply_for_query(req, Ipv4Addr::new(203, 0, 113, 88));
+                let _ = udp.send_to(&resp, peer).await;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let addrs = resolve_host_protected("v4only.example", addr, None)
+        .await
+        .expect("nodata short-circuit");
+    assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88))]);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "elapsed {:?}",
+        started.elapsed()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn resolve_host_protected_returns_ipv4_without_waiting_for_stalled_aaaa() {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let addr = udp.local_addr().expect("udp addr");
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((size, peer)) = udp.recv_from(&mut buf).await {
+            let req = &buf[..size];
+            if parse_query(req).map(|q| q.qtype) == Some(TYPE_A) {
+                let resp = reply_for_query(req, Ipv4Addr::new(198, 51, 100, 77));
+                let _ = udp.send_to(&resp, peer).await;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let addrs = resolve_host_protected("fast.example", addr, None)
+        .await
+        .expect("ipv4 short-circuit");
+    assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "elapsed {:?}",
+        started.elapsed()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn resolve_host_protected_falls_back_to_aaaa_when_a_is_empty() {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let addr = udp.local_addr().expect("udp addr");
+    let v6: IpAddr = "2001:db8::77".parse().expect("v6");
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((size, peer)) = udp.recv_from(&mut buf).await {
+            let req = &buf[..size];
+            let parsed = parse_query(req).expect("parse query");
+            let resp = if parsed.qtype == TYPE_AAAA {
+                build_response(req, &parsed, &[v6], 60, UDP_LIMIT)
+            } else {
+                build_response(req, &parsed, &[], 60, UDP_LIMIT)
+            };
+            let _ = udp.send_to(&resp, peer).await;
+        }
+    });
+
+    let started = Instant::now();
+    let addrs = resolve_host_protected("v6only.example", addr, None)
+        .await
+        .expect("aaaa fallback");
+    assert_eq!(addrs, vec![v6]);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "elapsed {:?}",
+        started.elapsed()
+    );
+    server.abort();
 }

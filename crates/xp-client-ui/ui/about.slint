@@ -1,0 +1,112 @@
+import { AboutSlint, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { IconBack } from "icons.slint";
+
+export component AboutView inherits Rectangle {
+    in property <string> app-version: "0.2.0";
+    in property <string> profile-label: "soft";
+    in property <string> runtime-summary: "";
+
+    callback go-back();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: 46px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                alignment: start;
+
+                Rectangle {
+                    width: 72px;
+                    height: 32px;
+                    y: 7px;
+                    border-radius: 8px;
+                    background: back-ta.has-hover ? Theme.surface-alt : transparent;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        spacing: 3px;
+                        IconBack { tint: Theme.fg; icon-size: 16px; y: 8px; }
+                        Text {
+                            text: "关于";
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 650;
+                            vertical-alignment: center;
+                        }
+                    }
+                    back-ta := TouchArea { clicked => { root.go-back(); } }
+                }
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 8px;
+                padding-bottom: 18px;
+                spacing: 12px;
+
+                Rectangle {
+                    border-radius: 13px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 6px;
+                        Text {
+                            text: "XP 客户端";
+                            color: Theme.fg;
+                            font-size: 17px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "版本：v" + root.app-version + " · 档位：" + root.profile-label;
+                            color: Theme.fg-soft;
+                            font-size: 12px;
+                        }
+                        if root.runtime-summary != "": Text {
+                            text: root.runtime-summary;
+                            color: Theme.fg-soft;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "当前仅转发 TCP 与隧道内 DNS，不支持非 DNS UDP 中继。";
+                            color: Theme.fg-soft;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Required by Slint Royalty-free Desktop, Mobile, and Web License v2.0.
+                Rectangle {
+                    border-radius: 13px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+                        Text {
+                            text: "界面框架署名（Slint Royalty-free License v2.0）";
+                            color: Theme.fg-soft;
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        AboutSlint {}
+                    }
+                }
+            }
+        }
+    }
+}

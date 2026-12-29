@@ -195,6 +195,7 @@ pub(super) fn reject_yaml_aliases(body: &str) -> Result<()> {
 pub(super) async fn fetch_proxy_providers(
     document: &Value,
     headers: &[(String, String)],
+    fetch_options: &crate::fetch::FetchOptions,
 ) -> Result<BTreeMap<String, Vec<Value>>> {
     let Some(providers) = document.get("proxy-providers").and_then(Value::as_mapping) else {
         return Ok(BTreeMap::new());
@@ -219,7 +220,7 @@ pub(super) async fn fetch_proxy_providers(
             .get("url")
             .and_then(Value::as_str)
             .with_context(|| format!("proxy-provider '{name}' has no url"))?;
-        let body = crate::fetch::fetch_text_with_headers_public(url, headers)
+        let body = crate::fetch::fetch_text_with_options_public(url, headers, fetch_options)
             .await
             .with_context(|| format!("fetch proxy-provider '{name}'"))?;
         total_bytes = total_bytes
@@ -259,6 +260,7 @@ pub(super) async fn fetch_proxy_providers(
 pub(super) async fn fetch_rule_providers(
     document: &Value,
     headers: &[(String, String)],
+    fetch_options: &crate::fetch::FetchOptions,
 ) -> Result<BTreeMap<String, RuleProvider>> {
     let Some(providers) = document.get("rule-providers").and_then(Value::as_mapping) else {
         return Ok(BTreeMap::new());
@@ -295,7 +297,7 @@ pub(super) async fn fetch_rule_providers(
         .iter()
         .map(|(name, url, _)| (name.clone(), url.clone()))
         .collect();
-    let bodies = fetch_text_batch(urls, headers).await?;
+    let bodies = fetch_text_batch(urls, headers, fetch_options).await?;
     let mut resolved = BTreeMap::new();
     let mut total_entries = 0usize;
     for (name, _, behavior) in specs {
@@ -320,6 +322,7 @@ pub(super) async fn fetch_rule_providers(
 async fn fetch_text_batch(
     urls: Vec<(String, String)>,
     headers: &[(String, String)],
+    fetch_options: &crate::fetch::FetchOptions,
 ) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let mut total_bytes = 0usize;
@@ -340,10 +343,12 @@ async fn fetch_text_batch(
             let name = name.clone();
             let url = url.clone();
             let headers = headers.to_vec();
+            let options = fetch_options.clone();
             tasks.spawn(async move {
-                let result =
-                    crate::fetch::fetch_text_with_headers_public_bounded(&url, &headers, per_fetch)
-                        .await;
+                let result = crate::fetch::fetch_text_with_headers_public_bounded(
+                    &url, &headers, per_fetch, &options,
+                )
+                .await;
                 (name, result)
             });
         }
@@ -653,6 +658,7 @@ pub(super) async fn fetch_geoip_tables(
     document: &Value,
     rule_providers: &BTreeMap<String, RuleProvider>,
     headers: &[(String, String)],
+    fetch_options: &crate::fetch::FetchOptions,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let mut lines = Vec::new();
     if let Some(rules) = document.get("rules").and_then(Value::as_sequence) {
@@ -677,7 +683,7 @@ pub(super) async fn fetch_geoip_tables(
         .and_then(|value| value.get("mmdb"))
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_GEOIP_MMDB_URL);
-    let bytes = crate::fetch::fetch_geoip_bytes_public(url, headers)
+    let bytes = crate::fetch::fetch_geoip_bytes_public(url, headers, fetch_options)
         .await
         .context("fetch geoip database")?;
     let reader = MmdbReader::from_source(bytes).context("parse geoip database")?;

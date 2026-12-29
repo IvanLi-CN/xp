@@ -1,19 +1,19 @@
 //! Packet seam between the TUN device and the userspace stack (ADR 0046).
 
+use std::future::Future;
 use std::io;
 
 /// Whole-IP-datagram seam. Implementations carry bare IP packets: no TUN
 /// prefix and no Ethernet header.
-#[allow(async_fn_in_trait)]
 pub trait PacketIo {
     /// Reads one IP packet into `buf`, returning its length.
     ///
     /// `buf` must hold at least one full datagram (the interface MTU): a shorter buffer
     /// cannot receive one packet without losing its tail.
-    async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn read_packet(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
     /// Writes one IP packet. The slice must be exactly one datagram.
-    async fn write_packet(&mut self, packet: &[u8]) -> io::Result<()>;
+    fn write_packet(&mut self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 #[cfg(target_os = "linux")]

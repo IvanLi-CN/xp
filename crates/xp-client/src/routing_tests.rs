@@ -273,6 +273,7 @@ fn group(name: &str, kind: crate::policy_groups::GroupType, proxies: &[&str]) ->
         default_selected: None,
         strategy: None,
         lazy: false,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }

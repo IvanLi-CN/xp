@@ -204,6 +204,30 @@ impl Netstack {
                 .expect("one stack address fits");
         });
         iface.set_any_ip(true);
+        match config.address {
+            IpAddress::Ipv4(v4) => {
+                let o = v4.octets();
+                let peer = smoltcp::wire::Ipv4Address::new(
+                    o[0],
+                    o[1],
+                    o[2],
+                    if o[3] == 2 { 1 } else { 2 },
+                );
+                iface
+                    .routes_mut()
+                    .add_default_ipv4_route(peer)
+                    .map_err(|error| io::Error::other(format!("default v4 route: {error}")))?;
+            }
+            IpAddress::Ipv6(v6) => {
+                let mut o = v6.octets();
+                o[15] = if o[15] == 2 { 1 } else { 2 };
+                let peer = smoltcp::wire::Ipv6Address::from_octets(o);
+                iface
+                    .routes_mut()
+                    .add_default_ipv6_route(peer)
+                    .map_err(|error| io::Error::other(format!("default v6 route: {error}")))?;
+            }
+        }
         let mut sockets = SocketSet::new(Vec::with_capacity(config.max_connections + 1));
         let udp_handle = {
             let rx =
@@ -390,6 +414,7 @@ impl Netstack {
             let dns = local.port == DNS_PORT;
             let src = remote.and_then(|endpoint| endpoint.addr.to_string().parse().ok());
             let src_port = remote.map(|endpoint| endpoint.port);
+            let log_domain = domain.clone();
             tokio::spawn(async move {
                 let stream = StackStream {
                     shared: shared.clone(),
@@ -420,7 +445,14 @@ impl Netstack {
                         error.kind(),
                         io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
                     ) {
-                        eprintln!("xp-client: flow to {} failed: {error}", local.addr);
+                        let note = log_domain
+                            .as_deref()
+                            .map(|h| format!(" ({h})"))
+                            .unwrap_or_default();
+                        crate::client_log::warn(format!(
+                            "flow to {}{note} failed: {error}",
+                            local.addr
+                        ));
                     }
                 }
                 shared.flow_done.store(true, Ordering::Release);
@@ -617,7 +649,7 @@ async fn pump_flow(
     metrics: Arc<Metrics>,
 ) -> io::Result<()> {
     let snapshot = dispatcher.snapshot();
-    let decision = snapshot.decide(&FlowContext {
+    let decision = snapshot.decide_routed(&FlowContext {
         dest: target.host.parse().ok(),
         port: target.port,
         domain: domain.as_deref(),
@@ -627,7 +659,7 @@ async fn pump_flow(
         inbound: "TUN",
         process: None,
     });
-    if decision == ResolvedTarget::Reject {
+    if decision.target == ResolvedTarget::Reject {
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
@@ -638,10 +670,17 @@ async fn pump_flow(
     if first_len == 0 {
         return Ok(());
     }
+    let (dial_target, fallback_ip) = match (&decision.target, domain.as_deref()) {
+        (ResolvedTarget::Direct, Some(host)) => (
+            Target::new(host.to_owned(), target.port),
+            target.host.parse::<std::net::IpAddr>().ok(),
+        ),
+        _ => (target, None),
+    };
     let flow = dispatcher
-        .connect_routed(&snapshot, &target, decision.clone())
+        .connect_routed_flow(&snapshot, &dial_target, &decision, fallback_ip)
         .await?;
-    match decision {
+    match decision.target {
         ResolvedTarget::Direct => metrics.direct_flows.fetch_add(1, Ordering::Relaxed),
         ResolvedTarget::Proxy | ResolvedTarget::Endpoint(_) => {
             metrics.proxy_flows.fetch_add(1, Ordering::Relaxed)

@@ -14,6 +14,7 @@ fn config() -> ClientConfig {
         },
         dns: DnsConfig {
             upstream: "1.1.1.1:53".into(),
+            bootstrap_upstream: None,
             cache_entries: 512,
         },
         server: None,
@@ -22,6 +23,7 @@ fn config() -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        ingress: None,
         routing: RoutingConfig::default(),
     }
 }
@@ -141,6 +143,7 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         generation: "g".into(),
         interval_secs: Some(1800),
         preferred_selected: "b".into(),
+        quota: None,
     });
     assert_eq!(
         projected.active_server().unwrap().address,
@@ -167,6 +170,7 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         generation: "g".into(),
         interval_secs: None,
         preferred_selected: "gone".into(),
+        quota: None,
     });
     assert_eq!(
         projected.active_server().unwrap().address,
@@ -198,15 +202,14 @@ fn rejects_a_tun_name_the_kernel_cannot_take() {
 }
 
 #[test]
-fn rejects_hysteria2_while_the_wan_binding_is_set() {
+fn allows_hysteria2_while_the_wan_binding_is_set() {
     let mut bound = config();
     bound.endpoints.push(Endpoint {
         id: "a".into(),
         name: "hy".into(),
         server: hysteria2("hy.example.com:8443"),
     });
-    let error = bound.validate().expect_err("must reject");
-    assert!(format!("{error}").contains("wan_iface"), "{error}");
+    bound.validate().expect("protected hysteria2 is valid");
 
     bound.wan_iface = None;
     bound.validate().expect("valid without the binding");
@@ -301,12 +304,12 @@ fn rejects_an_xhttp_path_the_core_would_refuse() {
         address: "edge.example.com:443".into(),
         transport: bad,
     };
-    let error = validate_server("edge", &server, false).expect_err("relative path");
+    let error = validate_server("edge", &server).expect_err("relative path");
     assert!(format!("{error}").contains("XHTTP path"), "{error}");
     if let TransportConfig::Reality { path, .. } = &mut server.transport {
         path.clear();
     }
-    assert!(validate_server("edge", &server, false).is_err());
+    assert!(validate_server("edge", &server).is_err());
 }
 
 #[test]
@@ -351,7 +354,8 @@ async fn dynamic_group_builds_pools_and_skips_optional_bad_endpoint() {
         timeout: Some(1000),
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }];
@@ -402,7 +406,8 @@ async fn skipped_endpoint_is_not_selected_by_a_dynamic_group() {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }];
@@ -490,7 +495,8 @@ async fn global_selected_group_fallback_builds_fallback_endpoint_pool() {
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }];
@@ -505,4 +511,279 @@ async fn global_selected_group_fallback_builds_fallback_endpoint_pool() {
         snapshot.dns_route(),
         crate::dispatch::DnsRoute::Endpoint("a".into())
     );
+}
+
+#[tokio::test]
+async fn rule_mode_dns_route_follows_primary_group_and_failover() {
+    let mut cfg = config();
+    cfg.wan_iface = None;
+    cfg.selected = "ep-a".into();
+    cfg.endpoints = vec![
+        Endpoint {
+            id: "ep-a".into(),
+            name: "A".into(),
+            server: hysteria2("127.0.0.1:24443"),
+        },
+        Endpoint {
+            id: "ep-b".into(),
+            name: "B".into(),
+            server: hysteria2("127.0.0.1:24444"),
+        },
+    ];
+    cfg.routing.mode = RoutingMode::Rule;
+    cfg.routing.rules = vec!["MATCH,🐟 漏网之鱼".into()];
+    cfg.routing.proxy_groups = vec![
+        crate::policy_groups::ProxyGroup {
+            name: "🚀 节点选择".into(),
+            kind: crate::policy_groups::GroupType::Select,
+            proxies: vec!["A".into(), "B".into()],
+            url: None,
+            interval: None,
+            tolerance: None,
+            timeout: None,
+            default_selected: None,
+            strategy: None,
+            lazy: true,
+            max_failed_times: None,
+            hidden: false,
+            disable_udp: false,
+        },
+        crate::policy_groups::ProxyGroup {
+            name: "🐟 漏网之鱼".into(),
+            kind: crate::policy_groups::GroupType::Select,
+            proxies: vec!["🚀 节点选择".into()],
+            url: None,
+            interval: None,
+            tolerance: None,
+            timeout: None,
+            default_selected: None,
+            strategy: None,
+            lazy: true,
+            max_failed_times: None,
+            hidden: false,
+            disable_udp: false,
+        },
+    ];
+    cfg.routing.group_selections =
+        std::collections::BTreeMap::from([("🚀 节点选择".into(), "ep-b".into())]);
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("rule snapshot");
+    assert_eq!(
+        snapshot.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint("ep-b".into())
+    );
+
+    // If the first endpoint cannot be resolved, Mihomo Rule mode still starts using ep-b.
+    cfg.endpoints[0].server.address = "not-a-host-port".into();
+    let degraded = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("degraded rule snapshot must keep starting");
+    assert!(!degraded.pools.contains_key("ep-a"));
+    assert!(degraded.pools.contains_key("ep-b"));
+    assert_eq!(
+        degraded.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint("ep-b".into())
+    );
+
+    // Health-aware DNS skips an unhealthy primary selection in favor of a healthy pool.
+    cfg.endpoints[0].server.address = "127.0.0.1:24443".into();
+    let health_snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("healthy snapshot");
+    let health = health_snapshot.rules.groups.health();
+    health.record("ep-b", "https://www.gstatic.com/generate_204", false, 5000);
+    health.record("ep-a", "https://www.gstatic.com/generate_204", true, 120);
+    assert_eq!(
+        health_snapshot.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint("ep-a".into())
+    );
+}
+
+fn ss2022_endpoint(id: &str, name: &str, addr: std::net::SocketAddr) -> Endpoint {
+    Endpoint {
+        id: id.into(),
+        name: name.into(),
+        server: ServerConfig {
+            address: addr.to_string(),
+            transport: TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".into(),
+            },
+        },
+    }
+}
+
+fn basic_group(
+    name: &str,
+    kind: crate::policy_groups::GroupType,
+    proxies: Vec<&str>,
+    url: Option<&str>,
+) -> crate::policy_groups::ProxyGroup {
+    crate::policy_groups::ProxyGroup {
+        name: name.into(),
+        kind,
+        proxies: proxies.into_iter().map(str::to_owned).collect(),
+        url: url.map(str::to_owned),
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: true,
+        max_failed_times: None,
+        hidden: false,
+        disable_udp: false,
+    }
+}
+
+#[tokio::test]
+async fn rule_mode_connect_dns_fails_over_to_backup_pool() {
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dead port");
+    let dead_addr = dead_listener.local_addr().expect("dead local addr");
+    drop(dead_listener);
+
+    let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind live port");
+    let live_addr = live_listener.local_addr().expect("live local addr");
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_flag = accepted.clone();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = live_listener.accept().await.expect("accept backup dns");
+        accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let server_cfg = xp_proxy_core::ss2022::ServerConfig {
+            server_psk: xp_proxy_core::ss2022::decode_psk_b64("AQEBAQEBAQEBAQEBAQEBAQ==")
+                .expect("server psk"),
+            users: vec![xp_proxy_core::ss2022::ServerUser {
+                user_id: "u1".into(),
+                psk: xp_proxy_core::ss2022::decode_psk_b64("AgICAgICAgICAgICAgICAg==")
+                    .expect("user psk"),
+            }],
+        };
+        let replay =
+            xp_proxy_core::ss2022::ReplayCache::new(64, std::time::Duration::from_secs(60));
+        let _ = xp_proxy_core::ss2022::accept_tcp(stream, &server_cfg, &replay).await;
+    });
+
+    let mut cfg = config();
+    cfg.wan_iface = None;
+    cfg.selected = "ep-dead".into();
+    cfg.endpoints = vec![
+        ss2022_endpoint("ep-dead", "Dead", dead_addr),
+        ss2022_endpoint("ep-live", "Live", live_addr),
+    ];
+    cfg.routing.mode = RoutingMode::Rule;
+    cfg.routing.rules = vec!["MATCH,🚀 节点选择".into()];
+    cfg.routing.proxy_groups = vec![basic_group(
+        "🚀 节点选择",
+        crate::policy_groups::GroupType::Select,
+        vec!["Dead", "Live"],
+        None,
+    )];
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("rule snapshot");
+    assert_eq!(
+        snapshot.dns_route(),
+        crate::dispatch::DnsRoute::Endpoint("ep-dead".into())
+    );
+    let dispatcher = crate::dispatch::Dispatcher::new(snapshot);
+    let flow = dispatcher
+        .connect_dns(&xp_transport::Target::new("1.1.1.1", 53))
+        .await
+        .expect("connect_dns should fail over to live backup pool");
+    drop(flow);
+    server_task.await.expect("server task");
+    assert!(accepted.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn session_view_uses_live_routing_and_https_latency() {
+    let mut cfg = config();
+    cfg.wan_iface = None;
+    cfg.selected = "ep-a".into();
+    cfg.endpoints = vec![
+        Endpoint {
+            id: "ep-a".into(),
+            name: "A".into(),
+            server: hysteria2("127.0.0.1:24443"),
+        },
+        Endpoint {
+            id: "ep-b".into(),
+            name: "B".into(),
+            server: hysteria2("127.0.0.1:24444"),
+        },
+    ];
+    cfg.routing.mode = RoutingMode::Rule;
+    cfg.routing.rules = vec!["MATCH,🐟 自动".into()];
+    cfg.routing.proxy_groups = vec![
+        basic_group(
+            "🚀 节点选择",
+            crate::policy_groups::GroupType::Select,
+            vec!["A", "B"],
+            None,
+        ),
+        basic_group(
+            "🐟 自动",
+            crate::policy_groups::GroupType::Fallback,
+            vec!["A", "B"],
+            Some("https://www.gstatic.com/generate_204"),
+        ),
+    ];
+    let policy_endpoints: Vec<crate::policy_groups::PolicyEndpoint> = cfg
+        .endpoints
+        .iter()
+        .map(|ep| crate::policy_groups::PolicyEndpoint {
+            id: ep.id.clone(),
+            name: ep.name.clone(),
+        })
+        .collect();
+    let live_routing = cfg
+        .routing
+        .compile_with_context(
+            ResourceProfile::Soft.max_rules(),
+            crate::policy_groups::PolicyContext {
+                endpoints: &policy_endpoints,
+                selected_endpoint: Some("ep-a"),
+                legacy_server: false,
+            },
+        )
+        .expect("compile live routing");
+    let health = live_routing.groups.health();
+    health.record("ep-a", "https://www.gstatic.com/generate_204", false, 5000);
+    health.record("ep-b", "https://www.gstatic.com/generate_204", true, 123);
+
+    let view = crate::session_view::build_session_view(crate::session_view::ViewInputs {
+        config: &cfg,
+        profile: ResourceProfile::Soft,
+        connected: true,
+        connecting: false,
+        connected_seconds: 10,
+        live_routing: Some(&live_routing),
+        health: Some(health.as_ref()),
+        last_sync_error: None,
+        metrics: crate::metrics::Metrics::new().snapshot(),
+    });
+    let fallback = view
+        .groups
+        .iter()
+        .find(|g| g.name == "🐟 自动")
+        .expect("fallback group");
+    assert_eq!(fallback.resolution_text, "B");
+    assert!(fallback.has_latency);
+    assert_eq!(fallback.latency_text, "123 ms");
+
+    let select = view
+        .groups
+        .iter()
+        .find(|g| g.name == "🚀 节点选择")
+        .expect("select group");
+    let member_b = select
+        .members
+        .iter()
+        .find(|m| m.name == "B")
+        .expect("member B");
+    assert!(member_b.has_latency);
+    assert_eq!(member_b.latency_text, "123 ms");
 }

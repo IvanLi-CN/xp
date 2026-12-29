@@ -6,7 +6,19 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
+use xp_transport::SocketProtector;
+
+#[path = "fetch_protected.rs"]
+mod fetch_protected;
+
+/// Optional socket protection for subscription and external-resource fetches (ADR 0057).
+#[derive(Debug, Clone, Default)]
+pub struct FetchOptions {
+    pub protector: Option<Arc<dyn SocketProtector>>,
+    pub dns_upstream: Option<SocketAddr>,
+}
 
 /// Hard cap on a subscription body. A larger feed is rejected, not truncated.
 pub const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
@@ -23,7 +35,24 @@ pub async fn fetch_text(url: &str) -> Result<String> {
 /// Fetches with request headers. The daemon sends its device label and build; a feed that
 /// ignores them is unaffected, because both are advisory.
 pub async fn fetch_text_with_headers(url: &str, headers: &[(String, String)]) -> Result<String> {
-    let body = fetch_bytes(url, headers, MAX_SUBSCRIPTION_BYTES, FETCH_TIMEOUT, true).await?;
+    fetch_text_with_options(url, headers, &FetchOptions::default()).await
+}
+
+/// Fetches a subscription body with explicit `no_proxy` and optional socket protection.
+pub async fn fetch_text_with_options(
+    url: &str,
+    headers: &[(String, String)],
+    options: &FetchOptions,
+) -> Result<String> {
+    let body = fetch_bytes(
+        url,
+        headers,
+        MAX_SUBSCRIPTION_BYTES,
+        FETCH_TIMEOUT,
+        true,
+        options,
+    )
+    .await?;
     String::from_utf8(body).context("subscription is not utf-8")
 }
 
@@ -33,7 +62,24 @@ pub async fn fetch_text_with_headers_public(
     url: &str,
     headers: &[(String, String)],
 ) -> Result<String> {
-    let body = fetch_bytes(url, headers, MAX_SUBSCRIPTION_BYTES, FETCH_TIMEOUT, false).await?;
+    fetch_text_with_options_public(url, headers, &FetchOptions::default()).await
+}
+
+/// Protected variant of [`fetch_text_with_headers_public`].
+pub async fn fetch_text_with_options_public(
+    url: &str,
+    headers: &[(String, String)],
+    options: &FetchOptions,
+) -> Result<String> {
+    let body = fetch_bytes(
+        url,
+        headers,
+        MAX_SUBSCRIPTION_BYTES,
+        FETCH_TIMEOUT,
+        false,
+        options,
+    )
+    .await?;
     String::from_utf8(body).context("subscription is not utf-8")
 }
 
@@ -43,17 +89,22 @@ pub(crate) async fn fetch_text_with_headers_public_bounded(
     url: &str,
     headers: &[(String, String)],
     max_bytes: usize,
+    options: &FetchOptions,
 ) -> Result<String> {
     let cap = max_bytes.min(MAX_SUBSCRIPTION_BYTES);
     ensure!(cap > 0, "provider body cap is zero");
-    let body = fetch_bytes(url, headers, cap, FETCH_TIMEOUT, false).await?;
+    let body = fetch_bytes(url, headers, cap, FETCH_TIMEOUT, false, options).await?;
     String::from_utf8(body).context("subscription is not utf-8")
 }
 
 /// Fetches the GeoIP MMDB referenced by a Mihomo profile. It has a larger cap and timeout
 /// than a subscription body because the database is several megabytes.
-pub async fn fetch_geoip_bytes_public(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
-    fetch_bytes(url, headers, MAX_GEOIP_BYTES, GEOIP_TIMEOUT, false).await
+pub async fn fetch_geoip_bytes_public(
+    url: &str,
+    headers: &[(String, String)],
+    options: &FetchOptions,
+) -> Result<Vec<u8>> {
+    fetch_bytes(url, headers, MAX_GEOIP_BYTES, GEOIP_TIMEOUT, false, options).await
 }
 
 async fn fetch_bytes(
@@ -62,6 +113,7 @@ async fn fetch_bytes(
     max_bytes: usize,
     timeout: Duration,
     allow_internal_initial: bool,
+    options: &FetchOptions,
 ) -> Result<Vec<u8>> {
     let mut current = url::Url::parse(url).context("parse subscription url")?;
     let deadline = tokio::time::Instant::now() + timeout;
@@ -71,42 +123,97 @@ async fn fetch_bytes(
         if remaining.is_zero() {
             bail!("subscription request timed out");
         }
-        let resolved = match tokio::time::timeout(
-            remaining,
-            validate_target(&current, allow_internal_initial && hops == 0),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_) => bail!("subscription request timed out"),
+        let (status, location, body) = if let Some(protector) = options.protector.as_deref() {
+            match tokio::time::timeout(
+                remaining,
+                fetch_protected::fetch_once(
+                    &current,
+                    headers,
+                    max_bytes,
+                    protector,
+                    options.dns_upstream,
+                    allow_internal_initial && hops == 0,
+                ),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => bail!("subscription request timed out"),
+            }
+        } else {
+            let resolved = match tokio::time::timeout(
+                remaining,
+                validate_target(&current, allow_internal_initial && hops == 0),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => bail!("subscription request timed out"),
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("subscription request timed out");
+            }
+            let mut builder = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none());
+            if let Some((host, addresses)) = &resolved {
+                builder = builder.resolve_to_addrs(host, addresses);
+            }
+            let client = builder
+                .build()
+                .map_err(reqwest::Error::without_url)
+                .context("build subscription client")?;
+            let mut request = client.get(current.clone()).timeout(remaining);
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            let mut response = request
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("fetch subscription")?;
+            let status = response.status();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                (status.as_u16(), location, Vec::new())
+            } else {
+                if !status.is_success() {
+                    bail!("subscription returned HTTP {}", status.as_u16());
+                }
+                if let Some(length) = response.content_length()
+                    && length > max_bytes as u64
+                {
+                    bail!("subscription declares {length} bytes, over the {max_bytes} byte cap");
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+                    .context("read subscription body")?
+                {
+                    if body.len() + chunk.len() > max_bytes {
+                        bail!("subscription is over the {max_bytes} byte cap");
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                return Ok(body);
+            }
         };
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            bail!("subscription request timed out");
-        }
-        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-        if let Some((host, addresses)) = &resolved {
-            builder = builder.resolve_to_addrs(host, addresses);
-        }
-        let client = builder.build().context("build subscription client")?;
-        let mut request = client.get(current.clone()).timeout(remaining);
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let mut response = request.send().await.context("fetch subscription")?;
-        let status = response.status();
-        if status.is_redirection() {
-            let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+        if (300..400).contains(&status) {
+            let Some(location) = location else {
                 bail!("subscription redirect has no Location");
             };
             if hops >= MAX_REDIRECTS {
                 bail!("subscription has too many redirects");
             }
-            let location = location
-                .to_str()
-                .context("subscription redirect Location is not text")?;
             let next = current
-                .join(location)
+                .join(&location)
                 .context("invalid subscription redirect")?;
             if !matches!(next.scheme(), "http" | "https") {
                 bail!("subscription redirect must stay on http or https");
@@ -117,21 +224,6 @@ async fn fetch_bytes(
             hops += 1;
             current = next;
             continue;
-        }
-        if !status.is_success() {
-            bail!("subscription returned HTTP {}", status.as_u16());
-        }
-        if let Some(length) = response.content_length()
-            && length > max_bytes as u64
-        {
-            bail!("subscription declares {length} bytes, over the {max_bytes} byte cap");
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.context("read subscription body")? {
-            if body.len() + chunk.len() > max_bytes {
-                bail!("subscription is over the {max_bytes} byte cap");
-            }
-            body.extend_from_slice(&chunk);
         }
         return Ok(body);
     }
@@ -309,5 +401,26 @@ mod tests {
             format!("{error:#}").contains("internal address"),
             "{error:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn reqwest_error_redacts_subscription_token_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let secret_url = format!("http://127.0.0.1:{port}/api/sub/secret-sub-token-999/xp-client");
+        let error = fetch_bytes(
+            &secret_url,
+            &[],
+            1024,
+            Duration::from_secs(2),
+            true,
+            &FetchOptions::default(),
+        )
+        .await
+        .expect_err("closed port must fail");
+        let rendered = format!("{error:#}");
+        assert!(!rendered.contains("secret-sub-token-999"), "{rendered}");
+        assert!(!rendered.contains("/api/sub/"), "{rendered}");
     }
 }

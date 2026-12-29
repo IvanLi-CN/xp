@@ -11,3 +11,8 @@ pub use outbound::{
     TransportError, TransportSpec,
 };
 pub use xp_proxy_core::XmuxSettings;
+#[cfg(unix)]
+pub use xp_proxy_core::socket_protect::socket_protector_fn;
+pub use xp_proxy_core::socket_protect::{
+    IfIndexSocketProtector, InterfaceSocketProtector, SocketProtector,
+};

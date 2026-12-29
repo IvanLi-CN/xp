@@ -220,6 +220,21 @@ impl RoutingConfig {
 }
 
 impl CompiledRouting {
+    /// Resolves the `MATCH` rule target to a live endpoint id, when present.
+    pub fn default_match_endpoint<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<String> {
+        let rule = self
+            .rules
+            .iter()
+            .find(|rule| matches!(rule.matcher, Matcher::Match))?;
+        match self.groups.resolve_target_readonly(&rule.target) {
+            ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn decide(&self, mode: RoutingMode, context: &FlowContext<'_>) -> PolicyTarget {
         match mode {
             RoutingMode::Direct => PolicyTarget::Direct,
@@ -239,8 +254,51 @@ impl CompiledRouting {
         }
     }
 
+    /// Evaluates rules lazily resolving `dest` via `resolve` only on a non-`no-resolve` IP/GEOIP
+    /// rule when `context.dest` is absent and `context.domain` is present (ADR 0057).
+    pub async fn decide_async<F, Fut>(
+        &self,
+        mode: RoutingMode,
+        context: FlowContext<'_>,
+        mut resolve: F,
+    ) -> (PolicyTarget, Option<IpAddr>)
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Option<IpAddr>>,
+    {
+        match mode {
+            RoutingMode::Direct => (PolicyTarget::Direct, context.dest),
+            RoutingMode::Global => (PolicyTarget::Group("GLOBAL".to_owned()), context.dest),
+            RoutingMode::Rule => {
+                let domain = context
+                    .domain
+                    .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase());
+                let mut ctx = context;
+                let mut attempted = false;
+                for rule in &self.rules {
+                    if ctx.dest.is_none()
+                        && !attempted
+                        && let Some(host) = domain.as_deref()
+                        && rule.matcher.needs_dest_resolve(&ctx, Some(host))
+                    {
+                        attempted = true;
+                        ctx.dest = resolve(host.to_owned()).await;
+                    }
+                    if rule.matches(&ctx, domain.as_deref()) {
+                        return (rule.target.clone(), ctx.dest);
+                    }
+                }
+                (PolicyTarget::Direct, ctx.dest)
+            }
+        }
+    }
+
     pub fn resolve(&self, target: &PolicyTarget) -> ResolvedTarget {
         self.groups.resolve_target(target)
+    }
+
+    pub fn resolve_with_chain(&self, target: &PolicyTarget) -> crate::policy_groups::RouteDecision {
+        self.groups.resolve_target_with_chain(target)
     }
 
     pub fn resolve_readonly(&self, target: &PolicyTarget) -> ResolvedTarget {
@@ -316,10 +374,12 @@ enum Matcher {
     Ip {
         net: IpNet,
         source: bool,
+        no_resolve: bool,
     },
     IpSuffix {
         suffix: IpSuffix,
         source: bool,
+        no_resolve: bool,
     },
     Port {
         ranges: PortRanges,
@@ -331,10 +391,12 @@ enum Matcher {
     GeoIp {
         table: Arc<GeoIpTable>,
         source: bool,
+        no_resolve: bool,
     },
     RuleSet {
         set: Arc<CompiledRuleSet>,
         source: bool,
+        no_resolve: bool,
     },
     Logic(LogicOp, Vec<Matcher>),
     Match,
@@ -347,6 +409,83 @@ impl CompiledRule {
 }
 
 impl Matcher {
+    pub(super) fn has_resolvable_dest(&self) -> bool {
+        match self {
+            Matcher::Ip {
+                source: false,
+                no_resolve: false,
+                ..
+            }
+            | Matcher::IpSuffix {
+                source: false,
+                no_resolve: false,
+                ..
+            }
+            | Matcher::GeoIp {
+                source: false,
+                no_resolve: false,
+                ..
+            } => true,
+            Matcher::RuleSet {
+                set,
+                source: false,
+                no_resolve: false,
+            } => set.has_resolvable_dest(),
+            Matcher::Logic(_, rules) => rules.iter().any(Matcher::has_resolvable_dest),
+            _ => false,
+        }
+    }
+
+    pub(super) fn needs_dest_resolve(
+        &self,
+        context: &FlowContext<'_>,
+        domain: Option<&str>,
+    ) -> bool {
+        if context.dest.is_some() || domain.is_none() {
+            return false;
+        }
+        match self {
+            Matcher::Ip {
+                source: false,
+                no_resolve: false,
+                ..
+            }
+            | Matcher::IpSuffix {
+                source: false,
+                no_resolve: false,
+                ..
+            }
+            | Matcher::GeoIp {
+                source: false,
+                no_resolve: false,
+                ..
+            } => true,
+            Matcher::RuleSet {
+                set,
+                source: false,
+                no_resolve: false,
+            } => !set.matches_without_dest(context, domain) && set.has_resolvable_dest(),
+            Matcher::Logic(op, rules) => match op {
+                LogicOp::And => {
+                    let definite_false = rules.iter().any(|r| {
+                        !r.needs_dest_resolve(context, domain) && !r.matches(context, domain)
+                    });
+                    !definite_false && rules.iter().any(|r| r.needs_dest_resolve(context, domain))
+                }
+                LogicOp::Or => {
+                    let definite_true = rules.iter().any(|r| {
+                        !r.needs_dest_resolve(context, domain) && r.matches(context, domain)
+                    });
+                    !definite_true && rules.iter().any(|r| r.needs_dest_resolve(context, domain))
+                }
+                LogicOp::Not => rules
+                    .first()
+                    .is_some_and(|r| r.needs_dest_resolve(context, domain)),
+            },
+            _ => false,
+        }
+    }
+
     fn matches(&self, context: &FlowContext<'_>, domain: Option<&str>) -> bool {
         match self {
             Matcher::Match => true,
@@ -367,11 +506,11 @@ impl Matcher {
             Matcher::DomainWildcard(pattern) => {
                 domain.is_some_and(|name| wildcard_matches(pattern, name))
             }
-            Matcher::Ip { net, source } => {
+            Matcher::Ip { net, source, .. } => {
                 let address = if *source { context.src } else { context.dest };
                 address.is_some_and(|address| net.contains(address))
             }
-            Matcher::IpSuffix { suffix, source } => {
+            Matcher::IpSuffix { suffix, source, .. } => {
                 let address = if *source { context.src } else { context.dest };
                 address.is_some_and(|address| suffix.matches(address))
             }
@@ -388,11 +527,11 @@ impl Matcher {
             Matcher::ProcessName(expected) => context
                 .process
                 .is_some_and(|name| name.eq_ignore_ascii_case(expected)),
-            Matcher::GeoIp { table, source } => {
+            Matcher::GeoIp { table, source, .. } => {
                 let address = if *source { context.src } else { context.dest };
                 address.is_some_and(|address| table.contains(address))
             }
-            Matcher::RuleSet { set, source } => {
+            Matcher::RuleSet { set, source, .. } => {
                 if *source {
                     let swapped = FlowContext {
                         dest: context.src,

@@ -1,0 +1,547 @@
+//! Stateful in-process session manager shared by desktop and mobile shells (ADR 0056).
+
+use crate::config::{
+    ClientConfig, ClientIngressConfig, ClientIngressMode, DnsConfig, LimitsConfig, ProjectionState,
+    SubscriptionConfig, TunConfig, ensure_client_key,
+};
+use crate::daemon_util::{
+    prune_empty_groups, prune_invalid_group_selections, remap_endpoint_references, usable_endpoints,
+};
+use crate::metrics::MetricsSnapshot;
+use crate::packet_io::PacketIo;
+use crate::profile::ResourceProfile;
+use crate::routing::{RoutingConfig, RoutingMode};
+use crate::runtime::{ClientRuntime, RuntimeOptions};
+use crate::session_view::{SessionView, ViewInputs, build_session_view};
+use crate::store;
+use crate::subscription;
+use anyhow::{Context, Result, ensure};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use xp_transport::SocketProtector;
+
+/// Single-process session coordinator owning config persistence and an active `ClientRuntime`.
+pub struct ClientSession {
+    config_path: PathBuf,
+    profile: ResourceProfile,
+    config: ClientConfig,
+    runtime: Option<ClientRuntime>,
+    protector: Option<Arc<dyn SocketProtector>>,
+    connected_since: Option<Instant>,
+    last_sync_error: Option<String>,
+}
+
+impl ClientSession {
+    /// Loads an existing `schema_version: 1` document or creates safe terminal defaults.
+    pub fn load_or_init(config_path: PathBuf, default_profile: ResourceProfile) -> Result<Self> {
+        let mut profile = default_profile;
+        let config = if config_path.exists() {
+            let mut loaded = ClientConfig::load(&config_path)?;
+            if loaded.ingress.is_none() {
+                loaded.ingress = Some(ClientIngressConfig::default());
+            }
+            if loaded.ingress.as_ref().is_some_and(|i| i.low_memory_hard) {
+                profile = ResourceProfile::Hard;
+            }
+            loaded
+        } else {
+            default_terminal_config(profile)
+        };
+        Ok(Self {
+            config_path,
+            profile,
+            config,
+            runtime: None,
+            protector: None,
+            connected_since: None,
+            last_sync_error: None,
+        })
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn profile(&self) -> ResourceProfile {
+        self.profile
+    }
+
+    pub fn config(&self) -> &ClientConfig {
+        &self.config
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    pub fn mixed_listen(&self) -> std::net::SocketAddr {
+        self.config
+            .ingress
+            .as_ref()
+            .unwrap_or(&ClientIngressConfig::default())
+            .mixed_listen
+    }
+
+    pub fn active_local_proxy_addr(&self) -> Option<std::net::SocketAddr> {
+        self.runtime
+            .as_ref()
+            .and_then(ClientRuntime::local_proxy_addr)
+    }
+
+    /// Starts the embedded runtime using the configured ingress mode and optional protector.
+    pub async fn connect(&mut self, protector: Option<Arc<dyn SocketProtector>>) -> Result<()> {
+        if self.runtime.is_some() {
+            self.disconnect().await;
+        }
+        let ingress = self.config.ingress.clone().unwrap_or_default();
+        let listen = match ingress.mode {
+            ClientIngressMode::SystemProxy => Some(ingress.mixed_listen),
+            ClientIngressMode::Tun => None,
+        };
+        let options = RuntimeOptions {
+            profile: self.profile,
+            protector: protector.clone(),
+            local_proxy_listen: listen,
+        };
+        let runtime = ClientRuntime::start(&self.config, options).await?;
+        self.protector = protector;
+        self.connected_since = Some(Instant::now());
+        self.runtime = Some(runtime);
+        Ok(())
+    }
+
+    /// Stops the active runtime and clears connection timing.
+    pub async fn disconnect(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown().await;
+        }
+        self.connected_since = None;
+    }
+
+    /// Attaches a platform `PacketIo` handle (Android `tunFd` or macOS `utun`) to the runtime.
+    pub fn attach_packet_io<P>(&self, io: P) -> Result<()>
+    where
+        P: PacketIo + Send + 'static,
+    {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .context("runtime must be started before attaching PacketIo")?;
+        runtime.attach_packet_io(io, &self.config.tun, &self.config)
+    }
+
+    pub fn detach_packet_io(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.detach_packet_io();
+        }
+    }
+
+    /// Attaches a pre-bound loopback mixed proxy listener to the active runtime.
+    pub fn attach_local_proxy(
+        &self,
+        listener: std::net::TcpListener,
+    ) -> Result<std::net::SocketAddr> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .context("runtime must be started before attaching local proxy")?;
+        runtime.attach_local_proxy(listener)
+    }
+
+    /// Updates outbound protection and rebuilds pools after Wi-Fi/cellular roaming or wake.
+    pub async fn notify_network_changed(
+        &mut self,
+        protector: Option<Arc<dyn SocketProtector>>,
+    ) -> Result<()> {
+        self.protector = protector.clone();
+        if let Some(runtime) = &self.runtime {
+            runtime
+                .notify_network_changed(&self.config, protector)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Switches routing mode, persists atomically, and hot-reloads the running snapshot.
+    pub async fn set_routing_mode(&mut self, mode: RoutingMode) -> Result<()> {
+        let mut candidate = self.config.clone();
+        candidate.routing.mode = mode;
+        self.commit_config(candidate).await
+    }
+
+    /// Persists a manual selection for a `Select` policy group (including `GLOBAL`).
+    pub async fn select_group_member(&mut self, group_name: &str, member: &str) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let resolved_member = candidate
+            .endpoints
+            .iter()
+            .find(|ep| ep.id == member || ep.name == member)
+            .map(|ep| ep.id.clone())
+            .unwrap_or_else(|| member.to_owned());
+        candidate
+            .routing
+            .group_selections
+            .insert(group_name.to_owned(), resolved_member.clone());
+        if group_name == "GLOBAL" {
+            let is_endpoint = candidate
+                .endpoints
+                .iter()
+                .any(|ep| ep.id == resolved_member);
+            if is_endpoint {
+                candidate.selected = resolved_member;
+            } else {
+                candidate.selected.clear();
+            }
+        }
+        self.commit_config(candidate).await
+    }
+
+    /// Strictly validates and applies raw Mihomo local rule lines without losing comments.
+    pub async fn save_local_rules_raw(&mut self, raw_text: &str) -> Result<usize> {
+        let mut candidate = self.config.clone();
+        candidate.routing.rules = raw_text
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .collect();
+        let count = candidate
+            .routing
+            .rules
+            .iter()
+            .filter(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
+            .count();
+        self.commit_config(candidate).await?;
+        Ok(count)
+    }
+
+    pub fn ingress_config(&self) -> ClientIngressConfig {
+        self.config.ingress.clone().unwrap_or_default()
+    }
+
+    /// Updates optional terminal shell preferences atomically without restarting the runtime.
+    pub fn update_ingress_prefs<F>(&mut self, edit: F) -> Result<()>
+    where
+        F: FnOnce(&mut ClientIngressConfig),
+    {
+        let mut candidate = self.config.clone();
+        let mut ingress = candidate.ingress.unwrap_or_default();
+        edit(&mut ingress);
+        candidate.ingress = Some(ingress);
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    /// Switches `ResourceProfile` (`soft`/`hard`), persisting and restarting active runtime.
+    pub async fn set_resource_profile(&mut self, profile: ResourceProfile) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let mut ingress = candidate.ingress.unwrap_or_default();
+        ingress.low_memory_hard = profile == ResourceProfile::Hard;
+        candidate.ingress = Some(ingress);
+        candidate.validate_with(profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.profile = profile;
+        self.config = candidate;
+        if self.runtime.is_some() {
+            let protector = self.protector.clone();
+            self.disconnect().await;
+            self.connect(protector).await?;
+        }
+        Ok(())
+    }
+
+    /// Updates terminal ingress mode (`SystemProxy` or `Tun`) and saves atomically.
+    pub async fn set_ingress_mode(&mut self, mode: ClientIngressMode) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let mut ingress = candidate.ingress.unwrap_or_default();
+        ingress.mode = mode;
+        candidate.ingress = Some(ingress);
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    /// Updates Android per-app exclusion list and saves atomically.
+    pub async fn set_disallowed_apps(&mut self, apps: Vec<String>) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let mut ingress = candidate.ingress.unwrap_or_default();
+        ingress.disallowed_apps = apps;
+        candidate.ingress = Some(ingress);
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    /// Imports a URL (`http://`/`https://`), Mihomo YAML, `/xp-client` projection, or URI list.
+    pub async fn import_text_or_url(&mut self, input: &str) -> Result<usize> {
+        let trimmed = input.trim();
+        ensure!(!trimmed.is_empty(), "subscription input is empty");
+        let result = self.import_inner(trimmed).await;
+        match result {
+            Ok(count) => {
+                self.last_sync_error = None;
+                Ok(count)
+            }
+            Err(error) => {
+                self.last_sync_error = Some(format!("{error:#}"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Refreshes the configured subscription URL using `no_proxy` and the active protector.
+    pub async fn refresh_subscription(&mut self) -> Result<usize> {
+        let url = self
+            .config
+            .subscription
+            .as_ref()
+            .map(|sub| sub.url.clone())
+            .context("no subscription URL configured")?;
+        self.import_text_or_url(&url).await
+    }
+
+    async fn import_inner(&mut self, trimmed: &str) -> Result<usize> {
+        let mut candidate = self.config.clone();
+        let client_key = ensure_client_key(&mut candidate)?;
+        let fetch_options = self
+            .runtime
+            .as_ref()
+            .map(ClientRuntime::fetch_options)
+            .unwrap_or_else(|| crate::fetch::FetchOptions {
+                protector: self.protector.clone(),
+                dns_upstream: candidate.dns.effective_bootstrap_addr().ok(),
+            });
+        let headers = self.pull_headers();
+        let (source_url, body) =
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let text = crate::fetch::fetch_text_with_options(trimmed, &headers, &fetch_options)
+                    .await
+                    .context("fetch subscription")?;
+                (Some(trimmed.to_owned()), text)
+            } else {
+                (None, trimmed.to_owned())
+            };
+
+        let report = subscription::import_text_resolved_with_options(
+            &body,
+            &client_key,
+            &headers,
+            &fetch_options,
+        )
+        .await?;
+        let authoritative = report.policy.is_some();
+        let (usable, _dropped) = usable_endpoints(&candidate, report.endpoints);
+        if !authoritative && usable.is_empty() {
+            anyhow::bail!("subscription yielded no supported endpoints");
+        }
+        let old_endpoints = std::mem::replace(&mut candidate.endpoints, usable);
+        if let Some(policy) = report.policy {
+            candidate.projection = Some(ProjectionState {
+                generation: policy.generation,
+                interval_secs: policy.interval_secs,
+                preferred_selected: policy.preferred_selected,
+                quota: policy.quota,
+            });
+            candidate.routing.proxy_groups.clear();
+            candidate.routing.subscription_rules.clear();
+            candidate.routing.rule_providers.clear();
+            candidate.routing.geoip.clear();
+            candidate.routing.sub_rules.clear();
+        } else {
+            candidate.projection = None;
+            if let Some(mode) = report.mode {
+                candidate.routing.mode = mode;
+            }
+            if let Some(rules) = report.rules {
+                candidate.routing.subscription_rules = rules;
+            }
+            if let Some(groups) = report.groups {
+                candidate.routing.proxy_groups = groups;
+            }
+            if let Some(providers) = report.rule_providers {
+                candidate.routing.rule_providers = providers;
+            }
+            if let Some(geoip) = report.geoip {
+                candidate.routing.geoip = geoip;
+            }
+            if let Some(sub_rules) = report.sub_rules {
+                candidate.routing.sub_rules = sub_rules;
+            }
+        }
+
+        remap_endpoint_references(&mut candidate, &old_endpoints);
+        prune_empty_groups(&mut candidate);
+        prune_invalid_group_selections(&mut candidate);
+
+        if authoritative && candidate.endpoints.is_empty() {
+            candidate.selected.clear();
+        } else if candidate.selected.is_empty()
+            || !candidate
+                .endpoints
+                .iter()
+                .any(|ep| ep.id == candidate.selected)
+        {
+            let preferred = candidate
+                .projection
+                .as_ref()
+                .map(|p| p.preferred_selected.as_str())
+                .filter(|id| !id.is_empty() && candidate.endpoints.iter().any(|ep| ep.id == *id));
+            candidate.selected = preferred
+                .map(str::to_owned)
+                .or_else(|| candidate.endpoints.first().map(|ep| ep.id.clone()))
+                .unwrap_or_default();
+        }
+
+        if let Some(url) = source_url {
+            let interval_secs = candidate
+                .subscription
+                .as_ref()
+                .and_then(|s| s.interval_secs);
+            candidate.subscription = Some(SubscriptionConfig {
+                url,
+                updated_at: crate::refresh::now_stamp(),
+                interval_secs,
+            });
+        }
+
+        let imported = candidate.endpoints.len();
+        candidate.validate_with(self.profile)?;
+
+        // Authoritative empty projection persists first, then stops the runtime (REQ-MC-EMPTY).
+        if authoritative && candidate.endpoints.is_empty() {
+            store::save(&self.config_path, &candidate)?;
+            self.config = candidate;
+            self.disconnect().await;
+            return Ok(0);
+        }
+        store::save(&self.config_path, &candidate)?;
+        if let Some(runtime) = &self.runtime
+            && let Err(error) = runtime.reload(&candidate).await
+        {
+            let _ = store::save(&self.config_path, &self.config);
+            return Err(error);
+        }
+        self.config = candidate;
+        Ok(imported)
+    }
+
+    async fn commit_config(&mut self, candidate: ClientConfig) -> Result<()> {
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        if let Some(runtime) = &self.runtime
+            && let Err(error) = runtime.reload(&candidate).await
+        {
+            let _ = store::save(&self.config_path, &self.config);
+            return Err(error);
+        }
+        self.config = candidate;
+        Ok(())
+    }
+
+    fn pull_headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![(
+            "x-xp-client-version".to_owned(),
+            crate::version().to_owned(),
+        )];
+        if let Ok(device_id) = store::ensure_device_id(&self.config_path) {
+            headers.push(("x-xp-client-device".to_owned(), device_id));
+        }
+        headers
+    }
+
+    /// Produces a credential-free UI view snapshot from current config and live runtime.
+    pub fn snapshot_view(&self, connecting: bool) -> SessionView {
+        let live_snapshot = self.runtime.as_ref().map(|rt| rt.dispatcher().snapshot());
+        let live_routing = live_snapshot.as_deref().map(|snapshot| &snapshot.rules);
+        let health_arc = live_routing.map(|rules| rules.groups.health());
+        let metrics = match &self.runtime {
+            Some(runtime) => runtime.metrics().snapshot(),
+            None => zero_metrics(),
+        };
+        let connected_seconds = self
+            .connected_since
+            .map(|start| start.elapsed().as_secs())
+            .unwrap_or(0);
+        build_session_view(ViewInputs {
+            config: &self.config,
+            profile: self.profile,
+            connected: self.runtime.is_some(),
+            connecting,
+            connected_seconds,
+            live_routing,
+            health: health_arc.as_deref(),
+            last_sync_error: self.last_sync_error.as_deref(),
+            metrics,
+        })
+    }
+}
+
+fn default_terminal_config(profile: ResourceProfile) -> ClientConfig {
+    let limits = match profile {
+        ResourceProfile::Soft => LimitsConfig {
+            max_connections: 1024,
+            tcp_buffer_kib: 64,
+        },
+        ResourceProfile::Hard => LimitsConfig {
+            max_connections: 256,
+            tcp_buffer_kib: 16,
+        },
+    };
+    ClientConfig {
+        schema_version: 1,
+        wan_iface: None,
+        tun: TunConfig {
+            name: "xp0".to_owned(),
+            mtu: 1420,
+        },
+        limits,
+        dns: DnsConfig {
+            upstream: "1.1.1.1:53".to_owned(),
+            bootstrap_upstream: Some("223.5.5.5:53".to_owned()),
+            cache_entries: match profile {
+                ResourceProfile::Soft => 4096,
+                ResourceProfile::Hard => 512,
+            },
+        },
+        server: None,
+        endpoints: Vec::new(),
+        selected: String::new(),
+        subscription: None,
+        projection: None,
+        reality_private_key: None,
+        ingress: Some(ClientIngressConfig::default()),
+        routing: RoutingConfig {
+            mode: RoutingMode::Rule,
+            ..RoutingConfig::default()
+        },
+    }
+}
+
+fn zero_metrics() -> MetricsSnapshot {
+    MetricsSnapshot {
+        uptime_seconds: 0,
+        connections_active: 0,
+        connections_total: 0,
+        bytes_from_lan: 0,
+        bytes_to_lan: 0,
+        dns_queries: 0,
+        dns_dropped: 0,
+        bytes_from_flow: 0,
+        packets_from_lan: 0,
+        packets_to_lan: 0,
+        syns_seen: 0,
+        direct_flows: 0,
+        proxy_flows: 0,
+        rejected_flows: 0,
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

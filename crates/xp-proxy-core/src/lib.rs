@@ -5,6 +5,7 @@ pub mod fallback;
 pub mod hysteria2;
 pub mod metrics;
 pub mod reality;
+pub mod socket_protect;
 pub mod ss2022;
 pub mod tls13;
 pub mod tls_hello;

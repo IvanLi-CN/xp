@@ -1,0 +1,632 @@
+import { LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import {
+    RuleDiagnosticItem,
+    RuleProviderItem,
+    RuleRowItem,
+    SyntaxChipItem,
+} from "models.slint";
+import { IconBack } from "icons.slint";
+
+export component RulesView inherits Rectangle {
+    in property <string> head-meta: "";
+    in-out property <string> active-tab: "chain"; // "chain" | "raw" | "sets"
+    in-out property <string> source-filter: "all"; // "all" | "local" | "subscription"
+    in-out property <string> search-query: "";
+    in property <string> chain-count-text: "";
+    in property <string> shadow-warning: "";
+    in property <[RuleDiagnosticItem]> diagnostics: [];
+    in property <[RuleRowItem]> rules: [];
+    in property <bool> show-implicit-tail: false;
+    in property <[string]> target-chips: [];
+    in property <[SyntaxChipItem]> syntax-chips: [];
+    in-out property <string> raw-rules-text: "";
+    in property <string> editor-error: "";
+    in property <string> sets-summary: "";
+    in property <[RuleProviderItem]> providers: [];
+    in property <[string]> geoip-codes: [];
+
+    callback go-back();
+    callback search-changed(string);
+    callback source-filter-changed(string);
+    callback insert-raw-snippet(string);
+    callback reset-raw-rules();
+    callback save-raw-rules(string);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Header
+        Rectangle {
+            height: 46px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 14px;
+                alignment: space-between;
+
+                Rectangle {
+                    width: 96px;
+                    height: 32px;
+                    y: 7px;
+                    border-radius: 8px;
+                    background: back-ta.has-hover ? Theme.surface-alt : transparent;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        spacing: 3px;
+                        IconBack { tint: Theme.fg; icon-size: 16px; y: 8px; }
+                        Text {
+                            text: "分流规则";
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 650;
+                            vertical-alignment: center;
+                        }
+                    }
+                    back-ta := TouchArea { clicked => { root.go-back(); } }
+                }
+
+                Text {
+                    text: root.head-meta;
+                    color: Theme.fg-soft;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Underline Tabs
+        Rectangle {
+            height: 36px;
+            Rectangle { y: 35px; height: 1px; width: parent.width; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 8px;
+                alignment: start;
+
+                for tab in [
+                    { id: "chain", label: "生效链路" },
+                    { id: "raw", label: "本地原文" },
+                    { id: "sets", label: "规则集" },
+                ]: Rectangle {
+                    width: 72px;
+                    height: 36px;
+                    Text {
+                        text: tab.label;
+                        color: root.active-tab == tab.id ? Theme.accent : Theme.fg-soft;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.active-tab == tab.id: Rectangle {
+                        y: 34px;
+                        x: 6px;
+                        width: parent.width - 12px;
+                        height: 2px;
+                        background: Theme.accent;
+                    }
+                    TouchArea { clicked => { root.active-tab = tab.id; } }
+                }
+            }
+        }
+
+        // Tab 1: Ordered Evaluation Pipeline
+        if root.active-tab == "chain": ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 10px;
+                padding-bottom: 18px;
+                spacing: 9px;
+
+                LineEdit {
+                    height: 34px;
+                    text <=> root.search-query;
+                    placeholder-text: "搜索类型、域名/IP、规则集或目标策略组…";
+                    edited(txt) => { root.search-changed(txt); }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 8px;
+
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 8px;
+                        background: Theme.surface-alt;
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            for f in [
+                                { id: "all", label: "全部" },
+                                { id: "local", label: "本地前置" },
+                                { id: "subscription", label: "订阅规则" },
+                            ]: Rectangle {
+                                width: 64px;
+                                border-radius: 6px;
+                                background: root.source-filter == f.id
+                                    ? Theme.surface : transparent;
+                                Text {
+                                    text: f.label;
+                                    color: root.source-filter == f.id
+                                        ? Theme.fg : Theme.fg-soft;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    clicked => { root.source-filter-changed(f.id); }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: root.chain-count-text;
+                        color: Theme.fg-soft;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.shadow-warning != "": Rectangle {
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.warn.with-alpha(0.32);
+                    background: Theme.warn-soft;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text {
+                            text: root.shadow-warning;
+                            color: Theme.fg;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.diagnostics.length > 0: Rectangle {
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.warn.with-alpha(0.32);
+                    background: Theme.warn-soft;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 3px;
+                        Text {
+                            text: "订阅编译诊断（" + root.diagnostics.length + " 条跳过或归一）";
+                            color: Theme.warn;
+                            font-size: 11.5px;
+                            font-weight: 650;
+                        }
+                        for d in root.diagnostics: Text {
+                            text: d.source + " 第 " + d.line + " 行：" + d.reason;
+                            color: Theme.fg;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.surface;
+                    clip: true;
+
+                    VerticalLayout {
+                        spacing: 0px;
+
+                        for rule in root.rules: Rectangle {
+                            background: transparent;
+                            opacity: rule.shadowed ? 0.55 : 1.0;
+
+                            VerticalLayout {
+                                spacing: 0px;
+                                HorizontalLayout {
+                                    padding: 9px;
+                                    spacing: 8px;
+                                    alignment: space-between;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            alignment: start;
+                                            Text {
+                                                text: "#" + rule.ordinal;
+                                                color: Theme.fg-faint;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                            }
+                                            Rectangle {
+                                                height: 18px;
+                                                border-radius: 4px;
+                                                background: rule.is-local
+                                                    ? Theme.accent-soft : Theme.surface-alt;
+                                                HorizontalLayout {
+                                                    padding-left: 5px;
+                                                    padding-right: 5px;
+                                                    Text {
+                                                        text: rule.source-label;
+                                                        color: rule.is-local
+                                                            ? Theme.accent : Theme.fg-soft;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: rule.rule-type;
+                                                color: Theme.fg-soft;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                            }
+                                            if rule.flags != "": Text {
+                                                text: rule.flags;
+                                                color: Theme.fg-soft;
+                                                font-size: 11px;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: rule.payload;
+                                            color: Theme.fg;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                        }
+
+                                        if rule.sub-note != "": Text {
+                                            text: rule.sub-note;
+                                            color: Theme.fg-faint;
+                                            font-size: 11px;
+                                        }
+                                    }
+
+                                    if !rule.shadowed: Rectangle {
+                                        height: 24px;
+                                        y: 4px;
+                                        border-radius: 7px;
+                                        background: rule.target-kind == "direct"
+                                            ? Theme.ok-soft
+                                            : (rule.target-kind == "reject"
+                                                ? Theme.danger-soft : Theme.accent-soft);
+                                        HorizontalLayout {
+                                            padding-left: 7px;
+                                            padding-right: 7px;
+                                            Text {
+                                                text: rule.target;
+                                                color: rule.target-kind == "direct"
+                                                    ? Theme.ok
+                                                    : (rule.target-kind == "reject"
+                                                        ? Theme.danger : Theme.accent);
+                                                font-size: 11px;
+                                                font-weight: 650;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Theme.line; }
+                            }
+                        }
+
+                        if root.show-implicit-tail: Rectangle {
+                            height: 48px;
+                            background: Theme.bg;
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "默认 · 隐式兜底";
+                                        color: Theme.fg-soft;
+                                        font-size: 11px;
+                                    }
+                                    Text {
+                                        text: "未命中任何规则时";
+                                        color: Theme.fg;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                }
+                                Rectangle {
+                                    height: 24px;
+                                    y: 12px;
+                                    border-radius: 7px;
+                                    background: Theme.ok-soft;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: "DIRECT";
+                                            color: Theme.ok;
+                                            font-size: 11px;
+                                            font-weight: 650;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tab 2: Lossless Mihomo Raw Local Rules Editor
+        if root.active-tab == "raw": ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 10px;
+                padding-bottom: 18px;
+                spacing: 9px;
+
+                Text {
+                    text: "插入目标（策略组 / 内置动作）";
+                    color: Theme.fg-soft;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                ScrollView {
+                    height: 30px;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        for tgt in root.target-chips: Rectangle {
+                            height: 26px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            background: chip-ta.has-hover ? Theme.accent-soft : Theme.surface;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: tgt;
+                                    color: chip-ta.has-hover ? Theme.accent : Theme.fg;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            chip-ta := TouchArea {
+                                clicked => { root.insert-raw-snippet(tgt); }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "插入语法（Mihomo 原文，追加新行）";
+                    color: Theme.fg-soft;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                ScrollView {
+                    height: 30px;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        for syn in root.syntax-chips: Rectangle {
+                            height: 26px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            background: syn-ta.has-hover ? Theme.accent-soft : Theme.surface;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                Text {
+                                    text: syn.label;
+                                    color: syn-ta.has-hover ? Theme.accent : Theme.fg;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            syn-ta := TouchArea {
+                                clicked => { root.insert-raw-snippet(syn.snippet); }
+                            }
+                        }
+                    }
+                }
+
+                TextEdit {
+                    height: 220px;
+                    text <=> root.raw-rules-text;
+                }
+
+                if root.editor-error != "": Rectangle {
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.danger.with-alpha(0.35);
+                    background: Theme.danger-soft;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text {
+                            text: root.editor-error;
+                            color: Theme.danger;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "严格校验，优先级高于订阅";
+                        color: Theme.fg-soft;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            width: 78px;
+                            height: 30px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            background: Theme.bg;
+                            Text {
+                                text: "恢复已保存";
+                                color: Theme.fg;
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea { clicked => { root.reset-raw-rules(); } }
+                        }
+                        Rectangle {
+                            width: 84px;
+                            height: 30px;
+                            border-radius: 7px;
+                            background: Theme.accent;
+                            Text {
+                                text: "校验并应用";
+                                color: Theme.accent-fg;
+                                font-size: 11.5px;
+                                font-weight: 650;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            TouchArea { clicked => { root.save-raw-rules(root.raw-rules-text); } }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tab 3: Rule Providers & GeoIP
+        if root.active-tab == "sets": ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 10px;
+                padding-bottom: 18px;
+                spacing: 9px;
+
+                Text {
+                    text: root.sets-summary;
+                    color: Theme.fg-soft;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.surface;
+                    clip: true;
+
+                    VerticalLayout {
+                        spacing: 0px;
+
+                        if root.providers.length == 0 && root.geoip-codes.length == 0: Rectangle {
+                            height: 68px;
+                            Text {
+                                text: "当前未加载规则集。如需使用 RULE-SET，请切换为 Mihomo 订阅。";
+                                color: Theme.fg-soft;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        for p in root.providers: Rectangle {
+                            height: 52px;
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    padding-left: 11px;
+                                    padding-right: 11px;
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text {
+                                            text: p.name;
+                                            color: Theme.fg;
+                                            font-size: 12.5px;
+                                            font-weight: 650;
+                                        }
+                                        Text {
+                                            text: "behavior: " + p.behavior
+                                                + " · 引用 " + p.ref-count + " 条规则";
+                                            color: Theme.fg-soft;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: p.entries + " 条";
+                                            color: Theme.fg;
+                                            font-size: 12px;
+                                            font-weight: 650;
+                                            horizontal-alignment: right;
+                                        }
+                                        Text {
+                                            text: "已缓存";
+                                            color: Theme.fg-soft;
+                                            font-size: 11px;
+                                            horizontal-alignment: right;
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Theme.line; }
+                            }
+                        }
+
+                        for code in root.geoip-codes: Rectangle {
+                            height: 48px;
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                alignment: space-between;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "GeoIP (" + code + ")";
+                                        color: Theme.fg;
+                                        font-size: 12.5px;
+                                        font-weight: 650;
+                                    }
+                                    Text {
+                                        text: "供 GEOIP / SRC-GEOIP 规则查表匹配";
+                                        color: Theme.fg-soft;
+                                        font-size: 11px;
+                                    }
+                                }
+                                Text {
+                                    text: "已加载";
+                                    color: Theme.fg;
+                                    font-size: 12px;
+                                    font-weight: 650;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

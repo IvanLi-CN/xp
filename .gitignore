@@ -30,3 +30,10 @@ __pycache__/
 
 # Archify diagram artifacts (generated)
 /.archify/
+
+# Android generated build artifacts
+/android/.gradle
+/android/build
+/android/app/build
+/android/app/src/main/jniLibs
+/android/local.properties

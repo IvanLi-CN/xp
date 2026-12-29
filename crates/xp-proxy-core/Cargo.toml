@@ -29,6 +29,9 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 shadowsocks = { version = "1.24", default-features = false, features = ["aead-cipher-2022"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }

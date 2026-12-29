@@ -1,5 +1,6 @@
 //! Flow dispatch: every accepted socket becomes one routed outbound flow (ADR 0050).
 
+use crate::policy_groups::RouteDecision;
 use crate::routing::{CompiledRouting, FlowContext, PolicyTarget, ResolvedTarget, RoutingMode};
 use arc_swap::ArcSwap;
 use std::collections::{BTreeMap, HashMap};
@@ -8,9 +9,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::TcpSocket;
 use tokio::sync::Notify;
-use xp_transport::{Flow, Pool, Target};
+use xp_transport::{Flow, Pool, SocketProtector, Target};
 
 const DIRECT_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const RULE_DNS_PRIMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_800);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsRoute {
@@ -30,6 +32,10 @@ pub struct RoutingSnapshot {
     /// Endpoint selected for the legacy `PROXY` alias and the `GLOBAL` default.
     pub selected_endpoint: Option<String>,
     pub wan_iface: Option<String>,
+    /// Cross-platform outbound socket protector applied in TUN mode and direct dials.
+    pub protector: Option<Arc<dyn SocketProtector>>,
+    /// Controlled bootstrap DNS upstream used when direct dials resolve hostnames under TUN.
+    pub dns_upstream: SocketAddr,
     /// Identifies the selected endpoint without resolving it, so a mode/rule-only change does
     /// not discard the DNS cache while an endpoint replacement still does.
     pub endpoint_key: Option<String>,
@@ -40,7 +46,45 @@ pub struct RoutingSnapshot {
 impl RoutingSnapshot {
     pub fn decide(&self, context: &FlowContext<'_>) -> ResolvedTarget {
         let target = self.rules.decide(self.mode, context);
-        match self.rules.resolve(&target) {
+        self.resolve_policy_target(&target)
+    }
+
+    /// Evaluates routing rules on real traffic, touching visited groups for lazy health checks.
+    pub fn decide_routed(&self, context: &FlowContext<'_>) -> RouteDecision {
+        let target = self.rules.decide(self.mode, context);
+        self.resolve_policy_decision(&target)
+    }
+
+    /// Evaluates rules with controlled lazy DNS resolution for non-`no-resolve` IP/GEOIP rules.
+    pub async fn decide_async<F, Fut>(
+        &self,
+        context: FlowContext<'_>,
+        resolve: F,
+    ) -> (ResolvedTarget, Option<IpAddr>)
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Option<IpAddr>>,
+    {
+        let (target, dest) = self.rules.decide_async(self.mode, context, resolve).await;
+        (self.resolve_policy_target(&target), dest)
+    }
+
+    /// Same as [`decide_async`](Self::decide_async) but touches groups for passive dial tracking.
+    pub async fn decide_routed_async<F, Fut>(
+        &self,
+        context: FlowContext<'_>,
+        resolve: F,
+    ) -> (RouteDecision, Option<IpAddr>)
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Option<IpAddr>>,
+    {
+        let (target, dest) = self.rules.decide_async(self.mode, context, resolve).await;
+        (self.resolve_policy_decision(&target), dest)
+    }
+
+    fn resolve_policy_target(&self, target: &PolicyTarget) -> ResolvedTarget {
+        match self.rules.resolve(target) {
             ResolvedTarget::Proxy => self
                 .selected_endpoint
                 .clone()
@@ -48,6 +92,18 @@ impl RoutingSnapshot {
                 .unwrap_or(ResolvedTarget::Proxy),
             other => other,
         }
+    }
+
+    fn resolve_policy_decision(&self, target: &PolicyTarget) -> RouteDecision {
+        let mut decision = self.rules.resolve_with_chain(target);
+        if decision.target == ResolvedTarget::Proxy {
+            decision.target = self
+                .selected_endpoint
+                .clone()
+                .map(ResolvedTarget::Endpoint)
+                .unwrap_or(ResolvedTarget::Proxy);
+        }
+        decision
     }
 
     /// Path used for the DNS upstream. Global mode follows the `GLOBAL` group, matching the
@@ -75,12 +131,42 @@ impl RoutingSnapshot {
             RoutingMode::Rule => {
                 if self.pools.is_empty() {
                     DnsRoute::Direct
+                } else if let Some(id) = self.rules.groups.preferred_rule_dns_endpoint(&self.pools)
+                {
+                    DnsRoute::Endpoint(id)
                 } else {
-                    self.selected_endpoint
+                    let health = self.rules.groups.health();
+                    let pick_healthy_if_bad = |id: String| {
+                        if health.is_known_unhealthy(&id) {
+                            let mut keys: Vec<&String> = self.pools.keys().collect();
+                            keys.sort();
+                            keys.into_iter()
+                                .find(|cand| health.is_known_healthy(cand))
+                                .cloned()
+                                .unwrap_or(id)
+                        } else {
+                            id
+                        }
+                    };
+                    if let Some(id) = self.rules.default_match_endpoint(&self.pools) {
+                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
+                    } else if let Some(id) = self
+                        .selected_endpoint
                         .clone()
                         .filter(|id| self.pools.contains_key(id))
-                        .map(DnsRoute::Endpoint)
-                        .unwrap_or(DnsRoute::Direct)
+                    {
+                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
+                    } else {
+                        let mut keys: Vec<&String> = self.pools.keys().collect();
+                        keys.sort();
+                        keys.iter()
+                            .copied()
+                            .find(|cand| health.is_known_healthy(cand))
+                            .or_else(|| keys.first().copied())
+                            .cloned()
+                            .map(DnsRoute::Endpoint)
+                            .unwrap_or(DnsRoute::Direct)
+                    }
                 }
             }
         }
@@ -130,17 +216,70 @@ impl Dispatcher {
         target: &Target,
         decision: ResolvedTarget,
     ) -> io::Result<Flow> {
-        match decision {
-            ResolvedTarget::Direct => direct_connect(target, snapshot.wan_iface.as_deref()).await,
+        self.connect_routed_flow(
+            snapshot,
+            target,
+            &RouteDecision {
+                target: decision,
+                dynamic_groups: Vec::new(),
+            },
+            None,
+        )
+        .await
+    }
+
+    /// Opens one routed flow, reporting dial outcomes to dynamic groups and honoring local DNS.
+    pub async fn connect_routed_flow(
+        &self,
+        snapshot: &RoutingSnapshot,
+        target: &Target,
+        decision: &RouteDecision,
+        fallback_direct_ip: Option<IpAddr>,
+    ) -> io::Result<Flow> {
+        match &decision.target {
+            ResolvedTarget::Direct => {
+                direct_connect_with_fallback(
+                    target,
+                    fallback_direct_ip,
+                    snapshot.protector.as_deref(),
+                    snapshot.dns_upstream,
+                )
+                .await
+            }
             ResolvedTarget::Proxy => {
                 let id = snapshot
                     .selected_endpoint
                     .as_deref()
                     .ok_or_else(|| io::Error::other("no endpoint configured for proxy traffic"))?;
-                connect_pool(snapshot, id, target).await
+                let res = connect_pool(snapshot, id, target).await;
+                self.record_dial_result(snapshot, &decision.dynamic_groups, &res);
+                res
             }
-            ResolvedTarget::Endpoint(id) => connect_pool(snapshot, &id, target).await,
+            ResolvedTarget::Endpoint(id) => {
+                let res = connect_pool(snapshot, id, target).await;
+                self.record_dial_result(snapshot, &decision.dynamic_groups, &res);
+                res
+            }
             ResolvedTarget::Reject => Err(io::Error::other("flow rejected by policy")),
+        }
+    }
+
+    fn record_dial_result(
+        &self,
+        snapshot: &RoutingSnapshot,
+        dynamic_groups: &[String],
+        res: &io::Result<Flow>,
+    ) {
+        if dynamic_groups.is_empty() {
+            return;
+        }
+        match res {
+            Ok(_) => snapshot.rules.groups.on_dial_success(dynamic_groups),
+            Err(err) => snapshot.rules.groups.on_dial_failed(
+                dynamic_groups,
+                &err.to_string(),
+                std::time::Instant::now(),
+            ),
         }
     }
 
@@ -149,15 +288,40 @@ impl Dispatcher {
     pub async fn connect_dns(&self, target: &Target) -> io::Result<Flow> {
         let snapshot = self.snapshot.load_full();
         match snapshot.dns_route() {
-            DnsRoute::Direct => direct_connect(target, snapshot.wan_iface.as_deref()).await,
+            DnsRoute::Direct => {
+                direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream).await
+            }
             DnsRoute::Reject => Err(io::Error::other("DNS upstream rejected by policy")),
             DnsRoute::Endpoint(id) => {
                 let pool = snapshot
                     .pool_for(&id)
                     .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
-                pool.connect(target)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))
+                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 {
+                    let primary_err =
+                        match tokio::time::timeout(RULE_DNS_PRIMARY_TIMEOUT, pool.connect(target))
+                            .await
+                        {
+                            Ok(Ok(flow)) => return Ok(flow),
+                            Ok(Err(error)) => error.to_string(),
+                            Err(_) => format!("DNS upstream {id} timed out"),
+                        };
+                    if let Some(backup_id) = snapshot
+                        .rules
+                        .groups
+                        .backup_rule_dns_endpoint(&snapshot.pools, &id)
+                        && let Some(backup_pool) = snapshot.pool_for(&backup_id)
+                    {
+                        return backup_pool
+                            .connect(target)
+                            .await
+                            .map_err(|error| io::Error::other(error.to_string()));
+                    }
+                    Err(io::Error::other(primary_err))
+                } else {
+                    pool.connect(target)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string()))
+                }
             }
         }
     }
@@ -172,56 +336,79 @@ async fn connect_pool(snapshot: &RoutingSnapshot, id: &str, target: &Target) -> 
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
-pub(crate) async fn direct_connect(target: &Target, wan_iface: Option<&str>) -> io::Result<Flow> {
-    let ip: IpAddr = target
-        .host
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "direct target is not an IP"))?;
-    let address = SocketAddr::new(ip, target.port);
-    let socket = match address {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
-    };
-    if let Some(iface) = wan_iface {
-        bind_device(&socket, iface)?;
-    }
-    let stream = tokio::time::timeout(DIRECT_DIAL_TIMEOUT, socket.connect(address))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct dial timed out"))??;
-    Ok(Box::new(stream))
+pub(crate) async fn direct_connect(
+    target: &Target,
+    protector: Option<&dyn SocketProtector>,
+    dns_upstream: SocketAddr,
+) -> io::Result<Flow> {
+    direct_connect_with_fallback(target, None, protector, dns_upstream).await
 }
 
-#[cfg(target_os = "linux")]
-fn bind_device(socket: &TcpSocket, iface: &str) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let name = iface.as_bytes();
-    if name.is_empty() || name.len() >= 16 {
+pub(crate) async fn direct_connect_with_fallback(
+    target: &Target,
+    fallback_ip: Option<IpAddr>,
+    protector: Option<&dyn SocketProtector>,
+    dns_upstream: SocketAddr,
+) -> io::Result<Flow> {
+    let host = target
+        .host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(&target.host);
+    let addresses: Vec<SocketAddr> = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, target.port)],
+        Err(_) => {
+            let resolved = if protector.is_some() {
+                crate::dns::resolve_host_protected(host, dns_upstream, protector)
+                    .await
+                    .map(|ips| {
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(ip, target.port))
+                            .collect::<Vec<_>>()
+                    })
+            } else {
+                tokio::net::lookup_host((host, target.port))
+                    .await
+                    .map(|iter| iter.collect::<Vec<_>>())
+            };
+            match resolved {
+                Ok(list) if !list.is_empty() => list,
+                Ok(_) | Err(_) if fallback_ip.is_some() => {
+                    vec![SocketAddr::new(fallback_ip.unwrap(), target.port)]
+                }
+                Ok(_) => Vec::new(),
+                Err(err) => return Err(err),
+            }
+        }
+    };
+    if addresses.is_empty() {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid interface name",
+            io::ErrorKind::NotFound,
+            format!("no address for {host}"),
         ));
     }
-    // SAFETY: the option value is a readable slice of `name` and its length is passed
-    // alongside; the socket fd is valid for the duration of the call.
-    let rc = unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            name.as_ptr().cast(),
-            name.len() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+    let mut last_error = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
+    for address in addresses {
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        if let Some(protector) = protector {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                protector.protect_fd(socket.as_raw_fd(), address.is_ipv6())?;
+            }
+            #[cfg(not(unix))]
+            protector.protect_none()?;
+        }
+        match tokio::time::timeout(DIRECT_DIAL_TIMEOUT, socket.connect(address)).await {
+            Ok(Ok(stream)) => return Ok(Box::new(stream)),
+            Ok(Err(error)) => last_error = error,
+            Err(_) => {
+                last_error = io::Error::new(io::ErrorKind::TimedOut, "direct dial timed out");
+            }
+        }
     }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn bind_device(_socket: &TcpSocket, _iface: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "binding a socket to an interface requires Linux",
-    ))
+    Err(last_error)
 }

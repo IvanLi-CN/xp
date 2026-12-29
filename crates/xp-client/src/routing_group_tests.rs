@@ -12,7 +12,8 @@ fn group(name: &str, kind: crate::policy_groups::GroupType, proxies: &[&str]) ->
         timeout: None,
         default_selected: None,
         strategy: None,
-        lazy: false,
+        lazy: true,
+        max_failed_times: None,
         hidden: false,
         disable_udp: false,
     }
@@ -89,10 +90,10 @@ fn nested_group_health_uses_the_outer_test_url() {
             },
         )
         .expect("groups compile");
-    compiled
-        .groups
-        .health()
-        .record("b", "https://example.test/204", true, 12);
+    let health = compiled.groups.health();
+    health.record("a", "http://www.gstatic.com/generate_204", true, 5);
+    health.record("a", "https://example.test/204", false, 5000);
+    health.record("b", "https://example.test/204", true, 12);
     assert_eq!(
         compiled.resolve(&PolicyTarget::Group("Outer".into())),
         ResolvedTarget::Endpoint("b".into())

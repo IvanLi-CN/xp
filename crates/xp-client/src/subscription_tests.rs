@@ -695,3 +695,46 @@ fn geoip_object_records_extract_country_codes() {
         vec!["cn", "us"]
     );
 }
+
+#[test]
+fn skips_proxies_using_dialer_proxy_chaining() {
+    let profile = r#"
+mode: rule
+proxies:
+  - name: hk2-hy2
+    type: hysteria2
+    server: 198.51.100.10
+    port: 443
+    password: secret
+    sni: hk2.example.com
+  - name: hk2-hy2-chain
+    type: hysteria2
+    server: 198.51.100.10
+    port: 443
+    password: secret
+    sni: hk2.example.com
+    dialer-proxy: hop-group
+proxy-groups:
+  - name: hk2
+    type: fallback
+    proxies:
+      - hk2-hy2
+      - hk2-hy2-chain
+rules:
+  - MATCH,hk2
+"#;
+    let report = import_mihomo(profile, "").expect("import");
+    assert_eq!(report.endpoints.len(), 1);
+    assert_eq!(report.endpoints[0].name, "hk2-hy2");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|msg| msg.contains("hk2-hy2-chain") && msg.contains("dialer-proxy")),
+        "expected dialer-proxy skip diagnostic, got {:?}",
+        report.skipped
+    );
+    let groups = report.groups.expect("groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].proxies, vec!["hk2-hy2"]);
+}

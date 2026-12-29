@@ -460,21 +460,13 @@ pub(crate) fn create_tun(_config: &ClientConfig) -> Result<std::os::fd::OwnedFd>
 /// Drops the entries the configured dial options cannot carry, so one unsupported entry
 /// does not take a whole feed down with it.
 pub(crate) fn usable_endpoints(
-    config: &ClientConfig,
+    _config: &ClientConfig,
     endpoints: Vec<Endpoint>,
 ) -> (Vec<Endpoint>, Vec<String>) {
-    // The QUIC client has no interface binding, so a feed that mixes hysteria2 with the
-    // other transports stays importable: the entries it cannot honour are reported.
-    let bound = config.wan_iface.is_some();
     let mut kept = Vec::with_capacity(endpoints.len());
     let mut skipped = Vec::new();
     for endpoint in endpoints {
-        if bound && matches!(endpoint.server.transport, TransportConfig::Hysteria2 { .. }) {
-            skipped.push(format!(
-                "{}: hysteria2 needs wan_iface cleared",
-                endpoint.name
-            ));
-        } else if let Err(error) = validate_server(&endpoint.name, &endpoint.server, bound) {
+        if let Err(error) = validate_server(&endpoint.name, &endpoint.server) {
             // An entry the core would refuse must not be persisted: the next start would fail
             // its whole document and leave the device without a tunnel or an API.
             skipped.push(format!("{}: {error:#}", endpoint.name));

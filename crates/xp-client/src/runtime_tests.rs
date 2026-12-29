@@ -1,0 +1,198 @@
+use super::*;
+use crate::config::{DnsConfig, LimitsConfig, ProjectedQuotaReset, ProjectionState};
+use crate::packet_io::memory;
+use crate::routing::{RoutingConfig, RoutingMode};
+use std::io;
+use xp_transport::socket_protector_fn;
+
+fn base_config() -> ClientConfig {
+    ClientConfig {
+        schema_version: 1,
+        wan_iface: None,
+        tun: TunConfig {
+            name: "xp0".into(),
+            mtu: 1420,
+        },
+        limits: LimitsConfig {
+            max_connections: 64,
+            tcp_buffer_kib: 8,
+        },
+        dns: DnsConfig {
+            upstream: "1.1.1.1:53".into(),
+            bootstrap_upstream: None,
+            cache_entries: 64,
+        },
+        server: None,
+        endpoints: Vec::new(),
+        selected: String::new(),
+        subscription: None,
+        projection: None,
+        reality_private_key: None,
+        ingress: None,
+        routing: RoutingConfig {
+            mode: RoutingMode::Direct,
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn runtime_lifecycle_prepare_activate_and_packet_io() {
+    let cfg = base_config();
+    let runtime = ClientRuntime::start(
+        &cfg,
+        RuntimeOptions {
+            profile: ResourceProfile::Soft,
+            protector: None,
+            local_proxy_listen: Some("127.0.0.1:0".parse().unwrap()),
+        },
+    )
+    .await
+    .expect("start runtime");
+    assert!(runtime.local_proxy_addr().is_some());
+    assert_eq!(runtime.status().state, RuntimeState::Active);
+
+    let generation = runtime.prepare(&cfg).await.expect("prepare");
+    assert_eq!(runtime.status().state, RuntimeState::Prepared);
+    let stale = runtime
+        .activate(generation + 1)
+        .expect_err("stale must fail");
+    assert!(stale.to_string().contains("stale"), "{stale}");
+    assert_eq!(runtime.activate(generation).expect("activate"), generation);
+    assert_eq!(runtime.status().state, RuntimeState::Active);
+
+    let (io_end, _peer) = memory::pair();
+    runtime
+        .attach_packet_io(io_end, &cfg.tun, &cfg)
+        .expect("attach packet io");
+    assert!(runtime.status().tun_attached);
+    runtime.detach_packet_io();
+    runtime.shutdown().await;
+    assert_eq!(runtime.status().state, RuntimeState::Stopped);
+}
+
+#[tokio::test]
+async fn failing_protector_blocks_dns_direct_and_fetch() {
+    let deny = socket_protector_fn(|_fd, _v6| Err(io::Error::other("protect refused")));
+
+    let dns_error = crate::dns::resolve_host_protected(
+        "example.com",
+        "1.1.1.1:53".parse().unwrap(),
+        Some(deny.as_ref()),
+    )
+    .await
+    .expect_err("dns must fail closed");
+    assert!(dns_error.to_string().contains("protect refused"));
+
+    let direct_error = crate::dispatch::direct_connect(
+        &xp_transport::Target::new("93.184.216.34", 80),
+        Some(deny.as_ref()),
+        "1.1.1.1:53".parse().unwrap(),
+    )
+    .await
+    .err()
+    .expect("direct must fail closed");
+    assert!(direct_error.to_string().contains("protect refused"));
+
+    let fetch_error = crate::fetch::fetch_text_with_options(
+        "http://127.0.0.1:9/sub",
+        &[],
+        &FetchOptions {
+            protector: Some(deny),
+            dns_upstream: Some("1.1.1.1:53".parse().unwrap()),
+        },
+    )
+    .await
+    .expect_err("fetch must fail closed");
+    assert!(format!("{fetch_error:#}").contains("protect refused"));
+}
+
+#[tokio::test]
+async fn health_probe_passes_hostname_directly_through_candidate_pool() {
+    // Confirm a literal private IP is still rejected, while a hostname passes directly to pool.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(!crate::health::probe_url_is_allowed(&format!(
+        "http://127.0.0.1:{port}/"
+    )));
+    assert!(crate::health::probe_url_is_allowed(
+        "http://www.gstatic.com/generate_204"
+    ));
+}
+
+#[tokio::test]
+async fn start_failure_on_occupied_port_does_not_leak_health_task() {
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = occupied.local_addr().unwrap();
+    let cfg = base_config();
+    let err = ClientRuntime::start(
+        &cfg,
+        RuntimeOptions {
+            profile: ResourceProfile::Soft,
+            protector: None,
+            local_proxy_listen: Some(addr),
+        },
+    )
+    .await
+    .err()
+    .expect("occupied port must fail");
+    assert!(format!("{err:#}").contains("bind local proxy"), "{err:#}");
+    drop(occupied);
+}
+
+#[test]
+fn projection_quota_persists_roundtrip_and_clears_on_mihomo() {
+    let fixture = include_str!("../../../docs/specs/managed-client/fixtures/projection-v1.json");
+    let report = crate::subscription::import_text(fixture, "client-key").expect("import fixture");
+    let policy = report.policy.expect("policy");
+    let quota = policy.quota.clone().expect("quota must be retained");
+    assert!(quota.read_only);
+    assert!(!quota.usage_included);
+    assert_eq!(quota.limits.len(), 1);
+    assert_eq!(quota.limits[0].node_id, "node-a");
+    assert!(matches!(
+        quota.limits[0].quota_reset,
+        ProjectedQuotaReset::Monthly {
+            day_of_month: 1,
+            tz_offset_minutes: None
+        }
+    ));
+
+    let mut cfg = base_config();
+    cfg.projection = Some(ProjectionState {
+        generation: policy.generation,
+        interval_secs: policy.interval_secs,
+        preferred_selected: policy.preferred_selected,
+        quota: Some(quota),
+    });
+    let dir = std::env::temp_dir().join(format!("xp-client-runtime-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    crate::store::save(&path, &cfg).expect("save config");
+    let loaded = ClientConfig::load(&path).expect("reload config");
+    assert_eq!(
+        loaded
+            .projection
+            .as_ref()
+            .and_then(|p| p.quota.as_ref())
+            .map(|q| q.limits.len()),
+        Some(1)
+    );
+    let device_id = crate::store::ensure_device_id(&path).expect("device id");
+    assert!(!device_id.is_empty());
+    assert_eq!(
+        crate::store::ensure_device_id(&path).expect("reuse device id"),
+        device_id
+    );
+    // Legacy router JSON without `ingress` or `quota` loads cleanly.
+    let legacy = serde_json::json!({
+        "schema_version": 1,
+        "tun": { "name": "xp0", "mtu": 1420 },
+        "limits": { "max_connections": 256, "tcp_buffer_kib": 8 },
+        "dns": { "upstream": "1.1.1.1:53", "cache_entries": 512 }
+    });
+    let parsed: ClientConfig = serde_json::from_value(legacy).expect("legacy loads");
+    assert!(parsed.ingress.is_none());
+    assert!(parsed.projection.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

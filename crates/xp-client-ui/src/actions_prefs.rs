@@ -1,0 +1,324 @@
+//! Preference, subscription, and onboarding callbacks split out of `controller.rs`.
+
+use crate::MainWindow;
+use crate::actions::{OptionalTray, dispatch_view, toast_on_ui};
+use crate::controller::UiFilterState;
+use crate::platform::PlatformHooks;
+use std::sync::{Arc, Mutex};
+use tokio::runtime::Handle;
+use tokio::sync::Mutex as AsyncMutex;
+use xp_client::profile::ResourceProfile;
+use xp_client::session::ClientSession;
+
+pub(crate) fn bind_prefs_and_import_callbacks(
+    window: &MainWindow,
+    session: Arc<AsyncMutex<ClientSession>>,
+    rt: Handle,
+    hooks: Arc<dyn PlatformHooks>,
+    filters: Arc<Mutex<UiFilterState>>,
+    win_weak: slint::Weak<MainWindow>,
+    tray_weak: OptionalTray,
+) {
+    bind_subscription_callbacks(
+        window,
+        Arc::clone(&session),
+        rt.clone(),
+        Arc::clone(&filters),
+        win_weak.clone(),
+        tray_weak.clone(),
+    );
+    bind_shell_pref_callbacks(window, session, rt, hooks, filters, win_weak, tray_weak);
+}
+
+fn bind_subscription_callbacks(
+    window: &MainWindow,
+    session: Arc<AsyncMutex<ClientSession>>,
+    rt: Handle,
+    filters: Arc<Mutex<UiFilterState>>,
+    win_weak: slint::Weak<MainWindow>,
+    tray_weak: OptionalTray,
+) {
+    {
+        let (s, r, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_refresh_subscription(move || {
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let res = guard.refresh_subscription().await;
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(n) => toast_on_ui(w, &format!("已更新订阅（{n} 个节点）")),
+                    Err(err) => toast_on_ui(w, &format!("更新失败：{err}")),
+                }
+            });
+        });
+    }
+    {
+        let (s, r, f, w, t) = (session, rt, filters, win_weak, tray_weak);
+        window.on_submit_import(move |raw| {
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            let text = raw.to_string();
+            {
+                let mut fg = f.lock().expect("filters");
+                fg.onboard_busy = true;
+                fg.onboard_error.clear();
+            }
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let res = guard.import_text_or_url(&text).await;
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                match res {
+                    Ok(count) => {
+                        {
+                            let mut fg = f.lock().expect("filters");
+                            fg.onboard_busy = false;
+                            fg.onboard_error.clear();
+                            fg.draft_raw_rules = None;
+                        }
+                        dispatch_view(w.clone(), t, f, view);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = w.upgrade() {
+                                win.set_import_input("".into());
+                                win.set_active_screen("home".into());
+                                win.set_toast_text(format!("已导入 {count} 个节点").into());
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        {
+                            let mut fg = f.lock().expect("filters");
+                            fg.onboard_busy = false;
+                            fg.onboard_error = format!("{err:#}");
+                        }
+                        dispatch_view(w, t, f, view);
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn bind_shell_pref_callbacks(
+    window: &MainWindow,
+    session: Arc<AsyncMutex<ClientSession>>,
+    rt: Handle,
+    hooks: Arc<dyn PlatformHooks>,
+    filters: Arc<Mutex<UiFilterState>>,
+    win_weak: slint::Weak<MainWindow>,
+    tray_weak: OptionalTray,
+) {
+    {
+        let (s, r, h, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&hooks),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_toggle_launch_at_login(move || {
+            let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let next = !guard.ingress_config().launch_at_login;
+                let res = h
+                    .on_set_launch_at_login(next)
+                    .and_then(|()| guard.update_ingress_prefs(|i| i.launch_at_login = next));
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                if let Err(err) = res {
+                    toast_on_ui(w, &format!("设置开机启动失败：{err}"));
+                }
+            });
+        });
+    }
+    {
+        let (s, r, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_toggle_close_to_tray(move || {
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let next = !guard.ingress_config().close_to_tray;
+                let res = guard.update_ingress_prefs(|i| i.close_to_tray = next);
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                if let Err(err) = res {
+                    toast_on_ui(w, &format!("保存偏好失败：{err}"));
+                }
+            });
+        });
+    }
+    {
+        let (s, r, h, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&hooks),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_toggle_hide_dock(move || {
+            let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let next = !guard.ingress_config().hide_dock_icon;
+                let res = h
+                    .on_set_dock_hidden(next)
+                    .and_then(|()| guard.update_ingress_prefs(|i| i.hide_dock_icon = next));
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                if let Err(err) = res {
+                    toast_on_ui(w, &format!("切换 Dock 图标失败：{err}"));
+                }
+            });
+        });
+    }
+    {
+        let (s, r, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_toggle_low_memory(move || {
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let next_profile = if guard.profile() == ResourceProfile::Hard {
+                    ResourceProfile::Soft
+                } else {
+                    ResourceProfile::Hard
+                };
+                let res = guard.set_resource_profile(next_profile).await;
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(()) => {
+                        let msg = if next_profile == ResourceProfile::Hard {
+                            "已切换为 hard 低内存档位"
+                        } else {
+                            "已切换为 soft 标准档位"
+                        };
+                        toast_on_ui(w, msg);
+                    }
+                    Err(err) => toast_on_ui(w, &format!("切换内存档位失败：{err}")),
+                }
+            });
+        });
+    }
+    {
+        let (s, r, h, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&hooks),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_save_disallowed_apps(move |raw| {
+            let apps: Vec<String> = raw
+                .split([',', '\n', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let was_connected = guard.is_connected();
+                let save_res = guard.set_disallowed_apps(apps).await;
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                let res = save_res.and_then(|()| h.on_disallowed_apps_changed(was_connected));
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(()) => toast_on_ui(w, "已保存分应用排除列表"),
+                    Err(err) => toast_on_ui(w, &format!("保存失败：{err}")),
+                }
+            });
+        });
+    }
+    {
+        let (s, r, h, w) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&hooks),
+            win_weak.clone(),
+        );
+        window.on_copy_proxy_cmd(move || {
+            let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
+            let w = w.clone();
+            r.spawn(async move {
+                let addr = s.lock().await.mixed_listen();
+                let cmd = format!("export ALL_PROXY=socks5://{addr}");
+                let _ = h.on_copy_text(&cmd);
+                toast_on_ui(w, "已复制终端代理命令");
+            });
+        });
+    }
+    {
+        let (s, r, f, w, t) = (session, rt, filters, win_weak, tray_weak);
+        window.on_select_theme(move |mode| {
+            let mode_s = mode.to_string();
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let res = guard.update_ingress_prefs(|i| i.theme_mode = mode_s.clone());
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                if let Err(err) = res {
+                    toast_on_ui(w, &format!("保存主题失败：{err}"));
+                }
+            });
+        });
+    }
+}

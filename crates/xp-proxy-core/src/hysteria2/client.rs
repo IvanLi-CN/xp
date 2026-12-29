@@ -119,6 +119,15 @@ impl Drop for Client {
 impl Client {
     /// Connects, verifies the server certificate and completes `userpass` auth.
     pub async fn connect(config: ClientConfig, auth: &str) -> Result<Self, ClientError> {
+        Self::connect_with_protector(config, auth, None).await
+    }
+
+    /// Connects while protecting the underlying UDP socket before QUIC traffic leaves.
+    pub async fn connect_with_protector(
+        config: ClientConfig,
+        auth: &str,
+        socket_protector: Option<&dyn crate::socket_protect::SocketProtector>,
+    ) -> Result<Self, ClientError> {
         let tls = client_tls_config(&config)?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|error| ClientError::Tls(error.to_string()))?;
@@ -133,11 +142,22 @@ impl Client {
         } else {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
         };
+        let std_socket = std::net::UdpSocket::bind(bind)?;
+        std_socket.set_nonblocking(true)?;
+        if let Some(protector) = socket_protector {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                protector.protect_fd(std_socket.as_raw_fd(), config.server.is_ipv6())?;
+            }
+            #[cfg(not(unix))]
+            protector.protect_none()?;
+        }
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| ClientError::Tls("no async runtime".to_string()))?;
         let mut endpoint = if let Some(password) = config.obfs_password.as_deref() {
-            let socket = tokio::net::UdpSocket::bind(bind).await?;
+            let socket = tokio::net::UdpSocket::from_std(std_socket)?;
             let socket = Arc::new(ObfsUdpSocket::new(socket, password));
-            let runtime = quinn::default_runtime()
-                .ok_or_else(|| ClientError::Tls("no async runtime".to_string()))?;
             quinn::Endpoint::new_with_abstract_socket(
                 quinn::EndpointConfig::default(),
                 None,
@@ -145,7 +165,7 @@ impl Client {
                 runtime,
             )?
         } else {
-            quinn::Endpoint::client(bind)?
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, std_socket, runtime)?
         };
         endpoint.set_default_client_config(client_config);
         let connection = endpoint
@@ -378,5 +398,84 @@ impl ServerCertVerifier for AnyCertVerifier {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(not(unix))]
+    use crate::socket_protect::SocketProtector;
+    #[cfg(unix)]
+    use crate::socket_protect::socket_protector_fn;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_with_protector_fails_closed_before_sending_quic_packets() {
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("peer bind");
+        peer.set_nonblocking(true).expect("peer nonblocking");
+        let server = peer.local_addr().expect("peer addr");
+        let protector =
+            socket_protector_fn(|_fd, _is_ipv6| Err(std::io::Error::other("protect rejected")));
+        for obfs_password in [None, Some("salamander-secret".to_string())] {
+            let config = ClientConfig {
+                server,
+                server_name: "localhost".to_string(),
+                cert_pin_sha256: None,
+                allow_insecure: true,
+                self_test: true,
+                obfs_password,
+            };
+            let result =
+                Client::connect_with_protector(config, "alice:secret", Some(protector.as_ref()))
+                    .await;
+            let error = match result {
+                Ok(_) => panic!("expected socket protector failure"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(&error, ClientError::Io(io_err)
+                    if io_err.to_string().contains("protect rejected")),
+                "unexpected error: {error}"
+            );
+            let mut buf = [0u8; 64];
+            let recv_err = peer.recv_from(&mut buf).expect_err("no packet may be sent");
+            assert_eq!(recv_err.kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn connect_with_protector_fails_closed_before_sending_quic_packets() {
+        #[derive(Debug)]
+        struct RejectAll;
+        impl SocketProtector for RejectAll {
+            fn protect_none(&self) -> std::io::Result<()> {
+                Err(std::io::Error::other("protect rejected"))
+            }
+        }
+        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("peer bind");
+        let server = peer.local_addr().expect("peer addr");
+        for obfs_password in [None, Some("salamander-secret".to_string())] {
+            let config = ClientConfig {
+                server,
+                server_name: "localhost".to_string(),
+                cert_pin_sha256: None,
+                allow_insecure: true,
+                self_test: true,
+                obfs_password,
+            };
+            let error = match Client::connect_with_protector(
+                config,
+                "alice:secret",
+                Some(&RejectAll),
+            )
+            .await
+            {
+                Ok(_) => panic!("expected socket protector failure"),
+                Err(error) => error,
+            };
+            assert!(matches!(error, ClientError::Io(_)));
+        }
     }
 }

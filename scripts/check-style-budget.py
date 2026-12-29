@@ -52,6 +52,13 @@ SKIP_DIRS = {
     "target-999",
 }
 
+SKIP_PATH_PREFIXES = (
+    ("android", ".gradle"),
+    ("android", "build"),
+    ("android", "app", "build"),
+    ("android", "app", "src", "main", "jniLibs"),
+)
+
 SKIP_FILES = {
     "Cargo.lock",
     "bun.lock",
@@ -73,6 +80,8 @@ def should_skip(path: Path) -> bool:
     if path.name in SKIP_FILES:
         return True
     if path.suffix in SKIP_SUFFIXES:
+        return True
+    if any(path.parts[: len(prefix)] == prefix for prefix in SKIP_PATH_PREFIXES):
         return True
     return any(part in SKIP_DIRS for part in path.parts)
 

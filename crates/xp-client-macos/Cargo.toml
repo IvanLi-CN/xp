@@ -1,0 +1,33 @@
+[package]
+name = "xp-client-macos"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "signal", "macros"] }
+xp-client = { path = "../xp-client" }
+xp-client-ui = { path = "../xp-client-ui" }
+xp-proxy-core = { path = "../xp-proxy-core" }
+xp-transport = { path = "../xp-transport", default-features = false }
+slint = { version = "1.19.1", default-features = false, features = [
+  "std",
+  "compat-1-2",
+  "backend-default",
+  "renderer-femtovg",
+  "renderer-software",
+  "accessibility",
+  "system-tray",
+] }
+
+[[bin]]
+name = "xp-client-desktop"
+path = "src/bin/xp-client-desktop.rs"
+
+[[bin]]
+name = "xp-tun-helper"
+path = "src/bin/xp-tun-helper.rs"
