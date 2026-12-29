@@ -758,6 +758,13 @@ async fn a_slot_that_closed_before_the_check_records_a_capture_gap() {
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].range.start_slot_unix_seconds, slot);
     assert_eq!(gaps[0].range.end_slot_unix_seconds, slot);
+    assert!(
+        handle
+            .observations("monitor", slot, slot + 60, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(permits.available_permits(), 1);
 }
 
@@ -771,7 +778,7 @@ async fn a_wall_clock_before_the_slot_waits_for_the_slot_instead_of_recording_a_
         port: 1,
     };
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
-    let slot = now + 1;
+    let slot = now + 2;
     let permits = Arc::new(Semaphore::new(1));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     scheduler::run_due_monitor(
@@ -790,6 +797,7 @@ async fn a_wall_clock_before_the_slot_waits_for_the_slot_instead_of_recording_a_
         .unwrap();
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0].slot_unix_seconds, slot);
+    assert!(observations[0].observed_at_unix_seconds >= slot);
     assert!(
         handle
             .capture_gaps("monitor", slot, slot + 60, 10)
@@ -798,6 +806,85 @@ async fn a_wall_clock_before_the_slot_waits_for_the_slot_instead_of_recording_a_
             .is_empty()
     );
     assert_eq!(permits.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_retry_cap_abandons_a_slot_before_its_wall_clock_start_without_a_gap() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let monitor = capture_gap_monitor();
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    let slot = now + 3600;
+    let permits = Arc::new(Semaphore::new(1));
+    let deadline = tokio::time::Instant::now() - Duration::from_secs(61);
+    scheduler::run_due_monitor(
+        handle.clone(),
+        monitor,
+        "node".to_owned(),
+        vec!["node".to_owned()],
+        slot,
+        deadline,
+        permits.clone(),
+    )
+    .await;
+    assert!(
+        handle
+            .observations("monitor", slot, slot + 60, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        handle
+            .capture_gaps("monitor", slot, slot + 60, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(permits.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn a_capture_gap_is_not_recorded_for_a_slot_that_already_has_an_observation() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let monitor = capture_gap_monitor();
+    let slot = 60;
+    handle.record(observation(slot)).await.unwrap();
+    assert!(handle.slot_handled("monitor", "node", slot).await.unwrap());
+    assert!(
+        !handle
+            .slot_handled("monitor", "node", slot + 60)
+            .await
+            .unwrap()
+    );
+    handle
+        .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], slot)
+        .await
+        .unwrap();
+    assert!(
+        handle
+            .capture_gaps("monitor", slot, slot + 60, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let recorded = handle
+        .record_capture_gap(
+            &monitor,
+            "node".to_owned(),
+            vec!["node".to_owned()],
+            slot + 60,
+        )
+        .await
+        .unwrap();
+    assert!(recorded);
+    assert!(
+        handle
+            .slot_handled("monitor", "node", slot + 60)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test(start_paused = true)]

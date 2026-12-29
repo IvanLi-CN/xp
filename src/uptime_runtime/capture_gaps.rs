@@ -39,6 +39,23 @@ impl UptimeHandle {
         let next_start = slot.saturating_add(interval_seconds);
         let coalesced = {
             let transaction = runtime.connection.transaction()?;
+            // A slot that already has a scheduled observation from this observer is settled; a
+            // late or duplicate gap report (for example a second task after a wall-clock
+            // rollback) must not turn it into a capture gap.
+            let observed: Option<i64> = transaction
+                .query_row(
+                    "SELECT 1 FROM uptime_observations
+                     WHERE monitor_id = ?1 AND observer_node_id = ?2
+                       AND slot_unix_seconds = ?3 AND ad_hoc = 0
+                     LIMIT 1",
+                    params![monitor.monitor_id, observer_node_id, slot],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if observed.is_some() {
+                transaction.commit()?;
+                return Ok(true);
+            }
             // A slot already covered by a pending, claimed or enqueued range is a duplicate
             // report. Claimed ranges are frozen for the in-flight delivery batch, so a delayed
             // gap that falls inside one must not create a second overlapping range.

@@ -19,12 +19,18 @@
 
 - scheduler 使用 UTC 对齐 Slot、每节点 32 个计划并发和 skip missed tick；不补跑
   重启前的 Slot，也不自动重试。每个到期的 Monitor 在独立 task 中等待并发许可，
-  tick 循环不被等待阻塞；deadline 以 tick 采样的 `Instant` 为锚点，许可只等到该
-  UTC Slot 边界，边界或之后取得的许可不会被使用，边界仍耗尽时才记录持久化
-  capture gap。执行后的 Observation 若 `observed_at` 已跨入下一 Slot，也不记录旧
-  Slot 的观测，而是记 capture gap。执行前或执行后墙钟早于 Slot 开始（时钟回拨）时，
-  不写 gap，而是按墙钟等待进入 Slot 后再获取许可并重新判定；只有墙钟越过 Slot 结束
-  仍未执行时才记 capture gap，因此已调度的 Slot 最终要么有观测要么有 gap。历史 rollup 仍按
+  tick 循环不被等待阻塞；初始 deadline 以 tick 采样的 `Instant` 为锚点，墙钟回拨后
+  的重试 deadline 由当前墙钟与 `Instant::now()` 重新计算，许可只等到该 UTC Slot
+  边界，边界或之后取得的许可不会被使用。执行后的 Observation 若 `observed_at` 已
+  跨入下一 Slot，也不记录旧 Slot 的观测，而是记 capture gap。执行前或执行后墙钟
+  早于 Slot 开始（时钟回拨）时，丢弃该次执行并按墙钟等待进入 Slot 后再获取许可并
+  重新执行；这是同一已调度 Slot 在时钟回拨后的重执行，不是补跑或隐式重试。只有
+  墙钟越过 Slot 结束仍未执行时才记 capture gap；重试预算封顶在初始 deadline 后一个
+  Slot 长度，预算耗尽而墙钟仍在 Slot 开始前或 Slot 内时任务放弃且不伪造 gap（墙钟
+  之后到达该边界时 tick 循环会重新调度）。tick 循环跳过本地 Observer 已有观测或
+  gap 的 Slot，并用进程内 in-flight 守卫阻止时钟回拨重复跨越同一秒时再起一个 task；
+  存储层也拒绝为已有 scheduled 观测的 Slot 写 capture gap，因此墙钟正常推进且重试
+  预算内，已调度的 Slot 最终要么有观测要么有 gap，不会两者并存。历史 rollup 仍按
   `observed_at` 归桶，
   `interval_seconds` 大于五分钟且并发饱和时，实际执行可能落入后续五分钟桶，
   这是已知的饱和限制。
@@ -68,6 +74,10 @@
 - history API 根据查询窗口在 `1m`、`5m`、`1h` 之间选择粒度，最多返回 1,500
   点，且明确返回 `complete`、`partial` 或 `local_only`、coverage、watermark、gap、
   skew 和 freshness。
+- History query 的 `subject_node_id` 只保留该节点自己的 stream（含其 uptime
+  observer stream 的 watermark 与 gap）；显式 `service_monitor_observation.v1`
+  schema 查询按 monitor subject 过滤，不因 `subject_node_id` 丢弃其他 observer 的
+  uptime stream。
 
 ## API and Web
 

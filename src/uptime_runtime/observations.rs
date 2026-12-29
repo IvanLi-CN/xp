@@ -1,9 +1,48 @@
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::UptimeHandle;
 use crate::uptime_monitor::Observation;
 
 impl UptimeHandle {
+    /// Whether the local observer already persisted a scheduled observation or a capture gap
+    /// covering the slot. A wall-clock rollback that re-crosses a slot boundary must not probe
+    /// the target again or turn an observed slot into a capture gap.
+    pub async fn slot_handled(
+        &self,
+        monitor_id: &str,
+        observer_node_id: &str,
+        slot_unix_seconds: u64,
+    ) -> Result<bool, rusqlite::Error> {
+        let runtime = self.inner.lock().await;
+        let slot = i64::try_from(slot_unix_seconds).unwrap_or(i64::MAX);
+        let observed: Option<i64> = runtime
+            .connection
+            .query_row(
+                "SELECT 1 FROM uptime_observations
+                 WHERE monitor_id = ?1 AND observer_node_id = ?2
+                   AND slot_unix_seconds = ?3 AND ad_hoc = 0
+                 LIMIT 1",
+                params![monitor_id, observer_node_id, slot],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if observed.is_some() {
+            return Ok(true);
+        }
+        let gapped: Option<i64> = runtime
+            .connection
+            .query_row(
+                "SELECT 1 FROM uptime_capture_gaps
+                 WHERE monitor_id = ?1 AND observer_node_id = ?2
+                   AND start_slot_unix_seconds <= ?3 AND end_slot_unix_seconds >= ?3
+                 LIMIT 1",
+                params![monitor_id, observer_node_id, slot],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(gapped.is_some())
+    }
+
     pub async fn observations(
         &self,
         monitor_id: &str,

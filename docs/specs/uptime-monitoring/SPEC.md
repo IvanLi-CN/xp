@@ -56,7 +56,7 @@ Raft 也不应承载高频 Observation。
   `observer_node_ids: null` 迁移为空 exclude，旧非空数组迁移为 include。
 - REQ-MONITOR-SNAPSHOT: 每个 Slot 固定其 Observer Node 集合，并将该快照连同 Observation
   进入 History Repository；未执行的已知 Slot 以压缩缺口范围持久化并进入同一 stream。进程重启不补跑，
-  计划检查不自动重试。
+  计划检查不自动重试；墙钟回拨后对同一已调度 Slot 的等待与重执行不属于补跑或重试。
 - 默认 Observation Budget 是 300 个 `monitor × observer` Slot/分钟。
 - 超预算写入返回 `observation_budget_exceeded`，不得静默改变配置。
 - 每节点计划检查并发上限为 32；Ad Hoc run 使用独立限制。
@@ -100,6 +100,9 @@ Raft 也不应承载高频 Observation。
   Slot 超过约两个周期时为 `unknown`；`capture_suspended` 是独立采集状态。
 - 查询必须返回 complete、partial 或 local_only，
   以及 coverage、watermark、gap、skew、freshness。
+- `subject_node_id` 节点作用域查询只保留该节点自己的 stream（含其 uptime observer
+  stream 的 watermark 与 gap）；显式 uptime schema 的 monitor 查询保留全部 observer
+  的 uptime stream。
 
 ### API and Web
 
