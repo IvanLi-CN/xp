@@ -61,7 +61,7 @@ impl UptimeHandle {
             // gap that falls inside one must not create a second overlapping range.
             let covered: Option<i64> = transaction
                 .query_row(
-                    "SELECT 1 FROM uptime_capture_gaps
+                    "SELECT 1 FROM uptime_capture_gaps INDEXED BY uptime_capture_gaps_coalesce
                      WHERE monitor_id = ?1 AND revision = ?2 AND observer_node_id = ?3
                        AND interval_seconds = ?4 AND observer_set_node_ids_json = ?5
                        AND start_slot_unix_seconds <= ?6 AND end_slot_unix_seconds >= ?6

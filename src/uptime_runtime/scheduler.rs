@@ -78,6 +78,16 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                 if !repository_ready || !capture_ready {
                     tokio::spawn(async move {
                         let _guard = guard;
+                        let settled = uptime
+                            .slot_handled(&monitor.monitor_id, &observer_node_id, now)
+                            .await
+                            .unwrap_or_else(|error| {
+                                tracing::debug!(%error, "uptime slot state could not be read");
+                                false
+                            });
+                        if settled {
+                            return;
+                        }
                         record_capture_gap(
                             uptime,
                             monitor,
@@ -402,7 +412,8 @@ fn slot_deadline_for_now(slot_unix_seconds: u64, interval_seconds: u32) -> Insta
 
 /// Polls the wall clock in one-second steps until it reaches the slot range or passes it. A wall
 /// clock step can move the slot start arbitrarily, so the wait cannot be a single timer anchored
-/// to the old clock. Returns `ClockBeforeSlot` when `wait_cap` expires before the slot opens.
+/// to the old clock. Each sleep is bounded by `wait_cap`, so the wait never oversleeps the retry
+/// budget. Returns `ClockBeforeSlot` when `wait_cap` expires before the slot opens.
 async fn wait_for_slot_open(
     slot_unix_seconds: u64,
     slot_end_unix_seconds: u64,
@@ -416,7 +427,7 @@ async fn wait_for_slot_open(
         if Instant::now() >= wait_cap {
             return SlotCheck::ClockBeforeSlot;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep_until((Instant::now() + Duration::from_secs(1)).min(wait_cap)).await;
     }
 }
 
@@ -525,11 +536,13 @@ mod tests {
     async fn waiting_for_a_slot_open_stops_at_the_retry_cap() {
         let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
         let slot = now + 3600;
+        let started = tokio::time::Instant::now();
         let wait_cap = tokio::time::Instant::now() + Duration::from_millis(10);
         assert_eq!(
             wait_for_slot_open(slot, slot + 60, wait_cap).await,
             SlotCheck::ClockBeforeSlot
         );
+        assert_eq!(started.elapsed(), Duration::from_millis(10));
     }
 
     #[tokio::test]

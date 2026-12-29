@@ -40,6 +40,9 @@ pub(crate) use scheduler::spawn_uptime_worker;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod migration_tests;
+
 #[derive(Debug, Clone)]
 pub struct PendingObservation {
     pub id: String,
@@ -538,6 +541,9 @@ fn migrate_observation_idempotency(connection: &Connection) -> Result<(), rusqli
             ON uptime_observations (enqueued, observed_at_unix_seconds, id);
         CREATE INDEX uptime_observations_monitor_history
             ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
+        CREATE INDEX uptime_observations_local_slot
+            ON uptime_observations (monitor_id, observer_node_id, slot_unix_seconds)
+            WHERE ad_hoc = 0;
         COMMIT;
         ",
     )
