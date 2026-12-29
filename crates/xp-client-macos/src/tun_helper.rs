@@ -239,21 +239,28 @@ impl OsRouteDnsOps {
 
 fn delete_owned_split_route(
     runner: &dyn CommandRunner,
-    probe_ip: &str,
     cidr: &str,
     own_utun: Option<&str>,
 ) -> bool {
-    let Ok(out) = runner.run("/sbin/route", &["-n", "get", probe_ip]) else {
+    let Ok(out) = runner.run("/sbin/route", &["-n", "get", "-net", cidr]) else {
         return false;
     };
-    let Some((iface, gateway)) = crate::net_route::parse_route_lookup(&out) else {
+    let Some(entry) = crate::net_route::parse_route_entry(&out) else {
         return false;
     };
+    let expected_net = cidr.split('/').next().unwrap_or(cidr);
+    if entry
+        .destination
+        .as_deref()
+        .is_some_and(|dest| dest != expected_net)
+    {
+        return false;
+    }
     let own_peer: IpAddr = TUN_PEER_ADDR.parse().expect("valid peer");
     let matches_iface = own_utun
         .filter(|s| !s.is_empty())
-        .is_some_and(|s| s == iface);
-    if gateway != Some(own_peer) && !matches_iface {
+        .is_some_and(|s| s == entry.interface);
+    if entry.gateway != Some(own_peer) && !matches_iface {
         return false;
     }
     runner
@@ -308,14 +315,10 @@ impl RouteDnsOps for OsRouteDnsOps {
                 "up",
             ],
         )?;
-        let _ = delete_owned_split_route(
-            self.runner.as_ref(),
-            LEGACY_SPLIT_ROUTE.1,
-            LEGACY_SPLIT_ROUTE.0,
-            Some(utun_name),
-        );
-        for &(cidr, probe_ip) in DARWIN_TUN_IPV4_ROUTES {
-            let _ = delete_owned_split_route(self.runner.as_ref(), probe_ip, cidr, Some(utun_name));
+        let _ =
+            delete_owned_split_route(self.runner.as_ref(), LEGACY_SPLIT_ROUTE.0, Some(utun_name));
+        for &(cidr, _) in DARWIN_TUN_IPV4_ROUTES {
+            let _ = delete_owned_split_route(self.runner.as_ref(), cidr, Some(utun_name));
         }
         // Install Darwin-safe non-zero-key sub-ranges (never 0.0.0.0/1) so IP_BOUND_IF
         // scoped lookups continue matching 0.0.0.0/0 on the physical uplink interface.
@@ -339,14 +342,9 @@ impl RouteDnsOps for OsRouteDnsOps {
             .take()
             .is_some();
         let own = (!utun_name.is_empty()).then_some(utun_name);
-        let mut del_any = delete_owned_split_route(
-            self.runner.as_ref(),
-            LEGACY_SPLIT_ROUTE.1,
-            LEGACY_SPLIT_ROUTE.0,
-            own,
-        );
-        for &(cidr, probe_ip) in DARWIN_TUN_IPV4_ROUTES {
-            del_any |= delete_owned_split_route(self.runner.as_ref(), probe_ip, cidr, own);
+        let mut del_any = delete_owned_split_route(self.runner.as_ref(), LEGACY_SPLIT_ROUTE.0, own);
+        for &(cidr, _) in DARWIN_TUN_IPV4_ROUTES {
+            del_any |= delete_owned_split_route(self.runner.as_ref(), cidr, own);
         }
         let had_snapshot = self.snapshot_path.exists();
         if had_snapshot {
@@ -378,10 +376,7 @@ impl RouteDnsOps for OsRouteDnsOps {
     }
 
     fn recover_stale(&self) -> Result<()> {
-        if self.snapshot_path.exists() {
-            self.rollback("")?;
-        }
-        Ok(())
+        self.rollback("")
     }
 }
 
@@ -565,23 +560,39 @@ pub fn run_helper_server(
 ) -> Result<()> {
     let _ = route_ops.recover_stale();
     let _ = std::fs::remove_file(socket_path);
-    let listener = UnixListener::bind(socket_path)
-        .with_context(|| format!("bind helper socket {}", socket_path.display()))?;
+    #[cfg(unix)]
+    struct UmaskGuard(libc::mode_t);
+    #[cfg(unix)]
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
+
+    let listener = {
+        #[cfg(unix)]
+        let _umask = UmaskGuard(unsafe { libc::umask(0o177) });
+        UnixListener::bind(socket_path)
+            .with_context(|| format!("bind helper socket {}", socket_path.display()))?
+    };
     #[cfg(unix)]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         let is_root = unsafe { libc::geteuid() == 0 };
-        if is_root && let Ok(c_path) = CString::new(socket_path.as_os_str().as_bytes()) {
-            // Restrict socket strictly to allowed_uid when running as root daemon.
-            unsafe {
-                libc::chown(c_path.as_ptr(), allowed_uid, u32::MAX);
+        if is_root {
+            let c_path = CString::new(socket_path.as_os_str().as_bytes())
+                .context("helper socket path contains NUL byte")?;
+            // Restrict socket strictly to allowed_uid without following symlinks.
+            let rc = unsafe { libc::lchown(c_path.as_ptr(), allowed_uid, u32::MAX) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error()).context("lchown helper socket");
             }
-            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-        } else {
-            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
         }
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     }
     let active_session: ActiveSession = Arc::new(Mutex::new(None));
     let next_id = Arc::new(AtomicU64::new(1));
@@ -638,6 +649,11 @@ impl TunHelperClient {
 
     pub fn utun_name(&self) -> &str {
         &self.utun_name
+    }
+
+    /// Clones the underlying control stream for unexpected-EOF monitoring.
+    pub fn try_clone_stream(&self) -> io::Result<UnixStream> {
+        self.stream.try_clone()
     }
 
     /// Queries the helper daemon without allocating a `utun` descriptor.

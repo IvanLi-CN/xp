@@ -16,6 +16,19 @@ pub trait PlatformHooks: Send + Sync + 'static {
         None
     }
 
+    /// Optional pre-flight hook invoked *without* holding `ClientSession`'s async lock.
+    ///
+    /// Hosts use this for interactive prompts (e.g. macOS helper install/upgrade) so the UI
+    /// refresh timer and live session state stay responsive while waiting on user input.
+    fn on_prepare_ingress(&self, _mode: ClientIngressMode) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Optional platform override reporting an asynchronous in-flight connect transition.
+    fn is_connecting(&self) -> Option<bool> {
+        None
+    }
+
     /// Optional platform override for connect/disconnect (used by Android `VpnService`).
     ///
     /// Returning `Some(result)` skips direct in-process `ClientSession::connect`/`disconnect`

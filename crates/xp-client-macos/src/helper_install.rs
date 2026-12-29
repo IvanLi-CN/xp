@@ -16,9 +16,66 @@ fn shell_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+/// Validates a path passed into privileged LaunchDaemon install commands or plist strings.
+pub fn validate_privileged_path<'a>(path: &'a Path, label: &str) -> Result<&'a str> {
+    let raw = path
+        .to_str()
+        .with_context(|| format!("{label} is not valid UTF-8"))?;
+    if raw.is_empty() {
+        bail!("{label} must not be empty");
+    }
+    if !path.is_absolute() {
+        bail!("{label} must be an absolute path");
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("{label} must not contain control characters");
+    }
+    Ok(raw)
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[usize::from(b0 >> 2)] as char);
+        out.push(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[usize::from(b2 & 0x3f)] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Renders the root-only LaunchDaemon plist referencing the root-owned helper binary.
-pub fn render_helper_plist(socket_path: &Path, allowed_uid: u32) -> String {
-    format!(
+pub fn render_helper_plist(socket_path: &Path, allowed_uid: u32) -> Result<String> {
+    let sock = validate_privileged_path(socket_path, "helper socket path")?;
+    let sock_xml = xml_escape(sock);
+    Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,7 +87,7 @@ pub fn render_helper_plist(socket_path: &Path, allowed_uid: u32) -> String {
   <array>
     <string>{INSTALLED_HELPER_PATH}</string>
     <string>--socket</string>
-    <string>{}</string>
+    <string>{sock_xml}</string>
     <string>--allowed-uid</string>
     <string>{allowed_uid}</string>
   </array>
@@ -40,9 +97,8 @@ pub fn render_helper_plist(socket_path: &Path, allowed_uid: u32) -> String {
   <true/>
 </dict>
 </plist>
-"#,
-        socket_path.display()
-    )
+"#
+    ))
 }
 
 /// Builds the privileged install script invoked once via `osascript`.
@@ -51,22 +107,27 @@ pub fn build_install_shell_command(
     socket_path: &Path,
     allowed_uid: u32,
 ) -> Result<String> {
-    let src = helper_src
-        .to_str()
-        .context("helper binary path is not valid UTF-8")?;
-    let plist = render_helper_plist(socket_path, allowed_uid);
-    let tmp_plist = format!("/tmp/xp-tun-helper.{}.plist", std::process::id());
+    let src = validate_privileged_path(helper_src, "helper binary path")?;
+    let plist = render_helper_plist(socket_path, allowed_uid)?;
+    let plist_b64 = encode_base64(plist.as_bytes());
     Ok(format!(
-        "install -d -o root -g wheel -m 0755 /Library/PrivilegedHelperTools && \
-         install -o root -g wheel -m 0755 {src} {dst} && \
-         cat <<'XP_PLIST_EOF' > {tmp}\n{plist}XP_PLIST_EOF\n\
-         install -o root -g wheel -m 0644 {tmp} {plist_dst} && \
-         rm -f {tmp} && \
-         (launchctl bootout system/{label} >/dev/null 2>&1 || true) && \
-         launchctl bootstrap system {plist_dst}",
+        "set -eu; \
+         /usr/bin/install -d -o root -g wheel -m 0755 \
+           /Library/PrivilegedHelperTools /Library/LaunchDaemons; \
+         /usr/bin/install -o root -g wheel -m 0755 {src} {dst}; \
+         tmp_plist=\"$(/usr/bin/mktemp \
+           /Library/LaunchDaemons/.cc.ivanli.xp.tun-helper.plist.XXXXXX)\"; \
+         trap '/bin/rm -f \"$tmp_plist\"' EXIT; \
+         /usr/bin/printf '%s' {b64} | /usr/bin/base64 -D > \"$tmp_plist\"; \
+         /usr/sbin/chown root:wheel \"$tmp_plist\"; \
+         /bin/chmod 0644 \"$tmp_plist\"; \
+         /bin/mv -f \"$tmp_plist\" {plist_dst}; \
+         trap - EXIT; \
+         (/bin/launchctl bootout system/{label} >/dev/null 2>&1 || true); \
+         /bin/launchctl bootstrap system {plist_dst}",
         src = shell_quote(src),
         dst = shell_quote(INSTALLED_HELPER_PATH),
-        tmp = shell_quote(&tmp_plist),
+        b64 = shell_quote(&plist_b64),
         plist_dst = shell_quote(INSTALLED_PLIST_PATH),
         label = HELPER_LABEL,
     ))
@@ -127,6 +188,39 @@ fn wait_for_helper_open(
         }
         std::thread::sleep(Duration::from_millis(120));
     }
+}
+
+/// Ensures the privileged helper is installed and up to date before tearing down active proxy.
+pub fn ensure_helper_installed(socket_path: &Path, allow_install_prompt: bool) -> Result<()> {
+    if !allow_install_prompt || socket_path != Path::new(crate::tun_helper::DEFAULT_HELPER_SOCKET) {
+        return Ok(());
+    }
+    let status_err = TunHelperClient::status(socket_path).err();
+    let Some(helper_src) = find_bundled_helper() else {
+        if status_err.as_ref().is_some_and(should_offer_install) {
+            bail!("未找到内置 xp-tun-helper，请先运行 scripts/macos/install-tun-helper.sh");
+        }
+        return Ok(());
+    };
+    let installed = Path::new(INSTALLED_HELPER_PATH);
+    let needs_install = !installed.exists()
+        || installed_helper_needs_update(&helper_src, installed)
+        || status_err.as_ref().is_some_and(should_offer_install);
+    if needs_install {
+        let uid = unsafe { libc::geteuid() };
+        install_helper_with_admin_prompt(&OsCommandRunner, &helper_src, socket_path, uid)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if TunHelperClient::status(socket_path).is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                bail!("TUN helper 已安装但未能连接 {}", socket_path.display());
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    Ok(())
 }
 
 /// Opens the helper socket, optionally prompting once to install or upgrade the bundled daemon.
@@ -197,20 +291,90 @@ mod tests {
         }
     }
 
+    fn decode_base64(encoded: &str) -> Vec<u8> {
+        let val = |b: u8| match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        };
+        let bytes = encoded.as_bytes();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(4) {
+            let a = val(chunk[0]).unwrap();
+            let b = val(chunk[1]).unwrap();
+            out.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = val(chunk[2]).unwrap();
+                out.push(((b & 0x0f) << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = val(chunk[3]).unwrap();
+                    out.push(((c & 0x03) << 6) | d);
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn install_command_targets_root_owned_privileged_helper_tools() {
+    fn install_command_uses_atomic_root_dir_mktemp_and_base64_plist() {
         let cmd = build_install_shell_command(
             Path::new("/Applications/XP.app/Contents/MacOS/xp-tun-helper"),
             Path::new("/var/run/xp-tun-helper.sock"),
             501,
         )
         .unwrap();
+        assert!(!cmd.contains("/tmp/"), "{cmd}");
+        assert!(!cmd.contains("XP_PLIST_EOF"), "{cmd}");
+        assert!(cmd.contains("mktemp"));
+        assert!(cmd.contains("/Library/LaunchDaemons/.cc.ivanli.xp.tun-helper.plist.XXXXXX"));
+        assert!(cmd.contains("/usr/bin/base64 -D"));
+        assert!(cmd.contains("/bin/mv -f"));
         assert!(cmd.contains("/Library/PrivilegedHelperTools/cc.ivanli.xp.tun-helper"));
         assert!(cmd.contains("/Library/LaunchDaemons/cc.ivanli.xp.tun-helper.plist"));
-        assert!(cmd.contains("--allowed-uid"));
-        assert!(cmd.contains("501"));
         assert!(cmd.contains("launchctl bootstrap system"));
-        assert!(!cmd.contains("XP.app/Contents/MacOS/xp-tun-helper</string>"));
+        let b64 = cmd
+            .split("/usr/bin/printf '%s' '")
+            .nth(1)
+            .and_then(|rest| rest.split('\'').next())
+            .expect("base64 payload");
+        let plist = String::from_utf8(decode_base64(b64)).unwrap();
+        assert!(plist.contains("--allowed-uid"));
+        assert!(plist.contains("<string>501</string>"));
+        assert!(plist.contains("<string>/var/run/xp-tun-helper.sock</string>"));
+        assert!(!plist.contains("XP.app/Contents/MacOS/xp-tun-helper</string>"));
+    }
+
+    #[test]
+    fn rejects_relative_and_control_char_paths_and_escapes_xml() {
+        assert!(
+            build_install_shell_command(
+                Path::new("relative/xp-tun-helper"),
+                Path::new("/var/run/xp-tun-helper.sock"),
+                501
+            )
+            .is_err()
+        );
+        assert!(
+            build_install_shell_command(
+                Path::new("/Applications/XP.app/xp-tun-helper"),
+                Path::new("/var/run/bad\nXP_PLIST_EOF\nid.sock"),
+                501
+            )
+            .is_err()
+        );
+        assert!(
+            build_install_shell_command(
+                Path::new("/Applications/bad\rhelper"),
+                Path::new("/var/run/xp-tun-helper.sock"),
+                501
+            )
+            .is_err()
+        );
+        let plist = render_helper_plist(Path::new("/var/run/a&b<c>.sock"), 501).unwrap();
+        assert!(plist.contains("/var/run/a&amp;b&lt;c&gt;.sock"), "{plist}");
     }
 
     #[test]

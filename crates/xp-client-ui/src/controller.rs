@@ -6,8 +6,8 @@ use crate::actions::schedule_apply;
 #[cfg(target_os = "android")]
 use crate::actions::schedule_apply_android;
 use crate::actions::{
-    dispatch_view, refresh_async, spawn_select_mode, spawn_toggle_connection, spawn_toggle_ingress,
-    toast_on_ui,
+    OptionalTray, dispatch_view, empty_tray_slot, refresh_async, spawn_select_mode,
+    spawn_toggle_connection, spawn_toggle_ingress, toast_on_ui,
 };
 #[cfg(not(target_os = "android"))]
 use crate::apply::apply_view_to_tray;
@@ -58,6 +58,7 @@ pub struct UiFilterState {
     pub show_recovery_banner: bool,
     pub recovery_text: String,
     pub recovery_action: String,
+    pub connecting: bool,
     pub close_to_tray: bool,
     pub hide_dock_icon: bool,
     pub launch_at_login: bool,
@@ -76,8 +77,8 @@ pub struct UiController {
     hooks: Arc<dyn PlatformHooks>,
     filters: Arc<Mutex<UiFilterState>>,
     window: slint::Weak<MainWindow>,
-    #[cfg(not(target_os = "android"))]
-    tray: Option<slint::Weak<crate::AppTray>>,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    tray: OptionalTray,
 }
 
 impl UiController {
@@ -104,8 +105,7 @@ impl UiController {
             hooks: hooks.unwrap_or_else(|| Arc::new(NoopPlatformHooks)),
             filters: Arc::new(Mutex::new(filters)),
             window: window.as_weak(),
-            #[cfg(not(target_os = "android"))]
-            tray: None,
+            tray: empty_tray_slot(),
         };
         controller.bind_window_callbacks(window);
         controller
@@ -113,13 +113,13 @@ impl UiController {
 
     #[cfg(not(target_os = "android"))]
     pub fn attach_tray(&mut self, tray: &crate::AppTray) {
-        self.tray = Some(tray.as_weak());
+        *self.tray.lock().expect("tray") = Some(tray.as_weak());
         let session = Arc::clone(&self.session);
         let rt = self.rt.clone();
         let hooks = Arc::clone(&self.hooks);
         let filters = Arc::clone(&self.filters);
         let win_weak = self.window.clone();
-        let tray_weak = tray.as_weak();
+        let tray_slot = Arc::clone(&self.tray);
 
         {
             let (s, r, h, f, w, t) = (
@@ -128,7 +128,7 @@ impl UiController {
                 Arc::clone(&hooks),
                 Arc::clone(&filters),
                 win_weak.clone(),
-                tray_weak.clone(),
+                Arc::clone(&tray_slot),
             );
             tray.on_toggle_connection(move || {
                 spawn_toggle_connection(
@@ -137,25 +137,27 @@ impl UiController {
                     Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
-                    Some(t.clone()),
+                    Arc::clone(&t),
                 );
             });
         }
         {
-            let (s, r, f, w, t) = (
+            let (s, r, h, f, w, t) = (
                 Arc::clone(&session),
                 rt.clone(),
+                Arc::clone(&hooks),
                 Arc::clone(&filters),
                 win_weak.clone(),
-                tray_weak.clone(),
+                Arc::clone(&tray_slot),
             );
             tray.on_select_mode(move |mode| {
                 spawn_select_mode(
                     Arc::clone(&s),
                     r.clone(),
+                    Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
-                    Some(t.clone()),
+                    Arc::clone(&t),
                     mode.to_string(),
                 );
             });
@@ -167,7 +169,7 @@ impl UiController {
                 Arc::clone(&hooks),
                 Arc::clone(&filters),
                 win_weak.clone(),
-                tray_weak.clone(),
+                Arc::clone(&tray_slot),
             );
             tray.on_toggle_ingress(move || {
                 spawn_toggle_ingress(
@@ -176,7 +178,7 @@ impl UiController {
                     Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
-                    Some(t.clone()),
+                    Arc::clone(&t),
                 );
             });
         }
@@ -257,15 +259,25 @@ impl UiController {
 
     /// Refreshes the window (and tray on desktop) synchronously from the current session.
     pub fn refresh_now(&self) {
+        let connecting = self
+            .hooks
+            .is_connecting()
+            .unwrap_or_else(|| self.filters.lock().expect("filters").connecting);
         let view = self
             .rt
-            .block_on(async { self.session.lock().await.snapshot_view(false) });
+            .block_on(async { self.session.lock().await.snapshot_view(connecting) });
         let mut guard = self.filters.lock().expect("filters");
         if let Some(win) = self.window.upgrade() {
             apply_view_to_window(&win, &view, &mut guard);
         }
         #[cfg(not(target_os = "android"))]
-        if let Some(tray) = self.tray.as_ref().and_then(slint::Weak::upgrade) {
+        if let Some(tray) = self
+            .tray
+            .lock()
+            .expect("tray")
+            .as_ref()
+            .and_then(slint::Weak::upgrade)
+        {
             apply_view_to_tray(&tray, &view);
         }
     }
@@ -275,22 +287,31 @@ impl UiController {
         let timer = slint::Timer::default();
         let session = Arc::clone(&self.session);
         let rt = self.rt.clone();
+        let hooks = Arc::clone(&self.hooks);
         let filters = Arc::clone(&self.filters);
         let win_weak = self.window.clone();
         #[cfg(not(target_os = "android"))]
-        let tray_weak = self.tray.clone();
+        let tray_slot = Arc::clone(&self.tray);
 
         timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_secs(1),
             move || {
                 let s = Arc::clone(&session);
+                let h = Arc::clone(&hooks);
                 let f = Arc::clone(&filters);
                 let w = win_weak.clone();
                 #[cfg(not(target_os = "android"))]
-                let t = tray_weak.clone();
+                let t = Arc::clone(&tray_slot);
                 rt.spawn(async move {
-                    let view = s.lock().await.snapshot_view(false);
+                    let Ok(guard) = s.try_lock() else {
+                        return;
+                    };
+                    let connecting = h
+                        .is_connecting()
+                        .unwrap_or_else(|| f.lock().expect("filters").connecting);
+                    let view = guard.snapshot_view(connecting);
+                    drop(guard);
                     #[cfg(not(target_os = "android"))]
                     schedule_apply(w, t, f, view);
                     #[cfg(target_os = "android")]
@@ -303,9 +324,9 @@ impl UiController {
 
     fn bind_window_callbacks(&self, window: &MainWindow) {
         #[cfg(not(target_os = "android"))]
-        let tray_weak = self.tray.clone();
+        let tray_weak = Arc::clone(&self.tray);
         #[cfg(target_os = "android")]
-        let tray_weak: Option<()> = None;
+        let tray_weak: OptionalTray = ();
 
         {
             let (s, r, h, f, w, t) = (
@@ -328,9 +349,10 @@ impl UiController {
             });
         }
         {
-            let (s, r, f, w, t) = (
+            let (s, r, h, f, w, t) = (
                 Arc::clone(&self.session),
                 self.rt.clone(),
+                Arc::clone(&self.hooks),
                 Arc::clone(&self.filters),
                 self.window.clone(),
                 tray_weak.clone(),
@@ -339,6 +361,7 @@ impl UiController {
                 spawn_select_mode(
                     Arc::clone(&s),
                     r.clone(),
+                    Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
                     t.clone(),
@@ -386,9 +409,10 @@ impl UiController {
             });
         }
         {
-            let (s, r, f, w, t) = (
+            let (s, r, h, f, w, t) = (
                 Arc::clone(&self.session),
                 self.rt.clone(),
+                Arc::clone(&self.hooks),
                 Arc::clone(&self.filters),
                 self.window.clone(),
                 tray_weak.clone(),
@@ -398,6 +422,7 @@ impl UiController {
                 refresh_async(
                     Arc::clone(&s),
                     r.clone(),
+                    Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
                     t.clone(),
@@ -438,9 +463,10 @@ impl UiController {
             });
         }
         {
-            let (s, r, f, w, t) = (
+            let (s, r, h, f, w, t) = (
                 Arc::clone(&self.session),
                 self.rt.clone(),
+                Arc::clone(&self.hooks),
                 Arc::clone(&self.filters),
                 self.window.clone(),
                 tray_weak.clone(),
@@ -456,6 +482,7 @@ impl UiController {
                 refresh_async(
                     Arc::clone(&s),
                     r.clone(),
+                    Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
                     t.clone(),
@@ -491,9 +518,10 @@ impl UiController {
             });
         }
         {
-            let (s, r, f, w, t) = (
+            let (s, r, h, f, w, t) = (
                 Arc::clone(&self.session),
                 self.rt.clone(),
+                Arc::clone(&self.hooks),
                 Arc::clone(&self.filters),
                 self.window.clone(),
                 tray_weak.clone(),
@@ -503,6 +531,7 @@ impl UiController {
                 refresh_async(
                     Arc::clone(&s),
                     r.clone(),
+                    Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
                     t.clone(),
@@ -510,9 +539,10 @@ impl UiController {
             });
         }
         {
-            let (s, r, f, w, t) = (
+            let (s, r, h, f, w, t) = (
                 Arc::clone(&self.session),
                 self.rt.clone(),
+                Arc::clone(&self.hooks),
                 Arc::clone(&self.filters),
                 self.window.clone(),
                 tray_weak.clone(),
@@ -522,6 +552,7 @@ impl UiController {
                 refresh_async(
                     Arc::clone(&s),
                     r.clone(),
+                    Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
                     t.clone(),
@@ -548,9 +579,10 @@ impl UiController {
             });
         }
         {
-            let (s, r, f, w, t) = (
+            let (s, r, h, f, w, t) = (
                 Arc::clone(&self.session),
                 self.rt.clone(),
+                Arc::clone(&self.hooks),
                 Arc::clone(&self.filters),
                 self.window.clone(),
                 tray_weak.clone(),
@@ -564,6 +596,7 @@ impl UiController {
                 refresh_async(
                     Arc::clone(&s),
                     r.clone(),
+                    Arc::clone(&h),
                     Arc::clone(&f),
                     w.clone(),
                     t.clone(),

@@ -236,7 +236,7 @@ export component MainWindow inherits Window {
         busy: root.onboard-busy;
         can-go-back: root.has-endpoints;
 
-        go-back => { root.active-screen = root.return-screen; }
+        go-back => { root.import-input = ""; root.active-screen = root.return-screen; }
         submit-import(raw) => { root.submit-import(raw); }
     }
 

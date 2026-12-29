@@ -15,13 +15,27 @@ pub struct PhysicalUplink {
     pub gateway: Option<IpAddr>,
 }
 
-/// Extracts `(interface, gateway)` from `route -n get <dest>` output.
-pub fn parse_route_lookup(output: &str) -> Option<(String, Option<IpAddr>)> {
+/// Parsed route table entry from `route -n get <dest>` or `route -n get -net <cidr>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteEntryLookup {
+    pub destination: Option<String>,
+    pub interface: String,
+    pub gateway: Option<IpAddr>,
+}
+
+/// Extracts `(destination, interface, gateway)` from `route -n get` output.
+pub fn parse_route_entry(output: &str) -> Option<RouteEntryLookup> {
+    let mut destination = None;
     let mut interface = None;
     let mut gateway = None;
     for line in output.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("interface:") {
+        if let Some(rest) = trimmed.strip_prefix("destination:") {
+            let dest = rest.trim();
+            if !dest.is_empty() {
+                destination = Some(dest.to_owned());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("interface:") {
             let name = rest.trim();
             if !name.is_empty() {
                 interface = Some(name.to_owned());
@@ -30,7 +44,16 @@ pub fn parse_route_lookup(output: &str) -> Option<(String, Option<IpAddr>)> {
             gateway = rest.trim().parse::<IpAddr>().ok();
         }
     }
-    interface.map(|iface| (iface, gateway))
+    interface.map(|interface| RouteEntryLookup {
+        destination,
+        interface,
+        gateway,
+    })
+}
+
+/// Extracts `(interface, gateway)` from `route -n get <dest>` output.
+pub fn parse_route_lookup(output: &str) -> Option<(String, Option<IpAddr>)> {
+    parse_route_entry(output).map(|entry| (entry.interface, entry.gateway))
 }
 
 /// Parses `route -n get default` output, refusing virtual `utun*` or loopback interfaces.

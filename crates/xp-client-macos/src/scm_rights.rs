@@ -36,6 +36,12 @@ fn query_peer_uid(stream_fd: RawFd) -> io::Result<u32> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    if len as usize != mem::size_of::<libc::xucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated xucred from LOCAL_PEERCRED",
+        ));
+    }
     if cred.cr_version != libc::XUCRED_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -60,6 +66,12 @@ fn query_peer_uid(stream_fd: RawFd) -> io::Result<u32> {
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
+    }
+    if len as usize != mem::size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated ucred from SO_PEERCRED",
+        ));
     }
     Ok(cred.uid)
 }
@@ -109,7 +121,13 @@ pub fn send_json_with_optional_fd(
         }
     }
 
-    let sent = unsafe { libc::sendmsg(stream_fd, &msg, 0) };
+    let sent = loop {
+        let rc = unsafe { libc::sendmsg(stream_fd, &msg, 0) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break rc;
+    };
     if sent < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -173,7 +191,11 @@ fn read_exact_plain(stream_fd: RawFd, buf: &mut [u8]) -> io::Result<()> {
             )
         };
         if n < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
         if n == 0 {
             return Err(io::Error::new(
@@ -199,15 +221,31 @@ fn recv_chunk(stream_fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Option<Own
     msg.msg_control = cmsg_buf.as_mut_ptr().cast();
     msg.msg_controllen = cmsg_space as _;
 
-    let n = unsafe { libc::recvmsg(stream_fd, &mut msg, 0) };
+    let n = loop {
+        let rc = unsafe { libc::recvmsg(stream_fd, &mut msg, 0) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break rc;
+    };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ancillary SCM_RIGHTS control message truncated",
+        ));
+    }
+    let min_cmsg_len = unsafe { libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as usize };
     let mut out_fd = None;
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                && ((*cmsg).cmsg_len as usize) >= min_cmsg_len
+            {
                 let mut raw: RawFd = -1;
                 std::ptr::copy_nonoverlapping(
                     libc::CMSG_DATA(cmsg),

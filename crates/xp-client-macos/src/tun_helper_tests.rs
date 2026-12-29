@@ -180,7 +180,7 @@ impl CommandRunner for FakeOsRunner {
             args.iter().map(|s| (*s).to_owned()).collect(),
         ));
         match (program, args) {
-            ("/sbin/route", ["-n", "get", _]) => {
+            ("/sbin/route", ["-n", "get", "-net", _]) => {
                 Ok("  gateway: 10.0.0.1\n  interface: utun7\n".to_owned())
             }
             ("/usr/sbin/networksetup", ["-getdnsservers", "Wi-Fi"]) => Ok("223.5.5.5\n".to_owned()),
@@ -350,7 +350,7 @@ impl CommandRunner for OrderDnsRunner {
             ("/sbin/route", ["-n", "get", "default"]) => {
                 Ok("  gateway: 192.168.1.1\n  interface: en0\n".to_owned())
             }
-            ("/sbin/route", ["-n", "get", _]) => {
+            ("/sbin/route", ["-n", "get", "-net", _]) => {
                 Ok("  gateway: 10.0.0.1\n  interface: utun7\n".to_owned())
             }
             _ => Ok(String::new()),
@@ -402,6 +402,9 @@ impl CommandRunner for ForeignTunRunner {
         ));
         match (program, args) {
             ("/sbin/route", ["-n", "get", "1.1.1.1" | "128.0.0.1"]) => {
+                Ok("  gateway: 198.18.0.1\n  interface: utun9\n".to_owned())
+            }
+            ("/sbin/route", ["-n", "get", "-net", _]) => {
                 Ok("  gateway: 198.18.0.1\n  interface: utun9\n".to_owned())
             }
             ("/sbin/route", ["-n", "delete", ..]) => bail!("not in table"),
@@ -500,4 +503,72 @@ fn concurrent_status_and_duplicate_open_work_while_tun_active() {
 
     server_handle.join().unwrap();
     let _ = std::fs::remove_file(&sock);
+}
+
+#[test]
+fn recover_stale_cleans_orphaned_split_routes_without_dns_snapshot() {
+    let snap = scratch_snapshot("recover-no-snap");
+    assert!(!snap.exists());
+    let runner = Arc::new(FakeOsRunner::new());
+    let ops = OsRouteDnsOps::with_snapshot_path(runner.clone(), snap.clone());
+
+    ops.recover_stale().unwrap();
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "0.0.0.0/1", "10.0.0.1"]
+    }));
+    for &(cidr, _) in DARWIN_TUN_IPV4_ROUTES {
+        assert!(
+            calls.iter().any(|(p, a)| {
+                p == "/sbin/route" && a == &vec!["-n", "delete", "-net", cidr, "10.0.0.1"]
+            }),
+            "missing stale route delete {cidr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
+}
+
+struct ShadowedHostRouteRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl CommandRunner for ShadowedHostRouteRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+        self.calls.lock().expect("calls").push((
+            program.to_owned(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        ));
+        match (program, args) {
+            // A narrower /32 route shadows 8.8.8.8 on en0, while exact -net lookup matches XP.
+            ("/sbin/route", ["-n", "get", "8.8.8.8"]) => {
+                Ok("  destination: 8.8.8.8\n  gateway: 192.168.1.1\n  interface: en0\n".to_owned())
+            }
+            ("/sbin/route", ["-n", "get", "-net", "8.0.0.0/5"]) => {
+                Ok("  destination: 8.0.0.0\n  gateway: 10.0.0.1\n  interface: utun7\n".to_owned())
+            }
+            ("/sbin/route", ["-n", "get", "-net", _]) => {
+                Ok("  destination: default\n  gateway: 192.168.1.1\n  interface: en0\n".to_owned())
+            }
+            _ => Ok(String::new()),
+        }
+    }
+}
+
+#[test]
+fn delete_owned_split_route_ignores_narrower_host_route_shadowing() {
+    let snap = scratch_snapshot("shadowed");
+    let runner = Arc::new(ShadowedHostRouteRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    let ops = OsRouteDnsOps::with_snapshot_path(runner.clone(), snap.clone());
+
+    ops.rollback("utun7").unwrap();
+    let calls = runner.calls.lock().unwrap();
+    assert!(calls.iter().any(|(p, a)| {
+        p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "8.0.0.0/5", "10.0.0.1"]
+    }));
+    assert!(!calls.iter().any(|(p, a)| {
+        p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "1.0.0.0/8", "10.0.0.1"]
+    }));
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }

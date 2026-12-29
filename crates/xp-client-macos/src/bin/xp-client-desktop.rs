@@ -45,12 +45,13 @@ struct Args {
     check_bundle: bool,
 }
 
-type ActiveUplink = (String, u32, Arc<IfIndexSocketProtector>);
+type ActiveUplink = (String, u32, Option<IpAddr>, Arc<IfIndexSocketProtector>);
+type HelperSlot = (TunHelperClient, Option<tokio::sync::oneshot::Sender<()>>);
 
 struct MacosHostHooks {
     proxy_mgr: Arc<MacosSystemProxyManager>,
     helper_socket: PathBuf,
-    active_helper: Mutex<Option<TunHelperClient>>,
+    active_helper: Arc<Mutex<Option<HelperSlot>>>,
     pending_uplink: Mutex<Option<std::result::Result<ActiveUplink, String>>>,
     active_uplink: Arc<Mutex<Option<ActiveUplink>>>,
     sandbox_host: bool,
@@ -59,9 +60,28 @@ struct MacosHostHooks {
     rt: tokio::runtime::Handle,
     session: Arc<AsyncMutex<ClientSession>>,
     cleanup_done: Arc<Mutex<bool>>,
+    notify_helper_lost: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+fn take_and_close_helper(active_helper: &Mutex<Option<HelperSlot>>) {
+    let slot = active_helper.lock().expect("helper").take();
+    if let Some((helper, cancel_tx)) = slot {
+        // Drop the monitor's cloned fd before CloseTun so no extra fd holds the socket open.
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(());
+        }
+        let _ = helper.close();
+    }
 }
 
 impl PlatformHooks for MacosHostHooks {
+    fn on_prepare_ingress(&self, mode: ClientIngressMode) -> Result<()> {
+        if self.sandbox_host || mode != ClientIngressMode::Tun {
+            return Ok(());
+        }
+        helper_install::ensure_helper_installed(&self.helper_socket, true)
+    }
+
     fn protector_for(&self, mode: ClientIngressMode) -> Option<Arc<dyn SocketProtector>> {
         if self.sandbox_host || mode != ClientIngressMode::Tun {
             *self.pending_uplink.lock().expect("pending_uplink") = None;
@@ -84,8 +104,12 @@ impl PlatformHooks for MacosHostHooks {
                     return Some(Arc::new(net_route::FailClosedSocketProtector::new(reason)));
                 }
                 let idx = protector.interface_index();
-                *self.pending_uplink.lock().expect("pending_uplink") =
-                    Some(Ok((uplink.interface, idx, Arc::clone(&protector))));
+                *self.pending_uplink.lock().expect("pending_uplink") = Some(Ok((
+                    uplink.interface,
+                    idx,
+                    uplink.gateway,
+                    Arc::clone(&protector),
+                )));
                 Some(protector)
             }
             Err(err) => {
@@ -135,7 +159,7 @@ impl PlatformHooks for MacosHostHooks {
                     &self.helper_socket,
                     mtu,
                     bypass_ips,
-                    true,
+                    false,
                 ) {
                     Ok(pair) => pair,
                     Err(err) => {
@@ -154,7 +178,8 @@ impl PlatformHooks for MacosHostHooks {
                 xp_client::client_log::info(format!(
                     "connected mode=tun utun={utun_name} uplink={uplink_iface} mtu={mtu}"
                 ));
-                *self.active_helper.lock().expect("helper") = Some(helper);
+                let cancel_tx = self.spawn_helper_eof_watcher(&helper);
+                *self.active_helper.lock().expect("helper") = Some((helper, cancel_tx));
                 *self.active_uplink.lock().expect("active_uplink") = Some(uplink);
             }
         }
@@ -164,8 +189,11 @@ impl PlatformHooks for MacosHostHooks {
     fn on_before_disconnect(&self) -> Result<()> {
         *self.pending_uplink.lock().expect("pending_uplink") = None;
         *self.active_uplink.lock().expect("active_uplink") = None;
-        if let Some(helper) = self.active_helper.lock().expect("helper").take() {
+        if let Some((helper, cancel_tx)) = self.active_helper.lock().expect("helper").take() {
             xp_client::client_log::info(format!("disconnecting utun={}", helper.utun_name()));
+            if let Some(tx) = cancel_tx {
+                let _ = tx.send(());
+            }
             let _ = helper.close();
         } else {
             xp_client::client_log::info("disconnecting proxy session");
@@ -227,6 +255,51 @@ impl PlatformHooks for MacosHostHooks {
     }
 }
 
+impl MacosHostHooks {
+    fn spawn_helper_eof_watcher(
+        &self,
+        helper: &TunHelperClient,
+    ) -> Option<tokio::sync::oneshot::Sender<()>> {
+        let cloned = helper.try_clone_stream().ok()?;
+        let _ = cloned.set_nonblocking(true);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
+        let active_helper = Arc::clone(&self.active_helper);
+        let active_uplink = Arc::clone(&self.active_uplink);
+        let session = Arc::clone(&self.session);
+        let notify = self.notify_helper_lost.lock().expect("notify").clone();
+        self.rt.spawn(async move {
+            let Ok(stream) = tokio::net::UnixStream::from_std(cloned) else {
+                return;
+            };
+            let mut buf = [0u8; 1];
+            loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => return,
+                    ready = stream.readable() => {
+                        if ready.is_err() {
+                            break;
+                        }
+                        match stream.try_read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(_) => continue,
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            xp_client::client_log::warn("xp-tun-helper control stream closed unexpectedly");
+            *active_uplink.lock().expect("active_uplink") = None;
+            let _ = active_helper.lock().expect("helper").take();
+            session.lock().await.disconnect().await;
+            if let Some(cb) = notify {
+                cb();
+            }
+        });
+        Some(cancel_tx)
+    }
+}
+
 fn collect_bypass_ips(session: &ClientSession) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for ep in &session.config().endpoints {
@@ -247,16 +320,21 @@ fn default_config_path() -> PathBuf {
     home.join("Library/Application Support/xp-client/config.json")
 }
 
-fn helper_socket_path() -> PathBuf {
-    std::env::var_os("XP_TUN_HELPER_SOCK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_HELPER_SOCKET))
+fn helper_socket_path() -> Result<PathBuf> {
+    match std::env::var_os("XP_TUN_HELPER_SOCK") {
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            helper_install::validate_privileged_path(&path, "XP_TUN_HELPER_SOCK")?;
+            Ok(path)
+        }
+        None => Ok(PathBuf::from(DEFAULT_HELPER_SOCKET)),
+    }
 }
 
 async fn cleanup_before_exit_async(
     session: &Arc<AsyncMutex<ClientSession>>,
     proxy_mgr: &MacosSystemProxyManager,
-    active_helper: &Mutex<Option<TunHelperClient>>,
+    active_helper: &Arc<Mutex<Option<HelperSlot>>>,
     sandbox_host: bool,
     cleanup_done: &Mutex<bool>,
 ) {
@@ -272,10 +350,7 @@ async fn cleanup_before_exit_async(
     if !should_run {
         return;
     }
-    let helper = active_helper.lock().expect("helper").take();
-    if let Some(helper) = helper {
-        let _ = helper.close();
-    }
+    take_and_close_helper(active_helper);
     if !sandbox_host {
         let _ = proxy_mgr.disable_and_restore();
     }
@@ -286,7 +361,7 @@ fn cleanup_before_exit(
     rt: &tokio::runtime::Handle,
     session: &Arc<AsyncMutex<ClientSession>>,
     proxy_mgr: &MacosSystemProxyManager,
-    active_helper: &Mutex<Option<TunHelperClient>>,
+    active_helper: &Arc<Mutex<Option<HelperSlot>>>,
     sandbox_host: bool,
     cleanup_done: &Mutex<bool>,
 ) {
@@ -303,7 +378,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     if args.install_tun_helper {
         use anyhow::Context;
-        let sock = helper_socket_path();
+        let sock = helper_socket_path()?;
         let helper_src = helper_install::find_bundled_helper()
             .context("未找到内置 xp-tun-helper，请先运行 build-app.sh")?;
         let uid = unsafe { libc::geteuid() };
@@ -333,7 +408,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.tun_helper_status {
-        let sock = helper_socket_path();
+        let sock = helper_socket_path()?;
         let (active, utun_name) = TunHelperClient::status(&sock)?;
         let report = serde_json::json!({
             "socket": sock.display().to_string(),
@@ -421,8 +496,8 @@ fn main() -> Result<()> {
     let active_uplink: Arc<Mutex<Option<ActiveUplink>>> = Arc::new(Mutex::new(None));
     let hooks = Arc::new(MacosHostHooks {
         proxy_mgr: Arc::clone(&proxy_mgr),
-        helper_socket: helper_socket_path(),
-        active_helper: Mutex::new(None),
+        helper_socket: helper_socket_path()?,
+        active_helper: Arc::new(Mutex::new(None)),
         pending_uplink: Mutex::new(None),
         active_uplink: Arc::clone(&active_uplink),
         sandbox_host,
@@ -431,6 +506,7 @@ fn main() -> Result<()> {
         rt: rt.handle().clone(),
         session: Arc::clone(&session),
         cleanup_done: Arc::clone(&cleanup_done),
+        notify_helper_lost: Mutex::new(None),
     });
 
     dock::disable_window_state_restoration();
@@ -450,6 +526,33 @@ fn main() -> Result<()> {
         },
     );
     controller.attach_tray(&tray);
+    {
+        let win_lost = win.as_weak();
+        let tray_lost = tray.as_weak();
+        let filters_lost = controller.filters();
+        let session_lost = Arc::clone(&session);
+        let rt_lost = rt.handle().clone();
+        *hooks.notify_helper_lost.lock().expect("notify") = Some(Arc::new(move || {
+            let w = win_lost.clone();
+            let t = tray_lost.clone();
+            let f = Arc::clone(&filters_lost);
+            let s = Arc::clone(&session_lost);
+            rt_lost.spawn(async move {
+                let view = s.lock().await.snapshot_view(false);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut guard = f.lock().expect("filters");
+                    guard.connecting = false;
+                    if let Some(win) = w.upgrade() {
+                        xp_client_ui::apply_view_to_window(&win, &view, &mut guard);
+                        win.set_toast_text("TUN 守护进程已断开，连接已停止".into());
+                    }
+                    if let Some(tr) = t.upgrade() {
+                        xp_client_ui::apply::apply_view_to_tray(&tr, &view);
+                    }
+                });
+            });
+        }));
+    }
     controller.refresh_now();
     if let Some(warning) = startup_warning {
         win.set_toast_text(warning.into());
@@ -540,35 +643,54 @@ fn spawn_uplink_watcher(
     active_uplink: Arc<Mutex<Option<ActiveUplink>>>,
 ) {
     rt.spawn(async move {
-        let runner = OsCommandRunner;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
         interval.tick().await;
+        let mut last_wall = std::time::SystemTime::now();
         loop {
             interval.tick().await;
+            let now_wall = std::time::SystemTime::now();
+            let woke_from_sleep = now_wall
+                .duration_since(last_wall)
+                .is_ok_and(|elapsed| elapsed > std::time::Duration::from_secs(10));
+            last_wall = now_wall;
+
             let current = active_uplink.lock().expect("active_uplink").clone();
-            let Some((iface, prev_idx, protector)) = current else {
+            let Some((iface, prev_idx, prev_gw, protector)) = current else {
                 continue;
             };
-            let Ok(uplink) = net_route::detect_physical_uplink(&runner) else {
+            let probed = tokio::task::spawn_blocking(|| {
+                let runner = OsCommandRunner;
+                let uplink = net_route::detect_physical_uplink(&runner).ok()?;
+                let idx = net_route::system_if_nametoindex(&uplink.interface)?;
+                Some((uplink, idx))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((uplink, new_idx)) = probed else {
                 continue;
             };
-            let Some(new_idx) = net_route::system_if_nametoindex(&uplink.interface) else {
-                continue;
-            };
-            if uplink.interface == iface && new_idx.get() == prev_idx {
+            if !woke_from_sleep
+                && uplink.interface == iface
+                && new_idx.get() == prev_idx
+                && uplink.gateway == prev_gw
+            {
                 continue;
             }
             protector.set_interface_index(new_idx.get());
             xp_client::client_log::info(format!(
-                "uplink changed: {iface} ({prev_idx}) -> {} ({})",
+                "uplink changed: {iface} ({prev_idx}, {prev_gw:?}) -> {} ({}, {:?}) wake={}",
                 uplink.interface,
-                new_idx.get()
+                new_idx.get(),
+                uplink.gateway,
+                woke_from_sleep
             ));
             {
                 let mut guard = active_uplink.lock().expect("active_uplink");
                 if let Some(entry) = guard.as_mut() {
                     entry.0 = uplink.interface;
                     entry.1 = new_idx.get();
+                    entry.2 = uplink.gateway;
                 }
             }
             let prot_dyn: Arc<dyn SocketProtector> = protector;

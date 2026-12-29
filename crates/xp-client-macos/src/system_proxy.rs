@@ -59,7 +59,7 @@ impl CommandRunner for OsCommandRunner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyEndpointSnapshot {
     pub enabled: bool,
     pub server: String,
@@ -109,6 +109,14 @@ impl MacosSystemProxyManager {
             save_snapshot_atomic(&self.snapshot_path, &snapshot)?;
         }
         let snapshot = load_snapshot(&self.snapshot_path)?;
+        if let Err(err) = self.apply_snapshot_for(&snapshot, listen) {
+            let _ = self.disable_and_restore();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn apply_snapshot_for(&self, snapshot: &SystemProxySnapshot, listen: SocketAddr) -> Result<()> {
         let host = listen.ip().to_string();
         let port = listen.port().to_string();
         for svc in &snapshot.services {
@@ -155,40 +163,81 @@ impl MacosSystemProxyManager {
             return Ok(());
         }
         let snapshot = load_snapshot(&self.snapshot_path)?;
+        let present = self
+            .runner
+            .run("/usr/sbin/networksetup", &["-listallnetworkservices"])
+            .ok()
+            .and_then(|raw| {
+                let names: std::collections::BTreeSet<String> = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with("An asterisk"))
+                    .map(|l| l.trim_start_matches('*').trim().to_owned())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                (!names.is_empty()).then_some(names)
+            });
+        let mut errors = Vec::new();
         for svc in &snapshot.services {
             let name = svc.service.as_str();
-            restore_proxy_entry(
-                self.runner.as_ref(),
-                name,
-                "-setwebproxy",
-                "-setwebproxystate",
-                &svc.http,
-            )?;
-            restore_proxy_entry(
-                self.runner.as_ref(),
-                name,
-                "-setsecurewebproxy",
-                "-setsecurewebproxystate",
-                &svc.https,
-            )?;
-            restore_proxy_entry(
-                self.runner.as_ref(),
-                name,
-                "-setsocksfirewallproxy",
-                "-setsocksfirewallproxystate",
-                &svc.socks,
-            )?;
-            if svc.bypass_domains.is_empty() {
+            if present
+                .as_ref()
+                .is_some_and(|services| !services.contains(name))
+            {
+                continue;
+            }
+            let record = |res: Result<()>, errors: &mut Vec<String>| {
+                if let Err(err) = res
+                    && !is_missing_service_error(&err)
+                {
+                    errors.push(format!("{name}: {err:#}"));
+                }
+            };
+            record(
+                restore_proxy_entry(
+                    self.runner.as_ref(),
+                    name,
+                    "-setwebproxy",
+                    "-setwebproxystate",
+                    &svc.http,
+                ),
+                &mut errors,
+            );
+            record(
+                restore_proxy_entry(
+                    self.runner.as_ref(),
+                    name,
+                    "-setsecurewebproxy",
+                    "-setsecurewebproxystate",
+                    &svc.https,
+                ),
+                &mut errors,
+            );
+            record(
+                restore_proxy_entry(
+                    self.runner.as_ref(),
+                    name,
+                    "-setsocksfirewallproxy",
+                    "-setsocksfirewallproxystate",
+                    &svc.socks,
+                ),
+                &mut errors,
+            );
+            let bypass_res = if svc.bypass_domains.is_empty() {
                 self.runner.run(
                     "/usr/sbin/networksetup",
                     &["-setproxybypassdomains", name, "Empty"],
-                )?;
+                )
             } else {
                 let mut args = vec!["-setproxybypassdomains", name];
                 let refs: Vec<&str> = svc.bypass_domains.iter().map(String::as_str).collect();
                 args.extend(refs);
-                self.runner.run("/usr/sbin/networksetup", &args)?;
-            }
+                self.runner.run("/usr/sbin/networksetup", &args)
+            };
+            record(bypass_res.map(|_| ()), &mut errors);
+        }
+        if !errors.is_empty() {
+            bail!("restore system proxy failed: {}", errors.join("; "));
         }
         match std::fs::remove_file(&self.snapshot_path) {
             Ok(()) => Ok(()),
@@ -234,6 +283,10 @@ impl MacosSystemProxyManager {
         }
         Ok(SystemProxySnapshot { services })
     }
+}
+
+fn is_missing_service_error(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("is not a recognized network service")
 }
 
 fn restore_proxy_entry(
@@ -573,5 +626,114 @@ An asterisk (*) denotes that a network service is disabled.
         assert!(services.contains(&"Wi-Fi".to_owned()));
         assert!(services.contains(&"PPPoE".to_owned()));
         assert!(!services.contains(&"Tailscale".to_owned()));
+    }
+
+    struct PartialFailRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CommandRunner for PartialFailRunner {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            match args {
+                ["-listnetworkserviceorder"] => Ok(SAMPLE_SERVICE_ORDER.to_owned()),
+                ["-listallnetworkservices"] => Ok("Wi-Fi\n".to_owned()),
+                ["-n", "get", "default"] => Ok("  interface: en0\n".to_owned()),
+                ["-setsecurewebproxy", "Wi-Fi", ..] => bail!("simulated failure"),
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn enable_for_rolls_back_and_removes_snapshot_on_partial_failure() {
+        let dir = std::env::temp_dir().join(format!("xp-proxy-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join("proxy-snapshot.json");
+        let runner = Arc::new(PartialFailRunner {
+            calls: Mutex::new(Vec::new()),
+        });
+        let mgr = MacosSystemProxyManager::new(snap.clone(), runner.clone());
+        let err = mgr
+            .enable_for("127.0.0.1:7890".parse().unwrap())
+            .expect_err("partial failure must error");
+        assert!(format!("{err:#}").contains("simulated failure"));
+        assert!(!snap.exists(), "rollback must clear snapshot");
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == &vec!["-setwebproxystate", "Wi-Fi", "off"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct UnpluggedServiceRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl CommandRunner for UnpluggedServiceRunner {
+        fn run(&self, _program: &str, args: &[&str]) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(args.iter().map(|s| (*s).to_owned()).collect());
+            match args {
+                ["-listallnetworkservices"] => Ok("Wi-Fi\n".to_owned()),
+                [_, "USB LAN", ..] => {
+                    bail!("USB LAN is not a recognized network service.")
+                }
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn disable_and_restore_skips_unplugged_service_and_restores_wifi() {
+        let dir = std::env::temp_dir().join(format!("xp-proxy-unplug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = dir.join("proxy-snapshot.json");
+        let saved = SystemProxySnapshot {
+            services: vec![
+                ServiceProxySnapshot {
+                    service: "USB LAN".to_owned(),
+                    http: ProxyEndpointSnapshot::default(),
+                    https: ProxyEndpointSnapshot::default(),
+                    socks: ProxyEndpointSnapshot::default(),
+                    bypass_domains: Vec::new(),
+                },
+                ServiceProxySnapshot {
+                    service: "Wi-Fi".to_owned(),
+                    http: ProxyEndpointSnapshot::default(),
+                    https: ProxyEndpointSnapshot::default(),
+                    socks: ProxyEndpointSnapshot::default(),
+                    bypass_domains: vec!["localhost".to_owned()],
+                },
+            ],
+        };
+        save_snapshot_atomic(&snap, &saved).unwrap();
+        let runner = Arc::new(UnpluggedServiceRunner {
+            calls: Mutex::new(Vec::new()),
+        });
+        let mgr = MacosSystemProxyManager::new(snap.clone(), runner.clone());
+        mgr.disable_and_restore().unwrap();
+        assert!(!snap.exists());
+        let calls = runner.calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == &vec!["-setwebproxystate", "Wi-Fi", "off"])
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == &vec!["-setproxybypassdomains", "Wi-Fi", "localhost"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

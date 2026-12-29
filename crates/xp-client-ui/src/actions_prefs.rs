@@ -93,6 +93,7 @@ fn bind_subscription_callbacks(
                         dispatch_view(w.clone(), t, f, view);
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(win) = w.upgrade() {
+                                win.set_import_input("".into());
                                 win.set_active_screen("home".into());
                                 win.set_toast_text(format!("已导入 {count} 个节点").into());
                             }

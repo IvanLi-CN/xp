@@ -32,7 +32,7 @@ pub fn set_dock_icon_hidden(hidden: bool) {
         if app.is_null() {
             return;
         }
-        let msg_set_policy: extern "C" fn(*mut c_void, *mut c_void, isize) -> bool =
+        let msg_set_policy: extern "C" fn(*mut c_void, *mut c_void, isize) -> ObjCBool =
             std::mem::transmute(objc_msgSend as *const ());
         let _ = msg_set_policy(app, set_policy_sel, policy);
     }
@@ -53,10 +53,22 @@ pub fn disable_window_state_restoration() {
     unsafe extern "C" {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
         fn objc_msgSend();
     }
 
+    struct PoolGuard(*mut c_void);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            unsafe {
+                objc_autoreleasePoolPop(self.0);
+            }
+        }
+    }
+
     unsafe {
+        let _pool = PoolGuard(objc_autoreleasePoolPush());
         let defaults_cls = objc_getClass(c"NSUserDefaults".as_ptr());
         let string_cls = objc_getClass(c"NSString".as_ptr());
         if defaults_cls.is_null() || string_cls.is_null() {
@@ -212,7 +224,7 @@ pub fn install_reopen_handler(on_reopen: Arc<dyn Fn() + Send + Sync + 'static>) 
             sel: *mut c_void,
             imp: *mut c_void,
             types: *const c_char,
-        ) -> bool;
+        ) -> ObjCBool;
         fn objc_msgSend();
     }
 

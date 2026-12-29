@@ -15,21 +15,43 @@ use xp_client::session::ClientSession;
 use xp_client::session_view::SessionView;
 
 #[cfg(not(target_os = "android"))]
-pub(crate) type OptionalTray = Option<slint::Weak<crate::AppTray>>;
+pub(crate) type OptionalTray = Arc<Mutex<Option<slint::Weak<crate::AppTray>>>>;
 #[cfg(target_os = "android")]
-pub(crate) type OptionalTray = Option<()>;
+pub(crate) type OptionalTray = ();
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn empty_tray_slot() -> OptionalTray {
+    Arc::new(Mutex::new(None))
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn empty_tray_slot() -> OptionalTray {}
 
 pub(crate) fn refresh_async(
     session: Arc<AsyncMutex<ClientSession>>,
     rt: Handle,
+    hooks: Arc<dyn PlatformHooks>,
     filters: Arc<Mutex<UiFilterState>>,
     window: slint::Weak<MainWindow>,
     tray: OptionalTray,
 ) {
     rt.spawn(async move {
-        let view = session.lock().await.snapshot_view(false);
+        let connecting = hooks
+            .is_connecting()
+            .unwrap_or_else(|| filters.lock().expect("filters").connecting);
+        let view = session.lock().await.snapshot_view(connecting);
         dispatch_view(window, tray, filters, view);
     });
+}
+
+fn set_connecting(filters: &Arc<Mutex<UiFilterState>>, connecting: bool) {
+    filters.lock().expect("filters").connecting = connecting;
+}
+
+fn current_connecting(hooks: &Arc<dyn PlatformHooks>, filters: &Arc<Mutex<UiFilterState>>) -> bool {
+    hooks
+        .is_connecting()
+        .unwrap_or_else(|| filters.lock().expect("filters").connecting)
 }
 
 pub(crate) fn spawn_toggle_connection(
@@ -41,10 +63,17 @@ pub(crate) fn spawn_toggle_connection(
     tray: OptionalTray,
 ) {
     rt.spawn(async move {
-        let (is_connected, pending_view) = {
+        let (is_connected, mode, pending_view) = {
             let guard = session.lock().await;
-            (guard.is_connected(), guard.snapshot_view(true))
+            let mode = guard
+                .config()
+                .ingress
+                .as_ref()
+                .map(|i| i.mode)
+                .unwrap_or(ClientIngressMode::SystemProxy);
+            (guard.is_connected(), mode, guard.snapshot_view(true))
         };
+        set_connecting(&filters, true);
         dispatch_view(
             window.clone(),
             tray.clone(),
@@ -53,12 +82,30 @@ pub(crate) fn spawn_toggle_connection(
         );
 
         if let Some(res) = hooks.handle_connection_toggle(is_connected) {
-            if let Err(err) = res {
+            match res {
+                Ok(()) => set_connecting(&filters, hooks.is_connecting().unwrap_or(false)),
+                Err(err) => {
+                    set_connecting(&filters, false);
+                    let view = session.lock().await.snapshot_view(false);
+                    dispatch_view(window.clone(), tray, filters, view);
+                    toast_on_ui(window, &format!("操作失败：{err}"));
+                }
+            }
+            return;
+        }
+
+        if !is_connected {
+            let prep_hooks = Arc::clone(&hooks);
+            let prep = tokio::task::spawn_blocking(move || prep_hooks.on_prepare_ingress(mode))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("prepare ingress task failed: {e}")));
+            if let Err(err) = prep {
+                set_connecting(&filters, false);
                 let view = session.lock().await.snapshot_view(false);
                 dispatch_view(window.clone(), tray, filters, view);
                 toast_on_ui(window, &format!("操作失败：{err}"));
+                return;
             }
-            return;
         }
 
         let mut guard = session.lock().await;
@@ -67,17 +114,12 @@ pub(crate) fn spawn_toggle_connection(
             guard.disconnect().await;
             hook_res
         } else {
-            let mode = guard
-                .config()
-                .ingress
-                .as_ref()
-                .map(|i| i.mode)
-                .unwrap_or(ClientIngressMode::SystemProxy);
             let protector = hooks.protector_for(mode);
             match guard.connect(protector).await {
                 Ok(()) => {
                     let listen = guard.active_local_proxy_addr();
                     if let Err(err) = hooks.on_after_connect(&mut guard, mode, listen) {
+                        let _ = hooks.on_before_disconnect();
                         guard.disconnect().await;
                         Err(err)
                     } else {
@@ -87,6 +129,7 @@ pub(crate) fn spawn_toggle_connection(
                 Err(err) => Err(err),
             }
         };
+        set_connecting(&filters, false);
         let view = guard.snapshot_view(false);
         drop(guard);
         dispatch_view(window.clone(), tray, filters, view);
@@ -99,6 +142,7 @@ pub(crate) fn spawn_toggle_connection(
 pub(crate) fn spawn_select_mode(
     session: Arc<AsyncMutex<ClientSession>>,
     rt: Handle,
+    hooks: Arc<dyn PlatformHooks>,
     filters: Arc<Mutex<UiFilterState>>,
     window: slint::Weak<MainWindow>,
     tray: OptionalTray,
@@ -119,7 +163,7 @@ pub(crate) fn spawn_select_mode(
                 .expanded_groups
                 .insert("GLOBAL".to_owned());
         }
-        let view = guard.snapshot_view(false);
+        let view = guard.snapshot_view(current_connecting(&hooks, &filters));
         drop(guard);
         dispatch_view(window.clone(), tray, filters, view);
         if let Err(err) = res {
@@ -137,24 +181,48 @@ pub(crate) fn spawn_toggle_ingress(
     tray: OptionalTray,
 ) {
     rt.spawn(async move {
-        let mut guard = session.lock().await;
-        let pending_view = guard.snapshot_view(true);
+        let (current, next, was_connected, pending_view) = {
+            let guard = session.lock().await;
+            let current = guard
+                .config()
+                .ingress
+                .as_ref()
+                .map(|i| i.mode)
+                .unwrap_or(ClientIngressMode::SystemProxy);
+            let next = match current {
+                ClientIngressMode::SystemProxy => ClientIngressMode::Tun,
+                ClientIngressMode::Tun => ClientIngressMode::SystemProxy,
+            };
+            (
+                current,
+                next,
+                guard.is_connected(),
+                guard.snapshot_view(true),
+            )
+        };
+        set_connecting(&filters, true);
         dispatch_view(
             window.clone(),
             tray.clone(),
             Arc::clone(&filters),
             pending_view,
         );
-        let current = guard
-            .config()
-            .ingress
-            .as_ref()
-            .map(|i| i.mode)
-            .unwrap_or(ClientIngressMode::SystemProxy);
-        let next = match current {
-            ClientIngressMode::SystemProxy => ClientIngressMode::Tun,
-            ClientIngressMode::Tun => ClientIngressMode::SystemProxy,
-        };
+
+        if was_connected && next == ClientIngressMode::Tun {
+            let prep_hooks = Arc::clone(&hooks);
+            let prep = tokio::task::spawn_blocking(move || prep_hooks.on_prepare_ingress(next))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("prepare ingress task failed: {e}")));
+            if let Err(err) = prep {
+                set_connecting(&filters, false);
+                let view = session.lock().await.snapshot_view(false);
+                dispatch_view(window.clone(), tray, filters, view);
+                toast_on_ui(window, &format!("切换接入模式失败：{err}"));
+                return;
+            }
+        }
+
+        let mut guard = session.lock().await;
         let was_connected = guard.is_connected();
         if was_connected {
             let _ = hooks.on_before_disconnect();
@@ -170,6 +238,7 @@ pub(crate) fn spawn_toggle_ingress(
             }
         }
         if res.is_err() {
+            let _ = hooks.on_before_disconnect();
             guard.disconnect().await;
             let _ = guard.set_ingress_mode(current).await;
             if was_connected {
@@ -177,11 +246,13 @@ pub(crate) fn spawn_toggle_ingress(
                 if guard.connect(prev_prot).await.is_ok() {
                     let listen = guard.active_local_proxy_addr();
                     if hooks.on_after_connect(&mut guard, current, listen).is_err() {
+                        let _ = hooks.on_before_disconnect();
                         guard.disconnect().await;
                     }
                 }
             }
         }
+        set_connecting(&filters, false);
         let view = guard.snapshot_view(false);
         drop(guard);
         dispatch_view(window.clone(), tray, filters, view);
@@ -226,7 +297,8 @@ pub(crate) fn schedule_apply(
         if let Some(win) = window.upgrade() {
             apply_view_to_window(&win, &view, &mut guard);
         }
-        if let Some(tr) = tray.as_ref().and_then(slint::Weak::upgrade) {
+        let maybe_tray = tray.lock().expect("tray").clone();
+        if let Some(tr) = maybe_tray.and_then(|w| w.upgrade()) {
             apply_view_to_tray(&tr, &view);
         }
     });
