@@ -300,7 +300,7 @@ fn a_node_scoped_query_without_schema_ignores_other_nodes_uptime_gaps() {
                 stream: crate::uptime_monitor::UPTIME_HISTORY_STREAM.to_owned(),
                 first_sequence: 1,
                 last_sequence: 1,
-                start_unix_seconds: 101,
+                start_unix_seconds: 100,
                 end_unix_seconds: 101,
                 permanent: true,
                 reason: None,

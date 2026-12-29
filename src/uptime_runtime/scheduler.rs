@@ -64,17 +64,9 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                 if !is_scheduled_on_local_node(&monitor, &state.cluster.node_id, now) {
                     continue;
                 }
-                let settled = state
-                    .uptime
-                    .slot_handled(&monitor.monitor_id, &state.cluster.node_id, now)
-                    .await
-                    .unwrap_or_else(|error| {
-                        tracing::debug!(%error, "uptime slot state could not be read");
-                        false
-                    });
-                if settled {
-                    continue;
-                }
+                // Acquire the in-flight guard before reading the persisted slot state, so a
+                // task that settled the slot cannot release its guard between the check and the
+                // insert and let this tick spawn a second task for the same slot.
                 let Some(guard) =
                     InFlightSlotGuard::acquire(in_flight.clone(), monitor.monitor_id.clone(), now)
                 else {
@@ -102,6 +94,16 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                 let permits = permits.clone();
                 tokio::spawn(async move {
                     let _guard = guard;
+                    let settled = uptime
+                        .slot_handled(&monitor.monitor_id, &observer_node_id, now)
+                        .await
+                        .unwrap_or_else(|error| {
+                            tracing::debug!(%error, "uptime slot state could not be read");
+                            false
+                        });
+                    if settled {
+                        return;
+                    }
                     run_due_monitor(
                         uptime,
                         monitor,
@@ -171,11 +173,12 @@ pub(super) async fn run_due_monitor(
 ) {
     let slot_end_unix_seconds =
         slot_unix_seconds.saturating_add(u64::from(monitor.interval_seconds));
-    // Retry deadlines are recomputed from the current wall clock after a rollback. Cap the
-    // retry budget at one extra slot length past the original deadline so a frozen or hostile
-    // wall clock cannot keep this task alive forever; a slot whose wall-clock end has not passed
-    // at the cap is abandoned without a fabricated gap (the tick loop schedules it again if the
-    // wall clock later reaches its boundary).
+    // Retry deadlines are recomputed from the current wall clock after a rollback and clamped to
+    // one extra slot length past the original deadline, so a frozen or hostile wall clock cannot
+    // keep this task alive forever. When the budget expires with the wall clock inside the slot
+    // or past its end, the slot is settled with a capture gap; only a wall clock still before the
+    // slot start is abandoned without a gap (the tick loop schedules it again if the wall clock
+    // later reaches its boundary).
     let wait_cap = slot_deadline + Duration::from_secs(u64::from(monitor.interval_seconds));
     let mut deadline = slot_deadline;
     loop {
@@ -199,7 +202,8 @@ pub(super) async fn run_due_monitor(
                 {
                     return;
                 }
-                deadline = slot_deadline_for_now(slot_unix_seconds, monitor.interval_seconds);
+                deadline = slot_deadline_for_now(slot_unix_seconds, monitor.interval_seconds)
+                    .min(wait_cap);
                 continue;
             }
         };
@@ -239,17 +243,18 @@ pub(super) async fn run_due_monitor(
                 {
                     return;
                 }
-                deadline = slot_deadline_for_now(slot_unix_seconds, monitor.interval_seconds);
+                deadline = slot_deadline_for_now(slot_unix_seconds, monitor.interval_seconds)
+                    .min(wait_cap);
             }
         }
     }
 }
 
 /// Resolves a slot check taken when the check could not run inside its slot. Returns `true` when
-/// the caller should recompute the deadline and retry; `false` when the slot is settled (a gap
-/// was recorded because the wall clock passed the slot end) or the retry budget is exhausted
-/// while the wall clock has not passed the slot end (no gap is fabricated for a slot that has not
-/// closed in wall time).
+/// the caller should recompute the deadline and retry; `false` when the slot is settled: the
+/// wall clock passed the slot end, or the retry budget expired while the wall clock was inside
+/// the slot, records a capture gap. A retry budget that expires while the wall clock is still
+/// before the slot start abandons without a gap because the slot has not started in wall time.
 #[allow(clippy::too_many_arguments)]
 async fn retry_or_settle_outside_slot(
     check: SlotCheck,
@@ -277,10 +282,24 @@ async fn retry_or_settle_outside_slot(
                 )
                 .await;
             }
-            SlotCheck::ClockBeforeSlot | SlotCheck::InSlot => {
+            SlotCheck::InSlot => {
                 tracing::debug!(
                     monitor_id = %monitor.monitor_id,
-                    "uptime retry budget exhausted before the slot closed; abandoning the slot"
+                    "uptime retry budget exhausted inside the slot; recording a capture gap"
+                );
+                record_capture_gap(
+                    uptime.clone(),
+                    monitor.clone(),
+                    observer_node_id.to_owned(),
+                    observer_set_node_ids.to_vec(),
+                    slot_unix_seconds,
+                )
+                .await;
+            }
+            SlotCheck::ClockBeforeSlot => {
+                tracing::debug!(
+                    monitor_id = %monitor.monitor_id,
+                    "uptime wall clock stayed before the slot; abandoning the retry"
                 );
             }
         }
@@ -305,7 +324,14 @@ async fn retry_or_settle_outside_slot(
             let check =
                 wait_for_slot_open(slot_unix_seconds, slot_end_unix_seconds, wait_cap).await;
             match check {
-                SlotCheck::InSlot => true,
+                SlotCheck::InSlot => {
+                    if Instant::now() >= wait_cap {
+                        settle(SlotCheck::InSlot).await;
+                        false
+                    } else {
+                        true
+                    }
+                }
                 check => {
                     settle(check).await;
                     false
@@ -480,8 +506,10 @@ pub(super) fn is_scheduled_on_local_node(
 
 #[cfg(test)]
 mod tests {
-    use super::InFlightSlotGuard;
+    use super::{InFlightSlotGuard, SlotCheck, run_due_monitor, wait_for_slot_open};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
 
     #[test]
     fn an_in_flight_slot_rejects_a_second_schedule_until_the_first_task_ends() {
@@ -491,5 +519,66 @@ mod tests {
         assert!(InFlightSlotGuard::acquire(in_flight.clone(), "monitor".to_owned(), 60).is_none());
         drop(first);
         assert!(InFlightSlotGuard::acquire(in_flight.clone(), "monitor".to_owned(), 60).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_slot_open_stops_at_the_retry_cap() {
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let slot = now + 3600;
+        let wait_cap = tokio::time::Instant::now() + Duration::from_millis(10);
+        assert_eq!(
+            wait_for_slot_open(slot, slot + 60, wait_cap).await,
+            SlotCheck::ClockBeforeSlot
+        );
+    }
+
+    #[tokio::test]
+    async fn an_in_slot_retry_budget_exhaustion_records_a_capture_gap() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let handle = super::super::UptimeHandle::load(temporary.path()).unwrap();
+        let monitor = crate::uptime_monitor::ServiceMonitor {
+            monitor_id: "monitor".to_owned(),
+            name: "Example".to_owned(),
+            target: crate::uptime_monitor::MonitorTarget::Tcping {
+                host: xp_test_fixtures::primary_host().to_owned(),
+                port: 443,
+            },
+            interval_seconds: 60,
+            observer_policy: crate::uptime_monitor::ObserverPolicy {
+                mode: crate::uptime_monitor::ObserverPolicyMode::Include,
+                node_ids: vec!["node".to_owned()],
+            },
+            lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+            revision: 1,
+            revision_effective_at_unix_seconds: 60,
+        };
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let slot = now.saturating_sub(30);
+        let permits = Arc::new(Semaphore::new(1));
+        let deadline = tokio::time::Instant::now() - Duration::from_secs(61);
+        run_due_monitor(
+            handle.clone(),
+            monitor,
+            "node".to_owned(),
+            vec!["node".to_owned()],
+            slot,
+            deadline,
+            permits.clone(),
+        )
+        .await;
+        let gaps = handle
+            .capture_gaps("monitor", slot, slot + 60, 10)
+            .await
+            .unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].range.start_slot_unix_seconds, slot);
+        assert!(
+            handle
+                .observations("monitor", slot, slot + 60, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(permits.available_permits(), 1);
     }
 }

@@ -24,13 +24,15 @@
   边界，边界或之后取得的许可不会被使用。执行后的 Observation 若 `observed_at` 已
   跨入下一 Slot，也不记录旧 Slot 的观测，而是记 capture gap。执行前或执行后墙钟
   早于 Slot 开始（时钟回拨）时，丢弃该次执行并按墙钟等待进入 Slot 后再获取许可并
-  重新执行；这是同一已调度 Slot 在时钟回拨后的重执行，不是补跑或隐式重试。只有
-  墙钟越过 Slot 结束仍未执行时才记 capture gap；重试预算封顶在初始 deadline 后一个
-  Slot 长度，预算耗尽而墙钟仍在 Slot 开始前或 Slot 内时任务放弃且不伪造 gap（墙钟
-  之后到达该边界时 tick 循环会重新调度）。tick 循环跳过本地 Observer 已有观测或
-  gap 的 Slot，并用进程内 in-flight 守卫阻止时钟回拨重复跨越同一秒时再起一个 task；
-  存储层也拒绝为已有 scheduled 观测的 Slot 写 capture gap，因此墙钟正常推进且重试
-  预算内，已调度的 Slot 最终要么有观测要么有 gap，不会两者并存。历史 rollup 仍按
+  重新执行；这是同一已调度 Slot 在时钟回拨后的重执行，不是补跑或隐式重试。墙钟
+  越过 Slot 结束仍未执行时记 capture gap；重试预算封顶在初始 deadline 后一个 Slot
+  长度，重试 deadline 也夹在该预算内。预算耗尽时若墙钟已在 Slot 内或已越过 Slot
+  结束，任务放弃执行并记 capture gap；只有墙钟仍早于 Slot 开始才不伪造 gap 地放弃
+  （墙钟之后到达该边界时 tick 循环会重新调度）。tick 循环先取得进程内 in-flight
+  守卫，再在 task 内跳过本地 Observer 已有观测或 gap 的 Slot，防止时钟回拨重复跨越
+  同一秒时再起一个 task；存储层也拒绝为已有 scheduled 观测的 Slot 写 capture gap，
+  因此墙钟正常推进时，已调度的 Slot 最终要么有观测要么有 gap，不会两者并存。历史
+  rollup 仍按
   `observed_at` 归桶，
   `interval_seconds` 大于五分钟且并发饱和时，实际执行可能落入后续五分钟桶，
   这是已知的饱和限制。

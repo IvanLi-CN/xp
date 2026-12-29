@@ -122,6 +122,9 @@ impl UptimeHandle {
                 ON uptime_observations (enqueued, observed_at_unix_seconds, id);
             CREATE INDEX IF NOT EXISTS uptime_observations_monitor_history
                 ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
+            CREATE INDEX IF NOT EXISTS uptime_observations_local_slot
+                ON uptime_observations (monitor_id, observer_node_id, slot_unix_seconds)
+                WHERE ad_hoc = 0;
             CREATE TABLE IF NOT EXISTS uptime_capture_gaps (
                 id TEXT PRIMARY KEY,
                 monitor_id TEXT NOT NULL,
@@ -139,6 +142,9 @@ impl UptimeHandle {
                 ON uptime_capture_gaps
                 (monitor_id, revision, observer_node_id, interval_seconds, enqueued,
                  end_slot_unix_seconds);
+            CREATE INDEX IF NOT EXISTS uptime_capture_gaps_local_slot
+                ON uptime_capture_gaps
+                (monitor_id, observer_node_id, start_slot_unix_seconds, end_slot_unix_seconds);
             CREATE TABLE IF NOT EXISTS uptime_runs (
                 run_id TEXT PRIMARY KEY,
                 monitor_id TEXT NOT NULL,
