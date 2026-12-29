@@ -3,6 +3,18 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+fun resolveClientVersion(): String {
+    System.getenv("XP_CLIENT_VERSION")?.takeIf { it.isNotBlank() }?.let { return it }
+    val cargoToml = file("../../crates/xp-client-android/Cargo.toml")
+    if (cargoToml.isFile) {
+        val match = Regex("""(?m)^version\s*=\s*"([^"]+)"""").find(cargoToml.readText())
+        if (match != null) {
+            return match.groupValues[1]
+        }
+    }
+    return "0.2.0"
+}
+
 android {
     namespace = "cc.ivanli.xp.client"
     compileSdk = 35
@@ -12,7 +24,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "0.2.0"
+        versionName = resolveClientVersion()
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

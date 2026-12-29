@@ -133,6 +133,7 @@ fn android_hooks_delegate_toggle_recover_reload_and_copy() {
         Arc::clone(&events),
     );
     engine.set_host_callbacks(HostVpnCallbacks {
+        token: 1,
         start_vpn: Arc::new(move || {
             e1.lock().unwrap().push("start".to_owned());
             Ok(())
@@ -251,6 +252,7 @@ fn hooks_invoked_on_tokio_worker_with_attached_ui_observer_do_not_panic() {
         seen_cb.fetch_add(1, Ordering::SeqCst);
     }));
     engine.set_host_callbacks(HostVpnCallbacks {
+        token: 1,
         start_vpn: Arc::new(|| Ok(())),
         stop_vpn: Arc::new(|| Ok(())),
         reload_vpn: Arc::new(|| Ok(())),
@@ -363,5 +365,68 @@ fn reserve_local_proxy_port_attaches_loopback_listener_to_vpn_session() {
         .runtime_handle()
         .block_on(async { engine.session().lock().await.active_local_proxy_addr() });
     assert_eq!(after, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_activity_detach_does_not_clear_newer_activity_callbacks() {
+    use crate::engine::HostVpnCallbacks;
+    let dir = scratch_dir("activity-token");
+    let engine =
+        SingleProcessAndroidEngine::new(dir.join("config.json"), ResourceProfile::Soft).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_new = Arc::clone(&hits);
+    engine.set_host_callbacks(HostVpnCallbacks {
+        token: 1,
+        start_vpn: Arc::new(|| Ok(())),
+        stop_vpn: Arc::new(|| Ok(())),
+        reload_vpn: Arc::new(|| Ok(())),
+        copy_text: Arc::new(|_| Ok(())),
+    });
+    engine.set_host_callbacks(HostVpnCallbacks {
+        token: 2,
+        start_vpn: Arc::new(move || {
+            hits_new.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+        stop_vpn: Arc::new(|| Ok(())),
+        reload_vpn: Arc::new(|| Ok(())),
+        copy_text: Arc::new(|_| Ok(())),
+    });
+    // Late onDestroy from old Activity must not wipe the recreated Activity's callbacks.
+    engine.clear_host_callbacks_if_token(1);
+    engine
+        .request_host_start_vpn()
+        .expect("newer callback kept");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    engine.clear_host_callbacks_if_token(2);
+    assert!(engine.request_host_start_vpn().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_payload_returns_cached_snapshot_without_blocking_on_session_lock() {
+    let dir = scratch_dir("nonblock-status");
+    let engine =
+        SingleProcessAndroidEngine::new(dir.join("config.json"), ResourceProfile::Soft).unwrap();
+    let session = engine.session();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let handle = engine.runtime_handle();
+    let locker = std::thread::spawn(move || {
+        handle.block_on(async move {
+            let _guard = session.lock().await;
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+    });
+    held_rx.recv().unwrap();
+    engine.set_connecting(true);
+    let payload = engine.status_payload();
+    assert!(payload.connecting);
+    assert!(!payload.connected);
+    release_tx.send(()).unwrap();
+    locker.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

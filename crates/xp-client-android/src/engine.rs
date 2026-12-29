@@ -76,6 +76,7 @@ pub type HostCopyFn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
 /// Host callbacks registered by `MainActivity` so Slint UI drives `XpVpnService`.
 pub struct HostVpnCallbacks {
+    pub token: u64,
     pub start_vpn: HostActionFn,
     pub stop_vpn: HostActionFn,
     pub reload_vpn: HostActionFn,
@@ -86,6 +87,7 @@ pub struct HostVpnCallbacks {
 pub type UiObserver = Arc<dyn Fn(&SessionView) + Send + Sync>;
 
 static GLOBAL_ENGINE: OnceLock<Arc<SingleProcessAndroidEngine>> = OnceLock::new();
+static GLOBAL_ENGINE_INIT: Mutex<()> = Mutex::new(());
 
 /// Single-process engine shared across all Android components in the default app process.
 pub struct SingleProcessAndroidEngine {
@@ -98,6 +100,7 @@ pub struct SingleProcessAndroidEngine {
     connecting: Mutex<bool>,
     revoked: Mutex<bool>,
     last_error: Mutex<Option<String>>,
+    cached_status: Mutex<(bool, u32, Vec<String>)>,
 }
 
 impl SingleProcessAndroidEngine {
@@ -123,6 +126,16 @@ impl SingleProcessAndroidEngine {
                 }
                 Err(err) => return Err(err),
             };
+        let initial_status = {
+            let apps = session
+                .config()
+                .ingress
+                .as_ref()
+                .map(|i| i.disallowed_apps.clone())
+                .unwrap_or_default();
+            let mtu = u32::try_from(session.config().tun.mtu).unwrap_or(1420);
+            (session.is_connected(), mtu, apps)
+        };
         Ok(Self {
             rt,
             session: Arc::new(AsyncMutex::new(session)),
@@ -133,6 +146,7 @@ impl SingleProcessAndroidEngine {
             connecting: Mutex::new(false),
             revoked: Mutex::new(false),
             last_error: Mutex::new(startup_error),
+            cached_status: Mutex::new(initial_status),
         })
     }
 
@@ -141,9 +155,13 @@ impl SingleProcessAndroidEngine {
         if let Some(existing) = GLOBAL_ENGINE.get() {
             return Ok(Arc::clone(existing));
         }
+        let _init = GLOBAL_ENGINE_INIT.lock().expect("global engine init");
+        if let Some(existing) = GLOBAL_ENGINE.get() {
+            return Ok(Arc::clone(existing));
+        }
         let created = Arc::new(Self::new(config_path, profile)?);
         let _ = GLOBAL_ENGINE.set(Arc::clone(&created));
-        Ok(Arc::clone(GLOBAL_ENGINE.get().expect("initialized")))
+        Ok(created)
     }
 
     pub fn get_global() -> Option<Arc<Self>> {
@@ -174,9 +192,38 @@ impl SingleProcessAndroidEngine {
         *self.host_callbacks.lock().expect("host_callbacks") = Some(callbacks);
     }
 
-    /// Clears `MainActivity` callbacks on `Activity.onDestroy()` without stopping VPN.
+    /// Clears `MainActivity` callbacks unconditionally (tests and teardown fallback).
     pub fn clear_host_callbacks(&self) {
         *self.host_callbacks.lock().expect("host_callbacks") = None;
+    }
+
+    /// Clears `MainActivity` callbacks only if the stored token matches the detaching instance.
+    pub fn clear_host_callbacks_if_token(&self, token: u64) {
+        let mut guard = self.host_callbacks.lock().expect("host_callbacks");
+        if guard.as_ref().is_some_and(|cur| cur.token == token) {
+            *guard = None;
+        }
+    }
+
+    /// Updates in-flight `connecting` state immediately without blocking on the session lock.
+    pub fn set_connecting(&self, connecting: bool) {
+        *self.connecting.lock().expect("connecting") = connecting;
+        self.emit_snapshot();
+    }
+
+    /// Records VPN revocation immediately without blocking the caller on `session.lock()`.
+    pub fn mark_revoked(&self) {
+        *self.revoked.lock().expect("revoked") = true;
+        *self.connecting.lock().expect("connecting") = false;
+        self.emit_snapshot();
+    }
+
+    /// Drops an unused pre-bound loopback proxy listener when VPN establishment aborts early.
+    pub fn release_reserved_local_proxy(&self) {
+        *self
+            .reserved_local_proxy
+            .lock()
+            .expect("reserved_local_proxy") = None;
     }
 
     pub fn request_host_start_vpn(&self) -> Result<()> {
@@ -307,6 +354,14 @@ impl SingleProcessAndroidEngine {
             }
             let packet_io = UnixFdPacketIo::new(tun_fd).context("wrap Android tunFd")?;
             guard.attach_packet_io(packet_io)?;
+            let apps = guard
+                .config()
+                .ingress
+                .as_ref()
+                .map(|i| i.disallowed_apps.clone())
+                .unwrap_or_default();
+            let mtu = u32::try_from(guard.config().tun.mtu).unwrap_or(1420);
+            *self.cached_status.lock().expect("cached_status") = (guard.is_connected(), mtu, apps);
             Ok::<(), anyhow::Error>(())
         });
         *self.connecting.lock().expect("connecting") = false;
@@ -331,6 +386,14 @@ impl SingleProcessAndroidEngine {
             let mut guard = self.session.lock().await;
             guard.detach_packet_io();
             guard.disconnect().await;
+            let apps = guard
+                .config()
+                .ingress
+                .as_ref()
+                .map(|i| i.disallowed_apps.clone())
+                .unwrap_or_default();
+            let mtu = u32::try_from(guard.config().tun.mtu).unwrap_or(1420);
+            *self.cached_status.lock().expect("cached_status") = (false, mtu, apps);
         });
         *self.active_protector.lock().expect("protector") = None;
         self.emit_snapshot();
@@ -365,8 +428,7 @@ impl SingleProcessAndroidEngine {
     }
 
     pub fn status_payload(&self) -> AndroidStatusPayload {
-        let (connected, mtu, disallowed_apps) = self.block_on_session(async {
-            let guard = self.session.lock().await;
+        let (connected, mtu, disallowed_apps) = if let Ok(guard) = self.session.try_lock() {
             let apps = guard
                 .config()
                 .ingress
@@ -374,8 +436,12 @@ impl SingleProcessAndroidEngine {
                 .map(|i| i.disallowed_apps.clone())
                 .unwrap_or_default();
             let mtu = u32::try_from(guard.config().tun.mtu).unwrap_or(1420);
-            (guard.is_connected(), mtu, apps)
-        });
+            let snapshot = (guard.is_connected(), mtu, apps);
+            *self.cached_status.lock().expect("cached_status") = snapshot.clone();
+            snapshot
+        } else {
+            self.cached_status.lock().expect("cached_status").clone()
+        };
         AndroidStatusPayload {
             version: xp_client::version().to_owned(),
             connected,
@@ -394,17 +460,16 @@ impl SingleProcessAndroidEngine {
         let observer = self.ui_observer.lock().expect("observer").clone();
         let connecting = *self.connecting.lock().expect("connecting");
         if let Some(cb) = observer {
-            if tokio::runtime::Handle::try_current().is_ok() {
+            if let Ok(guard) = self.session.try_lock() {
+                let view = guard.snapshot_view(connecting);
+                drop(guard);
+                cb(&view);
+            } else {
                 let session = Arc::clone(&self.session);
                 self.rt.spawn(async move {
                     let view = session.lock().await.snapshot_view(connecting);
                     cb(&view);
                 });
-            } else {
-                let view = self
-                    .rt
-                    .block_on(async { self.session.lock().await.snapshot_view(connecting) });
-                cb(&view);
             }
         }
     }

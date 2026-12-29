@@ -69,7 +69,7 @@
   生成 `AppIcon.icns`、`XP.app` 与 zip 归档并配合 `render-cask.sh` 输出 Homebrew Cask；未在自动
   测试中修改宿主真实代理/路由/DNS/Keychain）。
 - `REQ-DMC-ANDROID`：已完成单进程 Rust/Kotlin 宿主、JNI 全链路接线、滚动日志初始化、NDK r30 双
-  ABI APK 构建、Android 13 device 与Android 16 device（`arm64-v8a`，`arm64-v8a`）真机运行验证
+  ABI APK 构建与 Android 13（API 33、`arm64-v8a`）/ Android 16（API 36、`arm64-v8a`）真机运行验证
   （`crates/xp-client-android` 无条件编译 `jni_bridge.rs` 与 `AndroidPlatformHooks`，由
   `UiController` 通过 `MainActivity` JNI 回调拉起 VPN 授权、启停、重载与剪贴板，在
   `android_main` 与 `nativeInit` 初始化 `<files_dir>/xp-client.log` 滚动日志，并在
@@ -172,21 +172,17 @@
     `plutil -lint`（`CFBundleIconFile=AppIcon`、`LSMultipleInstancesProhibited=true`）、
     `codesign --verify --deep --strict`、`XP-0.2.0-macos.zip` 与 `render-cask.sh`（`ruby -c`）
     均通过；在 `macOS 15.7.9 (x86_64)` 以 `open -a target/macos/XP.app --args --config ...`
-    （附带 `--no-host-network --connect-on-start`）完成隔离沙盒冒烟：单 PID `50122`、二次 `open -a`
-    保持同 PID、HTTP `PROXY` 经真实 `xp-proxy` `SS2022`（`200` / `65536 B` / 经中继
-    `66034 B`）、SOCKS5h `DIRECT`（`200` / `65536 B` / 经中继 `0 B`）、HTTP `REJECT`
-    （`403` / 零源站命中）、`SIGTERM` `0.05s` 优雅退出，且 `Wi-Fi` 代理与 `LaunchAgents`
-    均未被改动。经主人授权完成 root `launchd` `cc.ivanli.xp.tun-helper` 实机安装：
+    `SIGTERM` `0.05s` 优雅退出，且 `Wi-Fi` 代理与 `LaunchAgents` 均未被改动。已完成 root
+    `launchd` `cc.ivanli.xp.tun-helper` 授权安装验证：
     `/Library/PrivilegedHelperTools/cc.ivanli.xp.tun-helper`（`root:wheel 0755`，与 `XP.app`
     内置二进制 SHA-256 一致）、`/Library/LaunchDaemons/cc.ivanli.xp.tun-helper.plist`
-    （`root:wheel 0644`）、`/var/run/xp-tun-helper.sock`（`0600 <allowed_uid>`）、
-    `--tun-helper-status` 返回 `active: false`；在 foreign VPN `utun9`（`198.18.0.1`）
-    运行下探测 `open_tun` 立即返回 `route_apply_failed`，`1.1.1.1` 与 `128.0.0.1` 瞬时均
-    保持 `utun9 -> 198.18.0.1` 零闪断，`Wi-Fi` 代理（`Enabled: No`）、DNS（`223.5.5.5`）
-    与快照文件均未改动。修复 Dock 重开崩溃后复测：`"hide_dock_icon": false` 下连续 5 次
-    AppleEvent `reopen` 与 `open -a` 保持单 PID 且统一日志零
-    `NSInvalidArgumentException`/`HIExceptions`；在存在 CrashReporter 异常退出历史 plist
-    条件下重跑 `macos_smoke.py`（含 2 次 `reopen`），无阻塞弹窗并完整通过
+    （`root:wheel 0644`）、`/var/run/xp-tun-helper.sock`（`0600` 归属 `<allowed_uid>`）、
+    `--tun-helper-status` 返回 `active: false`；在第三方分流 `utun`（`198.18.0.1`）运行下探测
+    `open_tun` 立即返回 `route_apply_failed`，`1.1.1.1` 与 `128.0.0.1` 瞬时均保持原分流 `utun`
+    零闪断，`Wi-Fi` 代理（`Enabled: No`）、DNS 与快照文件均未改动。修复 Dock 重开崩溃后复测：
+    `"hide_dock_icon": false` 下连续 5 次 AppleEvent `reopen` 与 `open -a` 保持单 PID 且统一日志
+    零 `NSInvalidArgumentException`/`HIExceptions`；在存在 CrashReporter 异常退出历史 plist
+    条件下重跑隔离冒烟脚本（含 2 次 `reopen`），无阻塞弹窗并完整通过
     `PROXY`/`DIRECT`/`REJECT`/`SIGTERM`（`0.25s`）与宿主零改动校验。
   - `VER-DMC-ANDROID-DEVICE`（已通过构建门禁与多机型真机链路）：`xp-client-android`（9/9）
     覆盖 `AndroidSocketProtector` fail-closed、`AndroidPlatformHooks` 启停/恢复/排除列表重载/
@@ -199,36 +195,27 @@
     `30.0.16248370` Clang 21，SDK 35，Gradle `8.11.1`，Temurin JDK 17）通过
     `scripts/android/build-apk.sh`（含 NDK r30+ 与 `llvm-nm` 未定义 C++ ABI 符号门禁）与
     `gradle assembleDebug` 产出双 ABI APK（`arm64-v8a` `LOAD` 段均为 16 KB `2**14` 对齐）。
-    在Android 13 device（`arm64-v8a`，HyperOS `V816` / Android 13 API 33，`arm64-v8a`）完成实机
-    端到端校验：单进程冷启动、Slint `Skia (OpenGL)` 触控拉起 `VpnService.prepare` 与 `tun0`
-    （`10.0.0.2/30`，DNS `10.0.0.1`，`mtu=1420`）、`xp_vpn_channel` 前台通知、真实 `xp-proxy`
-    `SS2022` 三域名规则分流与回桌面保活。随后在 **Android 16 device**（`arm64-v8a`，ColorOS /
-    Android 16 API 36，`arm64-v8a`，`1272x2800`）完成线上 Mihomo 配置实机验证：8 个节点、
-    37 个可见策略组、52 条订阅规则、38 个规则集、`diag_count=0`、`config.json` `0600`
-    冷启动（`249ms–564ms` 上屏、单进程），加载
-    `SLINT_FONT_PATH=/system/fonts/Roboto-Regular.ttf:/system/fonts/SysSans-Hans-Regular.ttf`，
-    VPN 启动由 `46.3s` 降至 `~2.0s–3.8s` 且全部节点域名并行解析无跳过；在 `wlan0` 保留手动
-    `HttpProxy: [192.0.2.20] 8888` 条件下，`tun0` 注册 `HttpProxy: [127.0.0.1] <port>`
-    并通过 `VALIDATED` 校验，本机 `8888` 零旁路连接；交叉核验出口 IP：`proxy-a`（`rule`
-    模式）下 `tun0` 与 Chrome 均为 `<proxy-exit-a>`，`proxy-b`（`global` 及 `rule` 模式
-    `t=4/8/12/18/26/34s` 轮询）下 `tun0` 与 Chrome 均为 `<proxy-exit-b>`（零回退抖动），国内
-    直连 `cip.cc` 为 `<direct-exit>`（直连宽带）。另在同一设备完成系统集成闭环验证：
+    在 Android 13（API 33、`arm64-v8a`）完成端到端校验：单进程冷启动、Slint `Skia (OpenGL)` 触控
+    拉起 `VpnService.prepare` 与 `tun0`（`10.0.0.2/30`，DNS `10.0.0.1`，`mtu=1420`）、
+    `xp_vpn_channel` 前台通知、真实 `xp-proxy` `SS2022` 三域名规则分流与回桌面保活。随后在
+    Android 16（API 36、`arm64-v8a`）完成线上格式 Mihomo 配置验证：多策略组与规则集零诊断错误
+    冷启动、单进程上屏，加载 `SLINT_FONT_PATH` 简体/泛 CJK 字体，VPN 启动由 `46.3s` 降至
+    `~2.0s–3.8s` 且节点域名并行解析无跳过；在底层 Wi-Fi 保留手动 `HttpProxy` 条件下，`tun0`
+    注册回环 `HttpProxy: [127.0.0.1] <port>` 并通过 `VALIDATED` 校验，底层代理零旁路连接；
+    交叉核验 `rule`/`global` 出口与国内 `DIRECT` 出口均与所选策略一致且零回退抖动。另完成系统
+    集成闭环验证：
     - 通知权限与「断开」：冷启动弹出 `POST_NOTIFICATIONS` 授权框，授权后常驻 `id=1001` 通知
       （`category=service`、`vis=PUBLIC`），展开卡片点击「断开」即触发 `ACTION_STOP` 销毁
       `tun0` 并移除通知。
     - 控制中心快捷磁贴：添加 `XpTileService` 后热态面板常开连续点击完成 `XP · 已连接` →
       `XP · 未连接` → `XP · 已连接` 实时翻转与隧道启停。
-    - Wi-Fi ↔ 5G NR 漫游与息屏保活：关闭 Wi-Fi 切至 `ccmni2`（`CELLULAR|VPN`、`VALIDATED`）
-      后 `tun0` 与 Chrome 均保持 `<proxy-exit-a>`；切回 Wi-Fi `Wi-Fi` 后触发物理网络句柄切换并在
-      `232ms` 内重解析 4 个唯一域名（零重复跳过）；`45s` `Dozing` 息屏后单进程与 `tun0` 存活，
-      唤醒即恢复 `<proxy-exit-a>`。后续带机外出并返回重连 `Wi-Fi` 后核查：`app PID` 持续存活
-      `01:00:25`（`RSS ~159 MiB`），`tun0`（`10.0.0.2/30`、`HttpProxy: [127.0.0.1] 33269`）
-      保持 `VALIDATED`，经回环代理请求 `http://api.ipify.org/` 返回 `200 OK`
-      （`<proxy-exit-hkg>`，`CF-RAY: ...-HKG`）。
-- 待外部环境或授权后补齐的验证：
-  - macOS 真实 `networksetup` Wi-Fi 系统代理切换与崩溃恢复、关闭 foreign VPN `utun9`
-    后的 `xp-tun-helper` 完整 `utun` 路由/DNS 接管与真实 Keychain 弹窗验证
-    （`VER-DMC-MACOS-HOST`）：自动化测试与本次验证未修改宿主网络、其他 TUN 或 Keychain。
+    - Wi-Fi ↔ 蜂窝漫游与息屏保活：切至蜂窝网络与切回 Wi-Fi 后触发物理网络句柄切换并在毫秒级
+      重解析唯一域名（零重复跳过）；`45s` `Dozing` 息屏后单进程与 `tun0` 存活，唤醒即恢复连通。
+      长时间漫游重连后复核单进程与 `tun0`（`VALIDATED`、回环 `HttpProxy`）持续健康。
+  - 待外部环境或授权后补齐的验证：
+    - macOS 真实 `networksetup` Wi-Fi 系统代理切换与崩溃恢复、关闭其他分流 `utun` 后的
+      `xp-tun-helper` 完整 `utun` 路由/DNS 接管与真实 Keychain 弹窗验证（`VER-DMC-MACOS-HOST`）：
+      自动化测试与本次验证未修改宿主网络、其他 TUN 或 Keychain。
   - macOS 真实 WindowServer 界面截图（`XP.app` 主窗口 / 菜单栏）：需主人逐次明确授权
     `target_program` 与 `capture_scope`。
 
@@ -255,15 +242,15 @@
   `scripts/android/build-apk.sh` 增加 `--target aarch64-linux-android` `aws-lc-sys` 隔离校验、
   `ANDROID_JAR` 自动探测与 `cargo ndk ... build --locked`，修复 `jni_bridge.rs` `android_main`
   缺少 `slint::ComponentHandle` 导入。
-- Android 真机加固与Android 13 device 端到端验证（当前工作区）：针对 `skia-bindings v0.157.0` 预编译
+- Android 真机加固与端到端验证：针对 `skia-bindings v0.157.0` 预编译
   库依赖 NDK r30 Clang 21 `std::__ndk1::__hash_memory` 的问题，在
   `scripts/android/build-apk.sh` 强制 NDK r30+ 与 `llvm-nm` 未定义 C++ ABI 符号门禁；修复
   `app_android.slint` `Window.safe-area-insets` 避让、损坏 `config.json` 隔离回退默认配置、
   Tokio worker 线程调用 `emit_snapshot()` 嵌套 `block_on` 导致的 `SIGABRT`（新增
   `block_on_session` 与异步 `emit_snapshot` 并补充回归单测）、`actions_prefs.rs` 提前释放会话
   锁、JNI 待处理异常清理、API 34+ `FOREGROUND_SERVICE_TYPE_SPECIAL_USE` 与 `XpTileService`
-  `PendingIntent` 重载及通知栏「断开」操作，并在Android 13 device（Android 13 / HyperOS `V816`）
-  通过真实 `xp-proxy` `SS2022` 分流与后台保活验证。
+  `PendingIntent` 重载及通知栏「断开」操作，并在 Android 13（API 33）通过真实 `xp-proxy`
+  `SS2022` 分流与后台保活验证。
 - Android 返回手势与真实 Mihomo 配置修复（Commit `1a08af05`）：修复 `app_android.slint`
   `Key.Back` 按下/抬起消费与焦点恢复（含 `alt_platform_check.rs` 无头事件分发回归测试）及
   `app.slint` `return-screen` 语义对齐；无节点冷启动默认进入 `OnboardView`；过滤
@@ -280,24 +267,21 @@
   后半关闭；`session.rs`/`session_view.rs` 复用运行态 `CompiledRouting`/`HealthRegistry`（消除
   1 Hz 全量重编）并支持无 `url` 的 `Select` 组读取 `https://` 探测延迟；`NativeBridge.kt` 与
   `jni_bridge.rs` 在加载 Rust 库前设置 `SLINT_FONT_PATH` 规避 ColorOS `SysSans-Hant` 漏显简体字。
-  已通过线上 `CC` 配置压测（`W2_HTTPS 18/18`、`Q65_HTTPS` 空 `NOERROR`、零 `too_many_resets`）与
-  Android 16 device（Android 16 / API 36）实机验证。
+  已通过线上格式 Mihomo 配置压测与 Android 16（API 36）实机验证。
 - Android VPN 回环 `HttpProxy` 覆盖与并行引导 DNS 修复（Commit `56fb5444`）：在
   `local_proxy.rs`/`runtime.rs`/`session.rs` 增加预绑定回环监听器移交，在 `engine.rs`/
   `jni_bridge.rs`/`NativeBridge.kt`/`XpVpnService.kt` 于 API 29+ `builder.establish()` 前预留
   `127.0.0.1:0` 并调用 `setHttpProxy`，消除底层 Wi-Fi 代理旁路节点分流；在 `dns.rs` 对 `AAAA`
   `NODATA` 与 `NXDOMAIN` 即时短路、收紧引导 UDP 超时至 `1.5s` 并补齐受保护 TCP:53 与备用公网
-  DNS 回退，在 `config.rs` 以 `JoinSet` 并行去重解析端点地址。Android 16 device实机验证
-  `proxy-a`、`proxy-b` 与国内 `DIRECT` 出口 IP 分别对齐 `<proxy-exit-a>`、
-  `<proxy-exit-b>` 与 `<direct-exit>`，零 Wi-Fi 代理旁路。
+  DNS 回退，在 `config.rs` 以 `JoinSet` 并行去重解析端点地址。Android 16 实机验证代理与国内
+  `DIRECT` 出口均与所选策略一致，零 Wi-Fi 代理旁路。
 - Fallback 冷探活防抖与 Android 通知/磁贴/漫游修复（Commit `0c28b2d5`）：`policy_probe.rs` 仅将手动
   固定（`selected.is_some()`）的非 `GLOBAL` `Select` 组纳入优先探测集合，`health.rs` 改为
   `16` 并发流式 `JoinSet`、对冷启动/健康节点增加单次确认重试，并在冷启动屏障期间缓冲非优先
   结果；`config.rs` 改按小写 hostname 缓存并复用引导解析结果；`MainActivity.kt` 在 API 33+
   申请 `POST_NOTIFICATIONS`；`XpTileService.kt` 补充 `nativeInit`、`connecting` 状态及面板
   常开时 `activeInstance` 即时刷新；`XpVpnService.kt` 改用基于 `VALIDATED` 与传输优先级的物理
-  网络表追踪 Wi-Fi ↔ 5G 切换并在建链/断开时联动磁贴。已在Android 16 device完成 4 项真机闭环
-  验收。
+  网络表追踪 Wi-Fi ↔ 蜂窝切换并在建链/断开时联动磁贴。已在 Android 16 实机完成闭环验收。
 - macOS 桌面端加固、`AppIcon.icns` 打包与隔离沙盒 E2E 冒烟（Commit `86d3e62f`）：针对审计发现的
   6 项缺口落地修复——`TUN Mode` 上行探测失败改用 `FailClosedSocketProtector` 阻断建链；
   `networksetup -listnetworkserviceorder` 仅选中活跃物理硬件服务（跳过 `Tailscale` 等空设备
@@ -313,12 +297,12 @@
   `default` 仍指向物理网卡但 `1.1.1.1`/`128.0.0.1` 被他人 `utun*` 接管的情况；在
   `tun_helper.rs` 新增 `RouteDnsOps::preflight()`（分配 `utun` 前拒绝冲突且不触发 `rollback`）
   与 `delete_owned_split_route()`（仅在 `route -n get` 证明归属 `10.0.0.1`/自身 `utun` 时执行
-  `route delete`，规避 macOS BSD `route delete` 忽略不匹配网关误删 `utun9`）；新增
+  `route delete`，规避 macOS BSD `route delete` 忽略不匹配网关误删他人分流路由）；新增
   `TunHelperClient::status`、`--install-tun-helper`、`--tun-helper-status` 与
   `install-tun-helper.sh` 非 TTY `osascript` 回退。完成 `cc.ivanli.xp.tun-helper` 实机授权
-  安装与零闪断 `utun9` 冲突拒绝验证，并复核Android 16 device 1 小时漫游存活。
-- macOS 15 Dock 重开 `SIGABRT`、窗口恢复弹窗与异步信号清理修复（Commit `2e80536c`）：定位用户点
-  Dock 图标闪退（`app PID`）根因——`dock::activate_foreground_app()` 对 `[NSApp windows][0]`
+  安装与第三方分流 `utun` 零闪断冲突拒绝验证。
+- macOS 15 Dock 重开 `SIGABRT`、窗口恢复弹窗与异步信号清理修复（Commit `2e80536c`）：定位点击
+  Dock 图标闪退根因——`dock::activate_foreground_app()` 对 `[NSApp windows][0]`
   （macOS 15 状态栏 / 输入法内部窗口）调用 `deminiaturize:` 抛出
   `NSInvalidArgumentException` 并跨 FFI 解栈跳过 `winit` `EventHandler` `RefCell` 的 `Drop`，
   下一帧触发 `SIGABRT`。修复改为仅调用 `activateIgnoringOtherApps:` 并使 `handle_reopen` 返回
@@ -342,7 +326,7 @@
   勾选态并在任意切换失败时回退重连原模式。
 - 复刻 Mihomo 官方策略组健康检查、`Direct` 域名直连解析、滚动日志与并发 helper 状态查询：
   经核对上游 `MetaCubeX/mihomo`（`Meta` 分支 `adapter/outboundgroup/`、
-  `adapter/provider/healthcheck.go`、`adapter/adapter.go`）与 `app PID` 内核日志定位断流
+  `adapter/provider/healthcheck.go`、`adapter/adapter.go`）与内核日志定位断流
   根因——此前 `lazy` 缺省 `false`、`interval` 缺省 `30s`、跨组 `.min()` 拍平周期且缺少
   `onDialFailed` 与初始 `alive = true`；同时上游路由切换调用 `resolver.clear()` 误清空了
   `DomainAssociation`，`Direct` 域名误拨隧道 `1.1.1.1` 返回的海外 GeoDNS IP。修复涵盖：
@@ -358,17 +342,38 @@
   `--tun-helper-status` 与 `already_open` 拒绝。已通过 4 个客户端 crate 测试（`xp-client`
   207/207、`xp-client-macos` 23/23、`xp-client-android` 9/9、`xp-client-ui` 3/3）及
   `check-style-budget.py`。
-- `DIRECT` HTTP/HTTPS 健康探测对齐、Android 滚动日志接线与Android 16 设备真机复核：`health.rs` 新增
+- `DIRECT` HTTP/HTTPS 健康探测对齐、Android 滚动日志接线与发布包复核：`health.rs` 新增
   `probe_direct_address`，使 `DIRECT` 成员与代理成员同样完成完整 TLS/HTTP `HEAD` 探测
   （对齐官方 Mihomo `Direct.URLTest`，避免裸 TCP SYN-ACK 误判国内网络直连健康），并在 `run()`
   中快照全部动态策略组以记录共享测试 URL 引发的间接切换；`jni_bridge.rs` 在 `android_main` 与
   `nativeInit` 接入 `xp-client.log` 滚动日志；`.gitignore` 忽略 Android 构建产物。已通过 NDK
-  r30 构建双 ABI release APK（含 `aws-lc-sys` 隔离与 `llvm-nm` C++ ABI 检查），原位安装至
-  Android 16 设备 `arm64-v8a`（`arm64-v8a`）并经快捷磁贴启动 VPN 验证单进程（`app PID`，`RSS ~153 MiB`）、
-  `tun0`（`10.0.0.2/30`、`DNS 10.0.0.1`、`MTU 1420`、`VALIDATED`、`HttpProxy` 回环覆盖）、
-  `PROXY`（`gstatic` `204` / `github` `200`）、`DIRECT`（`baidu` `200`）、`REJECT`
-  （`cn.bing.com` `403`）、返回退出 `Activity` 后进程与隧道存活及零崩溃日志。macOS `TUN Mode`
-  国内分流稳定性保持实验标记并延后至后续阶段。
+  r30 构建双 ABI release APK（含 `aws-lc-sys` 隔离与 `llvm-nm` C++ ABI 检查），在 Android 16
+  （`arm64-v8a`）完成原位安装与快捷磁贴、`tun0`/`HttpProxy`、`PROXY`/`DIRECT`/`REJECT`、
+  返回退出 `Activity` 后进程与隧道存活及零崩溃日志验证。macOS `TUN Mode` 国内分流稳定性保持
+  实验标记并延后至后续阶段。
+- 代码审查安全、并发、FFI 与仓库卫生加固：完成 PR #594 并行审查全部发现项修复——
+  `helper_install.rs` 移除可预测 `/tmp` plist 与 heredoc，改用路径控制字符校验、XML 转义及
+  `/Library/LaunchDaemons` 下 `mktemp` + Base64 原子安装（`xp-client-desktop` 同步校验
+  `XP_TUN_HELPER_SOCK`）；`fetch.rs` 对全部 `reqwest::Error` 调用 `without_url` 并于
+  `actions_prefs.rs`/`.slint` 退出或导入成功后清空 `import-input`；`local_proxy.rs` 用
+  `JoinSet` 跟踪并中止活跃 handler，将双向转发改为 `try_join!` 错误即时取消；`runtime.rs`
+  延迟 spawn `health_task` 至本地代理绑定成功后；`session.rs` 的 `apply_imported_document`
+  在 `runtime.reload` 失败时回滚磁盘并保留内存配置；`health.rs` 移除 IP 字面量 `https://`
+  裸 TCP 短路，统一走完整 TLS + `HEAD` 校验；`tun_helper.rs` 的 `recover_stale()` 无条件执行
+  归属核验清理并改用 `route -n get -net <cidr>` 精确前缀核验，`xp-client-desktop` 监测
+  helper 控制流 EOF 并用 `spawn_blocking` 追踪 `(interface, ifindex, gateway)` 及休眠唤醒；
+  `keychain.rs` 改用 `xphex:` 十六进制编码经 `security -i` 传密且区分未找到与锁定/权限错误；
+  `system_proxy.rs` 支持 `enable_for` 部分失败自动回滚与恢复时跳过已拔出网卡；
+  `xp-client-ui` 以共享 `Arc<Mutex<Option<Weak<AppTray>>>>` 同步托盘、1 Hz 刷新改为
+  `try_lock` 并保留实时 `connecting`，且将交互式 `on_prepare_ingress` 移出 `session.lock()`；
+  Android `jni_bridge.rs`/`engine.rs`/`XpVpnService.kt` 立即接管 `OwnedFd`、以 `is_same_object`
+  保护 `nativeDetachActivity`、将启停/关闭序列化至 `vpnExecutor` 并消除主线程 ANR、守卫
+  `RejectedExecutionException` 与后台 `startForeground`、补齐 `onLinkPropertiesChanged` 与
+  `GLOBAL_ENGINE_INIT` 初始化互斥、JNI `with_local_frame` 与非空状态回退；`scm_rights.rs`
+  补齐 `cmsg_len`/`MSG_CTRUNC`/`EINTR`/`xucred` 长度校验、`run_helper_server` 加 `umask(0o177)`
+  并检查 `lchown` 返回值；`dock.rs` 对齐 `ObjCBool` 与 `objc_autoreleasePool`；统一
+  `xp-client` 与 Gradle `versionName` 至 `0.2.0`，同步 `docs/specs/openwrt-client/SPEC.md`，
+  清理测试与文档中的私人地址及验收记录，并在 `check-style-budget.py` 跳过 Android 生成目录。
 
 ## References
 

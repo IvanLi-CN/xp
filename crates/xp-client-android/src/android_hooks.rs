@@ -17,6 +17,10 @@ impl AndroidPlatformHooks {
 }
 
 impl PlatformHooks for AndroidPlatformHooks {
+    fn is_connecting(&self) -> Option<bool> {
+        Some(self.engine.is_connecting())
+    }
+
     fn handle_connection_toggle(&self, currently_connected: bool) -> Option<Result<()>> {
         let result = if currently_connected {
             self.engine.request_host_stop_vpn()

@@ -63,6 +63,12 @@ object NativeBridge {
 
     external fun nativeReserveLocalProxyPort(): Int
 
+    external fun nativeReleaseReservedProxyPort()
+
+    external fun nativeSetConnecting(connecting: Boolean)
+
+    external fun nativeMarkRevoked()
+
     external fun nativeStartVpn(service: XpVpnService, tunFd: Int): Boolean
 
     external fun nativeStopVpn()

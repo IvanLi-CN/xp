@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -20,6 +21,7 @@ import android.util.Log
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 
@@ -39,50 +41,85 @@ class XpVpnService : VpnService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val vpnExecutor = Executors.newSingleThreadExecutor()
     private val sessionGen = AtomicLong(0L)
+    // Only accessed on vpnExecutor so open/close/callback swaps stay strictly serialized.
     private var tunInterface: ParcelFileDescriptor? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val physicalNetworks = ConcurrentHashMap<Long, NetworkCapabilities>()
+    private val physicalLinkSignatures = ConcurrentHashMap<Long, String>()
     @Volatile
     private var preferredPhysicalHandle: Long? = null
+
+    private fun submitVpnTask(block: () -> Unit) {
+        try {
+            vpnExecutor.execute(block)
+        } catch (_: RejectedExecutionException) {
+            Log.d(TAG, "ignored VPN task after executor shutdown")
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
         Log.i(TAG, "XpVpnService.onStartCommand action=$action")
+        if (intent == null && VpnService.prepare(this) != null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (action == ACTION_STOP) {
             sessionGen.incrementAndGet()
-            teardown()
+            NativeBridge.nativeSetConnecting(false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            XpTileService.requestSync(this)
+            stopSelf()
+            submitVpnTask {
+                closeTunnelOnly()
+                XpTileService.requestSync(this)
+            }
             return START_NOT_STICKY
         }
         val notif = buildNotification("正在连接…")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        val fgsOk = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "startForeground rejected: ${err.message}")
+        }.isSuccess
+        if (!fgsOk) {
+            NativeBridge.nativeSetConnecting(false)
+            stopSelf()
+            return START_NOT_STICKY
         }
         // Idempotent: ensures engine exists if started from TileService or Always-on VPN.
         NativeBridge.nativeInit(File(filesDir, "config.json").absolutePath, false)
+        // Mark connecting before notifying TileService so the tile never snaps back to idle.
+        NativeBridge.nativeSetConnecting(true)
         XpTileService.requestSync(this)
         val gen = sessionGen.incrementAndGet()
         val isReload = action == ACTION_RELOAD
-        vpnExecutor.execute {
-            if (sessionGen.get() != gen) return@execute
-            if (isReload) {
+        submitVpnTask {
+            if (sessionGen.get() != gen) return@submitVpnTask
+            if (isReload || tunInterface != null) {
                 closeTunnelOnly()
             }
-            val started = establishTunnel()
+            val started = establishTunnel(gen)
             if (sessionGen.get() != gen) {
                 if (started) {
                     closeTunnelOnly()
                 }
-                return@execute
+                return@submitVpnTask
             }
             if (!started) {
+                NativeBridge.nativeSetConnecting(false)
                 mainHandler.post {
                     if (sessionGen.get() == gen) {
-                        teardown()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        XpTileService.requestSync(this)
+                        stopSelf()
                     }
                 }
-                return@execute
+                return@submitVpnTask
             }
             registerNetworkCallback(gen)
             mainHandler.post {
@@ -92,25 +129,34 @@ class XpVpnService : VpnService() {
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
         sessionGen.incrementAndGet()
-        NativeBridge.nativeOnRevoke()
-        teardown()
+        NativeBridge.nativeMarkRevoked()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         XpTileService.requestSync(this)
+        stopSelf()
+        submitVpnTask {
+            closeTunnelOnly()
+            XpTileService.requestSync(this)
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
         sessionGen.incrementAndGet()
-        teardown()
-        vpnExecutor.shutdownNow()
+        NativeBridge.nativeSetConnecting(false)
+        submitVpnTask {
+            closeTunnelOnly()
+            XpTileService.requestSync(this)
+        }
+        vpnExecutor.shutdown()
         super.onDestroy()
     }
 
-    private fun establishTunnel(): Boolean {
+    private fun establishTunnel(gen: Long): Boolean {
         val status = runCatching { JSONObject(NativeBridge.nativeStatusJson()) }.getOrNull()
         val mtu = status?.optInt("mtu", 1420)?.takeIf { it in 576..9000 } ?: 1420
         val excluded = status?.optJSONArray("disallowed_apps")
@@ -131,9 +177,11 @@ class XpVpnService : VpnService() {
             }
         }
 
+        var reservedProxy = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val proxyPort = NativeBridge.nativeReserveLocalProxyPort()
             if (proxyPort in 1..65535) {
+                reservedProxy = true
                 builder.setHttpProxy(
                     ProxyInfo.buildDirectProxy(
                         "127.0.0.1",
@@ -148,25 +196,55 @@ class XpVpnService : VpnService() {
         val pfd = builder.establish()
         if (pfd == null) {
             Log.e(TAG, "VpnService.Builder.establish() returned null")
+            if (reservedProxy) NativeBridge.nativeReleaseReservedProxyPort()
+            return false
+        }
+        if (sessionGen.get() != gen) {
+            runCatching { pfd.close() }
+            if (reservedProxy) NativeBridge.nativeReleaseReservedProxyPort()
+            return false
+        }
+        // Hand ownership of a duped descriptor to Rust while keeping pfd open for lifecycle.
+        val dupFd = runCatching {
+            ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
+        }.getOrElse { err ->
+            Log.e(TAG, "ParcelFileDescriptor.dup failed: ${err.message}")
+            runCatching { pfd.close() }
+            if (reservedProxy) NativeBridge.nativeReleaseReservedProxyPort()
+            return false
+        }
+        val ok = NativeBridge.nativeStartVpn(this, dupFd)
+        Log.i(TAG, "nativeStartVpn result=$ok mtu=$mtu")
+        if (!ok || sessionGen.get() != gen) {
+            if (ok) {
+                NativeBridge.nativeStopVpn()
+            }
+            if (reservedProxy) NativeBridge.nativeReleaseReservedProxyPort()
+            runCatching { pfd.close() }
             return false
         }
         tunInterface = pfd
-        // Hand ownership of a duped descriptor to Rust while keeping pfd open for lifecycle.
-        val dupFd = ParcelFileDescriptor.dup(pfd.fileDescriptor).detachFd()
-        val ok = NativeBridge.nativeStartVpn(this, dupFd)
-        Log.i(TAG, "nativeStartVpn result=$ok mtu=$mtu")
-        return ok
+        return true
+    }
+
+    private fun linkSignature(lp: LinkProperties): String {
+        val addrs = lp.linkAddresses.map { it.toString() }.sorted().joinToString(",")
+        val routes = lp.routes.map { "${it.destination}->${it.gateway}" }.sorted().joinToString(",")
+        return "${lp.interfaceName.orEmpty()}|$addrs|$routes"
     }
 
     private fun registerNetworkCallback(gen: Long) {
         unregisterNetworkCallback()
         physicalNetworks.clear()
+        physicalLinkSignatures.clear()
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        @Suppress("DEPRECATION")
-        for (network in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (isPhysicalInternet(caps)) {
-                physicalNetworks[network.networkHandle] = caps
+        cm.activeNetwork?.let { active ->
+            val caps = cm.getNetworkCapabilities(active)
+            if (caps != null && isPhysicalInternet(caps)) {
+                physicalNetworks[active.networkHandle] = caps
+                cm.getLinkProperties(active)?.let { lp ->
+                    physicalLinkSignatures[active.networkHandle] = linkSignature(lp)
+                }
             }
         }
         preferredPhysicalHandle = pickPreferredPhysicalHandle()
@@ -176,7 +254,10 @@ class XpVpnService : VpnService() {
                 val caps = cm.getNetworkCapabilities(network) ?: return
                 if (!isPhysicalInternet(caps)) return
                 physicalNetworks[network.networkHandle] = caps
-                reconcilePhysicalNetwork(gen)
+                cm.getLinkProperties(network)?.let { lp ->
+                    physicalLinkSignatures[network.networkHandle] = linkSignature(lp)
+                }
+                reconcilePhysicalNetwork(gen, forceRefresh = false)
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -184,13 +265,25 @@ class XpVpnService : VpnService() {
                     physicalNetworks[network.networkHandle] = caps
                 } else {
                     physicalNetworks.remove(network.networkHandle)
+                    physicalLinkSignatures.remove(network.networkHandle)
                 }
-                reconcilePhysicalNetwork(gen)
+                reconcilePhysicalNetwork(gen, forceRefresh = false)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val handle = network.networkHandle
+                if (!physicalNetworks.containsKey(handle)) return
+                val sig = linkSignature(linkProperties)
+                val prevSig = physicalLinkSignatures.put(handle, sig)
+                if (prevSig != null && prevSig != sig && preferredPhysicalHandle == handle) {
+                    reconcilePhysicalNetwork(gen, forceRefresh = true)
+                }
             }
 
             override fun onLost(network: Network) {
                 physicalNetworks.remove(network.networkHandle)
-                reconcilePhysicalNetwork(gen)
+                physicalLinkSignatures.remove(network.networkHandle)
+                reconcilePhysicalNetwork(gen, forceRefresh = false)
             }
         }
         val req = NetworkRequest.Builder()
@@ -230,13 +323,13 @@ class XpVpnService : VpnService() {
         return bestHandle
     }
 
-    private fun reconcilePhysicalNetwork(gen: Long) {
+    private fun reconcilePhysicalNetwork(gen: Long, forceRefresh: Boolean) {
         val next = pickPreferredPhysicalHandle() ?: return
         val prev = preferredPhysicalHandle
-        if (next == prev) return
+        if (!forceRefresh && next == prev) return
         preferredPhysicalHandle = next
-        Log.i(TAG, "XpVpnService physical network switched prev=$prev next=$next")
-        vpnExecutor.execute {
+        Log.i(TAG, "XpVpnService physical network refresh prev=$prev next=$next force=$forceRefresh")
+        submitVpnTask {
             if (sessionGen.get() == gen) {
                 NativeBridge.nativeOnNetworkChanged()
             }
@@ -256,14 +349,6 @@ class XpVpnService : VpnService() {
         NativeBridge.nativeStopVpn()
         tunInterface?.let { runCatching { it.close() } }
         tunInterface = null
-    }
-
-    private fun teardown() {
-        Log.i(TAG, "XpVpnService.teardown")
-        closeTunnelOnly()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        XpTileService.requestSync(this)
-        stopSelf()
     }
 
     private fun buildNotification(text: String): Notification {
