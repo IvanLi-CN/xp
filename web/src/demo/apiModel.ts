@@ -176,13 +176,7 @@ export function createDemoApi(controls: DemoControls) {
 						"not_found",
 						"Subscription token not found.",
 					);
-				return jsonResponse({
-					schema_version: 1,
-					generation: "demo",
-					endpoints: [],
-					policy: { interval_secs: 86400, names: {} },
-					quota: { read_only: true, usage_included: false, limits: [] },
-				});
+				return mock.handle(request);
 			}
 			if (path === "/api/admin/mesh/status" && method === "GET")
 				return jsonResponse(mesh);

@@ -1,6 +1,7 @@
 import type { Page, Route } from "@playwright/test";
 import yaml from "js-yaml";
 import { fixtureCatalog } from "../../src/fixture-policy/catalog";
+import { handleSubGet } from "./xpClientMock";
 
 import { handleAdminConfigAndEndpointRoutes } from "./adminEndpointRouteMocks";
 import { apiCapabilitiesFixture } from "./apiCapabilities";
@@ -187,14 +188,6 @@ function jsonResponse(route: Route, payload: unknown, status = 200): void {
 		status,
 		contentType: "application/json",
 		body: JSON.stringify(payload),
-	});
-}
-
-function textResponse(route: Route, payload: string, status = 200): void {
-	void route.fulfill({
-		status,
-		contentType: "text/plain",
-		body: payload,
 	});
 }
 
@@ -958,13 +951,9 @@ export async function setupApiMocks(
 		}
 
 		if (path.startsWith("/api/sub/") && method === "GET") {
-			const format = url.searchParams.get("format");
-			if (format === "clash" || format === "mihomo") {
-				textResponse(route, state.subscriptionContentClash);
-				return;
-			}
-			textResponse(route, state.subscriptionContentRaw);
-			return;
+			const { subscriptionContentRaw: raw, subscriptionContentClash: clash } =
+				state;
+			return handleSubGet(route, path, url, raw, clash);
 		}
 
 		errorResponse(route, `${method} ${path} not mocked`);

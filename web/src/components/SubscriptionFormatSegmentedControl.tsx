@@ -57,7 +57,9 @@ export function SubscriptionFormatSegmentedControl({
 							/>
 							<label
 								className={cn(
-									"inline-flex min-w-20 cursor-pointer items-center justify-center rounded-full px-3 text-sm font-medium text-muted-foreground transition-colors",
+									"inline-flex min-w-0 cursor-pointer items-center justify-center",
+									"rounded-full px-2 text-sm font-medium text-muted-foreground",
+									"transition-colors sm:min-w-20 sm:px-3",
 									"peer-focus-visible:ring-[3px] peer-focus-visible:ring-ring",
 									checked &&
 										"bg-primary text-primary-foreground shadow-sm hover:bg-primary/90",

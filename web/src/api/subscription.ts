@@ -42,17 +42,17 @@ export function buildSubscriptionUrl({
 }: SubscriptionUrlOptions): string {
 	if (!subscriptionToken) return "";
 
+	const basePath = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
 	if (format === "xp-client") {
-		const path = `/api/sub/${encodeURIComponent(subscriptionToken)}/xp-client`;
+		const path = `${basePath}/xp-client`;
 		return origin ? new URL(path, origin).toString() : path;
 	}
 
-	const path = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
 	const params = new URLSearchParams({ format });
 	if (format === "mihomo" && externalResources) {
 		params.set("external_resources", externalResources);
 	}
-	const relativeUrl = `${path}?${params.toString()}`;
+	const relativeUrl = `${basePath}?${params.toString()}`;
 	return origin ? new URL(relativeUrl, origin).toString() : relativeUrl;
 }
 
@@ -62,8 +62,9 @@ export async function fetchSubscription(
 	externalResources?: "mirror",
 	signal?: AbortSignal,
 ): Promise<string> {
+	const basePath = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
 	if (format === "xp-client") {
-		const url = `/api/sub/${encodeURIComponent(subscriptionToken)}/xp-client`;
+		const url = `${basePath}/xp-client`;
 		const res = await fetch(url, {
 			method: "GET",
 			headers: {
@@ -82,7 +83,7 @@ export async function fetchSubscription(
 	}
 
 	const params = new URLSearchParams();
-	let url = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
+	let url = basePath;
 	if (format) {
 		params.set("format", format);
 	}
