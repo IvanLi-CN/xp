@@ -347,7 +347,11 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 管理面必须能改刷新周期（`PUT /api/subscription`），越界值在写盘前拒绝，改后立刻重排，
   不让新周期等旧截止时间跑完；`/api/status` 还要返回 `next_due_at`，页面显示下次刷新时刻。
 - Mihomo profile 的 `rules:` 导入为 `routing.subscription_rules`；订阅刷新成功才替换该列表，
-  刷新失败保留旧端点集合与旧订阅规则。集群 `/xp-client` 投影不携带路由规则。
+  刷新失败保留旧端点集合与旧订阅规则。集群 `/xp-client` 投影在非空时自动按 `node_id` /
+  `node_name`（兼容缺少该字段的旧服务端时按服务器 host 回退）合成单节点 `fallback` 组与内置
+  公开规则蓝本（不含任何私有规则集，`mode: rule`，且 `💎 高质量` / `💎 节点选择` 不兜底
+  `DIRECT`）；公开 `rule-providers` 与 GeoIP 先直连拉取，直连失败后自动经刚导入的可用端点代理
+  拉取，两者都失败时保留已有缓存并记入诊断，不阻塞节点安装。空集合投影仍按权威结果清空并停流。
 - Mihomo profile 顶层 `mode: rule|global|direct` 导入为 `routing.mode`；缺少该字段时保留当前
   模式，未知取值进入导入 `skipped` 列表而不改变现有模式。
 
@@ -391,19 +395,22 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   选择”准备，不依赖当前健康数据；`select`/`relay` 也按任一成员可能被回退选择建池，
   `relay` 链式组不支持。
   解析失败的可选端点被排除，不会被动态组选中；组无法解析到可用成员时按 `REJECT` 处理，
-  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台遵循官方 Mihomo
-  `HealthCheck` 语义：动态组缺省 `url` 使用 `http://www.gstatic.com/generate_204`，缺省
-  `interval` 为 `300s`，缺省 `lazy` 为 `true`，缺省 `timeout` 为 `5000ms`，缺省
-  `max-failed-times` 为 `5`；每个动态组独立按自身 `interval` 与 `lazy` 调度（启动时执行首测，
-  后续周期仅在过去一个 `interval` 内有真实业务流量 `touch` 过该组时执行），仅探测自身直接成员
-  的当前解析出口（不递归拍平子组，也不让短周期未使用组拖快其他组的周期）；探测经成员隧道向
-  测试 URL 发起真实 HTTP/HTTPS `HEAD` 请求（单次结果写入 `alive` 与延迟，无探测重试、无冷启动
-  阻塞屏障）；未探测过的成员默认 `alive = true`（`AliveForTestUrl` 语义），仅延迟读取要求
-  已测通记录；真实业务拨号监听 `onDialFailed`/`onDialSuccess`（成功清零；`connection refused`
-  立即触发该组健康检查；其余失败在 `timeout` 窗口内达到 `max-failed-times` 次后触发，超出窗口
-  则重置计数）。测试 URL 仅接受 `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、
-  CGNAT 或保留地址时跳过并记为不健康；健康记录按 `(endpoint, url)` 隔离，同一批次内重复
-  `(endpoint, url)` 按最大 timeout 去重，并发上限为 10，下一轮从探测完成时间起算 interval。
+  不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。core 后台遵循抗抖动 `HealthCheck`
+  语义：动态组缺省 `url` 使用 `http://www.gstatic.com/generate_204`，缺省 `interval` 为 `300s`，
+  缺省 `lazy` 为 `true`，缺省 `timeout` 为 `5000ms`，缺省 `max-failed-times` 为 `5`；每个动态组
+  独立按自身 `interval` 与 `lazy` 调度（启动时执行首测，后续周期仅在过去一个 `interval` 内有
+  真实业务流量 `touch` 过该组时执行）。探测经成员隧道向测试 URL 发起真实 HTTP/HTTPS `HEAD`
+  请求，收到合法 `HTTP/` 状态行即判定成功而不必等待对端 FIN/EOF；未探测过的成员默认
+  `alive = true`，仅延迟读取要求已测通记录；周期探测引入连续失败防抖（首次失败不立即切换，
+  约 `2s` 后自动快速复核，连续 `3` 次失败才标为不健康，任意 `1` 次成功立即恢复并清零计数）。
+  真实业务拨号区分代理隧道失败与目标站拒连（`TargetRejected` 视作隧道可用并清零失败计数，
+  `"connection refused"` 不再绕过 `max-failed-times` 立即触发重测）；其余隧道失败在 `timeout`
+  窗口内达到 `max-failed-times` 次后触发复核，超出窗口则重置计数。当 `fallback` 组已降级跳过
+  高优先级子组时，其周期探测会递归覆盖被跳过子组内的全部候选叶子端点（`Select` 子组仅沿选中
+  分支展开），避免内层子组全灭且 `lazy: true` 时陷入无法恢复的死角。测试 URL 仅接受
+  `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、CGNAT 或保留地址时跳过并记为不健康；
+  健康记录按 `(endpoint, url)` 隔离，同一批次内重复 `(endpoint, url)` 按最大 timeout 去重，
+  并发上限为 10，下一轮从探测完成时间起算 interval。
   `url-test` 选健康且延迟最低的成员并尊重 `tolerance`；`fallback` 选首个 `alive` 成员；
   `load-balance` 仅支持 `round-robin` 并在 `alive` 成员间轮询；`url-test` 无已测通延迟数据时
   保留可用运行时 current，否则取首个可用成员；`fallback`/`load-balance` 全不可用时回退到

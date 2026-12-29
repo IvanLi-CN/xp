@@ -375,6 +375,10 @@ struct ClientProjection {
 struct ClientProjectionEndpoint {
     id: String,
     name: String,
+    node_id: String,
+    node_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<crate::state::NodeSubscriptionRegion>,
     address: String,
     transport: ClientProjectionTransport,
 }
@@ -517,6 +521,13 @@ fn build_client_projection(
                 ))
             })?;
         let name = crate::subscription::build_default_name(user, node, endpoint);
+        let region = ctx
+            .node_egress_probes
+            .get(&node.node_id)
+            .filter(|probe| {
+                probe.last_success_at.is_some() && probe.classification_invalidated_at.is_none()
+            })
+            .map(|probe| probe.subscription_region);
         budgeted_nodes.insert(node.node_id.as_str(), node);
         let (host, transport) = match &endpoint.kind {
             EndpointKind::VlessRealityVisionTcp => reality_transport(endpoint, node, &vless_uuid)?,
@@ -535,6 +546,9 @@ fn build_client_projection(
             endpoints.push(ClientProjectionEndpoint {
                 id: endpoint.endpoint_id.clone(),
                 name,
+                node_id: node.node_id.clone(),
+                node_name: node.node_name.clone(),
+                region,
                 address: String::new(),
                 transport: ClientProjectionTransport::Unsupported {
                     reason: "endpoint names a node with no access host".to_string(),
@@ -545,6 +559,9 @@ fn build_client_projection(
         endpoints.push(ClientProjectionEndpoint {
             id: endpoint.endpoint_id.clone(),
             name,
+            node_id: node.node_id.clone(),
+            node_name: node.node_name.clone(),
+            region,
             address: format!("{}:{}", bracket_host(&host), endpoint.port),
             transport,
         });

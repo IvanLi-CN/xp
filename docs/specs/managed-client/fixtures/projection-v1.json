@@ -5,6 +5,9 @@
     {
       "id": "endpoint-reality",
       "name": "alice-node-a",
+      "node_id": "node-a",
+      "node_name": "node-a",
+      "region": "us",
       "address": "edge.example.com:443",
       "transport": {
         "kind": "reality",
@@ -18,6 +21,8 @@
     {
       "id": "endpoint-ss2022",
       "name": "alice-node-b",
+      "node_id": "node-b",
+      "node_name": "node-b",
       "address": "edge.example.com:8388",
       "transport": {
         "kind": "ss2022",
@@ -28,6 +33,9 @@
     {
       "id": "endpoint-hysteria2",
       "name": "alice-node-c",
+      "node_id": "node-a",
+      "node_name": "node-a",
+      "region": "us",
       "address": "edge.example.com:8443",
       "transport": {
         "kind": "hysteria2",
@@ -40,6 +48,8 @@
     {
       "id": "endpoint-unsupported",
       "name": "alice-node-d",
+      "node_id": "node-b",
+      "node_name": "node-b",
       "address": "edge.example.com:8443",
       "transport": {
         "kind": "unsupported",
