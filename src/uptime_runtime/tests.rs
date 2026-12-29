@@ -712,6 +712,26 @@ fn slot_contains_rejects_times_before_and_after_the_slot() {
     assert!(!scheduler::slot_contains(60, 120, 120));
 }
 
+#[test]
+fn a_clock_before_the_slot_is_distinguished_from_a_missed_slot() {
+    assert_eq!(
+        scheduler::classify_slot_instant(60, 120, 59),
+        scheduler::SlotCheck::ClockBeforeSlot
+    );
+    assert_eq!(
+        scheduler::classify_slot_instant(60, 120, 60),
+        scheduler::SlotCheck::InSlot
+    );
+    assert_eq!(
+        scheduler::classify_slot_instant(60, 120, 119),
+        scheduler::SlotCheck::InSlot
+    );
+    assert_eq!(
+        scheduler::classify_slot_instant(60, 120, 120),
+        scheduler::SlotCheck::SlotMissed
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn slot_deadline_anchors_to_the_captured_tick_instant() {
     let tick_instant = tokio::time::Instant::now();

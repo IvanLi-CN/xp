@@ -511,7 +511,12 @@ pub(super) async fn source_records(
                 .iter()
                 .map(|pending| pending.id.clone())
                 .collect::<Vec<_>>();
-            let _ = state.uptime.release_capture_gaps(&ids).await;
+            if let Err(cleanup) = state.uptime.release_capture_gaps(&ids).await {
+                tracing::warn!(
+                    error = %cleanup,
+                    "releasing uptime capture gaps failed after record build error"
+                );
+            }
             return Err(error);
         }
     };

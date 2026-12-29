@@ -640,15 +640,8 @@ pub(super) async fn query_history_repository(
     state: &AppState,
     request: RepositoryHistoryQuery,
 ) -> Result<RepositoryHistoryQueryResponse, ApiError> {
-    let query = HistoryQuery::new(
-        request.start_unix_seconds,
-        request.end_unix_seconds,
-        request.page_size,
-    )
-    .and_then(|query| query.with_page_cursor(request.page_cursor.as_deref()))
-    .and_then(|query| query.with_subject_node_id(request.subject_node_id.as_deref()))
-    .and_then(|query| query.with_schema_id(request.schema_id.as_deref()))
-    .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+    let query = history_query_from_request(&request)
+        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
     let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
     let (ready_repository_ids, peers) = worker::ready_repository_peers(state)
         .await
@@ -662,6 +655,22 @@ pub(super) async fn query_history_repository(
     }
     status_query::select_peer_repository_response(state, &query, &request, local_response, &peers)
         .await
+}
+
+/// Converts one repository history request into the scoped query used by the admin endpoint and
+/// the batched monitor status reads: page cursor, subject filter and schema filter all forward
+/// unchanged.
+pub(super) fn history_query_from_request(
+    request: &RepositoryHistoryQuery,
+) -> Result<HistoryQuery, crate::state::history_repository::query::QueryError> {
+    HistoryQuery::new(
+        request.start_unix_seconds,
+        request.end_unix_seconds,
+        request.page_size,
+    )
+    .and_then(|query| query.with_page_cursor(request.page_cursor.as_deref()))
+    .and_then(|query| query.with_subject_node_id(request.subject_node_id.as_deref()))
+    .and_then(|query| query.with_schema_id(request.schema_id.as_deref()))
 }
 
 async fn local_repository_query(

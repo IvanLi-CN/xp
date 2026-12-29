@@ -210,7 +210,8 @@ impl RepositoryReplicaRuntime {
 /// Whether a stream's gaps or watermarks can affect a query. Node-subject schemas publish each
 /// node's stream under that node's id; uptime records carry the monitor id as their subject
 /// while their stream belongs to the observer node, so every observer stream of the uptime schema
-/// is relevant to a monitor-scoped query.
+/// is relevant to a monitor-scoped query. Only an explicit uptime schema identifies a monitor
+/// subject; a schema-less query with a `subject_node_id` still scopes to that node's own streams.
 fn stream_matches_query(query: &HistoryQuery, source_node_id: &str, stream: &str) -> bool {
     if let Some(schema_stream) = query.schema_id().and_then(source_stream_for_schema)
         && stream != schema_stream
@@ -220,9 +221,7 @@ fn stream_matches_query(query: &HistoryQuery, source_node_id: &str, stream: &str
     let Some(subject_node_id) = query.subject_node_id() else {
         return true;
     };
-    if query.schema_id() == Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA)
-        || (query.schema_id().is_none() && stream == crate::uptime_monitor::UPTIME_HISTORY_STREAM)
-    {
+    if query.schema_id() == Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA) {
         return true;
     }
     source_node_id == subject_node_id

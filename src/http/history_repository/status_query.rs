@@ -19,18 +19,11 @@ pub(crate) async fn query_service_monitor_histories(
     let mut results = vec![None; windows.len()];
     let requests = windows
         .iter()
-        .map(|window| RepositoryHistoryQuery {
-            start_unix_seconds: window.start_unix_seconds,
-            end_unix_seconds: window.end_unix_seconds,
-            page_size: 1_000,
-            page_cursor: None,
-            subject_node_id: Some(window.monitor_id.to_owned()),
-            schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
-        })
+        .map(monitor_history_request)
         .collect::<Vec<_>>();
     let queries = requests
         .iter()
-        .map(|request| monitor_history_query(request).ok())
+        .map(|request| history_query_from_request(request).ok())
         .collect::<Vec<_>>();
     let valid = queries
         .iter()
@@ -92,19 +85,17 @@ pub(crate) async fn query_service_monitor_histories(
     results
 }
 
-/// Builds the local replica query for one monitor window with the same scoping the internal
-/// single-query handler applies: page cursor, subject (monitor) filter and schema filter.
-fn monitor_history_query(
-    request: &RepositoryHistoryQuery,
-) -> Result<HistoryQuery, crate::state::history_repository::query::QueryError> {
-    HistoryQuery::new(
-        request.start_unix_seconds,
-        request.end_unix_seconds,
-        request.page_size,
-    )
-    .and_then(|query| query.with_page_cursor(request.page_cursor.as_deref()))
-    .and_then(|query| query.with_subject_node_id(request.subject_node_id.as_deref()))
-    .and_then(|query| query.with_schema_id(request.schema_id.as_deref()))
+/// Builds the repository request for one monitor window: the subject is the monitor id and the
+/// schema identifies the uptime stream family, matching the single-monitor query handler.
+fn monitor_history_request(window: &MonitorHistoryWindow<'_>) -> RepositoryHistoryQuery {
+    RepositoryHistoryQuery {
+        start_unix_seconds: window.start_unix_seconds,
+        end_unix_seconds: window.end_unix_seconds,
+        page_size: 1_000,
+        page_cursor: None,
+        subject_node_id: Some(window.monitor_id.to_owned()),
+        schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
+    }
 }
 
 /// Runs every valid local replica query under one gate permit, one replica lock and one prepare
@@ -230,16 +221,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batched_monitor_query_keeps_the_subject_and_schema_scope() {
-        let request = RepositoryHistoryQuery {
+    fn batched_monitor_requests_carry_the_monitor_subject_and_uptime_schema() {
+        let monitor_id = xp_test_fixtures::identifier_ulid_a();
+        let request = monitor_history_request(&MonitorHistoryWindow {
+            monitor_id,
             start_unix_seconds: 100,
             end_unix_seconds: 200,
-            page_size: 1_000,
-            page_cursor: None,
-            subject_node_id: Some(xp_test_fixtures::identifier_ulid_a().to_owned()),
-            schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
-        };
-        let query = monitor_history_query(&request).expect("valid monitor query");
+        });
+        assert_eq!(request.subject_node_id.as_deref(), Some(monitor_id));
+        assert_eq!(
+            request.schema_id.as_deref(),
+            Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA)
+        );
+        assert_eq!(request.page_size, 1_000);
+        assert_eq!(request.page_cursor, None);
+    }
+
+    #[test]
+    fn monitor_history_query_keeps_page_cursor_subject_and_schema() {
+        let mut request = monitor_history_request(&MonitorHistoryWindow {
+            monitor_id: xp_test_fixtures::identifier_ulid_a(),
+            start_unix_seconds: 100,
+            end_unix_seconds: 200,
+        });
+        request.page_cursor = Some("10".to_owned());
+        let query = history_query_from_request(&request).expect("valid monitor query");
+        assert_eq!(query.page_offset().expect("page offset"), 10);
         assert_eq!(query.subject_node_id(), request.subject_node_id.as_deref());
         assert_eq!(query.schema_id(), request.schema_id.as_deref());
     }

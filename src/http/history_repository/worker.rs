@@ -456,12 +456,16 @@ async fn publish_local_history_segment(
     let (segments, gaps) = match queued_result {
         Ok(result) => result,
         Err(error) => {
-            if queued_uptime_records {
-                source_batch
-                    .mark_uptime_observations_enqueued(state)
-                    .await?;
+            let cleanup = if queued_uptime_records {
+                source_batch.mark_uptime_observations_enqueued(state).await
             } else {
-                source_batch.release_uptime_capture_gaps(state).await?;
+                source_batch.release_uptime_capture_gaps(state).await
+            };
+            if let Err(cleanup) = cleanup {
+                tracing::warn!(
+                    error = %cleanup,
+                    "uptime capture batch cleanup failed after source collection error"
+                );
             }
             return Err(error.into());
         }
