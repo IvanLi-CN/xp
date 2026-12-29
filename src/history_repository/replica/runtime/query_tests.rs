@@ -208,6 +208,26 @@ fn a_node_scoped_query_without_schema_ignores_other_nodes_uptime_gaps() {
     .expect("node-a segment")
     .sign(&node_a_key)
     .expect("node-a signature");
+    let node_a_uptime_segment = CanonicalSegment::new(
+        "cluster-a",
+        Cursor::new("node-a", 7, crate::uptime_monitor::UPTIME_HISTORY_STREAM, 0)
+            .expect("node-a uptime cursor"),
+        vec![SyncRecord::new(
+            "monitor-b",
+            "node-a",
+            crate::uptime_monitor::UPTIME_HISTORY_SCHEMA,
+            1,
+            b"observation".to_vec(),
+            b"payload".to_vec(),
+            false,
+        )],
+        None,
+        100,
+        100,
+    )
+    .expect("node-a uptime segment")
+    .sign(&node_a_key)
+    .expect("node-a uptime signature");
     let key = SigningKey::from_bytes(&[11; 32]);
     let node_b_identity = RepositoryNodeIdentity::new(
         RepositoryNodeId::try_from("node-b".to_owned()).expect("node id"),
@@ -248,23 +268,44 @@ fn a_node_scoped_query_without_schema_ignores_other_nodes_uptime_gaps() {
     runtime
         .receive_wire(
             "cluster-a",
+            &node_a_identity,
+            &node_a_uptime_segment.wire_bytes().expect("wire"),
+            100,
+        )
+        .expect("repository accepts node-a uptime observation");
+    runtime
+        .receive_wire(
+            "cluster-a",
             &node_b_identity,
             &node_b_segment.wire_bytes().expect("wire"),
             101,
         )
         .expect("repository accepts uptime observation");
     runtime
-        .merge_replica_gaps(&[RepositoryReplicaGap {
-            source_node_id: "node-b".to_owned(),
-            source_epoch: 7,
-            stream: crate::uptime_monitor::UPTIME_HISTORY_STREAM.to_owned(),
-            first_sequence: 1,
-            last_sequence: 1,
-            start_unix_seconds: 100,
-            end_unix_seconds: 100,
-            permanent: true,
-            reason: None,
-        }])
+        .merge_replica_gaps(&[
+            RepositoryReplicaGap {
+                source_node_id: "node-a".to_owned(),
+                source_epoch: 7,
+                stream: crate::uptime_monitor::UPTIME_HISTORY_STREAM.to_owned(),
+                first_sequence: 1,
+                last_sequence: 1,
+                start_unix_seconds: 100,
+                end_unix_seconds: 100,
+                permanent: true,
+                reason: None,
+            },
+            RepositoryReplicaGap {
+                source_node_id: "node-b".to_owned(),
+                source_epoch: 7,
+                stream: crate::uptime_monitor::UPTIME_HISTORY_STREAM.to_owned(),
+                first_sequence: 1,
+                last_sequence: 1,
+                start_unix_seconds: 100,
+                end_unix_seconds: 100,
+                permanent: true,
+                reason: None,
+            },
+        ])
         .expect("merge observer stream gap");
 
     let response = runtime
@@ -277,21 +318,30 @@ fn a_node_scoped_query_without_schema_ignores_other_nodes_uptime_gaps() {
             LocalQueryMetadata::current_window(101),
         )
         .expect("node query");
-    assert_eq!(response.plan().completeness(), Completeness::Complete);
-    assert!(response.plan().gaps().is_empty());
+    assert_eq!(response.plan().completeness(), Completeness::Partial);
+    assert_eq!(response.plan().gaps().len(), 1);
     assert!(
         response
             .plan()
             .watermarks()
             .iter()
-            .any(|watermark| watermark.stream() == "runtime")
+            .any(|watermark| watermark.source_node_id() == "node-a"
+                && watermark.stream() == "runtime")
+    );
+    assert!(
+        response
+            .plan()
+            .watermarks()
+            .iter()
+            .any(|watermark| watermark.source_node_id() == "node-a"
+                && watermark.stream() == crate::uptime_monitor::UPTIME_HISTORY_STREAM)
     );
     assert!(
         !response
             .plan()
             .watermarks()
             .iter()
-            .any(|watermark| watermark.stream() == crate::uptime_monitor::UPTIME_HISTORY_STREAM)
+            .any(|watermark| watermark.source_node_id() == "node-b")
     );
 }
 

@@ -87,7 +87,9 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
 
 /// Runs one due monitor: waits for a scheduled-concurrency permit until the UTC slot boundary,
 /// then executes the check; a monitor that still has no permit at the boundary persists a
-/// capture gap for the slot instead of being dropped silently.
+/// capture gap for the slot instead of being dropped silently. A wall clock that sits before the
+/// slot start waits for the slot to open on the wall clock instead of recording a gap for a slot
+/// that has not started, because the tick loop only schedules exact boundary seconds.
 pub(super) async fn run_due_monitor(
     uptime: UptimeHandle,
     monitor: ServiceMonitor,
@@ -99,92 +101,131 @@ pub(super) async fn run_due_monitor(
 ) {
     let slot_end_unix_seconds =
         slot_unix_seconds.saturating_add(u64::from(monitor.interval_seconds));
-    let permit = acquire_slot_permit(&permits, slot_deadline).await;
-    let Some(permit) = permit else {
-        tracing::debug!(
-            monitor_id = %monitor.monitor_id,
-            "uptime scheduled concurrency stayed exhausted through the slot"
-        );
-        record_capture_gap(
-            uptime,
-            monitor,
-            observer_node_id,
-            observer_set_node_ids,
-            slot_unix_seconds,
-        )
-        .await;
-        return;
-    };
-    match current_slot_check(slot_unix_seconds, slot_end_unix_seconds) {
-        SlotCheck::InSlot => {}
-        SlotCheck::ClockBeforeSlot => {
-            drop(permit);
-            tracing::debug!(
-                monitor_id = %monitor.monitor_id,
-                "uptime wall clock moved before the slot; skipping without a capture gap"
-            );
-            return;
+    // The monotonic permit wait may be anchored to a wall clock that was later stepped backwards.
+    // Cap the retry at one extra slot length so a frozen wall clock cannot spin this task forever.
+    let wait_cap = slot_deadline + Duration::from_secs(u64::from(monitor.interval_seconds));
+    let mut deadline = slot_deadline;
+    loop {
+        let permit = acquire_slot_permit(&permits, deadline).await;
+        let Some(permit) = permit else {
+            let missed = Instant::now() >= wait_cap
+                || current_slot_check(slot_unix_seconds, slot_end_unix_seconds)
+                    == SlotCheck::SlotMissed;
+            if missed {
+                tracing::debug!(
+                    monitor_id = %monitor.monitor_id,
+                    "uptime scheduled concurrency stayed exhausted through the slot"
+                );
+                record_capture_gap(
+                    uptime,
+                    monitor,
+                    observer_node_id,
+                    observer_set_node_ids,
+                    slot_unix_seconds,
+                )
+                .await;
+                return;
+            }
+            if current_slot_check(slot_unix_seconds, slot_end_unix_seconds)
+                == SlotCheck::ClockBeforeSlot
+            {
+                wait_for_slot_open(slot_unix_seconds, slot_end_unix_seconds).await;
+            }
+            deadline = slot_deadline_for_now(slot_unix_seconds, monitor.interval_seconds);
+            continue;
+        };
+        match current_slot_check(slot_unix_seconds, slot_end_unix_seconds) {
+            SlotCheck::InSlot => {}
+            SlotCheck::ClockBeforeSlot => {
+                drop(permit);
+                if wait_for_slot_open(slot_unix_seconds, slot_end_unix_seconds).await
+                    == SlotCheck::SlotMissed
+                {
+                    record_capture_gap(
+                        uptime,
+                        monitor,
+                        observer_node_id,
+                        observer_set_node_ids,
+                        slot_unix_seconds,
+                    )
+                    .await;
+                    return;
+                }
+                deadline = slot_deadline_for_now(slot_unix_seconds, monitor.interval_seconds);
+                continue;
+            }
+            SlotCheck::SlotMissed => {
+                drop(permit);
+                tracing::debug!(
+                    monitor_id = %monitor.monitor_id,
+                    "uptime slot closed before the check started"
+                );
+                record_capture_gap(
+                    uptime,
+                    monitor,
+                    observer_node_id,
+                    observer_set_node_ids,
+                    slot_unix_seconds,
+                )
+                .await;
+                return;
+            }
         }
-        SlotCheck::SlotMissed => {
-            drop(permit);
-            tracing::debug!(
-                monitor_id = %monitor.monitor_id,
-                "uptime slot closed before the check started"
-            );
-            record_capture_gap(
-                uptime,
-                monitor,
-                observer_node_id,
-                observer_set_node_ids,
+        let observation = uptime
+            .run(
+                &monitor,
+                observer_node_id.clone(),
+                observer_set_node_ids.clone(),
                 slot_unix_seconds,
+                false,
             )
             .await;
-            return;
-        }
-    }
-    let _permit = permit;
-    let observation = uptime
-        .run(
-            &monitor,
-            observer_node_id,
-            observer_set_node_ids,
+        match classify_slot_instant(
             slot_unix_seconds,
-            false,
-        )
-        .await;
-    match classify_slot_instant(
-        slot_unix_seconds,
-        slot_end_unix_seconds,
-        observation.observed_at_unix_seconds,
-    ) {
-        SlotCheck::InSlot => {}
-        SlotCheck::ClockBeforeSlot => {
-            drop(_permit);
-            tracing::debug!(
-                monitor_id = %monitor.monitor_id,
-                "uptime wall clock moved before the slot; discarding the observation"
-            );
-            return;
+            slot_end_unix_seconds,
+            observation.observed_at_unix_seconds,
+        ) {
+            SlotCheck::InSlot => {
+                if let Err(error) = uptime.record(observation).await {
+                    tracing::debug!(error = %error, "persist uptime observation failed");
+                }
+                return;
+            }
+            SlotCheck::ClockBeforeSlot => {
+                drop(permit);
+                if wait_for_slot_open(slot_unix_seconds, slot_end_unix_seconds).await
+                    == SlotCheck::SlotMissed
+                {
+                    record_capture_gap(
+                        uptime,
+                        monitor,
+                        observation.observer_node_id,
+                        observation.observer_set_node_ids,
+                        slot_unix_seconds,
+                    )
+                    .await;
+                    return;
+                }
+                deadline = slot_deadline_for_now(slot_unix_seconds, monitor.interval_seconds);
+                continue;
+            }
+            SlotCheck::SlotMissed => {
+                drop(permit);
+                tracing::debug!(
+                    monitor_id = %monitor.monitor_id,
+                    "uptime check ran outside its slot; recording a capture gap"
+                );
+                record_capture_gap(
+                    uptime,
+                    monitor,
+                    observation.observer_node_id,
+                    observation.observer_set_node_ids,
+                    slot_unix_seconds,
+                )
+                .await;
+                return;
+            }
         }
-        SlotCheck::SlotMissed => {
-            drop(_permit);
-            tracing::debug!(
-                monitor_id = %monitor.monitor_id,
-                "uptime check ran outside its slot; recording a capture gap"
-            );
-            record_capture_gap(
-                uptime,
-                monitor,
-                observation.observer_node_id,
-                observation.observer_set_node_ids,
-                slot_unix_seconds,
-            )
-            .await;
-            return;
-        }
-    }
-    if let Err(error) = uptime.record(observation).await {
-        tracing::debug!(error = %error, "persist uptime observation failed");
     }
 }
 
@@ -233,6 +274,35 @@ pub(super) fn slot_deadline(
 ) -> Instant {
     let slot_end_unix_seconds = slot_unix_seconds.saturating_add(u64::from(interval_seconds));
     tick_instant + Duration::from_millis(slot_remaining_millis(now_millis, slot_end_unix_seconds))
+}
+
+/// Recomputes the slot boundary deadline from the current wall clock and monotonic instant, for
+/// retries after a wall-clock step moved the boundary relative to the original deadline.
+fn slot_deadline_for_now(slot_unix_seconds: u64, interval_seconds: u32) -> Instant {
+    let now_millis = Utc::now().timestamp_millis();
+    slot_deadline(
+        Instant::now(),
+        now_millis,
+        slot_unix_seconds,
+        interval_seconds,
+    )
+}
+
+/// Polls the wall clock in bounded steps until it reaches the slot range or passes it. A wall
+/// clock step can move the slot start arbitrarily, so the wait cannot be a single timer anchored
+/// to the old clock.
+async fn wait_for_slot_open(slot_unix_seconds: u64, slot_end_unix_seconds: u64) -> SlotCheck {
+    const POLL_SECONDS: u64 = 1;
+    loop {
+        match current_slot_check(slot_unix_seconds, slot_end_unix_seconds) {
+            SlotCheck::ClockBeforeSlot => {
+                let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
+                let step = slot_unix_seconds.saturating_sub(now).clamp(1, POLL_SECONDS);
+                tokio::time::sleep(Duration::from_secs(step)).await;
+            }
+            check => return check,
+        }
+    }
 }
 
 /// Waits for a scheduled-concurrency permit until the UTC slot boundary. Monitors that are due in

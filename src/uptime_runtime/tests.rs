@@ -732,6 +732,74 @@ fn a_clock_before_the_slot_is_distinguished_from_a_missed_slot() {
     );
 }
 
+#[tokio::test]
+async fn a_slot_that_closed_before_the_check_records_a_capture_gap() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let monitor = capture_gap_monitor();
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    let slot = now.saturating_sub(now % 60).saturating_sub(120);
+    let permits = Arc::new(Semaphore::new(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    scheduler::run_due_monitor(
+        handle.clone(),
+        monitor,
+        "node".to_owned(),
+        vec!["node".to_owned()],
+        slot,
+        deadline,
+        permits.clone(),
+    )
+    .await;
+    let gaps = handle
+        .capture_gaps("monitor", 0, slot + 180, 10)
+        .await
+        .unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].range.start_slot_unix_seconds, slot);
+    assert_eq!(gaps[0].range.end_slot_unix_seconds, slot);
+    assert_eq!(permits.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn a_wall_clock_before_the_slot_waits_for_the_slot_instead_of_recording_a_gap() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let mut monitor = capture_gap_monitor();
+    monitor.target = MonitorTarget::Tcping {
+        host: "127.0.0.1".to_owned(),
+        port: 1,
+    };
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    let slot = now + 1;
+    let permits = Arc::new(Semaphore::new(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    scheduler::run_due_monitor(
+        handle.clone(),
+        monitor,
+        "node".to_owned(),
+        vec!["node".to_owned()],
+        slot,
+        deadline,
+        permits.clone(),
+    )
+    .await;
+    let observations = handle
+        .observations("monitor", slot, slot + 60, 10)
+        .await
+        .unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].slot_unix_seconds, slot);
+    assert!(
+        handle
+            .capture_gaps("monitor", slot, slot + 60, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(permits.available_permits(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn slot_deadline_anchors_to_the_captured_tick_instant() {
     let tick_instant = tokio::time::Instant::now();

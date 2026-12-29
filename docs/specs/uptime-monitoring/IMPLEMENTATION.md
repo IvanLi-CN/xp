@@ -22,8 +22,9 @@
   tick 循环不被等待阻塞；deadline 以 tick 采样的 `Instant` 为锚点，许可只等到该
   UTC Slot 边界，边界或之后取得的许可不会被使用，边界仍耗尽时才记录持久化
   capture gap。执行后的 Observation 若 `observed_at` 已跨入下一 Slot，也不记录旧
-  Slot 的观测，而是记 capture gap；若墙钟回拨使 `observed_at` 早于 Slot 开始，则丢弃
-  该观测且不记 capture gap，因为时钟回到 Slot 后仍会重新调度。历史 rollup 仍按
+  Slot 的观测，而是记 capture gap。执行前或执行后墙钟早于 Slot 开始（时钟回拨）时，
+  不写 gap，而是按墙钟等待进入 Slot 后再获取许可并重新判定；只有墙钟越过 Slot 结束
+  仍未执行时才记 capture gap，因此已调度的 Slot 最终要么有观测要么有 gap。历史 rollup 仍按
   `observed_at` 归桶，
   `interval_seconds` 大于五分钟且并发饱和时，实际执行可能落入后续五分钟桶，
   这是已知的饱和限制。
