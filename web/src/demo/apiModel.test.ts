@@ -98,4 +98,29 @@ describe("demo API model", () => {
 
 		expect(response.status).toBe(405);
 	});
+	it("serves a read-only xp-client projection for a seeded token", async () => {
+		const api = createDemoApi(DEFAULT_DEMO_CONTROLS);
+		const seed = AdminUsersResponseSchema.parse(
+			await (
+				await api.handle(new Request("https://demo.example/api/admin/users"))
+			).json(),
+		).items;
+		const token = encodeURIComponent(seed[0].subscription_token);
+		const url = `https://demo.example/api/sub/${token}/xp-client`;
+
+		const ok = await api.handle(new Request(url));
+		expect(ok.status).toBe(200);
+		const body = await ok.json();
+		expect(body.schema_version).toBe(1);
+		expect(Array.isArray(body.endpoints)).toBe(true);
+		expect(body.quota.read_only).toBe(true);
+
+		expect(
+			(await api.handle(new Request(url, { method: "POST" }))).status,
+		).toBe(405);
+		const missing = await api.handle(
+			new Request("https://demo.example/api/sub/unknown-token/xp-client"),
+		);
+		expect(missing.status).toBe(404);
+	});
 });

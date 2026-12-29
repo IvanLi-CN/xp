@@ -34,7 +34,7 @@ export function SubscriptionFormatSegmentedControl({
 			</legend>
 			<div
 				aria-label="Subscription format"
-				className="grid h-10 w-full grid-cols-3 rounded-full border border-border/70 bg-muted/35 p-1 shadow-xs sm:w-auto"
+				className="grid h-10 w-full grid-cols-4 rounded-full border border-border/70 bg-muted/35 p-1 shadow-xs sm:w-auto"
 				data-testid={testId}
 				role="radiogroup"
 			>

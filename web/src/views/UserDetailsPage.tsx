@@ -35,6 +35,7 @@ import {
 	DEFAULT_SUBSCRIPTION_FORMAT,
 	type SubscriptionFormat,
 	buildSubscriptionUrl,
+	parseSubscriptionFormat,
 } from "../api/subscription";
 import { useApiCapability } from "../api/useApiCompatibility";
 import { usePrimaryBackend } from "../backend/PrimaryBackendProvider";
@@ -185,10 +186,9 @@ export function UserDetailsPage() {
 	const [accessError, setAccessError] = useState<string | null>(null);
 	const [subFormat, setSubFormat] = useState<SubscriptionFormat>(() => {
 		if (!isDemoRuntime()) return DEFAULT_SUBSCRIPTION_FORMAT;
-		const value = new URLSearchParams(demoSearch).get("d_format");
-		return value === "raw" || value === "clash" || value === "mihomo"
-			? value
-			: DEFAULT_SUBSCRIPTION_FORMAT;
+		return parseSubscriptionFormat(
+			new URLSearchParams(demoSearch).get("d_format"),
+		);
 	});
 	const [useExternalResourceMirror, setUseExternalResourceMirror] = useState(
 		() =>

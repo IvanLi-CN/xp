@@ -63,6 +63,8 @@ export function resetDemoModel() {
 
 function journalRoute(path: string): string {
 	// Record route shapes only: never a bearer token, user input, query or body.
+	if (/^\/api\/sub\/[^/]+\/xp-client$/.test(path))
+		return "/api/sub/:token/xp-client";
 	if (/^\/api\/sub\/[^/]+$/.test(path)) return "/api/sub/:token";
 	const userAction = path.match(
 		/^\/api\/admin\/(users|nodes|endpoints|monitors)\/[^/]+\/(reset-token|reset-credentials)$/,

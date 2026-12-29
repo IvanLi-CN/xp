@@ -154,6 +154,36 @@ export function createDemoApi(controls: DemoControls) {
 					);
 				return renderDemoMihomoSubscription(profiles.get(user.user_id), url);
 			}
+			const projection = path.match(/^\/api\/sub\/([^/]+)\/xp-client$/);
+			if (projection) {
+				if (method !== "GET")
+					return errorResponse(
+						405,
+						"method_not_allowed",
+						"XP Client projections are read-only in the Demo.",
+					);
+				const list = await mock.handle(
+					new Request(new URL("/api/admin/users", url)),
+				);
+				const { items } = (await list.json()) as { items: typeof users };
+				const user = items.find(
+					(item) =>
+						item.subscription_token === decodeURIComponent(projection[1]),
+				);
+				if (!user)
+					return errorResponse(
+						404,
+						"not_found",
+						"Subscription token not found.",
+					);
+				return jsonResponse({
+					schema_version: 1,
+					generation: "demo",
+					endpoints: [],
+					policy: { interval_secs: 86400, names: {} },
+					quota: { read_only: true, usage_included: false, limits: [] },
+				});
+			}
 			if (path === "/api/admin/mesh/status" && method === "GET")
 				return jsonResponse(mesh);
 			if (path === "/api/admin/mesh/probes" && method === "POST") {

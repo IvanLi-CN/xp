@@ -44,6 +44,7 @@ const {
 	mockDeleteAdminUser,
 	mockResetAdminUserToken,
 	mockResetAdminUserCredentials,
+	mockFetchSubscription,
 } = vi.hoisted(() => ({
 	mockReadAdminToken: vi.fn(() => "admintoken"),
 	mockUserId: vi.fn(),
@@ -54,6 +55,7 @@ const {
 	mockDeleteAdminUser: vi.fn(),
 	mockResetAdminUserToken: vi.fn(),
 	mockResetAdminUserCredentials: vi.fn(),
+	mockFetchSubscription: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => {
@@ -87,7 +89,7 @@ vi.mock("../api/adminUserNodeQuotas");
 vi.mock("../api/adminUserNodeQuotaStatus");
 vi.mock("../api/subscription", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../api/subscription")>();
-	return { ...actual, fetchSubscription: vi.fn() };
+	return { ...actual, fetchSubscription: mockFetchSubscription };
 });
 
 vi.mock("../components/auth", async (importOriginal) => {
@@ -96,6 +98,7 @@ vi.mock("../components/auth", async (importOriginal) => {
 });
 
 export {
+	mockFetchSubscription,
 	mockFetchAdminUserMihomoProfile,
 	mockPutAdminUserMihomoProfile,
 	mockReadAdminToken,

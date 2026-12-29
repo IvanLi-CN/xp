@@ -2,8 +2,8 @@ import { useRouter, useRouterState } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 
 import {
-	DEFAULT_SUBSCRIPTION_FORMAT,
 	type SubscriptionFormat,
+	parseSubscriptionFormat,
 } from "../api/subscription";
 import { isDemoRuntime } from "./runtimeMode";
 
@@ -42,11 +42,7 @@ export function useDemoSubscriptionNavigation(options: PreviewOptions) {
 	useEffect(() => {
 		if (!isDemoRuntime()) return;
 		const params = new URLSearchParams(search);
-		const value = params.get("d_format");
-		const format: SubscriptionFormat =
-			value === "raw" || value === "clash" || value === "mihomo"
-				? value
-				: DEFAULT_SUBSCRIPTION_FORMAT;
+		const format = parseSubscriptionFormat(params.get("d_format"));
 		const mirror = ["1", "mirror"].includes(params.get("d_mirror") ?? "");
 		setFormat(format);
 		setMirror(mirror);

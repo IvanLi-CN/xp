@@ -54,6 +54,9 @@ export function subscriptionUrl(
 	format: SubscriptionFormat = "mihomo",
 	externalResourceMirror = false,
 ): string {
+	if (format === "xp-client") {
+		return `https://xp.example.net/api/sub/${encodeURIComponent(token)}/xp-client`;
+	}
 	const params = new URLSearchParams({ format });
 	if (format === "mihomo" && externalResourceMirror) {
 		params.set("external_resources", "mirror");
