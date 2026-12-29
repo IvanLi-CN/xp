@@ -224,6 +224,7 @@ pub enum XpCommand {
     HistoryRepositoryRecover(XpHistoryRepositoryRecoverArgs),
     HistoryRepositoryQuota(XpHistoryRepositoryQuotaArgs),
     PrepareHysteria2Downgrade(super::hysteria2_downgrade::PrepareArgs),
+    PrepareVirtualLanDowngrade(super::virtual_lan_downgrade::PrepareArgs),
     /// Abandon a quarantined source stream and resume it at a new epoch.
     HistoryStreamReset(XpHistoryStreamResetArgs),
     /// Preview or acknowledge an original outbox page after verified collector storage.
@@ -927,6 +928,7 @@ pub async fn run() -> i32 {
                 history_quota::cmd_xp_history_repository_quota(paths, args).await
             }
             XpCommand::PrepareHysteria2Downgrade(args) => args.run(paths).await,
+            XpCommand::PrepareVirtualLanDowngrade(args) => args.run(paths).await,
             XpCommand::HistoryStreamReset(args) => {
                 super::history_stream::cmd_xp_history_stream_reset(paths, args).await
             }

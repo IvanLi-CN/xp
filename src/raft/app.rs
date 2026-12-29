@@ -932,37 +932,46 @@ fn map_store_error(err: StoreError) -> ClientResponse {
             code: "invalid_request".to_string(),
             message: message.to_string(),
         },
-        StoreError::Domain(domain) => match domain {
-            DomainError::MissingUser { .. }
-            | DomainError::MissingNode { .. }
-            | DomainError::MissingEndpoint { .. }
-            | DomainError::MissingServiceMonitor { .. }
-            | DomainError::RealityDomainNotFound { .. } => ClientResponse::Err {
-                status: 404,
-                code: "not_found".to_string(),
-                message: domain.to_string(),
-            },
-            DomainError::NodeInUse { .. }
-            | DomainError::NodeEndpointSetChanged { .. }
-            | DomainError::NodeLifecycleOperationActive { .. }
-            | DomainError::EndpointChanged { .. }
-            | DomainError::ServiceMonitorExists { .. }
-            | DomainError::ServiceMonitorChanged { .. } => ClientResponse::Err {
-                status: 409,
-                code: "conflict".to_string(),
-                message: domain.to_string(),
-            },
-            DomainError::RealityDomainNameConflict { .. } => ClientResponse::Err {
-                status: 409,
-                code: "conflict".to_string(),
-                message: domain.to_string(),
-            },
-            _ => ClientResponse::Err {
-                status: 400,
-                code: "invalid_request".to_string(),
-                message: domain.to_string(),
-            },
-        },
+        StoreError::Domain(domain) => {
+            if let Some((status, code)) = domain.structured_http_error() {
+                return ClientResponse::Err {
+                    status,
+                    code: code.to_string(),
+                    message: domain.to_string(),
+                };
+            }
+            match domain {
+                DomainError::MissingUser { .. }
+                | DomainError::MissingNode { .. }
+                | DomainError::MissingEndpoint { .. }
+                | DomainError::MissingServiceMonitor { .. }
+                | DomainError::RealityDomainNotFound { .. } => ClientResponse::Err {
+                    status: 404,
+                    code: "not_found".to_string(),
+                    message: domain.to_string(),
+                },
+                DomainError::NodeInUse { .. }
+                | DomainError::NodeEndpointSetChanged { .. }
+                | DomainError::NodeLifecycleOperationActive { .. }
+                | DomainError::EndpointChanged { .. }
+                | DomainError::ServiceMonitorExists { .. }
+                | DomainError::ServiceMonitorChanged { .. } => ClientResponse::Err {
+                    status: 409,
+                    code: "conflict".to_string(),
+                    message: domain.to_string(),
+                },
+                DomainError::RealityDomainNameConflict { .. } => ClientResponse::Err {
+                    status: 409,
+                    code: "conflict".to_string(),
+                    message: domain.to_string(),
+                },
+                _ => ClientResponse::Err {
+                    status: 400,
+                    code: "invalid_request".to_string(),
+                    message: domain.to_string(),
+                },
+            }
+        }
         other => ClientResponse::Err {
             status: 500,
             code: "internal".to_string(),

@@ -74,5 +74,7 @@ pub(super) fn app_state(directory: &std::path::Path) -> AppState {
         status_events: StatusEventsHub::new(),
         reverse_relay: crate::reverse_relay::ReverseRelayRuntime::default(),
         admin_token_verifier: AdminTokenVerifier::default(),
+        vlan_candidates: Arc::new(crate::vlan_candidates::VlanCandidateRegistry::default()),
+        local_vlan_hub_eligible_override: None,
     }
 }

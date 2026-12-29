@@ -210,6 +210,26 @@ pub(super) fn ensure_endpoint_mutation_is_allowed(
     Ok(())
 }
 
+pub(super) fn ensure_virtual_lan_hub_mutation_is_allowed(
+    state: &PersistedState,
+    hub_node_id: &str,
+) -> Result<(), StoreError> {
+    let Some(operation) = state.active_membership_operation() else {
+        return Ok(());
+    };
+    if operation.kind != MembershipOperationKind::RemoveNode {
+        return Ok(());
+    }
+    let node_id = remove_node_target(operation)?;
+    if node_id == hub_node_id {
+        return Err(crate::domain::DomainError::NodeLifecycleOperationActive {
+            node_id: node_id.to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(super) fn apply_command(
     state: &mut PersistedState,
     command: &DesiredStateCommand,
@@ -261,6 +281,18 @@ pub(super) fn apply_command(
                 });
             }
             validate_remove_node_endpoint_snapshot(state, operation)?;
+            if operation.kind == MembershipOperationKind::RemoveNode {
+                let target_node_id = remove_node_target(operation)?;
+                if let Some(vlan_id) =
+                    super::virtual_lan::assigned_vlan_for_hub(state, target_node_id)
+                {
+                    return Err(crate::domain::DomainError::VirtualLanHubAssigned {
+                        node_id: target_node_id.to_string(),
+                        vlan_id: vlan_id.to_string(),
+                    }
+                    .into());
+                }
+            }
             // Begin is the durability boundary for a fresh join. Apply against a cloned state so
             // a rejected node/session cannot leave an active orphan operation.
             let mut next = state.clone();

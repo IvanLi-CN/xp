@@ -49,6 +49,7 @@ mod tui;
 mod upgrade;
 pub(crate) mod upgrade_artifacts;
 mod util;
+mod virtual_lan_downgrade;
 mod xp;
 pub(crate) mod xp_elect;
 mod xp_env;

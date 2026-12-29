@@ -65,6 +65,7 @@ pub mod upgrade_job;
 pub mod uptime_monitor;
 pub mod uptime_runtime;
 pub mod version;
+pub mod vlan_candidates;
 pub mod vless_https_canary;
 pub mod xray;
 pub mod xray_supervisor;
