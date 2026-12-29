@@ -85,6 +85,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Resource nav row       | active     | complete       | [Spec][63] | -          | index expand  |
 | Managed client         | active     | in progress    | [Spec][67] | -          | devices page  |
 | Desktop/mobile client  | active     | in progress    | [Spec][68] | -          | macOS/Android |
+| Virtual LAN            | active     | not started    | [Spec][69] | -          | L3 + macOS    |
 
 [1]: access-model-hardcut-v9/SPEC.md
 [2]: admin-delete-node/SPEC.md
@@ -154,5 +155,6 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 [66]: openwrt-client/SPEC.md
 [67]: managed-client/SPEC.md
 [68]: desktop-mobile-client/SPEC.md
+[69]: virtual-lan/SPEC.md
 
 | XP 运维 Skill | active | 项目内维护与 runtime 审计 | [SPEC](xp-infra-skill/SPEC.md) | - |
