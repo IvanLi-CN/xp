@@ -767,7 +767,7 @@ async fn a_wall_clock_before_the_slot_waits_for_the_slot_instead_of_recording_a_
     let handle = UptimeHandle::load(temporary.path()).unwrap();
     let mut monitor = capture_gap_monitor();
     monitor.target = MonitorTarget::Tcping {
-        host: "127.0.0.1".to_owned(),
+        host: xp_test_fixtures::loopback_address().to_owned(),
         port: 1,
     };
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
