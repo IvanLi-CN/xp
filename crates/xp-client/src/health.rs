@@ -23,14 +23,28 @@ use xp_transport::{Flow, Pool, Target};
 /// Matches Mihomo `adapter/provider/healthcheck.go` `b.SetLimit(10)`.
 const PROBE_CONCURRENCY: usize = 10;
 
-type GroupScheduleKey = (String, String, u64);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GroupScheduleKey {
+    group_name: String,
+    url: String,
+    interval_secs: u64,
+    timeout_ms: u64,
+    lazy: bool,
+    targets_signature: Vec<(String, String, String)>,
+}
 
-fn schedule_key(spec: &GroupProbeSpec) -> GroupScheduleKey {
-    (
-        spec.group_name.clone(),
-        spec.url.clone(),
-        spec.interval_secs,
-    )
+fn schedule_key(snapshot: &RoutingSnapshot, spec: &GroupProbeSpec) -> GroupScheduleKey {
+    GroupScheduleKey {
+        group_name: spec.group_name.clone(),
+        url: spec.url.clone(),
+        interval_secs: spec.interval_secs,
+        timeout_ms: spec.timeout_ms,
+        lazy: spec.lazy,
+        targets_signature: snapshot
+            .rules
+            .groups
+            .group_schedule_signature(&spec.group_name),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,7 +62,10 @@ fn collect_due_batch(
     now: Instant,
 ) -> DueBatch {
     let specs = snapshot.rules.groups.group_probe_specs();
-    let current_keys: HashSet<GroupScheduleKey> = specs.iter().map(schedule_key).collect();
+    let current_keys: HashSet<GroupScheduleKey> = specs
+        .iter()
+        .map(|spec| schedule_key(snapshot, spec))
+        .collect();
     next_due.retain(|key, _| current_keys.contains(key));
 
     let urgent = snapshot.rules.groups.health().take_urgent_groups();
@@ -56,7 +73,7 @@ fn collect_due_batch(
     let mut merged: BTreeMap<(String, String), ProbeTarget> = BTreeMap::new();
 
     for spec in specs {
-        let key = schedule_key(&spec);
+        let key = schedule_key(snapshot, &spec);
         let is_urgent = urgent.contains(&spec.group_name);
         let is_initial = !next_due.contains_key(&key);
         let is_periodic_due = next_due.get(&key).is_some_and(|due| *due <= now);
@@ -129,6 +146,25 @@ async fn wait_snapshot_changed(
 }
 
 pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
+    run_with_prober(
+        dispatcher,
+        resolver,
+        Duration::from_millis(FAST_RECHECK_DELAY_MS),
+        |snapshot, target| async move { execute_probe(&snapshot, &target).await },
+    )
+    .await;
+}
+
+async fn run_with_prober<F, Fut>(
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    recheck_delay: Duration,
+    probe_fn: F,
+) where
+    F: Fn(Arc<RoutingSnapshot>, ProbeTarget) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (bool, u64)> + Send + 'static,
+{
+    let probe_fn = Arc::new(probe_fn);
     let notify = dispatcher.change_notify();
     let mut next_due: HashMap<GroupScheduleKey, Instant> = HashMap::new();
     let mut pending_rechecks = RecheckQueue::default();
@@ -154,13 +190,17 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
                 .map(|s| s.group_name)
                 .collect();
             let before = snapshot_group_targets(&snapshot, &all_dynamic_groups);
-            let probe = probe_batch(snapshot.clone(), batch.targets.clone());
+            let probe = probe_batch_with(
+                snapshot.clone(),
+                batch.targets.clone(),
+                Arc::clone(&probe_fn),
+            );
             tokio::pin!(probe);
             let cancelled = tokio::select! {
                 rechecks = &mut probe => {
                     pending_rechecks.remove_targets(&batch.targets);
                     let completed = Instant::now();
-                    let recheck_due = completed + Duration::from_millis(FAST_RECHECK_DELAY_MS);
+                    let recheck_due = completed + recheck_delay;
                     for target in rechecks {
                         pending_rechecks.schedule(target, recheck_due);
                     }
@@ -179,7 +219,10 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
             }
             let completed = Instant::now();
             for key in &batch.periodic_keys {
-                next_due.insert(key.clone(), completed + Duration::from_secs(key.2));
+                next_due.insert(
+                    key.clone(),
+                    completed + Duration::from_secs(key.interval_secs),
+                );
             }
             for name in &batch.urgent_groups {
                 snapshot.rules.groups.finish_urgent_group(name);
@@ -190,7 +233,7 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
             }
         } else {
             for key in &batch.periodic_keys {
-                next_due.insert(key.clone(), now + Duration::from_secs(key.2));
+                next_due.insert(key.clone(), now + Duration::from_secs(key.interval_secs));
             }
             for name in &batch.urgent_groups {
                 snapshot.rules.groups.finish_urgent_group(name);
@@ -324,14 +367,20 @@ fn log_group_transitions(snapshot: &RoutingSnapshot, before: &BTreeMap<String, R
     }
 }
 
-async fn probe_batch(
+async fn probe_batch_with<F, Fut>(
     snapshot: Arc<RoutingSnapshot>,
     targets: Vec<ProbeTarget>,
-) -> Vec<ProbeTarget> {
+    probe_fn: Arc<F>,
+) -> Vec<ProbeTarget>
+where
+    F: Fn(Arc<RoutingSnapshot>, ProbeTarget) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (bool, u64)> + Send + 'static,
+{
     let health = snapshot.rules.groups.health();
     run_probe_batch(&health, targets, move |target| {
         let snap = Arc::clone(&snapshot);
-        async move { execute_probe(&snap, &target).await }
+        let probe_fn = Arc::clone(&probe_fn);
+        async move { probe_fn(snap, target).await }
     })
     .await
 }
@@ -644,3 +693,7 @@ async fn resolve(host: &str, port: u16) -> Vec<SocketAddr> {
 #[cfg(test)]
 #[path = "health_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "health_scheduler_tests.rs"]
+mod scheduler_tests;

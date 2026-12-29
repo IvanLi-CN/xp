@@ -753,6 +753,31 @@ impl CompiledGroups {
         }
     }
 
+    /// Returns a health-independent signature of configured leaf targets reachable from
+    /// `group_name`, pairing each `(endpoint_id, test_url)` with its transport fingerprint.
+    pub fn group_schedule_signature(&self, group_name: &str) -> Vec<(String, String, String)> {
+        let Some(group) = self.groups.get(group_name) else {
+            return Vec::new();
+        };
+        let url = effective_test_url(group, None).unwrap_or(DEFAULT_TEST_URL);
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(group.name.clone());
+        for member in &group.members {
+            self.collect_recovery_targets(member, url, &mut visited, &mut seen);
+        }
+        seen.into_iter()
+            .map(|(id, target_url)| {
+                let fp = self
+                    .endpoint_fingerprints
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_default();
+                (id, target_url, fp)
+            })
+            .collect()
+    }
+
     pub fn probe_targets(&self) -> Vec<ProbeTarget> {
         let mut merged: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
         for spec in self.group_probe_specs() {

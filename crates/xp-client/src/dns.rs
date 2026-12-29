@@ -139,6 +139,11 @@ impl Resolver {
         self.cache.lock().expect("cache").clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn cache_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     pub fn domain_for(&self, address: IpAddr) -> Option<String> {
         self.domains.lookup(address)
     }
