@@ -42,8 +42,7 @@ const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Bounds one plain upstream TCP dial plus its protocol handshake. Nothing above this layer
 /// retries a SYN that the kernel would keep pending for minutes.
 const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounds one REALITY upstream dial. `lease` holds the pool lock across it, so a blackholed
-/// upstream must fail instead of parking every other flow behind the kernel SYN budget.
+/// Bounds one REALITY dial so a blackholed upstream cannot block the pool lock.
 const REALITY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One destination the caller wants to reach through the configured upstream.
@@ -71,8 +70,6 @@ impl Target {
     }
 
     fn ss_address(&self) -> SsAddress {
-        // A share link or a subscription may spell IPv6 as `[::1]`; the SOCKS5 authority and
-        // the SS2022 header both want the bare literal.
         let host = self.bare_host();
         match host.parse::<IpAddr>() {
             Ok(ip) => SsAddress::Ip(SocketAddr::new(ip, self.port)),
@@ -158,6 +155,8 @@ pub enum TransportError {
     Connect(String),
     #[error("authentication rejected")]
     Auth,
+    #[error("target rejected: {0}")]
+    TargetRejected(String),
     #[error("protocol error: {0}")]
     Protocol(String),
 }
@@ -403,11 +402,8 @@ async fn connect_hysteria2(
                 });
             }
             Ok(Err(Hysteria2ClientError::TcpRejected(message))) => {
-                // The peer answered over a healthy connection: the target is what failed, so
-                // the shared client and every other flow riding it stay up.
-                return Err(TransportError::Connect(format!(
-                    "target rejected: {message}"
-                )));
+                // Tunnel is healthy; only the destination failed.
+                return Err(TransportError::TargetRejected(message));
             }
             Ok(Err(Hysteria2ClientError::AuthRejected)) => {
                 peer.lock().await.discard(&client);

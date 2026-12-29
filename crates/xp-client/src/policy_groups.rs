@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 mod policy_probe;
 use policy_probe::GroupRuntime;
 pub(crate) use policy_probe::{
-    DEFAULT_MAX_FAILED_TIMES, DEFAULT_PROBE_INTERVAL_SECS, DIRECT_PROBE_ID, default_group_lazy,
-    is_builtin_member_name, is_reserved_group_name, is_reserved_target_name,
+    DEFAULT_MAX_FAILED_TIMES, DEFAULT_PROBE_INTERVAL_SECS, DIRECT_PROBE_ID, FAST_RECHECK_DELAY_MS,
+    default_group_lazy, is_builtin_member_name, is_reserved_group_name, is_reserved_target_name,
 };
 pub use policy_probe::{
     EndpointHealth, GroupProbeSpec, HealthRegistry, ProbeTarget, RouteDecision,

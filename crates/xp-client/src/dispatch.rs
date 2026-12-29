@@ -252,34 +252,46 @@ impl Dispatcher {
                     .as_deref()
                     .ok_or_else(|| io::Error::other("no endpoint configured for proxy traffic"))?;
                 let res = connect_pool(snapshot, id, target).await;
-                self.record_dial_result(snapshot, &decision.dynamic_groups, &res);
-                res
+                self.handle_pool_dial_result(snapshot, &decision.dynamic_groups, res)
             }
             ResolvedTarget::Endpoint(id) => {
                 let res = connect_pool(snapshot, id, target).await;
-                self.record_dial_result(snapshot, &decision.dynamic_groups, &res);
-                res
+                self.handle_pool_dial_result(snapshot, &decision.dynamic_groups, res)
             }
             ResolvedTarget::Reject => Err(io::Error::other("flow rejected by policy")),
         }
     }
 
-    fn record_dial_result(
+    pub(crate) fn handle_pool_dial_result(
         &self,
         snapshot: &RoutingSnapshot,
         dynamic_groups: &[String],
-        res: &io::Result<Flow>,
-    ) {
-        if dynamic_groups.is_empty() {
-            return;
-        }
+        res: Result<Flow, xp_transport::TransportError>,
+    ) -> io::Result<Flow> {
         match res {
-            Ok(_) => snapshot.rules.groups.on_dial_success(dynamic_groups),
-            Err(err) => snapshot.rules.groups.on_dial_failed(
-                dynamic_groups,
-                &err.to_string(),
-                std::time::Instant::now(),
-            ),
+            Ok(flow) => {
+                if !dynamic_groups.is_empty() {
+                    snapshot.rules.groups.on_dial_success(dynamic_groups);
+                }
+                Ok(flow)
+            }
+            Err(xp_transport::TransportError::TargetRejected(msg)) => {
+                if !dynamic_groups.is_empty() {
+                    snapshot.rules.groups.on_dial_success(dynamic_groups);
+                }
+                Err(io::Error::other(format!("target rejected: {msg}")))
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if !dynamic_groups.is_empty() {
+                    snapshot.rules.groups.on_dial_failed(
+                        dynamic_groups,
+                        &msg,
+                        std::time::Instant::now(),
+                    );
+                }
+                Err(io::Error::other(msg))
+            }
         }
     }
 
@@ -327,13 +339,15 @@ impl Dispatcher {
     }
 }
 
-async fn connect_pool(snapshot: &RoutingSnapshot, id: &str, target: &Target) -> io::Result<Flow> {
-    let pool = snapshot
-        .pool_for(id)
-        .ok_or_else(|| io::Error::other(format!("endpoint {id} has no transport pool")))?;
-    pool.connect(target)
-        .await
-        .map_err(|error| io::Error::other(error.to_string()))
+async fn connect_pool(
+    snapshot: &RoutingSnapshot,
+    id: &str,
+    target: &Target,
+) -> Result<Flow, xp_transport::TransportError> {
+    let pool = snapshot.pool_for(id).ok_or_else(|| {
+        xp_transport::TransportError::Connect(format!("endpoint {id} has no transport pool"))
+    })?;
+    pool.connect(target).await
 }
 
 pub(crate) async fn direct_connect(
