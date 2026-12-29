@@ -28,6 +28,8 @@ const AD_HOC_CONCURRENCY: usize = 4;
 const AD_HOC_RUNS_PER_MINUTE: u8 = 10;
 mod capture_gaps;
 mod draft;
+mod http_client;
+mod observations;
 mod scheduler;
 pub use capture_gaps::PendingCaptureGap;
 pub use draft::{
@@ -37,6 +39,9 @@ pub use draft::{
 pub(crate) use scheduler::spawn_uptime_worker;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod migration_tests;
 
 #[derive(Debug, Clone)]
 pub struct PendingObservation {
@@ -120,6 +125,9 @@ impl UptimeHandle {
                 ON uptime_observations (enqueued, observed_at_unix_seconds, id);
             CREATE INDEX IF NOT EXISTS uptime_observations_monitor_history
                 ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
+            CREATE INDEX IF NOT EXISTS uptime_observations_local_slot
+                ON uptime_observations (monitor_id, observer_node_id, slot_unix_seconds)
+                WHERE ad_hoc = 0;
             CREATE TABLE IF NOT EXISTS uptime_capture_gaps (
                 id TEXT PRIMARY KEY,
                 monitor_id TEXT NOT NULL,
@@ -137,6 +145,9 @@ impl UptimeHandle {
                 ON uptime_capture_gaps
                 (monitor_id, revision, observer_node_id, interval_seconds, enqueued,
                  end_slot_unix_seconds);
+            CREATE INDEX IF NOT EXISTS uptime_capture_gaps_local_slot
+                ON uptime_capture_gaps
+                (monitor_id, observer_node_id, start_slot_unix_seconds, end_slot_unix_seconds);
             CREATE TABLE IF NOT EXISTS uptime_runs (
                 run_id TEXT PRIMARY KEY,
                 monitor_id TEXT NOT NULL,
@@ -160,6 +171,12 @@ impl UptimeHandle {
         )?;
         draft::initialize_idempotency_tables(&connection)?;
         migrate_observation_idempotency(&connection)?;
+        // Delivery claims are process-local; rows left claimed by a crashed cycle return to
+        // pending so the next cycle delivers their ranges.
+        connection.execute(
+            "UPDATE uptime_capture_gaps SET enqueued = 0 WHERE enqueued = 2",
+            [],
+        )?;
         let mut runtime = UptimeRuntime {
             connection,
             capture_suspended: false,
@@ -392,42 +409,6 @@ impl UptimeHandle {
         transaction.commit()?;
         runtime.refresh_capture_state()
     }
-    pub async fn observations(
-        &self,
-        monitor_id: &str,
-        start_unix_seconds: u64,
-        end_unix_seconds: u64,
-        limit: usize,
-    ) -> Result<Vec<Observation>, rusqlite::Error> {
-        let runtime = self.inner.lock().await;
-        let mut statement = runtime.connection.prepare(
-            "SELECT payload FROM uptime_observations
-             WHERE monitor_id = ?1
-               AND observed_at_unix_seconds >= ?2
-               AND observed_at_unix_seconds <= ?3
-             ORDER BY observed_at_unix_seconds, id
-             LIMIT ?4",
-        )?;
-        let rows = statement.query_map(
-            params![
-                monitor_id,
-                i64::try_from(start_unix_seconds).unwrap_or(i64::MAX),
-                i64::try_from(end_unix_seconds).unwrap_or(i64::MAX),
-                i64::try_from(limit).unwrap_or(i64::MAX),
-            ],
-            |row| {
-                let payload: Vec<u8> = row.get(0)?;
-                serde_json::from_slice(&payload).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Blob,
-                        Box::new(error),
-                    )
-                })
-            },
-        )?;
-        rows.collect()
-    }
     pub async fn latest(&self, monitor_id: &str) -> Result<Option<Observation>, rusqlite::Error> {
         let runtime = self.inner.lock().await;
         runtime
@@ -560,6 +541,9 @@ fn migrate_observation_idempotency(connection: &Connection) -> Result<(), rusqli
             ON uptime_observations (enqueued, observed_at_unix_seconds, id);
         CREATE INDEX uptime_observations_monitor_history
             ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
+        CREATE INDEX uptime_observations_local_slot
+            ON uptime_observations (monitor_id, observer_node_id, slot_unix_seconds)
+            WHERE ad_hoc = 0;
         COMMIT;
         ",
     )
@@ -707,17 +691,7 @@ async fn execute_http(
         let remaining = Duration::from_secs(u64::from(DEFAULT_TOTAL_TIMEOUT_SECONDS))
             .checked_sub(started.elapsed())
             .ok_or(ObservationError::TotalTimeout)?;
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(u64::from(
-                DEFAULT_CONNECT_TIMEOUT_SECONDS,
-            )))
-            .timeout(remaining)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy();
-        for address in addresses {
-            builder = builder.resolve(host, address);
-        }
-        let client = builder.build().map_err(|_| ObservationError::Internal)?;
+        let client = http_client::build_http_client(host, &addresses, remaining)?;
         let request = match method {
             HttpMethod::Get => client.get(url.clone()),
             HttpMethod::Head => client.head(url.clone()),

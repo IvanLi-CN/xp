@@ -49,6 +49,8 @@ mod node_versions;
 #[path = "tests/platform_assets.rs"]
 mod platform_assets;
 mod resource_error;
+#[path = "tests/service_monitor_list.rs"]
+mod service_monitor_list;
 #[path = "tests/stale_learner_retirement.rs"]
 mod stale_learner_retirement;
 #[path = "tests/status_events.rs"]

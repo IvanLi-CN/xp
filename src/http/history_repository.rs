@@ -49,8 +49,10 @@ pub(crate) mod prefix_recovery;
 pub(crate) mod quota;
 pub(crate) mod recovery;
 pub(crate) mod recovery_preflight;
+mod status_query;
 pub(crate) mod stream_reset;
 pub(crate) use error_map::repository_error;
+pub(super) use status_query::{MonitorHistoryWindow, query_service_monitor_histories};
 mod worker;
 use initial_backfill_query::RepositoryInitialBackfillQuery;
 pub(crate) use worker::spawn_repository_replica_worker;
@@ -638,14 +640,8 @@ pub(super) async fn query_history_repository(
     state: &AppState,
     request: RepositoryHistoryQuery,
 ) -> Result<RepositoryHistoryQueryResponse, ApiError> {
-    let query = HistoryQuery::new(
-        request.start_unix_seconds,
-        request.end_unix_seconds,
-        request.page_size,
-    )
-    .and_then(|query| query.with_page_cursor(request.page_cursor.as_deref()))
-    .and_then(|query| query.with_subject_node_id(request.subject_node_id.as_deref()))
-    .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+    let query = history_query_from_request(&request)
+        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
     let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
     let (ready_repository_ids, peers) = worker::ready_repository_peers(state)
         .await
@@ -657,66 +653,24 @@ pub(super) async fn query_history_repository(
     if local_selection::local_repository_covers(state, &local_response, &request, local_is_ready) {
         return Ok(local_response);
     }
-    let body =
-        serde_json::to_vec(&request).map_err(|error| ApiError::internal(error.to_string()))?;
+    status_query::select_peer_repository_response(state, &query, &request, local_response, &peers)
+        .await
+}
 
-    // Ask every ready peer at once. Serially awaiting up to 64 peers is what made this endpoint
-    // swing between one and fourteen seconds: one slow peer added its full latency to the request.
-    let peer_requests = futures_util::future::join_all(
-        peers
-            .iter()
-            .filter(|peer| peer.node_id != state.cluster.node_id)
-            .take(MAX_REPAIR_REQUEST_IDS)
-            .map(|peer| {
-                worker::repository_direct_request::<RepositoryHistoryQueryResponse>(
-                    state,
-                    peer,
-                    axum::http::Method::POST,
-                    "/api/admin/_internal/history-repository/query",
-                    body.clone(),
-                )
-            }),
+/// Converts one repository history request into the scoped query used by the admin endpoint and
+/// the batched monitor status reads: page cursor, subject filter and schema filter all forward
+/// unchanged.
+pub(super) fn history_query_from_request(
+    request: &RepositoryHistoryQuery,
+) -> Result<HistoryQuery, crate::state::history_repository::query::QueryError> {
+    HistoryQuery::new(
+        request.start_unix_seconds,
+        request.end_unix_seconds,
+        request.page_size,
     )
-    .await;
-    let mut responses = vec![local_response];
-    responses.extend(peer_requests.into_iter().flatten());
-    let mut candidates = Vec::with_capacity(responses.len());
-    for response in &responses {
-        let plan = response.plan();
-        let Some(coverage) = plan.coverage().cloned() else {
-            continue;
-        };
-        let candidate = match plan.repository_id() {
-            Some(repository_id) => QueryCandidate::ready(
-                repository_id,
-                coverage,
-                plan.watermarks().iter().cloned(),
-                plan.gaps().iter().cloned(),
-                plan.clock_skew_seconds(),
-            ),
-            None => QueryCandidate::local(
-                coverage,
-                plan.watermarks().iter().cloned(),
-                plan.gaps().iter().cloned(),
-                plan.clock_skew_seconds(),
-            ),
-        }
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-        candidates.push(candidate);
-    }
-    let selected = QuerySelector::select(&query, candidates)
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    let response = match selected.repository_id() {
-        Some(repository_id) => responses
-            .into_iter()
-            .find(|response| response.plan().repository_id() == Some(repository_id))
-            .ok_or_else(|| ApiError::internal("selected repository response is unavailable"))?,
-        None => responses
-            .into_iter()
-            .find(|response| response.plan().repository_id().is_none())
-            .ok_or_else(|| ApiError::internal("local history response is unavailable"))?,
-    };
-    Ok(response)
+    .and_then(|query| query.with_page_cursor(request.page_cursor.as_deref()))
+    .and_then(|query| query.with_subject_node_id(request.subject_node_id.as_deref()))
+    .and_then(|query| query.with_schema_id(request.schema_id.as_deref()))
 }
 
 async fn local_repository_query(
@@ -803,7 +757,7 @@ pub(super) async fn query_service_monitor_history(
             page_size: 1_000,
             page_cursor: None,
             subject_node_id: Some(monitor_id.to_owned()),
-            schema_id: None,
+            schema_id: Some(crate::uptime_monitor::UPTIME_HISTORY_SCHEMA.to_owned()),
         },
     )
     .await

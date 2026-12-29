@@ -52,10 +52,16 @@ wire contract；所有时间字段均为 UTC Unix seconds，延迟为整数毫�
 
 - `GET /api/admin/monitors?lifecycle=<state>&kind=<kind>`：返回
   `{ "items": [ServiceMonitorSummary] }`。每个摘要包含定义、`status`、
-  `stale`、history `quality` 以及 `recent_6h`。`recent_6h` 含
+  `stale`、history `quality` 以及 `recent_6h`。`status`、`stale` 与 `quality`
+  与 `GET /api/admin/monitors/:id/status` 使用同一份合并观测；`status` 与
+  `quality` 还共享最新完整 Slot 判定，`stale` 只由合并后的最新观测时间计算，
+  不得用本节点局部探测结果代替集群状态。`quality` 在未配置 History Repository
+  或 Repository 只返回本地观测时保持 `local_only`；Repository 查询失败时也退回
+  `local_only`。可读的 Repository 历史在查询计划为 `partial`（覆盖未达查询末端、
+  存在相交 gap 等）、最新 Slot 不完整或记录截断时降为 `partial`。`recent_6h` 含
   availability、coverage、expected/executed、latest observation metadata 和
-  72 个五分钟状态槽；它只汇总本节点最近六小时的 scheduled Observation，必须随
-  `local_only` quality 解释，不能替代 Repository history。
+  72 个五分钟状态槽；它只汇总本节点最近六小时的 scheduled Observation，
+  必须按局部观测解释，不能替代 Repository history。
 - `POST /api/admin/monitors`：接受 name、target、可选 `interval_seconds`
   和 `observer_policy`；创建 revision 1 并返回完整定义。
 - `GET /api/admin/monitors/:id`：返回完整定义。

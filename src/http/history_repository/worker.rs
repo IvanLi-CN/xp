@@ -336,7 +336,8 @@ async fn publish_local_history_segment(
         .await;
         source_records(state, now, &quarantined).await?
     };
-    let (segments, gaps) = {
+    let mut queued_uptime_records = false;
+    let queued_result = {
         let mut runtime = state.repository_replica.lock().await;
         repository_blocking(|| -> Result<_, RepositoryRuntimeError> {
             if let Some(version) = source_batch.deletion_snapshot_version {
@@ -398,6 +399,7 @@ async fn publish_local_history_segment(
                 };
                 match queue_result {
                     Ok(segments) => {
+                        queued_uptime_records = true;
                         // Journal commit makes resource rows safe to mark enqueued before collector
                         // ACK.
                         source_batch.mark_resources_enqueued(state);
@@ -449,12 +451,31 @@ async fn publish_local_history_segment(
             // JSON fallback retains its only copy; real ACKs still remove SQLite journal rows.
             runtime.clear_local_source_pending_window();
             Ok((segments, gaps))
-        })?
+        })
     };
-    if !capture_paused {
+    let (segments, gaps) = match queued_result {
+        Ok(result) => result,
+        Err(error) => {
+            let cleanup = if queued_uptime_records {
+                source_batch.mark_uptime_observations_enqueued(state).await
+            } else {
+                source_batch.release_uptime_capture_gaps(state).await
+            };
+            if let Err(cleanup) = cleanup {
+                tracing::warn!(
+                    error = %cleanup,
+                    "uptime capture batch cleanup failed after source collection error"
+                );
+            }
+            return Err(error.into());
+        }
+    };
+    if queued_uptime_records {
         source_batch
             .mark_uptime_observations_enqueued(state)
             .await?;
+    } else {
+        source_batch.release_uptime_capture_gaps(state).await?;
     }
     if segments.is_empty() && gaps.is_empty() {
         return Ok(false);

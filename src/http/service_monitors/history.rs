@@ -17,7 +17,7 @@ use crate::{
     state::history_repository::query::Completeness,
     uptime_monitor::{
         ExpectedSlotRange, UPTIME_HISTORY_SCHEMA, UptimeHistoryPayload, current_status,
-        normalized_observer_set,
+        normalized_observer_set, status_is_stale,
     },
 };
 
@@ -461,7 +461,7 @@ pub(super) fn latest_complete_slot_status(
         .into_iter()
         .filter(|observation| {
             !observation.ad_hoc
-                && !super::status_is_stale(
+                && !status_is_stale(
                     Some(observation.observed_at_unix_seconds),
                     now_unix_seconds,
                     interval_seconds,
