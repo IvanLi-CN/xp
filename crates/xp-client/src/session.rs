@@ -387,7 +387,10 @@ impl ClientSession {
             }
             if let Some(providers) = report.rule_providers {
                 if was_projection && !providers.is_empty() {
-                    candidate.routing.rule_providers.extend(providers);
+                    crate::projection_blueprint::merge_projection_rule_providers(
+                        &mut candidate.routing.rule_providers,
+                        providers,
+                    );
                 } else {
                     candidate.routing.rule_providers = providers;
                 }
@@ -402,6 +405,8 @@ impl ClientSession {
             if let Some(sub_rules) = report.sub_rules {
                 candidate.routing.sub_rules = sub_rules;
             }
+            let live = candidate.endpoints.clone();
+            crate::projection_blueprint::sync_projection_blueprint(&mut candidate, &live);
         } else {
             candidate.projection = None;
             if let Some(mode) = report.mode {

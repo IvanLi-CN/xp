@@ -646,3 +646,127 @@ fn a_reload_drops_every_queued_recheck() {
         "a reload must not resurrect stale rechecks"
     );
 }
+
+#[test]
+fn debounced_failure_on_untested_endpoint_does_not_fabricate_zero_latency() {
+    let url = "https://www.gstatic.com/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "ep_dead".into(),
+            name: "dead".into(),
+        },
+        PolicyEndpoint {
+            id: "ep_good".into(),
+            name: "good".into(),
+        },
+    ];
+    let groups = vec![mk_group(
+        "Auto",
+        GroupType::UrlTest,
+        &["ep_dead", "ep_good"],
+        Some(url),
+        Some(300),
+    )];
+    let compiled = CompiledGroups::compile(
+        &groups,
+        &BTreeMap::new(),
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("ep_dead"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile");
+    let health = compiled.health();
+    assert!(!health.record_probe("ep_good", url, true, 80));
+    assert!(health.record_probe("ep_dead", url, false, 4_000));
+    assert!(health.alive_for_url("ep_dead", Some(url)));
+    assert!(
+        health.endpoint("ep_dead", Some(url)).is_none(),
+        "untested endpoint must not report 0ms latency while debounced"
+    );
+    assert!(!health.is_known_healthy("ep_dead"));
+    assert_eq!(health.any_healthy_latency("ep_dead"), None);
+    assert_eq!(
+        compiled.resolve_target_readonly(&PolicyTarget::Group("Auto".into())),
+        ResolvedTarget::Endpoint("ep_good".into()),
+        "UrlTest must prefer measured healthy ep_good over debounced untested ep_dead"
+    );
+}
+
+#[test]
+fn tiered_fallback_recovery_preserves_nested_group_test_url() {
+    let outer_url = "https://outer.example/generate_204";
+    let inner_url = "https://inner.example/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "ep_inner".into(),
+            name: "inner".into(),
+        },
+        PolicyEndpoint {
+            id: "ep_backup".into(),
+            name: "backup".into(),
+        },
+    ];
+    let groups = vec![
+        mk_group(
+            "Inner",
+            GroupType::Fallback,
+            &["ep_inner"],
+            Some(inner_url),
+            Some(60),
+        ),
+        mk_group(
+            "Outer",
+            GroupType::Fallback,
+            &["Inner", "ep_backup"],
+            Some(outer_url),
+            Some(300),
+        ),
+    ];
+    let compiled = CompiledGroups::compile(
+        &groups,
+        &BTreeMap::new(),
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("ep_inner"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile");
+    let health = compiled.health();
+    health.record("ep_backup", outer_url, true, 60);
+    health.record("ep_inner", inner_url, false, 4_000);
+    assert_eq!(
+        compiled.resolve_target_readonly(&PolicyTarget::Group("Outer".into())),
+        ResolvedTarget::Endpoint("ep_backup".into())
+    );
+    let targets: BTreeSet<(String, String)> = compiled
+        .direct_probe_targets_for_group("Outer")
+        .into_iter()
+        .map(|t| (t.endpoint_id, t.url))
+        .collect();
+    assert!(
+        targets.contains(&("ep_inner".to_owned(), inner_url.to_owned())),
+        "outer recovery probe must use child's test_url: {targets:?}"
+    );
+    assert!(!health.record_probe("ep_inner", inner_url, true, 55));
+    assert_eq!(
+        compiled.resolve_target_readonly(&PolicyTarget::Group("Outer".into())),
+        ResolvedTarget::Endpoint("ep_inner".into())
+    );
+}
+
+#[test]
+fn recheck_queue_removes_targets_resolved_by_earlier_probe() {
+    let url = "https://www.gstatic.com/generate_204";
+    let now = Instant::now();
+    let mut queue = RecheckQueue::default();
+    queue.schedule(probe_target("ep_a", url), now + Duration::from_secs(2));
+    queue.schedule(probe_target("ep_b", url), now + Duration::from_secs(2));
+    queue.remove_targets(&[probe_target("ep_a", url)]);
+    let mut targets = Vec::new();
+    queue.merge_due(&mut targets, now + Duration::from_secs(5));
+    let ids: Vec<&str> = targets.iter().map(|t| t.endpoint_id.as_str()).collect();
+    assert_eq!(ids, vec!["ep_b"]);
+}

@@ -304,9 +304,15 @@ pub async fn import_text_resolved_with_options(
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
     if is_projection_document(text) {
         let mut report = import_projection(text, client_key)?;
-        if !report.endpoints.is_empty() && !fetch_options.skip_builtin_external_fetch {
+        let dialable: Vec<Endpoint> = report
+            .endpoints
+            .iter()
+            .filter(|ep| crate::config::validate_server(&ep.name, &ep.server).is_ok())
+            .cloned()
+            .collect();
+        if !dialable.is_empty() && !fetch_options.skip_builtin_external_fetch {
             let (providers, geoip) = crate::projection_blueprint::resolve_blueprint_resources(
-                &report.endpoints,
+                &dialable,
                 fetch_options,
                 &mut report.skipped,
             )
@@ -514,7 +520,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
     };
     let (mode, rules, groups, rule_providers, geoip, sub_rules) = if endpoints.is_empty() {
         (
-            None,
+            Some(RoutingMode::Global),
             Some(Vec::new()),
             Some(Vec::new()),
             Some(BTreeMap::new()),

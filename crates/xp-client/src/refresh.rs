@@ -210,12 +210,20 @@ pub(crate) async fn install(
     // A projection is authoritative about the set: an empty answer and a vanished pin are
     // both its decisions, not failures.
     let authoritative = config.projection.is_some();
+    let (endpoints, mut pre_dropped) = if authoritative {
+        let (usable, dropped) = usable_endpoints(&config, endpoints);
+        crate::projection_blueprint::sync_projection_blueprint(&mut config, &usable);
+        (usable, dropped)
+    } else {
+        (endpoints, Vec::new())
+    };
     let dropped = apply_endpoints(state, &mut config, endpoints, authoritative).await?;
+    pre_dropped.extend(dropped);
     // `updated_at` just moved: the timer recomputes instead of sleeping out the old deadline.
     state.refresher.replan().await;
     Ok(Installed {
         imported: config.endpoints.len(),
-        skipped: [skipped, dropped].concat(),
+        skipped: [skipped, pre_dropped].concat(),
         selected: config.selected.clone(),
         updated_at,
     })
@@ -246,7 +254,10 @@ fn apply_imported_policy(
     }
     if let Some(rule_providers) = rule_providers {
         if is_projection && was_projection && !rule_providers.is_empty() {
-            config.routing.rule_providers.extend(rule_providers);
+            crate::projection_blueprint::merge_projection_rule_providers(
+                &mut config.routing.rule_providers,
+                rule_providers,
+            );
         } else {
             config.routing.rule_providers = rule_providers;
         }

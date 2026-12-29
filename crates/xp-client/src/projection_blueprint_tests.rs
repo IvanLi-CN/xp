@@ -588,3 +588,123 @@ mod provider_fetch {
         assert!(skipped[0].contains("'big'"), "{skipped:?}");
     }
 }
+
+#[test]
+fn malformed_projection_endpoint_is_skipped_without_breaking_blueprint_groups() {
+    let doc = serde_json::json!({
+        "schema_version": 1,
+        "generation": "g-mixed",
+        "endpoints": [
+            {
+                "id": "ep-bad",
+                "name": "bad-addr",
+                "address": ":443",
+                "transport": {
+                    "kind": "ss2022",
+                    "server_psk": "AQEBAQEBAQEBAQEBAQEBAQ==",
+                    "user_psk": "AgICAgICAgICAgICAgICAg=="
+                }
+            },
+            {
+                "id": "ep-good",
+                "name": "good-node",
+                "node_id": "node-1",
+                "node_name": "us1",
+                "address": "us1.example.com:8388",
+                "transport": {
+                    "kind": "ss2022",
+                    "server_psk": "AQEBAQEBAQEBAQEBAQEBAQ==",
+                    "user_psk": "AgICAgICAgICAgICAgICAg=="
+                }
+            }
+        ],
+        "policy": { "interval_secs": 3600, "names": {} },
+        "quota": { "read_only": true, "usage_included": false, "limits": [] }
+    })
+    .to_string();
+    let report = crate::subscription::import_projection(&doc, "client-key").expect("import");
+    let mut cfg: crate::config::ClientConfig = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "tun": {"name": "xp0", "mtu": 1420},
+        "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+        "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+    }))
+    .expect("config");
+    cfg.projection = Some(crate::config::ProjectionState {
+        generation: "g-mixed".to_owned(),
+        interval_secs: Some(3600),
+        preferred_selected: String::new(),
+        quota: None,
+    });
+    cfg.routing.mode = report.mode.unwrap();
+    cfg.routing.subscription_rules = report.rules.unwrap();
+    cfg.routing.proxy_groups = report.groups.unwrap();
+    let (usable, dropped) = crate::daemon_util::usable_endpoints(&cfg, report.endpoints);
+    assert_eq!(usable.len(), 1);
+    assert_eq!(usable[0].id, "ep-good");
+    assert!(
+        dropped.iter().any(|s| s.contains("bad-addr")),
+        "{dropped:?}"
+    );
+    sync_projection_blueprint(&mut cfg, &usable);
+    cfg.endpoints = usable;
+    cfg.validate_with(ResourceProfile::Soft)
+        .expect("blueprint groups must validate after dropping malformed endpoint");
+    assert!(
+        cfg.routing
+            .proxy_groups
+            .iter()
+            .all(|g| g.proxies.iter().all(|p| p != "ep-bad")),
+        "invalid endpoint id must not leak into blueprint groups"
+    );
+    assert_eq!(fallback_node_label(""), "node");
+}
+
+#[test]
+fn empty_projection_resets_mode_to_global_so_core_stops() {
+    let empty_doc = serde_json::json!({
+        "schema_version": 1,
+        "generation": "g-empty",
+        "endpoints": [],
+        "policy": { "interval_secs": 3600, "names": {} },
+        "quota": { "read_only": true, "usage_included": false, "limits": [] }
+    })
+    .to_string();
+    let report = crate::subscription::import_projection(&empty_doc, "client-key").expect("import");
+    assert_eq!(report.mode, Some(crate::routing::RoutingMode::Global));
+    let mut cfg: crate::config::ClientConfig = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "tun": {"name": "xp0", "mtu": 1420},
+        "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+        "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+    }))
+    .expect("config");
+    cfg.routing.mode = report.mode.unwrap();
+    cfg.endpoints.clear();
+    cfg.selected.clear();
+    assert!(
+        !cfg.core_can_run_with(crate::profile::ResourceProfile::Soft),
+        "empty projection must make core_can_run_with false so daemon stops core"
+    );
+}
+
+#[test]
+fn merge_projection_rule_providers_enforces_combined_entry_cap() {
+    let make_provider = |prefix: &str, count: usize| RuleProvider {
+        behavior: RuleProviderBehavior::Classical,
+        payload: (0..count)
+            .map(|i| format!("DOMAIN,{prefix}-{i}.example"))
+            .collect(),
+    };
+    let half = (MAX_RULE_SET_ENTRIES / 2) + 100;
+    let mut existing = BTreeMap::from([("old_big".to_owned(), make_provider("old", half))]);
+    let incoming = BTreeMap::from([("new_big".to_owned(), make_provider("new", half))]);
+    merge_projection_rule_providers(&mut existing, incoming);
+    let total: usize = existing.values().map(|p| p.payload.len()).sum();
+    assert!(
+        total <= MAX_RULE_SET_ENTRIES,
+        "combined entries {total} exceeded cap {MAX_RULE_SET_ENTRIES}"
+    );
+    assert!(existing.contains_key("new_big"));
+    assert!(!existing.contains_key("old_big"));
+}

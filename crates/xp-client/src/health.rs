@@ -143,6 +143,7 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
             tokio::pin!(probe);
             let cancelled = tokio::select! {
                 rechecks = &mut probe => {
+                    pending_rechecks.remove_targets(&batch.targets);
                     let completed = Instant::now();
                     let recheck_due = completed + Duration::from_millis(FAST_RECHECK_DELAY_MS);
                     for target in rechecks {
@@ -254,6 +255,15 @@ impl RecheckQueue {
 
     fn next_due(&self) -> Option<Instant> {
         self.entries.values().map(|(due, _)| *due).min()
+    }
+
+    /// Drops scheduled rechecks for every target just probed so a resolved target does not
+    /// fire a redundant fast recheck later.
+    fn remove_targets(&mut self, targets: &[ProbeTarget]) {
+        for target in targets {
+            self.entries
+                .remove(&(target.endpoint_id.clone(), target.url.clone()));
+        }
     }
 
     fn clear(&mut self) {

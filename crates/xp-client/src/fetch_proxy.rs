@@ -8,6 +8,7 @@ use crate::fetch::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use hyper_util::rt::TokioIo;
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,12 +140,38 @@ pub(crate) struct ExternalFetcher {
     endpoints: Vec<Endpoint>,
     proxy_state: Mutex<ProxyPoolState>,
     direct_failed: AtomicBool,
+    deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Default)]
 struct ProxyPoolState {
     cached: Option<(usize, Arc<Pool>)>,
+    failed_indices: BTreeSet<usize>,
     next_index: usize,
+}
+
+fn is_terminal_policy_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("byte cap")
+        || msg.contains("body cap is zero")
+        || msg.contains("not utf-8")
+        || msg.contains("too many redirects")
+        || msg.contains("redirect has no Location")
+        || msg.contains("must stay on http or https")
+        || msg.contains("must be http or https")
+        || msg.contains("must not drop TLS")
+        || msg.contains("must not target an internal address")
+}
+
+fn is_direct_terminal_http_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("subscription returned HTTP 400")
+        || msg.contains("subscription returned HTTP 404")
+        || msg.contains("subscription returned HTTP 410")
+}
+
+fn is_origin_http_error(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("subscription returned HTTP ")
 }
 
 impl ExternalFetcher {
@@ -159,23 +186,51 @@ impl ExternalFetcher {
             endpoints,
             proxy_state: Mutex::new(ProxyPoolState::default()),
             direct_failed: AtomicBool::new(false),
+            deadline: None,
         }
+    }
+
+    pub(crate) fn with_overall_timeout(mut self, timeout: Duration) -> Self {
+        self.deadline = Some(tokio::time::Instant::now() + timeout);
+        self
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+
+    fn bounded_timeout(&self, requested: Duration) -> Result<Duration> {
+        let Some(deadline) = self.deadline else {
+            return Ok(requested);
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("blueprint resource fetch exceeded overall timeout");
+        }
+        Ok(requested.min(remaining))
     }
 
     pub(crate) async fn fetch_text_bounded(&self, url: &str, max_bytes: usize) -> Result<String> {
         let cap = max_bytes.min(MAX_SUBSCRIPTION_BYTES);
         ensure!(cap > 0, "provider body cap is zero");
         if !self.direct_failed.load(Ordering::Acquire) {
+            let direct_timeout = self.bounded_timeout(DIRECT_RULE_TIMEOUT)?;
             match fetch_text_with_headers_public_bounded_timeout(
                 url,
                 &self.headers,
                 cap,
-                DIRECT_RULE_TIMEOUT,
+                direct_timeout,
                 &self.fetch_options,
             )
             .await
             {
                 Ok(text) => return Ok(text),
+                Err(err)
+                    if is_terminal_policy_error(&err) || is_direct_terminal_http_error(&err) =>
+                {
+                    return Err(err);
+                }
                 Err(_) => self.direct_failed.store(true, Ordering::Release),
             }
         }
@@ -187,15 +242,21 @@ impl ExternalFetcher {
 
     pub(crate) async fn fetch_geoip_bytes(&self, url: &str) -> Result<Vec<u8>> {
         if !self.direct_failed.load(Ordering::Acquire) {
+            let direct_timeout = self.bounded_timeout(DIRECT_GEOIP_TIMEOUT)?;
             match fetch_geoip_bytes_public_timeout(
                 url,
                 &self.headers,
-                DIRECT_GEOIP_TIMEOUT,
+                direct_timeout,
                 &self.fetch_options,
             )
             .await
             {
                 Ok(bytes) => return Ok(bytes),
+                Err(err)
+                    if is_terminal_policy_error(&err) || is_direct_terminal_http_error(&err) =>
+                {
+                    return Err(err);
+                }
                 Err(_) => self.direct_failed.store(true, Ordering::Release),
             }
         }
@@ -213,45 +274,75 @@ impl ExternalFetcher {
             bail!("direct fetch failed and no proxy endpoints are available");
         }
         let mut last_err = anyhow::anyhow!("all proxy endpoints failed");
+        let mut tried_cached = None;
         if let Some((idx, pool)) = self.proxy_state.lock().await.cached.clone() {
-            match fetch_bytes_via_pool(&pool, url, &self.headers, max_bytes, timeout).await {
+            tried_cached = Some(idx);
+            let budget = self.bounded_timeout(timeout)?;
+            match fetch_bytes_via_pool(&pool, url, &self.headers, max_bytes, budget).await {
                 Ok(body) => return Ok(body),
+                Err(err) if is_terminal_policy_error(&err) || is_origin_http_error(&err) => {
+                    return Err(err);
+                }
                 Err(err) => {
                     last_err = err;
                     let mut state = self.proxy_state.lock().await;
                     if state.cached.as_ref().is_some_and(|(i, _)| *i == idx) {
                         state.cached = None;
                     }
+                    state.failed_indices.insert(idx);
                 }
             }
         }
-        for _ in 0..self.endpoints.len() {
-            let idx = {
+        let mut attempted = 0usize;
+        while attempted < self.endpoints.len() {
+            let Some(idx) = ({
                 let mut state = self.proxy_state.lock().await;
-                let current = state.next_index % self.endpoints.len();
-                state.next_index = state.next_index.wrapping_add(1);
-                current
+                let mut picked = None;
+                for _ in 0..self.endpoints.len() {
+                    let candidate = state.next_index % self.endpoints.len();
+                    state.next_index = state.next_index.wrapping_add(1);
+                    if Some(candidate) == tried_cached || state.failed_indices.contains(&candidate)
+                    {
+                        continue;
+                    }
+                    picked = Some(candidate);
+                    break;
+                }
+                picked
+            }) else {
+                break;
             };
+            attempted += 1;
+            let budget = self.bounded_timeout(timeout)?;
             let endpoint = &self.endpoints[idx];
-            let pool = match self.build_pool(endpoint).await {
+            let pool = match self.build_pool(endpoint, budget).await {
                 Ok(pool) => Arc::new(pool),
                 Err(err) => {
                     last_err = err;
+                    self.proxy_state.lock().await.failed_indices.insert(idx);
                     continue;
                 }
             };
-            match fetch_bytes_via_pool(&pool, url, &self.headers, max_bytes, timeout).await {
+            let budget = self.bounded_timeout(timeout)?;
+            match fetch_bytes_via_pool(&pool, url, &self.headers, max_bytes, budget).await {
                 Ok(body) => {
                     self.proxy_state.lock().await.cached = Some((idx, pool));
                     return Ok(body);
                 }
-                Err(err) => last_err = err,
+                Err(err) if is_terminal_policy_error(&err) || is_origin_http_error(&err) => {
+                    self.proxy_state.lock().await.cached = Some((idx, pool));
+                    return Err(err);
+                }
+                Err(err) => {
+                    last_err = err;
+                    self.proxy_state.lock().await.failed_indices.insert(idx);
+                }
             }
         }
         Err(last_err)
     }
 
-    async fn build_pool(&self, endpoint: &Endpoint) -> Result<Pool> {
+    async fn build_pool(&self, endpoint: &Endpoint, budget: Duration) -> Result<Pool> {
         let upstream = self.fetch_options.dns_upstream.unwrap_or_else(|| {
             DEFAULT_BOOTSTRAP_DNS
                 .parse::<SocketAddr>()
@@ -259,7 +350,7 @@ impl ExternalFetcher {
         });
         let allow_system = self.fetch_options.protector.is_none();
         let remote = tokio::time::timeout(
-            PROXY_POOL_CONNECT_TIMEOUT,
+            PROXY_POOL_CONNECT_TIMEOUT.min(budget),
             resolve_address_with_upstream(
                 &endpoint.server.address,
                 upstream,

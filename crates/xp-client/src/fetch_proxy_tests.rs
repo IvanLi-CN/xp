@@ -203,3 +203,82 @@ async fn external_fetcher_geoip_falls_back_to_the_proxy_with_binary_bodies() {
         .expect("geoip proxy fallback");
     assert_eq!(bytes, vec![0, 1, 2, 0xfe, 0xff, 7]);
 }
+
+#[tokio::test]
+async fn origin_http_404_keeps_cached_proxy_pool_and_overall_timeout_stops_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let origin = listener.local_addr().expect("origin addr");
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hits_srv = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/missing") {
+                    hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                } else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let good_proxy = spawn_ss_proxy(origin).await;
+    let dead_proxy = {
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("unused port");
+        l.local_addr().expect("dead addr")
+    };
+    let fetcher = ExternalFetcher::new(
+        Vec::new(),
+        FetchOptions::default(),
+        vec![ss_endpoint(good_proxy), ss_endpoint(dead_proxy)],
+    );
+    let ok = fetcher
+        .fetch_text_bounded("http://rules.example.invalid/ok", 1024)
+        .await
+        .expect("prime cached pool");
+    assert_eq!(ok, "ok");
+
+    let err = fetcher
+        .fetch_text_bounded("http://rules.example.invalid/missing", 1024)
+        .await
+        .expect_err("404 must fail");
+    assert!(format!("{err:#}").contains("HTTP 404"), "{err:#}");
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "HTTP 404 must not replay across other proxy endpoints"
+    );
+    assert!(
+        fetcher.proxy_state.lock().await.cached.is_some(),
+        "HTTP 404 from origin must not evict a healthy cached proxy pool"
+    );
+
+    let expired = ExternalFetcher::new(
+        Vec::new(),
+        FetchOptions::default(),
+        vec![ss_endpoint(dead_proxy)],
+    )
+    .with_overall_timeout(Duration::from_millis(0));
+    assert!(expired.is_expired());
+    let timeout_err = expired
+        .fetch_text_bounded("http://rules.example.invalid/ok", 1024)
+        .await
+        .expect_err("expired fetcher must fail immediately");
+    assert!(
+        format!("{timeout_err:#}").contains("overall timeout"),
+        "{timeout_err:#}"
+    );
+}

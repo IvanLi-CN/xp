@@ -325,11 +325,17 @@ fn fallback_node_label(host: &str) -> String {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host.to_owned();
     }
-    host.split('.')
+    let label = host
+        .split('.')
         .next()
         .filter(|part| !part.is_empty())
         .unwrap_or(host)
-        .to_owned()
+        .trim();
+    if label.is_empty() {
+        "node".to_owned()
+    } else {
+        label.to_owned()
+    }
 }
 
 fn short_hash(value: &str) -> String {
@@ -642,6 +648,73 @@ pub(crate) fn build_blueprint_groups(
     groups
 }
 
+const BLUEPRINT_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Rebuilds the projection blueprint policy against the validated `endpoints` slice so an
+/// endpoint rejected by `usable_endpoints` never leaves dangling member ids in blueprint groups
+/// and an all-rejected set degrades cleanly to the stopped empty-projection state.
+pub(crate) fn sync_projection_blueprint(
+    config: &mut crate::config::ClientConfig,
+    endpoints: &[Endpoint],
+) {
+    let Some(projection) = config.projection.as_ref() else {
+        return;
+    };
+    if endpoints.is_empty() {
+        config.routing.mode = crate::routing::RoutingMode::Global;
+        config.routing.subscription_rules.clear();
+        config.routing.proxy_groups.clear();
+        config.routing.rule_providers.clear();
+        config.routing.geoip.clear();
+        config.routing.sub_rules.clear();
+        config
+            .routing
+            .group_selections
+            .retain(|name, _| name == "GLOBAL");
+        return;
+    }
+    let preferred_ref = (!projection.preferred_selected.is_empty())
+        .then_some(projection.preferred_selected.as_str());
+    let groups = build_blueprint_groups(endpoints, preferred_ref);
+    let names: BTreeSet<&str> = groups.iter().map(|group| group.name.as_str()).collect();
+    config
+        .routing
+        .group_selections
+        .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+    config.routing.proxy_groups = groups;
+}
+
+/// Merges newly fetched blueprint `rule_providers` into an existing projection cache while
+/// enforcing `MAX_RULE_SET_ENTRIES` across the combined map so partial refreshes never fail
+/// routing validation.
+pub(crate) fn merge_projection_rule_providers(
+    existing: &mut BTreeMap<String, RuleProvider>,
+    incoming: BTreeMap<String, RuleProvider>,
+) {
+    let mut merged = BTreeMap::new();
+    let mut total_entries = 0usize;
+    for (name, provider) in incoming {
+        let next = total_entries.saturating_add(provider.payload.len());
+        if next > MAX_RULE_SET_ENTRIES {
+            continue;
+        }
+        total_entries = next;
+        merged.insert(name, provider);
+    }
+    for (name, provider) in std::mem::take(existing) {
+        if merged.contains_key(&name) {
+            continue;
+        }
+        let next = total_entries.saturating_add(provider.payload.len());
+        if next > MAX_RULE_SET_ENTRIES {
+            continue;
+        }
+        total_entries = next;
+        merged.insert(name, provider);
+    }
+    *existing = merged;
+}
+
 /// Fetches the 31 public rule-providers and `CN` GeoIP table using direct-first with
 /// automatic fallback through the newly imported proxy endpoints.
 pub(crate) async fn resolve_blueprint_resources(
@@ -652,11 +725,10 @@ pub(crate) async fn resolve_blueprint_resources(
     Option<BTreeMap<String, RuleProvider>>,
     Option<BTreeMap<String, Vec<String>>>,
 ) {
-    let fetcher = Arc::new(ExternalFetcher::new(
-        public_headers(),
-        fetch_options.clone(),
-        endpoints.to_vec(),
-    ));
+    let fetcher = Arc::new(
+        ExternalFetcher::new(public_headers(), fetch_options.clone(), endpoints.to_vec())
+            .with_overall_timeout(BLUEPRINT_RESOLVE_TIMEOUT),
+    );
     let rule_providers = fetch_public_providers(
         Arc::clone(&fetcher),
         &public_providers(),
@@ -664,11 +736,16 @@ pub(crate) async fn resolve_blueprint_resources(
         skipped,
     )
     .await;
-    let geoip = match fetch_cn_geoip(&fetcher).await {
-        Ok(map) => Some(map),
-        Err(err) => {
-            skipped.push(format!("blueprint geoip fetch failed: {err:#}"));
-            None
+    let geoip = if fetcher.is_expired() {
+        skipped.push("blueprint geoip fetch skipped: overall timeout reached".to_owned());
+        None
+    } else {
+        match fetch_cn_geoip(&fetcher).await {
+            Ok(map) => Some(map),
+            Err(err) => {
+                skipped.push(format!("blueprint geoip fetch failed: {err:#}"));
+                None
+            }
         }
     };
     (rule_providers, geoip)
@@ -723,17 +800,21 @@ async fn fetch_public_providers(
     let mut total_entries = 0usize;
     let mut index = 0usize;
     while index < providers.len() {
+        if fetcher.is_expired() {
+            skipped.push("blueprint rule-providers stopped: overall timeout reached".to_owned());
+            break;
+        }
         let remaining = limits.total_bytes.saturating_sub(total_bytes);
-        if remaining == 0 {
+        let end = (index + PROVIDER_FETCH_CONCURRENCY).min(providers.len());
+        let chunk = &providers[index..end];
+        let per_fetch = (remaining / chunk.len()).min(crate::fetch::MAX_SUBSCRIPTION_BYTES);
+        if per_fetch == 0 {
             skipped.push(format!(
                 "blueprint rule-providers hit {} byte cap",
                 limits.total_bytes
             ));
             break;
         }
-        let end = (index + PROVIDER_FETCH_CONCURRENCY).min(providers.len());
-        let chunk = &providers[index..end];
-        let per_fetch = (remaining / chunk.len()).min(crate::fetch::MAX_SUBSCRIPTION_BYTES);
         let mut tasks = JoinSet::new();
         for spec in chunk {
             let name = spec.name.clone();
