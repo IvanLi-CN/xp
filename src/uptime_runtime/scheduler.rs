@@ -316,8 +316,8 @@ async fn retry_or_settle_outside_slot(
     };
     match check {
         SlotCheck::InSlot => {
-            if Instant::now() >= wait_cap {
-                settle(SlotCheck::InSlot).await;
+            if let Some(check) = settle_after_wait(SlotCheck::InSlot, Instant::now() >= wait_cap) {
+                settle(check).await;
                 return false;
             }
             true
@@ -333,21 +333,23 @@ async fn retry_or_settle_outside_slot(
             }
             let check =
                 wait_for_slot_open(slot_unix_seconds, slot_end_unix_seconds, wait_cap).await;
-            match check {
-                SlotCheck::InSlot => {
-                    if Instant::now() >= wait_cap {
-                        settle(SlotCheck::InSlot).await;
-                        false
-                    } else {
-                        true
-                    }
-                }
-                check => {
-                    settle(check).await;
-                    false
-                }
+            if let Some(check) = settle_after_wait(check, Instant::now() >= wait_cap) {
+                settle(check).await;
+                false
+            } else {
+                true
             }
         }
+    }
+}
+
+/// Decides whether a slot check taken after waiting for the wall clock settles the slot (returning
+/// the check to record) or retries. `InSlot` retries only while the retry budget remains; once the
+/// budget expires inside the slot it settles as a capture gap.
+fn settle_after_wait(check: SlotCheck, cap_expired: bool) -> Option<SlotCheck> {
+    match check {
+        SlotCheck::InSlot if !cap_expired => None,
+        check => Some(check),
     }
 }
 
@@ -517,10 +519,29 @@ pub(super) fn is_scheduled_on_local_node(
 
 #[cfg(test)]
 mod tests {
-    use super::{InFlightSlotGuard, SlotCheck, run_due_monitor, wait_for_slot_open};
+    use super::{
+        InFlightSlotGuard, SlotCheck, run_due_monitor, settle_after_wait, wait_for_slot_open,
+    };
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn settle_after_wait_records_a_gap_only_when_the_budget_expires_inside_the_slot() {
+        assert_eq!(settle_after_wait(SlotCheck::InSlot, false), None);
+        assert_eq!(
+            settle_after_wait(SlotCheck::InSlot, true),
+            Some(SlotCheck::InSlot)
+        );
+        assert_eq!(
+            settle_after_wait(SlotCheck::SlotMissed, false),
+            Some(SlotCheck::SlotMissed)
+        );
+        assert_eq!(
+            settle_after_wait(SlotCheck::ClockBeforeSlot, true),
+            Some(SlotCheck::ClockBeforeSlot)
+        );
+    }
 
     #[test]
     fn an_in_flight_slot_rejects_a_second_schedule_until_the_first_task_ends() {
