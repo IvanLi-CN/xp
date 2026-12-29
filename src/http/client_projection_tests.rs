@@ -506,7 +506,7 @@ async fn projection_includes_region_only_for_valid_egress_probe() {
 
     let mut valid_probe = crate::state::NodeEgressProbeState {
         subscription_region: crate::state::NodeSubscriptionRegion::Us,
-        last_success_at: Some("2026-12-29T00:00:00Z".to_string()),
+        last_success_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
         ..Default::default()
     };
     {
@@ -520,7 +520,8 @@ async fn projection_includes_region_only_for_valid_egress_probe() {
     let (_, with_probe) = pull(&app, &fixture.token).await;
     assert_eq!(with_probe["endpoints"][0]["region"], "us");
 
-    valid_probe.classification_invalidated_at = Some("2026-12-29T01:00:00Z".to_string());
+    valid_probe.classification_invalidated_at =
+        Some(xp_test_fixtures::recent_timestamp().to_owned());
     {
         let note =
             crate::state::encode_node_egress_probe_compat_note(&fixture.node_id, &valid_probe)

@@ -36,7 +36,7 @@ test("creates and deletes a user, fetches subscription", async ({ page }) => {
 	await expect(rawDialog).toBeVisible();
 	await expect(rawDialog.getByText("Subscription preview")).toBeVisible();
 	const previewFormat = rawDialog.getByTestId("subscription-preview-format");
-	await expect(previewFormat.locator('input[type="radio"]')).toHaveCount(3);
+	await expect(previewFormat.locator('input[type="radio"]')).toHaveCount(4);
 	await expect(previewFormat.locator('input[value="raw"]')).toBeChecked();
 	await expect(rawDialog.getByLabel("Search")).toHaveCount(0);
 	await expect(rawDialog.getByTestId("subscription-code-scroll")).toContainText(
