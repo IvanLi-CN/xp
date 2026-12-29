@@ -107,7 +107,7 @@ pub(crate) async fn install(
     // Provider and GeoIP resolution performs network I/O. Hold the config lock only while
     // reading the document and re-check the feed after the fetch; otherwise every admin write
     // waits behind a slow provider for up to the resolution deadline.
-    let client_key = {
+    let (client_key, fetch_options) = {
         let _write = state.config.lock().await;
         let mut config = ClientConfig::load(&state.config_path)?;
         if expect_unchanged {
@@ -121,10 +121,25 @@ pub(crate) async fn install(
         if !had_key {
             store::save(&state.config_path, &config)?;
         }
-        key
+        let protector = config.wan_iface.as_deref().and_then(|iface| {
+            xp_transport::InterfaceSocketProtector::new(iface)
+                .ok()
+                .map(|p| Arc::new(p) as Arc<dyn xp_transport::SocketProtector>)
+        });
+        let options = crate::fetch::FetchOptions {
+            protector,
+            dns_upstream: config.dns.effective_bootstrap_addr().ok(),
+            skip_builtin_external_fetch: false,
+        };
+        (key, options)
     };
-    let report =
-        subscription::import_text_resolved(body, &client_key, &state.pull_headers()).await?;
+    let report = subscription::import_text_resolved_with_options(
+        body,
+        &client_key,
+        &state.pull_headers(),
+        &fetch_options,
+    )
+    .await?;
     let _write = state.config.lock().await;
     let mut config = ClientConfig::load(&state.config_path)?;
     if expect_unchanged {
@@ -165,13 +180,24 @@ pub(crate) async fn install(
     });
     // A feed without this block clears the policy: a Mihomo body must not inherit the
     // previous projection's preference or suggested cycle.
+    let was_projection = config.projection.is_some();
+    let is_projection = policy.is_some();
     config.projection = policy.map(|policy| ProjectionState {
         generation: policy.generation,
         interval_secs: policy.interval_secs,
         preferred_selected: policy.preferred_selected,
         quota: policy.quota,
     });
-    apply_imported_policy(&mut config, mode, rules, rule_providers, geoip, sub_rules);
+    apply_imported_policy(
+        &mut config,
+        is_projection,
+        was_projection,
+        mode,
+        rules,
+        rule_providers,
+        geoip,
+        sub_rules,
+    );
     if let Some(groups) = groups {
         let names: std::collections::BTreeSet<&str> =
             groups.iter().map(|group| group.name.as_str()).collect();
@@ -203,8 +229,11 @@ fn ensure_feed_unchanged(config: &ClientConfig, url: &str) -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_imported_policy(
     config: &mut ClientConfig,
+    is_projection: bool,
+    was_projection: bool,
     mode: Option<RoutingMode>,
     rules: Option<Vec<String>>,
     rule_providers: Option<BTreeMap<String, RuleProvider>>,
@@ -216,10 +245,18 @@ fn apply_imported_policy(
         config.routing.mode = mode;
     }
     if let Some(rule_providers) = rule_providers {
-        config.routing.rule_providers = rule_providers;
+        if is_projection && was_projection && !rule_providers.is_empty() {
+            config.routing.rule_providers.extend(rule_providers);
+        } else {
+            config.routing.rule_providers = rule_providers;
+        }
+    } else if is_projection && !was_projection {
+        config.routing.rule_providers.clear();
     }
     if let Some(geoip) = geoip {
         config.routing.geoip = geoip;
+    } else if is_projection && !was_projection {
+        config.routing.geoip.clear();
     }
     if let Some(sub_rules) = sub_rules {
         config.routing.sub_rules = sub_rules;
@@ -490,7 +527,7 @@ mod tests {
             vec!["DOMAIN,sub.example,DIRECT".to_owned()],
         )]);
 
-        apply_imported_policy(&mut current, None, None, None, None, None);
+        apply_imported_policy(&mut current, false, false, None, None, None, None, None);
         assert_eq!(current.routing.mode, RoutingMode::Rule);
         assert_eq!(
             current.routing.subscription_rules,
@@ -502,6 +539,8 @@ mod tests {
 
         apply_imported_policy(
             &mut current,
+            false,
+            false,
             Some(RoutingMode::Direct),
             Some(Vec::new()),
             Some(BTreeMap::new()),
@@ -513,6 +552,62 @@ mod tests {
         assert!(current.routing.rule_providers.is_empty());
         assert!(current.routing.geoip.is_empty());
         assert!(current.routing.sub_rules.is_empty());
+    }
+
+    #[test]
+    fn projection_refresh_merges_partial_providers_and_clears_on_switch_or_empty() {
+        let mut current = config();
+        let make_provider = |rule: &str| RuleProvider {
+            behavior: crate::routing::RuleProviderBehavior::Classical,
+            payload: vec![rule.to_owned()],
+        };
+        current.routing.rule_providers = BTreeMap::from([
+            ("a".to_owned(), make_provider("DOMAIN,old-a.example")),
+            ("b".to_owned(), make_provider("DOMAIN,old-b.example")),
+        ]);
+        // Switching from Mihomo with no fetched providers clears stale Mihomo providers.
+        apply_imported_policy(&mut current, true, false, None, None, None, None, None);
+        assert!(current.routing.rule_providers.is_empty());
+
+        // Refreshing a projection merges non-empty updates to keep cached entries on partial fail.
+        current.routing.rule_providers = BTreeMap::from([
+            ("a".to_owned(), make_provider("DOMAIN,old-a.example")),
+            ("b".to_owned(), make_provider("DOMAIN,old-b.example")),
+        ]);
+        apply_imported_policy(
+            &mut current,
+            true,
+            true,
+            None,
+            None,
+            Some(BTreeMap::from([(
+                "a".to_owned(),
+                make_provider("DOMAIN,new-a.example"),
+            )])),
+            None,
+            None,
+        );
+        assert_eq!(
+            current.routing.rule_providers["a"].payload,
+            vec!["DOMAIN,new-a.example".to_owned()]
+        );
+        assert_eq!(
+            current.routing.rule_providers["b"].payload,
+            vec!["DOMAIN,old-b.example".to_owned()]
+        );
+
+        // An empty authoritative projection replaces and clears cached providers.
+        apply_imported_policy(
+            &mut current,
+            true,
+            true,
+            None,
+            None,
+            Some(BTreeMap::new()),
+            None,
+            None,
+        );
+        assert!(current.routing.rule_providers.is_empty());
     }
 
     #[test]

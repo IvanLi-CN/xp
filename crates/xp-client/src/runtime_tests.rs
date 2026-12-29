@@ -100,6 +100,7 @@ async fn failing_protector_blocks_dns_direct_and_fetch() {
         &FetchOptions {
             protector: Some(deny),
             dns_upstream: Some("1.1.1.1:53".parse().unwrap()),
+            skip_builtin_external_fetch: false,
         },
     )
     .await

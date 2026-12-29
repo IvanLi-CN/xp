@@ -57,6 +57,9 @@ fn ss_endpoint(addr: SocketAddr) -> Endpoint {
     Endpoint {
         id: "ep-ss-e2e".to_owned(),
         name: "Local-SS2022".to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: ServerConfig {
             address: addr.to_string(),
             transport: TransportConfig::Ss2022 {

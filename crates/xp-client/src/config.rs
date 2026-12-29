@@ -65,6 +65,12 @@ pub struct ClientConfig {
 pub struct Endpoint {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub server: ServerConfig,
 }
 
@@ -629,7 +635,7 @@ pub(crate) async fn resolve_address_protected(
     resolve_address_with_upstream(address, upstream, protector, allow_system).await
 }
 
-async fn resolve_address_with_upstream(
+pub(crate) async fn resolve_address_with_upstream(
     address: &str,
     upstream: SocketAddr,
     protector: Option<&dyn SocketProtector>,

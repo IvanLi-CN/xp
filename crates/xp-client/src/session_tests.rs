@@ -186,11 +186,25 @@ async fn projection_persists_quota_clears_on_mihomo_and_handles_empty() {
     let dir = ScratchDir::new("proj");
     let path = dir.config_path();
     let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
-    let count = session.import_text_or_url(VALID_PROJECTION).await.unwrap();
+    let count = session
+        .import_text_or_url_offline(VALID_PROJECTION)
+        .await
+        .unwrap();
     assert_eq!(count, 1);
     let view = session.snapshot_view(false);
     assert!(view.has_quota);
     assert!(!view.is_mihomo_feed);
+    assert_eq!(view.routing_mode, RoutingMode::Rule);
+    assert!(view.groups.iter().any(|g| g.name == "🚀 节点选择"));
+    assert!(view.groups.iter().any(|g| g.name.starts_with("🛬 ")));
+    assert!(
+        session
+            .config()
+            .routing
+            .proxy_groups
+            .iter()
+            .any(|g| g.name == "💎 高质量")
+    );
 
     // Switching to Mihomo clears cached projection quota.
     session.import_text_or_url(MIHOMO_SAMPLE).await.unwrap();
@@ -205,12 +219,17 @@ async fn projection_persists_quota_clears_on_mihomo_and_handles_empty() {
       "policy": { "interval_secs": 3600 },
       "quota": { "read_only": true, "usage_included": false, "limits": [] }
     }"#;
-    let count = session.import_text_or_url(empty_proj).await.unwrap();
+    let count = session
+        .import_text_or_url_offline(empty_proj)
+        .await
+        .unwrap();
     assert_eq!(count, 0);
     assert!(!session.is_connected());
     assert!(session.snapshot_view(false).last_sync_error.is_none());
     let loaded = ClientConfig::load(&path).unwrap();
     assert!(loaded.endpoints.is_empty());
+    assert!(loaded.routing.proxy_groups.is_empty());
+    assert!(loaded.routing.subscription_rules.is_empty());
 }
 
 #[tokio::test]
@@ -395,4 +414,137 @@ rules:
     let disk_ids: Vec<String> = saved.endpoints.iter().map(|e| e.id.clone()).collect();
     assert_eq!(disk_ids, orig_ids);
     session.disconnect().await;
+}
+
+fn projection_with_nodes(generation: &str, endpoints: &[(&str, &str, &str, &str)]) -> String {
+    let entries: Vec<serde_json::Value> = endpoints
+        .iter()
+        .map(|(id, node_id, node_name, kind)| {
+            let transport = match *kind {
+                "hysteria2" => serde_json::json!({
+                    "kind": "hysteria2",
+                    "server_name": "edge.example.com",
+                    "auth": "u:p",
+                }),
+                _ => serde_json::json!({
+                    "kind": "ss2022",
+                    "server_psk": "AQEBAQEBAQEBAQEBAQEBAQ==",
+                    "user_psk": "AgICAgICAgICAgICAgICAg==",
+                }),
+            };
+            serde_json::json!({
+                "id": id,
+                "name": format!("{node_name}-{kind}"),
+                "node_id": node_id,
+                "node_name": node_name,
+                "address": format!("{node_name}.example.com:8443"),
+                "transport": transport,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schema_version": 1,
+        "generation": generation,
+        "endpoints": entries,
+        "policy": { "interval_secs": 3600, "names": {} },
+        "quota": { "read_only": true, "usage_included": false, "limits": [] },
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn projection_refresh_keeps_live_group_selections_and_drops_vanished_ones() {
+    let dir = ScratchDir::new("proj-refresh");
+    let path = dir.config_path();
+    let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g1",
+            &[
+                ("us3-ss", "n3", "us3", "ss2022"),
+                ("hk2-ss", "n1", "hk2", "ss2022"),
+            ],
+        ))
+        .await
+        .unwrap();
+    session
+        .select_group_member("🔒 高质量", "🛬 us3")
+        .await
+        .unwrap();
+    session
+        .select_group_member("🚀 节点选择", "🛬 hk2")
+        .await
+        .unwrap();
+
+    // A node gaining another protocol keeps its group, so both pins survive.
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g2",
+            &[
+                ("us3-ss", "n3", "us3", "ss2022"),
+                ("us3-hy2", "n3", "us3", "hysteria2"),
+                ("hk2-ss", "n1", "hk2", "ss2022"),
+            ],
+        ))
+        .await
+        .unwrap();
+    let selections = &session.config().routing.group_selections;
+    assert_eq!(
+        selections.get("🔒 高质量").map(String::as_str),
+        Some("🛬 us3")
+    );
+    assert_eq!(
+        selections.get("🚀 节点选择").map(String::as_str),
+        Some("🛬 hk2")
+    );
+    let us3 = session
+        .config()
+        .routing
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "🛬 us3")
+        .expect("us3 group");
+    assert_eq!(us3.proxies, vec!["us3-hy2", "us3-ss"]);
+
+    // A node that left the projection loses only the pin that pointed at it.
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g3",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    let selections = &session.config().routing.group_selections;
+    assert_eq!(
+        selections.get("🔒 高质量").map(String::as_str),
+        Some("🛬 us3")
+    );
+    assert!(!selections.contains_key("🚀 节点选择"), "{selections:?}");
+    assert!(
+        session
+            .config()
+            .routing
+            .proxy_groups
+            .iter()
+            .all(|g| g.name != "🛬 hk2")
+    );
+    let reloaded = ClientConfig::load(&path).unwrap();
+    assert_eq!(reloaded.routing.group_selections, *selections);
+}
+
+#[tokio::test]
+async fn projection_endpoints_carry_node_identity_into_the_config() {
+    let dir = ScratchDir::new("proj-identity");
+    let mut session =
+        ClientSession::load_or_init(dir.config_path(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g1",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    let endpoint = &session.config().endpoints[0];
+    assert_eq!(endpoint.node_id.as_deref(), Some("n3"));
+    assert_eq!(endpoint.node_name.as_deref(), Some("us3"));
 }

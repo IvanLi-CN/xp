@@ -236,11 +236,16 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
     ];
 
     let (primary_title, primary_meta, primary_lat, primary_med, primary_has_lat) =
-        primary_summary(config, &groups, is_mihomo_feed);
+        primary_summary(config, &groups);
 
     let rules_summary = if is_mihomo_feed {
         format!(
             "本地 {local_count} 条前置 · 订阅 {sub_count} 条 · 规则集 {} 个",
+            providers.len()
+        )
+    } else if config.projection.is_some() && (!groups.is_empty() || sub_count > 0) {
+        format!(
+            "本地 {local_count} 条前置 · 内置策略 {sub_count} 条 · 规则集 {} 个",
             providers.len()
         )
     } else if config.projection.is_some() {
@@ -566,7 +571,6 @@ fn format_latency(lat: Option<u64>) -> (String, bool, bool) {
 fn primary_summary(
     config: &ClientConfig,
     groups: &[PolicyGroupView],
-    is_mihomo_feed: bool,
 ) -> (String, String, String, bool, bool) {
     if config.routing.mode == RoutingMode::Direct {
         return (
@@ -578,7 +582,8 @@ fn primary_summary(
         );
     }
     let visible_groups = groups.iter().filter(|g| g.name != "GLOBAL").count();
-    let primary_name = if config.routing.mode == RoutingMode::Global || !is_mihomo_feed {
+    let has_named_groups = visible_groups > 0;
+    let primary_name = if config.routing.mode == RoutingMode::Global || !has_named_groups {
         "GLOBAL"
     } else {
         groups
@@ -594,7 +599,7 @@ fn primary_summary(
     };
     let title = if config.routing.mode == RoutingMode::Global {
         "GLOBAL（全局出口）".to_owned()
-    } else if !is_mihomo_feed {
+    } else if !has_named_groups {
         "节点选择 (GLOBAL)".to_owned()
     } else {
         "策略组".to_owned()
@@ -602,7 +607,7 @@ fn primary_summary(
     if let Some(group) = groups.iter().find(|g| g.name == primary_name) {
         let meta = if config.routing.mode == RoutingMode::Global {
             format!("当前选中 {}", group.resolution_text)
-        } else if is_mihomo_feed {
+        } else if has_named_groups {
             format!(
                 "{} -> {} · 共 {} 个策略组",
                 group.name, group.resolution_text, visible_groups
@@ -872,7 +877,7 @@ fn subscription_summary(
         (
             "XP 托管投影".to_owned(),
             format!(
-                "{} 个节点 · {}（只读配额）",
+                "{} 个节点 · {group_count} 个策略组 · {provider_count} 个规则集 · {}（只读配额）",
                 config.endpoints.len(),
                 sub.updated_at
             ),

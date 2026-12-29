@@ -34,6 +34,9 @@ fn endpoint(id: &str, name: &str, address: &str) -> crate::config::Endpoint {
     crate::config::Endpoint {
         id: id.to_owned(),
         name: name.to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: crate::config::ServerConfig {
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
@@ -108,6 +111,9 @@ fn remap_drops_vanished_endpoint_references() {
     let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
         id: id.to_owned(),
         name: name.to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: crate::config::ServerConfig {
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
@@ -187,6 +193,9 @@ fn remap_follows_same_name_and_preserves_stable_ids() {
     let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
         id: id.to_owned(),
         name: name.to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: crate::config::ServerConfig {
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
@@ -242,6 +251,9 @@ fn remap_keeps_duplicate_endpoint_name_references() {
     let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
         id: id.to_owned(),
         name: name.to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: crate::config::ServerConfig {
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
@@ -286,6 +298,9 @@ fn remap_rewrites_local_rule_endpoint_targets() {
     let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
         id: id.to_owned(),
         name: name.to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: crate::config::ServerConfig {
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
@@ -351,6 +366,9 @@ fn prune_removes_groups_left_empty_after_endpoint_removal() {
     let old = vec![crate::config::Endpoint {
         id: "old-a".into(),
         name: "A".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: crate::config::ServerConfig {
             address: "a.example.com:443".into(),
             transport: crate::config::TransportConfig::Hysteria2 {
@@ -397,6 +415,9 @@ fn prune_drops_group_selections_for_removed_members() {
     next.endpoints = vec![crate::config::Endpoint {
         id: "a".into(),
         name: "A".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: crate::config::ServerConfig {
             address: "a.example.com:443".into(),
             transport: crate::config::TransportConfig::Hysteria2 {

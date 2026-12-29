@@ -11,21 +11,23 @@ use std::time::Duration;
 use xp_transport::SocketProtector;
 
 #[path = "fetch_protected.rs"]
-mod fetch_protected;
+pub(crate) mod fetch_protected;
 
 /// Optional socket protection for subscription and external-resource fetches (ADR 0057).
 #[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
     pub protector: Option<Arc<dyn SocketProtector>>,
     pub dns_upstream: Option<SocketAddr>,
+    /// Skips built-in external rule-provider/GeoIP downloads during offline projection tests.
+    pub skip_builtin_external_fetch: bool,
 }
 
 /// Hard cap on a subscription body. A larger feed is rejected, not truncated.
 pub const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
-const MAX_GEOIP_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_GEOIP_BYTES: usize = 16 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const GEOIP_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_REDIRECTS: usize = 4;
+pub(crate) const MAX_REDIRECTS: usize = 4;
 
 /// Fetches a subscription body as UTF-8 text.
 pub async fn fetch_text(url: &str) -> Result<String> {
@@ -97,6 +99,19 @@ pub(crate) async fn fetch_text_with_headers_public_bounded(
     String::from_utf8(body).context("subscription is not utf-8")
 }
 
+pub(crate) async fn fetch_text_with_headers_public_bounded_timeout(
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    timeout: Duration,
+    options: &FetchOptions,
+) -> Result<String> {
+    let cap = max_bytes.min(MAX_SUBSCRIPTION_BYTES);
+    ensure!(cap > 0, "provider body cap is zero");
+    let body = fetch_bytes(url, headers, cap, timeout, false, options).await?;
+    String::from_utf8(body).context("subscription is not utf-8")
+}
+
 /// Fetches the GeoIP MMDB referenced by a Mihomo profile. It has a larger cap and timeout
 /// than a subscription body because the database is several megabytes.
 pub async fn fetch_geoip_bytes_public(
@@ -105,6 +120,15 @@ pub async fn fetch_geoip_bytes_public(
     options: &FetchOptions,
 ) -> Result<Vec<u8>> {
     fetch_bytes(url, headers, MAX_GEOIP_BYTES, GEOIP_TIMEOUT, false, options).await
+}
+
+pub(crate) async fn fetch_geoip_bytes_public_timeout(
+    url: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+    options: &FetchOptions,
+) -> Result<Vec<u8>> {
+    fetch_bytes(url, headers, MAX_GEOIP_BYTES, timeout, false, options).await
 }
 
 async fn fetch_bytes(

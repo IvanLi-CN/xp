@@ -266,6 +266,7 @@ impl ClientRuntime {
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
             dns_upstream: Some(self.bootstrap_dns),
+            skip_builtin_external_fetch: false,
         }
     }
 

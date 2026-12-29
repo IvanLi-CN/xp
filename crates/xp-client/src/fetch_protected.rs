@@ -158,7 +158,7 @@ async fn dial_protected(
     Err(last)
 }
 
-fn tls_connector() -> Result<TlsConnector> {
+pub(crate) fn tls_connector() -> Result<TlsConnector> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -169,7 +169,7 @@ fn tls_connector() -> Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-async fn send_http1<IO>(
+pub(crate) async fn send_http1<IO>(
     io: IO,
     request: http::Request<http_body_util::Empty<hyper::body::Bytes>>,
     max_bytes: usize,

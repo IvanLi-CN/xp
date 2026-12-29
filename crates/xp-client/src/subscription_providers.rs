@@ -14,11 +14,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
-const DEFAULT_GEOIP_MMDB_URL: &str =
+pub(crate) const DEFAULT_GEOIP_MMDB_URL: &str =
     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb";
 const MAX_PROXY_PROVIDERS: usize = 32;
 const MAX_RULE_PROVIDERS: usize = 128;
-const MAX_PROVIDER_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PROVIDER_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PROXY_ENTRIES: usize = 4096;
 pub(super) const RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_GEOIP_SCANNED_NETWORKS: usize = 2_000_000;
@@ -386,7 +386,7 @@ mod tests {
     }
 }
 
-pub(super) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
     let first_content = body
         .lines()
         .map(str::trim)
@@ -686,10 +686,17 @@ pub(super) async fn fetch_geoip_tables(
     let bytes = crate::fetch::fetch_geoip_bytes_public(url, headers, fetch_options)
         .await
         .context("fetch geoip database")?;
+    extract_geoip_tables_from_mmdb(&bytes, &countries)
+}
+
+pub(crate) fn extract_geoip_tables_from_mmdb(
+    bytes: &[u8],
+    countries: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let reader = MmdbReader::from_source(bytes).context("parse geoip database")?;
     let mut tables: BTreeMap<String, CountryRanges> = countries
-        .into_iter()
-        .map(|country| (country, CountryRanges::default()))
+        .iter()
+        .map(|country| (country.clone(), CountryRanges::default()))
         .collect();
     let mut total = 0usize;
     let mut scanned = 0usize;
