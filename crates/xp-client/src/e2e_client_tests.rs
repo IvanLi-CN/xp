@@ -61,6 +61,7 @@ fn ss_endpoint(addr: SocketAddr) -> Endpoint {
         node_name: None,
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: addr.to_string(),
             transport: TransportConfig::Ss2022 {
                 server_psk: SERVER_PSK_B64.to_owned(),
@@ -701,4 +702,169 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
     session.disconnect().await;
     ss_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn snapshot_dialer_proxy_tunnels_two_ss2022_hops_end_to_end() {
+    use crate::config::ClientConfig;
+    use crate::ingress_config::ClientIngressConfig;
+    use crate::routing::RoutingConfig;
+
+    let hop_hits = Arc::new(AtomicUsize::new(0));
+    let landing_hits = Arc::new(AtomicUsize::new(0));
+
+    // Echo target server.
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let spawn_ss = |hits: Arc<AtomicUsize>| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(SsServerConfig {
+            server_psk: [1u8; 16],
+            users: vec![ServerUser {
+                user_id: "u1".into(),
+                psk: [2u8; 16],
+            }],
+        });
+        let replay = Arc::new(ReplayCache::new(64, Duration::from_secs(60)));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let cfg = Arc::clone(&cfg);
+                let replay = Arc::clone(&replay);
+                tokio::spawn(async move {
+                    let Ok(mut session) = accept_tcp(sock, &cfg, &replay).await else {
+                        return;
+                    };
+                    let target = match session.target().clone() {
+                        SsAddress::Ip(sa) => sa,
+                        SsAddress::Domain(h, p) => match tokio::net::lookup_host((h, p)).await {
+                            Ok(mut it) => match it.next() {
+                                Some(sa) => sa,
+                                None => return,
+                            },
+                            Err(_) => return,
+                        },
+                    };
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut session, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        (addr, task)
+    };
+
+    let (hop_addr, hop_task) = spawn_ss(Arc::clone(&hop_hits)).await;
+    let (landing_addr, landing_task) = spawn_ss(Arc::clone(&landing_hits)).await;
+
+    let mk_ep = |id: &str, addr: std::net::SocketAddr, dp: Option<&str>| Endpoint {
+        id: id.into(),
+        name: id.into(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: ServerConfig {
+            address: addr.to_string(),
+            dialer_proxy: dp.map(str::to_owned),
+            transport: TransportConfig::Ss2022 {
+                server_psk: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    [1u8; 16],
+                ),
+                user_psk: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    [2u8; 16],
+                ),
+            },
+        },
+    };
+    let cfg = ClientConfig {
+        schema_version: 1,
+        wan_iface: None,
+        tun: crate::config::TunConfig {
+            name: "xp0".into(),
+            mtu: 1420,
+        },
+        limits: crate::config::LimitsConfig {
+            max_connections: 256,
+            tcp_buffer_kib: 16,
+        },
+        dns: crate::config::DnsConfig {
+            upstream: "1.1.1.1:53".into(),
+            bootstrap_upstream: Some("223.5.5.5:53".into()),
+            cache_entries: 512,
+        },
+        server: None,
+        endpoints: vec![
+            mk_ep("hop-ss", hop_addr, None),
+            mk_ep("land-ss-chain", landing_addr, Some("Relay")),
+        ],
+        selected: "land-ss-chain".into(),
+        subscription: None,
+        projection: None,
+        reality_private_key: None,
+        ingress: Some(ClientIngressConfig::default()),
+        routing: RoutingConfig {
+            mode: RoutingMode::Rule,
+            rules: vec!["MATCH,land-ss-chain".into()],
+            proxy_groups: vec![crate::policy_groups::ProxyGroup {
+                name: "Relay".into(),
+                kind: crate::policy_groups::GroupType::UrlTest,
+                proxies: vec!["hop-ss".into()],
+                url: Some("https://www.gstatic.com/generate_204".into()),
+                interval: Some(60),
+                tolerance: Some(50),
+                timeout: Some(4_000),
+                default_selected: None,
+                strategy: None,
+                lazy: true,
+                max_failed_times: None,
+                hidden: true,
+                disable_udp: false,
+            }],
+            ..Default::default()
+        },
+    };
+    cfg.validate_with(ResourceProfile::Soft).expect("valid");
+    let snapshot = crate::config::build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    let weak_chain = Arc::downgrade(snapshot.pools.get("land-ss-chain").expect("chain pool"));
+    let weak_hop = Arc::downgrade(snapshot.pools.get("hop-ss").expect("hop pool"));
+    let chain_pool = snapshot.pools.get("land-ss-chain").expect("chain pool");
+    let mut flow = chain_pool
+        .connect(&xp_transport::Target::new("127.0.0.1", echo_addr.port()))
+        .await
+        .expect("two-hop connect");
+    flow.write_all(b"two-hop-ok").await.expect("write");
+    let mut reply = [0u8; 10];
+    flow.read_exact(&mut reply).await.expect("read");
+    assert_eq!(&reply, b"two-hop-ok");
+    assert!(hop_hits.load(Ordering::SeqCst) >= 1, "must traverse hop");
+    assert!(
+        landing_hits.load(Ordering::SeqCst) >= 1,
+        "must traverse landing"
+    );
+    drop(flow);
+    drop(snapshot);
+    assert!(
+        weak_chain.upgrade().is_none() && weak_hop.upgrade().is_none(),
+        "DialerRegistry must not hold strong Pool cycle after snapshot drop"
+    );
+    hop_task.abort();
+    landing_task.abort();
+    echo_task.abort();
 }

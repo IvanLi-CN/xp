@@ -17,13 +17,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
+#[path = "projection_blueprint_chains.rs"]
+mod chains;
+
 const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const NODE_GROUP_INTERVAL_SECS: u64 = 60;
 const OUTER_GROUP_INTERVAL_SECS: u64 = 300;
 const PROBE_TIMEOUT_MS: u64 = 4_000;
 const NODE_GROUP_MAX_FAILED_TIMES: u32 = 3;
 const OUTER_GROUP_MAX_FAILED_TIMES: u32 = 5;
-const URL_TEST_TOLERANCE_MS: u32 = 50;
+const URL_TEST_TOLERANCE_MS: u32 = 150;
 const PROVIDER_FETCH_CONCURRENCY: usize = 6;
 
 const ACL4SSR_BASE: &str =
@@ -433,219 +436,20 @@ fn extended_business_members(prefix: &[&str], endpoint_ids: &[String]) -> Vec<St
 }
 
 /// Synthesizes the public blueprint policy hierarchy grouped by `node_id` (or host fallback).
+#[cfg(test)]
 pub(crate) fn build_blueprint_groups(
     endpoints: &[Endpoint],
     preferred_selected: Option<&str>,
 ) -> Vec<ProxyGroup> {
-    if endpoints.is_empty() {
-        return Vec::new();
-    }
-    let mut grouped: BTreeMap<String, (String, Vec<&Endpoint>)> = BTreeMap::new();
-    for endpoint in endpoints {
-        let node_key = endpoint
-            .node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(|id| format!("id:{id}"))
-            .unwrap_or_else(|| {
-                let host = normalized_server_host(&endpoint.server.address);
-                format!("host:{host}")
-            });
-        let label = endpoint
-            .node_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                let host = normalized_server_host(&endpoint.server.address);
-                fallback_node_label(&host)
-            });
-        grouped
-            .entry(node_key)
-            .or_insert_with(|| (label, Vec::new()))
-            .1
-            .push(endpoint);
-    }
+    chains::build_blueprint_policy_inner(endpoints, preferred_selected, false).1
+}
 
-    let mut used_names: BTreeSet<String> = endpoints
-        .iter()
-        .flat_map(|ep| [ep.id.clone(), ep.name.clone()])
-        .collect();
-    let mut nodes: Vec<(String, String, Vec<String>)> = Vec::with_capacity(grouped.len());
-    for (node_key, (label, mut eps)) in grouped {
-        eps.sort_by(|a, b| {
-            (
-                protocol_priority(&a.server.transport),
-                a.name.as_str(),
-                a.id.as_str(),
-            )
-                .cmp(&(
-                    protocol_priority(&b.server.transport),
-                    b.name.as_str(),
-                    b.id.as_str(),
-                ))
-        });
-        let group_name = unique_node_group_name(&label, &node_key, &mut used_names);
-        let ids = eps.into_iter().map(|ep| ep.id.clone()).collect();
-        nodes.push((label, group_name, ids));
-    }
-    nodes.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
-
-    let node_group_names: Vec<String> = nodes.iter().map(|(_, name, _)| name.clone()).collect();
-    let mut all_endpoint_ids: Vec<String> = Vec::with_capacity(endpoints.len());
-    let mut preferred_node_group: Option<String> = None;
-    for (_, group_name, ids) in &nodes {
-        if preferred_selected.is_some_and(|pref| ids.iter().any(|id| id == pref))
-            && preferred_node_group.is_none()
-        {
-            preferred_node_group = Some(group_name.clone());
-        }
-        all_endpoint_ids.extend(ids.iter().cloned());
-    }
-
-    let mut hq_members = node_group_names.clone();
-    hq_members.extend(all_endpoint_ids.iter().cloned());
-    let mut select_members = node_group_names.clone();
-    select_members.push("💎 高质量".to_owned());
-    select_members.extend(all_endpoint_ids.iter().cloned());
-
-    let mut groups = Vec::with_capacity(nodes.len() + 30);
-    groups.push(select_group(
-        "🔒 高质量",
-        hq_members,
-        preferred_node_group.clone(),
-    ));
-    groups.push(fallback_group(
-        "💎 高质量",
-        true,
-        OUTER_GROUP_INTERVAL_SECS,
-        OUTER_GROUP_MAX_FAILED_TIMES,
-        vec![
-            "🔒 高质量".to_owned(),
-            "🤯 落地".to_owned(),
-            "🤯 All".to_owned(),
-        ],
-    ));
-    for (_, group_name, ids) in nodes {
-        groups.push(fallback_group(
-            &group_name,
-            false,
-            NODE_GROUP_INTERVAL_SECS,
-            NODE_GROUP_MAX_FAILED_TIMES,
-            ids,
-        ));
-    }
-    groups.push(url_test_group("🔒 落地", false, node_group_names.clone()));
-    groups.push(url_test_group("🤯 落地", true, all_endpoint_ids.clone()));
-    groups.push(url_test_group("🤯 All", true, node_group_names));
-    groups.push(select_group(
-        "🚀 节点选择",
-        select_members,
-        preferred_node_group,
-    ));
-    groups.push(fallback_group(
-        "💎 节点选择",
-        true,
-        OUTER_GROUP_INTERVAL_SECS,
-        OUTER_GROUP_MAX_FAILED_TIMES,
-        vec![
-            "🚀 节点选择".to_owned(),
-            "🤯 落地".to_owned(),
-            "🤯 All".to_owned(),
-        ],
-    ));
-
-    let standard_prefix = [
-        "💎 节点选择",
-        "💎 高质量",
-        "🗽 大流量",
-        "🎯 全球直连",
-        "🛑 全球拦截",
-    ];
-    groups.push(select_group(
-        "🐟 漏网之鱼",
-        extended_business_members(&standard_prefix, &all_endpoint_ids),
-        None,
-    ));
-    groups.push(select_group(
-        "🗽 大流量",
-        extended_business_members(
-            &["💎 节点选择", "💎 高质量", "🎯 全球直连"],
-            &all_endpoint_ids,
-        ),
-        None,
-    ));
-    groups.push(select_group(
-        "📥 BT",
-        vec!["🎯 全球直连".to_owned(), "🗽 大流量".to_owned()],
-        None,
-    ));
-    for name in [
-        "🤖 AI",
-        "🎥 NETFLIX",
-        "🌍 国外媒体",
-        "Ⓜ️ 微软服务",
-        "Xbox",
-        "🎮 Steam",
-        "🎮 Steam CN",
-        "🎶 Spotify",
-        "📲 电报信息",
-        "👨‍💻 Dev",
-        "🍎 苹果服务",
-        "📢 谷歌FCM",
-    ] {
-        groups.push(select_group(
-            name,
-            extended_business_members(&standard_prefix, &all_endpoint_ids),
-            None,
-        ));
-    }
-    groups.push(select_group(
-        "🌏 国内媒体",
-        vec!["🎯 全球直连".to_owned(), "🚀 节点选择".to_owned()],
-        None,
-    ));
-    groups.push(select_group(
-        "💥 STUN",
-        vec![
-            "🎯 全球直连".to_owned(),
-            "💎 节点选择".to_owned(),
-            "🛑 全球拦截".to_owned(),
-        ],
-        None,
-    ));
-    groups.push(select_group(
-        "⛔️ 广告拦截",
-        vec![
-            "🛑 全球拦截".to_owned(),
-            "🎯 全球直连".to_owned(),
-            "💎 节点选择".to_owned(),
-        ],
-        None,
-    ));
-    groups.push(select_group(
-        "🚫 运营劫持",
-        vec![
-            "🛑 全球拦截".to_owned(),
-            "🎯 全球直连".to_owned(),
-            "💎 节点选择".to_owned(),
-        ],
-        None,
-    ));
-    groups.push(select_group("🎯 全球直连", vec!["DIRECT".to_owned()], None));
-    groups.push(select_group(
-        "🛑 全球拦截",
-        vec!["REJECT".to_owned(), "DIRECT".to_owned()],
-        None,
-    ));
-    groups.push(select_group(
-        "🍃 应用净化",
-        vec!["REJECT".to_owned(), "DIRECT".to_owned()],
-        None,
-    ));
-    groups
+/// Synthesizes blueprint groups plus `🛣️` relay groups and `*-chain` TCP multi-path endpoints.
+pub(crate) fn build_blueprint_policy(
+    endpoints: &[Endpoint],
+    preferred_selected: Option<&str>,
+) -> (Vec<Endpoint>, Vec<ProxyGroup>) {
+    chains::build_blueprint_policy_inner(endpoints, preferred_selected, true)
 }
 
 const BLUEPRINT_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -655,11 +459,12 @@ const BLUEPRINT_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// and an all-rejected set degrades cleanly to the stopped empty-projection state.
 pub(crate) fn sync_projection_blueprint(
     config: &mut crate::config::ClientConfig,
-    endpoints: &[Endpoint],
+    endpoints: &mut Vec<Endpoint>,
 ) {
     let Some(projection) = config.projection.as_ref() else {
         return;
     };
+    endpoints.retain(|ep| ep.server.dialer_proxy.is_none());
     if endpoints.is_empty() {
         if config.routing.mode != crate::routing::RoutingMode::Direct {
             config.routing.mode = crate::routing::RoutingMode::Global;
@@ -670,6 +475,7 @@ pub(crate) fn sync_projection_blueprint(
                 .group_selections
                 .retain(|name, _| name == "GLOBAL");
         }
+        config.routing.group_locks.clear();
         config.routing.subscription_rules.clear();
         config.routing.proxy_groups.clear();
         config.routing.rule_providers.clear();
@@ -679,12 +485,27 @@ pub(crate) fn sync_projection_blueprint(
     }
     let preferred_ref = (!projection.preferred_selected.is_empty())
         .then_some(projection.preferred_selected.as_str());
-    let groups = build_blueprint_groups(endpoints, preferred_ref);
+    let (policy_endpoints, groups) = build_blueprint_policy(endpoints, preferred_ref);
+    *endpoints = policy_endpoints;
     let names: BTreeSet<&str> = groups.iter().map(|group| group.name.as_str()).collect();
+    let dynamic_names: BTreeSet<&str> = groups
+        .iter()
+        .filter(|group| {
+            matches!(
+                group.kind,
+                GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+            )
+        })
+        .map(|group| group.name.as_str())
+        .collect();
     config
         .routing
         .group_selections
         .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+    config
+        .routing
+        .group_locks
+        .retain(|name, _| dynamic_names.contains(name.as_str()));
     config.routing.proxy_groups = groups;
 }
 

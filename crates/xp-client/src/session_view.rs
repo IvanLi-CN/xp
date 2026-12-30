@@ -2,14 +2,14 @@
 
 use crate::config::{ClientConfig, ClientIngressMode, ProjectedQuotaReset, ProjectionQuotaLimit};
 use crate::metrics::MetricsSnapshot;
-use crate::policy_groups::{
-    CompiledGroup, CompiledGroups, GroupMember, GroupType, HealthRegistry, PolicyContext,
-    PolicyEndpoint,
-};
+use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
 use crate::routing::{RoutingConfig, RoutingMode, RuleDiagnostic, RuleProviderBehavior};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+
+#[path = "session_view_groups.rs"]
+mod groups;
 
 /// Top-level snapshot pushed into the shared Slint UI crate.
 #[derive(Debug, Clone)]
@@ -44,6 +44,7 @@ pub struct SessionView {
     pub local_match_line: Option<usize>,
     pub has_match_rule: bool,
     pub groups: Vec<PolicyGroupView>,
+    pub hidden_groups: Vec<PolicyGroupView>,
     pub rules: Vec<RuleRowView>,
     pub diagnostics: Vec<RuleDiagnostic>,
     pub providers: Vec<RuleProviderView>,
@@ -64,7 +65,13 @@ pub struct PolicyGroupView {
     pub name: String,
     pub kind_label: String,
     pub is_select: bool,
+    pub is_dynamic: bool,
     pub is_global_active: bool,
+    pub hidden: bool,
+    pub order_index: usize,
+    pub locked: bool,
+    pub locked_member_label: String,
+    pub dry_run_text: String,
     pub resolution_text: String,
     pub latency_text: String,
     pub latency_med: bool,
@@ -82,6 +89,8 @@ pub struct GroupMemberView {
     pub latency_med: bool,
     pub has_latency: bool,
     pub selected: bool,
+    pub locked: bool,
+    pub dry_run_selected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,12 +153,16 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         .endpoints
         .iter()
         .map(|ep| {
-            let label = match ep.server.transport {
+            let base = match ep.server.transport {
                 crate::config::TransportConfig::Reality { .. } => "VLESS · REALITY",
                 crate::config::TransportConfig::Ss2022 { .. } => "SS2022",
                 crate::config::TransportConfig::Hysteria2 { .. } => "Hysteria2",
             };
-            (ep.id.clone(), label.to_owned())
+            let label = match &ep.server.dialer_proxy {
+                Some(dp) => format!("{base} · 经 {dp}"),
+                None => base.to_owned(),
+            };
+            (ep.id.clone(), label)
         })
         .collect();
     let compiled = if inputs.live_routing.is_none() {
@@ -181,7 +194,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
             || !config.routing.subscription_rules.is_empty()
             || !config.routing.rule_providers.is_empty());
 
-    let groups = build_groups_view(
+    let (groups, hidden_groups) = groups::build_groups_views(
         config,
         groups_compiled,
         &endpoint_names,
@@ -313,6 +326,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         local_match_line,
         has_match_rule,
         groups,
+        hidden_groups,
         rules,
         diagnostics,
         providers,
@@ -333,241 +347,6 @@ fn chip(label: &str, snippet: &str) -> SyntaxChipView {
     SyntaxChipView {
         label: label.to_owned(),
         snippet: snippet.to_owned(),
-    }
-}
-
-fn build_groups_view(
-    config: &ClientConfig,
-    compiled: Option<&CompiledGroups>,
-    endpoint_names: &BTreeMap<String, String>,
-    endpoint_kinds: &BTreeMap<String, String>,
-    health: Option<&HealthRegistry>,
-) -> Vec<PolicyGroupView> {
-    let Some(compiled) = compiled else {
-        return Vec::new();
-    };
-    let mut order: Vec<String> = Vec::new();
-    if config.routing.mode == RoutingMode::Global {
-        order.push("GLOBAL".to_owned());
-    }
-    for group in &config.routing.proxy_groups {
-        if !group.hidden {
-            order.push(group.name.clone());
-        }
-    }
-    if config.routing.mode != RoutingMode::Global {
-        order.push("GLOBAL".to_owned());
-    }
-
-    order
-        .into_iter()
-        .filter_map(|name| {
-            let group = compiled.groups().get(&name)?;
-            Some(group_view(
-                config,
-                compiled,
-                group,
-                endpoint_names,
-                endpoint_kinds,
-                health,
-            ))
-        })
-        .collect()
-}
-
-fn group_view(
-    config: &ClientConfig,
-    compiled: &CompiledGroups,
-    group: &CompiledGroup,
-    endpoint_names: &BTreeMap<String, String>,
-    endpoint_kinds: &BTreeMap<String, String>,
-    health: Option<&HealthRegistry>,
-) -> PolicyGroupView {
-    let is_select = group.kind == GroupType::Select;
-    let is_global_active = group.name == "GLOBAL" && config.routing.mode == RoutingMode::Global;
-    let kind_label = if group.name == "GLOBAL" {
-        if is_global_active {
-            "Select · 全局生效"
-        } else {
-            "Select · 仅全局模式"
-        }
-    } else {
-        match group.kind {
-            GroupType::Select => "Select",
-            GroupType::UrlTest => "URLTest",
-            GroupType::Fallback => "Fallback",
-            GroupType::LoadBalance => "LoadBalance",
-            GroupType::Relay => "Relay",
-        }
-    }
-    .to_owned();
-
-    let resolved =
-        compiled.resolve_target_readonly(&crate::routing::PolicyTarget::Group(group.name.clone()));
-    let selected_member = if is_select {
-        compiled
-            .chosen_member_readonly(&group.name)
-            .or_else(|| group.selected.clone())
-            .or_else(|| group.default_selected.clone())
-    } else {
-        None
-    };
-
-    let (leaf_name, lat_opt) = match &resolved {
-        crate::routing::ResolvedTarget::Direct => ("DIRECT".to_owned(), None),
-        crate::routing::ResolvedTarget::Reject => ("REJECT".to_owned(), None),
-        crate::routing::ResolvedTarget::Proxy => ("PROXY".to_owned(), None),
-        crate::routing::ResolvedTarget::Endpoint(id) => {
-            let label = endpoint_names
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| id.clone());
-            let lat = lookup_latency(health, id, group.url.as_deref());
-            (label, lat)
-        }
-    };
-    let resolution_text = match &selected_member {
-        Some(member) => {
-            let direct = member_label(member, endpoint_names);
-            if direct != leaf_name && leaf_name != "DIRECT" && leaf_name != "REJECT" {
-                format!("{direct} -> {leaf_name}")
-            } else {
-                leaf_name.clone()
-            }
-        }
-        None => leaf_name.clone(),
-    };
-    let (latency_text, latency_med, has_latency) = format_latency(lat_opt);
-    let auto_note = match group.kind {
-        GroupType::UrlTest => {
-            let interval = group
-                .interval
-                .unwrap_or(crate::policy_groups::DEFAULT_PROBE_INTERVAL_SECS);
-            let tol = group.tolerance.unwrap_or(0);
-            format!("URLTest · {interval}s · 容差 {tol}ms · 自动探测选择")
-        }
-        GroupType::Fallback => {
-            let interval = group
-                .interval
-                .unwrap_or(crate::policy_groups::DEFAULT_PROBE_INTERVAL_SECS);
-            format!("Fallback · {interval}s · 自动回退选择")
-        }
-        GroupType::LoadBalance => "LoadBalance · round-robin · 自动轮询".to_owned(),
-        _ => String::new(),
-    };
-
-    let members = group
-        .members
-        .iter()
-        .map(|member| {
-            let selected = match &selected_member {
-                Some(sel) => sel == member,
-                None => match (member, &resolved) {
-                    (GroupMember::Endpoint(id), crate::routing::ResolvedTarget::Endpoint(rid)) => {
-                        id == rid
-                    }
-                    (GroupMember::Direct, crate::routing::ResolvedTarget::Direct) => true,
-                    (GroupMember::Reject, crate::routing::ResolvedTarget::Reject) => true,
-                    _ => false,
-                },
-            };
-            let raw_id = member_raw_id(member);
-            let name = member_label(member, endpoint_names);
-            let (meta, lat) = match member {
-                GroupMember::Direct => ("直连出站".to_owned(), None),
-                GroupMember::Reject => ("拒绝连接".to_owned(), None),
-                GroupMember::Proxy => ("当前节点".to_owned(), None),
-                GroupMember::Endpoint(id) => (
-                    endpoint_kinds
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_else(|| "节点".to_owned()),
-                    lookup_latency(health, id, group.url.as_deref()),
-                ),
-                GroupMember::Group(child) => {
-                    let sub_kind = compiled
-                        .groups()
-                        .get(child)
-                        .map(|g| match g.kind {
-                            GroupType::Select => "Select",
-                            GroupType::UrlTest => "URLTest",
-                            GroupType::Fallback => "Fallback",
-                            GroupType::LoadBalance => "LoadBalance",
-                            GroupType::Relay => "Relay",
-                        })
-                        .unwrap_or("策略组");
-                    (sub_kind.to_owned(), None)
-                }
-            };
-            let (latency_text, latency_med, has_latency) = format_latency(lat);
-            GroupMemberView {
-                name,
-                raw_id,
-                meta,
-                latency_text,
-                latency_med,
-                has_latency,
-                selected,
-            }
-        })
-        .collect();
-
-    PolicyGroupView {
-        name: group.name.clone(),
-        kind_label,
-        is_select,
-        is_global_active,
-        resolution_text,
-        latency_text,
-        latency_med,
-        has_latency,
-        auto_note,
-        members,
-    }
-}
-
-fn member_label(member: &GroupMember, endpoint_names: &BTreeMap<String, String>) -> String {
-    match member {
-        GroupMember::Direct => "DIRECT".to_owned(),
-        GroupMember::Reject => "REJECT".to_owned(),
-        GroupMember::Proxy => "PROXY".to_owned(),
-        GroupMember::Group(name) => name.clone(),
-        GroupMember::Endpoint(id) => endpoint_names
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| id.clone()),
-    }
-}
-
-fn member_raw_id(member: &GroupMember) -> String {
-    match member {
-        GroupMember::Direct => "DIRECT".to_owned(),
-        GroupMember::Reject => "REJECT".to_owned(),
-        GroupMember::Proxy => "PROXY".to_owned(),
-        GroupMember::Group(name) => name.clone(),
-        GroupMember::Endpoint(id) => id.clone(),
-    }
-}
-
-fn lookup_latency(
-    health: Option<&HealthRegistry>,
-    endpoint_id: &str,
-    url: Option<&str>,
-) -> Option<u64> {
-    let registry = health?;
-    match url {
-        Some(probe_url) => registry
-            .endpoint(endpoint_id, Some(probe_url))
-            .filter(|h| h.healthy)
-            .map(|h| h.latency_ms),
-        None => registry.any_healthy_latency(endpoint_id),
-    }
-}
-
-fn format_latency(lat: Option<u64>) -> (String, bool, bool) {
-    match lat {
-        Some(ms) => (format!("{ms} ms"), ms >= 65, true),
-        None => (String::new(), false, false),
     }
 }
 

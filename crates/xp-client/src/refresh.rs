@@ -499,6 +499,7 @@ mod tests {
             node_name: Some("n1".to_owned()),
             region: None,
             server: crate::config::ServerConfig {
+                dialer_proxy: None,
                 address: "1.example.com:8388".to_owned(),
                 transport: crate::config::TransportConfig::Ss2022 {
                     server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),

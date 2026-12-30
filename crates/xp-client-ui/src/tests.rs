@@ -233,3 +233,121 @@ fn android_back_key_navigates_subpages_without_exiting_until_root() {
     // Back on root home stays unhandled so Android finishes Activity normally.
     assert_eq!(send_back(&win), (false, false));
 }
+
+#[test]
+fn hidden_groups_toggle_and_dynamic_lock_callbacks_work() {
+    use slint::Model;
+
+    let _sw = init_headless_platform();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_path = scratch_config();
+    let session = Arc::new(Mutex::new(
+        ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).expect("session"),
+    ));
+    let sample = r#"
+mode: rule
+proxies:
+  - name: US-A
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+  - name: US-B
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AwMDAwMDAwMDAwMDAwMDAw=="
+proxy-groups:
+  - name: Main
+    type: select
+    proxies:
+      - HiddenFB
+  - name: HiddenFB
+    type: fallback
+    hidden: true
+    proxies:
+      - US-A
+      - US-B
+rules:
+  - MATCH,Main
+"#;
+    rt.block_on(async {
+        session
+            .lock()
+            .await
+            .import_text_or_url(sample)
+            .await
+            .expect("import");
+    });
+
+    let win = MainWindow::new().expect("create main window");
+    let controller = UiController::new(
+        &win,
+        Arc::clone(&session),
+        rt.handle().clone(),
+        None,
+        UiOptions::default(),
+    );
+    controller.refresh_now();
+
+    assert_eq!(win.get_hidden_group_count(), 1);
+    assert!(!win.get_show_hidden_groups());
+    assert_eq!(win.get_groups().row_count(), 2);
+
+    // Reveal hidden groups directly through the filter and refresh synchronously.
+    controller
+        .filters()
+        .lock()
+        .expect("filters")
+        .show_hidden_groups = true;
+    controller.refresh_now();
+    let groups = win.get_groups();
+    assert_eq!(groups.row_count(), 3);
+    let hidden_fb = groups.row_data(1).expect("HiddenFB in natural order");
+    assert_eq!(hidden_fb.name.as_str(), "HiddenFB");
+    assert!(hidden_fb.hidden);
+    assert!(!hidden_fb.locked);
+
+    // Lock onto US-B via session API and confirm UI reflects lock and dry-run status.
+    rt.block_on(async {
+        session
+            .lock()
+            .await
+            .lock_group_member("HiddenFB", "US-B")
+            .await
+            .expect("lock");
+    });
+    controller.refresh_now();
+    let locked_fb = win.get_groups().row_data(1).expect("locked HiddenFB");
+    assert!(locked_fb.locked);
+    assert!(locked_fb.dry_run_text.as_str().contains("US-A"));
+
+    // Unlock and verify lock clears cleanly.
+    rt.block_on(async {
+        session
+            .lock()
+            .await
+            .unlock_group("HiddenFB")
+            .await
+            .expect("unlock");
+    });
+    controller.refresh_now();
+    let unlocked_fb = win.get_groups().row_data(1).expect("unlocked HiddenFB");
+    assert!(!unlocked_fb.locked);
+    assert!(unlocked_fb.dry_run_text.is_empty());
+
+    // Invoke UI toggle/lock/unlock callbacks to confirm they wire without panicking.
+    win.invoke_toggle_hidden_groups();
+    win.invoke_lock_group_current("HiddenFB".into());
+    win.invoke_unlock_group("HiddenFB".into());
+
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -449,10 +449,13 @@ impl Netstack {
                             .as_deref()
                             .map(|h| format!(" ({h})"))
                             .unwrap_or_default();
-                        crate::client_log::warn(format!(
-                            "flow to {}{note} failed: {error}",
-                            local.addr
-                        ));
+                        let text = error.to_string();
+                        let head: String = text.chars().take(48).collect();
+                        crate::client_log::warn_throttled(
+                            &format!("relay:{head}"),
+                            std::time::Duration::from_secs(10),
+                            format!("flow to {}{note} failed: {text}", local.addr),
+                        );
                     }
                 }
                 shared.flow_done.store(true, Ordering::Release);
@@ -677,9 +680,24 @@ async fn pump_flow(
         ),
         _ => (target, None),
     };
-    let flow = dispatcher
+    let flow = match dispatcher
         .connect_routed_flow(&snapshot, &dial_target, &decision, fallback_ip)
-        .await?;
+        .await
+    {
+        Ok(flow) => flow,
+        Err(error) => {
+            let dest = format!("{}:{}", dial_target.host, dial_target.port);
+            crate::dispatch::log_flow_failure(
+                "TUN",
+                &dest,
+                domain.as_deref(),
+                &snapshot,
+                &decision,
+                &error,
+            );
+            return Ok(());
+        }
+    };
     match decision.target {
         ResolvedTarget::Direct => metrics.direct_flows.fetch_add(1, Ordering::Relaxed),
         ResolvedTarget::Proxy | ResolvedTarget::Endpoint(_) => {

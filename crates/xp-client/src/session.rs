@@ -150,25 +150,35 @@ impl ClientSession {
         runtime.attach_local_proxy(listener)
     }
 
+    /// Immediately evicts cached DNS answers and active transport pools if connected.
+    pub async fn reset_pools(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.reset_pools().await;
+        }
+    }
+
     /// Updates outbound protection and rebuilds pools after Wi-Fi/cellular roaming or wake.
     pub async fn notify_network_changed(
         &mut self,
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<()> {
-        self.protector = protector.clone();
         if let Some(runtime) = &self.runtime {
             runtime
-                .notify_network_changed(&self.config, protector)
+                .notify_network_changed(&self.config, protector.clone())
                 .await?;
         }
+        self.protector = protector;
         Ok(())
     }
 
     /// Switches routing mode, persists atomically, and hot-reloads the running snapshot.
     pub async fn set_routing_mode(&mut self, mode: RoutingMode) -> Result<()> {
+        let prev = self.config.routing.mode;
         let mut candidate = self.config.clone();
         candidate.routing.mode = mode;
-        self.commit_config(candidate).await
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!("routing mode changed: {prev:?} -> {mode:?}"));
+        Ok(())
     }
 
     /// Persists a manual selection for a `Select` policy group (including `GLOBAL`).
@@ -195,7 +205,100 @@ impl ClientSession {
                 candidate.selected.clear();
             }
         }
-        self.commit_config(candidate).await
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!(
+            "group selection updated: '{group_name}' -> '{member}'"
+        ));
+        Ok(())
+    }
+
+    /// Locks a dynamic policy group onto `member` while keeping dry-run probing active.
+    pub async fn lock_group_member(&mut self, group_name: &str, member: &str) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let resolved_member = candidate
+            .endpoints
+            .iter()
+            .find(|ep| ep.id == member || ep.name == member)
+            .map(|ep| ep.id.clone())
+            .unwrap_or_else(|| member.to_owned());
+        candidate
+            .routing
+            .group_locks
+            .insert(group_name.to_owned(), resolved_member);
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!(
+            "group '{group_name}' locked to '{member}' (dry-run fallback enabled)"
+        ));
+        Ok(())
+    }
+
+    /// Locks a dynamic policy group onto its currently active member, returning its display label.
+    pub async fn lock_group_current(&mut self, group_name: &str) -> Result<String> {
+        use crate::policy_groups::{GroupMember, PolicyContext, PolicyEndpoint};
+        let live_snapshot = self.runtime.as_ref().map(|rt| rt.dispatcher().snapshot());
+        let offline = if live_snapshot.is_none() {
+            let policy_endpoints: Vec<PolicyEndpoint> = self
+                .config
+                .endpoints
+                .iter()
+                .map(|ep| PolicyEndpoint {
+                    id: ep.id.clone(),
+                    name: ep.name.clone(),
+                })
+                .collect();
+            let selected_id = self.config.effective_selected_id();
+            let ctx = PolicyContext {
+                endpoints: &policy_endpoints,
+                selected_endpoint: (!selected_id.is_empty()).then_some(selected_id.as_str()),
+                legacy_server: self.config.server.is_some(),
+            };
+            Some(
+                self.config
+                    .routing
+                    .compile_with_context(self.profile.max_rules(), ctx)?,
+            )
+        } else {
+            None
+        };
+        let compiled = live_snapshot
+            .as_deref()
+            .map(|snapshot| &snapshot.rules.groups)
+            .or_else(|| offline.as_ref().map(|rules| &rules.groups))
+            .context("routing policy unavailable")?;
+        let member = compiled
+            .chosen_member_readonly(group_name)
+            .with_context(|| format!("group '{group_name}' has no active member to lock"))?;
+        let (raw_id, label) = match member {
+            GroupMember::Direct => ("DIRECT".to_owned(), "DIRECT".to_owned()),
+            GroupMember::Reject => ("REJECT".to_owned(), "REJECT".to_owned()),
+            GroupMember::Proxy => ("PROXY".to_owned(), "PROXY".to_owned()),
+            GroupMember::Group(name) => (name.clone(), name),
+            GroupMember::Endpoint(id) => {
+                let name = self
+                    .config
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.id == id)
+                    .map(|ep| ep.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                (id, name)
+            }
+        };
+        drop(live_snapshot);
+        self.lock_group_member(group_name, &raw_id).await?;
+        Ok(label)
+    }
+
+    /// Releases any manual lock on `group_name`, resuming automatic selection.
+    pub async fn unlock_group(&mut self, group_name: &str) -> Result<()> {
+        let mut candidate = self.config.clone();
+        if candidate.routing.group_locks.remove(group_name).is_some() {
+            self.commit_config(candidate).await?;
+            crate::client_log::info(format!(
+                "group '{group_name}' unlocked (auto-selection resumed)"
+            ));
+        }
+        Ok(())
     }
 
     /// Strictly validates and applies raw Mihomo local rule lines without losing comments.
@@ -215,6 +318,7 @@ impl ClientSession {
             })
             .count();
         self.commit_config(candidate).await?;
+        crate::client_log::info(format!("local rules updated: count={count}"));
         Ok(count)
     }
 
@@ -302,9 +406,22 @@ impl ClientSession {
         match result {
             Ok(count) => {
                 self.last_sync_error = None;
+                let kind = if self.config.projection.is_some() {
+                    "xp-client"
+                } else {
+                    "subscription"
+                };
+                crate::client_log::info(format!(
+                    "subscription imported: kind={kind} endpoints={count} groups={} \
+                     providers={} mode={:?}",
+                    self.config.routing.proxy_groups.len(),
+                    self.config.routing.rule_providers.len(),
+                    self.config.routing.mode,
+                ));
                 Ok(count)
             }
             Err(error) => {
+                crate::client_log::warn(format!("subscription import failed: {error:#}"));
                 self.last_sync_error = Some(format!("{error:#}"));
                 Err(error)
             }

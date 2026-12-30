@@ -41,6 +41,95 @@ pub struct RoutingSnapshot {
     pub endpoint_key: Option<String>,
     /// Server/transport fingerprint per endpoint id, used to discard stale health state.
     pub endpoint_fingerprints: BTreeMap<String, String>,
+    /// Human-readable `name (protocol)` display labels keyed by endpoint id.
+    pub endpoint_labels: BTreeMap<String, String>,
+}
+
+impl RoutingSnapshot {
+    pub fn endpoint_label(&self, id: &str) -> String {
+        if id == crate::policy_groups::DIRECT_PROBE_ID {
+            return "DIRECT".to_owned();
+        }
+        if let Some(label) = self.endpoint_labels.get(id) {
+            if id.is_empty() {
+                return label.clone();
+            }
+            let short: String = id.chars().take(8).collect();
+            return format!("{label} [{short}]");
+        }
+        id.to_owned()
+    }
+
+    pub fn format_target(&self, target: &ResolvedTarget) -> String {
+        match target {
+            ResolvedTarget::Direct => "DIRECT".to_owned(),
+            ResolvedTarget::Reject => "REJECT".to_owned(),
+            ResolvedTarget::Proxy => "PROXY".to_owned(),
+            ResolvedTarget::Endpoint(id) => self.endpoint_label(id),
+        }
+    }
+
+    pub fn format_group_member(&self, member: &crate::policy_groups::GroupMember) -> String {
+        match member {
+            crate::policy_groups::GroupMember::Direct => "DIRECT".to_owned(),
+            crate::policy_groups::GroupMember::Reject => "REJECT".to_owned(),
+            crate::policy_groups::GroupMember::Proxy => "PROXY".to_owned(),
+            crate::policy_groups::GroupMember::Group(name) => name.clone(),
+            crate::policy_groups::GroupMember::Endpoint(id) => self.endpoint_label(id),
+        }
+    }
+
+    pub fn format_dns_route(&self, route: &DnsRoute) -> String {
+        match route {
+            DnsRoute::Direct => "DIRECT".to_owned(),
+            DnsRoute::Reject => "REJECT".to_owned(),
+            DnsRoute::Endpoint(id) => self.endpoint_label(id),
+        }
+    }
+
+    pub fn format_route_context(&self, decision: &RouteDecision) -> String {
+        let target = self.format_target(&decision.target);
+        if decision.dynamic_groups.is_empty() {
+            format!("via={target}")
+        } else {
+            format!(
+                "via={target} groups=[{}]",
+                decision.dynamic_groups.join(" -> ")
+            )
+        }
+    }
+}
+
+pub(crate) fn log_flow_failure(
+    inbound: &str,
+    dest: &str,
+    domain: Option<&str>,
+    snapshot: &RoutingSnapshot,
+    decision: &RouteDecision,
+    error: &io::Error,
+) {
+    let err_text = error.to_string();
+    let (class, suffix): (std::borrow::Cow<'_, str>, &'static str) =
+        if err_text.contains("hysteria2 outbound reconnect is cooling down") {
+            ("hy2_cooldown".into(), "")
+        } else if err_text.contains("QUIC connection failed") {
+            ("quic_failed".into(), "")
+        } else if err_text.contains("direct dial timed out") {
+            ("direct_timeout".into(), "")
+        } else if err_text.contains("target rejected:") {
+            ("target_rejected".into(), " (tunnel healthy)")
+        } else {
+            (err_text.chars().take(48).collect::<String>().into(), "")
+        };
+    let target = snapshot.format_target(&decision.target);
+    let key = format!("flow:{target}:{class}");
+    let note = domain.map(|h| format!(" ({h})")).unwrap_or_default();
+    let ctx = snapshot.format_route_context(decision);
+    crate::client_log::warn_throttled(
+        &key,
+        std::time::Duration::from_secs(10),
+        format!("{inbound} flow to {dest}{note} {ctx} failed: {err_text}{suffix}"),
+    );
 }
 
 impl RoutingSnapshot {
@@ -109,63 +198,88 @@ impl RoutingSnapshot {
     /// Path used for the DNS upstream. Global mode follows the `GLOBAL` group, matching the
     /// data plane; a rejected or unavailable `GLOBAL` selection must not fall back to WAN.
     pub fn dns_route(&self) -> DnsRoute {
+        self.dns_route_with_lock().0
+    }
+
+    pub(crate) fn dns_route_with_lock(&self) -> (DnsRoute, bool) {
         match self.mode {
-            RoutingMode::Direct => DnsRoute::Direct,
-            RoutingMode::Global => match self
-                .rules
-                .resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned()))
-            {
-                ResolvedTarget::Endpoint(id) if self.pools.contains_key(&id) => {
-                    DnsRoute::Endpoint(id)
-                }
-                ResolvedTarget::Endpoint(_) => DnsRoute::Reject,
-                ResolvedTarget::Proxy => self
-                    .selected_endpoint
-                    .clone()
-                    .filter(|id| self.pools.contains_key(id))
-                    .map(DnsRoute::Endpoint)
-                    .unwrap_or(DnsRoute::Reject),
-                ResolvedTarget::Direct => DnsRoute::Direct,
-                ResolvedTarget::Reject => DnsRoute::Reject,
-            },
-            RoutingMode::Rule => {
-                if self.pools.is_empty() {
-                    DnsRoute::Direct
-                } else if let Some(id) = self.rules.groups.preferred_rule_dns_endpoint(&self.pools)
+            RoutingMode::Direct => (DnsRoute::Direct, false),
+            RoutingMode::Global => {
+                let route = match self
+                    .rules
+                    .resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned()))
                 {
-                    DnsRoute::Endpoint(id)
-                } else {
-                    let health = self.rules.groups.health();
-                    let pick_healthy_if_bad = |id: String| {
-                        if health.is_known_unhealthy(&id) {
-                            let mut keys: Vec<&String> = self.pools.keys().collect();
-                            keys.sort();
-                            keys.into_iter()
-                                .find(|cand| health.is_known_healthy(cand))
-                                .cloned()
-                                .unwrap_or(id)
-                        } else {
-                            id
-                        }
-                    };
-                    if let Some(id) = self.rules.default_match_endpoint(&self.pools) {
-                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
-                    } else if let Some(id) = self
+                    ResolvedTarget::Endpoint(id) if self.pools.contains_key(&id) => {
+                        DnsRoute::Endpoint(id)
+                    }
+                    ResolvedTarget::Endpoint(_) => DnsRoute::Reject,
+                    ResolvedTarget::Proxy => self
                         .selected_endpoint
                         .clone()
                         .filter(|id| self.pools.contains_key(id))
-                    {
-                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
-                    } else {
-                        let mut keys: Vec<&String> = self.pools.keys().collect();
-                        keys.sort();
-                        keys.iter()
-                            .copied()
-                            .find(|cand| health.is_known_healthy(cand))
-                            .or_else(|| keys.first().copied())
-                            .cloned()
-                            .map(DnsRoute::Endpoint)
-                            .unwrap_or(DnsRoute::Direct)
+                        .map(DnsRoute::Endpoint)
+                        .unwrap_or(DnsRoute::Reject),
+                    ResolvedTarget::Direct => DnsRoute::Direct,
+                    ResolvedTarget::Reject => DnsRoute::Reject,
+                };
+                (route, false)
+            }
+            RoutingMode::Rule => {
+                if self.pools.is_empty() {
+                    return (DnsRoute::Direct, false);
+                }
+                match self.rules.groups.preferred_rule_dns_choice(&self.pools) {
+                    Some(crate::policy_groups::RuleDnsChoice::Endpoint { id, locked }) => {
+                        (DnsRoute::Endpoint(id), locked)
+                    }
+                    Some(crate::policy_groups::RuleDnsChoice::Reject) => (DnsRoute::Reject, true),
+                    None => {
+                        let health = self.rules.groups.health();
+                        let pick_healthy_if_bad = |id: String| {
+                            if health.is_known_unhealthy(&id) {
+                                let mut keys: Vec<&String> = self.pools.keys().collect();
+                                keys.sort();
+                                keys.into_iter()
+                                    .find(|cand| health.is_known_healthy(cand))
+                                    .cloned()
+                                    .unwrap_or(id)
+                            } else {
+                                id
+                            }
+                        };
+                        match self.rules.default_match_dns_choice(&self.pools) {
+                            Some(crate::policy_groups::RuleDnsChoice::Endpoint {
+                                id,
+                                locked: true,
+                            }) => (DnsRoute::Endpoint(id), true),
+                            Some(crate::policy_groups::RuleDnsChoice::Endpoint {
+                                id,
+                                locked: false,
+                            }) => (DnsRoute::Endpoint(pick_healthy_if_bad(id)), false),
+                            Some(crate::policy_groups::RuleDnsChoice::Reject) => {
+                                (DnsRoute::Reject, true)
+                            }
+                            None => {
+                                let route = if let Some(id) = self
+                                    .selected_endpoint
+                                    .clone()
+                                    .filter(|id| self.pools.contains_key(id))
+                                {
+                                    DnsRoute::Endpoint(pick_healthy_if_bad(id))
+                                } else {
+                                    let mut keys: Vec<&String> = self.pools.keys().collect();
+                                    keys.sort();
+                                    keys.iter()
+                                        .copied()
+                                        .find(|cand| health.is_known_healthy(cand))
+                                        .or_else(|| keys.first().copied())
+                                        .cloned()
+                                        .map(DnsRoute::Endpoint)
+                                        .unwrap_or(DnsRoute::Direct)
+                                };
+                                (route, false)
+                            }
+                        }
                     }
                 }
             }
@@ -174,6 +288,12 @@ impl RoutingSnapshot {
 
     fn pool_for(&self, id: &str) -> Option<&Arc<Pool>> {
         self.pools.get(id)
+    }
+
+    pub async fn reset_pools(&self) {
+        for pool in self.pools.values() {
+            pool.reset().await;
+        }
     }
 }
 
@@ -207,6 +327,10 @@ impl Dispatcher {
 
     pub fn change_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.changed)
+    }
+
+    pub async fn reset_pools(&self) {
+        self.snapshot.load_full().reset_pools().await;
     }
 
     /// Opens one already-decided flow using the snapshot that chose its path.
@@ -299,7 +423,8 @@ impl Dispatcher {
     /// table: the selected mode picks its path, which keeps resolution from recursing.
     pub async fn connect_dns(&self, target: &Target) -> io::Result<Flow> {
         let snapshot = self.snapshot.load_full();
-        match snapshot.dns_route() {
+        let (dns_route, dns_locked) = snapshot.dns_route_with_lock();
+        match dns_route {
             DnsRoute::Direct => {
                 direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream).await
             }
@@ -308,7 +433,7 @@ impl Dispatcher {
                 let pool = snapshot
                     .pool_for(&id)
                     .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
-                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 {
+                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 && !dns_locked {
                     let primary_err =
                         match tokio::time::timeout(RULE_DNS_PRIMARY_TIMEOUT, pool.connect(target))
                             .await
@@ -323,6 +448,16 @@ impl Dispatcher {
                         .backup_rule_dns_endpoint(&snapshot.pools, &id)
                         && let Some(backup_pool) = snapshot.pool_for(&backup_id)
                     {
+                        let primary_label = snapshot.endpoint_label(&id);
+                        let backup_label = snapshot.endpoint_label(&backup_id);
+                        crate::client_log::warn_throttled(
+                            &format!("dns_fallback:{id}"),
+                            std::time::Duration::from_secs(10),
+                            format!(
+                                "dns primary {primary_label} failed ({primary_err}); \
+                                 falling back to {backup_label}"
+                            ),
+                        );
                         return backup_pool
                             .connect(target)
                             .await
@@ -395,17 +530,57 @@ pub(crate) async fn direct_connect_with_fallback(
             }
         }
     };
+    direct_connect_addresses(&addresses, host, protector).await
+}
+
+pub(crate) async fn direct_connect_addresses(
+    addresses: &[SocketAddr],
+    host: &str,
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<Flow> {
+    direct_connect_addresses_with_timeout(addresses, host, protector, DIRECT_DIAL_TIMEOUT, None)
+        .await
+}
+
+pub(crate) async fn direct_connect_addresses_with_timeout(
+    addresses: &[SocketAddr],
+    host: &str,
+    protector: Option<&dyn SocketProtector>,
+    per_addr_timeout: std::time::Duration,
+    total_budget: Option<std::time::Duration>,
+) -> io::Result<Flow> {
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no address for {host}"),
         ));
     }
+    let deadline = total_budget.map(|budget| std::time::Instant::now() + budget);
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
-    for address in addresses {
-        let socket = match address {
-            SocketAddr::V4(_) => TcpSocket::new_v4()?,
-            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    for &address in addresses {
+        let attempt_timeout = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(if last_error.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(io::ErrorKind::TimedOut, "direct dial timed out")
+                    } else {
+                        last_error
+                    });
+                }
+                per_addr_timeout.min(remaining)
+            }
+            None => per_addr_timeout,
+        };
+        let socket = match match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        } {
+            Ok(socket) => socket,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
         };
         if let Some(protector) = protector {
             #[cfg(unix)]
@@ -416,7 +591,7 @@ pub(crate) async fn direct_connect_with_fallback(
             #[cfg(not(unix))]
             protector.protect_none()?;
         }
-        match tokio::time::timeout(DIRECT_DIAL_TIMEOUT, socket.connect(address)).await {
+        match tokio::time::timeout(attempt_timeout, socket.connect(address)).await {
             Ok(Ok(stream)) => return Ok(Box::new(stream)),
             Ok(Err(error)) => last_error = error,
             Err(_) => {

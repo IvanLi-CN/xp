@@ -184,12 +184,27 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             false
         }
     });
+    config.routing.group_locks.retain(|_, value| {
+        if let Some(mapped) = map(value) {
+            *value = mapped;
+            true
+        } else {
+            false
+        }
+    });
     for group in &mut config.routing.proxy_groups {
         group.proxies = std::mem::take(&mut group.proxies)
             .into_iter()
             .filter_map(|member| map(&member))
             .collect();
         group.default_selected = group.default_selected.take().and_then(|value| map(&value));
+    }
+    for endpoint in &mut config.endpoints {
+        if let Some(dp) = endpoint.server.dialer_proxy.as_deref()
+            && let Some(mapped) = map(dp)
+        {
+            endpoint.server.dialer_proxy = Some(mapped);
+        }
     }
     config.routing.rules = remap_local_rule_targets(
         std::mem::take(&mut config.routing.rules),
@@ -354,26 +369,44 @@ pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
             .routing
             .group_selections
             .retain(|name, _| !fail_closed.contains(name));
-        if empty.is_empty() {
-            break;
-        }
         config
             .routing
-            .proxy_groups
-            .retain(|group| !empty.contains(&group.name));
-        config
-            .routing
-            .group_selections
-            .retain(|name, value| !empty.contains(name) && !empty.contains(value));
-        for group in &mut config.routing.proxy_groups {
-            group.proxies.retain(|member| !empty.contains(member));
-            if group
-                .default_selected
-                .as_deref()
-                .is_some_and(|member| empty.contains(member))
-            {
-                group.default_selected = None;
+            .group_locks
+            .retain(|name, _| !fail_closed.contains(name));
+        if !empty.is_empty() {
+            config
+                .routing
+                .proxy_groups
+                .retain(|group| !empty.contains(&group.name));
+            config
+                .routing
+                .group_selections
+                .retain(|name, value| !empty.contains(name) && !empty.contains(value));
+            config
+                .routing
+                .group_locks
+                .retain(|name, value| !empty.contains(name) && !empty.contains(value));
+            for group in &mut config.routing.proxy_groups {
+                group.proxies.retain(|member| !empty.contains(member));
+                if group
+                    .default_selected
+                    .as_deref()
+                    .is_some_and(|member| empty.contains(member))
+                {
+                    group.default_selected = None;
+                }
             }
+        }
+        let dropped_refs = crate::subscription::prune_config_dangling_dialer_endpoints(config);
+        if !dropped_refs.is_empty() {
+            let remap = |target: &str| dropped_refs.contains(target).then(|| "REJECT".to_owned());
+            config.routing.rules = std::mem::take(&mut config.routing.rules)
+                .into_iter()
+                .map(|line| remap_local_rule_line(&line, &remap))
+                .collect();
+        }
+        if empty.is_empty() && dropped_refs.is_empty() {
+            break;
         }
     }
 }
@@ -437,6 +470,26 @@ pub(crate) fn prune_invalid_group_selections(config: &mut ClientConfig) {
                 || (legacy_proxy && value.trim().eq_ignore_ascii_case("PROXY"));
         }
         group_members.get(name).is_some_and(|members| {
+            let normalized = normalize(value);
+            members
+                .iter()
+                .any(|member| normalize(member) == normalized || builtin_matches(member, value))
+        })
+    });
+    let dynamic_groups: BTreeMap<String, Vec<String>> = config
+        .routing
+        .proxy_groups
+        .iter()
+        .filter(|group| {
+            matches!(
+                group.kind,
+                GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+            )
+        })
+        .map(|group| (group.name.clone(), group.proxies.clone()))
+        .collect();
+    config.routing.group_locks.retain(|name, value| {
+        dynamic_groups.get(name).is_some_and(|members| {
             let normalized = normalize(value);
             members
                 .iter()
@@ -551,6 +604,7 @@ pub(crate) fn preserve_local_rule_dependencies(
     }
     for name in missing_groups {
         config.routing.group_selections.remove(&name);
+        config.routing.group_locks.remove(&name);
         config.routing.proxy_groups.push(ProxyGroup {
             name,
             kind: GroupType::Select,
@@ -687,10 +741,24 @@ pub(crate) fn apply_imported_report(
         replace_subscription_rules(config, rules);
         if let Some(groups) = groups {
             let names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+            let dynamic_names: BTreeSet<&str> = groups
+                .iter()
+                .filter(|g| {
+                    matches!(
+                        g.kind,
+                        GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+                    )
+                })
+                .map(|g| g.name.as_str())
+                .collect();
             config
                 .routing
                 .group_selections
                 .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+            config
+                .routing
+                .group_locks
+                .retain(|name, _| dynamic_names.contains(name.as_str()));
             config.routing.proxy_groups = groups;
         }
         if let Some(providers) = rule_providers {
@@ -713,8 +781,12 @@ pub(crate) fn apply_imported_report(
         if let Some(sub_rules) = sub_rules {
             config.routing.sub_rules = sub_rules;
         }
-        let (usable, pre_dropped) = usable_endpoints(config, endpoints);
-        crate::projection_blueprint::sync_projection_blueprint(config, &usable);
+        let direct_only: Vec<Endpoint> = endpoints
+            .into_iter()
+            .filter(|ep| ep.server.dialer_proxy.is_none())
+            .collect();
+        let (mut usable, pre_dropped) = usable_endpoints(config, direct_only);
+        crate::projection_blueprint::sync_projection_blueprint(config, &mut usable);
         preserve_local_rule_dependencies(
             config,
             &prev_groups,
@@ -731,16 +803,31 @@ pub(crate) fn apply_imported_report(
     }
     if let Some(groups) = groups {
         let names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        let dynamic_names: BTreeSet<&str> = groups
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.kind,
+                    GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+                )
+            })
+            .map(|g| g.name.as_str())
+            .collect();
         config
             .routing
             .group_selections
             .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+        config
+            .routing
+            .group_locks
+            .retain(|name, _| dynamic_names.contains(name.as_str()));
         config.routing.proxy_groups = groups;
     } else if was_projection {
         config
             .routing
             .group_selections
             .retain(|name, _| name == "GLOBAL");
+        config.routing.group_locks.clear();
         config.routing.proxy_groups.clear();
     }
     if let Some(providers) = rule_providers {
@@ -785,6 +872,27 @@ pub(crate) fn transport_kind(transport: &TransportConfig) -> &'static str {
     }
 }
 
+pub(crate) fn endpoint_labels(config: &ClientConfig) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    for ep in &config.endpoints {
+        let kind = transport_kind(&ep.server.transport);
+        let detail = match &ep.server.dialer_proxy {
+            Some(dp) => format!("{kind} via {dp}"),
+            None => kind.to_owned(),
+        };
+        labels.insert(ep.id.clone(), format!("{} ({detail})", ep.name));
+    }
+    if labels.is_empty()
+        && let Some(server) = &config.server
+    {
+        labels.insert(
+            String::new(),
+            format!("legacy ({})", transport_kind(&server.transport)),
+        );
+    }
+    labels
+}
+
 pub(crate) fn routing_revision(config: &ClientConfig) -> u64 {
     let mut hasher = DefaultHasher::new();
     config.routing.hash(&mut hasher);
@@ -793,6 +901,7 @@ pub(crate) fn routing_revision(config: &ClientConfig) -> u64 {
         endpoint.id.hash(&mut hasher);
         endpoint.name.hash(&mut hasher);
         endpoint.server.address.hash(&mut hasher);
+        endpoint.server.dialer_proxy.hash(&mut hasher);
         transport_kind(&endpoint.server.transport).hash(&mut hasher);
     }
     hasher.finish()

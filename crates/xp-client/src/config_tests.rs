@@ -1,4 +1,6 @@
 use super::*;
+use crate::routing::PolicyTarget;
+use std::sync::Arc;
 
 fn config() -> ClientConfig {
     ClientConfig {
@@ -30,6 +32,7 @@ fn config() -> ClientConfig {
 
 fn hysteria2(address: &str) -> ServerConfig {
     ServerConfig {
+        dialer_proxy: None,
         address: address.into(),
         transport: TransportConfig::Hysteria2 {
             server_name: "hy.example.com".into(),
@@ -249,6 +252,7 @@ fn rejects_a_selection_that_does_not_resolve() {
 /// A REALITY endpoint with decodable material, so a test changes one field at a time.
 fn reality(public_key: &str) -> ServerConfig {
     ServerConfig {
+        dialer_proxy: None,
         address: "edge.example.com:443".into(),
         transport: TransportConfig::Reality {
             server_name: "edge.example.com".into(),
@@ -293,6 +297,7 @@ fn rejects_key_material_the_core_cannot_decode() {
         node_name: None,
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: "ss.example.com:8388".into(),
             transport: TransportConfig::Ss2022 {
                 server_psk: "c2hvcnQ=".into(),
@@ -328,6 +333,7 @@ fn rejects_an_xhttp_path_the_core_would_refuse() {
         uuid: "00000000-0000-0000-0000-000000000000".into(),
     };
     let mut server = ServerConfig {
+        dialer_proxy: None,
         address: "edge.example.com:443".into(),
         transport: bad,
     };
@@ -665,6 +671,7 @@ fn ss2022_endpoint(id: &str, name: &str, addr: std::net::SocketAddr) -> Endpoint
         node_name: None,
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: addr.to_string(),
             transport: TransportConfig::Ss2022 {
                 server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
@@ -852,4 +859,126 @@ fn session_view_uses_live_routing_and_https_latency() {
         .expect("member B");
     assert!(member_b.has_latency);
     assert_eq!(member_b.latency_text, "123 ms");
+}
+
+#[test]
+fn validate_rejects_dialer_proxy_cycles_and_hysteria2_chaining() {
+    let mut cfg = config();
+    let mut hy2 = hysteria2("198.51.100.10:443");
+    hy2.dialer_proxy = Some("DIRECT".to_owned());
+    cfg.endpoints = vec![Endpoint {
+        id: "h1".into(),
+        name: "h1".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: hy2,
+    }];
+    cfg.selected = "h1".into();
+    let err = cfg
+        .validate_with(ResourceProfile::Soft)
+        .expect_err("hy2 dialer_proxy must fail");
+    assert!(err.to_string().contains("hysteria2"), "{err}");
+
+    let mk_ss = |id: &str, dp: Option<&str>| Endpoint {
+        id: id.into(),
+        name: id.into(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: ServerConfig {
+            address: "198.51.100.10:8388".into(),
+            dialer_proxy: dp.map(str::to_owned),
+            transport: TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".into(),
+            },
+        },
+    };
+    cfg.endpoints = vec![mk_ss("ep-a", Some("ep-b")), mk_ss("ep-b", Some("ep-a"))];
+    cfg.selected = "ep-a".into();
+    let err = cfg
+        .validate_with(ResourceProfile::Soft)
+        .expect_err("direct A<->B cycle must fail");
+    assert!(err.to_string().contains("cycle"), "{err}");
+
+    cfg.endpoints = vec![mk_ss("ep-a", Some("Relay"))];
+    cfg.routing.proxy_groups = vec![basic_group(
+        "Relay",
+        crate::policy_groups::GroupType::UrlTest,
+        vec!["ep-a"],
+        None,
+    )];
+    let err = cfg
+        .validate_with(ResourceProfile::Soft)
+        .expect_err("group cycle must fail");
+    assert!(err.to_string().contains("cycle"), "{err}");
+}
+
+#[test]
+fn validate_catches_depth_five_chain_regardless_of_endpoint_order() {
+    let mk_ss = |id: &str, dp: Option<&str>| Endpoint {
+        id: id.into(),
+        name: id.into(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: ServerConfig {
+            address: "198.51.100.10:8388".into(),
+            dialer_proxy: dp.map(str::to_owned),
+            transport: TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".into(),
+            },
+        },
+    };
+    let mut cfg = config();
+    // Ordered so B..F are memoized before A is visited (A -> B -> C -> D -> E -> F, depth 5).
+    cfg.endpoints = vec![
+        mk_ss("B", Some("C")),
+        mk_ss("C", Some("D")),
+        mk_ss("D", Some("E")),
+        mk_ss("E", Some("F")),
+        mk_ss("F", None),
+        mk_ss("A", Some("B")),
+    ];
+    cfg.selected = "A".into();
+    let err = cfg
+        .validate_with(ResourceProfile::Soft)
+        .expect_err("depth-5 chain must fail even when suffix is validated first");
+    assert!(err.to_string().contains("maximum depth"), "{err}");
+}
+
+#[test]
+fn endpoint_fingerprints_change_when_relay_hop_changes() {
+    let mk_ss = |id: &str, addr: &str, dp: Option<&str>| Endpoint {
+        id: id.into(),
+        name: id.into(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: ServerConfig {
+            address: addr.into(),
+            dialer_proxy: dp.map(str::to_owned),
+            transport: TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".into(),
+            },
+        },
+    };
+    let mut cfg = config();
+    cfg.endpoints = vec![
+        mk_ss("hop", "198.51.100.10:8388", None),
+        mk_ss("chain", "198.51.100.11:8388", Some("  Relay  ")),
+    ];
+    cfg.routing.proxy_groups = vec![basic_group(
+        "Relay",
+        crate::policy_groups::GroupType::UrlTest,
+        vec!["  hop  "],
+        None,
+    )];
+    let before = cfg.endpoint_fingerprints();
+    cfg.endpoints[0].server.address = "198.51.100.99:8388".into();
+    let after = cfg.endpoint_fingerprints();
+    assert_ne!(before.get("chain"), after.get("chain"));
 }

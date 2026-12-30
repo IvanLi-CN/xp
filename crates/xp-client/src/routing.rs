@@ -66,6 +66,10 @@ pub struct RoutingConfig {
     /// Manual selections for `select` groups (including `GLOBAL`).
     #[serde(default)]
     pub group_selections: BTreeMap<String, String>,
+    /// Manual locks pinning dynamic groups (`fallback`, `url-test`, `load-balance`) to a
+    /// specific member while keeping health probing and selection running in dry-run mode.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_locks: BTreeMap<String, String>,
     /// Fetched rule-provider payloads referenced by `RULE-SET` rules.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rule_providers: BTreeMap<String, RuleProvider>,
@@ -172,7 +176,12 @@ impl RoutingConfig {
         context: PolicyContext<'_>,
     ) -> Result<CompiledRouting> {
         let limit = limit.min(MAX_RULES);
-        let groups = CompiledGroups::compile(&self.proxy_groups, &self.group_selections, context)?;
+        let groups = CompiledGroups::compile_with_locks(
+            &self.proxy_groups,
+            &self.group_selections,
+            &self.group_locks,
+            context,
+        )?;
         let geoip = compile_geoip(&self.geoip)?;
         let mut diagnostics = Vec::new();
         let rule_sets = compile_rule_sets(&self.rule_providers, &geoip, &mut diagnostics)?;
@@ -225,12 +234,29 @@ impl CompiledRouting {
         &self,
         pools: &std::collections::HashMap<String, V>,
     ) -> Option<String> {
+        match self.default_match_dns_choice(pools) {
+            Some(crate::policy_groups::RuleDnsChoice::Endpoint { id, .. }) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Resolves the `MATCH` rule target for DNS in a single lock-aware pass.
+    pub(crate) fn default_match_dns_choice<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<crate::policy_groups::RuleDnsChoice> {
         let rule = self
             .rules
             .iter()
             .find(|rule| matches!(rule.matcher, Matcher::Match))?;
-        match self.groups.resolve_target_readonly(&rule.target) {
-            ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => Some(id),
+        let (resolved, locked) = self.groups.resolve_target_readonly_with_lock(&rule.target);
+        match resolved {
+            ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => {
+                Some(crate::policy_groups::RuleDnsChoice::Endpoint { id, locked })
+            }
+            ResolvedTarget::Endpoint(_) | ResolvedTarget::Reject if locked => {
+                Some(crate::policy_groups::RuleDnsChoice::Reject)
+            }
             _ => None,
         }
     }
@@ -303,6 +329,10 @@ impl CompiledRouting {
 
     pub fn resolve_readonly(&self, target: &PolicyTarget) -> ResolvedTarget {
         self.groups.resolve_target_readonly(target)
+    }
+
+    pub fn resolve_dry_run_readonly(&self, target: &PolicyTarget) -> ResolvedTarget {
+        self.groups.resolve_target_dry_run_readonly(target)
     }
 
     pub fn needed_endpoints(&self, mode: RoutingMode) -> BTreeSet<String> {

@@ -263,10 +263,14 @@ impl ExternalFetcher {
         fetch_options: FetchOptions,
         endpoints: Vec<Endpoint>,
     ) -> Self {
+        let direct_endpoints = endpoints
+            .into_iter()
+            .filter(|ep| ep.server.dialer_proxy.is_none())
+            .collect();
         Self {
             headers,
             fetch_options,
-            endpoints,
+            endpoints: direct_endpoints,
             proxy_state: Mutex::new(ProxyPoolState::default()),
             direct_failed: AtomicBool::new(false),
             deadline: None,

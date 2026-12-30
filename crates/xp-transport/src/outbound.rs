@@ -4,26 +4,22 @@
 //! asynchronous byte stream for a caller-supplied [`Target`]. `xp-proxy` keeps its fixed-target
 //! listener behavior by passing the same target for every accepted connection.
 
-use crate::keys::{reality_material, ss2022_material};
-use crate::reality_tls;
-use anyhow::{Result as AnyResult, anyhow};
-use bytes::{Buf, Bytes};
+use crate::keys::ss2022_material;
 use std::{
-    future::poll_fn,
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::{Mutex, Notify},
+    sync::Mutex,
 };
 use xp_proxy_core::{
     XmuxSettings,
@@ -31,19 +27,21 @@ use xp_proxy_core::{
         Client as Hysteria2Client, ClientConfig as Hysteria2ClientConfig,
         ClientError as Hysteria2ClientError,
     },
-    reality::RealityClientHelloConfig,
     socket_protect::{InterfaceSocketProtector, SocketProtector},
     ss2022::{ClientConfig as Ss2022ClientConfig, SsAddress, connect_tcp as ss2022_connect_tcp},
-    vless::encode_tcp_request,
 };
+
+#[path = "reality_pool.rs"]
+mod reality_pool;
+use reality_pool::RealityPool;
+#[cfg(test)]
+use reality_pool::{H2Flow, H2Read, Lease, Transport, spawn_h2_driver};
 
 const HYSTERIA2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Bounds one plain upstream TCP dial plus its protocol handshake. Nothing above this layer
 /// retries a SYN that the kernel would keep pending for minutes.
 const TCP_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounds one REALITY dial so a blackholed upstream cannot block the pool lock.
-const REALITY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One destination the caller wants to reach through the configured upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +124,15 @@ pub enum TransportSpec {
     Hysteria2(Hysteria2Spec),
 }
 
+/// Boxed future returned by [`StreamDialer::dial`].
+pub type DialFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<Flow, TransportError>> + Send + 'a>>;
+
+/// Provides a pre-connected byte stream for TCP upstream chaining (`dialer-proxy`).
+pub trait StreamDialer: Send + Sync + std::fmt::Debug {
+    fn dial(&self, target: Target) -> DialFuture<'_>;
+}
+
 /// Options that apply to every dial the pool makes.
 #[derive(Debug, Clone, Default)]
 pub struct DialOptions {
@@ -134,6 +141,10 @@ pub struct DialOptions {
     pub bind_iface: Option<String>,
     /// Explicit cross-platform outbound socket protector (takes precedence over `bind_iface`).
     pub protector: Option<Arc<dyn SocketProtector>>,
+    /// Optional upstream dialer used to tunnel TCP transports through another proxy hop.
+    pub dialer: Option<Arc<dyn StreamDialer>>,
+    /// Logical destination passed to `dialer` (preserves hostnames for remote resolution).
+    pub dial_target: Option<Target>,
 }
 
 impl DialOptions {
@@ -177,10 +188,13 @@ enum Kind {
     Ss2022 {
         spec: Ss2022Spec,
         config: Ss2022ClientConfig,
+        dialer: Option<Arc<dyn StreamDialer>>,
+        dial_target: Option<Target>,
     },
     Hysteria2 {
         spec: Hysteria2Spec,
         peer: Mutex<Hysteria2Peer>,
+        reset_epoch: Arc<AtomicU64>,
     },
 }
 
@@ -189,10 +203,16 @@ impl Pool {
         let protector = options
             .effective_protector()
             .map_err(|error| TransportError::Connect(error.to_string()))?;
+        let DialOptions {
+            dialer,
+            dial_target,
+            ..
+        } = options;
         let kind = match spec {
             TransportSpec::Reality(spec) => Kind::Reality(Box::new(
                 RealityPool::new(*spec, protector.clone())
-                    .map_err(|error| TransportError::Connect(error.to_string()))?,
+                    .map_err(|error| TransportError::Connect(error.to_string()))?
+                    .with_dialer(dialer, dial_target),
             )),
             TransportSpec::Ss2022(spec) => {
                 let (server_psk, user_psk) = ss2022_material(&spec.server_psk, &spec.user_psk)
@@ -203,12 +223,22 @@ impl Pool {
                         server_psk,
                         user_psk,
                     },
+                    dialer,
+                    dial_target,
                 }
             }
-            TransportSpec::Hysteria2(spec) => Kind::Hysteria2 {
-                spec,
-                peer: Mutex::new(Hysteria2Peer::default()),
-            },
+            TransportSpec::Hysteria2(spec) => {
+                if dialer.is_some() {
+                    return Err(TransportError::Protocol(
+                        "hysteria2 does not support dialer-proxy TCP chaining".into(),
+                    ));
+                }
+                Kind::Hysteria2 {
+                    spec,
+                    peer: Mutex::new(Hysteria2Peer::default()),
+                    reset_epoch: Arc::new(AtomicU64::new(0)),
+                }
+            }
         };
         Ok(Self { kind, protector })
     }
@@ -221,14 +251,32 @@ impl Pool {
                 .await
                 .map(|flow| Box::new(flow) as Flow)
                 .map_err(|error| TransportError::Connect(error.to_string())),
-            Kind::Ss2022 { spec, config } => {
-                let stream = tokio::time::timeout(
-                    TCP_DIAL_TIMEOUT,
-                    dial_tcp(spec.remote, self.protector.as_deref()),
-                )
-                .await
-                .map_err(|_| TransportError::Connect("ss2022 dial timed out".into()))?
-                .map_err(|error| TransportError::Connect(error.to_string()))?;
+            Kind::Ss2022 {
+                spec,
+                config,
+                dialer,
+                dial_target,
+            } => {
+                let stream: Flow = if let Some(dialer) = dialer {
+                    let hop_target = dial_target.clone().unwrap_or_else(|| {
+                        Target::new(spec.remote.ip().to_string(), spec.remote.port())
+                    });
+                    tokio::time::timeout(TCP_DIAL_TIMEOUT, dialer.dial(hop_target))
+                        .await
+                        .map_err(|_| {
+                            TransportError::Connect("ss2022 dialer-proxy timed out".into())
+                        })??
+                } else {
+                    Box::new(
+                        tokio::time::timeout(
+                            TCP_DIAL_TIMEOUT,
+                            dial_tcp(spec.remote, self.protector.as_deref()),
+                        )
+                        .await
+                        .map_err(|_| TransportError::Connect("ss2022 dial timed out".into()))?
+                        .map_err(|error| TransportError::Connect(error.to_string()))?,
+                    )
+                };
                 let session = tokio::time::timeout(
                     TCP_DIAL_TIMEOUT,
                     ss2022_connect_tcp(stream, config, &target.ss_address()),
@@ -238,10 +286,28 @@ impl Pool {
                 .map_err(|error| TransportError::Protocol(error.to_string()))?;
                 Ok(Box::new(session))
             }
-            Kind::Hysteria2 { spec, peer } => {
-                connect_hysteria2(spec, peer, self.protector.as_ref(), target)
-                    .await
-                    .map(|stream| Box::new(stream) as Flow)
+            Kind::Hysteria2 {
+                spec,
+                peer,
+                reset_epoch,
+            } => connect_hysteria2(spec, peer, reset_epoch, self.protector.as_ref(), target)
+                .await
+                .map(|stream| Box::new(stream) as Flow),
+        }
+    }
+
+    /// Evicts cached transports and reconnect cooldowns after wakeup or network change.
+    pub async fn reset(&self) {
+        match &self.kind {
+            Kind::Reality(pool) => pool.reset().await,
+            Kind::Ss2022 { .. } => {}
+            Kind::Hysteria2 {
+                peer, reset_epoch, ..
+            } => {
+                let epoch = reset_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Ok(mut guard) = peer.try_lock() {
+                    guard.sync_reset(epoch);
+                }
             }
         }
     }
@@ -302,9 +368,18 @@ async fn dial_tcp(
 struct Hysteria2Peer {
     client: Option<Arc<Hysteria2Client>>,
     retry_at: Option<Instant>,
+    applied_reset_epoch: u64,
 }
 
 impl Hysteria2Peer {
+    fn sync_reset(&mut self, epoch: u64) {
+        if epoch > self.applied_reset_epoch {
+            self.client = None;
+            self.retry_at = None;
+            self.applied_reset_epoch = epoch;
+        }
+    }
+
     /// The shared client, or the reason a new one could not be built.
     ///
     /// The error is classified rather than flattened into a string: a rejected credential is
@@ -313,7 +388,10 @@ impl Hysteria2Peer {
         &mut self,
         spec: &Hysteria2Spec,
         protector: Option<Arc<dyn SocketProtector>>,
+        reset_epoch: &AtomicU64,
     ) -> Result<Arc<Hysteria2Client>, TransportError> {
+        let dial_epoch = reset_epoch.load(Ordering::SeqCst);
+        self.sync_reset(dial_epoch);
         if let Some(client) = &self.client
             && !client.is_closed()
         {
@@ -343,6 +421,13 @@ impl Hysteria2Peer {
             ),
         )
         .await;
+        let after_epoch = reset_epoch.load(Ordering::SeqCst);
+        if after_epoch != dial_epoch {
+            self.sync_reset(after_epoch);
+            return Err(TransportError::Connect(
+                "hysteria2 dial interrupted by pool reset".into(),
+            ));
+        }
         self.retry_at = Some(Instant::now() + HYSTERIA2_RETRY_DELAY);
         let client = match result {
             Ok(Ok(client)) => Arc::new(client),
@@ -370,6 +455,7 @@ impl Hysteria2Peer {
 async fn connect_hysteria2(
     spec: &Hysteria2Spec,
     peer: &Mutex<Hysteria2Peer>,
+    reset_epoch: &AtomicU64,
     protector: Option<&Arc<dyn SocketProtector>>,
     target: &Target,
 ) -> Result<Hysteria2Flow, TransportError> {
@@ -377,12 +463,21 @@ async fn connect_hysteria2(
     let mut last = None;
     for attempt in 0..2 {
         if attempt > 0 {
-            let retry_at = peer.lock().await.retry_at;
+            let retry_at = {
+                let mut guard = peer.lock().await;
+                guard.sync_reset(reset_epoch.load(Ordering::SeqCst));
+                guard.retry_at
+            };
             if let Some(retry_at) = retry_at {
                 tokio::time::sleep_until(retry_at.into()).await;
             }
         }
-        let client = match peer.lock().await.client(spec, protector.cloned()).await {
+        let client = match peer
+            .lock()
+            .await
+            .client(spec, protector.cloned(), reset_epoch)
+            .await
+        {
             Ok(client) => client,
             // A rejected credential is not a transport failure: retrying it turns an
             // operator's mistake into an endless reconnect instead of a clear answer.
@@ -459,529 +554,6 @@ impl AsyncWrite for Hysteria2Flow {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
-struct Transport {
-    sender: h2::client::SendRequest<Bytes>,
-    active: AtomicUsize,
-    requests: AtomicUsize,
-    created: Instant,
-    dead: Arc<AtomicBool>,
-    driver: tokio::task::AbortHandle,
-}
-impl Drop for Transport {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
-}
-struct Lease {
-    transport: Arc<Transport>,
-    notify: Arc<Notify>,
-    reused: bool,
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.transport.active.fetch_sub(1, Ordering::SeqCst);
-        self.notify.notify_one();
-    }
-}
-
-struct RealityPool {
-    spec: RealitySpec,
-    protector: Option<Arc<dyn SocketProtector>>,
-    public_key: [u8; 32],
-    private_key: [u8; 32],
-    short_id: Vec<u8>,
-    transports: Mutex<Vec<Arc<Transport>>>,
-    notify: Arc<Notify>,
-    #[cfg(test)]
-    wait_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-}
-
-impl RealityPool {
-    fn new(spec: RealitySpec, protector: Option<Arc<dyn SocketProtector>>) -> AnyResult<Self> {
-        let material = reality_material(&spec.server_public_key, &spec.private_key, &spec.short_id)
-            .map_err(|error| anyhow!("{error}"))?;
-        xp_proxy_core::XhttpConfig {
-            path: spec.path.clone(),
-            mode: "stream-one".into(),
-            xmux: spec.xmux.clone(),
-        }
-        .validate()
-        .map_err(anyhow::Error::msg)?;
-        Ok(Self {
-            spec,
-            protector,
-            public_key: material.public_key,
-            private_key: material.private_key,
-            short_id: material.short_id,
-            transports: Mutex::new(Vec::new()),
-            notify: Arc::new(Notify::new()),
-            #[cfg(test)]
-            wait_hook: std::sync::Mutex::new(None),
-        })
-    }
-
-    fn reusable(&self, transport: &Transport) -> bool {
-        let settings = &self.spec.xmux;
-        let requests = transport.requests.load(Ordering::SeqCst);
-        !transport.dead.load(Ordering::SeqCst)
-            && (settings.h_max_request_times == 0
-                || requests < settings.h_max_request_times as usize)
-            && (settings.c_max_reuse_times == 0 || requests < settings.c_max_reuse_times as usize)
-            && (settings.h_max_reusable_secs == 0
-                || transport.created.elapsed().as_secs() < settings.h_max_reusable_secs as u64)
-    }
-
-    async fn lease(&self) -> AnyResult<Lease> {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            // Register before checking capacity: releases can precede our first poll.
-            notified.as_mut().enable();
-            let mut transports = self.transports.lock().await;
-            transports.retain(|t| self.reusable(t) || t.active.load(Ordering::SeqCst) != 0);
-            let limit = self.spec.xmux.max_concurrency as usize;
-            let available = transports.iter().find(|t| {
-                self.reusable(t) && (limit == 0 || t.active.load(Ordering::SeqCst) < limit)
-            });
-            let (transport, reused) = if let Some(transport) = available {
-                (Some(transport.clone()), true)
-            } else if transports.len() < self.spec.xmux.max_connections as usize {
-                let dialed =
-                    tokio::time::timeout(REALITY_DIAL_TIMEOUT, self.dial_transport()).await;
-                let transport = match dialed {
-                    Ok(Ok(transport)) => Arc::new(transport),
-                    Ok(Err(error)) => {
-                        // The exhausted transport was pruned above, so this loop is the only
-                        // notify source left: hand the freed slot to the next waiter rather
-                        // than leaving it parked forever.
-                        self.notify.notify_one();
-                        return Err(error);
-                    }
-                    Err(_) => {
-                        self.notify.notify_one();
-                        return Err(anyhow!(
-                            "reality dial timed out after {:?}",
-                            REALITY_DIAL_TIMEOUT
-                        ));
-                    }
-                };
-                transports.push(transport.clone());
-                (Some(transport), false)
-            } else {
-                (None, false)
-            };
-            if let Some(transport) = transport {
-                transport.active.fetch_add(1, Ordering::SeqCst);
-                transport.requests.fetch_add(1, Ordering::SeqCst);
-                return Ok(Lease {
-                    transport,
-                    notify: self.notify.clone(),
-                    reused,
-                });
-            }
-            drop(transports);
-            #[cfg(test)]
-            {
-                let hook = self.wait_hook.lock().unwrap().clone();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
-            notified.await;
-        }
-    }
-
-    async fn dial_transport(&self) -> AnyResult<Transport> {
-        let tcp = dial_tcp(self.spec.remote, self.protector.as_deref()).await?;
-        let tls = reality_tls::connect(
-            tcp,
-            RealityClientHelloConfig {
-                server_name: self.spec.server_name.clone(),
-                server_public_key: self.public_key,
-                short_id: self.short_id.clone(),
-                unix_seconds: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as u32,
-                version: [1, 8, 0, 0],
-                alpn: vec!["h2".into()],
-            },
-            self.private_key,
-        )
-        .await?;
-        let (sender, mut connection) = h2::client::Builder::new()
-            .initial_window_size(256 * 1024)
-            .initial_connection_window_size(1024 * 1024)
-            .handshake(tls)
-            .await?;
-        let dead = Arc::new(AtomicBool::new(false));
-        let driver_dead = dead.clone();
-        let notify = self.notify.clone();
-        let period = self.spec.xmux.h_keep_alive_period;
-        let mut ping = if period > 0 {
-            connection.ping_pong()
-        } else {
-            None
-        };
-        let driver = tokio::spawn(async move {
-            let heartbeat = async move {
-                if let Some(ref mut ping) = ping {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(period as u64)).await;
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            ping.ping(h2::Ping::opaque()),
-                        )
-                        .await??;
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-                #[allow(unreachable_code)]
-                Ok::<(), anyhow::Error>(())
-            };
-            tokio::select! { _ = &mut connection => {}, _ = heartbeat => {} }
-            driver_dead.store(true, Ordering::SeqCst);
-            notify.notify_one();
-        })
-        .abort_handle();
-        Ok(Transport {
-            sender,
-            active: AtomicUsize::new(0),
-            requests: AtomicUsize::new(0),
-            created: Instant::now(),
-            dead,
-            driver,
-        })
-    }
-
-    async fn connect(&self, target: &Target) -> AnyResult<H2Flow> {
-        for attempt in 0..2 {
-            let lease = self.lease().await?;
-            match self.try_open_h2_stream(&lease, target).await {
-                Ok((response, send)) => {
-                    let dead = lease.transport.dead.clone();
-                    let notify = self.notify.clone();
-                    return Ok(H2Flow {
-                        read: H2Read {
-                            response: Some(response),
-                            body: None,
-                            buffered: Bytes::new(),
-                            release: 0,
-                            header: [0; 2],
-                            header_len: 0,
-                            dead,
-                            notify,
-                        },
-                        write: H2Write { send },
-                        _lease: lease,
-                    });
-                }
-                Err(error) => {
-                    lease.transport.dead.store(true, Ordering::SeqCst);
-                    self.notify.notify_one();
-                    if attempt == 0 && lease.reused {
-                        drop(lease);
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        Err(anyhow!("reality connect failed after retry"))
-    }
-
-    async fn try_open_h2_stream(
-        &self,
-        lease: &Lease,
-        target: &Target,
-    ) -> AnyResult<(h2::client::ResponseFuture, h2::SendStream<Bytes>)> {
-        let mut sender =
-            tokio::time::timeout(REALITY_DIAL_TIMEOUT, lease.transport.sender.clone().ready())
-                .await
-                .map_err(|_| anyhow!("h2 sender ready timed out"))??;
-        let uri = format!(
-            "https://{}{}/?x_padding={}",
-            self.spec.server_name,
-            self.spec.path.trim_end_matches('/'),
-            "x".repeat(100)
-        );
-        let request = http::Request::builder()
-            .method("POST")
-            .uri(uri)
-            .header("content-type", "application/octet-stream")
-            .body(())?;
-        let (response, mut send) = sender.send_request(request, false)?;
-        let header = encode_tcp_request(self.spec.uuid, (target.bare_host(), target.port), &[])?;
-        tokio::time::timeout(
-            REALITY_DIAL_TIMEOUT,
-            send_bytes(&mut send, Bytes::from(header)),
-        )
-        .await
-        .map_err(|_| anyhow!("h2 header upload timed out"))??;
-        Ok((response, send))
-    }
-}
-
-async fn send_bytes(send: &mut h2::SendStream<Bytes>, mut data: Bytes) -> AnyResult<()> {
-    while !data.is_empty() {
-        send.reserve_capacity(data.len());
-        let capacity = poll_fn(|cx| send.poll_capacity(cx))
-            .await
-            .ok_or_else(|| anyhow!("H2 stream closed"))??;
-        if capacity == 0 {
-            continue;
-        }
-        let chunk = data.split_to(capacity.min(data.len()));
-        send.send_data(chunk, false)?;
-    }
-    Ok(())
-}
-
-/// One multiplexed H2 request/response pair exposed as a byte stream.
-struct H2Flow {
-    read: H2Read,
-    write: H2Write,
-    _lease: Lease,
-}
-
-struct H2Read {
-    /// Resolved on the first read so a request can upload before the peer answers.
-    response: Option<h2::client::ResponseFuture>,
-    body: Option<h2::RecvStream>,
-    buffered: Bytes,
-    release: usize,
-    /// VLESS response header, consumed before any payload is exposed.
-    header: [u8; 2],
-    header_len: usize,
-    dead: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-}
-
-impl H2Read {
-    fn check_h2_conn_error(&self, error: &h2::Error) {
-        if error.is_go_away() || error.is_io() {
-            self.dead.store(true, Ordering::SeqCst);
-            self.notify.notify_one();
-        }
-    }
-
-    /// Waits for the HTTP response and installs its body exactly once.
-    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(response) = self.response.as_mut() else {
-            return Poll::Ready(Err(io::Error::other("H2 response was already consumed")));
-        };
-        match Pin::new(response).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => {
-                self.check_h2_conn_error(&error);
-                self.response = None;
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)))
-            }
-            Poll::Ready(Ok(response)) => {
-                self.response = None;
-                if !response.status().is_success() {
-                    return Poll::Ready(Err(io::Error::other(format!(
-                        "remote XHTTP request returned {}",
-                        response.status()
-                    ))));
-                }
-                self.body = Some(response.into_body());
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-
-    /// Consumes and validates the two-byte VLESS response header.
-    fn poll_header(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.header_len < 2 {
-            let Some(body) = self.body.as_mut() else {
-                return Poll::Ready(Err(io::Error::other("H2 body missing before the header")));
-            };
-            match body.poll_data(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated VLESS response header",
-                    )));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    self.check_h2_conn_error(&error);
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)));
-                }
-                Poll::Ready(Some(Ok(mut chunk))) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    let mut consumed = 0;
-                    while self.header_len < 2 && !chunk.is_empty() {
-                        self.header[self.header_len] = chunk[0];
-                        self.header_len += 1;
-                        chunk.advance(1);
-                        consumed += 1;
-                    }
-                    if consumed > 0 {
-                        body.flow_control()
-                            .release_capacity(consumed)
-                            .map_err(io::Error::other)?;
-                    }
-                    if !chunk.is_empty() {
-                        self.buffered = chunk;
-                    }
-                }
-            }
-        }
-        if self.header != [0, 0] {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid VLESS response header",
-            )));
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncRead for H2Read {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.body.is_none() {
-            match this.poll_response(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
-            }
-        }
-        if this.header_len < 2 {
-            match this.poll_header(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
-            }
-        }
-        let H2Read {
-            body,
-            buffered,
-            release,
-            dead,
-            notify,
-            ..
-        } = this;
-        let body = body.as_mut().expect("the body is installed before payload");
-        loop {
-            if !buffered.is_empty() {
-                let take = buf.remaining().min(buffered.len());
-                buf.put_slice(&buffered[..take]);
-                buffered.advance(take);
-                *release += take;
-                if buffered.is_empty() {
-                    let released = std::mem::take(release);
-                    body.flow_control()
-                        .release_capacity(released)
-                        .map_err(io::Error::other)?;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            match body.poll_data(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Ready(Some(Err(error))) => {
-                    if error.is_go_away() || error.is_io() {
-                        dead.store(true, Ordering::SeqCst);
-                        notify.notify_one();
-                    }
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, error)));
-                }
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    *buffered = chunk;
-                }
-            }
-        }
-    }
-}
-
-struct H2Write {
-    send: h2::SendStream<Bytes>,
-}
-
-impl AsyncWrite for H2Write {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        this.send.reserve_capacity(buf.len());
-        match this.send.poll_capacity(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2 stream closed",
-            ))),
-            Poll::Ready(Some(Err(error))) => {
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error)))
-            }
-            Poll::Ready(Some(Ok(capacity))) => {
-                let take = capacity.min(buf.len());
-                if take == 0 {
-                    return Poll::Pending;
-                }
-                this.send
-                    .send_data(Bytes::copy_from_slice(&buf[..take]), false)
-                    .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
-                Poll::Ready(Ok(take))
-            }
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.send
-            .send_data(Bytes::new(), true)
-            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncRead for H2Flow {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().read).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for H2Flow {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().write).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().write).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().write).poll_shutdown(cx)
     }
 }
 

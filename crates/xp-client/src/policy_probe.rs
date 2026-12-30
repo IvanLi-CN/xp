@@ -33,6 +33,13 @@ pub struct RouteDecision {
     pub dynamic_groups: Vec<String>,
 }
 
+/// Rule-mode DNS upstream decision distinguishing locked fail-closed `Reject` from fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RuleDnsChoice {
+    Endpoint { id: String, locked: bool },
+    Reject,
+}
+
 /// Per-group passive failure-window state mirroring Mihomo `GroupBase`.
 #[derive(Debug, Default)]
 pub(super) struct GroupRuntime {
@@ -113,6 +120,15 @@ pub struct HealthRegistry {
     urgent_notify: Notify,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeRecordOutcome {
+    pub needs_recheck: bool,
+    pub prev_healthy: bool,
+    pub prev_failures: u32,
+    pub now_healthy: bool,
+    pub now_failures: u32,
+}
+
 impl HealthRegistry {
     /// Sets an authoritative health state immediately (used by tests and explicit resets).
     pub fn record(&self, endpoint_id: &str, url: &str, healthy: bool, latency_ms: u64) {
@@ -141,8 +157,23 @@ impl HealthRegistry {
     /// Returns `true` when the endpoint is still treated as healthy after a transient failure
     /// and the scheduler should run a fast confirmation recheck.
     pub fn record_probe(&self, endpoint_id: &str, url: &str, ok: bool, latency_ms: u64) -> bool {
+        self.record_probe_outcome(endpoint_id, url, ok, latency_ms)
+            .needs_recheck
+    }
+
+    pub(crate) fn record_probe_outcome(
+        &self,
+        endpoint_id: &str,
+        url: &str,
+        ok: bool,
+        latency_ms: u64,
+    ) -> ProbeRecordOutcome {
         let mut guard = self.endpoints.lock().expect("health registry");
         let per_url = guard.entry(endpoint_id.to_owned()).or_default();
+        let (prev_healthy, prev_failures) = per_url
+            .get(url)
+            .map(|entry| (entry.healthy, entry.consecutive_failures))
+            .unwrap_or((true, 0));
         if ok {
             per_url.insert(
                 url.to_owned(),
@@ -152,7 +183,13 @@ impl HealthRegistry {
                     consecutive_failures: 0,
                 },
             );
-            return false;
+            return ProbeRecordOutcome {
+                needs_recheck: false,
+                prev_healthy,
+                prev_failures,
+                now_healthy: true,
+                now_failures: 0,
+            };
         }
         let entry = per_url
             .entry(url.to_owned())
@@ -162,12 +199,21 @@ impl HealthRegistry {
                 consecutive_failures: 0,
             });
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        if entry.consecutive_failures >= CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY {
+        let needs_recheck = if entry.consecutive_failures >= CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY
+        {
             entry.healthy = false;
             entry.latency_ms = Some(latency_ms);
-            return false;
+            false
+        } else {
+            entry.healthy
+        };
+        ProbeRecordOutcome {
+            needs_recheck,
+            prev_healthy,
+            prev_failures,
+            now_healthy: entry.healthy,
+            now_failures: entry.consecutive_failures,
         }
-        entry.healthy
     }
 
     pub fn endpoint(&self, endpoint_id: &str, url: Option<&str>) -> Option<EndpointHealth> {
@@ -407,7 +453,7 @@ impl CompiledGroups {
         }
     }
 
-    pub fn on_dial_failed(&self, dynamic_groups: &[String], _err_msg: &str, now: Instant) {
+    pub fn on_dial_failed(&self, dynamic_groups: &[String], err_msg: &str, now: Instant) {
         for name in dynamic_groups {
             let Some(group) = self.groups.get(name) else {
                 continue;
@@ -422,8 +468,15 @@ impl CompiledGroups {
                 group.max_failed_times,
             );
             if triggered {
+                let lock_tag = if group.locked.is_some() {
+                    " [locked dry-run]"
+                } else {
+                    ""
+                };
                 crate::client_log::warn(format!(
-                    "group '{name}' triggered health check (max-failed-times reached)"
+                    "group '{name}'{lock_tag} triggered health check \
+                     (max-failed-times={} reached, err={err_msg})",
+                    group.max_failed_times
                 ));
                 self.health.request_urgent_group(&group.name);
             }
@@ -437,10 +490,34 @@ impl CompiledGroups {
     }
 
     /// Picks the active endpoint of the primary Mihomo entry group for `Rule`-mode DNS.
+    #[cfg(test)]
     pub fn preferred_rule_dns_endpoint<V>(
         &self,
         pools: &std::collections::HashMap<String, V>,
     ) -> Option<String> {
+        match self.preferred_rule_dns_choice(pools) {
+            Some(RuleDnsChoice::Endpoint { id, .. }) => Some(id),
+            Some(RuleDnsChoice::Reject) | None => None,
+        }
+    }
+
+    /// Returns whether `endpoint_id` is pinned by a locked primary/fallback group for DNS.
+    #[cfg(test)]
+    pub fn is_rule_dns_locked<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+        endpoint_id: &str,
+    ) -> bool {
+        matches!(
+            self.preferred_rule_dns_choice(pools),
+            Some(RuleDnsChoice::Endpoint { id, locked: true }) if id == endpoint_id
+        )
+    }
+
+    pub(crate) fn preferred_rule_dns_choice<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<RuleDnsChoice> {
         let is_primary = |name: &str| {
             name != "GLOBAL" && (name.contains("节点选择") || name.eq_ignore_ascii_case("PROXY"))
         };
@@ -456,25 +533,34 @@ impl CompiledGroups {
                 if !predicate(name) {
                     continue;
                 }
-                if let ResolvedTarget::Endpoint(id) =
-                    self.resolve_target_readonly(&crate::routing::PolicyTarget::Group(name.clone()))
-                    && pools.contains_key(&id)
-                {
-                    if !self.health.is_known_unhealthy(&id) {
-                        return Some(id);
+                let target = crate::routing::PolicyTarget::Group(name.clone());
+                let (resolved, locked) = self.resolve_target_readonly_with_lock(&target);
+                match resolved {
+                    ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => {
+                        if !self.health.is_known_unhealthy(&id) || locked {
+                            return Some(RuleDnsChoice::Endpoint { id, locked });
+                        }
+                        if first_candidate.is_none() {
+                            first_candidate = Some(id);
+                        }
                     }
-                    if first_candidate.is_none() {
-                        first_candidate = Some(id);
+                    ResolvedTarget::Endpoint(_) | ResolvedTarget::Reject if locked => {
+                        return Some(RuleDnsChoice::Reject);
                     }
+                    _ => {}
                 }
             }
         }
+        first_candidate.as_ref()?;
         let mut keys: Vec<&String> = pools.keys().collect();
         keys.sort();
         if let Some(id) = keys.into_iter().find(|id| self.health.is_known_healthy(id)) {
-            return Some(id.clone());
+            return Some(RuleDnsChoice::Endpoint {
+                id: id.clone(),
+                locked: false,
+            });
         }
-        first_candidate
+        first_candidate.map(|id| RuleDnsChoice::Endpoint { id, locked: false })
     }
 
     /// Picks a backup endpoint for `Rule`-mode DNS when `exclude_id` fails to connect.
@@ -483,11 +569,14 @@ impl CompiledGroups {
         pools: &std::collections::HashMap<String, V>,
         exclude_id: &str,
     ) -> Option<String> {
-        if let Some(id) = self
-            .preferred_rule_dns_endpoint(pools)
-            .filter(|id| id != exclude_id)
-        {
-            return Some(id);
+        match self.preferred_rule_dns_choice(pools) {
+            Some(RuleDnsChoice::Endpoint { locked: true, .. }) | Some(RuleDnsChoice::Reject) => {
+                return None;
+            }
+            Some(RuleDnsChoice::Endpoint { id, locked: false }) if id != exclude_id => {
+                return Some(id);
+            }
+            _ => {}
         }
         let mut candidates: Vec<&String> = pools
             .keys()
@@ -581,7 +670,7 @@ impl CompiledGroups {
                     let mut visited = BTreeSet::new();
                     visited.insert(group.name.clone());
                     self.member_available(member)
-                        && self.member_healthy(member, Some(url), &mut visited)
+                        && self.member_healthy_mode(member, Some(url), &mut visited, false)
                 })
                 .unwrap_or(group.members.len())
         } else {
@@ -606,7 +695,7 @@ impl CompiledGroups {
                     let mut visited = BTreeSet::new();
                     visited.insert(group.name.clone());
                     if group.kind != super::GroupType::Fallback
-                        && !self.member_healthy(member, Some(url), &mut visited)
+                        && !self.member_healthy_mode(member, Some(url), &mut visited, false)
                     {
                         visited.clear();
                         visited.insert(group.name.clone());
@@ -615,7 +704,39 @@ impl CompiledGroups {
                     }
                     visited.clear();
                     visited.insert(group.name.clone());
-                    match self.resolve_group_with_url(child, &mut visited, url) {
+                    match self.resolve_group_with_url(child, &mut visited, url, false) {
+                        (ResolvedTarget::Endpoint(id), leaf_url)
+                            if !self.unavailable.contains(&id) =>
+                        {
+                            seen.insert((id, leaf_url.to_owned()));
+                        }
+                        (ResolvedTarget::Direct, leaf_url) => {
+                            seen.insert((DIRECT_PROBE_ID.to_owned(), leaf_url.to_owned()));
+                        }
+                        (
+                            ResolvedTarget::Endpoint(_)
+                            | ResolvedTarget::Proxy
+                            | ResolvedTarget::Reject,
+                            _,
+                        ) => {}
+                    }
+                }
+                GroupMember::Endpoint(_) | GroupMember::Proxy | GroupMember::Reject => {}
+            }
+        }
+        // Keep probing the locked member's effective live leaf even when dry-run diverges.
+        if let Some(locked_member) = &group.locked {
+            match locked_member {
+                GroupMember::Direct => {
+                    seen.insert((DIRECT_PROBE_ID.to_owned(), url.to_owned()));
+                }
+                GroupMember::Endpoint(id) if !self.unavailable.contains(id) => {
+                    seen.insert((id.clone(), url.to_owned()));
+                }
+                GroupMember::Group(child) => {
+                    let mut visited = BTreeSet::new();
+                    visited.insert(group.name.clone());
+                    match self.resolve_group_with_url(child, &mut visited, url, true) {
                         (ResolvedTarget::Endpoint(id), leaf_url)
                             if !self.unavailable.contains(&id) =>
                         {
@@ -655,6 +776,7 @@ impl CompiledGroups {
         name: &str,
         visited: &mut BTreeSet<String>,
         inherited_url: &'a str,
+        respect_locks: bool,
     ) -> (ResolvedTarget, &'a str) {
         if !visited.insert(name.to_owned()) {
             return (ResolvedTarget::Reject, inherited_url);
@@ -663,13 +785,19 @@ impl CompiledGroups {
             Some(group) => {
                 let effective =
                     effective_test_url(group, Some(inherited_url)).unwrap_or(inherited_url);
-                match self.choose_member_inner(group, Some(effective), visited, false) {
+                match self.choose_member_inner(
+                    group,
+                    Some(effective),
+                    visited,
+                    false,
+                    respect_locks,
+                ) {
                     Some(GroupMember::Direct) => (ResolvedTarget::Direct, effective),
                     Some(GroupMember::Proxy) => (ResolvedTarget::Proxy, effective),
                     Some(GroupMember::Reject) | None => (ResolvedTarget::Reject, effective),
                     Some(GroupMember::Endpoint(id)) => (ResolvedTarget::Endpoint(id), effective),
                     Some(GroupMember::Group(child)) => {
-                        self.resolve_group_with_url(&child, visited, effective)
+                        self.resolve_group_with_url(&child, visited, effective, respect_locks)
                     }
                 }
             }
@@ -734,7 +862,7 @@ impl CompiledGroups {
                             .or_else(|| {
                                 child.members.iter().find(|m| {
                                     self.member_available(m)
-                                        && !self.is_empty_child_group_reject(m, visited)
+                                        && !self.is_empty_child_group_reject(m, visited, true)
                                 })
                             })
                             .or_else(|| child.members.iter().find(|m| self.member_available(m)));
