@@ -146,7 +146,7 @@
 
 ### Android Single-TUN & Real-Device Verification
 
-- **Android 单 TUN 集成实现（提交 `ed3599b3`）**：
+- **Android 单 TUN 集成实现（提交 `bca6dee8`）**：
   - `crates/xp-client/src/vlan/demux.rs`：`SingleTunDemux` 与最长前缀匹配 `DemuxTable`，含无状态
     IPv4/IPv6 地址重写及 RFC 1624 增量校验和更新（含 ICMPv4/ICMPv6 嵌套错误头重写）。
   - `crates/xp-client/src/vlan/tcp_dial.rs`：`SmoltcpVlanDialer` 接入 `local_proxy.rs` 的
@@ -206,5 +206,5 @@
 - `./contracts/http-apis.md`
 - `../../adr/0056-in-process-slint-client-shell.md`
 - `../../adr/0057-client-ingress-modes-and-socket-protection.md`
-- `../../adr/0058-virtual-lan-packet-demux-and-hub-relay.md`
-- `../../adr/0059-peer-key-enrollment-and-subnet-route-mounts.md`
+- `../../adr/0059-virtual-lan-packet-demux-and-hub-relay.md`
+- `../../adr/0060-peer-key-enrollment-and-subnet-route-mounts.md`

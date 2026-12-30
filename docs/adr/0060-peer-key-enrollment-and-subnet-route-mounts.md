@@ -1,4 +1,4 @@
-# ADR 0059：单订阅公钥准入与 macOS 按需逐网段路由挂载
+# ADR 0060：单订阅公钥准入与 macOS 按需逐网段路由挂载
 
 ## 状态
 
@@ -6,7 +6,7 @@ Accepted（2026-12-27；2026-12-29 对齐 `desktop-mobile-client` 主干基线�
 [ADR 0053](0053-managed-client-is-not-a-cluster-node.md) 单订阅链接模型、
 [ADR 0056](0056-in-process-slint-client-shell.md) 同进程 Slint 界面壳、
 [ADR 0057](0057-client-ingress-modes-and-socket-protection.md) 分层入口与套接字保护以及
-[ADR 0058](0058-virtual-lan-packet-demux-and-hub-relay.md) 每专网独立 TUN 承载之上，约束虚拟
+[ADR 0059](0059-virtual-lan-packet-demux-and-hub-relay.md) 每专网独立 TUN 承载之上，约束虚拟
 局域网设备身份准入、多节点候选聚合、即时撤权收口与 macOS 本地路由挂载优先级。
 
 ## 背景
