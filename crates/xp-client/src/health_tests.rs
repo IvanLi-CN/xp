@@ -190,7 +190,7 @@ fn lazy_groups_skip_periodic_probes_and_isolate_short_interval_groups() {
     assert!(initial.active_groups.contains("Short"));
     assert!(initial.active_groups.contains("Main"));
     for key in &initial.periodic_keys {
-        next_due.insert(key.clone(), t0 + Duration::from_secs(key.2));
+        next_due.insert(key.clone(), t0 + Duration::from_secs(key.interval_secs));
     }
 
     // At t0 + 30s without touching Short, lazy Short skips and does not trigger Main.
@@ -200,8 +200,13 @@ fn lazy_groups_skip_periodic_probes_and_isolate_short_interval_groups() {
         at_30.targets.is_empty(),
         "untouched lazy 30s group must skip"
     );
+    let short_key = initial
+        .periodic_keys
+        .iter()
+        .find(|key| key.group_name == "Short")
+        .expect("Short schedule key");
     assert_eq!(
-        next_due.get(&("Short".into(), url.into(), 30)),
+        next_due.get(short_key),
         Some(&(t30 + Duration::from_secs(30)))
     );
 
