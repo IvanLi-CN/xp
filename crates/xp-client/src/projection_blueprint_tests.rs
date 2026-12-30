@@ -862,3 +862,109 @@ fn blueprint_url_test_groups_use_150ms_tolerance() {
         );
     }
 }
+
+#[test]
+fn shorten_projection_default_names_handles_legacy_hosts_collisions_and_custom_names() {
+    let hk_id = "01MAZT2SR149FW02C8MR4BVTBQ";
+    let hk_hy_id = "01MAZT6NQ66QAXWAKCHPN61VMC";
+    let us_v6_hy_id = "01M9Q2KWM5R6H5Z07XR23VVQ5H";
+    let mut legacy = vec![
+        reality_ep(
+            hk_id,
+            &format!("CC-hk2-vless-vision-{hk_id}"),
+            None,
+            None,
+            "hk2-ep.example:443",
+        ),
+        hy2_ep(
+            hk_hy_id,
+            &format!("CC-hk2-hysteria2-{hk_hy_id}"),
+            None,
+            None,
+            "hk2-ep.example:58444",
+        ),
+        hy2_ep(
+            us_v6_hy_id,
+            &format!("CC-us4-hysteria2-{us_v6_hy_id}"),
+            None,
+            None,
+            "[2001:db8::4]:58444",
+        ),
+    ];
+    if let TransportConfig::Hysteria2 { server_name, .. } = &mut legacy[2].server.transport {
+        *server_name = "us4-ep.example".to_owned();
+    }
+    let (policy_eps, _) = {
+        shorten_projection_default_names(&mut legacy, &BTreeSet::new());
+        build_blueprint_policy(&legacy, None)
+    };
+    let name_of = |id: &str| {
+        policy_eps
+            .iter()
+            .find(|ep| ep.id == id)
+            .map(|ep| ep.name.as_str())
+            .unwrap()
+    };
+    assert_eq!(name_of(hk_id), "hk2-ep-reality");
+    assert_eq!(name_of(hk_hy_id), "hk2-ep-hy2");
+    assert_eq!(name_of(us_v6_hy_id), "us4-ep-hy2");
+    assert_eq!(name_of(&format!("{hk_id}-chain")), "hk2-ep-reality-chain");
+
+    // Explicit node_id/node_name with duplicate node_name, custom names, and policy.names.
+    let mut mixed = vec![
+        reality_ep(
+            "e1",
+            "CC-hk2-vless-vision-e1",
+            Some("node-1"),
+            Some("hk2"),
+            "h1.example:443",
+        ),
+        reality_ep(
+            "e2",
+            "CC-hk2-vless-vision-e2",
+            Some("node-1"),
+            Some("hk2"),
+            "h1.example:8443",
+        ),
+        reality_ep(
+            "e3",
+            "CC-hk2-vless-vision-e3",
+            Some("node-2"),
+            Some("hk2"),
+            "h2.example:443",
+        ),
+        reality_ep(
+            "e4",
+            "my-hk-vip",
+            Some("node-1"),
+            Some("hk2"),
+            "h1.example:9443",
+        ),
+        reality_ep(
+            "e5",
+            "CC-hk2-vless-vision-e5",
+            Some("node-1"),
+            Some("hk2"),
+            "h1.example:7443",
+        ),
+        reality_ep(
+            "e6",
+            "hk2-reality",
+            Some("node-1"),
+            Some("hk2"),
+            "h1.example:6443",
+        ),
+    ];
+    let policy_named = BTreeSet::from(["e5".to_owned()]);
+    shorten_projection_default_names(&mut mixed, &policy_named);
+    let got: BTreeMap<&str, &str> = mixed
+        .iter()
+        .map(|ep| (ep.id.as_str(), ep.name.as_str()))
+        .collect();
+    assert_eq!(got["e4"], "my-hk-vip");
+    assert_eq!(got["e5"], "CC-hk2-vless-vision-e5");
+    assert_eq!(got["e6"], "hk2-reality");
+    assert_eq!(got["e1"], "hk2-reality-2");
+    assert_eq!(got["e2"], "hk2-reality-3");
+    assert_eq!(got["e3"], "hk2-2-reality");
+}

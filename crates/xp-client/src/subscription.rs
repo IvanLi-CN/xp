@@ -507,6 +507,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
         .as_ref()
         .map(|policy| policy.names.clone())
         .unwrap_or_default();
+    let policy_named_ids: BTreeSet<String> = names.keys().cloned().collect();
     let mut endpoints = Vec::with_capacity(document.endpoints.len());
     let mut skipped = Vec::new();
     for entry in document.endpoints {
@@ -519,6 +520,10 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
             Err(reason) => skipped.push(reason),
         }
     }
+    crate::projection_blueprint::shorten_projection_default_names(
+        &mut endpoints,
+        &policy_named_ids,
+    );
     let preferred = document
         .policy
         .as_ref()

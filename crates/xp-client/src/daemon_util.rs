@@ -108,10 +108,12 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             )
         })
         .collect();
-    let mut old_by_name: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut old_by_name: BTreeMap<String, (String, (String, String))> = BTreeMap::new();
     for endpoint in old_endpoints {
         let key = (endpoint.name.clone(), endpoint.server.address.clone());
-        old_by_name.entry(endpoint.name.clone()).or_insert(key);
+        old_by_name
+            .entry(endpoint.name.clone())
+            .or_insert((endpoint.id.clone(), key));
     }
     let mut new_by_key = BTreeMap::new();
     let mut new_by_name = BTreeMap::new();
@@ -143,16 +145,19 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             if let Some(id) = new_by_key.get(key) {
                 return Some(id.clone());
             }
-            if old_by_name.get(&key.0) == Some(key)
+            if old_by_name.get(&key.0).map(|(_, k)| k) == Some(key)
                 && let Some(id) = new_by_name.get(&key.0)
             {
                 return Some(id.clone());
             }
             return None;
         }
-        if let Some(old) = old_by_name.get(value) {
+        if let Some((old_id, old_key)) = old_by_name.get(value) {
+            if new_ids.contains(old_id) {
+                return Some(old_id.clone());
+            }
             return new_by_key
-                .get(old)
+                .get(old_key)
                 .cloned()
                 .or_else(|| new_by_name.get(value).cloned());
         }
@@ -218,7 +223,7 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
 fn remap_local_rule_targets(
     rules: Vec<String>,
     old_by_id: &BTreeMap<String, (String, String)>,
-    old_by_name: &BTreeMap<String, (String, String)>,
+    old_by_name: &BTreeMap<String, (String, (String, String))>,
     new_ids: &BTreeSet<String>,
     map: &impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
