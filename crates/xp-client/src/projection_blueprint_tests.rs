@@ -834,3 +834,31 @@ fn merge_projection_rule_providers_enforces_combined_entry_cap() {
     assert!(existing.contains_key("new_big"));
     assert!(!existing.contains_key("old_big"));
 }
+
+#[test]
+fn blueprint_url_test_groups_use_150ms_tolerance() {
+    let endpoints = vec![
+        reality_ep("ep-hk", "hk2", None, None, "hk2.example:443"),
+        reality_ep("ep-us", "us2", None, None, "us2.example:443"),
+    ];
+    let (_eps, groups) = build_blueprint_policy(&endpoints, None);
+    let url_test_groups: Vec<&ProxyGroup> = groups
+        .iter()
+        .filter(|g| g.kind == GroupType::UrlTest)
+        .collect();
+    assert!(
+        url_test_groups.iter().any(|g| g.name == "🔒 落地")
+            && url_test_groups.iter().any(|g| g.name == "🤯 落地")
+            && url_test_groups.iter().any(|g| g.name == "🤯 All")
+            && url_test_groups.iter().any(|g| g.name.starts_with("🛣️ ")),
+        "expected standard and relay URLTest groups"
+    );
+    for group in url_test_groups {
+        assert_eq!(
+            group.tolerance,
+            Some(150),
+            "URLTest group '{}' must use 150ms tolerance",
+            group.name
+        );
+    }
+}

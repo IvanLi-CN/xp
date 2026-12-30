@@ -892,3 +892,100 @@ fn mihomo_import_prunes_diamond_depth_five_dialer_proxy_chain() {
     assert!(!names.contains(&"A"), "depth-5 A must be pruned: {names:?}");
     assert!(names.contains(&"B"), "depth-4 B must remain: {names:?}");
 }
+
+#[test]
+fn mihomo_import_keeps_valid_chain_sharing_group_with_cyclic_or_deep_member() {
+    let run_case = |proxies: &[(&str, Option<&str>)], g_members: &[&str]| {
+        let mut p = String::from("mode: rule\nproxies:\n");
+        for &(name, dp) in proxies {
+            p.push_str(&format!(
+                "  - name: {name}\n    type: ss\n    server: 198.51.100.10\n    port: 8388\n    \
+                 cipher: 2022-blake3-aes-128-gcm\n    \
+                 password: \"AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg==\"\n"
+            ));
+            if let Some(dp) = dp {
+                p.push_str(&format!("    dialer-proxy: {dp}\n"));
+            }
+        }
+        p.push_str("proxy-groups:\n  - name: G\n    type: select\n    proxies:\n");
+        for m in g_members {
+            p.push_str(&format!("      - {m}\n"));
+        }
+        p.push_str("rules:\n  - MATCH,F\n");
+        let report = import_mihomo(&p, "").expect("import");
+        let names: Vec<String> = report.endpoints.iter().map(|e| e.name.clone()).collect();
+        let g = report
+            .groups
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|g| g.name == "G")
+            .map(|g| g.proxies.clone())
+            .unwrap();
+        let mut cfg: crate::config::ClientConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "tun": {"name": "xp0", "mtu": 1420},
+            "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+            "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+        }))
+        .expect("config");
+        cfg.endpoints = report.endpoints;
+        cfg.routing.proxy_groups = report.groups.expect("groups");
+        cfg.selected = cfg
+            .endpoints
+            .first()
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        cfg.validate_with(crate::profile::ResourceProfile::Soft)
+            .expect("pruned config must validate");
+        (names, g)
+    };
+    let (n1, g1) = run_case(
+        &[("F", None), ("A", Some("A")), ("X", Some("G"))],
+        &["A", "F"],
+    );
+    assert!(
+        !n1.iter().any(|n| n == "A") && n1.iter().any(|n| n == "X") && n1.iter().any(|n| n == "F"),
+        "{n1:?}"
+    );
+    assert_eq!(g1, vec!["F"]);
+    let (n2, _) = run_case(
+        &[("F", None), ("A", Some("G")), ("X", Some("G"))],
+        &["A", "F"],
+    );
+    assert!(
+        !n2.iter().any(|n| n == "A") && n2.iter().any(|n| n == "X") && n2.iter().any(|n| n == "F"),
+        "{n2:?}"
+    );
+    let (n3, _) = run_case(
+        &[
+            ("F", None),
+            ("E", Some("F")),
+            ("D", Some("E")),
+            ("C", Some("D")),
+            ("B", Some("C")),
+            ("A", Some("B")),
+            ("X", Some("G")),
+        ],
+        &["A", "F"],
+    );
+    assert!(
+        !n3.iter().any(|n| n == "A") && n3.iter().any(|n| n == "X") && n3.iter().any(|n| n == "B"),
+        "{n3:?}"
+    );
+    let (n4, _) = run_case(
+        &[
+            ("F", None),
+            ("E", Some("F")),
+            ("D", Some("E")),
+            ("C", Some("D")),
+            ("B", Some("C")),
+            ("X", Some("G")),
+        ],
+        &["B", "F"],
+    );
+    assert!(
+        !n4.iter().any(|n| n == "X") && n4.iter().any(|n| n == "B") && n4.iter().any(|n| n == "F"),
+        "{n4:?}"
+    );
+}

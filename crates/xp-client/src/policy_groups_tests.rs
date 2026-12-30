@@ -437,3 +437,106 @@ fn invalid_group_locks_are_rejected() {
         assert!(err.to_string().contains(want), "unexpected error: {err}");
     }
 }
+
+#[test]
+fn custom_match_lock_is_not_bypassed_without_named_primary_or_fallback_groups() {
+    use crate::dispatch::{DnsRoute, RoutingSnapshot};
+    use crate::routing::{RoutingConfig, RoutingMode};
+    use std::sync::Arc;
+    use xp_transport::{DialOptions, Pool, Ss2022Spec, TransportSpec};
+
+    let dummy_pool = |port: u16| {
+        Arc::new(
+            Pool::new(
+                TransportSpec::Ss2022(Ss2022Spec {
+                    remote: format!("127.0.0.1:{port}").parse().unwrap(),
+                    server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
+                    user_psk: "AgICAgICAgICAgICAgICAg==".to_owned(),
+                }),
+                DialOptions::default(),
+            )
+            .expect("pool"),
+        )
+    };
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "ep-a".to_owned(),
+            name: "a".to_owned(),
+        },
+        PolicyEndpoint {
+            id: "ep-b".to_owned(),
+            name: "b".to_owned(),
+        },
+    ];
+    let groups = vec![dyn_group(
+        "CustomEdge",
+        GroupType::Fallback,
+        &["ep-a", "ep-b"],
+        Some(0),
+    )];
+    let config = RoutingConfig {
+        mode: RoutingMode::Rule,
+        subscription_rules: vec!["MATCH,CustomEdge".to_owned()],
+        proxy_groups: groups,
+        group_locks: BTreeMap::from([("CustomEdge".to_owned(), "ep-a".to_owned())]),
+        ..Default::default()
+    };
+    let compiled = config
+        .compile_with_context(
+            crate::profile::ResourceProfile::Soft.max_rules(),
+            PolicyContext {
+                endpoints: &endpoints,
+                selected_endpoint: Some("ep-b"),
+                legacy_server: false,
+            },
+        )
+        .expect("compile");
+    compiled
+        .groups
+        .health()
+        .record("ep-a", "https://example.test/204", false, 4_000);
+    compiled
+        .groups
+        .health()
+        .record("ep-b", "https://example.test/204", true, 50);
+
+    let full_pools = std::collections::HashMap::from([
+        ("ep-a".to_owned(), dummy_pool(1)),
+        ("ep-b".to_owned(), dummy_pool(2)),
+    ]);
+    assert_eq!(compiled.groups.preferred_rule_dns_choice(&full_pools), None);
+    let snapshot = RoutingSnapshot {
+        mode: RoutingMode::Rule,
+        rules: compiled,
+        pools: full_pools,
+        selected_endpoint: Some("ep-b".to_owned()),
+        wan_iface: None,
+        protector: None,
+        dns_upstream: "1.1.1.1:53".parse().unwrap(),
+        endpoint_key: None,
+        endpoint_fingerprints: BTreeMap::new(),
+        endpoint_labels: BTreeMap::new(),
+    };
+    assert_eq!(
+        snapshot.dns_route_with_lock(),
+        (DnsRoute::Endpoint("ep-a".to_owned()), true)
+    );
+
+    // When the locked endpoint has no transport pool, DNS must fail closed to Reject.
+    let partial_snapshot = RoutingSnapshot {
+        mode: RoutingMode::Rule,
+        rules: snapshot.rules,
+        pools: std::collections::HashMap::from([("ep-b".to_owned(), dummy_pool(2))]),
+        selected_endpoint: Some("ep-b".to_owned()),
+        wan_iface: None,
+        protector: None,
+        dns_upstream: "1.1.1.1:53".parse().unwrap(),
+        endpoint_key: None,
+        endpoint_fingerprints: BTreeMap::new(),
+        endpoint_labels: BTreeMap::new(),
+    };
+    assert_eq!(
+        partial_snapshot.dns_route_with_lock(),
+        (DnsRoute::Reject, true)
+    );
+}
