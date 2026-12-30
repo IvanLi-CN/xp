@@ -144,6 +144,56 @@
   - `VER-VLAN-MACOS-ROUTE-MOUNT` 的本机 macOS 管理员权限 `xp-tun-helper` / `ExceptionsList`
     IPv4/IPv6 CIDR 兼容性冒烟验证。
 
+### Android Single-TUN & Real-Device Verification
+
+- **Android 单 TUN 集成实现（提交 `ed3599b3`）**：
+  - `crates/xp-client/src/vlan/demux.rs`：`SingleTunDemux` 与最长前缀匹配 `DemuxTable`，含无状态
+    IPv4/IPv6 地址重写及 RFC 1624 增量校验和更新（含 ICMPv4/ICMPv6 嵌套错误头重写）。
+  - `crates/xp-client/src/vlan/tcp_dial.rs`：`SmoltcpVlanDialer` 接入 `local_proxy.rs` 的
+    `VlanDialerSlot`，确保 Android `setHttpProxy`（如 Chrome）对已挂载虚拟局域网网段在进程内直连
+    `SingleTunDemux -> VlanRouter`，本地重叠挂起的网段回退到 `direct_connect_ip_unprotected`。
+  - `crates/xp-client-android/src/vlan_host.rs`、`engine.rs`、`android_hooks.rs`、`jni_bridge.rs` 与
+    `XpVpnService.kt`：实现 `AndroidVlanHost`、物理链路 CIDR 回调上报及 IPv6 路由按需安装；
+    `crates/xp-client/src/vlan_config.rs` 与 `session.rs` 将子网导出限制在 Linux 宿主；
+    `crates/xp-proxy-core/src/scm_rights.rs` 开启 Android `SO_PEERCRED` 支持。
+- **构建与门禁**：
+  - `cargo fmt --check`、`python3 scripts/check-style-budget.py`、
+    `cargo clippy -p xp-proxy-core --all-targets -- -D warnings` 及
+    `cargo test -p xp-proxy-core`（127/127）通过。
+  - `cargo ndk`（`arm64-v8a`, `--locked --release -p xp-client-android`）产物（21 MiB）通过
+    `llvm-nm -Du` C++ ABI 检查，Gradle 8.11.1 `assembleDebug` 生成 `app-debug.apk`（24 MiB）。
+- **真机端到端验证（Android 16 (`arm64-v8a`) 实机 + `agent-vm` v5 Hub）**：
+  - 环境：在独立 `agent-vm` 内启动协议 v5 `xp` + `xp-proxy` Hub（`demo-lan` `100.64.99.0/24`，
+    `payload_mtu: 1280`，VLESS+REALITY+XHTTP 监听 `18443`）、Linux `xp-client` 网关节点
+    （`100.64.99.2`，`masquerade` 导出 `172.28.50.0/24`、`172.28.60.0/24` 与远端测试局域网网段）、
+    `vm-demo`（`0.0.0.0:8080`）与独立 netns `ns-lan-demo`（`172.28.60.10:8081`）；通过 SSH
+    端口转发与 `adb reverse tcp:18443 tcp:18443` 桥接。Android 实机端合并真实订阅配置（17 个真实节点
+    加 1 个测试 Hub 节点，默认出口保持真实 Hysteria2 节点，规则模式，禁用测试副本自动刷新，原配置
+    备份至 `files/config.json.bak`），分配 `100.64.99.3` 并开启全部 4 条网段挂载。
+  - 四类目标实测结果（均经 Chrome 回环 HTTP 代理 `SmoltcpVlanDialer` 与原生 `tun0` 双路径验证）：
+    - **Google**：代理 `https://www.google.com` 返回 `HTTP 200`（1.03s）；原生 `tun0`
+      `www.google.com:80/generate_204` 返回 `HTTP/1.0 204 No Content`。
+    - **IP 查询页**：代理 `https://ipinfo.io/json` 与原生 `tun0` `http://ipinfo.io/ip` 均返回真实
+      代理出口 IP。
+    - **VM Demo 服务**：`ping -c 3 100.64.99.2` 0% 丢包（avg 79.2 ms）；代理与原生 `tun0` 访问
+      `http://100.64.99.2:8080/` 及 `http://172.28.50.1:8080/` 均返回 `service: "vm-demo"` 且源地址为
+      `100.64.99.3`。
+    - **局域网其他服务**：代理与原生 `tun0` 访问 `http://172.28.60.10:8081/` 均返回
+      `service: "lan-demo-netns"` 且源地址经 `masquerade` 转换为 `172.28.60.1`；访问远端测试局域网
+      HTTP 服务返回 `HTTP 200 OK`；本地 Wi-Fi 网关 HTTP 服务经 `tun0` 与代理均正常直连返回 `301`
+      （跳转至本地登录页）。
+  - **Hub 与网关指标**：`xp-proxy` Hub 上/下行各 `10258` 字节，`invalid_dropped` 为 `0`。
+- **实测运维发现（Linux 网关节点）**：
+  - 在同时运行 Docker 的 Linux 宿主上，Docker 写入的 `table ip filter` `FORWARD` 默认策略为
+    `DROP`，会在 `table inet xp_client_vlan` 放行后丢弃经 `xpv0` 转发至外部/netns 导出网段的报文；
+    需要在 `DOCKER-USER` 链显式放行 `xpv0` 对应的导出网段与 `RELATED,ESTABLISHED` 回包。
+  - 在纯 IPv4 虚拟局域网（`virtual_ipv6_cidr: null`）上，Linux 内核默认会在新创建的 `xpv0` 上发出
+    IPv6 链路本地组播/RS 报文，触发客户端 RPF 丢弃计数（本次启动及开启期间共 7 包）；在 `xpv0` 上
+    设置 `net.ipv6.conf.xpv0.disable_ipv6=1` 并完成全部 Target 4 流量测试后，`rpf_dropped` 增量为
+    `0`。
+  - Android 全接管 `0.0.0.0/0` 下，`tun0` 仅对已挂载虚拟局域网网段透传 ICMP，故 ping 本地 Wi-Fi
+    网关按 ADR 0049 不回包，而 TCP 访问本地 Wi-Fi 网关 HTTP 服务经受保护直连套接字正常可达。
+
 ## Related Changes
 
 - None
