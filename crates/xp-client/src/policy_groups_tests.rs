@@ -295,6 +295,121 @@ fn nested_locks_are_ignored_together_in_dry_run_and_dns_stays_pinned() {
 }
 
 #[test]
+fn inherited_url_lock_dns_and_backup_fail_closed() {
+    let custom_url = "https://cp.cloudflare.com/generate_204";
+    let default_url = "http://www.gstatic.com/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "ep-a".to_owned(),
+            name: "a".to_owned(),
+        },
+        PolicyEndpoint {
+            id: "ep-b".to_owned(),
+            name: "b".to_owned(),
+        },
+        PolicyEndpoint {
+            id: "ep-c".to_owned(),
+            name: "c".to_owned(),
+        },
+    ];
+    let groups = vec![
+        ProxyGroup {
+            name: "PROXY".to_owned(),
+            kind: GroupType::Fallback,
+            proxies: vec!["Mid".to_owned()],
+            url: Some(custom_url.to_owned()),
+            interval: Some(60),
+            tolerance: None,
+            timeout: Some(2_000),
+            default_selected: None,
+            strategy: None,
+            lazy: false,
+            max_failed_times: Some(1),
+            hidden: false,
+            disable_udp: false,
+        },
+        ProxyGroup {
+            name: "Mid".to_owned(),
+            kind: GroupType::LoadBalance,
+            proxies: vec!["LockedInner".to_owned(), "ep-b".to_owned()],
+            url: None,
+            interval: Some(60),
+            tolerance: None,
+            timeout: Some(2_000),
+            default_selected: None,
+            strategy: Some("round-robin".to_owned()),
+            lazy: false,
+            max_failed_times: Some(1),
+            hidden: false,
+            disable_udp: false,
+        },
+        ProxyGroup {
+            name: "LockedInner".to_owned(),
+            kind: GroupType::Fallback,
+            proxies: vec!["ep-a".to_owned(), "ep-c".to_owned()],
+            url: None,
+            interval: Some(60),
+            tolerance: None,
+            timeout: Some(2_000),
+            default_selected: None,
+            strategy: None,
+            lazy: false,
+            max_failed_times: Some(1),
+            hidden: false,
+            disable_udp: false,
+        },
+    ];
+    let mut compiled = CompiledGroups::compile_with_locks(
+        &groups,
+        &BTreeMap::new(),
+        &BTreeMap::from([("LockedInner".to_owned(), "ep-a".to_owned())]),
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("ep-b"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile");
+    compiled.health().record("ep-b", default_url, true, 50);
+    compiled.health().record("ep-b", custom_url, false, 4_000);
+    compiled.exclude_unavailable(&BTreeSet::from(["ep-a".to_owned()]));
+    let pools = std::collections::HashMap::from([("ep-b".to_owned(), ()), ("ep-c".to_owned(), ())]);
+    assert_eq!(
+        compiled.preferred_rule_dns_choice(&pools),
+        Some(RuleDnsChoice::Reject)
+    );
+    assert!(compiled.target_blocked_by_unavailable_lock(&PolicyTarget::Group("PROXY".into())));
+
+    // Locked endpoint absent from pools and backup_rule_dns_endpoint fail closed.
+    let partial_pools = std::collections::HashMap::from([("ep-c".to_owned(), ())]);
+    let locked_live = CompiledGroups::compile_with_locks(
+        &groups,
+        &BTreeMap::new(),
+        &BTreeMap::from([
+            ("PROXY".to_owned(), "Mid".to_owned()),
+            ("Mid".to_owned(), "LockedInner".to_owned()),
+            ("LockedInner".to_owned(), "ep-a".to_owned()),
+        ]),
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("ep-c"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile locked live");
+    assert_eq!(
+        locked_live.preferred_rule_dns_choice(&partial_pools),
+        Some(RuleDnsChoice::Reject)
+    );
+    let full_pools =
+        std::collections::HashMap::from([("ep-a".to_owned(), ()), ("ep-c".to_owned(), ())]);
+    assert_eq!(
+        locked_live.backup_rule_dns_endpoint(&full_pools, "ep-a"),
+        None
+    );
+}
+
+#[test]
 fn invalid_group_locks_are_rejected() {
     let endpoints = vec![PolicyEndpoint {
         id: "ep-a".to_owned(),

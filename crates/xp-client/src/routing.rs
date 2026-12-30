@@ -234,12 +234,29 @@ impl CompiledRouting {
         &self,
         pools: &std::collections::HashMap<String, V>,
     ) -> Option<String> {
+        match self.default_match_dns_choice(pools) {
+            Some(crate::policy_groups::RuleDnsChoice::Endpoint { id, .. }) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Resolves the `MATCH` rule target for DNS in a single lock-aware pass.
+    pub(crate) fn default_match_dns_choice<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<crate::policy_groups::RuleDnsChoice> {
         let rule = self
             .rules
             .iter()
             .find(|rule| matches!(rule.matcher, Matcher::Match))?;
-        match self.groups.resolve_target_readonly(&rule.target) {
-            ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => Some(id),
+        let (resolved, locked) = self.groups.resolve_target_readonly_with_lock(&rule.target);
+        match resolved {
+            ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => {
+                Some(crate::policy_groups::RuleDnsChoice::Endpoint { id, locked })
+            }
+            ResolvedTarget::Endpoint(_) | ResolvedTarget::Reject if locked => {
+                Some(crate::policy_groups::RuleDnsChoice::Reject)
+            }
             _ => None,
         }
     }

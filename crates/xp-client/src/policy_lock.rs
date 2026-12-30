@@ -46,30 +46,21 @@ impl CompiledGroups {
         let _ = self.choose_member_inner(group, None, &mut visited, true, false);
     }
 
-    /// Returns whether following the real (lock-respecting) path from `target` hits any lock.
-    pub(crate) fn target_has_locked_group(&self, target: &PolicyTarget) -> bool {
-        let PolicyTarget::Group(name) = target else {
-            return false;
-        };
+    /// Resolves `target` without side effects and reports whether the chosen path crossed a lock.
+    pub(crate) fn resolve_target_readonly_with_lock(
+        &self,
+        target: &PolicyTarget,
+    ) -> (ResolvedTarget, bool) {
         let mut visited = BTreeSet::new();
-        self.group_path_has_lock(name, &mut visited)
-    }
-
-    fn group_path_has_lock(&self, name: &str, visited: &mut BTreeSet<String>) -> bool {
-        if !visited.insert(name.to_owned()) {
-            return false;
+        match target {
+            PolicyTarget::Direct => (ResolvedTarget::Direct, false),
+            PolicyTarget::Proxy => (ResolvedTarget::Proxy, false),
+            PolicyTarget::Reject => (ResolvedTarget::Reject, false),
+            PolicyTarget::Endpoint(id) => (ResolvedTarget::Endpoint(id.clone()), false),
+            PolicyTarget::Group(name) => {
+                self.resolve_group_mode_with_lock(name, &mut visited, false, None, true)
+            }
         }
-        let result = self.groups.get(name).is_some_and(|group| {
-            if group.locked.is_some() {
-                return true;
-            }
-            match self.choose_member_mode(group, None, false, true) {
-                Some(GroupMember::Group(child)) => self.group_path_has_lock(&child, visited),
-                _ => false,
-            }
-        });
-        visited.remove(name);
-        result
     }
 
     /// Returns whether the active lock-respecting path hits a locked group whose locked
@@ -79,28 +70,34 @@ impl CompiledGroups {
             return false;
         };
         let mut visited = BTreeSet::new();
-        self.group_path_has_unavailable_lock(name, &mut visited)
+        self.group_path_has_unavailable_lock(name, &mut visited, None)
     }
 
-    fn group_path_has_unavailable_lock(&self, name: &str, visited: &mut BTreeSet<String>) -> bool {
+    fn group_path_has_unavailable_lock(
+        &self,
+        name: &str,
+        visited: &mut BTreeSet<String>,
+        inherited_url: Option<&str>,
+    ) -> bool {
         if !visited.insert(name.to_owned()) {
             return false;
         }
         let result = self.groups.get(name).is_some_and(|group| {
+            let effective_url = effective_test_url(group, inherited_url);
             if let Some(locked) = &group.locked {
                 if !self.member_available(locked) {
                     return true;
                 }
                 return match locked {
                     GroupMember::Group(child) => {
-                        self.group_path_has_unavailable_lock(child, visited)
+                        self.group_path_has_unavailable_lock(child, visited, effective_url)
                     }
                     _ => false,
                 };
             }
-            match self.choose_member_mode(group, None, false, true) {
+            match self.choose_member_mode(group, inherited_url, false, true) {
                 Some(GroupMember::Group(child)) => {
-                    self.group_path_has_unavailable_lock(&child, visited)
+                    self.group_path_has_unavailable_lock(&child, visited, effective_url)
                 }
                 _ => false,
             }
@@ -154,7 +151,6 @@ impl CompiledGroups {
                         }
                     }
                 }
-                visited.remove(name);
             }
         }
     }
@@ -167,30 +163,46 @@ impl CompiledGroups {
         inherited_url: Option<&str>,
         respect_locks: bool,
     ) -> ResolvedTarget {
+        self.resolve_group_mode_with_lock(name, visited, advance, inherited_url, respect_locks)
+            .0
+    }
+
+    fn resolve_group_mode_with_lock(
+        &self,
+        name: &str,
+        visited: &mut BTreeSet<String>,
+        advance: bool,
+        inherited_url: Option<&str>,
+        respect_locks: bool,
+    ) -> (ResolvedTarget, bool) {
         if !visited.insert(name.to_owned()) {
-            return ResolvedTarget::Reject;
+            return (ResolvedTarget::Reject, false);
         }
         let Some(group) = self.groups.get(name) else {
-            return ResolvedTarget::Reject;
+            return (ResolvedTarget::Reject, false);
         };
         let effective_url = effective_test_url(group, inherited_url);
+        let hit_lock = respect_locks && group.locked.is_some();
         let member = self.choose_member_mode(group, inherited_url, advance, respect_locks);
-        let resolved = match member {
-            Some(GroupMember::Direct) => ResolvedTarget::Direct,
-            Some(GroupMember::Proxy) => ResolvedTarget::Proxy,
-            Some(GroupMember::Reject) => ResolvedTarget::Reject,
-            Some(GroupMember::Endpoint(id)) => ResolvedTarget::Endpoint(id.clone()),
-            Some(GroupMember::Group(child)) => self.resolve_group_mode(
-                child.as_str(),
-                visited,
-                advance,
-                effective_url,
-                respect_locks,
-            ),
-            None => ResolvedTarget::Reject,
+        let result = match member {
+            Some(GroupMember::Direct) => (ResolvedTarget::Direct, hit_lock),
+            Some(GroupMember::Proxy) => (ResolvedTarget::Proxy, hit_lock),
+            Some(GroupMember::Reject) => (ResolvedTarget::Reject, hit_lock),
+            Some(GroupMember::Endpoint(id)) => (ResolvedTarget::Endpoint(id.clone()), hit_lock),
+            Some(GroupMember::Group(child)) => {
+                let (resolved, child_locked) = self.resolve_group_mode_with_lock(
+                    child.as_str(),
+                    visited,
+                    advance,
+                    effective_url,
+                    respect_locks,
+                );
+                (resolved, hit_lock || child_locked)
+            }
+            None => (ResolvedTarget::Reject, hit_lock),
         };
         visited.remove(name);
-        resolved
+        result
     }
 
     pub(super) fn choose_member(

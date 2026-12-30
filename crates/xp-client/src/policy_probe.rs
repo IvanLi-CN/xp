@@ -534,8 +534,8 @@ impl CompiledGroups {
                     continue;
                 }
                 let target = crate::routing::PolicyTarget::Group(name.clone());
-                let locked = self.target_has_locked_group(&target);
-                match self.resolve_target_readonly(&target) {
+                let (resolved, locked) = self.resolve_target_readonly_with_lock(&target);
+                match resolved {
                     ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => {
                         if !self.health.is_known_unhealthy(&id) || locked {
                             return Some(RuleDnsChoice::Endpoint { id, locked });
@@ -544,7 +544,7 @@ impl CompiledGroups {
                             first_candidate = Some(id);
                         }
                     }
-                    ResolvedTarget::Reject if locked => {
+                    ResolvedTarget::Endpoint(_) | ResolvedTarget::Reject if locked => {
                         return Some(RuleDnsChoice::Reject);
                     }
                     _ => {}
@@ -569,8 +569,12 @@ impl CompiledGroups {
         exclude_id: &str,
     ) -> Option<String> {
         match self.preferred_rule_dns_choice(pools) {
-            Some(RuleDnsChoice::Endpoint { id, .. }) if id != exclude_id => return Some(id),
-            Some(RuleDnsChoice::Reject) => return None,
+            Some(RuleDnsChoice::Endpoint { locked: true, .. }) | Some(RuleDnsChoice::Reject) => {
+                return None;
+            }
+            Some(RuleDnsChoice::Endpoint { id, locked: false }) if id != exclude_id => {
+                return Some(id);
+            }
             _ => {}
         }
         let mut candidates: Vec<&String> = pools

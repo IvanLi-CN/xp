@@ -247,27 +247,39 @@ impl RoutingSnapshot {
                                 id
                             }
                         };
-                        let route = if let Some(id) = self.rules.default_match_endpoint(&self.pools)
-                        {
-                            DnsRoute::Endpoint(pick_healthy_if_bad(id))
-                        } else if let Some(id) = self
-                            .selected_endpoint
-                            .clone()
-                            .filter(|id| self.pools.contains_key(id))
-                        {
-                            DnsRoute::Endpoint(pick_healthy_if_bad(id))
-                        } else {
-                            let mut keys: Vec<&String> = self.pools.keys().collect();
-                            keys.sort();
-                            keys.iter()
-                                .copied()
-                                .find(|cand| health.is_known_healthy(cand))
-                                .or_else(|| keys.first().copied())
-                                .cloned()
-                                .map(DnsRoute::Endpoint)
-                                .unwrap_or(DnsRoute::Direct)
-                        };
-                        (route, false)
+                        match self.rules.default_match_dns_choice(&self.pools) {
+                            Some(crate::policy_groups::RuleDnsChoice::Endpoint {
+                                id,
+                                locked: true,
+                            }) => (DnsRoute::Endpoint(id), true),
+                            Some(crate::policy_groups::RuleDnsChoice::Endpoint {
+                                id,
+                                locked: false,
+                            }) => (DnsRoute::Endpoint(pick_healthy_if_bad(id)), false),
+                            Some(crate::policy_groups::RuleDnsChoice::Reject) => {
+                                (DnsRoute::Reject, true)
+                            }
+                            None => {
+                                let route = if let Some(id) = self
+                                    .selected_endpoint
+                                    .clone()
+                                    .filter(|id| self.pools.contains_key(id))
+                                {
+                                    DnsRoute::Endpoint(pick_healthy_if_bad(id))
+                                } else {
+                                    let mut keys: Vec<&String> = self.pools.keys().collect();
+                                    keys.sort();
+                                    keys.iter()
+                                        .copied()
+                                        .find(|cand| health.is_known_healthy(cand))
+                                        .or_else(|| keys.first().copied())
+                                        .cloned()
+                                        .map(DnsRoute::Endpoint)
+                                        .unwrap_or(DnsRoute::Direct)
+                                };
+                                (route, false)
+                            }
+                        }
                     }
                 }
             }
