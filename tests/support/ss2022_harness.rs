@@ -123,8 +123,8 @@ pub fn snapshot_v3(
             .collect(),
         managed_tls_fallback_ready: Some(true),
         managed_tls_fallback_reason: None,
-        cluster_id: String::new(),
-        node_id: String::new(),
+        cluster_id: xp_test_fixtures::primary_cluster_id().to_string(),
+        node_id: xp_test_fixtures::primary_node_id().to_string(),
         virtual_lans: Vec::new(),
     }
 }
