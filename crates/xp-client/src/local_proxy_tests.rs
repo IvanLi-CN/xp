@@ -489,3 +489,312 @@ async fn relay_error_cancels_idle_sibling_direction() {
     assert_eq!(metrics.snapshot().connections_active, 0);
     proxy.shutdown().await;
 }
+
+#[derive(Debug, Default)]
+struct RejectingProtector {
+    calls: AtomicUsize,
+}
+
+impl xp_transport::SocketProtector for RejectingProtector {
+    #[cfg(unix)]
+    fn protect_fd(&self, _fd: std::os::fd::RawFd, _is_ipv6: bool) -> io::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protector must not be invoked for VLAN bypass",
+        ))
+    }
+}
+
+fn dummy_ss_endpoint(id: &str) -> crate::config::Endpoint {
+    crate::config::Endpoint {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        node_id: Some("node-test".to_owned()),
+        node_name: None,
+        region: None,
+        server: crate::config::ServerConfig {
+            dialer_proxy: None,
+            address: "198.51.100.10:8388".to_owned(),
+            transport: crate::config::TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".to_owned(),
+            },
+        },
+    }
+}
+
+async fn start_proxy_with_vlan_and_dns(
+    cfg: &ClientConfig,
+    protector: Option<Arc<dyn xp_transport::SocketProtector>>,
+    dns_upstream: SocketAddr,
+    vlan_cidrs: Vec<IpNet>,
+) -> (LocalProxyHandle, Arc<Resolver>, Arc<Metrics>) {
+    let mut snapshot = build_routing_snapshot(cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    snapshot.protector = protector;
+    snapshot.dns_upstream = dns_upstream;
+    let dispatcher = Arc::new(Dispatcher::new(snapshot));
+    let resolver = Arc::new(Resolver::new(dns_upstream, 64));
+    let metrics = Arc::new(Metrics::new());
+    let handle = spawn_with_vlan_cidrs(
+        "127.0.0.1:0".parse().unwrap(),
+        dispatcher,
+        Arc::clone(&resolver),
+        Arc::clone(&metrics),
+        Arc::new(ArcSwap::from_pointee(vlan_cidrs)),
+    )
+    .await
+    .expect("spawn proxy");
+    (handle, resolver, metrics)
+}
+
+async fn spawn_counting_tcp_a_dns(ip: std::net::Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind counting tcp dns");
+    let addr = listener.local_addr().expect("counting tcp dns addr");
+    let queries = Arc::new(AtomicUsize::new(0));
+    let q_bg = Arc::clone(&queries);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let q = Arc::clone(&q_bg);
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let qlen = usize::from(u16::from_be_bytes(len_buf));
+                let mut buf = vec![0u8; qlen];
+                if stream.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                q.fetch_add(1, Ordering::SeqCst);
+                if buf.len() < 12 {
+                    return;
+                }
+                let mut pos = 12usize;
+                while pos < buf.len() && buf[pos] != 0 {
+                    pos += 1 + usize::from(buf[pos]);
+                }
+                if pos + 5 > buf.len() {
+                    return;
+                }
+                let qtype = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
+                let qend = pos + 5;
+                let mut resp = Vec::with_capacity(qend + 16);
+                resp.extend_from_slice(&buf[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(if qtype == 1 { 1u16 } else { 0u16 }).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&buf[12..qend]);
+                if qtype == 1 {
+                    resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                    resp.extend_from_slice(&ip.octets());
+                }
+                let frame_len = (resp.len() as u16).to_be_bytes();
+                let _ = stream.write_all(&frame_len).await;
+                let _ = stream.write_all(&resp).await;
+            });
+        }
+    });
+    (addr, queries)
+}
+
+#[tokio::test]
+async fn vlan_literal_ip_bypasses_global_and_reject_without_protector_or_dns() {
+    let echo = echo_server().await;
+    let protector = Arc::new(RejectingProtector::default());
+    let (dns_addr, dns_queries) = spawn_counting_tcp_a_dns(std::net::Ipv4Addr::LOCALHOST).await;
+
+    // RoutingMode::Global with an endpoint must still bypass directly without protector or DNS.
+    let mut cfg_global = direct_config(Vec::new(), RoutingMode::Global);
+    cfg_global.endpoints = vec![dummy_ss_endpoint("ep-1")];
+    cfg_global.selected = "ep-1".into();
+    let (proxy_global, _, metrics_global) = start_proxy_with_vlan_and_dns(
+        &cfg_global,
+        Some(protector.clone()),
+        dns_addr,
+        vec!["127.0.0.1/32".parse().unwrap()],
+    )
+    .await;
+    let mut client = TcpStream::connect(proxy_global.local_addr()).await.unwrap();
+    client
+        .write_all(format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut hdr = [0u8; 64];
+    let n = client.read(&mut hdr).await.unwrap();
+    assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+    client.write_all(b"vlan").await.unwrap();
+    let mut back = [0u8; 4];
+    client.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"vlan");
+    assert_eq!(metrics_global.snapshot().direct_flows, 1);
+    assert_eq!(protector.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(dns_queries.load(Ordering::SeqCst), 0);
+    proxy_global.shutdown().await;
+
+    // Rule-mode REJECT must also be overridden for matching literal IPs (including v4-mapped v6).
+    let cfg_reject = direct_config(vec!["MATCH,REJECT".into()], RoutingMode::Rule);
+    let (proxy_reject, _, metrics_reject) = start_proxy_with_vlan_and_dns(
+        &cfg_reject,
+        Some(protector.clone()),
+        dns_addr,
+        vec!["127.0.0.1/32".parse().unwrap()],
+    )
+    .await;
+    let mut socks = TcpStream::connect(proxy_reject.local_addr()).await.unwrap();
+    socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    socks.read_exact(&mut greeting).await.unwrap();
+    let mut req = vec![0x05, 0x01, 0x00, 0x04];
+    req.extend_from_slice(&std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    socks.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    socks.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0x00);
+    assert_eq!(metrics_reject.snapshot().direct_flows, 1);
+    assert_eq!(metrics_reject.snapshot().rejected_flows, 0);
+    assert_eq!(protector.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(dns_queries.load(Ordering::SeqCst), 0);
+    proxy_reject.shutdown().await;
+}
+
+#[tokio::test]
+async fn vlan_global_mode_domain_performs_zero_dns_queries() {
+    let protector = Arc::new(RejectingProtector::default());
+    let (dns_addr, dns_queries) = spawn_counting_tcp_a_dns(std::net::Ipv4Addr::LOCALHOST).await;
+    let mut cfg = direct_config(Vec::new(), RoutingMode::Global);
+    cfg.endpoints = vec![dummy_ss_endpoint("ep-1")];
+    cfg.selected = "ep-1".into();
+    let (proxy, _, metrics) = start_proxy_with_vlan_and_dns(
+        &cfg,
+        Some(protector.clone()),
+        dns_addr,
+        vec!["127.0.0.1/32".parse().unwrap()],
+    )
+    .await;
+    let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    client
+        .write_all(b"CONNECT nas.home.invalid:443 HTTP/1.1\r\nHost: nas.home.invalid:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut resp)).await;
+    let snap = metrics.snapshot();
+    // Global mode routed the domain to the proxy endpoint (not VLAN direct bypass) with zero DNS.
+    assert_eq!(snap.proxy_flows, 1);
+    assert_eq!(snap.direct_flows, 0);
+    assert_eq!(dns_queries.load(Ordering::SeqCst), 0);
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn vlan_rule_mode_resolved_ip_overrides_reject_and_proxy_without_protector() {
+    let echo = echo_server().await;
+    let protector = Arc::new(RejectingProtector::default());
+    let (dns_addr, dns_queries) = spawn_counting_tcp_a_dns(std::net::Ipv4Addr::LOCALHOST).await;
+
+    // MATCH,REJECT exercises live controlled TCP DNS resolution via `connect_dns` (Direct).
+    let cfg_reject = direct_config(
+        vec![
+            "IP-CIDR,198.51.100.0/24,REJECT".into(),
+            "MATCH,REJECT".into(),
+        ],
+        RoutingMode::Rule,
+    );
+    let mut snap_reject = build_routing_snapshot(&cfg_reject, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    snap_reject.protector = Some(protector.clone());
+    snap_reject.dns_upstream = dns_addr;
+    // In `Rule` mode with no endpoints, `connect_dns` dials `dns_upstream` directly via
+    // `snapshot.protector`; use a recording-only protector here so DNS succeeds while VLAN bypass
+    // itself is still verified separately with `RejectingProtector` below.
+    let dns_protector = Arc::new(NoopProtector);
+    snap_reject.protector = Some(dns_protector);
+    let disp_reject = Arc::new(Dispatcher::new(snap_reject));
+    let res_reject = Arc::new(Resolver::new(dns_addr, 64));
+    let met_reject = Arc::new(Metrics::new());
+    let proxy_reject = spawn_with_vlan_cidrs(
+        "127.0.0.1:0".parse().unwrap(),
+        disp_reject,
+        res_reject,
+        Arc::clone(&met_reject),
+        Arc::new(ArcSwap::from_pointee(vec!["127.0.0.1/32".parse().unwrap()])),
+    )
+    .await
+    .expect("spawn proxy");
+    let mut client = TcpStream::connect(proxy_reject.local_addr()).await.unwrap();
+    let host = format!("nas.vlan.invalid:{}", echo.port());
+    client
+        .write_all(format!("CONNECT {host} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut hdr = [0u8; 64];
+    let n = client.read(&mut hdr).await.unwrap();
+    assert!(
+        std::str::from_utf8(&hdr[..n]).unwrap().contains("200"),
+        "fallback=MATCH,REJECT resp={}",
+        String::from_utf8_lossy(&hdr[..n])
+    );
+    client.write_all(b"hi").await.unwrap();
+    let mut back = [0u8; 2];
+    client.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"hi");
+    assert_eq!(met_reject.snapshot().direct_flows, 1);
+    assert_eq!(met_reject.snapshot().proxy_flows, 0);
+    assert_eq!(met_reject.snapshot().rejected_flows, 0);
+    assert!(dns_queries.load(Ordering::SeqCst) >= 1);
+    proxy_reject.shutdown().await;
+
+    // MATCH,PROXY with seeded Resolver answer proves RejectingProtector is never invoked and
+    // host `lookup_host` is never called for `.invalid`.
+    let mut cfg_proxy = direct_config(
+        vec![
+            "IP-CIDR,198.51.100.0/24,REJECT".into(),
+            "MATCH,PROXY".into(),
+        ],
+        RoutingMode::Rule,
+    );
+    cfg_proxy.endpoints = vec![dummy_ss_endpoint("ep-1")];
+    cfg_proxy.selected = "ep-1".into();
+    let (proxy, resolver, metrics) = start_proxy_with_vlan_and_dns(
+        &cfg_proxy,
+        Some(protector.clone()),
+        dns_addr,
+        vec!["127.0.0.1/32".parse().unwrap()],
+    )
+    .await;
+    resolver.seed_test_record(
+        "nas.vlan.invalid",
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    );
+    let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let host = format!("nas.vlan.invalid:{}", echo.port());
+    client
+        .write_all(format!("CONNECT {host} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut hdr = [0u8; 64];
+    let n = client.read(&mut hdr).await.unwrap();
+    assert!(
+        std::str::from_utf8(&hdr[..n]).unwrap().contains("200"),
+        "fallback=MATCH,PROXY resp={}",
+        String::from_utf8_lossy(&hdr[..n])
+    );
+    client.write_all(b"ok").await.unwrap();
+    let mut back = [0u8; 2];
+    client.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"ok");
+    assert_eq!(metrics.snapshot().direct_flows, 1);
+    assert_eq!(metrics.snapshot().proxy_flows, 0);
+    assert_eq!(metrics.snapshot().rejected_flows, 0);
+    assert_eq!(protector.calls.load(Ordering::SeqCst), 0);
+    proxy.shutdown().await;
+}

@@ -80,6 +80,29 @@ pub struct SystemProxySnapshot {
     pub services: Vec<ServiceProxySnapshot>,
 }
 
+const BASE_BYPASS_DOMAINS: &[&str] = &["127.0.0.1", "localhost", "*.local"];
+
+/// Merges original bypass domains, required local defaults, and extra CIDRs without duplicates.
+pub fn merged_bypass_domains(original: &[String], extra_bypass_domains: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|item| item == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    for item in original {
+        push_unique(&mut out, item);
+    }
+    for item in BASE_BYPASS_DOMAINS {
+        push_unique(&mut out, item);
+    }
+    for item in extra_bypass_domains {
+        push_unique(&mut out, item);
+    }
+    out
+}
+
 /// Saves, applies, restores, and recovers macOS system proxy settings atomically.
 pub struct MacosSystemProxyManager {
     snapshot_path: PathBuf,
@@ -103,20 +126,59 @@ impl MacosSystemProxyManager {
     }
 
     /// Captures active network service proxies to disk (`0600`) before enabling `listen`.
-    pub fn enable_for(&self, listen: SocketAddr) -> Result<()> {
+    pub fn enable_for(&self, listen: SocketAddr, extra_bypass_domains: &[String]) -> Result<()> {
         if !self.snapshot_path.exists() {
             let snapshot = self.capture_snapshot()?;
             save_snapshot_atomic(&self.snapshot_path, &snapshot)?;
         }
         let snapshot = load_snapshot(&self.snapshot_path)?;
-        if let Err(err) = self.apply_snapshot_for(&snapshot, listen) {
+        if let Err(err) = self.apply_snapshot_for(&snapshot, listen, extra_bypass_domains) {
             let _ = self.disable_and_restore();
             return Err(err);
         }
         Ok(())
     }
 
-    fn apply_snapshot_for(&self, snapshot: &SystemProxySnapshot, listen: SocketAddr) -> Result<()> {
+    /// Incrementally refreshes bypass domains when System Proxy Mode is active.
+    ///
+    /// Strictly a no-op when `!snapshot_path.exists()` so Virtual LAN CIDRs are never written into
+    /// `SCPreferences` while System Proxy Mode is off (preventing snapshot poisoning later).
+    pub fn update_bypass_domains(&self, extra_bypass_domains: &[String]) -> Result<()> {
+        if !self.snapshot_path.exists() {
+            return Ok(());
+        }
+        let snapshot = load_snapshot(&self.snapshot_path)?;
+        let present = list_present_services(self.runner.as_ref());
+        let mut errors = Vec::new();
+        for svc in &snapshot.services {
+            let name = svc.service.as_str();
+            if present
+                .as_ref()
+                .is_some_and(|services| !services.contains(name))
+            {
+                continue;
+            }
+            let merged = merged_bypass_domains(&svc.bypass_domains, extra_bypass_domains);
+            let mut args = vec!["-setproxybypassdomains", name];
+            args.extend(merged.iter().map(String::as_str));
+            if let Err(err) = self.runner.run("/usr/sbin/networksetup", &args)
+                && !is_missing_service_error(&err)
+            {
+                errors.push(format!("{name}: {err:#}"));
+            }
+        }
+        if !errors.is_empty() {
+            bail!("update proxy bypass domains failed: {}", errors.join("; "));
+        }
+        Ok(())
+    }
+
+    fn apply_snapshot_for(
+        &self,
+        snapshot: &SystemProxySnapshot,
+        listen: SocketAddr,
+        extra_bypass_domains: &[String],
+    ) -> Result<()> {
         let host = listen.ip().to_string();
         let port = listen.port().to_string();
         for svc in &snapshot.services {
@@ -143,16 +205,10 @@ impl MacosSystemProxyManager {
                 "/usr/sbin/networksetup",
                 &["-setsocksfirewallproxystate", name, "on"],
             )?;
-            self.runner.run(
-                "/usr/sbin/networksetup",
-                &[
-                    "-setproxybypassdomains",
-                    name,
-                    "127.0.0.1",
-                    "localhost",
-                    "*.local",
-                ],
-            )?;
+            let merged = merged_bypass_domains(&svc.bypass_domains, extra_bypass_domains);
+            let mut args = vec!["-setproxybypassdomains", name];
+            args.extend(merged.iter().map(String::as_str));
+            self.runner.run("/usr/sbin/networksetup", &args)?;
         }
         Ok(())
     }
@@ -163,20 +219,7 @@ impl MacosSystemProxyManager {
             return Ok(());
         }
         let snapshot = load_snapshot(&self.snapshot_path)?;
-        let present = self
-            .runner
-            .run("/usr/sbin/networksetup", &["-listallnetworkservices"])
-            .ok()
-            .and_then(|raw| {
-                let names: std::collections::BTreeSet<String> = raw
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with("An asterisk"))
-                    .map(|l| l.trim_start_matches('*').trim().to_owned())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                (!names.is_empty()).then_some(names)
-            });
+        let present = list_present_services(self.runner.as_ref());
         let mut errors = Vec::new();
         for svc in &snapshot.services {
             let name = svc.service.as_str();
@@ -283,6 +326,22 @@ impl MacosSystemProxyManager {
         }
         Ok(SystemProxySnapshot { services })
     }
+}
+
+fn list_present_services(runner: &dyn CommandRunner) -> Option<std::collections::BTreeSet<String>> {
+    runner
+        .run("/usr/sbin/networksetup", &["-listallnetworkservices"])
+        .ok()
+        .and_then(|raw| {
+            let names: std::collections::BTreeSet<String> = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("An asterisk"))
+                .map(|l| l.trim_start_matches('*').trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect();
+            (!names.is_empty()).then_some(names)
+        })
 }
 
 fn is_missing_service_error(err: &anyhow::Error) -> bool {
@@ -520,8 +579,17 @@ mod tests {
         let mgr = MacosSystemProxyManager::new(snap_path.clone(), runner.clone());
 
         let listen: SocketAddr = "127.0.0.1:7890".parse().unwrap();
-        mgr.enable_for(listen).unwrap();
+        let extra = vec!["192.168.31.0/24".to_owned(), "fd00:10::/64".to_owned()];
+        mgr.enable_for(listen, &extra).unwrap();
         assert!(mgr.has_stale_snapshot());
+        let saved_before = std::fs::read_to_string(&snap_path).unwrap();
+        mgr.update_bypass_domains(&["100.64.10.0/24".to_owned(), "192.168.31.0/24".to_owned()])
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&snap_path).unwrap(),
+            saved_before,
+            "update_bypass_domains must not overwrite proxy-snapshot.json"
+        );
 
         // Simulate restart seeing stale snapshot and restoring exact prior state.
         let recovered = MacosSystemProxyManager::new(snap_path.clone(), runner.clone());
@@ -530,6 +598,36 @@ mod tests {
         assert!(!recovered.has_stale_snapshot());
 
         let calls = runner.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| {
+            c == &vec![
+                "-setproxybypassdomains",
+                "Wi-Fi",
+                "*.internal",
+                "127.0.0.1",
+                "localhost",
+                "*.local",
+                "192.168.31.0/24",
+                "fd00:10::/64",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        }));
+        assert!(calls.iter().any(|c| {
+            c == &vec![
+                "-setproxybypassdomains",
+                "Wi-Fi",
+                "*.internal",
+                "127.0.0.1",
+                "localhost",
+                "*.local",
+                "100.64.10.0/24",
+                "192.168.31.0/24",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        }));
         assert!(calls.iter().any(|c| {
             c == &vec!["-setwebproxy", "Wi-Fi", "proxy.corp.local", "3128"]
                 .into_iter()
@@ -543,11 +641,33 @@ mod tests {
                 .collect::<Vec<_>>()
         }));
         assert!(calls.iter().any(|c| {
+            c == &vec!["-setproxybypassdomains", "Wi-Fi", "*.internal"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        }));
+        assert!(calls.iter().any(|c| {
             c == &vec!["-setproxybypassdomains", "USB LAN", "Empty"]
                 .into_iter()
                 .map(String::from)
                 .collect::<Vec<_>>()
         }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_bypass_domains_is_noop_without_snapshot() {
+        let dir = std::env::temp_dir().join(format!("xp-proxy-noop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("proxy-snapshot.json");
+        let runner = Arc::new(FakeRunner::new());
+        let mgr = MacosSystemProxyManager::new(snap_path.clone(), runner.clone());
+
+        mgr.update_bypass_domains(&["192.168.31.0/24".to_owned()])
+            .unwrap();
+        assert!(!snap_path.exists());
+        assert!(runner.calls.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -659,7 +779,7 @@ An asterisk (*) denotes that a network service is disabled.
         });
         let mgr = MacosSystemProxyManager::new(snap.clone(), runner.clone());
         let err = mgr
-            .enable_for("127.0.0.1:7890".parse().unwrap())
+            .enable_for("127.0.0.1:7890".parse().unwrap(), &[])
             .expect_err("partial failure must error");
         assert!(format!("{err:#}").contains("simulated failure"));
         assert!(!snap.exists(), "rollback must clear snapshot");

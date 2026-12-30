@@ -14,7 +14,9 @@ use xp_client::unix_packet_io::UtunPacketIo;
 use xp_client_macos::launch_agent::MacosLaunchAgent;
 use xp_client_macos::system_proxy::{MacosSystemProxyManager, OsCommandRunner};
 use xp_client_macos::tun_helper::{DEFAULT_HELPER_SOCKET, TunHelperClient};
+use xp_client_macos::vlan_host::MacosVlanHost;
 use xp_client_macos::{demo_fixture, dock, helper_install, load_or_recover_session, net_route};
+use xp_client_ui::platform::VlanHostOverlay;
 use xp_client_ui::{AppTray, MainWindow, PlatformHooks, UiController, UiOptions};
 use xp_proxy_core::socket_protect::IfIndexSocketProtector;
 use xp_transport::SocketProtector;
@@ -50,6 +52,7 @@ type HelperSlot = (TunHelperClient, Option<tokio::sync::oneshot::Sender<()>>);
 
 struct MacosHostHooks {
     proxy_mgr: Arc<MacosSystemProxyManager>,
+    vlan_host: Arc<MacosVlanHost>,
     helper_socket: PathBuf,
     active_helper: Arc<Mutex<Option<HelperSlot>>>,
     pending_uplink: Mutex<Option<std::result::Result<ActiveUplink, String>>>,
@@ -82,6 +85,21 @@ impl PlatformHooks for MacosHostHooks {
         helper_install::ensure_helper_installed(&self.helper_socket, true)
     }
 
+    fn on_prepare_vlan(&self) -> Result<()> {
+        if self.sandbox_host {
+            return Ok(());
+        }
+        helper_install::ensure_helper_installed(&self.helper_socket, true)
+    }
+
+    fn on_vlan_reconcile(&self, session: &mut ClientSession) -> Result<()> {
+        self.vlan_host.reconcile(session)
+    }
+
+    fn vlan_host_overlay(&self) -> VlanHostOverlay {
+        self.vlan_host.overlay()
+    }
+
     fn protector_for(&self, mode: ClientIngressMode) -> Option<Arc<dyn SocketProtector>> {
         if self.sandbox_host || mode != ClientIngressMode::Tun {
             *self.pending_uplink.lock().expect("pending_uplink") = None;
@@ -91,8 +109,16 @@ impl PlatformHooks for MacosHostHooks {
         match net_route::build_typed_uplink_protector(&runner, net_route::system_if_nametoindex) {
             Ok((uplink, protector)) => {
                 let own_peer: IpAddr = "10.0.0.1".parse().expect("valid peer");
+                let mut own_utuns = self.vlan_host.active_utun_names();
+                if let Ok(detail) = TunHelperClient::status_detail(&self.helper_socket) {
+                    for name in detail.active_utun_names() {
+                        if !own_utuns.contains(&name) {
+                            own_utuns.push(name);
+                        }
+                    }
+                }
                 if let Ok(Some((iface, gw))) =
-                    net_route::detect_foreign_tun_route(&runner, None, own_peer)
+                    net_route::detect_foreign_tun_route(&runner, &own_utuns, own_peer)
                 {
                     let gw_note = gw.map(|ip| format!(" -> {ip}")).unwrap_or_default();
                     let reason = format!(
@@ -134,7 +160,8 @@ impl PlatformHooks for MacosHostHooks {
                     return Ok(());
                 }
                 if let Some(listen) = mixed_listen {
-                    self.proxy_mgr.enable_for(listen)?;
+                    let bypass = self.vlan_host.current_bypass_domains();
+                    self.proxy_mgr.enable_for(listen, &bypass)?;
                     xp_client::client_log::info(format!(
                         "connected mode=system_proxy listen={listen}"
                     ));
@@ -181,6 +208,9 @@ impl PlatformHooks for MacosHostHooks {
                 let cancel_tx = self.spawn_helper_eof_watcher(&helper);
                 *self.active_helper.lock().expect("helper") = Some((helper, cancel_tx));
                 *self.active_uplink.lock().expect("active_uplink") = Some(uplink);
+                if let Err(err) = self.vlan_host.set_global_tun_active(session, true) {
+                    xp_client::client_log::warn(format!("VLAN TUN overlap reconcile: {err:#}"));
+                }
             }
         }
         Ok(())
@@ -189,6 +219,7 @@ impl PlatformHooks for MacosHostHooks {
     fn on_before_disconnect(&self) -> Result<()> {
         *self.pending_uplink.lock().expect("pending_uplink") = None;
         *self.active_uplink.lock().expect("active_uplink") = None;
+        self.vlan_host.set_global_tun_flag(false);
         if let Some((helper, cancel_tx)) = self.active_helper.lock().expect("helper").take() {
             xp_client::client_log::info(format!("disconnecting utun={}", helper.utun_name()));
             if let Some(tx) = cancel_tx {
@@ -198,6 +229,12 @@ impl PlatformHooks for MacosHostHooks {
         } else {
             xp_client::client_log::info("disconnecting proxy session");
         }
+        let vlan_host = Arc::clone(&self.vlan_host);
+        let session = Arc::clone(&self.session);
+        self.rt.spawn(async move {
+            let mut guard = session.lock().await;
+            let _ = vlan_host.reconcile(&mut guard);
+        });
         if self.sandbox_host {
             return Ok(());
         }
@@ -247,6 +284,7 @@ impl PlatformHooks for MacosHostHooks {
             &self.rt,
             &self.session,
             &self.proxy_mgr,
+            &self.vlan_host,
             &self.active_helper,
             self.sandbox_host,
             &self.cleanup_done,
@@ -334,6 +372,7 @@ fn helper_socket_path() -> Result<PathBuf> {
 async fn cleanup_before_exit_async(
     session: &Arc<AsyncMutex<ClientSession>>,
     proxy_mgr: &MacosSystemProxyManager,
+    vlan_host: &MacosVlanHost,
     active_helper: &Arc<Mutex<Option<HelperSlot>>>,
     sandbox_host: bool,
     cleanup_done: &Mutex<bool>,
@@ -354,13 +393,17 @@ async fn cleanup_before_exit_async(
     if !sandbox_host {
         let _ = proxy_mgr.disable_and_restore();
     }
-    session.lock().await.disconnect().await;
+    let mut guard = session.lock().await;
+    vlan_host.shutdown_all(&mut guard);
+    guard.vlan_manager().shutdown().await;
+    guard.disconnect().await;
 }
 
 fn cleanup_before_exit(
     rt: &tokio::runtime::Handle,
     session: &Arc<AsyncMutex<ClientSession>>,
     proxy_mgr: &MacosSystemProxyManager,
+    vlan_host: &MacosVlanHost,
     active_helper: &Arc<Mutex<Option<HelperSlot>>>,
     sandbox_host: bool,
     cleanup_done: &Mutex<bool>,
@@ -368,6 +411,7 @@ fn cleanup_before_exit(
     rt.block_on(cleanup_before_exit_async(
         session,
         proxy_mgr,
+        vlan_host,
         active_helper,
         sandbox_host,
         cleanup_done,
@@ -389,8 +433,8 @@ fn main() -> Result<()> {
             uid,
         )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let (active, utun_name) = loop {
-            match TunHelperClient::status(&sock) {
+        let detail = loop {
+            match TunHelperClient::status_detail(&sock) {
                 Ok(status) => break status,
                 Err(_) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(120));
@@ -401,19 +445,21 @@ fn main() -> Result<()> {
         let report = serde_json::json!({
             "installed": true,
             "socket": sock.display().to_string(),
-            "active": active,
-            "utun_name": utun_name,
+            "active": detail.active,
+            "utun_name": detail.utun_name,
+            "sessions": detail.sessions,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
     if args.tun_helper_status {
         let sock = helper_socket_path()?;
-        let (active, utun_name) = TunHelperClient::status(&sock)?;
+        let detail = TunHelperClient::status_detail(&sock)?;
         let report = serde_json::json!({
             "socket": sock.display().to_string(),
-            "active": active,
-            "utun_name": utun_name,
+            "active": detail.active,
+            "utun_name": detail.utun_name,
+            "sessions": detail.sessions,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -491,12 +537,24 @@ fn main() -> Result<()> {
     ));
     let has_stale = !sandbox_host && proxy_mgr.has_stale_snapshot();
 
+    let helper_sock = helper_socket_path()?;
+    let vlan_host = Arc::new(MacosVlanHost::new(
+        helper_sock.clone(),
+        Arc::clone(&proxy_mgr),
+        sandbox_host,
+        rt.handle().clone(),
+    ));
+    let mut session = session;
+    if let Err(err) = vlan_host.init_peer_key(&mut session, sandbox_host || is_custom_config) {
+        xp_client::client_log::warn(format!("Virtual LAN Keychain unavailable: {err:#}"));
+    }
     let session = Arc::new(AsyncMutex::new(session));
     let cleanup_done = Arc::new(Mutex::new(false));
     let active_uplink: Arc<Mutex<Option<ActiveUplink>>> = Arc::new(Mutex::new(None));
     let hooks = Arc::new(MacosHostHooks {
         proxy_mgr: Arc::clone(&proxy_mgr),
-        helper_socket: helper_socket_path()?,
+        vlan_host: Arc::clone(&vlan_host),
+        helper_socket: helper_sock,
         active_helper: Arc::new(Mutex::new(None)),
         pending_uplink: Mutex::new(None),
         active_uplink: Arc::clone(&active_uplink),
@@ -526,6 +584,43 @@ fn main() -> Result<()> {
         },
     );
     controller.attach_tray(&tray);
+    {
+        let win_vlan = win.as_weak();
+        let tray_vlan = tray.as_weak();
+        let filters_vlan = controller.filters();
+        let session_vlan = Arc::clone(&session);
+        let rt_vlan = rt.handle().clone();
+        let vh_notify = Arc::clone(&vlan_host);
+        vlan_host.set_notify_ui(Arc::new(move || {
+            let w = win_vlan.clone();
+            let t = tray_vlan.clone();
+            let f = Arc::clone(&filters_vlan);
+            let s = Arc::clone(&session_vlan);
+            let vh = Arc::clone(&vh_notify);
+            rt_vlan.spawn(async move {
+                let view = s.lock().await.snapshot_view(false);
+                f.lock().expect("filters").vlan_overlay = vh.overlay();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut guard = f.lock().expect("filters");
+                    if let Some(win) = w.upgrade() {
+                        xp_client_ui::apply_view_to_window(&win, &view, &mut guard);
+                    }
+                    if let Some(tr) = t.upgrade() {
+                        xp_client_ui::apply::apply_view_to_tray(&tr, &view);
+                    }
+                });
+            });
+        }));
+    }
+    vlan_host.spawn_event_loop(Arc::clone(&session));
+    {
+        let vh_init = Arc::clone(&vlan_host);
+        let s_init = Arc::clone(&session);
+        rt.handle().spawn(async move {
+            let mut guard = s_init.lock().await;
+            let _ = vh_init.reconcile(&mut guard);
+        });
+    }
     {
         let win_lost = win.as_weak();
         let tray_lost = tray.as_weak();
@@ -560,7 +655,12 @@ fn main() -> Result<()> {
     let _timer = controller.spawn_periodic_refresh();
 
     if !sandbox_host {
-        spawn_uplink_watcher(rt.handle().clone(), Arc::clone(&session), active_uplink);
+        spawn_uplink_watcher(
+            rt.handle().clone(),
+            Arc::clone(&session),
+            active_uplink,
+            Arc::clone(&vlan_host),
+        );
     }
 
     let close_flag = controller.filters();
@@ -597,7 +697,8 @@ fn main() -> Result<()> {
             }
             #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
-            cleanup_before_exit_async(&s, &p, &h.active_helper, sandbox_host, &c).await;
+            cleanup_before_exit_async(&s, &p, &h.vlan_host, &h.active_helper, sandbox_host, &c)
+                .await;
             let _ = slint::invoke_from_event_loop(|| {
                 let _ = slint::quit_event_loop();
             });
@@ -629,6 +730,7 @@ fn main() -> Result<()> {
         rt.handle(),
         &session,
         &proxy_mgr,
+        &hooks.vlan_host,
         &hooks.active_helper,
         sandbox_host,
         &cleanup_done,
@@ -719,6 +821,7 @@ fn spawn_uplink_watcher(
     rt: tokio::runtime::Handle,
     session: Arc<AsyncMutex<ClientSession>>,
     active_uplink: Arc<Mutex<Option<ActiveUplink>>>,
+    vlan_host: Arc<MacosVlanHost>,
 ) {
     rt.spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
@@ -748,7 +851,16 @@ fn spawn_uplink_watcher(
                 None
             };
 
-            let current = active_uplink.lock().expect("active_uplink").clone();
+            if vlan_host.has_active_vlans() {
+                let mut guard = session.lock().await;
+                let _ = vlan_host.refresh_physical_subnets(&mut guard);
+            }
+
+            let current = active_uplink
+                .lock()
+                .expect("active_uplink")
+                .clone()
+                .or_else(|| vlan_host.uplink_protector_state());
             let Some((iface, prev_idx, prev_gw, protector)) = current else {
                 let connected = match wake_connected {
                     Some(connected) => connected,
@@ -804,6 +916,22 @@ fn spawn_uplink_watcher(
                     entry.0 = uplink.interface.clone();
                     entry.1 = new_idx.get();
                     entry.2 = uplink.gateway;
+                    vlan_host.update_uplink_state(
+                        uplink.interface.clone(),
+                        new_idx.get(),
+                        uplink.gateway,
+                    );
+                    true
+                } else if vlan_host
+                    .uplink_protector_state()
+                    .is_some_and(|(_, _, _, p)| Arc::ptr_eq(&p, &protector))
+                {
+                    protector.set_interface_index(new_idx.get());
+                    vlan_host.update_uplink_state(
+                        uplink.interface.clone(),
+                        new_idx.get(),
+                        uplink.gateway,
+                    );
                     true
                 } else {
                     false

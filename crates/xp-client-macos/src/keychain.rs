@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 
 pub const KEYCHAIN_SERVICE: &str = "cc.ivanli.xp.client";
+pub const VLAN_PEER_KEY_ACCOUNT: &str = "vlan-peer-ed25519-key";
 const HEX_PREFIX: &str = "xphex:";
 
 /// Stores and reads subscription/credential secrets via `/usr/bin/security`.
@@ -80,6 +81,24 @@ impl MacosKeychain {
             Ok(_) => Ok(()),
             Err(err) if is_item_not_found(&err) => Ok(()),
             Err(err) => Err(err),
+        }
+    }
+}
+
+/// Loads or creates the persistent Virtual LAN Ed25519 seed in macOS Keychain.
+///
+/// Strictly fail-closed: locked Keychain errors or corrupt entries return `Err` without
+/// regenerating a new identity or falling back to a plaintext file.
+pub fn load_or_create_vlan_peer_seed(kc: &MacosKeychain) -> Result<[u8; 32]> {
+    match kc.get_secret(VLAN_PEER_KEY_ACCOUNT)? {
+        Some(raw) => xp_proxy_core::vlan_auth::decode_key_b64(&raw)
+            .map_err(|err| anyhow::anyhow!("stored Virtual LAN peer key is invalid: {err}")),
+        None => {
+            let seed = xp_proxy_core::vlan_auth::generate_seed()
+                .map_err(|err| anyhow::anyhow!("generate Virtual LAN peer key: {err}"))?;
+            let encoded = xp_proxy_core::vlan_auth::encode_key_b64(&seed);
+            kc.set_secret(VLAN_PEER_KEY_ACCOUNT, &encoded)?;
+            Ok(seed)
         }
     }
 }
@@ -235,5 +254,41 @@ mod tests {
         assert!(kc.set_secret("bad\racct", "ok").is_err());
         assert!(kc.set_secret("bad\nacct", "ok").is_err());
         assert!(kc.set_secret("bad\0acct", "ok").is_err());
+    }
+
+    #[test]
+    fn vlan_peer_seed_generates_once_and_fails_closed_on_lock_or_corruption() {
+        let runner = Arc::new(RecordingKeychainRunner::default());
+        let kc = MacosKeychain::new(KEYCHAIN_SERVICE, runner.clone());
+
+        let first = load_or_create_vlan_peer_seed(&kc).expect("generate seed");
+        let second = load_or_create_vlan_peer_seed(&kc).expect("reload same seed");
+        assert_eq!(first, second);
+        let stdin_calls = runner.stdin_calls.lock().unwrap();
+        assert_eq!(stdin_calls.len(), 1);
+        assert!(stdin_calls[0].1.contains(VLAN_PEER_KEY_ACCOUNT));
+        assert!(stdin_calls[0].1.contains("-w xphex:"));
+        assert!(runner.argv_calls.lock().unwrap().iter().all(|args| {
+            !args
+                .iter()
+                .any(|a| a == &xp_proxy_core::vlan_auth::encode_key_b64(&first))
+        }));
+        drop(stdin_calls);
+
+        // Corrupt entry must fail closed without overwriting.
+        *runner.stored.lock().unwrap() = Some("not-a-valid-seed".to_owned());
+        let err = load_or_create_vlan_peer_seed(&kc).expect_err("corrupt key must fail");
+        assert!(format!("{err:#}").contains("invalid"), "{err:#}");
+        assert_eq!(runner.stdin_calls.lock().unwrap().len(), 1);
+
+        // Locked Keychain must fail closed without regenerating or falling back.
+        *runner.stored.lock().unwrap() = None;
+        *runner.read_error.lock().unwrap() = Some("User interaction is not allowed.");
+        let lock_err = load_or_create_vlan_peer_seed(&kc).expect_err("locked keychain must fail");
+        assert!(
+            format!("{lock_err:#}").contains("User interaction is not allowed."),
+            "{lock_err:#}"
+        );
+        assert_eq!(runner.stdin_calls.lock().unwrap().len(), 1);
     }
 }

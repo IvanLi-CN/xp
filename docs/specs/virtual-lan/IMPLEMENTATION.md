@@ -24,7 +24,8 @@
   `src/http/subscription_routes.rs`、`docs/specs/managed-client/SPEC.md`、`projection-v1-vlan.json`
   与 `src/http/client_projection_tests.rs`）；`xp-client` 密钥生成、头上报、投影解析与脱敏已完成
   Phase 3（`crates/xp-client/src/vlan_config.rs`、`config.rs`、`subscription.rs`、`daemon_util.rs`
-  与 `session.rs`），macOS Keychain 存储待 Phase 4。
+  与 `session.rs`）；macOS Keychain 持久化与锁定 fail-closed 已完成 Phase 4
+  （`crates/xp-client-macos/src/keychain.rs`、`vlan_host.rs`）。
 - `REQ-VLAN-HUB-RELAY`：已完成 Phase 2（`crates/xp-proxy-core/src/` 下
   `{vlan_auth,vlan_wire,control_vlan,control,vless}.rs` 与
   `hysteria2/{mod,frame,client,snapshot}.rs`、`crates/xp-transport/src/hysteria2_h3.rs`
@@ -43,13 +44,18 @@
   （`xpv0..xpv15`、`table 101`、双栈 `pref 5200`、`table inet xp_client_vlan` 与冲突检测）以及
   `packaging/openwrt/` 的 `xp_vlan`（`xpv+`）zone 首装/升级/卸载联动）；Linux netns 实机验证待
   Linux VM 可用后补齐。
-- `REQ-VLAN-MACOS-MOUNT`：未开始（计划基于已落地的 `crates/xp-client-ui`（`platform.rs` 组网钩
-  子与 Slint 视图）、`ClientRuntime` / `ClientSession`、`local_proxy.rs` 与
-  `crates/xp-client-macos`（`tun_helper.rs` 多会话 + `delete_owned_vlan_route` + 独立
-  `rollback_vlan`、`net_route.rs` `&[String]` 排除集合（`preflight`/`apply` 与桌面入口）、
-  `system_proxy.rs` 原始白名单合并 + 无快照 no-op 的 `update_bypass_domains`、`keychain.rs` 锁
-  定 fail-closed 与 `bin/xp-client-desktop.rs`）落地逐网段增量挂载、零 DNS 最高优先级保护豁免
-  及冲突护栏）。
+- `REQ-VLAN-MACOS-MOUNT`：已完成 Phase 4 实现与单元/无头 UI 测试
+  （`crates/xp-client/src/{dispatch,local_proxy,runtime,session,session_view,vlan_view}.rs`、
+  `crates/xp-client/src/vlan_config.rs`、
+  `crates/xp-client-ui/src/{platform,controller,actions,actions_prefs,actions_vlan,apply}.rs`、
+  `crates/xp-client-ui/src/tests.rs` 与 `ui/{models,vlans,home,tray,app,app_android}.slint`、
+  `crates/xp-client-macos/src/{keychain,net_route,system_proxy,vlan_route,tun_helper}.rs`、
+  `crates/xp-client-macos/src/{tun_helper_os,tun_helper_tests,vlan_host,vlan_host_tests}.rs`
+  与 `bin/xp-client-desktop.rs`），覆盖零 DNS 最高优先级保护豁免、多会话 Helper、双栈
+  `delete_owned_vlan_route`、独立 `rollback_vlan`、
+  `net_route::detect_foreign_tun_route(&[String])`、无快照 no-op 的 `update_bypass_domains`、
+  `10.0.0.0/30` 与物理子网重叠避让、跨专网原子切换、Keychain 锁定 fail-closed 以及 Slint 双端
+  （桌面 + Android 返回键）视图；root 权限下的真实 macOS 宿主机 `xp-tun-helper` 联调待实机执行。
 
 ## Coverage / rollout summary
 
@@ -81,14 +87,15 @@
      `control.rs` v2 热挂载、`packet_io/linux.rs` 配地址、`daemon_util.rs` `redact` 键列表更新、
      `core_can_run_with`、`daemon_vlan.rs`，以及 OpenWrt `xp_vlan` zone（首装/升级/卸载）、
      双栈 `pref 5200 lookup 101` 与 `table inet xp_client_vlan` 子网导出；
-  4. `crates/xp-client-macos`（含 `bin/xp-client-desktop.rs`）与 `crates/xp-client-ui`
-     （`platform.rs` 与 Slint 多虚拟局域网视图）：扩展 `tun_helper.rs` 多会话 /
-     `HelperResponse::Status`、双栈 `delete_owned_vlan_route` 与独立 `rollback_vlan`、
-     `net_route.rs` `&[String]` 排除集合（覆盖 `tun_helper.rs` `preflight`/`apply` 与桌面入
-     口）、`keychain.rs` 锁定 fail-closed、`MacosSystemProxyManager` 原始 `bypass_domains` 合并、
-     更新 `enable_for(&self, listen, extra_bypass_domains)` 签名（含桌面调用点与单测）与无快照
+  4. **已完成（真实 root macOS 宿主冒烟待补）** — `crates/xp-client-macos`（含
+     `bin/xp-client-desktop.rs`）与 `crates/xp-client-ui`（`platform.rs` 与 Slint 多虚拟局域网视
+     图）：扩展 `tun_helper.rs`（拆出 `tun_helper_os.rs`）多会话 / `HelperResponse::Status`、
+     `vlan_route.rs` 双栈 `delete_owned_vlan_route` 与独立 `rollback_vlan`、`net_route.rs`
+     `&[String]` 排除集合（覆盖 `tun_helper.rs` `preflight`/`apply` 与桌面入口）、`keychain.rs`
+     锁定 fail-closed、`MacosSystemProxyManager` 原始 `bypass_domains` 合并、
+     `enable_for(&self, listen, extra_bypass_domains)` 签名（含桌面调用点与单测）与无快照
      no-op 的 `update_bypass_domains`、`local_proxy.rs`（含挂起避让网段与已解析 IP 字面量强制
-     覆盖）显式保护豁免及冲突护栏。
+     覆盖）显式保护豁免、`vlan_host.rs` 三阶段协调器及冲突护栏。
 - **部署契约联动**：实现阶段推进协议 v5 与新增宿主机切换/降级守卫时，须同步更新 `AGENTS.md` 与
   `docs/ops/README.md`。
 
@@ -120,11 +127,11 @@
 
 ## Remaining Gaps
 
-- `VER-VLAN-HUB-ISOLATION-QUOTA` 已由 `crates/xp-proxy/src/vlan_tests.rs` 与
-  `src/ops/virtual_lan_runtime_tests.rs` 覆盖；`VER-VLAN-DEMUX-SUBNET-EXPORT` 的跨平台内存
-  `PacketIo` 与纯策略单测已落地（`crates/xp-client/src/vlan/tests.rs`、`daemon_vlan.rs`、
-  `control.rs`、`session_tests.rs`），Linux `agent-vm` netns 实机联动验证与 Phase 4
-  `VER-VLAN-MACOS-ROUTE-MOUNT` 待完成。
+- Phase 1–4 实现与跨平台单元/无头 UI 测试已完成；遗留实机验证项：
+  - `VER-VLAN-DEMUX-SUBNET-EXPORT` 的 Linux `agent-vm` netns 实机联动验证（当前 macOS 宿主
+    `PATH` 未安装 `bun`，待 `bun` 就绪或提供受控 Linux 环境后执行）；
+  - `VER-VLAN-MACOS-ROUTE-MOUNT` 的 root 权限真实 macOS 宿主机 `xp-tun-helper` / `ExceptionsList`
+    IPv4/IPv6 CIDR 兼容性冒烟验证。
 
 ## Related Changes
 

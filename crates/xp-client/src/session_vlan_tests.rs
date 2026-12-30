@@ -154,6 +154,14 @@ async fn disconnect_preserves_active_virtual_lan_and_pull_headers_carry_peer_key
     assert_eq!(session.vlan_statuses()[0].status, VlanStatusKind::Connected);
 
     // Connecting and disconnecting ClientRuntime MUST NOT tear down the Virtual LAN.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_addr = probe.local_addr().unwrap();
+    drop(probe);
+    session
+        .update_ingress_prefs(|ingress| {
+            ingress.mixed_listen = port_addr;
+        })
+        .unwrap();
     session.connect(None).await.unwrap();
     assert!(session.is_connected());
     session.disconnect().await;

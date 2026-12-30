@@ -8,6 +8,7 @@ use crate::daemon_util::{
     apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
     remap_endpoint_references, usable_endpoints,
 };
+use crate::local_proxy::{VlanPriorityCidrs, empty_vlan_priority_cidrs};
 use crate::metrics::MetricsSnapshot;
 use crate::packet_io::PacketIo;
 use crate::profile::ResourceProfile;
@@ -19,13 +20,14 @@ use crate::subscription;
 use crate::vlan::VlanRuntimeStatus;
 use crate::vlan::dial::RealHubDialer;
 use crate::vlan::manager::{VlanManager, VlanManagerTiming};
-use crate::vlan_config::{ensure_vlan_peer_key, vlan_pull_headers};
+use crate::vlan_config::{VlanMountPrefs, ensure_vlan_peer_key, vlan_pull_headers};
 use anyhow::{Context, Result, ensure};
+use ipnet::IpNet;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use xp_proxy_core::vlan_auth::decode_key_b64;
+use xp_proxy_core::vlan_auth::{decode_key_b64, encode_key_b64, public_key_from_seed};
 use xp_transport::SocketProtector;
 
 /// Single-process session coordinator owning config persistence and an active `ClientRuntime`.
@@ -35,6 +37,7 @@ pub struct ClientSession {
     config: ClientConfig,
     runtime: Option<ClientRuntime>,
     vlan_manager: Arc<VlanManager>,
+    vlan_priority_cidrs: VlanPriorityCidrs,
     vlan_peer_seed: Option<[u8; 32]>,
     protector: Option<Arc<dyn SocketProtector>>,
     connected_since: Option<Instant>,
@@ -86,6 +89,7 @@ impl ClientSession {
             config,
             runtime: None,
             vlan_manager,
+            vlan_priority_cidrs: empty_vlan_priority_cidrs(),
             vlan_peer_seed,
             protector: None,
             connected_since: None,
@@ -128,6 +132,59 @@ impl ClientSession {
         P: PacketIo + Send + 'static,
     {
         self.vlan_manager.attach_packet_io(vlan_id, io)
+    }
+
+    pub fn set_vlan_priority_cidrs(&self, cidrs: Vec<IpNet>) {
+        self.vlan_priority_cidrs.store(Arc::new(cidrs));
+    }
+
+    pub fn vlan_priority_cidrs(&self) -> Vec<IpNet> {
+        self.vlan_priority_cidrs.load().as_ref().clone()
+    }
+
+    pub fn vlan_peer_public_key(&self) -> Option<String> {
+        let seed = self.vlan_peer_seed.as_ref()?;
+        let pubkey = public_key_from_seed(seed).ok()?;
+        Some(encode_key_b64(&pubkey))
+    }
+
+    /// Atomically unmounts conflicting subnet toggles and mounts `(target_vlan_id, target_cidr)`.
+    pub fn swap_vlan_subnet_mount(
+        &mut self,
+        target_vlan_id: &str,
+        target_cidr: &str,
+        unmount_conflicts: &[(String, String)],
+    ) -> Result<()> {
+        let mut candidate = self.config.clone();
+        for (conflict_vlan, conflict_cidr) in unmount_conflicts {
+            candidate
+                .vlan_mounts
+                .entry(conflict_vlan.clone())
+                .or_default()
+                .mounted_subnets
+                .insert(conflict_cidr.clone(), false);
+        }
+        candidate
+            .vlan_mounts
+            .entry(target_vlan_id.to_owned())
+            .or_default()
+            .mounted_subnets
+            .insert(target_cidr.to_owned(), true);
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    /// Restores a previous `vlan_mounts` map (used to roll back failed host reconciliations).
+    pub fn restore_vlan_mounts(&mut self, mounts: BTreeMap<String, VlanMountPrefs>) -> Result<()> {
+        let mut candidate = self.config.clone();
+        candidate.vlan_mounts = mounts;
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        self.sync_vlan_manager();
+        Ok(())
     }
 
     pub fn detach_vlan_packet_io(&self, vlan_id: &str) {
@@ -230,6 +287,7 @@ impl ClientSession {
             profile: self.profile,
             protector: protector.clone(),
             local_proxy_listen: listen,
+            vlan_priority_cidrs: Some(Arc::clone(&self.vlan_priority_cidrs)),
         };
         let runtime = ClientRuntime::start(&self.config, options).await?;
         self.protector = protector;
@@ -713,6 +771,8 @@ impl ClientSession {
             .connected_since
             .map(|start| start.elapsed().as_secs())
             .unwrap_or(0);
+        let vlan_statuses = self.vlan_manager.statuses();
+        let vlan_peer_public_key = self.vlan_peer_public_key();
         build_session_view(ViewInputs {
             config: &self.config,
             profile: self.profile,
@@ -723,6 +783,8 @@ impl ClientSession {
             health: health_arc.as_deref(),
             last_sync_error: self.last_sync_error.as_deref(),
             metrics,
+            vlan_statuses: &vlan_statuses,
+            vlan_peer_public_key: vlan_peer_public_key.as_deref(),
         })
     }
 }

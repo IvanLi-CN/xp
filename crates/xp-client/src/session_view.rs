@@ -5,6 +5,8 @@ use crate::metrics::MetricsSnapshot;
 use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
 use crate::routing::{RoutingConfig, RoutingMode, RuleDiagnostic, RuleProviderBehavior};
+use crate::vlan::VlanRuntimeStatus;
+use crate::vlan_view::{VirtualLanView, build_virtual_lan_views, summarize_virtual_lans};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
@@ -56,6 +58,10 @@ pub struct SessionView {
     pub subscription_url_masked: String,
     pub has_quota: bool,
     pub quota_limits: Vec<QuotaLimitView>,
+    pub virtual_lans: Vec<VirtualLanView>,
+    pub vlans_summary: String,
+    pub any_vlan_connected: bool,
+    pub vlan_peer_public_key: Option<String>,
     pub last_sync_error: Option<String>,
     pub metrics: MetricsSnapshot,
 }
@@ -139,6 +145,8 @@ pub struct ViewInputs<'a> {
     pub health: Option<&'a HealthRegistry>,
     pub last_sync_error: Option<&'a str>,
     pub metrics: MetricsSnapshot,
+    pub vlan_statuses: &'a [VlanRuntimeStatus],
+    pub vlan_peer_public_key: Option<&'a str>,
 }
 
 pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
@@ -290,6 +298,8 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
             .count(),
         providers.len(),
     );
+    let virtual_lans = build_virtual_lan_views(config, inputs.vlan_statuses);
+    let (vlans_summary, any_vlan_connected) = summarize_virtual_lans(&virtual_lans);
 
     SessionView {
         version: crate::version(),
@@ -338,6 +348,10 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         subscription_url_masked: sub_masked,
         has_quota,
         quota_limits,
+        virtual_lans,
+        vlans_summary,
+        any_vlan_connected,
+        vlan_peer_public_key: inputs.vlan_peer_public_key.map(str::to_owned),
         last_sync_error: inputs.last_sync_error.map(str::to_owned),
         metrics: inputs.metrics,
     }

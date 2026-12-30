@@ -24,6 +24,8 @@ export component HomeView inherits Rectangle {
     in property <bool> entry-latency-med: false;
     in property <bool> entry-has-latency: false;
     in property <string> rules-summary: "";
+    in property <string> vlans-summary: "未配置专网";
+    in property <bool> any-vlan-connected: false;
     in property <bool> tun-enabled: false;
     in property <bool> show-tun-toggle: true;
     in property <string> ingress-sub: "";
@@ -35,6 +37,7 @@ export component HomeView inherits Rectangle {
     callback select-mode(string);
     callback open-groups();
     callback open-rules();
+    callback open-vlans();
     callback open-settings();
     callback open-about();
     callback toggle-ingress();
@@ -176,7 +179,7 @@ export component HomeView inherits Rectangle {
         // Centerpiece Orb Hero
         Rectangle {
             vertical-stretch: 1;
-            min-height: 230px;
+            min-height: 172px;
             background: transparent;
 
             VerticalLayout {
@@ -448,6 +451,73 @@ export component HomeView inherits Rectangle {
                         }
 
                         rul-ta := TouchArea { clicked => { root.open-rules(); } }
+                    }
+
+                    Rectangle { height: 1px; background: Theme.line; }
+
+                    // Virtual LAN Row
+                    Rectangle {
+                        height: 54px;
+                        background: vlan-ta.has-hover ? Theme.surface-hover : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 13px;
+                            padding-right: 12px;
+                            spacing: 10px;
+
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                y: 11px;
+                                border-radius: 9px;
+                                background: Theme.accent-soft;
+                                IconRoute {
+                                    tint: Theme.accent;
+                                    icon-size: 16px;
+                                    x: 8px;
+                                    y: 8px;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "虚拟局域网";
+                                    color: Theme.fg;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: root.vlans-summary;
+                                    color: Theme.fg-soft;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: end;
+
+                                if root.any-vlan-connected: Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    y: 23px;
+                                    border-radius: 3.5px;
+                                    background: Theme.ok;
+                                }
+
+                                IconChevronRight {
+                                    tint: Theme.fg-soft;
+                                    icon-size: 14px;
+                                    y: 20px;
+                                }
+                            }
+                        }
+
+                        vlan-ta := TouchArea { clicked => { root.open-vlans(); } }
                     }
                 }
             }

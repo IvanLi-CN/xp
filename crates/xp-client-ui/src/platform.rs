@@ -1,9 +1,28 @@
 //! Platform host callback seam for desktop and mobile shells (ADR 0056).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use xp_client::config::ClientIngressMode;
 use xp_client::session::ClientSession;
 use xp_transport::SocketProtector;
+
+/// Host-observed kernel route mount status for one Virtual LAN CIDR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VlanSubnetHostState {
+    Mounted,
+    SuspendedLocalOverlap,
+    CrossVlanConflict,
+    Unmounted,
+}
+
+/// Optional host overlay merged into the Virtual LAN Slint view.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VlanHostOverlay {
+    pub peer_public_key: Option<String>,
+    pub key_error: Option<String>,
+    pub subnet_states: BTreeMap<(String, String), VlanSubnetHostState>,
+    pub vlan_errors: BTreeMap<String, String>,
+}
 
 /// Host-provided integration hooks invoked by [`crate::UiController`].
 ///
@@ -82,6 +101,22 @@ pub trait PlatformHooks: Send + Sync + 'static {
 
     /// Called when the user triggers Quit from the tray menu.
     fn on_quit_requested(&self) {}
+
+    /// Optional pre-flight hook invoked without holding `ClientSession`'s lock before enabling
+    /// a Virtual LAN (e.g. macOS helper install/upgrade prompt).
+    fn on_prepare_vlan(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Reconciles host `utun` sessions, incremental routes, priority CIDRs, and bypass domains.
+    fn on_vlan_reconcile(&self, _session: &mut ClientSession) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Returns host-side overlay details (Keychain public key/error, overlap badges, errors).
+    fn vlan_host_overlay(&self) -> VlanHostOverlay {
+        VlanHostOverlay::default()
+    }
 }
 
 /// Default no-op host hooks used by headless tests and minimal runners.

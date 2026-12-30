@@ -493,6 +493,26 @@ pub(crate) async fn direct_connect(
     direct_connect_with_fallback(target, None, protector, dns_upstream).await
 }
 
+/// Dials a literal IP directly without `SocketProtector` (`IP_BOUND_IF` / `IPV6_BOUND_IF`).
+///
+/// Used exclusively for Virtual LAN priority CIDRs (active mounts and local-overlap-suspended
+/// CIDRs) so the kernel routes them into the owning `utunN` or directly onto the local LAN
+/// with zero DNS lookups.
+pub(crate) async fn direct_connect_ip_unprotected(address: SocketAddr) -> io::Result<Flow> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    match tokio::time::timeout(DIRECT_DIAL_TIMEOUT, socket.connect(address)).await {
+        Ok(Ok(stream)) => Ok(Box::new(stream)),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "vlan direct dial timed out",
+        )),
+    }
+}
+
 pub(crate) async fn direct_connect_with_fallback(
     target: &Target,
     fallback_ip: Option<IpAddr>,

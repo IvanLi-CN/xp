@@ -144,6 +144,19 @@ impl Resolver {
         self.generation.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_test_record(&self, name: &str, ip: IpAddr) {
+        let folded = name.trim_end_matches('.').to_ascii_lowercase();
+        let qtype = if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A };
+        self.cache.lock().expect("cache").put(
+            (folded, qtype),
+            CacheEntry {
+                addresses: vec![ip],
+                expires: Instant::now() + Duration::from_secs(60),
+            },
+        );
+    }
+
     pub fn domain_for(&self, address: IpAddr) -> Option<String> {
         self.domains.lookup(address)
     }

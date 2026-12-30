@@ -842,6 +842,8 @@ fn session_view_uses_live_routing_and_https_latency() {
         health: Some(health.as_ref()),
         last_sync_error: None,
         metrics: crate::metrics::Metrics::new().snapshot(),
+        vlan_statuses: &[],
+        vlan_peer_public_key: None,
     });
     let fallback = view
         .groups

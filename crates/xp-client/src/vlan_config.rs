@@ -204,6 +204,15 @@ impl ClientConfig {
             .unwrap_or_else(|| self.vlan_default_enabled())
     }
 
+    /// Returns whether a Virtual LAN's own virtual device CIDR should be mounted when enabled.
+    /// Defaults to `true` on both routers and desktop terminals unless explicitly toggled off.
+    pub fn vlan_virtual_cidr_mounted(&self, vlan_id: &str, cidr: &str) -> bool {
+        self.vlan_mounts
+            .get(vlan_id)
+            .and_then(|prefs| prefs.mounted_subnets.get(cidr).copied())
+            .unwrap_or(true)
+    }
+
     /// True when at least one enabled Virtual LAN has a dialable Hub endpoint in `endpoints`.
     pub fn has_runnable_virtual_lan(&self) -> bool {
         let Some(vlans) = self

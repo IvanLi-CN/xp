@@ -41,6 +41,7 @@ pub mod unix_packet_io;
 pub mod upgrade;
 pub mod vlan;
 pub mod vlan_config;
+pub mod vlan_view;
 
 #[cfg(test)]
 mod e2e_client_tests;

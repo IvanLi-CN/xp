@@ -2,6 +2,7 @@
 
 use crate::system_proxy::CommandRunner;
 use anyhow::{Context, Result, bail};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -19,13 +20,15 @@ pub struct PhysicalUplink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteEntryLookup {
     pub destination: Option<String>,
+    pub mask: Option<String>,
     pub interface: String,
     pub gateway: Option<IpAddr>,
 }
 
-/// Extracts `(destination, interface, gateway)` from `route -n get` output.
+/// Extracts `(destination, mask, interface, gateway)` from `route -n get` output.
 pub fn parse_route_entry(output: &str) -> Option<RouteEntryLookup> {
     let mut destination = None;
+    let mut mask = None;
     let mut interface = None;
     let mut gateway = None;
     for line in output.lines() {
@@ -34,6 +37,11 @@ pub fn parse_route_entry(output: &str) -> Option<RouteEntryLookup> {
             let dest = rest.trim();
             if !dest.is_empty() {
                 destination = Some(dest.to_owned());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("mask:") {
+            let m = rest.trim();
+            if !m.is_empty() {
+                mask = Some(m.to_owned());
             }
         } else if let Some(rest) = trimmed.strip_prefix("interface:") {
             let name = rest.trim();
@@ -46,6 +54,7 @@ pub fn parse_route_entry(output: &str) -> Option<RouteEntryLookup> {
     }
     interface.map(|interface| RouteEntryLookup {
         destination,
+        mask,
         interface,
         gateway,
     })
@@ -76,9 +85,12 @@ pub fn parse_default_route(output: &str) -> Result<PhysicalUplink> {
 }
 
 /// Detects another active split-route `utun*` even when `default` still points at Ethernet/Wi-Fi.
+///
+/// Any interface listed in `own_utuns` (global proxy `utun` plus active Virtual LAN `utun`s) is
+/// excluded so XP never blocks its own coexistence.
 pub fn detect_foreign_tun_route(
     runner: &dyn CommandRunner,
-    own_utun: Option<&str>,
+    own_utuns: &[String],
     own_peer: IpAddr,
 ) -> Result<Option<(String, Option<IpAddr>)>> {
     for target in ["1.1.1.1", "128.0.0.1"] {
@@ -88,14 +100,106 @@ pub fn detect_foreign_tun_route(
         let Some((iface, gateway)) = parse_route_lookup(&out) else {
             continue;
         };
-        if iface.starts_with("utun")
-            && own_utun != Some(iface.as_str())
-            && gateway != Some(own_peer)
-        {
+        let is_own = own_utuns.iter().any(|own| own == &iface);
+        if iface.starts_with("utun") && !is_own && gateway != Some(own_peer) {
             return Ok(Some((iface, gateway)));
         }
     }
     Ok(None)
+}
+
+/// Converts a contiguous IPv4 subnet mask into its CIDR prefix length.
+pub fn ipv4_mask_to_prefix(octets: [u8; 4]) -> Option<u8> {
+    let bits = u32::from_be_bytes(octets);
+    if bits == 0 {
+        return None;
+    }
+    let ones = bits.leading_ones() as u8;
+    let reconstructed = u32::MAX.checked_shl(32 - u32::from(ones)).unwrap_or(0);
+    (bits == reconstructed).then_some(ones)
+}
+
+/// Converts a contiguous IPv6 subnet mask into its CIDR prefix length.
+pub fn ipv6_mask_to_prefix(octets: [u8; 16]) -> Option<u8> {
+    let bits = u128::from_be_bytes(octets);
+    if bits == 0 {
+        return None;
+    }
+    let ones = bits.leading_ones() as u8;
+    let reconstructed = u128::MAX.checked_shl(128 - u32::from(ones)).unwrap_or(0);
+    (bits == reconstructed).then_some(ones)
+}
+
+/// Enumerates directly connected subnets on active non-virtual host interfaces via `getifaddrs`.
+#[cfg(unix)]
+pub fn detect_physical_subnets() -> Vec<IpNet> {
+    use std::ffi::CStr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // Safety: `getifaddrs` initializes `head` on return code 0; freed by `freeifaddrs` below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let mut nets = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // Safety: `cur` is a valid node in the list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        let flags = ifa.ifa_flags as i32;
+        if flags & libc::IFF_UP == 0 || flags & libc::IFF_LOOPBACK != 0 {
+            continue;
+        }
+        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+        if name.starts_with("utun") || name.starts_with("lo") {
+            continue;
+        }
+        let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+        if family == libc::AF_INET {
+            let addr_in = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+            let mask_in = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(u32::from_be(addr_in.sin_addr.s_addr));
+            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+                continue;
+            }
+            let mask = u32::from_be(mask_in.sin_addr.s_addr).to_be_bytes();
+            if let Some(prefix) = ipv4_mask_to_prefix(mask)
+                && let Ok(net) = Ipv4Net::new(ip, prefix)
+            {
+                nets.push(IpNet::V4(net.trunc()));
+            }
+        } else if family == libc::AF_INET6 {
+            let addr_in6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+            let mask_in6 = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in6) };
+            let ip = Ipv6Addr::from(addr_in6.sin6_addr.s6_addr);
+            if ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+            {
+                continue;
+            }
+            if let Some(prefix) = ipv6_mask_to_prefix(mask_in6.sin6_addr.s6_addr)
+                && let Ok(net) = Ipv6Net::new(ip, prefix)
+            {
+                nets.push(IpNet::V6(net.trunc()));
+            }
+        }
+    }
+    // Safety: `head` was returned by a successful `getifaddrs` call.
+    unsafe { libc::freeifaddrs(head) };
+    nets.sort();
+    nets.dedup();
+    nets
+}
+
+#[cfg(not(unix))]
+pub fn detect_physical_subnets() -> Vec<IpNet> {
+    Vec::new()
 }
 
 /// Looks up the active physical interface using `route -n get default`.
@@ -239,7 +343,8 @@ destination: default
             low: "  gateway: 198.18.0.1\n  interface: utun9\n",
             high: "  gateway: 198.18.0.1\n  interface: utun9\n",
         };
-        let found = detect_foreign_tun_route(&clash, Some("utun7"), peer)
+        let own_set = vec!["utun7".to_owned(), "utun8".to_owned()];
+        let found = detect_foreign_tun_route(&clash, &own_set, peer)
             .unwrap()
             .expect("must detect utun9");
         assert_eq!(found.0, "utun9");
@@ -247,17 +352,42 @@ destination: default
 
         let own = LookupRunner {
             low: "  gateway: 10.0.0.1\n  interface: utun7\n",
-            high: "  gateway: 10.0.0.1\n  interface: utun7\n",
+            high: "  gateway: 10.0.0.1\n  interface: utun8\n",
         };
         assert!(
-            detect_foreign_tun_route(&own, Some("utun7"), peer)
+            detect_foreign_tun_route(&own, &own_set, peer)
+                .unwrap()
+                .is_none()
+        );
+        let vlan_only = LookupRunner {
+            low: "  gateway: 100.64.10.2\n  interface: utun8\n",
+            high: "  gateway: 100.64.10.2\n  interface: utun8\n",
+        };
+        assert!(
+            detect_foreign_tun_route(&vlan_only, &own_set, peer)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            detect_foreign_tun_route(&own, None, peer)
+            detect_foreign_tun_route(&vlan_only, &[], peer)
                 .unwrap()
-                .is_none()
+                .is_some()
         );
+    }
+
+    #[test]
+    fn converts_contiguous_ipv4_and_ipv6_netmasks() {
+        assert_eq!(ipv4_mask_to_prefix([255, 255, 255, 0]), Some(24));
+        assert_eq!(ipv4_mask_to_prefix([255, 255, 255, 252]), Some(30));
+        assert_eq!(ipv4_mask_to_prefix([0, 0, 0, 0]), None);
+        assert_eq!(ipv4_mask_to_prefix([255, 0, 255, 0]), None);
+        let mut v6_64 = [0u8; 16];
+        v6_64[..8].fill(0xff);
+        assert_eq!(ipv6_mask_to_prefix(v6_64), Some(64));
+        assert_eq!(ipv6_mask_to_prefix([0u8; 16]), None);
+        let mut v6_bad = [0u8; 16];
+        v6_bad[0] = 0xff;
+        v6_bad[15] = 0x01;
+        assert_eq!(ipv6_mask_to_prefix(v6_bad), None);
     }
 }
