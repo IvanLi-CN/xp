@@ -152,6 +152,16 @@ async fn projection_serves_the_membership_the_mihomo_projection_serves() {
     // The bootstrap node runs without a shared budget, so the router shows "unlimited".
     assert_eq!(projection["quota"]["limits"][0]["quota_limit_bytes"], 0);
 
+    let node_name = endpoints[0]["node_name"].as_str().unwrap();
+    assert_eq!(endpoints[0]["name"], format!("{node_name}-ss"));
+    assert!(
+        !endpoints[0]["name"]
+            .as_str()
+            .unwrap()
+            .contains(&fixture.ss2022_endpoint)
+    );
+    assert!(!endpoints[0]["name"].as_str().unwrap().starts_with("alice-"));
+
     let res = app
         .clone()
         .oneshot(req_authed(
@@ -162,19 +172,38 @@ async fn projection_serves_the_membership_the_mihomo_projection_serves() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let provider: Value = serde_yaml::from_str(&text_body(res).await).unwrap();
-    let mut mihomo_names: Vec<String> = provider["proxies"]
-        .as_array()
-        .unwrap()
+    let proxies = provider["proxies"].as_array().unwrap();
+    assert_eq!(proxies.len(), endpoints.len());
+    let mut mihomo_members: Vec<(String, String)> = proxies
         .iter()
-        .map(|proxy| proxy["name"].as_str().unwrap().to_string())
+        .map(|proxy| {
+            let pname = proxy["name"].as_str().unwrap();
+            let id = endpoints
+                .iter()
+                .map(|ep| ep["id"].as_str().unwrap())
+                .find(|ep_id| pname.ends_with(&format!("-{ep_id}")))
+                .expect("mihomo proxy name must match projection endpoint id")
+                .to_owned();
+            let addr = format!(
+                "{}:{}",
+                proxy["server"].as_str().unwrap(),
+                proxy["port"].as_u64().unwrap()
+            );
+            (addr, id)
+        })
         .collect();
-    let mut projection_names: Vec<String> = endpoints
+    let mut projection_members: Vec<(String, String)> = endpoints
         .iter()
-        .map(|endpoint| endpoint["name"].as_str().unwrap().to_string())
+        .map(|endpoint| {
+            (
+                endpoint["address"].as_str().unwrap().to_owned(),
+                endpoint["id"].as_str().unwrap().to_owned(),
+            )
+        })
         .collect();
-    mihomo_names.sort();
-    projection_names.sort();
-    assert_eq!(mihomo_names, projection_names);
+    mihomo_members.sort();
+    projection_members.sort();
+    assert_eq!(mihomo_members, projection_members);
 }
 
 #[tokio::test]
@@ -532,4 +561,142 @@ async fn projection_includes_region_only_for_valid_egress_probe() {
     }
     let (_, invalidated) = pull(&app, &fixture.token).await;
     assert!(invalidated["endpoints"][0].get("region").is_none());
+}
+
+#[tokio::test]
+async fn projection_uses_concise_default_names_and_prioritizes_supported_endpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+
+    let create = |body: Value| {
+        let app = app.clone();
+        async move {
+            let res = app
+                .oneshot(req_authed_json("POST", "/api/admin/endpoints", body))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            body_json(res).await["endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let vision_id = create(json!({
+        "node_id": fixture.node_id,
+        "kind": "vless_reality_vision_tcp",
+        "port": 8444,
+        "transport": "vision_tcp"
+    }))
+    .await;
+    let xhttp_id = create(json!({
+        "node_id": fixture.node_id,
+        "kind": "vless_reality_vision_tcp",
+        "port": 443
+    }))
+    .await;
+    let hy2_id = create(json!({
+        "node_id": fixture.node_id,
+        "kind": "hysteria2",
+        "port": 8443,
+        "tls_mode": "self_signed",
+        "obfs_enabled": true
+    }))
+    .await;
+
+    grant(
+        &app,
+        &fixture.user_id,
+        &[&fixture.ss2022_endpoint, &vision_id, &xhttp_id, &hy2_id],
+    )
+    .await;
+
+    let (status, projection) = pull(&app, &fixture.token).await;
+    assert_eq!(status, StatusCode::OK);
+    let eps = projection["endpoints"].as_array().unwrap();
+    let node_name = eps[0]["node_name"].as_str().unwrap().to_owned();
+    let name_of = |id: &str| {
+        eps.iter()
+            .find(|ep| ep["id"] == id)
+            .and_then(|ep| ep["name"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(name_of(&xhttp_id), format!("{node_name}-reality"));
+    assert_eq!(name_of(&vision_id), format!("{node_name}-reality-2"));
+    assert_eq!(name_of(&hy2_id), format!("{node_name}-hy2"));
+    assert_eq!(name_of(&fixture.ss2022_endpoint), format!("{node_name}-ss"));
+}
+
+#[tokio::test]
+async fn projection_preserves_custom_endpoint_tags_without_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+
+    let create_ss = |port: u16| {
+        let app = app.clone();
+        let node_id = fixture.node_id.clone();
+        async move {
+            let res = app
+                .oneshot(req_authed_json(
+                    "POST",
+                    "/api/admin/endpoints",
+                    json!({
+                        "node_id": node_id,
+                        "kind": "ss2022_2022_blake3_aes_128_gcm",
+                        "port": port
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            body_json(res).await["endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let custom_vip = create_ss(8389).await;
+    let custom_ss_name = create_ss(8390).await;
+
+    let node_name = {
+        let mut s = store.lock().await;
+        let node_name = s.state().nodes[&fixture.node_id].node_name.clone();
+        s.state_mut().endpoints.get_mut(&custom_vip).unwrap().tag = "hk-vip".to_owned();
+        s.state_mut()
+            .endpoints
+            .get_mut(&custom_ss_name)
+            .unwrap()
+            .tag = format!("{node_name}-ss");
+        s.save().unwrap();
+        node_name
+    };
+
+    grant(
+        &app,
+        &fixture.user_id,
+        &[&fixture.ss2022_endpoint, &custom_vip, &custom_ss_name],
+    )
+    .await;
+
+    let (status, projection) = pull(&app, &fixture.token).await;
+    assert_eq!(status, StatusCode::OK);
+    let eps = projection["endpoints"].as_array().unwrap();
+    let name_of = |id: &str| {
+        eps.iter()
+            .find(|ep| ep["id"] == id)
+            .and_then(|ep| ep["name"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(name_of(&custom_vip), "hk-vip");
+    assert_eq!(name_of(&custom_ss_name), format!("{node_name}-ss"));
+    assert_eq!(
+        name_of(&fixture.ss2022_endpoint),
+        format!("{node_name}-ss-2")
+    );
 }

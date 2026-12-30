@@ -78,6 +78,9 @@
 - `node_id` 与 `node_name` 标识端点所属服务器（`node_id` 与 `quota.limits[].node_id` 对齐），
   使客户端可直接按服务器归组多协议端点而不必猜测主机名或解析显示名；`region` 仅在该节点存在有效
   且未失效的出口探测记录时输出。
+- 投影中的系统默认端点展示名采用简洁的 `{node}-{protocol}` 形式（协议缩写为 `reality` / `hy2` /
+  `ss`，冲突时按 `-2`、`-3` 递增去重并优先让可拨号端点占用基础名），自定义端点 `tag` 与
+  `policy.names` 覆盖值原样保留。
 - `id` 是该端点的 `endpoint_id`，跨拉取稳定；客户端据此保存选择，而不是按序号或名称。
 - `transport.kind` 取 `reality` / `ss2022` / `hysteria2` / `unsupported`。最后一种携带
   `reason`，表示该端点存在但本客户端拨不了（例如 `vision_tcp` 的 REALITY）：条目留在文档里，

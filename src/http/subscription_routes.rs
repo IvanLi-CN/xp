@@ -10,7 +10,7 @@ use crate::protocol::{
 };
 use axum::http::HeaderValue;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct SubscriptionQuery {
@@ -499,7 +499,15 @@ fn build_client_projection(
     )
     .map_err(|error| ApiError::internal(format!("derive hysteria2 password: {error}")))?;
 
-    let mut endpoints = Vec::with_capacity(ctx.memberships.len());
+    struct PendingProjectionEndpoint<'a> {
+        endpoint: &'a Endpoint,
+        node: &'a Node,
+        region: Option<crate::state::NodeSubscriptionRegion>,
+        address: String,
+        transport: ClientProjectionTransport,
+    }
+
+    let mut pending = Vec::with_capacity(ctx.memberships.len());
     let mut budgeted_nodes: BTreeMap<&str, &Node> = BTreeMap::new();
     for membership in &ctx.memberships {
         let endpoint = endpoints_by_id
@@ -520,7 +528,6 @@ fn build_client_projection(
                     endpoint.endpoint_id, endpoint.node_id
                 ))
             })?;
-        let name = crate::subscription::build_default_name(user, node, endpoint);
         let region = ctx
             .node_egress_probes
             .get(&node.node_id)
@@ -543,11 +550,9 @@ fn build_client_projection(
         if host.trim().is_empty() {
             // One unusable endpoint must not fail the whole document: the rest of the user's
             // exits are still dialable, and the entry says why it is not.
-            endpoints.push(ClientProjectionEndpoint {
-                id: endpoint.endpoint_id.clone(),
-                name,
-                node_id: node.node_id.clone(),
-                node_name: node.node_name.clone(),
+            pending.push(PendingProjectionEndpoint {
+                endpoint,
+                node,
                 region,
                 address: String::new(),
                 transport: ClientProjectionTransport::Unsupported {
@@ -556,16 +561,111 @@ fn build_client_projection(
             });
             continue;
         }
-        endpoints.push(ClientProjectionEndpoint {
-            id: endpoint.endpoint_id.clone(),
-            name,
-            node_id: node.node_id.clone(),
-            node_name: node.node_name.clone(),
+        pending.push(PendingProjectionEndpoint {
+            endpoint,
+            node,
             region,
             address: format!("{}:{}", bracket_host(&host), endpoint.port),
             transport,
         });
     }
+
+    let node_labels = build_projection_node_labels(&ctx.nodes);
+    let endpoint_ids: BTreeSet<&str> = pending
+        .iter()
+        .map(|entry| entry.endpoint.endpoint_id.as_str())
+        .collect();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    let mut allocated_names: HashMap<&str, String> = HashMap::with_capacity(pending.len());
+
+    // Pass 1: preserve custom tags before assigning concise defaults to system-tagged endpoints.
+    let mut custom_indices: Vec<usize> = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !is_default_endpoint_tag(entry.endpoint))
+        .map(|(idx, _)| idx)
+        .collect();
+    custom_indices.sort_by(|&a, &b| {
+        pending[a]
+            .endpoint
+            .endpoint_id
+            .cmp(&pending[b].endpoint.endpoint_id)
+    });
+    for idx in custom_indices {
+        let entry = &pending[idx];
+        let raw = entry.endpoint.tag.trim();
+        let node_label = node_labels
+            .get(&entry.node.node_id)
+            .map(String::as_str)
+            .unwrap_or("node");
+        let name = if !is_reserved_projection_name(raw)
+            && !endpoint_ids.contains(raw)
+            && !used_names.contains(raw)
+        {
+            used_names.insert(raw.to_owned());
+            raw.to_owned()
+        } else {
+            allocate_unique_projection_name(
+                &format!("{node_label}-{raw}"),
+                &mut used_names,
+                &endpoint_ids,
+            )
+        };
+        allocated_names.insert(entry.endpoint.endpoint_id.as_str(), name);
+    }
+
+    // Pass 2: assign `{node}-{protocol}` defaults, preferring dialable endpoints over unsupported.
+    let mut default_indices: Vec<usize> = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| is_default_endpoint_tag(entry.endpoint))
+        .map(|(idx, _)| idx)
+        .collect();
+    default_indices.sort_by(|&a, &b| {
+        let a_unsup = matches!(
+            pending[a].transport,
+            ClientProjectionTransport::Unsupported { .. }
+        );
+        let b_unsup = matches!(
+            pending[b].transport,
+            ClientProjectionTransport::Unsupported { .. }
+        );
+        (a_unsup, pending[a].endpoint.endpoint_id.as_str())
+            .cmp(&(b_unsup, pending[b].endpoint.endpoint_id.as_str()))
+    });
+    for idx in default_indices {
+        let entry = &pending[idx];
+        let node_label = node_labels
+            .get(&entry.node.node_id)
+            .map(String::as_str)
+            .unwrap_or("node");
+        let base = format!(
+            "{node_label}-{}",
+            projection_protocol_short(&entry.endpoint.kind)
+        );
+        let name = allocate_unique_projection_name(&base, &mut used_names, &endpoint_ids);
+        allocated_names.insert(entry.endpoint.endpoint_id.as_str(), name);
+    }
+
+    let mut endpoints: Vec<ClientProjectionEndpoint> = pending
+        .into_iter()
+        .map(|entry| {
+            let name = allocated_names
+                .remove(entry.endpoint.endpoint_id.as_str())
+                .unwrap_or_else(|| {
+                    crate::subscription::build_default_name(user, entry.node, entry.endpoint)
+                });
+            ClientProjectionEndpoint {
+                id: entry.endpoint.endpoint_id.clone(),
+                name,
+                node_id: entry.node.node_id.clone(),
+                node_name: entry.node.node_name.clone(),
+                region: entry.region,
+                address: entry.address,
+                transport: entry.transport,
+            }
+        })
+        .collect();
     // The document is the only ordering the client sees, so the order is part of the contract.
     endpoints.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
 
@@ -596,6 +696,76 @@ fn build_client_projection(
     };
     projection.generation = projection_generation(&projection)?;
     Ok(projection)
+}
+
+fn default_endpoint_tag_prefix(kind: &EndpointKind) -> &'static str {
+    match kind {
+        EndpointKind::VlessRealityVisionTcp => "vless-vision",
+        EndpointKind::Ss2022_2022Blake3Aes128Gcm => "ss2022",
+        EndpointKind::Hysteria2 => "hysteria2",
+    }
+}
+
+fn is_default_endpoint_tag(endpoint: &Endpoint) -> bool {
+    let tag = endpoint.tag.trim();
+    tag.is_empty()
+        || tag
+            == format!(
+                "{}-{}",
+                default_endpoint_tag_prefix(&endpoint.kind),
+                endpoint.endpoint_id
+            )
+}
+
+fn projection_protocol_short(kind: &EndpointKind) -> &'static str {
+    match kind {
+        EndpointKind::VlessRealityVisionTcp => "reality",
+        EndpointKind::Hysteria2 => "hy2",
+        EndpointKind::Ss2022_2022Blake3Aes128Gcm => "ss",
+    }
+}
+
+fn is_reserved_projection_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "GLOBAL" | "PROXY"
+    )
+}
+
+fn build_projection_node_labels(nodes: &[Node]) -> BTreeMap<String, String> {
+    let mut ordered: Vec<&Node> = nodes.iter().collect();
+    ordered.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    let mut used = BTreeSet::new();
+    let mut labels = BTreeMap::new();
+    for node in ordered {
+        let trimmed = node.node_name.trim();
+        let base = if trimmed.is_empty() { "node" } else { trimmed };
+        let mut candidate = base.to_owned();
+        let mut seq = 2usize;
+        while !used.insert(candidate.clone()) {
+            candidate = format!("{base}-{seq}");
+            seq += 1;
+        }
+        labels.insert(node.node_id.clone(), candidate);
+    }
+    labels
+}
+
+fn allocate_unique_projection_name(
+    base: &str,
+    used: &mut BTreeSet<String>,
+    endpoint_ids: &BTreeSet<&str>,
+) -> String {
+    let mut candidate = base.to_owned();
+    let mut seq = 2usize;
+    while is_reserved_projection_name(&candidate)
+        || endpoint_ids.contains(candidate.as_str())
+        || !used.insert(candidate.clone())
+    {
+        candidate = format!("{base}-{seq}");
+        seq += 1;
+    }
+    candidate
 }
 
 fn reality_transport(
