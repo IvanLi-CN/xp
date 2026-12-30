@@ -12,9 +12,12 @@ use {
     crate::dns::Resolver,
     crate::metrics::Metrics,
     crate::netstack::{Netstack, NetstackConfig},
+    crate::vlan::dial::RealHubDialer,
+    crate::vlan::manager::{VlanManager, VlanManagerTiming},
     anyhow::Context,
     smoltcp::wire::IpAddress,
     std::sync::Arc,
+    xp_proxy_core::vlan_auth::decode_key_b64,
 };
 
 pub struct CoreOptions {
@@ -41,10 +44,40 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         config.dns.cache_entries,
         options.profile,
     ));
-    let state = Arc::new(CoreState::new(
+    let vlan_manager = Arc::new(VlanManager::new(
+        Arc::new(RealHubDialer),
+        true,
+        VlanManagerTiming::default(),
+    ));
+    let peer_seed = config
+        .vlan_peer_private_key
+        .as_deref()
+        .and_then(|raw| decode_key_b64(raw).ok());
+    vlan_manager.set_peer_seed(peer_seed);
+    let protector = config.wan_iface.as_deref().and_then(|iface| {
+        xp_transport::InterfaceSocketProtector::new(iface)
+            .ok()
+            .map(|p| Arc::new(p) as Arc<dyn xp_transport::SocketProtector>)
+    });
+    vlan_manager.notify_network_changed(protector);
+    vlan_manager.set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), false);
+    if let Some(vlans) = config
+        .projection
+        .as_ref()
+        .and_then(|p| p.virtual_lans.as_deref())
+    {
+        vlan_manager.update_topology(
+            vlans,
+            &config.endpoints,
+            &config.vlan_mounts,
+            config.vlan_default_enabled(),
+        );
+    }
+    let state = Arc::new(CoreState::with_vlan_manager(
         metrics.clone(),
         dispatcher.clone(),
         resolver.clone(),
+        vlan_manager,
         options.profile,
     ));
     let stack_config = NetstackConfig {
@@ -78,6 +111,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         result = signal => result,
     };
     health_task.abort();
+    state.vlan_manager.shutdown().await;
     result
 }
 

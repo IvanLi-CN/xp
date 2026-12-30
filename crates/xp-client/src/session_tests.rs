@@ -883,3 +883,6 @@ async fn group_locks_persist_expose_hidden_groups_and_prune_on_refresh() {
     session.unlock_group("💎 高质量").await.unwrap();
     assert!(session.config().routing.group_locks.is_empty());
 }
+
+#[path = "session_vlan_tests.rs"]
+mod vlan_tests;

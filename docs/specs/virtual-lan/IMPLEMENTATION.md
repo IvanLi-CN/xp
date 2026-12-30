@@ -22,7 +22,9 @@
 - `REQ-VLAN-ENROLL-PROJECTION`：控制面与投影端已完成 Phase 1（`src/vlan_candidates.rs`、
   `src/http/virtual_lan_routes.rs`、`src/http/virtual_lan_projection.rs`、
   `src/http/subscription_routes.rs`、`docs/specs/managed-client/SPEC.md`、`projection-v1-vlan.json`
-  与 `src/http/client_projection_tests.rs`）；客户端密钥生成与头上报待 Phase 3。
+  与 `src/http/client_projection_tests.rs`）；`xp-client` 密钥生成、头上报、投影解析与脱敏已完成
+  Phase 3（`crates/xp-client/src/vlan_config.rs`、`config.rs`、`subscription.rs`、`daemon_util.rs`
+  与 `session.rs`），macOS Keychain 存储待 Phase 4。
 - `REQ-VLAN-HUB-RELAY`：已完成 Phase 2（`crates/xp-proxy-core/src/` 下
   `{vlan_auth,vlan_wire,control_vlan,control,vless}.rs` 与
   `hysteria2/{mod,frame,client,snapshot}.rs`、`crates/xp-transport/src/hysteria2_h3.rs`
@@ -32,13 +34,15 @@
   VLESS `0x04` 绕开 `StreamOneSession`、Hysteria2 `0x402` `/auth` 前限 `4` 条并等待 `auth_rx`、
   `VlanHubRegistry` `ArcSwap` 原子已提交快照、四步 Ed25519 挑战握手、12B 帧头、RPF、提交后主动
   断流、`256` 帧 / `512 KiB` drop-oldest 与 `L3_PACKET` 净荷记账）。
-- `REQ-VLAN-PACKET-DEMUX`：未开始（计划基于已落地的 `xp-proxy-core::socket_protect` 与
-  `crates/xp-client/src/unix_packet_io.rs`，在 `crates/xp-client` 实现独立于 `ClientSession`
-  `connect`/`disconnect` 的 `VlanManager` / `VlanRouter`、`control.rs` v2 + 按
-  `max_frame_bytes` 参数化的共享 `scm_rights`（macOS `16 KiB` / OpenWrt `1 MiB`、
-  `AttachVlanTun` / `DetachVlanTun`）热挂载、`packet_io/linux.rs` 配地址，以及
-  `packaging/openwrt` 的 `xp_vlan`（`xpv+`）zone 升级/卸载迁移、双栈 `pref 5200 lookup 101` 路
-  由豁免与隔离 `table inet xp_client_vlan` 导出转发）。
+- `REQ-VLAN-PACKET-DEMUX`：实现与跨平台单元测试已完成 Phase 3（`crates/xp-proxy-core/src/scm_rights.rs`
+  参数化共享 Unix `SCM_RIGHTS`（macOS `16 KiB` / OpenWrt `1 MiB`）、
+  `crates/xp-transport/src/vlan_dial.rs` 独立 REALITY `0x04` 与 Hysteria2 `0x402` 拨号器、
+  `crates/xp-client/src/vlan/` 平台无关 `VlanRouter` / `VlanManager` / ICMP PTB 与 Frag Needed 合成、
+  `crates/xp-client/src/session.rs` 独立于 `ClientRuntime` 的平级生命周期、`control.rs` v2
+  （`AttachVlanTun` / `DetachVlanTun`）、`packet_io/linux.rs` 配地址、`daemon_vlan.rs`
+  （`xpv0..xpv15`、`table 101`、双栈 `pref 5200`、`table inet xp_client_vlan` 与冲突检测）以及
+  `packaging/openwrt/` 的 `xp_vlan`（`xpv+`）zone 首装/升级/卸载联动）；Linux netns 实机验证待
+  Linux VM 可用后补齐。
 - `REQ-VLAN-MACOS-MOUNT`：未开始（计划基于已落地的 `crates/xp-client-ui`（`platform.rs` 组网钩
   子与 Slint 视图）、`ClientRuntime` / `ClientSession`、`local_proxy.rs` 与
   `crates/xp-client-macos`（`tun_helper.rs` 多会话 + `delete_owned_vlan_route` + 独立
@@ -69,12 +73,13 @@
      手、`VlanHubRegistry`（`ArcSwap` 原子已提交快照含 `uuid -> user_id`、提交后调
      `reconcile_snapshot`、RPF、主动断流、背压与净荷记账至 `TrafficContext`）及 `xp-ops` 守
      卫；
-  3. `crates/xp-client` 与 `packaging/openwrt/`：将 `xp-proxy-core` 提至
+  3. **已完成（Linux netns 实机验证待补）** — `crates/xp-client`、`crates/xp-proxy-core`、
+     `crates/xp-transport` 与 `packaging/openwrt/`：将 `xp-proxy-core` 提至
      `crates/xp-client/Cargo.toml` `[dependencies]` 复用 `ring = "0.17"` Ed25519 与线协议编
-     解码，复用已落地的 `SocketProtector` 与 `UtunPacketIo`，实现独立于 `ClientRuntime` 的
-     `VlanManager` / `VlanRouter`、`control.rs` v2 与按 `max_frame_bytes` 参数化的共享
-     `scm_rights`（`16 KiB` / `1 MiB`）热挂载、`packet_io/linux.rs` 配地址、`daemon_util.rs`
-     `redact` 键列表更新与 `core_can_run_with`，以及 OpenWrt `xp_vlan` zone（首装/升级/卸载）、
+     解码，抽离按 `max_frame_bytes` 参数化的共享 `scm_rights`（`16 KiB` / `1 MiB`），新增独立
+     `vlan_dial.rs` 拨号器，实现独立于 `ClientRuntime` 的 `VlanManager` / `VlanRouter`、
+     `control.rs` v2 热挂载、`packet_io/linux.rs` 配地址、`daemon_util.rs` `redact` 键列表更新、
+     `core_can_run_with`、`daemon_vlan.rs`，以及 OpenWrt `xp_vlan` zone（首装/升级/卸载）、
      双栈 `pref 5200 lookup 101` 与 `table inet xp_client_vlan` 子网导出；
   4. `crates/xp-client-macos`（含 `bin/xp-client-desktop.rs`）与 `crates/xp-client-ui`
      （`platform.rs` 与 Slint 多虚拟局域网视图）：扩展 `tun_helper.rs` 多会话 /
@@ -116,8 +121,10 @@
 ## Remaining Gaps
 
 - `VER-VLAN-HUB-ISOLATION-QUOTA` 已由 `crates/xp-proxy/src/vlan_tests.rs` 与
-  `src/ops/virtual_lan_runtime_tests.rs` 覆盖；剩余客户端验收项（`VER-VLAN-DEMUX-SUBNET-EXPORT`、
-  `VER-VLAN-MACOS-ROUTE-MOUNT`）待 Phase 3 与 Phase 4 落地。
+  `src/ops/virtual_lan_runtime_tests.rs` 覆盖；`VER-VLAN-DEMUX-SUBNET-EXPORT` 的跨平台内存
+  `PacketIo` 与纯策略单测已落地（`crates/xp-client/src/vlan/tests.rs`、`daemon_vlan.rs`、
+  `control.rs`、`session_tests.rs`），Linux `agent-vm` netns 实机联动验证与 Phase 4
+  `VER-VLAN-MACOS-ROUTE-MOUNT` 待完成。
 
 ## Related Changes
 

@@ -175,6 +175,49 @@ cleanup_owned() {
 	fi
 }
 
+has_vlan_forward() {
+	local sec
+
+	for sec in $(uci show firewall | sed -n "s/^firewall\.\([^.]*\)=forwarding$/\1/p"); do
+		[ "$(uci -q get "firewall.$sec.src")" = "$1" ] || continue
+		[ "$(uci -q get "firewall.$sec.dest")" = "$2" ] && return 0
+	done
+	return 1
+}
+
+ensure_vlan_firewall() {
+	local changed=0
+
+	[ -f /etc/config/firewall ] || return 0
+	if ! uci show firewall | grep -q "\.name='xp_vlan'"; then
+		uci set firewall.xp_client_vlan=zone
+		uci set firewall.xp_client_vlan.name='xp_vlan'
+		uci set firewall.xp_client_vlan.device='xpv+'
+		uci set firewall.xp_client_vlan.input='ACCEPT'
+		uci set firewall.xp_client_vlan.output='ACCEPT'
+		uci set firewall.xp_client_vlan.forward='ACCEPT'
+		uci set firewall.xp_client_vlan.masq='0'
+		changed=1
+	fi
+	if ! has_vlan_forward lan xp_vlan; then
+		uci set firewall.xp_client_lan_to_xp_vlan=forwarding
+		uci set firewall.xp_client_lan_to_xp_vlan.src='lan'
+		uci set firewall.xp_client_lan_to_xp_vlan.dest='xp_vlan'
+		changed=1
+	fi
+	if ! has_vlan_forward xp_vlan lan; then
+		uci set firewall.xp_client_xp_vlan_to_lan=forwarding
+		uci set firewall.xp_client_xp_vlan_to_lan.src='xp_vlan'
+		uci set firewall.xp_client_xp_vlan_to_lan.dest='lan'
+		changed=1
+	fi
+	if [ "$changed" = 1 ]; then
+		uci commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		log 'ensured firewall zone xp_vlan (xpv+) with lan forwarding'
+	fi
+}
+
 apply() {
 	local dev policy vip wait=${1:-wait}
 	local new_tun new_source new_list
@@ -266,6 +309,7 @@ apply() {
 		log "firewall zone xp moved to $TUN"
 	fi
 
+	ensure_vlan_firewall
 	log "steering forwarded traffic from $dev into $TUN (table $TABLE, pref $PREF)"
 }
 
@@ -302,12 +346,13 @@ teardown() {
 case "$1" in
 apply) apply "$2" ;;
 teardown) teardown ;;
+ensure-vlan-firewall) ensure_vlan_firewall ;;
 tun)
 	load_config
 	tun_name
 	;;
 *)
-	echo "usage: $0 apply [nowait]|teardown|tun" >&2
+	echo "usage: $0 apply [nowait]|teardown|ensure-vlan-firewall|tun" >&2
 	exit 2
 	;;
 esac

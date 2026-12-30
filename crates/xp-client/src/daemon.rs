@@ -56,7 +56,7 @@ pub(crate) struct DaemonState {
     pub(crate) install_path: PathBuf,
     pub(crate) config_path: PathBuf,
     pub(crate) profile: ResourceProfile,
-    control_socket: PathBuf,
+    pub(crate) control_socket: PathBuf,
     token: String,
     core: Mutex<Option<Child>>,
     pub(crate) stopping: AtomicBool,
@@ -74,6 +74,8 @@ pub(crate) struct DaemonState {
     /// `CAP_NET_ADMIN` and hands a duplicate to each core, so a core-only upgrade leaves the
     /// interface up instead of making every route to it disappear and reappear.
     tun: std::sync::Mutex<Option<std::os::fd::OwnedFd>>,
+    /// Master Virtual LAN `xpvN` descriptors, routes (`table 101`), and nftables rules.
+    pub(crate) vlan_host: crate::daemon_vlan::DaemonVlanHost,
     /// Owns the subscription timer; `/api/status` reads what the last attempt reported.
     pub(crate) refresher: Refresher,
     permits: Semaphore,
@@ -115,6 +117,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
         core_expected: AtomicBool::new(false),
         upgrading: AtomicBool::new(false),
         tun: std::sync::Mutex::new(None),
+        vlan_host: crate::daemon_vlan::DaemonVlanHost::new(),
     });
     // An unfinished upgrade left a marker beside the install path. Only a complete backup
     // replaces the installed build, and only while that marker proves the transaction never
@@ -129,10 +132,15 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
     // — including the timer that restores the set — down with it.
     if state.boot_config.core_can_run_with(state.profile) {
         state.start_core().await?;
+        let _ = state
+            .vlan_host
+            .sync_with_core(&state.boot_config, &state.control_socket)
+            .await;
     } else {
         eprintln!("xp-client: no usable route in the document; waiting for a refresh");
     }
     state.spawn_core_monitor();
+    crate::daemon_vlan::spawn_vlan_monitor(state.clone());
     refresh::spawn(state.clone());
     let listener = TcpListener::bind(options.listen)
         .await
@@ -162,6 +170,7 @@ pub async fn run(options: DaemonOptions) -> Result<()> {
     #[cfg(not(unix))]
     serve.await?;
     // procd stops only this process; the core must be gone before a restart.
+    state.vlan_host.teardown_all().await;
     state.stop_core().await?;
     Ok(())
 }
@@ -312,6 +321,10 @@ impl DaemonState {
                 .await
                 .context("core control socket")?;
         }
+        drop(guard);
+        self.vlan_host
+            .reattach_all_to_core(&self.control_socket)
+            .await?;
         Ok(pid)
     }
 
@@ -329,13 +342,15 @@ impl DaemonState {
     /// The label is not a credential. It exists so the cluster can tell two routers of one
     /// user apart, and it is created once, beside the config, on first use.
     pub(crate) fn pull_headers(&self) -> Vec<(String, String)> {
-        vec![
+        let mut headers = vec![
             ("x-xp-client-device".to_string(), self.device_id()),
             (
                 "x-xp-client-version".to_string(),
                 crate::version().to_string(),
             ),
-        ]
+        ];
+        crate::daemon_vlan::append_vlan_pull_headers(&self.config_path, &mut headers);
+        headers
     }
 
     fn device_id(&self) -> String {
@@ -403,6 +418,7 @@ impl DaemonState {
         // the supervisor answers a core that left by exiting too — taking the daemon and the
         // timer that restores the set with it, which `run` refuses to do for the same reason.
         if !config.core_can_run_with(self.profile) {
+            self.vlan_host.teardown_all().await;
             self.stop_core().await?;
             return Ok(());
         }
@@ -434,10 +450,13 @@ impl DaemonState {
             "activate rejected: {}",
             activated.error.unwrap_or_default()
         );
+        self.vlan_host
+            .sync_with_core(config, &self.control_socket)
+            .await?;
         Ok(())
     }
 
-    async fn core_status(&self) -> Option<StatusReply> {
+    pub(crate) async fn core_status(&self) -> Option<StatusReply> {
         control::status(&self.control_socket).await.ok()
     }
 

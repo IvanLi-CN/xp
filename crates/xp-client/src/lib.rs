@@ -11,6 +11,7 @@ pub mod control;
 pub mod core;
 pub mod daemon;
 mod daemon_util;
+pub mod daemon_vlan;
 pub mod dispatch;
 pub mod dns;
 mod domain_association;
@@ -38,6 +39,8 @@ mod subscription_util;
 #[cfg(unix)]
 pub mod unix_packet_io;
 pub mod upgrade;
+pub mod vlan;
+pub mod vlan_config;
 
 #[cfg(test)]
 mod e2e_client_tests;

@@ -51,10 +51,37 @@ if ! has_forward xp lan; then
 	changed=1
 fi
 
+if ! has_zone xp_vlan; then
+	uci set firewall.xp_client_vlan=zone
+	uci set firewall.xp_client_vlan.name='xp_vlan'
+	uci set firewall.xp_client_vlan.device='xpv+'
+	uci set firewall.xp_client_vlan.input='ACCEPT'
+	uci set firewall.xp_client_vlan.output='ACCEPT'
+	uci set firewall.xp_client_vlan.forward='ACCEPT'
+	# Per-VLAN masquerade lives in `table inet xp_client_vlan` so distinct VLANs can
+	# mix masquerade and preserve_source on overlapping exported subnets.
+	uci set firewall.xp_client_vlan.masq='0'
+	changed=1
+fi
+
+if ! has_forward lan xp_vlan; then
+	uci set firewall.xp_client_lan_to_xp_vlan=forwarding
+	uci set firewall.xp_client_lan_to_xp_vlan.src='lan'
+	uci set firewall.xp_client_lan_to_xp_vlan.dest='xp_vlan'
+	changed=1
+fi
+
+if ! has_forward xp_vlan lan; then
+	uci set firewall.xp_client_xp_vlan_to_lan=forwarding
+	uci set firewall.xp_client_xp_vlan_to_lan.src='xp_vlan'
+	uci set firewall.xp_client_xp_vlan_to_lan.dest='lan'
+	changed=1
+fi
+
 if [ "$changed" = 1 ]; then
 	uci commit firewall
 	/etc/init.d/firewall reload >/dev/null 2>&1 || true
-	logger -t xp-client-firewall -- "created zone xp on $tun with lan forwarding"
+	logger -t xp-client-firewall -- "ensured zones xp ($tun) and xp_vlan (xpv+) with lan forwarding"
 fi
 fi
 

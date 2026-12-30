@@ -427,6 +427,9 @@ fn blueprint_policy_merges_ipv6_hy2_by_sni_and_synthesizes_relay_chains() {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: std::collections::BTreeMap::new(),
         ingress: None,
         routing: RoutingConfig {
             mode: RoutingMode::Rule,
@@ -723,6 +726,7 @@ fn malformed_projection_endpoint_is_skipped_without_breaking_blueprint_groups() 
         interval_secs: Some(3600),
         preferred_selected: String::new(),
         quota: None,
+        virtual_lans: None,
     });
     cfg.routing.mode = report.mode.unwrap();
     cfg.routing.subscription_rules = report.rules.unwrap();
@@ -785,6 +789,7 @@ fn empty_projection_resets_mode_to_global_clears_global_pin_and_preserves_direct
             interval_secs: Some(3600),
             preferred_selected: String::new(),
             quota: None,
+            virtual_lans: None,
         });
         cfg
     };

@@ -39,6 +39,10 @@ start_service() {
 	procd_set_param stderr 1
 	procd_close_instance
 
+	# Ensure upgraded OpenWrt routers also carry the xp_vlan (xpv+) firewall zone.
+	[ -x /usr/libexec/xp-client-routing ] && \
+		/usr/libexec/xp-client-routing ensure-vlan-firewall >/dev/null 2>&1 || true
+
 	# The core creates the TUN asynchronously; the netdev hotplug hook applies
 	# LAN steering on its event, so the start path never blocks on the device.
 }

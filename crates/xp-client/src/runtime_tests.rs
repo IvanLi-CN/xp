@@ -28,6 +28,9 @@ fn base_config() -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: std::collections::BTreeMap::new(),
         ingress: None,
         routing: RoutingConfig {
             mode: RoutingMode::Direct,
@@ -165,6 +168,7 @@ fn projection_quota_persists_roundtrip_and_clears_on_mihomo() {
         interval_secs: policy.interval_secs,
         preferred_selected: policy.preferred_selected,
         quota: Some(quota),
+        virtual_lans: None,
     });
     let dir = std::env::temp_dir().join(format!("xp-client-runtime-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

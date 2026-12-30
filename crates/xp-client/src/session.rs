@@ -16,10 +16,16 @@ use crate::runtime::{ClientRuntime, RuntimeOptions};
 use crate::session_view::{SessionView, ViewInputs, build_session_view};
 use crate::store;
 use crate::subscription;
+use crate::vlan::VlanRuntimeStatus;
+use crate::vlan::dial::RealHubDialer;
+use crate::vlan::manager::{VlanManager, VlanManagerTiming};
+use crate::vlan_config::{ensure_vlan_peer_key, vlan_pull_headers};
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use xp_proxy_core::vlan_auth::decode_key_b64;
 use xp_transport::SocketProtector;
 
 /// Single-process session coordinator owning config persistence and an active `ClientRuntime`.
@@ -28,6 +34,8 @@ pub struct ClientSession {
     profile: ResourceProfile,
     config: ClientConfig,
     runtime: Option<ClientRuntime>,
+    vlan_manager: Arc<VlanManager>,
+    vlan_peer_seed: Option<[u8; 32]>,
     protector: Option<Arc<dyn SocketProtector>>,
     connected_since: Option<Instant>,
     last_sync_error: Option<String>,
@@ -49,15 +57,133 @@ impl ClientSession {
         } else {
             default_terminal_config(profile)
         };
+        let vlan_peer_seed = config
+            .vlan_peer_private_key
+            .as_deref()
+            .and_then(|raw| decode_key_b64(raw).ok());
+        let vlan_manager = Arc::new(VlanManager::new(
+            Arc::new(RealHubDialer),
+            !cfg!(target_os = "macos"),
+            VlanManagerTiming::default(),
+        ));
+        vlan_manager.set_peer_seed(vlan_peer_seed);
+        vlan_manager.set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), true);
+        if let Some(vlans) = config
+            .projection
+            .as_ref()
+            .and_then(|p| p.virtual_lans.as_deref())
+        {
+            vlan_manager.update_topology(
+                vlans,
+                &config.endpoints,
+                &config.vlan_mounts,
+                config.vlan_default_enabled(),
+            );
+        }
         Ok(Self {
             config_path,
             profile,
             config,
             runtime: None,
+            vlan_manager,
+            vlan_peer_seed,
             protector: None,
             connected_since: None,
             last_sync_error: None,
         })
+    }
+
+    pub fn vlan_manager(&self) -> &Arc<VlanManager> {
+        &self.vlan_manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_vlan_manager_for_test(&mut self, mgr: Arc<VlanManager>) {
+        self.vlan_manager = mgr;
+    }
+
+    pub fn vlan_statuses(&self) -> Vec<VlanRuntimeStatus> {
+        self.vlan_manager.statuses()
+    }
+
+    /// Injects a platform-managed Ed25519 seed (e.g. from macOS Keychain) without writing it
+    /// into `config.json`.
+    pub fn set_vlan_peer_seed(&mut self, seed: [u8; 32]) {
+        self.vlan_peer_seed = Some(seed);
+        self.vlan_manager.set_peer_seed(Some(seed));
+    }
+
+    /// Generates and persists a `config.json` Ed25519 seed when none is configured.
+    pub fn ensure_config_vlan_peer_key(&mut self) -> Result<[u8; 32]> {
+        let mut candidate = self.config.clone();
+        let seed = ensure_vlan_peer_key(&mut candidate)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        self.set_vlan_peer_seed(seed);
+        Ok(seed)
+    }
+
+    pub fn attach_vlan_packet_io<P>(&self, vlan_id: &str, io: P) -> Result<()>
+    where
+        P: PacketIo + Send + 'static,
+    {
+        self.vlan_manager.attach_packet_io(vlan_id, io)
+    }
+
+    pub fn detach_vlan_packet_io(&self, vlan_id: &str) {
+        self.vlan_manager.detach_packet_io(vlan_id);
+    }
+
+    /// Persists a Virtual LAN enable toggle and immediately reconciles the sibling manager.
+    pub fn set_vlan_enabled(&mut self, vlan_id: &str, enabled: bool) -> Result<()> {
+        let mut candidate = self.config.clone();
+        candidate
+            .vlan_mounts
+            .entry(vlan_id.to_owned())
+            .or_default()
+            .enabled = enabled;
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        self.sync_vlan_manager();
+        Ok(())
+    }
+
+    /// Persists one remote subnet route mount toggle for `vlan_id`.
+    pub fn set_vlan_subnet_mounted(
+        &mut self,
+        vlan_id: &str,
+        cidr: &str,
+        mounted: bool,
+    ) -> Result<()> {
+        let mut candidate = self.config.clone();
+        candidate
+            .vlan_mounts
+            .entry(vlan_id.to_owned())
+            .or_default()
+            .mounted_subnets
+            .insert(cidr.to_owned(), mounted);
+        candidate.validate_with(self.profile)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    fn sync_vlan_manager(&self) {
+        let vlans = self
+            .config
+            .projection
+            .as_ref()
+            .and_then(|p| p.virtual_lans.as_deref())
+            .unwrap_or(&[]);
+        self.vlan_manager
+            .set_bootstrap_dns(self.config.dns.effective_bootstrap_addr().ok(), true);
+        self.vlan_manager.update_topology(
+            vlans,
+            &self.config.endpoints,
+            &self.config.vlan_mounts,
+            self.config.vlan_default_enabled(),
+        );
     }
 
     pub fn config_path(&self) -> &Path {
@@ -167,6 +293,7 @@ impl ClientSession {
                 .notify_network_changed(&self.config, protector.clone())
                 .await?;
         }
+        self.vlan_manager.notify_network_changed(protector.clone());
         self.protector = protector;
         Ok(())
     }
@@ -528,6 +655,7 @@ impl ClientSession {
         if authoritative && candidate.endpoints.is_empty() {
             store::save(&self.config_path, &candidate)?;
             self.config = candidate;
+            self.sync_vlan_manager();
             self.disconnect().await;
             return Ok(0);
         }
@@ -539,6 +667,7 @@ impl ClientSession {
             return Err(error);
         }
         self.config = candidate;
+        self.sync_vlan_manager();
         Ok(imported)
     }
 
@@ -562,6 +691,11 @@ impl ClientSession {
         )];
         if let Ok(device_id) = store::ensure_device_id(&self.config_path) {
             headers.push(("x-xp-client-device".to_owned(), device_id));
+        }
+        if let Some(seed) = &self.vlan_peer_seed
+            && let Ok(extra) = vlan_pull_headers(seed, self.config.vlan_peer_name.as_deref())
+        {
+            headers.extend(extra);
         }
         headers
     }
@@ -626,6 +760,9 @@ fn default_terminal_config(profile: ResourceProfile) -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: BTreeMap::new(),
         ingress: Some(ClientIngressConfig::default()),
         routing: RoutingConfig {
             mode: RoutingMode::Rule,

@@ -45,6 +45,11 @@ fi
 if [ -x "$ROUTING" ]; then
 	"$ROUTING" teardown >/dev/null 2>&1 || true
 fi
+ip -4 rule del pref 5200 2>/dev/null || true
+ip -6 rule del pref 5200 2>/dev/null || true
+ip -4 route flush table 101 2>/dev/null || true
+ip -6 route flush table 101 2>/dev/null || true
+nft delete table inet xp_client_vlan 2>/dev/null || true
 
 # The daemon, then the core it supervises. Patterns are anchored to the
 # executable path, exactly as the init script does it: an unanchored match hits
@@ -92,7 +97,12 @@ if command -v uci >/dev/null 2>&1 && [ -f /etc/config/firewall ]; then
 		uci -q delete firewall.xp_client
 		changed=1
 	fi
-	for section in xp_client_lan_to_xp xp_client_xp_to_lan; do
+	if [ "$(uci -q get firewall.xp_client_vlan.name)" = xp_vlan ]; then
+		uci -q delete firewall.xp_client_vlan
+		changed=1
+	fi
+	for section in xp_client_lan_to_xp xp_client_xp_to_lan \
+		xp_client_lan_to_xp_vlan xp_client_xp_vlan_to_lan; do
 		if [ -n "$(uci -q get "firewall.$section")" ]; then
 			uci -q delete "firewall.$section"
 			changed=1
@@ -101,7 +111,7 @@ if command -v uci >/dev/null 2>&1 && [ -f /etc/config/firewall ]; then
 	if [ "$changed" = 1 ]; then
 		uci commit firewall
 		/etc/init.d/firewall reload >/dev/null 2>&1 || true
-		log "removed firewall zone xp and its forwardings"
+		log "removed firewall zones xp/xp_vlan and their forwardings"
 	fi
 fi
 

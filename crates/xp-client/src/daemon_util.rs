@@ -29,6 +29,7 @@ pub(crate) fn redact(value: &mut Value) {
                         | "auth"
                         | "obfs_password"
                         | "reality_private_key"
+                        | "vlan_peer_private_key"
                         | "token"
                 ) {
                     *item = json!(REDACTED);
@@ -736,6 +737,7 @@ pub(crate) fn apply_imported_report(
         interval_secs: p.interval_secs,
         preferred_selected: p.preferred_selected,
         quota: p.quota,
+        virtual_lans: p.virtual_lans,
     });
     if is_projection {
         if (!was_projection || (prev_endpoints_empty && config.routing.mode != RoutingMode::Direct))
