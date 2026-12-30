@@ -35,8 +35,8 @@
 - `cargo test --lib ops::container::tests`: 27 passed, 0 failed
 - `cargo test --bin xp --no-run`: passed (`cfg(test)` mode without `web/dist`)
 - `cargo clippy --lib --bin xp-ops -- -D warnings`: passed
-- `cargo clippy --test raft_enable_elect_env --test raft_replication_smoke
-  --test forwarding_raft_facade_forwarding -- -D warnings`: passed
+- `cargo clippy` (`-- -D warnings`) on `raft_enable_elect_env`, `raft_replication_smoke`, and
+  `forwarding_raft_facade_forwarding`: passed
 - `cargo test --lib` (earlier leader handoff baseline): 2127 passed, 4 ignored
 - `cargo clippy -- -D warnings` (earlier leader handoff baseline): passed
 - integration binaries (`raft_enable_elect_env`, `raft_replication_smoke`,
