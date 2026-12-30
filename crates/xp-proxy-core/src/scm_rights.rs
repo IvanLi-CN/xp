@@ -9,9 +9,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use tokio::io::Interest;
 use tokio::net::UnixStream;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const SEND_FLAGS: libc::c_int = 0;
 
 /// Verifies that the connected Unix socket peer effective UID matches `allowed_uid`.
@@ -58,7 +58,7 @@ fn query_peer_uid(stream_fd: RawFd) -> io::Result<u32> {
     Ok(cred.cr_uid)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn query_peer_uid(stream_fd: RawFd) -> io::Result<u32> {
     // Safety: `ucred` is zero-initialized and populated by `getsockopt(SO_PEERCRED)`.
     let mut cred: libc::ucred = unsafe { mem::zeroed() };

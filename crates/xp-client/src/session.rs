@@ -8,7 +8,10 @@ use crate::daemon_util::{
     apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
     remap_endpoint_references, usable_endpoints,
 };
-use crate::local_proxy::{VlanPriorityCidrs, empty_vlan_priority_cidrs};
+use crate::local_proxy::{
+    SharedVlanDialer, VlanDialerSlot, VlanPriorityCidrs, empty_vlan_dialer_slot,
+    empty_vlan_priority_cidrs,
+};
 use crate::metrics::MetricsSnapshot;
 use crate::packet_io::PacketIo;
 use crate::profile::ResourceProfile;
@@ -20,6 +23,7 @@ use crate::subscription;
 use crate::vlan::VlanRuntimeStatus;
 use crate::vlan::dial::RealHubDialer;
 use crate::vlan::manager::{VlanManager, VlanManagerTiming};
+use crate::vlan::tcp_dial::VlanDirectDialer;
 use crate::vlan_config::{VlanMountPrefs, ensure_vlan_peer_key, vlan_pull_headers};
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
@@ -38,6 +42,7 @@ pub struct ClientSession {
     runtime: Option<ClientRuntime>,
     vlan_manager: Arc<VlanManager>,
     vlan_priority_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
     vlan_peer_seed: Option<[u8; 32]>,
     protector: Option<Arc<dyn SocketProtector>>,
     connected_since: Option<Instant>,
@@ -66,7 +71,7 @@ impl ClientSession {
             .and_then(|raw| decode_key_b64(raw).ok());
         let vlan_manager = Arc::new(VlanManager::new(
             Arc::new(RealHubDialer),
-            !cfg!(target_os = "macos"),
+            cfg!(target_os = "linux"),
             VlanManagerTiming::default(),
         ));
         vlan_manager.set_peer_seed(vlan_peer_seed);
@@ -90,6 +95,7 @@ impl ClientSession {
             runtime: None,
             vlan_manager,
             vlan_priority_cidrs: empty_vlan_priority_cidrs(),
+            vlan_dialer: empty_vlan_dialer_slot(),
             vlan_peer_seed,
             protector: None,
             connected_since: None,
@@ -140,6 +146,12 @@ impl ClientSession {
 
     pub fn vlan_priority_cidrs(&self) -> Vec<IpNet> {
         self.vlan_priority_cidrs.load().as_ref().clone()
+    }
+
+    /// Sets or clears the optional userspace TCP dialer used by `local_proxy` for VLAN CIDRs.
+    pub fn set_vlan_tcp_dialer(&self, dialer: Option<Arc<dyn VlanDirectDialer>>) {
+        self.vlan_dialer
+            .store(dialer.map(|d| Arc::new(SharedVlanDialer(d))));
     }
 
     pub fn vlan_peer_public_key(&self) -> Option<String> {
@@ -288,9 +300,11 @@ impl ClientSession {
             protector: protector.clone(),
             local_proxy_listen: listen,
             vlan_priority_cidrs: Some(Arc::clone(&self.vlan_priority_cidrs)),
+            vlan_tcp_dialer: Some(Arc::clone(&self.vlan_dialer)),
         };
         let runtime = ClientRuntime::start(&self.config, options).await?;
-        self.protector = protector;
+        self.protector = protector.clone();
+        self.vlan_manager.notify_network_changed(protector);
         self.connected_since = Some(Instant::now());
         self.runtime = Some(runtime);
         Ok(())

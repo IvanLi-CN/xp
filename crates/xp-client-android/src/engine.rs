@@ -1,5 +1,6 @@
 //! Process-wide Android engine shared across Activity, VpnService, and TileService.
 
+use crate::vlan_host::{AndroidVlanHost, parse_physical_subnets_json};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -13,6 +14,7 @@ use xp_client::profile::ResourceProfile;
 use xp_client::session::ClientSession;
 use xp_client::session_view::SessionView;
 use xp_client::unix_packet_io::UnixFdPacketIo;
+use xp_client::vlan::demux::IpNet;
 use xp_transport::SocketProtector;
 
 /// Callback invoking Android `VpnService.protect(fd)` (or a test double).
@@ -67,6 +69,8 @@ pub struct AndroidStatusPayload {
     pub revoked: bool,
     pub mtu: u32,
     pub disallowed_apps: Vec<String>,
+    #[serde(default)]
+    pub vlan_ipv6_routes: Vec<String>,
 }
 
 /// Callback invoking a host Android action without arguments.
@@ -95,6 +99,8 @@ pub struct SingleProcessAndroidEngine {
     session: Arc<AsyncMutex<ClientSession>>,
     active_protector: Mutex<Option<Arc<dyn SocketProtector>>>,
     reserved_local_proxy: Mutex<Option<std::net::TcpListener>>,
+    vlan_host: Arc<AndroidVlanHost>,
+    physical_subnets: Mutex<Vec<IpNet>>,
     host_callbacks: Mutex<Option<HostVpnCallbacks>>,
     ui_observer: Mutex<Option<UiObserver>>,
     connecting: Mutex<bool>,
@@ -109,7 +115,7 @@ impl SingleProcessAndroidEngine {
             .enable_all()
             .build()
             .context("build android tokio runtime")?;
-        let (session, startup_error) =
+        let (mut session, startup_error) =
             match ClientSession::load_or_init(config_path.clone(), profile) {
                 Ok(session) => (session, None),
                 Err(err) if config_path.exists() => {
@@ -126,6 +132,11 @@ impl SingleProcessAndroidEngine {
                 }
                 Err(err) => return Err(err),
             };
+        if let Err(err) = session.ensure_config_vlan_peer_key() {
+            eprintln!("xp-client-android failed to ensure VLAN peer key: {err:#}");
+        }
+        let vlan_host = Arc::new(AndroidVlanHost::new());
+        vlan_host.set_peer_public_key(session.vlan_peer_public_key());
         let initial_status = {
             let apps = session
                 .config()
@@ -141,6 +152,8 @@ impl SingleProcessAndroidEngine {
             session: Arc::new(AsyncMutex::new(session)),
             active_protector: Mutex::new(None),
             reserved_local_proxy: Mutex::new(None),
+            vlan_host,
+            physical_subnets: Mutex::new(Vec::new()),
             host_callbacks: Mutex::new(None),
             ui_observer: Mutex::new(None),
             connecting: Mutex::new(false),
@@ -353,14 +366,24 @@ impl SingleProcessAndroidEngine {
                 guard.attach_local_proxy(listener)?;
             }
             let packet_io = UnixFdPacketIo::new(tun_fd).context("wrap Android tunFd")?;
-            guard.attach_packet_io(packet_io)?;
+            let subnets = self
+                .physical_subnets
+                .lock()
+                .expect("physical_subnets")
+                .clone();
+            let (proxy_io, outcome) = self.vlan_host.attach_tun(packet_io, &mut guard, &subnets)?;
+            guard.attach_packet_io(proxy_io)?;
             let apps = guard
                 .config()
                 .ingress
                 .as_ref()
                 .map(|i| i.disallowed_apps.clone())
                 .unwrap_or_default();
-            let mtu = u32::try_from(guard.config().tun.mtu).unwrap_or(1420);
+            let base_mtu = u32::try_from(guard.config().tun.mtu).unwrap_or(1420);
+            let mtu = outcome
+                .min_payload_mtu
+                .map(|m| base_mtu.min(u32::from(m)))
+                .unwrap_or(base_mtu);
             *self.cached_status.lock().expect("cached_status") = (guard.is_connected(), mtu, apps);
             Ok::<(), anyhow::Error>(())
         });
@@ -384,6 +407,7 @@ impl SingleProcessAndroidEngine {
             .expect("reserved_local_proxy") = None;
         self.block_on_session(async {
             let mut guard = self.session.lock().await;
+            self.vlan_host.detach_tun(&mut guard);
             guard.detach_packet_io();
             guard.disconnect().await;
             let apps = guard
@@ -415,6 +439,59 @@ impl SingleProcessAndroidEngine {
         self.emit_snapshot();
     }
 
+    /// Updates observed physical link CIDRs and reconciles local-overlap suspension.
+    pub fn on_physical_subnets_changed(&self, cidrs_json: &str) {
+        let parsed = parse_physical_subnets_json(cidrs_json);
+        *self.physical_subnets.lock().expect("physical_subnets") = parsed.clone();
+        let needs_reload = self.block_on_session(async {
+            let mut guard = self.session.lock().await;
+            if !guard.is_connected() {
+                let _ = self.vlan_host.reconcile(&mut guard, &parsed);
+                return false;
+            }
+            self.vlan_host
+                .reconcile(&mut guard, &parsed)
+                .map(|o| o.needs_vpn_reload)
+                .unwrap_or(false)
+        });
+        if needs_reload {
+            let _ = self.request_host_reload_vpn();
+        }
+        self.emit_snapshot();
+    }
+
+    /// Reconciles Virtual LAN state from Slint UI callbacks (already holding `session.lock()`).
+    pub fn reconcile_vlan_from_ui(&self, session: &mut ClientSession) -> Result<()> {
+        let subnets = self
+            .physical_subnets
+            .lock()
+            .expect("physical_subnets")
+            .clone();
+        let outcome = self.vlan_host.reconcile(session, &subnets)?;
+        let apps = session
+            .config()
+            .ingress
+            .as_ref()
+            .map(|i| i.disallowed_apps.clone())
+            .unwrap_or_default();
+        let base_mtu = u32::try_from(session.config().tun.mtu).unwrap_or(1420);
+        let mtu = outcome
+            .min_payload_mtu
+            .map(|m| base_mtu.min(u32::from(m)))
+            .unwrap_or(base_mtu);
+        *self.cached_status.lock().expect("cached_status") = (session.is_connected(), mtu, apps);
+        if !session.is_connected() && outcome.has_enabled_runnable {
+            self.request_host_start_vpn()?;
+        } else if session.is_connected() && outcome.needs_vpn_reload {
+            self.request_host_reload_vpn()?;
+        }
+        Ok(())
+    }
+
+    pub fn vlan_host_overlay(&self) -> xp_client_ui::platform::VlanHostOverlay {
+        self.vlan_host.overlay()
+    }
+
     pub fn is_connected(&self) -> bool {
         self.block_on_session(async { self.session.lock().await.is_connected() })
     }
@@ -442,13 +519,16 @@ impl SingleProcessAndroidEngine {
         } else {
             self.cached_status.lock().expect("cached_status").clone()
         };
+        let (vlan_ipv6_routes, min_mtu) = self.vlan_host.active_ipv6_and_mtu();
+        let effective_mtu = min_mtu.map(|m| mtu.min(u32::from(m))).unwrap_or(mtu);
         AndroidStatusPayload {
             version: xp_client::version().to_owned(),
             connected,
             connecting: *self.connecting.lock().expect("connecting"),
             revoked: *self.revoked.lock().expect("revoked"),
-            mtu,
+            mtu: effective_mtu,
             disallowed_apps,
+            vlan_ipv6_routes,
         }
     }
 

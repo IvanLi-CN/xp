@@ -77,5 +77,7 @@ object NativeBridge {
 
     external fun nativeOnNetworkChanged()
 
+    external fun nativeOnPhysicalSubnetsChanged(cidrsJson: String)
+
     external fun nativeStatusJson(): String
 }

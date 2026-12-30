@@ -430,3 +430,136 @@ fn status_payload_returns_cached_snapshot_without_blocking_on_session_lock() {
     locker.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn android_vlan_key_overlap_suspension_ipv6_routes_and_mtu_clamping() {
+    use xp_client_ui::platform::VlanSubnetHostState;
+
+    let dir = scratch_dir("vlan-host");
+    let cfg_path = dir.join("config.json");
+    let engine =
+        SingleProcessAndroidEngine::new(cfg_path.clone(), ResourceProfile::Soft).expect("engine");
+
+    // 1. Keypair auto-generated on startup and persisted in private config.json.
+    let pubkey = engine
+        .vlan_host_overlay()
+        .peer_public_key
+        .expect("auto-generated peer pubkey");
+    assert_eq!(pubkey.len(), 43);
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("vlan_peer_private_key"));
+
+    let proj = r#"{
+        "schema_version": 1,
+        "generation": "gen-android-vlan",
+        "endpoints": [{
+            "id": "ep-hub",
+            "name": "hub",
+            "node_id": "n1",
+            "address": "198.51.100.10:8443",
+            "transport": {
+                "kind": "hysteria2",
+                "server_name": "hub.example.com",
+                "auth": "u:p"
+            }
+        }],
+        "policy": { "interval_secs": 86400, "preferred_selected": "ep-hub" },
+        "virtual_lans": [
+            {
+                "cluster_id": "c1",
+                "user_id": "u1",
+                "vlan_id": "vlan-a",
+                "name": "Demo A",
+                "virtual_ipv4_cidr": "100.64.99.0/24",
+                "virtual_ipv6_cidr": "fd7a:115c:a1e0:99::/64",
+                "peer_id": "p1",
+                "virtual_ipv4": "100.64.99.3",
+                "virtual_ipv6": "fd7a:115c:a1e0:99::3",
+                "hub_node_id": "n1",
+                "hub_endpoint_ids": ["ep-hub"],
+                "exported_subnets": [],
+                "remote_subnets": [
+                    { "cidr": "192.168.1.0/24", "label": "Home LAN", "peer_id": "p2" },
+                    { "cidr": "172.28.50.0/24", "label": "VM Demo", "peer_id": "p2" }
+                ],
+                "payload_mtu": 1380
+            },
+            {
+                "cluster_id": "c1",
+                "user_id": "u1",
+                "vlan_id": "vlan-b",
+                "name": "Demo B",
+                "virtual_ipv4_cidr": "100.64.100.0/24",
+                "peer_id": "p3",
+                "virtual_ipv4": "100.64.100.3",
+                "hub_node_id": "n1",
+                "hub_endpoint_ids": ["ep-hub"],
+                "exported_subnets": [],
+                "remote_subnets": [
+                    { "cidr": "172.28.50.0/24", "label": "Dup Demo", "peer_id": "p4" }
+                ],
+                "payload_mtu": 1400
+            }
+        ]
+    }"#;
+
+    engine.runtime_handle().block_on(async {
+        let session = engine.session();
+        let mut s = session.lock().await;
+        s.import_text_or_url(proj).await.expect("import proj");
+        s.set_vlan_enabled("vlan-a", true).unwrap();
+        s.set_vlan_subnet_mounted("vlan-a", "192.168.1.0/24", true)
+            .unwrap();
+        s.set_vlan_subnet_mounted("vlan-a", "172.28.50.0/24", true)
+            .unwrap();
+        s.set_vlan_enabled("vlan-b", true).unwrap();
+        s.set_vlan_subnet_mounted("vlan-b", "172.28.50.0/24", true)
+            .unwrap();
+    });
+
+    // 2. Local physical subnet 192.168.0.0/23 suspends 192.168.1.0/24 while keeping it prioritized.
+    engine.on_physical_subnets_changed(r#"["192.168.0.0/23"]"#);
+    let overlay = engine.vlan_host_overlay();
+    assert_eq!(
+        overlay
+            .subnet_states
+            .get(&("vlan-a".to_owned(), "192.168.1.0/24".to_owned()))
+            .copied(),
+        Some(VlanSubnetHostState::SuspendedLocalOverlap)
+    );
+    assert_eq!(
+        overlay
+            .subnet_states
+            .get(&("vlan-a".to_owned(), "172.28.50.0/24".to_owned()))
+            .copied(),
+        Some(VlanSubnetHostState::Mounted)
+    );
+    assert_eq!(
+        overlay
+            .subnet_states
+            .get(&("vlan-b".to_owned(), "172.28.50.0/24".to_owned()))
+            .copied(),
+        Some(VlanSubnetHostState::CrossVlanConflict)
+    );
+
+    let priority = engine
+        .runtime_handle()
+        .block_on(async { engine.session().lock().await.vlan_priority_cidrs() });
+    assert!(priority.iter().any(|n| n.to_string() == "192.168.1.0/24"));
+    assert!(priority.iter().any(|n| n.to_string() == "172.28.50.0/24"));
+
+    // 3. Attaching single TUN populates vlan_ipv6_routes and clamps effective MTU to 1380.
+    let (tun_fd, _peer) = dgram_pair();
+    engine
+        .start_vpn_with_fd(tun_fd, Arc::new(|_fd| Ok(true)))
+        .expect("start vpn with single-tun demux");
+    let status = engine.status_payload();
+    assert_eq!(status.mtu, 1380);
+    assert_eq!(
+        status.vlan_ipv6_routes,
+        vec!["fd7a:115c:a1e0:99::/64".to_owned()]
+    );
+
+    engine.stop_vpn();
+    let _ = std::fs::remove_dir_all(&dir);
+}

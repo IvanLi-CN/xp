@@ -3,10 +3,12 @@
 //! Each active Virtual LAN owns an independent `PacketIo` (`utunN` / `xpvN` / memory `End`)
 //! and never enters `smoltcp`, preserving full TCP, UDP, and real ICMP semantics.
 
+pub mod demux;
 pub mod dial;
 pub mod icmp;
 pub mod manager;
 pub mod router;
+pub mod tcp_dial;
 
 #[cfg(test)]
 mod tests;

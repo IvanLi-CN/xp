@@ -410,6 +410,23 @@ pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeOnNetworkChan
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeOnPhysicalSubnetsChanged(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    cidrs_json: JString<'_>,
+) {
+    if cidrs_json.is_null() {
+        return;
+    }
+    let Ok(raw) = env.get_string(&cidrs_json) else {
+        return;
+    };
+    if let Some(engine) = SingleProcessAndroidEngine::get_global() {
+        engine.on_physical_subnets_changed(&String::from(raw));
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_cc_ivanli_xp_client_NativeBridge_nativeStatusJson(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,

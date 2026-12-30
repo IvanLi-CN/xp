@@ -20,9 +20,8 @@
   旁路规避、本地同网段自动避让与跨专网重名网段互斥护栏。
 - Out of scope：STUN 候选交换与 P2P UDP 打洞直连、在 `Xray` 或 Docker 容器节点上承载 **Virtual
   LAN Hub**、允许 macOS 终端向外导出所在物理 Wi-Fi 子网、改写 `/etc/resolver/*` 的异地私有域名
-  Split DNS / MagicDNS、公网代理出口的非 DNS UDP 中继、Android 宿主 `VpnService` 界面的组网路由
-  动态重绑（核心 `VlanRouter` 保持跨平台可复用，后续可经 `DemuxPacketIo` 适配器接入）、依赖付费
-  Apple Developer 商业签名的 `NEPacketTunnelProvider`。
+  Split DNS / MagicDNS、公网代理出口的非 DNS UDP 中继、依赖付费 Apple Developer 商业签名的
+  `NEPacketTunnelProvider`。
 
 ## Terms and Interfaces
 
@@ -43,7 +42,8 @@
 - Interface：线协议复用锚点、握手与帧格式见
   [wire-protocol.md](./contracts/wire-protocol.md)；订阅请求头、投影 JSON、多节点候选聚合、管理
   接口与结构化错误码见 [http-apis.md](./contracts/http-apis.md)；客户端复用既有
-  `crates/xp-client`、`crates/xp-client-ui` 与 `crates/xp-client-macos`。
+  `crates/xp-client`、`crates/xp-client-ui`、`crates/xp-client-macos` 与
+  `crates/xp-client-android`。
 
 ## Requirements
 
@@ -305,6 +305,31 @@
 - Inputs：Slint 开关操作、活跃物理子网变更事件与当前 **Client Ingress Mode**。
 - Outputs：增量内核路由表项、零旁路且遵守零 DNS 的系统代理协同以及崩溃/重启后无残留的宿主状态。
 
+### REQ-VLAN-ANDROID-MOUNT
+
+- Android 终端以单个 `VpnService` `tun0` 接口复用既有 `ClientRuntime` 与多个 **Virtual LAN**，
+  并保持终端禁止导出物理子网（`allow_subnet_export = false`）：
+  - 在 `crates/xp-client/src/vlan/demux.rs` 提供平台无关 `SingleTunDemux`，按目的前缀最长匹配
+    将命中活跃挂载网段的裸 IP 包与 `ClientRuntime` `smoltcp` 分流；对发往各专网的报文执行无状
+    态 `virtual_ip <-> tun_local_ip` 地址重写与 RFC 1624 校验和增量更新（覆盖 IPv4 头、TCP、
+    UDP、ICMPv6 及 ICMPv4 差错报文内嵌头），使多专网在单一 `tun0` 上通过 **Virtual LAN Hub**
+    反向路径过滤且不干扰公网代理流量；
+  - 在 `crates/xp-client/src/vlan/tcp_dial.rs` 提供进程内用户态 `SmoltcpVlanDialer` 接入
+    `local_proxy.rs`：因 Android `VpnService` 通过 `addDisallowedApplication(packageName)` 豁免
+    自身进程以防回环，使用 `setHttpProxy` 的浏览器/应用访问已挂载组网 CIDR 时由
+    `SmoltcpVlanDialer` 直接注入 `SingleTunDemux`（跳过 `VpnService.protect`），而本地重叠避让
+    挂起的 CIDR 仍回退 `direct_connect_ip_unprotected` 直走物理 Wi-Fi；
+  - 客户端首次启动在私有 `filesDir/config.json` 持久化 Ed25519 设备种子并随订阅拉取携带
+    `X-XP-Client-Peer-Key`；实时同步 `ConnectivityManager` `LinkProperties` 物理子网，联合
+    `10.0.0.0/30` 执行本地重叠自动避让与跨专网冲突互斥；仅 IPv4 路由变化时热更新
+    `DemuxTable` 不中断 VPN，仅当 IPv6 组网路由集合或有效 MTU 上限变化时触发 `XpVpnService`
+    重建隧道并下发 `fd00:5850::2/126` 与对应 IPv6 路由；
+  - `ClientSession::connect` 必须将活跃 `SocketProtector`（Android 为
+    `VpnService.protect(fd)`）同步通知给 `VlanManager`，保证组网 Hub 出站连接始终受保护不回
+    环。
+- Inputs：Slint 组网开关、Android `VpnService` `tunFd` / `protect(fd)` 与物理 `LinkProperties`。
+- Outputs：单 TUN 多专网 L3 互访（TCP/UDP/真 ICMP）、HTTP 代理协同以及重叠避让后的无残留状态。
+
 ## Verification
 
 ### VER-VLAN-CONTROL-PROJECTION
@@ -396,6 +421,21 @@
 - Pass condition：双专网与全局 TUN 并发下零 RPF 丢包且预检不被自身组网 `utunN` 拦截；单网段开关
   不断其余连接且不误删外部路由；原始白名单不丢失、`ALL_PROXY` 不劫持重叠局域网、Keychain 锁定不换
   钥；`SIGKILL` 与模拟重启后易失路由及持久 `SystemProxySnapshot` 均精确恢复。
+
+### VER-VLAN-ANDROID-SINGLE-TUN
+
+- Method：通过跨平台单元测试验证 `SingleTunDemux` 的 IPv4/IPv6 TCP/UDP/ICMP 校验和重算一致
+  性、多专网最长前缀分流与 `VlanRouter` 反向路径放行；验证 `SmoltcpVlanDialer` 经
+  `SingleTunDemux`、`VlanRouter` 与 mock Hub 完成端到端 TCP 请求/响应；验证
+  `xp-client-android` 自动密钥生成、`X-XP-Client-Peer-Key` 上报、物理子网重叠避让、
+  `VlanHostOverlay` 徽标与 `vlan_ipv6_routes` / MTU 收敛；使用 `cargo ndk` r30+ 构建
+  `arm64-v8a` APK 并校验零 `aws-lc-sys` 与零未解析 C++ ABI 符号；在连接的一加手机（Android
+  16）上配合隔离 v5 `xp` + `xp-proxy` 测试 Hub 与真实订阅，实测 Google、IP 查询网页、VM Demo
+  服务（虚拟 IP 与导出网段）及远端/本地局域网服务。
+- covers: `REQ-VLAN-ANDROID-MOUNT`
+- Pass condition：所有校验和与端到端单测通过；APK 顺利安装并启动；手机同时通过真实订阅访问公
+  网（Google 与查 IP 出口匹配代理节点）并经 Virtual LAN 访问 VM Demo（含真 ICMP）、导出子网与
+  局域网 Demo 服务，`rpf_dropped == 0`。
 
 ## Related ADRs
 

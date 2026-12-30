@@ -49,6 +49,7 @@ async fn runtime_lifecycle_prepare_activate_and_packet_io() {
             protector: None,
             local_proxy_listen: Some("127.0.0.1:0".parse().unwrap()),
             vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
         },
     )
     .await
@@ -137,6 +138,7 @@ async fn start_failure_on_occupied_port_does_not_leak_health_task() {
             protector: None,
             local_proxy_listen: Some(addr),
             vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
         },
     )
     .await

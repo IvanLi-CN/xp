@@ -265,7 +265,7 @@ pub fn vlan_pull_headers(
 
 /// Enforces the platform rule prohibiting physical subnet export on macOS.
 pub fn ensure_subnet_export_allowed(exported: &[ProjectedExportedSubnet]) -> Result<()> {
-    ensure_subnet_export_allowed_for(!cfg!(target_os = "macos"), exported)
+    ensure_subnet_export_allowed_for(cfg!(target_os = "linux"), exported)
 }
 
 /// Testable form of [`ensure_subnet_export_allowed`].
