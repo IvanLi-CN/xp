@@ -167,35 +167,49 @@ impl ClientRuntime {
 
     /// Stages a validated configuration snapshot and returns its monotonic generation.
     pub async fn prepare(&self, config: &ClientConfig) -> Result<u64> {
+        let protector = self.protector.lock().expect("protector").clone();
+        self.prepare_inner(config, false, true, protector).await
+    }
+
+    async fn prepare_inner(
+        &self,
+        config: &ClientConfig,
+        reset_health: bool,
+        mark_rejected_on_err: bool,
+        protector: Option<Arc<dyn SocketProtector>>,
+    ) -> Result<u64> {
         if let Err(error) = config.validate_with(self.profile) {
-            *self.state.lock().expect("state") = RuntimeState::Rejected;
+            if mark_rejected_on_err {
+                *self.state.lock().expect("state") = RuntimeState::Rejected;
+            }
             return Err(error);
         }
-        let previous = self.dispatcher.snapshot();
-        let next_fingerprints = config.endpoint_fingerprints();
-        let changed: std::collections::BTreeSet<String> = previous
-            .endpoint_fingerprints
-            .keys()
-            .chain(next_fingerprints.keys())
-            .filter(|id| previous.endpoint_fingerprints.get(*id) != next_fingerprints.get(*id))
-            .cloned()
-            .collect();
-        let health = Arc::new(previous.rules.groups.health().filtered(&changed));
-        let protector = self.protector.lock().expect("protector").clone();
-        let snapshot = match build_routing_snapshot_with_protector(
-            config,
-            self.profile,
-            Some(health),
-            protector,
-        )
-        .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                *self.state.lock().expect("state") = RuntimeState::Rejected;
-                return Err(error);
-            }
+        let health = if reset_health {
+            None
+        } else {
+            let previous = self.dispatcher.snapshot();
+            let next_fingerprints = config.endpoint_fingerprints();
+            let changed: std::collections::BTreeSet<String> = previous
+                .endpoint_fingerprints
+                .keys()
+                .chain(next_fingerprints.keys())
+                .filter(|id| previous.endpoint_fingerprints.get(*id) != next_fingerprints.get(*id))
+                .cloned()
+                .collect();
+            Some(Arc::new(previous.rules.groups.health().filtered(&changed)))
         };
+        let snapshot =
+            match build_routing_snapshot_with_protector(config, self.profile, health, protector)
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    if mark_rejected_on_err {
+                        *self.state.lock().expect("state") = RuntimeState::Rejected;
+                    }
+                    return Err(error);
+                }
+            };
         let generation = self.next_prepared.fetch_add(1, Ordering::SeqCst);
         *self.pending.lock().expect("pending") = Some(PendingSnapshot {
             generation,
@@ -240,16 +254,30 @@ impl ClientRuntime {
         self.activate(generation)
     }
 
-    /// Rebuilds pools and clears stale DNS state after a physical network change or wakeup.
+    /// Immediately evicts cached DNS answers and active transport pools without reloading.
+    pub async fn reset_pools(&self) {
+        self.resolver.clear_cache();
+        self.dispatcher.reset_pools().await;
+    }
+
+    /// Rebuilds pools and clears stale DNS/health state after a network change or wakeup.
     pub async fn notify_network_changed(
         &self,
         config: &ClientConfig,
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<u64> {
-        crate::client_log::info("runtime network changed: clearing dns cache and rebuilding pools");
-        *self.protector.lock().expect("protector") = protector;
+        config.validate_with(self.profile)?;
+        crate::client_log::info(
+            "runtime network changed: resetting pools, dns cache, and health state",
+        );
         self.resolver.clear_cache();
-        self.reload(config).await
+        self.dispatcher.reset_pools().await;
+        let generation = self
+            .prepare_inner(config, true, false, protector.clone())
+            .await?;
+        let active_gen = self.activate(generation)?;
+        *self.protector.lock().expect("protector") = protector;
+        Ok(active_gen)
     }
 
     /// Attaches a platform packet I/O handle (Android `tunFd`, macOS `utun`, or memory pair).

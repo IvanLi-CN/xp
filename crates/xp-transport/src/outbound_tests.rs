@@ -69,6 +69,8 @@ async fn released_slots_wake_all_waiters_before_their_first_notification_poll() 
         requests: AtomicUsize::new(2),
         created: Instant::now(),
         dead: Arc::new(AtomicBool::new(false)),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     });
     pool.transports.lock().await.push(transport.clone());
@@ -150,6 +152,8 @@ async fn draining_transport_with_active_lease_is_evicted_and_does_not_starve_new
         requests: AtomicUsize::new(1),
         created: Instant::now(),
         dead: Arc::new(AtomicBool::new(false)),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     });
     pool.transports.lock().await.push(Arc::clone(&draining));
@@ -192,6 +196,8 @@ async fn dead_transport_with_active_lease_is_evicted_immediately() {
         requests: AtomicUsize::new(1),
         created: Instant::now(),
         dead: Arc::new(AtomicBool::new(true)),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     });
     pool.transports
@@ -263,6 +269,8 @@ async fn slow_dial_does_not_hold_transports_lock_against_healthy_reuse() {
         requests: AtomicUsize::new(1),
         created: Instant::now(),
         dead: Arc::new(AtomicBool::new(false)),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     });
     pool.transports.lock().await.push(Arc::clone(&healthy));
@@ -303,6 +311,8 @@ async fn saturated_pool_times_out_instead_of_hanging_forever() {
         requests: AtomicUsize::new(1),
         created: Instant::now(),
         dead: Arc::new(AtomicBool::new(false)),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     });
     let pool = RealityPool::new(
@@ -560,6 +570,8 @@ async fn goaway_marks_transport_dead_and_prunes_from_pool() {
         requests: AtomicUsize::new(0),
         created: Instant::now(),
         dead: dead.clone(),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     });
     pool.transports.lock().await.push(transport.clone());
@@ -621,6 +633,8 @@ async fn thirty_five_completed_h2_probes_do_not_trigger_too_many_resets() {
         requests: AtomicUsize::new(0),
         created: Instant::now(),
         dead: dead.clone(),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     }));
 
@@ -644,4 +658,284 @@ async fn thirty_five_completed_h2_probes_do_not_trigger_too_many_resets() {
         .await
         .expect("36th stream must succeed without too_many_resets");
     assert!(!dead.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn stalled_stream_drop_vindicates_healthy_h2_via_pong_without_killing() {
+    let pool = test_reality_pool(1);
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let _server_task = tokio::spawn(async move {
+        let mut conn = h2::server::handshake(server).await.expect("server");
+        let mut held = Vec::new();
+        while let Some(Ok(stream)) = conn.accept().await {
+            // Hold the stream open without sending HTTP 200 (slow origin),
+            // while continuing to drive the H2 connection so PING receives PONG.
+            held.push(stream);
+        }
+    });
+    let (sender, conn) = h2::client::Builder::new()
+        .handshake(client)
+        .await
+        .expect("client");
+    let dead = Arc::new(AtomicBool::new(false));
+    let suspect = Arc::new(AtomicBool::new(false));
+    let ping_now = Arc::new(tokio::sync::Notify::new());
+    let driver = spawn_h2_driver(
+        conn,
+        dead.clone(),
+        suspect.clone(),
+        ping_now.clone(),
+        pool.notify.clone(),
+        Duration::ZERO,
+        Duration::from_millis(250),
+        Duration::from_millis(50),
+    );
+    pool.transports.lock().await.push(Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+        created: Instant::now(),
+        dead: dead.clone(),
+        suspect: suspect.clone(),
+        ping_now,
+        driver,
+    }));
+
+    let mut flow = pool
+        .connect(&Target::new("slow-origin.test", 80))
+        .await
+        .expect("stream open");
+    let mut buf = [0u8; 8];
+    assert!(
+        timeout(Duration::from_millis(40), flow.read(&mut buf))
+            .await
+            .is_err()
+    );
+    drop(flow);
+    assert!(
+        suspect.load(Ordering::SeqCst),
+        "dropping a stream waiting for HTTP 200 must mark transport suspect"
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while suspect.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !suspect.load(Ordering::SeqCst),
+        "healthy H2 PONG must clear suspect flag"
+    );
+    assert!(!dead.load(Ordering::SeqCst), "healthy H2 must stay alive");
+}
+
+#[tokio::test]
+async fn stalled_stream_drop_evicts_blackholed_h2_and_bypasses_suspect_on_lease() {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let closed_addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let pool = RealityPool::new(
+        RealitySpec {
+            remote: closed_addr,
+            server_name: "example.test".into(),
+            server_public_key: encode(&[9; 32]),
+            private_key: encode(&[7; 32]),
+            short_id: "aaaaaaaaaaaaaaaa".into(),
+            path: "/xp-xhttp".into(),
+            uuid: uuid::Uuid::new_v4(),
+            xmux: XmuxSettings {
+                max_connections: 2,
+                max_concurrency: 16,
+                ..Default::default()
+            },
+        },
+        None,
+    )
+    .expect("pool");
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let _blackhole = tokio::spawn(async move {
+        let _conn = h2::server::handshake(server).await.expect("server");
+        // Stop polling the server connection to simulate a silent blackhole.
+        std::future::pending::<()>().await;
+    });
+    let (sender, conn) = h2::client::Builder::new()
+        .handshake(client)
+        .await
+        .expect("client");
+    let dead = Arc::new(AtomicBool::new(false));
+    let suspect = Arc::new(AtomicBool::new(false));
+    let ping_now = Arc::new(tokio::sync::Notify::new());
+    let driver = spawn_h2_driver(
+        conn,
+        dead.clone(),
+        suspect.clone(),
+        ping_now.clone(),
+        pool.notify.clone(),
+        Duration::ZERO,
+        Duration::from_millis(150),
+        Duration::from_millis(20),
+    );
+    let transport = Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+        created: Instant::now(),
+        dead: dead.clone(),
+        suspect: suspect.clone(),
+        ping_now,
+        driver,
+    });
+    pool.transports.lock().await.push(transport.clone());
+
+    let mut flow = pool
+        .connect(&Target::new("example.test", 80))
+        .await
+        .expect("stream open");
+    let mut buf = [0u8; 8];
+    assert!(
+        timeout(Duration::from_millis(30), flow.read(&mut buf))
+            .await
+            .is_err()
+    );
+    drop(flow);
+    assert!(suspect.load(Ordering::SeqCst));
+
+    // Under max_connections=2, lease must bypass the suspect transport and try dialing fresh.
+    let err = timeout(Duration::from_secs(2), pool.lease())
+        .await
+        .expect("lease returns")
+        .err()
+        .expect("dial to closed port fails");
+    assert!(
+        !err.to_string().contains("saturated"),
+        "expected fresh dial attempt, got {err}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(
+        dead.load(Ordering::SeqCst),
+        "blackholed H2 must be marked dead after on-demand PING timeout"
+    );
+    assert!(!pool.reusable(&transport));
+}
+
+#[tokio::test]
+async fn pool_reset_evicts_reality_transports_and_clears_hysteria2_cooldown() {
+    let reality = test_reality_pool(2);
+    let (client, _peer) = tokio::io::duplex(4096);
+    let (sender, conn) = h2::client::Builder::new().handshake(client).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let dead = Arc::new(AtomicBool::new(false));
+    reality.transports.lock().await.push(Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(0),
+        requests: AtomicUsize::new(0),
+        created: Instant::now(),
+        dead: dead.clone(),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
+        driver: driver.abort_handle(),
+    }));
+    let before_epoch = reality.epoch.load(Ordering::SeqCst);
+    reality.reset().await;
+    assert!(reality.transports.lock().await.is_empty());
+    assert!(dead.load(Ordering::SeqCst));
+    assert_eq!(reality.epoch.load(Ordering::SeqCst), before_epoch + 1);
+
+    let hy2 = Pool::new(
+        TransportSpec::Hysteria2(Hysteria2Spec {
+            remote: "127.0.0.1:1".parse().unwrap(),
+            server_name: "example.test".into(),
+            auth: "user:pass".into(),
+            cert_pin_sha256: None,
+            obfs_password: None,
+            allow_insecure: true,
+        }),
+        DialOptions::default(),
+    )
+    .expect("hy2 pool");
+    if let Kind::Hysteria2 { peer, .. } = &hy2.kind {
+        peer.lock().await.retry_at = Some(Instant::now() + Duration::from_secs(60));
+    } else {
+        panic!("expected hysteria2 kind");
+    }
+    hy2.reset().await;
+    let err = hy2
+        .connect(&Target::new("example.test", 80))
+        .await
+        .err()
+        .expect("dial fails");
+    assert!(
+        !err.to_string().contains("cooling down"),
+        "reset must clear hysteria2 reconnect cooldown, got: {err}"
+    );
+}
+
+#[test]
+fn keep_alive_duration_maps_disabled_negative_one_to_zero() {
+    assert_eq!(reality_pool::keep_alive_duration(-1), Duration::ZERO);
+    assert_eq!(reality_pool::keep_alive_duration(0), Duration::ZERO);
+    assert_eq!(
+        reality_pool::keep_alive_duration(20),
+        Duration::from_secs(20)
+    );
+}
+
+#[tokio::test]
+async fn lease_clamps_dial_timeout_to_remaining_lease_deadline() {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = listener.local_addr().unwrap();
+    let _accept = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            std::future::pending::<()>().await;
+        }
+    });
+    let pool = RealityPool::new(
+        RealitySpec {
+            remote: blackhole_addr,
+            server_name: "example.test".into(),
+            server_public_key: encode(&[9; 32]),
+            private_key: encode(&[7; 32]),
+            short_id: "aaaaaaaaaaaaaaaa".into(),
+            path: "/xp-xhttp".into(),
+            uuid: uuid::Uuid::new_v4(),
+            xmux: XmuxSettings {
+                max_connections: 1,
+                ..Default::default()
+            },
+        },
+        None,
+    )
+    .expect("pool");
+    *pool.lease_timeout_override.lock().unwrap() = Some(Duration::from_millis(120));
+    let started = Instant::now();
+    let err = pool
+        .lease()
+        .await
+        .err()
+        .expect("clamped dial must time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "dial ignored lease deadline and ran {:?}",
+        started.elapsed()
+    );
+    assert!(err.to_string().contains("timed out"), "{err}");
+}
+
+#[test]
+fn hysteria2_sync_reset_ignores_stale_lower_epoch() {
+    let mut peer = Hysteria2Peer::default();
+    peer.sync_reset(2);
+    assert_eq!(peer.applied_reset_epoch, 2);
+    let cooldown = Instant::now() + Duration::from_secs(30);
+    peer.retry_at = Some(cooldown);
+    peer.sync_reset(1);
+    assert_eq!(peer.applied_reset_epoch, 2);
+    assert_eq!(peer.retry_at, Some(cooldown));
 }

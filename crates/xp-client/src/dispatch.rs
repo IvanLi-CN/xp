@@ -289,6 +289,12 @@ impl RoutingSnapshot {
     fn pool_for(&self, id: &str) -> Option<&Arc<Pool>> {
         self.pools.get(id)
     }
+
+    pub async fn reset_pools(&self) {
+        for pool in self.pools.values() {
+            pool.reset().await;
+        }
+    }
 }
 
 /// Wraps the shared routing snapshot so the stack and resolver depend on one type.
@@ -321,6 +327,10 @@ impl Dispatcher {
 
     pub fn change_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.changed)
+    }
+
+    pub async fn reset_pools(&self) {
+        self.snapshot.load_full().reset_pools().await;
     }
 
     /// Opens one already-decided flow using the snapshot that chose its path.
@@ -520,17 +530,57 @@ pub(crate) async fn direct_connect_with_fallback(
             }
         }
     };
+    direct_connect_addresses(&addresses, host, protector).await
+}
+
+pub(crate) async fn direct_connect_addresses(
+    addresses: &[SocketAddr],
+    host: &str,
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<Flow> {
+    direct_connect_addresses_with_timeout(addresses, host, protector, DIRECT_DIAL_TIMEOUT, None)
+        .await
+}
+
+pub(crate) async fn direct_connect_addresses_with_timeout(
+    addresses: &[SocketAddr],
+    host: &str,
+    protector: Option<&dyn SocketProtector>,
+    per_addr_timeout: std::time::Duration,
+    total_budget: Option<std::time::Duration>,
+) -> io::Result<Flow> {
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no address for {host}"),
         ));
     }
+    let deadline = total_budget.map(|budget| std::time::Instant::now() + budget);
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
-    for address in addresses {
-        let socket = match address {
-            SocketAddr::V4(_) => TcpSocket::new_v4()?,
-            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    for &address in addresses {
+        let attempt_timeout = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(if last_error.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(io::ErrorKind::TimedOut, "direct dial timed out")
+                    } else {
+                        last_error
+                    });
+                }
+                per_addr_timeout.min(remaining)
+            }
+            None => per_addr_timeout,
+        };
+        let socket = match match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        } {
+            Ok(socket) => socket,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
         };
         if let Some(protector) = protector {
             #[cfg(unix)]
@@ -541,7 +591,7 @@ pub(crate) async fn direct_connect_with_fallback(
             #[cfg(not(unix))]
             protector.protect_none()?;
         }
-        match tokio::time::timeout(DIRECT_DIAL_TIMEOUT, socket.connect(address)).await {
+        match tokio::time::timeout(attempt_timeout, socket.connect(address)).await {
             Ok(Ok(stream)) => return Ok(Box::new(stream)),
             Ok(Err(error)) => last_error = error,
             Err(_) => {

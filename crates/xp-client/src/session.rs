@@ -150,17 +150,24 @@ impl ClientSession {
         runtime.attach_local_proxy(listener)
     }
 
+    /// Immediately evicts cached DNS answers and active transport pools if connected.
+    pub async fn reset_pools(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.reset_pools().await;
+        }
+    }
+
     /// Updates outbound protection and rebuilds pools after Wi-Fi/cellular roaming or wake.
     pub async fn notify_network_changed(
         &mut self,
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<()> {
-        self.protector = protector.clone();
         if let Some(runtime) = &self.runtime {
             runtime
-                .notify_network_changed(&self.config, protector)
+                .notify_network_changed(&self.config, protector.clone())
                 .await?;
         }
+        self.protector = protector;
         Ok(())
     }
 

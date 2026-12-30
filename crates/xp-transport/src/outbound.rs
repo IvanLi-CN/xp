@@ -9,7 +9,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -32,7 +35,7 @@ use xp_proxy_core::{
 mod reality_pool;
 use reality_pool::RealityPool;
 #[cfg(test)]
-use reality_pool::{H2Flow, H2Read, Lease, Transport};
+use reality_pool::{H2Flow, H2Read, Lease, Transport, spawn_h2_driver};
 
 const HYSTERIA2_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const HYSTERIA2_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -191,6 +194,7 @@ enum Kind {
     Hysteria2 {
         spec: Hysteria2Spec,
         peer: Mutex<Hysteria2Peer>,
+        reset_epoch: Arc<AtomicU64>,
     },
 }
 
@@ -232,6 +236,7 @@ impl Pool {
                 Kind::Hysteria2 {
                     spec,
                     peer: Mutex::new(Hysteria2Peer::default()),
+                    reset_epoch: Arc::new(AtomicU64::new(0)),
                 }
             }
         };
@@ -281,10 +286,28 @@ impl Pool {
                 .map_err(|error| TransportError::Protocol(error.to_string()))?;
                 Ok(Box::new(session))
             }
-            Kind::Hysteria2 { spec, peer } => {
-                connect_hysteria2(spec, peer, self.protector.as_ref(), target)
-                    .await
-                    .map(|stream| Box::new(stream) as Flow)
+            Kind::Hysteria2 {
+                spec,
+                peer,
+                reset_epoch,
+            } => connect_hysteria2(spec, peer, reset_epoch, self.protector.as_ref(), target)
+                .await
+                .map(|stream| Box::new(stream) as Flow),
+        }
+    }
+
+    /// Evicts cached transports and reconnect cooldowns after wakeup or network change.
+    pub async fn reset(&self) {
+        match &self.kind {
+            Kind::Reality(pool) => pool.reset().await,
+            Kind::Ss2022 { .. } => {}
+            Kind::Hysteria2 {
+                peer, reset_epoch, ..
+            } => {
+                let epoch = reset_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Ok(mut guard) = peer.try_lock() {
+                    guard.sync_reset(epoch);
+                }
             }
         }
     }
@@ -345,9 +368,18 @@ async fn dial_tcp(
 struct Hysteria2Peer {
     client: Option<Arc<Hysteria2Client>>,
     retry_at: Option<Instant>,
+    applied_reset_epoch: u64,
 }
 
 impl Hysteria2Peer {
+    fn sync_reset(&mut self, epoch: u64) {
+        if epoch > self.applied_reset_epoch {
+            self.client = None;
+            self.retry_at = None;
+            self.applied_reset_epoch = epoch;
+        }
+    }
+
     /// The shared client, or the reason a new one could not be built.
     ///
     /// The error is classified rather than flattened into a string: a rejected credential is
@@ -356,7 +388,10 @@ impl Hysteria2Peer {
         &mut self,
         spec: &Hysteria2Spec,
         protector: Option<Arc<dyn SocketProtector>>,
+        reset_epoch: &AtomicU64,
     ) -> Result<Arc<Hysteria2Client>, TransportError> {
+        let dial_epoch = reset_epoch.load(Ordering::SeqCst);
+        self.sync_reset(dial_epoch);
         if let Some(client) = &self.client
             && !client.is_closed()
         {
@@ -386,6 +421,13 @@ impl Hysteria2Peer {
             ),
         )
         .await;
+        let after_epoch = reset_epoch.load(Ordering::SeqCst);
+        if after_epoch != dial_epoch {
+            self.sync_reset(after_epoch);
+            return Err(TransportError::Connect(
+                "hysteria2 dial interrupted by pool reset".into(),
+            ));
+        }
         self.retry_at = Some(Instant::now() + HYSTERIA2_RETRY_DELAY);
         let client = match result {
             Ok(Ok(client)) => Arc::new(client),
@@ -413,6 +455,7 @@ impl Hysteria2Peer {
 async fn connect_hysteria2(
     spec: &Hysteria2Spec,
     peer: &Mutex<Hysteria2Peer>,
+    reset_epoch: &AtomicU64,
     protector: Option<&Arc<dyn SocketProtector>>,
     target: &Target,
 ) -> Result<Hysteria2Flow, TransportError> {
@@ -420,12 +463,21 @@ async fn connect_hysteria2(
     let mut last = None;
     for attempt in 0..2 {
         if attempt > 0 {
-            let retry_at = peer.lock().await.retry_at;
+            let retry_at = {
+                let mut guard = peer.lock().await;
+                guard.sync_reset(reset_epoch.load(Ordering::SeqCst));
+                guard.retry_at
+            };
             if let Some(retry_at) = retry_at {
                 tokio::time::sleep_until(retry_at.into()).await;
             }
         }
-        let client = match peer.lock().await.client(spec, protector.cloned()).await {
+        let client = match peer
+            .lock()
+            .await
+            .client(spec, protector.cloned(), reset_epoch)
+            .await
+        {
             Ok(client) => client,
             // A rejected credential is not a transport failure: retrying it turns an
             // operator's mistake into an endless reconnect instead of a clear answer.

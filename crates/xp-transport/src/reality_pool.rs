@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -30,6 +30,12 @@ const REALITY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const REALITY_CHAINED_DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 /// Bounds waiting for a stream slot when every connection is saturated.
 const REALITY_LEASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds a periodic H2 keepalive PING frame before declaring the transport dead.
+const H2_KEEPALIVE_PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds an on-demand H2 PING triggered after a stalled stream is dropped.
+const H2_ON_DEMAND_PING_TIMEOUT: Duration = Duration::from_secs(4);
+/// Rate-limits back-to-back on-demand PING checks after a recent verified PONG.
+const H2_PING_MIN_GAP: Duration = Duration::from_secs(2);
 
 pub(super) struct Transport {
     pub(super) sender: h2::client::SendRequest<Bytes>,
@@ -37,6 +43,8 @@ pub(super) struct Transport {
     pub(super) requests: AtomicUsize,
     pub(super) created: Instant,
     pub(super) dead: Arc<AtomicBool>,
+    pub(super) suspect: Arc<AtomicBool>,
+    pub(super) ping_now: Arc<Notify>,
     pub(super) driver: tokio::task::AbortHandle,
 }
 
@@ -100,6 +108,7 @@ pub(super) struct RealityPool {
     private_key: [u8; 32],
     short_id: Vec<u8>,
     pub(super) transports: Mutex<Vec<Arc<Transport>>>,
+    pub(super) epoch: AtomicU64,
     dialing: Arc<AtomicUsize>,
     pub(super) notify: Arc<Notify>,
     #[cfg(test)]
@@ -131,6 +140,7 @@ impl RealityPool {
             private_key: material.private_key,
             short_id: material.short_id,
             transports: Mutex::new(Vec::new()),
+            epoch: AtomicU64::new(0),
             dialing: Arc::new(AtomicUsize::new(0)),
             notify: Arc::new(Notify::new()),
             #[cfg(test)]
@@ -161,6 +171,16 @@ impl RealityPool {
                 || transport.created.elapsed().as_secs() < settings.h_max_reusable_secs as u64)
     }
 
+    pub(super) async fn reset(&self) {
+        let mut transports = self.transports.lock().await;
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        for transport in transports.drain(..) {
+            transport.dead.store(true, Ordering::SeqCst);
+            transport.driver.abort();
+        }
+        self.notify.notify_waiters();
+    }
+
     fn effective_lease_timeout(&self) -> Duration {
         #[cfg(test)]
         if let Some(override_timeout) = *self.lease_timeout_override.lock().unwrap() {
@@ -181,11 +201,26 @@ impl RealityPool {
             // so in-flight streams finish unaffected while connection slots reopen right away.
             transports.retain(|t| self.reusable(t));
             let limit = self.spec.xmux.max_concurrency as usize;
+            let has_capacity =
+                |t: &&Arc<Transport>| limit == 0 || t.active.load(Ordering::SeqCst) < limit;
+            let can_dial_fresh = transports.len() + self.dialing.load(Ordering::SeqCst)
+                < self.spec.xmux.max_connections as usize;
             let available = transports
                 .iter()
-                .filter(|t| limit == 0 || t.active.load(Ordering::SeqCst) < limit)
+                .filter(|t| has_capacity(t) && !t.suspect.load(Ordering::SeqCst))
                 .min_by_key(|t| t.active.load(Ordering::SeqCst))
-                .cloned();
+                .cloned()
+                .or_else(|| {
+                    if can_dial_fresh {
+                        None
+                    } else {
+                        transports
+                            .iter()
+                            .filter(has_capacity)
+                            .min_by_key(|t| t.active.load(Ordering::SeqCst))
+                            .cloned()
+                    }
+                });
             if let Some(transport) = available {
                 transport.active.fetch_add(1, Ordering::SeqCst);
                 transport.requests.fetch_add(1, Ordering::SeqCst);
@@ -195,18 +230,22 @@ impl RealityPool {
                     reused: true,
                 });
             }
-            if transports.len() + self.dialing.load(Ordering::SeqCst)
-                < self.spec.xmux.max_connections as usize
-            {
+            if can_dial_fresh {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(anyhow!("reality dial timed out before connecting"));
+                }
+                let dial_epoch = self.epoch.load(Ordering::SeqCst);
                 self.dialing.fetch_add(1, Ordering::SeqCst);
                 let guard = DialGuard::new(Arc::clone(&self.dialing), Arc::clone(&self.notify));
                 // Never hold `transports` across the network handshake.
                 drop(transports);
-                let dial_timeout = if self.dialer.is_some() {
+                let base_timeout = if self.dialer.is_some() {
                     REALITY_CHAINED_DIAL_TIMEOUT
                 } else {
                     REALITY_DIAL_TIMEOUT
                 };
+                let dial_timeout = base_timeout.min(remaining);
                 let dialed = tokio::time::timeout(dial_timeout, self.dial_transport()).await;
                 let transport = match dialed {
                     Ok(Ok(transport)) => Arc::new(transport),
@@ -215,9 +254,21 @@ impl RealityPool {
                         return Err(anyhow!("reality dial timed out after {:?}", dial_timeout));
                     }
                 };
+                let mut transports = self.transports.lock().await;
+                if self.epoch.load(Ordering::SeqCst) != dial_epoch {
+                    transport.dead.store(true, Ordering::SeqCst);
+                    transport.driver.abort();
+                    drop(transports);
+                    guard.finish();
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!("reality dial interrupted by pool reset"));
+                    }
+                    continue;
+                }
                 transport.active.fetch_add(1, Ordering::SeqCst);
                 transport.requests.fetch_add(1, Ordering::SeqCst);
-                self.transports.lock().await.push(Arc::clone(&transport));
+                transports.push(Arc::clone(&transport));
+                drop(transports);
                 guard.finish();
                 return Ok(Lease {
                     transport,
@@ -267,48 +318,32 @@ impl RealityPool {
             self.private_key,
         )
         .await?;
-        let (sender, mut connection) = h2::client::Builder::new()
+        let (sender, connection) = h2::client::Builder::new()
             .initial_window_size(256 * 1024)
             .initial_connection_window_size(1024 * 1024)
             .handshake(tls)
             .await?;
         let dead = Arc::new(AtomicBool::new(false));
-        let driver_dead = dead.clone();
-        let notify = self.notify.clone();
-        let period = self.spec.xmux.h_keep_alive_period;
-        let mut ping = if period > 0 {
-            connection.ping_pong()
-        } else {
-            None
-        };
-        let driver = tokio::spawn(async move {
-            let heartbeat = async move {
-                if let Some(ref mut ping) = ping {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(period as u64)).await;
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            ping.ping(h2::Ping::opaque()),
-                        )
-                        .await??;
-                    }
-                } else {
-                    std::future::pending::<()>().await;
-                }
-                #[allow(unreachable_code)]
-                Ok::<(), anyhow::Error>(())
-            };
-            tokio::select! { _ = &mut connection => {}, _ = heartbeat => {} }
-            driver_dead.store(true, Ordering::SeqCst);
-            notify.notify_waiters();
-        })
-        .abort_handle();
+        let suspect = Arc::new(AtomicBool::new(false));
+        let ping_now = Arc::new(Notify::new());
+        let driver = spawn_h2_driver(
+            connection,
+            dead.clone(),
+            suspect.clone(),
+            ping_now.clone(),
+            self.notify.clone(),
+            keep_alive_duration(self.spec.xmux.h_keep_alive_period),
+            H2_ON_DEMAND_PING_TIMEOUT,
+            H2_PING_MIN_GAP,
+        );
         Ok(Transport {
             sender,
             active: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             created: Instant::now(),
             dead,
+            suspect,
+            ping_now,
             driver,
         })
     }
@@ -319,6 +354,8 @@ impl RealityPool {
             match self.try_open_h2_stream(&lease, target).await {
                 Ok((response, send)) => {
                     let dead = lease.transport.dead.clone();
+                    let suspect = lease.transport.suspect.clone();
+                    let ping_now = lease.transport.ping_now.clone();
                     let notify = self.notify.clone();
                     return Ok(H2Flow {
                         read: H2Read {
@@ -328,10 +365,19 @@ impl RealityPool {
                             release: 0,
                             header: [0; 2],
                             header_len: 0,
-                            dead,
+                            read_polled: false,
+                            dead: dead.clone(),
+                            suspect: suspect.clone(),
+                            ping_now: ping_now.clone(),
                             notify,
                         },
-                        write: H2Write { send },
+                        write: H2Write {
+                            send,
+                            stalled: false,
+                            dead,
+                            suspect,
+                            ping_now,
+                        },
                         _lease: lease,
                     });
                 }
@@ -381,6 +427,82 @@ impl RealityPool {
     }
 }
 
+pub(super) fn keep_alive_duration(period: i32) -> Duration {
+    if period > 0 {
+        Duration::from_secs(period as u64)
+    } else {
+        Duration::ZERO
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_h2_driver<T>(
+    mut connection: h2::client::Connection<T, Bytes>,
+    dead: Arc<AtomicBool>,
+    suspect: Arc<AtomicBool>,
+    ping_now: Arc<Notify>,
+    notify: Arc<Notify>,
+    keep_alive_period: Duration,
+    on_demand_timeout: Duration,
+    min_ping_gap: Duration,
+) -> tokio::task::AbortHandle
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut ping = connection.ping_pong();
+    tokio::spawn(async move {
+        let hb_notify = Arc::clone(&notify);
+        let heartbeat = async move {
+            if let Some(ref mut ping) = ping {
+                let mut last_pong: Option<Instant> = None;
+                loop {
+                    let is_on_demand = if keep_alive_period.is_zero() {
+                        ping_now.notified().await;
+                        true
+                    } else {
+                        tokio::select! {
+                            _ = tokio::time::sleep(keep_alive_period) => false,
+                            _ = ping_now.notified() => true,
+                        }
+                    };
+                    if is_on_demand {
+                        if !suspect.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if let Some(prev) = last_pong {
+                            let elapsed = prev.elapsed();
+                            if elapsed < min_ping_gap {
+                                tokio::time::sleep(min_ping_gap - elapsed).await;
+                            }
+                            if !suspect.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                        }
+                    }
+                    let ping_timeout = if is_on_demand {
+                        on_demand_timeout
+                    } else {
+                        H2_KEEPALIVE_PING_TIMEOUT
+                    };
+                    tokio::time::timeout(ping_timeout, ping.ping(h2::Ping::opaque())).await??;
+                    last_pong = Some(Instant::now());
+                    if suspect.swap(false, Ordering::SeqCst) {
+                        hb_notify.notify_waiters();
+                    }
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::select! { _ = &mut connection => {}, _ = heartbeat => {} }
+        dead.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+    })
+    .abort_handle()
+}
+
 async fn send_bytes(send: &mut h2::SendStream<Bytes>, mut data: Bytes) -> AnyResult<()> {
     while !data.is_empty() {
         send.reserve_capacity(data.len());
@@ -412,8 +534,20 @@ pub(super) struct H2Read {
     /// VLESS response header, consumed before any payload is exposed.
     header: [u8; 2],
     header_len: usize,
+    read_polled: bool,
     dead: Arc<AtomicBool>,
+    suspect: Arc<AtomicBool>,
+    ping_now: Arc<Notify>,
     notify: Arc<Notify>,
+}
+
+impl Drop for H2Read {
+    fn drop(&mut self) {
+        if self.read_polled && self.response.is_some() && !self.dead.load(Ordering::SeqCst) {
+            self.suspect.store(true, Ordering::SeqCst);
+            self.ping_now.notify_one();
+        }
+    }
 }
 
 impl H2Read {
@@ -430,7 +564,10 @@ impl H2Read {
             return Poll::Ready(Err(io::Error::other("H2 response was already consumed")));
         };
         match Pin::new(response).poll(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                self.read_polled = true;
+                Poll::Pending
+            }
             Poll::Ready(Err(error)) => {
                 self.check_h2_conn_error(&error);
                 self.response = None;
@@ -567,6 +704,19 @@ impl AsyncRead for H2Read {
 
 pub(super) struct H2Write {
     send: h2::SendStream<Bytes>,
+    stalled: bool,
+    dead: Arc<AtomicBool>,
+    suspect: Arc<AtomicBool>,
+    ping_now: Arc<Notify>,
+}
+
+impl Drop for H2Write {
+    fn drop(&mut self) {
+        if self.stalled && !self.dead.load(Ordering::SeqCst) {
+            self.suspect.store(true, Ordering::SeqCst);
+            self.ping_now.notify_one();
+        }
+    }
 }
 
 impl AsyncWrite for H2Write {
@@ -581,19 +731,28 @@ impl AsyncWrite for H2Write {
         }
         this.send.reserve_capacity(buf.len());
         match this.send.poll_capacity(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2 stream closed",
-            ))),
+            Poll::Pending => {
+                this.stalled = true;
+                Poll::Pending
+            }
+            Poll::Ready(None) => {
+                this.stalled = false;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "h2 stream closed",
+                )))
+            }
             Poll::Ready(Some(Err(error))) => {
+                this.stalled = false;
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error)))
             }
             Poll::Ready(Some(Ok(capacity))) => {
                 let take = capacity.min(buf.len());
                 if take == 0 {
+                    this.stalled = true;
                     return Poll::Pending;
                 }
+                this.stalled = false;
                 this.send
                     .send_data(Bytes::copy_from_slice(&buf[..take]), false)
                     .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;

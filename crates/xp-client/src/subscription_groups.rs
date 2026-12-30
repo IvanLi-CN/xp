@@ -280,6 +280,7 @@ pub(super) fn prune_invalid_dialer_proxy_endpoints(
         let ep_by_ref = build_endpoint_ref_map(endpoints);
 
         let mut bad_ids = BTreeSet::new();
+        // Phase 1: drop endpoints whose dialer-proxy target does not exist.
         for ep in endpoints.iter() {
             let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
                 continue;
@@ -293,23 +294,106 @@ pub(super) fn prune_invalid_dialer_proxy_endpoints(
                     ep.name
                 ));
                 bad_ids.insert(ep.id.clone());
-                continue;
             }
-            if dialer_chain_height(
-                &ep.id,
-                &ep_by_ref,
-                &group_map,
-                &mut BTreeSet::new(),
-                &mut BTreeMap::new(),
-                0,
-            )
-            .is_none()
-            {
-                skipped.push(format!(
-                    "{}: dialer-proxy cycle or depth limit via '{raw_dp}'",
-                    ep.name
-                ));
-                bad_ids.insert(ep.id.clone());
+        }
+        // Phase 2a/2b/2c: drop direct cycle/depth offenders before strict worst-case checks
+        // so valid chained endpoints sharing a group with a bad member survive once pruned.
+        if bad_ids.is_empty() {
+            let mut hops_by_ep: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut direct_by_ep: BTreeSet<String> = BTreeSet::new();
+            for ep in endpoints.iter() {
+                let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
+                    continue;
+                };
+                if raw_dp.eq_ignore_ascii_case("DIRECT") {
+                    direct_by_ep.insert(ep.id.clone());
+                    hops_by_ep.insert(ep.id.clone(), BTreeSet::new());
+                    continue;
+                }
+                let mut hops = BTreeSet::new();
+                let mut reaches_direct = false;
+                collect_raw_hops(
+                    raw_dp,
+                    &ep_by_ref,
+                    &group_map,
+                    &mut BTreeSet::new(),
+                    &mut hops,
+                    &mut reaches_direct,
+                );
+                if reaches_direct {
+                    direct_by_ep.insert(ep.id.clone());
+                }
+                hops_by_ep.insert(ep.id.clone(), hops);
+            }
+            let min_heights = min_valid_dialer_heights(endpoints, &hops_by_ep, &direct_by_ep);
+            for ep in endpoints.iter() {
+                if let Some(raw_dp) = ep.server.dialer_proxy.as_deref()
+                    && !min_heights.contains_key(&ep.id)
+                {
+                    skipped.push(format!(
+                        "{}: dialer-proxy cycle or depth limit via '{raw_dp}'",
+                        ep.name
+                    ));
+                    bad_ids.insert(ep.id.clone());
+                }
+            }
+            if bad_ids.is_empty() {
+                for ep in endpoints.iter() {
+                    if let Some(raw_dp) = ep.server.dialer_proxy.as_deref()
+                        && endpoint_in_cycle(&ep.id, &hops_by_ep)
+                    {
+                        skipped.push(format!(
+                            "{}: dialer-proxy cycle or depth limit via '{raw_dp}'",
+                            ep.name
+                        ));
+                        bad_ids.insert(ep.id.clone());
+                    }
+                }
+            }
+            if bad_ids.is_empty() {
+                let failing: BTreeSet<String> = endpoints
+                    .iter()
+                    .filter(|ep| ep.server.dialer_proxy.is_some())
+                    .filter(|ep| {
+                        dialer_chain_height(
+                            &ep.id,
+                            &ep_by_ref,
+                            &group_map,
+                            &mut BTreeSet::new(),
+                            &mut BTreeMap::new(),
+                            0,
+                        )
+                        .is_none()
+                    })
+                    .map(|ep| ep.id.clone())
+                    .collect();
+                if !failing.is_empty() {
+                    let frontier: BTreeSet<String> = failing
+                        .iter()
+                        .filter(|id| {
+                            hops_by_ep
+                                .get(*id)
+                                .is_none_or(|hops| hops.iter().all(|h| !failing.contains(h)))
+                        })
+                        .cloned()
+                        .collect();
+                    let prune_set = if frontier.is_empty() {
+                        &failing
+                    } else {
+                        &frontier
+                    };
+                    for ep in endpoints.iter() {
+                        if let Some(raw_dp) = ep.server.dialer_proxy.as_deref()
+                            && prune_set.contains(&ep.id)
+                        {
+                            skipped.push(format!(
+                                "{}: dialer-proxy cycle or depth limit via '{raw_dp}'",
+                                ep.name
+                            ));
+                            bad_ids.insert(ep.id.clone());
+                        }
+                    }
+                }
             }
         }
         if bad_ids.is_empty() {
@@ -479,7 +563,15 @@ fn dialer_chain_height(
         return None;
     }
     let mut hops = BTreeSet::new();
-    collect_raw_hops(raw_dp, ep_by_ref, groups, &mut BTreeSet::new(), &mut hops);
+    let mut reaches_direct = false;
+    collect_raw_hops(
+        raw_dp,
+        ep_by_ref,
+        groups,
+        &mut BTreeSet::new(),
+        &mut hops,
+        &mut reaches_direct,
+    );
     let mut max_child = 0usize;
     for hop in hops {
         let Some(child) =
@@ -499,13 +591,78 @@ fn dialer_chain_height(
     Some(height)
 }
 
+fn min_valid_dialer_heights(
+    endpoints: &[crate::config::Endpoint],
+    hops_by_ep: &BTreeMap<String, BTreeSet<String>>,
+    direct_by_ep: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let mut heights = BTreeMap::new();
+    for ep in endpoints {
+        if ep.server.dialer_proxy.is_none() {
+            heights.insert(ep.id.clone(), 0);
+        }
+    }
+    for h in 1..=crate::config::MAX_DIALER_CHAIN_DEPTH {
+        let mut next = Vec::new();
+        for ep in endpoints {
+            if heights.contains_key(&ep.id) {
+                continue;
+            }
+            let via_direct = h == 1 && direct_by_ep.contains(&ep.id);
+            let via_hop = hops_by_ep
+                .get(&ep.id)
+                .is_some_and(|hops| hops.iter().any(|hop| heights.get(hop) == Some(&(h - 1))));
+            if via_direct || via_hop {
+                next.push(ep.id.clone());
+            }
+        }
+        for id in next {
+            heights.insert(id, h);
+        }
+    }
+    heights
+}
+
+fn endpoint_in_cycle(start: &str, hops_by_ep: &BTreeMap<String, BTreeSet<String>>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(hops) = hops_by_ep.get(start) {
+        for hop in hops {
+            if hop == start {
+                return true;
+            }
+            if seen.insert(hop.as_str()) {
+                queue.push_back(hop.as_str());
+            }
+        }
+    }
+    while let Some(node) = queue.pop_front() {
+        if let Some(hops) = hops_by_ep.get(node) {
+            for hop in hops {
+                if hop == start {
+                    return true;
+                }
+                if seen.insert(hop.as_str()) {
+                    queue.push_back(hop.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
 fn collect_raw_hops(
     target: &str,
     ep_by_ref: &BTreeMap<String, &crate::config::Endpoint>,
     groups: &BTreeMap<String, &ProxyGroup>,
     seen_groups: &mut BTreeSet<String>,
     out_ep_ids: &mut BTreeSet<String>,
+    reaches_direct: &mut bool,
 ) {
+    if target.eq_ignore_ascii_case("DIRECT") {
+        *reaches_direct = true;
+        return;
+    }
     if let Some(ep) = ep_by_ref.get(target) {
         out_ep_ids.insert(ep.id.clone());
         return;
@@ -515,7 +672,82 @@ fn collect_raw_hops(
     }
     if let Some(group) = groups.get(target) {
         for member in &group.proxies {
-            collect_raw_hops(member, ep_by_ref, groups, seen_groups, out_ep_ids);
+            collect_raw_hops(
+                member,
+                ep_by_ref,
+                groups,
+                seen_groups,
+                out_ep_ids,
+                reaches_direct,
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Endpoint, ServerConfig, TransportConfig};
+    use crate::policy_groups::GroupType;
+
+    fn ss_ep(name: &str, dialer_proxy: Option<&str>) -> Endpoint {
+        Endpoint {
+            id: name.to_owned(),
+            name: name.to_owned(),
+            node_id: None,
+            node_name: None,
+            region: None,
+            server: ServerConfig {
+                address: "198.51.100.10:8388".to_owned(),
+                transport: TransportConfig::Ss2022 {
+                    server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
+                    user_psk: "AgICAgICAgICAgICAgICAg==".to_owned(),
+                },
+                dialer_proxy: dialer_proxy.map(str::to_owned),
+            },
+        }
+    }
+
+    fn sel(name: &str, members: &[&str]) -> ProxyGroup {
+        ProxyGroup {
+            name: name.to_owned(),
+            kind: GroupType::Select,
+            proxies: members.iter().map(|s| (*s).to_owned()).collect(),
+            url: None,
+            interval: None,
+            tolerance: None,
+            timeout: None,
+            default_selected: None,
+            strategy: None,
+            lazy: true,
+            max_failed_times: None,
+            hidden: false,
+            disable_udp: false,
+        }
+    }
+
+    #[test]
+    fn phase_2c_prunes_only_violating_frontier_and_preserves_dependent_valid_chain() {
+        let mut endpoints = vec![
+            ss_ep("F", None),
+            ss_ep("E", Some("F")),
+            ss_ep("D", Some("E")),
+            ss_ep("C", Some("D")),
+            ss_ep("B", Some("C")),
+            ss_ep("X", Some("G")),
+            ss_ep("Y", Some("H")),
+        ];
+        let mut groups = vec![sel("G", &["B", "F"]), sel("H", &["X", "F"])];
+        let mut skipped = Vec::new();
+        prune_invalid_dialer_proxy_endpoints(&mut endpoints, &mut groups, &mut skipped);
+        let names: Vec<&str> = endpoints.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            !names.contains(&"X"),
+            "frontier X must be pruned: {names:?}"
+        );
+        assert!(names.contains(&"Y"), "dependent Y must survive: {names:?}");
+        assert!(names.contains(&"B") && names.contains(&"F"), "{names:?}");
+        let h = groups.iter().find(|g| g.name == "H").expect("H survives");
+        assert_eq!(h.proxies, vec!["F"]);
     }
 }

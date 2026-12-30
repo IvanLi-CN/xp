@@ -551,6 +551,7 @@ impl CompiledGroups {
                 }
             }
         }
+        first_candidate.as_ref()?;
         let mut keys: Vec<&String> = pools.keys().collect();
         keys.sort();
         if let Some(id) = keys.into_iter().find(|id| self.health.is_known_healthy(id)) {
