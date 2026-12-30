@@ -261,16 +261,21 @@ async fn notify_network_changed_resets_stale_health_and_keeps_active_on_error() 
         "network change must clear stale unhealthy marks"
     );
 
-    // Invalid config during network reset must leave runtime state Active (not Rejected).
+    // Invalid config during network reset must leave runtime Active and protector unchanged.
     let mut bad_cfg = cfg.clone();
     bad_cfg.limits.max_connections = 0;
+    let unused_protector = socket_protector_fn(|_fd, _v6| Err(io::Error::other("unused")));
     assert!(
         runtime
-            .notify_network_changed(&bad_cfg, None)
+            .notify_network_changed(&bad_cfg, Some(unused_protector))
             .await
             .is_err()
     );
     assert_eq!(runtime.status().state, RuntimeState::Active);
+    assert!(
+        runtime.fetch_options().protector.is_none(),
+        "rejected network reset must not overwrite active protector"
+    );
     runtime.shutdown().await;
 }
 
@@ -285,10 +290,14 @@ async fn direct_connect_addresses_fails_over_to_second_address() {
     let open_addr = listener.local_addr().expect("addr");
     let accept_task = tokio::spawn(async move { listener.accept().await });
 
-    let stream =
-        crate::dispatch::direct_connect_addresses(&[closed_addr, open_addr], "multi.test", None)
-            .await
-            .expect("must fail over to second address");
+    let stream = crate::dispatch::direct_connect_addresses_with_timeout(
+        &[closed_addr, open_addr],
+        "multi.test",
+        None,
+        std::time::Duration::from_millis(200),
+    )
+    .await
+    .expect("must fail over to second address");
     drop(stream);
     accept_task.await.expect("join").expect("accepted");
 }

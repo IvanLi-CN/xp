@@ -1,7 +1,7 @@
 //! Outbound address resolution, transport pool creation, and hot-swappable snapshot building.
 
 use super::{ClientConfig, Endpoint, ServerConfig, TransportConfig, split_host_port};
-use crate::dispatch::{DnsRoute, RoutingSnapshot, direct_connect_addresses};
+use crate::dispatch::{DnsRoute, RoutingSnapshot, direct_connect_addresses_with_timeout};
 use crate::policy_groups::{CompiledGroups, HealthRegistry};
 use crate::profile::ResourceProfile;
 use crate::routing::{PolicyTarget, ResolvedTarget, RoutingMode};
@@ -158,9 +158,19 @@ impl StreamDialer for DialerProxyResolver {
                     )
                     .await
                     .map_err(|err| TransportError::Connect(err.to_string()))?;
-                    direct_connect_addresses(&addresses, &target.host, this.protector.as_deref())
-                        .await
-                        .map_err(|err| TransportError::Connect(err.to_string()))
+                    let per_addr_timeout = if addresses.len() > 1 {
+                        std::time::Duration::from_millis(2_500)
+                    } else {
+                        std::time::Duration::from_secs(5)
+                    };
+                    direct_connect_addresses_with_timeout(
+                        &addresses,
+                        &target.host,
+                        this.protector.as_deref(),
+                        per_addr_timeout,
+                    )
+                    .await
+                    .map_err(|err| TransportError::Connect(err.to_string()))
                 }
                 ResolvedTarget::Reject | ResolvedTarget::Proxy => {
                     Err(TransportError::Connect("dialer-proxy rejected".into()))

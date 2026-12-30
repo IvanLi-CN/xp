@@ -524,7 +524,6 @@ impl CompiledGroups {
         let is_fallback = |name: &str| {
             name != "GLOBAL" && (name.contains("漏网之鱼") || name.eq_ignore_ascii_case("FINAL"))
         };
-        let mut saw_named_group = false;
         let mut first_candidate: Option<String> = None;
         for predicate in [
             is_primary as fn(&str) -> bool,
@@ -534,7 +533,6 @@ impl CompiledGroups {
                 if !predicate(name) {
                     continue;
                 }
-                saw_named_group = true;
                 let target = crate::routing::PolicyTarget::Group(name.clone());
                 let (resolved, locked) = self.resolve_target_readonly_with_lock(&target);
                 match resolved {
@@ -553,9 +551,7 @@ impl CompiledGroups {
                 }
             }
         }
-        if !saw_named_group {
-            return None;
-        }
+        first_candidate.as_ref()?;
         let mut keys: Vec<&String> = pools.keys().collect();
         keys.sort();
         if let Some(id) = keys.into_iter().find(|id| self.health.is_known_healthy(id)) {

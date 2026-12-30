@@ -874,3 +874,13 @@ async fn pool_reset_evicts_reality_transports_and_clears_hysteria2_cooldown() {
         "reset must clear hysteria2 reconnect cooldown, got: {err}"
     );
 }
+
+#[test]
+fn keep_alive_duration_maps_disabled_negative_one_to_zero() {
+    assert_eq!(reality_pool::keep_alive_duration(-1), Duration::ZERO);
+    assert_eq!(reality_pool::keep_alive_duration(0), Duration::ZERO);
+    assert_eq!(
+        reality_pool::keep_alive_duration(20),
+        Duration::from_secs(20)
+    );
+}

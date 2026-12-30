@@ -538,6 +538,15 @@ pub(crate) async fn direct_connect_addresses(
     host: &str,
     protector: Option<&dyn SocketProtector>,
 ) -> io::Result<Flow> {
+    direct_connect_addresses_with_timeout(addresses, host, protector, DIRECT_DIAL_TIMEOUT).await
+}
+
+pub(crate) async fn direct_connect_addresses_with_timeout(
+    addresses: &[SocketAddr],
+    host: &str,
+    protector: Option<&dyn SocketProtector>,
+    per_addr_timeout: std::time::Duration,
+) -> io::Result<Flow> {
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -546,9 +555,15 @@ pub(crate) async fn direct_connect_addresses(
     }
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
     for &address in addresses {
-        let socket = match address {
-            SocketAddr::V4(_) => TcpSocket::new_v4()?,
-            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        let socket = match match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        } {
+            Ok(socket) => socket,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
         };
         if let Some(protector) = protector {
             #[cfg(unix)]
@@ -559,7 +574,7 @@ pub(crate) async fn direct_connect_addresses(
             #[cfg(not(unix))]
             protector.protect_none()?;
         }
-        match tokio::time::timeout(DIRECT_DIAL_TIMEOUT, socket.connect(address)).await {
+        match tokio::time::timeout(per_addr_timeout, socket.connect(address)).await {
             Ok(Ok(stream)) => return Ok(Box::new(stream)),
             Ok(Err(error)) => last_error = error,
             Err(_) => {

@@ -162,12 +162,12 @@ impl ClientSession {
         &mut self,
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<()> {
-        self.protector = protector.clone();
         if let Some(runtime) = &self.runtime {
             runtime
-                .notify_network_changed(&self.config, protector)
+                .notify_network_changed(&self.config, protector.clone())
                 .await?;
         }
+        self.protector = protector;
         Ok(())
     }
 

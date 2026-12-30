@@ -733,20 +733,28 @@ fn spawn_uplink_watcher(
                 .is_ok_and(|elapsed| elapsed > WAKE_JUMP_THRESHOLD);
             last_wall = now_wall;
 
-            if woke_from_sleep {
+            let wake_connected = if woke_from_sleep {
                 state.on_wake();
                 let guard = session.lock().await;
-                if guard.is_connected() {
+                let connected = guard.is_connected();
+                if connected {
                     xp_client::client_log::info(
                         "system wakeup detected: evicting cached transport pools",
                     );
                     guard.reset_pools().await;
                 }
-            }
+                Some(connected)
+            } else {
+                None
+            };
 
             let current = active_uplink.lock().expect("active_uplink").clone();
             let Some((iface, prev_idx, prev_gw, protector)) = current else {
-                if !session.lock().await.is_connected() {
+                let connected = match wake_connected {
+                    Some(connected) => connected,
+                    None => session.lock().await.is_connected(),
+                };
+                if !connected {
                     state.on_disconnected();
                     continue;
                 }
@@ -763,9 +771,9 @@ fn spawn_uplink_watcher(
                 if active_uplink.lock().expect("active_uplink").is_some() {
                     continue;
                 }
+                let wake_reset = state.pending_wake_reset;
                 xp_client::client_log::info(format!(
-                    "system_proxy network changed: refreshing pools and health (wake={})",
-                    woke_from_sleep
+                    "system_proxy network changed: refreshing pools and health (wake={wake_reset})"
                 ));
                 let res = guard.notify_network_changed(None).await;
                 if let Err(err) = &res {
@@ -804,12 +812,13 @@ fn spawn_uplink_watcher(
             if !still_active {
                 continue;
             }
+            let wake_reset = state.pending_wake_reset;
             xp_client::client_log::info(format!(
-                "uplink changed: {iface} ({prev_idx}, {prev_gw:?}) -> {} ({}, {:?}) wake={}",
+                "uplink changed: {iface} ({prev_idx}, {prev_gw:?}) -> {} ({}, {:?}) \
+                 wake={wake_reset}",
                 uplink.interface,
                 new_idx.get(),
-                uplink.gateway,
-                woke_from_sleep
+                uplink.gateway
             ));
             let prot_dyn: Arc<dyn SocketProtector> = protector;
             let res = guard.notify_network_changed(Some(prot_dyn)).await;

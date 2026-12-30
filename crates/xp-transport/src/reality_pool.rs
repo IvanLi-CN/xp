@@ -33,7 +33,7 @@ const REALITY_LEASE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounds a periodic H2 keepalive PING frame before declaring the transport dead.
 const H2_KEEPALIVE_PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds an on-demand H2 PING triggered after a stalled stream is dropped.
-const H2_ON_DEMAND_PING_TIMEOUT: Duration = Duration::from_secs(2);
+const H2_ON_DEMAND_PING_TIMEOUT: Duration = Duration::from_secs(4);
 /// Rate-limits back-to-back on-demand PING checks after a recent verified PONG.
 const H2_PING_MIN_GAP: Duration = Duration::from_secs(2);
 
@@ -249,14 +249,20 @@ impl RealityPool {
                         return Err(anyhow!("reality dial timed out after {:?}", dial_timeout));
                     }
                 };
+                let mut transports = self.transports.lock().await;
+                if self.epoch.load(Ordering::SeqCst) != dial_epoch {
+                    transport.dead.store(true, Ordering::SeqCst);
+                    transport.driver.abort();
+                    drop(transports);
+                    guard.finish();
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!("reality dial interrupted by pool reset"));
+                    }
+                    continue;
+                }
                 transport.active.fetch_add(1, Ordering::SeqCst);
                 transport.requests.fetch_add(1, Ordering::SeqCst);
-                let mut transports = self.transports.lock().await;
-                if self.epoch.load(Ordering::SeqCst) == dial_epoch {
-                    transports.push(Arc::clone(&transport));
-                } else {
-                    transport.dead.store(true, Ordering::SeqCst);
-                }
+                transports.push(Arc::clone(&transport));
                 drop(transports);
                 guard.finish();
                 return Ok(Lease {
@@ -321,7 +327,7 @@ impl RealityPool {
             suspect.clone(),
             ping_now.clone(),
             self.notify.clone(),
-            Duration::from_secs(self.spec.xmux.h_keep_alive_period as u64),
+            keep_alive_duration(self.spec.xmux.h_keep_alive_period),
             H2_ON_DEMAND_PING_TIMEOUT,
             H2_PING_MIN_GAP,
         );
@@ -413,6 +419,14 @@ impl RealityPool {
         .await
         .map_err(|_| anyhow!("h2 header upload timed out"))??;
         Ok((response, send))
+    }
+}
+
+pub(super) fn keep_alive_duration(period: i32) -> Duration {
+    if period > 0 {
+        Duration::from_secs(period as u64)
+    } else {
+        Duration::ZERO
     }
 }
 
@@ -716,11 +730,15 @@ impl AsyncWrite for H2Write {
                 this.stalled = true;
                 Poll::Pending
             }
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2 stream closed",
-            ))),
+            Poll::Ready(None) => {
+                this.stalled = false;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "h2 stream closed",
+                )))
+            }
             Poll::Ready(Some(Err(error))) => {
+                this.stalled = false;
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error)))
             }
             Poll::Ready(Some(Ok(capacity))) => {

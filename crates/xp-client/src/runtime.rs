@@ -167,7 +167,8 @@ impl ClientRuntime {
 
     /// Stages a validated configuration snapshot and returns its monotonic generation.
     pub async fn prepare(&self, config: &ClientConfig) -> Result<u64> {
-        self.prepare_inner(config, false, true).await
+        let protector = self.protector.lock().expect("protector").clone();
+        self.prepare_inner(config, false, true, protector).await
     }
 
     async fn prepare_inner(
@@ -175,6 +176,7 @@ impl ClientRuntime {
         config: &ClientConfig,
         reset_health: bool,
         mark_rejected_on_err: bool,
+        protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<u64> {
         if let Err(error) = config.validate_with(self.profile) {
             if mark_rejected_on_err {
@@ -196,7 +198,6 @@ impl ClientRuntime {
                 .collect();
             Some(Arc::new(previous.rules.groups.health().filtered(&changed)))
         };
-        let protector = self.protector.lock().expect("protector").clone();
         let snapshot =
             match build_routing_snapshot_with_protector(config, self.profile, health, protector)
                 .await
@@ -265,14 +266,18 @@ impl ClientRuntime {
         config: &ClientConfig,
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<u64> {
+        config.validate_with(self.profile)?;
         crate::client_log::info(
             "runtime network changed: resetting pools, dns cache, and health state",
         );
-        *self.protector.lock().expect("protector") = protector;
         self.resolver.clear_cache();
         self.dispatcher.reset_pools().await;
-        let generation = self.prepare_inner(config, true, false).await?;
-        self.activate(generation)
+        let generation = self
+            .prepare_inner(config, true, false, protector.clone())
+            .await?;
+        let active_gen = self.activate(generation)?;
+        *self.protector.lock().expect("protector") = protector;
+        Ok(active_gen)
     }
 
     /// Attaches a platform packet I/O handle (Android `tunFd`, macOS `utun`, or memory pair).

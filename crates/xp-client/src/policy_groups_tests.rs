@@ -539,4 +539,63 @@ fn custom_match_lock_is_not_bypassed_without_named_primary_or_fallback_groups() 
         partial_snapshot.dns_route_with_lock(),
         (DnsRoute::Reject, true)
     );
+
+    // An unlocked PROXY group set to DIRECT must not bypass a locked MATCH group either.
+    let direct_proxy_cfg = RoutingConfig {
+        mode: RoutingMode::Rule,
+        subscription_rules: vec!["MATCH,CustomEdge".to_owned()],
+        proxy_groups: vec![
+            group("PROXY", GroupType::Select, &["DIRECT"]),
+            dyn_group(
+                "CustomEdge",
+                GroupType::Fallback,
+                &["ep-a", "ep-b"],
+                Some(0),
+            ),
+        ],
+        group_locks: BTreeMap::from([("CustomEdge".to_owned(), "ep-a".to_owned())]),
+        ..Default::default()
+    };
+    let direct_compiled = direct_proxy_cfg
+        .compile_with_context(
+            crate::profile::ResourceProfile::Soft.max_rules(),
+            PolicyContext {
+                endpoints: &endpoints,
+                selected_endpoint: Some("ep-b"),
+                legacy_server: false,
+            },
+        )
+        .expect("compile direct proxy");
+    direct_compiled
+        .groups
+        .health()
+        .record("ep-a", "https://example.test/204", false, 4_000);
+    direct_compiled
+        .groups
+        .health()
+        .record("ep-b", "https://example.test/204", true, 50);
+    let dp_pools = std::collections::HashMap::from([
+        ("ep-a".to_owned(), dummy_pool(1)),
+        ("ep-b".to_owned(), dummy_pool(2)),
+    ]);
+    assert_eq!(
+        direct_compiled.groups.preferred_rule_dns_choice(&dp_pools),
+        None
+    );
+    let dp_snapshot = RoutingSnapshot {
+        mode: RoutingMode::Rule,
+        rules: direct_compiled,
+        pools: dp_pools,
+        selected_endpoint: Some("ep-b".to_owned()),
+        wan_iface: None,
+        protector: None,
+        dns_upstream: "1.1.1.1:53".parse().unwrap(),
+        endpoint_key: None,
+        endpoint_fingerprints: BTreeMap::new(),
+        endpoint_labels: BTreeMap::new(),
+    };
+    assert_eq!(
+        dp_snapshot.dns_route_with_lock(),
+        (DnsRoute::Endpoint("ep-a".to_owned()), true)
+    );
 }

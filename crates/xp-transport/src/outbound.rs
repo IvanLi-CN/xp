@@ -463,7 +463,11 @@ async fn connect_hysteria2(
     let mut last = None;
     for attempt in 0..2 {
         if attempt > 0 {
-            let retry_at = peer.lock().await.retry_at;
+            let retry_at = {
+                let mut guard = peer.lock().await;
+                guard.sync_reset(reset_epoch.load(Ordering::SeqCst));
+                guard.retry_at
+            };
             if let Some(retry_at) = retry_at {
                 tokio::time::sleep_until(retry_at.into()).await;
             }
