@@ -26,6 +26,9 @@ pub(super) fn build_runtime_env(
             out.insert(key.to_string(), value);
         }
     }
+    if let Some(value) = env_map.get("XP_RAFT_ENABLE_ELECT") {
+        out.insert("XP_RAFT_ENABLE_ELECT".to_string(), value.clone());
+    }
     if let Some(ddns) = ddns {
         out.insert("XP_CLOUDFLARE_DDNS_ENABLED".to_string(), "true".to_string());
         out.insert(

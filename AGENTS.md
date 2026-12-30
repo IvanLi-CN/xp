@@ -31,6 +31,14 @@
   `xp-ops runtime switch --to <target> --yes`. Deploy, runtime switch, and upgrade must keep
   init-system boot enablement exclusive to the selected runtime, and a failed activation must
   never silently fall back to the other runtime. Containers stay Xray-only.
+- `XP_RAFT_ENABLE_ELECT` (`--raft-enable-elect <BOOL>`, default `true`) is a node-local OpenRaft
+  `enable_elect` switch across systemd, OpenRC, and Docker/Compose. Invalid or empty values fail
+  startup. Setting `false` keeps the node a full Raft voter for quorum, replication, and traffic
+  forwarding while disabling timeout-driven automatic elections; manual `xp-ops xp transfer-leader`
+  (`Trigger::elect()`) still works. No Raft protocol, schema, capability barrier, timeout, or
+  membership invariant changes. Multi-node clusters must keep at least two stable `true` voters.
+  Host-managed `/etc/xp/xp.env` regeneration preserves the entry; shipped Compose templates forward
+  it defaulting to `true`.
 - Quota usage is sampled only from the selected Ingress Runtime's Traffic Source. A missing
   counter is never applied as a zero delta; cycle rollover and auto-unban continue while the
   source is unreadable; a membership's previous-cycle usage is zeroed at the boundary so it is

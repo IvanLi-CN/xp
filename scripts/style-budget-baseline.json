@@ -619,10 +619,6 @@
     "max_line_length": 115,
     "source_lines": 1205
   },
-  "src/ops/xp_env.rs": {
-    "long_line_count": 1,
-    "max_line_length": 176
-  },
   "src/protocol.rs": {
     "long_line_count": 1,
     "max_line_length": 103,

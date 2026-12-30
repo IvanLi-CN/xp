@@ -6,10 +6,7 @@ use crate::protocol::VlessRealityVisionTcpEndpointMeta;
 use tempfile::tempdir;
 use tokio::process::Command;
 
-const VALID_ADMIN_TOKEN_HASH: &str = concat!(
-    "$argon2id$v=19$m=4096,t=3,p=1$TqOws+M/ypxKCmnVcbWAdg$",
-    "QdZvInnh6DNxvD4ZfwAGd/C/eR43+tT7eBPaPcqVjFM"
-);
+const VALID_ADMIN_TOKEN_HASH: &str = crate::ops::TEST_LOW_MEMORY_ADMIN_TOKEN_HASH;
 const HIGH_MEMORY_ADMIN_TOKEN_HASH: &str = concat!(
     "$argon2id$v=19$m=65536,t=3,p=1$TqOws+M/ypxKCmnVcbWAdg$",
     "VlLbEUvXvoESmlktijJp9QYD/jJklIIljA1vuce9P+k"
@@ -507,6 +504,7 @@ fn build_runtime_env_forwards_vless_canary_and_default_endpoint_settings() {
         ("XP_DEFAULT_VLESS_SERVER_NAMES", "cdn-a.example.test"),
         ("XP_DEFAULT_VLESS_FINGERPRINT", "firefox"),
         ("XP_DEFAULT_SS_PORT", "53843"),
+        ("XP_RAFT_ENABLE_ELECT", "false"),
     ]);
 
     let runtime_env = build_runtime_env(&env, None);
@@ -557,6 +555,10 @@ fn build_runtime_env_forwards_vless_canary_and_default_endpoint_settings() {
     assert_eq!(
         runtime_env.get("XP_DEFAULT_SS_PORT").map(String::as_str),
         Some("53843")
+    );
+    assert_eq!(
+        runtime_env.get("XP_RAFT_ENABLE_ELECT").map(String::as_str),
+        Some("false")
     );
     assert_eq!(
         runtime_env.get("XP_XRAY_GOMEMLIMIT").map(String::as_str),
@@ -746,4 +748,19 @@ async fn child_startup_wait_rejects_early_exit() {
         err.message
             .contains("container_failed: test-child exited with code 23")
     );
+}
+
+#[test]
+fn build_runtime_env_forwards_raft_enable_elect_verbatim() {
+    let absent = build_runtime_env(&env_map(&[]), None);
+    assert_eq!(absent.get("XP_RAFT_ENABLE_ELECT"), None);
+
+    for raw in ["false", "", "   ", " false "] {
+        let runtime_env = build_runtime_env(&env_map(&[("XP_RAFT_ENABLE_ELECT", raw)]), None);
+        assert_eq!(
+            runtime_env.get("XP_RAFT_ENABLE_ELECT").map(String::as_str),
+            Some(raw),
+            "expected XP_RAFT_ENABLE_ELECT={raw:?} to be forwarded verbatim"
+        );
+    }
 }

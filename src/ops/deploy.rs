@@ -2363,6 +2363,8 @@ mod cloudflare_runtime_env_tests;
 #[cfg(test)]
 mod persisted_tunnel_reuse_tests;
 #[cfg(test)]
+mod raft_enable_elect_tests;
+#[cfg(test)]
 mod runtime_tests;
 #[cfg(test)]
 mod tests;

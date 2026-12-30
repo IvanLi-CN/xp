@@ -3,18 +3,24 @@
 ## Context and Scope
 
 - Context: XP needs an explicit way to move Raft leadership to a chosen voter without editing Raft
-  files or forcing an uncontrolled election by stopping the current leader.
-- In scope: a signed local election request, the matching `xp-ops xp transfer-leader` command, and
-  operator documentation.
+  files or forcing an uncontrolled election by stopping the current leader, plus a node-local way
+  to prevent a designated voter from automatically campaigning for leadership while preserving its
+  vote and traffic forwarding.
+- In scope: a signed local election request, the matching `xp-ops xp transfer-leader` command, the
+  node-local `XP_RAFT_ENABLE_ELECT` automatic election switch, and operator documentation.
 - Out of scope: target-directed OpenRaft transfer (not provided by OpenRaft 0.9), Web actions,
-  bulk election, membership changes and automatic retries.
+  bulk election, election-timeout tuning, membership changes, permanent learners, and automatic
+  retries.
 
 ## Terms and Interfaces
 
-- **Leader Election Handoff**: a request that makes one current voter campaign immediately and waits
-  until that voter reports itself as leader.
+- **Leader Election Handoff**: a request that makes one current **Raft Voter** campaign
+  immediately and waits until that voter reports itself as leader.
+- **Automatic Election**: timeout-driven Raft campaigning started by a **Raft Voter** when it
+  stops hearing from a leader; controlled node-locally via OpenRaft `Config::enable_elect`.
 - Interface: signed internal `POST /api/admin/_internal/raft/elect` on the target node.
 - Interface: `xp-ops xp transfer-leader --api-base-url <origin> [--data-dir <path>]`.
+- Interface: node-local `XP_RAFT_ENABLE_ELECT` / `--raft-enable-elect <BOOL>` (default `true`).
 
 ## Requirements
 
@@ -51,6 +57,29 @@
 - An old target without the route, a non-voter, joint consensus, an active membership operation or
   unapplied log MUST be reported as an unsupported/refused handoff, never as success.
 
+### REQ-LEADER-HANDOFF-005
+
+- XP MUST expose the node-local boolean configuration `XP_RAFT_ENABLE_ELECT` (CLI
+  `--raft-enable-elect <BOOL>`) defaulting to `true` and strictly rejecting empty or invalid
+  boolean values at startup.
+- XP MUST forward the value into OpenRaft `Config::enable_elect` without changing Raft protocol,
+  schema, capability barriers, WAN election/heartbeat timeouts, or membership invariants.
+- Setting `XP_RAFT_ENABLE_ELECT=false` MUST keep the node a full Raft voter (voting quorum, log
+  replication, and traffic forwarding) while suppressing timeout-driven automatic elections.
+- Setting `XP_RAFT_ENABLE_ELECT=false` does not alter initial `initialize()` bootstrap or force a
+  current leader to step down on restart from a persisted self-committed vote; move leadership to a
+  stable `XP_RAFT_ENABLE_ELECT=true` voter so the former leader transitions to follower at a higher
+  term.
+- Manual `Trigger::elect()` via `xp-ops xp transfer-leader` MUST continue to work on a voter with
+  `XP_RAFT_ENABLE_ELECT=false`.
+- Host-managed `/etc/xp/xp.env` regeneration and upgrade paths MUST preserve an existing
+  `XP_RAFT_ENABLE_ELECT` entry without dropping it. Shipped Docker/Compose templates MUST default
+  to `true` only when unset (`${XP_RAFT_ENABLE_ELECT-true}`), and `xp-ops container run` MUST
+  forward `XP_RAFT_ENABLE_ELECT` verbatim so explicit empty, whitespace-padded, or invalid values
+  fail startup.
+- Operator documentation MUST state that multi-node clusters keep at least two stable
+  `XP_RAFT_ENABLE_ELECT=true` voters and that single-node bootstrap clusters stay enabled.
+
 ## Verification
 
 ### VER-LEADER-HANDOFF-001
@@ -80,9 +109,18 @@
 - covers: `REQ-LEADER-HANDOFF-004`
 - Pass condition: operator copy distinguishes target-local usage, refusal and timeout.
 
+### VER-LEADER-HANDOFF-005
+
+- Method: CLI/env parsing tests, OpenRaft config and runtime behavior tests, `xp.env` and deploy
+  regeneration preservation tests, container env forwarding test, and ops docs review.
+- covers: `REQ-LEADER-HANDOFF-005`
+- Pass condition: default is `true`, `false` suppresses timer-driven election while manual
+  `RaftFacade::elect` succeeds, invalid/empty values fail parsing, and `xp.env`/container paths
+  preserve or forward the setting.
+
 ## Related ADRs
 
-None
+- [ADR 0058: Automatic election](../../adr/0058-node-local-raft-automatic-election-switch.md)
 
 ## Visual Evidence
 

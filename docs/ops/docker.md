@@ -51,6 +51,7 @@ xp-ops container run
 | `XP_DEFAULT_VLESS_FINGERPRINT`                 | optional                     | Defaults to `chrome`                                                                                                                                                            |
 | `XP_DEFAULT_SS_PORT`                           | optional                     | Bootstrap port used only when the managed default SS2022 endpoint is missing                                                                                                    |
 | `XP_REVERSE_MESH_ENABLED`                      | legacy compatibility input   | Ignored by the current Native Reverse quarantine; assignments are retained for diagnosis and Direct/Public remains available                                                    |
+| `XP_RAFT_ENABLE_ELECT`                         | optional                     | Node-local automatic Raft election switch; defaults to `true` when unset, while empty or invalid values fail startup                                                            |
 | `CLOUDFLARE_API_TOKEN`                         | tunnel enabled               | Required on every start when Tunnel is enabled                                                                                                                                  |
 
 ### Derived values
@@ -61,6 +62,13 @@ xp-ops container run
 - When `XP_ENABLE_CLOUDFLARE=true` and `XP_API_BASE_URL` is unset, it becomes `https://<XP_CLOUDFLARE_HOSTNAME>`
 - When `XP_ACCESS_HOST` is unset, it is derived from `XP_CLOUDFLARE_HOSTNAME` or `XP_API_BASE_URL`
 - `XP_VLESS_CANARY_BIND` defaults to `127.0.0.1:39043`
+- `XP_RAFT_ENABLE_ELECT` defaults to `true` only when unset and is forwarded verbatim by both
+  shipped Compose templates (`${XP_RAFT_ENABLE_ELECT-true}`) and `xp-ops container run`, so
+  explicit empty or invalid values fail startup. Set `false` on a non-bootstrap voter to suppress
+  automatic timeout elections while keeping at least two stable `XP_RAFT_ENABLE_ELECT=true` voters
+  and keeping single-node bootstrap clusters enabled. Restarting the current leader with `false`
+  does not step it down from a persisted self-committed vote; hand leadership to a stable
+  `XP_RAFT_ENABLE_ELECT=true` voter first (manual `xp-ops xp transfer-leader` still works).
 - When `XP_CLOUDFLARE_DDNS_ENABLED=true`, `xp-ops container run` writes the runtime DDNS token file before starting `xp` and injects the resolved `XP_CLOUDFLARE_DDNS_ZONE_ID`
 - Xray defaults to `GOMEMLIMIT=48MiB` and `GOGC=100`; cloudflared defaults to
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and disabled management diagnostics. The image

@@ -1162,6 +1162,26 @@ Optional quota knobs:
 - `XP_QUOTA_POLL_INTERVAL_SECS` (default: `10`, allowed range `5..=30`)
 - `XP_QUOTA_AUTO_UNBAN` (default: `true`)
 
+Optional Raft election knob:
+
+- `XP_RAFT_ENABLE_ELECT` (default: `true`, CLI `--raft-enable-elect <BOOL>`)
+  - Strictly validated boolean input on startup (`true`/`false`, `yes`/`no`, `y`/`n`, `1`/`0`,
+    `on`/`off`, case-insensitive; empty, whitespace-padded, or invalid values fail startup).
+  - Node-local OpenRaft `enable_elect` setting with no Raft protocol, schema, membership, or WAN
+    timeout changes.
+  - Setting `XP_RAFT_ENABLE_ELECT=false` keeps the node a full Raft voter for quorum, log
+    replication, and traffic forwarding, while disabling timeout-driven automatic elections.
+  - Host-managed `/etc/xp/xp.env` preserves the value across `xp-ops deploy`, `xp-ops upgrade`,
+    and token updates; Docker/Compose forwards it from the host environment.
+  - Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a multi-node cluster, and do
+    not set `false` on a single-node bootstrap cluster.
+  - Emergency manual `xp-ops xp transfer-leader` (`Trigger::elect()`) still works when
+    `XP_RAFT_ENABLE_ELECT=false`.
+  - `XP_RAFT_ENABLE_ELECT=false` does not force a current leader to step down on restart because
+    OpenRaft restores a persisted self-committed vote as leader; when disabling automatic elections
+    on the current leader, hand leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter so the
+    old leader transitions to follower at a higher term.
+
 Optional inbound IP geo knobs:
 
 - `XP_IP_GEO_ENABLED` (default: `false`)
@@ -2311,6 +2331,17 @@ operation, and no unapplied local log. It triggers one local election and waits 
 for `/api/cluster/info` to report that node as leader. A timeout or an older target without the
 route fails closed; do not stop the current leader, force a different election, or edit Raft files
 to manufacture success. The command changes no membership, endpoint, user, or snapshot data.
+
+`xp-ops xp transfer-leader` is a one-shot handoff and does not prevent another voter from winning
+a later election. To keep a specific voter from campaigning automatically on timeouts without
+giving up its voting quorum or traffic forwarding, set `XP_RAFT_ENABLE_ELECT=false` in that node's
+`/etc/xp/xp.env` (or container environment) and restart `xp`. Do not rely on restart alone to step
+down the current leader: OpenRaft restores a persisted self-committed vote as leader, so move
+leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader transitions to
+follower at a higher term. Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a
+multi-node cluster, keep single-node bootstrap clusters enabled, and see the `XP_RAFT_ENABLE_ELECT`
+reference under Optional Raft election knob above. Emergency manual `xp-ops xp transfer-leader`
+remains usable on a node with `XP_RAFT_ENABLE_ELECT=false`.
 
 If quorum is permanently lost, the surviving healthy node cannot elect a leader by itself. In this
 case you can force a single-node Raft membership on the chosen surviving node to restore write
