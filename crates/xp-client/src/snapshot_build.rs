@@ -1,7 +1,7 @@
 //! Outbound address resolution, transport pool creation, and hot-swappable snapshot building.
 
 use super::{ClientConfig, Endpoint, ServerConfig, TransportConfig, split_host_port};
-use crate::dispatch::{DnsRoute, RoutingSnapshot, direct_connect};
+use crate::dispatch::{DnsRoute, RoutingSnapshot, direct_connect_addresses};
 use crate::policy_groups::{CompiledGroups, HealthRegistry};
 use crate::profile::ResourceProfile;
 use crate::routing::{PolicyTarget, ResolvedTarget, RoutingMode};
@@ -150,26 +150,15 @@ impl StreamDialer for DialerProxyResolver {
             let decision = reg.groups.resolve_target_with_chain(&this.target);
             match decision.target {
                 ResolvedTarget::Direct => {
-                    let direct_target = if target.host.parse::<std::net::IpAddr>().is_ok()
-                        || target
-                            .host
-                            .strip_prefix('[')
-                            .and_then(|s| s.strip_suffix(']'))
-                            .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
-                    {
-                        target
-                    } else {
-                        let resolved = resolve_address_with_upstream(
-                            &format!("{}:{}", target.host, target.port),
-                            this.dns_upstream,
-                            this.protector.as_deref(),
-                            this.allow_system_dns,
-                        )
-                        .await
-                        .map_err(|err| TransportError::Connect(err.to_string()))?;
-                        Target::new(resolved.ip().to_string(), resolved.port())
-                    };
-                    direct_connect(&direct_target, this.protector.as_deref(), this.dns_upstream)
+                    let addresses = resolve_direct_dialer_addresses(
+                        &target,
+                        this.dns_upstream,
+                        this.protector.as_deref(),
+                        this.allow_system_dns,
+                    )
+                    .await
+                    .map_err(|err| TransportError::Connect(err.to_string()))?;
+                    direct_connect_addresses(&addresses, &target.host, this.protector.as_deref())
                         .await
                         .map_err(|err| TransportError::Connect(err.to_string()))
                 }
@@ -215,6 +204,46 @@ impl StreamDialer for DialerProxyResolver {
                 }
             }
         })
+    }
+}
+
+async fn resolve_direct_dialer_addresses(
+    target: &Target,
+    upstream: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+    allow_system_fallback: bool,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let bare = target
+        .host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&target.host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, target.port)]);
+    }
+    match crate::dns::resolve_host_protected(bare, upstream, protector).await {
+        Ok(ips) if !ips.is_empty() => Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, target.port))
+            .collect()),
+        Ok(_) | Err(_) if allow_system_fallback => {
+            let list: Vec<SocketAddr> = tokio::net::lookup_host((bare, target.port))
+                .await?
+                .collect();
+            if list.is_empty() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no address for {bare}"),
+                ))
+            } else {
+                Ok(list)
+            }
+        }
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no address for {bare}"),
+        )),
+        Err(err) => Err(err),
     }
 }
 

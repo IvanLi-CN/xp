@@ -637,6 +637,84 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+const WAKE_JUMP_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(10);
+const WAKE_RETRY_MAX: u8 = 5;
+
+#[derive(Default)]
+struct UplinkWatchState {
+    last_sysproxy_uplink: Option<(String, u32, Option<IpAddr>)>,
+    pending_wake_reset: bool,
+    wake_retry_budget: u8,
+}
+
+impl UplinkWatchState {
+    fn on_wake(&mut self) {
+        self.pending_wake_reset = true;
+        self.wake_retry_budget = WAKE_RETRY_MAX;
+    }
+
+    fn on_disconnected(&mut self) {
+        self.last_sysproxy_uplink = None;
+        self.pending_wake_reset = false;
+        self.wake_retry_budget = 0;
+    }
+
+    fn decide_tun(
+        &mut self,
+        prev: (&str, u32, Option<IpAddr>),
+        probed: Option<(&str, u32, Option<IpAddr>)>,
+    ) -> bool {
+        self.last_sysproxy_uplink = None;
+        let Some(next) = probed else {
+            return false;
+        };
+        next != prev || self.pending_wake_reset
+    }
+
+    fn decide_system_proxy(&mut self, probed: Option<(String, u32, Option<IpAddr>)>) -> bool {
+        let Some(next) = probed else {
+            return false;
+        };
+        if self.last_sysproxy_uplink.is_none() && !self.pending_wake_reset {
+            self.last_sysproxy_uplink = Some(next);
+            return false;
+        }
+        let changed = self
+            .last_sysproxy_uplink
+            .as_ref()
+            .is_some_and(|prev| prev != &next);
+        self.last_sysproxy_uplink = Some(next);
+        changed || self.pending_wake_reset
+    }
+
+    fn record_notify_outcome(&mut self, ok: bool) {
+        if ok {
+            self.pending_wake_reset = false;
+            self.wake_retry_budget = 0;
+        } else if !self.pending_wake_reset {
+            self.pending_wake_reset = true;
+            self.wake_retry_budget = WAKE_RETRY_MAX;
+        } else if self.wake_retry_budget > 1 {
+            self.wake_retry_budget -= 1;
+        } else {
+            self.pending_wake_reset = false;
+            self.wake_retry_budget = 0;
+        }
+    }
+}
+
+async fn probe_physical_uplink() -> Option<(net_route::PhysicalUplink, std::num::NonZeroU32)> {
+    tokio::task::spawn_blocking(|| {
+        let runner = OsCommandRunner;
+        let uplink = net_route::detect_physical_uplink(&runner).ok()?;
+        let idx = net_route::system_if_nametoindex(&uplink.interface)?;
+        Some((uplink, idx))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 fn spawn_uplink_watcher(
     rt: tokio::runtime::Handle,
     session: Arc<AsyncMutex<ClientSession>>,
@@ -646,38 +724,86 @@ fn spawn_uplink_watcher(
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
         interval.tick().await;
         let mut last_wall = std::time::SystemTime::now();
+        let mut state = UplinkWatchState::default();
         loop {
             interval.tick().await;
             let now_wall = std::time::SystemTime::now();
             let woke_from_sleep = now_wall
                 .duration_since(last_wall)
-                .is_ok_and(|elapsed| elapsed > std::time::Duration::from_secs(10));
+                .is_ok_and(|elapsed| elapsed > WAKE_JUMP_THRESHOLD);
             last_wall = now_wall;
+
+            if woke_from_sleep {
+                state.on_wake();
+                let guard = session.lock().await;
+                if guard.is_connected() {
+                    xp_client::client_log::info(
+                        "system wakeup detected: evicting cached transport pools",
+                    );
+                    guard.reset_pools().await;
+                }
+            }
 
             let current = active_uplink.lock().expect("active_uplink").clone();
             let Some((iface, prev_idx, prev_gw, protector)) = current else {
+                if !session.lock().await.is_connected() {
+                    state.on_disconnected();
+                    continue;
+                }
+                let probed = probe_physical_uplink().await;
+                let probed_key = probed.map(|(u, idx)| (u.interface, idx.get(), u.gateway));
+                if !state.decide_system_proxy(probed_key) {
+                    continue;
+                }
+                let mut guard = session.lock().await;
+                if !guard.is_connected() {
+                    state.on_disconnected();
+                    continue;
+                }
+                if active_uplink.lock().expect("active_uplink").is_some() {
+                    continue;
+                }
+                xp_client::client_log::info(format!(
+                    "system_proxy network changed: refreshing pools and health (wake={})",
+                    woke_from_sleep
+                ));
+                let res = guard.notify_network_changed(None).await;
+                if let Err(err) = &res {
+                    xp_client::client_log::warn(format!(
+                        "system_proxy network reset failed: {err:#}"
+                    ));
+                }
+                state.record_notify_outcome(res.is_ok());
                 continue;
             };
-            let probed = tokio::task::spawn_blocking(|| {
-                let runner = OsCommandRunner;
-                let uplink = net_route::detect_physical_uplink(&runner).ok()?;
-                let idx = net_route::system_if_nametoindex(&uplink.interface)?;
-                Some((uplink, idx))
-            })
-            .await
-            .ok()
-            .flatten();
+            let probed = probe_physical_uplink().await;
+            let probed_ref = probed
+                .as_ref()
+                .map(|(u, idx)| (u.interface.as_str(), idx.get(), u.gateway));
+            if !state.decide_tun((iface.as_str(), prev_idx, prev_gw), probed_ref) {
+                continue;
+            }
             let Some((uplink, new_idx)) = probed else {
                 continue;
             };
-            if !woke_from_sleep
-                && uplink.interface == iface
-                && new_idx.get() == prev_idx
-                && uplink.gateway == prev_gw
-            {
+            let mut guard = session.lock().await;
+            let still_active = {
+                let mut active = active_uplink.lock().expect("active_uplink");
+                if let Some(entry) = active.as_mut()
+                    && Arc::ptr_eq(&entry.3, &protector)
+                {
+                    protector.set_interface_index(new_idx.get());
+                    entry.0 = uplink.interface.clone();
+                    entry.1 = new_idx.get();
+                    entry.2 = uplink.gateway;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_active {
                 continue;
             }
-            protector.set_interface_index(new_idx.get());
             xp_client::client_log::info(format!(
                 "uplink changed: {iface} ({prev_idx}, {prev_gw:?}) -> {} ({}, {:?}) wake={}",
                 uplink.interface,
@@ -685,20 +811,70 @@ fn spawn_uplink_watcher(
                 uplink.gateway,
                 woke_from_sleep
             ));
-            {
-                let mut guard = active_uplink.lock().expect("active_uplink");
-                if let Some(entry) = guard.as_mut() {
-                    entry.0 = uplink.interface;
-                    entry.1 = new_idx.get();
-                    entry.2 = uplink.gateway;
-                }
-            }
             let prot_dyn: Arc<dyn SocketProtector> = protector;
-            let _ = session
-                .lock()
-                .await
-                .notify_network_changed(Some(prot_dyn))
-                .await;
+            let res = guard.notify_network_changed(Some(prot_dyn)).await;
+            if let Err(err) = &res {
+                xp_client::client_log::warn(format!("tun network reset failed: {err:#}"));
+            }
+            state.record_notify_outcome(res.is_ok());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uplink(iface: &str, idx: u32, gw: &str) -> (String, u32, Option<IpAddr>) {
+        (iface.to_owned(), idx, Some(gw.parse().expect("ip")))
+    }
+
+    #[test]
+    fn tun_preserves_wake_reset_across_missing_uplink_ticks() {
+        let mut state = UplinkWatchState::default();
+        let gw: IpAddr = "192.168.1.1".parse().unwrap();
+        state.on_wake();
+        assert!(!state.decide_tun(("en0", 11, Some(gw)), None));
+        assert!(state.pending_wake_reset);
+        assert!(state.decide_tun(("en0", 11, Some(gw)), Some(("en0", 11, Some(gw)))));
+        state.record_notify_outcome(true);
+        assert!(!state.pending_wake_reset);
+        assert!(!state.decide_tun(("en0", 11, Some(gw)), Some(("en0", 11, Some(gw)))));
+    }
+
+    #[test]
+    fn system_proxy_tracks_baseline_wake_change_and_disconnect() {
+        let mut state = UplinkWatchState::default();
+        let home = uplink("en0", 11, "192.168.1.1");
+        let office = uplink("en0", 11, "10.0.0.1");
+        assert!(!state.decide_system_proxy(Some(home.clone())));
+        assert!(!state.decide_system_proxy(Some(home.clone())));
+        assert!(state.decide_system_proxy(Some(office.clone())));
+        state.record_notify_outcome(true);
+        state.on_wake();
+        assert!(!state.decide_system_proxy(None));
+        assert!(state.decide_system_proxy(Some(office.clone())));
+        state.record_notify_outcome(true);
+        state.on_disconnected();
+        assert!(state.last_sysproxy_uplink.is_none());
+        assert!(!state.pending_wake_reset);
+        assert!(!state.decide_system_proxy(Some(office)));
+    }
+
+    #[test]
+    fn notify_failure_retries_until_budget_exhausted() {
+        let mut state = UplinkWatchState::default();
+        state.on_wake();
+        for _ in 0..(WAKE_RETRY_MAX - 1) {
+            state.record_notify_outcome(false);
+            assert!(state.pending_wake_reset);
+        }
+        state.record_notify_outcome(false);
+        assert!(!state.pending_wake_reset);
+        assert_eq!(state.wake_retry_budget, 0);
+        // A fresh uplink-change failure arms a bounded retry cycle.
+        state.record_notify_outcome(false);
+        assert!(state.pending_wake_reset);
+        assert_eq!(state.wake_retry_budget, WAKE_RETRY_MAX);
+    }
 }

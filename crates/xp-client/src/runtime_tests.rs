@@ -197,3 +197,98 @@ fn projection_quota_persists_roundtrip_and_clears_on_mihomo() {
     assert!(parsed.projection.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn notify_network_changed_resets_stale_health_and_keeps_active_on_error() {
+    let mut cfg = base_config();
+    cfg.endpoints.push(crate::config::Endpoint {
+        id: "ep-a".to_owned(),
+        name: "node-a".to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: crate::config::ServerConfig {
+            address: "127.0.0.1:1".to_owned(),
+            transport: crate::config::TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".to_owned(),
+            },
+            dialer_proxy: None,
+        },
+    });
+    cfg.selected = "ep-a".to_owned();
+    let runtime = ClientRuntime::start(
+        &cfg,
+        RuntimeOptions {
+            profile: ResourceProfile::Soft,
+            protector: None,
+            local_proxy_listen: None,
+        },
+    )
+    .await
+    .expect("start runtime");
+    let gen_before = runtime.status().generation;
+    runtime
+        .dispatcher()
+        .snapshot()
+        .rules
+        .groups
+        .health()
+        .record("ep-a", "https://example.test/204", false, 4_000);
+    assert!(
+        runtime
+            .dispatcher()
+            .snapshot()
+            .rules
+            .groups
+            .health()
+            .is_known_unhealthy("ep-a")
+    );
+
+    let gen_after = runtime
+        .notify_network_changed(&cfg, None)
+        .await
+        .expect("network reset");
+    assert!(gen_after > gen_before);
+    assert!(
+        !runtime
+            .dispatcher()
+            .snapshot()
+            .rules
+            .groups
+            .health()
+            .is_known_unhealthy("ep-a"),
+        "network change must clear stale unhealthy marks"
+    );
+
+    // Invalid config during network reset must leave runtime state Active (not Rejected).
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.limits.max_connections = 0;
+    assert!(
+        runtime
+            .notify_network_changed(&bad_cfg, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(runtime.status().state, RuntimeState::Active);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_connect_addresses_fails_over_to_second_address() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed");
+    let closed_addr = closed.local_addr().expect("addr");
+    drop(closed);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind open");
+    let open_addr = listener.local_addr().expect("addr");
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+
+    let stream =
+        crate::dispatch::direct_connect_addresses(&[closed_addr, open_addr], "multi.test", None)
+            .await
+            .expect("must fail over to second address");
+    drop(stream);
+    accept_task.await.expect("join").expect("accepted");
+}

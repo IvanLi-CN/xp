@@ -289,6 +289,12 @@ impl RoutingSnapshot {
     fn pool_for(&self, id: &str) -> Option<&Arc<Pool>> {
         self.pools.get(id)
     }
+
+    pub async fn reset_pools(&self) {
+        for pool in self.pools.values() {
+            pool.reset().await;
+        }
+    }
 }
 
 /// Wraps the shared routing snapshot so the stack and resolver depend on one type.
@@ -321,6 +327,10 @@ impl Dispatcher {
 
     pub fn change_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.changed)
+    }
+
+    pub async fn reset_pools(&self) {
+        self.snapshot.load_full().reset_pools().await;
     }
 
     /// Opens one already-decided flow using the snapshot that chose its path.
@@ -520,6 +530,14 @@ pub(crate) async fn direct_connect_with_fallback(
             }
         }
     };
+    direct_connect_addresses(&addresses, host, protector).await
+}
+
+pub(crate) async fn direct_connect_addresses(
+    addresses: &[SocketAddr],
+    host: &str,
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<Flow> {
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -527,7 +545,7 @@ pub(crate) async fn direct_connect_with_fallback(
         ));
     }
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
-    for address in addresses {
+    for &address in addresses {
         let socket = match address {
             SocketAddr::V4(_) => TcpSocket::new_v4()?,
             SocketAddr::V6(_) => TcpSocket::new_v6()?,
