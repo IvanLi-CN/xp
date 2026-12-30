@@ -1165,8 +1165,8 @@ Optional quota knobs:
 Optional Raft election knob:
 
 - `XP_RAFT_ENABLE_ELECT` (default: `true`, CLI `--raft-enable-elect <BOOL>`)
-  - Strictly validated boolean input on startup (`true`/`false` and boolish values; empty or
-    invalid values fail startup).
+  - Strictly validated boolean input on startup (`true`/`false`, `yes`/`no`, `y`/`n`, `1`/`0`,
+    `on`/`off`, case-insensitive; empty, whitespace-padded, or invalid values fail startup).
   - Node-local OpenRaft `enable_elect` setting with no Raft protocol, schema, membership, or WAN
     timeout changes.
   - Setting `XP_RAFT_ENABLE_ELECT=false` keeps the node a full Raft voter for quorum, log
@@ -2335,9 +2335,13 @@ to manufacture success. The command changes no membership, endpoint, user, or sn
 `xp-ops xp transfer-leader` is a one-shot handoff and does not prevent another voter from winning
 a later election. To keep a specific voter from campaigning automatically on timeouts without
 giving up its voting quorum or traffic forwarding, set `XP_RAFT_ENABLE_ELECT=false` in that node's
-`/etc/xp/xp.env` (or container environment) and restart `xp`. Keep at least two stable
-`XP_RAFT_ENABLE_ELECT=true` voters; emergency manual `xp-ops xp transfer-leader` remains usable on
-a node with `XP_RAFT_ENABLE_ELECT=false`.
+`/etc/xp/xp.env` (or container environment) and restart `xp`. Do not rely on restart alone to step
+down the current leader: OpenRaft restores a persisted self-committed vote as leader, so move
+leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader transitions to
+follower at a higher term. Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a
+multi-node cluster, keep single-node bootstrap clusters enabled, and see the `XP_RAFT_ENABLE_ELECT`
+reference under Optional Raft election knob above. Emergency manual `xp-ops xp transfer-leader`
+remains usable on a node with `XP_RAFT_ENABLE_ELECT=false`.
 
 If quorum is permanently lost, the surviving healthy node cannot elect a leader by itself. In this
 case you can force a single-node Raft membership on the chosen surviving node to restore write

@@ -8,13 +8,16 @@ use tokio::sync::oneshot;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const VALID_ADMIN_TOKEN_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=1$TqOws+M/ypxKCmnVcbWAdg$VlLbEUvXvoESmlktijJp9QYD/jJklIIljA1vuce9P+k";
+pub(super) const VALID_ADMIN_TOKEN_HASH: &str = concat!(
+    "$argon2id$v=19$m=65536,t=3,p=1$TqOws+M/ypxKCmnVcbWAdg$",
+    "VlLbEUvXvoESmlktijJp9QYD/jJklIIljA1vuce9P+k",
+);
 
-fn read_env(paths: &Paths) -> String {
+pub(super) fn read_env(paths: &Paths) -> String {
     fs::read_to_string(paths.etc_xp_env()).unwrap()
 }
 
-fn empty_managed_defaults() -> ManagedDefaultsWriteValues<'static> {
+pub(super) fn empty_managed_defaults() -> ManagedDefaultsWriteValues<'static> {
     ManagedDefaultsWriteValues {
         vless_canary_acme_contact_email: None,
         default_vless_port: None,
@@ -24,7 +27,7 @@ fn empty_managed_defaults() -> ManagedDefaultsWriteValues<'static> {
     }
 }
 
-fn disabled_cloudflare_runtime_env() -> CloudflareRuntimeEnvWriteValues<'static> {
+pub(super) fn disabled_cloudflare_runtime_env() -> CloudflareRuntimeEnvWriteValues<'static> {
     CloudflareRuntimeEnvWriteValues {
         enabled: false,
         account_id: None,
@@ -952,6 +955,3 @@ async fn post_join_public_api_probe_reports_timeouts_as_recoverable_failure() {
     .unwrap_err();
     assert!(err.message.contains("post_join_health_failed"));
 }
-
-#[path = "raft_enable_elect_tests.rs"]
-mod raft_enable_elect_tests;

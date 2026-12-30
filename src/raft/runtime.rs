@@ -106,7 +106,7 @@ pub async fn start_raft_with_options(
     if !options.enable_elect {
         tracing::info!(
             node_id,
-            "raft automatic election disabled via XP_RAFT_ENABLE_ELECT=false"
+            "raft automatic election disabled (enable_elect=false)"
         );
     }
 
@@ -220,7 +220,7 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn disabled_auto_election_suppresses_timer_and_allows_manual_elect() {
         let tmp = tempfile::tempdir().unwrap();
         seed_initialized_follower_store(tmp.path()).await;
@@ -237,7 +237,7 @@ mod tests {
         .await
         .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::advance(Duration::from_millis(1200)).await;
         let before = raft.metrics().borrow().clone();
         assert_eq!(before.state, openraft::ServerState::Follower);
         assert_eq!(before.current_leader, None);
@@ -252,7 +252,7 @@ mod tests {
         raft.raft().shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn enabled_auto_election_elects_single_node_automatically() {
         let tmp = tempfile::tempdir().unwrap();
         seed_initialized_follower_store(tmp.path()).await;

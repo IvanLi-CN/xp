@@ -17,7 +17,10 @@ const LEGACY_RELAY_PROBE_ENV_VARS: &[&str] = &[
     "XP_RELAY_PROBE_CLOUDFLARE_ZONE_ID",
 ];
 
-pub const LEGACY_RELAY_PROBE_REMOVED_MESSAGE: &str = "invalid_input: XP_RELAY_PROBE_* has been removed; migrate to XP_VLESS_CANARY_* and probe the managed VLESS port directly";
+pub const LEGACY_RELAY_PROBE_REMOVED_MESSAGE: &str = concat!(
+    "invalid_input: XP_RELAY_PROBE_* has been removed; ",
+    "migrate to XP_VLESS_CANARY_* and probe the managed VLESS port directly",
+);
 
 #[derive(Default, Debug, Clone)]
 pub struct XpEnvFlags {
@@ -879,19 +882,20 @@ fn quote_required_cloudflare_value(value: Option<&str>, key: &str) -> Result<Str
 }
 
 #[cfg(test)]
+pub(super) fn assert_single_raft_enable_elect_false(content: &str) {
+    assert_eq!(content.matches("XP_RAFT_ENABLE_ELECT=false").count(), 1);
+    assert_eq!(content.matches("XP_RAFT_ENABLE_ELECT=").count(), 1);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
 
-    const TEST_ADMIN_TOKEN_HASH: &str = concat!(
-        "$argon2id$v=19$m=4096,t=3,p=1$TqOws+M/ypxKCmnVcbWAdg$",
-        "QdZvInnh6DNxvD4ZfwAGd/C/eR43+tT7eBPaPcqVjFM"
-    );
-
     fn write_values<'a>() -> XpEnvWriteValues<'a> {
         XpEnvWriteValues {
-            admin_token_hash: TEST_ADMIN_TOKEN_HASH,
+            admin_token_hash: crate::ops::TEST_LOW_MEMORY_ADMIN_TOKEN_HASH,
             node_name: xp_test_fixtures::primary_node_name(),
             access_host: xp_test_fixtures::primary_host(),
             api_base_url: xp_test_fixtures::primary_api_url(),
@@ -899,10 +903,10 @@ mod tests {
             cloudflare_account_id: None,
             cloudflare_zone_id: None,
             cloudflare_hostname: None,
-            vless_canary_bind: "127.0.0.1:39043",
-            vless_canary_acme_directory_url: "https://acme-v02.api.letsencrypt.org/directory",
+            vless_canary_bind: crate::config::DEFAULT_VLESS_CANARY_BIND,
+            vless_canary_acme_directory_url: "https://acme.example.test/directory",
             vless_canary_acme_contact_email: "",
-            vless_canary_cloudflare_token_file: "/etc/xp/cloudflare_ddns_api_token",
+            vless_canary_cloudflare_token_file: crate::config::DEFAULT_CLOUDFLARE_DDNS_TOKEN_FILE,
             vless_canary_cloudflare_zone_id: "",
             default_vless_port: None,
             default_vless_server_names: None,
@@ -910,7 +914,7 @@ mod tests {
             default_ss_port: None,
             ip_geo_enabled: None,
             cloudflare_ddns_enabled: false,
-            cloudflare_ddns_token_file: "/etc/xp/cloudflare_ddns_api_token",
+            cloudflare_ddns_token_file: crate::config::DEFAULT_CLOUDFLARE_DDNS_TOKEN_FILE,
             cloudflare_ddns_zone_id: "",
         }
     }
@@ -919,8 +923,10 @@ mod tests {
     fn write_xp_env_preserves_raft_enable_elect_across_regenerations() {
         let tmp = tempdir().unwrap();
         let paths = Paths::new(tmp.path().to_path_buf());
-        let initial =
-            format!("XP_ADMIN_TOKEN_HASH={TEST_ADMIN_TOKEN_HASH}\nXP_RAFT_ENABLE_ELECT=false\n");
+        let initial = format!(
+            "XP_ADMIN_TOKEN_HASH={}\nXP_RAFT_ENABLE_ELECT=false\n",
+            crate::ops::TEST_LOW_MEMORY_ADMIN_TOKEN_HASH
+        );
         let parsed = parse_xp_env(Some(initial));
         write_xp_env(
             &paths,
@@ -932,8 +938,7 @@ mod tests {
         .unwrap();
 
         let once = fs::read_to_string(paths.etc_xp_env()).unwrap();
-        assert_eq!(once.matches("XP_RAFT_ENABLE_ELECT=false").count(), 1);
-        assert_eq!(once.matches("XP_RAFT_ENABLE_ELECT=").count(), 1);
+        assert_single_raft_enable_elect_false(&once);
 
         let reparsed = parse_xp_env(Some(once));
         write_xp_env(
@@ -946,8 +951,7 @@ mod tests {
         .unwrap();
 
         let twice = fs::read_to_string(paths.etc_xp_env()).unwrap();
-        assert_eq!(twice.matches("XP_RAFT_ENABLE_ELECT=false").count(), 1);
-        assert_eq!(twice.matches("XP_RAFT_ENABLE_ELECT=").count(), 1);
+        assert_single_raft_enable_elect_false(&twice);
     }
 
     #[test]
@@ -955,7 +959,8 @@ mod tests {
         let tmp = tempdir().unwrap();
         let paths = Paths::new(tmp.path().to_path_buf());
         let parsed = parse_xp_env(Some(format!(
-            "XP_ADMIN_TOKEN_HASH={TEST_ADMIN_TOKEN_HASH}\n"
+            "XP_ADMIN_TOKEN_HASH={}\n",
+            crate::ops::TEST_LOW_MEMORY_ADMIN_TOKEN_HASH
         )));
         write_xp_env(
             &paths,

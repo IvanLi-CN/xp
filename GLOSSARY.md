@@ -105,6 +105,12 @@ An explicit request for one current voter to campaign immediately and be observe
 leader.
 _Avoid_: Target-directed transfer, forced election
 
+**Automatic Election**:
+Timeout-driven Raft campaigning that a **Raft Voter** starts on its own when it stops hearing
+from a leader. Disabling it keeps the node a full **Raft Voter** participating in quorum,
+voting, replication, and explicit **Leader Election Handoff**.
+_Avoid_: Passive voter, standby voter, non-voter, priority voter
+
 ### Cluster History
 
 **Repository**:

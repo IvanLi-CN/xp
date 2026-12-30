@@ -15,7 +15,6 @@ pub(super) fn build_runtime_env(
         "XP_DEFAULT_VLESS_SERVER_NAMES",
         "XP_DEFAULT_VLESS_FINGERPRINT",
         "XP_DEFAULT_SS_PORT",
-        "XP_RAFT_ENABLE_ELECT",
         "XP_XRAY_GOMEMLIMIT",
         "XP_XRAY_GOGC",
         "XP_CLOUDFLARED_GOMEMLIMIT",
@@ -26,6 +25,9 @@ pub(super) fn build_runtime_env(
         if let Some(value) = optional_env(env_map, key) {
             out.insert(key.to_string(), value);
         }
+    }
+    if let Some(value) = env_map.get("XP_RAFT_ENABLE_ELECT") {
+        out.insert("XP_RAFT_ENABLE_ELECT".to_string(), value.clone());
     }
     if let Some(ddns) = ddns {
         out.insert("XP_CLOUDFLARE_DDNS_ENABLED".to_string(), "true".to_string());

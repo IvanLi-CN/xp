@@ -66,3 +66,9 @@ pub fn process_env_has_legacy_relay_probe_vars() -> bool {
 }
 
 pub const LEGACY_RELAY_PROBE_REMOVED_MESSAGE: &str = xp_env::LEGACY_RELAY_PROBE_REMOVED_MESSAGE;
+
+#[cfg(test)]
+pub(crate) const TEST_LOW_MEMORY_ADMIN_TOKEN_HASH: &str = concat!(
+    "$argon2id$v=19$m=4096,t=3,p=1$TqOws+M/ypxKCmnVcbWAdg$",
+    "QdZvInnh6DNxvD4ZfwAGd/C/eR43+tT7eBPaPcqVjFM",
+);

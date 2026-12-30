@@ -14,9 +14,10 @@
 
 ## Terms and Interfaces
 
-- **Leader Election Handoff**: a request that makes one current voter campaign immediately and waits
-  until that voter reports itself as leader.
-- **Automatic Election Switch**: a node-local boolean passed to OpenRaft `Config::enable_elect`.
+- **Leader Election Handoff**: a request that makes one current **Raft Voter** campaign
+  immediately and waits until that voter reports itself as leader.
+- **Automatic Election**: timeout-driven Raft campaigning started by a **Raft Voter** when it
+  stops hearing from a leader; controlled node-locally via OpenRaft `Config::enable_elect`.
 - Interface: signed internal `POST /api/admin/_internal/raft/elect` on the target node.
 - Interface: `xp-ops xp transfer-leader --api-base-url <origin> [--data-dir <path>]`.
 - Interface: node-local `XP_RAFT_ENABLE_ELECT` / `--raft-enable-elect <BOOL>` (default `true`).
@@ -72,8 +73,10 @@
 - Manual `Trigger::elect()` via `xp-ops xp transfer-leader` MUST continue to work on a voter with
   `XP_RAFT_ENABLE_ELECT=false`.
 - Host-managed `/etc/xp/xp.env` regeneration and upgrade paths MUST preserve an existing
-  `XP_RAFT_ENABLE_ELECT` entry without dropping it, and Docker/Compose templates MUST forward it
-  with default `true`.
+  `XP_RAFT_ENABLE_ELECT` entry without dropping it. Shipped Docker/Compose templates MUST default
+  to `true` only when unset (`${XP_RAFT_ENABLE_ELECT-true}`), and `xp-ops container run` MUST
+  forward `XP_RAFT_ENABLE_ELECT` verbatim so explicit empty, whitespace-padded, or invalid values
+  fail startup.
 - Operator documentation MUST state that multi-node clusters keep at least two stable
   `XP_RAFT_ENABLE_ELECT=true` voters and that single-node bootstrap clusters stay enabled.
 
@@ -117,7 +120,7 @@
 
 ## Related ADRs
 
-None
+- [ADR 0058: Automatic election](../../adr/0058-node-local-raft-automatic-election-switch.md)
 
 ## Visual Evidence
 

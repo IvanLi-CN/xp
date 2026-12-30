@@ -17,10 +17,14 @@ impl EnvGuard {
     }
 
     fn set(&self, value: &str) {
+        // SAFETY: this integration test binary contains a single test, so no other thread
+        // reads or mutates `XP_RAFT_ENABLE_ELECT` concurrently.
         unsafe { std::env::set_var(ENV_KEY, value) };
     }
 
     fn remove(&self) {
+        // SAFETY: this integration test binary contains a single test, so no other thread
+        // reads or mutates `XP_RAFT_ENABLE_ELECT` concurrently.
         unsafe { std::env::remove_var(ENV_KEY) };
     }
 }
@@ -28,8 +32,16 @@ impl EnvGuard {
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         match &self.previous {
-            Some(value) => unsafe { std::env::set_var(ENV_KEY, value) },
-            None => unsafe { std::env::remove_var(ENV_KEY) },
+            Some(value) => {
+                // SAFETY: this integration test binary contains a single test, so no other
+                // thread reads or mutates `XP_RAFT_ENABLE_ELECT` concurrently.
+                unsafe { std::env::set_var(ENV_KEY, value) };
+            }
+            None => {
+                // SAFETY: this integration test binary contains a single test, so no other
+                // thread reads or mutates `XP_RAFT_ENABLE_ELECT` concurrently.
+                unsafe { std::env::remove_var(ENV_KEY) };
+            }
         }
     }
 }

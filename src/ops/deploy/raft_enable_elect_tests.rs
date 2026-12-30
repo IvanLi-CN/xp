@@ -1,4 +1,9 @@
+use super::tests::{
+    VALID_ADMIN_TOKEN_HASH, disabled_cloudflare_runtime_env, empty_managed_defaults, read_env,
+};
 use super::*;
+use crate::ops::xp_env::assert_single_raft_enable_elect_false;
+use tempfile::tempdir;
 
 #[test]
 fn deploy_env_regeneration_preserves_raft_enable_elect() {
@@ -29,8 +34,7 @@ fn deploy_env_regeneration_preserves_raft_enable_elect() {
     )
     .unwrap();
     let env = read_env(&paths);
-    assert_eq!(env.matches("XP_RAFT_ENABLE_ELECT=false").count(), 1);
-    assert_eq!(env.matches("XP_RAFT_ENABLE_ELECT=").count(), 1);
+    assert_single_raft_enable_elect_false(&env);
 
     ensure_xp_env_admin_token_hash_join(
         &paths,
@@ -48,6 +52,5 @@ fn deploy_env_regeneration_preserves_raft_enable_elect() {
     )
     .unwrap();
     let env = read_env(&paths);
-    assert_eq!(env.matches("XP_RAFT_ENABLE_ELECT=false").count(), 1);
-    assert_eq!(env.matches("XP_RAFT_ENABLE_ELECT=").count(), 1);
+    assert_single_raft_enable_elect_false(&env);
 }
