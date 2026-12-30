@@ -42,8 +42,9 @@
   `crates/xp-client/src/session.rs` 独立于 `ClientRuntime` 的平级生命周期、`control.rs` v2
   （`AttachVlanTun` / `DetachVlanTun`）、`packet_io/linux.rs` 配地址、`daemon_vlan.rs`
   （`xpv0..xpv15`、`table 101`、双栈 `pref 5200`、`table inet xp_client_vlan` 与冲突检测）以及
-  `packaging/openwrt/` 的 `xp_vlan`（`xpv+`）zone 首装/升级/卸载联动）；Linux netns 实机验证待
-  Linux VM 可用后补齐。
+  `packaging/openwrt/` 的 `xp_vlan`（`xpv+`）zone 首装/升级/卸载联动）；Linux `agent-vm` 编
+  译、单测与 `VER-VLAN-DEMUX-SUBNET-EXPORT` netns/OpenWrt 三部分实机验证已通过（见下方验证记
+  录）。
 - `REQ-VLAN-MACOS-MOUNT`：已完成 Phase 4 实现与单元/无头 UI 测试
   （`crates/xp-client/src/{dispatch,local_proxy,runtime,session,session_view,vlan_view}.rs`、
   `crates/xp-client/src/vlan_config.rs`、
@@ -55,7 +56,7 @@
   `delete_owned_vlan_route`、独立 `rollback_vlan`、
   `net_route::detect_foreign_tun_route(&[String])`、无快照 no-op 的 `update_bypass_domains`、
   `10.0.0.0/30` 与物理子网重叠避让、跨专网原子切换、Keychain 锁定 fail-closed 以及 Slint 双端
-  （桌面 + Android 返回键）视图；root 权限下的真实 macOS 宿主机 `xp-tun-helper` 联调待实机执行。
+  （桌面 + Android 返回键）视图；本机 macOS 管理员权限下的 `xp-tun-helper` 联调待实机执行。
 
 ## Coverage / rollout summary
 
@@ -79,8 +80,8 @@
      手、`VlanHubRegistry`（`ArcSwap` 原子已提交快照含 `uuid -> user_id`、提交后调
      `reconcile_snapshot`、RPF、主动断流、背压与净荷记账至 `TrafficContext`）及 `xp-ops` 守
      卫；
-  3. **已完成（Linux netns 实机验证待补）** — `crates/xp-client`、`crates/xp-proxy-core`、
-     `crates/xp-transport` 与 `packaging/openwrt/`：将 `xp-proxy-core` 提至
+  3. **已完成（Linux `agent-vm` 实机验证已通过）** — `crates/xp-client`、
+     `crates/xp-proxy-core`、`crates/xp-transport` 与 `packaging/openwrt/`：将 `xp-proxy-core` 提至
      `crates/xp-client/Cargo.toml` `[dependencies]` 复用 `ring = "0.17"` Ed25519 与线协议编
      解码，抽离按 `max_frame_bytes` 参数化的共享 `scm_rights`（`16 KiB` / `1 MiB`），新增独立
      `vlan_dial.rs` 拨号器，实现独立于 `ClientRuntime` 的 `VlanManager` / `VlanRouter`、
@@ -127,10 +128,20 @@
 
 ## Remaining Gaps
 
-- Phase 1–4 实现与跨平台单元/无头 UI 测试已完成；遗留实机验证项：
-  - `VER-VLAN-DEMUX-SUBNET-EXPORT` 的 Linux `agent-vm` netns 实机联动验证（当前 macOS 宿主
-    `PATH` 未安装 `bun`，待 `bun` 就绪或提供受控 Linux 环境后执行）；
-  - `VER-VLAN-MACOS-ROUTE-MOUNT` 的 root 权限真实 macOS 宿主机 `xp-tun-helper` / `ExceptionsList`
+- Phase 1–4 实现与跨平台单元/无头 UI 测试已完成；`VER-VLAN-DEMUX-SUBNET-EXPORT` Linux
+  `agent-vm` 验证已通过（`rustc 1.91.1`，clippy 零警告，`xp-client` 294 / `xp-proxy-core` 126
+  / `xp-transport` 18 通过；真实 `daemon` + UID `65533` `CapEff=0` `core`、双栈 `pref 5200` /
+  `table 101` / `table inet xp_client_vlan`、`br-lan` 与 `10.99.0.9/32` 冲突跳过、`/api/config`
+  脱敏拒绝、热 `AttachVlanTun`/`DetachVlanTun` 与 `/api/upgrade` 保持 `xp0`/`xpv0` `ifindex`、
+  `SIGTERM` 零残留；四命名空间 `fw4` 默认拒绝 + `pref 5215` 覆盖、双栈
+  `masquerade`/`preserve_source` 与站到站 `xpv0 -> xpv1` SNAT 精确源 IP；OpenWrt
+  `90-xp-client-firewall`、`ensure-vlan-firewall` 幂等与 `xp-client-uninstall --keep-config` 清
+  理）。
+- 次要观察项（不影响当前功能与验证通过）：`crates/xp-client/src/daemon.rs:135` 使用
+  `let _ = state.vlan_host.sync_with_core(...)` 静默吞掉启动同步错误；`daemon_vlan.rs` 在全新
+  netns 首次启动执行清理命令时会在 stderr 输出无害的规则/表不存在提示。
+- 遗留实机验证项：
+  - `VER-VLAN-MACOS-ROUTE-MOUNT` 的本机 macOS 管理员权限 `xp-tun-helper` / `ExceptionsList`
     IPv4/IPv6 CIDR 兼容性冒烟验证。
 
 ## Related Changes
