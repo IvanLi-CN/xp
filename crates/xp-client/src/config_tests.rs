@@ -1,4 +1,6 @@
 use super::*;
+use crate::routing::PolicyTarget;
+use std::sync::Arc;
 
 fn config() -> ClientConfig {
     ClientConfig {

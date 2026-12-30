@@ -1,4 +1,6 @@
 use super::*;
+use bytes::Bytes;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
@@ -106,6 +108,239 @@ async fn released_slots_wake_all_waiters_before_their_first_notification_poll() 
     assert_eq!(transport.active.load(Ordering::SeqCst), 2);
     drop((first, second));
     assert_eq!(transport.active.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn draining_transport_with_active_lease_is_evicted_and_does_not_starve_new_leases() {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    // Use an immediately refused loopback port so replacement dial fails fast instead of hanging.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let closed_addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let pool = Arc::new(
+        RealityPool::new(
+            RealitySpec {
+                remote: closed_addr,
+                server_name: "example.test".into(),
+                server_public_key: encode(&[9; 32]),
+                private_key: encode(&[7; 32]),
+                short_id: "aaaaaaaaaaaaaaaa".into(),
+                path: "/xp-xhttp".into(),
+                uuid: uuid::Uuid::new_v4(),
+                xmux: XmuxSettings {
+                    max_connections: 1,
+                    max_concurrency: 16,
+                    h_max_request_times: 1,
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap(),
+    );
+    let (client, _peer) = tokio::io::duplex(4096);
+    let (sender, connection) = h2::client::Builder::new().handshake(client).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let draining = Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(1),
+        requests: AtomicUsize::new(1),
+        created: Instant::now(),
+        dead: Arc::new(AtomicBool::new(false)),
+        driver: driver.abort_handle(),
+    });
+    pool.transports.lock().await.push(Arc::clone(&draining));
+    let held = Lease {
+        transport: Arc::clone(&draining),
+        notify: Arc::clone(&pool.notify),
+        reused: true,
+    };
+
+    // Must evict the draining transport immediately and try dialing rather than blocking.
+    let err = timeout(Duration::from_secs(2), pool.lease())
+        .await
+        .expect("lease must not deadlock on draining transport")
+        .err()
+        .expect("dial to closed port fails");
+    assert!(
+        !err.to_string().contains("saturated"),
+        "expected dial attempt, got {err}"
+    );
+    assert!(
+        pool.transports.lock().await.is_empty(),
+        "draining transport must be evicted from active pool"
+    );
+    assert_eq!(draining.active.load(Ordering::SeqCst), 1);
+    drop(held);
+    assert_eq!(draining.active.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn dead_transport_with_active_lease_is_evicted_immediately() {
+    let pool = test_reality_pool(1);
+    let (client, _peer) = tokio::io::duplex(4096);
+    let (sender, connection) = h2::client::Builder::new().handshake(client).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let dead_transport = Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(1),
+        requests: AtomicUsize::new(1),
+        created: Instant::now(),
+        dead: Arc::new(AtomicBool::new(true)),
+        driver: driver.abort_handle(),
+    });
+    pool.transports
+        .lock()
+        .await
+        .push(Arc::clone(&dead_transport));
+    let held = Lease {
+        transport: Arc::clone(&dead_transport),
+        notify: Arc::clone(&pool.notify),
+        reused: true,
+    };
+
+    let err = timeout(Duration::from_secs(2), pool.lease())
+        .await
+        .expect("lease must not wait on dead transport")
+        .err()
+        .expect("dial to closed port fails");
+    assert!(
+        !err.to_string().contains("saturated"),
+        "expected dial attempt, got {err}"
+    );
+    assert!(pool.transports.lock().await.is_empty());
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_dial_does_not_hold_transports_lock_against_healthy_reuse() {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    // Accept a TCP connection and never reply to TLS ClientHello so dial_transport hangs in-flight.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let accepted_cb = Arc::clone(&accepted);
+    let _accept_task = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            accepted_cb.notify_one();
+            std::future::pending::<()>().await;
+        }
+    });
+    let pool = Arc::new(
+        RealityPool::new(
+            RealitySpec {
+                remote: blackhole_addr,
+                server_name: "example.test".into(),
+                server_public_key: encode(&[9; 32]),
+                private_key: encode(&[7; 32]),
+                short_id: "aaaaaaaaaaaaaaaa".into(),
+                path: "/xp-xhttp".into(),
+                uuid: uuid::Uuid::new_v4(),
+                xmux: XmuxSettings {
+                    max_connections: 2,
+                    max_concurrency: 1,
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap(),
+    );
+    let (client, _peer) = tokio::io::duplex(4096);
+    let (sender, connection) = h2::client::Builder::new().handshake(client).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let healthy = Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(1),
+        requests: AtomicUsize::new(1),
+        created: Instant::now(),
+        dead: Arc::new(AtomicBool::new(false)),
+        driver: driver.abort_handle(),
+    });
+    pool.transports.lock().await.push(Arc::clone(&healthy));
+    let held = Lease {
+        transport: Arc::clone(&healthy),
+        notify: Arc::clone(&pool.notify),
+        reused: true,
+    };
+
+    // First waiter sees healthy at max_concurrency=1 and starts dialing slot #2.
+    let dial_pool = Arc::clone(&pool);
+    let dial_task = tokio::spawn(async move { dial_pool.lease().await });
+    timeout(Duration::from_secs(2), accepted.notified())
+        .await
+        .expect("slot #2 dial must reach listener");
+
+    // Releasing the existing healthy slot while slot #2 hangs must let another lease succeed.
+    drop(held);
+    let reused = timeout(Duration::from_millis(500), pool.lease())
+        .await
+        .expect("reuse must not wait on in-flight dial")
+        .expect("reuse succeeds");
+    assert!(reused.reused);
+    drop(reused);
+    dial_task.abort();
+}
+
+#[tokio::test]
+async fn saturated_pool_times_out_instead_of_hanging_forever() {
+    let (client, _peer) = tokio::io::duplex(4096);
+    let (sender, connection) = h2::client::Builder::new().handshake(client).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let busy = Arc::new(Transport {
+        sender,
+        active: AtomicUsize::new(1),
+        requests: AtomicUsize::new(1),
+        created: Instant::now(),
+        dead: Arc::new(AtomicBool::new(false)),
+        driver: driver.abort_handle(),
+    });
+    let pool = RealityPool::new(
+        RealitySpec {
+            remote: "127.0.0.1:1".parse().unwrap(),
+            server_name: "example.test".into(),
+            server_public_key: base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                [9; 32],
+            ),
+            private_key: base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                [7; 32],
+            ),
+            short_id: "aaaaaaaaaaaaaaaa".into(),
+            path: "/xp-xhttp".into(),
+            uuid: uuid::Uuid::new_v4(),
+            xmux: XmuxSettings {
+                max_connections: 1,
+                max_concurrency: 1,
+                ..Default::default()
+            },
+        },
+        None,
+    )
+    .unwrap();
+    *pool.lease_timeout_override.lock().unwrap() = Some(Duration::from_millis(80));
+    pool.transports.lock().await.push(Arc::clone(&busy));
+
+    let err = timeout(Duration::from_secs(1), pool.lease())
+        .await
+        .expect("lease must return within bounded timeout")
+        .err()
+        .expect("saturated lease must fail");
+    assert!(
+        err.to_string().contains("saturated"),
+        "unexpected error: {err}"
+    );
 }
 
 #[tokio::test]
