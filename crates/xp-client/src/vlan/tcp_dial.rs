@@ -26,7 +26,6 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use xp_transport::Flow;
 
-const DIALER_MTU: usize = 1380;
 const TCP_BUF_BYTES: usize = 64 * 1024;
 const DUPLEX_BUF_BYTES: usize = 64 * 1024;
 const POLL_TICK: Duration = Duration::from_millis(5);
@@ -51,7 +50,6 @@ struct ConnectCmd {
 }
 
 struct DialerDevice {
-    mtu: usize,
     rx_queue: VecDeque<Vec<u8>>,
     link: DialerDemuxLink,
 }
@@ -81,7 +79,7 @@ impl Device for DialerDevice {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
+        caps.max_transmission_unit = self.link.effective_mtu();
         caps.checksum = ChecksumCapabilities::default();
         caps
     }
@@ -215,7 +213,6 @@ async fn run_stack(
 ) {
     let origin = Instant::now();
     let mut device = DialerDevice {
-        mtu: DIALER_MTU,
         rx_queue: VecDeque::new(),
         link: link.clone(),
     };
@@ -507,6 +504,7 @@ mod tests {
             vlan_id: "demo".into(),
             virtual_ipv4: Some(Ipv4Addr::new(100, 64, 99, 3)),
             virtual_ipv6: None,
+            payload_mtu: 1380,
             tx: vlan_tx,
         }]);
         let inbound_rx = demux.take_dialer_inbound_rx().expect("dialer rx");

@@ -551,3 +551,46 @@ fn structured_domain_error_codes_match_api_error_mapping() {
         assert_eq!(api_err.code, code);
     }
 }
+
+#[tokio::test]
+async fn hub_assigned_node_can_update_quota_policy_node_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = make_state(tmp.path());
+    let (node_id, _user_id) = seed_user_and_hy2(&state).await;
+    state.local_vlan_hub_eligible_override = Some(true);
+    let app = virtual_lan_routes::routes()
+        .route(
+            "/api/admin/quota-policy/nodes/{node_id}/policy",
+            axum::routing::put(admin_put_quota_policy_node_policy),
+        )
+        .layer(Extension(state));
+
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/virtual-lans",
+            json!({
+                "vlan_id": "home",
+                "name": "Home",
+                "virtual_ipv4_cidr": "100.64.10.0/29",
+                "hub_node_id": node_id
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .oneshot(req_authed_json(
+            "PUT",
+            &format!("/api/admin/quota-policy/nodes/{node_id}/policy"),
+            json!({ "inherit_global": false }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_json(res).await;
+    assert_eq!(body["node_id"], node_id);
+    assert_eq!(body["inherit_global"], false);
+}

@@ -7509,18 +7509,6 @@ async fn admin_put_quota_policy_node_policy(
         if store.get_node(&node_id).is_none() {
             return Err(ApiError::not_found(format!("node not found: {node_id}")));
         }
-        if let Some(vlan) = store
-            .list_virtual_lans()
-            .into_iter()
-            .find(|vlan| vlan.hub_node_id == node_id)
-        {
-            return Err(ApiError::from(crate::state::StoreError::Domain(
-                crate::domain::DomainError::VirtualLanHubAssigned {
-                    node_id: node_id.clone(),
-                    vlan_id: vlan.vlan_id,
-                },
-            )));
-        }
         store.is_node_weight_inherit_global(&node_id)
     };
 

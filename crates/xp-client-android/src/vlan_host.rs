@@ -244,6 +244,10 @@ impl AndroidVlanHost {
         physical_subnets: &[IpNet],
     ) -> Result<ReconcileOutcome> {
         let statuses = session.vlan_statuses();
+        let status_map: BTreeMap<&str, VlanStatusKind> = statuses
+            .iter()
+            .map(|s| (s.vlan_id.as_str(), s.status))
+            .collect();
         let plan = compute_android_vlan_plan(session.config(), &statuses, physical_subnets);
         session.set_vlan_priority_cidrs(plan.priority_cidrs.clone());
         let peer_pubkey = session.vlan_peer_public_key();
@@ -255,10 +259,30 @@ impl AndroidVlanHost {
 
         let mut needs_vpn_reload = false;
         if let Some(demux) = inner.demux.clone() {
+            let projected = session
+                .config()
+                .projection
+                .as_ref()
+                .and_then(|p| p.virtual_lans.as_deref())
+                .unwrap_or(&[]);
             let stale_ids: Vec<String> = inner
                 .attached
                 .keys()
-                .filter(|id| !plan.per_vlan_routes.contains_key(*id))
+                .filter(|id| {
+                    if plan.per_vlan_routes.contains_key(*id) {
+                        return false;
+                    }
+                    let keep_for_backoff = status_map.get(id.as_str()).copied()
+                        == Some(VlanStatusKind::BannedBackoff)
+                        && session.config().vlan_is_enabled(id)
+                        && projected.iter().any(|v| {
+                            &v.vlan_id == *id
+                                && !v
+                                    .dialable_hub_endpoints(&session.config().endpoints)
+                                    .is_empty()
+                        });
+                    !keep_for_backoff
+                })
                 .cloned()
                 .collect();
             for stale_id in stale_ids {
@@ -267,12 +291,6 @@ impl AndroidVlanHost {
             }
 
             let mut routes = Vec::new();
-            let projected = session
-                .config()
-                .projection
-                .as_ref()
-                .and_then(|p| p.virtual_lans.as_deref())
-                .unwrap_or(&[]);
 
             for (vlan_id, cidrs) in &plan.per_vlan_routes {
                 let Some(vlan) = projected.iter().find(|v| &v.vlan_id == vlan_id) else {
@@ -307,6 +325,7 @@ impl AndroidVlanHost {
                         vlan_id: vlan_id.clone(),
                         virtual_ipv4: v4,
                         virtual_ipv6: v6,
+                        payload_mtu: vlan.payload_mtu,
                         tx: tx.clone(),
                     });
                 }

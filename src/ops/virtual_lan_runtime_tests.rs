@@ -72,3 +72,33 @@ fn corrupt_desired_state_fails_closed_for_virtual_lan_guard() {
         err.message
     );
 }
+
+#[test]
+fn missing_metadata_fails_closed_when_virtual_lans_configured() {
+    let root = tempdir().unwrap();
+    let paths = Paths::new(root.path().to_path_buf());
+    let data_dir = paths.map_abs(std::path::Path::new("/var/lib/xp/data"));
+    fs::create_dir_all(&data_dir).unwrap();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "virtual_lans": {
+            "home": { "hub_node_id": xp_test_fixtures::primary_node_id() }
+        }
+    }))
+    .unwrap();
+    fs::write(data_dir.join("state.json"), payload).unwrap();
+
+    let err = ensure_virtual_lan_allows_runtime(&paths, RuntimeTarget::Xray).unwrap_err();
+    assert_eq!(err.code, 2);
+    assert!(
+        err.message.starts_with("virtual_lan_state_unreadable:"),
+        "{}",
+        err.message
+    );
+
+    let empty_root = tempdir().unwrap();
+    let empty_paths = Paths::new(empty_root.path().to_path_buf());
+    let empty_data = empty_paths.map_abs(std::path::Path::new("/var/lib/xp/data"));
+    fs::create_dir_all(&empty_data).unwrap();
+    fs::write(empty_data.join("state.json"), b"{}").unwrap();
+    assert!(ensure_virtual_lan_allows_runtime(&empty_paths, RuntimeTarget::Xray).is_ok());
+}

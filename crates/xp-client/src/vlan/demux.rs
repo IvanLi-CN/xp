@@ -16,6 +16,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use xp_proxy_core::vlan_wire::{
+    VLAN_DEFAULT_PAYLOAD_MTU, VLAN_MAX_PAYLOAD_MTU, VLAN_MIN_PAYLOAD_MTU,
+};
 
 /// Default Android `VpnService` point-to-point IPv4 address (`10.0.0.2/30`).
 pub const DEFAULT_TUN_IPV4: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -43,15 +46,28 @@ pub struct DemuxRoute {
     pub vlan_id: String,
     pub virtual_ipv4: Option<Ipv4Addr>,
     pub virtual_ipv6: Option<Ipv6Addr>,
+    pub payload_mtu: u16,
     pub tx: mpsc::Sender<Vec<u8>>,
 }
 
 /// Atomic routing snapshot evaluated per packet on the demux pump.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DemuxTable {
     pub tun_v4: Option<Ipv4Addr>,
     pub tun_v6: Option<Ipv6Addr>,
+    pub min_payload_mtu: usize,
     pub routes: Vec<DemuxRoute>,
+}
+
+impl Default for DemuxTable {
+    fn default() -> Self {
+        Self {
+            tun_v4: None,
+            tun_v6: None,
+            min_payload_mtu: usize::from(VLAN_DEFAULT_PAYLOAD_MTU),
+            routes: Vec::new(),
+        }
+    }
 }
 
 impl DemuxTable {
@@ -168,6 +184,10 @@ impl DialerDemuxLink {
     pub fn try_send_outbound(&self, packet: Vec<u8>) {
         let _ = self.outbound_tx.try_send(packet);
     }
+
+    pub fn effective_mtu(&self) -> usize {
+        self.table.load().min_payload_mtu
+    }
 }
 
 /// Coordinates one underlying `PacketIo` (`tun0`) across proxy `smoltcp` and Virtual LANs.
@@ -195,6 +215,7 @@ impl SingleTunDemux {
         let table = Arc::new(ArcSwap::from_pointee(DemuxTable {
             tun_v4: Some(tun_v4),
             tun_v6,
+            min_payload_mtu: usize::from(VLAN_DEFAULT_PAYLOAD_MTU),
             routes: Vec::new(),
         }));
         let flows = Arc::new(Mutex::new(HashSet::new()));
@@ -249,9 +270,18 @@ impl SingleTunDemux {
                 .cmp(&a.cidr.prefix_len())
                 .then_with(|| a.vlan_id.cmp(&b.vlan_id))
         });
+        let min_payload_mtu = routes
+            .iter()
+            .map(|r| {
+                r.payload_mtu
+                    .clamp(VLAN_MIN_PAYLOAD_MTU, VLAN_MAX_PAYLOAD_MTU)
+            })
+            .min()
+            .unwrap_or(VLAN_DEFAULT_PAYLOAD_MTU);
         self.table.store(Arc::new(DemuxTable {
             tun_v4: Some(self.tun_v4),
             tun_v6: self.tun_v6,
+            min_payload_mtu: usize::from(min_payload_mtu),
             routes,
         }));
     }
@@ -335,9 +365,7 @@ async fn run_pump<P: PacketIo + Send + 'static>(
                 let Some((src, dst)) = parse_ip_addrs(&pkt) else {
                     continue;
                 };
-                let is_dialer = tcp_ports(&pkt).is_some_and(|(sport, dport)| {
-                    flows.lock().expect("dialer flows").contains(&(src, sport, dport))
-                });
+                let is_dialer = is_dialer_packet(&pkt, src, &flows.lock().expect("dialer flows"));
                 if is_dialer {
                     let ok = match dst {
                         IpAddr::V4(_) => rewrite_ipv4_addr(&mut pkt, DIALER_STACK_IPV4, false),
@@ -455,6 +483,64 @@ fn tcp_ports(pkt: &[u8]) -> Option<(u16, u16)> {
         u16::from_be_bytes([pkt[l4], pkt[l4 + 1]]),
         u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]),
     ))
+}
+
+fn is_dialer_packet(pkt: &[u8], src: IpAddr, flows: &HashSet<DialerFlowKey>) -> bool {
+    if let Some((sport, dport)) = tcp_ports(pkt) {
+        return flows.contains(&(src, sport, dport));
+    }
+    let Some(key) = embedded_tcp_flow_key(pkt) else {
+        return false;
+    };
+    flows.contains(&key)
+}
+
+fn embedded_tcp_flow_key(pkt: &[u8]) -> Option<DialerFlowKey> {
+    match pkt.first().map(|b| b >> 4) {
+        Some(4) if pkt.len() >= 20 => {
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            let frag = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff;
+            if ihl < 20 || frag != 0 || pkt[9] != PROTO_ICMPV4 || ihl + 28 > pkt.len() {
+                return None;
+            }
+            if !matches!(pkt[ihl], 3 | 4 | 5 | 11 | 12) {
+                return None;
+            }
+            let inner = &pkt[ihl + 8..];
+            if (inner[0] >> 4) != 4 {
+                return None;
+            }
+            let inner_ihl = usize::from(inner[0] & 0x0f) * 4;
+            let inner_frag = u16::from_be_bytes([inner[6], inner[7]]) & 0x1fff;
+            if inner_ihl < 20
+                || inner_frag != 0
+                || inner[9] != PROTO_TCP
+                || inner_ihl + 4 > inner.len()
+            {
+                return None;
+            }
+            let dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
+            let sport = u16::from_be_bytes([inner[inner_ihl], inner[inner_ihl + 1]]);
+            let dport = u16::from_be_bytes([inner[inner_ihl + 2], inner[inner_ihl + 3]]);
+            Some((IpAddr::V4(dst), dport, sport))
+        }
+        Some(6) => {
+            let (next, l4) = ipv6_l4_offset(pkt)?;
+            if next != PROTO_ICMPV6 || l4 + 8 + 40 > pkt.len() || pkt[l4] >= 128 {
+                return None;
+            }
+            let inner = &pkt[l4 + 8..];
+            let (inner_next, inner_l4) = ipv6_l4_offset(inner)?;
+            if inner_next != PROTO_TCP || inner_l4 + 4 > inner.len() {
+                return None;
+            }
+            let dst: [u8; 16] = inner[24..40].try_into().ok()?;
+            let sport = u16::from_be_bytes([inner[inner_l4], inner[inner_l4 + 1]]);
+            let dport = u16::from_be_bytes([inner[inner_l4 + 2], inner[inner_l4 + 3]]);
+            Some((IpAddr::V6(dst.into()), dport, sport))
+        }
+        _ => None,
+    }
 }
 
 fn rfc1624_update_u16(hc: u16, old: u16, new: u16) -> u16 {
@@ -592,10 +678,7 @@ pub fn rewrite_ipv6_addr(packet: &mut [u8], new_ip: Ipv6Addr, is_src: bool) -> b
         }
         PROTO_ICMPV6 if l4 + 4 <= packet.len() => {
             if !is_src && packet[l4] < 128 && l4 + 8 + 40 <= packet.len() {
-                let inner_src = l4 + 8 + 8;
-                if packet[inner_src..inner_src + 16] == old_bytes {
-                    packet[inner_src..inner_src + 16].copy_from_slice(&new_bytes);
-                }
+                rewrite_embedded_ipv6_src(&mut packet[l4 + 8..], old_bytes, new_bytes);
                 let src = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).expect("v6 src"));
                 let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).expect("v6 dst"));
                 packet[l4 + 2..l4 + 4].copy_from_slice(&[0, 0]);
@@ -606,6 +689,29 @@ pub fn rewrite_ipv6_addr(packet: &mut [u8], new_ip: Ipv6Addr, is_src: bool) -> b
             }
         }
         _ => {}
+    }
+    true
+}
+
+fn rewrite_embedded_ipv6_src(inner: &mut [u8], old_bytes: [u8; 16], new_bytes: [u8; 16]) -> bool {
+    if inner.len() < 40 || (inner[0] >> 4) != 6 || inner[8..24] != old_bytes {
+        return false;
+    }
+    let l4_info = ipv6_l4_offset(inner);
+    inner[8..24].copy_from_slice(&new_bytes);
+    if let Some((next, l4)) = l4_info {
+        match next {
+            PROTO_TCP if l4 + 18 <= inner.len() => {
+                update_cksum_bytes(&mut inner[l4 + 16..l4 + 18], &old_bytes, &new_bytes, false);
+            }
+            PROTO_UDP if l4 + 8 <= inner.len() => {
+                update_cksum_bytes(&mut inner[l4 + 6..l4 + 8], &old_bytes, &new_bytes, true);
+            }
+            PROTO_ICMPV6 if l4 + 4 <= inner.len() => {
+                update_cksum_bytes(&mut inner[l4 + 2..l4 + 4], &old_bytes, &new_bytes, false);
+            }
+            _ => {}
+        }
     }
     true
 }
@@ -640,201 +746,5 @@ fn pseudo_l4_checksum_v6(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, payload: &[u8]
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::packet_io::memory;
-    use crate::vlan::icmp::{build_icmpv4_frag_needed, build_icmpv6_packet_too_big};
-    use std::time::Duration;
-
-    fn pseudo_v4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> u16 {
-        let mut buf = Vec::with_capacity(12 + l4.len());
-        buf.extend_from_slice(&src.octets());
-        buf.extend_from_slice(&dst.octets());
-        buf.push(0);
-        buf.push(proto);
-        buf.extend_from_slice(&(l4.len() as u16).to_be_bytes());
-        buf.extend_from_slice(l4);
-        internet_checksum(&buf)
-    }
-
-    fn build_ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> Vec<u8> {
-        let total = 20 + l4.len();
-        let mut pkt = vec![0u8; total];
-        pkt[0] = 0x45;
-        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-        pkt[6] = 0x40;
-        pkt[8] = 64;
-        pkt[9] = proto;
-        pkt[12..16].copy_from_slice(&src.octets());
-        pkt[16..20].copy_from_slice(&dst.octets());
-        let c = internet_checksum(&pkt[..20]);
-        pkt[10..12].copy_from_slice(&c.to_be_bytes());
-        pkt[20..].copy_from_slice(l4);
-        pkt
-    }
-
-    fn build_ipv6(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, l4: &[u8]) -> Vec<u8> {
-        let mut pkt = vec![0u8; 40 + l4.len()];
-        pkt[0] = 0x60;
-        pkt[4..6].copy_from_slice(&(l4.len() as u16).to_be_bytes());
-        pkt[6] = proto;
-        pkt[7] = 64;
-        pkt[8..24].copy_from_slice(&src.octets());
-        pkt[24..40].copy_from_slice(&dst.octets());
-        pkt[40..].copy_from_slice(l4);
-        pkt
-    }
-
-    #[test]
-    fn ipv4_tcp_udp_and_icmp_rewrites_match_full_recomputation() {
-        let old_src = Ipv4Addr::new(10, 0, 0, 2);
-        let new_src = Ipv4Addr::new(100, 64, 99, 3);
-        let dst = Ipv4Addr::new(172, 28, 50, 1);
-
-        let mut tcp = vec![0u8; 24];
-        tcp[0..2].copy_from_slice(&50000u16.to_be_bytes());
-        tcp[2..4].copy_from_slice(&8080u16.to_be_bytes());
-        tcp[12] = 0x50;
-        tcp[20..24].copy_from_slice(b"ping");
-        let c = pseudo_v4_checksum(old_src, dst, PROTO_TCP, &tcp);
-        tcp[16..18].copy_from_slice(&c.to_be_bytes());
-        let mut pkt = build_ipv4(old_src, dst, PROTO_TCP, &tcp);
-        assert!(rewrite_ipv4_addr(&mut pkt, new_src, true));
-        assert_eq!(internet_checksum(&pkt[..20]), 0);
-        let mut expected_l4 = pkt[20..].to_vec();
-        expected_l4[16..18].copy_from_slice(&[0, 0]);
-        assert_eq!(
-            &pkt[36..38],
-            &pseudo_v4_checksum(new_src, dst, PROTO_TCP, &expected_l4).to_be_bytes()
-        );
-
-        let mut udp = vec![0u8; 12];
-        udp[0..2].copy_from_slice(&40000u16.to_be_bytes());
-        udp[2..4].copy_from_slice(&53u16.to_be_bytes());
-        udp[4..6].copy_from_slice(&(12u16).to_be_bytes());
-        udp[8..12].copy_from_slice(b"test");
-        let uc = pseudo_v4_checksum(old_src, dst, PROTO_UDP, &udp);
-        udp[6..8].copy_from_slice(&uc.to_be_bytes());
-        let mut upkt = build_ipv4(old_src, dst, PROTO_UDP, &udp);
-        assert!(rewrite_ipv4_addr(&mut upkt, new_src, true));
-        let mut expected_udp = upkt[20..].to_vec();
-        expected_udp[6..8].copy_from_slice(&[0, 0]);
-        let want_uc = pseudo_v4_checksum(new_src, dst, PROTO_UDP, &expected_udp);
-        assert_eq!(
-            &upkt[26..28],
-            &(if want_uc == 0 { 0xffff } else { want_uc }).to_be_bytes()
-        );
-
-        // ICMPv4 Fragmentation Needed error rewrites outer dst and embedded src.
-        let mut icmp_err = build_icmpv4_frag_needed(dst, &pkt, 1280).unwrap();
-        assert!(rewrite_ipv4_addr(&mut icmp_err, old_src, false));
-        assert_eq!(internet_checksum(&icmp_err[..20]), 0);
-        assert_eq!(internet_checksum(&icmp_err[20..]), 0);
-        assert_eq!(&icmp_err[16..20], &old_src.octets());
-        assert_eq!(&icmp_err[40..44], &old_src.octets());
-        assert_eq!(internet_checksum(&icmp_err[28..48]), 0);
-    }
-
-    #[test]
-    fn ipv6_tcp_udp_and_icmpv6_rewrites_match_full_recomputation() {
-        let old_src = DEFAULT_TUN_IPV6;
-        let new_src: Ipv6Addr = "fd7a:115c:a1e0:10::3".parse().unwrap();
-        let dst: Ipv6Addr = "fd7a:115c:a1e0:10::2".parse().unwrap();
-
-        let mut tcp = vec![0u8; 24];
-        tcp[0..2].copy_from_slice(&51000u16.to_be_bytes());
-        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
-        tcp[12] = 0x50;
-        tcp[20..24].copy_from_slice(b"data");
-        let tc = pseudo_l4_checksum_v6(old_src, dst, PROTO_TCP, &tcp);
-        tcp[16..18].copy_from_slice(&tc.to_be_bytes());
-        let mut pkt = build_ipv6(old_src, dst, PROTO_TCP, &tcp);
-        assert!(rewrite_ipv6_addr(&mut pkt, new_src, true));
-        let mut check_tcp = pkt[40..].to_vec();
-        check_tcp[16..18].copy_from_slice(&[0, 0]);
-        assert_eq!(
-            &pkt[56..58],
-            &pseudo_l4_checksum_v6(new_src, dst, PROTO_TCP, &check_tcp).to_be_bytes()
-        );
-
-        let mut ptb = build_icmpv6_packet_too_big(dst, &pkt, 1280).unwrap();
-        assert!(rewrite_ipv6_addr(&mut ptb, old_src, false));
-        assert_eq!(&ptb[24..40], &old_src.octets());
-        assert_eq!(&ptb[56..72], &old_src.octets());
-        let mut check_icmp = ptb[40..].to_vec();
-        check_icmp[2..4].copy_from_slice(&[0, 0]);
-        assert_eq!(
-            &ptb[42..44],
-            &icmpv6_checksum(dst, old_src, &check_icmp).to_be_bytes()
-        );
-    }
-
-    #[tokio::test]
-    async fn longest_prefix_demux_isolates_vlans_and_proxy() {
-        let (host_tun, stack_tun) = memory::pair();
-        let (demux, mut proxy_io) = SingleTunDemux::spawn(stack_tun, DEFAULT_TUN_IPV4, None);
-        let (mut vlan_a_io, vlan_a_tx) = demux.create_vlan_io("a");
-        let (mut vlan_b_io, vlan_b_tx) = demux.create_vlan_io("b");
-        demux.update_routes(vec![
-            DemuxRoute {
-                cidr: "10.20.0.0/16".parse().unwrap(),
-                vlan_id: "a".into(),
-                virtual_ipv4: Some(Ipv4Addr::new(100, 64, 1, 2)),
-                virtual_ipv6: None,
-                tx: vlan_a_tx,
-            },
-            DemuxRoute {
-                cidr: "10.20.1.0/24".parse().unwrap(),
-                vlan_id: "b".into(),
-                virtual_ipv4: Some(Ipv4Addr::new(100, 64, 2, 2)),
-                virtual_ipv6: None,
-                tx: vlan_b_tx,
-            },
-        ]);
-
-        let echo = [8u8, 0, 0xf7, 0xff, 0, 0, 0, 0];
-        host_tun.inject(&build_ipv4(
-            DEFAULT_TUN_IPV4,
-            Ipv4Addr::new(10, 20, 1, 5),
-            PROTO_ICMPV4,
-            &echo,
-        ));
-        host_tun.inject(&build_ipv4(
-            DEFAULT_TUN_IPV4,
-            Ipv4Addr::new(10, 20, 2, 5),
-            PROTO_ICMPV4,
-            &echo,
-        ));
-        host_tun.inject(&build_ipv4(
-            DEFAULT_TUN_IPV4,
-            Ipv4Addr::new(8, 8, 8, 8),
-            PROTO_ICMPV4,
-            &echo,
-        ));
-
-        let mut buf = [0u8; 2048];
-        let n_b = tokio::time::timeout(Duration::from_secs(2), vlan_b_io.read_packet(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[12..16], &[100, 64, 2, 2]);
-        assert_eq!(&buf[16..20], &[10, 20, 1, 5]);
-        assert!(n_b > 20);
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), vlan_a_io.read_packet(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[12..16], &[100, 64, 1, 2]);
-        assert_eq!(&buf[16..20], &[10, 20, 2, 5]);
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), proxy_io.read_packet(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[12..16], &[10, 0, 0, 2]);
-        assert_eq!(&buf[16..20], &[8, 8, 8, 8]);
-
-        demux.shutdown();
-    }
-}
+#[path = "demux_tests.rs"]
+mod tests;

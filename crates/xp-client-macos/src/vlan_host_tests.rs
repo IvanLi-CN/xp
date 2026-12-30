@@ -2,7 +2,6 @@ use super::*;
 use crate::tun_helper::{RouteDnsOps, UtunAllocator, run_helper_server};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use xp_client::config::ClientConfig;
 use xp_client::profile::ResourceProfile;
 
 struct TestAlloc(AtomicU64);
@@ -200,7 +199,6 @@ async fn host_reconcile_handles_dual_vlan_overlap_tun_and_atomic_swap() {
             }
         ]
     });
-    let _: ClientConfig = sess.config().clone();
     sess.import_text_or_url(&proj.to_string()).await.unwrap();
     sess.set_vlan_enabled("vlan-a", true).unwrap();
     sess.set_vlan_subnet_mounted("vlan-a", "192.168.31.0/24", true)

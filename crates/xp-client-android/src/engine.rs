@@ -15,6 +15,7 @@ use xp_client::session::ClientSession;
 use xp_client::session_view::SessionView;
 use xp_client::unix_packet_io::UnixFdPacketIo;
 use xp_client::vlan::demux::IpNet;
+use xp_client::vlan::{VlanEvent, VlanStatusKind};
 use xp_transport::SocketProtector;
 
 /// Callback invoking Android `VpnService.protect(fd)` (or a test double).
@@ -100,13 +101,88 @@ pub struct SingleProcessAndroidEngine {
     active_protector: Mutex<Option<Arc<dyn SocketProtector>>>,
     reserved_local_proxy: Mutex<Option<std::net::TcpListener>>,
     vlan_host: Arc<AndroidVlanHost>,
-    physical_subnets: Mutex<Vec<IpNet>>,
-    host_callbacks: Mutex<Option<HostVpnCallbacks>>,
-    ui_observer: Mutex<Option<UiObserver>>,
-    connecting: Mutex<bool>,
+    physical_subnets: Arc<Mutex<Vec<IpNet>>>,
+    host_callbacks: Arc<Mutex<Option<HostVpnCallbacks>>>,
+    ui_observer: Arc<Mutex<Option<UiObserver>>>,
+    connecting: Arc<Mutex<bool>>,
     revoked: Mutex<bool>,
-    last_error: Mutex<Option<String>>,
-    cached_status: Mutex<(bool, u32, Vec<String>)>,
+    last_error: Arc<Mutex<Option<String>>>,
+    cached_status: Arc<Mutex<(bool, u32, Vec<String>)>>,
+    vlan_event_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SingleProcessAndroidEngine {
+    fn drop(&mut self) {
+        self.vlan_event_task.abort();
+    }
+}
+
+fn cache_session_status(
+    cached_status: &Mutex<(bool, u32, Vec<String>)>,
+    guard: &ClientSession,
+    min_payload_mtu: Option<u16>,
+) {
+    let apps = guard
+        .config()
+        .ingress
+        .as_ref()
+        .map(|i| i.disallowed_apps.clone())
+        .unwrap_or_default();
+    let base_mtu = u32::try_from(guard.config().tun.mtu).unwrap_or(1420);
+    let mtu = min_payload_mtu
+        .map(|m| base_mtu.min(u32::from(m)))
+        .unwrap_or(base_mtu);
+    *cached_status.lock().expect("cached_status") = (guard.is_connected(), mtu, apps);
+}
+
+fn emit_snapshot_shared(
+    rt: &tokio::runtime::Handle,
+    session: &Arc<AsyncMutex<ClientSession>>,
+    ui_observer: &Mutex<Option<UiObserver>>,
+    connecting: &Mutex<bool>,
+) {
+    let observer = ui_observer.lock().expect("observer").clone();
+    let is_connecting = *connecting.lock().expect("connecting");
+    if let Some(cb) = observer {
+        if let Ok(guard) = session.try_lock() {
+            let view = guard.snapshot_view(is_connecting);
+            drop(guard);
+            cb(&view);
+        } else {
+            let session = Arc::clone(session);
+            rt.spawn(async move {
+                let view = session.lock().await.snapshot_view(is_connecting);
+                cb(&view);
+            });
+        }
+    }
+}
+
+fn trigger_reload_shared(
+    rt: &tokio::runtime::Handle,
+    session: &Arc<AsyncMutex<ClientSession>>,
+    host_callbacks: &Mutex<Option<HostVpnCallbacks>>,
+    ui_observer: &Mutex<Option<UiObserver>>,
+    connecting: &Mutex<bool>,
+    last_error: &Mutex<Option<String>>,
+) -> Result<()> {
+    let cb = host_callbacks
+        .lock()
+        .expect("host_callbacks")
+        .as_ref()
+        .map(|c| Arc::clone(&c.reload_vpn));
+    let Some(reload) = cb else {
+        return Ok(());
+    };
+    *connecting.lock().expect("connecting") = true;
+    emit_snapshot_shared(rt, session, ui_observer, connecting);
+    if let Err(err) = reload() {
+        *connecting.lock().expect("connecting") = false;
+        *last_error.lock().expect("last_error") = Some(err.to_string());
+        emit_snapshot_shared(rt, session, ui_observer, connecting);
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl SingleProcessAndroidEngine {
@@ -147,19 +223,102 @@ impl SingleProcessAndroidEngine {
             let mtu = u32::try_from(session.config().tun.mtu).unwrap_or(1420);
             (session.is_connected(), mtu, apps)
         };
+        let (vlan_event_tx, mut vlan_event_rx) = tokio::sync::mpsc::unbounded_channel();
+        session.vlan_manager().set_event_sender(vlan_event_tx);
+
+        let session = Arc::new(AsyncMutex::new(session));
+        let physical_subnets = Arc::new(Mutex::new(Vec::new()));
+        let host_callbacks = Arc::new(Mutex::new(None));
+        let ui_observer = Arc::new(Mutex::new(None));
+        let connecting = Arc::new(Mutex::new(false));
+        let last_error = Arc::new(Mutex::new(startup_error));
+        let cached_status = Arc::new(Mutex::new(initial_status));
+
+        let ev_rt = rt.handle().clone();
+        let ev_session = Arc::clone(&session);
+        let ev_vlan_host = Arc::clone(&vlan_host);
+        let ev_subnets = Arc::clone(&physical_subnets);
+        let ev_callbacks = Arc::clone(&host_callbacks);
+        let ev_observer = Arc::clone(&ui_observer);
+        let ev_connecting = Arc::clone(&connecting);
+        let ev_last_error = Arc::clone(&last_error);
+        let ev_cached_status = Arc::clone(&cached_status);
+        let vlan_event_task = rt.handle().spawn(async move {
+            while let Some(event) = vlan_event_rx.recv().await {
+                let (should_reconcile, refresh_sub) = match event {
+                    VlanEvent::StateChanged { status, .. } => {
+                        (status == VlanStatusKind::Connected, false)
+                    }
+                    VlanEvent::RequestUnmount { vlan_id, reason } => {
+                        xp_client::client_log::info(format!(
+                            "android vlan unmount requested vlan={vlan_id} reason={reason:?}"
+                        ));
+                        (true, false)
+                    }
+                    VlanEvent::RefreshRequested { vlan_id, reason } => {
+                        xp_client::client_log::info(format!(
+                            "android vlan refresh requested vlan={vlan_id} reason={reason:?}"
+                        ));
+                        (true, true)
+                    }
+                };
+                let mut needs_reload = false;
+                if should_reconcile {
+                    let subnets = ev_subnets.lock().expect("physical_subnets").clone();
+                    let mut guard = ev_session.lock().await;
+                    if refresh_sub
+                        && guard.config().subscription.is_some()
+                        && let Err(err) = guard.refresh_subscription().await
+                    {
+                        xp_client::client_log::warn(format!(
+                            "android vlan subscription refresh failed: {err:#}"
+                        ));
+                    }
+                    let was_connected = guard.is_connected();
+                    match ev_vlan_host.reconcile(&mut guard, &subnets) {
+                        Ok(outcome) => {
+                            cache_session_status(
+                                &ev_cached_status,
+                                &guard,
+                                outcome.min_payload_mtu,
+                            );
+                            needs_reload = was_connected && outcome.needs_vpn_reload;
+                        }
+                        Err(err) => {
+                            xp_client::client_log::warn(format!(
+                                "android vlan reconcile failed: {err:#}"
+                            ));
+                        }
+                    }
+                }
+                if needs_reload {
+                    let _ = trigger_reload_shared(
+                        &ev_rt,
+                        &ev_session,
+                        &ev_callbacks,
+                        &ev_observer,
+                        &ev_connecting,
+                        &ev_last_error,
+                    );
+                }
+                emit_snapshot_shared(&ev_rt, &ev_session, &ev_observer, &ev_connecting);
+            }
+        });
+
         Ok(Self {
             rt,
-            session: Arc::new(AsyncMutex::new(session)),
+            session,
             active_protector: Mutex::new(None),
             reserved_local_proxy: Mutex::new(None),
             vlan_host,
-            physical_subnets: Mutex::new(Vec::new()),
-            host_callbacks: Mutex::new(None),
-            ui_observer: Mutex::new(None),
-            connecting: Mutex::new(false),
+            physical_subnets,
+            host_callbacks,
+            ui_observer,
+            connecting,
             revoked: Mutex::new(false),
-            last_error: Mutex::new(startup_error),
-            cached_status: Mutex::new(initial_status),
+            last_error,
+            cached_status,
+            vlan_event_task,
         })
     }
 
@@ -276,24 +435,14 @@ impl SingleProcessAndroidEngine {
     }
 
     pub fn request_host_reload_vpn(&self) -> Result<()> {
-        let cb = self
-            .host_callbacks
-            .lock()
-            .expect("host_callbacks")
-            .as_ref()
-            .map(|c| Arc::clone(&c.reload_vpn));
-        let Some(reload) = cb else {
-            return Ok(());
-        };
-        *self.connecting.lock().expect("connecting") = true;
-        self.emit_snapshot();
-        if let Err(err) = reload() {
-            *self.connecting.lock().expect("connecting") = false;
-            *self.last_error.lock().expect("last_error") = Some(err.to_string());
-            self.emit_snapshot();
-            return Err(err);
-        }
-        Ok(())
+        trigger_reload_shared(
+            self.rt.handle(),
+            &self.session,
+            &self.host_callbacks,
+            &self.ui_observer,
+            &self.connecting,
+            &self.last_error,
+        )
     }
 
     pub fn request_host_copy_text(&self, text: &str) -> Result<()> {
@@ -537,20 +686,11 @@ impl SingleProcessAndroidEngine {
     }
 
     fn emit_snapshot(&self) {
-        let observer = self.ui_observer.lock().expect("observer").clone();
-        let connecting = *self.connecting.lock().expect("connecting");
-        if let Some(cb) = observer {
-            if let Ok(guard) = self.session.try_lock() {
-                let view = guard.snapshot_view(connecting);
-                drop(guard);
-                cb(&view);
-            } else {
-                let session = Arc::clone(&self.session);
-                self.rt.spawn(async move {
-                    let view = session.lock().await.snapshot_view(connecting);
-                    cb(&view);
-                });
-            }
-        }
+        emit_snapshot_shared(
+            self.rt.handle(),
+            &self.session,
+            &self.ui_observer,
+            &self.connecting,
+        );
     }
 }

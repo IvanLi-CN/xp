@@ -417,17 +417,21 @@ pub(crate) fn ensure_virtual_lan_allows_runtime(
     else {
         return Ok(());
     };
-    serde_json::from_slice::<serde_json::Value>(&desired).map_err(|error| unreadable(&error))?;
+    let state = parse_virtual_lan_hub_state(&desired).map_err(|error| unreadable(&error))?;
+    if state.virtual_lans.is_empty() {
+        return Ok(());
+    }
     if !crate::cluster_metadata::ClusterPaths::new(&data_dir)
         .metadata_json
         .exists()
     {
-        return Ok(());
+        return Err(unreadable(
+            &"cluster metadata missing while virtual_lans are configured",
+        ));
     }
     let cluster = crate::cluster_metadata::ClusterMetadata::load(&data_dir)
         .map_err(|error| unreadable(&error))?;
-    let vlan_ids = configured_virtual_lan_hubs(&desired, &cluster.node_id)
-        .map_err(|error| unreadable(&error))?;
+    let vlan_ids = state.local_hubs(&cluster.node_id);
     if vlan_ids.is_empty() {
         return Ok(());
     }
@@ -441,24 +445,28 @@ pub(crate) fn ensure_virtual_lan_allows_runtime(
     ))
 }
 
-fn configured_virtual_lan_hubs(desired: &[u8], local_node_id: &str) -> anyhow::Result<Vec<String>> {
-    #[derive(Deserialize)]
-    struct State {
-        #[serde(default)]
-        virtual_lans: std::collections::BTreeMap<String, VirtualLanHubOwner>,
-    }
+#[derive(Deserialize)]
+struct VirtualLanHubState {
+    #[serde(default)]
+    virtual_lans: std::collections::BTreeMap<String, VirtualLanHubOwner>,
+}
 
-    #[derive(Deserialize)]
-    struct VirtualLanHubOwner {
-        hub_node_id: String,
-    }
+#[derive(Deserialize)]
+struct VirtualLanHubOwner {
+    hub_node_id: String,
+}
 
-    let state: State = serde_json::from_slice(desired)?;
-    Ok(state
-        .virtual_lans
-        .into_iter()
-        .filter_map(|(id, vlan)| (vlan.hub_node_id == local_node_id).then_some(id))
-        .collect())
+impl VirtualLanHubState {
+    fn local_hubs(self, local_node_id: &str) -> Vec<String> {
+        self.virtual_lans
+            .into_iter()
+            .filter_map(|(id, vlan)| (vlan.hub_node_id == local_node_id).then_some(id))
+            .collect()
+    }
+}
+
+fn parse_virtual_lan_hub_state(desired: &[u8]) -> anyhow::Result<VirtualLanHubState> {
+    Ok(serde_json::from_slice(desired)?)
 }
 
 pub async fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result<(), ExitError> {

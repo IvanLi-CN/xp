@@ -563,3 +563,123 @@ fn android_vlan_key_overlap_suspension_ipv6_routes_and_mtu_clamping() {
     engine.stop_vpn();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn android_vlan_event_loop_unmounts_routes_and_requests_reload_on_unmount() {
+    use crate::engine::HostVpnCallbacks;
+    use xp_client_ui::platform::VlanSubnetHostState;
+
+    let dir = scratch_dir("vlan-event");
+    let cfg_path = dir.join("config.json");
+    let engine = SingleProcessAndroidEngine::new(cfg_path, ResourceProfile::Soft).expect("engine");
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let reloads_cb = Arc::clone(&reloads);
+    engine.set_host_callbacks(HostVpnCallbacks {
+        token: 1,
+        start_vpn: Arc::new(|| Ok(())),
+        stop_vpn: Arc::new(|| Ok(())),
+        reload_vpn: Arc::new(move || {
+            reloads_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+        copy_text: Arc::new(|_| Ok(())),
+    });
+
+    let proj = r#"{
+        "schema_version": 1,
+        "generation": "gen-ev-1",
+        "endpoints": [{
+            "id": "ep-hub",
+            "name": "hub",
+            "node_id": "n1",
+            "address": "198.51.100.10:8443",
+            "transport": {
+                "kind": "hysteria2",
+                "server_name": "hub.example.com",
+                "auth": "u:p"
+            }
+        }],
+        "policy": { "interval_secs": 86400, "preferred_selected": "ep-hub" },
+        "virtual_lans": [{
+            "cluster_id": "c1",
+            "user_id": "u1",
+            "vlan_id": "vlan-ev",
+            "name": "Event VLAN",
+            "virtual_ipv4_cidr": "100.64.99.0/24",
+            "virtual_ipv6_cidr": "fd7a:115c:a1e0:99::/64",
+            "peer_id": "p1",
+            "virtual_ipv4": "100.64.99.3",
+            "virtual_ipv6": "fd7a:115c:a1e0:99::3",
+            "hub_node_id": "n1",
+            "hub_endpoint_ids": ["ep-hub"],
+            "exported_subnets": [],
+            "remote_subnets": [
+                { "cidr": "172.28.50.0/24", "label": "VM Demo", "peer_id": "p2" }
+            ],
+            "payload_mtu": 1280
+        }]
+    }"#;
+
+    engine.runtime_handle().block_on(async {
+        let session = engine.session();
+        let mut s = session.lock().await;
+        s.import_text_or_url(proj).await.expect("import proj");
+        s.set_vlan_enabled("vlan-ev", true).unwrap();
+        s.set_vlan_subnet_mounted("vlan-ev", "172.28.50.0/24", true)
+            .unwrap();
+    });
+
+    let (tun_fd, _peer) = dgram_pair();
+    engine
+        .start_vpn_with_fd(tun_fd, Arc::new(|_fd| Ok(true)))
+        .expect("start vpn");
+    assert_eq!(engine.status_payload().mtu, 1280);
+    assert_eq!(
+        engine.vlan_host_overlay().subnet_states[&("vlan-ev".into(), "172.28.50.0/24".into())],
+        VlanSubnetHostState::Mounted
+    );
+
+    // Emit VlanEvent::RequestUnmount via MissingHubMembership (no manual reconcile call).
+    let missing_hub = proj.replace(
+        "\"hub_endpoint_ids\": [\"ep-hub\"]",
+        "\"hub_endpoint_ids\": []",
+    );
+    engine.runtime_handle().block_on(async {
+        let session = engine.session();
+        let mut s = session.lock().await;
+        s.import_text_or_url(&missing_hub)
+            .await
+            .expect("import missing hub");
+    });
+
+    engine.runtime_handle().block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let state = engine
+                .vlan_host_overlay()
+                .subnet_states
+                .get(&("vlan-ev".into(), "172.28.50.0/24".into()))
+                .copied();
+            if state == Some(VlanSubnetHostState::Unmounted) && reloads.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "event loop did not unmount/reload: state={state:?} reloads={}",
+                reloads.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+
+    let priority = engine
+        .runtime_handle()
+        .block_on(async { engine.session().lock().await.vlan_priority_cidrs() });
+    assert!(priority.is_empty());
+    assert!(engine.status_payload().vlan_ipv6_routes.is_empty());
+    assert_eq!(engine.status_payload().mtu, 1420);
+
+    engine.stop_vpn();
+    let _ = std::fs::remove_dir_all(&dir);
+}

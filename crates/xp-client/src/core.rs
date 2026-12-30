@@ -46,7 +46,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     ));
     let vlan_manager = Arc::new(VlanManager::new(
         Arc::new(RealHubDialer),
-        true,
+        cfg!(target_os = "linux"),
         VlanManagerTiming::default(),
     ));
     let peer_seed = config

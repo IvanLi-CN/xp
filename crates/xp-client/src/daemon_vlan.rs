@@ -27,6 +27,7 @@ pub struct VlanNftSpec {
 /// Result of checking one Virtual LAN's prefixes against `br-lan` and OpenWrt DNS VIPs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VlanConflictReport {
+    pub allowed_virtual_routes: Vec<IpNet>,
     pub allowed_remote_routes: Vec<IpNet>,
     pub conflicts: Vec<String>,
 }
@@ -50,7 +51,7 @@ pub fn allocate_vlan_iface_name(
 
 /// Returns true if two same-family prefixes overlap in either direction.
 pub fn prefixes_overlap(left: IpNet, right: IpNet) -> bool {
-    match (left, right) {
+    match (left.trunc(), right.trunc()) {
         (IpNet::V4(a), IpNet::V4(b)) => a.contains(&b) || b.contains(&a),
         (IpNet::V6(a), IpNet::V6(b)) => a.contains(&b) || b.contains(&a),
         _ => false,
@@ -64,6 +65,7 @@ pub fn check_linux_vlan_conflicts(
     reserved_vips: &[IpNet],
 ) -> VlanConflictReport {
     let mut conflicts = Vec::new();
+    let mut allowed_virtual_routes = Vec::new();
     let mut allowed_remote_routes = Vec::new();
     for v_cidr_raw in [
         vlan.virtual_ipv4_cidr.as_deref(),
@@ -72,24 +74,29 @@ pub fn check_linux_vlan_conflicts(
     .into_iter()
     .flatten()
     {
-        if let Ok(net) = v_cidr_raw.parse::<IpNet>() {
-            for reserved in reserved_vips {
-                if prefixes_overlap(net, *reserved) {
-                    conflicts.push(format!(
-                        "{}: virtual cidr {net} overlaps reserved vip {reserved}",
-                        vlan.vlan_id
-                    ));
-                }
-            }
-            for local in local_cidrs {
-                if prefixes_overlap(net, *local) {
-                    conflicts.push(format!(
-                        "{}: virtual cidr {net} overlaps local subnet {local}",
-                        vlan.vlan_id
-                    ));
-                }
-            }
+        let Ok(net) = v_cidr_raw.parse::<IpNet>() else {
+            conflicts.push(format!(
+                "{}: invalid virtual cidr '{v_cidr_raw}'",
+                vlan.vlan_id
+            ));
+            continue;
+        };
+        let norm = net.trunc();
+        if let Some(hit) = reserved_vips.iter().find(|r| prefixes_overlap(norm, **r)) {
+            conflicts.push(format!(
+                "{}: virtual cidr {norm} skipped (overlaps reserved vip {hit})",
+                vlan.vlan_id
+            ));
+            continue;
         }
+        if let Some(hit) = local_cidrs.iter().find(|l| prefixes_overlap(norm, **l)) {
+            conflicts.push(format!(
+                "{}: virtual cidr {norm} skipped (overlaps local subnet {hit})",
+                vlan.vlan_id
+            ));
+            continue;
+        }
+        allowed_virtual_routes.push(norm);
     }
     for remote in &vlan.remote_subnets {
         let Ok(net) = remote.cidr.parse::<IpNet>() else {
@@ -99,23 +106,25 @@ pub fn check_linux_vlan_conflicts(
             ));
             continue;
         };
-        if let Some(hit) = reserved_vips.iter().find(|r| prefixes_overlap(net, **r)) {
+        let norm = net.trunc();
+        if let Some(hit) = reserved_vips.iter().find(|r| prefixes_overlap(norm, **r)) {
             conflicts.push(format!(
-                "{}: remote subnet {net} skipped (overlaps reserved vip {hit})",
+                "{}: remote subnet {norm} skipped (overlaps reserved vip {hit})",
                 vlan.vlan_id
             ));
             continue;
         }
-        if let Some(hit) = local_cidrs.iter().find(|l| prefixes_overlap(net, **l)) {
+        if let Some(hit) = local_cidrs.iter().find(|l| prefixes_overlap(norm, **l)) {
             conflicts.push(format!(
-                "{}: remote subnet {net} skipped (overlaps local subnet {hit})",
+                "{}: remote subnet {norm} skipped (overlaps local subnet {hit})",
                 vlan.vlan_id
             ));
             continue;
         }
-        allowed_remote_routes.push(net);
+        allowed_remote_routes.push(norm);
     }
     VlanConflictReport {
+        allowed_virtual_routes,
         allowed_remote_routes,
         conflicts,
     }
@@ -508,14 +517,8 @@ mod platform {
             };
             let report = check_linux_vlan_conflicts(vlan, local_cidrs, reserved_vips);
             let mut nets = Vec::new();
-            for raw in [
-                vlan.virtual_ipv4_cidr.as_deref(),
-                vlan.virtual_ipv6_cidr.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Ok(net) = raw.parse::<IpNet>() {
+            for net in report.allowed_virtual_routes {
+                if config.vlan_virtual_cidr_mounted(&vlan.vlan_id, &net.to_string()) {
                     nets.push(net);
                 }
             }
@@ -775,8 +778,38 @@ mod tests {
         assert!(hit_vip.conflicts.iter().any(|c| c.contains("10.99.0.9/32")));
 
         let clean = check_linux_vlan_conflicts(&sample_vlan("10.10.0.0/24"), &local, &reserved);
+        assert_eq!(clean.allowed_virtual_routes.len(), 2);
         assert_eq!(clean.allowed_remote_routes.len(), 1);
         assert!(clean.conflicts.is_empty());
+
+        let mut virtual_overlap = sample_vlan("10.10.0.0/24");
+        virtual_overlap.virtual_ipv4_cidr = Some("10.99.0.0/24".into());
+        let hit_virtual = check_linux_vlan_conflicts(&virtual_overlap, &local, &reserved);
+        assert_eq!(
+            hit_virtual.allowed_virtual_routes,
+            vec!["fd7a:115c:a1e0:10::/64".parse().unwrap()]
+        );
+        assert!(
+            hit_virtual
+                .conflicts
+                .iter()
+                .any(|c| c.contains("virtual cidr 10.99.0.0/24 skipped"))
+        );
+
+        let mut local_virtual_overlap = sample_vlan("10.10.0.0/24");
+        local_virtual_overlap.virtual_ipv4_cidr = Some("192.168.31.1/24".into());
+        let hit_local_virtual =
+            check_linux_vlan_conflicts(&local_virtual_overlap, &local, &reserved);
+        assert_eq!(
+            hit_local_virtual.allowed_virtual_routes,
+            vec!["fd7a:115c:a1e0:10::/64".parse().unwrap()]
+        );
+        assert!(
+            hit_local_virtual
+                .conflicts
+                .iter()
+                .any(|c| c.contains("virtual cidr 192.168.31.0/24 skipped"))
+        );
     }
 
     #[test]

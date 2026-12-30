@@ -17,7 +17,7 @@ use xp_client::config::ProjectedVirtualLan;
 use xp_client::session::ClientSession;
 use xp_client::unix_packet_io::UtunPacketIo;
 use xp_client::vlan::manager::VlanManager;
-use xp_client::vlan::{UnmountReason, VlanEvent, VlanStatusKind};
+use xp_client::vlan::{VlanEvent, VlanStatusKind};
 use xp_client::vlan_config::ensure_subnet_export_allowed_for;
 use xp_client_ui::platform::VlanHostOverlay;
 use xp_proxy_core::socket_protect::IfIndexSocketProtector;
@@ -384,8 +384,7 @@ impl MacosVlanHost {
                         }
                         host.fire_notify();
                     }
-                    VlanEvent::RequestUnmount { reason, .. } => {
-                        let _ = reason;
+                    VlanEvent::RequestUnmount { reason: _, .. } => {
                         let mut guard = session.lock().await;
                         let _ = host.reconcile(&mut guard);
                         drop(guard);
@@ -402,7 +401,6 @@ impl MacosVlanHost {
                         let _ = host.reconcile(&mut guard);
                         drop(guard);
                         host.fire_notify();
-                        let _ = matches!(reason, UnmountReason::PeerRevoked);
                     }
                 }
             }
