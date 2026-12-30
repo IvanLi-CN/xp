@@ -209,7 +209,7 @@ async fn wait_for_socket(socket: &Path, deadline: Duration) {
 /// the capability it is supposed to advertise for this snapshot.
 async fn publish_and_verify(socket: &Path, endpoint: &Endpoint, user: &User) {
     use std::collections::BTreeMap;
-    use xp::native_proxy_supervisor::{build_snapshot, publish_snapshot};
+    use xp::native_proxy_supervisor::{VirtualLanSnapshotInput, build_snapshot, publish_snapshot};
 
     let users = BTreeMap::from([(user.user_id.clone(), user.clone())]);
     let snapshot = build_snapshot(
@@ -219,6 +219,7 @@ async fn publish_and_verify(socket: &Path, endpoint: &Endpoint, user: &User) {
         &[membership()],
         CLUSTER_CA_KEY,
         None,
+        VirtualLanSnapshotInput::default(),
     )
     .expect("snapshot builds");
     assert!(

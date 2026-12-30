@@ -85,7 +85,7 @@ short_id=0123456789abcdef
 
 cat > snapshot.json <<EOF
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "generation": 1,
   "listeners": [
     {
@@ -277,7 +277,7 @@ python3 - "$WORK/client.sock" <<'PY'
 import json, socket, struct, sys
 sock = socket.socket(socket.AF_UNIX)
 sock.connect(sys.argv[1])
-body = json.dumps({"protocol_version": 1, "request_id": 1,
+body = json.dumps({"protocol_version": 2, "request_id": 1,
                    "operation": {"kind": "status"}}).encode()
 sock.sendall(struct.pack(">I", len(body)) + body)
 def read_exact(count):

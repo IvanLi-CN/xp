@@ -556,6 +556,7 @@ async fn xp_published_snapshot_attributes_traffic_through_the_native_proxy() {
         std::slice::from_ref(&membership),
         CLUSTER_CA_KEY,
         None,
+        xp::native_proxy_supervisor::VirtualLanSnapshotInput::default(),
     )
     .expect("XP builds the SS2022 snapshot");
     assert_eq!(

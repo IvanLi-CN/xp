@@ -123,6 +123,9 @@ pub fn snapshot_v3(
             .collect(),
         managed_tls_fallback_ready: Some(true),
         managed_tls_fallback_reason: None,
+        cluster_id: String::new(),
+        node_id: String::new(),
+        virtual_lans: Vec::new(),
     }
 }
 

@@ -58,7 +58,7 @@ server_json="{
 
 cat > snapshot.json <<EOF
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "generation": 1,
   "listeners": [
     {
@@ -196,7 +196,7 @@ def request(operation):
     sock.settimeout(20)
     sock.connect(path)
     sock.sendall(frame(json.dumps({
-        "protocol_version": 1,
+        "protocol_version": 2,
         "request_id": 1,
         "operation": operation,
     }).encode()))
