@@ -231,6 +231,8 @@ async fn notify_network_changed_resets_stale_health_and_keeps_active_on_error() 
             profile: ResourceProfile::Soft,
             protector: None,
             local_proxy_listen: None,
+            vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
         },
     )
     .await
