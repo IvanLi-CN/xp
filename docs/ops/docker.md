@@ -61,6 +61,9 @@ xp-ops container run
 - When `XP_ENABLE_CLOUDFLARE=true` and `XP_API_BASE_URL` is unset, it becomes `https://<XP_CLOUDFLARE_HOSTNAME>`
 - When `XP_ACCESS_HOST` is unset, it is derived from `XP_CLOUDFLARE_HOSTNAME` or `XP_API_BASE_URL`
 - `XP_VLESS_CANARY_BIND` defaults to `127.0.0.1:39043`
+- `XP_RAFT_ENABLE_ELECT` defaults to `true` and is forwarded by both shipped Compose templates;
+  set `false` on a non-bootstrap voter to suppress automatic timeout elections while keeping at
+  least two stable `enable_elect=true` voters (manual `xp-ops xp transfer-leader` still works).
 - When `XP_CLOUDFLARE_DDNS_ENABLED=true`, `xp-ops container run` writes the runtime DDNS token file before starting `xp` and injects the resolved `XP_CLOUDFLARE_DDNS_ZONE_ID`
 - Xray defaults to `GOMEMLIMIT=48MiB` and `GOGC=100`; cloudflared defaults to
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and disabled management diagnostics. The image

@@ -498,6 +498,17 @@ pub struct Config {
     pub quota_auto_unban: bool,
 
     #[arg(
+        long = "raft-enable-elect",
+        global = true,
+        env = "XP_RAFT_ENABLE_ELECT",
+        value_name = "BOOL",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub raft_enable_elect: bool,
+
+    #[arg(
         long = "ip-geo-enabled",
         global = true,
         env = "XP_IP_GEO_ENABLED",
@@ -608,6 +619,7 @@ mod tests {
         assert!(!cli.config.endpoint_probe_skip_self_test);
         assert_eq!(cli.config.quota_poll_interval_secs, 10);
         assert!(cli.config.quota_auto_unban);
+        assert!(cli.config.raft_enable_elect);
         assert!(!cli.config.ip_geo_enabled);
         assert_eq!(cli.config.ip_geo_origin, "https://api.country.is");
     }
@@ -761,5 +773,41 @@ mod tests {
     fn parses_quota_auto_unban_as_bool_value() {
         let cli = Cli::try_parse_from(["xp", "--quota-auto-unban", "false"]).unwrap();
         assert!(!cli.config.quota_auto_unban);
+    }
+
+    #[test]
+    fn parses_raft_enable_elect_as_bool_value() {
+        let disabled = Cli::try_parse_from(["xp", "--raft-enable-elect", "false"]).unwrap();
+        assert!(!disabled.config.raft_enable_elect);
+
+        let enabled = Cli::try_parse_from(["xp", "--raft-enable-elect", "true"]).unwrap();
+        assert!(enabled.config.raft_enable_elect);
+    }
+
+    #[test]
+    fn rejects_invalid_raft_enable_elect() {
+        for raw in ["invalid", "", "2", "flase"] {
+            let err = Cli::try_parse_from(["xp", "--raft-enable-elect", raw]).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--raft-enable-elect"),
+                "expected error for {raw:?} to mention --raft-enable-elect, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn raft_enable_elect_binds_expected_env_var() {
+        use clap::CommandFactory;
+
+        let cmd = Cli::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "raft_enable_elect")
+            .expect("raft_enable_elect argument");
+        assert_eq!(
+            arg.get_env(),
+            Some(std::ffi::OsStr::new("XP_RAFT_ENABLE_ELECT"))
+        );
     }
 }

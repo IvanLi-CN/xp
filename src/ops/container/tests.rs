@@ -507,6 +507,7 @@ fn build_runtime_env_forwards_vless_canary_and_default_endpoint_settings() {
         ("XP_DEFAULT_VLESS_SERVER_NAMES", "cdn-a.example.test"),
         ("XP_DEFAULT_VLESS_FINGERPRINT", "firefox"),
         ("XP_DEFAULT_SS_PORT", "53843"),
+        ("XP_RAFT_ENABLE_ELECT", "false"),
     ]);
 
     let runtime_env = build_runtime_env(&env, None);
@@ -557,6 +558,10 @@ fn build_runtime_env_forwards_vless_canary_and_default_endpoint_settings() {
     assert_eq!(
         runtime_env.get("XP_DEFAULT_SS_PORT").map(String::as_str),
         Some("53843")
+    );
+    assert_eq!(
+        runtime_env.get("XP_RAFT_ENABLE_ELECT").map(String::as_str),
+        Some("false")
     );
     assert_eq!(
         runtime_env.get("XP_XRAY_GOMEMLIMIT").map(String::as_str),

@@ -15,6 +15,7 @@ pub(super) fn build_runtime_env(
         "XP_DEFAULT_VLESS_SERVER_NAMES",
         "XP_DEFAULT_VLESS_FINGERPRINT",
         "XP_DEFAULT_SS_PORT",
+        "XP_RAFT_ENABLE_ELECT",
         "XP_XRAY_GOMEMLIMIT",
         "XP_XRAY_GOGC",
         "XP_CLOUDFLARED_GOMEMLIMIT",

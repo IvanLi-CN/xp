@@ -952,3 +952,6 @@ async fn post_join_public_api_probe_reports_timeouts_as_recoverable_failure() {
     .unwrap_err();
     assert!(err.message.contains("post_join_health_failed"));
 }
+
+#[path = "raft_enable_elect_tests.rs"]
+mod raft_enable_elect_tests;

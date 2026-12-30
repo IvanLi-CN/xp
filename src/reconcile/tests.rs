@@ -257,10 +257,7 @@ fn test_store_init(
         node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
         access_host: xp_test_fixtures::label_empty().to_owned(),
         api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
-        vless_canary_bind: SocketAddr::from((
-            [127, 0, 0, 1],
-            crate::config::DEFAULT_VLESS_CANARY_BIND_PORT,
-        )),
+        vless_canary_bind: crate::config::DEFAULT_VLESS_CANARY_BIND.parse().unwrap(),
         vless_canary_acme_directory_url: "https://acme-v02.api.letsencrypt.org/directory"
             .to_string(),
         vless_canary_acme_contact_email: String::new(),
@@ -286,6 +283,7 @@ fn test_store_init(
         endpoint_probe_skip_self_test: false,
         quota_poll_interval_secs: 10,
         quota_auto_unban: true,
+        raft_enable_elect: true,
         ip_geo_enabled: false,
         ip_geo_origin: "https://api.country.is".to_string(),
     });

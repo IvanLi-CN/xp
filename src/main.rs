@@ -493,13 +493,14 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
     .with_snapshot_install_reservation(reconcile.snapshot_installing())
     .with_mesh_epoch_barrier(reconcile.mesh_epoch_barrier());
     let mesh_client = raft_network.mesh_client();
-    let raft = xp::raft::runtime::start_raft(
+    let raft = xp::raft::runtime::start_raft_with_options(
         &config.data_dir,
         cluster.cluster_id.clone(),
         raft_id,
         store.clone(),
         reconcile.clone(),
         raft_network,
+        xp::raft::runtime::RaftRuntimeOptions::new(config.raft_enable_elect),
     )
     .await?;
 

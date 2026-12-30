@@ -209,6 +209,7 @@ pub(super) fn test_config(data_dir: PathBuf) -> Config {
         endpoint_probe_skip_self_test: false,
         quota_poll_interval_secs: 10,
         quota_auto_unban: true,
+        raft_enable_elect: true,
         ip_geo_enabled: false,
         ip_geo_origin: "https://api.country.is".to_string(),
     }
