@@ -64,6 +64,10 @@ fn group_view(
     health: Option<&HealthRegistry>,
 ) -> PolicyGroupView {
     let is_select = group.kind == GroupType::Select;
+    let is_dynamic = matches!(
+        group.kind,
+        GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+    );
     let is_global_active = group.name == "GLOBAL" && config.routing.mode == RoutingMode::Global;
     let kind_label = if group.name == "GLOBAL" {
         if is_global_active {
@@ -111,7 +115,11 @@ fn group_view(
         let dry_resolved = compiled.resolve_target_dry_run_readonly(&target);
         let (dry_leaf, _) = resolved_label_and_latency(&dry_resolved, endpoint_names, None, None);
         let dry_resolution = format_resolution(dry_member.as_ref(), &dry_leaf, endpoint_names);
-        let text = if dry_resolved != resolved || dry_member != group.locked {
+        let locked_unavailable = resolved == ResolvedTarget::Reject
+            && !matches!(group.locked, Some(GroupMember::Reject));
+        let text = if locked_unavailable {
+            format!("已锁定成员不可用（已阻断），演练会切到：{dry_resolution}")
+        } else if dry_resolved != resolved || dry_member != group.locked {
             format!("演练会切到：{dry_resolution}")
         } else {
             "演练与锁定一致（未触发回退）".to_owned()
@@ -215,6 +223,7 @@ fn group_view(
         name: group.name.clone(),
         kind_label,
         is_select,
+        is_dynamic,
         is_global_active,
         hidden,
         order_index,

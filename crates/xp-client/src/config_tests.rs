@@ -914,3 +914,71 @@ fn validate_rejects_dialer_proxy_cycles_and_hysteria2_chaining() {
         .expect_err("group cycle must fail");
     assert!(err.to_string().contains("cycle"), "{err}");
 }
+
+#[test]
+fn validate_catches_depth_five_chain_regardless_of_endpoint_order() {
+    let mk_ss = |id: &str, dp: Option<&str>| Endpoint {
+        id: id.into(),
+        name: id.into(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: ServerConfig {
+            address: "198.51.100.10:8388".into(),
+            dialer_proxy: dp.map(str::to_owned),
+            transport: TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".into(),
+            },
+        },
+    };
+    let mut cfg = config();
+    // Ordered so B..F are memoized before A is visited (A -> B -> C -> D -> E -> F, depth 5).
+    cfg.endpoints = vec![
+        mk_ss("B", Some("C")),
+        mk_ss("C", Some("D")),
+        mk_ss("D", Some("E")),
+        mk_ss("E", Some("F")),
+        mk_ss("F", None),
+        mk_ss("A", Some("B")),
+    ];
+    cfg.selected = "A".into();
+    let err = cfg
+        .validate_with(ResourceProfile::Soft)
+        .expect_err("depth-5 chain must fail even when suffix is validated first");
+    assert!(err.to_string().contains("maximum depth"), "{err}");
+}
+
+#[test]
+fn endpoint_fingerprints_change_when_relay_hop_changes() {
+    let mk_ss = |id: &str, addr: &str, dp: Option<&str>| Endpoint {
+        id: id.into(),
+        name: id.into(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: ServerConfig {
+            address: addr.into(),
+            dialer_proxy: dp.map(str::to_owned),
+            transport: TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".into(),
+            },
+        },
+    };
+    let mut cfg = config();
+    cfg.endpoints = vec![
+        mk_ss("hop", "198.51.100.10:8388", None),
+        mk_ss("chain", "198.51.100.11:8388", Some("Relay")),
+    ];
+    cfg.routing.proxy_groups = vec![basic_group(
+        "Relay",
+        crate::policy_groups::GroupType::UrlTest,
+        vec!["hop"],
+        None,
+    )];
+    let before = cfg.endpoint_fingerprints();
+    cfg.endpoints[0].server.address = "198.51.100.99:8388".into();
+    let after = cfg.endpoint_fingerprints();
+    assert_ne!(before.get("chain"), after.get("chain"));
+}

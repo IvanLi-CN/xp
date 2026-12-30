@@ -842,6 +842,8 @@ async fn snapshot_dialer_proxy_tunnels_two_ss2022_hops_end_to_end() {
     let snapshot = crate::config::build_routing_snapshot(&cfg, ResourceProfile::Soft)
         .await
         .expect("snapshot");
+    let weak_chain = Arc::downgrade(snapshot.pools.get("land-ss-chain").expect("chain pool"));
+    let weak_hop = Arc::downgrade(snapshot.pools.get("hop-ss").expect("hop pool"));
     let chain_pool = snapshot.pools.get("land-ss-chain").expect("chain pool");
     let mut flow = chain_pool
         .connect(&xp_transport::Target::new("127.0.0.1", echo_addr.port()))
@@ -855,6 +857,12 @@ async fn snapshot_dialer_proxy_tunnels_two_ss2022_hops_end_to_end() {
     assert!(
         landing_hits.load(Ordering::SeqCst) >= 1,
         "must traverse landing"
+    );
+    drop(flow);
+    drop(snapshot);
+    assert!(
+        weak_chain.upgrade().is_none() && weak_hop.upgrade().is_none(),
+        "DialerRegistry must not hold strong Pool cycle after snapshot drop"
     );
     hop_task.abort();
     landing_task.abort();

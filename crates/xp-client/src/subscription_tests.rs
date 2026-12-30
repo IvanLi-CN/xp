@@ -862,3 +862,33 @@ rules:
         .expect("us5 group");
     assert_eq!(us5.proxies, vec!["us5-ss", "us5-ss-chain"]);
 }
+
+#[test]
+fn mihomo_import_prunes_diamond_depth_five_dialer_proxy_chain() {
+    let mk = |name: &str, dp: Option<&str>| {
+        let mut line = format!(
+            "  - name: {name}\n    type: ss\n    server: 198.51.100.10\n    port: 8388\n    \
+             cipher: 2022-blake3-aes-128-gcm\n    \
+             password: \"AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg==\"\n"
+        );
+        if let Some(dp) = dp {
+            line.push_str(&format!("    dialer-proxy: {dp}\n"));
+        }
+        line
+    };
+    let mut profile = String::from("mode: rule\nproxies:\n");
+    profile.push_str(&mk("F", None));
+    profile.push_str(&mk("E", Some("F")));
+    profile.push_str(&mk("D", Some("E")));
+    profile.push_str(&mk("C", Some("D")));
+    profile.push_str(&mk("B", Some("C")));
+    profile.push_str(&mk("A", Some("G")));
+    profile.push_str(
+        "proxy-groups:\n  - name: G\n    type: select\n    proxies:\n      - C\n      - B\n\
+         rules:\n  - MATCH,F\n",
+    );
+    let report = import_mihomo(&profile, "").expect("import");
+    let names: Vec<&str> = report.endpoints.iter().map(|e| e.name.as_str()).collect();
+    assert!(!names.contains(&"A"), "depth-5 A must be pruned: {names:?}");
+    assert!(names.contains(&"B"), "depth-4 B must remain: {names:?}");
+}

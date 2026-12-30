@@ -14,11 +14,12 @@ use std::path::Path;
 
 #[path = "snapshot_build.rs"]
 mod snapshot_build;
+pub(crate) use snapshot_build::{
+    MAX_DIALER_CHAIN_DEPTH, build_pool_with_protector, build_routing_snapshot_with_health,
+    resolve_address_with_upstream,
+};
 pub use snapshot_build::{
     build_pool, build_routing_snapshot, build_routing_snapshot_with_protector, resolve_address,
-};
-pub(crate) use snapshot_build::{
-    build_pool_with_protector, build_routing_snapshot_with_health, resolve_address_with_upstream,
 };
 
 /// Bounds on `subscription.interval_secs`. A router should not poll a feed every minute,
@@ -221,12 +222,54 @@ fn default_path() -> String {
 }
 
 impl ClientConfig {
-    /// Server/transport fingerprint per endpoint id. Credentials are hashed so a rule-only
-    /// activation can keep health while a changed endpoint drops it.
+    /// Server/transport fingerprint per endpoint id. Credentials and transitive
+    /// `dialer_proxy` hop fingerprints are hashed so a changed relay invalidates
+    /// dependent chained endpoints' cached health.
     pub(crate) fn endpoint_fingerprints(&self) -> BTreeMap<String, String> {
+        let mut base = BTreeMap::new();
+        for endpoint in &self.endpoints {
+            base.insert(endpoint.id.clone(), server_fingerprint(&endpoint.server));
+        }
+        let mut ep_by_ref: BTreeMap<&str, &Endpoint> = BTreeMap::new();
+        for ep in &self.endpoints {
+            if ep.name != ep.id {
+                ep_by_ref.entry(ep.name.as_str()).or_insert(ep);
+            }
+            ep_by_ref.insert(ep.id.as_str(), ep);
+        }
+        let group_map: BTreeMap<&str, &crate::policy_groups::ProxyGroup> = self
+            .routing
+            .proxy_groups
+            .iter()
+            .map(|g| (g.name.as_str(), g))
+            .collect();
         let mut out = BTreeMap::new();
         for endpoint in &self.endpoints {
-            out.insert(endpoint.id.clone(), server_fingerprint(&endpoint.server));
+            let own = &base[&endpoint.id];
+            if endpoint.server.dialer_proxy.is_none() {
+                out.insert(endpoint.id.clone(), own.clone());
+                continue;
+            }
+            let mut hops = std::collections::BTreeSet::new();
+            collect_transitive_hop_ids(
+                &endpoint.id,
+                &ep_by_ref,
+                &group_map,
+                &mut std::collections::BTreeSet::new(),
+                &mut hops,
+            );
+            hops.remove(endpoint.id.as_str());
+            let mut hasher = Sha256::new();
+            hasher.update(own.as_bytes());
+            for hop_id in hops {
+                hasher.update(b"|");
+                hasher.update(hop_id.as_bytes());
+                hasher.update(b"=");
+                if let Some(fp) = base.get(hop_id) {
+                    hasher.update(fp.as_bytes());
+                }
+            }
+            out.insert(endpoint.id.clone(), hex::encode(hasher.finalize()));
         }
         if let Some(server) = &self.server {
             out.insert(String::new(), server_fingerprint(server));
@@ -542,6 +585,58 @@ fn server_fingerprint(server: &ServerConfig) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+fn collect_transitive_hop_ids<'a>(
+    ep_id: &'a str,
+    ep_by_ref: &BTreeMap<&'a str, &'a Endpoint>,
+    groups: &BTreeMap<&'a str, &'a crate::policy_groups::ProxyGroup>,
+    visiting: &mut std::collections::BTreeSet<&'a str>,
+    out: &mut std::collections::BTreeSet<&'a str>,
+) {
+    if !visiting.insert(ep_id) {
+        return;
+    }
+    if let Some(ep) = ep_by_ref.get(ep_id).copied()
+        && let Some(raw_dp) = ep.server.dialer_proxy.as_deref()
+    {
+        let mut seen_groups = std::collections::BTreeSet::new();
+        let mut direct_hops = std::collections::BTreeSet::new();
+        collect_config_target_hops(
+            raw_dp,
+            ep_by_ref,
+            groups,
+            &mut seen_groups,
+            &mut direct_hops,
+        );
+        for hop in direct_hops {
+            if out.insert(hop) {
+                collect_transitive_hop_ids(hop, ep_by_ref, groups, visiting, out);
+            }
+        }
+    }
+    visiting.remove(ep_id);
+}
+
+fn collect_config_target_hops<'a>(
+    target: &'a str,
+    ep_by_ref: &BTreeMap<&'a str, &'a Endpoint>,
+    groups: &BTreeMap<&'a str, &'a crate::policy_groups::ProxyGroup>,
+    seen_groups: &mut std::collections::BTreeSet<&'a str>,
+    out: &mut std::collections::BTreeSet<&'a str>,
+) {
+    if let Some(ep) = ep_by_ref.get(target).copied() {
+        out.insert(ep.id.as_str());
+        return;
+    }
+    if !seen_groups.insert(target) {
+        return;
+    }
+    if let Some(group) = groups.get(target).copied() {
+        for member in &group.proxies {
+            collect_config_target_hops(member.as_str(), ep_by_ref, groups, seen_groups, out);
+        }
+    }
 }
 
 fn validate_iface(field: &str, name: &str) -> Result<()> {

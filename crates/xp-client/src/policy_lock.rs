@@ -156,14 +156,59 @@ impl CompiledGroups {
         }
     }
 
+    /// Returns whether `target` can still reach `DIRECT` while respecting locks.
+    pub(crate) fn can_reach_direct(&self, target: &PolicyTarget) -> bool {
+        let mut visited = BTreeSet::new();
+        self.target_can_reach_direct(target, &mut visited)
+    }
+
+    fn target_can_reach_direct(
+        &self,
+        target: &PolicyTarget,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match target {
+            PolicyTarget::Direct => true,
+            PolicyTarget::Proxy | PolicyTarget::Reject | PolicyTarget::Endpoint(_) => false,
+            PolicyTarget::Group(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                let result = self.groups.get(name).is_some_and(|group| {
+                    let check_member =
+                        |member: &GroupMember, visited: &mut BTreeSet<String>| match member {
+                            GroupMember::Direct => true,
+                            GroupMember::Group(child) => self.target_can_reach_direct(
+                                &PolicyTarget::Group(child.clone()),
+                                visited,
+                            ),
+                            GroupMember::Endpoint(_) | GroupMember::Proxy | GroupMember::Reject => {
+                                false
+                            }
+                        };
+                    if let Some(locked) = &group.locked {
+                        return check_member(locked, visited);
+                    }
+                    group
+                        .members
+                        .iter()
+                        .any(|member| check_member(member, visited))
+                });
+                visited.remove(name);
+                result
+            }
+        }
+    }
+
     pub(super) fn is_empty_child_group_reject(
         &self,
         member: &GroupMember,
         visited: &mut BTreeSet<String>,
+        respect_locks: bool,
     ) -> bool {
         match member {
             GroupMember::Group(child) => {
-                self.resolve_group_mode(child.as_str(), visited, false, None, true)
+                self.resolve_group_mode(child.as_str(), visited, false, None, respect_locks)
                     == ResolvedTarget::Reject
             }
             _ => false,
@@ -178,11 +223,11 @@ impl CompiledGroups {
         advance: bool,
         respect_locks: bool,
     ) -> Option<GroupMember> {
-        if respect_locks
-            && let Some(locked) = &group.locked
-            && self.member_available(locked)
-        {
-            return Some(locked.clone());
+        if respect_locks && let Some(locked) = &group.locked {
+            if self.member_available(locked) {
+                return Some(locked.clone());
+            }
+            return Some(GroupMember::Reject);
         }
         let available: Vec<&GroupMember> = group
             .members
@@ -197,7 +242,7 @@ impl CompiledGroups {
             available
                 .iter()
                 .copied()
-                .find(|member| !self.is_empty_child_group_reject(member, visited))
+                .find(|member| !self.is_empty_child_group_reject(member, visited, respect_locks))
                 .cloned()
                 .or_else(|| available.first().map(|member| (*member).clone()))
         };

@@ -397,7 +397,11 @@ impl Dispatcher {
                 let pool = snapshot
                     .pool_for(&id)
                     .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
-                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 {
+                let dns_locked = snapshot
+                    .rules
+                    .groups
+                    .is_rule_dns_locked(&snapshot.pools, &id);
+                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 && !dns_locked {
                     let primary_err =
                         match tokio::time::timeout(RULE_DNS_PRIMARY_TIMEOUT, pool.connect(target))
                             .await

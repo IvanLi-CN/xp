@@ -487,6 +487,23 @@ impl CompiledGroups {
         &self,
         pools: &std::collections::HashMap<String, V>,
     ) -> Option<String> {
+        self.preferred_rule_dns_entry(pools).map(|(id, _)| id)
+    }
+
+    /// Returns whether `endpoint_id` is pinned by a locked primary/fallback group for DNS.
+    pub fn is_rule_dns_locked<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+        endpoint_id: &str,
+    ) -> bool {
+        self.preferred_rule_dns_entry(pools)
+            .is_some_and(|(id, locked)| id == endpoint_id && locked)
+    }
+
+    fn preferred_rule_dns_entry<V>(
+        &self,
+        pools: &std::collections::HashMap<String, V>,
+    ) -> Option<(String, bool)> {
         let is_primary = |name: &str| {
             name != "GLOBAL" && (name.contains("节点选择") || name.eq_ignore_ascii_case("PROXY"))
         };
@@ -506,9 +523,9 @@ impl CompiledGroups {
                 if let ResolvedTarget::Endpoint(id) = self.resolve_target_readonly(&target)
                     && pools.contains_key(&id)
                 {
-                    if !self.health.is_known_unhealthy(&id) || self.target_has_locked_group(&target)
-                    {
-                        return Some(id);
+                    let locked = self.target_has_locked_group(&target);
+                    if !self.health.is_known_unhealthy(&id) || locked {
+                        return Some((id, locked));
                     }
                     if first_candidate.is_none() {
                         first_candidate = Some(id);
@@ -519,9 +536,9 @@ impl CompiledGroups {
         let mut keys: Vec<&String> = pools.keys().collect();
         keys.sort();
         if let Some(id) = keys.into_iter().find(|id| self.health.is_known_healthy(id)) {
-            return Some(id.clone());
+            return Some((id.clone(), false));
         }
-        first_candidate
+        first_candidate.map(|id| (id, false))
     }
 
     /// Picks a backup endpoint for `Rule`-mode DNS when `exclude_id` fails to connect.
@@ -820,7 +837,7 @@ impl CompiledGroups {
                             .or_else(|| {
                                 child.members.iter().find(|m| {
                                     self.member_available(m)
-                                        && !self.is_empty_child_group_reject(m, visited)
+                                        && !self.is_empty_child_group_reject(m, visited, true)
                                 })
                             })
                             .or_else(|| child.members.iter().find(|m| self.member_available(m)));

@@ -258,7 +258,7 @@ export component GroupsView inherits Rectangle {
                             padding: 9px;
                             spacing: 7px;
 
-                            if !group.is-select: HorizontalLayout {
+                            if group.is-dynamic: HorizontalLayout {
                                 spacing: 8px;
                                 alignment: space-between;
 
@@ -396,7 +396,7 @@ export component GroupsView inherits Rectangle {
                                         vertical-alignment: center;
                                     }
 
-                                    if !group.is-select && !member.locked
+                                    if group.is-dynamic && !member.locked
                                         && !(group.locked && member.dry-run-selected)
                                         && !(!group.locked && member.selected)
                                         && mem-ta.has-hover: Text {
@@ -408,11 +408,11 @@ export component GroupsView inherits Rectangle {
                                 }
 
                                 mem-ta := TouchArea {
-                                    enabled: group.is-select || !member.locked;
+                                    enabled: group.is-select || (group.is-dynamic && !member.locked);
                                     clicked => {
                                         if group.is-select {
                                             root.select-member(group.name, member.raw-id);
-                                        } else if !member.locked {
+                                        } else if group.is-dynamic && !member.locked {
                                             root.lock-group-member(group.name, member.raw-id);
                                         }
                                     }

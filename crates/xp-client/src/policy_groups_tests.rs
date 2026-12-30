@@ -225,6 +225,8 @@ fn nested_locks_are_ignored_together_in_dry_run_and_dns_stays_pinned() {
         compiled.preferred_rule_dns_endpoint(&pools).as_deref(),
         Some("us5-reality")
     );
+    assert!(compiled.is_rule_dns_locked(&pools, "us5-reality"));
+    assert!(!compiled.is_rule_dns_locked(&pools, "us2-reality"));
 
     // Probe targets include both dry-run leaf (us5-hy2) and locked live leaf (us5-reality).
     let probe_ids: BTreeSet<String> = compiled
@@ -244,6 +246,18 @@ fn nested_locks_are_ignored_together_in_dry_run_and_dns_stays_pinned() {
     assert_eq!(
         compiled.resolve_target_dry_run_readonly(&PolicyTarget::Group("💎 高质量".to_owned())),
         ResolvedTarget::Endpoint("us2-reality".to_owned())
+    );
+
+    // Unavailable locked member fails closed to Reject while dry-run still sees fallback.
+    let mut locked_down = compiled.clone();
+    locked_down.exclude_unavailable(&BTreeSet::from(["us5-reality".to_owned()]));
+    assert_eq!(
+        locked_down.resolve_target_readonly(&PolicyTarget::Group("🛬 us5".to_owned())),
+        ResolvedTarget::Reject
+    );
+    assert_eq!(
+        locked_down.resolve_target_dry_run_readonly(&PolicyTarget::Group("🛬 us5".to_owned())),
+        ResolvedTarget::Endpoint("us5-hy2".to_owned())
     );
 }
 

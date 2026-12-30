@@ -15,7 +15,7 @@ use xp_transport::{
     SocketProtector, Ss2022Spec, StreamDialer, Target, TransportError, TransportSpec,
 };
 
-const MAX_DIALER_CHAIN_DEPTH: usize = 4;
+pub(crate) const MAX_DIALER_CHAIN_DEPTH: usize = 4;
 
 tokio::task_local! {
     static DIALER_HOP_DEPTH: Cell<usize>;
@@ -29,10 +29,17 @@ pub(crate) fn validate_dialer_proxy_graph(
     let by_id: BTreeMap<&str, &Endpoint> =
         endpoints.iter().map(|ep| (ep.id.as_str(), ep)).collect();
     let mut visiting = BTreeSet::new();
-    let mut done = BTreeSet::new();
+    let mut heights = BTreeMap::new();
     for ep in endpoints {
         if ep.server.dialer_proxy.is_some() {
-            visit_dialer_endpoint(ep.id.as_str(), &by_id, groups, &mut visiting, &mut done, 0)?;
+            visit_dialer_endpoint(
+                ep.id.as_str(),
+                &by_id,
+                groups,
+                &mut visiting,
+                &mut heights,
+                0,
+            )?;
         }
     }
     Ok(())
@@ -51,21 +58,24 @@ fn visit_dialer_endpoint<'a>(
     by_id: &BTreeMap<&'a str, &'a Endpoint>,
     groups: &CompiledGroups,
     visiting: &mut BTreeSet<&'a str>,
-    done: &mut BTreeSet<&'a str>,
+    heights: &mut BTreeMap<&'a str, usize>,
     depth: usize,
-) -> Result<()> {
+) -> Result<usize> {
     if depth > MAX_DIALER_CHAIN_DEPTH {
         bail!("dialer-proxy chain exceeds maximum depth {MAX_DIALER_CHAIN_DEPTH} at '{id}'");
     }
-    if done.contains(id) {
-        return Ok(());
+    if let Some(&height) = heights.get(id) {
+        if depth.saturating_add(height) > MAX_DIALER_CHAIN_DEPTH {
+            bail!("dialer-proxy chain exceeds maximum depth {MAX_DIALER_CHAIN_DEPTH} at '{id}'");
+        }
+        return Ok(height);
     }
     let Some(ep) = by_id.get(id).copied() else {
-        return Ok(());
+        return Ok(0);
     };
     let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
-        done.insert(id);
-        return Ok(());
+        heights.insert(id, 0);
+        return Ok(0);
     };
     if !visiting.insert(id) {
         bail!("dialer-proxy cycle involving endpoint '{}'", ep.name);
@@ -76,21 +86,33 @@ fn visit_dialer_endpoint<'a>(
             ep.name
         )
     })?;
-    let mut reachable = BTreeSet::new();
-    groups.collect_endpoints(&target, &mut reachable);
-    for hop_id in reachable {
-        if let Some((key, _)) = by_id.get_key_value(hop_id.as_str()) {
-            visit_dialer_endpoint(key, by_id, groups, visiting, done, depth + 1)?;
+    let mut max_child = 0usize;
+    if !matches!(target, PolicyTarget::Direct) {
+        let mut reachable = BTreeSet::new();
+        groups.collect_endpoints(&target, &mut reachable);
+        for hop_id in reachable {
+            if let Some((key, _)) = by_id.get_key_value(hop_id.as_str()) {
+                let child =
+                    visit_dialer_endpoint(key, by_id, groups, visiting, heights, depth + 1)?;
+                max_child = max_child.max(child);
+            }
         }
     }
     visiting.remove(id);
-    done.insert(id);
-    Ok(())
+    let height = max_child.saturating_add(1);
+    if depth.saturating_add(height) > MAX_DIALER_CHAIN_DEPTH {
+        bail!(
+            "dialer-proxy chain exceeds maximum depth {MAX_DIALER_CHAIN_DEPTH} at '{}'",
+            ep.name
+        );
+    }
+    heights.insert(id, height);
+    Ok(height)
 }
 
 struct DialerRegistry {
     groups: CompiledGroups,
-    pools: HashMap<String, Arc<Pool>>,
+    pools: HashMap<String, std::sync::Weak<Pool>>,
 }
 
 #[derive(Clone)]
@@ -99,6 +121,7 @@ struct DialerProxyResolver {
     registry: Arc<OnceLock<DialerRegistry>>,
     protector: Option<Arc<dyn SocketProtector>>,
     dns_upstream: SocketAddr,
+    allow_system_dns: bool,
 }
 
 impl std::fmt::Debug for DialerProxyResolver {
@@ -127,7 +150,26 @@ impl StreamDialer for DialerProxyResolver {
             let decision = reg.groups.resolve_target_with_chain(&this.target);
             match decision.target {
                 ResolvedTarget::Direct => {
-                    direct_connect(&target, this.protector.as_deref(), this.dns_upstream)
+                    let direct_target = if target.host.parse::<std::net::IpAddr>().is_ok()
+                        || target
+                            .host
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+                    {
+                        target
+                    } else {
+                        let resolved = resolve_address_with_upstream(
+                            &format!("{}:{}", target.host, target.port),
+                            this.dns_upstream,
+                            this.protector.as_deref(),
+                            this.allow_system_dns,
+                        )
+                        .await
+                        .map_err(|err| TransportError::Connect(err.to_string()))?;
+                        Target::new(resolved.ip().to_string(), resolved.port())
+                    };
+                    direct_connect(&direct_target, this.protector.as_deref(), this.dns_upstream)
                         .await
                         .map_err(|err| TransportError::Connect(err.to_string()))
                 }
@@ -135,7 +177,8 @@ impl StreamDialer for DialerProxyResolver {
                     Err(TransportError::Connect("dialer-proxy rejected".into()))
                 }
                 ResolvedTarget::Endpoint(hop_id) => {
-                    let Some(pool) = reg.pools.get(&hop_id).cloned() else {
+                    let Some(pool) = reg.pools.get(&hop_id).and_then(std::sync::Weak::upgrade)
+                    else {
                         return Err(TransportError::Connect(format!(
                             "dialer-proxy hop pool '{hop_id}' is unavailable"
                         )));
@@ -499,6 +542,7 @@ pub async fn build_routing_snapshot_with_protector(
                         registry: Arc::clone(&dialer_registry),
                         protector: protector.clone(),
                         dns_upstream,
+                        allow_system_dns: allow_system,
                     };
                     (
                         SocketAddr::from(([0, 0, 0, 0], port)),
@@ -579,7 +623,7 @@ pub async fn build_routing_snapshot_with_protector(
                         newly_skipped.push(ep.id.clone());
                         continue;
                     };
-                    if matches!(target, PolicyTarget::Direct) {
+                    if compiled.groups.can_reach_direct(&target) {
                         continue;
                     }
                     let mut reachable = BTreeSet::new();
@@ -592,6 +636,10 @@ pub async fn build_routing_snapshot_with_protector(
                     break;
                 }
                 for id in newly_skipped {
+                    anyhow::ensure!(
+                        !strict.contains(&id),
+                        "endpoint {id} has no available dialer_proxy hops"
+                    );
                     pools.remove(&id);
                     skipped.insert(id);
                 }
@@ -615,9 +663,13 @@ pub async fn build_routing_snapshot_with_protector(
     } else {
         compiled.groups.exclude_unavailable(&skipped);
     }
+    let weak_pools = pools
+        .iter()
+        .map(|(k, v)| (k.clone(), Arc::downgrade(v)))
+        .collect();
     let _ = dialer_registry.set(DialerRegistry {
         groups: compiled.groups.clone(),
-        pools: pools.clone(),
+        pools: weak_pools,
     });
     let mut snapshot = RoutingSnapshot {
         mode: config.routing.mode,

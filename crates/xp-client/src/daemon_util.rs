@@ -397,59 +397,15 @@ pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
                 }
             }
         }
-        let group_names: BTreeSet<&str> = config
-            .routing
-            .proxy_groups
-            .iter()
-            .map(|g| g.name.as_str())
-            .collect();
-        let endpoint_refs: BTreeSet<&str> = config
-            .endpoints
-            .iter()
-            .flat_map(|ep| [ep.id.as_str(), ep.name.as_str()])
-            .collect();
-        let bad_ids: BTreeSet<String> = config
-            .endpoints
-            .iter()
-            .filter_map(|ep| {
-                let dp = ep.server.dialer_proxy.as_deref()?.trim();
-                let valid = dp.eq_ignore_ascii_case("DIRECT")
-                    || group_names.contains(dp)
-                    || endpoint_refs.contains(dp);
-                (!valid).then(|| ep.id.clone())
-            })
-            .collect();
-        if !bad_ids.is_empty() {
-            let dropped_refs: BTreeSet<String> = config
-                .endpoints
-                .iter()
-                .filter(|ep| bad_ids.contains(&ep.id))
-                .flat_map(|ep| [ep.id.clone(), ep.name.clone()])
+        let dropped_refs = crate::subscription::prune_config_dangling_dialer_endpoints(config);
+        if !dropped_refs.is_empty() {
+            let remap = |target: &str| dropped_refs.contains(target).then(|| "REJECT".to_owned());
+            config.routing.rules = std::mem::take(&mut config.routing.rules)
+                .into_iter()
+                .map(|line| remap_local_rule_line(&line, &remap))
                 .collect();
-            config.endpoints.retain(|ep| !bad_ids.contains(&ep.id));
-            if dropped_refs.contains(&config.selected) {
-                config.selected.clear();
-            }
-            config
-                .routing
-                .group_selections
-                .retain(|_, value| !dropped_refs.contains(value));
-            config
-                .routing
-                .group_locks
-                .retain(|_, value| !dropped_refs.contains(value));
-            for group in &mut config.routing.proxy_groups {
-                group.proxies.retain(|m| !dropped_refs.contains(m));
-                if group
-                    .default_selected
-                    .as_deref()
-                    .is_some_and(|m| dropped_refs.contains(m))
-                {
-                    group.default_selected = None;
-                }
-            }
         }
-        if empty.is_empty() && bad_ids.is_empty() {
+        if empty.is_empty() && dropped_refs.is_empty() {
             break;
         }
     }

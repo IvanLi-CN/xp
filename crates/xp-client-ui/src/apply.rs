@@ -152,6 +152,7 @@ fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilter
             name: g.name.clone().into(),
             kind_label: g.kind_label.clone().into(),
             is_select: g.is_select,
+            is_dynamic: g.is_dynamic,
             is_global_active: g.is_global_active,
             hidden: g.hidden,
             locked: g.locked,

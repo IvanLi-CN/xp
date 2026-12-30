@@ -28,6 +28,7 @@ use subscription_providers::{
 mod subscription_groups;
 
 use subscription_groups::profile_groups;
+pub(crate) use subscription_groups::prune_config_dangling_dialer_endpoints;
 
 /// The only SS2022 method the native data plane serves; every other one would import a
 /// key the transport cannot derive a session from.

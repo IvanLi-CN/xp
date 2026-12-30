@@ -601,3 +601,33 @@ fn remap_and_prune_drop_chained_endpoint_when_hop_vanishes() {
     assert!(next.selected.is_empty());
     assert!(!next.routing.group_selections.contains_key("G"));
 }
+
+#[test]
+fn prune_empty_groups_remaps_rules_and_keeps_duplicate_surviving_name() {
+    let mut bad_chain = endpoint("bad-chain", "HK", "bad.example.com:443");
+    bad_chain.server.dialer_proxy = Some("missing-hop".to_owned());
+    let surviving_hk = endpoint("live-hk", "HK", "live.example.com:443");
+
+    let mut next = config();
+    next.endpoints = vec![surviving_hk, bad_chain];
+    next.selected = "bad-chain".to_owned();
+    next.routing.proxy_groups = vec![select_group("G", &["HK"])];
+    next.routing.group_selections =
+        std::collections::BTreeMap::from([("G".to_owned(), "HK".into())]);
+    next.routing.rules = vec!["DOMAIN-SUFFIX,example.test,bad-chain".to_owned()];
+
+    crate::daemon_util::prune_empty_groups(&mut next);
+    assert_eq!(next.endpoints.len(), 1);
+    assert_eq!(next.endpoints[0].id, "live-hk");
+    assert_eq!(next.routing.proxy_groups[0].proxies, vec!["HK"]);
+    assert_eq!(
+        next.routing.group_selections.get("G").map(String::as_str),
+        Some("HK")
+    );
+    assert_eq!(
+        next.routing.rules,
+        vec!["DOMAIN-SUFFIX,example.test,REJECT"]
+    );
+    next.validate_with(crate::profile::ResourceProfile::Soft)
+        .expect("pruned config with remapped rule must validate");
+}

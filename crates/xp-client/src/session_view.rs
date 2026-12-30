@@ -65,6 +65,7 @@ pub struct PolicyGroupView {
     pub name: String,
     pub kind_label: String,
     pub is_select: bool,
+    pub is_dynamic: bool,
     pub is_global_active: bool,
     pub hidden: bool,
     pub order_index: usize,
