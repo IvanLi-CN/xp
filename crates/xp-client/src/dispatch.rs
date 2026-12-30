@@ -41,6 +41,85 @@ pub struct RoutingSnapshot {
     pub endpoint_key: Option<String>,
     /// Server/transport fingerprint per endpoint id, used to discard stale health state.
     pub endpoint_fingerprints: BTreeMap<String, String>,
+    /// Human-readable `name (protocol)` display labels keyed by endpoint id.
+    pub endpoint_labels: BTreeMap<String, String>,
+}
+
+impl RoutingSnapshot {
+    pub fn endpoint_label(&self, id: &str) -> String {
+        if id == crate::policy_groups::DIRECT_PROBE_ID {
+            return "DIRECT".to_owned();
+        }
+        if let Some(label) = self.endpoint_labels.get(id) {
+            if id.is_empty() {
+                return label.clone();
+            }
+            let short: String = id.chars().take(8).collect();
+            return format!("{label} [{short}]");
+        }
+        id.to_owned()
+    }
+
+    pub fn format_target(&self, target: &ResolvedTarget) -> String {
+        match target {
+            ResolvedTarget::Direct => "DIRECT".to_owned(),
+            ResolvedTarget::Reject => "REJECT".to_owned(),
+            ResolvedTarget::Proxy => "PROXY".to_owned(),
+            ResolvedTarget::Endpoint(id) => self.endpoint_label(id),
+        }
+    }
+
+    pub fn format_dns_route(&self, route: &DnsRoute) -> String {
+        match route {
+            DnsRoute::Direct => "DIRECT".to_owned(),
+            DnsRoute::Reject => "REJECT".to_owned(),
+            DnsRoute::Endpoint(id) => self.endpoint_label(id),
+        }
+    }
+
+    pub fn format_route_context(&self, decision: &RouteDecision) -> String {
+        let target = self.format_target(&decision.target);
+        if decision.dynamic_groups.is_empty() {
+            format!("via={target}")
+        } else {
+            format!(
+                "via={target} groups=[{}]",
+                decision.dynamic_groups.join(" -> ")
+            )
+        }
+    }
+}
+
+pub(crate) fn log_flow_failure(
+    inbound: &str,
+    dest: &str,
+    domain: Option<&str>,
+    snapshot: &RoutingSnapshot,
+    decision: &RouteDecision,
+    error: &io::Error,
+) {
+    let err_text = error.to_string();
+    let (class, suffix): (std::borrow::Cow<'_, str>, &'static str) =
+        if err_text.contains("hysteria2 outbound reconnect is cooling down") {
+            ("hy2_cooldown".into(), "")
+        } else if err_text.contains("QUIC connection failed") {
+            ("quic_failed".into(), "")
+        } else if err_text.contains("direct dial timed out") {
+            ("direct_timeout".into(), "")
+        } else if err_text.contains("target rejected:") {
+            ("target_rejected".into(), " (tunnel healthy)")
+        } else {
+            (err_text.chars().take(48).collect::<String>().into(), "")
+        };
+    let target = snapshot.format_target(&decision.target);
+    let key = format!("flow:{target}:{class}");
+    let note = domain.map(|h| format!(" ({h})")).unwrap_or_default();
+    let ctx = snapshot.format_route_context(decision);
+    crate::client_log::warn_throttled(
+        &key,
+        std::time::Duration::from_secs(10),
+        format!("{inbound} flow to {dest}{note} {ctx} failed: {err_text}{suffix}"),
+    );
 }
 
 impl RoutingSnapshot {
@@ -323,6 +402,16 @@ impl Dispatcher {
                         .backup_rule_dns_endpoint(&snapshot.pools, &id)
                         && let Some(backup_pool) = snapshot.pool_for(&backup_id)
                     {
+                        let primary_label = snapshot.endpoint_label(&id);
+                        let backup_label = snapshot.endpoint_label(&backup_id);
+                        crate::client_log::warn_throttled(
+                            &format!("dns_fallback:{id}"),
+                            std::time::Duration::from_secs(10),
+                            format!(
+                                "dns primary {primary_label} failed ({primary_err}); \
+                                 falling back to {backup_label}"
+                            ),
+                        );
                         return backup_pool
                             .connect(target)
                             .await

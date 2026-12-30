@@ -484,10 +484,10 @@ async fn open_routed(
             {
                 Ok(flow) => Some(flow),
                 Err(err) => {
-                    crate::client_log::warn(format!(
-                        "{inbound} direct dial to {}:{} failed: {err}",
-                        dial_target.host, dial_target.port
-                    ));
+                    let dest = format!("{}:{}", dial_target.host, dial_target.port);
+                    crate::dispatch::log_flow_failure(
+                        inbound, &dest, None, &snapshot, &decision, &err,
+                    );
                     None
                 }
             }
@@ -501,10 +501,10 @@ async fn open_routed(
             {
                 Ok(flow) => Some(flow),
                 Err(err) => {
-                    crate::client_log::warn(format!(
-                        "{inbound} proxy dial to {}:{} failed: {err}",
-                        dial_target.host, dial_target.port
-                    ));
+                    let dest = format!("{}:{}", dial_target.host, dial_target.port);
+                    crate::dispatch::log_flow_failure(
+                        inbound, &dest, None, &snapshot, &decision, &err,
+                    );
                     None
                 }
             }
