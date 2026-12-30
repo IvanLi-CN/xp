@@ -959,5 +959,5 @@ fn spawn_uplink_watcher(
 }
 
 #[cfg(test)]
-#[path = "xp_client_desktop_tests.rs"]
+#[path = "xp_client_desktop_tests.inc.rs"]
 mod tests;
