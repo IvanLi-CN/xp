@@ -7,8 +7,8 @@ pub mod reality_stream;
 pub mod reality_tls;
 
 pub use outbound::{
-    DialOptions, DuplexStream, Flow, Hysteria2Spec, Pool, RealitySpec, Ss2022Spec, Target,
-    TransportError, TransportSpec,
+    DialFuture, DialOptions, DuplexStream, Flow, Hysteria2Spec, Pool, RealitySpec, Ss2022Spec,
+    StreamDialer, Target, TransportError, TransportSpec,
 };
 pub use xp_proxy_core::XmuxSettings;
 #[cfg(unix)]

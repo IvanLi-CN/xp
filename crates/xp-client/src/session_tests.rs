@@ -504,9 +504,18 @@ async fn projection_refresh_keeps_live_group_selections_and_drops_vanished_ones(
         .iter()
         .find(|g| g.name == "🛬 us3")
         .expect("us3 group");
-    assert_eq!(us3.proxies, vec!["us3-hy2", "us3-ss"]);
+    assert_eq!(us3.proxies, vec!["us3-hy2", "us3-ss", "us3-ss-chain"]);
+    assert!(
+        session
+            .config()
+            .routing
+            .proxy_groups
+            .iter()
+            .any(|g| g.name == "🛣️ us3" && g.proxies == vec!["hk2-ss"])
+    );
 
-    // A node that left the projection loses only the pin that pointed at it.
+    // A node that left the projection loses only the pin that pointed at it, and single-node
+    // projections drop relay groups and chain endpoints cleanly.
     session
         .import_text_or_url_offline(&projection_with_nodes(
             "g3",
@@ -526,7 +535,14 @@ async fn projection_refresh_keeps_live_group_selections_and_drops_vanished_ones(
             .routing
             .proxy_groups
             .iter()
-            .all(|g| g.name != "🛬 hk2")
+            .all(|g| g.name != "🛬 hk2" && g.name != "🛣️ us3")
+    );
+    assert!(
+        session
+            .config()
+            .endpoints
+            .iter()
+            .all(|ep| ep.server.dialer_proxy.is_none())
     );
     let reloaded = ClientConfig::load(&path).unwrap();
     assert_eq!(reloaded.routing.group_selections, *selections);
@@ -720,6 +736,7 @@ fn preserve_local_rule_deps_handles_geoip_case_and_endpoint_name_collisions() {
         node_name: None,
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: "1.example.com:8388".to_owned(),
             transport: TransportConfig::Ss2022 {
                 server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
@@ -792,4 +809,77 @@ async fn switching_from_projection_to_share_link_or_clash_clears_blueprint_and_r
     assert!(session.config().routing.proxy_groups.is_empty());
     assert!(session.config().routing.subscription_rules.is_empty());
     assert_eq!(session.config().routing.mode, RoutingMode::Global);
+}
+
+#[tokio::test]
+async fn group_locks_persist_expose_hidden_groups_and_prune_on_refresh() {
+    let dir = ScratchDir::new("group-locks");
+    let path = dir.config_path();
+    let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g1",
+            &[
+                ("us3-ss", "n3", "us3", "ss2022"),
+                ("hk2-ss", "n1", "hk2", "ss2022"),
+            ],
+        ))
+        .await
+        .unwrap();
+
+    let view = session.snapshot_view(false);
+    assert!(view.groups.iter().all(|g| !g.hidden));
+    for name in ["💎 高质量", "💎 节点选择", "🤯 落地", "🤯 All"] {
+        assert!(
+            view.hidden_groups
+                .iter()
+                .any(|g| g.name == name && g.hidden),
+            "missing hidden group {name}"
+        );
+    }
+
+    session
+        .lock_group_member("💎 高质量", "🔒 高质量")
+        .await
+        .unwrap();
+    let locked_label = session.lock_group_current("🛬 hk2").await.unwrap();
+    assert_eq!(locked_label, "hk2-ss2022");
+
+    let reloaded = ClientSession::load_or_init(path, ResourceProfile::Soft).unwrap();
+    let rview = reloaded.snapshot_view(false);
+    let hq = rview
+        .hidden_groups
+        .iter()
+        .find(|g| g.name == "💎 高质量")
+        .expect("hidden 💎 高质量");
+    assert!(hq.locked);
+    assert_eq!(hq.locked_member_label, "🔒 高质量");
+    assert!(!hq.dry_run_text.is_empty());
+    let hk2 = rview
+        .groups
+        .iter()
+        .find(|g| g.name == "🛬 hk2")
+        .expect("visible 🛬 hk2");
+    assert!(hk2.locked);
+
+    // Refresh dropping hk2 keeps 💎 高质量 lock and prunes 🛬 hk2 lock.
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g2",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    assert!(
+        session
+            .config()
+            .routing
+            .group_locks
+            .contains_key("💎 高质量")
+    );
+    assert!(!session.config().routing.group_locks.contains_key("🛬 hk2"));
+
+    // Unlock clears the persisted lock cleanly.
+    session.unlock_group("💎 高质量").await.unwrap();
+    assert!(session.config().routing.group_locks.is_empty());
 }

@@ -69,6 +69,16 @@ impl RoutingSnapshot {
         }
     }
 
+    pub fn format_group_member(&self, member: &crate::policy_groups::GroupMember) -> String {
+        match member {
+            crate::policy_groups::GroupMember::Direct => "DIRECT".to_owned(),
+            crate::policy_groups::GroupMember::Reject => "REJECT".to_owned(),
+            crate::policy_groups::GroupMember::Proxy => "PROXY".to_owned(),
+            crate::policy_groups::GroupMember::Group(name) => name.clone(),
+            crate::policy_groups::GroupMember::Endpoint(id) => self.endpoint_label(id),
+        }
+    }
+
     pub fn format_dns_route(&self, route: &DnsRoute) -> String {
         match route {
             DnsRoute::Direct => "DIRECT".to_owned(),
@@ -188,63 +198,88 @@ impl RoutingSnapshot {
     /// Path used for the DNS upstream. Global mode follows the `GLOBAL` group, matching the
     /// data plane; a rejected or unavailable `GLOBAL` selection must not fall back to WAN.
     pub fn dns_route(&self) -> DnsRoute {
+        self.dns_route_with_lock().0
+    }
+
+    pub(crate) fn dns_route_with_lock(&self) -> (DnsRoute, bool) {
         match self.mode {
-            RoutingMode::Direct => DnsRoute::Direct,
-            RoutingMode::Global => match self
-                .rules
-                .resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned()))
-            {
-                ResolvedTarget::Endpoint(id) if self.pools.contains_key(&id) => {
-                    DnsRoute::Endpoint(id)
-                }
-                ResolvedTarget::Endpoint(_) => DnsRoute::Reject,
-                ResolvedTarget::Proxy => self
-                    .selected_endpoint
-                    .clone()
-                    .filter(|id| self.pools.contains_key(id))
-                    .map(DnsRoute::Endpoint)
-                    .unwrap_or(DnsRoute::Reject),
-                ResolvedTarget::Direct => DnsRoute::Direct,
-                ResolvedTarget::Reject => DnsRoute::Reject,
-            },
-            RoutingMode::Rule => {
-                if self.pools.is_empty() {
-                    DnsRoute::Direct
-                } else if let Some(id) = self.rules.groups.preferred_rule_dns_endpoint(&self.pools)
+            RoutingMode::Direct => (DnsRoute::Direct, false),
+            RoutingMode::Global => {
+                let route = match self
+                    .rules
+                    .resolve_readonly(&PolicyTarget::Group("GLOBAL".to_owned()))
                 {
-                    DnsRoute::Endpoint(id)
-                } else {
-                    let health = self.rules.groups.health();
-                    let pick_healthy_if_bad = |id: String| {
-                        if health.is_known_unhealthy(&id) {
-                            let mut keys: Vec<&String> = self.pools.keys().collect();
-                            keys.sort();
-                            keys.into_iter()
-                                .find(|cand| health.is_known_healthy(cand))
-                                .cloned()
-                                .unwrap_or(id)
-                        } else {
-                            id
-                        }
-                    };
-                    if let Some(id) = self.rules.default_match_endpoint(&self.pools) {
-                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
-                    } else if let Some(id) = self
+                    ResolvedTarget::Endpoint(id) if self.pools.contains_key(&id) => {
+                        DnsRoute::Endpoint(id)
+                    }
+                    ResolvedTarget::Endpoint(_) => DnsRoute::Reject,
+                    ResolvedTarget::Proxy => self
                         .selected_endpoint
                         .clone()
                         .filter(|id| self.pools.contains_key(id))
-                    {
-                        DnsRoute::Endpoint(pick_healthy_if_bad(id))
-                    } else {
-                        let mut keys: Vec<&String> = self.pools.keys().collect();
-                        keys.sort();
-                        keys.iter()
-                            .copied()
-                            .find(|cand| health.is_known_healthy(cand))
-                            .or_else(|| keys.first().copied())
-                            .cloned()
-                            .map(DnsRoute::Endpoint)
-                            .unwrap_or(DnsRoute::Direct)
+                        .map(DnsRoute::Endpoint)
+                        .unwrap_or(DnsRoute::Reject),
+                    ResolvedTarget::Direct => DnsRoute::Direct,
+                    ResolvedTarget::Reject => DnsRoute::Reject,
+                };
+                (route, false)
+            }
+            RoutingMode::Rule => {
+                if self.pools.is_empty() {
+                    return (DnsRoute::Direct, false);
+                }
+                match self.rules.groups.preferred_rule_dns_choice(&self.pools) {
+                    Some(crate::policy_groups::RuleDnsChoice::Endpoint { id, locked }) => {
+                        (DnsRoute::Endpoint(id), locked)
+                    }
+                    Some(crate::policy_groups::RuleDnsChoice::Reject) => (DnsRoute::Reject, true),
+                    None => {
+                        let health = self.rules.groups.health();
+                        let pick_healthy_if_bad = |id: String| {
+                            if health.is_known_unhealthy(&id) {
+                                let mut keys: Vec<&String> = self.pools.keys().collect();
+                                keys.sort();
+                                keys.into_iter()
+                                    .find(|cand| health.is_known_healthy(cand))
+                                    .cloned()
+                                    .unwrap_or(id)
+                            } else {
+                                id
+                            }
+                        };
+                        match self.rules.default_match_dns_choice(&self.pools) {
+                            Some(crate::policy_groups::RuleDnsChoice::Endpoint {
+                                id,
+                                locked: true,
+                            }) => (DnsRoute::Endpoint(id), true),
+                            Some(crate::policy_groups::RuleDnsChoice::Endpoint {
+                                id,
+                                locked: false,
+                            }) => (DnsRoute::Endpoint(pick_healthy_if_bad(id)), false),
+                            Some(crate::policy_groups::RuleDnsChoice::Reject) => {
+                                (DnsRoute::Reject, true)
+                            }
+                            None => {
+                                let route = if let Some(id) = self
+                                    .selected_endpoint
+                                    .clone()
+                                    .filter(|id| self.pools.contains_key(id))
+                                {
+                                    DnsRoute::Endpoint(pick_healthy_if_bad(id))
+                                } else {
+                                    let mut keys: Vec<&String> = self.pools.keys().collect();
+                                    keys.sort();
+                                    keys.iter()
+                                        .copied()
+                                        .find(|cand| health.is_known_healthy(cand))
+                                        .or_else(|| keys.first().copied())
+                                        .cloned()
+                                        .map(DnsRoute::Endpoint)
+                                        .unwrap_or(DnsRoute::Direct)
+                                };
+                                (route, false)
+                            }
+                        }
                     }
                 }
             }
@@ -378,7 +413,8 @@ impl Dispatcher {
     /// table: the selected mode picks its path, which keeps resolution from recursing.
     pub async fn connect_dns(&self, target: &Target) -> io::Result<Flow> {
         let snapshot = self.snapshot.load_full();
-        match snapshot.dns_route() {
+        let (dns_route, dns_locked) = snapshot.dns_route_with_lock();
+        match dns_route {
             DnsRoute::Direct => {
                 direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream).await
             }
@@ -387,7 +423,7 @@ impl Dispatcher {
                 let pool = snapshot
                     .pool_for(&id)
                     .ok_or_else(|| io::Error::other("no endpoint configured for DNS upstream"))?;
-                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 {
+                if snapshot.mode == RoutingMode::Rule && snapshot.pools.len() > 1 && !dns_locked {
                     let primary_err =
                         match tokio::time::timeout(RULE_DNS_PRIMARY_TIMEOUT, pool.connect(target))
                             .await

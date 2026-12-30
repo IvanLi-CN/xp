@@ -115,8 +115,14 @@ pub fn apply_view_to_window(win: &MainWindow, view: &SessionView, state: &mut Ui
 
 fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilterState) {
     let gq = state.group_query.trim().to_ascii_lowercase();
+    let mut displayed: Vec<&xp_client::session_view::PolicyGroupView> =
+        view.groups.iter().collect();
+    if state.show_hidden_groups {
+        displayed.extend(view.hidden_groups.iter());
+        displayed.sort_by_key(|g| g.order_index);
+    }
     let mut group_items = Vec::new();
-    for g in &view.groups {
+    for g in &displayed {
         let members: Vec<GroupMemberItem> = g
             .members
             .iter()
@@ -134,6 +140,8 @@ fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilter
                 latency_med: m.latency_med,
                 has_latency: m.has_latency,
                 selected: m.selected,
+                locked: m.locked,
+                dry_run_selected: m.dry_run_selected,
             })
             .collect();
         if !gq.is_empty() && !g.name.to_ascii_lowercase().contains(&gq) && members.is_empty() {
@@ -144,7 +152,11 @@ fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilter
             name: g.name.clone().into(),
             kind_label: g.kind_label.clone().into(),
             is_select: g.is_select,
+            is_dynamic: g.is_dynamic,
             is_global_active: g.is_global_active,
+            hidden: g.hidden,
+            locked: g.locked,
+            dry_run_text: g.dry_run_text.clone().into(),
             expanded,
             resolution_text: g.resolution_text.clone().into(),
             latency_text: g.latency_text.clone().into(),
@@ -154,21 +166,24 @@ fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilter
             members: ModelRc::from(Rc::new(VecModel::from(members))),
         });
     }
-    let all_open = !view.groups.is_empty()
-        && view
-            .groups
+    let all_open = !displayed.is_empty()
+        && displayed
             .iter()
             .all(|g| state.expanded_groups.contains(&g.name));
+    let has_named_groups =
+        view.groups.iter().any(|g| g.name != "GLOBAL") || !view.hidden_groups.is_empty();
+    win.set_show_hidden_groups(state.show_hidden_groups);
+    win.set_hidden_group_count(view.hidden_groups.len() as i32);
     win.set_all_groups_expanded(all_open);
     win.set_groups_hint(
         if view.routing_mode == RoutingMode::Global {
             "当前为全局代理模式：所有流量优先经过顶部 GLOBAL 策略组。"
         } else if view.routing_mode == RoutingMode::Direct {
             "当前为全部直连模式：此处修改会在切回规则或全局后生效。"
-        } else if view.is_mihomo_feed {
-            "点击 Select 组成员立即生效；URLTest 与 Fallback 由后台探测自动选择。"
+        } else if view.is_mihomo_feed || has_named_groups {
+            "点击 Select 组成员立即切换；动态组可锁定成员，锁定后探测与回退仅演练不切流。"
         } else {
-            "托管投影不包含 proxy-groups，仅提供内置 GLOBAL 组切换节点。"
+            "当前配置未包含命名策略组，仅提供内置 GLOBAL 组切换节点。"
         }
         .into(),
     );
@@ -261,7 +276,13 @@ fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilter
         })
         .collect();
     win.set_sets_summary(
-        if view.is_mihomo_feed {
+        if !view.providers.is_empty() || !view.geoip_codes.is_empty() {
+            format!(
+                "已加载 {} 个规则集与 {} 个 GeoIP 表。",
+                view.providers.len(),
+                view.geoip_codes.len()
+            )
+        } else if view.is_mihomo_feed {
             format!(
                 "已随 Mihomo 订阅加载 {} 个规则集与 {} 个 GeoIP 表。",
                 view.providers.len(),

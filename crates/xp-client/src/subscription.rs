@@ -28,6 +28,7 @@ use subscription_providers::{
 mod subscription_groups;
 
 use subscription_groups::profile_groups;
+pub(crate) use subscription_groups::prune_config_dangling_dialer_endpoints;
 
 /// The only SS2022 method the native data plane serves; every other one would import a
 /// key the transport cannot derive a session from.
@@ -191,7 +192,21 @@ fn import_mihomo_document(
         .iter()
         .flat_map(|endpoint| [endpoint.name.clone(), endpoint.id.clone()])
         .collect();
-    let groups = profile_groups(document, providers, &endpoint_names, &mut skipped);
+    let mut groups = profile_groups(document, providers, &endpoint_names, &mut skipped);
+    if let Some(groups) = groups.as_mut() {
+        subscription_groups::prune_invalid_dialer_proxy_endpoints(
+            &mut endpoints,
+            groups,
+            &mut skipped,
+        );
+    } else {
+        let mut empty_groups = Vec::new();
+        subscription_groups::prune_invalid_dialer_proxy_endpoints(
+            &mut endpoints,
+            &mut empty_groups,
+            &mut skipped,
+        );
+    }
     let sub_rules = profile_sub_rules(document, &mut skipped);
     let mode = profile_mode(document, &mut skipped);
     ImportReport {
@@ -529,13 +544,13 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
         )
     } else {
         let preferred_ref = (!preferred.is_empty()).then_some(preferred.as_str());
+        let (policy_endpoints, policy_groups) =
+            crate::projection_blueprint::build_blueprint_policy(&endpoints, preferred_ref);
+        endpoints = policy_endpoints;
         (
             Some(RoutingMode::Rule),
             Some(crate::projection_blueprint::blueprint_rules()),
-            Some(crate::projection_blueprint::build_blueprint_groups(
-                &endpoints,
-                preferred_ref,
-            )),
+            Some(policy_groups),
             None,
             None,
             Some(BTreeMap::new()),
@@ -635,6 +650,7 @@ impl ProjectionEndpoint {
             server: ServerConfig {
                 address: self.address,
                 transport,
+                dialer_proxy: None,
             },
         })
     }
@@ -652,13 +668,12 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
     if is_reserved_target_name(&name) {
         return Err(format!("name '{name}' is a reserved target"));
     }
-    if proxy
+    let dialer_proxy = proxy
         .get("dialer-proxy")
         .and_then(Value::as_str)
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        return Err("dialer-proxy chaining is not supported".into());
-    }
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     let kind = proxy
         .get("type")
         .and_then(Value::as_str)
@@ -676,7 +691,12 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
     let transport = match kind {
         "vless" => vless_transport(proxy, client_key)?,
         "ss" => ss_transport(proxy)?,
-        "hysteria2" | "hy2" => hysteria2_transport(proxy, host)?,
+        "hysteria2" | "hy2" => {
+            if dialer_proxy.is_some() {
+                return Err("hysteria2 dialer-proxy chaining is not supported".into());
+            }
+            hysteria2_transport(proxy, host)?
+        }
         other => return Err(format!("unsupported type {other}")),
     };
     let id = endpoint_id(&name, &address, ordinal);
@@ -686,7 +706,11 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
         node_id: None,
         node_name: None,
         region: None,
-        server: ServerConfig { address, transport },
+        server: ServerConfig {
+            address,
+            transport,
+            dialer_proxy,
+        },
     })
 }
 
@@ -929,7 +953,11 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
         node_id: None,
         node_name: None,
         region: None,
-        server: ServerConfig { address, transport },
+        server: ServerConfig {
+            address,
+            transport,
+            dialer_proxy: None,
+        },
     })
 }
 

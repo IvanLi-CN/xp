@@ -393,33 +393,97 @@ impl RecheckQueue {
     }
 }
 
+struct GroupTargetSnapshot {
+    effective: ResolvedTarget,
+    dry_run: ResolvedTarget,
+    locked_member: Option<String>,
+}
+
 fn snapshot_group_targets(
     snapshot: &RoutingSnapshot,
     groups: &BTreeSet<String>,
-) -> BTreeMap<String, ResolvedTarget> {
+) -> BTreeMap<String, GroupTargetSnapshot> {
     groups
         .iter()
         .map(|name| {
-            let target = snapshot
+            let target = PolicyTarget::Group(name.clone());
+            let effective = snapshot.rules.resolve_readonly(&target);
+            let dry_run = snapshot.rules.resolve_dry_run_readonly(&target);
+            let locked_member = snapshot
                 .rules
-                .resolve_readonly(&PolicyTarget::Group(name.clone()));
-            (name.clone(), target)
+                .groups
+                .groups()
+                .get(name)
+                .and_then(|group| group.locked.as_ref())
+                .map(|member| snapshot.format_group_member(member));
+            (
+                name.clone(),
+                GroupTargetSnapshot {
+                    effective,
+                    dry_run,
+                    locked_member,
+                },
+            )
         })
         .collect()
 }
 
-fn log_group_transitions(snapshot: &RoutingSnapshot, before: &BTreeMap<String, ResolvedTarget>) {
+fn collect_group_transitions(
+    snapshot: &RoutingSnapshot,
+    before: &BTreeMap<String, GroupTargetSnapshot>,
+) -> Vec<String> {
+    let mut messages = Vec::new();
     for (name, old) in before {
-        let new = snapshot
-            .rules
-            .resolve_readonly(&PolicyTarget::Group(name.clone()));
-        if &new != old {
-            client_log::info(format!(
+        snapshot.rules.groups.advance_dry_run_url_test(name);
+        let target = PolicyTarget::Group(name.clone());
+        let new_effective = snapshot.rules.resolve_readonly(&target);
+        let new_dry_run = snapshot.rules.resolve_dry_run_readonly(&target);
+        if let Some(locked_label) = &old.locked_member {
+            if new_dry_run != old.dry_run {
+                let locked_note = if snapshot
+                    .rules
+                    .groups
+                    .target_blocked_by_unavailable_lock(&target)
+                {
+                    "locked member unavailable, fail-closed on REJECT".to_owned()
+                } else {
+                    format!(
+                        "real traffic kept on {}",
+                        snapshot.format_target(&new_effective)
+                    )
+                };
+                messages.push(format!(
+                    "group '{name}' [locked -> {locked_label}] dry-run would switch: {} -> {} \
+                     ({locked_note})",
+                    snapshot.format_target(&old.dry_run),
+                    snapshot.format_target(&new_dry_run),
+                ));
+            }
+            if new_effective != old.effective {
+                messages.push(format!(
+                    "group '{name}' [locked -> {locked_label}] effective target updated via \
+                     child: {} -> {}",
+                    snapshot.format_target(&old.effective),
+                    snapshot.format_target(&new_effective),
+                ));
+            }
+        } else if new_effective != old.effective {
+            messages.push(format!(
                 "group '{name}' switched: {} -> {}",
-                snapshot.format_target(old),
-                snapshot.format_target(&new),
+                snapshot.format_target(&old.effective),
+                snapshot.format_target(&new_effective),
             ));
         }
+    }
+    messages
+}
+
+fn log_group_transitions(
+    snapshot: &RoutingSnapshot,
+    before: &BTreeMap<String, GroupTargetSnapshot>,
+) {
+    for message in collect_group_transitions(snapshot, before) {
+        client_log::info(message);
     }
 }
 
@@ -866,3 +930,7 @@ mod tests;
 #[cfg(test)]
 #[path = "health_scheduler_tests.rs"]
 mod scheduler_tests;
+
+#[cfg(test)]
+#[path = "health_lock_tests.rs"]
+mod lock_tests;

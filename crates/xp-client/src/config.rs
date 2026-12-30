@@ -1,21 +1,25 @@
 //! Client configuration document (ADR 0051).
 
-use crate::dispatch::{DnsRoute, RoutingSnapshot};
 use crate::ingress_config::validate_ingress_config;
 pub use crate::ingress_config::{ClientIngressConfig, ClientIngressMode};
-use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
+use crate::policy_groups::{PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
-use crate::routing::{CompiledRouting, PolicyTarget, RoutingConfig, RoutingMode};
+use crate::routing::{CompiledRouting, RoutingConfig, RoutingMode};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
-use xp_transport::{
-    DialOptions, Hysteria2Spec, InterfaceSocketProtector, Pool, RealitySpec, SocketProtector,
-    Ss2022Spec, TransportSpec,
+
+#[path = "snapshot_build.rs"]
+mod snapshot_build;
+pub(crate) use snapshot_build::{
+    MAX_DIALER_CHAIN_DEPTH, build_pool_with_protector, build_routing_snapshot_with_health,
+    resolve_address_with_upstream,
+};
+pub use snapshot_build::{
+    build_pool, build_routing_snapshot, build_routing_snapshot_with_protector, resolve_address,
 };
 
 /// Bounds on `subscription.interval_secs`. A router should not poll a feed every minute,
@@ -180,6 +184,9 @@ impl DnsConfig {
 pub struct ServerConfig {
     pub address: String,
     pub transport: TransportConfig,
+    /// Optional policy group, endpoint, or `DIRECT` used to tunnel TCP transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,12 +222,54 @@ fn default_path() -> String {
 }
 
 impl ClientConfig {
-    /// Server/transport fingerprint per endpoint id. Credentials are hashed so a rule-only
-    /// activation can keep health while a changed endpoint drops it.
+    /// Server/transport fingerprint per endpoint id. Credentials and transitive
+    /// `dialer_proxy` hop fingerprints are hashed so a changed relay invalidates
+    /// dependent chained endpoints' cached health.
     pub(crate) fn endpoint_fingerprints(&self) -> BTreeMap<String, String> {
+        let mut base = BTreeMap::new();
+        for endpoint in &self.endpoints {
+            base.insert(endpoint.id.clone(), server_fingerprint(&endpoint.server));
+        }
+        let mut ep_by_ref: BTreeMap<&str, &Endpoint> = BTreeMap::new();
+        for ep in &self.endpoints {
+            if ep.name != ep.id {
+                ep_by_ref.entry(ep.name.as_str()).or_insert(ep);
+            }
+            ep_by_ref.insert(ep.id.as_str(), ep);
+        }
+        let group_map: BTreeMap<&str, &crate::policy_groups::ProxyGroup> = self
+            .routing
+            .proxy_groups
+            .iter()
+            .map(|g| (g.name.as_str(), g))
+            .collect();
         let mut out = BTreeMap::new();
         for endpoint in &self.endpoints {
-            out.insert(endpoint.id.clone(), server_fingerprint(&endpoint.server));
+            let own = &base[&endpoint.id];
+            if endpoint.server.dialer_proxy.is_none() {
+                out.insert(endpoint.id.clone(), own.clone());
+                continue;
+            }
+            let mut hops = std::collections::BTreeSet::new();
+            collect_transitive_hop_ids(
+                &endpoint.id,
+                &ep_by_ref,
+                &group_map,
+                &mut std::collections::BTreeSet::new(),
+                &mut hops,
+            );
+            hops.remove(endpoint.id.as_str());
+            let mut hasher = Sha256::new();
+            hasher.update(own.as_bytes());
+            for hop_id in hops {
+                hasher.update(b"|");
+                hasher.update(hop_id.as_bytes());
+                hasher.update(b"=");
+                if let Some(fp) = base.get(hop_id) {
+                    hasher.update(fp.as_bytes());
+                }
+            }
+            out.insert(endpoint.id.clone(), hex::encode(hasher.finalize()));
         }
         if let Some(server) = &self.server {
             out.insert(String::new(), server_fingerprint(server));
@@ -362,7 +411,7 @@ impl ClientConfig {
             profile.name(),
             profile.max_rules()
         );
-        self.compile_routing_with(profile.max_rules())?;
+        let compiled = self.compile_routing_with(profile.max_rules())?;
         validate_iface("tun.name", &self.tun.name)?;
         anyhow::ensure!(
             (576..=9000).contains(&self.tun.mtu),
@@ -435,10 +484,15 @@ impl ClientConfig {
         }
         if let Some(server) = &self.server {
             validate_server("server", server)?;
+            anyhow::ensure!(
+                server.dialer_proxy.is_none(),
+                "server: legacy single server cannot set dialer_proxy"
+            );
         }
         for endpoint in &self.endpoints {
             validate_server(&endpoint.name, &endpoint.server)?;
         }
+        snapshot_build::validate_dialer_proxy_graph(&self.endpoints, &compiled.groups)?;
         if let Some(subscription) = &self.subscription {
             // A feed that cannot be fetched or scheduled would be persisted and then fail
             // on every tick, so both the scheme and the interval are checked here.
@@ -533,6 +587,59 @@ fn server_fingerprint(server: &ServerConfig) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn collect_transitive_hop_ids<'a>(
+    ep_id: &'a str,
+    ep_by_ref: &BTreeMap<&'a str, &'a Endpoint>,
+    groups: &BTreeMap<&'a str, &'a crate::policy_groups::ProxyGroup>,
+    visiting: &mut std::collections::BTreeSet<&'a str>,
+    out: &mut std::collections::BTreeSet<&'a str>,
+) {
+    if !visiting.insert(ep_id) {
+        return;
+    }
+    if let Some(ep) = ep_by_ref.get(ep_id).copied()
+        && let Some(raw_dp) = ep.server.dialer_proxy.as_deref()
+    {
+        let mut seen_groups = std::collections::BTreeSet::new();
+        let mut direct_hops = std::collections::BTreeSet::new();
+        collect_config_target_hops(
+            raw_dp.trim(),
+            ep_by_ref,
+            groups,
+            &mut seen_groups,
+            &mut direct_hops,
+        );
+        for hop in direct_hops {
+            if out.insert(hop) {
+                collect_transitive_hop_ids(hop, ep_by_ref, groups, visiting, out);
+            }
+        }
+    }
+    visiting.remove(ep_id);
+}
+
+fn collect_config_target_hops<'a>(
+    target: &'a str,
+    ep_by_ref: &BTreeMap<&'a str, &'a Endpoint>,
+    groups: &BTreeMap<&'a str, &'a crate::policy_groups::ProxyGroup>,
+    seen_groups: &mut std::collections::BTreeSet<&'a str>,
+    out: &mut std::collections::BTreeSet<&'a str>,
+) {
+    let target = target.trim();
+    if let Some(ep) = ep_by_ref.get(target).copied() {
+        out.insert(ep.id.as_str());
+        return;
+    }
+    if !seen_groups.insert(target) {
+        return;
+    }
+    if let Some(group) = groups.get(target).copied() {
+        for member in &group.proxies {
+            collect_config_target_hops(member.as_str(), ep_by_ref, groups, seen_groups, out);
+        }
+    }
+}
+
 fn validate_iface(field: &str, name: &str) -> Result<()> {
     anyhow::ensure!(!name.is_empty(), "{field} is empty");
     anyhow::ensure!(name.len() < 16, "{field} {name} is longer than 15 bytes");
@@ -600,7 +707,14 @@ pub(crate) fn validate_server(label: &str, server: &ServerConfig) -> Result<()> 
                 !server_name.trim().is_empty(),
                 "{label}: server_name is empty"
             );
+            anyhow::ensure!(
+                server.dialer_proxy.is_none(),
+                "{label}: hysteria2 does not support dialer_proxy TCP chaining"
+            );
         }
+    }
+    if let Some(dp) = &server.dialer_proxy {
+        anyhow::ensure!(!dp.trim().is_empty(), "{label}: dialer_proxy is empty");
     }
     Ok(())
 }
@@ -619,357 +733,6 @@ pub fn split_host_port(address: &str) -> Result<(String, u16)> {
         .parse()
         .with_context(|| format!("{address}: port {port} is not a number"))?;
     Ok((host.to_owned(), port))
-}
-
-/// Resolves the configured server address through the WAN path.
-///
-/// A literal socket address is used as is. A host name is resolved with a plaintext
-/// query to `dns.upstream` bound to the WAN interface: the router's own resolver points
-/// back at this client, so the system resolver cannot answer this lookup.
-pub async fn resolve_address(config: &ClientConfig, address: &str) -> Result<SocketAddr> {
-    let protector = config_protector(config, None)?;
-    resolve_address_protected(config, address, protector.as_deref()).await
-}
-
-pub(crate) async fn resolve_address_protected(
-    config: &ClientConfig,
-    address: &str,
-    protector: Option<&dyn SocketProtector>,
-) -> Result<SocketAddr> {
-    let upstream = config.dns.effective_bootstrap_addr()?;
-    let allow_system =
-        protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
-    resolve_address_with_upstream(address, upstream, protector, allow_system).await
-}
-
-pub(crate) async fn resolve_address_with_upstream(
-    address: &str,
-    upstream: SocketAddr,
-    protector: Option<&dyn SocketProtector>,
-    allow_system_fallback: bool,
-) -> Result<SocketAddr> {
-    if let Ok(addr) = address.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    let (host, port) = split_host_port(address)?;
-    match crate::dns::resolve_host_protected(&host, upstream, protector).await {
-        Ok(addresses) => {
-            let address = *addresses
-                .first()
-                .with_context(|| format!("no address for {host}"))?;
-            // This is the only lookup that leaves the tunnel, so it is the only one recorded.
-            crate::client_log::info(format!("bootstrap {host} -> {address} via {upstream}"));
-            Ok(SocketAddr::new(address, port))
-        }
-        Err(udp_err) if allow_system_fallback => {
-            let resolved = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .with_context(|| format!("resolve {host} (bootstrap failed: {udp_err})"))?
-                .next()
-                .with_context(|| format!("no address for {host}"))?;
-            crate::client_log::info(format!("bootstrap {host} -> {resolved} via system"));
-            Ok(resolved)
-        }
-        Err(udp_err) => Err(udp_err).with_context(|| format!("resolve {host}")),
-    }
-}
-
-fn config_protector(
-    config: &ClientConfig,
-    explicit: Option<&Arc<dyn SocketProtector>>,
-) -> Result<Option<Arc<dyn SocketProtector>>> {
-    if let Some(protector) = explicit {
-        return Ok(Some(Arc::clone(protector)));
-    }
-    match config.wan_iface.as_deref() {
-        Some(iface) => Ok(Some(Arc::new(InterfaceSocketProtector::new(iface)?))),
-        None => Ok(None),
-    }
-}
-
-/// Builds the outbound pool for the configured transport.
-pub fn build_pool(
-    config: &ClientConfig,
-    server: &ServerConfig,
-    remote: SocketAddr,
-) -> Result<Pool> {
-    let protector = config_protector(config, None)?;
-    build_pool_with_protector(server, remote, protector)
-}
-
-pub(crate) fn build_pool_with_protector(
-    server: &ServerConfig,
-    remote: SocketAddr,
-    protector: Option<Arc<dyn SocketProtector>>,
-) -> Result<Pool> {
-    let spec = match &server.transport {
-        TransportConfig::Reality {
-            server_name,
-            server_public_key,
-            private_key,
-            short_id,
-            path,
-            uuid,
-        } => TransportSpec::Reality(Box::new(RealitySpec {
-            remote,
-            server_name: server_name.clone(),
-            server_public_key: server_public_key.clone(),
-            private_key: private_key.clone(),
-            short_id: short_id.clone(),
-            path: path.clone(),
-            uuid: uuid.parse().context("reality uuid")?,
-            xmux: xp_transport::XmuxSettings {
-                max_connections: 4,
-                max_concurrency: 16,
-                c_max_reuse_times: 0,
-                h_max_request_times: 128,
-                h_max_reusable_secs: 300,
-                h_keep_alive_period: 10,
-            },
-        })),
-        TransportConfig::Ss2022 {
-            server_psk,
-            user_psk,
-        } => TransportSpec::Ss2022(Ss2022Spec {
-            remote,
-            server_psk: server_psk.clone(),
-            user_psk: user_psk.clone(),
-        }),
-        TransportConfig::Hysteria2 {
-            server_name,
-            auth,
-            cert_pin_sha256,
-            obfs_password,
-            allow_insecure,
-        } => TransportSpec::Hysteria2(Hysteria2Spec {
-            remote,
-            server_name: server_name.clone(),
-            auth: auth.clone(),
-            cert_pin_sha256: cert_pin_sha256.clone(),
-            obfs_password: obfs_password.clone(),
-            allow_insecure: *allow_insecure,
-        }),
-    };
-    let options = DialOptions {
-        bind_iface: None,
-        protector,
-    };
-    Pool::new(spec, options).map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-/// Builds the hot-swappable routing snapshot the core prepares and activates.
-///
-/// Only a policy that can select `PROXY` resolves and builds a transport pool. `direct` (and a
-/// direct-only rule set) can start without any configured endpoint.
-pub async fn build_routing_snapshot(
-    config: &ClientConfig,
-    profile: ResourceProfile,
-) -> Result<RoutingSnapshot> {
-    build_routing_snapshot_with_protector(config, profile, None, None).await
-}
-
-/// Builds a snapshot while adopting the previous generation's health registry when supplied.
-pub(crate) async fn build_routing_snapshot_with_health(
-    config: &ClientConfig,
-    profile: ResourceProfile,
-    health: Option<Arc<HealthRegistry>>,
-) -> Result<RoutingSnapshot> {
-    build_routing_snapshot_with_protector(config, profile, health, None).await
-}
-
-/// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].
-pub async fn build_routing_snapshot_with_protector(
-    config: &ClientConfig,
-    profile: ResourceProfile,
-    health: Option<Arc<HealthRegistry>>,
-    explicit_protector: Option<Arc<dyn SocketProtector>>,
-) -> Result<RoutingSnapshot> {
-    let protector = config_protector(config, explicit_protector.as_ref())?;
-    let dns_upstream = config.dns.effective_bootstrap_addr()?;
-    let endpoint_fingerprints = config.endpoint_fingerprints();
-    let mut compiled = config.compile_routing_with(profile.max_rules())?;
-    compiled
-        .groups
-        .set_endpoint_fingerprints(endpoint_fingerprints.clone());
-    if let Some(health) = health {
-        compiled.groups.adopt_health(health);
-    }
-    let selected_id = config.effective_selected_id();
-    let selected_endpoint = config.active_server().ok().map(|_| selected_id.clone());
-    let mut pools = HashMap::new();
-    let mut key_parts = BTreeMap::new();
-    let mut skipped = std::collections::BTreeSet::new();
-    let allow_system =
-        protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
-    let mut resolved_cache: HashMap<String, std::result::Result<std::net::IpAddr, String>> =
-        HashMap::new();
-    if compiled.requires_proxy(config.routing.mode) {
-        let mut needed = compiled.needed_endpoints(config.routing.mode);
-        let mut strict = compiled.required_endpoints(config.routing.mode);
-        let mut selected_added = match config.routing.mode {
-            RoutingMode::Rule => {
-                needed.insert(selected_id.clone());
-                if config.routing.proxy_groups.is_empty() {
-                    strict.insert(selected_id.clone());
-                }
-                true
-            }
-            _ => false,
-        };
-        loop {
-            let ids: Vec<String> = std::mem::take(&mut needed).into_iter().collect();
-            let mut to_resolve = std::collections::BTreeSet::new();
-            for id in &ids {
-                let server = if id.is_empty() {
-                    config.active_server().ok()
-                } else {
-                    config
-                        .endpoints
-                        .iter()
-                        .find(|e| e.id == *id)
-                        .map(|e| &e.server)
-                };
-                if let Some(server) = server
-                    && server.address.parse::<SocketAddr>().is_err()
-                    && let Ok((host, _)) = split_host_port(&server.address)
-                {
-                    let key = host.to_ascii_lowercase();
-                    if !resolved_cache.contains_key(&key) {
-                        to_resolve.insert(key);
-                    }
-                }
-            }
-            let mut join_set = tokio::task::JoinSet::new();
-            for host in to_resolve {
-                let prot = protector.clone();
-                join_set.spawn(async move {
-                    let probe_addr = format!("{host}:443");
-                    let res = resolve_address_with_upstream(
-                        &probe_addr,
-                        dns_upstream,
-                        prot.as_deref(),
-                        allow_system,
-                    )
-                    .await
-                    .map(|sa| sa.ip())
-                    .map_err(|err| format!("{err:#}"));
-                    (host, res)
-                });
-            }
-            while let Some(joined) = join_set.join_next().await {
-                if let Ok((host, res)) = joined {
-                    resolved_cache.insert(host, res);
-                }
-            }
-            for id in ids {
-                let (server, label) = if id.is_empty() {
-                    match config.active_server() {
-                        Ok(server) => (server, String::new()),
-                        Err(error) if strict.contains(&id) => return Err(error),
-                        Err(_) => continue,
-                    }
-                } else {
-                    let Some(endpoint) = config.endpoints.iter().find(|endpoint| endpoint.id == id)
-                    else {
-                        anyhow::ensure!(
-                            !strict.contains(&id),
-                            "endpoint {id} referenced by routing is missing"
-                        );
-                        continue;
-                    };
-                    (&endpoint.server, endpoint.id.clone())
-                };
-                let remote = if let Ok(literal) = server.address.parse::<SocketAddr>() {
-                    literal
-                } else {
-                    let (host, port) = match split_host_port(&server.address) {
-                        Ok(pair) => pair,
-                        Err(error) if strict.contains(&id) => {
-                            return Err(error).with_context(|| {
-                                format!("resolve endpoint {id} ({})", server.address)
-                            });
-                        }
-                        Err(error) => {
-                            let addr = &server.address;
-                            crate::client_log::warn(format!(
-                                "skip endpoint {id} ({addr}): {error}"
-                            ));
-                            skipped.insert(id);
-                            continue;
-                        }
-                    };
-                    match resolved_cache.get(&host.to_ascii_lowercase()) {
-                        Some(Ok(ip)) => SocketAddr::new(*ip, port),
-                        Some(Err(msg)) if strict.contains(&id) => {
-                            return Err(anyhow::anyhow!("{msg}")).with_context(|| {
-                                format!("resolve endpoint {id} ({})", server.address)
-                            });
-                        }
-                        Some(Err(msg)) => {
-                            let addr = &server.address;
-                            crate::client_log::warn(format!("skip endpoint {id} ({addr}): {msg}"));
-                            skipped.insert(id);
-                            continue;
-                        }
-                        None => {
-                            skipped.insert(id);
-                            continue;
-                        }
-                    }
-                };
-                let pool = match build_pool_with_protector(server, remote, protector.clone()) {
-                    Ok(pool) => pool,
-                    Err(error) if strict.contains(&id) => {
-                        return Err(error).with_context(|| format!("build endpoint {id} pool"));
-                    }
-                    Err(error) => {
-                        crate::client_log::warn(format!("skip endpoint {id}: {error}"));
-                        skipped.insert(id);
-                        continue;
-                    }
-                };
-                key_parts.insert(id.clone(), format!("{label}={}", server.address));
-                pools.insert(id, Arc::new(pool));
-            }
-            compiled.groups.exclude_unavailable(&skipped);
-            if !selected_added
-                && config.routing.mode == RoutingMode::Global
-                && compiled
-                    .groups
-                    .can_select_proxy(&PolicyTarget::Group("GLOBAL".to_owned()))
-            {
-                selected_added = true;
-                if pools.contains_key(&selected_id) {
-                    break;
-                }
-                needed.insert(selected_id.clone());
-                strict.insert(selected_id.clone());
-                continue;
-            }
-            break;
-        }
-    } else {
-        compiled.groups.exclude_unavailable(&skipped);
-    }
-    let mut snapshot = RoutingSnapshot {
-        mode: config.routing.mode,
-        rules: compiled,
-        pools,
-        selected_endpoint,
-        wan_iface: config.wan_iface.clone(),
-        protector,
-        dns_upstream,
-        endpoint_key: None,
-        endpoint_fingerprints,
-        endpoint_labels: crate::daemon_util::endpoint_labels(config),
-    };
-    let dns_key = match snapshot.dns_route() {
-        DnsRoute::Direct => "direct".to_owned(),
-        DnsRoute::Reject => "reject".to_owned(),
-        DnsRoute::Endpoint(id) => key_parts.get(&id).cloned().unwrap_or(id),
-    };
-    snapshot.endpoint_key = Some(format!("dns={dns_key}"));
-    Ok(snapshot)
 }
 
 /// Ensures the client document has a REALITY private key, generating one when absent.

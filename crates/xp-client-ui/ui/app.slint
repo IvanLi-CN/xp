@@ -61,6 +61,8 @@ export component MainWindow inherits Window {
     in property <[PolicyGroupItem]> groups: [];
     in property <string> groups-hint: "";
     in property <bool> all-groups-expanded: false;
+    in property <bool> show-hidden-groups: false;
+    in property <int> hidden-group-count: 0;
     in-out property <string> group-search-query: "";
 
     // Rules state
@@ -109,8 +111,12 @@ export component MainWindow inherits Window {
     callback recover-host();
     callback group-search-changed(string);
     callback toggle-all-groups();
+    callback toggle-hidden-groups();
     callback toggle-group-expand(string);
     callback select-group-member(string, string);
+    callback lock-group-current(string);
+    callback lock-group-member(string, string);
+    callback unlock-group(string);
     callback rule-search-changed(string);
     callback rule-source-filter-changed(string);
     callback insert-raw-snippet(string);
@@ -163,13 +169,19 @@ export component MainWindow inherits Window {
         groups: root.groups;
         groups-hint: root.groups-hint;
         all-expanded: root.all-groups-expanded;
+        show-hidden-groups: root.show-hidden-groups;
+        hidden-group-count: root.hidden-group-count;
         search-query <=> root.group-search-query;
 
         go-back => { root.active-screen = "home"; }
         search-changed(q) => { root.group-search-changed(q); }
         toggle-all-groups => { root.toggle-all-groups(); }
+        toggle-hidden-groups => { root.toggle-hidden-groups(); }
         toggle-group-expand(name) => { root.toggle-group-expand(name); }
         select-member(g, m) => { root.select-group-member(g, m); }
+        lock-group-current(g) => { root.lock-group-current(g); }
+        lock-group-member(g, m) => { root.lock-group-member(g, m); }
+        unlock-group(g) => { root.unlock-group(g); }
     }
 
     if root.active-screen == "rules": RulesView {

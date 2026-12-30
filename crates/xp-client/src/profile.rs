@@ -109,6 +109,22 @@ impl ResourceProfile {
             Self::Hard => Some(1),
         }
     }
+
+    /// Profile-tuned XHTTP/REALITY multiplexing limits avoiding short-request exhaustion.
+    pub fn reality_xmux(self) -> xp_transport::XmuxSettings {
+        let (max_connections, max_concurrency) = match self {
+            Self::Soft => (8, 64),
+            Self::Hard => (4, 32),
+        };
+        xp_transport::XmuxSettings {
+            max_connections,
+            max_concurrency,
+            c_max_reuse_times: 0,
+            h_max_request_times: 0,
+            h_max_reusable_secs: 600,
+            h_keep_alive_period: 10,
+        }
+    }
 }
 
 fn profile_for_memory(total_kib: Option<u64>) -> ResourceProfile {

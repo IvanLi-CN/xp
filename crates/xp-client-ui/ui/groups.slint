@@ -7,13 +7,19 @@ export component GroupsView inherits Rectangle {
     in property <[PolicyGroupItem]> groups: [];
     in property <string> groups-hint: "";
     in property <bool> all-expanded: false;
+    in property <bool> show-hidden-groups: false;
+    in property <int> hidden-group-count: 0;
     in-out property <string> search-query: "";
 
     callback go-back();
     callback search-changed(string);
     callback toggle-all-groups();
+    callback toggle-hidden-groups();
     callback toggle-group-expand(string);
     callback select-member(string, string);
+    callback lock-group-current(string);
+    callback lock-group-member(string, string);
+    callback unlock-group(string);
 
     background: Theme.bg;
 
@@ -25,6 +31,7 @@ export component GroupsView inherits Rectangle {
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 12px;
+                spacing: 6px;
                 alignment: space-between;
 
                 Rectangle {
@@ -46,6 +53,32 @@ export component GroupsView inherits Rectangle {
                         }
                     }
                     back-ta := TouchArea { clicked => { root.go-back(); } }
+                }
+
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                if root.hidden-group-count > 0: Rectangle {
+                    height: 28px;
+                    y: 9px;
+                    border-radius: 7px;
+                    background: root.show-hidden-groups
+                        ? Theme.accent-soft
+                        : (hid-ta.has-hover ? Theme.surface-hover : Theme.surface-alt);
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.show-hidden-groups
+                                ? "收起隐藏"
+                                : "隐藏组(" + root.hidden-group-count + ")";
+                            color: root.show-hidden-groups ? Theme.accent : Theme.fg-soft;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    hid-ta := TouchArea { clicked => { root.toggle-hidden-groups(); } }
                 }
 
                 Rectangle {
@@ -94,7 +127,7 @@ export component GroupsView inherits Rectangle {
                 for group in root.groups: Rectangle {
                     border-radius: 12px;
                     border-width: 1px;
-                    border-color: Theme.line;
+                    border-color: group.locked ? Theme.warn : Theme.line;
                     background: Theme.surface;
                     clip: true;
 
@@ -108,7 +141,7 @@ export component GroupsView inherits Rectangle {
                             HorizontalLayout {
                                 padding-left: 10px;
                                 padding-right: 11px;
-                                spacing: 6px;
+                                spacing: 5px;
 
                                 if group.expanded: IconChevronDown {
                                     tint: Theme.fg-faint;
@@ -144,6 +177,42 @@ export component GroupsView inherits Rectangle {
                                                 ? Theme.accent : Theme.fg-soft;
                                             font-size: 11px;
                                             font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if group.hidden: Rectangle {
+                                    height: 20px;
+                                    y: 12px;
+                                    border-radius: 5px;
+                                    background: Theme.surface-alt;
+                                    HorizontalLayout {
+                                        padding-left: 5px;
+                                        padding-right: 5px;
+                                        Text {
+                                            text: "隐藏";
+                                            color: Theme.fg-faint;
+                                            font-size: 10.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                if group.locked: Rectangle {
+                                    height: 20px;
+                                    y: 12px;
+                                    border-radius: 5px;
+                                    background: Theme.warn-soft;
+                                    HorizontalLayout {
+                                        padding-left: 5px;
+                                        padding-right: 5px;
+                                        Text {
+                                            text: "已锁";
+                                            color: Theme.warn;
+                                            font-size: 10.5px;
+                                            font-weight: 650;
                                             vertical-alignment: center;
                                         }
                                     }
@@ -189,22 +258,79 @@ export component GroupsView inherits Rectangle {
                             padding: 9px;
                             spacing: 7px;
 
-                            if !group.is-select && group.auto-note != "": Text {
-                                text: group.auto-note;
-                                color: Theme.fg-soft;
-                                font-size: 11px;
+                            if group.is-dynamic: HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    alignment: center;
+
+                                    if group.auto-note != "": Text {
+                                        text: group.auto-note;
+                                        color: Theme.fg-soft;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    if group.locked && group.dry-run-text != "": Text {
+                                        text: group.dry-run-text;
+                                        color: Theme.warn;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 26px;
+                                    border-radius: 7px;
+                                    background: group.locked
+                                        ? Theme.warn-soft
+                                        : (lck-ta.has-hover
+                                            ? Theme.accent-soft : Theme.surface-alt);
+                                    HorizontalLayout {
+                                        padding-left: 9px;
+                                        padding-right: 9px;
+                                        Text {
+                                            text: group.locked ? "解锁" : "锁定当前";
+                                            color: group.locked ? Theme.warn : Theme.accent;
+                                            font-size: 11px;
+                                            font-weight: 650;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    lck-ta := TouchArea {
+                                        clicked => {
+                                            if group.locked {
+                                                root.unlock-group(group.name);
+                                            } else {
+                                                root.lock-group-current(group.name);
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             for member in group.members: Rectangle {
                                 height: 42px;
                                 border-radius: 9px;
                                 border-width: 1px;
-                                border-color: member.selected
-                                    ? Theme.accent
-                                    : (mem-ta.has-hover && group.is-select
-                                        ? Theme.accent.with-alpha(0.45)
-                                        : Theme.line);
-                                background: member.selected ? Theme.accent-soft : Theme.bg;
+                                border-color: member.locked
+                                    ? Theme.warn
+                                    : ((group.locked && member.dry-run-selected)
+                                        ? Theme.accent.with-alpha(0.65)
+                                        : ((!group.locked && member.selected)
+                                            ? Theme.accent
+                                            : (mem-ta.has-hover
+                                                ? Theme.accent.with-alpha(0.45)
+                                                : Theme.line)));
+                                background: member.locked
+                                    ? Theme.warn-soft
+                                    : ((group.locked && member.dry-run-selected)
+                                        ? Theme.accent-soft
+                                        : ((!group.locked && member.selected)
+                                            ? Theme.accent-soft : Theme.bg));
 
                                 HorizontalLayout {
                                     padding-left: 10px;
@@ -237,25 +363,58 @@ export component GroupsView inherits Rectangle {
                                         vertical-alignment: center;
                                     }
 
-                                    if member.selected && group.is-select: IconCheck {
+                                    if member.locked: Text {
+                                        text: member.dry-run-selected
+                                            ? "已锁定 · 演练" : "已锁定";
+                                        color: Theme.warn;
+                                        font-size: 11px;
+                                        font-weight: 650;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if !member.locked && group.locked && member.dry-run-selected:
+                                    Text {
+                                        text: "演练命中";
+                                        color: Theme.accent;
+                                        font-size: 11px;
+                                        font-weight: 650;
+                                        vertical-alignment: center;
+                                    }
+
+                                    if !group.locked && member.selected && group.is-select:
+                                    IconCheck {
                                         tint: Theme.accent;
                                         icon-size: 13px;
                                         y: 14px;
                                     }
 
-                                    if member.selected && !group.is-select: Text {
+                                    if !group.locked && member.selected && !group.is-select: Text {
                                         text: "当前命中";
                                         color: Theme.accent;
                                         font-size: 11px;
                                         font-weight: 650;
                                         vertical-alignment: center;
                                     }
+
+                                    if group.is-dynamic && !member.locked
+                                        && !(group.locked && member.dry-run-selected)
+                                        && !(!group.locked && member.selected)
+                                        && mem-ta.has-hover: Text {
+                                        text: "点击锁定";
+                                        color: Theme.fg-faint;
+                                        font-size: 10.5px;
+                                        vertical-alignment: center;
+                                    }
                                 }
 
                                 mem-ta := TouchArea {
-                                    enabled: group.is-select;
+                                    enabled: group.is-select || (group.is-dynamic && !member.locked);
                                     clicked => {
-                                        root.select-member(group.name, member.raw-id);
+                                        if group.is-select {
+                                            root.select-member(group.name, member.raw-id);
+                                        } else if group.is-dynamic && !member.locked {
+                                            root.lock-group-member(group.name, member.raw-id);
+                                        }
                                     }
                                 }
                             }
