@@ -37,6 +37,44 @@ fn protocol_short_name(transport: &TransportConfig) -> &'static str {
     }
 }
 
+const FIXED_BLUEPRINT_GROUP_NAMES: &[&str] = &[
+    "🔒 高质量",
+    "💎 高质量",
+    "🔒 落地",
+    "🤯 落地",
+    "🤯 All",
+    "🚀 节点选择",
+    "💎 节点选择",
+    "🐟 漏网之鱼",
+    "🗽 大流量",
+    "📥 BT",
+    "🤖 AI",
+    "🎥 NETFLIX",
+    "🌍 国外媒体",
+    "Ⓜ️ 微软服务",
+    "Xbox",
+    "🎮 Steam",
+    "🎮 Steam CN",
+    "🎶 Spotify",
+    "📲 电报信息",
+    "👨‍💻 Dev",
+    "🍎 苹果服务",
+    "📢 谷歌FCM",
+    "🌏 国内媒体",
+    "💥 STUN",
+    "⛔️ 广告拦截",
+    "🚫 运营劫持",
+    "🎯 全球直连",
+    "🛑 全球拦截",
+    "🍃 应用净化",
+];
+
+fn is_fixed_blueprint_group_name(name: &str) -> bool {
+    FIXED_BLUEPRINT_GROUP_NAMES
+        .iter()
+        .any(|group| group.eq_ignore_ascii_case(name))
+}
+
 fn is_verbose_server_default_name(ep: &Endpoint) -> bool {
     if ep.id.is_empty() {
         return false;
@@ -47,11 +85,26 @@ fn is_verbose_server_default_name(ep: &Endpoint) -> bool {
         TransportConfig::Hysteria2 { .. } => "hysteria2",
     };
     let suffix = format!("-{kind_prefix}-{}", ep.id);
-    ep.name.len() > suffix.len() && ep.name.ends_with(&suffix)
+    let Some(prefix) = ep.name.strip_suffix(&suffix) else {
+        return false;
+    };
+    if !prefix.contains('-') {
+        return false;
+    }
+    if let Some(node_name) = ep
+        .node_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return prefix.ends_with(&format!("-{node_name}"));
+    }
+    true
 }
 
 /// Shortens legacy verbose `/xp-client` default names (`<user>-<node>-<kind>-<id>`) to concise
-/// `{node}-{protocol}` names while leaving custom tags and `policy.names` overrides untouched.
+/// `{node}-{protocol}` names and disambiguates collisions with fixed blueprint group names while
+/// leaving other custom tags and `policy.names` overrides untouched.
 pub(super) fn shorten_projection_default_names(
     endpoints: &mut [Endpoint],
     policy_named_ids: &BTreeSet<String>,
@@ -87,37 +140,43 @@ pub(super) fn shorten_projection_default_names(
     }
 
     let mut used_names: BTreeSet<String> = endpoints.iter().map(|ep| ep.id.clone()).collect();
-    let mut to_shorten = Vec::new();
+    let mut to_rewrite = Vec::new();
     for (idx, ep) in endpoints.iter().enumerate() {
-        let preserve = policy_named_ids.contains(&ep.id) || !is_verbose_server_default_name(ep);
-        if preserve {
-            used_names.insert(ep.name.clone());
+        let collides_group = is_fixed_blueprint_group_name(&ep.name);
+        let verbose_default =
+            !policy_named_ids.contains(&ep.id) && is_verbose_server_default_name(ep);
+        if collides_group || verbose_default {
+            to_rewrite.push((idx, collides_group));
         } else {
-            to_shorten.push(idx);
+            used_names.insert(ep.name.clone());
         }
     }
-    to_shorten.sort_by(|&a, &b| endpoints[a].id.cmp(&endpoints[b].id));
-    for idx in to_shorten {
+    to_rewrite.sort_by(|&(a, _), &(b, _)| endpoints[a].id.cmp(&endpoints[b].id));
+    for (idx, collides_group) in to_rewrite {
         let ep = &endpoints[idx];
-        let node_label = ep
-            .node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .and_then(|id| node_labels.get(id).cloned())
-            .or_else(|| {
-                ep.node_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| fallback_node_label(&fallback_host_for_endpoint(ep)));
-        let base = format!("{node_label}-{}", protocol_short_name(&ep.server.transport));
+        let base = if collides_group {
+            format!("{}-node", ep.name)
+        } else {
+            let node_label = ep
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .and_then(|id| node_labels.get(id).cloned())
+                .or_else(|| {
+                    ep.node_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| fallback_node_label(&fallback_host_for_endpoint(ep)));
+            format!("{node_label}-{}", protocol_short_name(&ep.server.transport))
+        };
         let mut candidate = base.clone();
         let mut seq = 2usize;
         while crate::policy_groups::is_reserved_target_name(&candidate)
-            || is_reserved_group_name(&candidate)
+            || is_fixed_blueprint_group_name(&candidate)
             || !used_names.insert(candidate.clone())
         {
             candidate = format!("{base}-{seq}");
@@ -228,6 +287,7 @@ pub(super) fn build_blueprint_policy_inner(
     let mut used_names: BTreeSet<String> = direct_only
         .iter()
         .flat_map(|ep| [ep.id.clone(), ep.name.clone()])
+        .chain(FIXED_BLUEPRINT_GROUP_NAMES.iter().map(|&n| n.to_owned()))
         .collect();
     let mut used_ids: BTreeSet<String> = direct_only.iter().map(|ep| ep.id.clone()).collect();
 
@@ -258,6 +318,21 @@ pub(super) fn build_blueprint_policy_inner(
     });
 
     let mut output_endpoints: Vec<Endpoint> = direct_only.iter().map(|ep| (*ep).clone()).collect();
+    for ep in &mut output_endpoints {
+        if is_fixed_blueprint_group_name(&ep.name) {
+            let base = format!("{}-node", ep.name);
+            let mut candidate = base.clone();
+            let mut seq = 2usize;
+            while crate::policy_groups::is_reserved_target_name(&candidate)
+                || is_fixed_blueprint_group_name(&candidate)
+                || !used_names.insert(candidate.clone())
+            {
+                candidate = format!("{base}-{seq}");
+                seq += 1;
+            }
+            ep.name = candidate;
+        }
+    }
     let mut relay_groups: Vec<ProxyGroup> = Vec::new();
     let mut node_entries: Vec<(String, Vec<String>)> = Vec::with_capacity(buckets.len());
 
@@ -482,4 +557,124 @@ pub(super) fn build_blueprint_policy_inner(
     ));
 
     (output_endpoints, groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy_groups::{CompiledGroups, PolicyContext, PolicyEndpoint};
+
+    fn make_ep(id: &str, name: &str, node_id: Option<&str>, node_name: Option<&str>) -> Endpoint {
+        Endpoint {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            node_id: node_id.map(str::to_owned),
+            node_name: node_name.map(str::to_owned),
+            region: None,
+            server: ServerConfig {
+                address: "edge.example:443".to_owned(),
+                transport: TransportConfig::Ss2022 {
+                    server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
+                    user_psk: "AgICAgICAgICAgICAgICAg==".to_owned(),
+                },
+                dialer_proxy: None,
+            },
+        }
+    }
+
+    #[test]
+    fn fixed_blueprint_group_collisions_are_disambiguated_and_compile_cleanly() {
+        let mut eps = vec![
+            make_ep("ep-xbox", "Xbox", Some("n1"), Some("hk2")),
+            make_ep("ep-hq", "🔒 高质量", Some("n1"), Some("hk2")),
+        ];
+        shorten_projection_default_names(&mut eps, &BTreeSet::new());
+        assert_eq!(eps[0].name, "Xbox-node");
+        assert_eq!(eps[1].name, "🔒 高质量-node");
+        let (policy_eps, groups) = build_blueprint_policy_inner(&eps, None, true);
+        let policy_endpoints: Vec<PolicyEndpoint> = policy_eps
+            .iter()
+            .map(|ep| PolicyEndpoint {
+                id: ep.id.clone(),
+                name: ep.name.clone(),
+            })
+            .collect();
+        CompiledGroups::compile_with_locks(
+            &groups,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            PolicyContext {
+                endpoints: &policy_endpoints,
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("blueprint groups must compile without collision");
+
+        // Direct invocation of build_blueprint_policy_inner also disambiguates collisions.
+        let raw = vec![make_ep("ep-x2", "Xbox", Some("n1"), Some("hk2"))];
+        let (out, _) = build_blueprint_policy_inner(&raw, None, false);
+        assert_eq!(out[0].id, "ep-x2");
+        assert_eq!(out[0].name, "Xbox-node");
+    }
+
+    #[test]
+    fn verbose_default_matcher_preserves_custom_tags_with_similar_suffix() {
+        let mut eps = vec![
+            make_ep("e1", "backup-vless-vision-e1", Some("n1"), Some("hk2")),
+            make_ep("e2", "my-backup-vless-vision-e2", Some("n1"), Some("hk2")),
+        ];
+        eps[0].server.transport = TransportConfig::Reality {
+            server_name: "sni.example".to_owned(),
+            server_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+            private_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned(),
+            short_id: "0102".to_owned(),
+            path: "/xp-xhttp".to_owned(),
+            uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        };
+        eps[1].server.transport = eps[0].server.transport.clone();
+        shorten_projection_default_names(&mut eps, &BTreeSet::new());
+        assert_eq!(eps[0].name, "backup-vless-vision-e1");
+        assert_eq!(eps[1].name, "my-backup-vless-vision-e2");
+    }
+
+    #[test]
+    fn remap_endpoint_references_preserves_name_based_refs_after_rename() {
+        let old = vec![make_ep(
+            "ep1",
+            "CC-hk2-vless-vision-ep1",
+            Some("n1"),
+            Some("hk2"),
+        )];
+        let mut cfg: crate::config::ClientConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "tun": {"name": "xp0", "mtu": 1420},
+            "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+            "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+        }))
+        .expect("config");
+        cfg.endpoints = vec![make_ep("ep1", "hk2-reality", Some("n1"), Some("hk2"))];
+        cfg.routing
+            .group_selections
+            .insert("GLOBAL".to_owned(), "CC-hk2-vless-vision-ep1".to_owned());
+        cfg.routing
+            .group_locks
+            .insert("Auto".to_owned(), "CC-hk2-vless-vision-ep1".to_owned());
+        cfg.routing
+            .rules
+            .push("DOMAIN,a.example,CC-hk2-vless-vision-ep1".to_owned());
+        crate::daemon_util::remap_endpoint_references(&mut cfg, &old);
+        assert_eq!(
+            cfg.routing
+                .group_selections
+                .get("GLOBAL")
+                .map(String::as_str),
+            Some("ep1")
+        );
+        assert_eq!(
+            cfg.routing.group_locks.get("Auto").map(String::as_str),
+            Some("ep1")
+        );
+        assert_eq!(cfg.routing.rules, vec!["DOMAIN,a.example,ep1"]);
+    }
 }

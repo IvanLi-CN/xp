@@ -570,7 +570,7 @@ fn build_client_projection(
         });
     }
 
-    let node_labels = build_projection_node_labels(&ctx.nodes);
+    let node_labels = build_projection_node_labels(budgeted_nodes.values().copied());
     let endpoint_ids: BTreeSet<&str> = pending
         .iter()
         .map(|entry| entry.endpoint.endpoint_id.as_str())
@@ -586,10 +586,16 @@ fn build_client_projection(
         .map(|(idx, _)| idx)
         .collect();
     custom_indices.sort_by(|&a, &b| {
-        pending[a]
-            .endpoint
-            .endpoint_id
-            .cmp(&pending[b].endpoint.endpoint_id)
+        let a_unsup = matches!(
+            pending[a].transport,
+            ClientProjectionTransport::Unsupported { .. }
+        );
+        let b_unsup = matches!(
+            pending[b].transport,
+            ClientProjectionTransport::Unsupported { .. }
+        );
+        (a_unsup, pending[a].endpoint.endpoint_id.as_str())
+            .cmp(&(b_unsup, pending[b].endpoint.endpoint_id.as_str()))
     });
     for idx in custom_indices {
         let entry = &pending[idx];
@@ -652,9 +658,7 @@ fn build_client_projection(
         .map(|entry| {
             let name = allocated_names
                 .remove(entry.endpoint.endpoint_id.as_str())
-                .unwrap_or_else(|| {
-                    crate::subscription::build_default_name(user, entry.node, entry.endpoint)
-                });
+                .expect("every pending endpoint received a name");
             ClientProjectionEndpoint {
                 id: entry.endpoint.endpoint_id.clone(),
                 name,
@@ -726,14 +730,17 @@ fn projection_protocol_short(kind: &EndpointKind) -> &'static str {
 }
 
 fn is_reserved_projection_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "DIRECT" | "REJECT" | "GLOBAL" | "PROXY"
-    )
+    name == "__xp_direct__"
+        || matches!(
+            name.to_ascii_uppercase().as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "GLOBAL" | "PROXY" | "PASS" | "COMPATIBLE"
+        )
 }
 
-fn build_projection_node_labels(nodes: &[Node]) -> BTreeMap<String, String> {
-    let mut ordered: Vec<&Node> = nodes.iter().collect();
+fn build_projection_node_labels<'a>(
+    nodes: impl IntoIterator<Item = &'a Node>,
+) -> BTreeMap<String, String> {
+    let mut ordered: Vec<&'a Node> = nodes.into_iter().collect();
     ordered.sort_by(|a, b| a.node_id.cmp(&b.node_id));
     let mut used = BTreeSet::new();
     let mut labels = BTreeMap::new();

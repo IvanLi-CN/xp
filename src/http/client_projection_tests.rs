@@ -184,11 +184,13 @@ async fn projection_serves_the_membership_the_mihomo_projection_serves() {
                 .find(|ep_id| pname.ends_with(&format!("-{ep_id}")))
                 .expect("mihomo proxy name must match projection endpoint id")
                 .to_owned();
-            let addr = format!(
-                "{}:{}",
-                proxy["server"].as_str().unwrap(),
-                proxy["port"].as_u64().unwrap()
-            );
+            let server = proxy["server"].as_str().unwrap();
+            let host = if server.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{server}]")
+            } else {
+                server.to_owned()
+            };
+            let addr = format!("{host}:{}", proxy["port"].as_u64().unwrap());
             (addr, id)
         })
         .collect();
@@ -662,6 +664,8 @@ async fn projection_preserves_custom_endpoint_tags_without_collision() {
     };
     let custom_vip = create_ss(8389).await;
     let custom_ss_name = create_ss(8390).await;
+    let reserved_drop = create_ss(8391).await;
+    let reserved_probe = create_ss(8392).await;
 
     let node_name = {
         let mut s = store.lock().await;
@@ -672,6 +676,12 @@ async fn projection_preserves_custom_endpoint_tags_without_collision() {
             .get_mut(&custom_ss_name)
             .unwrap()
             .tag = format!("{node_name}-ss");
+        s.state_mut().endpoints.get_mut(&reserved_drop).unwrap().tag = "REJECT-DROP".to_owned();
+        s.state_mut()
+            .endpoints
+            .get_mut(&reserved_probe)
+            .unwrap()
+            .tag = "__xp_direct__".to_owned();
         s.save().unwrap();
         node_name
     };
@@ -679,7 +689,13 @@ async fn projection_preserves_custom_endpoint_tags_without_collision() {
     grant(
         &app,
         &fixture.user_id,
-        &[&fixture.ss2022_endpoint, &custom_vip, &custom_ss_name],
+        &[
+            &fixture.ss2022_endpoint,
+            &custom_vip,
+            &custom_ss_name,
+            &reserved_drop,
+            &reserved_probe,
+        ],
     )
     .await;
 
@@ -695,8 +711,36 @@ async fn projection_preserves_custom_endpoint_tags_without_collision() {
     };
     assert_eq!(name_of(&custom_vip), "hk-vip");
     assert_eq!(name_of(&custom_ss_name), format!("{node_name}-ss"));
+    assert_eq!(name_of(&reserved_drop), format!("{node_name}-REJECT-DROP"));
+    assert_eq!(
+        name_of(&reserved_probe),
+        format!("{node_name}-__xp_direct__")
+    );
     assert_eq!(
         name_of(&fixture.ss2022_endpoint),
+        format!("{node_name}-ss-2")
+    );
+
+    // An unrelated same-named node with a smaller node_id must not rename visible endpoints
+    // or churn this user's projection generation.
+    let gen_before = projection["generation"].as_str().unwrap().to_owned();
+    {
+        let mut s = store.lock().await;
+        let mut other = s.state().nodes[&fixture.node_id].clone();
+        other.node_id = "0000000000000000000000000A".to_owned();
+        s.state_mut().nodes.insert(other.node_id.clone(), other);
+        s.save().unwrap();
+    }
+    let (status, after) = pull(&app, &fixture.token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["generation"], gen_before);
+    assert_eq!(
+        after["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ep| ep["id"] == fixture.ss2022_endpoint.as_str())
+            .unwrap()["name"],
         format!("{node_name}-ss-2")
     );
 }
