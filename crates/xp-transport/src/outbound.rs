@@ -373,7 +373,7 @@ struct Hysteria2Peer {
 
 impl Hysteria2Peer {
     fn sync_reset(&mut self, epoch: u64) {
-        if self.applied_reset_epoch != epoch {
+        if epoch > self.applied_reset_epoch {
             self.client = None;
             self.retry_at = None;
             self.applied_reset_epoch = epoch;

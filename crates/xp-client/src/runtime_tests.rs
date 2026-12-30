@@ -295,9 +295,22 @@ async fn direct_connect_addresses_fails_over_to_second_address() {
         "multi.test",
         None,
         std::time::Duration::from_millis(200),
+        Some(std::time::Duration::from_secs(1)),
     )
     .await
     .expect("must fail over to second address");
     drop(stream);
     accept_task.await.expect("join").expect("accepted");
+
+    let exhausted = crate::dispatch::direct_connect_addresses_with_timeout(
+        &[closed_addr],
+        "multi.test",
+        None,
+        std::time::Duration::from_millis(200),
+        Some(std::time::Duration::ZERO),
+    )
+    .await
+    .err()
+    .expect("zero total budget must fail immediately");
+    assert_eq!(exhausted.kind(), io::ErrorKind::TimedOut);
 }

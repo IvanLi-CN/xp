@@ -231,16 +231,21 @@ impl RealityPool {
                 });
             }
             if can_dial_fresh {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(anyhow!("reality dial timed out before connecting"));
+                }
                 let dial_epoch = self.epoch.load(Ordering::SeqCst);
                 self.dialing.fetch_add(1, Ordering::SeqCst);
                 let guard = DialGuard::new(Arc::clone(&self.dialing), Arc::clone(&self.notify));
                 // Never hold `transports` across the network handshake.
                 drop(transports);
-                let dial_timeout = if self.dialer.is_some() {
+                let base_timeout = if self.dialer.is_some() {
                     REALITY_CHAINED_DIAL_TIMEOUT
                 } else {
                     REALITY_DIAL_TIMEOUT
                 };
+                let dial_timeout = base_timeout.min(remaining);
                 let dialed = tokio::time::timeout(dial_timeout, self.dial_transport()).await;
                 let transport = match dialed {
                     Ok(Ok(transport)) => Arc::new(transport),
@@ -747,10 +752,10 @@ impl AsyncWrite for H2Write {
                     this.stalled = true;
                     return Poll::Pending;
                 }
+                this.stalled = false;
                 this.send
                     .send_data(Bytes::copy_from_slice(&buf[..take]), false)
                     .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
-                this.stalled = false;
                 Poll::Ready(Ok(take))
             }
         }

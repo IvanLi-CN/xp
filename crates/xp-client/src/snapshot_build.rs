@@ -158,16 +158,19 @@ impl StreamDialer for DialerProxyResolver {
                     )
                     .await
                     .map_err(|err| TransportError::Connect(err.to_string()))?;
-                    let per_addr_timeout = if addresses.len() > 1 {
-                        std::time::Duration::from_millis(2_500)
+                    let total_budget = std::time::Duration::from_secs(5);
+                    let per_addr_timeout = if addresses.len() <= 1 {
+                        total_budget
                     } else {
-                        std::time::Duration::from_secs(5)
+                        let divisor = u32::try_from(addresses.len().min(5)).unwrap_or(5);
+                        (total_budget / divisor).max(std::time::Duration::from_millis(1_000))
                     };
                     direct_connect_addresses_with_timeout(
                         &addresses,
                         &target.host,
                         this.protector.as_deref(),
                         per_addr_timeout,
+                        Some(total_budget),
                     )
                     .await
                     .map_err(|err| TransportError::Connect(err.to_string()))

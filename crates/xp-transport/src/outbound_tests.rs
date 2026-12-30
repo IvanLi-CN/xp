@@ -884,3 +884,58 @@ fn keep_alive_duration_maps_disabled_negative_one_to_zero() {
         Duration::from_secs(20)
     );
 }
+
+#[tokio::test]
+async fn lease_clamps_dial_timeout_to_remaining_lease_deadline() {
+    use base64::Engine;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = listener.local_addr().unwrap();
+    let _accept = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            std::future::pending::<()>().await;
+        }
+    });
+    let pool = RealityPool::new(
+        RealitySpec {
+            remote: blackhole_addr,
+            server_name: "example.test".into(),
+            server_public_key: encode(&[9; 32]),
+            private_key: encode(&[7; 32]),
+            short_id: "aaaaaaaaaaaaaaaa".into(),
+            path: "/xp-xhttp".into(),
+            uuid: uuid::Uuid::new_v4(),
+            xmux: XmuxSettings {
+                max_connections: 1,
+                ..Default::default()
+            },
+        },
+        None,
+    )
+    .expect("pool");
+    *pool.lease_timeout_override.lock().unwrap() = Some(Duration::from_millis(120));
+    let started = Instant::now();
+    let err = pool
+        .lease()
+        .await
+        .err()
+        .expect("clamped dial must time out");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "dial ignored lease deadline and ran {:?}",
+        started.elapsed()
+    );
+    assert!(err.to_string().contains("timed out"), "{err}");
+}
+
+#[test]
+fn hysteria2_sync_reset_ignores_stale_lower_epoch() {
+    let mut peer = Hysteria2Peer::default();
+    peer.sync_reset(2);
+    assert_eq!(peer.applied_reset_epoch, 2);
+    let cooldown = Instant::now() + Duration::from_secs(30);
+    peer.retry_at = Some(cooldown);
+    peer.sync_reset(1);
+    assert_eq!(peer.applied_reset_epoch, 2);
+    assert_eq!(peer.retry_at, Some(cooldown));
+}

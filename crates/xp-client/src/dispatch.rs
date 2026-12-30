@@ -538,7 +538,8 @@ pub(crate) async fn direct_connect_addresses(
     host: &str,
     protector: Option<&dyn SocketProtector>,
 ) -> io::Result<Flow> {
-    direct_connect_addresses_with_timeout(addresses, host, protector, DIRECT_DIAL_TIMEOUT).await
+    direct_connect_addresses_with_timeout(addresses, host, protector, DIRECT_DIAL_TIMEOUT, None)
+        .await
 }
 
 pub(crate) async fn direct_connect_addresses_with_timeout(
@@ -546,6 +547,7 @@ pub(crate) async fn direct_connect_addresses_with_timeout(
     host: &str,
     protector: Option<&dyn SocketProtector>,
     per_addr_timeout: std::time::Duration,
+    total_budget: Option<std::time::Duration>,
 ) -> io::Result<Flow> {
     if addresses.is_empty() {
         return Err(io::Error::new(
@@ -553,8 +555,23 @@ pub(crate) async fn direct_connect_addresses_with_timeout(
             format!("no address for {host}"),
         ));
     }
+    let deadline = total_budget.map(|budget| std::time::Instant::now() + budget);
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, format!("no address for {host}"));
     for &address in addresses {
+        let attempt_timeout = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(if last_error.kind() == io::ErrorKind::NotFound {
+                        io::Error::new(io::ErrorKind::TimedOut, "direct dial timed out")
+                    } else {
+                        last_error
+                    });
+                }
+                per_addr_timeout.min(remaining)
+            }
+            None => per_addr_timeout,
+        };
         let socket = match match address {
             SocketAddr::V4(_) => TcpSocket::new_v4(),
             SocketAddr::V6(_) => TcpSocket::new_v6(),
@@ -574,7 +591,7 @@ pub(crate) async fn direct_connect_addresses_with_timeout(
             #[cfg(not(unix))]
             protector.protect_none()?;
         }
-        match tokio::time::timeout(per_addr_timeout, socket.connect(address)).await {
+        match tokio::time::timeout(attempt_timeout, socket.connect(address)).await {
             Ok(Ok(stream)) => return Ok(Box::new(stream)),
             Ok(Err(error)) => last_error = error,
             Err(_) => {
