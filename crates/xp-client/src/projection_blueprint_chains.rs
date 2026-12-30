@@ -29,6 +29,104 @@ fn fallback_host_for_endpoint(endpoint: &Endpoint) -> String {
     host
 }
 
+fn protocol_short_name(transport: &TransportConfig) -> &'static str {
+    match transport {
+        TransportConfig::Reality { .. } => "reality",
+        TransportConfig::Hysteria2 { .. } => "hy2",
+        TransportConfig::Ss2022 { .. } => "ss",
+    }
+}
+
+fn is_verbose_server_default_name(ep: &Endpoint) -> bool {
+    if ep.id.is_empty() {
+        return false;
+    }
+    let kind_prefix = match &ep.server.transport {
+        TransportConfig::Reality { .. } => "vless-vision",
+        TransportConfig::Ss2022 { .. } => "ss2022",
+        TransportConfig::Hysteria2 { .. } => "hysteria2",
+    };
+    let suffix = format!("-{kind_prefix}-{}", ep.id);
+    ep.name.len() > suffix.len() && ep.name.ends_with(&suffix)
+}
+
+/// Shortens legacy verbose `/xp-client` default names (`<user>-<node>-<kind>-<id>`) to concise
+/// `{node}-{protocol}` names while leaving custom tags and `policy.names` overrides untouched.
+pub(super) fn shorten_projection_default_names(
+    endpoints: &mut [Endpoint],
+    policy_named_ids: &BTreeSet<String>,
+) {
+    let mut node_name_by_id: BTreeMap<String, String> = BTreeMap::new();
+    for ep in endpoints.iter() {
+        if let Some(id) = ep
+            .node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Some(name) = ep
+                .node_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        {
+            node_name_by_id
+                .entry(id.to_owned())
+                .or_insert_with(|| name.to_owned());
+        }
+    }
+    let mut used_node_labels = BTreeSet::new();
+    let mut node_labels: BTreeMap<String, String> = BTreeMap::new();
+    for (id, base) in node_name_by_id {
+        let mut candidate = base.clone();
+        let mut seq = 2usize;
+        while !used_node_labels.insert(candidate.clone()) {
+            candidate = format!("{base}-{seq}");
+            seq += 1;
+        }
+        node_labels.insert(id, candidate);
+    }
+
+    let mut used_names: BTreeSet<String> = endpoints.iter().map(|ep| ep.id.clone()).collect();
+    let mut to_shorten = Vec::new();
+    for (idx, ep) in endpoints.iter().enumerate() {
+        let preserve = policy_named_ids.contains(&ep.id) || !is_verbose_server_default_name(ep);
+        if preserve {
+            used_names.insert(ep.name.clone());
+        } else {
+            to_shorten.push(idx);
+        }
+    }
+    to_shorten.sort_by(|&a, &b| endpoints[a].id.cmp(&endpoints[b].id));
+    for idx in to_shorten {
+        let ep = &endpoints[idx];
+        let node_label = ep
+            .node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| node_labels.get(id).cloned())
+            .or_else(|| {
+                ep.node_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| fallback_node_label(&fallback_host_for_endpoint(ep)));
+        let base = format!("{node_label}-{}", protocol_short_name(&ep.server.transport));
+        let mut candidate = base.clone();
+        let mut seq = 2usize;
+        while crate::policy_groups::is_reserved_target_name(&candidate)
+            || is_reserved_group_name(&candidate)
+            || !used_names.insert(candidate.clone())
+        {
+            candidate = format!("{base}-{seq}");
+            seq += 1;
+        }
+        endpoints[idx].name = candidate;
+    }
+}
+
 fn is_tcp_chainable(transport: &TransportConfig) -> bool {
     matches!(
         transport,

@@ -444,6 +444,14 @@ pub(crate) fn build_blueprint_groups(
     chains::build_blueprint_policy_inner(endpoints, preferred_selected, false).1
 }
 
+/// Shortens verbose `/xp-client` default names while preserving custom and `policy.names` ones.
+pub(crate) fn shorten_projection_default_names(
+    endpoints: &mut [Endpoint],
+    policy_named_ids: &BTreeSet<String>,
+) {
+    chains::shorten_projection_default_names(endpoints, policy_named_ids);
+}
+
 /// Synthesizes blueprint groups plus `🛣️` relay groups and `*-chain` TCP multi-path endpoints.
 pub(crate) fn build_blueprint_policy(
     endpoints: &[Endpoint],
