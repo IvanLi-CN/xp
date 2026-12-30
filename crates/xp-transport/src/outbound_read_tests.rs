@@ -87,6 +87,8 @@ pub(super) async fn pooling(parts: Vec<Vec<u8>>) -> RealityPool {
         requests: AtomicUsize::new(0),
         created: Instant::now(),
         dead: Arc::new(AtomicBool::new(false)),
+        suspect: Arc::new(AtomicBool::new(false)),
+        ping_now: Arc::new(tokio::sync::Notify::new()),
         driver: driver.abort_handle(),
     }));
     pool
