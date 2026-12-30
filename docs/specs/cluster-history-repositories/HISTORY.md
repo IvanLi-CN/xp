@@ -4,6 +4,14 @@
 
 ## Decision Trace
 
+- 按 [ADR 0059](../../adr/0059-gha-resource-evidence-release-provenance.md)，`release.yml` 改为直接
+  校验并消费 `.github/workflows/resource-evidence.yml` 在 `main` 上产出的
+  `resource-evidence-<run_id>` artifact（`push` 与 owner `workflow_dispatch` 均须匹配
+  `head_sha == target_sha` 以对齐 `resource-evidence.yml` tip-only 约束，支持自动解析或可选
+  `resource_evidence_run_id` 固定，分页与元数据缺失均 fail closed，安全解压并严格要求恰好包含
+  `resource-evidence.json` 与 `resource-workload.log`），移除手工 GPG 签名证据 commit 与硬编码
+  指纹；release 资产保留两份证据文件和 `resource-evidence-manifest.txt`（含摘要校验来源），全部
+  v2 摘要与 10x 门禁不变。
 - 生产 v3.52.5 观测显示 retention cursor 落后约 30 天，约 21 页/24h 低于当前
   ~60k rows/day 的新增量，backlog 单调增长；分区摘要又在每次 retention 改写后
   全量失效，启动时的进程内 backlog flag 为 false，导致重建与 retention 并发并反复
@@ -144,10 +152,8 @@
 - Original observation time, source identity and recovery generation remain unchanged.
 - Release readiness now fails closed without an exact-target resource attestation recording the
   300-second no-swap resource run, workload-log digest, and all four segment/byte 10x gates. The
-  owner-dispatched workflow verifies an evidence commit with the target as its only parent and
-  recomputes the digest from its two evidence files before publication, requiring a GitHub-verified
-  valid pinned owner signature and an owner-triggered workflow, retaining the evidence files and
-  commit identity as release assets.
+  earlier manual GPG-signed evidence-commit transport has since been superseded by ADR 0059's
+  direct GitHub Actions artifact provenance check while keeping all v2 attestation invariants.
 
 ## Key Reasons / Replacements
 

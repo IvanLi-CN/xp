@@ -321,8 +321,9 @@ The release and rollback workflows use `.github/scripts/deploy-edgeone.sh` for t
 
 Only complete preflight transport failures receive at most three bounded attempts. Once deployment
 may have started, or evidence is ambiguous, the helper stops without retrying. A recovery must reuse
-the same `head_sha`, expected version, resource-evidence commit, and verified Web archive; it must
-not compute a successor version or replace an exact existing tag. The manifest artifact name must
+the same `head_sha`, expected version, resource-evidence run (if pinned), and verified Web
+archive; it must not compute a successor version or replace an exact existing tag. The manifest
+artifact name must
 also equal `xp-web-<web_build_id>-<target_sha>.tar.gz`; release and rollback jobs load their
 deployment helper from the immutable workflow commit. The owner should verify that the
 secret is an EdgeOne Makers API Token from the same Global/China site and workspace as `xp-web`,
@@ -1639,8 +1640,8 @@ Notes:
   near-limit segments and the 20,000-row source journal benchmark in 128 MiB/no-swap cgroups;
   it records the candidate XP `smaps_rollup` PSS peak during request execution before any rollout
   decision. The workflow checks out the exact target SHA, builds the generated Web shell from that
-  SHA, and uploads the raw workload log plus a v2 attestation. The owner must then create a signed
-  evidence commit containing exactly those two files before dispatching the release workflow.
+  SHA, and uploads the raw workload log plus a v2 attestation as `resource-evidence-<run_id>`.
+  The release workflow directly verifies and consumes that artifact from `main` (see ADR 0059).
   musl 节点的修复候选使用 `candidate_target=x86_64-unknown-linux-musl` 和已授权的
   `build_version` 运行同一门禁。流程以 Linux 原生 musl 工具链构建候选、验证大型格式化
   Node History JSON 的删除版本读取耗时，并用该候选执行资源工作负载；下载
@@ -2027,24 +2028,29 @@ not authoritative, and historical PR labels must not be edited to trigger a rele
 published only after the target SHA has successful `ci`, `fixture-policy`, and `xp-proxy-perf` push
 runs on `main`.
 
-For a corrective release, an owner first dispatches the `resource-evidence` workflow from the exact
-merged SHA, signs its downloaded two-file artifact as an evidence commit whose only parent is that
-SHA, and then dispatches the `release` workflow with the exact merged `head_sha`,
-`release_type`, `channel`, `expected_version`, `reason`, and the SHA of an owner-supplied resource
-evidence commit.
-The current evidence contract is v2: the evidence commit must have the target as its only parent and
-contain only `resource-evidence.json` and `resource-workload.log`; pre-v2 evidence commits must be
-regenerated. Evidence remains source-level: the measured candidate is built with
-`--features resource-fixture`, the published musl binaries are not, so their digests cannot match
-and the release neither compares them nor claims that the shipped bytes were measured.
-The commit must also have a GitHub-verified valid signature by the repository owner. The workflow
-itself also requires the dispatch actor and re-run actor to be the repository owner, and verifies
-the pinned owner signing key with `git verify-commit`. It recomputes the log
-digest, publishes the evidence files and commit identity as release assets, then fails before tag
-creation if the target is not on `main`, the expected version does not match, evidence is malformed
-or mismatched, or any required workflow is missing or unsuccessful. This is an owner-dispatched
-Manual Backfill;
-there is no automatic release trigger without an auditable resource evidence reference. Stable
+For a corrective release, an owner ensures a successful `resource-evidence` run exists on `main`
+for the exact merged SHA (either its `push` run or an owner `workflow_dispatch` run on `main`
+whose `head_sha` matches `head_sha`; because `resource-evidence.yml` pins
+`github.workflow_sha == TARGET_SHA`, `workflow_dispatch` on `main` can regenerate an expired
+artifact only while `head_sha` is still `main` tip, otherwise release from a newer `main` commit),
+then dispatches the `release` workflow with the exact merged `head_sha`, `release_type`, `channel`,
+`expected_version`, `reason`, and an optional `resource_evidence_run_id` to pin a specific run.
+The workflow pins `.github/workflows/resource-evidence.yml` by exact path, requires `completed` /
+`success` on `main` matching `head_sha` (plus owner actor/triggering actor for
+`workflow_dispatch`), verifies non-null repository and `workflow_run` binding, paginates run and
+artifact listings fail-closed, downloads the unexpired `resource-evidence-<run_id>` artifact,
+rejects empty/malformed digests and verifies declared `sha256` digests (recording digest source in
+`manifest.txt`), safely extracts exactly `resource-evidence.json` and `resource-workload.log` in
+memory, and runs `release_readiness.py` against the v2 attestation contract. Evidence remains
+source-level: the measured candidate is built with `--features resource-fixture`, the published
+musl binaries are not, so their digests cannot match and the release neither compares them nor
+claims that the shipped bytes were measured.
+The workflow requires the dispatch actor and re-run actor to be the repository owner, recomputes
+the log digest, publishes `resource-evidence.json`, `resource-workload.log`, and
+`resource-evidence-manifest.txt` as release assets, then fails before tag creation if the target is
+not on `main`, the expected version does not match, evidence is missing, expired, malformed, or
+mismatched, or any required workflow is missing or unsuccessful. This is an owner-dispatched
+Manual Backfill; there is no automatic release path without verified resource evidence. Stable
 releases publish `latest`; prereleases do not. If the target commit changes a workflow file, the
 Actions `GITHUB_TOKEN` cannot create its tag; an owner must first push the exact annotated tag with a
 credential that has workflow scope, after which the workflow's idempotent tag step reuses it.

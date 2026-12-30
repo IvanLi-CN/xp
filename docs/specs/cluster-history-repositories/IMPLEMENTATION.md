@@ -504,11 +504,15 @@
   environment variable alone is not sufficient to enable a Cargo feature.
 - Release readiness requires a JSON resource attestation bound to the exact target SHA and log
   digest. It must identify the 300-second window, 128 MiB/no-swap limits, and all four segment/
-  byte 10x gates; missing or mismatched evidence fails closed before artifact publication. The
-  owner-dispatched release accepts an evidence commit with exactly the target as its only parent
-  and exactly the attestation plus workload log as its paths, then recomputes the log digest and
-  requires an owner-triggered workflow and a GitHub-verified valid signature from the pinned owner
-  signing key. The evidence files and commit identity are retained as release assets.
+  byte 10x gates; missing, expired, or mismatched evidence fails closed before artifact
+  publication. The owner-triggered release directly verifies and consumes the unexpired
+  `resource-evidence-<run_id>` artifact from `.github/workflows/resource-evidence.yml` on `main`
+  matching `head_sha` (`push` or owner `workflow_dispatch`, optionally pinned via
+  `resource_evidence_run_id`; because `resource-evidence.yml` pins
+  `github.workflow_sha == TARGET_SHA`, `workflow_dispatch` on `main` can regenerate an expired
+  artifact only while `head_sha` is still `main` tip, otherwise release from a newer `main` commit),
+  safely extracts exactly the attestation and workload log, recomputes the log digest, and retains
+  both files plus `resource-evidence-manifest.txt` as release assets.
 - Fixed retained-range deep verification under writes remains a delivery gate after CI and release.
 
 ## Recovery validation

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted
+Accepted (evidence transport in Decision 6 superseded by
+[ADR 0059](./0059-gha-resource-evidence-release-provenance.md))
 
 ## Context
 
@@ -47,13 +48,14 @@ The throughput target is a hard delivery gate:
    window calculation, and failure categories are observable through a read-only
    status surface and a deterministic red-capable test.
 6. Artifact publication additionally requires a JSON resource attestation bound to the exact
-   release target SHA and workload-log digest. The owner-dispatched release receives an evidence
-   commit whose only parent is the target and whose only paths are the attestation and workload
-   log; readiness recomputes the digest and rejects missing, malformed, or mismatched evidence
-   before Web, image, or GitHub Release publication. The commit must have a GitHub-verified valid
-   pinned repository-owner signature; the workflow is owner-triggered, and the release retains the
-   evidence files and commit identity as assets. There is no automatic release path without that
-   auditable evidence reference.
+   release target SHA and workload-log digest. The manual GPG-signed evidence-commit transport
+   originally described here is superseded by
+   [ADR 0059](./0059-gha-resource-evidence-release-provenance.md): the owner-triggered release
+   workflow now verifies and consumes the GitHub Actions `resource-evidence-<run_id>` artifact from
+   `.github/workflows/resource-evidence.yml` on `main`, validates its schema v2 contents and
+   recomputed log digest, and retains the evidence files and provenance manifest as release assets.
+   The 128 MiB/no-swap, 300-second window, and four 10x attestation invariants remain intact. There
+   is no automatic release path without verified resource evidence.
 
 The implementation keeps source and repository workers on bounded five-second
 ticks. A source tick drains at most sixteen local working pages; local receiver
