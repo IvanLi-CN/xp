@@ -140,6 +140,62 @@ fn bounded_reason(reason: &str) -> String {
     format!("{}…", &sanitized[..end])
 }
 
+/// Cluster Virtual LAN state projected into a Hub node's native snapshot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VirtualLanSnapshotInput<'a> {
+    pub cluster_id: &'a str,
+    pub virtual_lans: &'a [crate::domain::VirtualLan],
+    pub virtual_lan_peers: &'a [crate::domain::VirtualLanPeer],
+}
+
+fn build_virtual_lan_snapshots(
+    local_node_id: &str,
+    vlan_input: VirtualLanSnapshotInput<'_>,
+    native_runtime_enabled: bool,
+) -> Vec<xp_proxy_core::VirtualLanSnapshot> {
+    if !native_runtime_enabled {
+        return Vec::new();
+    }
+    let mut vlans: Vec<_> = vlan_input
+        .virtual_lans
+        .iter()
+        .filter(|vlan| vlan.hub_node_id == local_node_id)
+        .collect();
+    vlans.sort_by(|a, b| a.vlan_id.cmp(&b.vlan_id));
+    vlans
+        .into_iter()
+        .map(|vlan| {
+            let mut peers: Vec<_> = vlan_input
+                .virtual_lan_peers
+                .iter()
+                .filter(|peer| peer.vlan_id == vlan.vlan_id)
+                .collect();
+            peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+            xp_proxy_core::VirtualLanSnapshot {
+                vlan_id: vlan.vlan_id.clone(),
+                virtual_ipv4_cidr: vlan.virtual_ipv4_cidr.clone(),
+                virtual_ipv6_cidr: vlan.virtual_ipv6_cidr.clone(),
+                payload_mtu: vlan.payload_mtu,
+                peers: peers
+                    .into_iter()
+                    .map(|peer| xp_proxy_core::VirtualLanPeerSnapshot {
+                        peer_id: peer.peer_id.clone(),
+                        user_id: peer.user_id.clone(),
+                        public_key: peer.public_key.clone(),
+                        virtual_ipv4: peer.virtual_ipv4.clone(),
+                        virtual_ipv6: peer.virtual_ipv6.clone(),
+                        exported_subnets: peer
+                            .exported_subnets
+                            .iter()
+                            .map(|subnet| subnet.cidr.clone())
+                            .collect(),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
 pub fn build_snapshot(
     local_node_id: &str,
     endpoints: &[crate::domain::Endpoint],
@@ -147,6 +203,7 @@ pub fn build_snapshot(
     memberships: &[crate::state::NodeUserEndpointMembership],
     cluster_ca_key_pem: &str,
     canary: Option<&ManagedTlsFallback>,
+    vlan_input: VirtualLanSnapshotInput<'_>,
 ) -> anyhow::Result<ProxySnapshot> {
     // One gate for the process-level native switch: publish and read must agree on it.
     build_snapshot_with_enabled(
@@ -156,10 +213,12 @@ pub fn build_snapshot(
         memberships,
         cluster_ca_key_pem,
         canary,
+        vlan_input,
         crate::ingress_runtime::native_enabled(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot_with_enabled(
     local_node_id: &str,
     endpoints: &[crate::domain::Endpoint],
@@ -167,6 +226,7 @@ fn build_snapshot_with_enabled(
     memberships: &[crate::state::NodeUserEndpointMembership],
     cluster_ca_key_pem: &str,
     canary: Option<&ManagedTlsFallback>,
+    vlan_input: VirtualLanSnapshotInput<'_>,
     native_runtime_enabled: bool,
 ) -> anyhow::Result<ProxySnapshot> {
     let mut listeners = Vec::new();
@@ -320,6 +380,8 @@ fn build_snapshot_with_enabled(
             endpoint_id: membership.endpoint_id.clone(),
         });
     }
+    let virtual_lans =
+        build_virtual_lan_snapshots(local_node_id, vlan_input, native_runtime_enabled);
     let snapshot = ProxySnapshot {
         protocol_version: CONTROL_PROTOCOL_VERSION,
         generation: 1,
@@ -333,6 +395,9 @@ fn build_snapshot_with_enabled(
             // The reason is always published together with its `false` capability.
             Some(canary_reason.unwrap_or_else(|| "managed tls fallback is not ready".to_string()))
         },
+        cluster_id: vlan_input.cluster_id.to_string(),
+        node_id: local_node_id.to_string(),
+        virtual_lans,
     };
     // Full validation: a snapshot that reaches the data plane must never be partially valid.
     snapshot.validate().map_err(|error| {
@@ -399,6 +464,52 @@ fn xmux_snapshot(config: &crate::protocol::MihomoXmuxConfig) -> XmuxSnapshot {
     }
 }
 
+pub async fn publish_startup_snapshot(
+    store: &tokio::sync::Mutex<crate::state::JsonSnapshotStore>,
+    cluster_id: &str,
+    local_node_id: &str,
+    cluster_ca_key_pem: &str,
+    canary: Option<&ManagedTlsFallback>,
+) {
+    let (endpoints, users, memberships, virtual_lans, virtual_lan_peers) = {
+        let store_guard = store.lock().await;
+        let users = store_guard
+            .list_users()
+            .into_iter()
+            .map(|user| (user.user_id.clone(), user))
+            .collect();
+        let memberships: Vec<crate::state::NodeUserEndpointMembership> = store_guard
+            .state()
+            .node_user_endpoint_memberships
+            .iter()
+            .cloned()
+            .collect();
+        let memberships =
+            crate::reconcile::effective_memberships_for_store(&store_guard, &memberships);
+        (
+            store_guard.list_endpoints(),
+            users,
+            memberships,
+            store_guard.list_virtual_lans(),
+            store_guard.list_virtual_lan_peers(),
+        )
+    };
+    publish_reconciled_snapshot(
+        local_node_id,
+        &endpoints,
+        &users,
+        &memberships,
+        cluster_ca_key_pem,
+        canary,
+        VirtualLanSnapshotInput {
+            cluster_id,
+            virtual_lans: &virtual_lans,
+            virtual_lan_peers: &virtual_lan_peers,
+        },
+    )
+    .await;
+}
+
 pub async fn publish_reconciled_snapshot(
     local_node_id: &str,
     endpoints: &[crate::domain::Endpoint],
@@ -406,6 +517,7 @@ pub async fn publish_reconciled_snapshot(
     memberships: &[crate::state::NodeUserEndpointMembership],
     cluster_ca_key_pem: &str,
     canary: Option<&ManagedTlsFallback>,
+    vlan_input: VirtualLanSnapshotInput<'_>,
 ) {
     if !runtime_state_allows_proxy() {
         return;
@@ -440,6 +552,7 @@ pub async fn publish_reconciled_snapshot(
         memberships,
         cluster_ca_key_pem,
         canary,
+        vlan_input,
     ) {
         Ok(snapshot) => publish_if_changed(&socket, snapshot).await,
         Err(error) => {
@@ -680,6 +793,9 @@ pub async fn read_membership_stats(
 #[cfg(test)]
 #[path = "native_proxy_supervisor_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "native_proxy_virtual_lan_tests.rs"]
+mod virtual_lan_tests;
 
 /// Maps the startup canary outcome to the managed TLS fallback capability.
 pub fn managed_tls_fallback(

@@ -182,6 +182,28 @@ UDP 吞吐依赖内核缓冲。可由运维按需评估并调整。XP 与 `xp-op
 `obfs_password`、`allow_insecure`；不提供 SOCKS5 或 UDP 出站。端点探测使用 native client，
 不再 spawn Xray。
 
+### Native Virtual LAN Hub（已交付，边界如下）
+
+Host-managed 节点选择 `xp-proxy` runtime 时，会广告 `ingress.vlan-hub-v1`，并可被指定为
+**Virtual LAN Hub**。Hub 复用既有 `VLESS + REALITY + XHTTP`（命令 `0x04`）与 `Hysteria2`
+（双向流 `0x402`）端口，不新增公网 TCP/UDP 端口；容器与 Xray runtime 节点不承载组网且不接收
+`virtual_lans` 转发表。
+
+本机仍被任一 **Virtual LAN** 指定为 `hub_node_id` 时，`xp-ops runtime switch --to xray` 与解析
+后目标为 `xray` 的 `xp-ops deploy` 会在停止服务前以 `virtual_lan_hub_assigned` 失败（状态不可读
+时以 `virtual_lan_state_unreadable` 失败）。须先在管理端迁移或删除本机 Hub 后再切换。
+
+Control protocol v5 要求 `xp` 与 `xp-proxy` 成对替换与回滚。回退到不含 Virtual LAN 的 v4（或更
+旧）版本前，先冻结 Virtual LAN 写入并删除集群内全部 Virtual LAN 与 Peer，再在每个 v5 节点执行：
+
+1. `xp-ops xp prepare-virtual-lan-downgrade` 预览；非默认 API 加 `--api-base-url`，无 `xp.env`
+   时指定 `--data-dir /var/lib/xp/data`。
+2. 加 `--apply --yes` 生成新本地 Raft 快照并仅清理已被覆盖的旧日志前缀，确认返回 `ready: true`；
+   不要手工改写 WAL。
+3. 运行已安装的 v5 `xp-ops upgrade --version VERSION`。若返回 `virtual_lan_downgrade_not_ready`
+   则保持 v5 成对运行；仅在收到 `pair_cutover_required` 后按提示运行校验过的目标驱动完成成对
+   切换。
+
 ### Native TCP 地址族
 
 XP snapshot 的 `0.0.0.0:PORT` 为自动 wildcard，在支持 IPv6 的 Linux 上接收 IPv4 和 IPv6。

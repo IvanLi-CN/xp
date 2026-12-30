@@ -21,7 +21,10 @@ use rustls::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
 
-use super::{Hysteria2Error, ObfsUdpSocket, TcpRequest, TcpStatus, UdpPacket, read_tcp_response};
+use super::{
+    Hysteria2Error, ObfsUdpSocket, TcpRequest, TcpStatus, UdpPacket, encode_vlan_stream_header,
+    read_tcp_response,
+};
 
 /// Client-side connection settings.
 pub struct ClientConfig {
@@ -230,6 +233,13 @@ impl Client {
         if response.status != TcpStatus::Ok {
             return Err(ClientError::TcpRejected(response.message));
         }
+        Ok(Hysteria2TcpStream { send, recv })
+    }
+
+    /// Opens one `0x402` Virtual LAN bidirectional stream for `vlan_id`.
+    pub async fn open_vlan_stream(&self, vlan_id: &str) -> Result<Hysteria2TcpStream, ClientError> {
+        let (mut send, recv) = self.connection.open_bi().await?;
+        send.write_all(&encode_vlan_stream_header(vlan_id)?).await?;
         Ok(Hysteria2TcpStream { send, recv })
     }
 

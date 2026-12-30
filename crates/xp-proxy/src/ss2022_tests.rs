@@ -61,6 +61,9 @@ fn snapshot(
         memberships,
         managed_tls_fallback_ready: None,
         managed_tls_fallback_reason: None,
+        cluster_id: String::new(),
+        node_id: String::new(),
+        virtual_lans: Vec::new(),
     }
 }
 
@@ -71,6 +74,20 @@ fn member_snapshot(generation: u64, bind: std::net::SocketAddr) -> ProxySnapshot
         vec![user(1, "user-a", Some(USER_PSK))],
         vec![member("user-a")],
     )
+}
+
+async fn activate_ss(
+    manager: &GenerationManager,
+    runtime: &Arc<ListenerRuntime>,
+    traffic: &Arc<traffic::TrafficContext>,
+) -> Result<u64> {
+    activate_prepared(
+        manager,
+        runtime,
+        traffic,
+        &Arc::new(vlan_hub::VlanHubRegistry::new()),
+    )
+    .await
 }
 
 fn credentials() -> ClientConfig {
@@ -204,12 +221,7 @@ async fn ss_listener_relays_tcp_and_charges_only_the_membership() {
         let runtime = Arc::new(ListenerRuntime::default());
         let traffic = Arc::new(traffic::TrafficContext::fresh());
         manager.prepare(member_snapshot(1, bind(port))).unwrap();
-        assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(activate_ss(&manager, &runtime, &traffic).await.unwrap(), 1);
         // The activation self-test used the first member's credentials but must not
         // appear in that member's counters.
         assert_eq!(totals(&traffic), (0, 0));
@@ -261,12 +273,7 @@ async fn ss_handshake_is_fail_closed_without_dialing() {
         );
         candidate.validate().unwrap();
         manager.prepare(candidate).unwrap();
-        assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(activate_ss(&manager, &runtime, &traffic).await.unwrap(), 1);
 
         let rejected = [
             // Authenticates, but is not a member of this endpoint.
@@ -338,9 +345,7 @@ async fn ss_udp_relays_and_drops_duplicate_datagrams() {
         let runtime = Arc::new(ListenerRuntime::default());
         let traffic = Arc::new(traffic::TrafficContext::fresh());
         manager.prepare(member_snapshot(1, bind(port))).unwrap();
-        activate_prepared(&manager, &runtime, &traffic)
-            .await
-            .unwrap();
+        activate_ss(&manager, &runtime, &traffic).await.unwrap();
 
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let packet =
@@ -506,9 +511,7 @@ async fn slow_udp_association_setup_does_not_delay_tcp_accept() {
         let runtime = Arc::new(ListenerRuntime::default());
         let traffic = Arc::new(traffic::TrafficContext::fresh());
         manager.prepare(member_snapshot(1, bind(port))).unwrap();
-        activate_prepared(&manager, &runtime, &traffic)
-            .await
-            .unwrap();
+        activate_ss(&manager, &runtime, &traffic).await.unwrap();
 
         // A domain target keeps the association setup task busy for 2.5 s.
         let slow = SlowUdpResolve::new(2_500);
@@ -625,17 +628,10 @@ async fn ss_listener_moves_between_generations_and_releases_both_ports() {
         let runtime = Arc::new(ListenerRuntime::default());
         let traffic = Arc::new(traffic::TrafficContext::fresh());
         manager.prepare(member_snapshot(1, bind(first))).unwrap();
-        activate_prepared(&manager, &runtime, &traffic)
-            .await
-            .unwrap();
+        activate_ss(&manager, &runtime, &traffic).await.unwrap();
 
         manager.prepare(member_snapshot(2, bind(second))).unwrap();
-        assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .unwrap(),
-            2
-        );
+        assert_eq!(activate_ss(&manager, &runtime, &traffic).await.unwrap(), 2);
 
         // The previous generation released both sockets before the new one bound.
         std::net::TcpListener::bind(bind(first)).unwrap();
@@ -679,18 +675,12 @@ async fn ss_partial_bind_failure_keeps_the_previous_generation() {
         let runtime = Arc::new(ListenerRuntime::default());
         let traffic = Arc::new(traffic::TrafficContext::fresh());
         manager.prepare(member_snapshot(1, bind(first))).unwrap();
-        activate_prepared(&manager, &runtime, &traffic)
-            .await
-            .unwrap();
+        activate_ss(&manager, &runtime, &traffic).await.unwrap();
 
         // TCP binds, UDP cannot: the candidate must release every socket it took.
         let udp_holder = std::net::UdpSocket::bind(bind(occupied)).unwrap();
         manager.prepare(member_snapshot(2, bind(occupied))).unwrap();
-        assert!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .is_err()
-        );
+        assert!(activate_ss(&manager, &runtime, &traffic).await.is_err());
         assert_eq!(manager.active_snapshot().unwrap().generation, 1);
         drop(udp_holder);
         std::net::TcpListener::bind(bind(occupied)).unwrap();
@@ -724,9 +714,7 @@ async fn ss_port_drops_peekable_prefixes_without_answering() {
         let runtime = Arc::new(ListenerRuntime::default());
         let traffic = Arc::new(traffic::TrafficContext::fresh());
         manager.prepare(member_snapshot(1, bind(port))).unwrap();
-        activate_prepared(&manager, &runtime, &traffic)
-            .await
-            .unwrap();
+        activate_ss(&manager, &runtime, &traffic).await.unwrap();
 
         let probes: [&[u8]; 4] = [
             b"\x16\x03\x01\x00\x80",
@@ -791,12 +779,7 @@ async fn self_test_accepts_a_user_psk_unrelated_to_the_endpoint_psk() {
                 vec![member("user-a")],
             ))
             .unwrap();
-        assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(activate_ss(&manager, &runtime, &traffic).await.unwrap(), 1);
         assert_eq!(manager.active_snapshot().unwrap().generation, 1);
         assert_eq!(totals(&traffic), (0, 0));
         assert!(runtime.stop_all().await);
@@ -819,18 +802,13 @@ async fn failing_self_test_aborts_activation_and_keeps_the_previous_generation()
         manager
             .prepare(member_snapshot(1, bind(previous_port)))
             .unwrap();
-        assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(activate_ss(&manager, &runtime, &traffic).await.unwrap(), 1);
 
         manager
             .prepare(member_snapshot(2, bind(candidate_port)))
             .unwrap();
         let forced = ForcedSelfTestFailure::new();
-        let error = activate_prepared(&manager, &runtime, &traffic)
+        let error = activate_ss(&manager, &runtime, &traffic)
             .await
             .expect_err("a failing self-test must abort activation");
         drop(forced);
@@ -884,12 +862,7 @@ async fn status_reports_bind_only_ss_listener_without_members() {
         manager
             .prepare(snapshot(1, bind(empty_port), Vec::new(), Vec::new()))
             .unwrap();
-        assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(activate_ss(&manager, &runtime, &traffic).await.unwrap(), 1);
         let response = status_response(&manager, &runtime, &traffic).await;
         assert_eq!(
             response.state,
@@ -900,12 +873,7 @@ async fn status_reports_bind_only_ss_listener_without_members() {
         manager
             .prepare(member_snapshot(2, bind(member_port)))
             .unwrap();
-        assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
-                .await
-                .unwrap(),
-            2
-        );
+        assert_eq!(activate_ss(&manager, &runtime, &traffic).await.unwrap(), 2);
         let response = status_response(&manager, &runtime, &traffic).await;
         assert!(
             response.self_test_skipped.is_empty(),
@@ -930,6 +898,7 @@ async fn status_response(
         manager.clone(),
         runtime.clone(),
         traffic.clone(),
+        Arc::new(vlan_hub::VlanHubRegistry::new()),
     ));
     let request = ControlRequest {
         protocol_version: CONTROL_PROTOCOL_VERSION,

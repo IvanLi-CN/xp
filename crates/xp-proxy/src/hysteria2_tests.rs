@@ -75,8 +75,15 @@ async fn hysteria2_listener_relays_tcp_and_udp_after_userpass_auth() {
     let traffic = Arc::new(TrafficContext::fresh());
     traffic.sync_memberships(&[("alice".to_string(), "endpoint".to_string())]);
     let server = Arc::new(
-        Hysteria2Server::build(&listener, &users, &memberships, traffic.clone(), udp)
-            .expect("server"),
+        Hysteria2Server::build(
+            &listener,
+            &users,
+            &memberships,
+            traffic.clone(),
+            Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
+            udp,
+        )
+        .expect("server"),
     );
     let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
     assert!(server.authenticate("alice:secret", peer).is_some());
@@ -241,7 +248,15 @@ async fn official_hysteria2_client_relays_tcp() {
     let traffic = Arc::new(TrafficContext::fresh());
     traffic.sync_memberships(&[("alice".to_string(), "endpoint".to_string())]);
     let server = Arc::new(
-        Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server"),
+        Hysteria2Server::build(
+            &listener,
+            &users,
+            &memberships,
+            traffic,
+            Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
+            udp,
+        )
+        .expect("server"),
     );
     let runtime = Arc::new(ListenerRuntime::default());
     assert!(runtime.register(bind, &[crate::Transport::Udp]));
@@ -555,7 +570,15 @@ async fn hysteria2_listener_serves_a_port_outside_the_primary_bind() {
     let traffic = Arc::new(TrafficContext::fresh());
     traffic.sync_memberships(&[("alice".to_string(), "endpoint".to_string())]);
     let server = Arc::new(
-        Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server"),
+        Hysteria2Server::build(
+            &listener,
+            &users,
+            &memberships,
+            traffic,
+            Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
+            udp,
+        )
+        .expect("server"),
     );
     let runtime = Arc::new(ListenerRuntime::default());
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, base));
@@ -651,8 +674,15 @@ async fn hysteria2_admits_a_canonical_uppercase_user_id() {
     }];
     let traffic = Arc::new(TrafficContext::fresh());
     traffic.sync_memberships(&[(user_id.to_string(), "endpoint".to_string())]);
-    let server =
-        Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server");
+    let server = Hysteria2Server::build(
+        &listener,
+        &users,
+        &memberships,
+        traffic,
+        Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
+        udp,
+    )
+    .expect("server");
 
     let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
     assert!(
@@ -729,7 +759,15 @@ async fn pool_maps_refused_hysteria2_target_to_target_rejected_and_keeps_tunnel(
     let traffic = Arc::new(TrafficContext::fresh());
     traffic.sync_memberships(&[("alice".to_string(), "endpoint".to_string())]);
     let server = Arc::new(
-        Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server"),
+        Hysteria2Server::build(
+            &listener,
+            &users,
+            &memberships,
+            traffic,
+            Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
+            udp,
+        )
+        .expect("server"),
     );
     let runtime = Arc::new(ListenerRuntime::default());
     assert!(runtime.register(bind, &[crate::Transport::Udp]));

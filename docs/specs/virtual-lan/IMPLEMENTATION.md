@@ -11,22 +11,27 @@
 
 ## Implementation Coverage
 
-- `REQ-VLAN-CONTROL-DOMAIN`：已完成 Phase 1（`src/domain/virtual_lan.rs`、`src/state/virtual_lan.rs`、
-  `src/state/membership_operation.rs`、`src/http/virtual_lan_routes.rs`、
+- `REQ-VLAN-CONTROL-DOMAIN`：已完成 Phase 1 与 Phase 2 Hub 运行时接入（`src/domain/virtual_lan.rs`、
+  `src/state/virtual_lan.rs`、`src/state/membership_operation.rs`、`src/http/virtual_lan_routes.rs`、
   `src/http/virtual_lan_downgrade.rs`、`src/raft/virtual_lan_downgrade.rs`、
   `src/ops/virtual_lan_downgrade.rs`、`src/ops/upgrade/control_cutover.rs`、`src/http/mod.rs`、
-  `src/raft/app.rs`、`src/http/join_capability.rs` 与 `web/src/views/VirtualLan*` 管理端控制台与
-  `ui_demo` 模型）；待 Phase 2 接通宿主机 `ingress.vlan-hub-v1` 运行时能力上报。
+  `src/raft/app.rs`、`src/http/join_capability.rs`、`src/http/capabilities.rs`
+  （`ingress.vlan-hub-v1`）、`src/ops/runtime.rs` / `src/ops/deploy.rs`
+  （`virtual_lan_hub_assigned` / `virtual_lan_state_unreadable`）与 `web/src/views/VirtualLan*`
+  管理端控制台及 `ui_demo` 模型）。
 - `REQ-VLAN-ENROLL-PROJECTION`：控制面与投影端已完成 Phase 1（`src/vlan_candidates.rs`、
   `src/http/virtual_lan_routes.rs`、`src/http/virtual_lan_projection.rs`、
   `src/http/subscription_routes.rs`、`docs/specs/managed-client/SPEC.md`、`projection-v1-vlan.json`
   与 `src/http/client_projection_tests.rs`）；客户端密钥生成与头上报待 Phase 3。
-- `REQ-VLAN-HUB-RELAY`：未开始（计划在 `crates/xp-transport`（`hysteria2_h3.rs` `0x402` 容量
-  `16` 通道）、`crates/xp-proxy-core`（`vless.rs`、`control.rs`）、`crates/xp-proxy`
-  （`xhttp_h2.rs` 绕开 `StreamOneSession`、`hysteria2_listener.rs` `/auth` 前限 `4` 条并等待
-  `auth_rx`、`VlanHubRegistry` `ArcSwap` 原子已提交快照）与 `src/native_proxy_supervisor.rs`
-  递增 `CONTROL_PROTOCOL_VERSION = 5`，落地复用流、挑战握手、12 字节帧头、RPF、提交后
-  `VlanHubRegistry::reconcile_snapshot` 主动断流、队列背压与 `L3_PACKET` 净荷记账）。
+- `REQ-VLAN-HUB-RELAY`：已完成 Phase 2（`crates/xp-proxy-core/src/` 下
+  `{vlan_auth,vlan_wire,control_vlan,control,vless}.rs` 与
+  `hysteria2/{mod,frame,client,snapshot}.rs`、`crates/xp-transport/src/hysteria2_h3.rs`
+  （`0x402` 容量 `16` 通道）、`crates/xp-proxy/src/` 下
+  `{vlan_hub,vlan_session,vlan_tests,hysteria2_relay,hysteria2_listener,xhttp_h2,main}.rs`
+  与 `src/{native_proxy_supervisor,reconcile,main}.rs`，递增 `CONTROL_PROTOCOL_VERSION = 5`，落地
+  VLESS `0x04` 绕开 `StreamOneSession`、Hysteria2 `0x402` `/auth` 前限 `4` 条并等待 `auth_rx`、
+  `VlanHubRegistry` `ArcSwap` 原子已提交快照、四步 Ed25519 挑战握手、12B 帧头、RPF、提交后主动
+  断流、`256` 帧 / `512 KiB` drop-oldest 与 `L3_PACKET` 净荷记账）。
 - `REQ-VLAN-PACKET-DEMUX`：未开始（计划基于已落地的 `xp-proxy-core::socket_protect` 与
   `crates/xp-client/src/unix_packet_io.rs`，在 `crates/xp-client` 实现独立于 `ClientSession`
   `connect`/`disconnect` 的 `VlanManager` / `VlanRouter`、`control.rs` v2 + 按
@@ -56,12 +61,12 @@
      `version < 5` 拦截）、多节点候选扇出聚合、Web Admin 组网管理页与 `ui_demo` 支持以及
      `managed-client/SPEC.md` / `projection-v1.json` 与 `projection-v1-vlan.json` /
      `client_projection_tests.rs` 投影同步；
-  2. `crates/xp-transport`、`crates/xp-proxy-core`、`crates/xp-proxy`、
-     `src/native_proxy_supervisor.rs` 与 `src/ops/`：复用 `xp-proxy-core` 既有 `ring = "0.17"`
-     实现 Ed25519、协议 v5 升级、VLESS `0x04`（`vless.rs`、`xhttp_h2.rs` 绕开
-     `StreamOneSession`）/ Hysteria2 `0x402`（`hysteria2_h3.rs` 容量 `16` 通道与
-     `hysteria2_listener.rs` `/auth` 前限 `4` 条并等待 `auth_rx`）复用锚点、四步挑战握手、
-     `VlanHubRegistry`（`ArcSwap` 原子已提交快照含 `uuid -> user_id`、提交后调
+  2. **已完成** — `crates/xp-transport`、`crates/xp-proxy-core`、`crates/xp-proxy`、
+     `src/native_proxy_supervisor.rs`、`src/reconcile/`、`src/main.rs` 与 `src/ops/`：复用
+     `xp-proxy-core` 既有 `ring = "0.17"` 实现 Ed25519、协议 v5 升级、VLESS `0x04`（`vless.rs`、
+     `xhttp_h2.rs` 绕开 `StreamOneSession`）/ Hysteria2 `0x402`（`hysteria2_h3.rs` 容量 `16`
+     通道与 `hysteria2_listener.rs` `/auth` 前限 `4` 条并等待 `auth_rx`）复用锚点、四步挑战握
+     手、`VlanHubRegistry`（`ArcSwap` 原子已提交快照含 `uuid -> user_id`、提交后调
      `reconcile_snapshot`、RPF、主动断流、背压与净荷记账至 `TrafficContext`）及 `xp-ops` 守
      卫；
   3. `crates/xp-client` 与 `packaging/openwrt/`：将 `xp-proxy-core` 提至
@@ -110,8 +115,9 @@
 
 ## Remaining Gaps
 
-- 全部验收项（`VER-VLAN-CONTROL-PROJECTION`、`VER-VLAN-HUB-ISOLATION-QUOTA`、
-  `VER-VLAN-DEMUX-SUBNET-EXPORT`、`VER-VLAN-MACOS-ROUTE-MOUNT`）均待代码实施阶段逐项落地验证。
+- `VER-VLAN-HUB-ISOLATION-QUOTA` 已由 `crates/xp-proxy/src/vlan_tests.rs` 与
+  `src/ops/virtual_lan_runtime_tests.rs` 覆盖；剩余客户端验收项（`VER-VLAN-DEMUX-SUBNET-EXPORT`、
+  `VER-VLAN-MACOS-ROUTE-MOUNT`）待 Phase 3 与 Phase 4 落地。
 
 ## Related Changes
 

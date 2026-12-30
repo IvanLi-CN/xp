@@ -79,6 +79,7 @@ fn serve_vless(
                     }],
                     snapshot,
                     Arc::new(crate::traffic::TrafficContext::fresh()),
+                    Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
                 )
                 .await
                 .unwrap();

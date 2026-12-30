@@ -389,6 +389,7 @@ struct Snapshot {
     /// Users whose `credential_epoch` differs from the locally applied epoch.
     /// Keyed by `user_id`, value is the target epoch.
     users_needing_credential_refresh: BTreeMap<String, u32>,
+    native_vlan: ownership::NativeVlanState,
 }
 #[derive(Debug, Default)]
 struct ReconcileOutcome {
@@ -595,6 +596,7 @@ async fn reconcile_once_with_runtime(
                 quota_banned_membership_keys,
                 endpoint_users_applied,
                 users_needing_credential_refresh,
+                native_vlan: ownership::NativeVlanState::from_store(config, &store),
             },
             local_xray_vless_endpoint_ids,
             desired_hash_by_endpoint_id,
@@ -645,18 +647,10 @@ async fn reconcile_once_with_runtime(
     // Native ingress is independent of the legacy Xray data plane. Publish first so a stopped
     // Xray cannot prevent xp-proxy from receiving the desired snapshot during a runtime handoff.
     if let Some(canary) = restart_handle.managed_canary.get() {
-        crate::native_proxy_supervisor::publish_reconciled_snapshot(
-            &local_node_id,
-            &snapshot.endpoints,
-            &snapshot.users_by_id,
-            &effective::effective_memberships(
-                &snapshot.memberships,
-                &snapshot.quota_banned_membership_keys,
-            ),
-            cluster_ca_key_pem,
-            Some(canary),
-        )
-        .await;
+        snapshot
+            .native_vlan
+            .publish(&local_node_id, &snapshot, cluster_ca_key_pem, canary)
+            .await;
     }
 
     let outcome = reconcile_snapshot(
@@ -810,6 +804,7 @@ async fn reconcile_snapshot(
         quota_banned_membership_keys,
         endpoint_users_applied,
         users_needing_credential_refresh,
+        native_vlan: _,
     } = snapshot;
 
     let endpoints_by_id: BTreeMap<String, Endpoint> = endpoints

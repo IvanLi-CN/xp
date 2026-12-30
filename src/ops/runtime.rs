@@ -390,10 +390,82 @@ fn configured_hysteria2_endpoints(
         .collect())
 }
 
+/// Check desired Virtual LAN hubs so switching to Xray never orphans a local Hub.
+pub(crate) fn ensure_virtual_lan_allows_runtime(
+    paths: &Paths,
+    target: RuntimeTarget,
+) -> Result<(), ExitError> {
+    if target != RuntimeTarget::Xray {
+        return Ok(());
+    }
+    let unreadable = |error: &dyn std::fmt::Display| {
+        ExitError::new(2, format!("virtual_lan_state_unreadable: {error}"))
+    };
+    let raw_env = match fs::read_to_string(paths.etc_xp_env()) {
+        Ok(raw) => Some(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(unreadable(&error)),
+    };
+    let config = crate::ops::xp_env::parse_xp_env(raw_env);
+    let data_dir = std::path::Path::new(config.data_dir.as_deref().unwrap_or("/var/lib/xp/data"));
+    if !data_dir.is_absolute() {
+        return Err(unreadable(&"XP_DATA_DIR must be absolute"));
+    }
+    let data_dir = paths.map_abs(data_dir);
+    let Some(desired) = crate::state::history_storage::read_desired_state_for_downgrade(&data_dir)
+        .map_err(|error| unreadable(&error))?
+    else {
+        return Ok(());
+    };
+    serde_json::from_slice::<serde_json::Value>(&desired).map_err(|error| unreadable(&error))?;
+    if !crate::cluster_metadata::ClusterPaths::new(&data_dir)
+        .metadata_json
+        .exists()
+    {
+        return Ok(());
+    }
+    let cluster = crate::cluster_metadata::ClusterMetadata::load(&data_dir)
+        .map_err(|error| unreadable(&error))?;
+    let vlan_ids = configured_virtual_lan_hubs(&desired, &cluster.node_id)
+        .map_err(|error| unreadable(&error))?;
+    if vlan_ids.is_empty() {
+        return Ok(());
+    }
+    Err(ExitError::new(
+        2,
+        format!(
+            "virtual_lan_hub_assigned: migrate or delete Virtual LAN hubs \
+             before switching to xray: {}",
+            vlan_ids.join(",")
+        ),
+    ))
+}
+
+fn configured_virtual_lan_hubs(desired: &[u8], local_node_id: &str) -> anyhow::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct State {
+        #[serde(default)]
+        virtual_lans: std::collections::BTreeMap<String, VirtualLanHubOwner>,
+    }
+
+    #[derive(Deserialize)]
+    struct VirtualLanHubOwner {
+        hub_node_id: String,
+    }
+
+    let state: State = serde_json::from_slice(desired)?;
+    Ok(state
+        .virtual_lans
+        .into_iter()
+        .filter_map(|(id, vlan)| (vlan.hub_node_id == local_node_id).then_some(id))
+        .collect())
+}
+
 pub async fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result<(), ExitError> {
     let target = target_from_arg(args.to);
     if target == RuntimeTarget::Xray {
         ensure_hysteria2_allows_runtime(&paths, target)?;
+        ensure_virtual_lan_allows_runtime(&paths, target)?;
     }
     let state = read_state_file(&paths)?;
     let deploy_selection = crate::ops::runtime_selection::load_deploy_selection(&paths)?;
@@ -437,6 +509,7 @@ pub async fn cmd_runtime_switch(paths: Paths, args: RuntimeSwitchArgs) -> Result
         preflight_xp_proxy_protocol(&paths)?;
     } else {
         ensure_hysteria2_allows_runtime(&paths, target)?;
+        ensure_virtual_lan_allows_runtime(&paths, target)?;
     }
     save_state(
         &paths,
@@ -885,3 +958,7 @@ mod tests {
         assert_eq!(state.state, RuntimeStateKind::Active);
     }
 }
+
+#[cfg(test)]
+#[path = "virtual_lan_runtime_tests.rs"]
+mod virtual_lan_runtime_tests;
