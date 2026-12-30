@@ -199,6 +199,13 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             .collect();
         group.default_selected = group.default_selected.take().and_then(|value| map(&value));
     }
+    for endpoint in &mut config.endpoints {
+        if let Some(dp) = endpoint.server.dialer_proxy.as_deref()
+            && let Some(mapped) = map(dp)
+        {
+            endpoint.server.dialer_proxy = Some(mapped);
+        }
+    }
     config.routing.rules = remap_local_rule_targets(
         std::mem::take(&mut config.routing.rules),
         &old_by_id,
@@ -366,30 +373,84 @@ pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
             .routing
             .group_locks
             .retain(|name, _| !fail_closed.contains(name));
-        if empty.is_empty() {
-            break;
+        if !empty.is_empty() {
+            config
+                .routing
+                .proxy_groups
+                .retain(|group| !empty.contains(&group.name));
+            config
+                .routing
+                .group_selections
+                .retain(|name, value| !empty.contains(name) && !empty.contains(value));
+            config
+                .routing
+                .group_locks
+                .retain(|name, value| !empty.contains(name) && !empty.contains(value));
+            for group in &mut config.routing.proxy_groups {
+                group.proxies.retain(|member| !empty.contains(member));
+                if group
+                    .default_selected
+                    .as_deref()
+                    .is_some_and(|member| empty.contains(member))
+                {
+                    group.default_selected = None;
+                }
+            }
         }
-        config
+        let group_names: BTreeSet<&str> = config
             .routing
             .proxy_groups
-            .retain(|group| !empty.contains(&group.name));
-        config
-            .routing
-            .group_selections
-            .retain(|name, value| !empty.contains(name) && !empty.contains(value));
-        config
-            .routing
-            .group_locks
-            .retain(|name, value| !empty.contains(name) && !empty.contains(value));
-        for group in &mut config.routing.proxy_groups {
-            group.proxies.retain(|member| !empty.contains(member));
-            if group
-                .default_selected
-                .as_deref()
-                .is_some_and(|member| empty.contains(member))
-            {
-                group.default_selected = None;
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        let endpoint_refs: BTreeSet<&str> = config
+            .endpoints
+            .iter()
+            .flat_map(|ep| [ep.id.as_str(), ep.name.as_str()])
+            .collect();
+        let bad_ids: BTreeSet<String> = config
+            .endpoints
+            .iter()
+            .filter_map(|ep| {
+                let dp = ep.server.dialer_proxy.as_deref()?.trim();
+                let valid = dp.eq_ignore_ascii_case("DIRECT")
+                    || group_names.contains(dp)
+                    || endpoint_refs.contains(dp);
+                (!valid).then(|| ep.id.clone())
+            })
+            .collect();
+        if !bad_ids.is_empty() {
+            let dropped_refs: BTreeSet<String> = config
+                .endpoints
+                .iter()
+                .filter(|ep| bad_ids.contains(&ep.id))
+                .flat_map(|ep| [ep.id.clone(), ep.name.clone()])
+                .collect();
+            config.endpoints.retain(|ep| !bad_ids.contains(&ep.id));
+            if dropped_refs.contains(&config.selected) {
+                config.selected.clear();
             }
+            config
+                .routing
+                .group_selections
+                .retain(|_, value| !dropped_refs.contains(value));
+            config
+                .routing
+                .group_locks
+                .retain(|_, value| !dropped_refs.contains(value));
+            for group in &mut config.routing.proxy_groups {
+                group.proxies.retain(|m| !dropped_refs.contains(m));
+                if group
+                    .default_selected
+                    .as_deref()
+                    .is_some_and(|m| dropped_refs.contains(m))
+                {
+                    group.default_selected = None;
+                }
+            }
+        }
+        if empty.is_empty() && bad_ids.is_empty() {
+            break;
         }
     }
 }
@@ -764,8 +825,12 @@ pub(crate) fn apply_imported_report(
         if let Some(sub_rules) = sub_rules {
             config.routing.sub_rules = sub_rules;
         }
-        let (usable, pre_dropped) = usable_endpoints(config, endpoints);
-        crate::projection_blueprint::sync_projection_blueprint(config, &usable);
+        let direct_only: Vec<Endpoint> = endpoints
+            .into_iter()
+            .filter(|ep| ep.server.dialer_proxy.is_none())
+            .collect();
+        let (mut usable, pre_dropped) = usable_endpoints(config, direct_only);
+        crate::projection_blueprint::sync_projection_blueprint(config, &mut usable);
         preserve_local_rule_dependencies(
             config,
             &prev_groups,
@@ -854,10 +919,12 @@ pub(crate) fn transport_kind(transport: &TransportConfig) -> &'static str {
 pub(crate) fn endpoint_labels(config: &ClientConfig) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
     for ep in &config.endpoints {
-        labels.insert(
-            ep.id.clone(),
-            format!("{} ({})", ep.name, transport_kind(&ep.server.transport)),
-        );
+        let kind = transport_kind(&ep.server.transport);
+        let detail = match &ep.server.dialer_proxy {
+            Some(dp) => format!("{kind} via {dp}"),
+            None => kind.to_owned(),
+        };
+        labels.insert(ep.id.clone(), format!("{} ({detail})", ep.name));
     }
     if labels.is_empty()
         && let Some(server) = &config.server
@@ -878,6 +945,7 @@ pub(crate) fn routing_revision(config: &ClientConfig) -> u64 {
         endpoint.id.hash(&mut hasher);
         endpoint.name.hash(&mut hasher);
         endpoint.server.address.hash(&mut hasher);
+        endpoint.server.dialer_proxy.hash(&mut hasher);
         transport_kind(&endpoint.server.transport).hash(&mut hasher);
     }
     hasher.finish()

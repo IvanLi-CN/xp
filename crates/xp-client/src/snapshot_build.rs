@@ -1,18 +1,179 @@
 //! Outbound address resolution, transport pool creation, and hot-swappable snapshot building.
 
-use super::{ClientConfig, ServerConfig, TransportConfig, split_host_port};
-use crate::dispatch::{DnsRoute, RoutingSnapshot};
-use crate::policy_groups::HealthRegistry;
+use super::{ClientConfig, Endpoint, ServerConfig, TransportConfig, split_host_port};
+use crate::dispatch::{DnsRoute, RoutingSnapshot, direct_connect};
+use crate::policy_groups::{CompiledGroups, HealthRegistry};
 use crate::profile::ResourceProfile;
-use crate::routing::{PolicyTarget, RoutingMode};
-use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap};
+use crate::routing::{PolicyTarget, ResolvedTarget, RoutingMode};
+use anyhow::{Context, Result, bail};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use xp_transport::{
-    DialOptions, Hysteria2Spec, InterfaceSocketProtector, Pool, RealitySpec, SocketProtector,
-    Ss2022Spec, TransportSpec,
+    DialFuture, DialOptions, Hysteria2Spec, InterfaceSocketProtector, Pool, RealitySpec,
+    SocketProtector, Ss2022Spec, StreamDialer, Target, TransportError, TransportSpec,
 };
+
+const MAX_DIALER_CHAIN_DEPTH: usize = 4;
+
+tokio::task_local! {
+    static DIALER_HOP_DEPTH: Cell<usize>;
+}
+
+/// Validates that every `dialer_proxy` resolves and forms an acyclic chain within max depth.
+pub(crate) fn validate_dialer_proxy_graph(
+    endpoints: &[Endpoint],
+    groups: &CompiledGroups,
+) -> Result<()> {
+    let by_id: BTreeMap<&str, &Endpoint> =
+        endpoints.iter().map(|ep| (ep.id.as_str(), ep)).collect();
+    let mut visiting = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    for ep in endpoints {
+        if ep.server.dialer_proxy.is_some() {
+            visit_dialer_endpoint(ep.id.as_str(), &by_id, groups, &mut visiting, &mut done, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn lookup_dialer_target(raw: &str, groups: &CompiledGroups) -> Option<PolicyTarget> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("DIRECT") {
+        return Some(PolicyTarget::Direct);
+    }
+    groups.lookup(trimmed)
+}
+
+fn visit_dialer_endpoint<'a>(
+    id: &'a str,
+    by_id: &BTreeMap<&'a str, &'a Endpoint>,
+    groups: &CompiledGroups,
+    visiting: &mut BTreeSet<&'a str>,
+    done: &mut BTreeSet<&'a str>,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DIALER_CHAIN_DEPTH {
+        bail!("dialer-proxy chain exceeds maximum depth {MAX_DIALER_CHAIN_DEPTH} at '{id}'");
+    }
+    if done.contains(id) {
+        return Ok(());
+    }
+    let Some(ep) = by_id.get(id).copied() else {
+        return Ok(());
+    };
+    let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
+        done.insert(id);
+        return Ok(());
+    };
+    if !visiting.insert(id) {
+        bail!("dialer-proxy cycle involving endpoint '{}'", ep.name);
+    }
+    let target = lookup_dialer_target(raw_dp, groups).with_context(|| {
+        format!(
+            "endpoint '{}' references unknown dialer_proxy '{raw_dp}'",
+            ep.name
+        )
+    })?;
+    let mut reachable = BTreeSet::new();
+    groups.collect_endpoints(&target, &mut reachable);
+    for hop_id in reachable {
+        if let Some((key, _)) = by_id.get_key_value(hop_id.as_str()) {
+            visit_dialer_endpoint(key, by_id, groups, visiting, done, depth + 1)?;
+        }
+    }
+    visiting.remove(id);
+    done.insert(id);
+    Ok(())
+}
+
+struct DialerRegistry {
+    groups: CompiledGroups,
+    pools: HashMap<String, Arc<Pool>>,
+}
+
+#[derive(Clone)]
+struct DialerProxyResolver {
+    target: PolicyTarget,
+    registry: Arc<OnceLock<DialerRegistry>>,
+    protector: Option<Arc<dyn SocketProtector>>,
+    dns_upstream: SocketAddr,
+}
+
+impl std::fmt::Debug for DialerProxyResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialerProxyResolver")
+            .field("target", &self.target)
+            .finish()
+    }
+}
+
+impl StreamDialer for DialerProxyResolver {
+    fn dial(&self, target: Target) -> DialFuture<'_> {
+        let this = self.clone();
+        Box::pin(async move {
+            let depth = DIALER_HOP_DEPTH.try_with(|c| c.get()).unwrap_or(0);
+            if depth >= MAX_DIALER_CHAIN_DEPTH {
+                return Err(TransportError::Connect(
+                    "dialer-proxy chain depth limit exceeded".into(),
+                ));
+            }
+            let Some(reg) = this.registry.get() else {
+                return Err(TransportError::Connect(
+                    "dialer-proxy registry not initialized".into(),
+                ));
+            };
+            let decision = reg.groups.resolve_target_with_chain(&this.target);
+            match decision.target {
+                ResolvedTarget::Direct => {
+                    direct_connect(&target, this.protector.as_deref(), this.dns_upstream)
+                        .await
+                        .map_err(|err| TransportError::Connect(err.to_string()))
+                }
+                ResolvedTarget::Reject | ResolvedTarget::Proxy => {
+                    Err(TransportError::Connect("dialer-proxy rejected".into()))
+                }
+                ResolvedTarget::Endpoint(hop_id) => {
+                    let Some(pool) = reg.pools.get(&hop_id).cloned() else {
+                        return Err(TransportError::Connect(format!(
+                            "dialer-proxy hop pool '{hop_id}' is unavailable"
+                        )));
+                    };
+                    let res = DIALER_HOP_DEPTH
+                        .scope(Cell::new(depth + 1), pool.connect(&target))
+                        .await;
+                    match res {
+                        Ok(flow) => {
+                            if !decision.dynamic_groups.is_empty() {
+                                reg.groups.on_dial_success(&decision.dynamic_groups);
+                            }
+                            Ok(flow)
+                        }
+                        Err(TransportError::TargetRejected(msg)) => {
+                            if !decision.dynamic_groups.is_empty() {
+                                reg.groups.on_dial_success(&decision.dynamic_groups);
+                            }
+                            Err(TransportError::Connect(format!(
+                                "dialer-proxy target rejected: {msg}"
+                            )))
+                        }
+                        Err(err) => {
+                            if !decision.dynamic_groups.is_empty() {
+                                reg.groups.on_dial_failed(
+                                    &decision.dynamic_groups,
+                                    &err.to_string(),
+                                    std::time::Instant::now(),
+                                );
+                            }
+                            Err(err)
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
 
 /// Resolves the configured server address through the WAN path.
 ///
@@ -95,14 +256,16 @@ pub(crate) fn build_pool_with_protector(
     remote: SocketAddr,
     protector: Option<Arc<dyn SocketProtector>>,
 ) -> Result<Pool> {
-    build_pool_with_profile(server, remote, protector, ResourceProfile::Soft)
+    build_pool_with_dialer(server, remote, protector, ResourceProfile::Soft, None, None)
 }
 
-fn build_pool_with_profile(
+fn build_pool_with_dialer(
     server: &ServerConfig,
     remote: SocketAddr,
     protector: Option<Arc<dyn SocketProtector>>,
     profile: ResourceProfile,
+    dialer: Option<Arc<dyn StreamDialer>>,
+    dial_target: Option<Target>,
 ) -> Result<Pool> {
     let spec = match &server.transport {
         TransportConfig::Reality {
@@ -148,6 +311,8 @@ fn build_pool_with_profile(
     let options = DialOptions {
         bind_iface: None,
         protector,
+        dialer,
+        dial_target,
     };
     Pool::new(spec, options).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -172,6 +337,32 @@ pub(crate) async fn build_routing_snapshot_with_health(
     build_routing_snapshot_with_protector(config, profile, health, None).await
 }
 
+fn expand_dialer_dependencies(
+    config: &ClientConfig,
+    groups: &CompiledGroups,
+    needed: &mut BTreeSet<String>,
+) {
+    let mut queue: Vec<String> = needed.iter().cloned().collect();
+    while let Some(id) = queue.pop() {
+        let Some(ep) = config.endpoints.iter().find(|e| e.id == id) else {
+            continue;
+        };
+        let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
+            continue;
+        };
+        let Some(target) = lookup_dialer_target(raw_dp, groups) else {
+            continue;
+        };
+        let mut hops = BTreeSet::new();
+        groups.collect_dialed(&target, &mut hops);
+        for hop in hops {
+            if needed.insert(hop.clone()) {
+                queue.push(hop);
+            }
+        }
+    }
+}
+
 /// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].
 pub async fn build_routing_snapshot_with_protector(
     config: &ClientConfig,
@@ -192,8 +383,9 @@ pub async fn build_routing_snapshot_with_protector(
     let selected_id = config.effective_selected_id();
     let selected_endpoint = config.active_server().ok().map(|_| selected_id.clone());
     let mut pools = HashMap::new();
+    let dialer_registry: Arc<OnceLock<DialerRegistry>> = Arc::new(OnceLock::new());
     let mut key_parts = BTreeMap::new();
-    let mut skipped = std::collections::BTreeSet::new();
+    let mut skipped = BTreeSet::new();
     let allow_system =
         protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
     let mut resolved_cache: HashMap<String, std::result::Result<std::net::IpAddr, String>> =
@@ -212,8 +404,9 @@ pub async fn build_routing_snapshot_with_protector(
             _ => false,
         };
         loop {
+            expand_dialer_dependencies(config, &compiled.groups, &mut needed);
             let ids: Vec<String> = std::mem::take(&mut needed).into_iter().collect();
-            let mut to_resolve = std::collections::BTreeSet::new();
+            let mut to_resolve = BTreeSet::new();
             for id in &ids {
                 let server = if id.is_empty() {
                     config.active_server().ok()
@@ -225,6 +418,7 @@ pub async fn build_routing_snapshot_with_protector(
                         .map(|e| &e.server)
                 };
                 if let Some(server) = server
+                    && server.dialer_proxy.is_none()
                     && server.address.parse::<SocketAddr>().is_err()
                     && let Ok((host, _)) = split_host_port(&server.address)
                 {
@@ -257,6 +451,9 @@ pub async fn build_routing_snapshot_with_protector(
                 }
             }
             for id in ids {
+                if pools.contains_key(&id) {
+                    continue;
+                }
                 let (server, label) = if id.is_empty() {
                     match config.active_server() {
                         Ok(server) => (server, String::new()),
@@ -274,8 +471,42 @@ pub async fn build_routing_snapshot_with_protector(
                     };
                     (&endpoint.server, endpoint.id.clone())
                 };
-                let remote = if let Ok(literal) = server.address.parse::<SocketAddr>() {
-                    literal
+                let (remote, dialer, dial_target) = if let Some(raw_dp) =
+                    server.dialer_proxy.as_deref()
+                {
+                    let (host, port) = match split_host_port(&server.address) {
+                        Ok(pair) => pair,
+                        Err(error) if strict.contains(&id) => {
+                            return Err(error).with_context(|| {
+                                format!("parse endpoint {id} ({})", server.address)
+                            });
+                        }
+                        Err(error) => {
+                            crate::client_log::warn(format!("skip endpoint {id}: {error}"));
+                            skipped.insert(id);
+                            continue;
+                        }
+                    };
+                    let Some(dp_target) = lookup_dialer_target(raw_dp, &compiled.groups) else {
+                        let msg = format!("unknown dialer_proxy '{raw_dp}'");
+                        anyhow::ensure!(!strict.contains(&id), "endpoint {id}: {msg}");
+                        crate::client_log::warn(format!("skip endpoint {id}: {msg}"));
+                        skipped.insert(id);
+                        continue;
+                    };
+                    let resolver = DialerProxyResolver {
+                        target: dp_target,
+                        registry: Arc::clone(&dialer_registry),
+                        protector: protector.clone(),
+                        dns_upstream,
+                    };
+                    (
+                        SocketAddr::from(([0, 0, 0, 0], port)),
+                        Some(Arc::new(resolver) as Arc<dyn StreamDialer>),
+                        Some(Target::new(host, port)),
+                    )
+                } else if let Ok(literal) = server.address.parse::<SocketAddr>() {
+                    (literal, None, None)
                 } else {
                     let (host, port) = match split_host_port(&server.address) {
                         Ok(pair) => pair,
@@ -294,7 +525,7 @@ pub async fn build_routing_snapshot_with_protector(
                         }
                     };
                     match resolved_cache.get(&host.to_ascii_lowercase()) {
-                        Some(Ok(ip)) => SocketAddr::new(*ip, port),
+                        Some(Ok(ip)) => (SocketAddr::new(*ip, port), None, None),
                         Some(Err(msg)) if strict.contains(&id) => {
                             return Err(anyhow::anyhow!("{msg}")).with_context(|| {
                                 format!("resolve endpoint {id} ({})", server.address)
@@ -312,8 +543,14 @@ pub async fn build_routing_snapshot_with_protector(
                         }
                     }
                 };
-                let pool = match build_pool_with_profile(server, remote, protector.clone(), profile)
-                {
+                let pool = match build_pool_with_dialer(
+                    server,
+                    remote,
+                    protector.clone(),
+                    profile,
+                    dialer,
+                    dial_target,
+                ) {
                     Ok(pool) => pool,
                     Err(error) if strict.contains(&id) => {
                         return Err(error).with_context(|| format!("build endpoint {id} pool"));
@@ -327,7 +564,38 @@ pub async fn build_routing_snapshot_with_protector(
                 key_parts.insert(id.clone(), format!("{label}={}", server.address));
                 pools.insert(id, Arc::new(pool));
             }
-            compiled.groups.exclude_unavailable(&skipped);
+            // Drop any chained endpoint whose dialer_proxy has no remaining usable hop.
+            loop {
+                compiled.groups.exclude_unavailable(&skipped);
+                let mut newly_skipped = Vec::new();
+                for ep in &config.endpoints {
+                    if skipped.contains(&ep.id) || !pools.contains_key(&ep.id) {
+                        continue;
+                    }
+                    let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
+                        continue;
+                    };
+                    let Some(target) = lookup_dialer_target(raw_dp, &compiled.groups) else {
+                        newly_skipped.push(ep.id.clone());
+                        continue;
+                    };
+                    if matches!(target, PolicyTarget::Direct) {
+                        continue;
+                    }
+                    let mut reachable = BTreeSet::new();
+                    compiled.groups.collect_endpoints(&target, &mut reachable);
+                    if reachable.iter().all(|hop| skipped.contains(hop)) {
+                        newly_skipped.push(ep.id.clone());
+                    }
+                }
+                if newly_skipped.is_empty() {
+                    break;
+                }
+                for id in newly_skipped {
+                    pools.remove(&id);
+                    skipped.insert(id);
+                }
+            }
             if !selected_added
                 && config.routing.mode == RoutingMode::Global
                 && compiled
@@ -347,6 +615,10 @@ pub async fn build_routing_snapshot_with_protector(
     } else {
         compiled.groups.exclude_unavailable(&skipped);
     }
+    let _ = dialer_registry.set(DialerRegistry {
+        groups: compiled.groups.clone(),
+        pools: pools.clone(),
+    });
     let mut snapshot = RoutingSnapshot {
         mode: config.routing.mode,
         rules: compiled,

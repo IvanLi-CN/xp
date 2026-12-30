@@ -322,13 +322,25 @@ const PROJECTION: &str = r#"{
 #[test]
 fn a_projection_replaces_the_set_and_names_what_it_cannot_dial() {
     let report = import_text(PROJECTION, "client-key").expect("import");
-    assert_eq!(report.endpoints.len(), 2);
-    assert_eq!(report.endpoints[0].id, "e1");
+    let direct: Vec<_> = report
+        .endpoints
+        .iter()
+        .filter(|ep| ep.server.dialer_proxy.is_none())
+        .collect();
+    let chained: Vec<_> = report
+        .endpoints
+        .iter()
+        .filter(|ep| ep.server.dialer_proxy.is_some())
+        .collect();
+    assert_eq!(direct.len(), 2);
+    assert_eq!(chained.len(), 2);
+    assert_eq!(report.endpoints.len(), 4);
+    assert_eq!(direct[0].id, "e1");
     // A cluster display name wins over the rendered default.
-    assert_eq!(report.endpoints[0].name, "renamed");
-    assert_eq!(report.endpoints[1].id, "e3");
+    assert_eq!(direct[0].name, "renamed");
+    assert_eq!(direct[1].id, "e3");
     // The client's own REALITY key fills the field the cluster never sends.
-    match &report.endpoints[1].server.transport {
+    match &direct[1].server.transport {
         TransportConfig::Reality { private_key, .. } => {
             assert_eq!(private_key, "client-key");
         }
@@ -368,17 +380,25 @@ const SHARED_PROJECTION: &str =
 #[test]
 fn the_shared_fixture_parses_into_endpoints_and_policy() {
     let report = import_text(SHARED_PROJECTION, "client-key").expect("import");
-    assert_eq!(report.endpoints.len(), 3);
-    assert_eq!(report.endpoints.len() + report.skipped.len(), 4);
-    let ids: Vec<&str> = report
+    let direct: Vec<&str> = report
         .endpoints
         .iter()
+        .filter(|ep| ep.server.dialer_proxy.is_none())
         .map(|endpoint| endpoint.id.as_str())
         .collect();
+    let chained: Vec<&str> = report
+        .endpoints
+        .iter()
+        .filter(|ep| ep.server.dialer_proxy.is_some())
+        .map(|endpoint| endpoint.id.as_str())
+        .collect();
+    assert_eq!(direct.len(), 3);
+    assert_eq!(direct.len() + report.skipped.len(), 4);
     assert_eq!(
-        ids,
+        direct,
         ["endpoint-reality", "endpoint-ss2022", "endpoint-hysteria2"]
     );
+    assert_eq!(chained, ["endpoint-reality-chain", "endpoint-ss2022-chain"]);
     let policy = report.policy.expect("policy");
     assert_eq!(policy.generation.len(), 64);
     assert_eq!(policy.interval_secs, Some(86_400));
@@ -768,4 +788,77 @@ fn a_projection_from_an_older_server_still_parses_without_node_identity() {
     // The blueprint still builds node groups, falling back to the server host.
     let groups = report.groups.expect("groups");
     assert!(groups.iter().any(|g| g.name.starts_with("🛬 ")));
+}
+
+#[test]
+fn mihomo_import_keeps_valid_tcp_dialer_proxy_and_prunes_missing_target() {
+    let profile = r#"
+mode: rule
+proxies:
+  - name: hk2-ss
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+  - name: us5-ss
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+  - name: us5-ss-chain
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+    dialer-proxy: 🛣️ us5
+  - name: bad-chain
+    type: ss
+    server: 198.51.100.12
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+    dialer-proxy: MissingRelay
+proxy-groups:
+  - name: 🛣️ us5
+    type: url-test
+    hidden: true
+    proxies:
+      - hk2-ss
+  - name: 🛬 us5
+    type: fallback
+    proxies:
+      - us5-ss
+      - us5-ss-chain
+      - bad-chain
+rules:
+  - MATCH,🛬 us5
+"#;
+    let report = import_mihomo(profile, "").expect("import");
+    let names: Vec<&str> = report.endpoints.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"us5-ss-chain"), "{names:?}");
+    assert!(!names.contains(&"bad-chain"), "{names:?}");
+    let chain = report
+        .endpoints
+        .iter()
+        .find(|e| e.name == "us5-ss-chain")
+        .unwrap();
+    assert_eq!(chain.server.dialer_proxy.as_deref(), Some("🛣️ us5"));
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.contains("bad-chain") && s.contains("MissingRelay")),
+        "{:?}",
+        report.skipped
+    );
+    let us5 = report
+        .groups
+        .expect("groups")
+        .into_iter()
+        .find(|g| g.name == "🛬 us5")
+        .expect("us5 group");
+    assert_eq!(us5.proxies, vec!["us5-ss", "us5-ss-chain"]);
 }

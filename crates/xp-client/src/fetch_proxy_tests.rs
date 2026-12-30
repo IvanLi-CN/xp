@@ -63,6 +63,7 @@ fn ss_endpoint(addr: SocketAddr) -> Endpoint {
         node_name: Some("local".to_owned()),
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: addr.to_string(),
             transport: TransportConfig::Ss2022 {
                 server_psk: SERVER_PSK_B64.to_owned(),

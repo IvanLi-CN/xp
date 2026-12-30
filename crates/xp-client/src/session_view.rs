@@ -152,12 +152,16 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         .endpoints
         .iter()
         .map(|ep| {
-            let label = match ep.server.transport {
+            let base = match ep.server.transport {
                 crate::config::TransportConfig::Reality { .. } => "VLESS · REALITY",
                 crate::config::TransportConfig::Ss2022 { .. } => "SS2022",
                 crate::config::TransportConfig::Hysteria2 { .. } => "Hysteria2",
             };
-            (ep.id.clone(), label.to_owned())
+            let label = match &ep.server.dialer_proxy {
+                Some(dp) => format!("{base} · 经 {dp}"),
+                None => base.to_owned(),
+            };
+            (ep.id.clone(), label)
         })
         .collect();
     let compiled = if inputs.live_routing.is_none() {

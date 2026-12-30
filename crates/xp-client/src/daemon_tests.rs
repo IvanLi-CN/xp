@@ -38,6 +38,7 @@ fn endpoint(id: &str, name: &str, address: &str) -> crate::config::Endpoint {
         node_name: None,
         region: None,
         server: crate::config::ServerConfig {
+            dialer_proxy: None,
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
                 server_name: "hy.example.com".into(),
@@ -115,6 +116,7 @@ fn remap_drops_vanished_endpoint_references() {
         node_name: None,
         region: None,
         server: crate::config::ServerConfig {
+            dialer_proxy: None,
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
                 server_name: "hy.example.com".into(),
@@ -197,6 +199,7 @@ fn remap_follows_same_name_and_preserves_stable_ids() {
         node_name: None,
         region: None,
         server: crate::config::ServerConfig {
+            dialer_proxy: None,
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
                 server_name: "hy.example.com".into(),
@@ -255,6 +258,7 @@ fn remap_keeps_duplicate_endpoint_name_references() {
         node_name: None,
         region: None,
         server: crate::config::ServerConfig {
+            dialer_proxy: None,
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
                 server_name: "hy.example.com".into(),
@@ -302,6 +306,7 @@ fn remap_rewrites_local_rule_endpoint_targets() {
         node_name: None,
         region: None,
         server: crate::config::ServerConfig {
+            dialer_proxy: None,
             address: address.to_owned(),
             transport: crate::config::TransportConfig::Hysteria2 {
                 server_name: "hy.example.com".into(),
@@ -370,6 +375,7 @@ fn prune_removes_groups_left_empty_after_endpoint_removal() {
         node_name: None,
         region: None,
         server: crate::config::ServerConfig {
+            dialer_proxy: None,
             address: "a.example.com:443".into(),
             transport: crate::config::TransportConfig::Hysteria2 {
                 server_name: "hy.example.com".into(),
@@ -419,6 +425,7 @@ fn prune_drops_group_selections_for_removed_members() {
         node_name: None,
         region: None,
         server: crate::config::ServerConfig {
+            dialer_proxy: None,
             address: "a.example.com:443".into(),
             transport: crate::config::TransportConfig::Hysteria2 {
                 server_name: "hy.example.com".into(),
@@ -563,4 +570,34 @@ fn routing_update_global_group_keeps_selected_endpoint() {
             .map(String::as_str),
         Some("G")
     );
+}
+
+#[test]
+fn remap_and_prune_drop_chained_endpoint_when_hop_vanishes() {
+    let old_hop = endpoint("old-hop", "Hop", "hop.example.com:443");
+    let mut chained = endpoint("land-chain", "Land-chain", "land.example.com:443");
+    chained.server.dialer_proxy = Some("old-hop".to_owned());
+    let keep = endpoint("keep", "Keep", "keep.example.com:443");
+    let old = vec![old_hop, chained.clone(), keep.clone()];
+
+    let mut next = config();
+    next.endpoints = vec![chained, keep];
+    next.selected = "land-chain".to_owned();
+    next.routing.proxy_groups = vec![select_group("G", &["land-chain", "keep"])];
+    next.routing.group_selections =
+        std::collections::BTreeMap::from([("G".to_owned(), "land-chain".to_owned())]);
+
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    assert_eq!(
+        next.endpoints[0].server.dialer_proxy.as_deref(),
+        Some("old-hop"),
+        "remap must not clear dialer_proxy to direct when hop disappears"
+    );
+
+    crate::daemon_util::prune_empty_groups(&mut next);
+    let ids: Vec<&str> = next.endpoints.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["keep"]);
+    assert_eq!(next.routing.proxy_groups[0].proxies, vec!["keep"]);
+    assert!(next.selected.is_empty());
+    assert!(!next.routing.group_selections.contains_key("G"));
 }

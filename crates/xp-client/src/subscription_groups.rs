@@ -263,3 +263,158 @@ pub(super) fn profile_groups(
     }
     Some(groups)
 }
+
+/// Drops chained endpoints whose `dialer-proxy` target is missing or cyclic, then prunes groups.
+pub(super) fn prune_invalid_dialer_proxy_endpoints(
+    endpoints: &mut Vec<crate::config::Endpoint>,
+    groups: &mut Vec<ProxyGroup>,
+    skipped: &mut Vec<String>,
+) {
+    loop {
+        let endpoint_refs: BTreeSet<String> = endpoints
+            .iter()
+            .flat_map(|ep| [ep.id.clone(), ep.name.clone()])
+            .collect();
+        let group_map: BTreeMap<String, &ProxyGroup> =
+            groups.iter().map(|g| (g.name.clone(), g)).collect();
+        let ep_by_ref: BTreeMap<String, &crate::config::Endpoint> = endpoints
+            .iter()
+            .flat_map(|ep| [(ep.id.clone(), ep), (ep.name.clone(), ep)])
+            .collect();
+
+        let mut bad_ids = BTreeSet::new();
+        for ep in endpoints.iter() {
+            let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
+                continue;
+            };
+            let valid_target = raw_dp.eq_ignore_ascii_case("DIRECT")
+                || group_map.contains_key(raw_dp)
+                || endpoint_refs.contains(raw_dp);
+            if !valid_target {
+                skipped.push(format!(
+                    "{}: dialer-proxy '{raw_dp}' is unavailable",
+                    ep.name
+                ));
+                bad_ids.insert(ep.id.clone());
+                continue;
+            }
+            if dialer_reaches_cycle(
+                &ep.id,
+                &ep_by_ref,
+                &group_map,
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+                0,
+            ) {
+                skipped.push(format!("{}: dialer-proxy cycle via '{raw_dp}'", ep.name));
+                bad_ids.insert(ep.id.clone());
+            }
+        }
+        if bad_ids.is_empty() {
+            break;
+        }
+        let dropped_names: BTreeSet<String> = endpoints
+            .iter()
+            .filter(|ep| bad_ids.contains(&ep.id))
+            .flat_map(|ep| [ep.id.clone(), ep.name.clone()])
+            .collect();
+        endpoints.retain(|ep| !bad_ids.contains(&ep.id));
+        for group in groups.iter_mut() {
+            group
+                .proxies
+                .retain(|member| !dropped_names.contains(member));
+            if group
+                .default_selected
+                .as_deref()
+                .is_some_and(|member| dropped_names.contains(member))
+            {
+                group.default_selected = None;
+            }
+        }
+        loop {
+            let empty: BTreeSet<String> = groups
+                .iter()
+                .filter(|g| g.proxies.is_empty())
+                .map(|g| g.name.clone())
+                .collect();
+            if empty.is_empty() {
+                break;
+            }
+            for name in &empty {
+                skipped.push(format!("proxy group '{name}': no supported members remain"));
+            }
+            groups.retain(|g| !empty.contains(&g.name));
+            for group in groups.iter_mut() {
+                group.proxies.retain(|member| !empty.contains(member));
+                if group
+                    .default_selected
+                    .as_deref()
+                    .is_some_and(|member| empty.contains(member))
+                {
+                    group.default_selected = None;
+                }
+            }
+        }
+    }
+}
+
+fn dialer_reaches_cycle(
+    ep_id: &str,
+    ep_by_ref: &BTreeMap<String, &crate::config::Endpoint>,
+    groups: &BTreeMap<String, &ProxyGroup>,
+    visiting: &mut BTreeSet<String>,
+    done: &mut BTreeSet<String>,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return true;
+    }
+    if done.contains(ep_id) {
+        return false;
+    }
+    let Some(ep) = ep_by_ref.get(ep_id).copied() else {
+        return false;
+    };
+    let Some(raw_dp) = ep.server.dialer_proxy.as_deref() else {
+        done.insert(ep_id.to_owned());
+        return false;
+    };
+    if raw_dp.eq_ignore_ascii_case("DIRECT") {
+        done.insert(ep_id.to_owned());
+        return false;
+    }
+    if !visiting.insert(ep_id.to_owned()) {
+        return true;
+    }
+    let mut hops = BTreeSet::new();
+    collect_raw_hops(raw_dp, ep_by_ref, groups, &mut BTreeSet::new(), &mut hops);
+    let cyclic = hops
+        .into_iter()
+        .any(|hop| dialer_reaches_cycle(&hop, ep_by_ref, groups, visiting, done, depth + 1));
+    visiting.remove(ep_id);
+    if !cyclic {
+        done.insert(ep_id.to_owned());
+    }
+    cyclic
+}
+
+fn collect_raw_hops(
+    target: &str,
+    ep_by_ref: &BTreeMap<String, &crate::config::Endpoint>,
+    groups: &BTreeMap<String, &ProxyGroup>,
+    seen_groups: &mut BTreeSet<String>,
+    out_ep_ids: &mut BTreeSet<String>,
+) {
+    if let Some(ep) = ep_by_ref.get(target) {
+        out_ep_ids.insert(ep.id.clone());
+        return;
+    }
+    if !seen_groups.insert(target.to_owned()) {
+        return;
+    }
+    if let Some(group) = groups.get(target) {
+        for member in &group.proxies {
+            collect_raw_hops(member, ep_by_ref, groups, seen_groups, out_ep_ids);
+        }
+    }
+}

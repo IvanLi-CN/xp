@@ -343,6 +343,130 @@ async fn saturated_pool_times_out_instead_of_hanging_forever() {
     );
 }
 
+#[test]
+fn hysteria2_rejects_tcp_stream_dialer() {
+    #[derive(Debug)]
+    struct DummyDialer;
+    impl StreamDialer for DummyDialer {
+        fn dial(&self, _target: Target) -> DialFuture<'_> {
+            Box::pin(async { Err(TransportError::Connect("unused".into())) })
+        }
+    }
+    let err = Pool::new(
+        TransportSpec::Hysteria2(Hysteria2Spec {
+            remote: "127.0.0.1:443".parse().unwrap(),
+            server_name: "example.test".into(),
+            auth: "user:pass".into(),
+            cert_pin_sha256: None,
+            obfs_password: None,
+            allow_insecure: true,
+        }),
+        DialOptions {
+            bind_iface: None,
+            protector: None,
+            dialer: Some(Arc::new(DummyDialer)),
+            dial_target: None,
+        },
+    )
+    .err()
+    .expect("hysteria2 with dialer must fail");
+    assert!(
+        matches!(err, TransportError::Protocol(ref m) if m.contains("hysteria2")),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn ss2022_pool_chains_over_stream_dialer() {
+    use xp_proxy_core::ss2022::{
+        ReplayCache, ServerConfig as SsServerConfig, ServerUser as SsServerUser, accept_tcp,
+    };
+    const S_PSK: &str = "AQEBAQEBAQEBAQEBAQEBAQ==";
+    const U_PSK: &str = "AgICAgICAgICAgICAgICAg==";
+
+    // Echo target server.
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    // Landing SS2022 server.
+    let landing_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let landing_addr = landing_listener.local_addr().unwrap();
+    let ss_cfg = Arc::new(SsServerConfig {
+        server_psk: [1u8; 16],
+        users: vec![SsServerUser {
+            user_id: "u1".into(),
+            psk: [2u8; 16],
+        }],
+    });
+    let replay = Arc::new(ReplayCache::new(64, Duration::from_secs(60)));
+    tokio::spawn(async move {
+        if let Ok((sock, _)) = landing_listener.accept().await
+            && let Ok(mut session) = accept_tcp(sock, &ss_cfg, &replay).await
+        {
+            let target = match session.target().clone() {
+                SsAddress::Ip(sa) => sa,
+                SsAddress::Domain(h, p) => match tokio::net::lookup_host((h, p)).await {
+                    Ok(mut it) => match it.next() {
+                        Some(sa) => sa,
+                        None => return,
+                    },
+                    Err(_) => return,
+                },
+            };
+            if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                let _ = tokio::io::copy_bidirectional(&mut session, &mut outbound).await;
+            }
+        }
+    });
+
+    #[derive(Debug)]
+    struct DirectTcpDialer(SocketAddr);
+    impl StreamDialer for DirectTcpDialer {
+        fn dial(&self, target: Target) -> DialFuture<'_> {
+            let expected = self.0;
+            Box::pin(async move {
+                assert_eq!(target.port, expected.port());
+                let tcp = TcpStream::connect(expected)
+                    .await
+                    .map_err(|e| TransportError::Connect(e.to_string()))?;
+                Ok(Box::new(tcp) as Flow)
+            })
+        }
+    }
+
+    let pool = Pool::new(
+        TransportSpec::Ss2022(Ss2022Spec {
+            remote: "0.0.0.0:1".parse().unwrap(),
+            server_psk: S_PSK.into(),
+            user_psk: U_PSK.into(),
+        }),
+        DialOptions {
+            bind_iface: None,
+            protector: None,
+            dialer: Some(Arc::new(DirectTcpDialer(landing_addr))),
+            dial_target: Some(Target::new("landing.internal", landing_addr.port())),
+        },
+    )
+    .expect("chained pool");
+
+    let mut flow = pool
+        .connect(&Target::new("127.0.0.1", echo_addr.port()))
+        .await
+        .expect("chained connect");
+    flow.write_all(b"ping-chain").await.expect("write");
+    let mut reply = [0u8; 10];
+    flow.read_exact(&mut reply).await.expect("read");
+    assert_eq!(&reply, b"ping-chain");
+}
+
 #[tokio::test]
 async fn a_completed_flow_holds_and_then_releases_its_lease() {
     let reality = read_tests::pooling(vec![vec![0, 0, 7]]).await;

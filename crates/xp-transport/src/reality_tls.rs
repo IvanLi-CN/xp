@@ -13,7 +13,7 @@ use rustls::{
 };
 #[cfg(feature = "server")]
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(feature = "server")]
 use tokio::time::{Duration, timeout};
@@ -35,13 +35,13 @@ use xp_proxy_core::{
 #[cfg(feature = "server")]
 type HmacSha512 = Hmac<Sha512>;
 
-struct WireReader {
-    stream: TcpStream,
+struct WireReader<S = TcpStream> {
+    stream: S,
     pending: BytesMut,
 }
 
-impl WireReader {
-    fn new(stream: TcpStream, pending: Vec<u8>) -> Self {
+impl<S: AsyncRead + Unpin> WireReader<S> {
+    fn new(stream: S, pending: Vec<u8>) -> Self {
         Self {
             stream,
             pending: BytesMut::from(pending.as_slice()),
@@ -166,11 +166,14 @@ pub async fn accept(
 /// Establishes the client side of the native REALITY TLS flight and returns a
 /// byte stream carrying decrypted TLS application data. The caller supplies
 /// the XHTTP layer on top of this stream.
-pub async fn connect(
-    mut stream: TcpStream,
+pub async fn connect<S>(
+    mut stream: S,
     config: RealityClientHelloConfig,
     client_private_key: [u8; 32],
-) -> Result<TlsStream> {
+) -> Result<TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut random = [0u8; 32];
     let mut random_tail = [0u8; 16];
     OsRng.fill_bytes(&mut random);
@@ -239,8 +242,8 @@ pub async fn connect(
     ))
 }
 
-async fn read_server_finished(
-    wire: &mut WireReader,
+async fn read_server_finished<S: AsyncRead + Unpin>(
+    wire: &mut WireReader<S>,
     reader: &mut Tls13RecordReader,
     transcript: &mut Vec<u8>,
 ) -> Result<Vec<u8>> {

@@ -504,9 +504,18 @@ async fn projection_refresh_keeps_live_group_selections_and_drops_vanished_ones(
         .iter()
         .find(|g| g.name == "🛬 us3")
         .expect("us3 group");
-    assert_eq!(us3.proxies, vec!["us3-hy2", "us3-ss"]);
+    assert_eq!(us3.proxies, vec!["us3-hy2", "us3-ss", "us3-ss-chain"]);
+    assert!(
+        session
+            .config()
+            .routing
+            .proxy_groups
+            .iter()
+            .any(|g| g.name == "🛣️ us3" && g.proxies == vec!["hk2-ss"])
+    );
 
-    // A node that left the projection loses only the pin that pointed at it.
+    // A node that left the projection loses only the pin that pointed at it, and single-node
+    // projections drop relay groups and chain endpoints cleanly.
     session
         .import_text_or_url_offline(&projection_with_nodes(
             "g3",
@@ -526,7 +535,14 @@ async fn projection_refresh_keeps_live_group_selections_and_drops_vanished_ones(
             .routing
             .proxy_groups
             .iter()
-            .all(|g| g.name != "🛬 hk2")
+            .all(|g| g.name != "🛬 hk2" && g.name != "🛣️ us3")
+    );
+    assert!(
+        session
+            .config()
+            .endpoints
+            .iter()
+            .all(|ep| ep.server.dialer_proxy.is_none())
     );
     let reloaded = ClientConfig::load(&path).unwrap();
     assert_eq!(reloaded.routing.group_selections, *selections);
@@ -720,6 +736,7 @@ fn preserve_local_rule_deps_handles_geoip_case_and_endpoint_name_collisions() {
         node_name: None,
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: "1.example.com:8388".to_owned(),
             transport: TransportConfig::Ss2022 {
                 server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),

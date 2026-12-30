@@ -18,11 +18,15 @@ fn reality_ep(
         node_name: node_name.map(str::to_owned),
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: addr.to_owned(),
             transport: TransportConfig::Reality {
                 server_name: "sni.example.com".to_owned(),
                 server_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                private_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_owned(),
+                private_key: base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    [2u8; 32],
+                ),
                 short_id: "0102".to_owned(),
                 path: "/xp-xhttp".to_owned(),
                 uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
@@ -45,6 +49,7 @@ fn hy2_ep(
         node_name: node_name.map(str::to_owned),
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: addr.to_owned(),
             transport: TransportConfig::Hysteria2 {
                 server_name: "edge.example.com".to_owned(),
@@ -71,6 +76,7 @@ fn ss_ep(
         node_name: node_name.map(str::to_owned),
         region: None,
         server: ServerConfig {
+            dialer_proxy: None,
             address: addr.to_owned(),
             transport: TransportConfig::Ss2022 {
                 server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
@@ -354,6 +360,87 @@ fn outer_fallback_keeps_probing_leaves_of_a_degraded_selected_node() {
     assert!(ids.contains("b-rel"), "{ids:?}");
 }
 
+#[test]
+fn blueprint_policy_merges_ipv6_hy2_by_sni_and_synthesizes_relay_chains() {
+    let mut us4_hy2 = hy2_ep("us4-h", "us4-hy2", None, None, "[2001:db8:4::1]:58447");
+    if let TransportConfig::Hysteria2 { server_name, .. } = &mut us4_hy2.server.transport {
+        *server_name = "us4-ep.example.com".to_owned();
+    }
+    let endpoints = vec![
+        reality_ep("us5-r", "us5-reality", None, None, "us5-ep.example.com:443"),
+        reality_ep("us4-r", "us4-reality", None, None, "us4-ep.example.com:443"),
+        us4_hy2,
+        reality_ep("us2-r", "us2-reality", None, None, "us2-ep.example.com:443"),
+        hy2_ep("us2-h", "us2-hy2", None, None, "us2-ep.example.com:8443"),
+    ];
+    let (policy_eps, groups) = build_blueprint_policy(&endpoints, Some("us5-r"));
+
+    // us4-hy2 merges with us4-reality under 🛬 us4-ep despite bare IPv6 address & no node_id.
+    let us4 = groups
+        .iter()
+        .find(|g| g.name == "🛬 us4-ep")
+        .expect("us4-ep merged group");
+    assert_eq!(us4.proxies, vec!["us4-r", "us4-h", "us4-r-chain"]);
+
+    // us5-ep gets its direct REALITY path followed by the chained fallback path.
+    let us5 = groups
+        .iter()
+        .find(|g| g.name == "🛬 us5-ep")
+        .expect("us5-ep group");
+    assert_eq!(us5.proxies, vec!["us5-r", "us5-r-chain"]);
+
+    // Relay group 🛣️ us5-ep is hidden, UrlTest, and contains only OTHER nodes' direct endpoints.
+    let relay_us5 = groups
+        .iter()
+        .find(|g| g.name == "🛣️ us5-ep")
+        .expect("🛣️ us5-ep relay group");
+    assert!(relay_us5.hidden);
+    assert_eq!(relay_us5.kind, GroupType::UrlTest);
+    assert_eq!(relay_us5.proxies, vec!["us2-r", "us2-h", "us4-r", "us4-h"]);
+    assert!(
+        policy_eps
+            .iter()
+            .any(|ep| ep.id == "us5-r-chain"
+                && ep.server.dialer_proxy.as_deref() == Some("🛣️ us5-ep"))
+    );
+
+    // Entire policy compiles and passes dialer-proxy cycle validation on Soft and Hard profiles.
+    let cfg = crate::config::ClientConfig {
+        schema_version: 1,
+        wan_iface: None,
+        tun: crate::config::TunConfig {
+            name: "xp0".into(),
+            mtu: 1420,
+        },
+        limits: crate::config::LimitsConfig {
+            max_connections: 256,
+            tcp_buffer_kib: 16,
+        },
+        dns: crate::config::DnsConfig {
+            upstream: "1.1.1.1:53".into(),
+            bootstrap_upstream: Some("223.5.5.5:53".into()),
+            cache_entries: 512,
+        },
+        server: None,
+        endpoints: policy_eps,
+        selected: "us5-r".into(),
+        subscription: None,
+        projection: None,
+        reality_private_key: None,
+        ingress: None,
+        routing: RoutingConfig {
+            mode: RoutingMode::Rule,
+            subscription_rules: blueprint_rules(),
+            proxy_groups: groups,
+            ..Default::default()
+        },
+    };
+    cfg.validate_with(ResourceProfile::Soft)
+        .expect("soft valid");
+    cfg.validate_with(ResourceProfile::Hard)
+        .expect("hard valid");
+}
+
 mod provider_fetch {
     use super::*;
     use std::net::SocketAddr;
@@ -449,6 +536,7 @@ mod provider_fetch {
             node_name: None,
             region: None,
             server: ServerConfig {
+                dialer_proxy: None,
                 address: addr.to_string(),
                 transport: TransportConfig::Ss2022 {
                     server_psk: SERVER_PSK.to_owned(),
@@ -639,14 +727,24 @@ fn malformed_projection_endpoint_is_skipped_without_breaking_blueprint_groups() 
     cfg.routing.mode = report.mode.unwrap();
     cfg.routing.subscription_rules = report.rules.unwrap();
     cfg.routing.proxy_groups = report.groups.unwrap();
-    let (usable, dropped) = crate::daemon_util::usable_endpoints(&cfg, report.endpoints);
+    let direct_only: Vec<Endpoint> = report
+        .endpoints
+        .into_iter()
+        .filter(|ep| ep.server.dialer_proxy.is_none())
+        .collect();
+    let (mut usable, dropped) = crate::daemon_util::usable_endpoints(&cfg, direct_only);
     assert_eq!(usable.len(), 1);
     assert_eq!(usable[0].id, "ep-good");
     assert!(
         dropped.iter().any(|s| s.contains("bad-addr")),
         "{dropped:?}"
     );
-    sync_projection_blueprint(&mut cfg, &usable);
+    sync_projection_blueprint(&mut cfg, &mut usable);
+    assert_eq!(
+        usable.len(),
+        1,
+        "single surviving node must not synthesize chains"
+    );
     cfg.endpoints = usable;
     cfg.validate_with(ResourceProfile::Soft)
         .expect("blueprint groups must validate after dropping malformed endpoint");

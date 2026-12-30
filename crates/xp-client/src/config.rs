@@ -183,6 +183,9 @@ impl DnsConfig {
 pub struct ServerConfig {
     pub address: String,
     pub transport: TransportConfig,
+    /// Optional policy group, endpoint, or `DIRECT` used to tunnel TCP transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer_proxy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,7 +368,7 @@ impl ClientConfig {
             profile.name(),
             profile.max_rules()
         );
-        self.compile_routing_with(profile.max_rules())?;
+        let compiled = self.compile_routing_with(profile.max_rules())?;
         validate_iface("tun.name", &self.tun.name)?;
         anyhow::ensure!(
             (576..=9000).contains(&self.tun.mtu),
@@ -438,10 +441,15 @@ impl ClientConfig {
         }
         if let Some(server) = &self.server {
             validate_server("server", server)?;
+            anyhow::ensure!(
+                server.dialer_proxy.is_none(),
+                "server: legacy single server cannot set dialer_proxy"
+            );
         }
         for endpoint in &self.endpoints {
             validate_server(&endpoint.name, &endpoint.server)?;
         }
+        snapshot_build::validate_dialer_proxy_graph(&self.endpoints, &compiled.groups)?;
         if let Some(subscription) = &self.subscription {
             // A feed that cannot be fetched or scheduled would be persisted and then fail
             // on every tick, so both the scheme and the interval are checked here.
@@ -603,7 +611,14 @@ pub(crate) fn validate_server(label: &str, server: &ServerConfig) -> Result<()> 
                 !server_name.trim().is_empty(),
                 "{label}: server_name is empty"
             );
+            anyhow::ensure!(
+                server.dialer_proxy.is_none(),
+                "{label}: hysteria2 does not support dialer_proxy TCP chaining"
+            );
         }
+    }
+    if let Some(dp) = &server.dialer_proxy {
+        anyhow::ensure!(!dp.trim().is_empty(), "{label}: dialer_proxy is empty");
     }
     Ok(())
 }

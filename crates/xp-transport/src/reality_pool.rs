@@ -1,6 +1,6 @@
 //! Multiplexed HTTP/2 REALITY transport pool with lock-free dialing and immediate drain eviction.
 
-use super::{RealitySpec, Target, dial_tcp};
+use super::{Flow, RealitySpec, StreamDialer, Target, dial_tcp};
 use crate::keys::reality_material;
 use crate::reality_tls;
 use anyhow::{Result as AnyResult, anyhow};
@@ -26,6 +26,8 @@ use xp_proxy_core::{
 
 /// Bounds one REALITY dial so a blackholed upstream cannot pin a pool slot indefinitely.
 const REALITY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds one chained REALITY dial (two hops of TCP/TLS handshake).
+const REALITY_CHAINED_DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 /// Bounds waiting for a stream slot when every connection is saturated.
 const REALITY_LEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -92,6 +94,8 @@ impl Drop for DialGuard {
 pub(super) struct RealityPool {
     spec: RealitySpec,
     protector: Option<Arc<dyn SocketProtector>>,
+    dialer: Option<Arc<dyn StreamDialer>>,
+    dial_target: Option<Target>,
     public_key: [u8; 32],
     private_key: [u8; 32],
     short_id: Vec<u8>,
@@ -121,6 +125,8 @@ impl RealityPool {
         Ok(Self {
             spec,
             protector,
+            dialer: None,
+            dial_target: None,
             public_key: material.public_key,
             private_key: material.private_key,
             short_id: material.short_id,
@@ -132,6 +138,16 @@ impl RealityPool {
             #[cfg(test)]
             lease_timeout_override: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(super) fn with_dialer(
+        mut self,
+        dialer: Option<Arc<dyn StreamDialer>>,
+        dial_target: Option<Target>,
+    ) -> Self {
+        self.dialer = dialer;
+        self.dial_target = dial_target;
+        self
     }
 
     pub(super) fn reusable(&self, transport: &Transport) -> bool {
@@ -186,16 +202,17 @@ impl RealityPool {
                 let guard = DialGuard::new(Arc::clone(&self.dialing), Arc::clone(&self.notify));
                 // Never hold `transports` across the network handshake.
                 drop(transports);
-                let dialed =
-                    tokio::time::timeout(REALITY_DIAL_TIMEOUT, self.dial_transport()).await;
+                let dial_timeout = if self.dialer.is_some() {
+                    REALITY_CHAINED_DIAL_TIMEOUT
+                } else {
+                    REALITY_DIAL_TIMEOUT
+                };
+                let dialed = tokio::time::timeout(dial_timeout, self.dial_transport()).await;
                 let transport = match dialed {
                     Ok(Ok(transport)) => Arc::new(transport),
                     Ok(Err(error)) => return Err(error),
                     Err(_) => {
-                        return Err(anyhow!(
-                            "reality dial timed out after {:?}",
-                            REALITY_DIAL_TIMEOUT
-                        ));
+                        return Err(anyhow!("reality dial timed out after {:?}", dial_timeout));
                     }
                 };
                 transport.active.fetch_add(1, Ordering::SeqCst);
@@ -226,9 +243,19 @@ impl RealityPool {
     }
 
     async fn dial_transport(&self) -> AnyResult<Transport> {
-        let tcp = dial_tcp(self.spec.remote, self.protector.as_deref()).await?;
+        let stream: Flow = if let Some(dialer) = &self.dialer {
+            let hop_target = self.dial_target.clone().unwrap_or_else(|| {
+                Target::new(self.spec.remote.ip().to_string(), self.spec.remote.port())
+            });
+            dialer
+                .dial(hop_target)
+                .await
+                .map_err(|error| anyhow!("{error}"))?
+        } else {
+            Box::new(dial_tcp(self.spec.remote, self.protector.as_deref()).await?)
+        };
         let tls = reality_tls::connect(
-            tcp,
+            stream,
             RealityClientHelloConfig {
                 server_name: self.spec.server_name.clone(),
                 server_public_key: self.public_key,

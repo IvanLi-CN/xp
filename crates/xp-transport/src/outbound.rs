@@ -121,6 +121,15 @@ pub enum TransportSpec {
     Hysteria2(Hysteria2Spec),
 }
 
+/// Boxed future returned by [`StreamDialer::dial`].
+pub type DialFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = Result<Flow, TransportError>> + Send + 'a>>;
+
+/// Provides a pre-connected byte stream for TCP upstream chaining (`dialer-proxy`).
+pub trait StreamDialer: Send + Sync + std::fmt::Debug {
+    fn dial(&self, target: Target) -> DialFuture<'_>;
+}
+
 /// Options that apply to every dial the pool makes.
 #[derive(Debug, Clone, Default)]
 pub struct DialOptions {
@@ -129,6 +138,10 @@ pub struct DialOptions {
     pub bind_iface: Option<String>,
     /// Explicit cross-platform outbound socket protector (takes precedence over `bind_iface`).
     pub protector: Option<Arc<dyn SocketProtector>>,
+    /// Optional upstream dialer used to tunnel TCP transports through another proxy hop.
+    pub dialer: Option<Arc<dyn StreamDialer>>,
+    /// Logical destination passed to `dialer` (preserves hostnames for remote resolution).
+    pub dial_target: Option<Target>,
 }
 
 impl DialOptions {
@@ -172,6 +185,8 @@ enum Kind {
     Ss2022 {
         spec: Ss2022Spec,
         config: Ss2022ClientConfig,
+        dialer: Option<Arc<dyn StreamDialer>>,
+        dial_target: Option<Target>,
     },
     Hysteria2 {
         spec: Hysteria2Spec,
@@ -184,10 +199,16 @@ impl Pool {
         let protector = options
             .effective_protector()
             .map_err(|error| TransportError::Connect(error.to_string()))?;
+        let DialOptions {
+            dialer,
+            dial_target,
+            ..
+        } = options;
         let kind = match spec {
             TransportSpec::Reality(spec) => Kind::Reality(Box::new(
                 RealityPool::new(*spec, protector.clone())
-                    .map_err(|error| TransportError::Connect(error.to_string()))?,
+                    .map_err(|error| TransportError::Connect(error.to_string()))?
+                    .with_dialer(dialer, dial_target),
             )),
             TransportSpec::Ss2022(spec) => {
                 let (server_psk, user_psk) = ss2022_material(&spec.server_psk, &spec.user_psk)
@@ -198,12 +219,21 @@ impl Pool {
                         server_psk,
                         user_psk,
                     },
+                    dialer,
+                    dial_target,
                 }
             }
-            TransportSpec::Hysteria2(spec) => Kind::Hysteria2 {
-                spec,
-                peer: Mutex::new(Hysteria2Peer::default()),
-            },
+            TransportSpec::Hysteria2(spec) => {
+                if dialer.is_some() {
+                    return Err(TransportError::Protocol(
+                        "hysteria2 does not support dialer-proxy TCP chaining".into(),
+                    ));
+                }
+                Kind::Hysteria2 {
+                    spec,
+                    peer: Mutex::new(Hysteria2Peer::default()),
+                }
+            }
         };
         Ok(Self { kind, protector })
     }
@@ -216,14 +246,32 @@ impl Pool {
                 .await
                 .map(|flow| Box::new(flow) as Flow)
                 .map_err(|error| TransportError::Connect(error.to_string())),
-            Kind::Ss2022 { spec, config } => {
-                let stream = tokio::time::timeout(
-                    TCP_DIAL_TIMEOUT,
-                    dial_tcp(spec.remote, self.protector.as_deref()),
-                )
-                .await
-                .map_err(|_| TransportError::Connect("ss2022 dial timed out".into()))?
-                .map_err(|error| TransportError::Connect(error.to_string()))?;
+            Kind::Ss2022 {
+                spec,
+                config,
+                dialer,
+                dial_target,
+            } => {
+                let stream: Flow = if let Some(dialer) = dialer {
+                    let hop_target = dial_target.clone().unwrap_or_else(|| {
+                        Target::new(spec.remote.ip().to_string(), spec.remote.port())
+                    });
+                    tokio::time::timeout(TCP_DIAL_TIMEOUT, dialer.dial(hop_target))
+                        .await
+                        .map_err(|_| {
+                            TransportError::Connect("ss2022 dialer-proxy timed out".into())
+                        })??
+                } else {
+                    Box::new(
+                        tokio::time::timeout(
+                            TCP_DIAL_TIMEOUT,
+                            dial_tcp(spec.remote, self.protector.as_deref()),
+                        )
+                        .await
+                        .map_err(|_| TransportError::Connect("ss2022 dial timed out".into()))?
+                        .map_err(|error| TransportError::Connect(error.to_string()))?,
+                    )
+                };
                 let session = tokio::time::timeout(
                     TCP_DIAL_TIMEOUT,
                     ss2022_connect_tcp(stream, config, &target.ss_address()),
