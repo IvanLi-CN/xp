@@ -627,7 +627,9 @@ pub async fn build_routing_snapshot_with_protector(
                         continue;
                     }
                     let mut reachable = BTreeSet::new();
-                    compiled.groups.collect_endpoints(&target, &mut reachable);
+                    compiled
+                        .groups
+                        .collect_effective_endpoints(&target, &mut reachable);
                     if reachable.iter().all(|hop| skipped.contains(hop)) {
                         newly_skipped.push(ep.id.clone());
                     }

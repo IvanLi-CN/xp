@@ -440,12 +440,23 @@ fn collect_group_transitions(
         let new_dry_run = snapshot.rules.resolve_dry_run_readonly(&target);
         if let Some(locked_label) = &old.locked_member {
             if new_dry_run != old.dry_run {
+                let locked_note = if snapshot
+                    .rules
+                    .groups
+                    .target_blocked_by_unavailable_lock(&target)
+                {
+                    "locked member unavailable, fail-closed on REJECT".to_owned()
+                } else {
+                    format!(
+                        "real traffic kept on {}",
+                        snapshot.format_target(&new_effective)
+                    )
+                };
                 messages.push(format!(
                     "group '{name}' [locked -> {locked_label}] dry-run would switch: {} -> {} \
-                     (real traffic kept on {})",
+                     ({locked_note})",
                     snapshot.format_target(&old.dry_run),
                     snapshot.format_target(&new_dry_run),
-                    snapshot.format_target(&new_effective),
                 ));
             }
             if new_effective != old.effective {

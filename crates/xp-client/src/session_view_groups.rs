@@ -115,8 +115,7 @@ fn group_view(
         let dry_resolved = compiled.resolve_target_dry_run_readonly(&target);
         let (dry_leaf, _) = resolved_label_and_latency(&dry_resolved, endpoint_names, None, None);
         let dry_resolution = format_resolution(dry_member.as_ref(), &dry_leaf, endpoint_names);
-        let locked_unavailable = resolved == ResolvedTarget::Reject
-            && !matches!(group.locked, Some(GroupMember::Reject));
+        let locked_unavailable = compiled.target_blocked_by_unavailable_lock(&target);
         let text = if locked_unavailable {
             format!("已锁定成员不可用（已阻断），演练会切到：{dry_resolution}")
         } else if dry_resolved != resolved || dry_member != group.locked {

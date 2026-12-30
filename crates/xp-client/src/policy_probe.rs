@@ -33,6 +33,13 @@ pub struct RouteDecision {
     pub dynamic_groups: Vec<String>,
 }
 
+/// Rule-mode DNS upstream decision distinguishing locked fail-closed `Reject` from fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RuleDnsChoice {
+    Endpoint { id: String, locked: bool },
+    Reject,
+}
+
 /// Per-group passive failure-window state mirroring Mihomo `GroupBase`.
 #[derive(Debug, Default)]
 pub(super) struct GroupRuntime {
@@ -483,27 +490,34 @@ impl CompiledGroups {
     }
 
     /// Picks the active endpoint of the primary Mihomo entry group for `Rule`-mode DNS.
+    #[cfg(test)]
     pub fn preferred_rule_dns_endpoint<V>(
         &self,
         pools: &std::collections::HashMap<String, V>,
     ) -> Option<String> {
-        self.preferred_rule_dns_entry(pools).map(|(id, _)| id)
+        match self.preferred_rule_dns_choice(pools) {
+            Some(RuleDnsChoice::Endpoint { id, .. }) => Some(id),
+            Some(RuleDnsChoice::Reject) | None => None,
+        }
     }
 
     /// Returns whether `endpoint_id` is pinned by a locked primary/fallback group for DNS.
+    #[cfg(test)]
     pub fn is_rule_dns_locked<V>(
         &self,
         pools: &std::collections::HashMap<String, V>,
         endpoint_id: &str,
     ) -> bool {
-        self.preferred_rule_dns_entry(pools)
-            .is_some_and(|(id, locked)| id == endpoint_id && locked)
+        matches!(
+            self.preferred_rule_dns_choice(pools),
+            Some(RuleDnsChoice::Endpoint { id, locked: true }) if id == endpoint_id
+        )
     }
 
-    fn preferred_rule_dns_entry<V>(
+    pub(crate) fn preferred_rule_dns_choice<V>(
         &self,
         pools: &std::collections::HashMap<String, V>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<RuleDnsChoice> {
         let is_primary = |name: &str| {
             name != "GLOBAL" && (name.contains("节点选择") || name.eq_ignore_ascii_case("PROXY"))
         };
@@ -520,25 +534,32 @@ impl CompiledGroups {
                     continue;
                 }
                 let target = crate::routing::PolicyTarget::Group(name.clone());
-                if let ResolvedTarget::Endpoint(id) = self.resolve_target_readonly(&target)
-                    && pools.contains_key(&id)
-                {
-                    let locked = self.target_has_locked_group(&target);
-                    if !self.health.is_known_unhealthy(&id) || locked {
-                        return Some((id, locked));
+                let locked = self.target_has_locked_group(&target);
+                match self.resolve_target_readonly(&target) {
+                    ResolvedTarget::Endpoint(id) if pools.contains_key(&id) => {
+                        if !self.health.is_known_unhealthy(&id) || locked {
+                            return Some(RuleDnsChoice::Endpoint { id, locked });
+                        }
+                        if first_candidate.is_none() {
+                            first_candidate = Some(id);
+                        }
                     }
-                    if first_candidate.is_none() {
-                        first_candidate = Some(id);
+                    ResolvedTarget::Reject if locked => {
+                        return Some(RuleDnsChoice::Reject);
                     }
+                    _ => {}
                 }
             }
         }
         let mut keys: Vec<&String> = pools.keys().collect();
         keys.sort();
         if let Some(id) = keys.into_iter().find(|id| self.health.is_known_healthy(id)) {
-            return Some((id.clone(), false));
+            return Some(RuleDnsChoice::Endpoint {
+                id: id.clone(),
+                locked: false,
+            });
         }
-        first_candidate.map(|id| (id, false))
+        first_candidate.map(|id| RuleDnsChoice::Endpoint { id, locked: false })
     }
 
     /// Picks a backup endpoint for `Rule`-mode DNS when `exclude_id` fails to connect.
@@ -547,11 +568,10 @@ impl CompiledGroups {
         pools: &std::collections::HashMap<String, V>,
         exclude_id: &str,
     ) -> Option<String> {
-        if let Some(id) = self
-            .preferred_rule_dns_endpoint(pools)
-            .filter(|id| id != exclude_id)
-        {
-            return Some(id);
+        match self.preferred_rule_dns_choice(pools) {
+            Some(RuleDnsChoice::Endpoint { id, .. }) if id != exclude_id => return Some(id),
+            Some(RuleDnsChoice::Reject) => return None,
+            _ => {}
         }
         let mut candidates: Vec<&String> = pools
             .keys()

@@ -969,12 +969,12 @@ fn endpoint_fingerprints_change_when_relay_hop_changes() {
     let mut cfg = config();
     cfg.endpoints = vec![
         mk_ss("hop", "198.51.100.10:8388", None),
-        mk_ss("chain", "198.51.100.11:8388", Some("Relay")),
+        mk_ss("chain", "198.51.100.11:8388", Some("  Relay  ")),
     ];
     cfg.routing.proxy_groups = vec![basic_group(
         "Relay",
         crate::policy_groups::GroupType::UrlTest,
-        vec!["hop"],
+        vec!["  hop  "],
         None,
     )];
     let before = cfg.endpoint_fingerprints();

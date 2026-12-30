@@ -60,11 +60,7 @@ impl CompiledGroups {
             return false;
         }
         let result = self.groups.get(name).is_some_and(|group| {
-            if group
-                .locked
-                .as_ref()
-                .is_some_and(|m| self.member_available(m))
-            {
+            if group.locked.is_some() {
                 return true;
             }
             match self.choose_member_mode(group, None, false, true) {
@@ -74,6 +70,93 @@ impl CompiledGroups {
         });
         visited.remove(name);
         result
+    }
+
+    /// Returns whether the active lock-respecting path hits a locked group whose locked
+    /// member is unavailable (fail-closed `Reject`, distinct from explicit `REJECT`).
+    pub(crate) fn target_blocked_by_unavailable_lock(&self, target: &PolicyTarget) -> bool {
+        let PolicyTarget::Group(name) = target else {
+            return false;
+        };
+        let mut visited = BTreeSet::new();
+        self.group_path_has_unavailable_lock(name, &mut visited)
+    }
+
+    fn group_path_has_unavailable_lock(&self, name: &str, visited: &mut BTreeSet<String>) -> bool {
+        if !visited.insert(name.to_owned()) {
+            return false;
+        }
+        let result = self.groups.get(name).is_some_and(|group| {
+            if let Some(locked) = &group.locked {
+                if !self.member_available(locked) {
+                    return true;
+                }
+                return match locked {
+                    GroupMember::Group(child) => {
+                        self.group_path_has_unavailable_lock(child, visited)
+                    }
+                    _ => false,
+                };
+            }
+            match self.choose_member_mode(group, None, false, true) {
+                Some(GroupMember::Group(child)) => {
+                    self.group_path_has_unavailable_lock(&child, visited)
+                }
+                _ => false,
+            }
+        });
+        visited.remove(name);
+        result
+    }
+
+    /// Collects endpoint ids reachable from `target` while following only locked branches.
+    pub(crate) fn collect_effective_endpoints(
+        &self,
+        target: &PolicyTarget,
+        out: &mut BTreeSet<String>,
+    ) {
+        let mut visited = BTreeSet::new();
+        self.collect_effective_endpoints_inner(target, &mut visited, out);
+    }
+
+    fn collect_effective_endpoints_inner(
+        &self,
+        target: &PolicyTarget,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        match target {
+            PolicyTarget::Endpoint(id) => {
+                out.insert(id.clone());
+            }
+            PolicyTarget::Direct | PolicyTarget::Proxy | PolicyTarget::Reject => {}
+            PolicyTarget::Group(name) => {
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if let Some(group) = self.groups.get(name) {
+                    let mut visit_member = |member: &GroupMember| match member {
+                        GroupMember::Endpoint(id) => {
+                            out.insert(id.clone());
+                        }
+                        GroupMember::Group(child) => self.collect_effective_endpoints_inner(
+                            &PolicyTarget::Group(child.clone()),
+                            visited,
+                            out,
+                        ),
+                        GroupMember::Direct | GroupMember::Proxy | GroupMember::Reject => {}
+                    };
+                    if let Some(locked) = &group.locked {
+                        visit_member(locked);
+                    } else {
+                        for member in &group.members {
+                            visit_member(member);
+                        }
+                    }
+                }
+                visited.remove(name);
+            }
+        }
     }
 
     pub(super) fn resolve_group_mode(

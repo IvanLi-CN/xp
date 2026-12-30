@@ -259,6 +259,39 @@ fn nested_locks_are_ignored_together_in_dry_run_and_dns_stays_pinned() {
         locked_down.resolve_target_dry_run_readonly(&PolicyTarget::Group("🛬 us5".to_owned())),
         ResolvedTarget::Endpoint("us5-hy2".to_owned())
     );
+    // Rule-mode DNS must also fail closed to Reject rather than leaking to us2-reality.
+    assert_eq!(
+        locked_down.preferred_rule_dns_choice(&pools),
+        Some(RuleDnsChoice::Reject)
+    );
+    assert!(
+        locked_down.target_blocked_by_unavailable_lock(&PolicyTarget::Group("💎 高质量".into()))
+    );
+
+    // Explicit REJECT selected in an available child Select group is NOT unavailable-lock blocked.
+    let explicit_groups = vec![
+        group("Child", GroupType::Select, &["REJECT", "us2-reality"]),
+        dyn_group(
+            "Outer",
+            GroupType::Fallback,
+            &["Child", "us2-reality"],
+            Some(0),
+        ),
+    ];
+    let explicit_compiled = CompiledGroups::compile_with_locks(
+        &explicit_groups,
+        &BTreeMap::from([("Child".to_owned(), "REJECT".to_owned())]),
+        &BTreeMap::from([("Outer".to_owned(), "Child".to_owned())]),
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("us2-reality"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile explicit reject");
+    assert!(
+        !explicit_compiled.target_blocked_by_unavailable_lock(&PolicyTarget::Group("Outer".into()))
+    );
 }
 
 #[test]

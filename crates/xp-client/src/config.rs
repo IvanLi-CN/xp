@@ -603,7 +603,7 @@ fn collect_transitive_hop_ids<'a>(
         let mut seen_groups = std::collections::BTreeSet::new();
         let mut direct_hops = std::collections::BTreeSet::new();
         collect_config_target_hops(
-            raw_dp,
+            raw_dp.trim(),
             ep_by_ref,
             groups,
             &mut seen_groups,
@@ -625,6 +625,7 @@ fn collect_config_target_hops<'a>(
     seen_groups: &mut std::collections::BTreeSet<&'a str>,
     out: &mut std::collections::BTreeSet<&'a str>,
 ) {
+    let target = target.trim();
     if let Some(ep) = ep_by_ref.get(target).copied() {
         out.insert(ep.id.as_str());
         return;
