@@ -1,11 +1,12 @@
 //! Stateful in-process session manager shared by desktop and mobile shells (ADR 0056).
 
 use crate::config::{
-    ClientConfig, ClientIngressConfig, ClientIngressMode, DnsConfig, LimitsConfig, ProjectionState,
+    ClientConfig, ClientIngressConfig, ClientIngressMode, DnsConfig, LimitsConfig,
     SubscriptionConfig, TunConfig, ensure_client_key,
 };
 use crate::daemon_util::{
-    prune_empty_groups, prune_invalid_group_selections, remap_endpoint_references, usable_endpoints,
+    apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
+    remap_endpoint_references, usable_endpoints,
 };
 use crate::metrics::MetricsSnapshot;
 use crate::packet_io::PacketIo;
@@ -280,9 +281,24 @@ impl ClientSession {
 
     /// Imports a URL (`http://`/`https://`), Mihomo YAML, `/xp-client` projection, or URI list.
     pub async fn import_text_or_url(&mut self, input: &str) -> Result<usize> {
+        self.import_text_or_url_inner(input, false).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn import_text_or_url_offline(&mut self, input: &str) -> Result<usize> {
+        self.import_text_or_url_inner(input, true).await
+    }
+
+    async fn import_text_or_url_inner(
+        &mut self,
+        input: &str,
+        skip_builtin_external_fetch: bool,
+    ) -> Result<usize> {
         let trimmed = input.trim();
         ensure!(!trimmed.is_empty(), "subscription input is empty");
-        let result = self.import_inner(trimmed).await;
+        let result = self
+            .import_inner(trimmed, skip_builtin_external_fetch)
+            .await;
         match result {
             Ok(count) => {
                 self.last_sync_error = None;
@@ -306,17 +322,23 @@ impl ClientSession {
         self.import_text_or_url(&url).await
     }
 
-    async fn import_inner(&mut self, trimmed: &str) -> Result<usize> {
+    async fn import_inner(
+        &mut self,
+        trimmed: &str,
+        skip_builtin_external_fetch: bool,
+    ) -> Result<usize> {
         let mut candidate = self.config.clone();
         let client_key = ensure_client_key(&mut candidate)?;
-        let fetch_options = self
+        let mut fetch_options = self
             .runtime
             .as_ref()
             .map(ClientRuntime::fetch_options)
             .unwrap_or_else(|| crate::fetch::FetchOptions {
                 protector: self.protector.clone(),
                 dns_upstream: candidate.dns.effective_bootstrap_addr().ok(),
+                skip_builtin_external_fetch: false,
             });
+        fetch_options.skip_builtin_external_fetch = skip_builtin_external_fetch;
         let headers = self.pull_headers();
         let (source_url, body) =
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -336,44 +358,16 @@ impl ClientSession {
         )
         .await?;
         let authoritative = report.policy.is_some();
-        let (usable, _dropped) = usable_endpoints(&candidate, report.endpoints);
+        let (endpoints, _skipped) = apply_imported_report(&mut candidate, report);
+        let (usable, _dropped) = if authoritative {
+            (endpoints, Vec::new())
+        } else {
+            usable_endpoints(&candidate, endpoints)
+        };
         if !authoritative && usable.is_empty() {
             anyhow::bail!("subscription yielded no supported endpoints");
         }
         let old_endpoints = std::mem::replace(&mut candidate.endpoints, usable);
-        if let Some(policy) = report.policy {
-            candidate.projection = Some(ProjectionState {
-                generation: policy.generation,
-                interval_secs: policy.interval_secs,
-                preferred_selected: policy.preferred_selected,
-                quota: policy.quota,
-            });
-            candidate.routing.proxy_groups.clear();
-            candidate.routing.subscription_rules.clear();
-            candidate.routing.rule_providers.clear();
-            candidate.routing.geoip.clear();
-            candidate.routing.sub_rules.clear();
-        } else {
-            candidate.projection = None;
-            if let Some(mode) = report.mode {
-                candidate.routing.mode = mode;
-            }
-            if let Some(rules) = report.rules {
-                candidate.routing.subscription_rules = rules;
-            }
-            if let Some(groups) = report.groups {
-                candidate.routing.proxy_groups = groups;
-            }
-            if let Some(providers) = report.rule_providers {
-                candidate.routing.rule_providers = providers;
-            }
-            if let Some(geoip) = report.geoip {
-                candidate.routing.geoip = geoip;
-            }
-            if let Some(sub_rules) = report.sub_rules {
-                candidate.routing.sub_rules = sub_rules;
-            }
-        }
 
         remap_endpoint_references(&mut candidate, &old_endpoints);
         prune_empty_groups(&mut candidate);

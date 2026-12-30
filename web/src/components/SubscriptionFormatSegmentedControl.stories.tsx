@@ -2,12 +2,19 @@ import type { Meta, StoryObj } from "@storybook/react";
 import { expect, userEvent, within } from "@storybook/test";
 import { useState } from "react";
 
-import { DEFAULT_SUBSCRIPTION_FORMAT } from "@/api/subscription";
+import {
+	DEFAULT_SUBSCRIPTION_FORMAT,
+	type SubscriptionFormat,
+} from "@/api/subscription";
 
 import { SubscriptionFormatSegmentedControl } from "./SubscriptionFormatSegmentedControl";
 
-function Demo() {
-	const [value, setValue] = useState(DEFAULT_SUBSCRIPTION_FORMAT);
+function Demo({
+	initialValue = DEFAULT_SUBSCRIPTION_FORMAT,
+}: {
+	initialValue?: SubscriptionFormat;
+}) {
+	const [value, setValue] = useState<SubscriptionFormat>(initialValue);
 	return (
 		<div className="max-w-xl rounded-2xl border border-border/70 bg-card p-4">
 			<SubscriptionFormatSegmentedControl
@@ -40,5 +47,13 @@ export const Default: Story = {
 		await expect(within(group).getByLabelText("Raw")).toBeChecked();
 		await userEvent.click(within(group).getByLabelText("Mihomo"));
 		await expect(within(group).getByLabelText("Mihomo")).toBeChecked();
+		await userEvent.click(within(group).getByLabelText("XP Client"));
+		await expect(within(group).getByLabelText("XP Client")).toBeChecked();
+	},
+};
+
+export const XpClientSelected: Story = {
+	args: {
+		initialValue: "xp-client",
 	},
 };

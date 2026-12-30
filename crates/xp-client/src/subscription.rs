@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
 #[path = "subscription_providers.rs"]
-mod subscription_providers;
+pub(crate) mod subscription_providers;
 
 use subscription_providers::{
     MAX_PROXY_ENTRIES, RESOLVE_TIMEOUT, fetch_geoip_tables, fetch_proxy_providers,
@@ -303,7 +303,24 @@ pub async fn import_text_resolved_with_options(
     let text = text.trim_start_matches('\u{feff}').trim();
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
     if is_projection_document(text) {
-        return import_projection(text, client_key);
+        let mut report = import_projection(text, client_key)?;
+        let dialable: Vec<Endpoint> = report
+            .endpoints
+            .iter()
+            .filter(|ep| crate::config::validate_server(&ep.name, &ep.server).is_ok())
+            .cloned()
+            .collect();
+        if !dialable.is_empty() && !fetch_options.skip_builtin_external_fetch {
+            let (providers, geoip) = crate::projection_blueprint::resolve_blueprint_resources(
+                &dialable,
+                fetch_options,
+                &mut report.skipped,
+            )
+            .await;
+            report.rule_providers = providers;
+            report.geoip = geoip;
+        }
+        return Ok(report);
     }
     reject_yaml_aliases(text)?;
     if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
@@ -411,6 +428,12 @@ struct ProjectionPolicyDocument {
 struct ProjectionEndpoint {
     id: String,
     name: String,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    node_name: Option<String>,
+    #[serde(default)]
+    region: Option<String>,
     address: String,
     transport: ProjectedTransport,
 }
@@ -481,29 +504,53 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
             Err(reason) => skipped.push(reason),
         }
     }
+    let preferred = document
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.preferred_selected.clone())
+        .unwrap_or_default();
     let policy = ProjectionPolicy {
         generation: document.generation,
         interval_secs: document
             .policy
             .as_ref()
             .and_then(|policy| policy.interval_secs),
-        preferred_selected: document
-            .policy
-            .as_ref()
-            .and_then(|policy| policy.preferred_selected.clone())
-            .unwrap_or_default(),
+        preferred_selected: preferred.clone(),
         quota: document.quota,
+    };
+    let (mode, rules, groups, rule_providers, geoip, sub_rules) = if endpoints.is_empty() {
+        (
+            None,
+            Some(Vec::new()),
+            Some(Vec::new()),
+            Some(BTreeMap::new()),
+            Some(BTreeMap::new()),
+            Some(BTreeMap::new()),
+        )
+    } else {
+        let preferred_ref = (!preferred.is_empty()).then_some(preferred.as_str());
+        (
+            Some(RoutingMode::Rule),
+            Some(crate::projection_blueprint::blueprint_rules()),
+            Some(crate::projection_blueprint::build_blueprint_groups(
+                &endpoints,
+                preferred_ref,
+            )),
+            None,
+            None,
+            Some(BTreeMap::new()),
+        )
     };
     Ok(ImportReport {
         endpoints,
         skipped,
-        mode: None,
+        mode,
         policy: Some(policy),
-        rules: None,
-        groups: None,
-        rule_providers: None,
-        geoip: None,
-        sub_rules: None,
+        rules,
+        groups,
+        rule_providers,
+        geoip,
+        sub_rules,
     })
 }
 
@@ -582,6 +629,9 @@ impl ProjectionEndpoint {
         Ok(Endpoint {
             id: self.id,
             name,
+            node_id: self.node_id,
+            node_name: self.node_name,
+            region: self.region,
             server: ServerConfig {
                 address: self.address,
                 transport,
@@ -633,6 +683,9 @@ fn proxy_to_endpoint(proxy: &Value, client_key: &str, ordinal: usize) -> Result<
     Ok(Endpoint {
         id,
         name,
+        node_id: None,
+        node_name: None,
+        region: None,
         server: ServerConfig { address, transport },
     })
 }
@@ -873,6 +926,9 @@ fn import_uri_at(uri: &str, client_key: &str, ordinal: usize) -> Result<Endpoint
     Ok(Endpoint {
         id: endpoint_id(&name, &address, ordinal),
         name,
+        node_id: None,
+        node_name: None,
+        region: None,
         server: ServerConfig { address, transport },
     })
 }

@@ -1,6 +1,6 @@
 import { throwIfNotOk } from "./backendError";
 
-export type SubscriptionFormat = "raw" | "clash" | "mihomo";
+export type SubscriptionFormat = "raw" | "clash" | "mihomo" | "xp-client";
 
 export type SubscriptionFormatOption = {
 	value: SubscriptionFormat;
@@ -11,9 +11,21 @@ export const SUBSCRIPTION_FORMAT_OPTIONS = [
 	{ value: "raw", label: "Raw" },
 	{ value: "clash", label: "Clash" },
 	{ value: "mihomo", label: "Mihomo" },
+	{ value: "xp-client", label: "XP Client" },
 ] as const satisfies readonly SubscriptionFormatOption[];
 
 export const DEFAULT_SUBSCRIPTION_FORMAT: SubscriptionFormat = "raw";
+
+export function parseSubscriptionFormat(
+	value: string | null,
+): SubscriptionFormat {
+	return value === "raw" ||
+		value === "clash" ||
+		value === "mihomo" ||
+		value === "xp-client"
+		? value
+		: DEFAULT_SUBSCRIPTION_FORMAT;
+}
 
 export type SubscriptionUrlOptions = {
 	origin?: string;
@@ -30,12 +42,17 @@ export function buildSubscriptionUrl({
 }: SubscriptionUrlOptions): string {
 	if (!subscriptionToken) return "";
 
-	const path = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
+	const basePath = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
+	if (format === "xp-client") {
+		const path = `${basePath}/xp-client`;
+		return origin ? new URL(path, origin).toString() : path;
+	}
+
 	const params = new URLSearchParams({ format });
 	if (format === "mihomo" && externalResources) {
 		params.set("external_resources", externalResources);
 	}
-	const relativeUrl = `${path}?${params.toString()}`;
+	const relativeUrl = `${basePath}?${params.toString()}`;
 	return origin ? new URL(relativeUrl, origin).toString() : relativeUrl;
 }
 
@@ -45,8 +62,28 @@ export async function fetchSubscription(
 	externalResources?: "mirror",
 	signal?: AbortSignal,
 ): Promise<string> {
+	const basePath = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
+	if (format === "xp-client") {
+		const url = `${basePath}/xp-client`;
+		const res = await fetch(url, {
+			method: "GET",
+			headers: {
+				Accept: "application/json, text/plain",
+			},
+			cache: "no-store",
+			signal,
+		});
+		await throwIfNotOk(res);
+		const text = await res.text();
+		try {
+			return JSON.stringify(JSON.parse(text), null, 2);
+		} catch {
+			return text;
+		}
+	}
+
 	const params = new URLSearchParams();
-	let url = `/api/sub/${encodeURIComponent(subscriptionToken)}`;
+	let url = basePath;
 	if (format) {
 		params.set("format", format);
 	}

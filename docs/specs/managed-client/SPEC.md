@@ -72,8 +72,12 @@
 
 - 顶层固定五个字段：`schema_version`（从 1 起）、`generation`、`endpoints[]`、`policy{}`、
   `quota{}`。
-- `endpoints[]` 每项携带稳定 `id`、`name`、服务端地址与该端点自己的 **Transport** 形状；
-  字段名与 `xp-client` 的既有 `Transport` 一致，客户端不需要第二套解码器。
+- `endpoints[]` 每项携带稳定 `id`、`name`、`node_id`、`node_name`、可选 `region`、服务端地址与
+  该端点自己的 **Transport** 形状；字段名与 `xp-client` 的既有 `Transport` 一致，客户端不需要
+  第二套解码器。
+- `node_id` 与 `node_name` 标识端点所属服务器（`node_id` 与 `quota.limits[].node_id` 对齐），
+  使客户端可直接按服务器归组多协议端点而不必猜测主机名或解析显示名；`region` 仅在该节点存在有效
+  且未失效的出口探测记录时输出。
 - `id` 是该端点的 `endpoint_id`，跨拉取稳定；客户端据此保存选择，而不是按序号或名称。
 - `transport.kind` 取 `reality` / `ss2022` / `hysteria2` / `unsupported`。最后一种携带
   `reason`，表示该端点存在但本客户端拨不了（例如 `vision_tcp` 的 REALITY）：条目留在文档里，
@@ -82,9 +86,10 @@
 - `generation` 是内容摘要（有序端点条目 + 建议周期），不是 Raft 修订号。它只回答“集群这一侧
   有没有变”，所以新增集群状态的需求不成立。
 - 契约以仓库内共享夹具固定：服务端渲染与客户端解析断言同一份文件。服务端的断言覆盖顶层
-  字段、`policy{}`、`quota{}`、`quota.limits[]` 与四类 `transport`（含 `unsupported`）的字段名，
-  任一侧单独增删字段都会失败；`cert_pin_sha256`、`obfs_password` 与 `preferred_selected`
-  三个字段例外，缺省即通过，因为它们的值取决于端点能力与集群策略。
+  字段、`policy{}`、`quota{}`、`quota.limits[]`、`endpoints[]` 与四类 `transport`（含
+  `unsupported`）的字段名，任一侧单独增删字段都会失败；`cert_pin_sha256`、`obfs_password`、
+  `preferred_selected` 与 `region` 四个字段例外，缺省即通过，因为它们的值取决于端点能力、
+  出口探测与集群策略。
 - 服务端不得依赖 `crates/xp-client`；共享靠夹具与字段名，不靠跨 crate 依赖。
 
 ### REQ-MC-POLICY：策略与本地优先

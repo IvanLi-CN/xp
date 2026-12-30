@@ -6,7 +6,7 @@ use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use xp_transport::SocketProtector;
@@ -158,18 +158,33 @@ async fn dial_protected(
     Err(last)
 }
 
-fn tls_connector() -> Result<TlsConnector> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("rustls protocol versions")?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
+pub(crate) fn tls_connector() -> Result<TlsConnector> {
+    static CONNECTOR: OnceLock<Option<TlsConnector>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .ok()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Some(TlsConnector::from(Arc::new(config)))
+        })
+        .clone()
+        .context("build rustls client config")
 }
 
-async fn send_http1<IO>(
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) async fn send_http1<IO>(
     io: IO,
     request: http::Request<http_body_util::Empty<hyper::body::Bytes>>,
     max_bytes: usize,
@@ -178,9 +193,9 @@ where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
     let (mut sender, connection) = http1::handshake(io).await.context("fetch http handshake")?;
-    let driver = tokio::spawn(async move {
+    let _driver = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
-    });
+    }));
     let mut response = sender
         .send_request(request)
         .await
@@ -192,11 +207,9 @@ where
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     if response.status().is_redirection() {
-        driver.abort();
         return Ok((status, location, Vec::new()));
     }
     if !response.status().is_success() {
-        driver.abort();
         bail!("subscription returned HTTP {status}");
     }
     if let Some(length) = response
@@ -206,7 +219,6 @@ where
         .and_then(|value| value.parse::<u64>().ok())
         && length > max_bytes as u64
     {
-        driver.abort();
         bail!("subscription declares {length} bytes, over the {max_bytes} byte cap");
     }
     let mut body = Vec::new();
@@ -214,12 +226,10 @@ where
         let frame = frame.context("read subscription body")?;
         if let Ok(chunk) = frame.into_data() {
             if body.len() + chunk.len() > max_bytes {
-                driver.abort();
                 bail!("subscription is over the {max_bytes} byte cap");
             }
             body.extend_from_slice(&chunk);
         }
     }
-    driver.abort();
     Ok((status, location, body))
 }

@@ -8,7 +8,7 @@
 use crate::client_log;
 use crate::dispatch::{Dispatcher, RoutingSnapshot, direct_connect};
 use crate::dns::Resolver;
-use crate::policy_groups::{DIRECT_PROBE_ID, GroupProbeSpec, ProbeTarget};
+use crate::policy_groups::{DIRECT_PROBE_ID, FAST_RECHECK_DELAY_MS, GroupProbeSpec, ProbeTarget};
 use crate::routing::{PolicyTarget, ResolvedTarget};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -112,21 +112,38 @@ fn collect_due_batch(
     batch
 }
 
+async fn wait_snapshot_changed(
+    dispatcher: &Dispatcher,
+    notify: &tokio::sync::Notify,
+    current: &Arc<RoutingSnapshot>,
+) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !Arc::ptr_eq(&dispatcher.snapshot(), current) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
     let notify = dispatcher.change_notify();
     let mut next_due: HashMap<GroupScheduleKey, Instant> = HashMap::new();
+    let mut pending_rechecks = RecheckQueue::default();
     loop {
         let snapshot = dispatcher.snapshot();
+        pending_rechecks.retain_valid(&snapshot);
         let health = snapshot.rules.groups.health();
         let urgent_notify = health.urgent_notify();
-        let notified = notify.notified();
         let urgent_notified = urgent_notify.notified();
-        tokio::pin!(notified, urgent_notified);
-        notified.as_mut().enable();
+        tokio::pin!(urgent_notified);
         urgent_notified.as_mut().enable();
 
         let now = Instant::now();
-        let batch = collect_due_batch(&snapshot, &mut next_due, now);
+        let mut batch = collect_due_batch(&snapshot, &mut next_due, now);
+        pending_rechecks.merge_due(&mut batch.targets, now);
         if !batch.targets.is_empty() {
             let dns_before = snapshot.dns_route();
             let all_dynamic_groups: BTreeSet<String> = snapshot
@@ -140,8 +157,16 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
             let probe = probe_batch(snapshot.clone(), batch.targets.clone());
             tokio::pin!(probe);
             let cancelled = tokio::select! {
-                _ = &mut probe => false,
-                _ = &mut notified => true,
+                rechecks = &mut probe => {
+                    pending_rechecks.remove_targets(&batch.targets);
+                    let completed = Instant::now();
+                    let recheck_due = completed + Duration::from_millis(FAST_RECHECK_DELAY_MS);
+                    for target in rechecks {
+                        pending_rechecks.schedule(target, recheck_due);
+                    }
+                    false
+                }
+                _ = wait_snapshot_changed(&dispatcher, &notify, &snapshot) => true,
             };
             if cancelled {
                 for name in &batch.urgent_groups {
@@ -172,16 +197,104 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
             }
         }
 
-        let sleep_for = next_due
-            .values()
+        let next_periodic = next_due.values().min().copied();
+        let next_recheck = pending_rechecks.next_due();
+        let sleep_for = [next_periodic, next_recheck]
+            .into_iter()
+            .flatten()
             .min()
             .map(|due| due.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|| Duration::from_secs(snapshot.rules.groups.probe_interval_secs()));
         tokio::select! {
             _ = tokio::time::sleep(sleep_for) => {}
-            _ = &mut notified => {}
+            _ = wait_snapshot_changed(&dispatcher, &notify, &snapshot) => {}
             _ = &mut urgent_notified => {}
         }
+    }
+}
+
+/// Fast confirmation rechecks waiting for their due time.
+///
+/// On reload, [`RecheckQueue::retain_valid`] drops targets that were removed or changed
+/// fingerprint while preserving pending confirmation rechecks for unchanged groups.
+#[derive(Default)]
+struct RecheckQueue {
+    entries: BTreeMap<(String, String), (Instant, ProbeTarget)>,
+}
+
+impl RecheckQueue {
+    /// Queues one recheck; an existing entry keeps the earlier due time and longer timeout.
+    fn schedule(&mut self, target: ProbeTarget, due: Instant) {
+        let key = (target.endpoint_id.clone(), target.url.clone());
+        self.entries
+            .entry(key)
+            .and_modify(|(existing_due, existing_target)| {
+                *existing_due = (*existing_due).min(due);
+                existing_target.timeout_ms = existing_target.timeout_ms.max(target.timeout_ms);
+            })
+            .or_insert((due, target));
+    }
+
+    /// Copies every due recheck into `targets`, merging with targets already in the batch.
+    /// Entries stay queued until `remove_targets` runs after the batch completes.
+    fn merge_due(&self, targets: &mut Vec<ProbeTarget>, now: Instant) {
+        let due_targets: Vec<((String, String), ProbeTarget)> = self
+            .entries
+            .iter()
+            .filter(|(_, (due, _))| *due <= now)
+            .map(|(key, (_, target))| (key.clone(), target.clone()))
+            .collect();
+        if due_targets.is_empty() {
+            return;
+        }
+        let mut merged: BTreeMap<(String, String), ProbeTarget> = targets
+            .drain(..)
+            .map(|target| ((target.endpoint_id.clone(), target.url.clone()), target))
+            .collect();
+        for (key, target) in due_targets {
+            merged
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.timeout_ms = existing.timeout_ms.max(target.timeout_ms);
+                    existing.interval_secs = existing.interval_secs.min(target.interval_secs);
+                })
+                .or_insert(target);
+        }
+        *targets = merged.into_values().collect();
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.entries.values().map(|(due, _)| *due).min()
+    }
+
+    /// Drops scheduled rechecks for every target just probed so a resolved target does not
+    /// fire a redundant fast recheck later.
+    fn remove_targets(&mut self, targets: &[ProbeTarget]) {
+        for target in targets {
+            self.entries
+                .remove(&(target.endpoint_id.clone(), target.url.clone()));
+        }
+    }
+
+    /// Retains only rechecks whose `(endpoint_id, url, endpoint_fingerprint)` still matches
+    /// a static reachable target in `snapshot`.
+    fn retain_valid(&mut self, snapshot: &RoutingSnapshot) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let valid = snapshot.rules.groups.static_probe_target_keys();
+        self.entries.retain(|(endpoint_id, url), (_, target)| {
+            valid.contains(&(
+                endpoint_id.clone(),
+                url.clone(),
+                target.endpoint_fingerprint.clone(),
+            ))
+        });
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -211,31 +324,36 @@ fn log_group_transitions(snapshot: &RoutingSnapshot, before: &BTreeMap<String, R
     }
 }
 
-async fn probe_batch(snapshot: Arc<RoutingSnapshot>, targets: Vec<ProbeTarget>) {
+async fn probe_batch(
+    snapshot: Arc<RoutingSnapshot>,
+    targets: Vec<ProbeTarget>,
+) -> Vec<ProbeTarget> {
     let health = snapshot.rules.groups.health();
     run_probe_batch(&health, targets, move |target| {
         let snap = Arc::clone(&snapshot);
         async move { execute_probe(&snap, &target).await }
     })
-    .await;
+    .await
 }
 
 async fn run_probe_batch<F, Fut>(
     health: &crate::policy_groups::HealthRegistry,
     targets: Vec<ProbeTarget>,
     probe_fn: F,
-) where
+) -> Vec<ProbeTarget>
+where
     F: Fn(ProbeTarget) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = (bool, u64)> + Send + 'static,
 {
     let probe_fn = Arc::new(probe_fn);
     let mut iter = targets.into_iter();
     let mut tasks = JoinSet::new();
+    let mut rechecks = Vec::new();
     let spawn_next = |tasks: &mut JoinSet<_>, target: ProbeTarget| {
         let probe_fn = Arc::clone(&probe_fn);
         tasks.spawn(async move {
             let (healthy, latency) = probe_fn(target.clone()).await;
-            (target.endpoint_id, target.url, healthy, latency)
+            (target, healthy, latency)
         });
     };
     for _ in 0..PROBE_CONCURRENCY {
@@ -247,8 +365,10 @@ async fn run_probe_batch<F, Fut>(
             spawn_next(&mut tasks, next_target);
         }
         match result {
-            Ok((endpoint_id, url, healthy, latency)) => {
-                health.record(&endpoint_id, &url, healthy, latency);
+            Ok((target, healthy, latency)) => {
+                if health.record_probe(&target.endpoint_id, &target.url, healthy, latency) {
+                    rechecks.push(target);
+                }
             }
             Err(error) => {
                 if !error.is_cancelled() {
@@ -257,6 +377,7 @@ async fn run_probe_batch<F, Fut>(
             }
         }
     }
+    rechecks
 }
 
 async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> (bool, u64) {
@@ -384,34 +505,54 @@ async fn probe_http_flow(mut flow: Flow, raw_url: &str, host: &str) -> bool {
             let _ = tls.shutdown().await;
             return false;
         }
-        let ok = read_http_head_and_drain(&mut tls).await;
-        let _ = tls.shutdown().await;
-        return ok;
+        return read_http_status_line(&mut tls).await;
     }
     if flow.write_all(req.as_bytes()).await.is_err() {
         let _ = flow.shutdown().await;
         return false;
     }
     let _ = flow.shutdown().await;
-    read_http_head_and_drain(&mut flow).await
+    read_http_status_line(&mut flow).await
 }
 
-async fn read_http_head_and_drain<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> bool {
-    let mut head = [0u8; 64];
-    let n = match stream.read(&mut head).await {
-        Ok(n) if n > 0 => n,
-        _ => return false,
-    };
-    let ok = head[..n].starts_with(b"HTTP/");
-    let mut drained = n;
-    let mut scratch = [0u8; 512];
-    while drained < 4096 {
-        match stream.read(&mut scratch).await {
+async fn read_http_status_line<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> bool {
+    let mut buf = [0u8; 512];
+    let mut len = 0usize;
+    while len < buf.len() {
+        let n = match stream.read(&mut buf[len..]).await {
             Ok(0) | Err(_) => break,
-            Ok(read) => drained += read,
+            Ok(read) => read,
+        };
+        len += n;
+        if buf[..len].contains(&b'\n') {
+            break;
         }
     }
-    ok
+    is_valid_http_status_line(&buf[..len])
+}
+
+fn is_valid_http_status_line(bytes: &[u8]) -> bool {
+    let line = bytes
+        .split(|b| *b == b'\n')
+        .next()
+        .unwrap_or(bytes)
+        .strip_suffix(b"\r")
+        .unwrap_or_else(|| bytes.split(|b| *b == b'\n').next().unwrap_or(bytes));
+    if !line.starts_with(b"HTTP/") {
+        return false;
+    }
+    let Some(space_idx) = line.iter().position(|b| *b == b' ') else {
+        return false;
+    };
+    let rest = &line[space_idx + 1..];
+    if rest.len() < 3 || !rest[..3].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&rest[..3]) else {
+        return false;
+    };
+    text.parse::<u16>()
+        .is_ok_and(|code| (100..=599).contains(&code))
 }
 
 #[cfg(test)]

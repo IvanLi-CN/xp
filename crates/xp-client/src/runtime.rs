@@ -171,7 +171,16 @@ impl ClientRuntime {
             *self.state.lock().expect("state") = RuntimeState::Rejected;
             return Err(error);
         }
-        let health = self.dispatcher.snapshot().rules.groups.health();
+        let previous = self.dispatcher.snapshot();
+        let next_fingerprints = config.endpoint_fingerprints();
+        let changed: std::collections::BTreeSet<String> = previous
+            .endpoint_fingerprints
+            .keys()
+            .chain(next_fingerprints.keys())
+            .filter(|id| previous.endpoint_fingerprints.get(*id) != next_fingerprints.get(*id))
+            .cloned()
+            .collect();
+        let health = Arc::new(previous.rules.groups.health().filtered(&changed));
         let protector = self.protector.lock().expect("protector").clone();
         let snapshot = match build_routing_snapshot_with_protector(
             config,
@@ -266,6 +275,7 @@ impl ClientRuntime {
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
             dns_upstream: Some(self.bootstrap_dns),
+            skip_builtin_external_fetch: false,
         }
     }
 

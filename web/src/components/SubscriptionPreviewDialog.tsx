@@ -310,7 +310,7 @@ export function SubscriptionPreviewDialog({
 								</button>
 							</div>
 							<SubscriptionFormatSegmentedControl
-								className="w-full min-w-0 lg:order-2 lg:w-auto lg:min-w-[260px]"
+								className="w-full min-w-0 lg:order-2 lg:w-auto lg:min-w-[340px]"
 								hideLegend
 								onValueActivate={(nextFormat) => {
 									if (loading) return;

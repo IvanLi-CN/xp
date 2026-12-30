@@ -104,6 +104,7 @@ import {
 	buildUserNodeQuotaStatusItem,
 } from "./staticFixtureMappings";
 import { buildNodeTcpConnections as buildTcpConnectionsMock } from "./tcpConnectionsMock";
+import { buildXpClientProjectionResponse } from "./xpClientProjectionMock";
 
 export type StorybookApiMockConfig = {
 	identityNamespace?: "demo";
@@ -2450,6 +2451,17 @@ async function handleRequest(
 			return errorResponse(404, "not_found", "subscription token not found");
 		}
 		return textResponse(buildFixtureSubscriptionText("mihomo_provider"));
+	}
+
+	const subscriptionXpClientMatch = path.match(
+		/^\/api\/sub\/([^/]+)\/xp-client$/,
+	);
+	if (subscriptionXpClientMatch && method === "GET") {
+		const token = decodeURIComponent(subscriptionXpClientMatch[1]);
+		if (!(token in state.subscriptions)) {
+			return errorResponse(404, "not_found", "subscription token not found");
+		}
+		return buildXpClientProjectionResponse(state, token);
 	}
 
 	const subscriptionMatch = path.match(/^\/api\/sub\/([^/]+)$/);

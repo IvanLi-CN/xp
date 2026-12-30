@@ -111,11 +111,17 @@ fn duplicate_endpoint_names_validate_by_unique_id() {
         Endpoint {
             id: "a".into(),
             name: "same".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("a.example.com:443"),
         },
         Endpoint {
             id: "b".into(),
             name: "same".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("b.example.com:443"),
         },
     ];
@@ -131,11 +137,17 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         Endpoint {
             id: "a".into(),
             name: "a".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("a.example.com:443"),
         },
         Endpoint {
             id: "b".into(),
             name: "b".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("b.example.com:443"),
         },
     ];
@@ -207,6 +219,9 @@ fn allows_hysteria2_while_the_wan_binding_is_set() {
     bound.endpoints.push(Endpoint {
         id: "a".into(),
         name: "hy".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: hysteria2("hy.example.com:8443"),
     });
     bound.validate().expect("protected hysteria2 is valid");
@@ -222,6 +237,9 @@ fn rejects_a_selection_that_does_not_resolve() {
     broken.endpoints.push(Endpoint {
         id: "a".into(),
         name: "hy".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: hysteria2("hy.example.com:8443"),
     });
     broken.wan_iface = None;
@@ -259,6 +277,9 @@ fn rejects_key_material_the_core_cannot_decode() {
     broken.endpoints.push(Endpoint {
         id: "a".into(),
         name: "edge".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: reality("pubkeyA"),
     });
     let error = broken.validate().expect_err("must reject the public key");
@@ -268,6 +289,9 @@ fn rejects_key_material_the_core_cannot_decode() {
     broken.endpoints.push(Endpoint {
         id: "a".into(),
         name: "ss".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: ServerConfig {
             address: "ss.example.com:8388".into(),
             transport: TransportConfig::Ss2022 {
@@ -285,6 +309,9 @@ fn accepts_the_key_material_the_core_dials_with() {
     good.endpoints.push(Endpoint {
         id: "a".into(),
         name: "edge".into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: reality("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
     });
     good.validate().expect("decodable material");
@@ -334,11 +361,17 @@ async fn dynamic_group_builds_pools_and_skips_optional_bad_endpoint() {
         Endpoint {
             id: "a".into(),
             name: "A".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24443"),
         },
         Endpoint {
             id: "b".into(),
             name: "B".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("not-a-host-port"),
         },
     ];
@@ -386,11 +419,17 @@ async fn skipped_endpoint_is_not_selected_by_a_dynamic_group() {
         Endpoint {
             id: "a".into(),
             name: "A".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24443"),
         },
         Endpoint {
             id: "b".into(),
             name: "B".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("not-a-host-port"),
         },
     ];
@@ -444,11 +483,17 @@ async fn global_ignores_unused_selected_endpoint() {
         Endpoint {
             id: "a".into(),
             name: "A".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("not-a-host-port"),
         },
         Endpoint {
             id: "b".into(),
             name: "B".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24443"),
         },
     ];
@@ -475,11 +520,17 @@ async fn global_selected_group_fallback_builds_fallback_endpoint_pool() {
         Endpoint {
             id: "a".into(),
             name: "A".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24443"),
         },
         Endpoint {
             id: "b".into(),
             name: "B".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("not-a-host-port"),
         },
     ];
@@ -522,11 +573,17 @@ async fn rule_mode_dns_route_follows_primary_group_and_failover() {
         Endpoint {
             id: "ep-a".into(),
             name: "A".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24443"),
         },
         Endpoint {
             id: "ep-b".into(),
             name: "B".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24444"),
         },
     ];
@@ -604,6 +661,9 @@ fn ss2022_endpoint(id: &str, name: &str, addr: std::net::SocketAddr) -> Endpoint
     Endpoint {
         id: id.into(),
         name: name.into(),
+        node_id: None,
+        node_name: None,
+        region: None,
         server: ServerConfig {
             address: addr.to_string(),
             transport: TransportConfig::Ss2022 {
@@ -707,11 +767,17 @@ fn session_view_uses_live_routing_and_https_latency() {
         Endpoint {
             id: "ep-a".into(),
             name: "A".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24443"),
         },
         Endpoint {
             id: "ep-b".into(),
             name: "B".into(),
+            node_id: None,
+            node_name: None,
+            region: None,
             server: hysteria2("127.0.0.1:24444"),
         },
     ];

@@ -98,4 +98,53 @@ describe("demo API model", () => {
 
 		expect(response.status).toBe(405);
 	});
+	it("serves a read-only xp-client projection for a seeded token", async () => {
+		const api = createDemoApi(DEFAULT_DEMO_CONTROLS);
+		const seed = AdminUsersResponseSchema.parse(
+			await (
+				await api.handle(new Request("https://demo.example/api/admin/users"))
+			).json(),
+		).items;
+		const token = encodeURIComponent(seed[0].subscription_token);
+		const url = `https://demo.example/api/sub/${token}/xp-client`;
+
+		const ok = await api.handle(new Request(url));
+		expect(ok.status).toBe(200);
+		expect(ok.headers.get("Cache-Control")).toBe("no-store");
+		const body = await ok.json();
+		expect(body.schema_version).toBe(1);
+		expect(body.endpoints.length).toBeGreaterThan(0);
+		expect(body.endpoints[0].node_id).toBeTruthy();
+		expect(body.endpoints[0].node_name).toBeTruthy();
+		expect(body.quota.read_only).toBe(true);
+
+		const emptyApi = createDemoApi({
+			...DEFAULT_DEMO_CONTROLS,
+			scene: "empty",
+		});
+		const created = AdminUserSchema.parse(
+			await (
+				await emptyApi.handle(
+					new Request("https://demo.example/api/admin/users", {
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ display_name: seed[0].display_name }),
+					}),
+				)
+			).json(),
+		);
+		const emptyToken = encodeURIComponent(created.subscription_token);
+		const emptyUrl = `https://demo.example/api/sub/${emptyToken}/xp-client`;
+		const emptyRes = await emptyApi.handle(new Request(emptyUrl));
+		expect(emptyRes.status).toBe(200);
+		expect((await emptyRes.json()).endpoints).toEqual([]);
+
+		expect(
+			(await api.handle(new Request(url, { method: "POST" }))).status,
+		).toBe(405);
+		const missing = await api.handle(
+			new Request("https://demo.example/api/sub/unknown-token/xp-client"),
+		);
+		expect(missing.status).toBe(404);
+	});
 });

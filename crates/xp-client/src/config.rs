@@ -65,6 +65,12 @@ pub struct ClientConfig {
 pub struct Endpoint {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub server: ServerConfig,
 }
 
@@ -482,6 +488,13 @@ impl ClientConfig {
         let Ok(compiled) = self.compile_routing_with(profile.max_rules()) else {
             return false;
         };
+        if self.projection.is_some()
+            && self.endpoints.is_empty()
+            && self.server.is_none()
+            && self.routing.mode != RoutingMode::Direct
+        {
+            return false;
+        }
         !compiled.requires_proxy(self.routing.mode) || self.active_server().is_ok()
     }
 
@@ -629,7 +642,7 @@ pub(crate) async fn resolve_address_protected(
     resolve_address_with_upstream(address, upstream, protector, allow_system).await
 }
 
-async fn resolve_address_with_upstream(
+pub(crate) async fn resolve_address_with_upstream(
     address: &str,
     upstream: SocketAddr,
     protector: Option<&dyn SocketProtector>,

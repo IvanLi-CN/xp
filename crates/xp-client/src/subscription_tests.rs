@@ -738,3 +738,34 @@ rules:
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].proxies, vec!["hk2-hy2"]);
 }
+
+#[test]
+fn the_shared_fixture_node_identity_reaches_the_endpoints() {
+    let report = import_text(SHARED_PROJECTION, "client-key").expect("import");
+    let by_id = |id: &str| {
+        report
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    let reality = by_id("endpoint-reality");
+    assert_eq!(reality.node_id.as_deref(), Some("node-a"));
+    assert_eq!(reality.node_name.as_deref(), Some("node-a"));
+    assert_eq!(reality.region.as_deref(), Some("us"));
+    let hysteria2 = by_id("endpoint-hysteria2");
+    assert_eq!(hysteria2.node_id.as_deref(), Some("node-a"));
+    let ss2022 = by_id("endpoint-ss2022");
+    assert_eq!(ss2022.node_id.as_deref(), Some("node-b"));
+    assert_eq!(ss2022.region, None);
+}
+
+#[test]
+fn a_projection_from_an_older_server_still_parses_without_node_identity() {
+    let report = import_text(PROJECTION, "client-key").expect("import");
+    assert!(report.endpoints.iter().all(|e| e.node_id.is_none()));
+    assert!(report.endpoints.iter().all(|e| e.node_name.is_none()));
+    // The blueprint still builds node groups, falling back to the server host.
+    let groups = report.groups.expect("groups");
+    assert!(groups.iter().any(|g| g.name.starts_with("🛬 ")));
+}

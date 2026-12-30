@@ -134,6 +134,13 @@ async fn projection_serves_the_membership_the_mihomo_projection_serves() {
     let endpoints = projection["endpoints"].as_array().unwrap();
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0]["id"], fixture.ss2022_endpoint.as_str());
+    assert_eq!(endpoints[0]["node_id"], fixture.node_id.as_str());
+    assert!(
+        endpoints[0]["node_name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+    );
+    assert_eq!(endpoints[0]["region"], "japan");
     assert_eq!(endpoints[0]["transport"]["kind"], "ss2022");
     assert_eq!(projection["policy"]["interval_secs"], 86_400);
     assert_eq!(projection["quota"]["read_only"], true);
@@ -296,8 +303,13 @@ async fn projection_logs_the_device_that_pulled_it() {
 const SHARED_PROJECTION: &str =
     include_str!("../../docs/specs/managed-client/fixtures/projection-v1.json");
 
-/// Fields a rendered transport may omit when the endpoint has nothing to say about them.
-const OPTIONAL_FIELDS: &[&str] = &["cert_pin_sha256", "obfs_password", "preferred_selected"];
+/// Fields a rendered projection or transport may omit when absent.
+const OPTIONAL_FIELDS: &[&str] = &[
+    "cert_pin_sha256",
+    "obfs_password",
+    "preferred_selected",
+    "region",
+];
 
 /// Compares one object's field names against the shared fixture.
 ///
@@ -443,7 +455,13 @@ async fn projection_shape_matches_the_shared_fixture() {
             endpoint,
             &fixture_endpoints[0],
             &format!("endpoints[{index}]"),
-            &[],
+            OPTIONAL_FIELDS,
+        );
+        assert_eq!(endpoint["node_id"], fixture.node_id.as_str());
+        assert!(
+            endpoint["node_name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
         );
     }
     for kind in ["reality", "ss2022", "hysteria2", "unsupported"] {
@@ -465,4 +483,53 @@ async fn projection_shape_matches_the_shared_fixture() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn projection_includes_region_only_for_valid_egress_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+    grant(&app, &fixture.user_id, &[&fixture.ss2022_endpoint]).await;
+
+    let (_, seeded_probe) = pull(&app, &fixture.token).await;
+    assert_eq!(seeded_probe["endpoints"][0]["region"], "japan");
+
+    {
+        let mut s = store.lock().await;
+        s.state_mut().node_egress_probes.remove(&fixture.node_id);
+        s.save().unwrap();
+    }
+    let (_, without_probe) = pull(&app, &fixture.token).await;
+    assert!(without_probe["endpoints"][0].get("region").is_none());
+
+    let mut valid_probe = crate::state::NodeEgressProbeState {
+        subscription_region: crate::state::NodeSubscriptionRegion::Us,
+        last_success_at: Some(xp_test_fixtures::baseline_timestamp().to_owned()),
+        ..Default::default()
+    };
+    {
+        let note =
+            crate::state::encode_node_egress_probe_compat_note(&fixture.node_id, &valid_probe)
+                .unwrap();
+        let mut s = store.lock().await;
+        s.apply_command_and_save(crate::state::DesiredStateCommand::CompatNoop { note })
+            .unwrap();
+    }
+    let (_, with_probe) = pull(&app, &fixture.token).await;
+    assert_eq!(with_probe["endpoints"][0]["region"], "us");
+
+    valid_probe.classification_invalidated_at =
+        Some(xp_test_fixtures::recent_timestamp().to_owned());
+    {
+        let note =
+            crate::state::encode_node_egress_probe_compat_note(&fixture.node_id, &valid_probe)
+                .unwrap();
+        let mut s = store.lock().await;
+        s.apply_command_and_save(crate::state::DesiredStateCommand::CompatNoop { note })
+            .unwrap();
+    }
+    let (_, invalidated) = pull(&app, &fixture.token).await;
+    assert!(invalidated["endpoints"][0].get("region").is_none());
 }
