@@ -6,6 +6,8 @@ export struct GroupMemberItem {
     latency-med: bool,
     has-latency: bool,
     selected: bool,
+    locked: bool,
+    dry-run-selected: bool,
 }
 
 export struct PolicyGroupItem {
@@ -13,6 +15,9 @@ export struct PolicyGroupItem {
     kind-label: string,
     is-select: bool,
     is-global-active: bool,
+    hidden: bool,
+    locked: bool,
+    dry-run-text: string,
     expanded: bool,
     resolution-text: string,
     latency-text: string,

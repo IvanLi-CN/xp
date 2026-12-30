@@ -74,3 +74,204 @@ fn unpinned_groups_skip_empty_reject_children_but_keep_explicit_reject() {
         ResolvedTarget::Reject
     );
 }
+
+fn dyn_group(name: &str, kind: GroupType, proxies: &[&str], tolerance: Option<u32>) -> ProxyGroup {
+    ProxyGroup {
+        name: name.to_owned(),
+        kind,
+        proxies: proxies.iter().map(|p| (*p).to_owned()).collect(),
+        url: Some("https://www.gstatic.com/generate_204".to_owned()),
+        interval: Some(60),
+        tolerance,
+        timeout: Some(4_000),
+        default_selected: None,
+        strategy: None,
+        lazy: true,
+        max_failed_times: Some(3),
+        hidden: false,
+        disable_udp: false,
+    }
+}
+
+#[test]
+fn lock_pins_live_fallback_and_url_test_while_dry_run_switches() {
+    let url = "https://www.gstatic.com/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "ep-a".to_owned(),
+            name: "a".to_owned(),
+        },
+        PolicyEndpoint {
+            id: "ep-b".to_owned(),
+            name: "b".to_owned(),
+        },
+    ];
+    let groups = vec![
+        dyn_group("FB", GroupType::Fallback, &["ep-a", "ep-b"], Some(0)),
+        dyn_group("UT", GroupType::UrlTest, &["ep-a", "ep-b"], Some(50)),
+    ];
+    let locks = BTreeMap::from([
+        ("FB".to_owned(), "ep-a".to_owned()),
+        ("UT".to_owned(), "ep-a".to_owned()),
+    ]);
+    let compiled = CompiledGroups::compile_with_locks(
+        &groups,
+        &BTreeMap::new(),
+        &locks,
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("ep-a"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile locked");
+
+    compiled.health().record("ep-a", url, false, 4_000);
+    compiled.health().record("ep-b", url, true, 40);
+
+    assert_eq!(
+        compiled.resolve_target(&PolicyTarget::Group("FB".to_owned())),
+        ResolvedTarget::Endpoint("ep-a".to_owned())
+    );
+    assert_eq!(
+        compiled.resolve_target_dry_run_readonly(&PolicyTarget::Group("FB".to_owned())),
+        ResolvedTarget::Endpoint("ep-b".to_owned())
+    );
+    assert_eq!(
+        compiled.resolve_target_readonly(&PolicyTarget::Group("UT".to_owned())),
+        ResolvedTarget::Endpoint("ep-a".to_owned())
+    );
+    assert_eq!(
+        compiled.resolve_target_dry_run_readonly(&PolicyTarget::Group("UT".to_owned())),
+        ResolvedTarget::Endpoint("ep-b".to_owned())
+    );
+}
+
+#[test]
+fn nested_locks_are_ignored_together_in_dry_run_and_dns_stays_pinned() {
+    let url = "https://www.gstatic.com/generate_204";
+    let endpoints = vec![
+        PolicyEndpoint {
+            id: "us5-reality".to_owned(),
+            name: "us5-r".to_owned(),
+        },
+        PolicyEndpoint {
+            id: "us5-hy2".to_owned(),
+            name: "us5-h".to_owned(),
+        },
+        PolicyEndpoint {
+            id: "us2-reality".to_owned(),
+            name: "us2-r".to_owned(),
+        },
+    ];
+    let groups = vec![
+        dyn_group(
+            "🛬 us5",
+            GroupType::Fallback,
+            &["us5-reality", "us5-hy2"],
+            Some(0),
+        ),
+        dyn_group("🤯 落地", GroupType::UrlTest, &["us2-reality"], Some(50)),
+        group("🔒 高质量", GroupType::Select, &["🛬 us5"]),
+        dyn_group(
+            "💎 高质量",
+            GroupType::Fallback,
+            &["🔒 高质量", "🤯 落地"],
+            Some(0),
+        ),
+        group("🚀 节点选择", GroupType::Select, &["💎 高质量"]),
+    ];
+    let selections = BTreeMap::from([
+        ("🔒 高质量".to_owned(), "🛬 us5".to_owned()),
+        ("🚀 节点选择".to_owned(), "💎 高质量".to_owned()),
+    ]);
+    let locks = BTreeMap::from([
+        ("💎 高质量".to_owned(), "🔒 高质量".to_owned()),
+        ("🛬 us5".to_owned(), "us5-reality".to_owned()),
+    ]);
+    let compiled = CompiledGroups::compile_with_locks(
+        &groups,
+        &selections,
+        &locks,
+        PolicyContext {
+            endpoints: &endpoints,
+            selected_endpoint: Some("us5-reality"),
+            legacy_server: false,
+        },
+    )
+    .expect("compile nested locks");
+
+    compiled.health().record("us5-reality", url, false, 4_000);
+    compiled.health().record("us5-hy2", url, true, 120);
+    compiled.health().record("us2-reality", url, true, 90);
+
+    // Live traffic stays on us5-reality, dry-run falls back inside us5 first.
+    assert_eq!(
+        compiled.resolve_target_readonly(&PolicyTarget::Group("💎 高质量".to_owned())),
+        ResolvedTarget::Endpoint("us5-reality".to_owned())
+    );
+    assert_eq!(
+        compiled.resolve_target_dry_run_readonly(&PolicyTarget::Group("💎 高质量".to_owned())),
+        ResolvedTarget::Endpoint("us5-hy2".to_owned())
+    );
+
+    // Rule-mode DNS stays pinned on the locked path even when health says unhealthy.
+    let pools = std::collections::HashMap::from([
+        ("us5-reality".to_owned(), ()),
+        ("us5-hy2".to_owned(), ()),
+        ("us2-reality".to_owned(), ()),
+    ]);
+    assert_eq!(
+        compiled.preferred_rule_dns_endpoint(&pools).as_deref(),
+        Some("us5-reality")
+    );
+
+    // Probe targets include both dry-run leaf (us5-hy2) and locked live leaf (us5-reality).
+    let probe_ids: BTreeSet<String> = compiled
+        .direct_probe_targets_for_group("💎 高质量")
+        .into_iter()
+        .map(|t| t.endpoint_id)
+        .collect();
+    assert!(probe_ids.contains("us5-hy2"), "{probe_ids:?}");
+    assert!(probe_ids.contains("us5-reality"), "{probe_ids:?}");
+
+    // When both us5 endpoints fail, dry-run falls back to 🤯 落地 while live stays pinned.
+    compiled.health().record("us5-hy2", url, false, 4_000);
+    assert_eq!(
+        compiled.resolve_target_readonly(&PolicyTarget::Group("💎 高质量".to_owned())),
+        ResolvedTarget::Endpoint("us5-reality".to_owned())
+    );
+    assert_eq!(
+        compiled.resolve_target_dry_run_readonly(&PolicyTarget::Group("💎 高质量".to_owned())),
+        ResolvedTarget::Endpoint("us2-reality".to_owned())
+    );
+}
+
+#[test]
+fn invalid_group_locks_are_rejected() {
+    let endpoints = vec![PolicyEndpoint {
+        id: "ep-a".to_owned(),
+        name: "a".to_owned(),
+    }];
+    let groups = vec![
+        group("Manual", GroupType::Select, &["ep-a", "DIRECT"]),
+        dyn_group("Auto", GroupType::Fallback, &["ep-a"], Some(0)),
+    ];
+    let ctx = || PolicyContext {
+        endpoints: &endpoints,
+        selected_endpoint: Some("ep-a"),
+        legacy_server: false,
+    };
+
+    for (lock_group, lock_member, want) in [
+        ("Manual", "ep-a", "not a dynamic group"),
+        ("GLOBAL", "ep-a", "unknown group"),
+        ("Missing", "ep-a", "unknown group"),
+        ("Auto", "DIRECT", "outside its list"),
+    ] {
+        let locks = BTreeMap::from([(lock_group.to_owned(), lock_member.to_owned())]);
+        let err = CompiledGroups::compile_with_locks(&groups, &BTreeMap::new(), &locks, ctx())
+            .expect_err("invalid lock must fail");
+        assert!(err.to_string().contains(want), "unexpected error: {err}");
+    }
+}

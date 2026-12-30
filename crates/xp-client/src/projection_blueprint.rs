@@ -670,6 +670,7 @@ pub(crate) fn sync_projection_blueprint(
                 .group_selections
                 .retain(|name, _| name == "GLOBAL");
         }
+        config.routing.group_locks.clear();
         config.routing.subscription_rules.clear();
         config.routing.proxy_groups.clear();
         config.routing.rule_providers.clear();
@@ -681,10 +682,24 @@ pub(crate) fn sync_projection_blueprint(
         .then_some(projection.preferred_selected.as_str());
     let groups = build_blueprint_groups(endpoints, preferred_ref);
     let names: BTreeSet<&str> = groups.iter().map(|group| group.name.as_str()).collect();
+    let dynamic_names: BTreeSet<&str> = groups
+        .iter()
+        .filter(|group| {
+            matches!(
+                group.kind,
+                GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+            )
+        })
+        .map(|group| group.name.as_str())
+        .collect();
     config
         .routing
         .group_selections
         .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+    config
+        .routing
+        .group_locks
+        .retain(|name, _| dynamic_names.contains(name.as_str()));
     config.routing.proxy_groups = groups;
 }
 

@@ -69,6 +69,16 @@ impl RoutingSnapshot {
         }
     }
 
+    pub fn format_group_member(&self, member: &crate::policy_groups::GroupMember) -> String {
+        match member {
+            crate::policy_groups::GroupMember::Direct => "DIRECT".to_owned(),
+            crate::policy_groups::GroupMember::Reject => "REJECT".to_owned(),
+            crate::policy_groups::GroupMember::Proxy => "PROXY".to_owned(),
+            crate::policy_groups::GroupMember::Group(name) => name.clone(),
+            crate::policy_groups::GroupMember::Endpoint(id) => self.endpoint_label(id),
+        }
+    }
+
     pub fn format_dns_route(&self, route: &DnsRoute) -> String {
         match route {
             DnsRoute::Direct => "DIRECT".to_owned(),

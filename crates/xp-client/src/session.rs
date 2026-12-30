@@ -205,6 +205,95 @@ impl ClientSession {
         Ok(())
     }
 
+    /// Locks a dynamic policy group onto `member` while keeping dry-run probing active.
+    pub async fn lock_group_member(&mut self, group_name: &str, member: &str) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let resolved_member = candidate
+            .endpoints
+            .iter()
+            .find(|ep| ep.id == member || ep.name == member)
+            .map(|ep| ep.id.clone())
+            .unwrap_or_else(|| member.to_owned());
+        candidate
+            .routing
+            .group_locks
+            .insert(group_name.to_owned(), resolved_member);
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!(
+            "group '{group_name}' locked to '{member}' (dry-run fallback enabled)"
+        ));
+        Ok(())
+    }
+
+    /// Locks a dynamic policy group onto its currently active member, returning its display label.
+    pub async fn lock_group_current(&mut self, group_name: &str) -> Result<String> {
+        use crate::policy_groups::{GroupMember, PolicyContext, PolicyEndpoint};
+        let live_snapshot = self.runtime.as_ref().map(|rt| rt.dispatcher().snapshot());
+        let offline = if live_snapshot.is_none() {
+            let policy_endpoints: Vec<PolicyEndpoint> = self
+                .config
+                .endpoints
+                .iter()
+                .map(|ep| PolicyEndpoint {
+                    id: ep.id.clone(),
+                    name: ep.name.clone(),
+                })
+                .collect();
+            let selected_id = self.config.effective_selected_id();
+            let ctx = PolicyContext {
+                endpoints: &policy_endpoints,
+                selected_endpoint: (!selected_id.is_empty()).then_some(selected_id.as_str()),
+                legacy_server: self.config.server.is_some(),
+            };
+            Some(
+                self.config
+                    .routing
+                    .compile_with_context(self.profile.max_rules(), ctx)?,
+            )
+        } else {
+            None
+        };
+        let compiled = live_snapshot
+            .as_deref()
+            .map(|snapshot| &snapshot.rules.groups)
+            .or_else(|| offline.as_ref().map(|rules| &rules.groups))
+            .context("routing policy unavailable")?;
+        let member = compiled
+            .chosen_member_readonly(group_name)
+            .with_context(|| format!("group '{group_name}' has no active member to lock"))?;
+        let (raw_id, label) = match member {
+            GroupMember::Direct => ("DIRECT".to_owned(), "DIRECT".to_owned()),
+            GroupMember::Reject => ("REJECT".to_owned(), "REJECT".to_owned()),
+            GroupMember::Proxy => ("PROXY".to_owned(), "PROXY".to_owned()),
+            GroupMember::Group(name) => (name.clone(), name),
+            GroupMember::Endpoint(id) => {
+                let name = self
+                    .config
+                    .endpoints
+                    .iter()
+                    .find(|ep| ep.id == id)
+                    .map(|ep| ep.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                (id, name)
+            }
+        };
+        drop(live_snapshot);
+        self.lock_group_member(group_name, &raw_id).await?;
+        Ok(label)
+    }
+
+    /// Releases any manual lock on `group_name`, resuming automatic selection.
+    pub async fn unlock_group(&mut self, group_name: &str) -> Result<()> {
+        let mut candidate = self.config.clone();
+        if candidate.routing.group_locks.remove(group_name).is_some() {
+            self.commit_config(candidate).await?;
+            crate::client_log::info(format!(
+                "group '{group_name}' unlocked (auto-selection resumed)"
+            ));
+        }
+        Ok(())
+    }
+
     /// Strictly validates and applies raw Mihomo local rule lines without losing comments.
     pub async fn save_local_rules_raw(&mut self, raw_text: &str) -> Result<usize> {
         let mut candidate = self.config.clone();

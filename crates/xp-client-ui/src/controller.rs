@@ -48,6 +48,7 @@ impl Default for UiOptions {
 #[derive(Debug, Clone, Default)]
 pub struct UiFilterState {
     pub group_query: String,
+    pub show_hidden_groups: bool,
     pub expanded_groups: BTreeSet<String>,
     pub rule_query: String,
     pub rule_source_filter: String,
@@ -446,20 +447,52 @@ impl UiController {
                     let view = s.lock().await.snapshot_view(false);
                     {
                         let mut guard = f.lock().expect("filters");
-                        let all_open = !view.groups.is_empty()
-                            && view
-                                .groups
+                        let displayed: Vec<&str> = if guard.show_hidden_groups {
+                            view.groups
                                 .iter()
-                                .all(|g| guard.expanded_groups.contains(&g.name));
+                                .chain(view.hidden_groups.iter())
+                                .map(|g| g.name.as_str())
+                                .collect()
+                        } else {
+                            view.groups.iter().map(|g| g.name.as_str()).collect()
+                        };
+                        let all_open = !displayed.is_empty()
+                            && displayed
+                                .iter()
+                                .all(|name| guard.expanded_groups.contains(*name));
                         if all_open {
                             guard.expanded_groups.clear();
                         } else {
                             guard.expanded_groups =
-                                view.groups.iter().map(|g| g.name.clone()).collect();
+                                displayed.into_iter().map(str::to_owned).collect();
                         }
                     }
                     dispatch_view(w, t, f, view);
                 });
+            });
+        }
+        {
+            let (s, r, h, f, w, t) = (
+                Arc::clone(&self.session),
+                self.rt.clone(),
+                Arc::clone(&self.hooks),
+                Arc::clone(&self.filters),
+                self.window.clone(),
+                tray_weak.clone(),
+            );
+            window.on_toggle_hidden_groups(move || {
+                {
+                    let mut guard = f.lock().expect("filters");
+                    guard.show_hidden_groups = !guard.show_hidden_groups;
+                }
+                refresh_async(
+                    Arc::clone(&s),
+                    r.clone(),
+                    Arc::clone(&h),
+                    Arc::clone(&f),
+                    w.clone(),
+                    t.clone(),
+                );
             });
         }
         {
@@ -513,6 +546,88 @@ impl UiController {
                     match res {
                         Ok(()) => toast_on_ui(w, &format!("已切换 {g}")),
                         Err(err) => toast_on_ui(w, &format!("切换失败：{err}")),
+                    }
+                });
+            });
+        }
+        {
+            let (s, r, f, w, t) = (
+                Arc::clone(&self.session),
+                self.rt.clone(),
+                Arc::clone(&self.filters),
+                self.window.clone(),
+                tray_weak.clone(),
+            );
+            window.on_lock_group_current(move |group| {
+                let s = Arc::clone(&s);
+                let f = Arc::clone(&f);
+                let w = w.clone();
+                let t = t.clone();
+                let g = group.to_string();
+                r.spawn(async move {
+                    let mut guard = s.lock().await;
+                    let res = guard.lock_group_current(&g).await;
+                    let view = guard.snapshot_view(false);
+                    drop(guard);
+                    dispatch_view(w.clone(), t, f, view);
+                    match res {
+                        Ok(label) => toast_on_ui(w, &format!("已锁定 {g} -> {label}（演练模式）")),
+                        Err(err) => toast_on_ui(w, &format!("锁定失败：{err}")),
+                    }
+                });
+            });
+        }
+        {
+            let (s, r, f, w, t) = (
+                Arc::clone(&self.session),
+                self.rt.clone(),
+                Arc::clone(&self.filters),
+                self.window.clone(),
+                tray_weak.clone(),
+            );
+            window.on_lock_group_member(move |group, member| {
+                let s = Arc::clone(&s);
+                let f = Arc::clone(&f);
+                let w = w.clone();
+                let t = t.clone();
+                let g = group.to_string();
+                let m = member.to_string();
+                r.spawn(async move {
+                    let mut guard = s.lock().await;
+                    let res = guard.lock_group_member(&g, &m).await;
+                    let view = guard.snapshot_view(false);
+                    drop(guard);
+                    dispatch_view(w.clone(), t, f, view);
+                    match res {
+                        Ok(()) => toast_on_ui(w, &format!("已锁定 {g}（演练模式）")),
+                        Err(err) => toast_on_ui(w, &format!("锁定失败：{err}")),
+                    }
+                });
+            });
+        }
+        {
+            let (s, r, f, w, t) = (
+                Arc::clone(&self.session),
+                self.rt.clone(),
+                Arc::clone(&self.filters),
+                self.window.clone(),
+                tray_weak.clone(),
+            );
+            window.on_unlock_group(move |group| {
+                let s = Arc::clone(&s);
+                let f = Arc::clone(&f);
+                let w = w.clone();
+                let t = t.clone();
+                let g = group.to_string();
+                r.spawn(async move {
+                    let mut guard = s.lock().await;
+                    let res = guard.unlock_group(&g).await;
+                    let view = guard.snapshot_view(false);
+                    drop(guard);
+                    dispatch_view(w.clone(), t, f, view);
+                    match res {
+                        Ok(()) => toast_on_ui(w, &format!("已解锁 {g}")),
+                        Err(err) => toast_on_ui(w, &format!("解锁失败：{err}")),
                     }
                 });
             });

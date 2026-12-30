@@ -461,8 +461,13 @@ impl CompiledGroups {
                 group.max_failed_times,
             );
             if triggered {
+                let lock_tag = if group.locked.is_some() {
+                    " [locked dry-run]"
+                } else {
+                    ""
+                };
                 crate::client_log::warn(format!(
-                    "group '{name}' triggered health check \
+                    "group '{name}'{lock_tag} triggered health check \
                      (max-failed-times={} reached, err={err_msg})",
                     group.max_failed_times
                 ));
@@ -497,11 +502,12 @@ impl CompiledGroups {
                 if !predicate(name) {
                     continue;
                 }
-                if let ResolvedTarget::Endpoint(id) =
-                    self.resolve_target_readonly(&crate::routing::PolicyTarget::Group(name.clone()))
+                let target = crate::routing::PolicyTarget::Group(name.clone());
+                if let ResolvedTarget::Endpoint(id) = self.resolve_target_readonly(&target)
                     && pools.contains_key(&id)
                 {
-                    if !self.health.is_known_unhealthy(&id) {
+                    if !self.health.is_known_unhealthy(&id) || self.target_has_locked_group(&target)
+                    {
                         return Some(id);
                     }
                     if first_candidate.is_none() {
@@ -622,7 +628,7 @@ impl CompiledGroups {
                     let mut visited = BTreeSet::new();
                     visited.insert(group.name.clone());
                     self.member_available(member)
-                        && self.member_healthy(member, Some(url), &mut visited)
+                        && self.member_healthy_mode(member, Some(url), &mut visited, false)
                 })
                 .unwrap_or(group.members.len())
         } else {
@@ -647,7 +653,7 @@ impl CompiledGroups {
                     let mut visited = BTreeSet::new();
                     visited.insert(group.name.clone());
                     if group.kind != super::GroupType::Fallback
-                        && !self.member_healthy(member, Some(url), &mut visited)
+                        && !self.member_healthy_mode(member, Some(url), &mut visited, false)
                     {
                         visited.clear();
                         visited.insert(group.name.clone());
@@ -656,7 +662,39 @@ impl CompiledGroups {
                     }
                     visited.clear();
                     visited.insert(group.name.clone());
-                    match self.resolve_group_with_url(child, &mut visited, url) {
+                    match self.resolve_group_with_url(child, &mut visited, url, false) {
+                        (ResolvedTarget::Endpoint(id), leaf_url)
+                            if !self.unavailable.contains(&id) =>
+                        {
+                            seen.insert((id, leaf_url.to_owned()));
+                        }
+                        (ResolvedTarget::Direct, leaf_url) => {
+                            seen.insert((DIRECT_PROBE_ID.to_owned(), leaf_url.to_owned()));
+                        }
+                        (
+                            ResolvedTarget::Endpoint(_)
+                            | ResolvedTarget::Proxy
+                            | ResolvedTarget::Reject,
+                            _,
+                        ) => {}
+                    }
+                }
+                GroupMember::Endpoint(_) | GroupMember::Proxy | GroupMember::Reject => {}
+            }
+        }
+        // Keep probing the locked member's effective live leaf even when dry-run diverges.
+        if let Some(locked_member) = &group.locked {
+            match locked_member {
+                GroupMember::Direct => {
+                    seen.insert((DIRECT_PROBE_ID.to_owned(), url.to_owned()));
+                }
+                GroupMember::Endpoint(id) if !self.unavailable.contains(id) => {
+                    seen.insert((id.clone(), url.to_owned()));
+                }
+                GroupMember::Group(child) => {
+                    let mut visited = BTreeSet::new();
+                    visited.insert(group.name.clone());
+                    match self.resolve_group_with_url(child, &mut visited, url, true) {
                         (ResolvedTarget::Endpoint(id), leaf_url)
                             if !self.unavailable.contains(&id) =>
                         {
@@ -696,6 +734,7 @@ impl CompiledGroups {
         name: &str,
         visited: &mut BTreeSet<String>,
         inherited_url: &'a str,
+        respect_locks: bool,
     ) -> (ResolvedTarget, &'a str) {
         if !visited.insert(name.to_owned()) {
             return (ResolvedTarget::Reject, inherited_url);
@@ -704,13 +743,19 @@ impl CompiledGroups {
             Some(group) => {
                 let effective =
                     effective_test_url(group, Some(inherited_url)).unwrap_or(inherited_url);
-                match self.choose_member_inner(group, Some(effective), visited, false) {
+                match self.choose_member_inner(
+                    group,
+                    Some(effective),
+                    visited,
+                    false,
+                    respect_locks,
+                ) {
                     Some(GroupMember::Direct) => (ResolvedTarget::Direct, effective),
                     Some(GroupMember::Proxy) => (ResolvedTarget::Proxy, effective),
                     Some(GroupMember::Reject) | None => (ResolvedTarget::Reject, effective),
                     Some(GroupMember::Endpoint(id)) => (ResolvedTarget::Endpoint(id), effective),
                     Some(GroupMember::Group(child)) => {
-                        self.resolve_group_with_url(&child, visited, effective)
+                        self.resolve_group_with_url(&child, visited, effective, respect_locks)
                     }
                 }
             }

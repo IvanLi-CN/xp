@@ -793,3 +793,76 @@ async fn switching_from_projection_to_share_link_or_clash_clears_blueprint_and_r
     assert!(session.config().routing.subscription_rules.is_empty());
     assert_eq!(session.config().routing.mode, RoutingMode::Global);
 }
+
+#[tokio::test]
+async fn group_locks_persist_expose_hidden_groups_and_prune_on_refresh() {
+    let dir = ScratchDir::new("group-locks");
+    let path = dir.config_path();
+    let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g1",
+            &[
+                ("us3-ss", "n3", "us3", "ss2022"),
+                ("hk2-ss", "n1", "hk2", "ss2022"),
+            ],
+        ))
+        .await
+        .unwrap();
+
+    let view = session.snapshot_view(false);
+    assert!(view.groups.iter().all(|g| !g.hidden));
+    for name in ["💎 高质量", "💎 节点选择", "🤯 落地", "🤯 All"] {
+        assert!(
+            view.hidden_groups
+                .iter()
+                .any(|g| g.name == name && g.hidden),
+            "missing hidden group {name}"
+        );
+    }
+
+    session
+        .lock_group_member("💎 高质量", "🔒 高质量")
+        .await
+        .unwrap();
+    let locked_label = session.lock_group_current("🛬 hk2").await.unwrap();
+    assert_eq!(locked_label, "hk2-ss2022");
+
+    let reloaded = ClientSession::load_or_init(path, ResourceProfile::Soft).unwrap();
+    let rview = reloaded.snapshot_view(false);
+    let hq = rview
+        .hidden_groups
+        .iter()
+        .find(|g| g.name == "💎 高质量")
+        .expect("hidden 💎 高质量");
+    assert!(hq.locked);
+    assert_eq!(hq.locked_member_label, "🔒 高质量");
+    assert!(!hq.dry_run_text.is_empty());
+    let hk2 = rview
+        .groups
+        .iter()
+        .find(|g| g.name == "🛬 hk2")
+        .expect("visible 🛬 hk2");
+    assert!(hk2.locked);
+
+    // Refresh dropping hk2 keeps 💎 高质量 lock and prunes 🛬 hk2 lock.
+    session
+        .import_text_or_url_offline(&projection_with_nodes(
+            "g2",
+            &[("us3-ss", "n3", "us3", "ss2022")],
+        ))
+        .await
+        .unwrap();
+    assert!(
+        session
+            .config()
+            .routing
+            .group_locks
+            .contains_key("💎 高质量")
+    );
+    assert!(!session.config().routing.group_locks.contains_key("🛬 hk2"));
+
+    // Unlock clears the persisted lock cleanly.
+    session.unlock_group("💎 高质量").await.unwrap();
+    assert!(session.config().routing.group_locks.is_empty());
+}

@@ -184,6 +184,14 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             false
         }
     });
+    config.routing.group_locks.retain(|_, value| {
+        if let Some(mapped) = map(value) {
+            *value = mapped;
+            true
+        } else {
+            false
+        }
+    });
     for group in &mut config.routing.proxy_groups {
         group.proxies = std::mem::take(&mut group.proxies)
             .into_iter()
@@ -354,6 +362,10 @@ pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
             .routing
             .group_selections
             .retain(|name, _| !fail_closed.contains(name));
+        config
+            .routing
+            .group_locks
+            .retain(|name, _| !fail_closed.contains(name));
         if empty.is_empty() {
             break;
         }
@@ -364,6 +376,10 @@ pub(crate) fn prune_empty_groups(config: &mut ClientConfig) {
         config
             .routing
             .group_selections
+            .retain(|name, value| !empty.contains(name) && !empty.contains(value));
+        config
+            .routing
+            .group_locks
             .retain(|name, value| !empty.contains(name) && !empty.contains(value));
         for group in &mut config.routing.proxy_groups {
             group.proxies.retain(|member| !empty.contains(member));
@@ -437,6 +453,26 @@ pub(crate) fn prune_invalid_group_selections(config: &mut ClientConfig) {
                 || (legacy_proxy && value.trim().eq_ignore_ascii_case("PROXY"));
         }
         group_members.get(name).is_some_and(|members| {
+            let normalized = normalize(value);
+            members
+                .iter()
+                .any(|member| normalize(member) == normalized || builtin_matches(member, value))
+        })
+    });
+    let dynamic_groups: BTreeMap<String, Vec<String>> = config
+        .routing
+        .proxy_groups
+        .iter()
+        .filter(|group| {
+            matches!(
+                group.kind,
+                GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+            )
+        })
+        .map(|group| (group.name.clone(), group.proxies.clone()))
+        .collect();
+    config.routing.group_locks.retain(|name, value| {
+        dynamic_groups.get(name).is_some_and(|members| {
             let normalized = normalize(value);
             members
                 .iter()
@@ -551,6 +587,7 @@ pub(crate) fn preserve_local_rule_dependencies(
     }
     for name in missing_groups {
         config.routing.group_selections.remove(&name);
+        config.routing.group_locks.remove(&name);
         config.routing.proxy_groups.push(ProxyGroup {
             name,
             kind: GroupType::Select,
@@ -687,10 +724,24 @@ pub(crate) fn apply_imported_report(
         replace_subscription_rules(config, rules);
         if let Some(groups) = groups {
             let names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+            let dynamic_names: BTreeSet<&str> = groups
+                .iter()
+                .filter(|g| {
+                    matches!(
+                        g.kind,
+                        GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+                    )
+                })
+                .map(|g| g.name.as_str())
+                .collect();
             config
                 .routing
                 .group_selections
                 .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+            config
+                .routing
+                .group_locks
+                .retain(|name, _| dynamic_names.contains(name.as_str()));
             config.routing.proxy_groups = groups;
         }
         if let Some(providers) = rule_providers {
@@ -731,16 +782,31 @@ pub(crate) fn apply_imported_report(
     }
     if let Some(groups) = groups {
         let names: BTreeSet<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        let dynamic_names: BTreeSet<&str> = groups
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.kind,
+                    GroupType::UrlTest | GroupType::Fallback | GroupType::LoadBalance
+                )
+            })
+            .map(|g| g.name.as_str())
+            .collect();
         config
             .routing
             .group_selections
             .retain(|name, _| name == "GLOBAL" || names.contains(name.as_str()));
+        config
+            .routing
+            .group_locks
+            .retain(|name, _| dynamic_names.contains(name.as_str()));
         config.routing.proxy_groups = groups;
     } else if was_projection {
         config
             .routing
             .group_selections
             .retain(|name, _| name == "GLOBAL");
+        config.routing.group_locks.clear();
         config.routing.proxy_groups.clear();
     }
     if let Some(providers) = rule_providers {
