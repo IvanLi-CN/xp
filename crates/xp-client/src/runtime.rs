@@ -216,9 +216,19 @@ impl ClientRuntime {
             anyhow::bail!("generation {generation} is stale: snapshot {current} is pending");
         }
         let staged = pending_guard.take().expect("checked pending");
-        if self.dispatcher.replace(staged.snapshot) {
+        let mode = staged.snapshot.mode;
+        let pools = staged.snapshot.pools.len();
+        let dns_route = staged
+            .snapshot
+            .format_dns_route(&staged.snapshot.dns_route());
+        let cleared = self.dispatcher.replace(staged.snapshot);
+        if cleared {
             self.resolver.clear_cache();
         }
+        crate::client_log::info(format!(
+            "runtime activated generation={generation} mode={mode:?} pools={pools} \
+             dns_route={dns_route} dns_cache_cleared={cleared}"
+        ));
         self.generation.store(generation, Ordering::SeqCst);
         *self.state.lock().expect("state") = RuntimeState::Active;
         Ok(generation)
@@ -236,6 +246,7 @@ impl ClientRuntime {
         config: &ClientConfig,
         protector: Option<Arc<dyn SocketProtector>>,
     ) -> Result<u64> {
+        crate::client_log::info("runtime network changed: clearing dns cache and rebuilding pools");
         *self.protector.lock().expect("protector") = protector;
         self.resolver.clear_cache();
         self.reload(config).await

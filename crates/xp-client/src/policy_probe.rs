@@ -113,6 +113,15 @@ pub struct HealthRegistry {
     urgent_notify: Notify,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeRecordOutcome {
+    pub needs_recheck: bool,
+    pub prev_healthy: bool,
+    pub prev_failures: u32,
+    pub now_healthy: bool,
+    pub now_failures: u32,
+}
+
 impl HealthRegistry {
     /// Sets an authoritative health state immediately (used by tests and explicit resets).
     pub fn record(&self, endpoint_id: &str, url: &str, healthy: bool, latency_ms: u64) {
@@ -141,8 +150,23 @@ impl HealthRegistry {
     /// Returns `true` when the endpoint is still treated as healthy after a transient failure
     /// and the scheduler should run a fast confirmation recheck.
     pub fn record_probe(&self, endpoint_id: &str, url: &str, ok: bool, latency_ms: u64) -> bool {
+        self.record_probe_outcome(endpoint_id, url, ok, latency_ms)
+            .needs_recheck
+    }
+
+    pub(crate) fn record_probe_outcome(
+        &self,
+        endpoint_id: &str,
+        url: &str,
+        ok: bool,
+        latency_ms: u64,
+    ) -> ProbeRecordOutcome {
         let mut guard = self.endpoints.lock().expect("health registry");
         let per_url = guard.entry(endpoint_id.to_owned()).or_default();
+        let (prev_healthy, prev_failures) = per_url
+            .get(url)
+            .map(|entry| (entry.healthy, entry.consecutive_failures))
+            .unwrap_or((true, 0));
         if ok {
             per_url.insert(
                 url.to_owned(),
@@ -152,7 +176,13 @@ impl HealthRegistry {
                     consecutive_failures: 0,
                 },
             );
-            return false;
+            return ProbeRecordOutcome {
+                needs_recheck: false,
+                prev_healthy,
+                prev_failures,
+                now_healthy: true,
+                now_failures: 0,
+            };
         }
         let entry = per_url
             .entry(url.to_owned())
@@ -162,12 +192,21 @@ impl HealthRegistry {
                 consecutive_failures: 0,
             });
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        if entry.consecutive_failures >= CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY {
+        let needs_recheck = if entry.consecutive_failures >= CONSECUTIVE_FAILURES_TO_MARK_UNHEALTHY
+        {
             entry.healthy = false;
             entry.latency_ms = Some(latency_ms);
-            return false;
+            false
+        } else {
+            entry.healthy
+        };
+        ProbeRecordOutcome {
+            needs_recheck,
+            prev_healthy,
+            prev_failures,
+            now_healthy: entry.healthy,
+            now_failures: entry.consecutive_failures,
         }
-        entry.healthy
     }
 
     pub fn endpoint(&self, endpoint_id: &str, url: Option<&str>) -> Option<EndpointHealth> {
@@ -407,7 +446,7 @@ impl CompiledGroups {
         }
     }
 
-    pub fn on_dial_failed(&self, dynamic_groups: &[String], _err_msg: &str, now: Instant) {
+    pub fn on_dial_failed(&self, dynamic_groups: &[String], err_msg: &str, now: Instant) {
         for name in dynamic_groups {
             let Some(group) = self.groups.get(name) else {
                 continue;
@@ -423,7 +462,9 @@ impl CompiledGroups {
             );
             if triggered {
                 crate::client_log::warn(format!(
-                    "group '{name}' triggered health check (max-failed-times reached)"
+                    "group '{name}' triggered health check \
+                     (max-failed-times={} reached, err={err_msg})",
+                    group.max_failed_times
                 ));
                 self.health.request_urgent_group(&group.name);
             }

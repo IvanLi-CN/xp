@@ -658,7 +658,7 @@ pub(crate) async fn resolve_address_with_upstream(
                 .first()
                 .with_context(|| format!("no address for {host}"))?;
             // This is the only lookup that leaves the tunnel, so it is the only one recorded.
-            eprintln!("xp-client: bootstrap {host} -> {address} via {upstream}");
+            crate::client_log::info(format!("bootstrap {host} -> {address} via {upstream}"));
             Ok(SocketAddr::new(address, port))
         }
         Err(udp_err) if allow_system_fallback => {
@@ -667,7 +667,7 @@ pub(crate) async fn resolve_address_with_upstream(
                 .with_context(|| format!("resolve {host} (bootstrap failed: {udp_err})"))?
                 .next()
                 .with_context(|| format!("no address for {host}"))?;
-            eprintln!("xp-client: bootstrap {host} -> {resolved} via system resolver");
+            crate::client_log::info(format!("bootstrap {host} -> {resolved} via system"));
             Ok(resolved)
         }
         Err(udp_err) => Err(udp_err).with_context(|| format!("resolve {host}")),
@@ -890,10 +890,10 @@ pub async fn build_routing_snapshot_with_protector(
                             });
                         }
                         Err(error) => {
-                            eprintln!(
-                                "xp-client: skipping optional endpoint {id} ({}): {error}",
-                                server.address
-                            );
+                            let addr = &server.address;
+                            crate::client_log::warn(format!(
+                                "skip endpoint {id} ({addr}): {error}"
+                            ));
                             skipped.insert(id);
                             continue;
                         }
@@ -906,10 +906,8 @@ pub async fn build_routing_snapshot_with_protector(
                             });
                         }
                         Some(Err(msg)) => {
-                            eprintln!(
-                                "xp-client: skipping optional endpoint {id} ({}): {msg}",
-                                server.address
-                            );
+                            let addr = &server.address;
+                            crate::client_log::warn(format!("skip endpoint {id} ({addr}): {msg}"));
                             skipped.insert(id);
                             continue;
                         }
@@ -925,7 +923,7 @@ pub async fn build_routing_snapshot_with_protector(
                         return Err(error).with_context(|| format!("build endpoint {id} pool"));
                     }
                     Err(error) => {
-                        eprintln!("xp-client: skipping optional endpoint {id}: {error}");
+                        crate::client_log::warn(format!("skip endpoint {id}: {error}"));
                         skipped.insert(id);
                         continue;
                     }
@@ -963,6 +961,7 @@ pub async fn build_routing_snapshot_with_protector(
         dns_upstream,
         endpoint_key: None,
         endpoint_fingerprints,
+        endpoint_labels: crate::daemon_util::endpoint_labels(config),
     };
     let dns_key = match snapshot.dns_route() {
         DnsRoute::Direct => "direct".to_owned(),

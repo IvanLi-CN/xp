@@ -100,6 +100,7 @@ fn build_snapshot(
         dns_upstream: "1.1.1.1:53".parse().unwrap(),
         endpoint_key: None,
         endpoint_fingerprints: fingerprints,
+        endpoint_labels: BTreeMap::new(),
     }
 }
 

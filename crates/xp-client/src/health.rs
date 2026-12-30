@@ -145,8 +145,14 @@ async fn wait_snapshot_changed(
     }
 }
 
+struct ProbeOutcome {
+    ok: bool,
+    latency_ms: u64,
+    reason: Option<String>,
+}
+
 pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
-    run_with_prober(
+    run_with_prober_detailed(
         dispatcher,
         resolver,
         Duration::from_millis(FAST_RECHECK_DELAY_MS),
@@ -155,6 +161,7 @@ pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
     .await;
 }
 
+#[cfg(test)]
 async fn run_with_prober<F, Fut>(
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
@@ -163,6 +170,35 @@ async fn run_with_prober<F, Fut>(
 ) where
     F: Fn(Arc<RoutingSnapshot>, ProbeTarget) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = (bool, u64)> + Send + 'static,
+{
+    let probe_fn = Arc::new(probe_fn);
+    run_with_prober_detailed(
+        dispatcher,
+        resolver,
+        recheck_delay,
+        move |snapshot, target| {
+            let probe_fn = Arc::clone(&probe_fn);
+            async move {
+                let (ok, latency_ms) = probe_fn(snapshot, target).await;
+                ProbeOutcome {
+                    ok,
+                    latency_ms,
+                    reason: None,
+                }
+            }
+        },
+    )
+    .await;
+}
+
+async fn run_with_prober_detailed<F, Fut>(
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    recheck_delay: Duration,
+    probe_fn: F,
+) where
+    F: Fn(Arc<RoutingSnapshot>, ProbeTarget) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ProbeOutcome> + Send + 'static,
 {
     let probe_fn = Arc::new(probe_fn);
     let notify = dispatcher.change_notify();
@@ -209,10 +245,20 @@ async fn run_with_prober<F, Fut>(
                 _ = wait_snapshot_changed(&dispatcher, &notify, &snapshot) => true,
             };
             if cancelled {
+                client_log::info(format!(
+                    "health probe batch cancelled by snapshot reload (targets={})",
+                    batch.targets.len()
+                ));
                 for name in &batch.urgent_groups {
                     snapshot.rules.groups.finish_urgent_group(name);
                 }
-                if snapshot.dns_route() != dns_before {
+                let dns_after = snapshot.dns_route();
+                if dns_after != dns_before {
+                    client_log::info(format!(
+                        "dns route changed: {} -> {} (cleared dns cache)",
+                        snapshot.format_dns_route(&dns_before),
+                        snapshot.format_dns_route(&dns_after),
+                    ));
                     resolver.clear_cache();
                 }
                 continue;
@@ -228,7 +274,13 @@ async fn run_with_prober<F, Fut>(
                 snapshot.rules.groups.finish_urgent_group(name);
             }
             log_group_transitions(&snapshot, &before);
-            if snapshot.dns_route() != dns_before {
+            let dns_after = snapshot.dns_route();
+            if dns_after != dns_before {
+                client_log::info(format!(
+                    "dns route changed: {} -> {} (cleared dns cache)",
+                    snapshot.format_dns_route(&dns_before),
+                    snapshot.format_dns_route(&dns_after),
+                ));
                 resolver.clear_cache();
             }
         } else {
@@ -362,9 +414,20 @@ fn log_group_transitions(snapshot: &RoutingSnapshot, before: &BTreeMap<String, R
             .rules
             .resolve_readonly(&PolicyTarget::Group(name.clone()));
         if &new != old {
-            client_log::info(format!("group '{name}' switched: {old:?} -> {new:?}"));
+            client_log::info(format!(
+                "group '{name}' switched: {} -> {}",
+                snapshot.format_target(old),
+                snapshot.format_target(&new),
+            ));
         }
     }
+}
+
+fn probe_host_label(raw_url: &str) -> String {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| raw_url.to_owned())
 }
 
 async fn probe_batch_with<F, Fut>(
@@ -374,10 +437,11 @@ async fn probe_batch_with<F, Fut>(
 ) -> Vec<ProbeTarget>
 where
     F: Fn(Arc<RoutingSnapshot>, ProbeTarget) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = (bool, u64)> + Send + 'static,
+    Fut: std::future::Future<Output = ProbeOutcome> + Send + 'static,
 {
     let health = snapshot.rules.groups.health();
-    run_probe_batch(&health, targets, move |target| {
+    let label_snap = Arc::clone(&snapshot);
+    run_probe_batch_detailed(&health, Some(label_snap.as_ref()), targets, move |target| {
         let snap = Arc::clone(&snapshot);
         let probe_fn = Arc::clone(&probe_fn);
         async move { probe_fn(snap, target).await }
@@ -385,6 +449,7 @@ where
     .await
 }
 
+#[cfg(test)]
 async fn run_probe_batch<F, Fut>(
     health: &crate::policy_groups::HealthRegistry,
     targets: Vec<ProbeTarget>,
@@ -395,14 +460,39 @@ where
     Fut: std::future::Future<Output = (bool, u64)> + Send + 'static,
 {
     let probe_fn = Arc::new(probe_fn);
+    run_probe_batch_detailed(health, None, targets, move |target| {
+        let probe_fn = Arc::clone(&probe_fn);
+        async move {
+            let (ok, latency_ms) = probe_fn(target).await;
+            ProbeOutcome {
+                ok,
+                latency_ms,
+                reason: None,
+            }
+        }
+    })
+    .await
+}
+
+async fn run_probe_batch_detailed<F, Fut>(
+    health: &crate::policy_groups::HealthRegistry,
+    snapshot: Option<&RoutingSnapshot>,
+    targets: Vec<ProbeTarget>,
+    probe_fn: F,
+) -> Vec<ProbeTarget>
+where
+    F: Fn(ProbeTarget) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ProbeOutcome> + Send + 'static,
+{
+    let probe_fn = Arc::new(probe_fn);
     let mut iter = targets.into_iter();
     let mut tasks = JoinSet::new();
     let mut rechecks = Vec::new();
     let spawn_next = |tasks: &mut JoinSet<_>, target: ProbeTarget| {
         let probe_fn = Arc::clone(&probe_fn);
         tasks.spawn(async move {
-            let (healthy, latency) = probe_fn(target.clone()).await;
-            (target, healthy, latency)
+            let outcome = probe_fn(target.clone()).await;
+            (target, outcome)
         });
     };
     for _ in 0..PROBE_CONCURRENCY {
@@ -414,9 +504,49 @@ where
             spawn_next(&mut tasks, next_target);
         }
         match result {
-            Ok((target, healthy, latency)) => {
-                if health.record_probe(&target.endpoint_id, &target.url, healthy, latency) {
+            Ok((target, outcome)) => {
+                let record = health.record_probe_outcome(
+                    &target.endpoint_id,
+                    &target.url,
+                    outcome.ok,
+                    outcome.latency_ms,
+                );
+                let label = snapshot
+                    .map(|s| s.endpoint_label(&target.endpoint_id))
+                    .unwrap_or_else(|| target.endpoint_id.clone());
+                let host = probe_host_label(&target.url);
+                let reason = outcome.reason.as_deref().unwrap_or("probe failed");
+                if outcome.ok {
+                    if !record.prev_healthy || record.prev_failures > 0 {
+                        client_log::info(format!(
+                            "probe recovered endpoint={label} url={host} latency={}ms \
+                             (prev_healthy={} prev_failures={})",
+                            outcome.latency_ms, record.prev_healthy, record.prev_failures,
+                        ));
+                    }
+                } else if record.needs_recheck {
+                    client_log::warn(format!(
+                        "probe failed endpoint={label} url={host} latency={}ms \
+                         failures={}/3 reason={reason} (debouncing, scheduling fast recheck)",
+                        outcome.latency_ms, record.now_failures,
+                    ));
                     rechecks.push(target);
+                } else if record.prev_healthy && !record.now_healthy {
+                    client_log::warn(format!(
+                        "probe failed endpoint={label} url={host} latency={}ms \
+                         failures={}/3 reason={reason} (marked unhealthy)",
+                        outcome.latency_ms, record.now_failures,
+                    ));
+                } else if !record.now_healthy {
+                    client_log::warn_throttled(
+                        &format!("probe_down:{}", target.endpoint_id),
+                        Duration::from_secs(300),
+                        format!(
+                            "probe still failing endpoint={label} url={host} latency={}ms \
+                             failures={} reason={reason}",
+                            outcome.latency_ms, record.now_failures,
+                        ),
+                    );
                 }
             }
             Err(error) => {
@@ -429,7 +559,7 @@ where
     rechecks
 }
 
-async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> (bool, u64) {
+async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> ProbeOutcome {
     let direct = target.endpoint_id == DIRECT_PROBE_ID;
     let pool = if direct {
         None
@@ -437,18 +567,22 @@ async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> (boo
         snapshot.pools.get(&target.endpoint_id).cloned()
     };
     if !direct && pool.is_none() {
-        return (false, 0);
+        return ProbeOutcome {
+            ok: false,
+            latency_ms: 0,
+            reason: Some("missing transport pool".to_owned()),
+        };
     }
     let started = Instant::now();
     let probe = async {
         let Some((host, port)) = parse_probe_target(&target.url) else {
-            return false;
+            return Err("invalid probe url".to_owned());
         };
         if let Some(pool) = &pool {
             return probe_pool_url(pool, &target.url, &host, port).await;
         }
         let Some(addresses) = resolve_direct_probe(&host, port, snapshot).await else {
-            return false;
+            return Err("direct dns resolve failed".to_owned());
         };
         let mut tasks = JoinSet::new();
         for address in addresses {
@@ -475,11 +609,31 @@ async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> (boo
                 break;
             }
         }
-        reachable
+        if reachable {
+            Ok(())
+        } else {
+            Err("direct probe failed".to_owned())
+        }
     };
     let outcome = tokio::time::timeout(Duration::from_millis(target.timeout_ms), probe).await;
     let latency = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    (matches!(outcome, Ok(true)), latency)
+    match outcome {
+        Ok(Ok(())) => ProbeOutcome {
+            ok: true,
+            latency_ms: latency,
+            reason: None,
+        },
+        Ok(Err(reason)) => ProbeOutcome {
+            ok: false,
+            latency_ms: latency,
+            reason: Some(reason),
+        },
+        Err(_) => ProbeOutcome {
+            ok: false,
+            latency_ms: latency,
+            reason: Some(format!("timeout ({}ms)", target.timeout_ms)),
+        },
+    }
 }
 
 pub(crate) async fn probe_direct_address(
@@ -493,7 +647,7 @@ pub(crate) async fn probe_direct_address(
     let Ok(flow) = direct_connect(&target, protector, dns_upstream).await else {
         return false;
     };
-    probe_http_flow(flow, raw_url, host).await
+    probe_http_flow_detailed(flow, raw_url, host).await.is_ok()
 }
 
 fn probe_tls_connector() -> Option<tokio_rustls::TlsConnector> {
@@ -513,17 +667,23 @@ fn probe_tls_connector() -> Option<tokio_rustls::TlsConnector> {
         .clone()
 }
 
-async fn probe_pool_url(pool: &Pool, raw_url: &str, host: &str, port: u16) -> bool {
-    let Ok(flow) = pool.connect(&Target::new(host.to_owned(), port)).await else {
-        return false;
-    };
-    probe_http_flow(flow, raw_url, host).await
+async fn probe_pool_url(pool: &Pool, raw_url: &str, host: &str, port: u16) -> Result<(), String> {
+    let flow = pool
+        .connect(&Target::new(host.to_owned(), port))
+        .await
+        .map_err(|err| format!("connect: {err}"))?;
+    probe_http_flow_detailed(flow, raw_url, host).await
 }
 
-async fn probe_http_flow(mut flow: Flow, raw_url: &str, host: &str) -> bool {
+#[cfg(test)]
+async fn probe_http_flow(flow: Flow, raw_url: &str, host: &str) -> bool {
+    probe_http_flow_detailed(flow, raw_url, host).await.is_ok()
+}
+
+async fn probe_http_flow_detailed(mut flow: Flow, raw_url: &str, host: &str) -> Result<(), String> {
     let Ok(url) = Url::parse(raw_url) else {
         let _ = flow.shutdown().await;
-        return false;
+        return Err("invalid probe url".to_owned());
     };
     let path = match url.query() {
         Some(q) if !q.is_empty() => format!("{}?{q}", url.path()),
@@ -537,7 +697,7 @@ async fn probe_http_flow(mut flow: Flow, raw_url: &str, host: &str) -> bool {
     if url.scheme() == "https" {
         let Some(connector) = probe_tls_connector() else {
             let _ = flow.shutdown().await;
-            return false;
+            return Err("tls init failed".to_owned());
         };
         let clean_host = host
             .strip_prefix('[')
@@ -545,23 +705,32 @@ async fn probe_http_flow(mut flow: Flow, raw_url: &str, host: &str) -> bool {
             .unwrap_or(host);
         let Ok(server_name) = rustls::pki_types::ServerName::try_from(clean_host.to_owned()) else {
             let _ = flow.shutdown().await;
-            return false;
+            return Err("invalid tls server name".to_owned());
         };
-        let Ok(mut tls) = connector.connect(server_name, flow).await else {
-            return false;
-        };
+        let mut tls = connector
+            .connect(server_name, flow)
+            .await
+            .map_err(|err| format!("tls: {err}"))?;
         if tls.write_all(req.as_bytes()).await.is_err() || tls.flush().await.is_err() {
             let _ = tls.shutdown().await;
-            return false;
+            return Err("http write failed".to_owned());
         }
-        return read_http_status_line(&mut tls).await;
+        return if read_http_status_line(&mut tls).await {
+            Ok(())
+        } else {
+            Err("http status invalid/eof".to_owned())
+        };
     }
     if flow.write_all(req.as_bytes()).await.is_err() {
         let _ = flow.shutdown().await;
-        return false;
+        return Err("http write failed".to_owned());
     }
     let _ = flow.shutdown().await;
-    read_http_status_line(&mut flow).await
+    if read_http_status_line(&mut flow).await {
+        Ok(())
+    } else {
+        Err("http status invalid/eof".to_owned())
+    }
 }
 
 async fn read_http_status_line<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> bool {

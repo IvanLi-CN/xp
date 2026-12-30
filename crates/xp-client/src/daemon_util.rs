@@ -785,6 +785,25 @@ pub(crate) fn transport_kind(transport: &TransportConfig) -> &'static str {
     }
 }
 
+pub(crate) fn endpoint_labels(config: &ClientConfig) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    for ep in &config.endpoints {
+        labels.insert(
+            ep.id.clone(),
+            format!("{} ({})", ep.name, transport_kind(&ep.server.transport)),
+        );
+    }
+    if labels.is_empty()
+        && let Some(server) = &config.server
+    {
+        labels.insert(
+            String::new(),
+            format!("legacy ({})", transport_kind(&server.transport)),
+        );
+    }
+    labels
+}
+
 pub(crate) fn routing_revision(config: &ClientConfig) -> u64 {
     let mut hasher = DefaultHasher::new();
     config.routing.hash(&mut hasher);

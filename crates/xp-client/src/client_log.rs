@@ -1,31 +1,102 @@
-//! Credential-free rolling file logger with stderr fallback for OpenWrt/CLI runs.
+//! Credential-free rolling file logger with bounded rotation, redaction, and throttling.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default per-file log cap before rotating `<path>` to `<path>.1` (2 MiB).
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Default rotated backup count (`xp-client.log` + `.1`..`.3` = 8 MiB total ceiling).
+pub const DEFAULT_MAX_LOG_BACKUPS: usize = 3;
+
+const MAX_LOG_LINE_BYTES: usize = 4_096;
+const MAX_THROTTLE_KEYS: usize = 256;
+
 struct LogSink {
     path: PathBuf,
-    backup_path: PathBuf,
     max_bytes: u64,
+    max_backups: usize,
     size: u64,
     file: File,
 }
 
+struct ThrottleEntry {
+    last_emit: Instant,
+    suppressed: u64,
+}
+
+#[derive(Default)]
+struct ThrottleTracker {
+    entries: HashMap<String, ThrottleEntry>,
+}
+
+impl ThrottleTracker {
+    fn check_at(&mut self, key: &str, now: Instant, window: Duration) -> Option<u64> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            if now.saturating_duration_since(entry.last_emit) < window {
+                entry.suppressed = entry.suppressed.saturating_add(1);
+                return None;
+            }
+            let suppressed = entry.suppressed;
+            entry.last_emit = now;
+            entry.suppressed = 0;
+            return Some(suppressed);
+        }
+        if self.entries.len() >= MAX_THROTTLE_KEYS
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_emit)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key.to_owned(),
+            ThrottleEntry {
+                last_emit: now,
+                suppressed: 0,
+            },
+        );
+        Some(0)
+    }
+}
+
 static LOGGER: OnceLock<Mutex<Option<LogSink>>> = OnceLock::new();
+static THROTTLER: OnceLock<Mutex<ThrottleTracker>> = OnceLock::new();
 
 fn sink_cell() -> &'static Mutex<Option<LogSink>> {
     LOGGER.get_or_init(|| Mutex::new(None))
 }
 
+fn throttle_cell() -> &'static Mutex<ThrottleTracker> {
+    THROTTLER.get_or_init(|| Mutex::new(ThrottleTracker::default()))
+}
+
 fn open_append(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+fn open_truncate(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -56,29 +127,91 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn prune_stale_backups(path: &Path, max_backups: usize) {
+    let (Some(parent), Some(base_name)) =
+        (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{base_name}.");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(index) = suffix.parse::<usize>()
+            && index > max_backups
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl LogSink {
+    #[cfg(test)]
     fn open(path: PathBuf, max_bytes: u64) -> io::Result<Self> {
+        Self::open_with_backups(path, max_bytes, DEFAULT_MAX_LOG_BACKUPS)
+    }
+
+    fn open_with_backups(path: PathBuf, max_bytes: u64, max_backups: usize) -> io::Result<Self> {
         ensure_parent_dir(&path)?;
+        prune_stale_backups(&path, max_backups);
         let file = open_append(&path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut backup = path.as_os_str().to_os_string();
-        backup.push(".1");
         Ok(Self {
             path,
-            backup_path: PathBuf::from(backup),
             max_bytes: max_bytes.max(1024),
+            max_backups,
             size,
             file,
         })
     }
 
+    fn backup_path(&self, index: usize) -> PathBuf {
+        let mut raw = self.path.as_os_str().to_os_string();
+        raw.push(format!(".{index}"));
+        PathBuf::from(raw)
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
-        let _ = fs::remove_file(&self.backup_path);
-        fs::rename(&self.path, &self.backup_path)?;
+        if self.max_backups == 0 {
+            self.file = open_truncate(&self.path)?;
+            self.size = 0;
+            return Ok(());
+        }
+        let oldest = self.backup_path(self.max_backups);
+        let _ = fs::remove_file(&oldest);
+        for index in (1..self.max_backups).rev() {
+            let src = self.backup_path(index);
+            if src.exists() {
+                let dst = self.backup_path(index + 1);
+                fs::rename(&src, &dst)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        let first = self.backup_path(1);
+        fs::rename(&self.path, &first)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.backup_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&first, fs::Permissions::from_mode(0o600));
         }
         self.file = open_append(&self.path)?;
         self.size = 0;
@@ -87,7 +220,9 @@ impl LogSink {
 
     fn write_line(&mut self, line: &str) -> io::Result<()> {
         let bytes = line.as_bytes();
-        if self.size > 0 && self.size.saturating_add(bytes.len() as u64) > self.max_bytes {
+        if self.size >= self.max_bytes
+            || (self.size > 0 && self.size.saturating_add(bytes.len() as u64) > self.max_bytes)
+        {
             let _ = self.rotate();
         }
         self.file.write_all(bytes)?;
@@ -99,7 +234,16 @@ impl LogSink {
 
 /// Installs or replaces the process-wide rolling log file sink (`0700` dir, `0600` files).
 pub fn init_log_file(path: PathBuf, max_bytes: u64) -> io::Result<()> {
-    let sink = LogSink::open(path, max_bytes)?;
+    init_log_file_with_backups(path, max_bytes, DEFAULT_MAX_LOG_BACKUPS)
+}
+
+/// Installs the rolling log sink with an explicit backup file count (`0` truncates in place).
+pub fn init_log_file_with_backups(
+    path: PathBuf,
+    max_bytes: u64,
+    max_backups: usize,
+) -> io::Result<()> {
+    let sink = LogSink::open_with_backups(path, max_bytes, max_backups)?;
     *sink_cell().lock().expect("client_log lock") = Some(sink);
     Ok(())
 }
@@ -114,14 +258,96 @@ pub fn warn(msg: impl AsRef<str>) {
     emit("WARN", msg.as_ref());
 }
 
+/// Logs a warning at most once per `window` for `key`, reporting suppressed repeat counts.
+pub fn warn_throttled(key: &str, window: Duration, msg: impl AsRef<str>) {
+    let suppressed = {
+        let mut guard = throttle_cell().lock().expect("client_log throttle lock");
+        guard.check_at(key, Instant::now(), window)
+    };
+    let Some(suppressed) = suppressed else {
+        return;
+    };
+    if suppressed == 0 {
+        emit("WARN", msg.as_ref());
+    } else {
+        let annotated = format!(
+            "{} (+{suppressed} suppressed in last {}s)",
+            msg.as_ref(),
+            window.as_secs()
+        );
+        emit("WARN", &annotated);
+    }
+}
+
+fn is_token_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'/' | b'?' | b'#' | b'\'' | b'"' | b')' | b']' | b',' | b';'
+        )
+}
+
+fn redact_marker(input: &str, marker: &str, case_insensitive: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let marker_len = marker.len();
+    let bytes = input.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let rem = &input[cursor..];
+        let matched = rem.len() >= marker_len
+            && if case_insensitive {
+                rem.as_bytes()[..marker_len].eq_ignore_ascii_case(marker.as_bytes())
+            } else {
+                rem.starts_with(marker)
+            };
+        if matched {
+            out.push_str(&rem[..marker_len]);
+            let mut end = cursor + marker_len;
+            while end < bytes.len() && !is_token_delimiter(bytes[end]) {
+                end += 1;
+            }
+            if end > cursor + marker_len {
+                out.push_str("<redacted>");
+            }
+            cursor = end;
+        } else {
+            let ch = rem.chars().next().expect("non-empty remainder");
+            out.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn clamp_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    const SUFFIX: &str = " ...[truncated]";
+    let keep = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = keep.min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&input[..end]);
+    out.push_str(SUFFIX);
+    out
+}
+
 fn sanitize_single_line(raw: &str) -> String {
-    raw.chars()
+    let normalized: String = raw
+        .chars()
         .map(|ch| match ch {
             '\r' | '\n' | '\t' => ' ',
             c if c.is_control() => ' ',
             c => c,
         })
-        .collect()
+        .collect();
+    let redacted = redact_marker(&normalized, "/api/sub/", false);
+    let redacted = redact_marker(&redacted, "/users/", false);
+    let redacted = redact_marker(&redacted, "Bearer ", true);
+    clamp_utf8_bytes(&redacted, MAX_LOG_LINE_BYTES)
 }
 
 /// Converts Unix epoch seconds into `(year, month, day)` using Hinnant's civil algorithm.
@@ -191,6 +417,27 @@ mod tests {
     }
 
     #[test]
+    fn redacts_tokens_and_clamps_long_utf8_lines() {
+        let raw = "fetch https://example.test/api/sub/secret-token-1?format=mihomo \
+                   and https://example.test/users/u-secret-2/xp-client with bearer abc123.def";
+        let clean = sanitize_single_line(raw);
+        assert!(
+            clean.contains("/api/sub/<redacted>?format=mihomo"),
+            "{clean}"
+        );
+        assert!(clean.contains("/users/<redacted>/xp-client"), "{clean}");
+        assert!(clean.contains("bearer <redacted>"), "{clean}");
+        assert!(!clean.contains("secret-token-1"), "{clean}");
+        assert!(!clean.contains("u-secret-2"), "{clean}");
+        assert!(!clean.contains("abc123.def"), "{clean}");
+
+        let long_utf8 = "节点".repeat(3_000);
+        let clamped = sanitize_single_line(&long_utf8);
+        assert!(clamped.len() <= MAX_LOG_LINE_BYTES);
+        assert!(clamped.ends_with(" ...[truncated]"));
+    }
+
+    #[test]
     fn creates_private_log_and_rotates_to_single_backup() {
         let dir = scratch_dir("rotate");
         let path = dir.join("nested").join("xp-client.log");
@@ -198,23 +445,17 @@ mod tests {
         let big = format!("{}\n", "x".repeat(600));
         sink.write_line(&big).expect("write 1");
         sink.write_line(&big).expect("write 2");
-        assert!(
-            sink.backup_path.exists(),
-            "backup file must exist after rotate"
-        );
+        let bak1 = sink.backup_path(1);
+        assert!(bak1.exists(), "backup file must exist after rotate");
         let cur = fs::read_to_string(&path).expect("read current");
-        let bak = fs::read_to_string(&sink.backup_path).expect("read backup");
+        let bak = fs::read_to_string(&bak1).expect("read backup");
         assert_eq!(cur.len(), 601);
         assert_eq!(bak.len(), 601);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let cur_mode = fs::metadata(&path).expect("cur meta").permissions().mode() & 0o777;
-            let bak_mode = fs::metadata(&sink.backup_path)
-                .expect("bak meta")
-                .permissions()
-                .mode()
-                & 0o777;
+            let bak_mode = fs::metadata(&bak1).expect("bak meta").permissions().mode() & 0o777;
             let dir_mode = fs::metadata(path.parent().unwrap())
                 .expect("dir meta")
                 .permissions()
@@ -225,5 +466,85 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotates_multiple_backups_and_prunes_stale_generations() {
+        let dir = scratch_dir("multi");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("xp-client.log");
+        fs::write(dir.join("xp-client.log.4"), "stale").expect("write stale");
+        let mut sink = LogSink::open_with_backups(path.clone(), 1024, 2).expect("open sink");
+        assert!(
+            !dir.join("xp-client.log.4").exists(),
+            "stale backup above max_backups must be pruned on open"
+        );
+        for tag in ['a', 'b', 'c', 'd'] {
+            sink.write_line(&format!("{}\n", tag.to_string().repeat(600)))
+                .expect("write");
+        }
+        assert!(fs::read_to_string(&path).unwrap().starts_with('d'));
+        assert!(
+            fs::read_to_string(sink.backup_path(1))
+                .unwrap()
+                .starts_with('c')
+        );
+        assert!(
+            fs::read_to_string(sink.backup_path(2))
+                .unwrap()
+                .starts_with('b')
+        );
+        assert!(!sink.backup_path(3).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&path, &sink.backup_path(1), &sink.backup_path(2)] {
+                let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_backups_truncates_active_file_in_place() {
+        let dir = scratch_dir("zero");
+        let path = dir.join("xp-client.log");
+        let mut sink = LogSink::open_with_backups(path.clone(), 1024, 0).expect("open sink");
+        sink.write_line(&format!("{}\n", "a".repeat(600)))
+            .expect("write 1");
+        sink.write_line(&format!("{}\n", "b".repeat(600)))
+            .expect("write 2");
+        assert!(fs::read_to_string(&path).unwrap().starts_with('b'));
+        assert!(!sink.backup_path(1).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throttle_tracker_suppresses_repeats_and_caps_keys() {
+        let mut tracker = ThrottleTracker::default();
+        let t0 = Instant::now();
+        let win = Duration::from_secs(10);
+        assert_eq!(tracker.check_at("k", t0, win), Some(0));
+        assert_eq!(
+            tracker.check_at("k", t0 + Duration::from_secs(2), win),
+            None
+        );
+        assert_eq!(
+            tracker.check_at("k", t0 + Duration::from_secs(5), win),
+            None
+        );
+        assert_eq!(
+            tracker.check_at("k", t0 + Duration::from_secs(10), win),
+            Some(2)
+        );
+        for i in 0..(MAX_THROTTLE_KEYS + 10) {
+            tracker.check_at(
+                &format!("key-{i}"),
+                t0 + Duration::from_millis(i as u64),
+                win,
+            );
+        }
+        assert!(tracker.entries.len() <= MAX_THROTTLE_KEYS);
     }
 }

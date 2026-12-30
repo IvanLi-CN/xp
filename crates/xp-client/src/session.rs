@@ -166,9 +166,12 @@ impl ClientSession {
 
     /// Switches routing mode, persists atomically, and hot-reloads the running snapshot.
     pub async fn set_routing_mode(&mut self, mode: RoutingMode) -> Result<()> {
+        let prev = self.config.routing.mode;
         let mut candidate = self.config.clone();
         candidate.routing.mode = mode;
-        self.commit_config(candidate).await
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!("routing mode changed: {prev:?} -> {mode:?}"));
+        Ok(())
     }
 
     /// Persists a manual selection for a `Select` policy group (including `GLOBAL`).
@@ -195,7 +198,11 @@ impl ClientSession {
                 candidate.selected.clear();
             }
         }
-        self.commit_config(candidate).await
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!(
+            "group selection updated: '{group_name}' -> '{member}'"
+        ));
+        Ok(())
     }
 
     /// Strictly validates and applies raw Mihomo local rule lines without losing comments.
@@ -215,6 +222,7 @@ impl ClientSession {
             })
             .count();
         self.commit_config(candidate).await?;
+        crate::client_log::info(format!("local rules updated: count={count}"));
         Ok(count)
     }
 
@@ -302,9 +310,22 @@ impl ClientSession {
         match result {
             Ok(count) => {
                 self.last_sync_error = None;
+                let kind = if self.config.projection.is_some() {
+                    "xp-client"
+                } else {
+                    "subscription"
+                };
+                crate::client_log::info(format!(
+                    "subscription imported: kind={kind} endpoints={count} groups={} \
+                     providers={} mode={:?}",
+                    self.config.routing.proxy_groups.len(),
+                    self.config.routing.rule_providers.len(),
+                    self.config.routing.mode,
+                ));
                 Ok(count)
             }
             Err(error) => {
+                crate::client_log::warn(format!("subscription import failed: {error:#}"));
                 self.last_sync_error = Some(format!("{error:#}"));
                 Err(error)
             }
