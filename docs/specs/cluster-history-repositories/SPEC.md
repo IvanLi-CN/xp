@@ -677,8 +677,8 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
   required 128 MiB/no-swap cgroup. This is an
   owner-dispatched GitHub Actions source/release-candidate gate; the workflow binds a clean commit
   and generated Web-shell archive by SHA before building, then uploads a SHA-bound attestation and
-  full workload log. The owner signs those two files into an evidence commit before release
-  publication; ordinary GitHub CI and the release workflow do not synthesize that evidence.
+  full workload log as `resource-evidence-<run_id>`. The release workflow verifies and consumes that
+  artifact directly; ordinary GitHub CI and the release workflow do not synthesize that evidence.
   musl 候选须通过 `candidate_target=x86_64-unknown-linux-musl` 在 Linux 原生 musl
   工具链下构建，并以实际候选运行资源工作负载。流程保留目标 SHA、ABI、版本、二进制
   和 SHA256；部署消费该 run 的已测二进制，不能以 GNU 证据替代另行构建的 musl 产物。
@@ -693,13 +693,18 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
   segment/byte
   10x results. Missing, malformed, or mismatched attestation fails closed before image, Web, or
   GitHub Release publication; generic CI and the release workflow cannot synthesize this evidence.
-  The dedicated resource-evidence workflow produces the raw run artifact, and the
-  release workflow accepts a v2 evidence commit whose only parent is the
-  target commit and whose only paths are `resource-evidence.json` and `resource-workload.log`;
-  pre-v2 evidence commits must be regenerated. Readiness
-  recomputes the log digest from those files and requires a GitHub-verified valid signature by the
-  pinned repository-owner signing key. The workflow is owner-triggered and retains the evidence
-  files and commit identity as release assets.
+  The dedicated `.github/workflows/resource-evidence.yml` workflow produces the
+  `resource-evidence-<run_id>` artifact on `main`, and the owner-triggered release workflow
+  verifies and consumes that artifact directly (auto-resolving for `head_sha` or pinning an optional
+  `resource_evidence_run_id`). It accepts only `completed`/`success` runs from `main` matching
+  `head_sha` (`push` or owner `workflow_dispatch`; because `resource-evidence.yml` pins
+  `github.workflow_sha == TARGET_SHA`, `workflow_dispatch` on `main` can regenerate an expired
+  artifact only while `head_sha` is still `main` tip, otherwise release from a newer `main` commit),
+  checks non-null repository and `workflow_run` binding, verifies the artifact digest when declared
+  (failing closed on empty or malformed digests), safely extracts exactly `resource-evidence.json`
+  and `resource-workload.log`, and runs `release_readiness.py` to recompute the log digest and
+  verify all v2 gates. The release retains both files and `resource-evidence-manifest.txt` as assets
+  (see ADR 0059).
 
 ## Resource and Quality Constraints
 
@@ -748,6 +753,7 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
 - [ADR 0037](../../adr/0037-separate-query-window-from-stored-metadata.md)
 - [ADR 0039](../../adr/0039-quarantined-source-stream-reset.md)
 - [ADR 0040](../../adr/0040-single-source-stream-table.md)
+- [ADR 0059](../../adr/0059-gha-resource-evidence-release-provenance.md)
 
 ## Recovery cluster preflight
 
