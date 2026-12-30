@@ -252,16 +252,50 @@ pub(super) fn build_blueprint_policy_inner(
     preferred_selected: Option<&str>,
     include_chains: bool,
 ) -> (Vec<Endpoint>, Vec<ProxyGroup>) {
-    let direct_only: Vec<&Endpoint> = endpoints
+    let mut sanitized_direct: Vec<Endpoint> = endpoints
         .iter()
         .filter(|ep| ep.server.dialer_proxy.is_none())
+        .cloned()
         .collect();
-    if direct_only.is_empty() {
+    if sanitized_direct.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
+    let mut used_names: BTreeSet<String> = sanitized_direct
+        .iter()
+        .map(|ep| ep.id.clone())
+        .chain(
+            sanitized_direct
+                .iter()
+                .filter(|ep| !is_fixed_blueprint_group_name(&ep.name))
+                .map(|ep| ep.name.clone()),
+        )
+        .chain(FIXED_BLUEPRINT_GROUP_NAMES.iter().map(|&n| n.to_owned()))
+        .collect();
+    let mut colliding_indices: Vec<usize> = sanitized_direct
+        .iter()
+        .enumerate()
+        .filter(|(_, ep)| is_fixed_blueprint_group_name(&ep.name))
+        .map(|(idx, _)| idx)
+        .collect();
+    colliding_indices.sort_by(|&a, &b| sanitized_direct[a].id.cmp(&sanitized_direct[b].id));
+    for idx in colliding_indices {
+        let base = format!("{}-node", sanitized_direct[idx].name);
+        let mut candidate = base.clone();
+        let mut seq = 2usize;
+        while crate::policy_groups::is_reserved_target_name(&candidate)
+            || is_fixed_blueprint_group_name(&candidate)
+            || !used_names.insert(candidate.clone())
+        {
+            candidate = format!("{base}-{seq}");
+            seq += 1;
+        }
+        sanitized_direct[idx].name = candidate;
+    }
+    let mut used_ids: BTreeSet<String> = sanitized_direct.iter().map(|ep| ep.id.clone()).collect();
+
     let mut grouped: BTreeMap<String, (String, Vec<&Endpoint>)> = BTreeMap::new();
-    for endpoint in &direct_only {
+    for endpoint in &sanitized_direct {
         let host = fallback_host_for_endpoint(endpoint);
         let node_key = endpoint
             .node_id
@@ -281,15 +315,8 @@ pub(super) fn build_blueprint_policy_inner(
             .entry(node_key)
             .or_insert_with(|| (label, Vec::new()))
             .1
-            .push(*endpoint);
+            .push(endpoint);
     }
-
-    let mut used_names: BTreeSet<String> = direct_only
-        .iter()
-        .flat_map(|ep| [ep.id.clone(), ep.name.clone()])
-        .chain(FIXED_BLUEPRINT_GROUP_NAMES.iter().map(|&n| n.to_owned()))
-        .collect();
-    let mut used_ids: BTreeSet<String> = direct_only.iter().map(|ep| ep.id.clone()).collect();
 
     let mut buckets: Vec<NodeBucket<'_>> = Vec::with_capacity(grouped.len());
     for (node_key, (label, mut eps)) in grouped {
@@ -317,22 +344,7 @@ pub(super) fn build_blueprint_policy_inner(
         (a.label.as_str(), a.group_name.as_str()).cmp(&(b.label.as_str(), b.group_name.as_str()))
     });
 
-    let mut output_endpoints: Vec<Endpoint> = direct_only.iter().map(|ep| (*ep).clone()).collect();
-    for ep in &mut output_endpoints {
-        if is_fixed_blueprint_group_name(&ep.name) {
-            let base = format!("{}-node", ep.name);
-            let mut candidate = base.clone();
-            let mut seq = 2usize;
-            while crate::policy_groups::is_reserved_target_name(&candidate)
-                || is_fixed_blueprint_group_name(&candidate)
-                || !used_names.insert(candidate.clone())
-            {
-                candidate = format!("{base}-{seq}");
-                seq += 1;
-            }
-            ep.name = candidate;
-        }
-    }
+    let mut chain_endpoints: Vec<Endpoint> = Vec::new();
     let mut relay_groups: Vec<ProxyGroup> = Vec::new();
     let mut node_entries: Vec<(String, Vec<String>)> = Vec::with_capacity(buckets.len());
 
@@ -382,7 +394,7 @@ pub(super) fn build_blueprint_policy_inner(
                             }
                         }
                         used_names.insert(chain_name.clone());
-                        output_endpoints.push(Endpoint {
+                        chain_endpoints.push(Endpoint {
                             id: chain_id.clone(),
                             name: chain_name,
                             node_id: ep.node_id.clone(),
@@ -401,6 +413,9 @@ pub(super) fn build_blueprint_policy_inner(
         }
         node_entries.push((bucket.group_name.clone(), member_ids));
     }
+
+    let mut output_endpoints = sanitized_direct;
+    output_endpoints.extend(chain_endpoints);
 
     let node_group_names: Vec<String> = node_entries.iter().map(|(n, _)| n.clone()).collect();
     let mut all_endpoint_ids = Vec::with_capacity(output_endpoints.len());
@@ -616,6 +631,74 @@ mod tests {
         let (out, _) = build_blueprint_policy_inner(&raw, None, false);
         assert_eq!(out[0].id, "ep-x2");
         assert_eq!(out[0].name, "Xbox-node");
+    }
+
+    #[test]
+    fn direct_blueprint_policy_disambiguates_chains_deterministically_and_idempotently() {
+        let raw = vec![
+            make_ep("ep-b", "Xbox", Some("n1"), Some("hk2")),
+            make_ep("ep-a", "Xbox", Some("n1"), Some("hk2")),
+            make_ep("ep-us", "us2-ss", Some("n2"), Some("us2")),
+        ];
+        let (out1, groups1) = build_blueprint_policy_inner(&raw, None, true);
+        let names1: BTreeMap<&str, &str> = out1
+            .iter()
+            .map(|ep| (ep.id.as_str(), ep.name.as_str()))
+            .collect();
+        assert_eq!(names1.get("ep-a"), Some(&"Xbox-node"));
+        assert_eq!(names1.get("ep-b"), Some(&"Xbox-node-2"));
+        assert_eq!(names1.get("ep-a-chain"), Some(&"Xbox-node-chain"));
+        assert_eq!(names1.get("ep-b-chain"), Some(&"Xbox-node-2-chain"));
+
+        let policy_endpoints1: Vec<PolicyEndpoint> = out1
+            .iter()
+            .map(|ep| PolicyEndpoint {
+                id: ep.id.clone(),
+                name: ep.name.clone(),
+            })
+            .collect();
+        CompiledGroups::compile_with_locks(
+            &groups1,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            PolicyContext {
+                endpoints: &policy_endpoints1,
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("first blueprint pass must compile");
+
+        let (out2, groups2) = build_blueprint_policy_inner(&out1, None, true);
+        let seq1: Vec<(&str, &str)> = out1
+            .iter()
+            .map(|ep| (ep.id.as_str(), ep.name.as_str()))
+            .collect();
+        let seq2: Vec<(&str, &str)> = out2
+            .iter()
+            .map(|ep| (ep.id.as_str(), ep.name.as_str()))
+            .collect();
+        assert_eq!(seq2, seq1);
+        assert_eq!(groups2.len(), groups1.len());
+
+        let policy_endpoints2: Vec<PolicyEndpoint> = out2
+            .iter()
+            .map(|ep| PolicyEndpoint {
+                id: ep.id.clone(),
+                name: ep.name.clone(),
+            })
+            .collect();
+        CompiledGroups::compile_with_locks(
+            &groups2,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            PolicyContext {
+                endpoints: &policy_endpoints2,
+                selected_endpoint: None,
+                legacy_server: false,
+            },
+        )
+        .expect("second blueprint pass must compile");
     }
 
     #[test]
