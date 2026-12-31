@@ -41,26 +41,14 @@ pub(crate) fn configure_local_sqlite(connection: &Connection) -> Result<(), rusq
     Ok(())
 }
 
-/// Reclaims up to `pages` free pages via `PRAGMA incremental_vacuum(pages)`.
+/// Reclaims up to `pages` free pages on an `INCREMENTAL` database via `PRAGMA incremental_vacuum`.
 ///
 /// Returns `true` when free pages still remain after draining this bounded budget.
-#[cfg(test)]
-fn reclaim_free_pages(connection: &Connection, pages: u32) -> Result<bool, rusqlite::Error> {
-    // SQLite treats `PRAGMA incremental_vacuum(0)` as unbounded.
-    if pages == 0 {
-        return Ok(false);
-    }
-    let auto_vacuum: i64 = connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
-    if auto_vacuum != AUTO_VACUUM_INCREMENTAL {
-        return Ok(false);
-    }
-    reclaim_free_pages_incremental(connection, pages)
-}
-
 fn reclaim_free_pages_incremental(
     connection: &Connection,
     pages: u32,
 ) -> Result<bool, rusqlite::Error> {
+    // SQLite treats `PRAGMA incremental_vacuum(0)` as unbounded.
     if pages == 0 {
         return Ok(false);
     }
@@ -292,9 +280,9 @@ mod tests {
         };
         let before = free();
         assert!(before > INCREMENTAL_VACUUM_PAGES * 2);
-        assert!(!reclaim_free_pages(&conn, 0).unwrap());
+        assert!(!reclaim_free_pages_incremental(&conn, 0).unwrap());
         assert_eq!(free(), before);
-        assert!(reclaim_free_pages(&conn, INCREMENTAL_VACUUM_PAGES).unwrap());
+        assert!(reclaim_free_pages_incremental(&conn, INCREMENTAL_VACUUM_PAGES).unwrap());
         assert_eq!(before - free(), INCREMENTAL_VACUUM_PAGES);
 
         let none_conn = Connection::open_in_memory().unwrap();
@@ -305,7 +293,18 @@ mod tests {
                  DELETE FROM fixture;",
             )
             .unwrap();
-        assert!(!reclaim_free_pages(&none_conn, INCREMENTAL_VACUUM_PAGES).unwrap());
+        let none_before: u32 = none_conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(none_before > 0);
+        assert_eq!(
+            maintain_local_sqlite(&none_conn, Path::new("."), INCREMENTAL_VACUUM_PAGES, false),
+            MaintenanceStep::default()
+        );
+        let none_after: u32 = none_conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(none_after, none_before);
     }
 
     #[test]

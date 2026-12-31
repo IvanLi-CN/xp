@@ -225,10 +225,10 @@ mod tests {
                     .unwrap();
             }
             for (run_id, expires_at, state) in [
-                ("expired-interrupted", now - 901, "interrupted"),
-                ("expired-succeeded", now - 901, "succeeded"),
-                ("recent-interrupted", now - 60, "interrupted"),
-                ("recent-succeeded", now - 60, "succeeded"),
+                ("expired-interrupted", now - 900, "interrupted"),
+                ("expired-succeeded", now - 900, "succeeded"),
+                ("recent-interrupted", now - 899, "interrupted"),
+                ("recent-succeeded", now - 899, "succeeded"),
                 ("active-running", now + 300, "running"),
             ] {
                 runtime

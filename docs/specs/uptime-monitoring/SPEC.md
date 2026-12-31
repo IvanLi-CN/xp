@@ -88,7 +88,8 @@ Raft 也不应承载高频 Observation。
   ad-hoc `uptime_runs`（该表无 `enqueued` 列，按 `(created_at_unix_seconds, run_id)` 索引）及超过过期时间加 15
   分钟墓碑窗口的 `uptime_draft_tests`（不限状态）与过期 `uptime_draft_test_idempotency`。后台任务在
   `spawn_blocking` 中运行（初始延迟 5 秒、排空 5 秒、空闲 60 秒），五张表均按每表每批最多 1,000 条清理且计入
-  `has_more_rows`，不触碰未入队积压。该库新库启用 `auto_vacuum = INCREMENTAL`，配置
+  `has_more_rows`（`uptime_draft_tests` 的过期清理与超 `10,000` 条 `interrupted` 墓碑溢出清理共享同表每批
+  1,000 条预算），不触碰未入队积压。该库新库启用 `auto_vacuum = INCREMENTAL`，配置
   `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB` 与有界增量 vacuum（空闲 64 页、排空 512 页）；存量
   `NONE` 库在本轮过期清理每表少于 1,000 条、活跃字节 `<= 32 MiB` 且 `XP_DATA_DIR` 与 SQLite 可写临时目录
   （`SQLITE_TMPDIR`、`TMPDIR`、`/var/tmp`、`/usr/tmp`、`/tmp`、`.`）可用空间均 `>= 3 × live_bytes + 32 MiB`

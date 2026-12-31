@@ -359,22 +359,29 @@ pub(super) fn cleanup_expired_draft_tests_with_limit(
          )",
         params![i64::try_from(tombstone_cutoff).unwrap_or(i64::MAX), limit],
     )?;
-    let deleted_overflow = connection.execute(
-        "DELETE FROM uptime_draft_tests
-         WHERE rowid IN (
-             SELECT rowid FROM uptime_draft_tests
-             WHERE state = 'interrupted'
-               AND rowid NOT IN (
-                   SELECT rowid FROM uptime_draft_tests
-                   WHERE state = 'interrupted'
-                   ORDER BY expires_at_unix_seconds DESC
-                   LIMIT ?1
-               )
-             LIMIT ?2
-         )",
-        params![MAX_DRAFT_TEST_TOMBSTONES, limit],
-    )?;
-    Ok(deleted_idempotency >= cap || deleted_drafts >= cap || deleted_overflow >= cap)
+    let remaining_draft_budget = cap.saturating_sub(deleted_drafts);
+    let deleted_overflow = if remaining_draft_budget == 0 {
+        0
+    } else {
+        let overflow_limit = i64::try_from(remaining_draft_budget).unwrap_or(i64::MAX);
+        connection.execute(
+            "DELETE FROM uptime_draft_tests
+             WHERE rowid IN (
+                 SELECT rowid FROM uptime_draft_tests
+                 WHERE state = 'interrupted'
+                   AND rowid NOT IN (
+                       SELECT rowid FROM uptime_draft_tests
+                       WHERE state = 'interrupted'
+                       ORDER BY expires_at_unix_seconds DESC, rowid DESC
+                       LIMIT ?1
+                   )
+                 ORDER BY expires_at_unix_seconds ASC, rowid ASC
+                 LIMIT ?2
+             )",
+            params![MAX_DRAFT_TEST_TOMBSTONES, overflow_limit],
+        )?
+    };
+    Ok(deleted_idempotency >= cap || deleted_drafts.saturating_add(deleted_overflow) >= cap)
 }
 
 fn draft_test_state_name(state: &DraftClusterTestState) -> &'static str {
