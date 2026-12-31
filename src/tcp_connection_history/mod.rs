@@ -276,7 +276,6 @@ impl TcpConnectionHistoryStore {
             params![node_id, cutoff],
         )?;
         tx.commit()?;
-        maintain_local_sqlite(&self.conn, &self.data_dir, INCREMENTAL_VACUUM_PAGES, true);
         Ok(())
     }
 
@@ -530,7 +529,6 @@ impl TcpConnectionHistoryStore {
             )?;
             tx.commit()?;
         }
-        maintain_local_sqlite(&self.conn, &self.data_dir, INCREMENTAL_VACUUM_PAGES, true);
         Ok(())
     }
 
@@ -843,6 +841,7 @@ fn persist_connections_minute_with_budget(
     }
     store.record_minute(node_id, minute, sample)?;
     store.refresh_rollups_for_minute(node_id, minute)?;
+    maintain_local_sqlite(&store.conn, &store.data_dir, INCREMENTAL_VACUUM_PAGES, true);
     Ok(true)
 }
 

@@ -108,17 +108,80 @@ impl UptimeHandle {
         snapshot_hash: &str,
         now: u64,
     ) -> Result<DraftTestCreateOutcome, rusqlite::Error> {
-        let mut runtime = self.inner.lock().await;
-        cleanup_expired_draft_tests_with_limit(
-            &runtime.connection,
-            now,
-            super::retention::PRUNE_BATCH_LIMIT,
-        )?;
-        let Some(idempotency_key_hash) = idempotency_key_hash else {
-            let payload = serde_json::to_vec(run)
+        let inner = std::sync::Arc::clone(&self.inner);
+        let run = run.clone();
+        let caller_fingerprint = caller_fingerprint.to_owned();
+        let idempotency_key_hash = idempotency_key_hash.map(str::to_owned);
+        let snapshot_hash = snapshot_hash.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut runtime = inner.blocking_lock();
+            cleanup_expired_draft_tests_with_limit(
+                &runtime.connection,
+                now,
+                super::retention::PRUNE_BATCH_LIMIT,
+            )?;
+            let Some(idempotency_key_hash) = idempotency_key_hash else {
+                let payload = serde_json::to_vec(&run)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                runtime.connection.execute(
+                    "INSERT INTO uptime_draft_tests
+                         (run_id, expires_at_unix_seconds, state, payload)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        run.run_id,
+                        i64::try_from(run.expires_at_unix_seconds).unwrap_or(i64::MAX),
+                        draft_test_state_name(&run.state),
+                        payload,
+                    ],
+                )?;
+                return Ok(DraftTestCreateOutcome::Created(run));
+            };
+
+            let transaction = runtime.connection.transaction()?;
+            let existing: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT run_id, snapshot_hash
+                     FROM uptime_draft_test_idempotency
+                     WHERE caller_fingerprint = ?1 AND key_hash = ?2
+                       AND expires_at_unix_seconds > ?3",
+                    params![
+                        caller_fingerprint,
+                        idempotency_key_hash,
+                        i64::try_from(now).unwrap_or(i64::MAX),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_run_id, existing_snapshot_hash)) = existing {
+                if existing_snapshot_hash != snapshot_hash {
+                    transaction.rollback()?;
+                    return Ok(DraftTestCreateOutcome::IdempotencyConflict);
+                }
+                let payload: Option<Vec<u8>> = transaction
+                    .query_row(
+                        "SELECT payload FROM uptime_draft_tests WHERE run_id = ?1",
+                        [existing_run_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(payload) = payload {
+                    let existing_run = serde_json::from_slice(&payload).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Blob,
+                            Box::new(error),
+                        )
+                    })?;
+                    transaction.rollback()?;
+                    return Ok(DraftTestCreateOutcome::Existing(existing_run));
+                }
+            }
+
+            let payload = serde_json::to_vec(&run)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            runtime.connection.execute(
-                "INSERT INTO uptime_draft_tests (run_id, expires_at_unix_seconds, state, payload)
+            transaction.execute(
+                "INSERT INTO uptime_draft_tests
+                     (run_id, expires_at_unix_seconds, state, payload)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
                     run.run_id,
@@ -127,71 +190,28 @@ impl UptimeHandle {
                     payload,
                 ],
             )?;
-            return Ok(DraftTestCreateOutcome::Created(run.clone()));
-        };
-
-        let transaction = runtime.connection.transaction()?;
-        let existing: Option<(String, String)> = transaction
-            .query_row(
-                "SELECT run_id, snapshot_hash
-                 FROM uptime_draft_test_idempotency
-                 WHERE caller_fingerprint = ?1 AND key_hash = ?2
-                   AND expires_at_unix_seconds > ?3",
+            transaction.execute(
+                "INSERT OR REPLACE INTO uptime_draft_test_idempotency
+                 (caller_fingerprint, key_hash, snapshot_hash, run_id, expires_at_unix_seconds)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     caller_fingerprint,
                     idempotency_key_hash,
-                    i64::try_from(now).unwrap_or(i64::MAX),
+                    snapshot_hash,
+                    run.run_id,
+                    i64::try_from(run.expires_at_unix_seconds).unwrap_or(i64::MAX),
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((existing_run_id, existing_snapshot_hash)) = existing {
-            if existing_snapshot_hash != snapshot_hash {
-                transaction.rollback()?;
-                return Ok(DraftTestCreateOutcome::IdempotencyConflict);
-            }
-            let payload: Vec<u8> = transaction.query_row(
-                "SELECT payload FROM uptime_draft_tests WHERE run_id = ?1",
-                [existing_run_id],
-                |row| row.get(0),
             )?;
-            let existing_run = serde_json::from_slice(&payload).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Blob,
-                    Box::new(error),
-                )
-            })?;
-            transaction.rollback()?;
-            return Ok(DraftTestCreateOutcome::Existing(existing_run));
-        }
-
-        let payload = serde_json::to_vec(run)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        transaction.execute(
-            "INSERT INTO uptime_draft_tests (run_id, expires_at_unix_seconds, state, payload)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                run.run_id,
-                i64::try_from(run.expires_at_unix_seconds).unwrap_or(i64::MAX),
-                draft_test_state_name(&run.state),
-                payload,
-            ],
-        )?;
-        transaction.execute(
-            "INSERT OR REPLACE INTO uptime_draft_test_idempotency
-             (caller_fingerprint, key_hash, snapshot_hash, run_id, expires_at_unix_seconds)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                caller_fingerprint,
-                idempotency_key_hash,
-                snapshot_hash,
-                run.run_id,
-                i64::try_from(run.expires_at_unix_seconds).unwrap_or(i64::MAX),
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(DraftTestCreateOutcome::Created(run.clone()))
+            transaction.commit()?;
+            Ok(DraftTestCreateOutcome::Created(run))
+        })
+        .await
+        .map_err(|error| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
+                Some(format!("draft test task failed: {error}")),
+            )
+        })?
     }
 
     pub async fn draft_test(
@@ -344,7 +364,7 @@ pub(super) fn cleanup_expired_draft_tests_with_limit(
     )
 }
 
-pub(super) fn cleanup_expired_draft_tests_with_limits(
+fn cleanup_expired_draft_tests_with_limits(
     connection: &Connection,
     now_unix_seconds: u64,
     batch_limit: usize,
@@ -548,5 +568,80 @@ mod tests {
                 .unwrap();
         }
         assert!(cleanup_expired_draft_tests_with_limits(&runtime.connection, now, 2, 2).unwrap());
+    }
+
+    #[tokio::test]
+    async fn retrying_unexpired_key_after_overflow_eviction_recreates_instead_of_erroring() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = UptimeHandle::load(dir.path()).unwrap();
+        let now = 200_000_u64;
+        let caller = "caller-b";
+        let key = "key-evicted";
+        let evicted_id = xp_test_fixtures::primary_probe_run_id();
+        let newer_id = xp_test_fixtures::secondary_probe_run_id();
+        let expires_at = now + DRAFT_TEST_TTL_SECONDS;
+        {
+            let runtime = handle.inner.lock().await;
+            for (run_id, exp) in [(evicted_id, expires_at), ("newer-int", expires_at + 10)] {
+                runtime
+                    .connection
+                    .execute(
+                        "INSERT INTO uptime_draft_tests
+                             (run_id, expires_at_unix_seconds, state, payload)
+                         VALUES (?1, ?2, 'interrupted', X'7B7D')",
+                        params![run_id, exp as i64],
+                    )
+                    .unwrap();
+            }
+            runtime
+                .connection
+                .execute(
+                    "INSERT INTO uptime_draft_test_idempotency
+                         (caller_fingerprint, key_hash, snapshot_hash, run_id,
+                          expires_at_unix_seconds)
+                     VALUES (?1, ?2, 'snap-same', ?3, ?4)",
+                    params![caller, key, evicted_id, expires_at as i64],
+                )
+                .unwrap();
+            cleanup_expired_draft_tests_with_limits(&runtime.connection, now, 2, 1).unwrap();
+            let remaining: Option<String> = runtime
+                .connection
+                .query_row(
+                    "SELECT run_id FROM uptime_draft_tests WHERE run_id = ?1",
+                    [evicted_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert!(remaining.is_none());
+        }
+
+        let run = sample_draft(now, expires_at);
+        let conflict = handle
+            .create_draft_test_idempotent(&run, caller, Some(key), "snap-different", now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            conflict,
+            DraftTestCreateOutcome::IdempotencyConflict
+        ));
+
+        let recreated = handle
+            .create_draft_test_idempotent(&run, caller, Some(key), "snap-same", now)
+            .await
+            .unwrap();
+        assert!(matches!(recreated, DraftTestCreateOutcome::Created(_)));
+
+        let runtime = handle.inner.lock().await;
+        let stored_run_id: String = runtime
+            .connection
+            .query_row(
+                "SELECT run_id FROM uptime_draft_test_idempotency
+                 WHERE caller_fingerprint = ?1 AND key_hash = ?2",
+                params![caller, key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_run_id, newer_id);
     }
 }

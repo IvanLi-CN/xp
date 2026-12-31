@@ -4,12 +4,11 @@ use chrono::{TimeZone, Utc};
 use rusqlite::Connection;
 
 use super::{
-    ConnectionClass, FullSiteMinuteSample, STORE_FILE, TcpConnectionHistoryStore, deleted_subjects,
-    persist_connections_minute_with_budget, test_support::deleted_registry,
+    ConnectionClass, FullSiteMinuteSample, STORE_FILE, TcpConnectionHistoryStore,
+    persist_connections_minute, persist_connections_minute_with_budget,
 };
 use crate::{
-    sqlite_maintenance::{DRAIN_VACUUM_PAGES, TEST_CHECKPOINT_PAGES, TEST_RETAINED_JOURNAL_BYTES},
-    tcp_connection_history::test_support::legacy_usage,
+    sqlite_maintenance::DRAIN_VACUUM_PAGES, tcp_connection_history::test_support::legacy_usage,
 };
 
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
@@ -19,16 +18,6 @@ fn sample_for(endpoint: &str) -> FullSiteMinuteSample {
     let mut counts = BTreeMap::new();
     counts.insert((ConnectionClass::Inbound, endpoint.to_owned()), 2);
     FullSiteMinuteSample::new(counts, false, false, vec![ConnectionClass::Inbound])
-}
-
-#[test]
-fn registry_filter_is_scoped_to_the_node() {
-    let registry = deleted_registry();
-    let deleted = deleted_subjects(&registry, xp_test_fixtures::label_node1_variant2());
-    assert_eq!(
-        deleted[&ConnectionClass::Inbound],
-        vec![xp_test_fixtures::endpoint_fixtureinline_a().to_string()]
-    );
 }
 
 #[test]
@@ -58,14 +47,14 @@ fn tcp_connection_history_store_uses_incremental_vacuum_and_converts_legacy() {
             .conn
             .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        i64::from(TEST_CHECKPOINT_PAGES)
+        256
     );
     assert_eq!(
         fresh_store
             .conn
             .query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        TEST_RETAINED_JOURNAL_BYTES
+        1024 * 1024
     );
     drop(fresh_store);
 
@@ -96,13 +85,18 @@ fn tcp_connection_history_store_uses_incremental_vacuum_and_converts_legacy() {
         .unwrap();
     drop(legacy_conn);
 
-    let mut legacy_store = TcpConnectionHistoryStore::open(legacy_dir.path()).unwrap();
     let sample = sample_for(endpoint);
-    legacy_store.record_minute(node, minute, &sample).unwrap();
-    legacy_store
-        .refresh_rollups_for_minute(node, minute)
-        .unwrap();
-    drop(legacy_store);
+    let prior_legacy = legacy_usage(minute - chrono::Duration::minutes(1));
+    assert!(
+        persist_connections_minute(
+            legacy_dir.path(),
+            node,
+            minute,
+            &prior_legacy,
+            Some(&sample)
+        )
+        .unwrap()
+    );
 
     let check = TcpConnectionHistoryStore::open(legacy_dir.path()).unwrap();
     assert_eq!(

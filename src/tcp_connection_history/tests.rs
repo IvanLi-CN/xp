@@ -128,6 +128,16 @@ fn deleted_endpoint_subjects_are_removed_without_touching_total() {
 }
 
 #[test]
+fn registry_filter_is_scoped_to_the_node() {
+    let registry = deleted_registry();
+    let deleted = deleted_subjects(&registry, xp_test_fixtures::label_node1_variant2());
+    assert_eq!(
+        deleted[&ConnectionClass::Inbound],
+        vec![xp_test_fixtures::endpoint_fixtureinline_a().to_string()]
+    );
+}
+
+#[test]
 fn tcp_port_map_ignores_udp_only_hysteria2_endpoints() {
     let vless = Endpoint {
         endpoint_id: xp_test_fixtures::endpoint_fixtureinline_a().to_string(),

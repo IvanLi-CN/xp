@@ -203,12 +203,25 @@ impl SourceRecordBatch {
             .resource_monitoring
             .mark_gaps_enqueued(&self.resource_gap_ids)
             .await;
-        if let Err(err) = crate::tcp_connection_history::mark_daily_payloads_delivered(
-            &state.config.data_dir,
-            &state.cluster.node_id,
-            &self.tcp_connection_daily_buckets,
-        ) {
-            tracing::warn!(%err, "failed to mark tcp connection daily buckets delivered");
+        if !self.tcp_connection_daily_buckets.is_empty() {
+            let data_dir = state.config.data_dir.clone();
+            let node_id = state.cluster.node_id.clone();
+            let buckets = self.tcp_connection_daily_buckets.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::tcp_connection_history::mark_daily_payloads_delivered(
+                    &data_dir, &node_id, &buckets,
+                )
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "failed to mark tcp connection daily buckets delivered");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "tcp connection daily delivery task failed");
+                }
+            }
         }
     }
 }
@@ -455,11 +468,14 @@ pub(super) async fn source_records(
             false,
         )?);
     }
-    let tcp_connection_daily = crate::tcp_connection_history::pending_daily_payloads(
-        &state.config.data_dir,
-        &state.cluster.node_id,
-        16,
-    )
+    let data_dir = state.config.data_dir.clone();
+    let node_id = state.cluster.node_id.clone();
+    let tcp_connection_daily = tokio::task::spawn_blocking(move || {
+        crate::tcp_connection_history::pending_daily_payloads(&data_dir, &node_id, 16)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
     .unwrap_or_default();
     let tcp_connection_daily_buckets = tcp_connection_daily
         .iter()

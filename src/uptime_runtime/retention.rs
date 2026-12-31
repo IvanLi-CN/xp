@@ -106,7 +106,6 @@ impl UptimeHandle {
 mod tests {
     use super::*;
     use crate::{
-        sqlite_maintenance::TEST_RETAINED_JOURNAL_BYTES,
         uptime_monitor::{Observation, ObservationError, ObservationOutcome},
         uptime_runtime::{AdHocRun, AdHocRunState},
     };
@@ -531,6 +530,6 @@ mod tests {
             .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
-        assert_eq!(limit, TEST_RETAINED_JOURNAL_BYTES);
+        assert_eq!(limit, 1024 * 1024);
     }
 }

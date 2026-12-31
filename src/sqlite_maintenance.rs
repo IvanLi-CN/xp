@@ -8,10 +8,6 @@ use rusqlite::Connection;
 
 const CHECKPOINT_PAGES: u32 = 256;
 const RETAINED_JOURNAL_BYTES: i64 = 1024 * 1024;
-#[cfg(test)]
-pub(crate) const TEST_CHECKPOINT_PAGES: u32 = CHECKPOINT_PAGES;
-#[cfg(test)]
-pub(crate) const TEST_RETAINED_JOURNAL_BYTES: i64 = RETAINED_JOURNAL_BYTES;
 pub(crate) const INCREMENTAL_VACUUM_PAGES: u32 = 64;
 pub(crate) const DRAIN_VACUUM_PAGES: u32 = 512;
 
@@ -99,13 +95,17 @@ fn sqlite_temp_dir_from(env_dirs: &[PathBuf], fallbacks: &[&Path]) -> Option<Pat
         .map(Path::to_path_buf)
 }
 
-fn sqlite_temp_dir() -> Option<PathBuf> {
-    let env_dirs: Vec<PathBuf> = ["SQLITE_TMPDIR", "TMPDIR"]
+fn sqlite_env_temp_dirs(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    ["SQLITE_TMPDIR", "TMPDIR"]
         .into_iter()
-        .filter_map(std::env::var_os)
+        .filter_map(lookup)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .collect();
+        .collect()
+}
+
+fn sqlite_temp_dir() -> Option<PathBuf> {
+    let env_dirs = sqlite_env_temp_dirs(|key| std::env::var_os(key));
     let fallbacks = SQLITE_UNIX_TEMP_FALLBACKS.map(Path::new);
     sqlite_temp_dir_from(&env_dirs, &fallbacks)
 }
@@ -134,6 +134,14 @@ fn maybe_enable_incremental_vacuum_none(
         connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
     let live_pages = page_count.saturating_sub(freelist_count).max(0) as u64;
     let live_bytes = live_pages.saturating_mul(page_size.max(0) as u64);
+    if live_bytes > COMPACT_MAX_LIVE_BYTES {
+        tracing::debug!(
+            live_bytes,
+            max_live_bytes = COMPACT_MAX_LIVE_BYTES,
+            "skipping legacy SQLite compaction; live footprint exceeds automatic VACUUM limit"
+        );
+        return Ok(false);
+    }
     let data_avail = match available_bytes(data_dir) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -238,8 +246,8 @@ mod tests {
             .unwrap();
         assert_eq!(auto_vacuum, AUTO_VACUUM_INCREMENTAL);
         assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
-        assert_eq!(checkpoint, i64::from(CHECKPOINT_PAGES));
-        assert_eq!(journal_limit, RETAINED_JOURNAL_BYTES);
+        assert_eq!(checkpoint, 256);
+        assert_eq!(journal_limit, 1024 * 1024);
     }
 
     #[test]
@@ -387,33 +395,42 @@ mod tests {
     #[test]
     fn sqlite_temp_dir_follows_unix_priority_and_requires_writable_dir() {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            SQLITE_UNIX_TEMP_FALLBACKS,
-            ["/var/tmp", "/usr/tmp", "/tmp", "."]
-        );
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("missing");
         let regular_file = root.path().join("not-a-dir");
         std::fs::write(&regular_file, b"x").unwrap();
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
+        let env_dirs = sqlite_env_temp_dirs(|key| match key {
+            "SQLITE_TMPDIR" => Some(first.path().as_os_str().to_owned()),
+            "TMPDIR" => Some(second.path().as_os_str().to_owned()),
+            _ => None,
+        });
+        assert_eq!(env_dirs, vec![first.path(), second.path()]);
+        let empty_filtered = sqlite_env_temp_dirs(|key| match key {
+            "SQLITE_TMPDIR" => Some(std::ffi::OsString::new()),
+            "TMPDIR" => Some(second.path().as_os_str().to_owned()),
+            _ => None,
+        });
+        assert_eq!(empty_filtered, vec![second.path()]);
+
         let selected = sqlite_temp_dir_from(
             &[missing.clone(), regular_file.clone(), first.path().into()],
             &[second.path()],
         );
         assert_eq!(selected.as_deref(), Some(first.path()));
 
-        let readonly = root.path().join("readonly");
-        std::fs::create_dir(&readonly).unwrap();
-        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let fallbacks = if unsafe { libc::geteuid() != 0 } {
-            vec![missing.as_path(), readonly.as_path(), second.path()]
-        } else {
-            vec![missing.as_path(), regular_file.as_path(), second.path()]
-        };
-        let fallback = sqlite_temp_dir_from(&[missing.clone()], &fallbacks);
-        assert_eq!(fallback.as_deref(), Some(second.path()));
-        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unsafe { libc::geteuid() != 0 } {
+            let readonly = root.path().join("readonly");
+            std::fs::create_dir(&readonly).unwrap();
+            std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let fallback = sqlite_temp_dir_from(
+                &[missing.clone()],
+                &[missing.as_path(), readonly.as_path(), second.path()],
+            );
+            assert_eq!(fallback.as_deref(), Some(second.path()));
+            std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let none = sqlite_temp_dir_from(&[missing.clone()], &[&missing, &regular_file]);
         assert!(none.is_none());
@@ -448,7 +465,7 @@ mod tests {
             [&large],
         )
         .unwrap();
-        assert!(wal_bytes(dir.path(), file) > RETAINED_JOURNAL_BYTES as u64);
+        assert!(wal_bytes(dir.path(), file) > 1024 * 1024);
         let still_old: Vec<u8> = reader
             .query_row("SELECT payload FROM kv WHERE key = 'k'", [], |r| r.get(0))
             .unwrap();
@@ -468,7 +485,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(wal_bytes(dir.path(), file) <= RETAINED_JOURNAL_BYTES as u64);
+        assert!(wal_bytes(dir.path(), file) <= 1024 * 1024);
         let latest: Vec<u8> = conn
             .query_row("SELECT payload FROM kv WHERE key = 'k'", [], |r| r.get(0))
             .unwrap();

@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            crate::sqlite_maintenance::TEST_RETAINED_JOURNAL_BYTES
+            1024 * 1024
         );
         drop(store);
 
@@ -777,9 +777,8 @@ mod tests {
             "expected bounded freelist drop: before={free_before}, after={free_after}"
         );
         assert!(
-            free_before - free_after
-                <= i64::from(crate::sqlite_maintenance::INCREMENTAL_VACUUM_PAGES) + 16,
-            "expected bounded reclaim: before={free_before}, after={free_after}"
+            free_before - free_after <= 64,
+            "expected bounded reclaim <= 64: before={free_before}, after={free_after}"
         );
 
         // Verify allow_legacy_compact = false never compacts a legacy NONE database.

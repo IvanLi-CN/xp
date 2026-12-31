@@ -1329,6 +1329,7 @@ ${XP_DATA_DIR}/
   state.json
   usage.json
   history.sqlite3
+  uptime.sqlite3
   tcp_connections.sqlite3
   node_history_cache.json
   inbound_ip_usage.json
@@ -1364,8 +1365,8 @@ Notes:
   through the admin repository endpoints; requests have a bounded range, page size and cursor, so
   the endpoints are not an arbitrary SQL or bulk-export interface.
 - The three node-local SQLite stores (`uptime.sqlite3`, `resource_metrics.sqlite3`, and
-  `tcp_connections.sqlite3`) share `history.sqlite3`'s baseline WAL and incremental-vacuum defaults
-  on new databases (`auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 256`,
+  `tcp_connections.sqlite3`) use the same baseline WAL and incremental-vacuum defaults as
+  `history.sqlite3` on new databases (`auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 256`,
   `journal_size_limit = 1 MiB`, and bounded incremental vacuum), and add a one-time space-guarded
   `VACUUM` conversion for legacy `auto_vacuum = NONE` copies when `live_bytes <= 32 MiB` and free
   space on both `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`,

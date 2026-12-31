@@ -149,32 +149,28 @@ fn maintenance_sleep_secs(result: &Result<bool, rusqlite::Error>) -> u64 {
 }
 
 fn spawn_uptime_maintenance_worker(uptime: UptimeHandle) -> tokio::task::JoinHandle<()> {
-    spawn_uptime_maintenance_loop(
-        uptime,
-        #[cfg(test)]
-        None,
-    )
+    tokio::spawn(run_uptime_maintenance_loop(move |draining| {
+        let uptime = uptime.clone();
+        async move {
+            let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
+            uptime.maintain_retention(now, draining).await
+        }
+    }))
 }
 
-fn spawn_uptime_maintenance_loop(
-    uptime: UptimeHandle,
-    #[cfg(test)] cycle_done: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
-        let mut draining = false;
-        loop {
-            let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
-            let result = uptime.maintain_retention(now, draining).await;
-            draining = matches!(result, Ok(true));
-            #[cfg(test)]
-            if let Some(tx) = &cycle_done {
-                let _ = tx.send(draining);
-            }
-            let sleep_secs = maintenance_sleep_secs(&result);
-            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
-        }
-    })
+async fn run_uptime_maintenance_loop<F, Fut>(mut run_cycle: F)
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, rusqlite::Error>>,
+{
+    tokio::time::sleep(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
+    let mut draining = false;
+    loop {
+        let result = run_cycle(draining).await;
+        draining = matches!(result, Ok(true));
+        let sleep_secs = maintenance_sleep_secs(&result);
+        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+    }
 }
 
 /// Marks one `(monitor, slot)` as scheduled in this process until its task finishes. The tick
@@ -566,11 +562,9 @@ pub(super) fn is_scheduled_on_local_node(
 
 #[cfg(test)]
 mod tests {
-    use super::super::retention::LOCAL_UPTIME_RETENTION_SECONDS;
     use super::{
-        InFlightSlotGuard, MAINTENANCE_DRAIN_INTERVAL_SECS, MAINTENANCE_IDLE_INTERVAL_SECS,
-        MAINTENANCE_INITIAL_DELAY_SECS, SlotCheck, maintenance_sleep_secs, run_due_monitor,
-        settle_after_wait, spawn_uptime_maintenance_loop, wait_for_slot_open,
+        InFlightSlotGuard, SlotCheck, maintenance_sleep_secs, run_due_monitor,
+        run_uptime_maintenance_loop, settle_after_wait, wait_for_slot_open,
     };
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -668,73 +662,67 @@ mod tests {
 
     #[test]
     fn maintenance_sleep_secs_drains_on_rows_or_free_pages_and_idles_otherwise() {
+        assert_eq!(maintenance_sleep_secs(&Ok(false)), 60);
+        assert_eq!(maintenance_sleep_secs(&Ok(true)), 5);
         assert_eq!(
-            maintenance_sleep_secs(&Ok(false)),
-            MAINTENANCE_IDLE_INTERVAL_SECS
+            maintenance_sleep_secs(&Err(rusqlite::Error::InvalidQuery)),
+            60
         );
-        assert_eq!(
-            maintenance_sleep_secs(&Ok(true)),
-            MAINTENANCE_DRAIN_INTERVAL_SECS
-        );
-        let err = Err(rusqlite::Error::InvalidQuery);
-        assert_eq!(maintenance_sleep_secs(&err), MAINTENANCE_IDLE_INTERVAL_SECS);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn maintenance_worker_prunes_after_initial_delay() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let handle = super::super::UptimeHandle::load(dir.path()).unwrap();
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
-        let old = now - LOCAL_UPTIME_RETENTION_SECONDS - 600;
-        let obs = crate::uptime_monitor::Observation {
-            monitor_id: "monitor".to_owned(),
-            revision: 1,
-            observer_node_id: "node".to_owned(),
-            observer_set_node_ids: vec!["node".to_owned()],
-            expected_observer_count: 1,
-            slot_unix_seconds: old,
-            observed_at_unix_seconds: old,
-            outcome: crate::uptime_monitor::ObservationOutcome::Success,
-            error: None,
-            latency_ms: Some(xp_test_fixtures::number_value4()),
-            status_code: Some(200),
-            packet_loss_percent: 0,
-            ad_hoc: false,
-        };
-        handle
-            .record_with_id("old-obs".to_owned(), obs)
-            .await
-            .unwrap();
-        handle.mark_enqueued(&["old-obs".to_owned()]).await.unwrap();
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let worker = spawn_uptime_maintenance_loop(handle.clone(), Some(tx));
-        // Let the spawned worker register its initial sleep at virtual t=0 before advancing.
+    async fn maintenance_loop_delays_propagates_draining_and_backs_off() {
+        let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Ok(true),
+            Ok(false),
+            Err(rusqlite::Error::InvalidQuery),
+            Ok(false),
+        ])));
+        let seen_task = Arc::clone(&seen);
+        let outcomes_task = Arc::clone(&outcomes);
+        let worker = tokio::spawn(run_uptime_maintenance_loop(move |draining| {
+            let seen = Arc::clone(&seen_task);
+            let outcomes = Arc::clone(&outcomes_task);
+            async move {
+                seen.lock().unwrap().push(draining);
+                outcomes.lock().unwrap().pop_front().unwrap_or(Ok(false))
+            }
+        }));
+        // Register initial 5s sleep at virtual t=0 before advancing.
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS - 1)).await;
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
-        assert!(rx.try_recv().is_err());
-        assert_eq!(
-            handle
-                .observations("monitor", 0, now, 10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(seen.lock().unwrap().is_empty());
 
+        // t=5s: cycle 1 runs with draining=false, returns Ok(true) -> 5s drain sleep.
         tokio::time::advance(Duration::from_secs(1)).await;
-        let draining = rx.recv().await.expect("maintenance cycle completed");
+        tokio::task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
+
+        // t=9s: still sleeping; t=10s: cycle 2 runs with draining=true, returns Ok(false) -> 60s.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![false, true]);
+
+        // t=69s: still sleeping; t=70s: cycle 3 runs with draining=false, returns Err -> 60s.
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![false, true, false]);
+
+        // t=129s: still sleeping; t=130s: cycle 4 runs with draining=false.
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![false, true, false, false]);
         worker.abort();
-        assert!(!draining);
-        assert!(
-            handle
-                .observations("monitor", 0, now, 10)
-                .await
-                .unwrap()
-                .is_empty()
-        );
     }
 }

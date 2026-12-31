@@ -681,17 +681,16 @@ impl ResourceMonitorHandle {
             // The local rollup table is what the panel reads; the journal is only a ship queue.
             // A saturated journal must not mark capture suspended, because doing so left every
             // chart permanently empty even though local history kept accumulating.
-            let store = Arc::clone(&self.store);
             let rollup_to_save = rollup.clone();
-            let save_result = tokio::task::spawn_blocking(move || {
-                let mut store = store.blocking_lock();
-                if !store.is_persistent() {
-                    return Err(());
-                }
-                store.save_rollup(&rollup_to_save).map_err(|_| ())
-            })
-            .await
-            .unwrap_or(Err(()));
+            let save_result = self
+                .with_store(move |store| {
+                    if !store.is_persistent() {
+                        return Err(());
+                    }
+                    store.save_rollup(&rollup_to_save).map_err(|_| ())
+                })
+                .await
+                .unwrap_or(Err(()));
             // A journal that is still full after shedding means the local store itself is
             // unhealthy, so let that keep the suspended marker.
             if save_result.is_err() {
@@ -739,14 +738,11 @@ impl ResourceMonitorHandle {
                     state.pending_gap.take()
                 };
                 if let Some(gap) = gap {
-                    let store = Arc::clone(&self.store);
                     let gap_to_save = gap.clone();
-                    let save_failed = tokio::task::spawn_blocking(move || {
-                        let mut store = store.blocking_lock();
-                        store.save_gap(&gap_to_save).is_err()
-                    })
-                    .await
-                    .unwrap_or(true);
+                    let save_failed = self
+                        .with_store(move |store| store.save_gap(&gap_to_save).is_err())
+                        .await
+                        .unwrap_or(true);
                     if save_failed {
                         let mut state = self.inner.write().await;
                         state.pending_gap = Some(gap);
@@ -754,27 +750,26 @@ impl ResourceMonitorHandle {
                 }
             }
             if !alert_actions.is_empty() {
-                let store = Arc::clone(&self.store);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let mut store = store.blocking_lock();
-                    let mut saved_alert = false;
-                    for action in alert_actions {
-                        match action {
-                            ResourceAlertAction::Open(alert) => {
-                                if store.save_alert(&alert).is_ok() {
-                                    saved_alert = true;
+                let _ = self
+                    .with_store(move |store| {
+                        let mut saved_alert = false;
+                        for action in alert_actions {
+                            match action {
+                                ResourceAlertAction::Open(alert) => {
+                                    if store.save_alert(&alert).is_ok() {
+                                        saved_alert = true;
+                                    }
+                                }
+                                ResourceAlertAction::Recover(id) => {
+                                    let _ = store.clear_alert(&id);
                                 }
                             }
-                            ResourceAlertAction::Recover(id) => {
-                                let _ = store.clear_alert(&id);
-                            }
                         }
-                    }
-                    if saved_alert {
-                        store.maintain_sqlite(true);
-                    }
-                })
-                .await;
+                        if saved_alert {
+                            store.maintain_sqlite(true);
+                        }
+                    })
+                    .await;
             }
         }
         let _ = snapshot;
@@ -811,15 +806,18 @@ impl ResourceMonitorHandle {
             Some("1m") => "1m",
             _ => auto_history_resolution(from, to),
         };
-        let (points, mut gaps) = {
-            let store = self.store.lock().await;
-            (
-                store
-                    .history(&metric, role, limit, from, to, resolution)
-                    .unwrap_or_default(),
-                store.gaps().unwrap_or_default(),
-            )
-        };
+        let metric_query = metric.clone();
+        let (points, mut gaps) = self
+            .with_store(move |store| {
+                (
+                    store
+                        .history(&metric_query, role, limit, from, to, resolution)
+                        .unwrap_or_default(),
+                    store.gaps().unwrap_or_default(),
+                )
+            })
+            .await
+            .unwrap_or_default();
         merge_pending_gap(&mut gaps, self.inner.read().await.pending_gap.clone());
         let now = Utc::now().timestamp();
         ResourceHistoryResponse {
@@ -856,8 +854,23 @@ impl ResourceMonitorHandle {
         }
     }
 
+    async fn with_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut ResourceStore) -> T + Send + 'static,
+    ) -> Option<T> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let mut store = store.blocking_lock();
+            f(&mut store)
+        })
+        .await
+        .ok()
+    }
+
     pub async fn policy(&self) -> ResourcePolicy {
-        self.store.lock().await.policy().unwrap_or_default()
+        self.with_store(|store| store.policy().unwrap_or_default())
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn effective_policy(&self) -> ResourcePolicy {
@@ -876,11 +889,10 @@ impl ResourceMonitorHandle {
     }
 
     pub async fn sync_policy(&self, policy: &ResourcePolicy) -> Result<(), PolicyError> {
-        self.store
-            .lock()
+        let policy = policy.clone();
+        self.with_store(move |store| store.save_policy(&policy).map_err(|_| PolicyError::Store))
             .await
-            .save_policy(policy)
-            .map_err(|_| PolicyError::Store)
+            .unwrap_or(Err(PolicyError::Store))
     }
 
     pub async fn update_policy(
@@ -888,28 +900,31 @@ impl ResourceMonitorHandle {
         expected_revision: u64,
         mut policy: ResourcePolicy,
     ) -> Result<ResourcePolicy, PolicyError> {
-        let mut store = self.store.lock().await;
-        let current = store.policy().map_err(|_| PolicyError::Store)?;
-        if current.revision != expected_revision {
-            return Err(PolicyError::Conflict {
-                current_revision: current.revision,
-            });
-        }
-        policy.revision = expected_revision.saturating_add(1);
-        policy.validate().map_err(PolicyError::Invalid)?;
-        store.save_policy(&policy).map_err(|_| PolicyError::Store)?;
-        Ok(policy)
+        self.with_store(move |store| {
+            let current = store.policy().map_err(|_| PolicyError::Store)?;
+            if current.revision != expected_revision {
+                return Err(PolicyError::Conflict {
+                    current_revision: current.revision,
+                });
+            }
+            policy.revision = expected_revision.saturating_add(1);
+            policy.validate().map_err(PolicyError::Invalid)?;
+            store.save_policy(&policy).map_err(|_| PolicyError::Store)?;
+            Ok(policy)
+        })
+        .await
+        .unwrap_or(Err(PolicyError::Store))
     }
 
     pub async fn alerts(&self) -> Vec<ResourceAlert> {
-        self.store.lock().await.alerts().unwrap_or_default()
+        self.with_store(|store| store.alerts().unwrap_or_default())
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn pending_rollups(&self, limit: usize) -> Vec<ResourceRollup> {
-        self.store
-            .lock()
+        self.with_store(move |store| store.pending_rollups(limit).unwrap_or_default())
             .await
-            .pending_rollups(limit)
             .unwrap_or_default()
     }
 
@@ -917,15 +932,17 @@ impl ResourceMonitorHandle {
         if buckets.is_empty() {
             return;
         }
-        let mut store = self.store.lock().await;
-        let _ = store.mark_rollups_enqueued(buckets);
+        let buckets = buckets.to_vec();
+        let _ = self
+            .with_store(move |store| {
+                let _ = store.mark_rollups_enqueued(&buckets);
+            })
+            .await;
     }
 
     pub async fn pending_gaps(&self, limit: usize) -> Vec<(i64, ResourceGap)> {
-        self.store
-            .lock()
+        self.with_store(move |store| store.pending_gaps(limit).unwrap_or_default())
             .await
-            .pending_gaps(limit)
             .unwrap_or_default()
     }
 
@@ -933,8 +950,12 @@ impl ResourceMonitorHandle {
         if ids.is_empty() {
             return;
         }
-        let mut store = self.store.lock().await;
-        let _ = store.mark_gaps_enqueued(ids);
+        let ids = ids.to_vec();
+        let _ = self
+            .with_store(move |store| {
+                let _ = store.mark_gaps_enqueued(&ids);
+            })
+            .await;
     }
 }
 

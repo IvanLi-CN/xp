@@ -177,6 +177,9 @@ impl UptimeHandle {
             );
             CREATE INDEX IF NOT EXISTS uptime_draft_tests_expiry
                 ON uptime_draft_tests (expires_at_unix_seconds);
+            CREATE INDEX IF NOT EXISTS uptime_draft_tests_interrupted
+                ON uptime_draft_tests (expires_at_unix_seconds)
+                WHERE state = 'interrupted';
             ",
         )?;
         draft::initialize_idempotency_tables(&connection)?;
