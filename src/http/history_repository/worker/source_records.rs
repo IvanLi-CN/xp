@@ -470,13 +470,21 @@ pub(super) async fn source_records(
     }
     let data_dir = state.config.data_dir.clone();
     let node_id = state.cluster.node_id.clone();
-    let tcp_connection_daily = tokio::task::spawn_blocking(move || {
+    let tcp_connection_daily = match tokio::task::spawn_blocking(move || {
         crate::tcp_connection_history::pending_daily_payloads(&data_dir, &node_id, 16)
     })
     .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default();
+    {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "failed to load pending tcp connection daily buckets");
+            Vec::new()
+        }
+        Err(err) => {
+            tracing::warn!(%err, "tcp connection daily load task failed");
+            Vec::new()
+        }
+    };
     let tcp_connection_daily_buckets = tcp_connection_daily
         .iter()
         .map(|(bucket, _)| *bucket)

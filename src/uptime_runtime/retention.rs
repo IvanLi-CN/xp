@@ -34,9 +34,8 @@ impl UptimeHandle {
             .unwrap_or(i64::MAX);
         let cap = batch_limit.max(1);
         let limit = i64::try_from(cap).unwrap_or(i64::MAX);
-        let inner = Arc::clone(&self.inner);
+        let mut runtime = Arc::clone(&self.inner).lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let mut runtime = inner.blocking_lock();
             let tx = runtime.connection.transaction()?;
             let deleted_observations = tx.execute(
                 "DELETE FROM uptime_observations

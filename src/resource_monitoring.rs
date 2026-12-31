@@ -858,13 +858,14 @@ impl ResourceMonitorHandle {
         &self,
         f: impl FnOnce(&mut ResourceStore) -> T + Send + 'static,
     ) -> Option<T> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || {
-            let mut store = store.blocking_lock();
-            f(&mut store)
-        })
-        .await
-        .ok()
+        let mut store = Arc::clone(&self.store).lock_owned().await;
+        match tokio::task::spawn_blocking(move || f(&mut store)).await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                warn!(%error, "resource store blocking task failed");
+                None
+            }
+        }
     }
 
     pub async fn policy(&self) -> ResourcePolicy {

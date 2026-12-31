@@ -213,3 +213,46 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
         "expected exactly {DRAIN_VACUUM_PAGES} freed: before={free_before}, after={free_after}"
     );
 }
+
+#[test]
+fn persist_connections_minute_reclaims_at_most_64_pages_on_regular_write() {
+    let node = xp_test_fixtures::label_node1_variant2();
+    let endpoint = xp_test_fixtures::endpoint_fixtureinline_a();
+    let minute = Utc.with_ymd_and_hms(2026, 12, 30, 12, 0, 0).unwrap();
+    let legacy = legacy_usage(minute);
+    let sample = sample_for(endpoint);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TcpConnectionHistoryStore::open(dir.path()).unwrap();
+    store
+        .conn
+        .execute_batch(
+            "BEGIN;
+             CREATE TABLE scratch(payload BLOB NOT NULL);
+             INSERT INTO scratch VALUES(zeroblob(1048576));
+             DROP TABLE scratch;
+             COMMIT;",
+        )
+        .unwrap();
+    let free_before: u32 = store
+        .conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap();
+    assert!(free_before > 128);
+    drop(store);
+
+    assert!(persist_connections_minute(dir.path(), node, minute, &legacy, Some(&sample)).unwrap());
+    let after = TcpConnectionHistoryStore::open(dir.path()).unwrap();
+    let free_after: u32 = after
+        .conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        free_after > 0 && free_after < free_before,
+        "expected bounded freelist drop: before={free_before}, after={free_after}"
+    );
+    assert!(
+        free_before.saturating_sub(free_after) <= 64,
+        "expected single 64-page reclaim: before={free_before}, after={free_after}"
+    );
+}

@@ -563,8 +563,8 @@ pub(super) fn is_scheduled_on_local_node(
 #[cfg(test)]
 mod tests {
     use super::{
-        InFlightSlotGuard, SlotCheck, maintenance_sleep_secs, run_due_monitor,
-        run_uptime_maintenance_loop, settle_after_wait, wait_for_slot_open,
+        InFlightSlotGuard, SlotCheck, run_due_monitor, run_uptime_maintenance_loop,
+        settle_after_wait, wait_for_slot_open,
     };
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -660,23 +660,14 @@ mod tests {
         assert_eq!(permits.available_permits(), 1);
     }
 
-    #[test]
-    fn maintenance_sleep_secs_drains_on_rows_or_free_pages_and_idles_otherwise() {
-        assert_eq!(maintenance_sleep_secs(&Ok(false)), 60);
-        assert_eq!(maintenance_sleep_secs(&Ok(true)), 5);
-        assert_eq!(
-            maintenance_sleep_secs(&Err(rusqlite::Error::InvalidQuery)),
-            60
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn maintenance_loop_delays_propagates_draining_and_backs_off() {
         let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
         let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
             Ok(true),
-            Ok(false),
             Err(rusqlite::Error::InvalidQuery),
+            Ok(true),
+            Ok(false),
             Ok(false),
         ])));
         let seen_task = Arc::clone(&seen);
@@ -700,7 +691,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(*seen.lock().unwrap(), vec![false]);
 
-        // t=9s: still sleeping; t=10s: cycle 2 runs with draining=true, returns Ok(false) -> 60s.
+        // t=9s: still sleeping; t=10s: cycle 2 runs with draining=true, returns Err -> 60s, resets.
         tokio::time::advance(Duration::from_secs(4)).await;
         tokio::task::yield_now().await;
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -708,7 +699,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(*seen.lock().unwrap(), vec![false, true]);
 
-        // t=69s: still sleeping; t=70s: cycle 3 runs with draining=false, returns Err -> 60s.
+        // t=69s: still sleeping; t=70s: cycle 3 runs with draining=false, returns Ok(true) -> 5s.
         tokio::time::advance(Duration::from_secs(59)).await;
         tokio::task::yield_now().await;
         assert_eq!(seen.lock().unwrap().len(), 2);
@@ -716,13 +707,21 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(*seen.lock().unwrap(), vec![false, true, false]);
 
-        // t=129s: still sleeping; t=130s: cycle 4 runs with draining=false.
-        tokio::time::advance(Duration::from_secs(59)).await;
+        // t=74s: still sleeping; t=75s: cycle 4 runs with draining=true, returns Ok(false) -> 60s.
+        tokio::time::advance(Duration::from_secs(4)).await;
         tokio::task::yield_now().await;
         assert_eq!(seen.lock().unwrap().len(), 3);
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
-        assert_eq!(*seen.lock().unwrap(), vec![false, true, false, false]);
+        assert_eq!(*seen.lock().unwrap(), vec![false, true, false, true]);
+
+        // t=134s: still sleeping; t=135s: cycle 5 runs with draining=false.
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*seen.lock().unwrap(), vec![false, true, false, true, false]);
         worker.abort();
     }
 }

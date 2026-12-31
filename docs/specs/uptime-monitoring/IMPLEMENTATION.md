@@ -66,16 +66,17 @@
 - pending observation backlog 在 80%（64 MiB 或 100,000 条的任一限制）进入
   `capture_suspended`，低于 60% 才恢复；压缩 gap range backlog 也按 100,000 条、同一
   80%/60% 水位进入和恢复。该状态会停止新检查，不会丢弃已执行结果或静默吞掉缺口。
-- 后台维护任务在 `spawn_blocking` 中运行（初始延迟 5 秒、排空 5 秒、空闲 60 秒），按每表每批
-  1,000 条清理已入队（`enqueued = 1`）且超过 24 小时的 observation/gap、超过 24 小时的
-  `uptime_runs`（走 `uptime_runs_created_at` 索引）、过期超过 15 分钟墓碑窗口的
-  `uptime_draft_tests`（不限状态，与超 `10,000` 条 `interrupted` 溢出共享预算）与过期
-  idempotency 记录（复用过期 key 时通过 `INSERT OR REPLACE` 覆盖）。同时启用
-  `auto_vacuum = INCREMENTAL`、`wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB`、
-  空闲 64 页 / 排空（待删行或剩余空闲页）512 页有界增量 vacuum，以及满足双目录空间守卫的一次性
-  `NONE -> INCREMENTAL` 切换。`history` 查询通过 `latest_scheduled`（仅 `ad_hoc = 0`，按
-  `observer_id` 过滤）与 Repository 最新观测时间取 `max(local, repo)` 作为 watermark 与
-  freshness。
+- 后台维护任务与 `create_draft_test_idempotent` 均在 `spawn_blocking` 中运行（维护任务初始延迟
+  5 秒、排空 5 秒、空闲 60 秒），按每表每批 1,000 条清理已入队（`enqueued = 1`）且超过 24 小时的
+  observation/gap、超过 24 小时的 `uptime_runs`（走 `uptime_runs_created_at` 索引）、过期超过
+  15 分钟墓碑窗口的 `uptime_draft_tests`（不限状态，与超 `10,000` 条 `interrupted` 溢出共享预算，
+  溢出清理走 `uptime_draft_tests_interrupted` 部分索引并通过 `uptime_draft_test_idempotency_run_id`
+  跳过仍被未过期幂等键引用的行，维护 `VER-MONITOR-DRAFT`）与过期 idempotency 记录（复用过期 key
+  时通过 `INSERT OR REPLACE` 覆盖）。同时启用 `auto_vacuum = INCREMENTAL`、`wal_autocheckpoint = 256`、
+  `journal_size_limit = 1 MiB`、空闲 64 页 / 排空（待删行或剩余空闲页）512 页有界增量 vacuum，以及满足
+  双目录空间守卫的一次性 `NONE -> INCREMENTAL` 切换。`history` 查询通过 `latest_scheduled`（仅
+  `ad_hoc = 0`，按 `observer_id` 过滤）与 Repository 最新观测时间取 `max(local, repo)` 作为
+  watermark 与 freshness。
 - worker 将 `service_monitor_observation.v1` 作为
   `service_monitor_observation-v1` signed Source Delivery stream 投递；本地 observation
   仅在 segment 成功入队后才标记已入队。pending gap range 在生成 segment 前于同一事务内

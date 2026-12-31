@@ -19,7 +19,9 @@ pub(super) fn initialize_idempotency_tables(
             PRIMARY KEY (caller_fingerprint, key_hash)
         );
         CREATE INDEX IF NOT EXISTS uptime_draft_test_idempotency_expiry
-            ON uptime_draft_test_idempotency (expires_at_unix_seconds);",
+            ON uptime_draft_test_idempotency (expires_at_unix_seconds);
+        CREATE INDEX IF NOT EXISTS uptime_draft_test_idempotency_run_id
+            ON uptime_draft_test_idempotency (run_id);",
     )
 }
 
@@ -108,13 +110,12 @@ impl UptimeHandle {
         snapshot_hash: &str,
         now: u64,
     ) -> Result<DraftTestCreateOutcome, rusqlite::Error> {
-        let inner = std::sync::Arc::clone(&self.inner);
+        let mut runtime = std::sync::Arc::clone(&self.inner).lock_owned().await;
         let run = run.clone();
         let caller_fingerprint = caller_fingerprint.to_owned();
         let idempotency_key_hash = idempotency_key_hash.map(str::to_owned);
         let snapshot_hash = snapshot_hash.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut runtime = inner.blocking_lock();
             cleanup_expired_draft_tests_with_limit(
                 &runtime.connection,
                 now,
@@ -403,6 +404,11 @@ fn cleanup_expired_draft_tests_with_limits(
              WHERE rowid IN (
                  SELECT rowid FROM uptime_draft_tests
                  WHERE state = 'interrupted'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM uptime_draft_test_idempotency i
+                       WHERE i.run_id = uptime_draft_tests.run_id
+                         AND i.expires_at_unix_seconds > ?3
+                   )
                    AND rowid NOT IN (
                        SELECT rowid FROM uptime_draft_tests
                        WHERE state = 'interrupted'
@@ -412,7 +418,11 @@ fn cleanup_expired_draft_tests_with_limits(
                  ORDER BY expires_at_unix_seconds ASC, rowid ASC
                  LIMIT ?2
              )",
-            params![max_tombstones, overflow_limit],
+            params![
+                max_tombstones,
+                overflow_limit,
+                i64::try_from(now_unix_seconds).unwrap_or(i64::MAX),
+            ],
         )?
     };
     Ok(deleted_idempotency >= cap || deleted_drafts.saturating_add(deleted_overflow) >= cap)
@@ -571,18 +581,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retrying_unexpired_key_after_overflow_eviction_recreates_instead_of_erroring() {
+    async fn overflow_cleanup_skips_unexpired_idempotency_and_retries_stay_safe() {
         let dir = tempfile::tempdir().unwrap();
         let handle = UptimeHandle::load(dir.path()).unwrap();
         let now = 200_000_u64;
         let caller = "caller-b";
-        let key = "key-evicted";
-        let evicted_id = xp_test_fixtures::primary_probe_run_id();
+        let key = "key-live";
+        let referenced_id = xp_test_fixtures::primary_probe_run_id();
         let newer_id = xp_test_fixtures::secondary_probe_run_id();
         let expires_at = now + DRAFT_TEST_TTL_SECONDS;
+        let mut referenced_run = sample_draft(now, expires_at);
+        referenced_run.run_id = xp_test_fixtures::primary_probe_run_id().to_owned();
+        referenced_run.state = DraftClusterTestState::Interrupted;
+        let referenced_payload = serde_json::to_vec(&referenced_run).unwrap();
         {
             let runtime = handle.inner.lock().await;
-            for (run_id, exp) in [(evicted_id, expires_at), ("newer-int", expires_at + 10)] {
+            runtime
+                .connection
+                .execute(
+                    "INSERT INTO uptime_draft_tests
+                         (run_id, expires_at_unix_seconds, state, payload)
+                     VALUES (?1, ?2, 'interrupted', ?3)",
+                    params![referenced_id, expires_at as i64, referenced_payload],
+                )
+                .unwrap();
+            for (run_id, exp) in [
+                ("unreferenced-old", expires_at + 5),
+                ("newest-int", expires_at + 10),
+            ] {
                 runtime
                     .connection
                     .execute(
@@ -600,23 +626,43 @@ mod tests {
                          (caller_fingerprint, key_hash, snapshot_hash, run_id,
                           expires_at_unix_seconds)
                      VALUES (?1, ?2, 'snap-same', ?3, ?4)",
-                    params![caller, key, evicted_id, expires_at as i64],
+                    params![caller, key, referenced_id, expires_at as i64],
                 )
                 .unwrap();
             cleanup_expired_draft_tests_with_limits(&runtime.connection, now, 2, 1).unwrap();
-            let remaining: Option<String> = runtime
+            let remaining: Vec<String> = runtime
                 .connection
-                .query_row(
-                    "SELECT run_id FROM uptime_draft_tests WHERE run_id = ?1",
-                    [evicted_id],
-                    |r| r.get(0),
-                )
-                .optional()
+                .prepare("SELECT run_id FROM uptime_draft_tests ORDER BY run_id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
                 .unwrap();
-            assert!(remaining.is_none());
+            assert_eq!(remaining, vec!["newest-int", referenced_id]);
         }
 
+        // Same key + same snapshot returns the protected original run (single-run contract).
         let run = sample_draft(now, expires_at);
+        let existing = handle
+            .create_draft_test_idempotent(&run, caller, Some(key), "snap-same", now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            existing,
+            DraftTestCreateOutcome::Existing(ref found) if found.run_id == referenced_id
+        ));
+
+        // Even if an orphan idempotency row exists, conflict returns 409 and retry recovers.
+        {
+            let runtime = handle.inner.lock().await;
+            runtime
+                .connection
+                .execute(
+                    "DELETE FROM uptime_draft_tests WHERE run_id = ?1",
+                    [referenced_id],
+                )
+                .unwrap();
+        }
         let conflict = handle
             .create_draft_test_idempotent(&run, caller, Some(key), "snap-different", now)
             .await
