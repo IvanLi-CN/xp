@@ -101,7 +101,7 @@ impl ResourceStore {
         }
     }
 
-    fn maintain_sqlite(&self, allow_legacy_compact: bool) {
+    pub(super) fn maintain_sqlite(&self, allow_legacy_compact: bool) {
         if let (Some(connection), Some(data_dir)) = (&self.connection, &self.data_dir) {
             crate::sqlite_maintenance::maintain_local_sqlite(
                 connection,
@@ -428,7 +428,6 @@ impl ResourceStore {
             )",
             params![MAX_ALERT_TRANSITIONS as i64],
         )?;
-        self.maintain_sqlite(true);
         Ok(())
     }
 
@@ -765,8 +764,41 @@ mod tests {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))
             .unwrap();
         assert!(
-            free_after < free_before,
-            "expected freelist drop: before={free_before}, after={free_after}"
+            free_after > 0 && free_after < free_before,
+            "expected bounded freelist drop: before={free_before}, after={free_after}"
+        );
+        assert!(
+            free_before - free_after
+                <= i64::from(crate::sqlite_maintenance::INCREMENTAL_VACUUM_PAGES) + 16,
+            "expected bounded reclaim: before={free_before}, after={free_after}"
+        );
+
+        // Verify allow_legacy_compact = false never compacts a legacy NONE database.
+        let none_dir = tempfile::tempdir().unwrap();
+        let none_path = none_dir.path().join("resource_metrics.sqlite3");
+        let none_conn = Connection::open(&none_path).unwrap();
+        none_conn
+            .execute_batch(
+                "CREATE TABLE resource_history_pending (
+                    bucket INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    enqueued INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        let mut none_store = ResourceStore {
+            connection: Some(none_conn),
+            data_dir: Some(none_dir.path().to_path_buf()),
+        };
+        none_store.mark_rollups_enqueued(&[]).unwrap();
+        assert_eq!(
+            none_store
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 }

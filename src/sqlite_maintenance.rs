@@ -44,16 +44,24 @@ pub(crate) fn configure_local_sqlite(connection: &Connection) -> Result<(), rusq
 /// Reclaims up to `pages` free pages via `PRAGMA incremental_vacuum(pages)`.
 ///
 /// Returns `true` when free pages still remain after draining this bounded budget.
-pub(crate) fn reclaim_free_pages(
-    connection: &Connection,
-    pages: u32,
-) -> Result<bool, rusqlite::Error> {
+#[cfg(test)]
+fn reclaim_free_pages(connection: &Connection, pages: u32) -> Result<bool, rusqlite::Error> {
     // SQLite treats `PRAGMA incremental_vacuum(0)` as unbounded.
     if pages == 0 {
         return Ok(false);
     }
     let auto_vacuum: i64 = connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
     if auto_vacuum != AUTO_VACUUM_INCREMENTAL {
+        return Ok(false);
+    }
+    reclaim_free_pages_incremental(connection, pages)
+}
+
+fn reclaim_free_pages_incremental(
+    connection: &Connection,
+    pages: u32,
+) -> Result<bool, rusqlite::Error> {
+    if pages == 0 {
         return Ok(false);
     }
     let free_pages: i64 = connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
@@ -138,6 +146,13 @@ pub(crate) fn maybe_enable_incremental_vacuum(
     if auto_vacuum != AUTO_VACUUM_NONE {
         return Ok(false);
     }
+    maybe_enable_incremental_vacuum_none(connection, data_dir)
+}
+
+fn maybe_enable_incremental_vacuum_none(
+    connection: &Connection,
+    data_dir: &Path,
+) -> Result<bool, rusqlite::Error> {
     let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let page_count: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
     let freelist_count: i64 =
@@ -198,7 +213,7 @@ pub(crate) fn maintain_local_sqlite(
             }
         };
     if auto_vacuum == AUTO_VACUUM_INCREMENTAL {
-        let has_more_free_pages = match reclaim_free_pages(connection, pages) {
+        let has_more_free_pages = match reclaim_free_pages_incremental(connection, pages) {
             Ok(more) => more,
             Err(error) => {
                 tracing::warn!(%error, "deferred local SQLite incremental vacuum");
@@ -210,7 +225,8 @@ pub(crate) fn maintain_local_sqlite(
             converted_auto_vacuum: false,
         }
     } else if auto_vacuum == AUTO_VACUUM_NONE && allow_legacy_compact {
-        let converted_auto_vacuum = match maybe_enable_incremental_vacuum(connection, data_dir) {
+        let converted_auto_vacuum = match maybe_enable_incremental_vacuum_none(connection, data_dir)
+        {
             Ok(converted) => converted,
             Err(error) => {
                 tracing::warn!(%error, "deferred legacy local SQLite auto_vacuum conversion");
@@ -224,19 +240,6 @@ pub(crate) fn maintain_local_sqlite(
     } else {
         MaintenanceStep::default()
     }
-}
-
-/// Same as [`maintain_local_sqlite`], deriving the directory from the SQLite connection path.
-pub(crate) fn maintain_local_sqlite_conn(connection: &Connection, pages: u32) -> MaintenanceStep {
-    let Some(data_dir) = connection
-        .path()
-        .map(Path::new)
-        .and_then(Path::parent)
-        .filter(|path| !path.as_os_str().is_empty())
-    else {
-        return MaintenanceStep::default();
-    };
-    maintain_local_sqlite(connection, data_dir, pages, true)
 }
 
 #[cfg(test)]
@@ -394,20 +397,36 @@ mod tests {
 
     #[test]
     fn sqlite_temp_dir_follows_unix_priority_and_requires_writable_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            SQLITE_UNIX_TEMP_FALLBACKS,
+            ["/var/tmp", "/usr/tmp", "/tmp", "."]
+        );
         let root = tempfile::tempdir().unwrap();
         let missing = root.path().join("missing");
+        let regular_file = root.path().join("not-a-dir");
+        std::fs::write(&regular_file, b"x").unwrap();
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let selected = sqlite_temp_dir_from(
-            &[missing.clone(), first.path().to_path_buf()],
+            &[missing.clone(), regular_file.clone(), first.path().into()],
             &[second.path()],
         );
         assert_eq!(selected.as_deref(), Some(first.path()));
 
-        let fallback = sqlite_temp_dir_from(&[missing.clone()], &[&missing, second.path()]);
+        let readonly = root.path().join("readonly");
+        std::fs::create_dir(&readonly).unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let fallbacks = if unsafe { libc::geteuid() != 0 } {
+            vec![missing.as_path(), readonly.as_path(), second.path()]
+        } else {
+            vec![missing.as_path(), regular_file.as_path(), second.path()]
+        };
+        let fallback = sqlite_temp_dir_from(&[missing.clone()], &fallbacks);
         assert_eq!(fallback.as_deref(), Some(second.path()));
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let none = sqlite_temp_dir_from(&[missing.clone()], &[&missing]);
+        let none = sqlite_temp_dir_from(&[missing.clone()], &[&missing, &regular_file]);
         assert!(none.is_none());
     }
 

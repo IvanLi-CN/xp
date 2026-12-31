@@ -83,12 +83,17 @@ impl UptimeHandle {
                  )",
                 params![cutoff, limit],
             )?;
-            super::draft::cleanup_expired_draft_tests(&tx, now_unix_seconds)?;
+            let has_more_drafts = super::draft::cleanup_expired_draft_tests_with_limit(
+                &tx,
+                now_unix_seconds,
+                batch_limit,
+            )?;
             tx.commit()?;
 
             let has_more_rows = deleted_observations >= batch_limit.max(1)
                 || deleted_capture_gaps >= batch_limit.max(1)
-                || deleted_runs >= batch_limit.max(1);
+                || deleted_runs >= batch_limit.max(1)
+                || has_more_drafts;
             let vacuum_pages = if has_more_rows {
                 DRAIN_VACUUM_PAGES
             } else {
@@ -220,9 +225,10 @@ mod tests {
                     .unwrap();
             }
             for (run_id, expires_at, state) in [
-                ("expired-interrupted", old, "interrupted"),
-                ("expired-succeeded", old, "succeeded"),
+                ("expired-interrupted", now - 901, "interrupted"),
+                ("expired-succeeded", now - 901, "succeeded"),
                 ("recent-interrupted", now - 60, "interrupted"),
+                ("recent-succeeded", now - 60, "succeeded"),
                 ("active-running", now + 300, "running"),
             ] {
                 runtime
@@ -300,7 +306,10 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(draft_ids, vec!["active-running", "recent-interrupted"]);
+        assert_eq!(
+            draft_ids,
+            vec!["active-running", "recent-interrupted", "recent-succeeded"]
+        );
 
         let idempotency_keys: Vec<String> = runtime
             .connection
@@ -389,6 +398,20 @@ mod tests {
                 .unwrap();
             handle.mark_enqueued(&[id]).await.unwrap();
         }
+        {
+            let runtime = handle.inner.lock().await;
+            for i in 0..4 {
+                runtime
+                    .connection
+                    .execute(
+                        "INSERT INTO uptime_draft_tests
+                             (run_id, expires_at_unix_seconds, state, payload)
+                         VALUES (?1, ?2, 'succeeded', X'7B7D')",
+                        params![format!("draft-{i}"), (now - 1_000) as i64],
+                    )
+                    .unwrap();
+            }
+        }
 
         let first = handle
             .maintain_retention_with_limit(now, LOCAL_UPTIME_RETENTION_SECONDS, 2)
@@ -404,8 +427,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.deleted_observations, 1);
-        assert!(!second.has_more_rows);
-        assert!(second.converted_auto_vacuum);
+        assert!(second.has_more_rows);
+        assert!(!second.converted_auto_vacuum);
+
+        let third = handle
+            .maintain_retention_with_limit(now, LOCAL_UPTIME_RETENTION_SECONDS, 2)
+            .await
+            .unwrap();
+        assert_eq!(third.deleted_observations, 0);
+        assert!(!third.has_more_rows);
+        assert!(third.converted_auto_vacuum);
 
         let runtime = handle.inner.lock().await;
         let mode: i64 = runtime

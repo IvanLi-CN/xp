@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+};
 
 use chrono::{DateTime, Duration, Timelike as _, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -7,9 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Config,
     domain::{Endpoint, EndpointKind},
-    sqlite_maintenance::{
-        DRAIN_VACUUM_PAGES, INCREMENTAL_VACUUM_PAGES, maintain_local_sqlite_conn,
-    },
+    sqlite_maintenance::{DRAIN_VACUUM_PAGES, INCREMENTAL_VACUUM_PAGES, maintain_local_sqlite},
     tcp_connection_usage::{
         PersistedTcpConnectionUsage, TcpConnectionMinuteSample, TcpConnectionUsageWarning,
     },
@@ -39,6 +41,7 @@ pub const MINUTES_WINDOW: usize = 7 * 24 * 60;
 pub const MAX_ESTABLISHED_TCP_CONNECTIONS: usize = 16_384;
 const STORE_FILE: &str = "tcp_connections.sqlite3";
 const LEGACY_IMPORT_MARKER: &str = "legacy_import_v1";
+pub(super) const BUDGET_GUARD_THRESHOLD: u64 = 96 * 1024 * 1024 * 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConnectionClass {
@@ -151,6 +154,7 @@ impl From<rusqlite::Error> for TcpConnectionHistoryError {
 
 pub struct TcpConnectionHistoryStore {
     conn: Connection,
+    data_dir: PathBuf,
 }
 
 impl TcpConnectionHistoryStore {
@@ -201,7 +205,10 @@ impl TcpConnectionHistoryStore {
                  value TEXT NOT NULL
              );",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            data_dir: data_dir.to_path_buf(),
+        })
     }
 
     pub fn record_minute(
@@ -269,7 +276,7 @@ impl TcpConnectionHistoryStore {
             params![node_id, cutoff],
         )?;
         tx.commit()?;
-        maintain_local_sqlite_conn(&self.conn, INCREMENTAL_VACUUM_PAGES);
+        maintain_local_sqlite(&self.conn, &self.data_dir, INCREMENTAL_VACUUM_PAGES, true);
         Ok(())
     }
 
@@ -523,7 +530,7 @@ impl TcpConnectionHistoryStore {
             )?;
             tx.commit()?;
         }
-        maintain_local_sqlite_conn(&self.conn, INCREMENTAL_VACUUM_PAGES);
+        maintain_local_sqlite(&self.conn, &self.data_dir, INCREMENTAL_VACUUM_PAGES, true);
         Ok(())
     }
 
@@ -810,10 +817,9 @@ pub fn persist_connections_minute(
         return Ok(true);
     };
     // Budget guard: stop writing new minutes near the 96 MiB local ceiling.
-    const GUARD: u64 = 96 * 1024 * 1024 * 80;
-    if store.raw_bytes()?.saturating_mul(100) >= GUARD {
-        maintain_local_sqlite_conn(&store.conn, DRAIN_VACUUM_PAGES);
-        if store.raw_bytes()?.saturating_mul(100) >= GUARD {
+    if store.raw_bytes()?.saturating_mul(100) >= BUDGET_GUARD_THRESHOLD {
+        maintain_local_sqlite(&store.conn, &store.data_dir, DRAIN_VACUUM_PAGES, true);
+        if store.raw_bytes()?.saturating_mul(100) >= BUDGET_GUARD_THRESHOLD {
             return Ok(false);
         }
     }
@@ -960,16 +966,6 @@ mod tests {
             xp_test_fixtures::endpoint_fixtureinline_b().to_string()
         )));
         assert_eq!(series.total[0].max, 2);
-    }
-
-    #[test]
-    fn registry_filter_is_scoped_to_the_node() {
-        let registry = deleted_registry();
-        let deleted = deleted_subjects(&registry, xp_test_fixtures::label_node1_variant2());
-        assert_eq!(
-            deleted[&ConnectionClass::Inbound],
-            vec![xp_test_fixtures::endpoint_fixtureinline_a().to_string()]
-        );
     }
 
     #[test]

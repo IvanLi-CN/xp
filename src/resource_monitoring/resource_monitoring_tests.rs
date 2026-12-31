@@ -330,6 +330,7 @@ async fn sample_ring_is_bounded() {
             alert_progress: HashMap::new(),
             pending_gap: None,
         })),
+        persistent: false,
         store: Arc::new(StdMutex::new(ResourceStore::memory())),
         state_store: None,
     };

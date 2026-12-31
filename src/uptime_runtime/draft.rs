@@ -109,7 +109,11 @@ impl UptimeHandle {
         now: u64,
     ) -> Result<DraftTestCreateOutcome, rusqlite::Error> {
         let mut runtime = self.inner.lock().await;
-        cleanup_expired_draft_tests(&runtime.connection, now)?;
+        cleanup_expired_draft_tests_with_limit(
+            &runtime.connection,
+            now,
+            super::retention::PRUNE_BATCH_LIMIT,
+        )?;
         let Some(idempotency_key_hash) = idempotency_key_hash else {
             let payload = serde_json::to_vec(run)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -327,32 +331,50 @@ impl UptimeHandle {
     }
 }
 
-pub(super) fn cleanup_expired_draft_tests(
+pub(super) fn cleanup_expired_draft_tests_with_limit(
     connection: &Connection,
     now_unix_seconds: u64,
-) -> Result<(), rusqlite::Error> {
+    batch_limit: usize,
+) -> Result<bool, rusqlite::Error> {
+    let cap = batch_limit.max(1);
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX);
     let tombstone_cutoff = now_unix_seconds.saturating_sub(DRAFT_TEST_TOMBSTONE_TTL_SECONDS);
-    connection.execute(
-        "DELETE FROM uptime_draft_test_idempotency WHERE expires_at_unix_seconds <= ?1",
-        [i64::try_from(now_unix_seconds).unwrap_or(i64::MAX)],
+    let deleted_idempotency = connection.execute(
+        "DELETE FROM uptime_draft_test_idempotency
+         WHERE rowid IN (
+             SELECT rowid FROM uptime_draft_test_idempotency
+             WHERE expires_at_unix_seconds <= ?1
+             ORDER BY expires_at_unix_seconds, rowid
+             LIMIT ?2
+         )",
+        params![i64::try_from(now_unix_seconds).unwrap_or(i64::MAX), limit],
     )?;
-    connection.execute(
+    let deleted_drafts = connection.execute(
         "DELETE FROM uptime_draft_tests
-         WHERE expires_at_unix_seconds <= ?1",
-        [i64::try_from(tombstone_cutoff).unwrap_or(i64::MAX)],
+         WHERE run_id IN (
+             SELECT run_id FROM uptime_draft_tests
+             WHERE expires_at_unix_seconds <= ?1
+             ORDER BY expires_at_unix_seconds, run_id
+             LIMIT ?2
+         )",
+        params![i64::try_from(tombstone_cutoff).unwrap_or(i64::MAX), limit],
     )?;
-    connection.execute(
+    let deleted_overflow = connection.execute(
         "DELETE FROM uptime_draft_tests
-         WHERE state = 'interrupted'
-           AND rowid NOT IN (
-               SELECT rowid FROM uptime_draft_tests
-               WHERE state = 'interrupted'
-               ORDER BY expires_at_unix_seconds DESC
-               LIMIT ?1
-           )",
-        [MAX_DRAFT_TEST_TOMBSTONES],
+         WHERE rowid IN (
+             SELECT rowid FROM uptime_draft_tests
+             WHERE state = 'interrupted'
+               AND rowid NOT IN (
+                   SELECT rowid FROM uptime_draft_tests
+                   WHERE state = 'interrupted'
+                   ORDER BY expires_at_unix_seconds DESC
+                   LIMIT ?1
+               )
+             LIMIT ?2
+         )",
+        params![MAX_DRAFT_TEST_TOMBSTONES, limit],
     )?;
-    Ok(())
+    Ok(deleted_idempotency >= cap || deleted_drafts >= cap || deleted_overflow >= cap)
 }
 
 fn draft_test_state_name(state: &DraftClusterTestState) -> &'static str {

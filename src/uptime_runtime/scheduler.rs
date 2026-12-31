@@ -28,7 +28,7 @@ const SCHEDULED_CONCURRENCY: usize = 32;
 /// Each due monitor waits for its scheduled-concurrency permit in its own task, so a full wave
 /// never blocks the one-second tick loop or the next slot.
 pub(crate) fn spawn_uptime_worker(state: AppState) {
-    spawn_uptime_maintenance_worker(state.uptime.clone());
+    drop(spawn_uptime_maintenance_worker(state.uptime.clone()));
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(SCHEDULED_CONCURRENCY));
         // Slots whose task is still waiting for the permit or the wall clock. A wall-clock step
@@ -150,7 +150,7 @@ fn maintenance_sleep_secs(
     }
 }
 
-fn spawn_uptime_maintenance_worker(uptime: UptimeHandle) {
+fn spawn_uptime_maintenance_worker(uptime: UptimeHandle) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
         loop {
@@ -161,7 +161,7 @@ fn spawn_uptime_maintenance_worker(uptime: UptimeHandle) {
             let sleep_secs = maintenance_sleep_secs(&result);
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
-    });
+    })
 }
 
 /// Marks one `(monitor, slot)` as scheduled in this process until its task finishes. The tick
@@ -708,8 +708,13 @@ mod tests {
             .unwrap();
         handle.mark_enqueued(&["old-obs".to_owned()]).await.unwrap();
 
-        spawn_uptime_maintenance_worker(handle.clone());
+        let worker = spawn_uptime_maintenance_worker(handle.clone());
+        // Let the spawned worker register its initial sleep at virtual t=0 before advancing.
         tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS - 1)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             handle
                 .observations("monitor", 0, now, 10)
@@ -719,8 +724,8 @@ mod tests {
             1
         );
 
-        tokio::time::advance(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
-        for _ in 0..200 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..1000 {
             if handle
                 .observations("monitor", 0, now, 10)
                 .await
@@ -732,6 +737,7 @@ mod tests {
             tokio::task::yield_now().await;
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        worker.abort();
         assert!(
             handle
                 .observations("monitor", 0, now, 10)

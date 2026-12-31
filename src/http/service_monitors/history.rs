@@ -90,10 +90,10 @@ pub(super) async fn admin_get_service_monitor_history(
             let observed_at = payload
                 .bucket_start_unix_seconds
                 .unwrap_or_else(|| record.observed_at_unix_seconds());
-            let record_observed_at = record.observed_at_unix_seconds();
-            repository_latest_observed_at = Some(
-                repository_latest_observed_at
-                    .map_or(record_observed_at, |cur| cur.max(record_observed_at)),
+            repository_latest_observed_at = merge_repository_latest_observed_at(
+                repository_latest_observed_at,
+                &payload,
+                query.observer_id.as_deref(),
             );
             let bucket_start = observed_at / seconds * seconds;
             buckets
@@ -243,6 +243,26 @@ pub(super) async fn admin_get_service_monitor_history(
         gaps,
         skew_seconds: 0,
     }))
+}
+
+fn merge_repository_latest_observed_at(
+    current: Option<u64>,
+    payload: &UptimeHistoryPayload,
+    observer_filter: Option<&str>,
+) -> Option<u64> {
+    if payload.ad_hoc
+        || observer_filter.is_some_and(|observer_id| observer_id != payload.observer_node_id)
+    {
+        return current;
+    }
+    let Some(observation) = &payload.latest_observation else {
+        return current;
+    };
+    Some(
+        current.map_or(observation.observed_at_unix_seconds, |existing| {
+            existing.max(observation.observed_at_unix_seconds)
+        }),
+    )
 }
 
 fn resolve_history_watermark(
@@ -646,6 +666,62 @@ mod tests {
         assert_eq!(
             expected_observations_in_bucket(&BTreeMap::new(), &ranges, 60, 180, true),
             3
+        );
+    }
+
+    #[test]
+    fn merge_repository_latest_observed_at_ignores_gaps_and_picks_newest() {
+        let range = ExpectedSlotRange {
+            start_slot_unix_seconds: 60,
+            end_slot_unix_seconds: 300,
+            interval_seconds: 60,
+            observer_set_node_ids: vec!["tokyo".to_owned()],
+        };
+        let gap = UptimeHistoryPayload::from_capture_gap(
+            "monitor".to_owned(),
+            1,
+            "tokyo".to_owned(),
+            range,
+        );
+        assert_eq!(merge_repository_latest_observed_at(None, &gap, None), None);
+        assert_eq!(
+            merge_repository_latest_observed_at(Some(100), &gap, None),
+            Some(100)
+        );
+
+        let mut obs180 = observation();
+        obs180.observer_node_id = "tokyo".to_owned();
+        obs180.observed_at_unix_seconds = 180;
+        let p180 = UptimeHistoryPayload::from_observation(&obs180);
+
+        let mut obs120 = observation();
+        obs120.observer_node_id = "tokyo".to_owned();
+        obs120.observed_at_unix_seconds = 120;
+        let p120 = UptimeHistoryPayload::from_observation(&obs120);
+
+        let mut ad_hoc = observation();
+        ad_hoc.observer_node_id = "tokyo".to_owned();
+        ad_hoc.observed_at_unix_seconds = 999;
+        ad_hoc.ad_hoc = true;
+        let p_ad_hoc = UptimeHistoryPayload::from_observation(&ad_hoc);
+
+        let mut obs240 = observation();
+        obs240.observer_node_id = "singapore".to_owned();
+        obs240.observed_at_unix_seconds = 240;
+        let p240 = UptimeHistoryPayload::from_observation(&obs240);
+
+        let mut latest = None;
+        latest = merge_repository_latest_observed_at(latest, &p180, None);
+        latest = merge_repository_latest_observed_at(latest, &p120, None);
+        latest = merge_repository_latest_observed_at(latest, &p_ad_hoc, None);
+        assert_eq!(latest, Some(180));
+        assert_eq!(
+            merge_repository_latest_observed_at(latest, &p240, Some("tokyo")),
+            Some(180)
+        );
+        assert_eq!(
+            merge_repository_latest_observed_at(latest, &p240, None),
+            Some(240)
         );
     }
 

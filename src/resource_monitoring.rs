@@ -524,6 +524,7 @@ impl RollupAccumulator {
 pub struct ResourceMonitorHandle {
     inner: Arc<RwLock<ResourceState>>,
     store: Arc<StdMutex<ResourceStore>>,
+    persistent: bool,
     state_store: Option<Arc<tokio::sync::Mutex<crate::state::JsonSnapshotStore>>>,
 }
 
@@ -627,12 +628,7 @@ impl ResourceMonitorHandle {
             if !timed_out {
                 state.collector = collector;
             }
-            if self
-                .store
-                .lock()
-                .map(|store| !store.is_persistent())
-                .unwrap_or(true)
-            {
+            if !self.persistent {
                 snapshot.capture_state = "suspended".to_string();
             }
             if timed_out {
@@ -765,15 +761,21 @@ impl ResourceMonitorHandle {
                 let store = Arc::clone(&self.store);
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(mut store) = store.lock() {
+                        let mut saved_alert = false;
                         for action in alert_actions {
                             match action {
                                 ResourceAlertAction::Open(alert) => {
-                                    let _ = store.save_alert(&alert);
+                                    if store.save_alert(&alert).is_ok() {
+                                        saved_alert = true;
+                                    }
                                 }
                                 ResourceAlertAction::Recover(id) => {
                                     let _ = store.clear_alert(&id);
                                 }
                             }
+                        }
+                        if saved_alert {
+                            store.maintain_sqlite(true);
                         }
                     }
                 })
