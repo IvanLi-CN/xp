@@ -153,9 +153,9 @@ pub struct TcpConnectionHistoryStore {
 impl TcpConnectionHistoryStore {
     pub fn open(data_dir: &Path) -> Result<Self, TcpConnectionHistoryError> {
         let conn = Connection::open(data_dir.join(STORE_FILE))?;
+        crate::sqlite_maintenance::configure_local_sqlite(&conn)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+            "PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS minute_header (
                  node_id TEXT NOT NULL,
                  minute_unix INTEGER NOT NULL,
@@ -266,6 +266,7 @@ impl TcpConnectionHistoryStore {
             params![node_id, cutoff],
         )?;
         tx.commit()?;
+        crate::sqlite_maintenance::maintain_local_sqlite_conn(&self.conn);
         Ok(())
     }
 
@@ -519,6 +520,7 @@ impl TcpConnectionHistoryStore {
             )?;
             tx.commit()?;
         }
+        crate::sqlite_maintenance::maintain_local_sqlite_conn(&self.conn);
         Ok(())
     }
 

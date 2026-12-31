@@ -114,7 +114,9 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 #### 保留与投递
 
 - 保留：节点本地 1m raw 与 5m 各 7 天；History Repository 只保留 daily 90 天。1m 不得延长到
-  7 天以外，Repository 不得被要求保存 1m / 5m。
+  7 天以外，Repository 不得被要求保存 1m / 5m。节点本地 `tcp_connections.sqlite3` 启用
+  `auto_vacuum = INCREMENTAL`、有界增量 vacuum 与 `journal_size_limit = 1 MiB`；存量
+  `NONE` 库在磁盘余量充足时执行一次性切换。
 - 新 History Stream 为 `node_tcp_connections.v1`，必须使用专用 reducer；通用 hash reducer 视为回归。
 - `connections.v1` 继续投递 latest 摘要，仅作旧读者兼容，不承担历史。
 - `node_tcp_connections.v1` 的未确认 journal 是既有全局 128 MiB / 20,000 段硬上限之下的流级

@@ -84,6 +84,10 @@ Raft 也不应承载高频 Observation。
   连续范围记录为 gap，不得探测后丢弃或把缺口伪装成未排期。
 - uptime observation backlog 上限为 64 MiB 或 100,000 条，以先到者为准；压缩 gap
   range backlog 也以 100,000 条为界；两者都在 80% 停止新采集，并低于 60% 后恢复。
+- `uptime.sqlite3` 仅在本地保留已入队（`enqueued = 1`）的观测记录、压缩 gap 与 ad-hoc
+  run 24 小时，由后台任务按有界批次（1,000 条）清理而不触碰未入队积压；该库启用
+  `auto_vacuum = INCREMENTAL`、有界增量 vacuum 与 `journal_size_limit = 1 MiB`，存量
+  `NONE` 库在积压清空且磁盘余量充足时自动一次性切换。
 - Observation stream 为 `service_monitor_observation-v1`，
   复用签名、cursor、ack 与 fork 防护。
 - REQ-MONITOR-ROLLUP: Repository 以 source epoch、stream、sequence 幂等接收，并保存完整已知

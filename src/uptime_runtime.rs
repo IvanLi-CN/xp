@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use futures_util::StreamExt as _;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,12 +36,15 @@ mod capture_gaps;
 mod draft;
 mod http_client;
 mod observations;
+mod retention;
 mod scheduler;
 pub use capture_gaps::PendingCaptureGap;
 pub use draft::{
     DRAFT_TEST_TTL_SECONDS, DraftClusterTest, DraftClusterTestObserver,
     DraftClusterTestObserverUpdate, DraftClusterTestState, DraftTestCreateOutcome,
 };
+pub(crate) use retention::LOCAL_UPTIME_RETENTION_SECONDS;
+pub use retention::MaintenanceOutcome;
 pub(crate) use scheduler::spawn_uptime_worker;
 #[cfg(test)]
 mod tests;
@@ -64,6 +73,7 @@ pub struct UptimeHandle {
 
 struct UptimeRuntime {
     connection: Connection,
+    data_dir: PathBuf,
     capture_suspended: bool,
     capture_gaps_suspended: bool,
     ad_hoc_runs: BTreeMap<String, AdHocRateLimit>,
@@ -102,9 +112,9 @@ pub struct AdHocRun {
 impl UptimeHandle {
     pub fn load(data_dir: &Path) -> Result<Self, rusqlite::Error> {
         let connection = Connection::open(data_dir.join("uptime.sqlite3"))?;
+        crate::sqlite_maintenance::configure_local_sqlite(&connection)?;
         connection.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON; PRAGMA cache_size = -512;
             CREATE TABLE IF NOT EXISTS uptime_observations (
                 id TEXT PRIMARY KEY,
@@ -179,6 +189,7 @@ impl UptimeHandle {
         )?;
         let mut runtime = UptimeRuntime {
             connection,
+            data_dir: data_dir.to_path_buf(),
             capture_suspended: false,
             capture_gaps_suspended: false,
             ad_hoc_runs: BTreeMap::new(),
@@ -429,24 +440,6 @@ impl UptimeHandle {
                 },
             )
             .optional()
-    }
-
-    pub async fn prune_enqueued_before(
-        &self,
-        before_unix_seconds: u64,
-    ) -> Result<(), rusqlite::Error> {
-        let runtime = self.inner.lock().await;
-        runtime.connection.execute(
-            "DELETE FROM uptime_observations
-             WHERE enqueued = 1 AND observed_at_unix_seconds < ?1",
-            [i64::try_from(before_unix_seconds).unwrap_or(i64::MAX)],
-        )?;
-        runtime.connection.execute(
-            "DELETE FROM uptime_capture_gaps
-             WHERE enqueued = 1 AND end_slot_unix_seconds < ?1",
-            [i64::try_from(before_unix_seconds).unwrap_or(i64::MAX)],
-        )?;
-        Ok(())
     }
 
     pub async fn run(

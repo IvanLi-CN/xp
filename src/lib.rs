@@ -54,6 +54,7 @@ pub mod resource_monitoring;
 pub mod reverse_mesh;
 pub mod reverse_mesh_runtime;
 pub mod reverse_relay;
+pub(crate) mod sqlite_maintenance;
 pub(crate) mod sqlite_write_probe;
 pub mod state;
 mod state_join_command;

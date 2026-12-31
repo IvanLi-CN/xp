@@ -327,7 +327,7 @@ impl UptimeHandle {
     }
 }
 
-fn cleanup_expired_draft_tests(
+pub(super) fn cleanup_expired_draft_tests(
     connection: &Connection,
     now_unix_seconds: u64,
 ) -> Result<(), rusqlite::Error> {

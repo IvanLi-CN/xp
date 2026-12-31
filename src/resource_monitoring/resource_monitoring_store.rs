@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs};
 
 use chrono::{DateTime, Utc};
@@ -40,6 +40,7 @@ pub fn resource_history_capacity_preflight(
 
 pub(super) struct ResourceStore {
     connection: Option<Connection>,
+    data_dir: Option<PathBuf>,
 }
 
 impl ResourceStore {
@@ -47,7 +48,7 @@ impl ResourceStore {
         fs::create_dir_all(data_dir)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let connection = Connection::open(data_dir.join("resource_metrics.sqlite3"))?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+        crate::sqlite_maintenance::configure_local_sqlite(&connection)?;
         connection.pragma_update(None, "cache_size", -512_i64)?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS resource_rollups (\n\
@@ -82,13 +83,33 @@ impl ResourceStore {
                 enqueued INTEGER NOT NULL DEFAULT 0
             );",
         )?;
+        if let Err(error) =
+            crate::sqlite_maintenance::maybe_enable_incremental_vacuum(&connection, data_dir)
+        {
+            tracing::warn!(%error, "deferred resource_metrics incremental vacuum conversion");
+        }
         Ok(Self {
             connection: Some(connection),
+            data_dir: Some(data_dir.to_path_buf()),
         })
     }
 
     pub(super) fn memory() -> Self {
-        Self { connection: None }
+        Self {
+            connection: None,
+            data_dir: None,
+        }
+    }
+
+    fn maintain_sqlite(&self) {
+        if let (Some(connection), Some(data_dir)) = (&self.connection, &self.data_dir) {
+            crate::sqlite_maintenance::maintain_local_sqlite_best_effort(
+                connection,
+                data_dir,
+                crate::sqlite_maintenance::INCREMENTAL_VACUUM_PAGES,
+                true,
+            );
+        }
     }
 
     pub(super) fn is_persistent(&self) -> bool {
@@ -131,6 +152,7 @@ impl ResourceStore {
         )?;
         shed_excess_journal(&tx)?;
         tx.commit()?;
+        self.maintain_sqlite();
         Ok(())
     }
 
@@ -175,7 +197,9 @@ impl ResourceStore {
                 params![bucket],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.maintain_sqlite();
+        Ok(())
     }
 
     pub(super) fn pending_gaps(&self, limit: usize) -> rusqlite::Result<Vec<(i64, ResourceGap)>> {
@@ -212,7 +236,9 @@ impl ResourceStore {
                 params![id],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.maintain_sqlite();
+        Ok(())
     }
 
     pub(super) fn history(
@@ -326,7 +352,9 @@ impl ResourceStore {
              )",
             params![MAX_ALERT_TRANSITIONS as i64],
         )?;
-        tx.commit()
+        tx.commit()?;
+        self.maintain_sqlite();
+        Ok(())
     }
 
     pub(super) fn gaps(&self) -> rusqlite::Result<Vec<ResourceGap>> {
@@ -400,6 +428,7 @@ impl ResourceStore {
             )",
             params![MAX_ALERT_TRANSITIONS as i64],
         )?;
+        self.maintain_sqlite();
         Ok(())
     }
 
@@ -636,6 +665,42 @@ mod tests {
             )
             .unwrap();
         assert!(oldest > 0, "the oldest buckets must be the ones dropped");
+    }
+
+    #[test]
+    fn resource_store_uses_incremental_vacuum_and_converts_legacy() {
+        let fresh = tempfile::tempdir().unwrap();
+        let store = ResourceStore::open(fresh.path()).unwrap();
+        let conn = store.connection.as_ref().unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            crate::sqlite_maintenance::RETAINED_JOURNAL_BYTES
+        );
+        drop(store);
+
+        let legacy = tempfile::tempdir().unwrap();
+        let path = legacy.path().join("resource_metrics.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE legacy_marker(id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(conn);
+
+        let reopened = ResourceStore::open(legacy.path()).unwrap();
+        assert_eq!(
+            reopened
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
 }
 

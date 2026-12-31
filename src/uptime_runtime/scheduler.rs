@@ -14,7 +14,13 @@ use crate::{
     uptime_monitor::{MonitorLifecycle, ServiceMonitor, slot_for},
 };
 
-use super::UptimeHandle;
+use super::{
+    LOCAL_UPTIME_RETENTION_SECONDS, UptimeHandle,
+    retention::{
+        MAINTENANCE_DRAIN_INTERVAL_SECS, MAINTENANCE_IDLE_INTERVAL_SECS,
+        MAINTENANCE_INITIAL_DELAY_SECS,
+    },
+};
 
 const SCHEDULED_CONCURRENCY: usize = 32;
 
@@ -22,6 +28,7 @@ const SCHEDULED_CONCURRENCY: usize = 32;
 /// Each due monitor waits for its scheduled-concurrency permit in its own task, so a full wave
 /// never blocks the one-second tick loop or the next slot.
 pub(crate) fn spawn_uptime_worker(state: AppState) {
+    spawn_uptime_maintenance_worker(state.uptime.clone());
     tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(SCHEDULED_CONCURRENCY));
         // Slots whose task is still waiting for the permit or the wall clock. A wall-clock step
@@ -126,6 +133,27 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                     .await;
                 });
             }
+        }
+    });
+}
+
+fn spawn_uptime_maintenance_worker(uptime: UptimeHandle) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
+        loop {
+            let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
+            let sleep_secs = match uptime
+                .maintain_retention(now, LOCAL_UPTIME_RETENTION_SECONDS)
+                .await
+            {
+                Ok(outcome) if outcome.needs_drain() => MAINTENANCE_DRAIN_INTERVAL_SECS,
+                Ok(_) => MAINTENANCE_IDLE_INTERVAL_SECS,
+                Err(error) => {
+                    tracing::warn!(%error, "uptime retention maintenance failed");
+                    MAINTENANCE_IDLE_INTERVAL_SECS
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
     });
 }
