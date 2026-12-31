@@ -130,7 +130,7 @@ wait_for_http 10.99.0.1 18080 || { echo "origin HTTP server did not start" >&2; 
 
 cat > snapshot-reality.json <<EOF
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "generation": 1,
   "listeners": [
     {
@@ -155,7 +155,7 @@ EOF
 # self-test against 127.0.0.1:<port>, which a listener bound to one address never sees.
 cat > snapshot-ss2022.json <<EOF
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "generation": 1,
   "listeners": [
     {
@@ -173,7 +173,7 @@ EOF
 
 cat > snapshot-hysteria2.json <<EOF
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "generation": 1,
   "listeners": [
     {
@@ -286,7 +286,7 @@ import json, socket, struct, sys
 sock = socket.socket(socket.AF_UNIX)
 sock.settimeout(10)
 sock.connect(sys.argv[1])
-body = json.dumps({"protocol_version": 1, "request_id": 1,
+body = json.dumps({"protocol_version": 2, "request_id": 1,
                    "operation": {"kind": "status"}}).encode()
 sock.sendall(struct.pack(">I", len(body)) + body)
 def read_exact(count):

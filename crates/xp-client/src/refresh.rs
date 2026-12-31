@@ -516,6 +516,7 @@ mod tests {
                 interval_secs: None,
                 preferred_selected: String::new(),
                 quota: None,
+                virtual_lans: None,
             }),
             rules: None,
             groups: None,

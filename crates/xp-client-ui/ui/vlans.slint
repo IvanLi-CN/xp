@@ -1,0 +1,382 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { VirtualLanItem } from "models.slint";
+import { IconBack, ToggleSwitch } from "icons.slint";
+
+export component VlansView inherits Rectangle {
+    in property <[VirtualLanItem]> vlans: [];
+    in property <string> peer-pubkey: "";
+    in property <string> key-error: "";
+    in property <bool> has-conflict: false;
+    in property <string> conflict-message: "";
+
+    callback go-back();
+    callback refresh-subscription();
+    callback copy-pubkey();
+    callback toggle-vlan(string);
+    callback toggle-subnet(string, string);
+    callback confirm-conflict();
+    callback cancel-conflict();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        spacing: 0px;
+
+        // Top Bar
+        Rectangle {
+            height: 46px;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                Rectangle {
+                    width: 104px;
+                    height: 32px;
+                    y: 7px;
+                    border-radius: 8px;
+                    background: back-ta.has-hover ? Theme.surface-alt : transparent;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        spacing: 3px;
+                        IconBack { tint: Theme.fg; icon-size: 16px; y: 8px; }
+                        Text {
+                            text: "虚拟局域网";
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 650;
+                            vertical-alignment: center;
+                        }
+                    }
+                    back-ta := TouchArea { clicked => { root.go-back(); } }
+                }
+
+                Rectangle {
+                    width: 72px;
+                    height: 28px;
+                    y: 9px;
+                    border-radius: 7px;
+                    background: ref-ta.has-hover ? Theme.accent-soft : transparent;
+                    Text {
+                        text: "刷新订阅";
+                        color: Theme.accent;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ref-ta := TouchArea { clicked => { root.refresh-subscription(); } }
+                }
+            }
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 2px;
+                padding-bottom: 18px;
+                spacing: 10px;
+
+                // Keychain Error Banner (fail-closed)
+                if root.key-error != "": Rectangle {
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.danger.with-alpha(0.35);
+                    background: Theme.danger-soft;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 2px;
+                        Text {
+                            text: "无法读取本机设备密钥（已阻断组网）";
+                            color: Theme.danger;
+                            font-size: 12px;
+                            font-weight: 650;
+                        }
+                        Text {
+                            text: root.key-error;
+                            color: Theme.fg;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Peer Public Key Strip
+                if root.key-error == "" && root.peer-pubkey != "": Rectangle {
+                    border-radius: 11px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.surface;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 9px;
+                        padding-top: 9px;
+                        padding-bottom: 9px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "本机设备公钥";
+                                color: Theme.fg-soft;
+                                font-size: 11px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: root.peer-pubkey;
+                                color: Theme.fg;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                        Rectangle {
+                            width: 64px;
+                            height: 26px;
+                            y: 4px;
+                            border-radius: 7px;
+                            background: copy-ta.has-hover ? Theme.accent-soft : Theme.surface-alt;
+                            Text {
+                                text: "复制公钥";
+                                color: Theme.accent;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            copy-ta := TouchArea { clicked => { root.copy-pubkey(); } }
+                        }
+                    }
+                }
+
+                // Cross-VLAN Overlap Swap Confirmation Banner
+                if root.has-conflict: Rectangle {
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.warn.with-alpha(0.35);
+                    background: Theme.warn-soft;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        Text {
+                            text: root.conflict-message;
+                            color: Theme.fg;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            Rectangle {
+                                width: 58px;
+                                height: 26px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: Theme.line;
+                                background: Theme.surface;
+                                Text {
+                                    text: "取消";
+                                    color: Theme.fg-soft;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea { clicked => { root.cancel-conflict(); } }
+                            }
+                            Rectangle {
+                                width: 72px;
+                                height: 26px;
+                                border-radius: 7px;
+                                background: Theme.accent;
+                                Text {
+                                    text: "确认切换";
+                                    color: Theme.accent-fg;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea { clicked => { root.confirm-conflict(); } }
+                            }
+                        }
+                    }
+                }
+
+                // Empty State
+                if root.vlans.length == 0: Rectangle {
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 6px;
+                        Text {
+                            text: "暂无已获准的虚拟局域网";
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 650;
+                        }
+                        Text {
+                            text: "刷新托管订阅会自动上报本机公钥，管理员在控制面批准后即可在此按网段挂载路由。";
+                            color: Theme.fg-soft;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Per-VLAN Cards
+                for vlan in root.vlans: Rectangle {
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.surface;
+                    clip: true;
+
+                    VerticalLayout {
+                        spacing: 0px;
+
+                        // Card Header
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 5px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: vlan.name;
+                                        color: Theme.fg;
+                                        font-size: 13px;
+                                        font-weight: 650;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        height: 20px;
+                                        y: 1px;
+                                        border-radius: 5px;
+                                        background: vlan.status-tone == "ok" ? Theme.ok-soft
+                                            : (vlan.status-tone == "accent" ? Theme.accent-soft
+                                            : (vlan.status-tone == "warn" ? Theme.warn-soft
+                                            : (vlan.status-tone == "danger" ? Theme.danger-soft
+                                            : Theme.surface-alt)));
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            Text {
+                                                text: vlan.status-label;
+                                                color: vlan.status-tone == "ok" ? Theme.ok
+                                                    : (vlan.status-tone == "accent" ? Theme.accent
+                                                    : (vlan.status-tone == "warn" ? Theme.warn
+                                                    : (vlan.status-tone == "danger"
+                                                    ? Theme.danger : Theme.fg-soft)));
+                                                font-size: 10.5px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                ToggleSwitch {
+                                    checked: vlan.enabled;
+                                    toggled => { root.toggle-vlan(vlan.vlan-id); }
+                                }
+                            }
+
+                            Text {
+                                text: vlan.virtual-ips-text + "  ·  " + vlan.hub-meta;
+                                color: Theme.fg-soft;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+
+                            if vlan.status-detail != "": Text {
+                                text: vlan.status-detail;
+                                color: vlan.status-tone == "danger" ? Theme.danger : Theme.warn;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // Per-Subnet Route Mount Rows
+                        for subnet in vlan.subnets: VerticalLayout {
+                            spacing: 0px;
+                            Rectangle { height: 1px; background: Theme.line; }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 8px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: subnet.cidr;
+                                            color: Theme.fg;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        if subnet.state-badge != "": Rectangle {
+                                            height: 18px;
+                                            border-radius: 4px;
+                                            background: subnet.state-tone == "ok" ? Theme.ok-soft
+                                                : (subnet.state-tone == "warn" ? Theme.warn-soft
+                                                : (subnet.state-tone == "danger"
+                                                ? Theme.danger-soft : Theme.surface-alt));
+                                            HorizontalLayout {
+                                                padding-left: 5px;
+                                                padding-right: 5px;
+                                                Text {
+                                                    text: subnet.state-badge;
+                                                    color: subnet.state-tone == "ok" ? Theme.ok
+                                                        : (subnet.state-tone == "warn"
+                                                        ? Theme.warn
+                                                        : (subnet.state-tone == "danger"
+                                                        ? Theme.danger : Theme.fg-soft));
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: subnet.label;
+                                        color: Theme.fg-faint;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                ToggleSwitch {
+                                    checked: subnet.mounted;
+                                    y: 4px;
+                                    toggled => { root.toggle-subnet(vlan.vlan-id, subnet.cidr); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

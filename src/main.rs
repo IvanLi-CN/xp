@@ -721,6 +721,7 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
         xp::join_coordinator::spawn_join_coordinator(raft_facade.clone(), store.clone());
 
     let startup_reconcile = reconcile.clone();
+    let startup_cluster_id = cluster.cluster_id.clone();
     let startup_node_id = cluster.node_id.clone();
     let startup_ca_key = cluster_ca_key_pem_required.clone();
     let app = xp::http::build_router_with_mesh_telemetry(
@@ -751,28 +752,10 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
         "starting xp"
     );
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    let startup_native_snapshot = {
-        let store_guard = store.lock().await;
-        let users = store_guard
-            .list_users()
-            .into_iter()
-            .map(|user| (user.user_id.clone(), user))
-            .collect();
-        let memberships: Vec<xp::state::NodeUserEndpointMembership> = store_guard
-            .state()
-            .node_user_endpoint_memberships
-            .iter()
-            .cloned()
-            .collect();
-        let memberships =
-            xp::reconcile::effective_memberships_for_store(&store_guard, &memberships);
-        (store_guard.list_endpoints(), users, memberships)
-    };
-    xp::native_proxy_supervisor::publish_reconciled_snapshot(
+    xp::native_proxy_supervisor::publish_startup_snapshot(
+        &store,
+        &startup_cluster_id,
         &startup_node_id,
-        &startup_native_snapshot.0,
-        &startup_native_snapshot.1,
-        &startup_native_snapshot.2,
         &startup_ca_key,
         Some(&managed_canary),
     )

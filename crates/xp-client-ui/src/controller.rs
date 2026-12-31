@@ -12,13 +12,14 @@ use crate::actions::{
 #[cfg(not(target_os = "android"))]
 use crate::apply::apply_view_to_tray;
 use crate::apply::apply_view_to_window;
-use crate::platform::{NoopPlatformHooks, PlatformHooks};
+use crate::platform::{NoopPlatformHooks, PlatformHooks, VlanHostOverlay};
 use slint::ComponentHandle;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 use xp_client::session::ClientSession;
+use xp_client::vlan_view::VlanSubnetConflict;
 
 /// Initial host flags passed when constructing a [`UiController`].
 #[derive(Debug, Clone)]
@@ -69,6 +70,8 @@ pub struct UiFilterState {
     pub initialized_expansion: bool,
     pub initialized_disallowed_draft: bool,
     pub initialized_screen: bool,
+    pub vlan_overlay: VlanHostOverlay,
+    pub pending_vlan_conflict: Option<VlanSubnetConflict>,
 }
 
 /// Coordinates the single-process `ClientSession` with the Slint `MainWindow` (and optional tray).
@@ -193,7 +196,12 @@ impl UiController {
                 }
             });
         }
-        for (target_screen, cb) in [("groups", "groups"), ("rules", "rules"), ("about", "about")] {
+        for (target_screen, cb) in [
+            ("groups", "groups"),
+            ("rules", "rules"),
+            ("vlans", "vlans"),
+            ("about", "about"),
+        ] {
             let _ = target_screen;
             let (w, h) = (win_weak.clone(), Arc::clone(&hooks));
             match cb {
@@ -208,6 +216,14 @@ impl UiController {
                 "rules" => tray.on_open_rules(move || {
                     if let Some(win) = w.upgrade() {
                         win.set_active_screen("rules".into());
+                        win.window().set_minimized(false);
+                        let _ = win.show();
+                        h.on_present_window();
+                    }
+                }),
+                "vlans" => tray.on_open_vlans(move || {
+                    if let Some(win) = w.upgrade() {
+                        win.set_active_screen("vlans".into());
                         win.window().set_minimized(false);
                         let _ = win.show();
                         h.on_present_window();
@@ -268,6 +284,7 @@ impl UiController {
             .rt
             .block_on(async { self.session.lock().await.snapshot_view(connecting) });
         let mut guard = self.filters.lock().expect("filters");
+        guard.vlan_overlay = self.hooks.vlan_host_overlay();
         if let Some(win) = self.window.upgrade() {
             apply_view_to_window(&win, &view, &mut guard);
         }
@@ -313,6 +330,7 @@ impl UiController {
                         .unwrap_or_else(|| f.lock().expect("filters").connecting);
                     let view = guard.snapshot_view(connecting);
                     drop(guard);
+                    f.lock().expect("filters").vlan_overlay = h.vlan_host_overlay();
                     #[cfg(not(target_os = "android"))]
                     schedule_apply(w, t, f, view);
                     #[cfg(target_os = "android")]
@@ -769,6 +787,15 @@ impl UiController {
             });
         }
         crate::actions_prefs::bind_prefs_and_import_callbacks(
+            window,
+            Arc::clone(&self.session),
+            self.rt.clone(),
+            Arc::clone(&self.hooks),
+            Arc::clone(&self.filters),
+            self.window.clone(),
+            tray_weak.clone(),
+        );
+        crate::actions_vlan::bind_vlan_callbacks(
             window,
             Arc::clone(&self.session),
             self.rt.clone(),

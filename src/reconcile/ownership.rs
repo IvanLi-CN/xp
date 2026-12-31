@@ -8,6 +8,49 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Endpoint, PendingBatch, is_native_endpoint};
 
+#[derive(Debug, Default)]
+pub(super) struct NativeVlanState {
+    pub(super) cluster_id: String,
+    pub(super) virtual_lans: Vec<crate::domain::VirtualLan>,
+    pub(super) virtual_lan_peers: Vec<crate::domain::VirtualLanPeer>,
+}
+
+impl NativeVlanState {
+    pub(super) fn from_store(config: &super::Config, store: &super::JsonSnapshotStore) -> Self {
+        Self {
+            cluster_id: super::node::resolve_local_cluster_id(config),
+            virtual_lans: store.list_virtual_lans(),
+            virtual_lan_peers: store.list_virtual_lan_peers(),
+        }
+    }
+
+    pub(super) async fn publish(
+        &self,
+        local_node_id: &str,
+        snapshot: &super::Snapshot,
+        cluster_ca_key_pem: &str,
+        canary: &crate::native_proxy_supervisor::ManagedTlsFallback,
+    ) {
+        crate::native_proxy_supervisor::publish_reconciled_snapshot(
+            local_node_id,
+            &snapshot.endpoints,
+            &snapshot.users_by_id,
+            &super::effective::effective_memberships(
+                &snapshot.memberships,
+                &snapshot.quota_banned_membership_keys,
+            ),
+            cluster_ca_key_pem,
+            Some(canary),
+            crate::native_proxy_supervisor::VirtualLanSnapshotInput {
+                cluster_id: &self.cluster_id,
+                virtual_lans: &self.virtual_lans,
+                virtual_lan_peers: &self.virtual_lan_peers,
+            },
+        )
+        .await;
+    }
+}
+
 /// Local endpoint ids that a running Xray process may serve.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct LocalXrayEndpoints {

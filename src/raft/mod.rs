@@ -12,6 +12,7 @@ pub mod node;
 pub mod runtime;
 pub mod storage;
 pub mod types;
+pub(crate) mod virtual_lan_downgrade;
 pub mod write_error;
 
 pub use node::{BindInfo, RaftNode};

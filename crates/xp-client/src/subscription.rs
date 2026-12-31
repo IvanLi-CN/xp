@@ -4,7 +4,9 @@
 //! with `proxy-groups:` expansion), a cluster projection, and `vless://`, `ss://`,
 //! `hysteria2://` share links. Unsupported entries are reported, never silently dropped.
 
-use crate::config::{Endpoint, ProjectionQuota, ServerConfig, TransportConfig};
+use crate::config::{
+    Endpoint, ProjectedVirtualLan, ProjectionQuota, ServerConfig, TransportConfig,
+};
 use crate::policy_groups::{ProxyGroup, is_reserved_target_name};
 use crate::routing::{RoutingMode, RuleProvider};
 use crate::subscription_util::{
@@ -404,6 +406,7 @@ pub struct ProjectionPolicy {
     pub interval_secs: Option<u64>,
     pub preferred_selected: String,
     pub quota: Option<ProjectionQuota>,
+    pub virtual_lans: Option<Vec<ProjectedVirtualLan>>,
 }
 
 /// True when the body is the client projection rather than a feed or share links.
@@ -427,6 +430,8 @@ struct ProjectionDocument {
     policy: Option<ProjectionPolicyDocument>,
     #[serde(default)]
     quota: Option<ProjectionQuota>,
+    #[serde(default)]
+    virtual_lans: Option<Vec<ProjectedVirtualLan>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -537,6 +542,7 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
             .and_then(|policy| policy.interval_secs),
         preferred_selected: preferred.clone(),
         quota: document.quota,
+        virtual_lans: document.virtual_lans,
     };
     let (mode, rules, groups, rule_providers, geoip, sub_rules) = if endpoints.is_empty() {
         (

@@ -178,6 +178,9 @@ fn snapshot(generation: u64) -> ProxySnapshot {
         generation,
         managed_tls_fallback_ready: None,
         managed_tls_fallback_reason: None,
+        cluster_id: String::new(),
+        node_id: String::new(),
+        virtual_lans: Vec::new(),
         listeners: vec![ListenerSnapshot::VlessXhttp {
             bind: "127.0.0.1:443".into(),
             endpoint_id: String::new(),
@@ -489,6 +492,8 @@ fn reality_snapshot_decodes_runtime_key_material() {
 fn v3_listener_and_bind_validation() {
     snapshot(1).validate().unwrap();
     let mut old = snapshot(1);
+    old.protocol_version = 4;
+    assert!(old.validate().is_err());
     old.protocol_version = 2;
     assert!(old.validate().is_err());
     let mut duplicate = snapshot(1);

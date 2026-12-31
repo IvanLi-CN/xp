@@ -6,10 +6,12 @@ import {
     RuleProviderItem,
     RuleRowItem,
     SyntaxChipItem,
+    VirtualLanItem,
 } from "models.slint";
 import { HomeView } from "home.slint";
 import { GroupsView } from "groups.slint";
 import { RulesView } from "rules.slint";
+import { VlansView } from "vlans.slint";
 import { SettingsView } from "settings.slint";
 import { OnboardView } from "onboard.slint";
 import { AboutView } from "about.slint";
@@ -47,6 +49,13 @@ export component MainWindow inherits Window {
     in property <bool> entry-latency-med: false;
     in property <bool> entry-has-latency: false;
     in property <string> rules-summary: "";
+    in property <string> vlans-summary: "未配置专网";
+    in property <bool> any-vlan-connected: false;
+    in property <[VirtualLanItem]> vlans: [];
+    in property <string> vlan-peer-pubkey: "";
+    in property <string> vlan-key-error: "";
+    in property <bool> has-vlan-conflict: false;
+    in property <string> vlan-conflict-message: "";
     in property <bool> tun-enabled: true;
     in property <bool> show-tun-toggle: false;
     in property <string> ingress-sub: "";
@@ -124,6 +133,11 @@ export component MainWindow inherits Window {
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
     callback select-theme(string);
+    callback toggle-vlan(string);
+    callback toggle-vlan-subnet(string, string);
+    callback confirm-vlan-conflict();
+    callback cancel-vlan-conflict();
+    callback copy-vlan-pubkey();
 
     Rectangle {
         x: root.safe-area-insets.left;
@@ -184,6 +198,8 @@ export component MainWindow inherits Window {
                 entry-latency-med: root.entry-latency-med;
                 entry-has-latency: root.entry-has-latency;
                 rules-summary: root.rules-summary;
+                vlans-summary: root.vlans-summary;
+                any-vlan-connected: root.any-vlan-connected;
                 tun-enabled: root.tun-enabled;
                 show-tun-toggle: false;
                 ingress-sub: root.ingress-sub;
@@ -195,6 +211,7 @@ export component MainWindow inherits Window {
                 select-mode(m) => { root.select-mode(m); }
                 open-groups => { root.return-screen = "home"; root.active-screen = "groups"; }
                 open-rules => { root.return-screen = "home"; root.active-screen = "rules"; }
+                open-vlans => { root.return-screen = "home"; root.active-screen = "vlans"; }
                 open-settings => { root.return-screen = "home"; root.active-screen = "settings"; }
                 open-about => { root.return-screen = "home"; root.active-screen = "about"; }
                 toggle-ingress => { root.toggle-ingress(); }
@@ -248,6 +265,24 @@ export component MainWindow inherits Window {
                 insert-raw-snippet(s) => { root.insert-raw-snippet(s); }
                 reset-raw-rules => { root.reset-raw-rules(); }
                 save-raw-rules(t) => { root.save-raw-rules(t); }
+            }
+
+            if root.active-screen == "vlans": VlansView {
+                width: parent.width;
+                height: parent.height;
+                vlans: root.vlans;
+                peer-pubkey: root.vlan-peer-pubkey;
+                key-error: root.vlan-key-error;
+                has-conflict: root.has-vlan-conflict;
+                conflict-message: root.vlan-conflict-message;
+
+                go-back => { root.active-screen = "home"; }
+                refresh-subscription => { root.refresh-subscription(); }
+                copy-pubkey => { root.copy-vlan-pubkey(); }
+                toggle-vlan(id) => { root.toggle-vlan(id); }
+                toggle-subnet(id, cidr) => { root.toggle-vlan-subnet(id, cidr); }
+                confirm-conflict => { root.confirm-vlan-conflict(); }
+                cancel-conflict => { root.cancel-vlan-conflict(); }
             }
 
             if root.active-screen == "settings": SettingsView {

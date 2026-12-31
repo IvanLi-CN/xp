@@ -2,6 +2,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+pub mod virtual_lan;
+pub use virtual_lan::*;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DomainError {
     InvalidPort {
@@ -78,10 +81,71 @@ pub enum DomainError {
         endpoint_id: String,
         node_id: String,
     },
+    VirtualLanNotFound {
+        vlan_id: String,
+    },
+    VirtualLanExists {
+        vlan_id: String,
+    },
+    VirtualLanPeerNotFound {
+        vlan_id: String,
+        peer_id: String,
+    },
+    VirtualLanHubAssigned {
+        node_id: String,
+        vlan_id: String,
+    },
+    UserMissingHubMembership {
+        user_id: String,
+        node_id: String,
+    },
+    PeerKeyOwnedByOtherUser {
+        public_key: String,
+        owner_user_id: String,
+    },
+    VirtualCidrOverlap {
+        reason: String,
+    },
+    SubnetFamilyMismatch {
+        reason: String,
+    },
+    InvalidVirtualLan {
+        reason: String,
+    },
+    VirtualLanCapacityExceeded {
+        reason: String,
+    },
+    PeerAlreadyInVirtualLan {
+        vlan_id: String,
+        public_key: String,
+    },
 }
 
 impl DomainError {
+    /// Returns `(http_status, error_code)` for Virtual LAN domain errors so both
+    /// `From<StoreError>` and Raft `map_store_error` expose identical wire codes.
+    pub fn structured_http_error(&self) -> Option<(u16, &'static str)> {
+        match self {
+            Self::VirtualLanNotFound { .. } | Self::VirtualLanPeerNotFound { .. } => {
+                Some((404, "not_found"))
+            }
+            Self::VirtualLanExists { .. }
+            | Self::VirtualLanCapacityExceeded { .. }
+            | Self::PeerAlreadyInVirtualLan { .. } => Some((409, "conflict")),
+            Self::VirtualLanHubAssigned { .. } => Some((409, "virtual_lan_hub_assigned")),
+            Self::UserMissingHubMembership { .. } => Some((409, "user_missing_hub_membership")),
+            Self::PeerKeyOwnedByOtherUser { .. } => Some((409, "peer_key_owned_by_other_user")),
+            Self::VirtualCidrOverlap { .. } => Some((409, "virtual_cidr_overlap")),
+            Self::SubnetFamilyMismatch { .. } => Some((400, "subnet_family_mismatch")),
+            Self::InvalidVirtualLan { .. } => Some((400, "invalid_request")),
+            _ => None,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
+        if let Some((_, code)) = self.structured_http_error() {
+            return code;
+        }
         match self {
             Self::InvalidPort { .. }
             | Self::InvalidCycleDayOfMonth { .. }
@@ -105,6 +169,7 @@ impl DomainError {
             | Self::VlessRealityServerNamesEmpty { .. }
             | Self::RealityDomainsReorderInvalid { .. }
             | Self::RealityDomainsWouldBreakEndpoint { .. } => "invalid_request",
+            _ => unreachable!("handled by structured_http_error"),
         }
     }
 }
@@ -189,6 +254,50 @@ impl std::fmt::Display for DomainError {
             } => write!(
                 f,
                 "reality domains would break global endpoint: endpoint_id={endpoint_id} node_id={node_id}"
+            ),
+            Self::VirtualLanNotFound { vlan_id } => {
+                write!(f, "virtual lan not found: {vlan_id}")
+            }
+            Self::VirtualLanExists { vlan_id } => {
+                write!(f, "virtual lan already exists: {vlan_id}")
+            }
+            Self::VirtualLanPeerNotFound { vlan_id, peer_id } => {
+                write!(f, "virtual lan peer not found: {vlan_id}/{peer_id}")
+            }
+            Self::VirtualLanHubAssigned { node_id, vlan_id } => write!(
+                f,
+                "node is assigned as virtual lan hub: node_id={node_id} vlan_id={vlan_id}"
+            ),
+            Self::UserMissingHubMembership { user_id, node_id } => write!(
+                f,
+                "user lacks compatible hub membership: user_id={user_id} node_id={node_id}"
+            ),
+            Self::PeerKeyOwnedByOtherUser {
+                public_key,
+                owner_user_id,
+            } => write!(
+                f,
+                "peer public_key is owned by another user: \
+                 public_key={public_key} owner_user_id={owner_user_id}"
+            ),
+            Self::VirtualCidrOverlap { reason } => {
+                write!(f, "virtual cidr overlap: {reason}")
+            }
+            Self::SubnetFamilyMismatch { reason } => {
+                write!(f, "subnet family mismatch: {reason}")
+            }
+            Self::InvalidVirtualLan { reason } => {
+                write!(f, "invalid virtual lan: {reason}")
+            }
+            Self::VirtualLanCapacityExceeded { reason } => {
+                write!(f, "virtual lan capacity exceeded: {reason}")
+            }
+            Self::PeerAlreadyInVirtualLan {
+                vlan_id,
+                public_key,
+            } => write!(
+                f,
+                "peer public_key is already admitted to virtual lan {vlan_id}: {public_key}"
             ),
         }
     }

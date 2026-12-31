@@ -239,6 +239,41 @@ One rendering of a user's **Membership** set for a specific consumer; the Mihomo
 the **Managed Client** feed are two projections of the same membership state, not two sources.
 _Avoid_: Second subscription, client-specific membership
 
+### Virtual LAN
+
+**Virtual LAN**:
+An isolated private L3 overlay network defined by the **Control Plane**, with its own virtual peer
+address pool, zero or more **Exported Subnets**, and a designated **Virtual LAN Hub**.
+_Avoid_: Shared LAN, LAN gateway, Control-Plane Mesh
+
+**Virtual LAN Hub**:
+A host-managed **Registered Cluster Node** running `xp-proxy` whose **Data Plane** switches IP
+datagrams among the **Virtual LAN Peers** of a **Virtual LAN** and enforces per-peer
+source-prefix authorization; container and Xray nodes are ineligible.
+_Avoid_: Exit node, Mesh peer, relay group
+
+**Virtual LAN Peer**:
+An admitted **Peer Candidate** bound to one user inside a **Virtual LAN**, assigned a unique
+virtual IP and an explicit allowlist of **Exported Subnets**, whose relayed bytes attribute to that
+user's **Membership** on the carrying **Endpoint** of the **Virtual LAN Hub**.
+_Avoid_: Managed Client Device, DesiredState Node, Endpoint Owner
+
+**Peer Candidate**:
+A client-generated public-key identity reported through a user's subscription pull and awaiting
+administrator admission as a **Virtual LAN Peer**; until admitted, it authorizes no overlay
+traffic.
+_Avoid_: Pending node, Managed Client Device, join reservation
+
+**Exported Subnet**:
+A physical IP prefix that the **Control Plane** authorizes one **Virtual LAN Peer** to route for
+other peers in the same **Virtual LAN**.
+_Avoid_: Unverified route announcement, local bypass subnet
+
+**Subnet Route Mount**:
+A client-local selection that controls whether one prefix of an enabled **Virtual LAN** is
+installed into the local host routing table.
+_Avoid_: Exported Subnet, global TUN mode
+
 ### External Resources
 
 **External Resource**:

@@ -45,4 +45,12 @@ impl PlatformHooks for AndroidPlatformHooks {
     fn on_copy_text(&self, text: &str) -> Result<()> {
         self.engine.request_host_copy_text(text)
     }
+
+    fn on_vlan_reconcile(&self, session: &mut xp_client::session::ClientSession) -> Result<()> {
+        self.engine.reconcile_vlan_from_ui(session)
+    }
+
+    fn vlan_host_overlay(&self) -> xp_client_ui::platform::VlanHostOverlay {
+        self.engine.vlan_host_overlay()
+    }
 }

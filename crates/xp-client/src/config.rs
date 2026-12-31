@@ -5,6 +5,10 @@ pub use crate::ingress_config::{ClientIngressConfig, ClientIngressMode};
 use crate::policy_groups::{PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
 use crate::routing::{CompiledRouting, RoutingConfig, RoutingMode};
+pub use crate::vlan_config::{
+    ProjectedExportedSubnet, ProjectedQuotaReset, ProjectedRemoteSubnet, ProjectedVirtualLan,
+    ProjectionQuota, ProjectionQuotaLimit, VlanMountPrefs, VlanSnatMode,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +60,15 @@ pub struct ClientConfig {
     /// Client X25519 private key for REALITY endpoints, generated on first import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality_private_key: Option<String>,
+    /// Client Ed25519 seed (43-char unpadded base64url) for OpenWrt/generic Virtual LAN auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_peer_private_key: Option<String>,
+    /// Optional human-readable peer label reported as `X-XP-Client-Peer-Name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan_peer_name: Option<String>,
+    /// Local Virtual LAN enablement and per-subnet route mount preferences.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vlan_mounts: BTreeMap<String, VlanMountPrefs>,
     /// Optional desktop/mobile ingress settings. Absent on OpenWrt documents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress: Option<ClientIngressConfig>,
@@ -107,40 +120,9 @@ pub struct ProjectionState {
     /// Read-only cluster quota limits persisted for cold-start display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<ProjectionQuota>,
-}
-
-/// Read-only quota metadata carried by `/api/sub/{token}/xp-client`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectionQuota {
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default)]
-    pub usage_included: bool,
-    #[serde(default)]
-    pub limits: Vec<ProjectionQuotaLimit>,
-}
-
-/// Per-node quota ceiling displayed read-only by clients.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProjectionQuotaLimit {
-    pub node_id: String,
-    pub quota_limit_bytes: u64,
-    pub quota_reset: ProjectedQuotaReset,
-}
-
-/// Mirrors the cluster `NodeQuotaReset` wire contract without cross-crate dependency.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "policy", rename_all = "snake_case")]
-pub enum ProjectedQuotaReset {
-    Unlimited {
-        #[serde(default)]
-        tz_offset_minutes: Option<i16>,
-    },
-    Monthly {
-        day_of_month: u8,
-        #[serde(default)]
-        tz_offset_minutes: Option<i16>,
-    },
+    /// Authoritative Virtual LAN memberships when fetched with `X-XP-Client-Peer-Key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_lans: Option<Vec<ProjectedVirtualLan>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -482,6 +464,7 @@ impl ClientConfig {
         if let Some(ingress) = &self.ingress {
             validate_ingress_config(ingress)?;
         }
+        crate::vlan_config::validate_vlan_config(self)?;
         if let Some(server) = &self.server {
             validate_server("server", server)?;
             anyhow::ensure!(
@@ -539,6 +522,9 @@ impl ClientConfig {
 
     /// Profile-aware form: the compiled rule set is the one the core will activate.
     pub fn core_can_run_with(&self, profile: ResourceProfile) -> bool {
+        if self.has_runnable_virtual_lan() {
+            return true;
+        }
         let Ok(compiled) = self.compile_routing_with(profile.max_rules()) else {
             return false;
         };

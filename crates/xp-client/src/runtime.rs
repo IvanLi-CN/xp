@@ -4,7 +4,7 @@ use crate::config::{ClientConfig, TunConfig, build_routing_snapshot_with_protect
 use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::fetch::FetchOptions;
-use crate::local_proxy::{self, LocalProxyHandle};
+use crate::local_proxy::{self, LocalProxyHandle, VlanDialerSlot, VlanPriorityCidrs};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::netstack::{Netstack, NetstackConfig};
 use crate::packet_io::PacketIo;
@@ -34,6 +34,8 @@ pub struct RuntimeOptions {
     pub profile: ResourceProfile,
     pub protector: Option<Arc<dyn SocketProtector>>,
     pub local_proxy_listen: Option<SocketAddr>,
+    pub vlan_priority_cidrs: Option<VlanPriorityCidrs>,
+    pub vlan_tcp_dialer: Option<VlanDialerSlot>,
 }
 
 /// Read-only status snapshot exposed to Slint UI layers (never contains credentials).
@@ -68,6 +70,8 @@ pub struct ClientRuntime {
     health_task: Mutex<Option<JoinHandle<()>>>,
     local_proxy: Mutex<Option<LocalProxyHandle>>,
     local_proxy_addr: Mutex<Option<SocketAddr>>,
+    vlan_priority_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
     tun_task: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
 }
 
@@ -94,13 +98,21 @@ impl ClientRuntime {
             config.dns.cache_entries,
             options.profile,
         ));
+        let vlan_priority_cidrs = options
+            .vlan_priority_cidrs
+            .unwrap_or_else(local_proxy::empty_vlan_priority_cidrs);
+        let vlan_dialer = options
+            .vlan_tcp_dialer
+            .unwrap_or_else(local_proxy::empty_vlan_dialer_slot);
         let (local_proxy, local_proxy_addr) = match options.local_proxy_listen {
             Some(listen) => {
-                let handle = local_proxy::spawn(
+                let handle = local_proxy::spawn_with_vlan_dialer(
                     listen,
                     Arc::clone(&dispatcher),
                     Arc::clone(&resolver),
                     Arc::clone(&metrics),
+                    Arc::clone(&vlan_priority_cidrs),
+                    Arc::clone(&vlan_dialer),
                 )
                 .await?;
                 let addr = handle.local_addr();
@@ -126,6 +138,8 @@ impl ClientRuntime {
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
             local_proxy_addr: Mutex::new(local_proxy_addr),
+            vlan_priority_cidrs,
+            vlan_dialer,
             tun_task: Mutex::new(None),
         })
     }
@@ -141,11 +155,13 @@ impl ClientRuntime {
         if let Some(prev) = self.local_proxy.lock().expect("local proxy").take() {
             tokio::spawn(prev.shutdown());
         }
-        let handle = local_proxy::spawn_with_listener(
+        let handle = local_proxy::spawn_with_listener_and_vlan_dialer(
             listener,
             Arc::clone(&self.dispatcher),
             Arc::clone(&self.resolver),
             Arc::clone(&self.metrics),
+            Arc::clone(&self.vlan_priority_cidrs),
+            Arc::clone(&self.vlan_dialer),
         )?;
         let addr = handle.local_addr();
         *self.local_proxy.lock().expect("local proxy") = Some(handle);

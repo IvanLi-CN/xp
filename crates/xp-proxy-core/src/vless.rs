@@ -2,6 +2,9 @@ use bytes::Bytes;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use uuid::Uuid;
 
+pub const COMMAND_TCP: u8 = 1;
+pub const COMMAND_XP_VLAN_MUX: u8 = 4;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VlessRequest {
     pub user: Uuid,
@@ -54,10 +57,34 @@ pub fn encode_tcp_request(
     output.extend_from_slice(user.as_bytes());
     output.push(addons.len() as u8);
     output.extend_from_slice(addons);
-    output.push(1);
+    output.push(COMMAND_TCP);
     output.extend_from_slice(&port.to_be_bytes());
     output.push(address_type);
     output.extend_from_slice(&address_bytes);
+    Ok(output)
+}
+
+pub fn encode_vlan_request(
+    user: Uuid,
+    vlan_id: &str,
+    addons: &[u8],
+) -> Result<Vec<u8>, VlessRequestError> {
+    if addons.len() > u8::MAX as usize {
+        return Err(VlessRequestError::InvalidAddress);
+    }
+    if crate::vlan_wire::validate_vlan_id(vlan_id).is_err() {
+        return Err(VlessRequestError::InvalidAddress);
+    }
+    let mut output = Vec::with_capacity(23 + addons.len() + vlan_id.len());
+    output.push(0);
+    output.extend_from_slice(user.as_bytes());
+    output.push(addons.len() as u8);
+    output.extend_from_slice(addons);
+    output.push(COMMAND_XP_VLAN_MUX);
+    output.extend_from_slice(&0u16.to_be_bytes());
+    output.push(2);
+    output.push(vlan_id.len() as u8);
+    output.extend_from_slice(vlan_id.as_bytes());
     Ok(output)
 }
 
@@ -91,14 +118,14 @@ pub fn decode_request(input: &[u8]) -> Result<(VlessRequest, usize), VlessReques
         return Err(VlessRequestError::Truncated);
     }
     let command = input[addon_end];
-    if command != 1 {
+    if command != COMMAND_TCP && command != COMMAND_XP_VLAN_MUX {
         return Err(VlessRequestError::UnsupportedCommand(command));
-    }
-    if input.len() < addon_end + 4 {
-        return Err(VlessRequestError::Truncated);
     }
     let port = u16::from_be_bytes([input[addon_end + 1], input[addon_end + 2]]);
     let address_type = input[addon_end + 3];
+    if command == COMMAND_XP_VLAN_MUX && (port != 0 || address_type != 2) {
+        return Err(VlessRequestError::InvalidAddress);
+    }
     let mut cursor = addon_end + 4;
     let address = match address_type {
         1 => {
@@ -127,6 +154,10 @@ pub fn decode_request(input: &[u8]) -> Result<(VlessRequest, usize), VlessReques
                 .map_err(|_| VlessRequestError::InvalidAddress)?
                 .to_string();
             cursor += len;
+            if command == COMMAND_XP_VLAN_MUX && crate::vlan_wire::validate_vlan_id(&host).is_err()
+            {
+                return Err(VlessRequestError::InvalidAddress);
+            }
             host
         }
         3 => {
@@ -189,5 +220,39 @@ mod tests {
 
         let unknown = vec![(Uuid::from_u128(1), "user-a")];
         assert_eq!(authorized_user(&request, &unknown), None);
+    }
+
+    #[test]
+    fn encodes_and_validates_vlan_request() {
+        let user = Uuid::from_u128(9);
+        let encoded = encode_vlan_request(user, "home_lan-1", &[]).unwrap();
+        let (request, used) = decode_request(&encoded).unwrap();
+        assert_eq!(request.command, COMMAND_XP_VLAN_MUX);
+        assert_eq!(request.destination, ("home_lan-1".into(), 0));
+        assert_eq!(used, encoded.len());
+
+        // Non-zero port must be rejected for XP_VLAN_MUX.
+        let mut bad_port = encoded.clone();
+        bad_port[19] = 0;
+        bad_port[20] = 80;
+        assert_eq!(
+            decode_request(&bad_port),
+            Err(VlessRequestError::InvalidAddress)
+        );
+
+        // Non-domain address type must be rejected for XP_VLAN_MUX.
+        let mut bad_type = vec![0];
+        bad_type.extend_from_slice(user.as_bytes());
+        bad_type.extend_from_slice(&[0, COMMAND_XP_VLAN_MUX, 0, 0, 1, 10, 0, 0, 1]);
+        assert_eq!(
+            decode_request(&bad_type),
+            Err(VlessRequestError::InvalidAddress)
+        );
+
+        // Invalid vlan_id syntax must be rejected.
+        assert_eq!(
+            encode_vlan_request(user, "Bad/ID", &[]),
+            Err(VlessRequestError::InvalidAddress)
+        );
     }
 }

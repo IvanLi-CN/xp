@@ -4,6 +4,7 @@ slint::include_modules!();
 
 mod actions;
 mod actions_prefs;
+mod actions_vlan;
 pub mod apply;
 pub mod controller;
 #[cfg(not(target_os = "android"))]

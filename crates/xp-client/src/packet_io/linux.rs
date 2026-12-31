@@ -8,7 +8,9 @@
 
 use super::PacketIo;
 use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::process::Command;
 use tokio::io::unix::AsyncFd;
 
 const IFNAMSIZ: usize = 16;
@@ -156,6 +158,57 @@ pub fn create(name: &str, mtu: usize) -> io::Result<OwnedFd> {
     set_mtu(name, mtu)?;
     bring_up(name)?;
     Ok(owned)
+}
+
+/// Configures per-interface IPv4/IPv6 virtual addresses on a Virtual LAN TUN (`xpvN`).
+///
+/// Uses BusyBox-compatible `ip addr flush` + `ip addr add` instead of `ip addr replace`.
+pub fn configure_addresses(
+    name: &str,
+    v4: Option<(Ipv4Addr, u8)>,
+    v6: Option<(Ipv6Addr, u8)>,
+) -> io::Result<()> {
+    let _ = IfReq::new(name)?;
+    let _ = Command::new("ip")
+        .args(["-4", "addr", "flush", "dev", name, "scope", "global"])
+        .status();
+    if let Some((ip, prefix)) = v4 {
+        let cidr = format!("{ip}/{prefix}");
+        run_ip(&["-4", "addr", "add", &cidr, "dev", name])?;
+    }
+    let _ = Command::new("ip")
+        .args(["-6", "addr", "flush", "dev", name, "scope", "global"])
+        .status();
+    if let Some((ip, prefix)) = v6 {
+        let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "0");
+        let cidr = format!("{ip}/{prefix}");
+        run_ip(&["-6", "addr", "add", &cidr, "dev", name])?;
+    }
+    let _ = std::fs::write(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"), "0");
+    Ok(())
+}
+
+/// Creates a TUN device, sets MTU, brings it up, and assigns its Virtual LAN addresses.
+pub fn create_with_addresses(
+    name: &str,
+    mtu: usize,
+    v4: Option<(Ipv4Addr, u8)>,
+    v6: Option<(Ipv6Addr, u8)>,
+) -> io::Result<OwnedFd> {
+    let owned = create(name, mtu)?;
+    configure_addresses(name, v4, v6)?;
+    Ok(owned)
+}
+
+fn run_ip(args: &[&str]) -> io::Result<()> {
+    let status = Command::new("ip").args(args).status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "ip {} exited with {status}",
+            args.join(" ")
+        )));
+    }
+    Ok(())
 }
 
 fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {

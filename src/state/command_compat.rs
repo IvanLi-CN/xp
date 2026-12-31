@@ -228,6 +228,53 @@ impl From<DesiredStateCommandCompat> for DesiredStateCommand {
                     "legacy set_grant_enabled ignored: grant_id={grant_id} enabled={enabled}"
                 ),
             },
+            DesiredStateCommandCompat::CreateVirtualLan { vlan } => Self::CreateVirtualLan { vlan },
+            DesiredStateCommandCompat::PatchVirtualLan {
+                vlan_id,
+                name,
+                payload_mtu,
+                hub_node_id,
+                virtual_ipv4_cidr,
+                virtual_ipv6_cidr,
+            } => Self::PatchVirtualLan {
+                vlan_id,
+                name,
+                payload_mtu,
+                hub_node_id,
+                virtual_ipv4_cidr,
+                virtual_ipv6_cidr,
+            },
+            DesiredStateCommandCompat::DeleteVirtualLan { vlan_id } => {
+                Self::DeleteVirtualLan { vlan_id }
+            }
+            DesiredStateCommandCompat::CreateVirtualLanPeer { peer } => {
+                Self::CreateVirtualLanPeer { peer }
+            }
+            DesiredStateCommandCompat::PatchVirtualLanPeer {
+                vlan_id,
+                peer_id,
+                name,
+                virtual_ipv4,
+                virtual_ipv6,
+                exported_subnets,
+            } => Self::PatchVirtualLanPeer {
+                vlan_id,
+                peer_id,
+                name,
+                virtual_ipv4,
+                virtual_ipv6,
+                exported_subnets,
+            },
+            DesiredStateCommandCompat::DeleteVirtualLanPeer { vlan_id, peer_id } => {
+                Self::DeleteVirtualLanPeer { vlan_id, peer_id }
+            }
+            DesiredStateCommandCompat::RevokeVirtualLanPeerKey {
+                user_id,
+                public_key,
+            } => Self::RevokeVirtualLanPeerKey {
+                user_id,
+                public_key,
+            },
         }
     }
 }

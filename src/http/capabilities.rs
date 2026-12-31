@@ -88,6 +88,7 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "admin.endpoint-vless-xhttp",
         "admin.endpoint-vless-xmux-settings-v1",
         "admin.endpoint-hysteria2",
+        "admin.virtual-lan-v1",
         "admin.endpoint-conditional-update",
         "admin.alerts",
         "admin.resource-monitoring",
@@ -125,6 +126,9 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
     }
     if !crate::upgrade_job::is_container_runtime() {
         capabilities.push("ingress.hysteria2-v1");
+        if crate::ingress_runtime::allows_native_proxy() {
+            capabilities.push("ingress.vlan-hub-v1");
+        }
     }
 
     capabilities
@@ -202,6 +206,7 @@ mod tests {
                 .capabilities
                 .contains(&"admin.endpoint-conditional-update")
         );
+        assert!(response.capabilities.contains(&"admin.virtual-lan-v1"));
         assert!(response.capabilities.contains(&"admin.status-events"));
         assert!(
             response

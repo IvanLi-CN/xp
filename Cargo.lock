@@ -10259,12 +10259,14 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "base64 0.22.1",
+ "bytes",
  "clap",
  "hex",
  "http 1.4.2",
  "http-body-util",
  "hyper 1.10.1",
  "hyper-util",
+ "ipnet",
  "libc",
  "lru",
  "maxminddb",
@@ -10307,6 +10309,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ipnet",
  "libc",
  "serde",
  "serde_json",
@@ -10335,6 +10338,7 @@ name = "xp-proxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "base64 0.22.1",
  "bytes",
  "clap",
@@ -10387,6 +10391,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "http 1.4.2",
+ "ipnet",
  "libc",
  "quinn",
  "ring",

@@ -181,6 +181,9 @@ mod tests {
             subscription: None,
             projection: None,
             reality_private_key: None,
+            vlan_peer_private_key: None,
+            vlan_peer_name: None,
+            vlan_mounts: std::collections::BTreeMap::new(),
             ingress: None,
             routing: crate::routing::RoutingConfig::default(),
         }

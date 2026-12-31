@@ -22,6 +22,8 @@ pub(super) const MEMBERSHIP_LIFECYCLE_CAPABILITY: &str = "cluster.membership-lif
 pub(super) const STALE_LEARNER_RETIREMENT_CAPABILITY: &str = "cluster.stale-learner-retirement-v1";
 pub(super) const REVERSE_ASSIGNMENT_CAPABILITY: &str = "cluster.mesh-reverse-assignment-v1";
 pub(super) const MESH_GATE_CAPABILITY: &str = "cluster.mesh-gate-v1";
+pub(super) const VIRTUAL_LAN_ADMIN_CAPABILITY: &str = "admin.virtual-lan-v1";
+pub(super) const VIRTUAL_LAN_HUB_CAPABILITY: &str = "ingress.vlan-hub-v1";
 const CAPABILITY_PROBE_BUDGET: Duration = Duration::from_secs(5);
 const MAX_CAPABILITY_RESPONSE_BYTES: usize = 64 * 1024;
 const LEGACY_CAPABILITIES_PATH: &str = "/api/capabilities";
@@ -147,6 +149,35 @@ pub(super) async fn require_mesh_gate_on_voters(state: &AppState) -> Result<(), 
 
 pub(super) async fn require_hysteria2_on_voters(state: &AppState) -> Result<(), ApiError> {
     require_capability_on_voters(state, "admin.endpoint-hysteria2", &BTreeSet::new()).await
+}
+
+pub(super) async fn require_virtual_lan_admin_on_voters(state: &AppState) -> Result<(), ApiError> {
+    require_capability_on_voters(state, VIRTUAL_LAN_ADMIN_CAPABILITY, &BTreeSet::new()).await
+}
+
+/// Real-time Hub eligibility gate. Never falls back to persisted 24h capability reports.
+pub(super) async fn require_virtual_lan_hub_on_node(
+    state: &AppState,
+    node: &Node,
+) -> Result<(), ApiError> {
+    let eligible = if node.node_id == state.cluster.node_id {
+        state.local_vlan_hub_eligible()
+    } else {
+        classify_from_signed_probe(state, node, VIRTUAL_LAN_HUB_CAPABILITY).await
+            == VoterCapabilityState::Supported
+    };
+    if eligible {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        "hub_node_not_eligible",
+        StatusCode::CONFLICT,
+        format!(
+            "node {} is not eligible to serve as a Virtual LAN Hub \
+             (requires live host-managed xp-proxy advertising {VIRTUAL_LAN_HUB_CAPABILITY})",
+            node.node_id
+        ),
+    ))
 }
 
 /// A Hysteria2 endpoint is native-only. The owning node must be able to serve it; containers

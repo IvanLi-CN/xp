@@ -12,6 +12,8 @@ pub mod scm_rights;
 pub mod system_proxy;
 #[cfg(unix)]
 pub mod tun_helper;
+pub mod vlan_host;
+pub mod vlan_route;
 
 use anyhow::Result;
 use std::path::PathBuf;

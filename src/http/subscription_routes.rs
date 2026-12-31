@@ -26,6 +26,8 @@ struct SubscriptionContext {
     nodes: Vec<Node>,
     node_egress_probes: BTreeMap<String, NodeEgressProbeState>,
     mihomo_profile: Option<crate::state::UserMihomoProfile>,
+    virtual_lans: Vec<crate::domain::VirtualLan>,
+    virtual_lan_peers: Vec<crate::domain::VirtualLanPeer>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +69,8 @@ async fn load_subscription_context(
     let nodes = store.list_nodes();
     let node_egress_probes = store.list_node_egress_probes();
     let mihomo_profile = store.get_user_mihomo_profile(&user.user_id);
+    let virtual_lans = store.list_virtual_lans();
+    let virtual_lan_peers = store.list_virtual_lan_peers();
     Ok(SubscriptionContext {
         user,
         memberships,
@@ -74,6 +78,8 @@ async fn load_subscription_context(
         nodes,
         node_egress_probes,
         mihomo_profile,
+        virtual_lans,
+        virtual_lan_peers,
     })
 }
 
@@ -361,6 +367,8 @@ const SUGGESTED_REFRESH_SECS: u64 = 86_400;
 /// Headers a client volunteers. They label a device in the pull log and authorize nothing.
 const CLIENT_DEVICE_HEADER: &str = "x-xp-client-device";
 const CLIENT_VERSION_HEADER: &str = "x-xp-client-version";
+const CLIENT_PEER_KEY_HEADER: &str = "x-xp-client-peer-key";
+const CLIENT_PEER_NAME_HEADER: &str = "x-xp-client-peer-name";
 
 #[derive(Debug, Serialize)]
 struct ClientProjection {
@@ -369,6 +377,8 @@ struct ClientProjection {
     endpoints: Vec<ClientProjectionEndpoint>,
     policy: ClientProjectionPolicy,
     quota: ClientProjectionQuota,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    virtual_lans: Option<Vec<super::virtual_lan_projection::ClientProjectionVirtualLan>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -447,9 +457,24 @@ pub(super) async fn get_client_projection(
         .as_ref()
         .ok_or_else(|| ApiError::internal("cluster ca key is not available on this node"))?;
     let ctx = load_subscription_context(&state, &subscription_token).await?;
-    let projection = build_client_projection(ca_key_pem, &ctx)?;
+    let valid_peer_key = first_header_value(&headers, CLIENT_PEER_KEY_HEADER)
+        .filter(|key| crate::domain::validate_peer_public_key(key).is_ok());
+    let projection = build_client_projection(
+        ca_key_pem,
+        &state.cluster.cluster_id,
+        &ctx,
+        valid_peer_key.as_deref(),
+    )?;
     // A pull that could not be built is not a success, so the device log follows the build.
     record_pull(&headers, &ctx.user.user_id);
+    if let Some(peer_key) = valid_peer_key.as_deref() {
+        let peer_name = first_header_value(&headers, CLIENT_PEER_NAME_HEADER);
+        let version = first_header_value(&headers, CLIENT_VERSION_HEADER)
+            .unwrap_or_else(|| "unknown".to_string());
+        state
+            .vlan_candidates
+            .record(&ctx.user.user_id, peer_key, peer_name.as_deref(), &version);
+    }
     let mut response = Json(projection).into_response();
     response
         .headers_mut()
@@ -470,7 +495,9 @@ fn record_pull(headers: &HeaderMap, user_id: &str) {
 
 fn build_client_projection(
     ca_key_pem: &str,
+    cluster_id: &str,
     ctx: &SubscriptionContext,
+    peer_public_key: Option<&str>,
 ) -> Result<ClientProjection, ApiError> {
     let endpoints_by_id: HashMap<&str, &Endpoint> = ctx
         .endpoints
@@ -683,6 +710,20 @@ fn build_client_projection(
             quota_reset: node.quota_reset.clone(),
         })
         .collect();
+    let virtual_lans = peer_public_key.map(|key| {
+        super::virtual_lan_projection::build_virtual_lans(
+            super::virtual_lan_projection::VirtualLanProjectionInput {
+                cluster_id,
+                user_id: &user.user_id,
+                peer_public_key: key,
+                memberships: &ctx.memberships,
+                endpoints: &ctx.endpoints,
+                nodes: &ctx.nodes,
+                virtual_lans: &ctx.virtual_lans,
+                virtual_lan_peers: &ctx.virtual_lan_peers,
+            },
+        )
+    });
     let mut projection = ClientProjection {
         schema_version: PROJECTION_SCHEMA_VERSION,
         generation: String::new(),
@@ -697,6 +738,7 @@ fn build_client_projection(
             usage_included: false,
             limits,
         },
+        virtual_lans,
     };
     projection.generation = projection_generation(&projection)?;
     Ok(projection)
@@ -922,6 +964,7 @@ mod tests {
                     quota_reset: NodeQuotaReset::default(),
                 }],
             },
+            virtual_lans: None,
         }
     }
 
