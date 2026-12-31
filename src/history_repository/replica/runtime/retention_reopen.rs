@@ -36,9 +36,10 @@ impl RepositoryReplicaRuntime {
             cursor.stream.as_str(),
             cursor.sequence,
         );
+        // The persisted cursor normally stays below the cutoff, so a segment at or above the
+        // cutoff only lands at or behind it after a clock rollback. Mark it late as well: its
+        // bucket may already be compacted and the next pass restarts to re-merge it.
         if incoming <= completed {
-            // A forward keyset pass must keep its progress. Record a bounded follow-up sweep
-            // instead of restarting the whole retained window on every historical segment.
             self.mark_retention_late_dirty();
         }
     }

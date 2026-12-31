@@ -1,4 +1,4 @@
-use super::tests::load;
+use super::tests::{identity_for, load, record, signing_key};
 use super::*;
 
 #[test]
@@ -254,5 +254,122 @@ fn delayed_segment_inside_minute_retention_window_does_not_mark_late() {
     runtime
         .reopen_retention_compaction_for_late_record(&segment(late_closed_at, b"late-record"), now);
     assert!(runtime.snapshot.retention.late_dirty);
+    assert_eq!(runtime.snapshot.retention.late_generation, 1);
+}
+
+// The production receive path must not mark a delayed segment inside the minute-retention
+// window as late: the in-progress sweep keeps advancing and can reach the cutoff.
+#[test]
+fn receive_delayed_in_window_segment_keeps_sweep_progress() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut runtime = load(temporary.path());
+    runtime
+        .migrate_history_to_sqlite()
+        .expect("enable SQLite history");
+    let policy = super::super::RepositoryRetentionPolicy::default();
+    let first_observed = 1_000_u64;
+    let count = RETENTION_COMPACTION_PAGE_SIZE * 2 + 1;
+    let now = first_observed
+        .saturating_add(u64::try_from(count).expect("count") * 60)
+        .saturating_add(policy.minute_retention_seconds())
+        .saturating_add(60 * 60);
+    let rows = (0..u64::try_from(count).expect("count"))
+        .map(|sequence| {
+            StoredRecord {
+                observed_at_unix_seconds: first_observed.saturating_add(sequence * 60),
+                received_at_unix_seconds: now,
+                source_node_id: "node-a".to_owned(),
+                source_epoch: 7,
+                stream: "runtime".to_owned(),
+                sequence,
+                subject_node_id: "subject-a".to_owned(),
+                observer_node_id: "node-a".to_owned(),
+                schema_id: "runtime.v1".to_owned(),
+                schema_version: 1,
+                record_key: format!("seeded-{sequence}").into_bytes(),
+                payload: b"sample".to_vec(),
+                tombstone: false,
+            }
+            .sqlite_row()
+            .expect("SQLite history row")
+        })
+        .collect::<Vec<_>>();
+    runtime
+        .storage
+        .upsert_repository_history_records(&rows)
+        .expect("seed multiple compaction pages");
+    runtime
+        .prepare_for_replication(now)
+        .expect("compact first page");
+    let first_cursor = runtime
+        .snapshot
+        .retention_compaction_cursor
+        .as_ref()
+        .map(|cursor| cursor.observed_start_unix_seconds)
+        .expect("cursor");
+
+    let key = signing_key();
+    let delayed_closed_at = now.saturating_sub(18 * 60 * 60);
+    let delayed = crate::history_sync::CanonicalSegment::new(
+        "cluster-a",
+        crate::history_sync::Cursor::new("node-b", 8, "runtime", 0).expect("cursor"),
+        vec![record(b"delayed-in-window", false)],
+        None,
+        delayed_closed_at,
+        delayed_closed_at,
+    )
+    .expect("segment")
+    .sign(&key)
+    .expect("sign delayed segment");
+    runtime
+        .receive_wire(
+            "cluster-a",
+            &identity_for(&key, "node-b"),
+            &delayed.wire_bytes().expect("wire"),
+            now,
+        )
+        .expect("receive delayed segment");
+    assert!(
+        !runtime.snapshot.retention.late_dirty,
+        "a delayed segment inside the minute-retention window must not mark a late generation"
+    );
+    assert_eq!(runtime.snapshot.retention.late_generation, 0);
+    let advanced_cursor = runtime
+        .snapshot
+        .retention_compaction_cursor
+        .as_ref()
+        .map(|cursor| cursor.observed_start_unix_seconds)
+        .expect("sweep keeps its cursor");
+    assert!(
+        advanced_cursor > first_cursor,
+        "the sweep keeps advancing instead of restarting from the beginning"
+    );
+
+    let late_closed_at = now
+        .saturating_sub(policy.minute_retention_seconds())
+        .saturating_sub(1);
+    let late = crate::history_sync::CanonicalSegment::new(
+        "cluster-a",
+        crate::history_sync::Cursor::new("node-c", 9, "runtime", 0).expect("cursor"),
+        vec![record(b"late-below-cutoff", false)],
+        None,
+        late_closed_at,
+        late_closed_at,
+    )
+    .expect("segment")
+    .sign(&key)
+    .expect("sign late segment");
+    runtime
+        .receive_wire(
+            "cluster-a",
+            &identity_for(&key, "node-c"),
+            &late.wire_bytes().expect("wire"),
+            now,
+        )
+        .expect("receive late segment");
+    assert!(
+        runtime.snapshot.retention.late_dirty,
+        "a segment below the cutoff must still mark a late generation"
+    );
     assert_eq!(runtime.snapshot.retention.late_generation, 1);
 }
