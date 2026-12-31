@@ -10,8 +10,8 @@
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{
-    FRAME_TYPE_TCP_REQUEST, Hysteria2Error, MAX_ADDRESS_LENGTH, MAX_MESSAGE_LENGTH,
-    MAX_PADDING_LENGTH, varint,
+    FRAME_TYPE_TCP_REQUEST, FRAME_TYPE_XP_VLAN, Hysteria2Error, MAX_ADDRESS_LENGTH,
+    MAX_MESSAGE_LENGTH, MAX_PADDING_LENGTH, varint,
 };
 
 /// TCP relay response status.
@@ -262,6 +262,46 @@ pub async fn write_tcp_response<W: AsyncWrite + Unpin>(
         .map_err(|_| Hysteria2Error::PacketTooShort)
 }
 
+/// Encodes the `0x402` prefix for a Hysteria2 Virtual LAN bidirectional stream.
+pub fn encode_vlan_stream_header(vlan_id: &str) -> Result<Vec<u8>, Hysteria2Error> {
+    crate::vlan_wire::validate_vlan_id(vlan_id).map_err(|_| Hysteria2Error::InvalidAddress)?;
+    let mut out = Vec::with_capacity(
+        varint::encoded_len(FRAME_TYPE_XP_VLAN)
+            + varint::encoded_len(vlan_id.len() as u64)
+            + vlan_id.len(),
+    );
+    varint::encode(FRAME_TYPE_XP_VLAN, &mut out)?;
+    varint::encode(vlan_id.len() as u64, &mut out)?;
+    out.extend_from_slice(vlan_id.as_bytes());
+    Ok(out)
+}
+
+/// Reads the `0x402` prefix of a Hysteria2 Virtual LAN bidirectional stream.
+pub async fn read_vlan_stream_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<String, Hysteria2Error> {
+    let frame_type = read_varint(reader).await?;
+    if frame_type != FRAME_TYPE_XP_VLAN {
+        return Err(Hysteria2Error::InvalidFrameType);
+    }
+    let len =
+        usize::try_from(read_varint(reader).await?).map_err(|_| Hysteria2Error::AddressTooLong)?;
+    if len == 0 {
+        return Err(Hysteria2Error::AddressEmpty);
+    }
+    if len > 64 {
+        return Err(Hysteria2Error::AddressTooLong);
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|_| Hysteria2Error::PacketTooShort)?;
+    let vlan_id = String::from_utf8(buf).map_err(|_| Hysteria2Error::InvalidAddress)?;
+    crate::vlan_wire::validate_vlan_id(&vlan_id).map_err(|_| Hysteria2Error::InvalidAddress)?;
+    Ok(vlan_id)
+}
+
 async fn read_varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64, Hysteria2Error> {
     let mut first = [0u8; 1];
     reader
@@ -410,5 +450,25 @@ mod tests {
             TcpResponse::decode(&encoded),
             Err(Hysteria2Error::PacketTooShort)
         ));
+    }
+
+    #[tokio::test]
+    async fn vlan_stream_header_round_trips_and_validates_id() {
+        let encoded = encode_vlan_stream_header("office-01").unwrap();
+        let mut cursor = std::io::Cursor::new(encoded);
+        assert_eq!(
+            read_vlan_stream_header(&mut cursor).await.unwrap(),
+            "office-01"
+        );
+        assert!(encode_vlan_stream_header("INVALID").is_err());
+
+        let mut wrong = Vec::new();
+        varint::encode(FRAME_TYPE_TCP_REQUEST, &mut wrong).unwrap();
+        varint::encode(4, &mut wrong).unwrap();
+        wrong.extend_from_slice(b"home");
+        assert_eq!(
+            read_vlan_stream_header(&mut std::io::Cursor::new(wrong)).await,
+            Err(Hysteria2Error::InvalidFrameType)
+        );
     }
 }

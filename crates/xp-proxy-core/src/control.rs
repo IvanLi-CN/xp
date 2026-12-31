@@ -11,27 +11,8 @@ use crate::hysteria2::AUTH_OK_STATUS;
 use crate::metrics::{MembershipTrafficStats, TrafficSnapshot};
 use crate::ss2022::{METHOD_2022_BLAKE3_AES_128_GCM, decode_psk_b64};
 
-pub const CONTROL_PROTOCOL_VERSION: u16 = 4;
-
-fn valid_hysteria2_proxy_url(value: &str) -> bool {
-    if let Some(path) = value.strip_prefix("unix://") {
-        if !path.starts_with('/') || path.len() <= 1 || path.contains('\0') {
-            return false;
-        }
-        return http::Uri::try_from(format!("http://localhost{path}")).is_ok();
-    }
-    let Ok(uri) = http::Uri::try_from(value) else {
-        return false;
-    };
-    match uri.scheme_str() {
-        Some("http" | "https") => uri.authority().is_some_and(|authority| {
-            !authority.host().is_empty()
-                && !authority.as_str().ends_with(':')
-                && (authority.port().is_none() || authority.port_u16().is_some())
-        }),
-        _ => false,
-    }
-}
+pub const CONTROL_PROTOCOL_VERSION: u16 = 5;
+pub use crate::control_vlan::{VirtualLanPeerSnapshot, VirtualLanSnapshot};
 pub const HYSTERIA2_MAX_HOP_PORTS: u16 = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +47,15 @@ pub struct ProxySnapshot {
     /// Diagnostic reason paired with `managed_tls_fallback_ready = Some(false)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_tls_fallback_reason: Option<String>,
+    /// Cluster identity bound into Virtual LAN Ed25519 authentication transcripts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cluster_id: String,
+    /// Owning Hub node identity bound into Virtual LAN Ed25519 authentication transcripts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
+    /// Hub-relayed Virtual LAN forwarding tables served by this native data plane.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_lans: Vec<VirtualLanSnapshot>,
 }
 
 /// One listener; `protocol` selects the accept path.
@@ -791,7 +781,7 @@ impl ProxySnapshot {
                     }
                     match masquerade {
                         Hysteria2MasqueradeSnapshot::Proxy { url } => {
-                            if !valid_hysteria2_proxy_url(url) {
+                            if !crate::hysteria2::snapshot::valid_proxy_url(url) {
                                 return Err("Hysteria2 masquerade proxy URL is invalid".into());
                             }
                         }
@@ -836,6 +826,11 @@ impl ProxySnapshot {
                 }
             }
         }
+        crate::control_vlan::validate_virtual_lans(
+            &self.cluster_id,
+            &self.node_id,
+            &self.virtual_lans,
+        )?;
         // Membership identity is optional as a whole (older XP builds omit it). A snapshot
         // without it must still carry a VLESS UUID per user, because VLESS authorization is
         // snapshot-wide. A snapshot that carries memberships instead scopes credentials to

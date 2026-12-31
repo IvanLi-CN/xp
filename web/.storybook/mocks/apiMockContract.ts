@@ -112,6 +112,7 @@ export const DEFAULT_API_CAPABILITIES = {
 		"admin.service-monitor-observer-policy-v1",
 		"admin.service-monitor-draft-tests-v1",
 		"admin.service-monitor-draft-tests-same-origin-v1",
+		"admin.virtual-lan-v1",
 	] satisfies string[],
 	fingerprint: Object.fromEntries(
 		Object.entries(CURRENT_API_FINGERPRINT).map(([path, fields]) => [

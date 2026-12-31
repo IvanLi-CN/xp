@@ -1,4 +1,6 @@
 use super::*;
+use crate::macos_dns::TemporaryDnsRegistrar;
+use crate::system_proxy::CommandRunner;
 use std::os::fd::FromRawFd;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +51,13 @@ impl RecordingRouteOps {
 }
 
 impl RouteDnsOps for RecordingRouteOps {
-    fn apply(&self, _utun_name: &str, _mtu: u16, _bypass_ips: &[IpAddr]) -> Result<()> {
+    fn apply(
+        &self,
+        _utun_name: &str,
+        _mtu: u16,
+        _bypass_ips: &[IpAddr],
+        _own_utuns: &[String],
+    ) -> Result<()> {
         self.applied.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -207,7 +215,7 @@ fn os_route_dns_ops_steers_dns_without_lo0_routes_and_rolls_back() {
     let ops = OsRouteDnsOps::with_registrar(runner.clone(), snap.clone(), registrar.clone());
     let bypass: Vec<IpAddr> = vec!["198.51.100.10".parse().unwrap()];
 
-    ops.apply("utun7", 1420, &bypass).unwrap();
+    ops.apply("utun7", 1420, &bypass, &[]).unwrap();
     assert!(!snap.exists());
 
     // Ensure Darwin-safe 8 sub-ranges (no 0.0.0.0/1, no lo0) and SCDynamicStore DNS lease.
@@ -366,7 +374,7 @@ fn os_route_dns_ops_clears_stale_split_routes_and_targets_active_service() {
     });
     let registrar = Arc::new(RecordingDnsRegistrar::new());
     let ops = OsRouteDnsOps::with_registrar(runner.clone(), snap.clone(), registrar.clone());
-    ops.apply("utun7", 1420, &[]).unwrap();
+    ops.apply("utun7", 1420, &[], &[]).unwrap();
 
     let calls = runner.calls.lock().unwrap();
     let del_pos = calls
@@ -470,7 +478,7 @@ fn concurrent_status_and_duplicate_open_work_while_tun_active() {
     let alloc = Arc::new(SocketpairAllocator::new());
     let ops = Arc::new(RecordingRouteOps::new());
     let my_uid = unsafe { libc::geteuid() };
-    let active: ActiveSession = Arc::new(Mutex::new(None));
+    let active: ActiveSessions = Arc::new(Mutex::new(BTreeMap::new()));
     let next_id = Arc::new(AtomicU64::new(1));
 
     let server_handle = std::thread::spawn(move || {
@@ -567,8 +575,191 @@ fn delete_owned_split_route_ignores_narrower_host_route_shadowing() {
     assert!(calls.iter().any(|(p, a)| {
         p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "8.0.0.0/5", "10.0.0.1"]
     }));
-    assert!(!calls.iter().any(|(p, a)| {
-        p == "/sbin/route" && a == &vec!["-n", "delete", "-net", "1.0.0.0/8", "10.0.0.1"]
+    assert!(
+        !calls.iter().any(|(p, a)| p == "/sbin/route"
+            && a == &vec!["-n", "delete", "-net", "1.0.0.0/8", "10.0.0.1"])
+    );
+    let _ = std::fs::remove_dir_all(snap.parent().unwrap());
+}
+
+struct MultiAlloc(AtomicU64);
+
+impl UtunAllocator for MultiAlloc {
+    fn allocate(&self, _mtu: u16) -> Result<(OwnedFd, String)> {
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let _peer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok((fd, format!("utun{}", 40 + n)))
+    }
+}
+
+struct MultiSessionRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+impl CommandRunner for MultiSessionRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+        self.calls.lock().expect("calls").push((
+            program.to_owned(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+        ));
+        match (program, args) {
+            ("/sbin/route", ["-n", "get", "1.1.1.1"]) => {
+                // Simulate our own VLAN utun40 being reported so preflight must exclude it.
+                Ok("  gateway: 100.64.10.2\n  interface: utun40\n".to_owned())
+            }
+            ("/sbin/route", ["-n", "get", "-net", cidr]) => {
+                let net: IpNet = cidr.parse().unwrap();
+                let iface = if cidr.starts_with("192.168.31.") || cidr.starts_with("fd00:10:") {
+                    "utun40"
+                } else if cidr.starts_with("10.80.") {
+                    "utun41"
+                } else if cidr.starts_with("1.0.")
+                    || cidr.starts_with("2.0.")
+                    || cidr.starts_with("4.0.")
+                    || cidr.starts_with("8.0.")
+                    || cidr.starts_with("16.0.")
+                    || cidr.starts_with("32.0.")
+                    || cidr.starts_with("64.0.")
+                    || cidr.starts_with("128.0.")
+                    || cidr.starts_with("0.0.")
+                {
+                    "utun42"
+                } else {
+                    "utun99"
+                };
+                let gw = if iface == "utun42" {
+                    "  gateway: 10.0.0.1\n"
+                } else {
+                    ""
+                };
+                Ok(format!(
+                    "  destination: {}\n  mask: {}\n{gw}  interface: {iface}\n",
+                    net.network(),
+                    net.netmask()
+                ))
+            }
+            _ => Ok(String::new()),
+        }
+    }
+}
+
+#[test]
+fn multi_session_vlan_coexists_with_proxy_and_rolls_back_independently() {
+    let snap = scratch_snapshot("multi-vlan");
+    let sock = scratch_sock("multi-vlan");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let alloc: Arc<dyn UtunAllocator> = Arc::new(MultiAlloc(AtomicU64::new(0)));
+    let runner = Arc::new(MultiSessionRunner {
+        calls: Mutex::new(Vec::new()),
+    });
+    let registrar = Arc::new(RecordingDnsRegistrar::new());
+    let ops: Arc<dyn RouteDnsOps> = Arc::new(OsRouteDnsOps::with_registrar(
+        runner.clone(),
+        snap.clone(),
+        registrar.clone(),
+    ));
+    let my_uid = unsafe { libc::geteuid() };
+    let active: ActiveSessions = Arc::new(Mutex::new(BTreeMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+
+    let server_handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        for _ in 0..5 {
+            let (stream, _) = listener.accept().unwrap();
+            let alloc = Arc::clone(&alloc);
+            let ops = Arc::clone(&ops);
+            let active = Arc::clone(&active);
+            let next_id = Arc::clone(&next_id);
+            workers.push(std::thread::spawn(move || {
+                handle_helper_connection_shared(stream, my_uid, alloc, ops, active, next_id)
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    // 1. Open VLAN A alone: must NOT register global DNS, call networksetup, or add split routes.
+    let cfg_a = VlanInterfaceConfig {
+        vlan_id: "vlan-a".into(),
+        mtu: 1380,
+        virtual_ipv4: Some(("100.64.10.2".parse().unwrap(), 24)),
+        virtual_ipv6: Some(("fd00:10::2".parse().unwrap(), 64)),
+    };
+    let (vlan_a, _fd_a) =
+        TunHelperVlanClient::open(&sock, &cfg_a, vec!["192.168.31.0/24".into()]).unwrap();
+    assert_eq!(vlan_a.utun_name(), "utun40");
+    assert!(registrar.calls.lock().unwrap().is_empty());
+    {
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|(p, _)| p == "/usr/sbin/networksetup"));
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|s| s == "1.0.0.0/8"))
+        );
+    }
+
+    // 2. Open VLAN B concurrently.
+    let cfg_b = VlanInterfaceConfig {
+        vlan_id: "vlan-b".into(),
+        mtu: 1380,
+        virtual_ipv4: Some(("100.64.20.2".parse().unwrap(), 24)),
+        virtual_ipv6: None,
+    };
+    let (vlan_b, _fd_b) =
+        TunHelperVlanClient::open(&sock, &cfg_b, vec!["10.80.0.0/16".into()]).unwrap();
+    assert_eq!(vlan_b.utun_name(), "utun41");
+
+    // 3. Open global proxy TUN: preflight must exclude own VLAN utun40.
+    let (proxy, _fd_p) = TunHelperClient::open(&sock, 1420, vec![]).unwrap();
+    assert_eq!(proxy.utun_name(), "utun42");
+    assert!(!registrar.dropped.load(Ordering::SeqCst));
+
+    let detail = TunHelperClient::status_detail(&sock).unwrap();
+    assert!(detail.active);
+    assert_eq!(detail.utun_name.as_deref(), Some("utun42"));
+    assert_eq!(
+        detail.active_utun_names(),
+        vec!["utun42", "utun40", "utun41"]
+    );
+
+    // 4. Sync routes diff-only on VLAN A (same utun40, never reallocates).
+    let synced = vlan_a
+        .sync_routes(vec!["192.168.31.0/24".into(), "fd00:10::/64".into()])
+        .unwrap();
+    assert_eq!(synced, vec!["192.168.31.0/24", "fd00:10::/64"]);
+    assert_eq!(vlan_a.utun_name(), "utun40");
+
+    // 5. Close VLAN A gracefully: proxy DNS lease stays active, VLAN B stays open.
+    vlan_a.close().unwrap();
+    assert!(!registrar.dropped.load(Ordering::SeqCst));
+
+    // 6. Abrupt EOF on VLAN B rolls back VLAN B routes while proxy DNS lease remains alive.
+    drop(vlan_b);
+    let after_b = TunHelperClient::status_detail(&sock).unwrap();
+    assert!(after_b.active);
+    assert!(!registrar.dropped.load(Ordering::SeqCst));
+    assert!(runner.calls.lock().unwrap().iter().any(|(p, a)| {
+        p == "/sbin/route"
+            && a == &vec![
+                "-n",
+                "delete",
+                "-net",
+                "192.168.31.0/24",
+                "-interface",
+                "utun40",
+            ]
     }));
+    drop(proxy);
+    server_handle.join().unwrap();
+    assert!(registrar.dropped.load(Ordering::SeqCst));
+    let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_dir_all(snap.parent().unwrap());
 }

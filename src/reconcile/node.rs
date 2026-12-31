@@ -22,3 +22,18 @@ pub(crate) fn resolve_local_node_id(config: &Config, store: &JsonSnapshotStore) 
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
 }
+
+pub(super) fn resolve_local_cluster_id(config: &Config) -> String {
+    let metadata_path = config.data_dir.join("cluster").join("metadata.json");
+    let Ok(bytes) = std::fs::read(metadata_path) else {
+        return String::new();
+    };
+    let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return String::new();
+    };
+    metadata
+        .get("cluster_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}

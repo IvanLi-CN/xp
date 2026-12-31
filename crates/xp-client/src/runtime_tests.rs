@@ -28,6 +28,9 @@ fn base_config() -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: std::collections::BTreeMap::new(),
         ingress: None,
         routing: RoutingConfig {
             mode: RoutingMode::Direct,
@@ -45,6 +48,8 @@ async fn runtime_lifecycle_prepare_activate_and_packet_io() {
             profile: ResourceProfile::Soft,
             protector: None,
             local_proxy_listen: Some("127.0.0.1:0".parse().unwrap()),
+            vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
         },
     )
     .await
@@ -132,6 +137,8 @@ async fn start_failure_on_occupied_port_does_not_leak_health_task() {
             profile: ResourceProfile::Soft,
             protector: None,
             local_proxy_listen: Some(addr),
+            vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
         },
     )
     .await
@@ -165,6 +172,7 @@ fn projection_quota_persists_roundtrip_and_clears_on_mihomo() {
         interval_secs: policy.interval_secs,
         preferred_selected: policy.preferred_selected,
         quota: Some(quota),
+        virtual_lans: None,
     });
     let dir = std::env::temp_dir().join(format!("xp-client-runtime-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -223,6 +231,8 @@ async fn notify_network_changed_resets_stale_health_and_keeps_active_on_error() 
             profile: ResourceProfile::Soft,
             protector: None,
             local_proxy_listen: None,
+            vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
         },
     )
     .await

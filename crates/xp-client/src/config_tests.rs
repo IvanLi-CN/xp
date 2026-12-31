@@ -25,6 +25,9 @@ fn config() -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: BTreeMap::new(),
         ingress: None,
         routing: RoutingConfig::default(),
     }
@@ -159,6 +162,7 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         interval_secs: Some(1800),
         preferred_selected: "b".into(),
         quota: None,
+        virtual_lans: None,
     });
     assert_eq!(
         projected.active_server().unwrap().address,
@@ -186,6 +190,7 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         interval_secs: None,
         preferred_selected: "gone".into(),
         quota: None,
+        virtual_lans: None,
     });
     assert_eq!(
         projected.active_server().unwrap().address,
@@ -837,6 +842,8 @@ fn session_view_uses_live_routing_and_https_latency() {
         health: Some(health.as_ref()),
         last_sync_error: None,
         metrics: crate::metrics::Metrics::new().snapshot(),
+        vlan_statuses: &[],
+        vlan_peer_public_key: None,
     });
     let fallback = view
         .groups

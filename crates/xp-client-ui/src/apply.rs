@@ -1,9 +1,10 @@
 //! Applies a credential-free [`SessionView`] snapshot into Slint models and tray items.
 
 use crate::controller::UiFilterState;
+use crate::platform::VlanSubnetHostState;
 use crate::{
     GroupMemberItem, MainWindow, PolicyGroupItem, QuotaLimitItem, RuleDiagnosticItem,
-    RuleProviderItem, RuleRowItem, SyntaxChipItem,
+    RuleProviderItem, RuleRowItem, SyntaxChipItem, VirtualLanItem, VirtualLanSubnetItem,
 };
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
@@ -15,7 +16,7 @@ use xp_client::session_view::SessionView;
 pub fn apply_view_to_window(win: &MainWindow, view: &SessionView, state: &mut UiFilterState) {
     if !state.initialized_screen {
         state.initialized_screen = true;
-        if !view.has_endpoints {
+        if !view.has_endpoints && view.virtual_lans.is_empty() {
             win.set_active_screen("onboard".into());
         }
     }
@@ -110,7 +111,88 @@ pub fn apply_view_to_window(win: &MainWindow, view: &SessionView, state: &mut Ui
     win.set_has_endpoints(view.has_endpoints);
 
     apply_groups_and_rules(win, view, state);
+    apply_virtual_lans_state(win, view, state);
     apply_settings_state(win, view, state);
+}
+
+fn apply_virtual_lans_state(win: &MainWindow, view: &SessionView, state: &UiFilterState) {
+    win.set_vlans_summary(view.vlans_summary.clone().into());
+    win.set_any_vlan_connected(view.any_vlan_connected);
+    let pubkey = state
+        .vlan_overlay
+        .peer_public_key
+        .as_deref()
+        .or(view.vlan_peer_public_key.as_deref())
+        .unwrap_or("");
+    win.set_vlan_peer_pubkey(pubkey.into());
+    win.set_vlan_key_error(
+        state
+            .vlan_overlay
+            .key_error
+            .clone()
+            .unwrap_or_default()
+            .into(),
+    );
+    match &state.pending_vlan_conflict {
+        Some(conflict) => {
+            win.set_has_vlan_conflict(true);
+            win.set_vlan_conflict_message(conflict.message().into());
+        }
+        None => {
+            win.set_has_vlan_conflict(false);
+            win.set_vlan_conflict_message("".into());
+        }
+    }
+    let items: Vec<VirtualLanItem> = view
+        .virtual_lans
+        .iter()
+        .map(|vlan| {
+            let subnets: Vec<VirtualLanSubnetItem> = vlan
+                .subnets
+                .iter()
+                .map(|sub| {
+                    let key = (vlan.vlan_id.clone(), sub.cidr.clone());
+                    let (badge, tone) = match state.vlan_overlay.subnet_states.get(&key) {
+                        Some(VlanSubnetHostState::Mounted) => ("已挂载", "ok"),
+                        Some(VlanSubnetHostState::SuspendedLocalOverlap) => {
+                            ("本地重叠已避让", "warn")
+                        }
+                        Some(VlanSubnetHostState::CrossVlanConflict) => ("跨专网冲突", "danger"),
+                        Some(VlanSubnetHostState::Unmounted) => ("", "muted"),
+                        None if vlan.enabled && sub.mounted => ("待挂载", "muted"),
+                        None => ("", "muted"),
+                    };
+                    VirtualLanSubnetItem {
+                        cidr: sub.cidr.clone().into(),
+                        label: sub.label.clone().into(),
+                        is_virtual: sub.is_virtual,
+                        mounted: sub.mounted,
+                        state_badge: badge.into(),
+                        state_tone: tone.into(),
+                    }
+                })
+                .collect();
+            let detail = state
+                .vlan_overlay
+                .vlan_errors
+                .get(&vlan.vlan_id)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| vlan.status_detail.clone());
+            VirtualLanItem {
+                vlan_id: vlan.vlan_id.clone().into(),
+                name: vlan.name.clone().into(),
+                enabled: vlan.enabled,
+                status_label: vlan.status_label.clone().into(),
+                status_tone: vlan.status_tone.clone().into(),
+                status_detail: detail.into(),
+                virtual_ips_text: vlan.virtual_ips_text.clone().into(),
+                hub_meta: vlan.hub_meta.clone().into(),
+                subnets: ModelRc::from(Rc::new(VecModel::from(subnets))),
+            }
+        })
+        .collect();
+    win.set_vlans(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
 fn apply_groups_and_rules(win: &MainWindow, view: &SessionView, state: &UiFilterState) {
@@ -361,6 +443,7 @@ pub fn apply_view_to_tray(tray: &crate::AppTray, view: &SessionView) {
     tray.set_tun_enabled(want_tun);
     tray.set_route_summary(view.primary_group_meta.clone().into());
     tray.set_rules_summary(view.rules_head_meta.clone().into());
+    tray.set_vlans_summary(view.vlans_summary.clone().into());
     tray.set_tray_icon(crate::icon::tray_icon_image(view.connected));
 }
 

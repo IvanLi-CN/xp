@@ -40,6 +40,7 @@ pub(crate) fn refresh_async(
             .is_connecting()
             .unwrap_or_else(|| filters.lock().expect("filters").connecting);
         let view = session.lock().await.snapshot_view(connecting);
+        filters.lock().expect("filters").vlan_overlay = hooks.vlan_host_overlay();
         dispatch_view(window, tray, filters, view);
     });
 }

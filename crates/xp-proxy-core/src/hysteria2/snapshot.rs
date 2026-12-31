@@ -62,3 +62,23 @@ impl Default for Hysteria2QuicSnapshot {
 fn default_200() -> u16 {
     200
 }
+
+pub(crate) fn valid_proxy_url(value: &str) -> bool {
+    if let Some(path) = value.strip_prefix("unix://") {
+        if !path.starts_with('/') || path.len() <= 1 || path.contains('\0') {
+            return false;
+        }
+        return http::Uri::try_from(format!("http://localhost{path}")).is_ok();
+    }
+    let Ok(uri) = http::Uri::try_from(value) else {
+        return false;
+    };
+    match uri.scheme_str() {
+        Some("http" | "https") => uri.authority().is_some_and(|authority| {
+            !authority.host().is_empty()
+                && !authority.as_str().ends_with(':')
+                && (authority.port().is_none() || authority.port_u16().is_some())
+        }),
+        _ => false,
+    }
+}

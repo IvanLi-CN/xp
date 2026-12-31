@@ -1,25 +1,42 @@
-//! Control endpoint for `--role core` (ADR 0051).
+//! Control endpoint for `--role core` (ADR 0051, ADR 0060).
+//!
+//! Uses bounded Unix `SCM_RIGHTS` framing (`1 MiB` cap) so `Prepare` snapshots never
+//! truncate while `AttachVlanTun` delivers kernel-owned `xpvN` descriptors to the
+//! unprivileged core process.
 
 use crate::config::{ClientConfig, build_routing_snapshot_with_health};
 use crate::dispatch::{Dispatcher, RoutingSnapshot};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::profile::ResourceProfile;
+use crate::vlan::VlanRuntimeStatus;
+use crate::vlan::dial::RealHubDialer;
+use crate::vlan::manager::{VlanManager, VlanManagerTiming};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io;
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
+use xp_proxy_core::scm_rights::{
+    recv_async_json_with_optional_fd_bounded, send_async_json_with_optional_fd_bounded,
+};
+use xp_proxy_core::vlan_auth::decode_key_b64;
 
-pub const PROTOCOL_VERSION: u32 = 1;
-const MAX_FRAME: usize = 1 << 20;
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const MAX_FRAME: usize = 1 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct PendingSnapshot {
+    generation: u64,
+    snapshot: RoutingSnapshot,
+    config: ClientConfig,
+}
 
 /// Shared core state exposed to the control endpoint.
 pub struct CoreState {
@@ -29,9 +46,10 @@ pub struct CoreState {
     /// Bumped for every `Prepare`, so an activation can only apply the snapshot it was
     /// handed and a newer prepare invalidates an older one.
     prepared: AtomicU64,
-    pending: Mutex<Option<(u64, RoutingSnapshot)>>,
+    pending: Mutex<Option<PendingSnapshot>>,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<crate::dns::Resolver>,
+    pub vlan_manager: Arc<VlanManager>,
     profile: ResourceProfile,
     pub shutdown: Notify,
 }
@@ -41,6 +59,21 @@ impl CoreState {
         metrics: Arc<Metrics>,
         dispatcher: Arc<Dispatcher>,
         resolver: Arc<crate::dns::Resolver>,
+        profile: ResourceProfile,
+    ) -> Self {
+        let vlan_manager = Arc::new(VlanManager::new(
+            Arc::new(RealHubDialer),
+            cfg!(target_os = "linux"),
+            VlanManagerTiming::default(),
+        ));
+        Self::with_vlan_manager(metrics, dispatcher, resolver, vlan_manager, profile)
+    }
+
+    pub fn with_vlan_manager(
+        metrics: Arc<Metrics>,
+        dispatcher: Arc<Dispatcher>,
+        resolver: Arc<crate::dns::Resolver>,
+        vlan_manager: Arc<VlanManager>,
         profile: ResourceProfile,
     ) -> Self {
         Self {
@@ -53,6 +86,7 @@ impl CoreState {
             pending: Mutex::new(None),
             dispatcher,
             resolver,
+            vlan_manager,
             profile,
             shutdown: Notify::new(),
         }
@@ -91,11 +125,25 @@ struct ClientRequest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Operation {
     Status,
-    Prepare { snapshot: Value },
-    Activate { generation: u64 },
+    Prepare {
+        snapshot: Value,
+    },
+    Activate {
+        generation: u64,
+    },
+    AttachVlanTun {
+        vlan_id: String,
+        iface_name: String,
+        mtu: u16,
+    },
+    DetachVlanTun {
+        vlan_id: String,
+    },
     Drain,
     Stop,
-    Rollback { generation: u64 },
+    Rollback {
+        generation: u64,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -111,6 +159,8 @@ struct ClientResponse {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metrics: Option<MetricsSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    virtual_lans: Option<Vec<VlanRuntimeStatus>>,
 }
 
 /// Serves the control socket until the listener fails.
@@ -146,11 +196,13 @@ pub async fn serve(path: PathBuf, state: Arc<CoreState>) -> io::Result<()> {
     }
 }
 
-async fn handle(mut stream: UnixStream, state: Arc<CoreState>) -> io::Result<()> {
-    while let Some(frame) = read_frame(&mut stream).await? {
-        let response = dispatch(&frame, &state).await;
+async fn handle(stream: UnixStream, state: Arc<CoreState>) -> io::Result<()> {
+    while let Some((frame, fd)) =
+        recv_async_json_with_optional_fd_bounded(&stream, MAX_FRAME).await?
+    {
+        let response = dispatch(&frame, fd, &state).await;
         let encoded = serde_json::to_vec(&response).map_err(io::Error::other)?;
-        write_frame(&mut stream, &encoded).await?;
+        send_async_json_with_optional_fd_bounded(&stream, &encoded, None, MAX_FRAME).await?;
         // The reply has to leave before the shutdown waiter can end the process, or the
         // caller sees EOF for a Stop that succeeded. `notify_one` also stores a permit, so a
         // Stop that wins the startup race still wakes `core::run` once it selects.
@@ -161,7 +213,7 @@ async fn handle(mut stream: UnixStream, state: Arc<CoreState>) -> io::Result<()>
     Ok(())
 }
 
-async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
+async fn dispatch(frame: &[u8], attached_fd: Option<OwnedFd>, state: &CoreState) -> ClientResponse {
     let request: ClientRequest = match serde_json::from_slice(frame) {
         Ok(request) => request,
         Err(error) => {
@@ -175,6 +227,7 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                 ok: false,
                 error: Some(format!("invalid request: {error}")),
                 metrics: None,
+                virtual_lans: None,
             };
         }
     };
@@ -192,6 +245,7 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                 request.protocol_version
             )),
             metrics: None,
+            virtual_lans: None,
         };
     }
     match request.operation {
@@ -205,14 +259,12 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
             ok: true,
             error: None,
             metrics: Some(state.metrics.snapshot()),
+            virtual_lans: Some(state.vlan_manager.statuses()),
         },
         Operation::Prepare { snapshot } => {
             let prepared = async {
                 let config: ClientConfig = serde_json::from_value(snapshot)
                     .map_err(|error| format!("invalid snapshot: {error}"))?;
-                // A snapshot the client would refuse at startup must not be staged and
-                // activated either: an out-of-range field or an unusable dial option has to
-                // be reported here, while the running generation is still serving.
                 config
                     .validate_with(state.profile)
                     .map_err(|error| format!("invalid snapshot: {error:#}"))?;
@@ -228,18 +280,22 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     .cloned()
                     .collect();
                 let health = Arc::new(previous.rules.groups.health().filtered(&changed));
-                build_routing_snapshot_with_health(&config, state.profile, Some(health))
-                    .await
-                    .map_err(|error| format!("{error}"))
+                let routing =
+                    build_routing_snapshot_with_health(&config, state.profile, Some(health))
+                        .await
+                        .map_err(|error| format!("{error}"))?;
+                Ok::<(RoutingSnapshot, ClientConfig), String>((routing, config))
             }
             .await;
             match prepared {
-                Ok(snapshot) => {
-                    // Allocating and installing under one lock keeps a newer prepare from
-                    // being overwritten by an older one that lost a race after its await.
+                Ok((snapshot, config)) => {
                     let mut pending = state.pending.lock().expect("pending");
                     let staged = state.prepared.fetch_add(1, Ordering::Relaxed);
-                    *pending = Some((staged, snapshot));
+                    *pending = Some(PendingSnapshot {
+                        generation: staged,
+                        snapshot,
+                        config,
+                    });
                     drop(pending);
                     state.set_state(GenerationState::Prepared);
                     reply_with(state, request.request_id, staged, true, None)
@@ -252,7 +308,7 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
         }
         Operation::Activate { generation } => {
             let mut pending = state.pending.lock().expect("pending");
-            let Some((staged, _)) = pending.as_ref() else {
+            let Some(staged_entry) = pending.as_ref() else {
                 drop(pending);
                 state.set_state(GenerationState::Rejected);
                 return reply(
@@ -262,10 +318,8 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     Some("no prepared snapshot".into()),
                 );
             };
-            let staged = *staged;
+            let staged = staged_entry.generation;
             if staged != generation {
-                // A later `Prepare` replaced this snapshot. Rejecting a stale activate must
-                // not consume the snapshot the newer caller was handed, so nothing is taken.
                 drop(pending);
                 state.set_state(GenerationState::Rejected);
                 return reply(
@@ -277,42 +331,108 @@ async fn dispatch(frame: &[u8], state: &CoreState) -> ClientResponse {
                     )),
                 );
             }
-            let (_, snapshot) = pending.take().expect("generation matched");
+            let entry = pending.take().expect("generation matched");
             drop(pending);
-            if state.dispatcher.replace(snapshot) {
-                // Answers taken through the previous endpoint must not outlive it. A mode or
-                // rule-only change keeps the cache and its domain mappings.
+            if state.dispatcher.replace(entry.snapshot) {
                 state.resolver.clear();
             }
+            sync_core_vlan_manager(state, &entry.config);
             state.generation.store(generation, Ordering::Relaxed);
             state.set_state(GenerationState::Active);
             reply(state, request.request_id, true, None)
         }
-        Operation::Drain => {
-            // Nothing stops accepting new flows yet, so a success here would let a caller
-            // tear down sessions it was told had already ended.
-            reply(
-                state,
-                request.request_id,
-                false,
-                Some("drain is not implemented".into()),
-            )
+        Operation::AttachVlanTun {
+            vlan_id,
+            iface_name,
+            mtu,
+        } => {
+            let Some(fd) = attached_fd else {
+                return reply(
+                    state,
+                    request.request_id,
+                    false,
+                    Some("attach_vlan_tun requires an SCM_RIGHTS fd".into()),
+                );
+            };
+            let result = attach_vlan_fd(state, &vlan_id, fd, &iface_name, usize::from(mtu));
+            match result {
+                Ok(()) => reply(state, request.request_id, true, None),
+                Err(error) => reply(state, request.request_id, false, Some(format!("{error:#}"))),
+            }
         }
+        Operation::DetachVlanTun { vlan_id } => {
+            state.vlan_manager.detach_packet_io(&vlan_id);
+            reply(state, request.request_id, true, None)
+        }
+        Operation::Drain => reply(
+            state,
+            request.request_id,
+            false,
+            Some("drain is not implemented".into()),
+        ),
         Operation::Stop => {
             state.set_state(GenerationState::Stopped);
             reply(state, request.request_id, true, None)
         }
-        Operation::Rollback { generation: _ } => {
-            // Refused, not applied: recording the generation here would report a
-            // configuration change that never happened while the old pool keeps forwarding.
-            reply(
-                state,
-                request.request_id,
-                false,
-                Some("rollback is not implemented".into()),
-            )
-        }
+        Operation::Rollback { generation: _ } => reply(
+            state,
+            request.request_id,
+            false,
+            Some("rollback is not implemented".into()),
+        ),
     }
+}
+
+fn sync_core_vlan_manager(state: &CoreState, config: &ClientConfig) {
+    let seed = config
+        .vlan_peer_private_key
+        .as_deref()
+        .and_then(|raw| decode_key_b64(raw).ok());
+    state.vlan_manager.set_peer_seed(seed);
+    let protector = config.wan_iface.as_deref().and_then(|iface| {
+        xp_transport::InterfaceSocketProtector::new(iface)
+            .ok()
+            .map(|p| Arc::new(p) as Arc<dyn xp_transport::SocketProtector>)
+    });
+    state.vlan_manager.notify_network_changed(protector);
+    state
+        .vlan_manager
+        .set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), false);
+    let vlans = config
+        .projection
+        .as_ref()
+        .and_then(|proj| proj.virtual_lans.as_deref())
+        .unwrap_or(&[]);
+    state.vlan_manager.update_topology(
+        vlans,
+        &config.endpoints,
+        &config.vlan_mounts,
+        config.vlan_default_enabled(),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn attach_vlan_fd(
+    state: &CoreState,
+    vlan_id: &str,
+    fd: OwnedFd,
+    iface_name: &str,
+    mtu: usize,
+) -> anyhow::Result<()> {
+    let io = crate::packet_io::linux::TunDevice::from_fd(fd, iface_name, mtu)?;
+    state.vlan_manager.attach_packet_io(vlan_id, io)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn attach_vlan_fd(
+    state: &CoreState,
+    vlan_id: &str,
+    fd: OwnedFd,
+    _iface_name: &str,
+    _mtu: usize,
+) -> anyhow::Result<()> {
+    let io = crate::unix_packet_io::UnixFdPacketIo::new(fd)?;
+    state.vlan_manager.attach_packet_io(vlan_id, io)
 }
 
 fn reply(state: &CoreState, request_id: u64, ok: bool, error: Option<String>) -> ClientResponse {
@@ -342,6 +462,7 @@ fn reply_with(
         ok,
         error,
         metrics: None,
+        virtual_lans: None,
     }
 }
 
@@ -361,11 +482,22 @@ pub struct StatusReply {
     pub error: Option<String>,
     #[serde(default)]
     pub metrics: Option<MetricsSnapshot>,
+    #[serde(default)]
+    pub virtual_lans: Option<Vec<VlanRuntimeStatus>>,
 }
 
-/// Sends one request to the core control socket.
+/// Sends one request to the core control socket without an attached descriptor.
 pub async fn request(path: &std::path::Path, operation: Operation) -> io::Result<StatusReply> {
-    let mut stream = UnixStream::connect(path).await?;
+    request_with_fd(path, operation, None).await
+}
+
+/// Sends one request to the core control socket with an optional `SCM_RIGHTS` descriptor.
+pub async fn request_with_fd(
+    path: &std::path::Path,
+    operation: Operation,
+    fd: Option<RawFd>,
+) -> io::Result<StatusReply> {
+    let stream = UnixStream::connect(path).await?;
     let body = serde_json::to_vec(&serde_json::json!({
         "protocol_version": PROTOCOL_VERSION,
         "request_id": 1,
@@ -378,20 +510,14 @@ pub async fn request(path: &std::path::Path, operation: Operation) -> io::Result
             "frame too large",
         ));
     }
-    // A core that accepted the connection and then wedged must not pin the daemon's stop,
-    // status or upgrade path forever. The write is inside the same timeout: a `Prepare` body
-    // is a whole document, so a core that stopped reading would block here on the socket
-    // buffer with nothing watching, while the caller still holds the config lock.
-    let frame = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        write_frame(&mut stream, &body).await?;
-        read_frame(&mut stream).await
+    let (frame, _reply_fd) = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        send_async_json_with_optional_fd_bounded(&stream, &body, fd, MAX_FRAME).await?;
+        recv_async_json_with_optional_fd_bounded(&stream, MAX_FRAME).await
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control reply timed out"))??
     .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "control closed"))?;
     let reply: StatusReply = serde_json::from_slice(&frame).map_err(io::Error::other)?;
-    // The core rejects a mismatched request version; the daemon half has to reject a reply
-    // from a binary that speaks another version instead of trusting matching field names.
     if reply.protocol_version != PROTOCOL_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -436,26 +562,235 @@ pub async fn stop(path: &std::path::Path) -> io::Result<StatusReply> {
     request(path, Operation::Stop).await
 }
 
-async fn read_frame(stream: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 4];
-    match stream.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let size = u32::from_be_bytes(len) as usize;
-    if size > MAX_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "frame too large",
-        ));
-    }
-    let mut body = vec![0u8; size];
-    stream.read_exact(&mut body).await?;
-    Ok(Some(body))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        ClientConfig, DnsConfig, Endpoint, LimitsConfig, ProjectedVirtualLan, ProjectionState,
+        ServerConfig, TransportConfig, TunConfig,
+    };
+    use crate::dispatch::Dispatcher;
+    use crate::dns::Resolver;
+    use crate::metrics::Metrics;
+    use crate::routing::{RoutingConfig, RoutingMode};
+    use std::collections::BTreeMap;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use xp_proxy_core::vlan_auth::{encode_key_b64, generate_seed};
 
-async fn write_frame(stream: &mut UnixStream, body: &[u8]) -> io::Result<()> {
-    stream.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    stream.write_all(body).await
+    async fn test_state() -> (Arc<CoreState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "xp-client-ctrl-v2-{}-{}",
+            std::process::id(),
+            rand_tag()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let sock = dir.join("core.sock");
+        let cfg = ClientConfig {
+            schema_version: 1,
+            wan_iface: None,
+            tun: TunConfig {
+                name: "xp0".into(),
+                mtu: 1420,
+            },
+            limits: LimitsConfig {
+                max_connections: 64,
+                tcp_buffer_kib: 8,
+            },
+            dns: DnsConfig {
+                upstream: "1.1.1.1:53".into(),
+                bootstrap_upstream: None,
+                cache_entries: 64,
+            },
+            server: None,
+            endpoints: Vec::new(),
+            selected: String::new(),
+            subscription: None,
+            projection: None,
+            reality_private_key: None,
+            vlan_peer_private_key: None,
+            vlan_peer_name: None,
+            vlan_mounts: BTreeMap::new(),
+            ingress: None,
+            routing: RoutingConfig {
+                mode: RoutingMode::Direct,
+                ..Default::default()
+            },
+        };
+        let snap = crate::config::build_routing_snapshot(&cfg, ResourceProfile::Soft)
+            .await
+            .unwrap();
+        let state = Arc::new(CoreState::new(
+            Arc::new(Metrics::new()),
+            Arc::new(Dispatcher::new(snap)),
+            Arc::new(Resolver::new("1.1.1.1:53".parse().unwrap(), 64)),
+            ResourceProfile::Soft,
+        ));
+        (state, sock)
+    }
+
+    fn rand_tag() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+
+    fn dgram_pair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    #[tokio::test]
+    async fn control_v2_prepare_attach_vlan_fd_and_detach() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        let (state, sock) = test_state().await;
+        let server_state = state.clone();
+        let server_sock = sock.clone();
+        let server = tokio::spawn(async move {
+            let _ = serve(server_sock, server_state).await;
+        });
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Attach without an fd must be rejected.
+        let err = request(
+            &sock,
+            Operation::AttachVlanTun {
+                vlan_id: "home".into(),
+                iface_name: "xpv0".into(),
+                mtu: 1380,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!err.ok);
+
+        // Prepare a snapshot containing a Virtual LAN and large comments (>128 KiB).
+        let seed = generate_seed().unwrap();
+        let cfg = ClientConfig {
+            schema_version: 1,
+            wan_iface: None,
+            tun: TunConfig {
+                name: "xp0".into(),
+                mtu: 1420,
+            },
+            limits: LimitsConfig {
+                max_connections: 64,
+                tcp_buffer_kib: 8,
+            },
+            dns: DnsConfig {
+                upstream: "1.1.1.1:53".into(),
+                bootstrap_upstream: None,
+                cache_entries: 64,
+            },
+            server: None,
+            endpoints: vec![Endpoint {
+                id: "ep-hy2".into(),
+                name: "hy2".into(),
+                node_id: Some("node-1".into()),
+                node_name: None,
+                region: None,
+                server: ServerConfig {
+                    dialer_proxy: None,
+                    address: "198.51.100.1:8443".into(),
+                    transport: TransportConfig::Hysteria2 {
+                        server_name: "edge.example.com".into(),
+                        auth: "u:p".into(),
+                        cert_pin_sha256: None,
+                        obfs_password: None,
+                        allow_insecure: false,
+                    },
+                },
+            }],
+            selected: "ep-hy2".into(),
+            subscription: None,
+            projection: Some(ProjectionState {
+                generation: "g1".into(),
+                interval_secs: None,
+                preferred_selected: String::new(),
+                quota: None,
+                virtual_lans: Some(vec![ProjectedVirtualLan {
+                    cluster_id: "c1".into(),
+                    user_id: "u1".into(),
+                    vlan_id: "home".into(),
+                    name: "Home".into(),
+                    virtual_ipv4_cidr: Some("100.64.10.0/24".into()),
+                    virtual_ipv6_cidr: None,
+                    peer_id: "p1".into(),
+                    virtual_ipv4: Some("100.64.10.2".into()),
+                    virtual_ipv6: None,
+                    hub_node_id: "node-1".into(),
+                    hub_endpoint_ids: vec!["ep-hy2".into()],
+                    exported_subnets: Vec::new(),
+                    remote_subnets: Vec::new(),
+                    payload_mtu: 1380,
+                }]),
+            }),
+            reality_private_key: None,
+            vlan_peer_private_key: Some(encode_key_b64(&seed)),
+            vlan_peer_name: Some("router".into()),
+            vlan_mounts: BTreeMap::new(),
+            ingress: None,
+            routing: RoutingConfig {
+                mode: RoutingMode::Direct,
+                rules: vec![format!("# {}", "a".repeat(200_000))],
+                ..Default::default()
+            },
+        };
+        let prep = request(
+            &sock,
+            Operation::Prepare {
+                snapshot: serde_json::to_value(&cfg).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(prep.ok, "{:?}", prep.error);
+        let act = request(
+            &sock,
+            Operation::Activate {
+                generation: prep.generation,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(act.ok, "{:?}", act.error);
+
+        let (fd_a, _fd_b) = dgram_pair();
+        let attach = request_with_fd(
+            &sock,
+            Operation::AttachVlanTun {
+                vlan_id: "home".into(),
+                iface_name: "xpv0".into(),
+                mtu: 1380,
+            },
+            Some(fd_a.as_raw_fd()),
+        )
+        .await
+        .unwrap();
+        assert!(attach.ok, "{:?}", attach.error);
+
+        let st = status(&sock).await.unwrap();
+        assert_eq!(st.virtual_lans.unwrap()[0].vlan_id, "home");
+
+        let detach = request(
+            &sock,
+            Operation::DetachVlanTun {
+                vlan_id: "home".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(detach.ok);
+
+        state.vlan_manager.shutdown().await;
+        server.abort();
+        let _ = tokio::fs::remove_dir_all(sock.parent().unwrap()).await;
+    }
 }

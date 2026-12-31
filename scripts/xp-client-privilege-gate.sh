@@ -72,7 +72,7 @@ short_id=0123456789abcdef
 
 cat > snapshot.json <<EOF
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "generation": 1,
   "listeners": [
     {

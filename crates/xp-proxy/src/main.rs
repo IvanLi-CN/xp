@@ -31,6 +31,7 @@ mod dial;
 #[path = "hysteria2_interop_tests.rs"]
 mod hysteria2_interop_tests;
 mod hysteria2_listener;
+mod hysteria2_relay;
 mod hysteria2_target;
 #[cfg(test)]
 mod hysteria2_tests;
@@ -44,6 +45,10 @@ mod ss2022_listener;
 #[cfg(test)]
 mod ss2022_tests;
 mod traffic;
+mod vlan_hub;
+mod vlan_session;
+#[cfg(test)]
+mod vlan_tests;
 mod xhttp_h2;
 
 use outbound_run::{Hysteria2OutboundConfig, OutboundConfig, run_hysteria2, run_outbound};
@@ -198,12 +203,13 @@ async fn main() -> Result<()> {
     ss2022_listener::log_persisted_snapshot_warning(&manager);
     let traffic = Arc::new(traffic::TrafficContext::fresh());
     let listener_runtime = Arc::new(ListenerRuntime::default());
+    let vlan_hub = Arc::new(vlan_hub::VlanHubRegistry::new());
     if let Some(path) = args.snapshot {
         let snapshot: ProxySnapshot = serde_json::from_slice(&std::fs::read(path)?)?;
         manager.prepare(snapshot).map_err(anyhow::Error::msg)?;
         // Bind, self-test and only then commit: a failed candidate must never become
         // the active generation.
-        activate_prepared(&manager, &listener_runtime, &traffic).await?;
+        activate_prepared(&manager, &listener_runtime, &traffic, &vlan_hub).await?;
     }
     loop {
         tokio::select! {
@@ -212,9 +218,10 @@ async fn main() -> Result<()> {
                 let manager = manager.clone();
                 let listener_runtime = listener_runtime.clone();
                 let traffic = traffic.clone();
+                let vlan_hub = vlan_hub.clone();
                 tokio::spawn(async move {
                     if let Err(error) =
-                        handle_control(stream, manager, listener_runtime, traffic).await
+                        handle_control(stream, manager, listener_runtime, traffic, vlan_hub).await
                     {
                         eprintln!("xp-proxy control request failed: {error}");
                     }
@@ -232,6 +239,7 @@ async fn handle_connection(
     users: Vec<xp_proxy_core::control::UserSnapshot>,
     listener: ListenerSnapshot,
     traffic: Arc<traffic::TrafficContext>,
+    vlan_hub: Arc<vlan_hub::VlanHubRegistry>,
 ) -> Result<()> {
     let Some(listener) = VlessListener::from_snapshot(listener) else {
         // An SS2022 listener owns its accept task and never peeks at the first byte.
@@ -247,11 +255,12 @@ async fn handle_connection(
             listener.path,
             listener.xmux.into(),
             traffic,
+            vlan_hub,
         )
         .await;
     }
     if size >= 1 && probe[0] == 0x16 {
-        return handle_tls_or_fallback(stream, users, listener, traffic).await;
+        return handle_tls_or_fallback(stream, users, listener, traffic, vlan_hub).await;
     }
     if size >= 1 && is_http_request_byte(probe[0]) {
         return handle_raw_fallback(stream, &listener, &traffic).await;
@@ -385,6 +394,7 @@ async fn handle_tls_or_fallback(
     users: Vec<xp_proxy_core::control::UserSnapshot>,
     listener: VlessListener,
     traffic: Arc<traffic::TrafficContext>,
+    vlan_hub: Arc<vlan_hub::VlanHubRegistry>,
 ) -> Result<()> {
     let (hello, buffered_extra) = read_tls_client_hello(&mut inbound).await?;
     let reality = listener.reality;
@@ -425,6 +435,7 @@ async fn handle_tls_or_fallback(
             listener.path,
             listener.xmux.into(),
             traffic,
+            vlan_hub,
         )
         .await;
     }
@@ -518,6 +529,9 @@ async fn handle_vless(
     traffic: Arc<traffic::TrafficContext>,
 ) -> Result<()> {
     let (header, request, consumed) = read_vless_request(&mut inbound).await?;
+    if request.command != xp_proxy_core::vless::COMMAND_TCP {
+        anyhow::bail!("unsupported VLESS command {}", request.command);
+    }
     let credentials = traffic::parse_credentials(&users);
     let user_id = xp_proxy_core::authorized_user(&request, &credentials)
         .ok_or_else(|| anyhow::anyhow!("unauthorized VLESS user"))?;
@@ -594,6 +608,7 @@ async fn start_snapshot_listeners(
     manager: GenerationManager,
     runtime: Arc<ListenerRuntime>,
     traffic: Arc<traffic::TrafficContext>,
+    vlan_hub: Arc<vlan_hub::VlanHubRegistry>,
 ) -> Result<()> {
     // Complete every bind before exposing any part of the new generation.
     // Membership counters follow the generation that owns the listeners.
@@ -642,6 +657,7 @@ async fn start_snapshot_listeners(
                     &snapshot.users,
                     &snapshot.memberships,
                     traffic.clone(),
+                    vlan_hub.clone(),
                     udp,
                 )
                 .map_err(anyhow::Error::msg)?;
@@ -677,6 +693,7 @@ async fn start_snapshot_listeners(
             .expect("listener token registered before bind");
         let runtime = runtime.clone();
         let traffic = traffic.clone();
+        let vlan_hub = vlan_hub.clone();
         match kind {
             ListenerKind::Vless { listener, users } => {
                 let tcp = tcp.expect("VLESS listener has a TCP socket");
@@ -703,9 +720,10 @@ async fn start_snapshot_listeners(
                         let listener = (*listener).clone();
                         let users = users.clone();
                         let traffic = traffic.clone();
+                        let vlan_hub = vlan_hub.clone();
                         tokio::spawn(async move {
                             if let Err(error) =
-                                handle_connection(stream, users, listener, traffic).await
+                                handle_connection(stream, users, listener, traffic, vlan_hub).await
                             {
                                 eprintln!("proxy connection failed: {error:#}");
                             }
@@ -794,12 +812,15 @@ async fn activate_prepared(
     manager: &GenerationManager,
     runtime: &Arc<ListenerRuntime>,
     traffic: &Arc<traffic::TrafficContext>,
+    vlan_hub: &Arc<vlan_hub::VlanHubRegistry>,
 ) -> Result<u64> {
     let snapshot = manager
         .prepared_snapshot()
         .ok_or_else(|| anyhow::anyhow!("no prepared generation"))?;
-    let result =
-        replace_listeners(snapshot, manager, runtime, traffic, || manager.activate()).await;
+    let result = replace_listeners(snapshot, manager, runtime, traffic, vlan_hub, || {
+        manager.activate()
+    })
+    .await;
     if result.is_err() {
         manager.discard_failed_prepare();
     }
@@ -811,6 +832,7 @@ async fn replace_listeners(
     manager: &GenerationManager,
     runtime: &Arc<ListenerRuntime>,
     traffic: &Arc<traffic::TrafficContext>,
+    vlan_hub: &Arc<vlan_hub::VlanHubRegistry>,
     commit: impl FnOnce() -> Result<u64, String>,
 ) -> Result<u64> {
     let previous = manager.active_snapshot();
@@ -823,9 +845,16 @@ async fn replace_listeners(
         manager.stop();
         anyhow::bail!("active listeners did not release before activation");
     }
+    let committed_snapshot = snapshot.clone();
     let result = async {
-        start_snapshot_listeners(snapshot, manager.clone(), runtime.clone(), traffic.clone())
-            .await?;
+        start_snapshot_listeners(
+            snapshot,
+            manager.clone(),
+            runtime.clone(),
+            traffic.clone(),
+            vlan_hub.clone(),
+        )
+        .await?;
         commit().map_err(anyhow::Error::msg)
     }
     .await;
@@ -840,6 +869,7 @@ async fn replace_listeners(
                 manager.clone(),
                 runtime.clone(),
                 traffic.clone(),
+                vlan_hub.clone(),
             )
             .await
         {
@@ -849,8 +879,8 @@ async fn replace_listeners(
             );
         }
     } else {
-        // Only a committed generation may retire replay state: a failed candidate
-        // must not reset the window of the generation it left serving.
+        // Only a committed generation may update Virtual LAN state or retire replay state.
+        vlan_hub.reconcile_snapshot(&committed_snapshot);
         runtime.prune_replay(&keep);
     }
     result
@@ -861,6 +891,7 @@ async fn handle_control(
     manager: GenerationManager,
     listener_runtime: Arc<ListenerRuntime>,
     traffic: Arc<traffic::TrafficContext>,
+    vlan_hub: Arc<vlan_hub::VlanHubRegistry>,
 ) -> Result<()> {
     loop {
         let mut header = [0u8; 4];
@@ -892,22 +923,28 @@ async fn handle_control(
                     .map_err(anyhow::Error::msg)
             }
             ControlOperation::Activate => {
-                activate_prepared(&manager, &listener_runtime, &traffic).await
+                activate_prepared(&manager, &listener_runtime, &traffic, &vlan_hub).await
             }
             ControlOperation::Drain => Ok(manager.drain().or(active).unwrap_or(request.generation)),
             ControlOperation::Stop => {
                 if !listener_runtime.stop_all().await {
                     anyhow::bail!("active listeners did not release before stop");
                 }
+                vlan_hub.clear_all();
                 Ok(manager.stop().or(active).unwrap_or(request.generation))
             }
             ControlOperation::Rollback { generation } => {
                 if active != Some(generation) {
                     Err(anyhow::anyhow!("rollback generation mismatch"))
                 } else if let Some(snapshot) = manager.previous_snapshot() {
-                    replace_listeners(snapshot, &manager, &listener_runtime, &traffic, || {
-                        manager.rollback(generation)
-                    })
+                    replace_listeners(
+                        snapshot,
+                        &manager,
+                        &listener_runtime,
+                        &traffic,
+                        &vlan_hub,
+                        || manager.rollback(generation),
+                    )
                     .await
                 } else {
                     Err(anyhow::anyhow!("no previous successful generation"))

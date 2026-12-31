@@ -744,3 +744,169 @@ async fn projection_preserves_custom_endpoint_tags_without_collision() {
         format!("{node_name}-ss-2")
     );
 }
+
+const SHARED_VLAN_PROJECTION: &str =
+    include_str!("../../docs/specs/managed-client/fixtures/projection-v1-vlan.json");
+
+#[tokio::test]
+async fn projection_with_peer_key_matches_dual_fixture_and_tracks_generation() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    set_bootstrap_node_access_host(&store, "example.com").await;
+    let fixture = fixture(&app).await;
+
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": fixture.node_id,
+                "kind": "hysteria2",
+                "port": 8443,
+                "tls_mode": "self_signed",
+                "advertise_host": "cdn.hy2.example.test"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let hy2_ep = body_json(res).await["endpoint_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let res = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/endpoints",
+            json!({
+                "node_id": fixture.node_id,
+                "kind": "vless_reality_vision_tcp",
+                "port": 443
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let xhttp_ep = body_json(res).await["endpoint_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    grant(
+        &app,
+        &fixture.user_id,
+        &[&fixture.ss2022_endpoint, &hy2_ep, &xhttp_ep],
+    )
+    .await;
+
+    let key_mac = URL_SAFE_NO_PAD.encode([1u8; 32]);
+    let key_router = URL_SAFE_NO_PAD.encode([2u8; 32]);
+
+    // Malformed peer key omits virtual_lans without failing pull.
+    let mut bad_req = req_authed("GET", &format!("/api/sub/{}/xp-client", fixture.token));
+    bad_req
+        .headers_mut()
+        .insert("x-xp-client-peer-key", "not-a-valid-key".parse().unwrap());
+    let res = app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bad_doc = body_json(res).await;
+    assert!(bad_doc.get("virtual_lans").is_none());
+
+    // Valid peer key before approval returns empty virtual_lans array.
+    let mut req = req_authed("GET", &format!("/api/sub/{}/xp-client", fixture.token));
+    req.headers_mut()
+        .insert("x-xp-client-peer-key", key_mac.parse().unwrap());
+    req.headers_mut()
+        .insert("x-xp-client-peer-name", "My MacBook".parse().unwrap());
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let before = body_json(res).await;
+    assert_eq!(before["virtual_lans"], json!([]));
+
+    // Seed Virtual LAN + mac peer (exporting /24) + router peer (exporting /24).
+    {
+        let mut s = store.lock().await;
+        crate::state::DesiredStateCommand::CreateVirtualLan {
+            vlan: crate::domain::VirtualLan {
+                vlan_id: "vlan-home".into(),
+                name: "Home LAN".into(),
+                virtual_ipv4_cidr: Some("100.64.10.0/29".into()),
+                virtual_ipv6_cidr: Some("fd7a:115c:a1e0:10::/120".into()),
+                hub_node_id: fixture.node_id.clone(),
+                payload_mtu: 1380,
+            },
+        }
+        .apply(s.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::CreateVirtualLanPeer {
+            peer: crate::domain::VirtualLanPeer {
+                peer_id: "peer-mac".into(),
+                vlan_id: "vlan-home".into(),
+                user_id: fixture.user_id.clone(),
+                public_key: key_mac.clone(),
+                name: "macbook".into(),
+                virtual_ipv4: None,
+                virtual_ipv6: None,
+                exported_subnets: vec![crate::domain::ExportedSubnet {
+                    cidr: "192.168.31.0/24".into(),
+                    label: Some("ignored-on-self".into()),
+                    snat_mode: crate::domain::ExportedSubnetSnatMode::Masquerade,
+                }],
+            },
+        }
+        .apply(s.state_mut())
+        .unwrap();
+        crate::state::DesiredStateCommand::CreateVirtualLanPeer {
+            peer: crate::domain::VirtualLanPeer {
+                peer_id: "peer-router".into(),
+                vlan_id: "vlan-home".into(),
+                user_id: fixture.user_id.clone(),
+                public_key: key_router,
+                name: "office-router".into(),
+                virtual_ipv4: None,
+                virtual_ipv6: None,
+                exported_subnets: vec![crate::domain::ExportedSubnet {
+                    cidr: "10.10.0.0/24".into(),
+                    label: None,
+                    snat_mode: crate::domain::ExportedSubnetSnatMode::PreserveSource,
+                }],
+            },
+        }
+        .apply(s.state_mut())
+        .unwrap();
+        s.save().unwrap();
+    }
+
+    let mut req = req_authed("GET", &format!("/api/sub/{}/xp-client", fixture.token));
+    req.headers_mut()
+        .insert("x-xp-client-peer-key", key_mac.parse().unwrap());
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let after = body_json(res).await;
+    assert_ne!(after["generation"], before["generation"]);
+
+    let shared_vlan: Value = serde_json::from_str(SHARED_VLAN_PROJECTION).unwrap();
+    assert_keys(&after, &shared_vlan, "projection", &[]);
+    let got_vlan = &after["virtual_lans"][0];
+    let want_vlan = &shared_vlan["virtual_lans"][0];
+    assert_keys(got_vlan, want_vlan, "virtual_lans[0]", &[]);
+    assert_keys(
+        &got_vlan["exported_subnets"][0],
+        &want_vlan["exported_subnets"][0],
+        "virtual_lans[0].exported_subnets[0]",
+        &[],
+    );
+    assert_keys(
+        &got_vlan["remote_subnets"][0],
+        &want_vlan["remote_subnets"][0],
+        "virtual_lans[0].remote_subnets[0]",
+        &[],
+    );
+    assert_eq!(got_vlan["hub_endpoint_ids"], json!([xhttp_ep, hy2_ep]));
+    assert_eq!(got_vlan["remote_subnets"][0]["label"], "office-router");
+}

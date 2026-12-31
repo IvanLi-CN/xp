@@ -131,7 +131,15 @@ impl InteropServer {
         let traffic = Arc::new(TrafficContext::fresh());
         traffic.sync_memberships(&[("alice".to_string(), "endpoint".to_string())]);
         let server = Arc::new(
-            Hysteria2Server::build(&listener, &users, &memberships, traffic, udp).expect("server"),
+            Hysteria2Server::build(
+                &listener,
+                &users,
+                &memberships,
+                traffic,
+                Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
+                udp,
+            )
+            .expect("server"),
         );
         let runtime = Arc::new(ListenerRuntime::default());
         assert!(runtime.register(bind, &[crate::Transport::Udp]));

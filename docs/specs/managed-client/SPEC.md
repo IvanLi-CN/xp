@@ -71,7 +71,9 @@
 ### REQ-MC-SCHEMA：JSON 契约
 
 - 顶层固定五个字段：`schema_version`（从 1 起）、`generation`、`endpoints[]`、`policy{}`、
-  `quota{}`。
+  `quota{}`；仅当请求携带合法 `X-XP-Client-Peer-Key` 头时，响应附加 `virtual_lans[]`
+  （详见 [virtual-lan/contracts/http-apis.md](../virtual-lan/contracts/http-apis.md)），并
+  以双夹具 `projection-v1.json` 与 `projection-v1-vlan.json` 分别锁定无公钥头与有公钥头契约。
 - `endpoints[]` 每项携带稳定 `id`、`name`、`node_id`、`node_name`、可选 `region`、服务端地址与
   该端点自己的 **Transport** 形状；字段名与 `xp-client` 的既有 `Transport` 一致，客户端不需要
   第二套解码器。

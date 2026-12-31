@@ -700,6 +700,7 @@ async fn build_plan(paths: &Paths, args: &DeployArgs) -> Result<DeployPlan, Exit
     let runtime_selection =
         crate::ops::runtime_selection::resolve_deploy_runtime(paths, args.runtime)?;
     crate::ops::runtime::ensure_hysteria2_allows_runtime(paths, runtime_selection.target)?;
+    crate::ops::runtime::ensure_virtual_lan_allows_runtime(paths, runtime_selection.target)?;
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     let join_token_present = args.join_token.is_some() || args.join_token_stdin_value.is_some();

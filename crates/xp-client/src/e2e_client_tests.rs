@@ -816,6 +816,9 @@ async fn snapshot_dialer_proxy_tunnels_two_ss2022_hops_end_to_end() {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: std::collections::BTreeMap::new(),
         ingress: Some(ClientIngressConfig::default()),
         routing: RoutingConfig {
             mode: RoutingMode::Rule,

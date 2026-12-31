@@ -23,11 +23,13 @@ use h3_quinn::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::mpsc::UnboundedSender,
+    sync::mpsc::{Sender, UnboundedSender},
 };
-use xp_proxy_core::hysteria2::{FRAME_TYPE_TCP_REQUEST, Hysteria2Error, decode_varint};
+use xp_proxy_core::hysteria2::{
+    FRAME_TYPE_TCP_REQUEST, FRAME_TYPE_XP_VLAN, Hysteria2Error, decode_varint,
+};
 
-/// One hijacked `0x401` stream, usable as a plain byte duplex.
+/// One hijacked `0x401` or `0x402` stream, usable as a plain byte duplex.
 pub struct HijackedStream {
     send: QuinnSendStream<Bytes>,
     recv: PrefixedRecv,
@@ -41,6 +43,12 @@ impl HijackedStream {
             recv,
             pending: Bytes::new(),
         }
+    }
+
+    /// Aborts both directions of the underlying QUIC stream immediately.
+    pub fn reset(&mut self, error_code: u64) {
+        self.send.reset(error_code);
+        self.recv.stop_sending(error_code);
     }
 }
 
@@ -98,16 +106,25 @@ impl AsyncWrite for HijackedStream {
     }
 }
 
-/// QUIC connection wrapper that keeps `0x401` streams away from H3.
+/// QUIC connection wrapper that keeps `0x401` and `0x402` streams away from H3.
 pub struct H3DispatchConnection {
     inner: QuinnConnection,
     opener: DispatchOpenStreams,
     pending: Option<PeekState>,
     hijacked: UnboundedSender<HijackedStream>,
+    hijacked_vlan: Option<Sender<HijackedStream>>,
 }
 
 impl H3DispatchConnection {
     pub fn new(inner: QuinnConnection, hijacked: UnboundedSender<HijackedStream>) -> Self {
+        Self::new_with_vlan(inner, hijacked, None)
+    }
+
+    pub fn new_with_vlan(
+        inner: QuinnConnection,
+        hijacked: UnboundedSender<HijackedStream>,
+        hijacked_vlan: Option<Sender<HijackedStream>>,
+    ) -> Self {
         let opener = DispatchOpenStreams {
             inner: <QuinnConnection as Connection<Bytes>>::opener(&inner),
         };
@@ -116,6 +133,7 @@ impl H3DispatchConnection {
             opener,
             pending: None,
             hijacked,
+            hijacked_vlan,
         }
     }
 }
@@ -214,6 +232,17 @@ impl Connection<Bytes> for H3DispatchConnection {
                 // H3 owns all incoming bidirectional streams, avoiding a race
                 // between the HTTP/3 driver and a raw accept_bi loop.
                 let _ = self.hijacked.send(HijackedStream::new(send, recv));
+                continue;
+            }
+            if peeked.frame_type == FRAME_TYPE_XP_VLAN {
+                let mut stream = HijackedStream::new(send, recv);
+                if let Some(tx) = &self.hijacked_vlan {
+                    if let Err(error) = tx.try_send(stream) {
+                        error.into_inner().reset(0);
+                    }
+                } else {
+                    stream.reset(0);
+                }
                 continue;
             }
             return Poll::Ready(Ok(PrefixedStream { send, recv }));

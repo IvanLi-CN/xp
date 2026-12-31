@@ -223,8 +223,8 @@ fn android_back_key_navigates_subpages_without_exiting_until_root() {
     assert_eq!(send_back(&win), (true, true));
     assert_eq!(win.get_active_screen().as_str(), "home");
 
-    // Settings, About, and configured Onboard -> Back -> home.
-    for screen in ["settings", "about", "onboard"] {
+    // Settings, About, Virtual LANs, and configured Onboard -> Back -> home.
+    for screen in ["settings", "vlans", "about", "onboard"] {
         win.set_active_screen(screen.into());
         assert_eq!(send_back(&win), (true, true), "screen={screen}");
         assert_eq!(win.get_active_screen().as_str(), "home", "screen={screen}");
@@ -346,6 +346,184 @@ rules:
     win.invoke_toggle_hidden_groups();
     win.invoke_lock_group_current("HiddenFB".into());
     win.invoke_unlock_group("HiddenFB".into());
+
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn virtual_lan_view_handles_conflict_swap_key_error_and_overlap_badge() {
+    use crate::platform::{PlatformHooks, VlanHostOverlay, VlanSubnetHostState};
+    use slint::Model;
+    use std::collections::BTreeMap;
+
+    struct StubVlanHooks(VlanHostOverlay);
+    impl PlatformHooks for StubVlanHooks {
+        fn vlan_host_overlay(&self) -> VlanHostOverlay {
+            self.0.clone()
+        }
+    }
+
+    let _sw = init_headless_platform();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let cfg_path = scratch_config();
+    let mut sess =
+        ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).expect("session");
+    let ep_json = r#"{
+        "schema_version": 1,
+        "generation": "0000000000000000000000000000000000000000000000000000000000000000",
+        "endpoints": [{
+            "id": "ep-hy2",
+            "name": "hy2",
+            "node_id": "node-1",
+            "address": "198.51.100.1:8443",
+            "transport": {
+                "kind": "hysteria2",
+                "server_name": "edge.example.com",
+                "auth": "u:p"
+            }
+        }],
+        "policy": {
+            "interval_secs": 86400,
+            "preferred_selected": "ep-hy2",
+            "names": {}
+        },
+        "virtual_lans": [
+            {
+                "cluster_id": "c1",
+                "user_id": "u1",
+                "vlan_id": "vlan-a",
+                "name": "Home",
+                "virtual_ipv4_cidr": "100.64.10.0/24",
+                "peer_id": "p1",
+                "virtual_ipv4": "100.64.10.2",
+                "hub_node_id": "node-1",
+                "hub_endpoint_ids": ["ep-hy2"],
+                "exported_subnets": [],
+                "remote_subnets": [
+                    { "cidr": "192.168.1.0/24", "label": "Home LAN", "peer_id": "p2" }
+                ],
+                "payload_mtu": 1380
+            },
+            {
+                "cluster_id": "c1",
+                "user_id": "u1",
+                "vlan_id": "vlan-b",
+                "name": "Office",
+                "virtual_ipv4_cidr": "100.64.20.0/24",
+                "peer_id": "p3",
+                "virtual_ipv4": "100.64.20.2",
+                "hub_node_id": "node-1",
+                "hub_endpoint_ids": ["ep-hy2"],
+                "exported_subnets": [],
+                "remote_subnets": [
+                    { "cidr": "192.168.1.0/24", "label": "Office LAN", "peer_id": "p4" }
+                ],
+                "payload_mtu": 1380
+            }
+        ]
+    }"#;
+    rt.block_on(async {
+        sess.import_text_or_url(ep_json)
+            .await
+            .expect("import projection");
+    });
+    sess.set_vlan_enabled("vlan-a", true).unwrap();
+    sess.set_vlan_subnet_mounted("vlan-a", "192.168.1.0/24", true)
+        .unwrap();
+    sess.set_vlan_enabled("vlan-b", true).unwrap();
+    let session = Arc::new(Mutex::new(sess));
+
+    let mut subnet_states = BTreeMap::new();
+    subnet_states.insert(
+        ("vlan-a".to_owned(), "192.168.1.0/24".to_owned()),
+        VlanSubnetHostState::SuspendedLocalOverlap,
+    );
+    let hooks = Arc::new(StubVlanHooks(VlanHostOverlay {
+        peer_public_key: Some("test-pubkey-43-chars".to_owned()),
+        key_error: Some("Keychain locked".to_owned()),
+        subnet_states,
+        vlan_errors: BTreeMap::new(),
+    }));
+
+    let win = MainWindow::new().expect("create main window");
+    let controller = UiController::new(
+        &win,
+        Arc::clone(&session),
+        rt.handle().clone(),
+        Some(hooks),
+        UiOptions::default(),
+    );
+    controller.refresh_now();
+    assert_eq!(win.get_vlan_peer_pubkey().as_str(), "test-pubkey-43-chars");
+    assert_eq!(win.get_vlan_key_error().as_str(), "Keychain locked");
+    let vlans = win.get_vlans();
+    assert_eq!(vlans.row_count(), 2);
+    let vlan_a = vlans.row_data(0).unwrap();
+    assert_eq!(
+        vlan_a.subnets.row_data(1).unwrap().state_badge.as_str(),
+        "本地重叠已避让"
+    );
+
+    // Toggling overlapping subnet on vlan-b must intercept and stage a pending conflict.
+    win.invoke_toggle_vlan_subnet("vlan-b".into(), "192.168.1.0/24".into());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while controller
+        .filters()
+        .lock()
+        .unwrap()
+        .pending_vlan_conflict
+        .is_none()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        controller
+            .filters()
+            .lock()
+            .unwrap()
+            .pending_vlan_conflict
+            .is_some()
+    );
+    assert!(rt.block_on(async {
+        session
+            .lock()
+            .await
+            .config()
+            .vlan_subnet_mounted("vlan-a", "192.168.1.0/24")
+    }));
+
+    // Confirming swaps atomically: vlan-a unmounted, vlan-b mounted.
+    win.invoke_confirm_vlan_conflict();
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while rt.block_on(async {
+        !session
+            .lock()
+            .await
+            .config()
+            .vlan_subnet_mounted("vlan-b", "192.168.1.0/24")
+    }) && std::time::Instant::now() < deadline2
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    rt.block_on(async {
+        let guard = session.lock().await;
+        assert!(
+            !guard
+                .config()
+                .vlan_subnet_mounted("vlan-a", "192.168.1.0/24")
+        );
+        assert!(
+            guard
+                .config()
+                .vlan_subnet_mounted("vlan-b", "192.168.1.0/24")
+        );
+    });
 
     if let Some(dir) = cfg_path.parent() {
         let _ = std::fs::remove_dir_all(dir);

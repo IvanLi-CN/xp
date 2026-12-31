@@ -52,6 +52,7 @@ async fn outbound_returns_receive_window_for_repeated_and_large_responses() {
                 }],
                 snapshot,
                 Arc::new(traffic::TrafficContext::fresh()),
+                Arc::new(vlan_hub::VlanHubRegistry::new()),
             )
             .await
             .unwrap();

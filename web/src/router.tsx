@@ -47,6 +47,8 @@ import { ToolsPage } from "./views/ToolsPage";
 import { UserDetailsPage } from "./views/UserDetailsPage";
 import { UserNewPage } from "./views/UserNewPage";
 import { UsersPage } from "./views/UsersPage";
+import { VirtualLanDetailsPage } from "./views/VirtualLanDetailsPage";
+import { VirtualLansPage } from "./views/VirtualLansPage";
 import { ENDPOINT_PANEL_TAB_VALUES } from "./views/endpointPanelTabs";
 import { NODE_DETAILS_TAB_VALUES } from "./views/nodeDetailsTabs";
 
@@ -253,6 +255,18 @@ const userDetailsRoute = createRoute({
 	component: UserDetailsPage,
 });
 
+const virtualLansRoute = createRoute({
+	getParentRoute: () => appRoute,
+	path: "/virtual-lans",
+	component: VirtualLansPage,
+});
+
+const virtualLanDetailsRoute = createRoute({
+	getParentRoute: () => appRoute,
+	path: "/virtual-lans/$vlanId",
+	component: VirtualLanDetailsPage,
+});
+
 const quotaPolicyRoute = createRoute({
 	getParentRoute: () => appRoute,
 	path: "/quota-policy",
@@ -291,6 +305,8 @@ const appRouteTree = appRoute.addChildren([
 	usersRoute,
 	userNewRoute,
 	userDetailsRoute,
+	virtualLansRoute,
+	virtualLanDetailsRoute,
 	quotaPolicyRoute,
 	serviceConfigRoute,
 	toolsRoute,

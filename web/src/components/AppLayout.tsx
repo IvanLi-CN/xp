@@ -29,6 +29,11 @@ export function AppLayout({ children }: AppLayoutProps) {
 							{ label: "Nodes", to: "/nodes", icon: "tabler:server" },
 							{ label: "Endpoints", to: "/endpoints", icon: "tabler:plug" },
 							{
+								label: "Virtual LANs",
+								to: "/virtual-lans",
+								icon: "tabler:network",
+							},
+							{
 								label: "Service monitoring",
 								to: "/monitors",
 								icon: "tabler:activity-heartbeat",

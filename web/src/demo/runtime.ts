@@ -70,12 +70,18 @@ function journalRoute(path: string): string {
 		/^\/api\/admin\/(users|nodes|endpoints|monitors)\/[^/]+\/(reset-token|reset-credentials)$/,
 	);
 	if (userAction) return `/api/admin/${userAction[1]}/:id/${userAction[2]}`;
+	if (/^\/api\/admin\/users\/[^/]+\/vlan-peers\/revoke-key$/.test(path))
+		return "/api/admin/users/:id/vlan-peers/revoke-key";
+	if (/^\/api\/admin\/virtual-lans\/[^/]+\/peers\/[^/]+$/.test(path))
+		return "/api/admin/virtual-lans/:id/peers/:peerId";
+	if (/^\/api\/admin\/virtual-lans\/[^/]+\/peers$/.test(path))
+		return "/api/admin/virtual-lans/:id/peers";
 	const resource = path.match(
-		/^\/api\/admin\/(users|nodes|endpoints|monitors)\/[^/]+$/,
+		/^\/api\/admin\/(users|nodes|endpoints|monitors|virtual-lans)\/[^/]+$/,
 	);
 	if (resource) return `/api/admin/${resource[1]}/:id`;
 	if (
-		/^\/api\/admin\/(mesh\/config|mesh\/probes|users|nodes|endpoints|monitors)$/.test(
+		/^\/api\/admin\/(mesh\/config|mesh\/probes|users|nodes|endpoints|monitors|virtual-lans)$/.test(
 			path,
 		)
 	)

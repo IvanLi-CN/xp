@@ -117,6 +117,7 @@ pub fn preflight(paths: &Paths, command: &Option<Command>) -> Result<(), ExitErr
             XpCommand::HistoryRepositoryRecover(_)
             | XpCommand::HistoryRepositoryQuota(_)
             | XpCommand::PrepareHysteria2Downgrade(_)
+            | XpCommand::PrepareVirtualLanDowngrade(_)
             | XpCommand::HistoryStreamReset(_)
             | XpCommand::HistoryOriginalSource(_)
             | XpCommand::HistoryOriginalImport(_)

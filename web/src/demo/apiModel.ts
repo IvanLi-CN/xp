@@ -15,6 +15,7 @@ import { demoMeshStatus } from "./DemoSystemStatusPage";
 import { createDemoState } from "./fixtures";
 import { renderDemoMihomoSubscription } from "./mihomoModel";
 import type { DemoControls } from "./shareState";
+import { createDemoVirtualLanHandler } from "./virtualLanModel";
 
 export function createDemoApi(controls: DemoControls) {
 	const seed = createDemoState(controls.scene);
@@ -95,11 +96,14 @@ export function createDemoApi(controls: DemoControls) {
 		},
 	});
 	let mesh = structuredClone(demoMeshStatus);
+	const handleVirtualLan = createDemoVirtualLanHandler(seed, controls);
 	return {
 		async handle(request: Request): Promise<Response> {
 			const url = new URL(request.url);
 			const path = url.pathname;
 			const method = request.method;
+			const vlanResponse = await handleVirtualLan(request, url);
+			if (vlanResponse) return vlanResponse;
 			const userProfile = path.match(
 				/^\/api\/admin\/users\/([^/]+)\/subscription-mihomo-profile$/,
 			);

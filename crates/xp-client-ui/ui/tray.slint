@@ -2,6 +2,7 @@ export component AppTray inherits SystemTrayIcon {
     in property <string> status-label: "未连接";
     in property <string> route-summary: "";
     in property <string> rules-summary: "";
+    in property <string> vlans-summary: "未配置专网";
     in property <bool> connected: false;
     in property <bool> connecting: false;
     in property <string> routing-mode: "rule";
@@ -14,6 +15,7 @@ export component AppTray inherits SystemTrayIcon {
     callback open-window();
     callback open-groups();
     callback open-rules();
+    callback open-vlans();
     callback open-about();
     callback copy-proxy-cmd();
     callback quit-app();
@@ -68,6 +70,10 @@ export component AppTray inherits SystemTrayIcon {
         MenuItem {
             title: "分流规则 · " + root.rules-summary;
             activated => { root.open-rules(); }
+        }
+        MenuItem {
+            title: "虚拟局域网 · " + root.vlans-summary;
+            activated => { root.open-vlans(); }
         }
         MenuSeparator {}
         MenuItem {

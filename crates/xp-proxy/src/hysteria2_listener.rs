@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -18,7 +18,7 @@ use h3::server::RequestStream;
 use http::{Request, Response, StatusCode};
 use quinn::{Runtime, VarInt};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
     sync::{Notify, mpsc, watch},
 };
@@ -28,16 +28,19 @@ use xp_proxy_core::{
         GenerationState, HYSTERIA2_MAX_HOP_PORTS, Hysteria2MasqueradeSnapshot, ListenerSnapshot,
     },
     hysteria2::{
-        Client, ClientConfig, ObfsUdpSocket, Reassembler, TcpResponse, TcpStatus, UdpPacket,
-        parse_userpass, read_tcp_request, write_tcp_response,
+        Client, ClientConfig, ObfsUdpSocket, TcpResponse, TcpStatus, UdpPacket, parse_userpass,
+        read_tcp_request, write_tcp_response,
     },
 };
 
 use crate::{
     dial,
+    hysteria2_relay::{CountedDuplex, Direction, handle_udp},
     hysteria2_target::TargetPolicy,
     listen,
     traffic::{TrafficContext, TrafficScope},
+    vlan_hub::VlanHubRegistry,
+    vlan_session,
 };
 use xp_transport::hysteria2_h3::{H3DispatchConnection, HijackedStream, PrefixedStream};
 
@@ -46,18 +49,14 @@ const CONNECTION_IDLE_GRACE: Duration = Duration::from_secs(2);
 /// Bounded window for a client to complete QUIC setup and `userpass` auth.
 const AUTHENTICATION_GRACE: Duration = Duration::from_secs(10);
 const MAX_MASQUERADE_BODY: usize = 2 * 1024 * 1024;
-const UDP_REASSEMBLY_CAPACITY: usize = 1024;
-const UDP_REASSEMBLY_TTL: Duration = Duration::from_secs(10);
-const UDP_SESSION_LIMIT: usize = 1024;
-const UDP_SESSION_QUEUE: usize = 64;
-const UDP_MAX_DATAGRAM: usize = 65_535;
-const DEFAULT_MAX_DATAGRAM_SIZE: usize = 1200;
+const HY2_VLAN_CHANNEL_CAPACITY: usize = 16;
 
 /// The authenticated identity of one QUIC connection.
 #[derive(Clone)]
 pub(crate) struct AuthState {
-    scope: TrafficScope,
-    self_test: bool,
+    pub(crate) user_id: String,
+    pub(crate) scope: TrafficScope,
+    pub(crate) self_test: bool,
 }
 
 /// One generation's Hysteria2 listener.
@@ -69,6 +68,7 @@ pub(crate) struct Hysteria2Server {
     /// while HTTP/3 `userpass` names are case-insensitive.
     users: HashMap<String, (String, String)>,
     traffic: Arc<TrafficContext>,
+    vlan_hub: Arc<VlanHubRegistry>,
     obfs_password: Option<String>,
     cert_pin_sha256: Option<String>,
     masquerade: Hysteria2MasqueradeSnapshot,
@@ -90,6 +90,7 @@ impl Hysteria2Server {
         users: &[UserSnapshot],
         memberships: &[MembershipRef],
         traffic: Arc<TrafficContext>,
+        vlan_hub: Arc<VlanHubRegistry>,
         udp: UdpSocket,
     ) -> Result<Self, String> {
         let ListenerSnapshot::Hysteria2 {
@@ -217,6 +218,7 @@ impl Hysteria2Server {
             endpoint_id: endpoint_id.clone(),
             users: user_passwords,
             traffic,
+            vlan_hub,
             obfs_password: obfs_password.clone(),
             cert_pin_sha256: cert_pin_sha256.clone(),
             masquerade: masquerade.clone(),
@@ -393,6 +395,7 @@ impl Hysteria2Server {
         }
         if self_test_credentials.is_some() {
             return Some(AuthState {
+                user_id: user_id.clone(),
                 scope: self.traffic.unattributed(),
                 self_test: true,
             });
@@ -401,6 +404,7 @@ impl Hysteria2Server {
             .traffic
             .for_ss2022(user_id, &self.endpoint_id, Some(peer))?;
         Some(AuthState {
+            user_id: user_id.clone(),
             scope,
             self_test: false,
         })
@@ -685,12 +689,21 @@ async fn accept_loop(
 
 async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2Server>) {
     let (hijacked_tx, hijacked_rx) = mpsc::unbounded_channel();
+    let (vlan_tx, vlan_rx) = mpsc::channel(HY2_VLAN_CHANNEL_CAPACITY);
     let (auth_tx, auth_rx) = watch::channel(None);
+    let handshake_deadline = tokio::time::Instant::now() + AUTHENTICATION_GRACE;
     tokio::spawn(relay_hijacked(
         hijacked_rx,
         auth_rx.clone(),
         server.target_policy.clone(),
         server.allow_loopback_targets,
+    ));
+    tokio::spawn(vlan_session::serve_hysteria2_vlan_streams(
+        vlan_rx,
+        auth_rx.clone(),
+        handshake_deadline,
+        server.endpoint_id.clone(),
+        server.vlan_hub.clone(),
     ));
     if server.udp_enabled {
         tokio::spawn(handle_udp(
@@ -700,15 +713,16 @@ async fn handle_connection(connection: quinn::Connection, server: Arc<Hysteria2S
             server.allow_loopback_targets,
         ));
     }
-    let dispatch = H3DispatchConnection::new(
+    let dispatch = H3DispatchConnection::new_with_vlan(
         h3_quinn::Connection::new(connection.clone()),
         hijacked_tx.clone(),
+        Some(vlan_tx.clone()),
     );
-    let post_auth_dispatch = H3DispatchConnection::new(
+    let post_auth_dispatch = H3DispatchConnection::new_with_vlan(
         h3_quinn::Connection::new(connection.clone()),
         hijacked_tx.clone(),
+        Some(vlan_tx),
     );
-    let handshake_deadline = tokio::time::Instant::now() + AUTHENTICATION_GRACE;
     let unauthenticated = async {
         let mut h3 = match h3::server::Connection::new(dispatch).await {
             Ok(h3) => h3,
@@ -828,200 +842,4 @@ async fn relay_tcp(
     let mut target = CountedDuplex::new(target, auth.scope, Direction::Downlink);
     tokio::io::copy_bidirectional(&mut client, &mut target).await?;
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum Direction {
-    Uplink,
-    Downlink,
-}
-
-struct CountedDuplex<T> {
-    inner: T,
-    scope: TrafficScope,
-    read_direction: Direction,
-}
-
-impl<T> CountedDuplex<T> {
-    fn new(inner: T, scope: TrafficScope, read_direction: Direction) -> Self {
-        Self {
-            inner,
-            scope,
-            read_direction,
-        }
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for CountedDuplex<T> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let std::task::Poll::Ready(Ok(())) = &result {
-            let read = buf.filled().len().saturating_sub(before) as u64;
-            match self.read_direction {
-                Direction::Uplink => self.scope.add_uplink(read),
-                Direction::Downlink => self.scope.add_downlink(read),
-            }
-        }
-        result
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for CountedDuplex<T> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-struct UdpSession {
-    address: String,
-    tx: mpsc::Sender<Vec<u8>>,
-}
-
-async fn handle_udp(
-    connection: quinn::Connection,
-    auth: watch::Receiver<Option<AuthState>>,
-    policy: Arc<TargetPolicy>,
-    allow_loopback: bool,
-) {
-    let mut reassembler = Reassembler::new(UDP_REASSEMBLY_CAPACITY, UDP_REASSEMBLY_TTL);
-    let mut sessions: HashMap<u32, UdpSession> = HashMap::new();
-    loop {
-        let datagram = match connection.read_datagram().await {
-            Ok(datagram) => datagram,
-            Err(_) => break,
-        };
-        let Some(auth) = auth.borrow().clone() else {
-            continue;
-        };
-        let packet = match UdpPacket::decode(&datagram) {
-            Ok(packet) => packet,
-            Err(_) => continue,
-        };
-        let Some(reassembled) = reassembler.insert(packet).ok().flatten() else {
-            continue;
-        };
-        auth.scope.add_uplink(reassembled.payload.len() as u64);
-        if !sessions.contains_key(&reassembled.session_id) {
-            if sessions.len() >= UDP_SESSION_LIMIT {
-                sessions.clear();
-            }
-            let allow_loopback = allow_loopback || auth.self_test;
-            let target = match policy
-                .resolve_allowed(&reassembled.address, allow_loopback)
-                .await
-            {
-                Ok(addrs) => match addrs.into_iter().next() {
-                    Some(target) => target,
-                    None => continue,
-                },
-                Err(_) => continue,
-            };
-            let bind = if target.is_ipv4() {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            } else {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            };
-            let socket = match UdpSocket::bind(bind).await {
-                Ok(socket) => socket,
-                Err(_) => continue,
-            };
-            if socket.connect(target).await.is_err() {
-                continue;
-            }
-            let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
-            let connection = connection.clone();
-            let scope = auth.scope.clone();
-            let address = reassembled.address.clone();
-            let session_id = reassembled.session_id;
-            tokio::spawn(udp_session(
-                rx, socket, connection, session_id, address, scope,
-            ));
-            sessions.insert(
-                session_id,
-                UdpSession {
-                    address: reassembled.address.clone(),
-                    tx,
-                },
-            );
-        }
-        if let Some(session) = sessions.get(&reassembled.session_id)
-            && session.address == reassembled.address
-            && let Err(mpsc::error::TrySendError::Closed(_)) =
-                session.tx.try_send(reassembled.payload)
-        {
-            sessions.remove(&reassembled.session_id);
-        }
-    }
-}
-
-async fn udp_session(
-    mut rx: mpsc::Receiver<Vec<u8>>,
-    socket: UdpSocket,
-    connection: quinn::Connection,
-    session_id: u32,
-    address: String,
-    scope: TrafficScope,
-) {
-    let mut buffer = vec![0u8; UDP_MAX_DATAGRAM];
-    let mut packet_id = 0u16;
-    loop {
-        tokio::select! {
-            _ = connection.closed() => break,
-            outgoing = rx.recv() => {
-                let Some(payload) = outgoing else { break; };
-                if socket.send(&payload).await.is_err() {
-                    break;
-                }
-            }
-            received = socket.recv(&mut buffer) => {
-                let Ok(read) = received else { break; };
-                scope.add_downlink(read as u64);
-                let packet = UdpPacket {
-                    session_id,
-                    packet_id,
-                    fragment_id: 0,
-                    fragment_count: 1,
-                    address: address.clone(),
-                    payload: buffer[..read].to_vec(),
-                };
-                let max_datagram = connection
-                    .max_datagram_size()
-                    .unwrap_or(DEFAULT_MAX_DATAGRAM_SIZE)
-                    .min(xp_proxy_core::hysteria2::MAX_DATAGRAM_FRAME_SIZE);
-                let frames = match packet.encode_fragments(max_datagram) {
-                    Ok(frames) => frames,
-                    Err(_) => continue,
-                };
-                for frame in frames {
-                    if connection.send_datagram(Bytes::from(frame)).is_err() {
-                        return;
-                    }
-                }
-                packet_id = packet_id.wrapping_add(1);
-            }
-        }
-    }
 }

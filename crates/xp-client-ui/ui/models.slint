@@ -64,3 +64,24 @@ export struct QuotaLimitItem {
     limit-text: string,
     reset-text: string,
 }
+
+export struct VirtualLanSubnetItem {
+    cidr: string,
+    label: string,
+    is-virtual: bool,
+    mounted: bool,
+    state-badge: string,
+    state-tone: string, // "ok" | "warn" | "danger" | "muted"
+}
+
+export struct VirtualLanItem {
+    vlan-id: string,
+    name: string,
+    enabled: bool,
+    status-label: string,
+    status-tone: string, // "ok" | "accent" | "warn" | "danger" | "muted"
+    status-detail: string,
+    virtual-ips-text: string,
+    hub-meta: string,
+    subnets: [VirtualLanSubnetItem],
+}

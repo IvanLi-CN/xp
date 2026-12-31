@@ -81,11 +81,18 @@ pub(super) async fn ensure_target_driver(
     let Some((staged, version)) =
         prepare_target_driver(paths, release, checksums, platform).await?
     else {
-        // A predecessor can omit the probe. Never infer that it can read Hysteria2.
-        return require_hysteria2_compatible(data_dir).await;
+        // A predecessor can omit the probe. Never infer that it can read Hysteria2 or VLANs.
+        require_hysteria2_compatible(data_dir).await?;
+        return require_virtual_lan_compatible(data_dir).await;
     };
     if version < 4
         && let Err(error) = require_hysteria2_compatible(data_dir).await
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    if version < 5
+        && let Err(error) = require_virtual_lan_compatible(data_dir).await
     {
         let _ = fs::remove_file(&staged);
         return Err(error);
@@ -115,6 +122,26 @@ async fn require_hysteria2_compatible(data_dir: &Path) -> Result<(), ExitError> 
     Err(ExitError::new(
         7,
         format!("hysteria2_downgrade_not_ready: {message}"),
+    ))
+}
+
+async fn require_virtual_lan_compatible(data_dir: &Path) -> Result<(), ExitError> {
+    let residue = crate::raft::virtual_lan_downgrade::inspect_async(data_dir)
+        .await
+        .map_err(|error| {
+            ExitError::new(7, format!("virtual_lan_downgrade_not_ready: {error:#}"))
+        })?;
+    if residue.is_clear() {
+        return Ok(());
+    }
+    let message = if residue.live {
+        "remove Virtual LANs and peers before downgrading"
+    } else {
+        "run xp-ops xp prepare-virtual-lan-downgrade --apply --yes on the running v5 node"
+    };
+    Err(ExitError::new(
+        7,
+        format!("virtual_lan_downgrade_not_ready: {message}"),
     ))
 }
 
@@ -198,5 +225,23 @@ mod tests {
         chmod(&binary, 0o755).unwrap();
         assert_eq!(probe_control_protocol(&binary).unwrap(), Some(4));
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn virtual_lan_residue_blocks_downgrade_with_exit_7() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("state.json"), "{}").unwrap();
+        assert!(require_virtual_lan_compatible(root.path()).await.is_ok());
+
+        std::fs::write(
+            root.path().join("state.json"),
+            r#"{"virtual_lans":{"home":{"vlan_id":"home"}}}"#,
+        )
+        .unwrap();
+        let err = require_virtual_lan_compatible(root.path())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, 7);
+        assert!(err.message.starts_with("virtual_lan_downgrade_not_ready:"));
     }
 }

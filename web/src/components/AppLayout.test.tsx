@@ -31,6 +31,15 @@ describe("<AppLayout />", () => {
 			}>;
 		};
 		expect(props.brand.logo).toBe("xp-lockup");
+		const navGroup = props.navGroups.find((group) => group.title === "Nav");
+		expect(navGroup?.items).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					label: "Virtual LANs",
+					to: "/virtual-lans",
+				}),
+			]),
+		);
 		const settingsGroup = props.navGroups.find(
 			(group) => group.title === "Settings",
 		);

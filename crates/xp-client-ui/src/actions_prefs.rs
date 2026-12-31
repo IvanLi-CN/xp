@@ -23,6 +23,7 @@ pub(crate) fn bind_prefs_and_import_callbacks(
         window,
         Arc::clone(&session),
         rt.clone(),
+        Arc::clone(&hooks),
         Arc::clone(&filters),
         win_weak.clone(),
         tray_weak.clone(),
@@ -34,40 +35,53 @@ fn bind_subscription_callbacks(
     window: &MainWindow,
     session: Arc<AsyncMutex<ClientSession>>,
     rt: Handle,
+    hooks: Arc<dyn PlatformHooks>,
     filters: Arc<Mutex<UiFilterState>>,
     win_weak: slint::Weak<MainWindow>,
     tray_weak: OptionalTray,
 ) {
     {
-        let (s, r, f, w, t) = (
+        let (s, r, h, f, w, t) = (
             Arc::clone(&session),
             rt.clone(),
+            Arc::clone(&hooks),
             Arc::clone(&filters),
             win_weak.clone(),
             tray_weak.clone(),
         );
         window.on_refresh_subscription(move || {
             let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
             let f = Arc::clone(&f);
             let w = w.clone();
             let t = t.clone();
             r.spawn(async move {
                 let mut guard = s.lock().await;
                 let res = guard.refresh_subscription().await;
+                let reconcile_err = if res.is_ok() {
+                    h.on_vlan_reconcile(&mut guard).err()
+                } else {
+                    None
+                };
+                crate::actions_vlan::sync_overlay(&f, &h);
                 let view = guard.snapshot_view(false);
                 drop(guard);
                 dispatch_view(w.clone(), t, f, view);
-                match res {
-                    Ok(n) => toast_on_ui(w, &format!("已更新订阅（{n} 个节点）")),
-                    Err(err) => toast_on_ui(w, &format!("更新失败：{err}")),
+                match (res, reconcile_err) {
+                    (Ok(n), None) => toast_on_ui(w, &format!("已更新订阅（{n} 个节点）")),
+                    (Ok(_), Some(err)) => {
+                        toast_on_ui(w, &format!("订阅已更新，但组网同步失败：{err}"))
+                    }
+                    (Err(err), _) => toast_on_ui(w, &format!("更新失败：{err}")),
                 }
             });
         });
     }
     {
-        let (s, r, f, w, t) = (session, rt, filters, win_weak, tray_weak);
+        let (s, r, h, f, w, t) = (session, rt, hooks, filters, win_weak, tray_weak);
         window.on_submit_import(move |raw| {
             let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
             let f = Arc::clone(&f);
             let w = w.clone();
             let t = t.clone();
@@ -80,6 +94,10 @@ fn bind_subscription_callbacks(
             r.spawn(async move {
                 let mut guard = s.lock().await;
                 let res = guard.import_text_or_url(&text).await;
+                if res.is_ok() {
+                    let _ = h.on_vlan_reconcile(&mut guard);
+                }
+                crate::actions_vlan::sync_overlay(&f, &h);
                 let view = guard.snapshot_view(false);
                 drop(guard);
                 match res {

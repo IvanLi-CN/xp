@@ -16,7 +16,8 @@ mod varint;
 pub use auth::{CcRx, UserPass, parse_userpass};
 pub use client::{Client, ClientConfig, ClientError, Hysteria2TcpStream};
 pub use frame::{
-    TcpRequest, TcpResponse, TcpStatus, read_tcp_request, read_tcp_response, write_tcp_response,
+    TcpRequest, TcpResponse, TcpStatus, encode_vlan_stream_header, read_tcp_request,
+    read_tcp_response, read_vlan_stream_header, write_tcp_response,
 };
 pub use obfs::{ObfsUdpSocket, Salamander};
 pub use udp::{ReassembledUdp, Reassembler, UdpPacket};
@@ -28,6 +29,8 @@ use thiserror::Error;
 
 /// First frame of a Hysteria2 TCP relay stream.
 pub const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
+/// First frame of a Hysteria2 Virtual LAN bidirectional stream.
+pub const FRAME_TYPE_XP_VLAN: u64 = 0x402;
 /// Maximum target address length in a TCP request or UDP datagram.
 pub const MAX_ADDRESS_LENGTH: usize = 2048;
 /// Maximum TCP error message length.

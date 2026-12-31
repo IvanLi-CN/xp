@@ -20,6 +20,7 @@ use crate::{
 mod legacy_smux;
 mod membership_operation;
 mod service_monitor;
+mod virtual_lan;
 
 #[derive(Debug, Default)]
 struct TestGeoLookup;

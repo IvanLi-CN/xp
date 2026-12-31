@@ -3,6 +3,7 @@
 pub mod android_hooks;
 pub mod engine;
 pub mod jni_bridge;
+pub mod vlan_host;
 
 pub use android_hooks::AndroidPlatformHooks;
 pub use engine::{

@@ -4,7 +4,10 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::routing::{FlowContext, ResolvedTarget};
+use crate::vlan::tcp_dial::VlanDirectDialer;
 use anyhow::{Context, Result, ensure};
+use arc_swap::{ArcSwap, ArcSwapOption};
+use ipnet::IpNet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -37,12 +40,77 @@ impl LocalProxyHandle {
     }
 }
 
+/// Live list of Virtual LAN CIDRs (both mounted and local-overlap-suspended) that bypass
+/// routing rules and `SocketProtector` with zero extra DNS lookups.
+pub type VlanPriorityCidrs = Arc<ArcSwap<Vec<IpNet>>>;
+
+/// Creates an empty shared [`VlanPriorityCidrs`] slot.
+pub fn empty_vlan_priority_cidrs() -> VlanPriorityCidrs {
+    Arc::new(ArcSwap::from_pointee(Vec::new()))
+}
+
+/// Shared wrapper allowing lock-free replacement of an optional [`VlanDirectDialer`].
+#[derive(Clone)]
+pub struct SharedVlanDialer(pub Arc<dyn VlanDirectDialer>);
+
+impl std::fmt::Debug for SharedVlanDialer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedVlanDialer").finish()
+    }
+}
+
+/// Live optional userspace TCP dialer used when the app itself is excluded from `tun0`.
+pub type VlanDialerSlot = Arc<ArcSwapOption<SharedVlanDialer>>;
+
+/// Creates an empty shared [`VlanDialerSlot`].
+pub fn empty_vlan_dialer_slot() -> VlanDialerSlot {
+    Arc::new(ArcSwapOption::empty())
+}
+
 /// Binds a loopback-only mixed proxy listener and spawns its accept loop.
 pub async fn spawn(
     listen: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     metrics: Arc<Metrics>,
+) -> Result<LocalProxyHandle> {
+    spawn_with_vlan_cidrs(
+        listen,
+        dispatcher,
+        resolver,
+        metrics,
+        empty_vlan_priority_cidrs(),
+    )
+    .await
+}
+
+/// Binds a loopback-only mixed proxy listener sharing live Virtual LAN priority CIDRs.
+pub async fn spawn_with_vlan_cidrs(
+    listen: SocketAddr,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+) -> Result<LocalProxyHandle> {
+    spawn_with_vlan_dialer(
+        listen,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        empty_vlan_dialer_slot(),
+    )
+    .await
+}
+
+/// Binds a loopback-only mixed proxy listener with priority CIDRs and optional TCP dialer.
+pub async fn spawn_with_vlan_dialer(
+    listen: SocketAddr,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
 ) -> Result<LocalProxyHandle> {
     ensure!(
         listen.ip().is_loopback(),
@@ -53,7 +121,13 @@ pub async fn spawn(
         .with_context(|| format!("bind local proxy {listen}"))?;
     let addr = listener.local_addr().context("local proxy local_addr")?;
     Ok(spawn_tokio_listener(
-        listener, addr, dispatcher, resolver, metrics,
+        listener,
+        addr,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
     ))
 }
 
@@ -63,6 +137,42 @@ pub fn spawn_with_listener(
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     metrics: Arc<Metrics>,
+) -> Result<LocalProxyHandle> {
+    spawn_with_listener_and_vlan_cidrs(
+        std_listener,
+        dispatcher,
+        resolver,
+        metrics,
+        empty_vlan_priority_cidrs(),
+    )
+}
+
+/// Adopts an already-bound loopback-only listener sharing live Virtual LAN priority CIDRs.
+pub fn spawn_with_listener_and_vlan_cidrs(
+    std_listener: std::net::TcpListener,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+) -> Result<LocalProxyHandle> {
+    spawn_with_listener_and_vlan_dialer(
+        std_listener,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        empty_vlan_dialer_slot(),
+    )
+}
+
+/// Adopts an already-bound loopback-only listener with priority CIDRs and optional TCP dialer.
+pub fn spawn_with_listener_and_vlan_dialer(
+    std_listener: std::net::TcpListener,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
 ) -> Result<LocalProxyHandle> {
     let addr = std_listener
         .local_addr()
@@ -76,7 +186,13 @@ pub fn spawn_with_listener(
         .context("set local proxy listener nonblocking")?;
     let listener = TcpListener::from_std(std_listener).context("adopt local proxy listener")?;
     Ok(spawn_tokio_listener(
-        listener, addr, dispatcher, resolver, metrics,
+        listener,
+        addr,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
     ))
 }
 
@@ -86,6 +202,8 @@ fn spawn_tokio_listener(
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
 ) -> LocalProxyHandle {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -99,8 +217,13 @@ fn spawn_tokio_listener(
                     let dispatcher = Arc::clone(&dispatcher);
                     let resolver = Arc::clone(&resolver);
                     let metrics = Arc::clone(&metrics);
+                    let vlan_cidrs = Arc::clone(&vlan_cidrs);
+                    let vlan_dialer = Arc::clone(&vlan_dialer);
                     handlers.spawn(async move {
-                        let _ = handle_client(stream, peer, dispatcher, resolver, metrics).await;
+                        let _ = handle_client(
+                            stream, peer, dispatcher, resolver, metrics, vlan_cidrs, vlan_dialer,
+                        )
+                        .await;
                     });
                 }
                 Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
@@ -190,6 +313,8 @@ async fn handle_client(
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
 ) -> io::Result<()> {
     let active_metrics = Arc::clone(&metrics);
     let _active = ActiveConnGuard::enter(&active_metrics);
@@ -201,9 +326,27 @@ async fn handle_client(
         return Ok(());
     }
     if first[0] == 0x05 {
-        handle_socks5(stream, peer, dispatcher, resolver, metrics).await
+        handle_socks5(
+            stream,
+            peer,
+            dispatcher,
+            resolver,
+            metrics,
+            vlan_cidrs,
+            vlan_dialer,
+        )
+        .await
     } else {
-        handle_http(stream, peer, dispatcher, resolver, metrics).await
+        handle_http(
+            stream,
+            peer,
+            dispatcher,
+            resolver,
+            metrics,
+            vlan_cidrs,
+            vlan_dialer,
+        )
+        .await
     }
 }
 
@@ -213,6 +356,8 @@ async fn handle_socks5(
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
 ) -> io::Result<()> {
     let mut header = [0u8; 2];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut header))
@@ -247,8 +392,17 @@ async fn handle_socks5(
         let _ = stream.write_all(&socks5_reply(0x08)).await;
         return Ok(());
     };
-    let Some(mut upstream) =
-        open_routed(&target, peer, "SOCKS5", &dispatcher, &resolver, &metrics).await
+    let Some(mut upstream) = open_routed(
+        &target,
+        peer,
+        "SOCKS5",
+        &dispatcher,
+        &resolver,
+        &metrics,
+        &vlan_cidrs,
+        &vlan_dialer,
+    )
+    .await
     else {
         let _ = stream.write_all(&socks5_reply(0x02)).await;
         return Ok(());
@@ -305,6 +459,8 @@ async fn handle_http(
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
 ) -> io::Result<()> {
     let Some((header_bytes, leftover)) = read_http_header(&mut stream).await? else {
         return Ok(());
@@ -329,8 +485,17 @@ async fn handle_http(
             return Ok(());
         };
         let target = RequestTarget::from_host_port(&host, port);
-        let Some(upstream) =
-            open_routed(&target, peer, "HTTP", &dispatcher, &resolver, &metrics).await
+        let Some(upstream) = open_routed(
+            &target,
+            peer,
+            "HTTP",
+            &dispatcher,
+            &resolver,
+            &metrics,
+            &vlan_cidrs,
+            &vlan_dialer,
+        )
+        .await
         else {
             let _ = stream
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -361,8 +526,17 @@ async fn handle_http(
     };
     let port = parsed.port().unwrap_or(80);
     let target = RequestTarget::from_host_port(host, port);
-    let Some(mut upstream) =
-        open_routed(&target, peer, "HTTP", &dispatcher, &resolver, &metrics).await
+    let Some(mut upstream) = open_routed(
+        &target,
+        peer,
+        "HTTP",
+        &dispatcher,
+        &resolver,
+        &metrics,
+        &vlan_cidrs,
+        &vlan_dialer,
+    )
+    .await
     else {
         let _ = stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -444,6 +618,47 @@ async fn read_http_header(stream: &mut TcpStream) -> io::Result<Option<(Vec<u8>,
     }
 }
 
+fn ip_matches_vlan_cidrs(ip: IpAddr, cidrs: &[IpNet]) -> bool {
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    };
+    cidrs.iter().any(|net| net.contains(&canonical))
+}
+
+async fn dial_vlan_bypass(
+    ip: IpAddr,
+    port: u16,
+    inbound: &str,
+    metrics: &Metrics,
+    vlan_dialer: &VlanDialerSlot,
+) -> Option<xp_transport::Flow> {
+    metrics.direct_flows.fetch_add(1, Ordering::Relaxed);
+    if let Some(dialer) = vlan_dialer.load_full()
+        && dialer.0.handles_ip(ip)
+    {
+        return match dialer.0.connect(SocketAddr::new(ip, port)).await {
+            Ok(flow) => Some(flow),
+            Err(err) => {
+                crate::client_log::warn(format!(
+                    "{inbound} vlan smoltcp dial to {ip}:{port} failed: {err}"
+                ));
+                None
+            }
+        };
+    }
+    match crate::dispatch::direct_connect_ip_unprotected(SocketAddr::new(ip, port)).await {
+        Ok(flow) => Some(flow),
+        Err(err) => {
+            crate::client_log::warn(format!(
+                "{inbound} vlan direct dial to {ip}:{port} failed: {err}"
+            ));
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn open_routed(
     target: &RequestTarget,
     peer: SocketAddr,
@@ -451,7 +666,17 @@ async fn open_routed(
     dispatcher: &Arc<Dispatcher>,
     resolver: &Arc<Resolver>,
     metrics: &Metrics,
+    vlan_cidrs: &VlanPriorityCidrs,
+    vlan_dialer: &VlanDialerSlot,
 ) -> Option<xp_transport::Flow> {
+    // Highest-priority zero-DNS bypass for literal IP targets matching mounted or
+    // local-overlap-suspended Virtual LAN CIDRs. Explicitly skips `SocketProtector`.
+    if let RequestTarget::Ip(ip, port) = *target {
+        let cidrs = vlan_cidrs.load();
+        if ip_matches_vlan_cidrs(ip, &cidrs) {
+            return dial_vlan_bypass(ip, port, inbound, metrics, vlan_dialer).await;
+        }
+    }
     let snapshot = dispatcher.snapshot();
     let context = FlowContext {
         dest: target.initial_dest(),
@@ -470,6 +695,16 @@ async fn open_routed(
             async move { resolver.resolve_ip(&host, &dispatcher).await }
         })
         .await;
+    // In `rule` mode, if a non-`no-resolve` rule triggered controlled lazy resolution and the
+    // resolved IP matches a priority Virtual LAN CIDR, override any `Proxy`/`Reject` decision and
+    // dial the literal IP directly without `SocketProtector` (never calling host `lookup_host`).
+    if let Some(resolved_ip) = resolved_dest {
+        let cidrs = vlan_cidrs.load();
+        if ip_matches_vlan_cidrs(resolved_ip, &cidrs) {
+            return dial_vlan_bypass(resolved_ip, target.port(), inbound, metrics, vlan_dialer)
+                .await;
+        }
+    }
     let dial_target = Target::new(target.host_string(), target.port());
     match &decision.target {
         ResolvedTarget::Reject => {

@@ -53,7 +53,7 @@
   (`2022-blake3-aes-128-gcm`, TCP and UDP) from the native data plane. Containers remain Xray-only
   and must not advertise native capability. Runtime selection stays node-local and never enters
   Raft; subscription rendering and endpoint metadata are semantically identical on both runtimes.
-- Native control protocol v4 is a hard boundary: neither `xp` nor `xp-proxy` accepts the other
+- Native control protocol v5 is a hard boundary: neither `xp` nor `xp-proxy` accepts the other
   version's snapshot or status, so both must be replaced and rolled back as a same-version pair.
   Host-managed `xp-ops upgrade` installs and restarts `xp` first, then replaces the managed
   runtime, so a running old proxy keeps its generation and listeners while the new `xp` rejects
@@ -61,11 +61,21 @@
   replaced pair is therefore an unsampled ingress, not a stopped one. The upgrade transaction is
   not atomic across the two binaries: operators must treat stopping the proxy and replacing or
   restoring both binaries as one step. A downgrade also requires Raft state readable by the
-  target, including retained log entries. Before downgrading below v4, freeze Hysteria2 writes,
-  remove Hysteria2 endpoints and auto-assign kinds, and run the local signed
-  `xp-ops xp prepare-hysteria2-downgrade --apply --yes` on each v4 node. It uses Raft snapshot
-  and purge, not a WAL rewrite. An incompatible state, snapshot or WAL blocks the old driver
-  handoff with `hysteria2_downgrade_not_ready` before services change.
+  target, including retained log entries. Before downgrading below v5, freeze Virtual LAN writes,
+  remove all Virtual LANs and peers, and run the local signed
+  `xp-ops xp prepare-virtual-lan-downgrade --apply --yes` on each v5 node (incompatible state,
+  snapshot or WAL blocks with `virtual_lan_downgrade_not_ready`). Before downgrading below v4,
+  freeze Hysteria2 writes, remove Hysteria2 endpoints and auto-assign kinds, and run the local
+  signed `xp-ops xp prepare-hysteria2-downgrade --apply --yes` on each v4 node. Both commands use
+  Raft snapshot and purge, not a WAL rewrite. An incompatible state, snapshot or WAL blocks the
+  old driver handoff before services change.
+- Host-managed `xp-proxy` nodes advertising `ingress.vlan-hub-v1` may also be designated as
+  Virtual LAN Hubs: containers and Xray-runtime nodes never serve Virtual LANs, and the native
+  snapshot publishes `virtual_lans` only when the node's selected runtime is `xp-proxy`.
+  `xp-ops runtime switch --to xray` and `xp-ops deploy --runtime xray` check the node's persisted
+  desired Virtual LAN state before stopping services and fail with `virtual_lan_hub_assigned` if
+  this node is still assigned as a Hub; unreadable state fails closed as
+  `virtual_lan_state_unreadable`.
 - `xp-ops upgrade` verifies the target release's `xp-ops` control protocol before any service
   stop or binary replacement. A mismatch fails with `pair_cutover_required` and points at the
   checksum-verified target driver, which must perform the pair upgrade itself.

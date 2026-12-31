@@ -25,6 +25,9 @@ fn config() -> ClientConfig {
         subscription: None,
         projection: None,
         reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: BTreeMap::new(),
         ingress: None,
         routing: crate::routing::RoutingConfig::default(),
     }
@@ -139,6 +142,7 @@ fn remap_drops_vanished_endpoint_references() {
         interval_secs: None,
         preferred_selected: "old-b".into(),
         quota: None,
+        virtual_lans: None,
     });
     let mut group = crate::policy_groups::ProxyGroup {
         name: "G".into(),

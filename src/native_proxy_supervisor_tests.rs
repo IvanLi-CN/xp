@@ -15,6 +15,9 @@ fn snapshot_content_hash_ignores_generation_and_tracks_content() {
         memberships: Vec::new(),
         managed_tls_fallback_ready: Some(true),
         managed_tls_fallback_reason: None,
+        cluster_id: xp_test_fixtures::primary_cluster_id().into(),
+        node_id: xp_test_fixtures::primary_node_id().into(),
+        virtual_lans: Vec::new(),
     };
     let mut newer = base.clone();
     newer.generation = 99;
@@ -388,6 +391,7 @@ fn managed_snapshot_with_canary(
         &[],
         "cluster-key",
         canary,
+        VirtualLanSnapshotInput::default(),
     )
 }
 
@@ -441,6 +445,7 @@ fn builds_xhttp_snapshot_from_local_endpoint_membership() {
         &memberships,
         "cluster-key",
         None,
+        VirtualLanSnapshotInput::default(),
     )
     .unwrap();
     assert_eq!(snapshot.protocol_version, CONTROL_PROTOCOL_VERSION);
@@ -570,6 +575,7 @@ fn builds_an_ss2022_listener_and_scopes_its_credentials() {
         &memberships,
         "cluster-key",
         None,
+        VirtualLanSnapshotInput::default(),
         true,
     )
     .unwrap();
@@ -629,6 +635,7 @@ fn an_xray_runtime_builds_no_native_listener() {
         &memberships,
         "cluster-key",
         None,
+        VirtualLanSnapshotInput::default(),
         false,
     )
     .unwrap();
@@ -662,6 +669,7 @@ fn one_user_entry_carries_only_the_credentials_its_memberships_need() {
         &memberships,
         "cluster-key",
         None,
+        VirtualLanSnapshotInput::default(),
         true,
     )
     .unwrap();
@@ -734,6 +742,7 @@ fn ownership_matrix_drives_snapshot_build() {
             &[],
             "cluster-key",
             None,
+            VirtualLanSnapshotInput::default(),
             selected,
         )
         .unwrap();

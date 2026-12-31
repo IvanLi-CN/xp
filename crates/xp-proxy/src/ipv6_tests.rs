@@ -30,6 +30,7 @@ async fn slow_control_reader_does_not_block_another_connections_stop() {
         manager.clone(),
         runtime.clone(),
         traffic.clone(),
+        Arc::new(vlan_hub::VlanHubRegistry::new()),
     ));
     let request = |operation| ControlRequest {
         protocol_version: CONTROL_PROTOCOL_VERSION,
@@ -45,7 +46,13 @@ async fn slow_control_reader_does_not_block_another_connections_stop() {
     tokio::task::yield_now().await;
     assert!(!stalled.is_finished());
     let (server, mut client) = UnixStream::pair().unwrap();
-    let independent = tokio::spawn(handle_control(server, manager, runtime, traffic));
+    let independent = tokio::spawn(handle_control(
+        server,
+        manager,
+        runtime,
+        traffic,
+        Arc::new(vlan_hub::VlanHubRegistry::new()),
+    ));
     timeout(Duration::from_secs(1), async {
         client
             .write_all(&encode_frame(&request(ControlOperation::Stop)).unwrap())
@@ -135,6 +142,7 @@ async fn transfer(raw: bool, ingress: &str, destination: &str) {
                     }],
                     snapshot,
                     Arc::new(traffic::TrafficContext::fresh()),
+                    Arc::new(vlan_hub::VlanHubRegistry::new()),
                 )
                 .await
                 .unwrap();
@@ -220,11 +228,15 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
         let manager = GenerationManager::default();
         let runtime = Arc::new(ListenerRuntime::default());
         let traffic = Arc::new(traffic::TrafficContext::fresh());
+        let vlan_hub = Arc::new(vlan_hub::VlanHubRegistry::new());
         let snapshot = ProxySnapshot {
             protocol_version: CONTROL_PROTOCOL_VERSION,
             generation: 1,
             managed_tls_fallback_ready: None,
             managed_tls_fallback_reason: None,
+            cluster_id: String::new(),
+            node_id: String::new(),
+            virtual_lans: Vec::new(),
             memberships: Vec::new(),
             users: vec![UserSnapshot {
                 uuid: uuid::Uuid::new_v4().to_string(),
@@ -235,7 +247,7 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
             listeners: vec![listener_snapshot(SocketAddr::from(([0, 0, 0, 0], port)))],
         };
         manager.prepare(snapshot.clone()).unwrap();
-        activate_prepared(&manager, &runtime, &traffic)
+        activate_prepared(&manager, &runtime, &traffic, &vlan_hub)
             .await
             .unwrap();
         let occupied = listen::bind("0.0.0.0:0".parse().unwrap()).unwrap();
@@ -249,7 +261,7 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
             ))));
         manager.prepare(candidate).unwrap();
         assert!(
-            activate_prepared(&manager, &runtime, &traffic)
+            activate_prepared(&manager, &runtime, &traffic, &vlan_hub)
                 .await
                 .is_err()
         );
@@ -261,7 +273,7 @@ async fn failed_dual_stack_generation_preserves_previous_listener_and_port_owner
         next.generation = 3;
         manager.prepare(next).unwrap();
         assert_eq!(
-            activate_prepared(&manager, &runtime, &traffic)
+            activate_prepared(&manager, &runtime, &traffic, &vlan_hub)
                 .await
                 .unwrap(),
             3

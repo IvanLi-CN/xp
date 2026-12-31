@@ -17,10 +17,11 @@ use tokio::{
 
 use xp_proxy_core::XmuxSettings;
 use xp_proxy_core::control::UserSnapshot;
-use xp_proxy_core::vless::{VlessRequestError, decode_request};
+use xp_proxy_core::vless::{COMMAND_TCP, COMMAND_XP_VLAN_MUX, VlessRequestError, decode_request};
 use xp_proxy_core::xhttp::{StreamOneSession, StreamPermit};
 
 type ResponseBody = BoxBody<Bytes, Infallible>;
+const MAX_VLAN_UNAUTH_HANDSHAKES_PER_H2: usize = 4;
 
 pub async fn serve<S>(
     stream: S,
@@ -29,6 +30,7 @@ pub async fn serve<S>(
     path: String,
     xmux: XmuxSettings,
     traffic: Arc<crate::traffic::TrafficContext>,
+    vlan_hub: Arc<crate::vlan_hub::VlanHubRegistry>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -36,6 +38,9 @@ where
     let io = TokioIo::new(stream);
     let session = Arc::new(Mutex::new(
         StreamOneSession::new(path.clone(), xmux).map_err(|error| anyhow!(error))?,
+    ));
+    let vlan_unauth = Arc::new(tokio::sync::Semaphore::new(
+        MAX_VLAN_UNAUTH_HANDSHAKES_PER_H2,
     ));
     let service = service_fn(move |request| {
         handle_request(
@@ -45,6 +50,8 @@ where
             path.clone(),
             session.clone(),
             traffic.clone(),
+            vlan_hub.clone(),
+            vlan_unauth.clone(),
         )
     });
     http2::Builder::new(TokioExecutor::new())
@@ -56,6 +63,7 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     request: Request<Incoming>,
     users: Vec<UserSnapshot>,
@@ -63,6 +71,8 @@ async fn handle_request(
     path: String,
     session: Arc<Mutex<StreamOneSession>>,
     traffic: Arc<crate::traffic::TrafficContext>,
+    vlan_hub: Arc<crate::vlan_hub::VlanHubRegistry>,
+    vlan_unauth: Arc<tokio::sync::Semaphore>,
 ) -> Result<Response<ResponseBody>, Infallible> {
     let request_path = request.uri().path();
     let configured_path = path.trim_end_matches('/');
@@ -74,7 +84,17 @@ async fn handle_request(
     if !valid_path {
         return Ok(simple_response(StatusCode::NOT_FOUND, "path not found"));
     }
-    let response = match open_stream(request, users, endpoint_id, session, traffic).await {
+    let response = match open_stream(
+        request,
+        users,
+        endpoint_id,
+        session,
+        traffic,
+        vlan_hub,
+        vlan_unauth,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => simple_response(StatusCode::BAD_REQUEST, &error.to_string()),
     };
@@ -87,6 +107,8 @@ async fn open_stream(
     endpoint_id: String,
     session: Arc<Mutex<StreamOneSession>>,
     traffic: Arc<crate::traffic::TrafficContext>,
+    vlan_hub: Arc<crate::vlan_hub::VlanHubRegistry>,
+    vlan_unauth: Arc<tokio::sync::Semaphore>,
 ) -> Result<Response<ResponseBody>> {
     if request.method() != hyper::Method::POST {
         return Err(anyhow!("XHTTP stream-one requires POST"));
@@ -111,6 +133,44 @@ async fn open_stream(
             Err(error) => return Err(anyhow!(error)),
         }
     };
+    if vless.command == COMMAND_XP_VLAN_MUX {
+        // Authorize strictly from the committed Hub snapshot; never read accept-time
+        // `users` or pre-commit `TrafficContext` memberships, and bypass `StreamOneSession`.
+        let user_id = vlan_hub
+            .authorize_vless_outer(&vless.user, &endpoint_id)
+            .ok_or_else(|| anyhow!("unauthorized Virtual LAN user"))?;
+        let permit = vlan_unauth
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("too many concurrent Virtual LAN handshakes"))?;
+        let scope = traffic.for_credential(&user_id, &endpoint_id);
+        let initial = Bytes::copy_from_slice(&buffered[consumed..]);
+        let (sender, receiver) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
+        sender
+            .send(Ok(Frame::data(Bytes::from_static(&[0, 0]))))
+            .await
+            .map_err(|_| anyhow!("HTTP/2 response stream closed"))?;
+        tokio::spawn(crate::vlan_session::serve_vlan_stream(
+            crate::vlan_session::H2VlanReader::new(initial, body),
+            crate::vlan_session::VlanWriter::H2(sender),
+            vless.destination.0,
+            user_id,
+            endpoint_id,
+            scope,
+            vlan_hub,
+            Some(permit),
+        ));
+        let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+        let body = StreamBody::new(stream).boxed();
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-store")
+            .header("x-accel-buffering", "no")
+            .body(body)?);
+    }
+    if vless.command != COMMAND_TCP {
+        return Err(anyhow!("unsupported VLESS command {}", vless.command));
+    }
     let credentials = crate::traffic::parse_credentials(&users);
     let user_id = xp_proxy_core::authorized_user(&vless, &credentials)
         .ok_or_else(|| anyhow!("unauthorized VLESS user"))?;
@@ -256,6 +316,7 @@ mod tests {
                 "/xp-xhttp".into(),
                 XmuxSettings::default(),
                 Arc::new(crate::traffic::TrafficContext::fresh()),
+                Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
             )
             .await
             .unwrap();
@@ -339,6 +400,10 @@ mod tests {
                     "/xp-xhttp".into(),
                     server_session.clone(),
                     Arc::new(crate::traffic::TrafficContext::fresh()),
+                    Arc::new(crate::vlan_hub::VlanHubRegistry::new()),
+                    Arc::new(tokio::sync::Semaphore::new(
+                        MAX_VLAN_UNAUTH_HANDSHAKES_PER_H2,
+                    )),
                 )
             });
             let _ = http2::Builder::new(TokioExecutor::new())

@@ -159,6 +159,9 @@ mod node_metadata;
 mod node_versions;
 mod service_monitors;
 mod version_check;
+mod virtual_lan_downgrade;
+mod virtual_lan_projection;
+mod virtual_lan_routes;
 mod web_assets;
 use endpoint_create::{
     admin_create_endpoint, admin_internal_endpoint_mutation, admin_patch_endpoint,
@@ -200,6 +203,19 @@ pub struct AppState {
     pub reverse_relay: crate::reverse_relay::ReverseRelayRuntime,
     pub internal_idempotency: InternalIdempotencyLedger,
     pub admin_token_verifier: AdminTokenVerifier,
+    pub(crate) vlan_candidates: Arc<crate::vlan_candidates::VlanCandidateRegistry>,
+    #[cfg(test)]
+    pub(crate) local_vlan_hub_eligible_override: Option<bool>,
+}
+
+impl AppState {
+    pub(super) fn local_vlan_hub_eligible(&self) -> bool {
+        #[cfg(test)]
+        if let Some(override_value) = self.local_vlan_hub_eligible_override {
+            return override_value;
+        }
+        !crate::upgrade_job::is_container_runtime() && crate::ingress_runtime::allows_native_proxy()
+    }
 }
 #[derive(Debug)]
 pub struct ApiError {
@@ -251,28 +267,35 @@ impl ApiError {
 impl From<StoreError> for ApiError {
     fn from(value: StoreError) -> Self {
         match value {
-            StoreError::Domain(domain) => match domain {
-                crate::domain::DomainError::MissingUser { .. }
-                | crate::domain::DomainError::MissingNode { .. }
-                | crate::domain::DomainError::MissingEndpoint { .. }
-                | crate::domain::DomainError::MissingServiceMonitor { .. }
-                | crate::domain::DomainError::RealityDomainNotFound { .. } => {
-                    ApiError::not_found(domain.to_string())
+            StoreError::Domain(domain) => {
+                if let Some((status, code)) = domain.structured_http_error() {
+                    let status =
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    return ApiError::new(code, status, domain.to_string());
                 }
-                crate::domain::DomainError::RealityDomainNameConflict { .. }
-                | crate::domain::DomainError::NodeInUse { .. } => {
-                    ApiError::conflict(domain.to_string())
+                match domain {
+                    crate::domain::DomainError::MissingUser { .. }
+                    | crate::domain::DomainError::MissingNode { .. }
+                    | crate::domain::DomainError::MissingEndpoint { .. }
+                    | crate::domain::DomainError::MissingServiceMonitor { .. }
+                    | crate::domain::DomainError::RealityDomainNotFound { .. } => {
+                        ApiError::not_found(domain.to_string())
+                    }
+                    crate::domain::DomainError::RealityDomainNameConflict { .. }
+                    | crate::domain::DomainError::NodeInUse { .. } => {
+                        ApiError::conflict(domain.to_string())
+                    }
+                    crate::domain::DomainError::NodeEndpointSetChanged { .. }
+                    | crate::domain::DomainError::NodeLifecycleOperationActive { .. }
+                    | crate::domain::DomainError::EndpointChanged { .. }
+                    | crate::domain::DomainError::EndpointPortConflict { .. }
+                    | crate::domain::DomainError::ServiceMonitorExists { .. }
+                    | crate::domain::DomainError::ServiceMonitorChanged { .. } => {
+                        ApiError::conflict(domain.to_string())
+                    }
+                    _ => ApiError::invalid_request(domain.to_string()),
                 }
-                crate::domain::DomainError::NodeEndpointSetChanged { .. }
-                | crate::domain::DomainError::NodeLifecycleOperationActive { .. }
-                | crate::domain::DomainError::EndpointChanged { .. }
-                | crate::domain::DomainError::EndpointPortConflict { .. }
-                | crate::domain::DomainError::ServiceMonitorExists { .. }
-                | crate::domain::DomainError::ServiceMonitorChanged { .. } => {
-                    ApiError::conflict(domain.to_string())
-                }
-                _ => ApiError::invalid_request(domain.to_string()),
-            },
+            }
             StoreError::SchemaVersionMismatch { .. } => ApiError::internal(value.to_string()),
             StoreError::Migration { .. } => ApiError::internal(value.to_string()),
             StoreError::InvalidJoinSession { .. }
@@ -1170,6 +1193,9 @@ fn build_router_with_mesh_telemetry_inner(
         reverse_relay: crate::reverse_relay::ReverseRelayRuntime::default(),
         internal_idempotency,
         admin_token_verifier: auth_state.verifier.clone(),
+        vlan_candidates: Arc::new(crate::vlan_candidates::VlanCandidateRegistry::default()),
+        #[cfg(test)]
+        local_vlan_hub_eligible_override: None,
     };
     spawn_mesh_probe_worker(app_state.clone());
     spawn_mesh_public_probe_worker(app_state.clone());
@@ -1301,6 +1327,11 @@ fn build_router_with_mesh_telemetry_inner(
             "/_internal/raft/prepare-hysteria2-downgrade",
             post(hysteria2_downgrade::prepare),
         )
+        .route(
+            "/_internal/raft/prepare-virtual-lan-downgrade",
+            post(virtual_lan_downgrade::prepare),
+        )
+        .merge(virtual_lan_routes::routes())
         .route(
             "/_internal/history-repository/recovery-preflight",
             get(history_repository::recovery_preflight::admin_internal_recovery_preflight),
@@ -4356,6 +4387,18 @@ async fn admin_delete_node(
         let store = state.store.lock().await;
         if store.get_node(&node_id).is_none() {
             return Err(ApiError::not_found(format!("node not found: {node_id}")));
+        }
+        if let Some(vlan) = store
+            .list_virtual_lans()
+            .into_iter()
+            .find(|vlan| vlan.hub_node_id == node_id)
+        {
+            return Err(ApiError::from(crate::state::StoreError::Domain(
+                crate::domain::DomainError::VirtualLanHubAssigned {
+                    node_id: node_id.clone(),
+                    vlan_id: vlan.vlan_id,
+                },
+            )));
         }
         let node_endpoints = store
             .list_endpoints()
@@ -8604,3 +8647,5 @@ mod hysteria2_create_tests;
 mod restore_membership_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod virtual_lan_tests;

@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Foreground VpnService running in the default app process sharing ClientRuntime. */
@@ -35,6 +36,7 @@ class XpVpnService : VpnService() {
         private const val CHANNEL_ID = "xp_vpn_channel"
         private const val NOTIF_ID = 1001
         private const val TUN_LOCAL_ADDR = "10.0.0.2"
+        private const val TUN_LOCAL_ADDR_V6 = "fd00:5850::2"
         private const val TUN_DNS_ADDR = "10.0.0.1"
     }
 
@@ -46,6 +48,7 @@ class XpVpnService : VpnService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val physicalNetworks = ConcurrentHashMap<Long, NetworkCapabilities>()
     private val physicalLinkSignatures = ConcurrentHashMap<Long, String>()
+    private val physicalLinkCidrs = ConcurrentHashMap<Long, List<String>>()
     @Volatile
     private var preferredPhysicalHandle: Long? = null
 
@@ -160,6 +163,7 @@ class XpVpnService : VpnService() {
         val status = runCatching { JSONObject(NativeBridge.nativeStatusJson()) }.getOrNull()
         val mtu = status?.optInt("mtu", 1420)?.takeIf { it in 576..9000 } ?: 1420
         val excluded = status?.optJSONArray("disallowed_apps")
+        val vlanV6Routes = status?.optJSONArray("vlan_ipv6_routes")
         val builder = Builder()
             .setSession("XP")
             .setMtu(mtu)
@@ -167,6 +171,21 @@ class XpVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer(TUN_DNS_ADDR)
             .addDisallowedApplication(packageName)
+
+        if (vlanV6Routes != null && vlanV6Routes.length() > 0) {
+            builder.addAddress(TUN_LOCAL_ADDR_V6, 126)
+            for (i in 0 until vlanV6Routes.length()) {
+                val cidr = vlanV6Routes.optString(i)
+                val slash = cidr.indexOf('/')
+                if (slash > 0) {
+                    val addr = cidr.substring(0, slash)
+                    val prefix = cidr.substring(slash + 1).toIntOrNull()
+                    if (prefix != null && prefix in 1..128) {
+                        runCatching { builder.addRoute(addr, prefix) }
+                    }
+                }
+            }
+        }
 
         if (excluded != null) {
             for (i in 0 until excluded.length()) {
@@ -233,10 +252,28 @@ class XpVpnService : VpnService() {
         return "${lp.interfaceName.orEmpty()}|$addrs|$routes"
     }
 
+    private fun extractLinkCidrs(lp: LinkProperties): List<String> {
+        return lp.linkAddresses.mapNotNull { la ->
+            val host = la.address.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+            if (host.isBlank() || la.prefixLength <= 0) null else "$host/${la.prefixLength}"
+        }
+    }
+
+    private fun pushPhysicalSubnets(gen: Long) {
+        val merged = physicalLinkCidrs.values.flatten().distinct().sorted()
+        val json = JSONArray(merged).toString()
+        submitVpnTask {
+            if (sessionGen.get() == gen) {
+                NativeBridge.nativeOnPhysicalSubnetsChanged(json)
+            }
+        }
+    }
+
     private fun registerNetworkCallback(gen: Long) {
         unregisterNetworkCallback()
         physicalNetworks.clear()
         physicalLinkSignatures.clear()
+        physicalLinkCidrs.clear()
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         cm.activeNetwork?.let { active ->
             val caps = cm.getNetworkCapabilities(active)
@@ -244,10 +281,12 @@ class XpVpnService : VpnService() {
                 physicalNetworks[active.networkHandle] = caps
                 cm.getLinkProperties(active)?.let { lp ->
                     physicalLinkSignatures[active.networkHandle] = linkSignature(lp)
+                    physicalLinkCidrs[active.networkHandle] = extractLinkCidrs(lp)
                 }
             }
         }
         preferredPhysicalHandle = pickPreferredPhysicalHandle()
+        pushPhysicalSubnets(gen)
         Log.i(TAG, "XpVpnService initial physical network handle=$preferredPhysicalHandle")
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -256,7 +295,9 @@ class XpVpnService : VpnService() {
                 physicalNetworks[network.networkHandle] = caps
                 cm.getLinkProperties(network)?.let { lp ->
                     physicalLinkSignatures[network.networkHandle] = linkSignature(lp)
+                    physicalLinkCidrs[network.networkHandle] = extractLinkCidrs(lp)
                 }
+                pushPhysicalSubnets(gen)
                 reconcilePhysicalNetwork(gen, forceRefresh = false)
             }
 
@@ -266,6 +307,8 @@ class XpVpnService : VpnService() {
                 } else {
                     physicalNetworks.remove(network.networkHandle)
                     physicalLinkSignatures.remove(network.networkHandle)
+                    physicalLinkCidrs.remove(network.networkHandle)
+                    pushPhysicalSubnets(gen)
                 }
                 reconcilePhysicalNetwork(gen, forceRefresh = false)
             }
@@ -275,6 +318,10 @@ class XpVpnService : VpnService() {
                 if (!physicalNetworks.containsKey(handle)) return
                 val sig = linkSignature(linkProperties)
                 val prevSig = physicalLinkSignatures.put(handle, sig)
+                physicalLinkCidrs[handle] = extractLinkCidrs(linkProperties)
+                if (prevSig != null && prevSig != sig) {
+                    pushPhysicalSubnets(gen)
+                }
                 if (prevSig != null && prevSig != sig && preferredPhysicalHandle == handle) {
                     reconcilePhysicalNetwork(gen, forceRefresh = true)
                 }
@@ -283,6 +330,8 @@ class XpVpnService : VpnService() {
             override fun onLost(network: Network) {
                 physicalNetworks.remove(network.networkHandle)
                 physicalLinkSignatures.remove(network.networkHandle)
+                physicalLinkCidrs.remove(network.networkHandle)
+                pushPhysicalSubnets(gen)
                 reconcilePhysicalNetwork(gen, forceRefresh = false)
             }
         }
