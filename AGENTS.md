@@ -364,10 +364,13 @@
   forward progress, page-tail binding and stable snapshot/export state before checkpointing;
   tiered pages use the sender's canonical segment-byte budget.
   The 128 MiB/no-swap actual-XP summary resource run is a required SHA-bound GitHub Actions
-  source/release-candidate gate before rollout. The dedicated `resource-evidence` workflow binds
-  the clean commit and generated Web shell by SHA, runs the candidate in a 128 MiB/no-swap cgroup,
-  and publishes raw evidence as an artifact; an owner-signed two-file evidence commit remains
-  required before release publication. Ordinary GitHub CI and release jobs do not synthesize or
+  source/release-candidate gate before rollout. The dedicated
+  `.github/workflows/resource-evidence.yml` workflow binds the clean commit and generated Web shell
+  by SHA, runs the candidate in a 128 MiB/no-swap cgroup, and uploads `resource-evidence-<run_id>`.
+  The owner-triggered `release.yml` workflow verifies and consumes that artifact directly from
+  `main` (auto-resolved for `head_sha` or pinned with optional `resource_evidence_run_id`), safely
+  extracts the two evidence files, validates v2 readiness, and retains
+  `resource-evidence-manifest.txt`. Ordinary GitHub CI and release jobs do not synthesize or
   replace that evidence.
   musl 修复候选必须选择 `candidate_target=x86_64-unknown-linux-musl`，通过 Linux 原生
   musl 工具链构建并测试实际候选，再部署该 run 保留的校验和绑定二进制；GNU 门禁结果

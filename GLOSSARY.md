@@ -501,9 +501,10 @@ _Avoid_: 全部 CI、建议检查
 与其工作负载日志的摘要。
 _Avoid_: 性能测试、历史基线报告
 
-**Evidence Commit**:
-仅父提交为目标 commit、仅含证据文件、并由仓库 owner 签名的一份独立提交。
-_Avoid_: 证据附件、release tag
+**Resource Evidence Provenance**:
+与一份 **Resource Evidence** 随同校验并保留的来源记录，用于证明该证据产自受保护主分支
+对同一精确 commit 的已成功验证运行，而非手工拼接或跨分支搬运的文件。
+_Avoid_: 证据提交、手工签名 commit
 
 **Measurement Cache**:
 按运行与 attempt 命名、仅服务于单次验收测量、事后必须回收的 Actions 缓存条目。

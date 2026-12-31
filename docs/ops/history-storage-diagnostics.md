@@ -168,15 +168,15 @@ own completed or current 300-second window, so a busy stream or target cannot hi
 The status view is diagnostic; release acceptance still requires two signed samples and the
 real-node five-minute observation.
 
-The owner-dispatched release workflow also requires an owner-supplied resource attestation bound to
-the exact target SHA and workload-log SHA. The attestation commit must have the target as its only
-parent and contain only the attestation and workload log; readiness recomputes the log SHA before
-publication and requires a GitHub-verified valid pinned repository-owner signature from the
-owner-triggered workflow. The release retains the evidence files and commit identity as assets. The
-attestation must record a 300-second window,
-`MemoryMax=128M`, `MemorySwapMax=0`, and successful segment and canonical-byte 10x gates for both
-delivery stages. Missing, malformed, or SHA-mismatched evidence fails closed before release
-artifacts are published.
+The owner-dispatched release workflow directly verifies and consumes the GitHub Actions
+`resource-evidence-<run_id>` artifact produced by `.github/workflows/resource-evidence.yml` on
+`main` (`push` matching `head_sha` or owner `workflow_dispatch` on `main`, optionally pinned with
+`resource_evidence_run_id`). It safely extracts exactly `resource-evidence.json` and
+`resource-workload.log`, recomputes the log SHA before publication, and retains both evidence files
+plus `resource-evidence-manifest.txt` as release assets. The attestation must record a 300-second
+window, `MemoryMax=128M`, `MemorySwapMax=0`, and successful segment and canonical-byte 10x gates for
+both delivery stages. Missing, expired, malformed, or SHA-mismatched evidence fails closed before
+release artifacts are published.
 The attestation fields are `schema=xp-history-throughput-v2`, `target_sha`, `log_sha`,
 `window_seconds=300`, `memory_limit_mib=128`, `swap_limit_mib=0`, the observed
 `sample_window_seconds`, `generated_segments`, `generated_bytes`, `peak_generated_segments`,
