@@ -6,8 +6,12 @@ use std::{
 
 use rusqlite::Connection;
 
-pub(crate) const CHECKPOINT_PAGES: u32 = 256;
-pub(crate) const RETAINED_JOURNAL_BYTES: i64 = 1024 * 1024;
+const CHECKPOINT_PAGES: u32 = 256;
+const RETAINED_JOURNAL_BYTES: i64 = 1024 * 1024;
+#[cfg(test)]
+pub(crate) const TEST_CHECKPOINT_PAGES: u32 = CHECKPOINT_PAGES;
+#[cfg(test)]
+pub(crate) const TEST_RETAINED_JOURNAL_BYTES: i64 = RETAINED_JOURNAL_BYTES;
 pub(crate) const INCREMENTAL_VACUUM_PAGES: u32 = 64;
 pub(crate) const DRAIN_VACUUM_PAGES: u32 = 512;
 
@@ -18,12 +22,6 @@ const COMPACT_MAX_LIVE_BYTES: u64 = 32 * 1024 * 1024;
 const COMPACT_SAFETY_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
 const COMPACT_LIVE_MULTIPLIER: u64 = 3;
 const SQLITE_UNIX_TEMP_FALLBACKS: [&str; 4] = ["/var/tmp", "/usr/tmp", "/tmp", "."];
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct MaintenanceStep {
-    pub(crate) has_more_free_pages: bool,
-    pub(crate) converted_auto_vacuum: bool,
-}
 
 /// Applies bounded WAL and incremental-vacuum defaults to a node-local SQLite store.
 ///
@@ -126,17 +124,6 @@ fn compact_allowed_for_space(live_bytes: u64, data_avail: u64, temp_avail: u64) 
 ///
 /// Fails closed (returns `Ok(false)`) when the live footprint is too large or either the data
 /// directory or SQLite temporary directory lacks comfortable headroom for `VACUUM`.
-pub(crate) fn maybe_enable_incremental_vacuum(
-    connection: &Connection,
-    data_dir: &Path,
-) -> Result<bool, rusqlite::Error> {
-    let auto_vacuum: i64 = connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
-    if auto_vacuum != AUTO_VACUUM_NONE {
-        return Ok(false);
-    }
-    maybe_enable_incremental_vacuum_none(connection, data_dir)
-}
-
 fn maybe_enable_incremental_vacuum_none(
     connection: &Connection,
     data_dir: &Path,
@@ -186,47 +173,38 @@ fn maybe_enable_incremental_vacuum_none(
 }
 
 /// Runs post-commit incremental reclamation or guarded legacy conversion without failing callers.
+///
+/// Returns `true` when an `INCREMENTAL` database still has free pages remaining after the bounded
+/// reclaim budget.
 pub(crate) fn maintain_local_sqlite(
     connection: &Connection,
     data_dir: &Path,
     pages: u32,
     allow_legacy_compact: bool,
-) -> MaintenanceStep {
+) -> bool {
     let auto_vacuum =
         match connection.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0)) {
             Ok(mode) => mode,
             Err(error) => {
                 tracing::warn!(%error, "failed to inspect local SQLite auto_vacuum mode");
-                return MaintenanceStep::default();
+                return false;
             }
         };
     if auto_vacuum == AUTO_VACUUM_INCREMENTAL {
-        let has_more_free_pages = match reclaim_free_pages_incremental(connection, pages) {
+        match reclaim_free_pages_incremental(connection, pages) {
             Ok(more) => more,
             Err(error) => {
                 tracing::warn!(%error, "deferred local SQLite incremental vacuum");
                 false
             }
-        };
-        MaintenanceStep {
-            has_more_free_pages,
-            converted_auto_vacuum: false,
         }
     } else if auto_vacuum == AUTO_VACUUM_NONE && allow_legacy_compact {
-        let converted_auto_vacuum = match maybe_enable_incremental_vacuum_none(connection, data_dir)
-        {
-            Ok(converted) => converted,
-            Err(error) => {
-                tracing::warn!(%error, "deferred legacy local SQLite auto_vacuum conversion");
-                false
-            }
-        };
-        MaintenanceStep {
-            has_more_free_pages: false,
-            converted_auto_vacuum,
+        if let Err(error) = maybe_enable_incremental_vacuum_none(connection, data_dir) {
+            tracing::warn!(%error, "deferred legacy local SQLite auto_vacuum conversion");
         }
+        false
     } else {
-        MaintenanceStep::default()
+        false
     }
 }
 
@@ -297,10 +275,12 @@ mod tests {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))
             .unwrap();
         assert!(none_before > 0);
-        assert_eq!(
-            maintain_local_sqlite(&none_conn, Path::new("."), INCREMENTAL_VACUUM_PAGES, false),
-            MaintenanceStep::default()
-        );
+        assert!(!maintain_local_sqlite(
+            &none_conn,
+            Path::new("."),
+            INCREMENTAL_VACUUM_PAGES,
+            false
+        ));
         let none_after: u32 = none_conn
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))
             .unwrap();
@@ -333,7 +313,12 @@ mod tests {
                 .unwrap(),
             AUTO_VACUUM_NONE
         );
-        assert!(maybe_enable_incremental_vacuum(&conn, dir.path()).unwrap());
+        assert!(!maintain_local_sqlite(
+            &conn,
+            dir.path(),
+            INCREMENTAL_VACUUM_PAGES,
+            true
+        ));
         assert_eq!(
             conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
@@ -386,7 +371,12 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         configure_local_sqlite(&conn).unwrap();
         let missing = dir.path().join("does-not-exist");
-        assert!(!maybe_enable_incremental_vacuum(&conn, &missing).unwrap());
+        assert!(!maintain_local_sqlite(
+            &conn,
+            &missing,
+            INCREMENTAL_VACUUM_PAGES,
+            true
+        ));
         assert_eq!(
             conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
                 .unwrap(),

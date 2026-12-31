@@ -44,7 +44,7 @@ impl ResourceMonitorHandle {
                 pending_gap: None,
             })),
             persistent: store.is_persistent(),
-            store: Arc::new(StdMutex::new(store)),
+            store: Arc::new(Mutex::new(store)),
             state_store,
         }
     }

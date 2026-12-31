@@ -43,7 +43,6 @@ pub use draft::{
     DRAFT_TEST_TTL_SECONDS, DraftClusterTest, DraftClusterTestObserver,
     DraftClusterTestObserverUpdate, DraftClusterTestState, DraftTestCreateOutcome,
 };
-pub(crate) use retention::LOCAL_UPTIME_RETENTION_SECONDS;
 pub(crate) use scheduler::spawn_uptime_worker;
 #[cfg(test)]
 mod tests;
@@ -429,16 +428,27 @@ impl UptimeHandle {
                 "SELECT payload FROM uptime_observations
                  WHERE monitor_id = ?1 ORDER BY observed_at_unix_seconds DESC, id DESC LIMIT 1",
                 [monitor_id],
-                |row| {
-                    let payload: Vec<u8> = row.get(0)?;
-                    serde_json::from_slice(&payload).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Blob,
-                            Box::new(error),
-                        )
-                    })
-                },
+                decode_observation_row,
+            )
+            .optional()
+    }
+
+    pub async fn latest_scheduled(
+        &self,
+        monitor_id: &str,
+        observer_node_id: Option<&str>,
+    ) -> Result<Option<Observation>, rusqlite::Error> {
+        let runtime = self.inner.lock().await;
+        runtime
+            .connection
+            .query_row(
+                "SELECT payload FROM uptime_observations
+                 WHERE monitor_id = ?1
+                   AND ad_hoc = 0
+                   AND (?2 IS NULL OR observer_node_id = ?2)
+                 ORDER BY observed_at_unix_seconds DESC, id DESC LIMIT 1",
+                params![monitor_id, observer_node_id],
+                decode_observation_row,
             )
             .optional()
     }
@@ -961,6 +971,13 @@ fn icmp_checksum(packet: &[u8]) -> u16 {
         sum = (sum & 0xffff).saturating_add(sum >> 16);
     }
     !(sum as u16)
+}
+
+fn decode_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
+    let payload: Vec<u8> = row.get(0)?;
+    serde_json::from_slice(&payload).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
+    })
 }
 
 fn duration_ms(duration: Duration) -> u32 {

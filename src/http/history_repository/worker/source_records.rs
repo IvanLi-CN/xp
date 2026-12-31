@@ -194,13 +194,15 @@ impl SourceRecordBatch {
         Ok(())
     }
 
-    pub(super) fn mark_resources_enqueued(&self, state: &AppState) {
+    pub(super) async fn mark_resources_enqueued(&self, state: &AppState) {
         state
             .resource_monitoring
-            .mark_rollups_enqueued(&self.resource_rollup_buckets);
+            .mark_rollups_enqueued(&self.resource_rollup_buckets)
+            .await;
         state
             .resource_monitoring
-            .mark_gaps_enqueued(&self.resource_gap_ids);
+            .mark_gaps_enqueued(&self.resource_gap_ids)
+            .await;
         if let Err(err) = crate::tcp_connection_history::mark_daily_payloads_delivered(
             &state.config.data_dir,
             &state.cluster.node_id,
@@ -244,12 +246,12 @@ pub(super) async fn source_records(
     let pending_resource_rollups = if resource_quarantined {
         Vec::new()
     } else {
-        state.resource_monitoring.pending_rollups(64)
+        state.resource_monitoring.pending_rollups(64).await
     };
     let pending_resource_gaps = if resource_quarantined {
         Vec::new()
     } else {
-        state.resource_monitoring.pending_gaps(64)
+        state.resource_monitoring.pending_gaps(64).await
     };
     let (inbound_ip, connections) = {
         let store = state.store.lock().await;

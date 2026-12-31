@@ -331,7 +331,7 @@ async fn sample_ring_is_bounded() {
             pending_gap: None,
         })),
         persistent: false,
-        store: Arc::new(StdMutex::new(ResourceStore::memory())),
+        store: Arc::new(Mutex::new(ResourceStore::memory())),
         state_store: None,
     };
     for _ in 0..(MAX_SAMPLES + 5) {

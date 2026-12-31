@@ -6,10 +6,10 @@
   与 16,384 行截断。
 - 已实现：`tcp_connections.sqlite3` 1m raw、带 `legacy_import_v1` marker 的旧 JSON
   一次性导入与 inbound-only 兼容镜像。
-- 已实现：5m / daily Rollup（逐桶增量重建，禁止跨源累加）、按保留期裁剪与 96 MiB 本地预算门禁；达 80% 门禁前先在
-  `spawn_blocking` 调用链内执行一次 512 页有界回收或空间受限切换，平时写后执行 64 页有界增量 vacuum，并启用
-  `auto_vacuum = INCREMENTAL`、`wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB`（存量 `NONE`
-  切换门禁为 `live_bytes <= 32 MiB` 且双目录空间 `>= 3 × live_bytes + 32 MiB`）。
+- 已实现：5m / daily Rollup（逐桶增量重建，禁止跨源累加）、按保留期裁剪与 96 MiB 本地预算门禁；
+  平时写后执行 64 页有界增量 vacuum，达 80% 门禁前在 `spawn_blocking` 调用链内执行一次 512 页
+  有界增量回收（`INCREMENTAL` 库）或空间受限的 `VACUUM` 切换（存量 `NONE` 库），并启用
+  `auto_vacuum = INCREMENTAL`、`wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB`。
 - 已实现：`node_tcp_connections.v1` daily 投递、`KNOWN_SCHEMAS`/source/receiver/backfill 映射、
   `history.node-tcp-connections.v1` capability 与 node 删除 marker。
 - 已实现：Raft-backed `deleted_endpoints` registry，与 endpoint 删除同 operation 提交；

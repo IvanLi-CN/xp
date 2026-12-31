@@ -4,16 +4,16 @@ use chrono::{TimeZone, Utc};
 use rusqlite::Connection;
 
 use super::{
-    BUDGET_GUARD_THRESHOLD, ConnectionClass, FullSiteMinuteSample, STORE_FILE,
-    TcpConnectionHistoryStore, deleted_subjects, persist_connections_minute,
-    test_support::deleted_registry,
+    ConnectionClass, FullSiteMinuteSample, STORE_FILE, TcpConnectionHistoryStore, deleted_subjects,
+    persist_connections_minute_with_budget, test_support::deleted_registry,
 };
 use crate::{
-    sqlite_maintenance::{CHECKPOINT_PAGES, DRAIN_VACUUM_PAGES, RETAINED_JOURNAL_BYTES},
+    sqlite_maintenance::{DRAIN_VACUUM_PAGES, TEST_CHECKPOINT_PAGES, TEST_RETAINED_JOURNAL_BYTES},
     tcp_connection_history::test_support::legacy_usage,
 };
 
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+const TEST_BUDGET_GUARD_THRESHOLD: u64 = 3 * 1024 * 1024 * 80;
 
 fn sample_for(endpoint: &str) -> FullSiteMinuteSample {
     let mut counts = BTreeMap::new();
@@ -58,14 +58,14 @@ fn tcp_connection_history_store_uses_incremental_vacuum_and_converts_legacy() {
             .conn
             .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        i64::from(CHECKPOINT_PAGES)
+        i64::from(TEST_CHECKPOINT_PAGES)
     );
     assert_eq!(
         fresh_store
             .conn
             .query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        RETAINED_JOURNAL_BYTES
+        TEST_RETAINED_JOURNAL_BYTES
     );
     drop(fresh_store);
 
@@ -127,14 +127,14 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
     let legacy = legacy_usage(minute);
     let sample = sample_for(endpoint);
 
-    // Case 1: Legacy NONE store bloated past 80% budget recovers and converts to INCREMENTAL.
+    // Case 1: Legacy NONE store bloated past threshold recovers and converts to INCREMENTAL.
     let legacy_dir = tempfile::tempdir().unwrap();
     let legacy_path = legacy_dir.path().join(STORE_FILE);
     let conn = Connection::open(&legacy_path).unwrap();
     conn.execute_batch("BEGIN; CREATE TABLE scratch(payload BLOB NOT NULL);")
         .unwrap();
-    for _ in 0..20 {
-        conn.execute("INSERT INTO scratch VALUES(zeroblob(4194304))", [])
+    for _ in 0..5 {
+        conn.execute("INSERT INTO scratch VALUES(zeroblob(1048576))", [])
             .unwrap();
     }
     conn.execute_batch("DROP TABLE scratch; COMMIT;").unwrap();
@@ -144,11 +144,18 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
         .unwrap()
         .raw_bytes()
         .unwrap();
-    assert!(before.saturating_mul(100) >= BUDGET_GUARD_THRESHOLD);
+    assert!(before.saturating_mul(100) >= TEST_BUDGET_GUARD_THRESHOLD);
 
     assert!(
-        persist_connections_minute(legacy_dir.path(), node, minute, &legacy, Some(&sample))
-            .unwrap()
+        persist_connections_minute_with_budget(
+            legacy_dir.path(),
+            node,
+            minute,
+            &legacy,
+            Some(&sample),
+            TEST_BUDGET_GUARD_THRESHOLD,
+        )
+        .unwrap()
     );
     let after_store = TcpConnectionHistoryStore::open(legacy_dir.path()).unwrap();
     assert_eq!(
@@ -160,12 +167,12 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
     );
     let after = after_store.raw_bytes().unwrap();
     assert!(
-        after.saturating_mul(100) < BUDGET_GUARD_THRESHOLD,
+        after.saturating_mul(100) < TEST_BUDGET_GUARD_THRESHOLD,
         "expected bloat reclaimed: before={before}, after={after}"
     );
     drop(after_store);
 
-    // Case 2: INCREMENTAL store above 80% budget drains DRAIN_VACUUM_PAGES and still rejects.
+    // Case 2: INCREMENTAL store above threshold drains DRAIN_VACUUM_PAGES and still rejects.
     let inc_dir = tempfile::tempdir().unwrap();
     let mut inc_store = TcpConnectionHistoryStore::open(inc_dir.path()).unwrap();
     inc_store.import_legacy(node, &legacy).unwrap();
@@ -173,10 +180,10 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
         .conn
         .execute_batch("BEGIN; CREATE TABLE scratch(payload BLOB NOT NULL);")
         .unwrap();
-    for _ in 0..20 {
+    for _ in 0..5 {
         inc_store
             .conn
-            .execute("INSERT INTO scratch VALUES(zeroblob(4194304))", [])
+            .execute("INSERT INTO scratch VALUES(zeroblob(1048576))", [])
             .unwrap();
     }
     inc_store
@@ -187,11 +194,19 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
         .conn
         .query_row("PRAGMA freelist_count", [], |r| r.get(0))
         .unwrap();
-    assert!(inc_store.raw_bytes().unwrap().saturating_mul(100) >= BUDGET_GUARD_THRESHOLD);
+    assert!(inc_store.raw_bytes().unwrap().saturating_mul(100) >= TEST_BUDGET_GUARD_THRESHOLD);
     drop(inc_store);
 
     assert!(
-        !persist_connections_minute(inc_dir.path(), node, minute, &legacy, Some(&sample)).unwrap()
+        !persist_connections_minute_with_budget(
+            inc_dir.path(),
+            node,
+            minute,
+            &legacy,
+            Some(&sample),
+            TEST_BUDGET_GUARD_THRESHOLD,
+        )
+        .unwrap()
     );
     let after_inc = TcpConnectionHistoryStore::open(inc_dir.path()).unwrap();
     let free_after: u32 = after_inc

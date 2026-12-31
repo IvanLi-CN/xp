@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    LOCAL_UPTIME_RETENTION_SECONDS, UptimeHandle,
+    UptimeHandle,
     retention::{
         MAINTENANCE_DRAIN_INTERVAL_SECS, MAINTENANCE_IDLE_INTERVAL_SECS,
         MAINTENANCE_INITIAL_DELAY_SECS,
@@ -137,12 +137,10 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
     });
 }
 
-fn maintenance_sleep_secs(
-    result: &Result<super::retention::MaintenanceOutcome, rusqlite::Error>,
-) -> u64 {
+fn maintenance_sleep_secs(result: &Result<bool, rusqlite::Error>) -> u64 {
     match result {
-        Ok(outcome) if outcome.needs_drain() => MAINTENANCE_DRAIN_INTERVAL_SECS,
-        Ok(_) => MAINTENANCE_IDLE_INTERVAL_SECS,
+        Ok(true) => MAINTENANCE_DRAIN_INTERVAL_SECS,
+        Ok(false) => MAINTENANCE_IDLE_INTERVAL_SECS,
         Err(error) => {
             tracing::warn!(%error, "uptime retention maintenance failed");
             MAINTENANCE_IDLE_INTERVAL_SECS
@@ -151,13 +149,28 @@ fn maintenance_sleep_secs(
 }
 
 fn spawn_uptime_maintenance_worker(uptime: UptimeHandle) -> tokio::task::JoinHandle<()> {
+    spawn_uptime_maintenance_loop(
+        uptime,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn spawn_uptime_maintenance_loop(
+    uptime: UptimeHandle,
+    #[cfg(test)] cycle_done: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
+        let mut draining = false;
         loop {
             let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
-            let result = uptime
-                .maintain_retention(now, LOCAL_UPTIME_RETENTION_SECONDS)
-                .await;
+            let result = uptime.maintain_retention(now, draining).await;
+            draining = matches!(result, Ok(true));
+            #[cfg(test)]
+            if let Some(tx) = &cycle_done {
+                let _ = tx.send(draining);
+            }
             let sleep_secs = maintenance_sleep_secs(&result);
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
@@ -553,11 +566,11 @@ pub(super) fn is_scheduled_on_local_node(
 
 #[cfg(test)]
 mod tests {
+    use super::super::retention::LOCAL_UPTIME_RETENTION_SECONDS;
     use super::{
-        InFlightSlotGuard, LOCAL_UPTIME_RETENTION_SECONDS, MAINTENANCE_DRAIN_INTERVAL_SECS,
-        MAINTENANCE_IDLE_INTERVAL_SECS, MAINTENANCE_INITIAL_DELAY_SECS, SlotCheck,
-        maintenance_sleep_secs, run_due_monitor, settle_after_wait,
-        spawn_uptime_maintenance_worker, wait_for_slot_open,
+        InFlightSlotGuard, MAINTENANCE_DRAIN_INTERVAL_SECS, MAINTENANCE_IDLE_INTERVAL_SECS,
+        MAINTENANCE_INITIAL_DELAY_SECS, SlotCheck, maintenance_sleep_secs, run_due_monitor,
+        settle_after_wait, spawn_uptime_maintenance_loop, wait_for_slot_open,
     };
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -655,26 +668,12 @@ mod tests {
 
     #[test]
     fn maintenance_sleep_secs_drains_on_rows_or_free_pages_and_idles_otherwise() {
-        use super::super::retention::MaintenanceOutcome;
-        let idle = Ok(MaintenanceOutcome::default());
         assert_eq!(
-            maintenance_sleep_secs(&idle),
+            maintenance_sleep_secs(&Ok(false)),
             MAINTENANCE_IDLE_INTERVAL_SECS
         );
-        let more_rows = Ok(MaintenanceOutcome {
-            has_more_rows: true,
-            ..MaintenanceOutcome::default()
-        });
         assert_eq!(
-            maintenance_sleep_secs(&more_rows),
-            MAINTENANCE_DRAIN_INTERVAL_SECS
-        );
-        let more_pages = Ok(MaintenanceOutcome {
-            has_more_free_pages: true,
-            ..MaintenanceOutcome::default()
-        });
-        assert_eq!(
-            maintenance_sleep_secs(&more_pages),
+            maintenance_sleep_secs(&Ok(true)),
             MAINTENANCE_DRAIN_INTERVAL_SECS
         );
         let err = Err(rusqlite::Error::InvalidQuery);
@@ -708,13 +707,15 @@ mod tests {
             .unwrap();
         handle.mark_enqueued(&["old-obs".to_owned()]).await.unwrap();
 
-        let worker = spawn_uptime_maintenance_worker(handle.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = spawn_uptime_maintenance_loop(handle.clone(), Some(tx));
         // Let the spawned worker register its initial sleep at virtual t=0 before advancing.
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS - 1)).await;
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
+        assert!(rx.try_recv().is_err());
         assert_eq!(
             handle
                 .observations("monitor", 0, now, 10)
@@ -725,19 +726,9 @@ mod tests {
         );
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        for _ in 0..1000 {
-            if handle
-                .observations("monitor", 0, now, 10)
-                .await
-                .unwrap()
-                .is_empty()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let draining = rx.recv().await.expect("maintenance cycle completed");
         worker.abort();
+        assert!(!draining);
         assert!(
             handle
                 .observations("monitor", 0, now, 10)

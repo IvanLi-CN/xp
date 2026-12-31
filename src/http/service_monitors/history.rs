@@ -222,15 +222,18 @@ pub(super) async fn admin_get_service_monitor_history(
     }
     let latest = state
         .uptime
-        .latest(&monitor_id)
+        .latest_scheduled(&monitor_id, query.observer_id.as_deref())
         .await
         .map_err(super::storage_error)?;
-    let latest_observed_at = resolve_history_watermark(
+    let latest_observed_at = match (
         latest
             .as_ref()
             .map(|observation| observation.observed_at_unix_seconds),
         repository_latest_observed_at,
-    );
+    ) {
+        (Some(local), Some(repo)) => Some(local.max(repo)),
+        (local, repo) => local.or(repo),
+    };
     Ok(Json(ServiceMonitorHistoryResponse {
         monitor_id,
         resolution,
@@ -263,13 +266,6 @@ fn merge_repository_latest_observed_at(
             existing.max(observation.observed_at_unix_seconds)
         }),
     )
-}
-
-fn resolve_history_watermark(
-    local_latest: Option<u64>,
-    repository_latest: Option<u64>,
-) -> Option<u64> {
-    local_latest.or(repository_latest)
 }
 
 fn collect_expected_slots(
@@ -723,12 +719,5 @@ mod tests {
             merge_repository_latest_observed_at(latest, &p240, None),
             Some(240)
         );
-    }
-
-    #[test]
-    fn resolve_history_watermark_falls_back_to_repository_when_local_empty() {
-        assert_eq!(resolve_history_watermark(Some(200), Some(120)), Some(200));
-        assert_eq!(resolve_history_watermark(None, Some(120)), Some(120));
-        assert_eq!(resolve_history_watermark(None, None), None);
     }
 }

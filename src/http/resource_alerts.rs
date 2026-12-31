@@ -3,10 +3,11 @@ use super::{
     mesh::{self, send_mesh_internal_read},
 };
 
-fn build_resource_alerts(state: &AppState) -> Vec<AlertItem> {
+async fn build_resource_alerts(state: &AppState) -> Vec<AlertItem> {
     state
         .resource_monitoring
         .alerts()
+        .await
         .into_iter()
         .map(|alert| AlertItem {
             alert_type: alert.alert_type,
@@ -42,12 +43,11 @@ pub(super) async fn admin_get_alerts_response(
     }
 
     let local_node_id = state.cluster.node_id.clone();
-    let local_items = {
+    let mut local_items = {
         let store = state.store.lock().await;
-        let mut items = build_local_alerts(&store, &local_node_id);
-        items.extend(build_resource_alerts(state));
-        items
+        build_local_alerts(&store, &local_node_id)
     };
+    local_items.extend(build_resource_alerts(state).await);
 
     if scope == Some("local") {
         return Ok(AlertsResponse {

@@ -179,7 +179,7 @@ impl UptimeHandle {
             ],
         )?;
         transaction.execute(
-            "INSERT INTO uptime_draft_test_idempotency
+            "INSERT OR REPLACE INTO uptime_draft_test_idempotency
              (caller_fingerprint, key_hash, snapshot_hash, run_id, expires_at_unix_seconds)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
@@ -336,6 +336,20 @@ pub(super) fn cleanup_expired_draft_tests_with_limit(
     now_unix_seconds: u64,
     batch_limit: usize,
 ) -> Result<bool, rusqlite::Error> {
+    cleanup_expired_draft_tests_with_limits(
+        connection,
+        now_unix_seconds,
+        batch_limit,
+        MAX_DRAFT_TEST_TOMBSTONES,
+    )
+}
+
+pub(super) fn cleanup_expired_draft_tests_with_limits(
+    connection: &Connection,
+    now_unix_seconds: u64,
+    batch_limit: usize,
+    max_tombstones: i64,
+) -> Result<bool, rusqlite::Error> {
     let cap = batch_limit.max(1);
     let limit = i64::try_from(cap).unwrap_or(i64::MAX);
     let tombstone_cutoff = now_unix_seconds.saturating_sub(DRAFT_TEST_TOMBSTONE_TTL_SECONDS);
@@ -378,7 +392,7 @@ pub(super) fn cleanup_expired_draft_tests_with_limit(
                  ORDER BY expires_at_unix_seconds ASC, rowid ASC
                  LIMIT ?2
              )",
-            params![MAX_DRAFT_TEST_TOMBSTONES, overflow_limit],
+            params![max_tombstones, overflow_limit],
         )?
     };
     Ok(deleted_idempotency >= cap || deleted_drafts.saturating_add(deleted_overflow) >= cap)
@@ -392,5 +406,147 @@ fn draft_test_state_name(state: &DraftClusterTestState) -> &'static str {
         DraftClusterTestState::Failed => "failed",
         DraftClusterTestState::Unsupported => "unsupported",
         DraftClusterTestState::Interrupted => "interrupted",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uptime_monitor::{MonitorTarget, ObserverPolicy, ObserverPolicyMode};
+
+    fn sample_draft(created_at: u64, expires_at: u64) -> DraftClusterTest {
+        DraftClusterTest {
+            run_id: xp_test_fixtures::secondary_probe_run_id().to_owned(),
+            target: MonitorTarget::Tcping {
+                host: xp_test_fixtures::primary_host().to_owned(),
+                port: 443,
+            },
+            observer_policy: ObserverPolicy {
+                mode: ObserverPolicyMode::Include,
+                node_ids: vec![xp_test_fixtures::primary_node_id().to_owned()],
+            },
+            observer_node_ids: vec![xp_test_fixtures::primary_node_id().to_owned()],
+            coordinator_node_id: xp_test_fixtures::primary_node_id().to_owned(),
+            state: DraftClusterTestState::Queued,
+            created_at_unix_seconds: created_at,
+            expires_at_unix_seconds: expires_at,
+            observers: Vec::new(),
+            reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reusing_expired_idempotency_key_past_batch_limit_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = UptimeHandle::load(dir.path()).unwrap();
+        let now = 200_000_u64;
+        let caller = "caller-a";
+        let target_key = "target-key";
+        let old_run_id = xp_test_fixtures::primary_probe_run_id();
+        let new_run_id = xp_test_fixtures::secondary_probe_run_id();
+
+        {
+            let mut runtime = handle.inner.lock().await;
+            let tx = runtime.connection.transaction().unwrap();
+            for index in 0..1_005_u64 {
+                tx.execute(
+                    "INSERT INTO uptime_draft_test_idempotency
+                         (caller_fingerprint, key_hash, snapshot_hash, run_id,
+                          expires_at_unix_seconds)
+                     VALUES (?1, ?2, 'old-snap', ?3, ?4)",
+                    params![
+                        caller,
+                        format!("older-{index:04}"),
+                        old_run_id,
+                        (now - 2_000 + index) as i64,
+                    ],
+                )
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO uptime_draft_test_idempotency
+                     (caller_fingerprint, key_hash, snapshot_hash, run_id,
+                      expires_at_unix_seconds)
+                 VALUES (?1, ?2, 'old-snap', ?3, ?4)",
+                params![caller, target_key, old_run_id, (now - 1) as i64],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let new_expiry = now + DRAFT_TEST_TTL_SECONDS;
+        let run = sample_draft(now, new_expiry);
+        let outcome = handle
+            .create_draft_test_idempotent(&run, caller, Some(target_key), "new-snap", now)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, DraftTestCreateOutcome::Created(_)));
+
+        let runtime = handle.inner.lock().await;
+        let (stored_run_id, stored_expiry): (String, i64) = runtime
+            .connection
+            .query_row(
+                "SELECT run_id, expires_at_unix_seconds
+                 FROM uptime_draft_test_idempotency
+                 WHERE caller_fingerprint = ?1 AND key_hash = ?2",
+                params![caller, target_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_run_id, new_run_id);
+        assert_eq!(stored_expiry, new_expiry as i64);
+    }
+
+    #[test]
+    fn cleanup_shares_draft_budget_with_overflow_and_reports_idempotency_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = UptimeHandle::load(dir.path()).unwrap();
+        let now = 200_000_u64;
+        let runtime = handle.inner.blocking_lock();
+        for (run_id, expires_at, state) in [
+            ("d-expired", now - 900, "succeeded"),
+            ("d-int-1", now + 100, "interrupted"),
+            ("d-int-2", now + 200, "interrupted"),
+            ("d-int-3", now + 300, "interrupted"),
+            ("d-running", now + 400, "running"),
+        ] {
+            runtime
+                .connection
+                .execute(
+                    "INSERT INTO uptime_draft_tests
+                         (run_id, expires_at_unix_seconds, state, payload)
+                     VALUES (?1, ?2, ?3, X'7B7D')",
+                    params![run_id, expires_at as i64, state],
+                )
+                .unwrap();
+        }
+        assert!(cleanup_expired_draft_tests_with_limits(&runtime.connection, now, 2, 2).unwrap());
+        let remaining: Vec<String> = runtime
+            .connection
+            .prepare("SELECT run_id FROM uptime_draft_tests ORDER BY run_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec!["d-int-2", "d-int-3", "d-running"]);
+
+        runtime
+            .connection
+            .execute("DELETE FROM uptime_draft_tests", [])
+            .unwrap();
+        for key in ["k1", "k2"] {
+            runtime
+                .connection
+                .execute(
+                    "INSERT INTO uptime_draft_test_idempotency
+                         (caller_fingerprint, key_hash, snapshot_hash, run_id,
+                          expires_at_unix_seconds)
+                     VALUES ('caller', ?1, 'snap', 'r1', ?2)",
+                    params![key, now as i64],
+                )
+                .unwrap();
+        }
+        assert!(cleanup_expired_draft_tests_with_limits(&runtime.connection, now, 2, 2).unwrap());
     }
 }

@@ -83,11 +83,6 @@ impl ResourceStore {
                 enqueued INTEGER NOT NULL DEFAULT 0
             );",
         )?;
-        if let Err(error) =
-            crate::sqlite_maintenance::maybe_enable_incremental_vacuum(&connection, data_dir)
-        {
-            tracing::warn!(%error, "deferred resource_metrics incremental vacuum conversion");
-        }
         Ok(Self {
             connection: Some(connection),
             data_dir: Some(data_dir.to_path_buf()),
@@ -187,6 +182,9 @@ impl ResourceStore {
     }
 
     pub(super) fn mark_rollups_enqueued(&mut self, buckets: &[i64]) -> rusqlite::Result<()> {
+        if buckets.is_empty() {
+            return Ok(());
+        }
         let Some(connection) = self.connection.as_mut() else {
             return Ok(());
         };
@@ -226,6 +224,9 @@ impl ResourceStore {
     }
 
     pub(super) fn mark_gaps_enqueued(&mut self, ids: &[i64]) -> rusqlite::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let Some(connection) = self.connection.as_mut() else {
             return Ok(());
         };
@@ -679,7 +680,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            crate::sqlite_maintenance::RETAINED_JOURNAL_BYTES
+            crate::sqlite_maintenance::TEST_RETAINED_JOURNAL_BYTES
         );
         drop(store);
 
@@ -697,24 +698,17 @@ mod tests {
         drop(conn);
 
         let mut reopened = ResourceStore::open(legacy.path()).unwrap();
-        let reopened_conn = reopened.connection.as_ref().unwrap();
         assert_eq!(
-            reopened_conn
+            reopened
+                .connection
+                .as_ref()
+                .unwrap()
                 .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            2
+            0
         );
-        let preserved: String = reopened_conn
-            .query_row(
-                "SELECT payload FROM resource_rollups WHERE bucket = 60",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(preserved, "{\"keep\":true}");
-
-        // Generate freelist pages and verify mark_rollups_enqueued triggers bounded reclamation.
-        let buckets: Vec<i64> = (1..=40).map(|i| i * 60).collect();
+        // Generate freelist pages and convert on the first rollup write, preserving bucket 60.
+        let buckets: Vec<i64> = (2..=41).map(|i| i * 60).collect();
         for &bucket in &buckets {
             let mut values = std::collections::BTreeMap::new();
             values.insert(
@@ -739,6 +733,21 @@ mod tests {
                 })
                 .unwrap();
         }
+        let reopened_conn = reopened.connection.as_ref().unwrap();
+        assert_eq!(
+            reopened_conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let preserved: String = reopened_conn
+            .query_row(
+                "SELECT payload FROM resource_rollups WHERE bucket = 60",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, "{\"keep\":true}");
         reopened
             .connection
             .as_ref()
@@ -783,7 +792,9 @@ mod tests {
                     bucket INTEGER PRIMARY KEY,
                     payload TEXT NOT NULL,
                     enqueued INTEGER NOT NULL DEFAULT 0
-                );",
+                );
+                INSERT INTO resource_history_pending (bucket, payload, enqueued)
+                VALUES (60, '{}', 0);",
             )
             .unwrap();
         let mut none_store = ResourceStore {
@@ -791,6 +802,31 @@ mod tests {
             data_dir: Some(none_dir.path().to_path_buf()),
         };
         none_store.mark_rollups_enqueued(&[]).unwrap();
+        assert_eq!(
+            none_store
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM resource_history_pending", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            1
+        );
+        none_store.mark_rollups_enqueued(&[60]).unwrap();
+        assert_eq!(
+            none_store
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM resource_history_pending", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
         assert_eq!(
             none_store
                 .connection

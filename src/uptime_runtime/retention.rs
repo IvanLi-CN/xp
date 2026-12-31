@@ -8,47 +8,32 @@ use crate::sqlite_maintenance::{
 
 use super::UptimeHandle;
 
-pub(crate) const LOCAL_UPTIME_RETENTION_SECONDS: u64 = 24 * 60 * 60;
+pub(super) const LOCAL_UPTIME_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub(super) const PRUNE_BATCH_LIMIT: usize = 1_000;
 pub(super) const MAINTENANCE_INITIAL_DELAY_SECS: u64 = 5;
 pub(super) const MAINTENANCE_DRAIN_INTERVAL_SECS: u64 = 5;
 pub(super) const MAINTENANCE_IDLE_INTERVAL_SECS: u64 = 60;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct MaintenanceOutcome {
-    pub(super) deleted_observations: usize,
-    pub(super) deleted_capture_gaps: usize,
-    pub(super) deleted_runs: usize,
-    pub(super) has_more_rows: bool,
-    pub(super) has_more_free_pages: bool,
-    pub(super) converted_auto_vacuum: bool,
-}
-
-impl MaintenanceOutcome {
-    pub(super) fn needs_drain(self) -> bool {
-        self.has_more_rows || self.has_more_free_pages
-    }
-}
-
 impl UptimeHandle {
     pub(super) async fn maintain_retention(
         &self,
         now_unix_seconds: u64,
-        retention_seconds: u64,
-    ) -> Result<MaintenanceOutcome, rusqlite::Error> {
-        self.maintain_retention_with_limit(now_unix_seconds, retention_seconds, PRUNE_BATCH_LIMIT)
+        draining: bool,
+    ) -> Result<bool, rusqlite::Error> {
+        self.maintain_retention_with_limit(now_unix_seconds, PRUNE_BATCH_LIMIT, draining)
             .await
     }
 
     async fn maintain_retention_with_limit(
         &self,
         now_unix_seconds: u64,
-        retention_seconds: u64,
         batch_limit: usize,
-    ) -> Result<MaintenanceOutcome, rusqlite::Error> {
-        let cutoff =
-            i64::try_from(now_unix_seconds.saturating_sub(retention_seconds)).unwrap_or(i64::MAX);
-        let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
+        draining: bool,
+    ) -> Result<bool, rusqlite::Error> {
+        let cutoff = i64::try_from(now_unix_seconds.saturating_sub(LOCAL_UPTIME_RETENTION_SECONDS))
+            .unwrap_or(i64::MAX);
+        let cap = batch_limit.max(1);
+        let limit = i64::try_from(cap).unwrap_or(i64::MAX);
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut runtime = inner.blocking_lock();
@@ -90,29 +75,22 @@ impl UptimeHandle {
             )?;
             tx.commit()?;
 
-            let has_more_rows = deleted_observations >= batch_limit.max(1)
-                || deleted_capture_gaps >= batch_limit.max(1)
-                || deleted_runs >= batch_limit.max(1)
+            let has_more_rows = deleted_observations >= cap
+                || deleted_capture_gaps >= cap
+                || deleted_runs >= cap
                 || has_more_drafts;
-            let vacuum_pages = if has_more_rows {
+            let vacuum_pages = if has_more_rows || draining {
                 DRAIN_VACUUM_PAGES
             } else {
                 INCREMENTAL_VACUUM_PAGES
             };
-            let step = maintain_local_sqlite(
+            let has_more_free_pages = maintain_local_sqlite(
                 &runtime.connection,
                 &runtime.data_dir,
                 vacuum_pages,
                 !has_more_rows,
             );
-            Ok(MaintenanceOutcome {
-                deleted_observations,
-                deleted_capture_gaps,
-                deleted_runs,
-                has_more_rows,
-                has_more_free_pages: step.has_more_free_pages,
-                converted_auto_vacuum: step.converted_auto_vacuum,
-            })
+            Ok(has_more_rows || has_more_free_pages)
         })
         .await
         .map_err(|error| {
@@ -128,7 +106,7 @@ impl UptimeHandle {
 mod tests {
     use super::*;
     use crate::{
-        sqlite_maintenance::RETAINED_JOURNAL_BYTES,
+        sqlite_maintenance::TEST_RETAINED_JOURNAL_BYTES,
         uptime_monitor::{Observation, ObservationError, ObservationOutcome},
         uptime_runtime::{AdHocRun, AdHocRunState},
     };
@@ -255,14 +233,7 @@ mod tests {
             }
         }
 
-        let outcome = handle
-            .maintain_retention(now, LOCAL_UPTIME_RETENTION_SECONDS)
-            .await
-            .unwrap();
-        assert_eq!(outcome.deleted_observations, 1);
-        assert_eq!(outcome.deleted_capture_gaps, 1);
-        assert_eq!(outcome.deleted_runs, 1);
-        assert!(!outcome.has_more_rows);
+        assert!(!handle.maintain_retention(now, false).await.unwrap());
 
         let runtime = handle.inner.lock().await;
         let obs_ids: Vec<String> = runtime
@@ -338,26 +309,24 @@ mod tests {
             handle.record_with_id(id.clone(), item).await.unwrap();
             handle.mark_enqueued(&[id]).await.unwrap();
         }
-        let first = handle
-            .maintain_retention(now, LOCAL_UPTIME_RETENTION_SECONDS)
-            .await
-            .unwrap();
-        assert_eq!(first.deleted_observations, 200);
-        assert!(first.has_more_free_pages);
-        assert!(first.needs_drain());
+        let mut needs_drain = handle.maintain_retention(now, false).await.unwrap();
+        assert!(needs_drain);
+        {
+            let runtime = handle.inner.lock().await;
+            let obs_count: i64 = runtime
+                .connection
+                .query_row("SELECT COUNT(*) FROM uptime_observations", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(obs_count, 0);
+        }
 
-        let mut remaining_more = first.has_more_free_pages;
         for _ in 0..20 {
-            if !remaining_more {
+            if !needs_drain {
                 break;
             }
-            let next = handle
-                .maintain_retention(now, LOCAL_UPTIME_RETENTION_SECONDS)
-                .await
-                .unwrap();
-            remaining_more = next.has_more_free_pages;
+            needs_drain = handle.maintain_retention(now, true).await.unwrap();
         }
-        assert!(!remaining_more);
+        assert!(!needs_drain);
         let runtime = handle.inner.lock().await;
         let freelist: i64 = runtime
             .connection
@@ -413,37 +382,139 @@ mod tests {
             }
         }
 
-        let first = handle
-            .maintain_retention_with_limit(now, LOCAL_UPTIME_RETENTION_SECONDS, 2)
-            .await
-            .unwrap();
-        assert_eq!(first.deleted_observations, 2);
-        assert!(first.has_more_rows);
-        assert!(!first.converted_auto_vacuum);
-        assert!(first.needs_drain());
+        assert!(
+            handle
+                .maintain_retention_with_limit(now, 2, false)
+                .await
+                .unwrap()
+        );
+        {
+            let runtime = handle.inner.lock().await;
+            let count: i64 = runtime
+                .connection
+                .query_row("SELECT COUNT(*) FROM uptime_observations", [], |r| r.get(0))
+                .unwrap();
+            let draft_count: i64 = runtime
+                .connection
+                .query_row("SELECT COUNT(*) FROM uptime_draft_tests", [], |r| r.get(0))
+                .unwrap();
+            let mode: i64 = runtime
+                .connection
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(draft_count, 2);
+            assert_eq!(mode, 0);
+        }
 
-        let second = handle
-            .maintain_retention_with_limit(now, LOCAL_UPTIME_RETENTION_SECONDS, 2)
-            .await
-            .unwrap();
-        assert_eq!(second.deleted_observations, 1);
-        assert!(second.has_more_rows);
-        assert!(!second.converted_auto_vacuum);
+        assert!(
+            handle
+                .maintain_retention_with_limit(now, 2, true)
+                .await
+                .unwrap()
+        );
+        {
+            let runtime = handle.inner.lock().await;
+            let obs_count: i64 = runtime
+                .connection
+                .query_row("SELECT COUNT(*) FROM uptime_observations", [], |r| r.get(0))
+                .unwrap();
+            let draft_count: i64 = runtime
+                .connection
+                .query_row("SELECT COUNT(*) FROM uptime_draft_tests", [], |r| r.get(0))
+                .unwrap();
+            let mode: i64 = runtime
+                .connection
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(obs_count, 0);
+            assert_eq!(draft_count, 0);
+            assert_eq!(mode, 0);
+        }
 
-        let third = handle
-            .maintain_retention_with_limit(now, LOCAL_UPTIME_RETENTION_SECONDS, 2)
-            .await
-            .unwrap();
-        assert_eq!(third.deleted_observations, 0);
-        assert!(!third.has_more_rows);
-        assert!(third.converted_auto_vacuum);
-
+        assert!(
+            !handle
+                .maintain_retention_with_limit(now, 2, true)
+                .await
+                .unwrap()
+        );
         let runtime = handle.inner.lock().await;
+        let draft_count: i64 = runtime
+            .connection
+            .query_row("SELECT COUNT(*) FROM uptime_draft_tests", [], |r| r.get(0))
+            .unwrap();
         let mode: i64 = runtime
             .connection
             .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
             .unwrap();
+        assert_eq!(draft_count, 0);
         assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
+    }
+
+    #[tokio::test]
+    async fn maintenance_reclaims_drain_vacuum_pages_when_rows_or_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = UptimeHandle::load(dir.path()).unwrap();
+        let now = 200_000_u64;
+        let old = now - LOCAL_UPTIME_RETENTION_SECONDS - 600;
+        for i in 0..3 {
+            let id = format!("row-{i}");
+            handle
+                .record_with_id(id.clone(), obs("m1", old + i * 60))
+                .await
+                .unwrap();
+            handle.mark_enqueued(&[id]).await.unwrap();
+        }
+        let before: u32 = {
+            let runtime = handle.inner.lock().await;
+            runtime
+                .connection
+                .execute_batch(
+                    "BEGIN;
+                     CREATE TABLE scratch(payload BLOB NOT NULL);
+                     INSERT INTO scratch VALUES(zeroblob(6291456));
+                     DROP TABLE scratch;
+                     COMMIT;",
+                )
+                .unwrap();
+            runtime
+                .connection
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(before > DRAIN_VACUUM_PAGES * 2);
+
+        // `has_more_rows == true` with `draining == false` still uses DRAIN_VACUUM_PAGES (512).
+        assert!(
+            handle
+                .maintain_retention_with_limit(now, 2, false)
+                .await
+                .unwrap()
+        );
+        let after_rows: u32 = handle
+            .inner
+            .lock()
+            .await
+            .connection
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before.saturating_sub(after_rows), DRAIN_VACUUM_PAGES);
+
+        // Subsequent `draining == true` tick with no more rows still drains 512 pages.
+        assert!(
+            handle
+                .maintain_retention_with_limit(now, 2, true)
+                .await
+                .unwrap()
+        );
+        let after_drain: u32 = handle
+            .inner
+            .lock()
+            .await
+            .connection
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_rows.saturating_sub(after_drain), DRAIN_VACUUM_PAGES);
     }
 
     #[tokio::test]
@@ -460,6 +531,6 @@ mod tests {
             .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
             .unwrap();
         assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
-        assert_eq!(limit, RETAINED_JOURNAL_BYTES);
+        assert_eq!(limit, TEST_RETAINED_JOURNAL_BYTES);
     }
 }

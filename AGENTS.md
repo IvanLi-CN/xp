@@ -385,12 +385,13 @@
   with `history.sqlite3`; no monitor sidecar or external `ping` command is supported. Linux ICMP
   datagram/raw capability is optional and fail-closed as `unsupported`, while HTTP/HTTPS/TCPING
   remain available. Local `uptime.sqlite3` runs a background maintenance worker (5-second initial
-  delay, 5-second drain interval, 60-second idle interval) in `spawn_blocking` that prunes
-  already-enqueued (`enqueued = 1`) observations and capture gaps older than 24 hours, ad-hoc
-  `uptime_runs` older than 24 hours (indexed by `(created_at_unix_seconds, run_id)` with no
-  `enqueued` column), and expired `uptime_draft_tests` (any state past their 15-minute expiry plus
-  15-minute tombstone window) plus expired `uptime_draft_test_idempotency` rows, capped at 1,000
-  rows per table per batch without touching pending observation or gap rows.
+  delay, 5-second drain, 60-second idle) in `spawn_blocking` that prunes already-enqueued
+  (`enqueued = 1`) observations and capture gaps older than 24 hours, ad-hoc `uptime_runs` older
+  than 24 hours (indexed by `(created_at_unix_seconds, run_id)` with no `enqueued` column),
+  expired `uptime_draft_tests` (any state past their 15-minute expiry plus 15-minute tombstone
+  window, sharing the 1,000-row budget with >10,000 `interrupted` overflow), and expired
+  `uptime_draft_test_idempotency` rows, capped at 1,000 rows per table per batch without touching
+  pending observation or gap rows.
 - Resource Monitoring persists bounded minute Rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3`.
   It reads only fixed XP, active ingress runtime, cloudflared, and canary identities: configured
   systemd cgroups, fixed OpenRC supervisor PID files and direct children, or the official container
@@ -412,15 +413,16 @@
   Endpoint deletions are recorded in the Raft `deleted_endpoints` registry, which filters
   subject detail at query time while node totals and class series stay immutable historical
   facts. systemd, OpenRC, and Docker/Compose upgrades must preserve both files. Node-local
-  `uptime.sqlite3`, `resource_metrics.sqlite3`, and `tcp_connections.sqlite3` use
-  `auto_vacuum = INCREMENTAL` on new databases, `wal_autocheckpoint = 256`,
-  `journal_size_limit = 1 MiB`, and bounded post-commit incremental vacuum (64 pages idle, 512
-  pages while draining). `tcp_connections.sqlite3` attempts bounded reclamation before its 80%
-  (`76.8 MiB`) budget guard rejects a new minute. Legacy `NONE` databases run a one-time
-  space-guarded `VACUUM` conversion only when `live_bytes <= 32 MiB` and free space on both
-  `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`, `TMPDIR`,
-  `/var/tmp`, `/usr/tmp`, `/tmp`, `.`) is at least `3 * live_bytes + 32 MiB`; `uptime.sqlite3`
-  waits until the current expiry batch deletes fewer than 1,000 rows per table.
+  `uptime.sqlite3`, `resource_metrics.sqlite3`, and `tcp_connections.sqlite3` share
+  `history.sqlite3`'s baseline on new databases (`auto_vacuum = INCREMENTAL`,
+  `wal_autocheckpoint = 256`, `journal_size_limit = 1 MiB`) and add the one-time space-guarded
+  legacy `NONE -> INCREMENTAL` `VACUUM` conversion documented in `docs/ops/README.md`:
+  `uptime.sqlite3` reclaims 64 pages idle / 512 draining rows or freelist and converts only when
+  a batch deletes fewer than 1,000 rows per table; `resource_metrics.sqlite3` uses 64-page
+  post-commit reclamation only, never runs blocking `VACUUM` in `open`, converts only on periodic
+  rollup/gap/alert writes, and skips empty enqueue batches; `tcp_connections.sqlite3` uses 64-page
+  regular reclamation and runs one 512-page reclaim (`INCREMENTAL`) or guarded legacy `VACUUM`
+  (`NONE`) before its 80% (`76.8 MiB`) budget guard rejects a new minute.
 - XP source-delivery history is a durable SQLite outbox with a fixed 128 MiB or 20,000-segment cap.
   Live capture and replay release their duplicate in-memory wire window before receiver rollback
   checkpoints; SQLite retains unacknowledged wires until real ACK, while JSON fallback keeps them.

@@ -1363,18 +1363,27 @@ Notes:
   coverage, watermarks, gaps, clock skew and `complete` / `partial` / `local_only` query quality
   through the admin repository endpoints; requests have a bounded range, page size and cursor, so
   the endpoints are not an arbitrary SQL or bulk-export interface.
-- Unlike `history.sqlite3`, the three node-local SQLite stores (`uptime.sqlite3`,
-  `resource_metrics.sqlite3`, and `tcp_connections.sqlite3`) enable `auto_vacuum = INCREMENTAL`
-  on new databases, `wal_autocheckpoint = 256`, `journal_size_limit = 1 MiB`, and bounded
-  post-commit incremental vacuum (64 pages idle, 512 pages while draining). `uptime.sqlite3`
-  prunes already-enqueued (`enqueued = 1`) observations and capture gaps older than 24 hours,
-  ad-hoc `uptime_runs` older than 24 hours, and expired `uptime_draft_tests` (any state past
-  expiry plus a 15-minute tombstone window) in batches of 1,000 rows per table.
-  `tcp_connections.sqlite3` attempts bounded reclamation before its 80% (`76.8 MiB`) budget
-  guard rejects new minutes. Legacy `auto_vacuum = NONE` copies of those three node-local stores
-  run a one-time `VACUUM` conversion only when `live_bytes <= 32 MiB` and free space on both
-  `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`, `TMPDIR`,
-  `/var/tmp`, `/usr/tmp`, `/tmp`, `.`) is at least `3 * live_bytes + 32 MiB`.
+- The three node-local SQLite stores (`uptime.sqlite3`, `resource_metrics.sqlite3`, and
+  `tcp_connections.sqlite3`) share `history.sqlite3`'s baseline WAL and incremental-vacuum defaults
+  on new databases (`auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 256`,
+  `journal_size_limit = 1 MiB`, and bounded incremental vacuum), and add a one-time space-guarded
+  `VACUUM` conversion for legacy `auto_vacuum = NONE` copies when `live_bytes <= 32 MiB` and free
+  space on both `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`,
+  `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, `.`) is at least `3 * live_bytes + 32 MiB`:
+  - `uptime.sqlite3`: runs a background worker (5s initial delay, 5s drain / 60s idle; 64 pages
+    idle or 512 pages while draining rows or freelist) pruning already-enqueued (`enqueued = 1`)
+    observations and capture gaps older than 24 hours, ad-hoc `uptime_runs` older than 24 hours,
+    expired `uptime_draft_tests` (any state past expiry plus a 15-minute tombstone window, sharing
+    the 1,000-row table budget with >10,000 `interrupted` tombstone overflow), and expired
+    `uptime_draft_test_idempotency` rows in batches of 1,000 rows per table. Legacy `VACUUM`
+    conversion runs only when the batch deletes fewer than 1,000 rows per table.
+  - `resource_metrics.sqlite3`: uses 64-page bounded post-commit incremental vacuum only; periodic
+    rollup/gap/alert writes may run the guarded legacy `VACUUM`, enqueue acknowledgements skip
+    empty batches and never trigger `VACUUM`, and startup `open` never runs blocking `VACUUM`.
+  - `tcp_connections.sqlite3`: uses 64-page bounded post-commit vacuum on regular writes (with
+    guarded legacy `VACUUM`), and runs one recovery pass (512 incremental pages on `INCREMENTAL`
+    databases, or the space-guarded legacy `VACUUM` on `NONE` databases) before its 80%
+    (`76.8 MiB`) budget guard rejects a new minute.
 - 缺口报告必须先分类：仍有原始 wire、source journal 或 Ready 副本可验证的为
   `recoverable_gap`，应继续 recovery；经过正式来源、签名和保留边界证据确认无法恢复的为
   `permanent_gap`，属于设计允许的历史不完整性，必须保留并让受影响查询维持 `partial` 与
