@@ -334,14 +334,19 @@ pub(super) async fn admin_get_node_resources_history(
         )));
     }
     if node.node_id == state.cluster.node_id {
-        return Ok(Json(state.resource_monitoring.history(
-            query.metric,
-            query.role,
-            limit,
-            query.from,
-            query.to,
-            query.resolution,
-        )));
+        return Ok(Json(
+            state
+                .resource_monitoring
+                .history(
+                    query.metric,
+                    query.role,
+                    limit,
+                    query.from,
+                    query.to,
+                    query.resolution,
+                )
+                .await,
+        ));
     }
     let mut path = format!(
         "/api/admin/_internal/nodes/resources/local/history?metric={}&limit={limit}",
@@ -660,7 +665,7 @@ pub(super) async fn admin_put_resource_policy(
         },
     )
     .await?;
-    if let Err(error) = state.resource_monitoring.sync_policy(&policy) {
+    if let Err(error) = state.resource_monitoring.sync_policy(&policy).await {
         tracing::warn!(
             ?error,
             "resource policy cache update failed after Raft commit"
@@ -704,14 +709,19 @@ pub(super) async fn admin_internal_get_local_node_resources_history(
     validate_history_metric(&query.metric, query.role).map_err(ApiError::invalid_request)?;
     let limit = query.limit.unwrap_or(1_500).clamp(1, 1_500);
     validate_resolution(query.resolution.as_deref())?;
-    Ok(Json(state.resource_monitoring.history(
-        query.metric,
-        query.role,
-        limit,
-        query.from,
-        query.to,
-        query.resolution,
-    )))
+    Ok(Json(
+        state
+            .resource_monitoring
+            .history(
+                query.metric,
+                query.role,
+                limit,
+                query.from,
+                query.to,
+                query.resolution,
+            )
+            .await,
+    ))
 }
 
 fn validate_resolution(resolution: Option<&str>) -> Result<(), ApiError> {

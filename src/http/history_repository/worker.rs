@@ -400,9 +400,6 @@ async fn publish_local_history_segment(
                 match queue_result {
                     Ok(segments) => {
                         queued_uptime_records = true;
-                        // Journal commit makes resource rows safe to mark enqueued before collector
-                        // ACK.
-                        source_batch.mark_resources_enqueued(state);
                         // The queue API may return its legacy default page size. Re-read
                         // through the bounded projection for the same live/replay memory limit.
                         if segments.len() > MAX_SEGMENTS_PER_DELIVERY_PAGE {
@@ -453,6 +450,11 @@ async fn publish_local_history_segment(
             Ok((segments, gaps))
         })
     };
+    if queued_uptime_records {
+        // Journal commit makes resource rows safe to mark enqueued before collector ACK.
+        // Run after releasing the repository replica lock so resource I/O never blocks it.
+        source_batch.mark_resources_enqueued(state).await;
+    }
     let (segments, gaps) = match queued_result {
         Ok(result) => result,
         Err(error) => {

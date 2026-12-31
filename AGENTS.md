@@ -384,7 +384,10 @@
   Repository path. systemd, OpenRC, and Docker/Compose upgrades must preserve that file together
   with `history.sqlite3`; no monitor sidecar or external `ping` command is supported. Linux ICMP
   datagram/raw capability is optional and fail-closed as `unsupported`, while HTTP/HTTPS/TCPING
-  remain available.
+  remain available. Local `uptime.sqlite3` runs bounded background retention cleanup for
+  already-enqueued observations/gaps, ad-hoc runs, expired draft tests (plus `interrupted`
+  tombstone overflow), and expired idempotency keys without touching pending rows; see
+  `docs/specs/uptime-monitoring/SPEC.md`.
 - Resource Monitoring persists bounded minute Rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3`.
   It reads only fixed XP, active ingress runtime, cloudflared, and canary identities: configured
   systemd cgroups, fixed OpenRC supervisor PID files and direct children, or the official container
@@ -406,6 +409,10 @@
   Endpoint deletions are recorded in the Raft `deleted_endpoints` registry, which filters
   subject detail at query time while node totals and class series stay immutable historical
   facts. systemd, OpenRC, and Docker/Compose upgrades must preserve both files.
+- Node-local `uptime.sqlite3`, `resource_metrics.sqlite3`, and `tcp_connections.sqlite3` use the
+  same baseline WAL and incremental-vacuum defaults as `history.sqlite3` on new databases and run
+  a one-time space-guarded legacy `NONE -> INCREMENTAL` `VACUUM` conversion; per-store triggers,
+  budgets, and limits live in `docs/ops/README.md` and each topic's `SPEC.md`.
 - XP source-delivery history is a durable SQLite outbox with a fixed 128 MiB or 20,000-segment cap.
   Live capture and replay release their duplicate in-memory wire window before receiver rollback
   checkpoints; SQLite retains unacknowledged wires until real ACK, while JSON fallback keeps them.

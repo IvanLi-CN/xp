@@ -643,22 +643,57 @@ pub(super) async fn admin_internal_get_local_node_tcp_connections(
     };
     let legacy_window = TcpConnectionUsageWindow::parse(query.window.as_deref())
         .map_err(ApiError::invalid_request)?;
-    let (report, snapshot) = {
+    let (report, snapshot) = load_local_tcp_connections(
+        &state,
+        &node.node_id,
+        window,
+        legacy_window,
+        resolution,
+        &query,
+        subjects_limit,
+    )
+    .await?;
+    Ok(admin_tcp_response(node, report, snapshot, compact))
+}
+
+async fn load_local_tcp_connections(
+    state: &AppState,
+    node_id: &str,
+    window: HistoryWindow,
+    legacy_window: TcpConnectionUsageWindow,
+    resolution: RequestedResolution,
+    query: &TcpConnectionUsageQuery,
+    subjects_limit: usize,
+) -> Result<(TcpConnectionUsageWindowView, HistorySnapshot), ApiError> {
+    let (report, deleted) = {
         let store = state.store.lock().await;
-        let report = build_local_node_tcp_connections_report(&store, &node.node_id, legacy_window);
-        let snapshot = build_local_tcp_history(LocalHistoryRequest {
-            data_dir: &state.config.data_dir,
-            node_id: &node.node_id,
+        (
+            build_local_node_tcp_connections_report(&store, node_id, legacy_window),
+            store.state().deleted_endpoints.clone(),
+        )
+    };
+    let data_dir = state.config.data_dir.clone();
+    let node_id = node_id.to_owned();
+    let classes = query.class.clone();
+    let endpoint_filter = query.endpoint_id.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        build_local_tcp_history(LocalHistoryRequest {
+            data_dir: &data_dir,
+            node_id: &node_id,
             window,
             resolution,
-            classes: &query.class,
-            endpoint_filter: &query.endpoint_id,
+            classes: &classes,
+            endpoint_filter: &endpoint_filter,
             subjects_limit,
-            deleted: &store.state().deleted_endpoints,
-        });
-        (report, snapshot)
-    };
-    Ok(admin_tcp_response(node, report, snapshot, compact))
+            deleted: &deleted,
+        })
+    })
+    .await
+    .map_err(|err| {
+        tracing::warn!(%err, "local tcp connection history task failed");
+        ApiError::internal("local tcp connection history task failed")
+    })?;
+    Ok((report, snapshot))
 }
 
 pub(super) async fn admin_get_node_tcp_connections(
@@ -700,22 +735,16 @@ pub(super) async fn admin_get_node_tcp_connections(
     let legacy_window = TcpConnectionUsageWindow::parse(query.window.as_deref())
         .map_err(ApiError::invalid_request)?;
     if node.node_id == state.cluster.node_id {
-        let (report, snapshot) = {
-            let store = state.store.lock().await;
-            let report =
-                build_local_node_tcp_connections_report(&store, &node.node_id, legacy_window);
-            let snapshot = build_local_tcp_history(LocalHistoryRequest {
-                data_dir: &state.config.data_dir,
-                node_id: &node.node_id,
-                window,
-                resolution,
-                classes: &query.class,
-                endpoint_filter: &query.endpoint_id,
-                subjects_limit,
-                deleted: &store.state().deleted_endpoints,
-            });
-            (report, snapshot)
-        };
+        let (report, snapshot) = load_local_tcp_connections(
+            &state,
+            &node.node_id,
+            window,
+            legacy_window,
+            resolution,
+            &query,
+            subjects_limit,
+        )
+        .await?;
         return Ok(admin_tcp_response(node, report, snapshot, compact));
     }
 

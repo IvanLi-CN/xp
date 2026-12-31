@@ -29,7 +29,11 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
 - 15 秒单调 Skip 采样、240 点内存环、分钟 Rollup（min/mean/max/last、expected/captured）
   和 counter reset 饱和处理。
 - 独立 WAL Resource Store，分钟留存上限、policy revision、资源告警状态和 bounded capture
-  gap。
+  gap。新库启用 `auto_vacuum = INCREMENTAL`，配置 `wal_autocheckpoint = 256`、
+  `journal_size_limit = 1 MiB` 与 64 页有界增量 vacuum。`ResourceStore::open` 不执行阻塞式
+  `VACUUM`；`ResourceMonitorHandle` 使用 `tokio::sync::Mutex`，`sample_once` 在
+  `spawn_blocking` 中落盘并仅在满足空间守卫时执行一次性 `NONE -> INCREMENTAL` 切换。
+  `mark_*_enqueued` 跳过空批次，仅执行 64 页有界增量回收。
 - policy 写入通过 `SetResourcePolicy` Raft state-machine command 完成 revision CAS；节点和固定
   role override 先做字段级校验，再由本地 evaluator 合并，SQLite 只保留可用缓存。
 - Resource history payload 使用固定 metric code 的紧凑 wire 格式，按 resolution 执行

@@ -159,8 +159,12 @@ root 常驻服务来解决可观测性问题。
 - 最近 240 个 15 秒样本仅保留在内存中，提供约一小时的短期趋势；进程重启后不伪造或回填该窗口。
 - 每个 UTC 分钟生成一个 Resource Rollup，记录该分钟预期与实际样本数。gauge 保留 `min`、`mean`、`max`、`last`，counter 保留安全
   delta，capability 保留最差状态。
-- `${XP_DATA_DIR}/resource_metrics.sqlite3` 使用 WAL，只保存分钟 Rollup、持久 capture gap 与 Resource Alert
-  状态；不得保存 15 秒原始样本。
+- `${XP_DATA_DIR}/resource_metrics.sqlite3` 使用 WAL，只保存分钟 Rollup、持久 capture gap
+  与 Resource Alert 状态；不得保存 15 秒原始样本。新库启用 `auto_vacuum = INCREMENTAL`，配置
+  `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB` 与 64 页有界增量 vacuum；启动打开
+  不执行阻塞式 `VACUUM`。存量 `NONE` 库仅在周期性 Rollup、gap 或 alert 写入后且满足
+  `live_bytes <= 32 MiB` 与双目录可用空间 `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM`
+  切换。异步投递确认跳过空批次，仅执行 64 页有界增量回收，不触发整库 `VACUUM`。
 - 已确认 Rollup 仅在本地保留 24 小时，未确认 Rollup 仍受 source journal 上限约束。每节点 Resource Alert transition 最多保留
   30 天或 1,000 条，以先到者为准。
 - Resource Store 的失败不得影响 XP、Xray、cloudflared、Raft、join 或升级。

@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use futures_util::StreamExt as _;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,6 +36,7 @@ mod capture_gaps;
 mod draft;
 mod http_client;
 mod observations;
+mod retention;
 mod scheduler;
 pub use capture_gaps::PendingCaptureGap;
 pub use draft::{
@@ -64,6 +71,7 @@ pub struct UptimeHandle {
 
 struct UptimeRuntime {
     connection: Connection,
+    data_dir: PathBuf,
     capture_suspended: bool,
     capture_gaps_suspended: bool,
     ad_hoc_runs: BTreeMap<String, AdHocRateLimit>,
@@ -102,9 +110,9 @@ pub struct AdHocRun {
 impl UptimeHandle {
     pub fn load(data_dir: &Path) -> Result<Self, rusqlite::Error> {
         let connection = Connection::open(data_dir.join("uptime.sqlite3"))?;
+        crate::sqlite_maintenance::configure_local_sqlite(&connection)?;
         connection.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON; PRAGMA cache_size = -512;
             CREATE TABLE IF NOT EXISTS uptime_observations (
                 id TEXT PRIMARY KEY,
@@ -159,6 +167,8 @@ impl UptimeHandle {
             );
             CREATE INDEX IF NOT EXISTS uptime_runs_monitor
                 ON uptime_runs (monitor_id, created_at_unix_seconds DESC);
+            CREATE INDEX IF NOT EXISTS uptime_runs_created_at
+                ON uptime_runs (created_at_unix_seconds, run_id);
             CREATE TABLE IF NOT EXISTS uptime_draft_tests (
                 run_id TEXT PRIMARY KEY,
                 expires_at_unix_seconds INTEGER NOT NULL,
@@ -167,6 +177,9 @@ impl UptimeHandle {
             );
             CREATE INDEX IF NOT EXISTS uptime_draft_tests_expiry
                 ON uptime_draft_tests (expires_at_unix_seconds);
+            CREATE INDEX IF NOT EXISTS uptime_draft_tests_interrupted
+                ON uptime_draft_tests (expires_at_unix_seconds)
+                WHERE state = 'interrupted';
             ",
         )?;
         draft::initialize_idempotency_tables(&connection)?;
@@ -179,6 +192,7 @@ impl UptimeHandle {
         )?;
         let mut runtime = UptimeRuntime {
             connection,
+            data_dir: data_dir.to_path_buf(),
             capture_suspended: false,
             capture_gaps_suspended: false,
             ad_hoc_runs: BTreeMap::new(),
@@ -417,36 +431,29 @@ impl UptimeHandle {
                 "SELECT payload FROM uptime_observations
                  WHERE monitor_id = ?1 ORDER BY observed_at_unix_seconds DESC, id DESC LIMIT 1",
                 [monitor_id],
-                |row| {
-                    let payload: Vec<u8> = row.get(0)?;
-                    serde_json::from_slice(&payload).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Blob,
-                            Box::new(error),
-                        )
-                    })
-                },
+                decode_observation_row,
             )
             .optional()
     }
 
-    pub async fn prune_enqueued_before(
+    pub async fn latest_scheduled(
         &self,
-        before_unix_seconds: u64,
-    ) -> Result<(), rusqlite::Error> {
+        monitor_id: &str,
+        observer_node_id: Option<&str>,
+    ) -> Result<Option<Observation>, rusqlite::Error> {
         let runtime = self.inner.lock().await;
-        runtime.connection.execute(
-            "DELETE FROM uptime_observations
-             WHERE enqueued = 1 AND observed_at_unix_seconds < ?1",
-            [i64::try_from(before_unix_seconds).unwrap_or(i64::MAX)],
-        )?;
-        runtime.connection.execute(
-            "DELETE FROM uptime_capture_gaps
-             WHERE enqueued = 1 AND end_slot_unix_seconds < ?1",
-            [i64::try_from(before_unix_seconds).unwrap_or(i64::MAX)],
-        )?;
-        Ok(())
+        runtime
+            .connection
+            .query_row(
+                "SELECT payload FROM uptime_observations
+                 WHERE monitor_id = ?1
+                   AND ad_hoc = 0
+                   AND (?2 IS NULL OR observer_node_id = ?2)
+                 ORDER BY observed_at_unix_seconds DESC, id DESC LIMIT 1",
+                params![monitor_id, observer_node_id],
+                decode_observation_row,
+            )
+            .optional()
     }
 
     pub async fn run(
@@ -967,6 +974,13 @@ fn icmp_checksum(packet: &[u8]) -> u16 {
         sum = (sum & 0xffff).saturating_add(sum >> 16);
     }
     !(sum as u16)
+}
+
+fn decode_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
+    let payload: Vec<u8> = row.get(0)?;
+    serde_json::from_slice(&payload).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
+    })
 }
 
 fn duration_ms(duration: Duration) -> u32 {

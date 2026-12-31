@@ -114,7 +114,11 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 #### 保留与投递
 
 - 保留：节点本地 1m raw 与 5m 各 7 天；History Repository 只保留 daily 90 天。1m 不得延长到
-  7 天以外，Repository 不得被要求保存 1m / 5m。
+  7 天以外，Repository 不得被要求保存 1m / 5m。节点本地 `tcp_connections.sqlite3` 新库启用
+  `auto_vacuum = INCREMENTAL`，配置 `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB`
+  与有界增量 vacuum（平时 64 页、触发 80% 守卫时 512 页）；常规分钟写入以及达 80% 本地预算门禁前
+  均允许对存量 `NONE` 库执行一次空间受限的 `VACUUM` 切换（达门禁前在 `INCREMENTAL` 库改为 512 页
+  有界增量回收），空间门禁见 `docs/ops/README.md`。
 - 新 History Stream 为 `node_tcp_connections.v1`，必须使用专用 reducer；通用 hash reducer 视为回归。
 - `connections.v1` 继续投递 latest 摘要，仅作旧读者兼容，不承担历史。
 - `node_tcp_connections.v1` 的未确认 journal 是既有全局 128 MiB / 20,000 段硬上限之下的流级
@@ -127,7 +131,7 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   2 GiB 配额上限最多覆盖 102 个节点；超过时预检必须拒绝，不得自动降低单节点预留。
 - 本地 1m / 5m 存储预算为 96 MiB / 节点；达到 80% 停止新采集并形成 gap，不裁剪已确认的
   7 天数据。
-- 升级导入由本地一次性 marker `connection_history_import_v1` 控制；只插入 binary store 中
+- 升级导入由本地一次性 marker `legacy_import_v1` 控制；只插入 binary store 中
   不存在的分钟，禁止用 mirror 覆盖已确认的 full-class 记录。导入后 mirror 仅作旧版兼容，
   不再作为数据源。
 - 导入分钟只观测了 `inbound`，必须标记 `classes_observed=["inbound"]`；这些分钟不得被当作

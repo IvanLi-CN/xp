@@ -1,14 +1,14 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::RwLock,
+    sync::{Mutex, RwLock},
     time::{MissedTickBehavior, interval, timeout},
 };
 use tracing::warn;
@@ -523,8 +523,9 @@ impl RollupAccumulator {
 #[derive(Clone)]
 pub struct ResourceMonitorHandle {
     inner: Arc<RwLock<ResourceState>>,
-    store: Arc<StdMutex<ResourceStore>>,
-    state_store: Option<Arc<tokio::sync::Mutex<crate::state::JsonSnapshotStore>>>,
+    store: Arc<Mutex<ResourceStore>>,
+    persistent: bool,
+    state_store: Option<Arc<Mutex<crate::state::JsonSnapshotStore>>>,
 }
 
 struct ResourceState {
@@ -627,12 +628,7 @@ impl ResourceMonitorHandle {
             if !timed_out {
                 state.collector = collector;
             }
-            if self
-                .store
-                .lock()
-                .map(|store| !store.is_persistent())
-                .unwrap_or(true)
-            {
+            if !self.persistent {
                 snapshot.capture_state = "suspended".to_string();
             }
             if timed_out {
@@ -685,13 +681,16 @@ impl ResourceMonitorHandle {
             // The local rollup table is what the panel reads; the journal is only a ship queue.
             // A saturated journal must not mark capture suspended, because doing so left every
             // chart permanently empty even though local history kept accumulating.
-            let save_result = self.store.lock().map_err(|_| ()).and_then(|mut store| {
-                store
-                    .is_persistent()
-                    .then_some(())
-                    .ok_or(())
-                    .and_then(|()| store.save_rollup(&rollup).map_err(|_| ()))
-            });
+            let rollup_to_save = rollup.clone();
+            let save_result = self
+                .with_store(move |store| {
+                    if !store.is_persistent() {
+                        return Err(());
+                    }
+                    store.save_rollup(&rollup_to_save).map_err(|_| ())
+                })
+                .await
+                .unwrap_or(Err(()));
             // A journal that is still full after shedding means the local store itself is
             // unhealthy, so let that keep the suspended marker.
             if save_result.is_err() {
@@ -739,10 +738,10 @@ impl ResourceMonitorHandle {
                     state.pending_gap.take()
                 };
                 if let Some(gap) = gap {
+                    let gap_to_save = gap.clone();
                     let save_failed = self
-                        .store
-                        .lock()
-                        .map(|mut store| store.save_gap(&gap).is_err())
+                        .with_store(move |store| store.save_gap(&gap_to_save).is_err())
+                        .await
                         .unwrap_or(true);
                     if save_failed {
                         let mut state = self.inner.write().await;
@@ -750,17 +749,27 @@ impl ResourceMonitorHandle {
                     }
                 }
             }
-            if let Ok(mut store) = self.store.lock() {
-                for action in alert_actions {
-                    match action {
-                        ResourceAlertAction::Open(alert) => {
-                            let _ = store.save_alert(&alert);
+            if !alert_actions.is_empty() {
+                let _ = self
+                    .with_store(move |store| {
+                        let mut saved_alert = false;
+                        for action in alert_actions {
+                            match action {
+                                ResourceAlertAction::Open(alert) => {
+                                    if store.save_alert(&alert).is_ok() {
+                                        saved_alert = true;
+                                    }
+                                }
+                                ResourceAlertAction::Recover(id) => {
+                                    let _ = store.clear_alert(&id);
+                                }
+                            }
                         }
-                        ResourceAlertAction::Recover(id) => {
-                            let _ = store.clear_alert(&id);
+                        if saved_alert {
+                            store.maintain_sqlite(true);
                         }
-                    }
-                }
+                    })
+                    .await;
             }
         }
         let _ = snapshot;
@@ -782,7 +791,7 @@ impl ResourceMonitorHandle {
         }
     }
 
-    pub fn history(
+    pub async fn history(
         &self,
         metric: String,
         role: Option<ResourceRole>,
@@ -797,26 +806,19 @@ impl ResourceMonitorHandle {
             Some("1m") => "1m",
             _ => auto_history_resolution(from, to),
         };
+        let metric_query = metric.clone();
         let (points, mut gaps) = self
-            .store
-            .lock()
-            .ok()
-            .map(|store| {
+            .with_store(move |store| {
                 (
                     store
-                        .history(&metric, role, limit, from, to, resolution)
+                        .history(&metric_query, role, limit, from, to, resolution)
                         .unwrap_or_default(),
                     store.gaps().unwrap_or_default(),
                 )
             })
+            .await
             .unwrap_or_default();
-        merge_pending_gap(
-            &mut gaps,
-            self.inner
-                .try_read()
-                .ok()
-                .and_then(|state| state.pending_gap.clone()),
-        );
+        merge_pending_gap(&mut gaps, self.inner.read().await.pending_gap.clone());
         let now = Utc::now().timestamp();
         ResourceHistoryResponse {
             metric,
@@ -852,11 +854,23 @@ impl ResourceMonitorHandle {
         }
     }
 
-    pub fn policy(&self) -> ResourcePolicy {
-        self.store
-            .lock()
-            .ok()
-            .and_then(|store| store.policy().ok())
+    async fn with_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut ResourceStore) -> T + Send + 'static,
+    ) -> Option<T> {
+        let mut store = Arc::clone(&self.store).lock_owned().await;
+        match tokio::task::spawn_blocking(move || f(&mut store)).await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                warn!(%error, "resource store blocking task failed");
+                None
+            }
+        }
+    }
+
+    pub async fn policy(&self) -> ResourcePolicy {
+        self.with_store(|store| store.policy().unwrap_or_default())
+            .await
             .unwrap_or_default()
     }
 
@@ -872,69 +886,77 @@ impl ResourceMonitorHandle {
         {
             return policy;
         }
-        self.policy()
+        self.policy().await
     }
 
-    pub fn sync_policy(&self, policy: &ResourcePolicy) -> Result<(), PolicyError> {
-        self.store
-            .lock()
-            .map_err(|_| PolicyError::Store)?
-            .save_policy(policy)
-            .map_err(|_| PolicyError::Store)
+    pub async fn sync_policy(&self, policy: &ResourcePolicy) -> Result<(), PolicyError> {
+        let policy = policy.clone();
+        self.with_store(move |store| store.save_policy(&policy).map_err(|_| PolicyError::Store))
+            .await
+            .unwrap_or(Err(PolicyError::Store))
     }
 
-    pub fn update_policy(
+    pub async fn update_policy(
         &self,
         expected_revision: u64,
         mut policy: ResourcePolicy,
     ) -> Result<ResourcePolicy, PolicyError> {
-        let mut store = self.store.lock().map_err(|_| PolicyError::Store)?;
-        let current = store.policy().map_err(|_| PolicyError::Store)?;
-        if current.revision != expected_revision {
-            return Err(PolicyError::Conflict {
-                current_revision: current.revision,
-            });
-        }
-        policy.revision = expected_revision.saturating_add(1);
-        policy.validate().map_err(PolicyError::Invalid)?;
-        store.save_policy(&policy).map_err(|_| PolicyError::Store)?;
-        Ok(policy)
+        self.with_store(move |store| {
+            let current = store.policy().map_err(|_| PolicyError::Store)?;
+            if current.revision != expected_revision {
+                return Err(PolicyError::Conflict {
+                    current_revision: current.revision,
+                });
+            }
+            policy.revision = expected_revision.saturating_add(1);
+            policy.validate().map_err(PolicyError::Invalid)?;
+            store.save_policy(&policy).map_err(|_| PolicyError::Store)?;
+            Ok(policy)
+        })
+        .await
+        .unwrap_or(Err(PolicyError::Store))
     }
 
-    pub fn alerts(&self) -> Vec<ResourceAlert> {
-        self.store
-            .lock()
-            .ok()
-            .and_then(|store| store.alerts().ok())
+    pub async fn alerts(&self) -> Vec<ResourceAlert> {
+        self.with_store(|store| store.alerts().unwrap_or_default())
+            .await
             .unwrap_or_default()
     }
 
-    pub fn pending_rollups(&self, limit: usize) -> Vec<ResourceRollup> {
-        self.store
-            .lock()
-            .ok()
-            .and_then(|store| store.pending_rollups(limit).ok())
+    pub async fn pending_rollups(&self, limit: usize) -> Vec<ResourceRollup> {
+        self.with_store(move |store| store.pending_rollups(limit).unwrap_or_default())
+            .await
             .unwrap_or_default()
     }
 
-    pub fn mark_rollups_enqueued(&self, buckets: &[i64]) {
-        if let Ok(mut store) = self.store.lock() {
-            let _ = store.mark_rollups_enqueued(buckets);
+    pub async fn mark_rollups_enqueued(&self, buckets: &[i64]) {
+        if buckets.is_empty() {
+            return;
         }
+        let buckets = buckets.to_vec();
+        let _ = self
+            .with_store(move |store| {
+                let _ = store.mark_rollups_enqueued(&buckets);
+            })
+            .await;
     }
 
-    pub fn pending_gaps(&self, limit: usize) -> Vec<(i64, ResourceGap)> {
-        self.store
-            .lock()
-            .ok()
-            .and_then(|store| store.pending_gaps(limit).ok())
+    pub async fn pending_gaps(&self, limit: usize) -> Vec<(i64, ResourceGap)> {
+        self.with_store(move |store| store.pending_gaps(limit).unwrap_or_default())
+            .await
             .unwrap_or_default()
     }
 
-    pub fn mark_gaps_enqueued(&self, ids: &[i64]) {
-        if let Ok(mut store) = self.store.lock() {
-            let _ = store.mark_gaps_enqueued(ids);
+    pub async fn mark_gaps_enqueued(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
         }
+        let ids = ids.to_vec();
+        let _ = self
+            .with_store(move |store| {
+                let _ = store.mark_gaps_enqueued(&ids);
+            })
+            .await;
     }
 }
 

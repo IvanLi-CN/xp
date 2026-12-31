@@ -4,9 +4,13 @@
 
 - 已实现：`/proc/net/tcp*` 有界分类采样、固定 runtime UID 解析、控制面监听项（含 wildcard）
   与 16,384 行截断。
-- 已实现：`tcp_connections.sqlite3` 1m raw、带 `connection_history_import_v1` marker 的旧 JSON
+- 已实现：`tcp_connections.sqlite3` 1m raw、带 `legacy_import_v1` marker 的旧 JSON
   一次性导入与 inbound-only 兼容镜像。
-- 已实现：5m / daily Rollup（逐桶增量重建，禁止跨源累加）、按保留期裁剪与 96 MiB 本地预算门禁。
+- 已实现：5m / daily Rollup（逐桶增量重建，禁止跨源累加）、按保留期裁剪与 96 MiB 本地预算门禁；
+  每次分钟写入后执行一次 64 页有界增量 vacuum（存量 `NONE` 库同样允许触发空间受限 `VACUUM` 切换），
+  达 80% 门禁前在 `spawn_blocking` 调用链内执行一次 512 页有界增量回收（`INCREMENTAL` 库）或
+  空间受限的 `VACUUM` 切换（存量 `NONE` 库），并启用 `auto_vacuum = INCREMENTAL`、
+  `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB`。
 - 已实现：`node_tcp_connections.v1` daily 投递、`KNOWN_SCHEMAS`/source/receiver/backfill 映射、
   `history.node-tcp-connections.v1` capability 与 node 删除 marker。
 - 已实现：Raft-backed `deleted_endpoints` registry，与 endpoint 删除同 operation 提交；

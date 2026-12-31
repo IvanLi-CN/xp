@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{collections::BTreeMap, fs};
 
 use chrono::{DateTime, Utc};
@@ -40,6 +40,7 @@ pub fn resource_history_capacity_preflight(
 
 pub(super) struct ResourceStore {
     connection: Option<Connection>,
+    data_dir: Option<PathBuf>,
 }
 
 impl ResourceStore {
@@ -47,7 +48,7 @@ impl ResourceStore {
         fs::create_dir_all(data_dir)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let connection = Connection::open(data_dir.join("resource_metrics.sqlite3"))?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+        crate::sqlite_maintenance::configure_local_sqlite(&connection)?;
         connection.pragma_update(None, "cache_size", -512_i64)?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS resource_rollups (\n\
@@ -84,11 +85,26 @@ impl ResourceStore {
         )?;
         Ok(Self {
             connection: Some(connection),
+            data_dir: Some(data_dir.to_path_buf()),
         })
     }
 
     pub(super) fn memory() -> Self {
-        Self { connection: None }
+        Self {
+            connection: None,
+            data_dir: None,
+        }
+    }
+
+    pub(super) fn maintain_sqlite(&self, allow_legacy_compact: bool) {
+        if let (Some(connection), Some(data_dir)) = (&self.connection, &self.data_dir) {
+            crate::sqlite_maintenance::maintain_local_sqlite(
+                connection,
+                data_dir,
+                crate::sqlite_maintenance::INCREMENTAL_VACUUM_PAGES,
+                allow_legacy_compact,
+            );
+        }
     }
 
     pub(super) fn is_persistent(&self) -> bool {
@@ -131,6 +147,7 @@ impl ResourceStore {
         )?;
         shed_excess_journal(&tx)?;
         tx.commit()?;
+        self.maintain_sqlite(true);
         Ok(())
     }
 
@@ -165,6 +182,9 @@ impl ResourceStore {
     }
 
     pub(super) fn mark_rollups_enqueued(&mut self, buckets: &[i64]) -> rusqlite::Result<()> {
+        if buckets.is_empty() {
+            return Ok(());
+        }
         let Some(connection) = self.connection.as_mut() else {
             return Ok(());
         };
@@ -175,7 +195,9 @@ impl ResourceStore {
                 params![bucket],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.maintain_sqlite(false);
+        Ok(())
     }
 
     pub(super) fn pending_gaps(&self, limit: usize) -> rusqlite::Result<Vec<(i64, ResourceGap)>> {
@@ -202,6 +224,9 @@ impl ResourceStore {
     }
 
     pub(super) fn mark_gaps_enqueued(&mut self, ids: &[i64]) -> rusqlite::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let Some(connection) = self.connection.as_mut() else {
             return Ok(());
         };
@@ -212,7 +237,9 @@ impl ResourceStore {
                 params![id],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.maintain_sqlite(false);
+        Ok(())
     }
 
     pub(super) fn history(
@@ -326,7 +353,9 @@ impl ResourceStore {
              )",
             params![MAX_ALERT_TRANSITIONS as i64],
         )?;
-        tx.commit()
+        tx.commit()?;
+        self.maintain_sqlite(true);
+        Ok(())
     }
 
     pub(super) fn gaps(&self) -> rusqlite::Result<Vec<ResourceGap>> {
@@ -636,6 +665,176 @@ mod tests {
             )
             .unwrap();
         assert!(oldest > 0, "the oldest buckets must be the ones dropped");
+    }
+
+    #[test]
+    fn resource_store_uses_incremental_vacuum_and_converts_legacy() {
+        let fresh = tempfile::tempdir().unwrap();
+        let store = ResourceStore::open(fresh.path()).unwrap();
+        let conn = store.connection.as_ref().unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            conn.query_row("PRAGMA journal_size_limit", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1024 * 1024
+        );
+        drop(store);
+
+        let legacy = tempfile::tempdir().unwrap();
+        let path = legacy.path().join("resource_metrics.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE resource_rollups (
+                bucket INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            INSERT INTO resource_rollups (bucket, payload) VALUES (60, '{\"keep\":true}');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut reopened = ResourceStore::open(legacy.path()).unwrap();
+        assert_eq!(
+            reopened
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        // Generate freelist pages and convert on the first rollup write, preserving bucket 60.
+        let buckets: Vec<i64> = (2..=41).map(|i| i * 60).collect();
+        for &bucket in &buckets {
+            let mut values = std::collections::BTreeMap::new();
+            values.insert(
+                "domain.cpu_busy_percent".to_string(),
+                RollupValue {
+                    min: Some(1.0),
+                    mean: Some(2.0),
+                    max: Some(3.0),
+                    last: Some(2.0),
+                    counter_delta: None,
+                    capability: Capability::Supported,
+                },
+            );
+            reopened
+                .save_rollup(&ResourceRollup {
+                    node_id: xp_test_fixtures::primary_node_id().to_owned(),
+                    bucket_start_unix_seconds: bucket,
+                    expected_samples: 4,
+                    captured_samples: 4,
+                    capability: Capability::Supported,
+                    values,
+                })
+                .unwrap();
+        }
+        let reopened_conn = reopened.connection.as_ref().unwrap();
+        assert_eq!(
+            reopened_conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let preserved: String = reopened_conn
+            .query_row(
+                "SELECT payload FROM resource_rollups WHERE bucket = 60",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, "{\"keep\":true}");
+        reopened
+            .connection
+            .as_ref()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE scratch(payload BLOB NOT NULL);
+                 INSERT INTO scratch VALUES(zeroblob(1048576));
+                 DROP TABLE scratch;",
+            )
+            .unwrap();
+        let free_before: i64 = reopened
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(free_before > 0);
+        reopened.mark_rollups_enqueued(&buckets).unwrap();
+        let free_after: i64 = reopened
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            free_after > 0 && free_after < free_before,
+            "expected bounded freelist drop: before={free_before}, after={free_after}"
+        );
+        assert!(
+            free_before - free_after <= 64,
+            "expected bounded reclaim <= 64: before={free_before}, after={free_after}"
+        );
+
+        // Verify allow_legacy_compact = false never compacts a legacy NONE database.
+        let none_dir = tempfile::tempdir().unwrap();
+        let none_path = none_dir.path().join("resource_metrics.sqlite3");
+        let none_conn = Connection::open(&none_path).unwrap();
+        none_conn
+            .execute_batch(
+                "CREATE TABLE resource_history_pending (
+                    bucket INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    enqueued INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO resource_history_pending (bucket, payload, enqueued)
+                VALUES (60, '{}', 0);",
+            )
+            .unwrap();
+        let mut none_store = ResourceStore {
+            connection: Some(none_conn),
+            data_dir: Some(none_dir.path().to_path_buf()),
+        };
+        none_store.mark_rollups_enqueued(&[]).unwrap();
+        assert_eq!(
+            none_store
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM resource_history_pending", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            1
+        );
+        none_store.mark_rollups_enqueued(&[60]).unwrap();
+        assert_eq!(
+            none_store
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM resource_history_pending", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            none_store
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 }
 
