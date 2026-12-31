@@ -206,5 +206,5 @@
 - `./contracts/http-apis.md`
 - `../../adr/0056-in-process-slint-client-shell.md`
 - `../../adr/0057-client-ingress-modes-and-socket-protection.md`
-- `../../adr/0059-virtual-lan-packet-demux-and-hub-relay.md`
-- `../../adr/0060-peer-key-enrollment-and-subnet-route-mounts.md`
+- `../../adr/0060-virtual-lan-packet-demux-and-hub-relay.md`
+- `../../adr/0061-peer-key-enrollment-and-subnet-route-mounts.md`

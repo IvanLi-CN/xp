@@ -449,8 +449,8 @@
 - [ADR 0054：客户端路由模式与规则引擎](../../adr/0054-client-routing-modes.md)
 - [ADR 0056：桌面与移动端同进程 Slint 界面壳](../../adr/0056-in-process-slint-client-shell.md)
 - [ADR 0057：客户端流量入口分层与出站套接字保护](../../adr/0057-client-ingress-modes-and-socket-protection.md)
-- [ADR 0059：每专网独立 TUN 接口与 xp-proxy 组网承载](../../adr/0059-virtual-lan-packet-demux-and-hub-relay.md)
-- [ADR 0060：单订阅公钥准入与 macOS 按需逐网段路由挂载](../../adr/0060-peer-key-enrollment-and-subnet-route-mounts.md)
+- [ADR 0060：每专网独立 TUN 接口与 xp-proxy 组网承载](../../adr/0060-virtual-lan-packet-demux-and-hub-relay.md)
+- [ADR 0061：单订阅公钥准入与 macOS 按需逐网段路由挂载](../../adr/0061-peer-key-enrollment-and-subnet-route-mounts.md)
 
 ## References
 

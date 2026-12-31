@@ -27,10 +27,10 @@
 ## Replacements / Background
 
 - 关键架构取舍已记录于：
-  - [ADR 0059](../../adr/0059-virtual-lan-packet-demux-and-hub-relay.md)：以每活跃专网独立 TUN
+  - [ADR 0060](../../adr/0060-virtual-lan-packet-demux-and-hub-relay.md)：以每活跃专网独立 TUN
     接口规避 XNU 缺乏 `RTA_PREFSRC` 与 Linux 无地址 TUN martian 限制，复用宿主机 `xp-proxy` 既有
     监听端口承载协议 v5 三层中继，明确 Linux 隔离转发边界。
-  - [ADR 0060](../../adr/0060-peer-key-enrollment-and-subnet-route-mounts.md)：在单条
+  - [ADR 0061](../../adr/0061-peer-key-enrollment-and-subnet-route-mounts.md)：在单条
     `subscription_token` URL 下通过 Ed25519 公钥上报、多节点候选扇出聚合与即时撤权收敛实现设备
     级强身份，并在 macOS 上解耦逐网段 `utunN` 挂载、区分易失路由与持久 `SCPreferences` 恢复及
     限定零 DNS 最高优先级保护豁免。

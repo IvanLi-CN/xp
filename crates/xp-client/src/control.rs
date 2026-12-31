@@ -1,4 +1,4 @@
-//! Control endpoint for `--role core` (ADR 0051, ADR 0059).
+//! Control endpoint for `--role core` (ADR 0051, ADR 0060).
 //!
 //! Uses bounded Unix `SCM_RIGHTS` framing (`1 MiB` cap) so `Prepare` snapshots never
 //! truncate while `AttachVlanTun` delivers kernel-owned `xpvN` descriptors to the

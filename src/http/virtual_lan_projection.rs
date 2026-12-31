@@ -1,5 +1,5 @@
 //! Virtual LAN section rendered for `GET /api/sub/{token}/xp-client` when a valid peer key
-//! header is present (ADR 0060).
+//! header is present (ADR 0061).
 
 use std::collections::HashMap;
 
