@@ -343,6 +343,11 @@
   If startup cannot create the additive summary keyset index for an external-history database,
   XP preserves its durable rows, exposes history storage as unavailable, and rejects history reads
   and writes rather than selecting a potentially stale JSON fallback.
+- Retention sweep generations: only a segment below the retention cutoff (the minute-retention
+  window) or behind the persisted sweep cursor marks a late follow-up generation; a delayed
+  segment inside the minute-detail window never marks retention dirty and never resets an
+  in-progress sweep. This keeps a draining source journal from restarting the sweep before it
+  reaches the cutoff and frees pages.
 - Incremental sync transport: accepted signed segment state is restored from the repository SQLite
   boundary. Summary, repair, initial-backfill and anti-entropy direct requests always use the target
   node's public HTTPS `api_base_url`; they do not select or probe a configured Mesh endpoint and do

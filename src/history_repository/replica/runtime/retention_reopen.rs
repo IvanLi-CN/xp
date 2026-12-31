@@ -1,3 +1,4 @@
+use super::super::RepositoryRetentionPolicy;
 use super::RepositoryReplicaRuntime;
 
 impl RepositoryReplicaRuntime {
@@ -6,11 +7,14 @@ impl RepositoryReplicaRuntime {
         segment: &crate::history_sync::CanonicalSegment,
         now_unix_seconds: u64,
     ) {
-        let historical =
-            segment.opened_at_unix_seconds().saturating_add(15 * 60) < now_unix_seconds;
-        if historical {
+        // Records younger than the retention cutoff keep minute detail and are never rewritten
+        // by a sweep, so a delayed but still-retained segment cannot re-enter a compacted
+        // bucket. Only a segment below the cutoff can arrive behind the compacted range.
+        let cutoff = now_unix_seconds
+            .saturating_sub(RepositoryRetentionPolicy::default().minute_retention_seconds());
+        if segment.closed_at_unix_seconds() < cutoff {
             // Historical data can arrive inside a bucket that retention already compacted.
-            // Re-run a bounded sweep instead of assuming the forward cursor covers it.
+            // Record a bounded follow-up sweep instead of assuming the forward cursor covers it.
             self.mark_retention_late_dirty();
             return;
         }
@@ -19,7 +23,7 @@ impl RepositoryReplicaRuntime {
         };
         let first = segment.first_cursor();
         let incoming = (
-            segment.opened_at_unix_seconds(),
+            segment.closed_at_unix_seconds(),
             first.source_node_id(),
             first.source_epoch(),
             first.stream(),
@@ -32,9 +36,10 @@ impl RepositoryReplicaRuntime {
             cursor.stream.as_str(),
             cursor.sequence,
         );
+        // The persisted cursor normally stays below the cutoff, so a segment at or above the
+        // cutoff only lands at or behind it after a clock rollback. Mark it late as well: its
+        // bucket may already be compacted and the next pass restarts to re-merge it.
         if incoming <= completed {
-            // A forward keyset pass must keep its progress. Record a bounded follow-up sweep
-            // instead of restarting the whole retained window on every historical segment.
             self.mark_retention_late_dirty();
         }
     }

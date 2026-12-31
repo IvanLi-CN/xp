@@ -246,3 +246,12 @@ repair 的源端保留边界证明。
   source 队列持续增长直到 `journal_capacity_guard`。修复：先记录流已见再跳过 `sequence == 0`
   的 fresh chain 起始段；同页内该流首个 segment 为 `sequence == 0` 时不再生成修复 gap，
   首个 segment 为 `sequence > 0` 且接收方无该 epoch 连续水位时仍按既有规则声明缺失前缀 gap。
+- 后续生产排查发现：`reopen_retention_compaction_for_late_record` 把任何超过 15 分钟的 segment
+  都当作迟到记录，而 retention 只改写超过 minute 保留窗口（3 天）的记录；积压的 18 小时级
+  source journal 被逐批接受时每次都登记迟到代次。`prune_sqlite_retention` 又在迟到代次变化时
+  立即把 `retention_compaction_cursor` 重置为 `None`，于是 sweep 在到达 cutoff 前被反复重启
+  （cursor lag 在约 50–130 天之间来回），`history.sqlite3` 长期贴着 9.9 GB 准入配额，
+  `WriteStopped(QuotaReached)` 阻塞所有 source 投递。修复：迟到判定改用 retention cutoff
+  与当前游标（窗口内的 segment 不再登记），进行中的 sweep 不再被反复重置，能够到达 cutoff
+  并释放空间；低于 cutoff 或落后于游标的历史 segment 仍触发一次有界后续 sweep 以重新合并
+  已压缩桶。
