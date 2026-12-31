@@ -685,13 +685,19 @@ impl ResourceMonitorHandle {
             // The local rollup table is what the panel reads; the journal is only a ship queue.
             // A saturated journal must not mark capture suspended, because doing so left every
             // chart permanently empty even though local history kept accumulating.
-            let save_result = self.store.lock().map_err(|_| ()).and_then(|mut store| {
-                store
-                    .is_persistent()
-                    .then_some(())
-                    .ok_or(())
-                    .and_then(|()| store.save_rollup(&rollup).map_err(|_| ()))
-            });
+            let store = Arc::clone(&self.store);
+            let rollup_to_save = rollup.clone();
+            let save_result = tokio::task::spawn_blocking(move || {
+                store.lock().map_err(|_| ()).and_then(|mut store| {
+                    store
+                        .is_persistent()
+                        .then_some(())
+                        .ok_or(())
+                        .and_then(|()| store.save_rollup(&rollup_to_save).map_err(|_| ()))
+                })
+            })
+            .await
+            .unwrap_or(Err(()));
             // A journal that is still full after shedding means the local store itself is
             // unhealthy, so let that keep the suspended marker.
             if save_result.is_err() {
@@ -739,28 +745,39 @@ impl ResourceMonitorHandle {
                     state.pending_gap.take()
                 };
                 if let Some(gap) = gap {
-                    let save_failed = self
-                        .store
-                        .lock()
-                        .map(|mut store| store.save_gap(&gap).is_err())
-                        .unwrap_or(true);
+                    let store = Arc::clone(&self.store);
+                    let gap_to_save = gap.clone();
+                    let save_failed = tokio::task::spawn_blocking(move || {
+                        store
+                            .lock()
+                            .map(|mut store| store.save_gap(&gap_to_save).is_err())
+                            .unwrap_or(true)
+                    })
+                    .await
+                    .unwrap_or(true);
                     if save_failed {
                         let mut state = self.inner.write().await;
                         state.pending_gap = Some(gap);
                     }
                 }
             }
-            if let Ok(mut store) = self.store.lock() {
-                for action in alert_actions {
-                    match action {
-                        ResourceAlertAction::Open(alert) => {
-                            let _ = store.save_alert(&alert);
-                        }
-                        ResourceAlertAction::Recover(id) => {
-                            let _ = store.clear_alert(&id);
+            if !alert_actions.is_empty() {
+                let store = Arc::clone(&self.store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut store) = store.lock() {
+                        for action in alert_actions {
+                            match action {
+                                ResourceAlertAction::Open(alert) => {
+                                    let _ = store.save_alert(&alert);
+                                }
+                                ResourceAlertAction::Recover(id) => {
+                                    let _ = store.clear_alert(&id);
+                                }
+                            }
                         }
                     }
-                }
+                })
+                .await;
             }
         }
         let _ = snapshot;

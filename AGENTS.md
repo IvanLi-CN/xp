@@ -384,9 +384,13 @@
   Repository path. systemd, OpenRC, and Docker/Compose upgrades must preserve that file together
   with `history.sqlite3`; no monitor sidecar or external `ping` command is supported. Linux ICMP
   datagram/raw capability is optional and fail-closed as `unsupported`, while HTTP/HTTPS/TCPING
-  remain available. Local `uptime.sqlite3` prunes already-enqueued (`enqueued = 1`) observations,
-  capture gaps, and ad-hoc runs older than 24 hours in bounded batches without touching pending
-  rows.
+  remain available. Local `uptime.sqlite3` runs a background maintenance worker (5-second initial
+  delay, 5-second drain interval, 60-second idle interval) in `spawn_blocking` that prunes
+  already-enqueued (`enqueued = 1`) observations and capture gaps older than 24 hours, ad-hoc
+  `uptime_runs` older than 24 hours (indexed by `(created_at_unix_seconds, run_id)` with no
+  `enqueued` column), and expired `uptime_draft_tests` (any state past their 15-minute expiry plus
+  15-minute tombstone window) plus expired `uptime_draft_test_idempotency` rows, capped at 1,000
+  rows per table per batch without touching pending observation or gap rows.
 - Resource Monitoring persists bounded minute Rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3`.
   It reads only fixed XP, active ingress runtime, cloudflared, and canary identities: configured
   systemd cgroups, fixed OpenRC supervisor PID files and direct children, or the official container
@@ -409,8 +413,14 @@
   subject detail at query time while node totals and class series stay immutable historical
   facts. systemd, OpenRC, and Docker/Compose upgrades must preserve both files. Node-local
   `uptime.sqlite3`, `resource_metrics.sqlite3`, and `tcp_connections.sqlite3` use
-  `auto_vacuum = INCREMENTAL`, bounded incremental vacuum, `journal_size_limit = 1 MiB`, and a
-  space-guarded one-time conversion from legacy `NONE` mode.
+  `auto_vacuum = INCREMENTAL` on new databases, `wal_autocheckpoint = 256`,
+  `journal_size_limit = 1 MiB`, and bounded post-commit incremental vacuum (64 pages idle, 512
+  pages while draining). `tcp_connections.sqlite3` attempts bounded reclamation before its 80%
+  (`76.8 MiB`) budget guard rejects a new minute. Legacy `NONE` databases run a one-time
+  space-guarded `VACUUM` conversion only when `live_bytes <= 32 MiB` and free space on both
+  `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`, `TMPDIR`,
+  `/var/tmp`, `/usr/tmp`, `/tmp`, `.`) is at least `3 * live_bytes + 32 MiB`; `uptime.sqlite3`
+  waits until the current expiry batch deletes fewer than 1,000 rows per table.
 - XP source-delivery history is a durable SQLite outbox with a fixed 128 MiB or 20,000-segment cap.
   Live capture and replay release their duplicate in-memory wire window before receiver rollback
   checkpoints; SQLite retains unacknowledged wires until real ACK, while JSON fallback keeps them.

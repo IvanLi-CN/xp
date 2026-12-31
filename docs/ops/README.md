@@ -1352,9 +1352,8 @@ Notes:
   and delivery observability coalesce to a five-minute boundary; an unchanged retention page whose
   expiry probe is empty writes no history rows and still prunes expired repair-cache segments
   (the page does not trigger its own write; the next control-state commit persists it), and
-  delivery ACKs do not rewrite
-  the control snapshot per page. A terminal stream quarantine or original-source
-  identity binding rides the ACK transaction.
+  delivery ACKs do not rewrite the control snapshot per page. A terminal stream quarantine or
+  original-source identity binding rides the ACK transaction.
   Pending-head status reads indexed cursor columns; a legacy head with an empty cursor may read
   its signed wire once. The source-delivery outbox is additionally
   bounded at 128 MiB or 20,000 segments; at 80% either limit source capture pauses with durable
@@ -1364,6 +1363,18 @@ Notes:
   coverage, watermarks, gaps, clock skew and `complete` / `partial` / `local_only` query quality
   through the admin repository endpoints; requests have a bounded range, page size and cursor, so
   the endpoints are not an arbitrary SQL or bulk-export interface.
+- Unlike `history.sqlite3`, the three node-local SQLite stores (`uptime.sqlite3`,
+  `resource_metrics.sqlite3`, and `tcp_connections.sqlite3`) enable `auto_vacuum = INCREMENTAL`
+  on new databases, `wal_autocheckpoint = 256`, `journal_size_limit = 1 MiB`, and bounded
+  post-commit incremental vacuum (64 pages idle, 512 pages while draining). `uptime.sqlite3`
+  prunes already-enqueued (`enqueued = 1`) observations and capture gaps older than 24 hours,
+  ad-hoc `uptime_runs` older than 24 hours, and expired `uptime_draft_tests` (any state past
+  expiry plus a 15-minute tombstone window) in batches of 1,000 rows per table.
+  `tcp_connections.sqlite3` attempts bounded reclamation before its 80% (`76.8 MiB`) budget
+  guard rejects new minutes. Legacy `auto_vacuum = NONE` copies of those three node-local stores
+  run a one-time `VACUUM` conversion only when `live_bytes <= 32 MiB` and free space on both
+  `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`, `TMPDIR`,
+  `/var/tmp`, `/usr/tmp`, `/tmp`, `.`) is at least `3 * live_bytes + 32 MiB`.
 - 缺口报告必须先分类：仍有原始 wire、source journal 或 Ready 副本可验证的为
   `recoverable_gap`，应继续 recovery；经过正式来源、签名和保留边界证据确认无法恢复的为
   `permanent_gap`，属于设计允许的历史不完整性，必须保留并让受影响查询维持 `partial` 与

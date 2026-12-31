@@ -54,6 +54,7 @@ pub(super) async fn admin_get_service_monitor_history(
     let mut expected_observer_counts_by_slot = BTreeMap::<u64, u32>::new();
     let mut expected_slot_ranges = BTreeSet::<ExpectedSlotRange>::new();
     let mut missing_expected_snapshot = false;
+    let mut repository_latest_observed_at: Option<u64> = None;
     if repository_selected {
         for record in repository.records() {
             if record.schema_id() != UPTIME_HISTORY_SCHEMA {
@@ -89,6 +90,11 @@ pub(super) async fn admin_get_service_monitor_history(
             let observed_at = payload
                 .bucket_start_unix_seconds
                 .unwrap_or_else(|| record.observed_at_unix_seconds());
+            let record_observed_at = record.observed_at_unix_seconds();
+            repository_latest_observed_at = Some(
+                repository_latest_observed_at
+                    .map_or(record_observed_at, |cur| cur.max(record_observed_at)),
+            );
             let bucket_start = observed_at / seconds * seconds;
             buckets
                 .entry(bucket_start)
@@ -219,22 +225,31 @@ pub(super) async fn admin_get_service_monitor_history(
         .latest(&monitor_id)
         .await
         .map_err(super::storage_error)?;
+    let latest_observed_at = resolve_history_watermark(
+        latest
+            .as_ref()
+            .map(|observation| observation.observed_at_unix_seconds),
+        repository_latest_observed_at,
+    );
     Ok(Json(ServiceMonitorHistoryResponse {
         monitor_id,
         resolution,
         coverage_percent: (expected > 0).then(|| executed as f64 * 100.0 / expected as f64),
-        watermark_unix_seconds: latest
-            .as_ref()
-            .map(|observation| observation.observed_at_unix_seconds),
-        freshness_seconds: latest
-            .as_ref()
-            .map(|observation| now.saturating_sub(observation.observed_at_unix_seconds)),
+        watermark_unix_seconds: latest_observed_at,
+        freshness_seconds: latest_observed_at.map(|ts| now.saturating_sub(ts)),
         quality,
         points,
         truncated,
         gaps,
         skew_seconds: 0,
     }))
+}
+
+fn resolve_history_watermark(
+    local_latest: Option<u64>,
+    repository_latest: Option<u64>,
+) -> Option<u64> {
+    local_latest.or(repository_latest)
 }
 
 fn collect_expected_slots(
@@ -632,5 +647,12 @@ mod tests {
             expected_observations_in_bucket(&BTreeMap::new(), &ranges, 60, 180, true),
             3
         );
+    }
+
+    #[test]
+    fn resolve_history_watermark_falls_back_to_repository_when_local_empty() {
+        assert_eq!(resolve_history_watermark(Some(200), Some(120)), Some(200));
+        assert_eq!(resolve_history_watermark(None, Some(120)), Some(120));
+        assert_eq!(resolve_history_watermark(None, None), None);
     }
 }

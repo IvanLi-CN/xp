@@ -137,22 +137,28 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
     });
 }
 
+fn maintenance_sleep_secs(
+    result: &Result<super::retention::MaintenanceOutcome, rusqlite::Error>,
+) -> u64 {
+    match result {
+        Ok(outcome) if outcome.needs_drain() => MAINTENANCE_DRAIN_INTERVAL_SECS,
+        Ok(_) => MAINTENANCE_IDLE_INTERVAL_SECS,
+        Err(error) => {
+            tracing::warn!(%error, "uptime retention maintenance failed");
+            MAINTENANCE_IDLE_INTERVAL_SECS
+        }
+    }
+}
+
 fn spawn_uptime_maintenance_worker(uptime: UptimeHandle) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
         loop {
             let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
-            let sleep_secs = match uptime
+            let result = uptime
                 .maintain_retention(now, LOCAL_UPTIME_RETENTION_SECONDS)
-                .await
-            {
-                Ok(outcome) if outcome.needs_drain() => MAINTENANCE_DRAIN_INTERVAL_SECS,
-                Ok(_) => MAINTENANCE_IDLE_INTERVAL_SECS,
-                Err(error) => {
-                    tracing::warn!(%error, "uptime retention maintenance failed");
-                    MAINTENANCE_IDLE_INTERVAL_SECS
-                }
-            };
+                .await;
+            let sleep_secs = maintenance_sleep_secs(&result);
             tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
         }
     });
@@ -548,7 +554,10 @@ pub(super) fn is_scheduled_on_local_node(
 #[cfg(test)]
 mod tests {
     use super::{
-        InFlightSlotGuard, SlotCheck, run_due_monitor, settle_after_wait, wait_for_slot_open,
+        InFlightSlotGuard, LOCAL_UPTIME_RETENTION_SECONDS, MAINTENANCE_DRAIN_INTERVAL_SECS,
+        MAINTENANCE_IDLE_INTERVAL_SECS, MAINTENANCE_INITIAL_DELAY_SECS, SlotCheck,
+        maintenance_sleep_secs, run_due_monitor, settle_after_wait,
+        spawn_uptime_maintenance_worker, wait_for_slot_open,
     };
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -642,5 +651,93 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[test]
+    fn maintenance_sleep_secs_drains_on_rows_or_free_pages_and_idles_otherwise() {
+        use super::super::retention::MaintenanceOutcome;
+        let idle = Ok(MaintenanceOutcome::default());
+        assert_eq!(
+            maintenance_sleep_secs(&idle),
+            MAINTENANCE_IDLE_INTERVAL_SECS
+        );
+        let more_rows = Ok(MaintenanceOutcome {
+            has_more_rows: true,
+            ..MaintenanceOutcome::default()
+        });
+        assert_eq!(
+            maintenance_sleep_secs(&more_rows),
+            MAINTENANCE_DRAIN_INTERVAL_SECS
+        );
+        let more_pages = Ok(MaintenanceOutcome {
+            has_more_free_pages: true,
+            ..MaintenanceOutcome::default()
+        });
+        assert_eq!(
+            maintenance_sleep_secs(&more_pages),
+            MAINTENANCE_DRAIN_INTERVAL_SECS
+        );
+        let err = Err(rusqlite::Error::InvalidQuery);
+        assert_eq!(maintenance_sleep_secs(&err), MAINTENANCE_IDLE_INTERVAL_SECS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_worker_prunes_after_initial_delay() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let handle = super::super::UptimeHandle::load(dir.path()).unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let old = now - LOCAL_UPTIME_RETENTION_SECONDS - 600;
+        let obs = crate::uptime_monitor::Observation {
+            monitor_id: "monitor".to_owned(),
+            revision: 1,
+            observer_node_id: "node".to_owned(),
+            observer_set_node_ids: vec!["node".to_owned()],
+            expected_observer_count: 1,
+            slot_unix_seconds: old,
+            observed_at_unix_seconds: old,
+            outcome: crate::uptime_monitor::ObservationOutcome::Success,
+            error: None,
+            latency_ms: Some(xp_test_fixtures::number_value4()),
+            status_code: Some(200),
+            packet_loss_percent: 0,
+            ad_hoc: false,
+        };
+        handle
+            .record_with_id("old-obs".to_owned(), obs)
+            .await
+            .unwrap();
+        handle.mark_enqueued(&["old-obs".to_owned()]).await.unwrap();
+
+        spawn_uptime_maintenance_worker(handle.clone());
+        tokio::task::yield_now().await;
+        assert_eq!(
+            handle
+                .observations("monitor", 0, now, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        tokio::time::advance(Duration::from_secs(MAINTENANCE_INITIAL_DELAY_SECS)).await;
+        for _ in 0..200 {
+            if handle
+                .observations("monitor", 0, now, 10)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            handle
+                .observations("monitor", 0, now, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

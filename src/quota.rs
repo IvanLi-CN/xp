@@ -294,25 +294,36 @@ async fn run_quota_tick_at_with_source(
         ) {
             warn!(%err, "quota tick: failed to persist tcp connection usage snapshot");
         }
-        if let Some(sample) = full_site_sample.as_ref() {
-            let legacy_usage = store_guard.tcp_connection_usage().clone();
-            match persist_connections_minute(
-                &config.data_dir,
-                &local_node_id,
-                sample_minute,
-                &legacy_usage,
-                Some(sample),
-            ) {
-                Ok(false) => {
+        let legacy_usage = full_site_sample
+            .as_ref()
+            .map(|_| store_guard.tcp_connection_usage().clone());
+        drop(store_guard);
+        if let (Some(sample), Some(legacy_usage)) = (full_site_sample, legacy_usage) {
+            let data_dir = config.data_dir.clone();
+            let node_id = local_node_id.clone();
+            match tokio::task::spawn_blocking(move || {
+                persist_connections_minute(
+                    &data_dir,
+                    &node_id,
+                    sample_minute,
+                    &legacy_usage,
+                    Some(&sample),
+                )
+            })
+            .await
+            {
+                Ok(Ok(false)) => {
                     warn!("quota tick: tcp connection history reached its local budget");
                 }
-                Ok(true) => {}
-                Err(err) => {
+                Ok(Ok(true)) => {}
+                Ok(Err(err)) => {
                     warn!(%err, "quota tick: failed to persist full-site tcp connection sample");
+                }
+                Err(err) => {
+                    warn!(%err, "quota tick: tcp connection history worker panicked");
                 }
             }
         }
-        drop(store_guard);
     }
 
     // A native runtime has no online-IP source at all; record that state even when

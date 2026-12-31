@@ -101,13 +101,13 @@ impl ResourceStore {
         }
     }
 
-    fn maintain_sqlite(&self) {
+    fn maintain_sqlite(&self, allow_legacy_compact: bool) {
         if let (Some(connection), Some(data_dir)) = (&self.connection, &self.data_dir) {
-            crate::sqlite_maintenance::maintain_local_sqlite_best_effort(
+            crate::sqlite_maintenance::maintain_local_sqlite(
                 connection,
                 data_dir,
                 crate::sqlite_maintenance::INCREMENTAL_VACUUM_PAGES,
-                true,
+                allow_legacy_compact,
             );
         }
     }
@@ -152,7 +152,7 @@ impl ResourceStore {
         )?;
         shed_excess_journal(&tx)?;
         tx.commit()?;
-        self.maintain_sqlite();
+        self.maintain_sqlite(true);
         Ok(())
     }
 
@@ -198,7 +198,7 @@ impl ResourceStore {
             )?;
         }
         tx.commit()?;
-        self.maintain_sqlite();
+        self.maintain_sqlite(false);
         Ok(())
     }
 
@@ -237,7 +237,7 @@ impl ResourceStore {
             )?;
         }
         tx.commit()?;
-        self.maintain_sqlite();
+        self.maintain_sqlite(false);
         Ok(())
     }
 
@@ -353,7 +353,7 @@ impl ResourceStore {
             params![MAX_ALERT_TRANSITIONS as i64],
         )?;
         tx.commit()?;
-        self.maintain_sqlite();
+        self.maintain_sqlite(true);
         Ok(())
     }
 
@@ -428,7 +428,7 @@ impl ResourceStore {
             )",
             params![MAX_ALERT_TRANSITIONS as i64],
         )?;
-        self.maintain_sqlite();
+        self.maintain_sqlite(true);
         Ok(())
     }
 
@@ -687,19 +687,86 @@ mod tests {
         let legacy = tempfile::tempdir().unwrap();
         let path = legacy.path().join("resource_metrics.sqlite3");
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE legacy_marker(id INTEGER PRIMARY KEY);")
-            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE resource_rollups (
+                bucket INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL
+            );
+            INSERT INTO resource_rollups (bucket, payload) VALUES (60, '{\"keep\":true}');",
+        )
+        .unwrap();
         drop(conn);
 
-        let reopened = ResourceStore::open(legacy.path()).unwrap();
+        let mut reopened = ResourceStore::open(legacy.path()).unwrap();
+        let reopened_conn = reopened.connection.as_ref().unwrap();
         assert_eq!(
-            reopened
-                .connection
-                .as_ref()
-                .unwrap()
+            reopened_conn
                 .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
             2
+        );
+        let preserved: String = reopened_conn
+            .query_row(
+                "SELECT payload FROM resource_rollups WHERE bucket = 60",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, "{\"keep\":true}");
+
+        // Generate freelist pages and verify mark_rollups_enqueued triggers bounded reclamation.
+        let buckets: Vec<i64> = (1..=40).map(|i| i * 60).collect();
+        for &bucket in &buckets {
+            let mut values = std::collections::BTreeMap::new();
+            values.insert(
+                "domain.cpu_busy_percent".to_string(),
+                RollupValue {
+                    min: Some(1.0),
+                    mean: Some(2.0),
+                    max: Some(3.0),
+                    last: Some(2.0),
+                    counter_delta: None,
+                    capability: Capability::Supported,
+                },
+            );
+            reopened
+                .save_rollup(&ResourceRollup {
+                    node_id: xp_test_fixtures::primary_node_id().to_owned(),
+                    bucket_start_unix_seconds: bucket,
+                    expected_samples: 4,
+                    captured_samples: 4,
+                    capability: Capability::Supported,
+                    values,
+                })
+                .unwrap();
+        }
+        reopened
+            .connection
+            .as_ref()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE scratch(payload BLOB NOT NULL);
+                 INSERT INTO scratch VALUES(zeroblob(1048576));
+                 DROP TABLE scratch;",
+            )
+            .unwrap();
+        let free_before: i64 = reopened
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(free_before > 0);
+        reopened.mark_rollups_enqueued(&buckets).unwrap();
+        let free_after: i64 = reopened
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            free_after < free_before,
+            "expected freelist drop: before={free_before}, after={free_after}"
         );
     }
 }

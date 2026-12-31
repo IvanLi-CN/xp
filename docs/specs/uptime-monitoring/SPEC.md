@@ -84,10 +84,14 @@ Raft 也不应承载高频 Observation。
   连续范围记录为 gap，不得探测后丢弃或把缺口伪装成未排期。
 - uptime observation backlog 上限为 64 MiB 或 100,000 条，以先到者为准；压缩 gap
   range backlog 也以 100,000 条为界；两者都在 80% 停止新采集，并低于 60% 后恢复。
-- `uptime.sqlite3` 仅在本地保留已入队（`enqueued = 1`）的观测记录、压缩 gap 与 ad-hoc
-  run 24 小时，由后台任务按有界批次（1,000 条）清理而不触碰未入队积压；该库启用
-  `auto_vacuum = INCREMENTAL`、有界增量 vacuum 与 `journal_size_limit = 1 MiB`，存量
-  `NONE` 库在积压清空且磁盘余量充足时自动一次性切换。
+- `uptime.sqlite3` 仅在本地保留已入队（`enqueued = 1`）的观测记录与压缩 gap 24 小时，并清理创建时间超过 24 小时的
+  ad-hoc `uptime_runs`（该表无 `enqueued` 列，按 `(created_at_unix_seconds, run_id)` 索引）及超过过期时间加 15
+  分钟墓碑窗口的 `uptime_draft_tests`（不限状态）与过期 `uptime_draft_test_idempotency`。后台任务在
+  `spawn_blocking` 中运行（初始延迟 5 秒、排空 5 秒、空闲 60 秒），观测/gap/run 每表每批最多删 1,000 条且不触碰
+  未入队积压。该库新库启用 `auto_vacuum = INCREMENTAL`，配置 `wal_autocheckpoint = 256`、
+  `journal_size_limit = 1 MiB` 与有界增量 vacuum（空闲 64 页、排空 512 页）；存量 `NONE` 库在本轮过期清理每表少于
+  1,000 条、活跃字节 `<= 32 MiB` 且 `XP_DATA_DIR` 与 SQLite 可写临时目录（`SQLITE_TMPDIR`、`TMPDIR`、
+  `/var/tmp`、`/usr/tmp`、`/tmp`、`.`）可用空间均 `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM` 切换。
 - Observation stream 为 `service_monitor_observation-v1`，
   复用签名、cursor、ack 与 fork 防护。
 - REQ-MONITOR-ROLLUP: Repository 以 source epoch、stream、sequence 幂等接收，并保存完整已知
@@ -103,7 +107,8 @@ Raft 也不应承载高频 Observation。
 - 当前状态只使用最新、同 revision 且 Observer Set 完整的 Slot；缺少任一 Observer 或最新完整
   Slot 超过约两个周期时为 `unknown`；`capture_suspended` 是独立采集状态。
 - 查询必须返回 complete、partial 或 local_only，
-  以及 coverage、watermark、gap、skew、freshness。
+  以及 coverage、watermark、gap、skew、freshness；本地 `uptime.sqlite3` 无最新观测时（如停采超过 24 小时且本地已清理），
+  `history` 的 watermark 与 freshness 回退至所选 Repository 响应中的最新观测时间。
 - `subject_node_id` 节点作用域查询只保留该节点自己的 stream（含其 uptime observer
   stream 的 watermark 与 gap）；显式 uptime schema 的 monitor 查询保留全部 observer
   的 uptime stream。

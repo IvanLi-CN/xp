@@ -17,6 +17,13 @@ const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 const COMPACT_MAX_LIVE_BYTES: u64 = 32 * 1024 * 1024;
 const COMPACT_SAFETY_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
 const COMPACT_LIVE_MULTIPLIER: u64 = 3;
+const SQLITE_UNIX_TEMP_FALLBACKS: [&str; 4] = ["/var/tmp", "/usr/tmp", "/tmp", "."];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MaintenanceStep {
+    pub(crate) has_more_free_pages: bool,
+    pub(crate) converted_auto_vacuum: bool,
+}
 
 /// Applies bounded WAL and incremental-vacuum defaults to a node-local SQLite store.
 ///
@@ -63,7 +70,7 @@ pub(crate) fn reclaim_free_pages(
     Ok(remaining > 0)
 }
 
-pub(crate) fn available_bytes(path: &Path) -> io::Result<u64> {
+fn available_bytes(path: &Path) -> io::Result<u64> {
     let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "sqlite path contains NUL"))?;
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -79,21 +86,37 @@ pub(crate) fn available_bytes(path: &Path) -> io::Result<u64> {
     Ok(available_blocks.saturating_mul(stats.f_frsize))
 }
 
-fn sqlite_temp_dir() -> PathBuf {
-    for key in ["SQLITE_TMPDIR", "TMPDIR"] {
-        if let Some(value) = std::env::var_os(key)
-            && !value.is_empty()
-        {
-            let path = PathBuf::from(value);
-            if path.is_dir() {
-                return path;
-            }
-        }
+fn is_writable_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
     }
-    std::env::temp_dir()
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-pub(crate) fn compact_allowed_for_space(live_bytes: u64, data_avail: u64, temp_avail: u64) -> bool {
+fn sqlite_temp_dir_from(env_dirs: &[PathBuf], fallbacks: &[&Path]) -> Option<PathBuf> {
+    env_dirs
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(fallbacks.iter().copied())
+        .find(|path| is_writable_dir(path))
+        .map(Path::to_path_buf)
+}
+
+fn sqlite_temp_dir() -> Option<PathBuf> {
+    let env_dirs: Vec<PathBuf> = ["SQLITE_TMPDIR", "TMPDIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let fallbacks = SQLITE_UNIX_TEMP_FALLBACKS.map(Path::new);
+    sqlite_temp_dir_from(&env_dirs, &fallbacks)
+}
+
+fn compact_allowed_for_space(live_bytes: u64, data_avail: u64, temp_avail: u64) -> bool {
     if live_bytes > COMPACT_MAX_LIVE_BYTES {
         return false;
     }
@@ -128,7 +151,10 @@ pub(crate) fn maybe_enable_incremental_vacuum(
             return Ok(false);
         }
     };
-    let temp_dir = sqlite_temp_dir();
+    let Some(temp_dir) = sqlite_temp_dir() else {
+        tracing::debug!("skipping legacy SQLite compaction; no writable temp dir found");
+        return Ok(false);
+    };
     let temp_avail = match available_bytes(&temp_dir) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -157,65 +183,71 @@ pub(crate) fn maybe_enable_incremental_vacuum(
 }
 
 /// Runs post-commit incremental reclamation or guarded legacy conversion without failing callers.
-pub(crate) fn maintain_local_sqlite(connection: &Connection, data_dir: &Path) -> bool {
-    maintain_local_sqlite_best_effort(connection, data_dir, INCREMENTAL_VACUUM_PAGES, true)
+pub(crate) fn maintain_local_sqlite(
+    connection: &Connection,
+    data_dir: &Path,
+    pages: u32,
+    allow_legacy_compact: bool,
+) -> MaintenanceStep {
+    let auto_vacuum =
+        match connection.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0)) {
+            Ok(mode) => mode,
+            Err(error) => {
+                tracing::warn!(%error, "failed to inspect local SQLite auto_vacuum mode");
+                return MaintenanceStep::default();
+            }
+        };
+    if auto_vacuum == AUTO_VACUUM_INCREMENTAL {
+        let has_more_free_pages = match reclaim_free_pages(connection, pages) {
+            Ok(more) => more,
+            Err(error) => {
+                tracing::warn!(%error, "deferred local SQLite incremental vacuum");
+                false
+            }
+        };
+        MaintenanceStep {
+            has_more_free_pages,
+            converted_auto_vacuum: false,
+        }
+    } else if auto_vacuum == AUTO_VACUUM_NONE && allow_legacy_compact {
+        let converted_auto_vacuum = match maybe_enable_incremental_vacuum(connection, data_dir) {
+            Ok(converted) => converted,
+            Err(error) => {
+                tracing::warn!(%error, "deferred legacy local SQLite auto_vacuum conversion");
+                false
+            }
+        };
+        MaintenanceStep {
+            has_more_free_pages: false,
+            converted_auto_vacuum,
+        }
+    } else {
+        MaintenanceStep::default()
+    }
 }
 
 /// Same as [`maintain_local_sqlite`], deriving the directory from the SQLite connection path.
-pub(crate) fn maintain_local_sqlite_conn(connection: &Connection) -> bool {
+pub(crate) fn maintain_local_sqlite_conn(connection: &Connection, pages: u32) -> MaintenanceStep {
     let Some(data_dir) = connection
         .path()
         .map(Path::new)
         .and_then(Path::parent)
         .filter(|path| !path.as_os_str().is_empty())
     else {
-        return false;
+        return MaintenanceStep::default();
     };
-    maintain_local_sqlite(connection, data_dir)
-}
-
-/// Runs post-commit incremental reclamation or guarded legacy conversion without failing callers.
-pub(crate) fn maintain_local_sqlite_best_effort(
-    connection: &Connection,
-    data_dir: &Path,
-    pages: u32,
-    allow_legacy_compact: bool,
-) -> bool {
-    let auto_vacuum =
-        match connection.query_row("PRAGMA auto_vacuum", [], |row| row.get::<_, i64>(0)) {
-            Ok(mode) => mode,
-            Err(error) => {
-                tracing::warn!(%error, "failed to inspect local SQLite auto_vacuum mode");
-                return false;
-            }
-        };
-    if auto_vacuum == AUTO_VACUUM_INCREMENTAL {
-        match reclaim_free_pages(connection, pages) {
-            Ok(more) => more,
-            Err(error) => {
-                tracing::warn!(%error, "deferred local SQLite incremental vacuum");
-                false
-            }
-        }
-    } else if auto_vacuum == AUTO_VACUUM_NONE && allow_legacy_compact {
-        if let Err(error) = maybe_enable_incremental_vacuum(connection, data_dir) {
-            tracing::warn!(%error, "deferred legacy local SQLite auto_vacuum conversion");
-        }
-        false
-    } else {
-        false
-    }
+    maintain_local_sqlite(connection, data_dir, pages, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
-    use std::collections::BTreeMap;
 
-    use crate::tcp_connection_history::{
-        ConnectionClass, FullSiteMinuteSample, TcpConnectionHistoryStore,
-    };
+    fn wal_bytes(dir: &Path, file: &str) -> u64 {
+        std::fs::metadata(dir.join(format!("{file}-wal")))
+            .map(|meta| meta.len())
+            .unwrap_or_default()
+    }
 
     #[test]
     fn configure_local_sqlite_sets_incremental_vacuum_and_journal_limit() {
@@ -321,61 +353,117 @@ mod tests {
     #[test]
     fn compact_allowed_for_space_guards_small_disks_and_large_live_sets() {
         let mib = 1024 * 1024;
-        assert!(!compact_allowed_for_space(48 * mib, 500 * mib, 500 * mib));
-        assert!(!compact_allowed_for_space(10 * mib, 61 * mib, 200 * mib));
-        assert!(!compact_allowed_for_space(10 * mib, 200 * mib, 61 * mib));
-        assert!(compact_allowed_for_space(5 * mib, 125 * mib, 125 * mib));
-        assert!(!compact_allowed_for_space(49 * mib, 125 * mib, 125 * mib));
+        assert!(compact_allowed_for_space(32 * mib, 128 * mib, 128 * mib));
+        assert!(!compact_allowed_for_space(
+            32 * mib + 1,
+            500 * mib,
+            500 * mib
+        ));
+        assert!(!compact_allowed_for_space(
+            10 * mib,
+            62 * mib - 1,
+            200 * mib
+        ));
+        assert!(!compact_allowed_for_space(
+            10 * mib,
+            200 * mib,
+            62 * mib - 1
+        ));
+        assert!(compact_allowed_for_space(10 * mib, 62 * mib, 62 * mib));
     }
 
     #[test]
-    fn tcp_connection_history_store_uses_incremental_vacuum_and_converts_legacy() {
-        let fresh_dir = tempfile::tempdir().unwrap();
-        let _store = TcpConnectionHistoryStore::open(fresh_dir.path()).unwrap();
-        let fresh_conn =
-            Connection::open(fresh_dir.path().join("tcp_connections.sqlite3")).unwrap();
+    fn maybe_enable_incremental_vacuum_fails_closed_when_data_dir_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE items(id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(conn);
+
+        let conn = Connection::open(&path).unwrap();
+        configure_local_sqlite(&conn).unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(!maybe_enable_incremental_vacuum(&conn, &missing).unwrap());
         assert_eq!(
-            fresh_conn
-                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+            conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            AUTO_VACUUM_INCREMENTAL
+            AUTO_VACUUM_NONE
         );
-        assert_eq!(
-            fresh_conn
-                .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
-                .unwrap()
-                .to_ascii_lowercase(),
-            "wal"
+    }
+
+    #[test]
+    fn sqlite_temp_dir_follows_unix_priority_and_requires_writable_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let selected = sqlite_temp_dir_from(
+            &[missing.clone(), first.path().to_path_buf()],
+            &[second.path()],
         );
-        drop(fresh_conn);
+        assert_eq!(selected.as_deref(), Some(first.path()));
 
-        let legacy_dir = tempfile::tempdir().unwrap();
-        let legacy_path = legacy_dir.path().join("tcp_connections.sqlite3");
-        let legacy_conn = Connection::open(&legacy_path).unwrap();
-        legacy_conn
-            .execute_batch("CREATE TABLE legacy_marker(id INTEGER PRIMARY KEY);")
-            .unwrap();
-        drop(legacy_conn);
+        let fallback = sqlite_temp_dir_from(&[missing.clone()], &[&missing, second.path()]);
+        assert_eq!(fallback.as_deref(), Some(second.path()));
 
-        let mut legacy_store = TcpConnectionHistoryStore::open(legacy_dir.path()).unwrap();
-        let mut counts = BTreeMap::new();
-        counts.insert((ConnectionClass::Inbound, "ep-1".to_owned()), 2);
-        let sample =
-            FullSiteMinuteSample::new(counts, false, false, vec![ConnectionClass::Inbound]);
-        let minute = chrono::Utc
-            .with_ymd_and_hms(2026, 12, 30, 12, 0, 0)
-            .unwrap();
-        legacy_store
-            .record_minute("node-1", minute, &sample)
-            .unwrap();
-        drop(legacy_store);
+        let none = sqlite_temp_dir_from(&[missing.clone()], &[&missing]);
+        assert!(none.is_none());
+    }
 
-        let check = Connection::open(&legacy_path).unwrap();
-        assert_eq!(
-            check
-                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            AUTO_VACUUM_INCREMENTAL
-        );
+    #[test]
+    fn wal_retention_truncates_wal_and_preserves_pinned_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "wal_test.sqlite3";
+        let path = dir.path().join(file);
+        let conn = Connection::open(&path).unwrap();
+        configure_local_sqlite(&conn).unwrap();
+        conn.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY, payload BLOB NOT NULL);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO kv(key, payload) VALUES('k', ?1)",
+            [b"before".as_slice()],
+        )
+        .unwrap();
+
+        let reader =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let old: Vec<u8> = reader
+            .query_row("SELECT payload FROM kv WHERE key = 'k'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old, b"before");
+
+        let large = vec![9u8; 8 * 1024 * 1024];
+        conn.execute(
+            "INSERT OR REPLACE INTO kv(key, payload) VALUES('k', ?1)",
+            [&large],
+        )
+        .unwrap();
+        assert!(wal_bytes(dir.path(), file) > RETAINED_JOURNAL_BYTES as u64);
+        let still_old: Vec<u8> = reader
+            .query_row("SELECT payload FROM kv WHERE key = 'k'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still_old, b"before");
+
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        conn.execute(
+            "INSERT OR REPLACE INTO kv(key, payload) VALUES('k', ?1)",
+            [b"small".as_slice()],
+        )
+        .unwrap();
+        for index in 0..4 {
+            conn.execute(
+                "INSERT OR REPLACE INTO kv(key, payload) VALUES('u', ?1)",
+                [format!("u-{index}").as_bytes()],
+            )
+            .unwrap();
+        }
+        assert!(wal_bytes(dir.path(), file) <= RETAINED_JOURNAL_BYTES as u64);
+        let latest: Vec<u8> = conn
+            .query_row("SELECT payload FROM kv WHERE key = 'k'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(latest, b"small");
     }
 }

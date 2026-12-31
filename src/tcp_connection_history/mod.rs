@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Config,
     domain::{Endpoint, EndpointKind},
+    sqlite_maintenance::{
+        DRAIN_VACUUM_PAGES, INCREMENTAL_VACUUM_PAGES, maintain_local_sqlite_conn,
+    },
     tcp_connection_usage::{
         PersistedTcpConnectionUsage, TcpConnectionMinuteSample, TcpConnectionUsageWarning,
     },
@@ -266,7 +269,7 @@ impl TcpConnectionHistoryStore {
             params![node_id, cutoff],
         )?;
         tx.commit()?;
-        crate::sqlite_maintenance::maintain_local_sqlite_conn(&self.conn);
+        maintain_local_sqlite_conn(&self.conn, INCREMENTAL_VACUUM_PAGES);
         Ok(())
     }
 
@@ -520,7 +523,7 @@ impl TcpConnectionHistoryStore {
             )?;
             tx.commit()?;
         }
-        crate::sqlite_maintenance::maintain_local_sqlite_conn(&self.conn);
+        maintain_local_sqlite_conn(&self.conn, INCREMENTAL_VACUUM_PAGES);
         Ok(())
     }
 
@@ -807,8 +810,12 @@ pub fn persist_connections_minute(
         return Ok(true);
     };
     // Budget guard: stop writing new minutes near the 96 MiB local ceiling.
-    if store.raw_bytes()?.saturating_mul(100) >= 96 * 1024 * 1024 * 80 {
-        return Ok(false);
+    const GUARD: u64 = 96 * 1024 * 1024 * 80;
+    if store.raw_bytes()?.saturating_mul(100) >= GUARD {
+        maintain_local_sqlite_conn(&store.conn, DRAIN_VACUUM_PAGES);
+        if store.raw_bytes()?.saturating_mul(100) >= GUARD {
+            return Ok(false);
+        }
     }
     store.record_minute(node_id, minute, sample)?;
     store.refresh_rollups_for_minute(node_id, minute)?;
@@ -820,6 +827,9 @@ pub fn floor_minute(at: DateTime<Utc>) -> DateTime<Utc> {
         .and_then(|value| value.with_nanosecond(0))
         .unwrap_or(at)
 }
+
+#[cfg(test)]
+mod maintenance_tests;
 
 #[cfg(test)]
 mod tests {
@@ -908,13 +918,6 @@ mod tests {
             .unwrap();
         assert_eq!(daily.total.len(), 1);
         assert!(daily.total[0].samples_expected >= 1);
-    }
-
-    #[test]
-    fn budget_guard_keeps_retained_minutes_after_the_local_ceiling() {
-        assert_eq!(16_384_usize * 6, 98_304);
-        let ceiling = 96_u64 * 1024 * 1024;
-        assert!(ceiling / 100 * 80 > 76 * 1024 * 1024);
     }
 
     #[test]

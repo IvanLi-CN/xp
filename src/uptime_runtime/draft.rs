@@ -338,7 +338,7 @@ pub(super) fn cleanup_expired_draft_tests(
     )?;
     connection.execute(
         "DELETE FROM uptime_draft_tests
-         WHERE state = 'interrupted' AND expires_at_unix_seconds <= ?1",
+         WHERE expires_at_unix_seconds <= ?1",
         [i64::try_from(tombstone_cutoff).unwrap_or(i64::MAX)],
     )?;
     connection.execute(

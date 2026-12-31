@@ -44,7 +44,6 @@ pub use draft::{
     DraftClusterTestObserverUpdate, DraftClusterTestState, DraftTestCreateOutcome,
 };
 pub(crate) use retention::LOCAL_UPTIME_RETENTION_SECONDS;
-pub use retention::MaintenanceOutcome;
 pub(crate) use scheduler::spawn_uptime_worker;
 #[cfg(test)]
 mod tests;
@@ -169,6 +168,8 @@ impl UptimeHandle {
             );
             CREATE INDEX IF NOT EXISTS uptime_runs_monitor
                 ON uptime_runs (monitor_id, created_at_unix_seconds DESC);
+            CREATE INDEX IF NOT EXISTS uptime_runs_created_at
+                ON uptime_runs (created_at_unix_seconds, run_id);
             CREATE TABLE IF NOT EXISTS uptime_draft_tests (
                 run_id TEXT PRIMARY KEY,
                 expires_at_unix_seconds INTEGER NOT NULL,
