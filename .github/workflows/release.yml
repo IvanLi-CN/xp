@@ -185,7 +185,7 @@ jobs:
   publish-static-web:
     needs: [prepare, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       EDGEONE_MAKERS_PROJECT: ${{ vars.EDGEONE_MAKERS_PROJECT }}
       EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
