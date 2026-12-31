@@ -157,7 +157,7 @@ mod tests {
             observed_at_unix_seconds: ts,
             outcome: ObservationOutcome::Success,
             error: None,
-            latency_ms: Some(12),
+            latency_ms: Some(xp_test_fixtures::number_value4()),
             status_code: Some(200),
             packet_loss_percent: 0,
             ad_hoc: false,
@@ -191,7 +191,7 @@ mod tests {
 
         handle
             .create_ad_hoc_run(&AdHocRun {
-                run_id: "run-old".into(),
+                run_id: xp_test_fixtures::primary_probe_run_id().to_owned(),
                 monitor_id: "m1".into(),
                 state: AdHocRunState::Succeeded,
                 created_at_unix_seconds: old,
@@ -203,7 +203,7 @@ mod tests {
             .unwrap();
         handle
             .create_ad_hoc_run(&AdHocRun {
-                run_id: "run-new".into(),
+                run_id: xp_test_fixtures::secondary_probe_run_id().to_owned(),
                 monitor_id: "m1".into(),
                 state: AdHocRunState::Succeeded,
                 created_at_unix_seconds: recent,
@@ -286,7 +286,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(run_ids, vec!["run-new"]);
+        assert_eq!(run_ids, vec![xp_test_fixtures::secondary_probe_run_id()]);
 
         let drafts: i64 = runtime
             .connection
