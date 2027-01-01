@@ -720,7 +720,7 @@ pub(crate) fn apply_imported_report(
     let prev_geoip = config.routing.geoip.clone();
     let crate::subscription::ImportReport {
         endpoints,
-        skipped,
+        mut skipped,
         mode,
         policy,
         rules,
@@ -728,7 +728,25 @@ pub(crate) fn apply_imported_report(
         rule_providers,
         geoip,
         sub_rules,
+        dns,
+        sniffer,
     } = report;
+    let import_network = config
+        .subscription
+        .as_ref()
+        .is_some_and(|subscription| subscription.import_profile_network);
+    if import_network {
+        if let Some(dns) = dns {
+            config.dns = dns;
+        }
+        if let Some(sniffer) = sniffer {
+            config.sniffer = sniffer;
+        }
+    } else if dns.is_some() || sniffer.is_some() {
+        skipped.push(
+            "profile dns/sniffer ignored: subscription.import-profile-network is disabled".into(),
+        );
+    }
     let is_projection = policy.is_some();
     config.projection = policy.map(|p| ProjectionState {
         generation: p.generation,

@@ -139,6 +139,10 @@ pub(crate) async fn install(
         .subscription
         .as_ref()
         .and_then(|feed| feed.interval_secs);
+    let import_profile_network = config
+        .subscription
+        .as_ref()
+        .is_some_and(|feed| feed.import_profile_network);
     // Switching to another feed replaces the exit set. A pin that belonged to the previous
     // feed must not make the new subscription fail; keep it only when the new set still
     // contains that endpoint.
@@ -153,7 +157,7 @@ pub(crate) async fn install(
         url: url.to_owned(),
         updated_at: updated_at.clone(),
         interval_secs,
-        import_profile_network: false,
+        import_profile_network,
     });
     // A projection is authoritative about the set: an empty answer and a vanished pin are
     // both its decisions, not failures.
@@ -456,6 +460,8 @@ mod tests {
                 rule_providers,
                 geoip,
                 sub_rules,
+                dns: None,
+                sniffer: None,
             };
         apply_imported_report(&mut current, empty_report(None, None, None, None, None));
         assert_eq!(current.routing.mode, RoutingMode::Rule);
@@ -524,6 +530,8 @@ mod tests {
             rule_providers,
             geoip: None,
             sub_rules: None,
+            dns: None,
+            sniffer: None,
         };
         current.routing.rule_providers = BTreeMap::from([
             ("a".to_owned(), make_provider("DOMAIN,old-a.example")),

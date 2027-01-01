@@ -53,7 +53,14 @@ pub struct RuntimeStatus {
 struct PendingSnapshot {
     generation: u64,
     snapshot: crate::dispatch::RoutingSnapshot,
+    config: ClientConfig,
 }
+
+type NetworkConfig = (
+    crate::config::DnsConfig,
+    std::collections::BTreeMap<String, Vec<String>>,
+    crate::config::SnifferConfig,
+);
 
 /// Embeddable single-process client engine shared by desktop and mobile apps.
 pub struct ClientRuntime {
@@ -66,6 +73,7 @@ pub struct ClientRuntime {
     bootstrap_dns: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
+    network: Mutex<Option<NetworkConfig>>,
     metrics: Arc<Metrics>,
     health_task: Mutex<Option<JoinHandle<()>>>,
     local_proxy: Mutex<Option<LocalProxyHandle>>,
@@ -86,13 +94,14 @@ impl ClientRuntime {
         )
         .await?;
         let bootstrap_dns = snapshot.dns_upstream;
-        let tunnel_dns = config.dns.primary_upstream_addr()?;
         let active_protector = snapshot.protector.clone();
         let metrics = Arc::new(Metrics::new());
         let dispatcher = Arc::new(Dispatcher::new(snapshot));
-        let resolver = Arc::new(Resolver::with_profile(
-            tunnel_dns,
-            config.dns.cache_max_size,
+        let resolver = Arc::new(Resolver::with_config(
+            &config.dns,
+            &config.routing.geoip,
+            &config.sniffer,
+            &config.diagnostics,
             options.profile,
         ));
         let vlan_priority_cidrs = options
@@ -131,6 +140,11 @@ impl ClientRuntime {
             bootstrap_dns,
             dispatcher,
             resolver,
+            network: Mutex::new(Some((
+                config.dns.clone(),
+                config.routing.geoip.clone(),
+                config.sniffer.clone(),
+            ))),
             metrics,
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
@@ -227,6 +241,7 @@ impl ClientRuntime {
         *self.pending.lock().expect("pending") = Some(PendingSnapshot {
             generation,
             snapshot,
+            config: config.clone(),
         });
         *self.state.lock().expect("state") = RuntimeState::Prepared;
         Ok(generation)
@@ -248,13 +263,31 @@ impl ClientRuntime {
         let dns_route = staged
             .snapshot
             .format_dns_route(&staged.snapshot.dns_route());
-        let cleared = self.dispatcher.replace(staged.snapshot);
-        if cleared {
-            self.resolver.clear_cache();
+        let next = (
+            staged.config.dns.clone(),
+            staged.config.routing.geoip.clone(),
+            staged.config.sniffer.clone(),
+        );
+        let mut active = self.network.lock().expect("network");
+        let dns_changed = active
+            .as_ref()
+            .is_none_or(|previous| previous.0 != next.0 || previous.1 != next.1);
+        let sniffer_changed = active.as_ref().is_none_or(|previous| previous.2 != next.2);
+        if dns_changed {
+            self.resolver.reload(&next.0, &next.1, self.profile);
         }
+        if sniffer_changed {
+            self.resolver.reload_sniffer(&next.2, self.profile);
+        }
+        self.resolver.reload_diagnostics(&staged.config.diagnostics);
+        if dns_changed || sniffer_changed {
+            *active = Some(next);
+        }
+        drop(active);
+        self.dispatcher.replace(staged.snapshot);
         crate::client_log::info(format!(
             "runtime activated generation={generation} mode={mode:?} pools={pools} \
-             dns_route={dns_route} dns_cache_cleared={cleared}"
+             dns_route={dns_route} dns_cache_cleared={dns_changed}"
         ));
         self.generation.store(generation, Ordering::SeqCst);
         *self.state.lock().expect("state") = RuntimeState::Active;

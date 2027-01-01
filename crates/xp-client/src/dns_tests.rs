@@ -445,6 +445,89 @@ async fn resolve_host_protected_returns_promptly_on_aaaa_nodata() {
 }
 
 #[tokio::test]
+async fn fake_ip_mode_answers_fake_ttl_and_empty_aaaa_svcb() {
+    use crate::config::{ClientConfig, DnsConfig, DnsEnhancedMode};
+    use crate::routing::RoutingMode;
+    use std::collections::BTreeMap;
+
+    let dns = DnsConfig {
+        enhanced_mode: DnsEnhancedMode::FakeIp,
+        nameserver: vec!["198.51.100.53:53".into()],
+        direct_nameserver: vec!["198.51.100.53:53".into()],
+        ..DnsConfig::default()
+    };
+    let resolver = Resolver::with_config(
+        &dns,
+        &BTreeMap::new(),
+        &Default::default(),
+        &Default::default(),
+        ResourceProfile::Soft,
+    );
+    let config = ClientConfig {
+        schema_version: 1,
+        wan_iface: None,
+        tun: crate::config::TunConfig {
+            name: "xp0".into(),
+            mtu: 1420,
+        },
+        limits: crate::config::LimitsConfig {
+            max_connections: 64,
+            tcp_buffer_kib: 8,
+        },
+        dns: DnsConfig::default(),
+        sniffer: Default::default(),
+        diagnostics: Default::default(),
+        server: None,
+        endpoints: Vec::new(),
+        selected: String::new(),
+        subscription: None,
+        projection: None,
+        reality_private_key: None,
+        vlan_peer_private_key: None,
+        vlan_peer_name: None,
+        vlan_mounts: BTreeMap::new(),
+        ingress: None,
+        routing: crate::routing::RoutingConfig {
+            mode: RoutingMode::Direct,
+            ..Default::default()
+        },
+    };
+    let snapshot = crate::config::build_routing_snapshot(&config, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    let dispatcher = Arc::new(Dispatcher::new(snapshot));
+
+    let answer = resolver
+        .answer(&query("fake.example", TYPE_A), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("answer");
+    let (addresses, ttl) = parse_answers(&answer, TYPE_A).expect("A answer");
+    assert_eq!(addresses.len(), 1);
+    let IpAddr::V4(fake) = addresses[0] else {
+        panic!("expected IPv4 fake address");
+    };
+    assert_eq!(fake.octets()[..2], [198, 18]);
+    assert_eq!(ttl, 1);
+    assert_eq!(
+        resolver.fake_domain(addresses[0]).as_deref(),
+        Some("fake.example")
+    );
+    assert!(resolver.is_fake_ip(addresses[0]));
+
+    let aaaa = resolver
+        .answer(&query("fake.example", TYPE_AAAA), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("aaaa answer");
+    assert!(parse_answers(&aaaa, TYPE_AAAA).is_none_or(|(addrs, _)| addrs.is_empty()));
+    let https = resolver
+        .answer(&query("fake.example", TYPE_HTTPS), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("https answer");
+    assert_eq!(https[3] & 0x0f, 0);
+    assert!(parse_answers(&https, TYPE_HTTPS).is_none());
+}
+
+#[tokio::test]
 async fn resolve_host_protected_returns_ipv4_without_waiting_for_stalled_aaaa() {
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await

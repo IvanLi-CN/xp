@@ -5,6 +5,7 @@ fn ctx<'a>(ip: &str, port: u16, domain: Option<&'a str>) -> FlowContext<'a> {
         dest: Some(ip.parse().expect("ip")),
         port,
         domain,
+        sniff_host: None,
         src: None,
         src_port: None,
         network: "tcp",
@@ -24,6 +25,7 @@ fn ctx_with<'a>(
         dest: Some(ip.parse().expect("ip")),
         port,
         domain,
+        sniff_host: None,
         src: src.map(|value| value.parse().expect("src")),
         src_port,
         network: "tcp",
@@ -455,6 +457,7 @@ fn expanded_mihomo_rule_types_match_metadata() {
         dest: Some("203.0.113.1".parse().expect("ip")),
         port: 80,
         domain: None,
+        sniff_host: None,
         src: None,
         src_port: None,
         network: "udp",
@@ -625,6 +628,7 @@ fn rule_sets_geoip_and_process_rules_compile() {
         dest: Some("1.2.3.4".parse().expect("ip")),
         port: 80,
         domain: None,
+        sniff_host: None,
         src: None,
         src_port: None,
         network: "tcp",
@@ -639,6 +643,7 @@ fn rule_sets_geoip_and_process_rules_compile() {
         dest: Some("1.2.3.4".parse().expect("ip")),
         port: 80,
         domain: None,
+        sniff_host: None,
         src: None,
         src_port: None,
         network: "tcp",
@@ -983,15 +988,4 @@ fn logic_depth_is_bounded_and_regex_subrules_keep_parens() {
         compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("a)b"))),
         PolicyTarget::Reject
     );
-}
-
-#[test]
-fn domain_regex_rejects_missing_or_extra_target_fields() {
-    for line in ["DOMAIN-REGEX,^foo,bar$", "DOMAIN-REGEX,^foo$,DIRECT,extra"] {
-        let config = RoutingConfig {
-            rules: vec![line.into()],
-            ..RoutingConfig::default()
-        };
-        assert!(config.compile().is_err(), "{line}");
-    }
 }

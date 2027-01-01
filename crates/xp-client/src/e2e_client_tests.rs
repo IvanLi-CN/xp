@@ -1,6 +1,6 @@
 //! End-to-end tests covering System Proxy, UtunPacketIo TUN + DNS + SS2022, and shell prefs.
 
-use crate::config::{ClientIngressMode, Endpoint, ServerConfig, TransportConfig};
+use crate::config::{ClientIngressMode, DnsEnhancedMode, Endpoint, ServerConfig, TransportConfig};
 use crate::profile::ResourceProfile;
 use crate::routing::RoutingMode;
 use crate::session::ClientSession;
@@ -126,6 +126,21 @@ async fn spawn_ss2022_server(
                         {
                             let _ =
                                 tokio::io::copy_bidirectional(&mut session, &mut upstream).await;
+                        }
+                    }
+                    SsAddress::Domain(host, _port) if host.ends_with(".proxied.test") => {
+                        let mut req = [0u8; 512];
+                        let n = session.read(&mut req).await.unwrap_or(0);
+                        if n > 0 {
+                            let body = b"tun-ss2022-ok";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = session.write_all(resp.as_bytes()).await;
+                            let _ = session.write_all(body).await;
+                            let _ = session.shutdown().await;
                         }
                     }
                     _ => {}
@@ -448,6 +463,8 @@ async fn tun_utun_dns_domain_association_routes_via_ss2022() {
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
     cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+    cfg.dns.respect_rules = true;
     cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
@@ -455,6 +472,7 @@ async fn tun_utun_dns_domain_association_routes_via_ss2022() {
     cfg.routing.mode = RoutingMode::Rule;
     // MATCH,REJECT guarantees TCP only succeeds if DNS populated DomainAssociation.
     cfg.routing.rules = vec![
+        "IP-CIDR,198.51.100.0/24,PROXY".to_owned(),
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
         "MATCH,REJECT".to_owned(),
     ];
@@ -587,12 +605,15 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
     cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+    cfg.dns.respect_rules = true;
     cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
     cfg.routing.mode = RoutingMode::Rule;
     cfg.routing.rules = vec![
+        "IP-CIDR,198.51.100.0/24,PROXY".to_owned(),
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
         "MATCH,REJECT".to_owned(),
     ];

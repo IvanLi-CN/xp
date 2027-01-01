@@ -291,20 +291,6 @@ impl RequestTarget {
             Self::Ip(ip, _) => ip.to_string(),
         }
     }
-
-    fn initial_dest(&self) -> Option<IpAddr> {
-        match self {
-            Self::Ip(ip, _) => Some(*ip),
-            Self::Domain(_, _) => None,
-        }
-    }
-
-    fn initial_domain(&self) -> Option<&str> {
-        match self {
-            Self::Domain(domain, _) => Some(domain.as_str()),
-            Self::Ip(_, _) => None,
-        }
-    }
 }
 
 async fn handle_client(
@@ -678,10 +664,24 @@ async fn open_routed(
         }
     }
     let snapshot = dispatcher.snapshot();
+    let (domain, dest) = match target {
+        RequestTarget::Domain(domain, _) => (Some(domain.clone()), None),
+        RequestTarget::Ip(ip, _) => {
+            if resolver.is_fake_ip(*ip) {
+                match resolver.fake_domain(*ip) {
+                    Some(domain) => (Some(domain), None),
+                    None => return None,
+                }
+            } else {
+                (resolver.domain_for(*ip), Some(*ip))
+            }
+        }
+    };
     let context = FlowContext {
-        dest: target.initial_dest(),
+        dest,
         port: target.port(),
-        domain: target.initial_domain(),
+        domain: domain.as_deref(),
+        sniff_host: None,
         src: Some(peer.ip()),
         src_port: Some(peer.port()),
         network: "tcp",
@@ -705,7 +705,31 @@ async fn open_routed(
                 .await;
         }
     }
-    let dial_target = Target::new(target.host_string(), target.port());
+    let final_context = FlowContext {
+        dest: resolved_dest.or(dest),
+        port: target.port(),
+        domain: domain.as_deref(),
+        sniff_host: None,
+        src: Some(peer.ip()),
+        src_port: Some(peer.port()),
+        network: "tcp",
+        inbound,
+        process: None,
+    };
+    crate::dispatch::log_flow_decision(
+        inbound,
+        Some(peer.ip()),
+        &format!("{}:{}", target.host_string(), target.port()),
+        domain.as_deref(),
+        None,
+        resolved_dest,
+        &snapshot,
+        &decision,
+        &final_context,
+        resolver,
+    );
+    let dial_host = domain.clone().unwrap_or_else(|| target.host_string());
+    let dial_target = Target::new(dial_host, target.port());
     match &decision.target {
         ResolvedTarget::Reject => {
             metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
@@ -721,7 +745,12 @@ async fn open_routed(
                 Err(err) => {
                     let dest = format!("{}:{}", dial_target.host, dial_target.port);
                     crate::dispatch::log_flow_failure(
-                        inbound, &dest, None, &snapshot, &decision, &err,
+                        inbound,
+                        &dest,
+                        domain.as_deref(),
+                        &snapshot,
+                        &decision,
+                        &err,
                     );
                     None
                 }
@@ -738,7 +767,12 @@ async fn open_routed(
                 Err(err) => {
                     let dest = format!("{}:{}", dial_target.host, dial_target.port);
                     crate::dispatch::log_flow_failure(
-                        inbound, &dest, None, &snapshot, &decision, &err,
+                        inbound,
+                        &dest,
+                        domain.as_deref(),
+                        &snapshot,
+                        &decision,
+                        &err,
                     );
                     None
                 }

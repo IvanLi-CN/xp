@@ -132,6 +132,48 @@ pub(crate) fn log_flow_failure(
     );
 }
 
+/// Emits one rate-limited flow decision line when `diagnostics.flow_decisions` is enabled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn log_flow_decision(
+    inbound: &str,
+    src: Option<IpAddr>,
+    dst: &str,
+    host: Option<&str>,
+    sniff_host: Option<&str>,
+    resolved: Option<IpAddr>,
+    snapshot: &RoutingSnapshot,
+    decision: &RouteDecision,
+    context: &FlowContext<'_>,
+    resolver: &crate::dns::Resolver,
+) {
+    if !resolver.flow_decisions_enabled() {
+        return;
+    }
+    let matched = snapshot.rules.matched_rule(snapshot.mode, context);
+    let rule = matched
+        .map(|rule| format!("{}:{} \"{}\"", rule.source, rule.line, rule.raw))
+        .unwrap_or_else(|| "-".into());
+    let src = src.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into());
+    let resolved = resolved
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".into());
+    let role = match decision.target {
+        ResolvedTarget::Direct => "direct",
+        _ => "default",
+    };
+    crate::client_log::warn_throttled(
+        "flow_decision",
+        std::time::Duration::from_secs(1),
+        format!(
+            "flow inbound={inbound} src={src} dst={dst} host={} sniff={} resolved={resolved} \
+             rule={rule} {} dns={role}",
+            host.unwrap_or("-"),
+            sniff_host.unwrap_or("-"),
+            snapshot.format_route_context(decision),
+        ),
+    );
+}
+
 impl RoutingSnapshot {
     pub fn decide(&self, context: &FlowContext<'_>) -> ResolvedTarget {
         let target = self.rules.decide(self.mode, context);
@@ -468,6 +510,69 @@ impl Dispatcher {
                     pool.connect(target)
                         .await
                         .map_err(|error| io::Error::other(error.to_string()))
+                }
+            }
+        }
+    }
+
+    /// Connects one DNS server through the egress selected by its config fragment
+    /// (`DIRECT`, `#RULES`, or a named proxy/group).
+    pub(crate) async fn connect_dns_egress(
+        &self,
+        target: &Target,
+        egress: &crate::dns_plan::DnsEgress,
+    ) -> io::Result<Flow> {
+        use crate::dns_plan::DnsEgress;
+        let snapshot = self.snapshot.load_full();
+        match egress {
+            DnsEgress::Direct => {
+                direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream).await
+            }
+            DnsEgress::Rules => {
+                let context = FlowContext {
+                    dest: target.host.parse::<IpAddr>().ok(),
+                    port: target.port,
+                    domain: None,
+                    sniff_host: None,
+                    src: None,
+                    src_port: None,
+                    network: "tcp",
+                    inbound: "DNS",
+                    process: None,
+                };
+                let decision = snapshot.decide_routed(&context);
+                self.connect_routed_flow(&snapshot, target, &decision, None)
+                    .await
+            }
+            DnsEgress::Proxy(name) => {
+                let resolved = if name == "DIRECT" {
+                    ResolvedTarget::Direct
+                } else if snapshot.pools.contains_key(name) {
+                    ResolvedTarget::Endpoint(name.clone())
+                } else {
+                    snapshot
+                        .rules
+                        .resolve_readonly(&PolicyTarget::Group(name.clone()))
+                };
+                match resolved {
+                    ResolvedTarget::Direct => {
+                        direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream)
+                            .await
+                    }
+                    ResolvedTarget::Endpoint(id) => connect_pool(&snapshot, &id, target)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string())),
+                    ResolvedTarget::Proxy => {
+                        let id = snapshot.selected_endpoint.as_deref().ok_or_else(|| {
+                            io::Error::other("no endpoint configured for DNS upstream")
+                        })?;
+                        connect_pool(&snapshot, id, target)
+                            .await
+                            .map_err(|error| io::Error::other(error.to_string()))
+                    }
+                    ResolvedTarget::Reject => {
+                        Err(io::Error::other("DNS upstream rejected by policy"))
+                    }
                 }
             }
         }

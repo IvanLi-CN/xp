@@ -5,7 +5,8 @@
 //! `hysteria2://` share links. Unsupported entries are reported, never silently dropped.
 
 use crate::config::{
-    Endpoint, ProjectedVirtualLan, ProjectionQuota, ServerConfig, TransportConfig,
+    DnsConfig, Endpoint, ProjectedVirtualLan, ProjectionQuota, ServerConfig, SnifferConfig,
+    TransportConfig,
 };
 use crate::policy_groups::{ProxyGroup, is_reserved_target_name};
 use crate::routing::{RoutingMode, RuleProvider};
@@ -28,6 +29,9 @@ use subscription_providers::{
 
 #[path = "subscription_groups.rs"]
 mod subscription_groups;
+
+#[path = "subscription_network.rs"]
+mod subscription_network;
 
 use subscription_groups::profile_groups;
 pub(crate) use subscription_groups::prune_config_dangling_dialer_endpoints;
@@ -56,6 +60,10 @@ pub struct ImportReport {
     pub geoip: Option<BTreeMap<String, Vec<String>>>,
     /// Present when the body was a Mihomo profile with `sub-rules:`.
     pub sub_rules: Option<BTreeMap<String, Vec<String>>>,
+    /// Present when the body was a Mihomo profile with a `dns:` block.
+    pub dns: Option<DnsConfig>,
+    /// Present when the body was a Mihomo profile with a `sniffer:` block.
+    pub sniffer: Option<SnifferConfig>,
 }
 
 /// Parses a Mihomo profile. `client_key` fills the REALITY client private key.
@@ -211,6 +219,8 @@ fn import_mihomo_document(
     }
     let sub_rules = profile_sub_rules(document, &mut skipped);
     let mode = profile_mode(document, &mut skipped);
+    let dns = subscription_network::profile_dns(document, &mut skipped);
+    let sniffer = subscription_network::profile_sniffer(document, &mut skipped);
     ImportReport {
         endpoints,
         skipped,
@@ -221,6 +231,8 @@ fn import_mihomo_document(
         rule_providers: Some(rule_providers.clone()),
         geoip: Some(geoip.clone()),
         sub_rules,
+        dns,
+        sniffer,
     }
 }
 
@@ -396,6 +408,8 @@ fn import_share_links(text: &str, client_key: &str) -> Result<ImportReport> {
         rule_providers: None,
         geoip: None,
         sub_rules: None,
+        dns: None,
+        sniffer: None,
     })
 }
 
@@ -577,6 +591,8 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
         rule_providers,
         geoip,
         sub_rules,
+        dns: None,
+        sniffer: None,
     })
 }
 

@@ -674,7 +674,21 @@ pub(super) async fn fetch_geoip_tables(
     for provider in rule_providers.values() {
         lines.extend(provider.payload.iter().cloned());
     }
-    let countries = geoip_countries(&lines);
+    let mut countries = geoip_countries(&lines);
+    if let Some(dns) = document.get("dns")
+        && dns
+            .get("fallback-filter")
+            .and_then(|filter| filter.get("geoip"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        let code = dns
+            .get("fallback-filter")
+            .and_then(|filter| filter.get("geoip-code"))
+            .and_then(Value::as_str)
+            .unwrap_or("cn");
+        countries.insert(code.trim().to_ascii_lowercase());
+    }
     if countries.is_empty() {
         return Ok(BTreeMap::new());
     }

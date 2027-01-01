@@ -129,7 +129,10 @@ pub struct RuleDiagnostic {
 pub struct FlowContext<'a> {
     pub dest: Option<IpAddr>,
     pub port: u16,
+    /// Pre-sniff destination hostname recovered from DNS mapping or proxy metadata.
     pub domain: Option<&'a str>,
+    /// Hostname discovered by protocol sniffing; rules prefer it over `domain`.
+    pub sniff_host: Option<&'a str>,
     pub src: Option<IpAddr>,
     pub src_port: Option<u16>,
     pub network: &'a str,
@@ -137,6 +140,12 @@ pub struct FlowContext<'a> {
     /// Local process identity, when the kernel can attribute one. Router-forwarded TUN
     /// packets carry none; `PROCESS-NAME` rules simply do not match those flows.
     pub process: Option<&'a str>,
+}
+
+impl<'a> FlowContext<'a> {
+    pub fn rule_host(&self) -> Option<&'a str> {
+        self.sniff_host.or(self.domain)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -267,7 +276,7 @@ impl CompiledRouting {
             RoutingMode::Global => PolicyTarget::Group("GLOBAL".to_owned()),
             RoutingMode::Rule => {
                 let domain = context
-                    .domain
+                    .rule_host()
                     .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase());
                 for rule in &self.rules {
                     if rule.matches(context, domain.as_deref()) {
@@ -297,15 +306,18 @@ impl CompiledRouting {
             RoutingMode::Global => (PolicyTarget::Group("GLOBAL".to_owned()), context.dest),
             RoutingMode::Rule => {
                 let domain = context
-                    .domain
+                    .rule_host()
                     .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase());
+                let host = context
+                    .domain
+                    .map(|host| host.trim_end_matches('.').to_ascii_lowercase());
                 let mut ctx = context;
                 let mut attempted = false;
                 for rule in &self.rules {
                     if ctx.dest.is_none()
                         && !attempted
-                        && let Some(host) = domain.as_deref()
-                        && rule.matcher.needs_dest_resolve(&ctx, Some(host))
+                        && let Some(host) = host.as_deref()
+                        && rule.matcher.needs_dest_resolve(&ctx, domain.as_deref())
                     {
                         attempted = true;
                         ctx.dest = resolve(host.to_owned()).await;
@@ -321,6 +333,28 @@ impl CompiledRouting {
 
     pub fn resolve(&self, target: &PolicyTarget) -> ResolvedTarget {
         self.groups.resolve_target(target)
+    }
+
+    /// Returns the first matching rule's source metadata for flow diagnostics.
+    pub fn matched_rule(
+        &self,
+        mode: RoutingMode,
+        context: &FlowContext<'_>,
+    ) -> Option<MatchedRule> {
+        if mode != RoutingMode::Rule {
+            return None;
+        }
+        let domain = context
+            .rule_host()
+            .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase());
+        self.rules
+            .iter()
+            .find(|rule| rule.matches(context, domain.as_deref()))
+            .map(|rule| MatchedRule {
+                source: rule.source.clone(),
+                line: rule.line,
+                raw: rule.raw.clone(),
+            })
     }
 
     pub fn resolve_with_chain(&self, target: &PolicyTarget) -> crate::policy_groups::RouteDecision {
@@ -391,6 +425,16 @@ impl CompiledRouting {
 struct CompiledRule {
     matcher: Matcher,
     target: PolicyTarget,
+    source: String,
+    line: usize,
+    raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedRule {
+    pub source: String,
+    pub line: usize,
+    pub raw: String,
 }
 
 #[derive(Debug, Clone)]
@@ -567,6 +611,7 @@ impl Matcher {
                         dest: context.src,
                         port: context.src_port.unwrap_or(0),
                         domain: None,
+                        sniff_host: None,
                         src: context.src,
                         src_port: context.src_port,
                         network: context.network,
@@ -696,7 +741,7 @@ fn compile_list(
             continue;
         }
         match parse_rule(line, strict, groups, context) {
-            Ok((rule, normalized)) => {
+            Ok((mut rule, normalized)) => {
                 if let Some(target) = normalized {
                     push_diagnostic(
                         &mut diagnostics,
@@ -708,6 +753,9 @@ fn compile_list(
                 if matches!(rule.matcher, Matcher::Match) {
                     *seen_match = true;
                 }
+                rule.source = source.to_owned();
+                rule.line = line_number;
+                rule.raw = line.to_owned();
                 rules.push(rule);
             }
             Err(reason) => {

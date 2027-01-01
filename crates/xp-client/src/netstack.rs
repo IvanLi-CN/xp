@@ -11,17 +11,15 @@
 use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
+use crate::netstack_device::{QueueDevice, Ring, sniff_tcp};
 use crate::packet_io::PacketIo;
 use crate::routing::{FlowContext, ResolvedTarget};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::udp::UdpMetadata;
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as StackInstant;
-use smoltcp::wire::{
-    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket,
-};
-use std::collections::{HashMap, VecDeque};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -391,11 +389,24 @@ impl Netstack {
         for (handle, local, remote) in established {
             let shared = Arc::new(ConnShared::new(self.config.buffer_bytes, self.wake.clone()));
             let target = Target::new(local.addr.to_string(), local.port);
-            let domain = target
-                .host
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .and_then(|address| resolver.domain_for(address));
+            let dest_ip = target.host.parse::<std::net::IpAddr>().ok();
+            let fake = dest_ip.is_some_and(|address| resolver.is_fake_ip(address));
+            let domain = if fake {
+                match dest_ip.and_then(|address| resolver.fake_domain(address)) {
+                    Some(domain) => Some(domain),
+                    None => {
+                        crate::client_log::warn_throttled(
+                            "fake_ip:missing",
+                            std::time::Duration::from_secs(10),
+                            format!("fake-ip {dest_ip:?} has no live mapping; refusing flow"),
+                        );
+                        self.sockets.remove(handle);
+                        continue;
+                    }
+                }
+            } else {
+                dest_ip.and_then(|address| resolver.domain_for(address))
+            };
             self.conns.push(Conn {
                 handle,
                 shared: shared.clone(),
@@ -432,6 +443,8 @@ impl Netstack {
                         dispatcher,
                         target,
                         domain,
+                        fake,
+                        resolver,
                         src,
                         src_port,
                         metrics.clone(),
@@ -642,44 +655,148 @@ impl Netstack {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_flow(
     stream: StackStream,
     dispatcher: Arc<Dispatcher>,
     target: Target,
     domain: Option<String>,
+    fake: bool,
+    resolver: Arc<Resolver>,
     src: Option<std::net::IpAddr>,
     src_port: Option<u16>,
     metrics: Arc<Metrics>,
 ) -> io::Result<()> {
     let snapshot = dispatcher.snapshot();
-    let decision = snapshot.decide_routed(&FlowContext {
-        dest: target.host.parse().ok(),
+    let dest_ip = if fake {
+        None
+    } else {
+        target.host.parse::<std::net::IpAddr>().ok()
+    };
+    let port = target.port;
+    let context = FlowContext {
+        dest: dest_ip,
         port: target.port,
         domain: domain.as_deref(),
+        sniff_host: None,
         src,
         src_port,
         network: "tcp",
         inbound: "TUN",
         process: None,
-    });
-    if decision.target == ResolvedTarget::Reject {
+    };
+    let sniff_planned = resolver.should_sniff(src, dest_ip, target.port) && {
+        let key = domain
+            .clone()
+            .unwrap_or_else(|| dest_ip.map(|ip| ip.to_string()).unwrap_or_default());
+        !resolver.sniff_failure_skipped(&key)
+    };
+    let initial_decision = snapshot.decide_routed(&context);
+    if initial_decision.target == ResolvedTarget::Reject && !sniff_planned {
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
     // Dial only once the LAN side sends something: a preconnected but idle socket
     // costs buffers, not a tunnel stream.
-    let mut first = [0u8; COPY_CHUNK];
-    let first_len = stream.read(&mut first).await?;
+    let mut prefix = vec![0u8; COPY_CHUNK];
+    let first_len = stream.read(&mut prefix).await?;
     if first_len == 0 {
         return Ok(());
     }
-    let (dial_target, fallback_ip) = match (&decision.target, domain.as_deref()) {
-        (ResolvedTarget::Direct, Some(host)) => (
-            Target::new(host.to_owned(), target.port),
-            target.host.parse::<std::net::IpAddr>().ok(),
-        ),
-        _ => (target, None),
+    prefix.truncate(first_len);
+    let mut sniff_host: Option<String> = None;
+    if sniff_planned {
+        let key = domain
+            .clone()
+            .unwrap_or_else(|| dest_ip.map(|ip| ip.to_string()).unwrap_or_default());
+        let mut failed = false;
+        loop {
+            let outcome = resolver.sniff_prefix(target.port, &prefix);
+            if let Some(host) = outcome.domain {
+                if !resolver.sniff_skip_domain(&host)
+                    && resolver.sniff_should_override(
+                        domain.as_deref(),
+                        dest_ip.is_some(),
+                        domain.is_some(),
+                    )
+                {
+                    sniff_host = Some(host);
+                }
+                break;
+            }
+            if outcome.need_more && prefix.len() < 16 * 1024 {
+                let mut more = [0u8; COPY_CHUNK];
+                let n = stream.read(&mut more).await?;
+                if n == 0 {
+                    failed = true;
+                    break;
+                }
+                prefix.extend_from_slice(&more[..n]);
+                continue;
+            }
+            failed = !outcome.need_more || prefix.len() >= 16 * 1024;
+            break;
+        }
+        if sniff_host.is_none() && failed {
+            resolver.record_sniff_failure(&key);
+        }
+    }
+    let context = FlowContext {
+        dest: dest_ip,
+        port: target.port,
+        domain: domain.as_deref(),
+        sniff_host: sniff_host.as_deref(),
+        src,
+        src_port,
+        network: "tcp",
+        inbound: "TUN",
+        process: None,
     };
+    let dns_resolver = Arc::clone(&resolver);
+    let dns_dispatcher = Arc::clone(&dispatcher);
+    let (decision, resolved_dest) = snapshot
+        .decide_routed_async(context, move |host| {
+            let resolver = Arc::clone(&dns_resolver);
+            let dispatcher = Arc::clone(&dns_dispatcher);
+            async move { resolver.resolve_ip(&host, &dispatcher).await }
+        })
+        .await;
+    if decision.target == ResolvedTarget::Reject {
+        metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
+    }
+    let rule_host = sniff_host.as_deref().or(domain.as_deref());
+    let dial_target = match rule_host {
+        Some(host) => Target::new(host.to_owned(), port),
+        None => target,
+    };
+    let fallback_ip = match decision.target {
+        ResolvedTarget::Direct => resolved_dest.or(dest_ip),
+        _ => None,
+    };
+    let final_context = FlowContext {
+        dest: resolved_dest.or(dest_ip),
+        port,
+        domain: domain.as_deref(),
+        sniff_host: sniff_host.as_deref(),
+        src,
+        src_port,
+        network: "tcp",
+        inbound: "TUN",
+        process: None,
+    };
+    crate::dispatch::log_flow_decision(
+        "TUN",
+        src,
+        &format!("{}:{}", dial_target.host, dial_target.port),
+        domain.as_deref(),
+        sniff_host.as_deref(),
+        resolved_dest,
+        &snapshot,
+        &decision,
+        &final_context,
+        &resolver,
+    );
     let flow = match dispatcher
         .connect_routed_flow(&snapshot, &dial_target, &decision, fallback_ip)
         .await
@@ -706,7 +823,7 @@ async fn pump_flow(
         ResolvedTarget::Reject => 0,
     };
     let (mut flow_read, mut flow_write) = tokio::io::split(flow);
-    flow_write.write_all(&first[..first_len]).await?;
+    flow_write.write_all(&prefix).await?;
     let up = async {
         let mut buf = [0u8; COPY_CHUNK];
         loop {
@@ -794,201 +911,6 @@ async fn read_exact(stream: &StackStream, out: &mut [u8]) -> io::Result<()> {
 }
 
 /// Returns the destination port and whether the packet is a bare SYN.
-fn sniff_tcp(packet: &[u8]) -> Option<(u16, bool)> {
-    let version = packet.first()? >> 4;
-    let (protocol, payload) = match version {
-        4 => {
-            let parsed = Ipv4Packet::new_checked(packet).ok()?;
-            (parsed.next_header(), parsed.payload())
-        }
-        6 => {
-            let parsed = Ipv6Packet::new_checked(packet).ok()?;
-            (parsed.next_header(), parsed.payload())
-        }
-        _ => return None,
-    };
-    if protocol != IpProtocol::Tcp {
-        return None;
-    }
-    let tcp = TcpPacket::new_checked(payload).ok()?;
-    Some((tcp.dst_port(), tcp.syn() && !tcp.ack()))
-}
-
-/// Bounded byte ring; one instance per direction of one connection.
-struct Ring {
-    buf: Vec<u8>,
-    head: usize,
-    len: usize,
-}
-
-impl Ring {
-    fn new(capacity: usize) -> Self {
-        Self {
-            buf: vec![0; capacity.max(1)],
-            head: 0,
-            len: 0,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.len = 0;
-    }
-
-    fn space(&self) -> usize {
-        self.buf.len() - self.len
-    }
-
-    fn push(&mut self, data: &[u8]) -> usize {
-        let n = data.len().min(self.space());
-        let mut written = 0;
-        while written < n {
-            let tail = (self.head + self.len) % self.buf.len();
-            let chunk = (self.buf.len() - tail).min(n - written);
-            self.buf[tail..tail + chunk].copy_from_slice(&data[written..written + chunk]);
-            self.len += chunk;
-            written += chunk;
-        }
-        n
-    }
-
-    /// Returns the contiguous run that starts at the read cursor.
-    fn peek(&self) -> &[u8] {
-        if self.len == 0 {
-            return &[];
-        }
-        let first = (self.buf.len() - self.head).min(self.len);
-        &self.buf[self.head..self.head + first]
-    }
-
-    fn consume(&mut self, n: usize) {
-        let n = n.min(self.len);
-        self.head = (self.head + n) % self.buf.len();
-        self.len -= n;
-    }
-
-    fn pop_into(&mut self, out: &mut [u8]) -> usize {
-        let total = self.len.min(out.len());
-        let first = (self.buf.len() - self.head).min(total);
-        out[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        let rest = total - first;
-        if rest > 0 {
-            out[first..total].copy_from_slice(&self.buf[..rest]);
-        }
-        self.consume(total);
-        total
-    }
-}
-
-struct QueueDevice {
-    rx: VecDeque<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
-    /// Recycled datagram buffers. A flow moves MTU-sized segments at line rate, so the
-    /// allocator would otherwise serve one block per packet in each direction.
-    free: Vec<Vec<u8>>,
-    mtu: usize,
-}
-
-impl QueueDevice {
-    fn new(mtu: usize) -> Self {
-        Self {
-            rx: VecDeque::new(),
-            tx: VecDeque::new(),
-            free: Vec::new(),
-            mtu,
-        }
-    }
-
-    /// Takes a recycled buffer sized to `len`.
-    fn take(&mut self, len: usize) -> Vec<u8> {
-        let mut buffer = self.free.pop().unwrap_or_default();
-        buffer.clear();
-        buffer.resize(len, 0);
-        buffer
-    }
-
-    /// Returns a buffer to the pool. The cap bounds idle memory when a burst is followed
-    /// by silence; anything beyond it is simply dropped.
-    fn give_back(&mut self, buffer: Vec<u8>) {
-        const FREE_BUFFERS: usize = 32;
-        if self.free.len() < FREE_BUFFERS {
-            self.free.push(buffer);
-        }
-    }
-}
-
-impl Device for QueueDevice {
-    type RxToken<'a> = QueueRxToken;
-    type TxToken<'a> = QueueTxToken<'a>;
-
-    fn receive(
-        &mut self,
-        _timestamp: StackInstant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let packet = self.rx.pop_front()?;
-        Some((
-            QueueRxToken(packet),
-            QueueTxToken {
-                tx: &mut self.tx,
-                free: &mut self.free,
-            },
-        ))
-    }
-
-    fn transmit(&mut self, _timestamp: StackInstant) -> Option<Self::TxToken<'_>> {
-        Some(QueueTxToken {
-            tx: &mut self.tx,
-            free: &mut self.free,
-        })
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = self.mtu;
-        // One poll may emit every segment the stack has ready: the bridge polls once
-        // per inbound packet or timer tick, so a single-packet burst caps a download
-        // at one segment per acknowledgement.
-        caps.max_burst_size = None;
-        caps.checksum = ChecksumCapabilities::default();
-        caps
-    }
-}
-
-struct QueueRxToken(Vec<u8>);
-
-impl RxToken for QueueRxToken {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
-    {
-        f(&self.0)
-    }
-}
-
-struct QueueTxToken<'a> {
-    tx: &'a mut VecDeque<Vec<u8>>,
-    free: &'a mut Vec<Vec<u8>>,
-}
-
-impl TxToken for QueueTxToken<'_> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut buffer = self.free.pop().unwrap_or_default();
-        buffer.clear();
-        buffer.resize(len, 0);
-        let result = f(&mut buffer);
-        self.tx.push_back(buffer);
-        result
-    }
-}
-
 #[cfg(test)]
 #[path = "netstack_tests.rs"]
 mod tests;

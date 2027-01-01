@@ -713,11 +713,15 @@ impl ClientSession {
                 .subscription
                 .as_ref()
                 .and_then(|s| s.interval_secs);
+            let import_profile_network = candidate
+                .subscription
+                .as_ref()
+                .is_some_and(|s| s.import_profile_network);
             candidate.subscription = Some(SubscriptionConfig {
                 url,
                 updated_at: crate::refresh::now_stamp(),
                 interval_secs,
-                import_profile_network: false,
+                import_profile_network,
             });
         }
 
