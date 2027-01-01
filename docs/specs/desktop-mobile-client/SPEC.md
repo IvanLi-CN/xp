@@ -281,21 +281,26 @@
 ### VER-DMC-DNS
 
 - Method：单元测试与端到端测试覆盖 **Default Resolver**（并发/懒查 fallback、geoip CN 过滤与私网豁免、`ipcidr` 不豁免、
-  `nameserver-policy` 绕过、`fallback-filter.domain`、多服务器并发首胜、非 IP qtype、TTL 缓存）、上游拨号（默认直连受保护、`#DIRECT`
-  /`#RULES`/`#<proxy>`、代理强制 TCP、`udp://#<proxy>` 拒绝、`respect-rules` 作用域校验、主机名服务器经
-  `default-nameserver`、
+  `nameserver-policy` 绕过、`fallback-filter.domain`、多服务器并发首胜、非 IP qtype、TTL 缓存、上游失败返回
+  `SERVFAIL`）、上游拨号（默认直连受保护、`#DIRECT`/`#RULES`/`#<proxy>`、代理强制 TCP、`udp://#<proxy>` 拒绝、
+  `respect-rules` 作用域与 `proxy-server-nameserver` 非空校验、bootstrap 字段直连校验：拒绝 `#RULES`/`#<proxy|group>`，
+  允许无 fragment 或 `#DIRECT`，`default-nameserver` 仅纯 IP、主机名服务器经 `default-nameserver`、
   `proxy-server-nameserver-policy` 匹配与回退及非空校验）、**Direct Resolver** / **Proxy Server Resolver** 接线、
   `normal` 模式（无映射、无 `preHandle`）、`redir-host` 映射（无 TTL、LRU）、`fake-ip`（分配/回绕/过滤/TTL/SVCB/HTTPS/AAAA/
-  `fake-ip-disable-mapping`）、`preHandle`、嗅探（分片 TLS、HTTP/1、HTTP/2 HPACK、skip/force/`parse-pure-ip`/
-  `override-destination`、失败缓存、`Reject` 时机、`local_proxy` IP 目标）、`RuleHost` 与 GEOIP 语义、
-  `fallback-filter.geoip` 缺国家表时校验失败、DNS 热重载（清应答缓存、保留映射/fake 池）、`diagnostics.flow_decisions` 限流与
-  `client_log` 路径重建，以及 rule 模式下海外代理节点的国内 GeoDNS 与短 TTL/共享 CDN/DoH 端到端场景。
+  `fake-ip-disable-mapping`）、`preHandle`（`fake-ip-range` 内缺映射报错与范围外真实 IP 放行）、嗅探（分片 TLS、HTTP/1、
+  HTTP/2 HPACK、skip/force/`parse-pure-ip`/`override-destination`、失败缓存、`Reject` 时机、
+  `local_proxy` IP 目标）、
+  `RuleHost` 与 GEOIP 语义、`fallback-filter.geoip` 缺国家表时校验失败、DNS 热重载（清应答缓存、保留映射/fake 池）、
+  `diagnostics.flow_decisions` 限流与 `client_log` 路径重建，以及 rule 模式下海外代理节点的国内 GeoDNS 与短 TTL/共享
+  CDN/DoH 端到端场景。
 - covers: `REQ-DMC-DNS`
 - Pass condition：`nameserver` + `fallback` + `fallback-filter` 按 Mihomo 语义选择答案（启用 `geoip` 时须属于
-  `geoip-code` 且不在 `ipcidr` 才采用主结果），未列入域名白名单但国内解析为 CN IP 的站点/CDN 在 TUN 与混合代理下命中
-  `GEOIP,CN,DIRECT`，境外域名采用 fallback 且不采用国内污染答案；短 TTL、应用缓存 IP、共享 CDN IP 与 DoH 场景下白名单
-  域名经 fake-ip 或 redir-host + 嗅探仍命中域名规则直连；代理上游仅走 DNS-over-TCP；`normal` 不记录映射且不执行
-  `preHandle`；缺对应 GeoIP 表时校验失败；`proxy-server-nameserver-policy` 按匹配与回退规则生效且非空时要求
+  `geoip-code` 或属于其豁免地址，且启用 `ipcidr` 时不在 `ipcidr` 才采用主结果），未列入域名白名单但国内解析为 CN IP 的
+  站点/CDN 在 TUN 与混合代理下命中 `GEOIP,CN,DIRECT`，境外域名采用 fallback 且不采用国内污染答案；上游失败返回
+  `SERVFAIL`；短 TTL、应用缓存 IP、共享 CDN IP 与 DoH 场景下白名单域名经 fake-ip 或 redir-host + 嗅探仍命中域名规则
+  直连；代理上游仅走 DNS-over-TCP；bootstrap 字段非法 fragment 被拒绝且 `proxy-server-nameserver` 非空要求生效；
+  `normal` 不记录映射且不执行 `preHandle`；`preHandle` 对 `fake-ip-range` 内缺映射报错、范围外真实 IP 放行并可按序嗅探；
+  缺对应 GeoIP 表时校验失败；`proxy-server-nameserver-policy` 按匹配与回退规则生效且非空时要求
   `proxy-server-nameserver` 非空；DNS 与嗅探热重载不中断映射；日志开关可验证单条流的命中规则与出口，日志文件或目录被
   外部删除后仍写入重建路径。
 

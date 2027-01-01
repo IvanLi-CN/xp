@@ -531,18 +531,19 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 档位是配置与内部表的**上限**，不得静默改写配置：启动、控制面 `Prepare`、API 写入与订阅安装
   发现配置超过档位上限时必须拒绝并报告字段、档位与上限。档位上限：
 
-  | 项                          | soft  | hard |
-  | --------------------------- | ----- | ---- |
-  | `limits.max_connections`    | 10000 | 256  |
-  | `limits.tcp_buffer_kib`     | 1024  | 16   |
-  | `dns.cache-max-size`        | 65536 | 512  |
-  | 编译规则                    | 4096  | 1024 |
-  | Redir-Host Mapping          | 4096  | 1024 |
-  | Fake-IP 池（每方向）        | 1000  | 512  |
-  | 嗅探失败缓存                | 128   | 128  |
-  | DNS 在途请求                | 64    | 16   |
-  | 管理 API 并发连接           | 64    | 16   |
-  | tokio worker 线程（每进程） | 默认  | 1    |
+  | 项                          | soft   | hard   |
+  | --------------------------- | ------ | ------ |
+  | `limits.max_connections`    | 10000  | 256    |
+  | `limits.tcp_buffer_kib`     | 1024   | 16     |
+  | `dns.cache-max-size`        | 65536  | 512    |
+  | 编译规则                    | 4096   | 1024   |
+  | Redir-Host Mapping          | 4096   | 1024   |
+  | Fake-IP 池（每方向）        | 1000   | 512    |
+  | 嗅探失败缓存                | 128    | 128    |
+  | 嗅探缓冲（每连接）          | 64 KiB | 16 KiB |
+  | DNS 在途请求                | 64     | 16     |
+  | 管理 API 并发连接           | 64     | 16     |
+  | tokio worker 线程（每进程） | 默认   | 1      |
 
 - 本地规则超过档位上限报错；订阅规则超上限时沿用宽松语义，达到上限后停止编译并进入诊断。
 - `/api/status` 必须返回解析后的 `profile`。
