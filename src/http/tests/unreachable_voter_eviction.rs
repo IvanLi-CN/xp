@@ -167,7 +167,7 @@ async fn signed_preview_and_rejection_leave_unreachable_voter_state_unchanged() 
         .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
     let (metrics_tx, metrics_rx) = watch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> =
@@ -286,7 +286,7 @@ async fn signed_preview_and_rejection_leave_unreachable_voter_state_unchanged() 
     );
     barrier_metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         *barrier_metrics.membership_config.log_id(),
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
     metrics_tx.send_replace(barrier_metrics);
 
@@ -488,7 +488,7 @@ async fn confirmed_unreachable_voter_unblocks_eviction_of_the_other_gone_voter()
     metrics.current_leader = Some(local_raft_node_id);
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> =

@@ -1,19 +1,17 @@
 use std::{any::Any, collections::BTreeSet, future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use anyhow::Context;
-use futures_util::FutureExt;
-use serde::Deserialize;
-use tokio::sync::watch;
-
 use crate::{
     control_plane_mesh::{MeshAwareHttpClient, MeshPeerTarget, MeshRequest, peer_target_from_node},
     domain::DomainError,
     internal_auth::InternalRoute,
     raft::types::ClientResponse,
-    raft::types::{NodeId, NodeMeta, TypeConfig},
+    raft::types::{NodeId, NodeMeta, Raft, RaftMetrics, RaftMetricsReceiver, TypeConfig},
     state::StoreError,
     state::{DesiredStateCommand, JsonSnapshotStore},
 };
+use anyhow::Context;
+use futures_util::FutureExt;
+use serde::Deserialize;
 
 use super::write_error::from_mesh as raft_write_error_from_mesh;
 pub use super::write_error::{RaftWriteDispatchState, RaftWriteError};
@@ -46,7 +44,7 @@ where
 }
 
 pub trait RaftFacade: Send + Sync + 'static {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>;
+    fn metrics(&self) -> RaftMetricsReceiver;
 
     /// Confirm that the local node still owns a quorum-backed, linearizable view before a
     /// membership precondition is evaluated. Test facades use the conservative metrics check;
@@ -72,8 +70,9 @@ pub trait RaftFacade: Send + Sync + 'static {
 
     /// Request a local election and wait until this node becomes the leader.
     ///
-    /// OpenRaft 0.9 has no target-directed leadership transfer; the target node triggers its own
-    /// election. Facades that cannot drive a real election reject this operation.
+    /// The operator handoff remains a local election trigger (`Trigger::elect(false)`) on the
+    /// target node rather than a target-directed transfer command. Facades that cannot drive a
+    /// real election reject this operation.
     fn elect(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async { anyhow::bail!("leader election is not supported by this raft facade") })
     }
@@ -156,7 +155,7 @@ impl PanicBoundaryRaft {
 }
 
 impl RaftFacade for PanicBoundaryRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>> {
+    fn metrics(&self) -> RaftMetricsReceiver {
         self.inner.metrics()
     }
 
@@ -238,17 +237,17 @@ impl RaftFacade for PanicBoundaryRaft {
 
 #[derive(Clone)]
 pub struct RealRaft {
-    raft: openraft::Raft<TypeConfig>,
-    metrics: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    raft: Raft,
+    metrics: RaftMetricsReceiver,
 }
 
 impl RealRaft {
-    pub fn new(raft: openraft::Raft<TypeConfig>) -> Self {
-        let metrics = raft.metrics();
+    pub fn new(raft: Raft) -> Self {
+        let metrics = RaftMetricsReceiver::from_openraft(raft.metrics());
         Self { raft, metrics }
     }
 
-    pub fn raft(&self) -> openraft::Raft<TypeConfig> {
+    pub fn raft(&self) -> Raft {
         self.raft.clone()
     }
 
@@ -276,16 +275,20 @@ impl RealRaft {
 }
 
 impl RaftFacade for RealRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>> {
+    fn metrics(&self) -> RaftMetricsReceiver {
         self.metrics.clone()
     }
 
     fn ensure_linearizable(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            catch_raft_panic("raft ensure_linearizable", self.raft.ensure_linearizable())
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .map_err(|e| anyhow::anyhow!("raft ensure_linearizable: {e}"))?;
+            catch_raft_panic(
+                "raft ensure_linearizable",
+                self.raft
+                    .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .map_err(|e| anyhow::anyhow!("raft ensure_linearizable: {e}"))?;
             Ok(())
         })
     }
@@ -356,8 +359,8 @@ impl RaftFacade for RealRaft {
 
 #[derive(Clone)]
 pub struct ForwardingRaftFacade {
-    raft: openraft::Raft<TypeConfig>,
-    metrics: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    raft: Raft,
+    metrics: RaftMetricsReceiver,
     mesh_client: MeshAwareHttpClient,
     cluster_ca_key_pem: String,
     cluster_ca_pem: String,
@@ -368,7 +371,7 @@ pub struct ForwardingRaftFacade {
 
 impl ForwardingRaftFacade {
     pub fn try_new(
-        raft: openraft::Raft<TypeConfig>,
+        raft: Raft,
         mesh_client: MeshAwareHttpClient,
         cluster_ca_key_pem: String,
         cluster_ca_pem: &str,
@@ -376,7 +379,7 @@ impl ForwardingRaftFacade {
         local_node_id: String,
         store: Arc<tokio::sync::Mutex<JsonSnapshotStore>>,
     ) -> anyhow::Result<Self> {
-        let metrics = raft.metrics();
+        let metrics = RaftMetricsReceiver::from_openraft(raft.metrics());
         Ok(Self {
             raft,
             metrics,
@@ -391,16 +394,20 @@ impl ForwardingRaftFacade {
 }
 
 impl RaftFacade for ForwardingRaftFacade {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>> {
+    fn metrics(&self) -> RaftMetricsReceiver {
         self.metrics.clone()
     }
 
     fn ensure_linearizable(&self) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            catch_raft_panic("raft ensure_linearizable", self.raft.ensure_linearizable())
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .map_err(|e| anyhow::anyhow!("raft ensure_linearizable: {e}"))?;
+            catch_raft_panic(
+                "raft ensure_linearizable",
+                self.raft
+                    .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .map_err(|e| anyhow::anyhow!("raft ensure_linearizable: {e}"))?;
             Ok(())
         })
     }
@@ -455,7 +462,7 @@ impl RaftFacade for ForwardingRaftFacade {
                             support_id,
                         )));
                     }
-                    let Some(openraft::error::ClientWriteError::ForwardToLeader(forward)) =
+                    let Some(openraft::errors::ClientWriteError::ForwardToLeader(forward)) =
                         err.api_error()
                     else {
                         return Err(anyhow::Error::new(RaftWriteError::outcome_unknown(
@@ -579,8 +586,8 @@ fn lifecycle_command_requires_local_leader(cmd: &DesiredStateCommand) -> bool {
 
 async fn leader_target_id(
     store: &Arc<tokio::sync::Mutex<JsonSnapshotStore>>,
-    forward: &openraft::error::ForwardToLeader<NodeId, NodeMeta>,
-    metrics: &openraft::RaftMetrics<NodeId, NodeMeta>,
+    forward: &openraft::errors::ForwardToLeader<TypeConfig>,
+    metrics: &RaftMetrics,
     leader_base_url: &str,
 ) -> anyhow::Result<String> {
     let leader_id = forward
@@ -618,8 +625,8 @@ async fn forwarding_peer_target(
 }
 
 fn leader_api_base_url_from_forward(
-    forward: &openraft::error::ForwardToLeader<NodeId, NodeMeta>,
-    metrics: &openraft::RaftMetrics<NodeId, NodeMeta>,
+    forward: &openraft::errors::ForwardToLeader<TypeConfig>,
+    metrics: &RaftMetrics,
 ) -> Option<String> {
     if let Some(node) = forward.leader_node.as_ref()
         && !node.api_base_url.is_empty()
@@ -788,20 +795,23 @@ fn capabilities_support_conditional_endpoint_update(capabilities: &[String]) -> 
 #[derive(Clone)]
 pub struct LocalRaft {
     store: Arc<tokio::sync::Mutex<JsonSnapshotStore>>,
-    metrics: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    metrics: RaftMetricsReceiver,
 }
 
 impl LocalRaft {
     pub fn new(
         store: Arc<tokio::sync::Mutex<JsonSnapshotStore>>,
-        metrics: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+        metrics: impl Into<RaftMetricsReceiver>,
     ) -> Self {
-        Self { store, metrics }
+        Self {
+            store,
+            metrics: metrics.into(),
+        }
     }
 }
 
 impl RaftFacade for LocalRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>> {
+    fn metrics(&self) -> RaftMetricsReceiver {
         self.metrics.clone()
     }
 

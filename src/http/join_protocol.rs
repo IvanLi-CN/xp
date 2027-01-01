@@ -301,9 +301,7 @@ fn reverse_endpoint_for(
     })
 }
 
-fn reverse_membership_revision(
-    metrics: &openraft::RaftMetrics<crate::raft::types::NodeId, crate::raft::types::NodeMeta>,
-) -> u64 {
+fn reverse_membership_revision(metrics: &crate::raft::types::RaftMetrics) -> u64 {
     let revision = crate::raft_membership_guard::membership_revision(metrics).unwrap_or_default();
     let digest = Sha256::digest(revision.as_bytes());
     u64::from_be_bytes(

@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,10 +63,91 @@ impl openraft::RaftTypeConfig for TypeConfig {
     type NodeId = NodeId;
     type Node = NodeMeta;
 
-    type Entry = openraft::impls::Entry<TypeConfig>;
-    type Responder = openraft::impls::OneshotResponder<TypeConfig>;
-    type AsyncRuntime = openraft::impls::TokioRuntime;
+    type Term = u64;
+    type LeaderId = openraft::impls::leader_id_adv::LeaderId<Self::Term, Self::NodeId>;
+    type Vote = openraft::impls::Vote<Self::LeaderId>;
+    type Membership = openraft::impls::Membership<Self::NodeId, Self::Node>;
+    type MembershipEdit = openraft::impls::ChangeMembers<Self::NodeId, Self::Node>;
+    type Payload = openraft::impls::EntryPayload<Self::D, Self::Membership>;
+    type Entry = openraft::impls::Entry<
+        <Self::LeaderId as openraft::vote::RaftLeaderId>::Committed,
+        Self::Payload,
+    >;
+    type Responder<T>
+        = openraft::impls::ProgressResponder<Self, T>
+    where
+        T: openraft::OptionalSend + 'static;
+    type Batch<T>
+        = openraft::impls::InlineBatch<T>
+    where
+        T: openraft::OptionalSend + 'static;
+    type AsyncRuntime = openraft_rt_tokio::TokioRuntime;
+    type ErrorSource = openraft::impls::BoxedErrorSource;
+}
 
-    // Requires tokio `io-util` feature for AsyncRead/Write/Seek impls on Cursor.
-    type SnapshotData = Cursor<Vec<u8>>;
+impl fmt::Display for ClientResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl fmt::Display for DesiredStateCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+pub type LogId = openraft::type_config::alias::LogIdOf<TypeConfig>;
+pub type Vote = openraft::type_config::alias::VoteOf<TypeConfig>;
+pub type Entry = openraft::type_config::alias::EntryOf<TypeConfig>;
+pub type StoredMembership = openraft::type_config::alias::StoredMembershipOf<TypeConfig>;
+pub type SnapshotMeta = openraft::type_config::alias::SnapshotMetaOf<TypeConfig>;
+pub type RaftMetrics = openraft::RaftMetrics<TypeConfig>;
+pub type Raft = openraft::Raft<TypeConfig, crate::raft::storage::FileStateMachine>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct MetricsRecvError;
+
+impl fmt::Display for MetricsRecvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "raft metrics channel closed")
+    }
+}
+
+impl std::error::Error for MetricsRecvError {}
+
+#[derive(Clone)]
+pub enum RaftMetricsReceiver {
+    Openraft(openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>),
+    Tokio(tokio::sync::watch::Receiver<RaftMetrics>),
+}
+
+impl RaftMetricsReceiver {
+    pub fn from_openraft(
+        inner: openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>,
+    ) -> Self {
+        Self::Openraft(inner)
+    }
+
+    pub fn borrow(&self) -> tokio::sync::watch::Ref<'_, RaftMetrics> {
+        use openraft::async_runtime::WatchReceiver as _;
+        match self {
+            Self::Openraft(rx) => rx.borrow_watched(),
+            Self::Tokio(rx) => rx.borrow(),
+        }
+    }
+
+    pub async fn changed(&mut self) -> Result<(), MetricsRecvError> {
+        use openraft::async_runtime::WatchReceiver as _;
+        match self {
+            Self::Openraft(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
+            Self::Tokio(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
+        }
+    }
+}
+
+impl From<tokio::sync::watch::Receiver<RaftMetrics>> for RaftMetricsReceiver {
+    fn from(rx: tokio::sync::watch::Receiver<RaftMetrics>) -> Self {
+        Self::Tokio(rx)
+    }
 }

@@ -42,7 +42,7 @@ struct RecordingRaft {
 }
 
 impl RaftFacade for RecordingRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         <LocalRaft as RaftFacade>::metrics(&self.inner)
     }
 
@@ -265,7 +265,8 @@ async fn app_with_recording_raft_mode(
         openraft::Membership::new(
             vec![std::collections::BTreeSet::from([raft_id])],
             membership_nodes,
-        ),
+        )
+        .unwrap(),
     ));
     let (_tx, rx) = watch::channel(metrics);
     let calls = RecordedMembershipCalls::default();

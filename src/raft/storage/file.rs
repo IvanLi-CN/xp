@@ -9,19 +9,21 @@ use std::{
 
 use crate::{
     raft::types::ClientResponse,
-    raft::types::{NodeId, NodeMeta, TypeConfig},
+    raft::types::{Entry, LogId, NodeId, SnapshotMeta, StoredMembership, TypeConfig, Vote},
     reconcile::ReconcileHandle,
     state::{DesiredStateCommand, JsonSnapshotStore},
 };
-use openraft::entry::RaftPayload as _;
+use futures_util::StreamExt as _;
+use openraft::entry::RaftEntry as _;
 use openraft::{
-    EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, RaftLogReader, Snapshot, SnapshotMeta,
-    StoredMembership, Vote,
-    storage::{RaftLogStorage, RaftStateMachine},
+    EntryPayload, ErrorSubject, ErrorVerb, LogState, RaftLogReader,
+    storage::{IOFlushed, RaftLogStorage, RaftStateMachine},
 };
 use tokio::sync::Mutex;
 mod legacy_mesh;
 mod snapshot_install;
+
+type Snapshot = openraft::type_config::alias::SnapshotOf<TypeConfig, std::io::Cursor<Vec<u8>>>;
 
 fn endpoint_requires_inbound_rebuild(
     previous: &crate::domain::Endpoint,
@@ -77,14 +79,14 @@ impl StorePaths {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedWal {
     #[serde(default)]
-    last_purged_log_id: Option<LogId<NodeId>>,
+    last_purged_log_id: Option<LogId>,
     #[serde(default)]
-    entries: Vec<openraft::impls::Entry<TypeConfig>>,
+    entries: Vec<Entry>,
 }
 #[derive(serde::Serialize)]
 struct BorrowedWal<'a> {
-    last_purged_log_id: Option<LogId<NodeId>>,
-    entries: Vec<&'a openraft::impls::Entry<TypeConfig>>,
+    last_purged_log_id: Option<LogId>,
+    entries: Vec<&'a Entry>,
 }
 impl PersistedWal {
     fn empty() -> Self {
@@ -96,13 +98,13 @@ impl PersistedWal {
 }
 #[derive(Debug)]
 struct WalInner {
-    last_purged_log_id: Option<LogId<NodeId>>,
-    entries: BTreeMap<u64, openraft::impls::Entry<TypeConfig>>,
-    vote: Option<Vote<NodeId>>,
-    committed: Option<LogId<NodeId>>,
+    last_purged_log_id: Option<LogId>,
+    entries: BTreeMap<u64, Entry>,
+    vote: Option<Vote>,
+    committed: Option<LogId>,
 }
 impl WalInner {
-    fn last_log_id(&self) -> Option<LogId<NodeId>> {
+    fn last_log_id(&self) -> Option<LogId> {
         self.entries
             .iter()
             .next_back()
@@ -117,10 +119,7 @@ pub struct FileLogStore {
 }
 
 impl FileLogStore {
-    pub async fn open(
-        data_dir: &Path,
-        _node_id: NodeId,
-    ) -> Result<Self, openraft::StorageError<NodeId>> {
+    pub async fn open(data_dir: &Path, _node_id: NodeId) -> Result<Self, std::io::Error> {
         let paths = StorePaths::new(data_dir);
         paths
             .ensure_dirs()
@@ -136,10 +135,10 @@ impl FileLogStore {
         let (wal, wal_rewritten) = read_wal_with_compat(&paths.wal_json, last_applied_index)
             .await
             .map_err(|e| io_err(ErrorSubject::Logs, ErrorVerb::Read, e))?;
-        let vote = read_json::<Vote<NodeId>>(&paths.vote_json)
+        let vote = read_json::<Vote>(&paths.vote_json)
             .await
             .map_err(|e| io_err(ErrorSubject::Vote, ErrorVerb::Read, e))?;
-        let committed = read_json::<LogId<NodeId>>(&paths.committed_json)
+        let committed = read_json::<LogId>(&paths.committed_json)
             .await
             .map_err(|e| io_err(ErrorSubject::Store, ErrorVerb::Read, e))?;
 
@@ -172,7 +171,7 @@ impl FileLogStore {
         })
     }
 
-    async fn persist_wal(&self) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn persist_wal(&self) -> Result<(), std::io::Error> {
         let inner = self.inner.lock().await;
         let wal = BorrowedWal {
             last_purged_log_id: inner.last_purged_log_id,
@@ -184,7 +183,7 @@ impl FileLogStore {
         Ok(())
     }
 
-    async fn persist_vote(&self) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn persist_vote(&self) -> Result<(), std::io::Error> {
         let inner = self.inner.lock().await;
         if let Some(vote) = &inner.vote {
             write_json(&self.paths.vote_json, vote)
@@ -194,7 +193,7 @@ impl FileLogStore {
         Ok(())
     }
 
-    async fn persist_committed(&self) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn persist_committed(&self) -> Result<(), std::io::Error> {
         let inner = self.inner.lock().await;
         if let Some(committed) = &inner.committed {
             write_json(&self.paths.committed_json, committed)
@@ -208,7 +207,7 @@ impl RaftLogReader<TypeConfig> for FileLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + openraft::OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<openraft::impls::Entry<TypeConfig>>, openraft::StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         let inner = self.inner.lock().await;
         let mut out = Vec::new();
         for (_idx, ent) in inner.entries.range(range) {
@@ -216,12 +215,15 @@ impl RaftLogReader<TypeConfig> for FileLogStore {
         }
         Ok(out)
     }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        let inner = self.inner.lock().await;
+        Ok(inner.vote)
+    }
 }
 impl RaftLogStorage<TypeConfig> for FileLogStore {
     type LogReader = FileLogStore;
-    async fn get_log_state(
-        &mut self,
-    ) -> Result<LogState<TypeConfig>, openraft::StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, std::io::Error> {
         let inner = self.inner.lock().await;
         Ok(LogState {
             last_purged_log_id: inner.last_purged_log_id,
@@ -232,10 +234,7 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
     async fn get_log_reader(&mut self) -> Self::LogReader {
         self.clone()
     }
-    async fn save_vote(
-        &mut self,
-        vote: &Vote<NodeId>,
-    ) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         {
             let mut inner = self.inner.lock().await;
             inner.vote = Some(*vote);
@@ -243,14 +242,7 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
         self.persist_vote().await?;
         Ok(())
     }
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, openraft::StorageError<NodeId>> {
-        let inner = self.inner.lock().await;
-        Ok(inner.vote)
-    }
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         {
             let mut inner = self.inner.lock().await;
             inner.committed = committed;
@@ -258,19 +250,17 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
         self.persist_committed().await?;
         Ok(())
     }
-    async fn read_committed(
-        &mut self,
-    ) -> Result<Option<LogId<NodeId>>, openraft::StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         let inner = self.inner.lock().await;
         Ok(inner.committed)
     }
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: openraft::storage::LogFlushed<TypeConfig>,
-    ) -> Result<(), openraft::StorageError<NodeId>>
+        callback: IOFlushed<TypeConfig>,
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = openraft::impls::Entry<TypeConfig>> + openraft::OptionalSend,
+        I: IntoIterator<Item = Entry> + openraft::OptionalSend,
         I::IntoIter: openraft::OptionalSend,
     {
         {
@@ -281,24 +271,22 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
         }
 
         let res = self.persist_wal().await;
-        callback.log_io_completed(
+        callback.io_completed(
             res.as_ref()
                 .map(|_| ())
-                .map_err(|e| std::io::Error::other(e.to_string())),
+                .map_err(|e| std::io::Error::new(e.kind(), e.to_string())),
         );
         res
     }
-    async fn truncate(
-        &mut self,
-        log_id: LogId<NodeId>,
-    ) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), std::io::Error> {
         {
             let mut inner = self.inner.lock().await;
-            inner.entries.split_off(&log_id.index);
+            let start = last_log_id.map(|id| id.index + 1).unwrap_or(0);
+            inner.entries.split_off(&start);
         }
         self.persist_wal().await
     }
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         {
             let mut inner = self.inner.lock().await;
             let keys: Vec<u64> = inner
@@ -316,8 +304,8 @@ impl RaftLogStorage<TypeConfig> for FileLogStore {
 }
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedStateMachineMeta {
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, NodeMeta>,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembership,
     #[serde(default)]
     mesh_state_applied: Option<bool>,
     #[serde(default)]
@@ -325,8 +313,8 @@ struct PersistedStateMachineMeta {
 }
 #[derive(Debug)]
 struct StateMachineInner {
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, NodeMeta>,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembership,
     mesh_state_applied: bool,
     snapshot_install_pending: bool,
 }
@@ -342,7 +330,7 @@ impl FileStateMachine {
         data_dir: &Path,
         store: Arc<Mutex<JsonSnapshotStore>>,
         reconcile: ReconcileHandle,
-    ) -> Result<Self, openraft::StorageError<NodeId>> {
+    ) -> Result<Self, std::io::Error> {
         let paths = StorePaths::new(data_dir);
         paths
             .ensure_dirs()
@@ -401,7 +389,7 @@ impl FileStateMachine {
         })
     }
 
-    async fn persist_meta(&self) -> Result<(), openraft::StorageError<NodeId>> {
+    async fn persist_meta(&self) -> Result<(), std::io::Error> {
         let inner = self.inner.lock().await;
         let meta = PersistedStateMachineMeta {
             last_applied: inner.last_applied,
@@ -423,9 +411,9 @@ pub struct FileSnapshotBuilder {
 }
 
 impl openraft::RaftSnapshotBuilder<TypeConfig> for FileSnapshotBuilder {
-    async fn build_snapshot(
-        &mut self,
-    ) -> Result<Snapshot<TypeConfig>, openraft::StorageError<NodeId>> {
+    type SnapshotData = std::io::Cursor<Vec<u8>>;
+
+    async fn build_snapshot(&mut self) -> Result<Snapshot, std::io::Error> {
         let (last_applied, last_membership, mesh_state_applied) = {
             let inner = self.inner.lock().await;
             (
@@ -460,7 +448,6 @@ impl openraft::RaftSnapshotBuilder<TypeConfig> for FileSnapshotBuilder {
         let meta = SnapshotMeta {
             last_log_id: last_applied,
             last_membership,
-            snapshot_id,
         };
 
         write_bytes(&self.paths.snapshot_data_json, &bytes)
@@ -472,19 +459,15 @@ impl openraft::RaftSnapshotBuilder<TypeConfig> for FileSnapshotBuilder {
 
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(std::io::Cursor::new(bytes)),
+            snapshot: std::io::Cursor::new(bytes),
         })
     }
 }
 impl RaftStateMachine<TypeConfig> for FileStateMachine {
+    type SnapshotData = std::io::Cursor<Vec<u8>>;
     type SnapshotBuilder = FileSnapshotBuilder;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<
-        (Option<LogId<NodeId>>, StoredMembership<NodeId, NodeMeta>),
-        openraft::StorageError<NodeId>,
-    > {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
         let (last_applied, last_membership, mesh_state_applied) = {
             let inner = self.inner.lock().await;
             (
@@ -505,20 +488,20 @@ impl RaftStateMachine<TypeConfig> for FileStateMachine {
         }
         Ok((last_applied, last_membership))
     }
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> Result<Vec<ClientResponse>, openraft::StorageError<NodeId>>
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = openraft::impls::Entry<TypeConfig>> + openraft::OptionalSend,
-        I::IntoIter: openraft::OptionalSend,
+        Strm: futures_util::Stream<
+                Item = Result<openraft::storage::EntryResponder<TypeConfig>, std::io::Error>,
+            > + Unpin
+            + openraft::OptionalSend,
     {
         let mut responses = Vec::new();
-        for entry in entries {
+        while let Some(item) = entries.next().await {
+            let (entry, responder) = item?;
             let log_id = entry.log_id;
             if let Some(membership) = entry.get_membership() {
                 let mut inner = self.inner.lock().await;
-                inner.last_membership = StoredMembership::new(Some(log_id), membership.clone());
+                inner.last_membership = StoredMembership::new(Some(log_id), membership);
             }
             let normal_entry = matches!(&entry.payload, EntryPayload::Normal(_));
             let mut mesh_gate_update = None;
@@ -740,11 +723,16 @@ impl RaftStateMachine<TypeConfig> for FileStateMachine {
                     inner.snapshot_install_pending = false;
                 }
             }
-            responses.push(resp);
+            responses.push((responder, resp));
         }
         self.persist_meta().await?;
         self.reconcile.request_full();
-        Ok(responses)
+        for (responder, resp) in responses {
+            if let Some(responder) = responder {
+                responder.send(resp);
+            }
+        }
+        Ok(())
     }
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         FileSnapshotBuilder {
@@ -753,25 +741,15 @@ impl RaftStateMachine<TypeConfig> for FileStateMachine {
             paths: self.paths.clone(),
         }
     }
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<
-        Box<<TypeConfig as openraft::RaftTypeConfig>::SnapshotData>,
-        openraft::StorageError<NodeId>,
-    > {
-        Ok(Box::new(std::io::Cursor::new(Vec::new())))
-    }
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, NodeMeta>,
-        snapshot: Box<<TypeConfig as openraft::RaftTypeConfig>::SnapshotData>,
-    ) -> Result<(), openraft::StorageError<NodeId>> {
+        meta: &SnapshotMeta,
+        snapshot: Self::SnapshotData,
+    ) -> Result<(), std::io::Error> {
         snapshot_install::install(self, meta, snapshot).await
     }
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<TypeConfig>>, openraft::StorageError<NodeId>> {
-        let meta = read_json::<SnapshotMeta<NodeId, NodeMeta>>(&self.paths.snapshot_meta_json)
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
+        let meta = read_json::<SnapshotMeta>(&self.paths.snapshot_meta_json)
             .await
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
         let Some(meta) = meta else {
@@ -784,16 +762,23 @@ impl RaftStateMachine<TypeConfig> for FileStateMachine {
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Read, e))?;
         Ok(Some(Snapshot {
             meta,
-            snapshot: Box::new(std::io::Cursor::new(bytes)),
+            snapshot: std::io::Cursor::new(bytes),
         }))
     }
 }
+impl openraft_legacy::network_v1::SnapshotReceiverFactory<TypeConfig> for FileStateMachine {
+    type SnapshotReceiver = std::io::Cursor<Vec<u8>>;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<Self::SnapshotReceiver, std::io::Error> {
+        Ok(std::io::Cursor::new(Vec::new()))
+    }
+}
 fn io_err(
-    subject: ErrorSubject<NodeId>,
+    subject: ErrorSubject<TypeConfig>,
     verb: ErrorVerb,
     err: std::io::Error,
-) -> openraft::StorageError<NodeId> {
-    openraft::StorageError::from_io_error(subject, verb, err)
+) -> std::io::Error {
+    std::io::Error::new(err.kind(), format!("when {verb:?} {subject:?}: {err}"))
 }
 
 async fn read_json<T: serde::de::DeserializeOwned + Send + 'static>(
@@ -819,7 +804,7 @@ async fn read_wal_with_compat(
         return Ok((PersistedWal::empty(), false));
     };
     let mut rewritten = false;
-    let last_purged_log_id: Option<LogId<NodeId>> = raw_wal
+    let last_purged_log_id: Option<LogId> = raw_wal
         .get("last_purged_log_id")
         .cloned()
         .map(serde_json::from_value)
@@ -839,7 +824,7 @@ async fn read_wal_with_compat(
             ));
         };
         for raw_entry in raw_entries {
-            match serde_json::from_value::<openraft::impls::Entry<TypeConfig>>(raw_entry.clone()) {
+            match serde_json::from_value::<Entry>(raw_entry.clone()) {
                 Ok(entry) => entries.push(entry),
                 Err(parse_err) => {
                     let Some(cmd_type) = extract_entry_command_type(raw_entry) else {
@@ -866,9 +851,8 @@ async fn read_wal_with_compat(
                     }
                     let mut blank_entry = raw_entry.clone();
                     rewrite_entry_payload_to_blank(&mut blank_entry)?;
-                    let parsed =
-                        serde_json::from_value::<openraft::impls::Entry<TypeConfig>>(blank_entry)
-                            .map_err(std::io::Error::other)?;
+                    let parsed = serde_json::from_value::<Entry>(blank_entry)
+                        .map_err(std::io::Error::other)?;
                     entries.push(parsed);
                     rewritten = true;
                 }
@@ -934,8 +918,8 @@ fn is_retired_grant_group_command(cmd_type: &str) -> bool {
 }
 
 fn rewrite_entry_payload_to_blank(entry: &mut serde_json::Value) -> Result<(), std::io::Error> {
-    let blank_payload =
-        serde_json::to_value(EntryPayload::<TypeConfig>::Blank).map_err(std::io::Error::other)?;
+    type Payload = <TypeConfig as openraft::RaftTypeConfig>::Payload;
+    let blank_payload = serde_json::to_value(Payload::Blank).map_err(std::io::Error::other)?;
     let Some(entry_obj) = entry.as_object_mut() else {
         return Err(std::io::Error::other("wal entry is not an object"));
     };

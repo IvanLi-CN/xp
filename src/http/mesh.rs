@@ -192,7 +192,7 @@ pub(super) async fn admin_internal_reverse_relay(
     let current_learner_ids = raft_metrics(&state)
         .membership_config
         .membership()
-        .learner_ids()
+        .non_write_voter_ids()
         .collect::<BTreeSet<_>>();
     let is_current_voter = |node_id: &str| {
         raft_node_id_from_ulid(node_id)
@@ -813,7 +813,7 @@ async fn reconcile_reverse_assignments(
     Ok(())
 }
 
-fn reverse_membership_revision(metrics: &openraft::RaftMetrics<RaftNodeId, RaftNodeMeta>) -> u64 {
+fn reverse_membership_revision(metrics: &crate::raft::types::RaftMetrics) -> u64 {
     let revision = crate::raft_membership_guard::membership_revision(metrics).unwrap_or_default();
     let digest = Sha256::digest(revision.as_bytes());
     u64::from_be_bytes(

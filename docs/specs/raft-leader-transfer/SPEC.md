@@ -5,12 +5,14 @@
 - Context: XP needs an explicit way to move Raft leadership to a chosen voter without editing Raft
   files or forcing an uncontrolled election by stopping the current leader, plus a node-local way
   to prevent a designated voter from automatically campaigning for leadership while preserving its
-  vote and traffic forwarding.
+  vote and traffic forwarding, and protection against lagging or one-way-partitioned voters
+  inflating their term and disrupting a healthy leader.
 - In scope: a signed local election request, the matching `xp-ops xp transfer-leader` command, the
-  node-local `XP_RAFT_ENABLE_ELECT` automatic election switch, and operator documentation.
-- Out of scope: target-directed OpenRaft transfer (not provided by OpenRaft 0.9), Web actions,
-  bulk election, election-timeout tuning, membership changes, permanent learners, and automatic
-  retries.
+  node-local `XP_RAFT_ENABLE_ELECT` automatic election switch, OpenRaft 0.10 Pre-Vote through the
+  signed internal `/raft/pre-vote` RPC, the signed `/raft/transfer-leader` RPC used by OpenRaft
+  when a removed leader steps down, and operator documentation.
+- Out of scope: operator-facing target-directed leadership transfer, Web actions, bulk election,
+  election-timeout tuning, membership changes, permanent learners, and automatic retries.
 
 ## Terms and Interfaces
 
@@ -18,6 +20,10 @@
   immediately and waits until that voter reports itself as leader.
 - **Automatic Election**: timeout-driven Raft campaigning started by a **Raft Voter** when it
   stops hearing from a leader; controlled node-locally via OpenRaft `Config::enable_elect`.
+- **Pre-Vote**: the OpenRaft 0.10 pre-election round in which a voter asks peers whether they
+  would grant a vote without incrementing its term or persisting a vote; enabled by
+  `Config::enable_pre_vote = Some(true)` and carried over the signed internal
+  `POST /raft/pre-vote` RPC.
 - Interface: signed internal `POST /api/admin/_internal/raft/elect` on the target node.
 - Interface: `xp-ops xp transfer-leader --api-base-url <origin> [--data-dir <path>]`.
 - Interface: node-local `XP_RAFT_ENABLE_ELECT` / `--raft-enable-elect <BOOL>` (default `true`).
@@ -67,11 +73,14 @@
 - Setting `XP_RAFT_ENABLE_ELECT=false` MUST keep the node a full Raft voter (voting quorum, log
   replication, and traffic forwarding) while suppressing timeout-driven automatic elections.
 - Setting `XP_RAFT_ENABLE_ELECT=false` does not alter initial `initialize()` bootstrap or force a
-  current leader to step down on restart from a persisted self-committed vote; move leadership to a
-  stable `XP_RAFT_ENABLE_ELECT=true` voter so the former leader transitions to follower at a higher
-  term.
-- Manual `Trigger::elect()` via `xp-ops xp transfer-leader` MUST continue to work on a voter with
-  `XP_RAFT_ENABLE_ELECT=false`.
+  current leader to step down on restart. OpenRaft 0.10 with `enable_leader_restore` enabled
+  starts a higher-term election when a former leader restarts, independent of `enable_elect`;
+  leadership still requires quorum approval. Move leadership to a stable
+  `XP_RAFT_ENABLE_ELECT=true` voter so the former leader transitions to follower at a higher term
+  before stopping it.
+- Manual `Trigger::elect(false)` via `xp-ops xp transfer-leader` MUST continue to work on a voter
+  with `XP_RAFT_ENABLE_ELECT=false` and MUST skip Pre-Vote so an intentional handoff campaigns
+  even while the local leader lease is valid.
 - Host-managed `/etc/xp/xp.env` regeneration and upgrade paths MUST preserve an existing
   `XP_RAFT_ENABLE_ELECT` entry without dropping it. Shipped Docker/Compose templates MUST default
   to `true` only when unset (`${XP_RAFT_ENABLE_ELECT-true}`), and `xp-ops container run` MUST
@@ -79,6 +88,28 @@
   fail startup.
 - Operator documentation MUST state that multi-node clusters keep at least two stable
   `XP_RAFT_ENABLE_ELECT=true` voters and that single-node bootstrap clusters stay enabled.
+
+### REQ-LEADER-HANDOFF-006
+
+- XP MUST run OpenRaft 0.10.x with `Config::enable_pre_vote = Some(true)` and
+  `Config::enable_leader_restore = Some(true)` across production and test configurations.
+- Timeout-driven Automatic Election MUST perform a Pre-Vote round through the signed internal
+  `POST /raft/pre-vote` RPC. Handling Pre-Vote MUST evaluate leader lease, quorum-ack lease, and
+  last-log-id without persisting a vote or changing the receiver's term, and MUST reject a lagging
+  candidate without granting.
+- A lagging or one-way-partitioned voter MUST NOT inflate its term or disrupt a healthy leader
+  while its Pre-Vote requests are rejected. After connectivity heals, the voter MUST catch up
+  without forcing a leader step-down or term change.
+- `HttpNetworkV2::pre_vote` MUST treat an old peer's HTTP 404 (missing route) as a Pre-Vote grant
+  so a mixed-version rolling upgrade stays live, and MUST treat transport failure as
+  `RPCError::Unreachable`, never as a grant.
+- OpenRaft 0.10 removed-leader step-down MUST use the signed internal
+  `POST /raft/transfer-leader` RPC when available; an old peer's 404 or transport failure MUST be
+  reported unreachable and fall back to normal lease expiry.
+- Named-field JSON Vote, AppendEntries, and ForwardToLeader messages MUST remain compatible with
+  0.9 peers (new fields optional); serialized error bodies are not cross-version compatible.
+  Chunked snapshot and append v1 wire compatibility MUST be preserved through
+  `openraft-legacy`.
 
 ## Verification
 
@@ -117,6 +148,16 @@
 - Pass condition: default is `true`, `false` suppresses timer-driven election while manual
   `RaftFacade::elect` succeeds, invalid/empty values fail parsing, and `xp.env`/container paths
   preserve or forward the setting.
+
+### VER-LEADER-HANDOFF-006
+
+- Method: OpenRaft config assertions, a three-voter in-process runtime test with one-way inbound
+  partition of a lagging voter, and network tests for legacy 404 and unreachable Pre-Vote.
+- covers: `REQ-LEADER-HANDOFF-006`
+- Pass condition: `enable_pre_vote` and `enable_leader_restore` are `Some(true)`; the lagging
+  voter's term and vote do not change across multiple election timeouts and after healing; the
+  healthy leader remains leader at the same term; 404 grants Pre-Vote while transport failure is
+  unreachable.
 
 ## Related ADRs
 

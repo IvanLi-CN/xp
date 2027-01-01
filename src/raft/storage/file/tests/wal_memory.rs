@@ -1,3 +1,5 @@
+use openraft::vote::RaftLeaderId as _;
+
 use super::*;
 
 #[tokio::test]
@@ -10,7 +12,10 @@ async fn borrowed_wal_preserves_durable_format_and_reopens() {
         .clone();
     {
         let mut inner = store.inner.lock().await;
-        inner.last_purged_log_id = Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 1));
+        inner.last_purged_log_id = Some(LogId::new(
+            openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+            1,
+        ));
         for index in 2..34 {
             inner.entries.insert(
                 index,

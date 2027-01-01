@@ -111,6 +111,12 @@ from a leader. Disabling it keeps the node a full **Raft Voter** participating i
 voting, replication, and explicit **Leader Election Handoff**.
 _Avoid_: Passive voter, standby voter, non-voter, priority voter
 
+**Pre-Vote**:
+The OpenRaft 0.10 pre-election round in which a voter asks peers whether they would grant a vote
+without incrementing its term or persisting a vote. It prevents a lagging or one-way-partitioned
+voter from inflating its term and disrupting a healthy leader.
+_Avoid_: Trial vote, soft election
+
 ### Cluster History
 
 **Repository**:

@@ -10,16 +10,30 @@
   changes. Both shipped Compose templates default to `true` only when unset
   (`${XP_RAFT_ENABLE_ELECT-true}`), and `xp-ops container run` forwards the value verbatim so empty
   or whitespace-padded values fail startup.
-- OpenRaft `startup()` restores Leader from a persisted self-committed vote regardless of
-  `enable_elect`. Setting `XP_RAFT_ENABLE_ELECT=false` and restarting the current leader does not
+- OpenRaft 0.10.2 is used with Pre-Vote enabled (`Config::enable_pre_vote = Some(true)`) for
+  timeout-driven **Automatic Election**. The signed internal `POST /raft/pre-vote` route evaluates
+  leader lease, quorum-ack lease, and last-log-id without persisting a vote or changing term, so a
+  lagging or one-way-partitioned voter cannot inflate its term and disrupt a healthy leader. Manual
+  handoff uses `Trigger::elect(false)` to skip Pre-Vote and still campaigns on a voter with
+  `XP_RAFT_ENABLE_ELECT=false`.
+- OpenRaft `Config::enable_leader_restore = Some(true)` (the 0.10 default) starts a higher-term
+  election when a former leader restarts, independent of `enable_elect`; leadership still requires
+  quorum approval. Setting `XP_RAFT_ENABLE_ELECT=false` and restarting the current leader does not
   force step-down; hand leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter first so the
-  former leader transitions to follower at a higher term.
+  former leader's persisted vote becomes a follower vote at a higher term.
+- Rolling upgrade compatibility: 0.10 peers send signed `/raft/pre-vote` and
+  `/raft/transfer-leader` RPCs. A 0.9 peer lacking `/raft/pre-vote` answers 404 and XP treats it as
+  granting to keep a mixed cluster live; transport failures are never grants. Full Pre-Vote
+  protection requires every voter upgraded. Named-field JSON Vote, AppendEntries, and
+  ForwardToLeader messages are cross-version compatible (new fields optional); serialized error
+  bodies are not. XP keeps the chunked v1 snapshot and append wire through `openraft-legacy`.
+  OpenRaft 0.10 data is forward-only unless a verified backup restores under 0.9.
 
 ## Replacements / Background
 
-- OpenRaft 0.9 does not expose a target-directed leadership-transfer API. The safe available
-  primitive is a local election trigger on the intended target, followed by an observed leader
-  metric check.
+- OpenRaft 0.10 provides an internal removed-leader `TransferLeader` RPC, but XP's operator-facing
+  handoff remains a local election trigger on the intended target followed by an observed leader
+  metric check; the internal RPC is used only by OpenRaft's removed-leader step-down path.
 - Stopping the current leader was rejected because it makes the next leader nondeterministic and
   can select a different voter.
 - Persistent learner demotion and cluster-replicated leader priority controls were rejected in favor

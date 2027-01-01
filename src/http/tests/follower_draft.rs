@@ -37,7 +37,8 @@ async fn follower_admin_write_does_not_redirect() {
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([leader_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([leader_id])], nodes)
+            .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = watch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(LocalRaft::new(store.clone(), rx));

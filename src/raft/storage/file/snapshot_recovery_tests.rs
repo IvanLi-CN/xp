@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use openraft::RaftSnapshotBuilder;
+use openraft::vote::RaftLeaderId as _;
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -23,9 +24,9 @@ fn closed(reconcile: &ReconcileHandle) -> bool {
         .load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn build_entry(cmd: DesiredStateCommand, index: u64) -> openraft::impls::Entry<TypeConfig> {
+fn build_entry(cmd: DesiredStateCommand, index: u64) -> crate::raft::types::Entry {
     openraft::impls::Entry {
-        log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+        log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), index),
         payload: EntryPayload::Normal(cmd),
     }
 }
@@ -44,7 +45,7 @@ async fn modern_snapshot_identity_mismatch_closes_bootstrap_mesh_gate() {
     state_machine.persist_meta().await.unwrap();
 
     let paths = StorePaths::new(tmp.path());
-    let last_applied = LogId::new(openraft::CommittedLeaderId::new(1, 1), 7);
+    let last_applied = LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 7);
     let mut persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&paths.sm_meta_json).unwrap()).unwrap();
     persisted["last_applied"] = serde_json::to_value(last_applied).unwrap();
@@ -53,10 +54,9 @@ async fn modern_snapshot_identity_mismatch_closes_bootstrap_mesh_gate() {
     std::fs::write(&paths.sm_meta_json, serde_json::to_vec(&persisted).unwrap()).unwrap();
     std::fs::write(
         &paths.snapshot_meta_json,
-        serde_json::to_vec(&SnapshotMeta::<NodeId, NodeMeta> {
+        serde_json::to_vec(&SnapshotMeta {
             last_log_id: Some(last_applied),
             last_membership: StoredMembership::default(),
-            snapshot_id: "snapshot-7".to_string(),
         })
         .unwrap(),
     )
@@ -125,19 +125,27 @@ async fn modern_marker_survives_progress_after_snapshot_watermark() {
         .await
         .unwrap();
     state_machine
-        .apply(vec![build_entry(
-            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-            1,
-        )])
+        .apply(futures_util::stream::iter(
+            vec![build_entry(
+                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+                1,
+            )]
+            .into_iter()
+            .map(|entry| Ok((entry, None))),
+        ))
         .await
         .unwrap();
     let mut builder = state_machine.get_snapshot_builder().await;
     builder.build_snapshot().await.unwrap();
     state_machine
-        .apply(vec![build_entry(
-            DesiredStateCommand::SetReverseMeshEpoch { epoch: 2 },
-            2,
-        )])
+        .apply(futures_util::stream::iter(
+            vec![build_entry(
+                DesiredStateCommand::SetReverseMeshEpoch { epoch: 2 },
+                2,
+            )]
+            .into_iter()
+            .map(|entry| Ok((entry, None))),
+        ))
         .await
         .unwrap();
     reconcile.hold_mesh_gate_until_raft_state().await;

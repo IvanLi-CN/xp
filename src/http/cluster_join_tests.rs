@@ -48,7 +48,7 @@ struct BlockingCatchUpRaft {
 }
 
 impl RaftFacade for BlockingCatchUpRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         <LocalRaft as RaftFacade>::metrics(&self.inner)
     }
 
@@ -112,7 +112,7 @@ impl RaftFacade for BlockingCatchUpRaft {
 }
 
 impl RaftFacade for DeferredPromotionRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         <LocalRaft as RaftFacade>::metrics(&self.inner)
     }
 
@@ -393,7 +393,8 @@ fn app_with_deferred_promotion_variant(
         openraft::Membership::new(
             vec![std::collections::BTreeSet::from([raft_id])],
             membership_nodes,
-        ),
+        )
+        .unwrap(),
     ));
     let (_tx, rx) = watch::channel(metrics);
     let membership_changes = Arc::new(Mutex::new(Vec::new()));
@@ -506,7 +507,8 @@ fn app_with_blocking_catch_up_and_pending_xmux(
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let (_tx, rx) = watch::channel(metrics);
     let wait_calls = Arc::new(Mutex::new(0));

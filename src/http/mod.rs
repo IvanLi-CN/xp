@@ -191,7 +191,7 @@ pub struct AppState {
     pub mihomo_resource_directory: Arc<mihomo_resources::ResourceDirectoryCache>,
     pub mihomo_resource_policy: Arc<MihomoResourcePolicy>,
     pub raft: Arc<dyn RaftFacade>,
-    pub raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
+    pub raft_rpc: Option<crate::raft::types::Raft>,
     pub geo_db_update: GeoDbUpdateHandle,
     pub version_check_cache: Arc<Mutex<VersionCheckCache>>,
     pub ops_github_repo: Arc<String>,
@@ -945,7 +945,7 @@ pub fn build_router(
     cluster_ca_pem: String,
     cluster_ca_key_pem: Option<String>,
     raft: Arc<dyn RaftFacade>,
-    raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
+    raft_rpc: Option<crate::raft::types::Raft>,
     geo_db_update: GeoDbUpdateHandle,
 ) -> Router {
     let (mesh_telemetry, mesh_client) =
@@ -1012,7 +1012,7 @@ pub fn build_router_with_mesh_telemetry(
     cluster_ca_pem: String,
     cluster_ca_key_pem: Option<String>,
     raft: Arc<dyn RaftFacade>,
-    raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
+    raft_rpc: Option<crate::raft::types::Raft>,
     geo_db_update: GeoDbUpdateHandle,
     mesh_telemetry: MeshTelemetryHandle,
     mesh_client: MeshAwareHttpClient,
@@ -1055,7 +1055,7 @@ pub(crate) fn build_router_with_mesh_telemetry_and_monitor(
     cluster_ca_pem: String,
     cluster_ca_key_pem: Option<String>,
     raft: Arc<dyn RaftFacade>,
-    raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
+    raft_rpc: Option<crate::raft::types::Raft>,
     geo_db_update: GeoDbUpdateHandle,
     mesh_telemetry: MeshTelemetryHandle,
     mesh_client: MeshAwareHttpClient,
@@ -1098,7 +1098,7 @@ fn build_router_with_mesh_telemetry_inner(
     cluster_ca_pem: String,
     cluster_ca_key_pem: Option<String>,
     raft: Arc<dyn RaftFacade>,
-    raft_rpc: Option<openraft::Raft<crate::raft::types::TypeConfig>>,
+    raft_rpc: Option<crate::raft::types::Raft>,
     geo_db_update: GeoDbUpdateHandle,
     mesh_telemetry: MeshTelemetryHandle,
     mesh_client: MeshAwareHttpClient,
@@ -1986,17 +1986,15 @@ fn health_xray_json(snapshot: &XrayHealthSnapshot, disabled: bool) -> serde_json
     })
 }
 
-fn raft_metrics(state: &AppState) -> openraft::RaftMetrics<RaftNodeId, RaftNodeMeta> {
+fn raft_metrics(state: &AppState) -> crate::raft::types::RaftMetrics {
     state.raft.metrics().borrow().clone()
 }
 
-fn is_leader(metrics: &openraft::RaftMetrics<RaftNodeId, RaftNodeMeta>) -> bool {
+fn is_leader(metrics: &crate::raft::types::RaftMetrics) -> bool {
     matches!(metrics.state, openraft::ServerState::Leader)
 }
 
-fn leader_api_base_url(
-    metrics: &openraft::RaftMetrics<RaftNodeId, RaftNodeMeta>,
-) -> Option<String> {
+fn leader_api_base_url(metrics: &crate::raft::types::RaftMetrics) -> Option<String> {
     let leader_id = metrics.current_leader?;
     metrics
         .membership_config

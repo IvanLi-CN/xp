@@ -8,11 +8,12 @@ use std::{
 };
 
 use anyhow::Context;
+use openraft::async_runtime::WatchReceiver as _;
 use serde::Deserialize;
 
 use crate::domain::EndpointKind;
 
-use super::{TypeConfig, storage::StorePaths};
+use super::storage::StorePaths;
 
 #[derive(Deserialize)]
 struct Endpoint {
@@ -170,7 +171,7 @@ pub(crate) async fn inspect_async(data_dir: &Path) -> anyhow::Result<Hysteria2Re
 /// Let the running Raft instance compact only entries covered by a durable,
 /// newer snapshot. Do not rewrite entries or change any DesiredState.
 pub(crate) async fn prepare(
-    raft: &openraft::Raft<TypeConfig>,
+    raft: &crate::raft::types::Raft,
     data_dir: &Path,
     residue: Hysteria2Residue,
 ) -> anyhow::Result<()> {
@@ -183,7 +184,7 @@ pub(crate) async fn prepare(
     }
     let applied = raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .context("Raft state is not applied")?;
     let index = applied

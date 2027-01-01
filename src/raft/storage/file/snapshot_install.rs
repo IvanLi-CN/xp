@@ -2,9 +2,9 @@ use super::*;
 
 pub(super) async fn install(
     state_machine: &mut FileStateMachine,
-    meta: &SnapshotMeta<NodeId, NodeMeta>,
-    mut snapshot: Box<<TypeConfig as openraft::RaftTypeConfig>::SnapshotData>,
-) -> Result<(), openraft::StorageError<NodeId>> {
+    meta: &SnapshotMeta,
+    mut snapshot: std::io::Cursor<Vec<u8>>,
+) -> Result<(), std::io::Error> {
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
     let _ = snapshot.seek(std::io::SeekFrom::Start(0)).await;
     let mut buf = Vec::new();

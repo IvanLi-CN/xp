@@ -15,15 +15,19 @@ use tokio::sync::Mutex;
 
 use crate::{
     internal_auth::{self, InternalRoute},
-    raft::types::{NodeId, TypeConfig},
+    raft::types::{Raft, TypeConfig},
     state::JsonSnapshotStore,
 };
 
-use openraft::error::RaftError;
+use openraft::errors::RaftError;
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, ChunkedSnapshotReceiver as _, InstallSnapshotError,
+    InstallSnapshotRequest, InstallSnapshotResponse,
+};
 
 #[derive(Clone)]
 pub struct RaftRpcState {
-    pub raft: openraft::Raft<TypeConfig>,
+    pub raft: Raft,
     pub reconcile: crate::reconcile::ReconcileHandle,
 }
 
@@ -104,6 +108,8 @@ fn build_raft_rpc_router_inner(state: RaftRpcState, auth: Option<RaftRpcAuth>) -
     let router = Router::new()
         .route("/raft/append", post(append_entries))
         .route("/raft/vote", post(vote))
+        .route("/raft/pre-vote", post(pre_vote))
+        .route("/raft/transfer-leader", post(transfer_leader))
         .route("/raft/snapshot", post(install_snapshot));
     let router = match auth {
         Some(auth) => router.layer(middleware::from_fn_with_state(auth, raft_auth)),
@@ -232,20 +238,46 @@ fn bootstrap_replication_complete(
 async fn append_entries(
     State(state): State<RaftRpcState>,
     Json(req): Json<openraft::raft::AppendEntriesRequest<TypeConfig>>,
-) -> Json<Result<openraft::raft::AppendEntriesResponse<NodeId>, RaftError<NodeId>>> {
-    Json(state.raft.append_entries(req).await)
+) -> Json<Result<AppendEntriesResponse<TypeConfig>, RaftError<TypeConfig>>> {
+    Json(
+        state
+            .raft
+            .append_entries(req)
+            .await
+            .map(AppendEntriesResponse::from),
+    )
 }
 
 async fn vote(
     State(state): State<RaftRpcState>,
-    Json(req): Json<openraft::raft::VoteRequest<NodeId>>,
-) -> Json<Result<openraft::raft::VoteResponse<NodeId>, RaftError<NodeId>>> {
+    Json(req): Json<openraft::raft::VoteRequest<TypeConfig>>,
+) -> Json<Result<openraft::raft::VoteResponse<TypeConfig>, RaftError<TypeConfig>>> {
     Json(state.raft.vote(req).await)
+}
+
+async fn pre_vote(
+    State(state): State<RaftRpcState>,
+    Json(req): Json<openraft::raft::VoteRequest<TypeConfig>>,
+) -> Json<Result<openraft::raft::VoteResponse<TypeConfig>, RaftError<TypeConfig>>> {
+    Json(state.raft.pre_vote(req).await)
+}
+
+async fn transfer_leader(
+    State(state): State<RaftRpcState>,
+    Json(req): Json<openraft::raft::TransferLeaderRequest<TypeConfig>>,
+) -> Json<Result<openraft::raft::TransferLeaderResponse<TypeConfig>, RaftError<TypeConfig>>> {
+    Json(
+        state
+            .raft
+            .handle_transfer_leader(req)
+            .await
+            .map_err(RaftError::Fatal),
+    )
 }
 
 async fn install_snapshot(
     State(state): State<RaftRpcState>,
-    Json(req): Json<openraft::raft::InstallSnapshotRequest<TypeConfig>>,
+    Json(req): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> Response {
     const SNAPSHOT_ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     let deadline = std::time::Instant::now() + SNAPSHOT_ADMISSION_TIMEOUT;
@@ -260,7 +292,11 @@ async fn install_snapshot(
     let raft = state.raft.clone();
     match tokio::spawn(async move {
         let _admission = admission;
-        raft.install_snapshot(req).await
+        let result: Result<
+            InstallSnapshotResponse<TypeConfig>,
+            RaftError<TypeConfig, InstallSnapshotError>,
+        > = raft.install_snapshot(req).await;
+        result
     })
     .await
     {

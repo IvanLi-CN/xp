@@ -101,7 +101,7 @@ struct PanickingRaft {
 }
 
 impl crate::raft::app::RaftFacade for PanickingRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, crate::raft::types::NodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         <LocalRaft as crate::raft::app::RaftFacade>::metrics(&self.inner)
     }
 
@@ -528,7 +528,8 @@ pub(super) fn leader_raft(
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
+            .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = watch::channel(metrics);
     Arc::new(LocalRaft::new(store, rx))
@@ -553,7 +554,8 @@ fn no_leader_raft(
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
+            .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = watch::channel(metrics);
     Arc::new(LocalRaft::new(store, rx))
@@ -1739,7 +1741,8 @@ async fn delete_node_with_confirmed_endpoint_cleanup_rejects_stale_preview() {
     let membership = openraft::Membership::new(
         vec![std::collections::BTreeSet::from([raft_id, node_raft_id])],
         nodes,
-    );
+    )
+    .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = watch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {
@@ -2108,7 +2111,8 @@ async fn cluster_join_returns_json_error_when_add_learner_panics() {
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
+            .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = watch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {
@@ -2235,7 +2239,8 @@ async fn delete_node_stops_before_membership_when_voter_capability_is_unavailabl
     let membership = openraft::Membership::new(
         vec![std::collections::BTreeSet::from([raft_id, extra_raft_id])],
         nodes,
-    );
+    )
+    .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = watch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {
@@ -2323,7 +2328,8 @@ async fn delete_node_does_not_start_timeout_before_voter_capability_barrier() {
     let membership = openraft::Membership::new(
         vec![std::collections::BTreeSet::from([raft_id, extra_raft_id])],
         nodes,
-    );
+    )
+    .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = watch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {

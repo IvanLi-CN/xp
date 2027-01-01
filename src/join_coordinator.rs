@@ -574,7 +574,7 @@ mod tests {
 
     async fn insert_join_operation(
         store: &Arc<Mutex<JsonSnapshotStore>>,
-        metrics: &openraft::RaftMetrics<u64, RaftNodeMeta>,
+        metrics: &crate::raft::types::RaftMetrics,
     ) {
         let raft_node_id = raft_node_id_from_ulid(xp_test_fixtures::identifier_ulid_b()).unwrap();
         store.lock().await.state_mut().membership_operations.insert(
@@ -600,7 +600,7 @@ mod tests {
         );
     }
     impl RaftFacade for RecoveringRaft {
-        fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+        fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
             self.inner.metrics()
         }
         fn client_write(
@@ -703,7 +703,8 @@ mod tests {
                         raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                     },
                 )]),
-            ),
+            )
+            .unwrap(),
         ));
         insert_join_operation(&store, &metrics).await;
         let (_tx, rx) = watch::channel(metrics);
@@ -875,7 +876,8 @@ mod tests {
                         },
                     ),
                 ]),
-            ),
+            )
+            .unwrap(),
         ));
         insert_join_operation(&store, &metrics).await;
         let (_tx, rx) = watch::channel(metrics);

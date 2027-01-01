@@ -104,7 +104,7 @@ async fn unreachable_voter_eviction_requires_a_previewed_mapped_voter_and_endpoi
     }
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
     let (metrics_tx, metrics_rx) = watch::channel(metrics);
     let retain_values = Arc::new(Mutex::new(Vec::new()));
@@ -238,7 +238,8 @@ async fn unreachable_voter_eviction_rejects_a_confirmed_set_below_the_voter_floo
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
@@ -353,7 +354,7 @@ async fn unreachable_voter_eviction_rejects_the_target_in_the_confirmed_set() {
     metrics.current_leader = Some(local_raft_node_id);
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
@@ -453,7 +454,7 @@ async fn absent_pair_fixture(
     metrics.current_leader = Some(local_raft_node_id);
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);
     std::mem::forget(_metrics_tx);
@@ -572,7 +573,8 @@ async fn absent_eviction_removes_a_desired_state_node_without_a_raft_identity() 
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);
     let retain_values = Arc::new(Mutex::new(Vec::new()));

@@ -105,9 +105,7 @@ pub struct OrphanVoterRepairPreview {
     pub expected_membership: String,
 }
 
-pub fn membership_revision(
-    metrics: &openraft::RaftMetrics<NodeId, NodeMeta>,
-) -> anyhow::Result<String> {
+pub fn membership_revision(metrics: &crate::raft::types::RaftMetrics) -> anyhow::Result<String> {
     let membership = metrics.membership_config.membership();
     let voters = membership.voter_ids().collect::<BTreeSet<_>>();
     let mut nodes = metrics
@@ -571,7 +569,7 @@ async fn resume_orphan_voter_repair_operation(
 }
 
 async fn validate_orphan_voter_repair(
-    metrics: &openraft::RaftMetrics<NodeId, NodeMeta>,
+    metrics: &crate::raft::types::RaftMetrics,
     store: &Arc<Mutex<crate::state::JsonSnapshotStore>>,
     raft_node_id: NodeId,
     expected_membership: Option<&str>,
@@ -692,14 +690,14 @@ pub async fn block_membership_operation(
     .await
 }
 
-pub(crate) fn is_current_local_leader(metrics: &openraft::RaftMetrics<NodeId, NodeMeta>) -> bool {
+pub(crate) fn is_current_local_leader(metrics: &crate::raft::types::RaftMetrics) -> bool {
     metrics.state == openraft::ServerState::Leader && metrics.current_leader == Some(metrics.id)
 }
 
 pub(crate) async fn require_expected_membership(
     raft: &Arc<dyn RaftFacade>,
     operation: &MembershipOperation,
-) -> anyhow::Result<openraft::RaftMetrics<NodeId, NodeMeta>> {
+) -> anyhow::Result<crate::raft::types::RaftMetrics> {
     raft.ensure_linearizable().await?;
     let metrics = raft.metrics().borrow().clone();
     let current = membership_revision(&metrics)?;

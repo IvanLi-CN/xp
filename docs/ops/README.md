@@ -1193,20 +1193,37 @@ Optional Raft election knob:
 - `XP_RAFT_ENABLE_ELECT` (default: `true`, CLI `--raft-enable-elect <BOOL>`)
   - Strictly validated boolean input on startup (`true`/`false`, `yes`/`no`, `y`/`n`, `1`/`0`,
     `on`/`off`, case-insensitive; empty, whitespace-padded, or invalid values fail startup).
-  - Node-local OpenRaft `enable_elect` setting with no Raft protocol, schema, membership, or WAN
-    timeout changes.
+  - Node-local OpenRaft `enable_elect` setting; the switch itself adds no Raft protocol, schema,
+    membership, or WAN timeout changes.
   - Setting `XP_RAFT_ENABLE_ELECT=false` keeps the node a full Raft voter for quorum, log
     replication, and traffic forwarding, while disabling timeout-driven automatic elections.
+  - XP runs OpenRaft 0.10.2 with Pre-Vote enabled (`enable_pre_vote = Some(true)`) for
+    timeout-driven automatic elections. A voter first asks peers over the signed internal
+    `POST /raft/pre-vote` RPC whether they would grant a vote; peers evaluate leader lease,
+    quorum-ack lease, and last-log-id without persisting a vote or changing term. A lagging or
+    one-way-partitioned voter therefore cannot inflate its term and disrupt a healthy leader.
   - Host-managed `/etc/xp/xp.env` preserves the value across `xp-ops deploy`, `xp-ops upgrade`,
     and token updates; Docker/Compose forwards it from the host environment.
   - Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a multi-node cluster, and do
     not set `false` on a single-node bootstrap cluster.
-  - Emergency manual `xp-ops xp transfer-leader` (`Trigger::elect()`) still works when
-    `XP_RAFT_ENABLE_ELECT=false`.
-  - `XP_RAFT_ENABLE_ELECT=false` does not force a current leader to step down on restart because
-    OpenRaft restores a persisted self-committed vote as leader; when disabling automatic elections
-    on the current leader, hand leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter so the
-    old leader transitions to follower at a higher term.
+  - Emergency manual `xp-ops xp transfer-leader` (`Trigger::elect(false)`, skip Pre-Vote) still
+    works when `XP_RAFT_ENABLE_ELECT=false` and campaigns immediately even while the local leader
+    lease is valid.
+  - `XP_RAFT_ENABLE_ELECT=false` does not force a current leader to step down on restart. OpenRaft
+    0.10 has `enable_leader_restore = Some(true)`: a restarted former leader starts a higher-term
+    election independent of `enable_elect` (leadership still requires quorum approval). When
+    disabling automatic elections on the current leader, hand leadership to a stable
+    `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader's persisted vote becomes a
+    follower vote at a higher term and restart does not trigger leader restore.
+  - Rolling upgrade from a 0.9 node: 0.10 peers send signed `/raft/pre-vote` and
+    `/raft/transfer-leader` RPCs. A 0.9 peer without `/raft/pre-vote` answers HTTP 404, which XP
+    treats as granting so the mixed cluster stays live; transport failures are never grants.
+    Full Pre-Vote protection and prompt removed-leader transfer require every voter upgraded to
+    0.10. Named-field JSON Vote, AppendEntries, and ForwardToLeader messages remain
+    cross-version compatible (new fields are optional); serialized error bodies do not. XP keeps
+    the chunked v1 snapshot and append wire via `openraft-legacy`. OpenRaft 0.10 data is
+    forward-only unless a verified backup restores under 0.9; take and verify a backup before
+    upgrading.
 
 Optional inbound IP geo knobs:
 
@@ -2375,9 +2392,8 @@ fingerprint, endpoint set, role, or leader blocks the operation; do not edit Raf
 
 ### Leader election handoff
 
-OpenRaft 0.9 has no target-directed leadership transfer. To hand leadership to a chosen voter,
-upgrade that target to a build with the signed `/_internal/raft/elect` route, then run the local
-signed CLI **on the target**:
+To hand leadership to a chosen voter, upgrade that target to a build with the signed
+`/_internal/raft/elect` route, then run the local signed CLI **on the target**:
 
 ```bash
 sudo xp-ops xp transfer-leader --api-base-url http://127.0.0.1:62416
@@ -2394,12 +2410,15 @@ to manufacture success. The command changes no membership, endpoint, user, or sn
 a later election. To keep a specific voter from campaigning automatically on timeouts without
 giving up its voting quorum or traffic forwarding, set `XP_RAFT_ENABLE_ELECT=false` in that node's
 `/etc/xp/xp.env` (or container environment) and restart `xp`. Do not rely on restart alone to step
-down the current leader: OpenRaft restores a persisted self-committed vote as leader, so move
-leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader transitions to
-follower at a higher term. Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a
-multi-node cluster, keep single-node bootstrap clusters enabled, and see the `XP_RAFT_ENABLE_ELECT`
-reference under Optional Raft election knob above. Emergency manual `xp-ops xp transfer-leader`
-remains usable on a node with `XP_RAFT_ENABLE_ELECT=false`.
+down the current leader: OpenRaft 0.10 with `enable_leader_restore = Some(true)` starts a
+higher-term election when a former leader restarts, independent of `enable_elect`, so move
+leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader's persisted
+vote becomes a follower vote at a higher term. Timeout-driven automatic elections use OpenRaft
+0.10 Pre-Vote, so a lagging or one-way-partitioned voter cannot inflate its term and disrupt a
+healthy leader. Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a multi-node
+cluster, keep single-node bootstrap clusters enabled, and see the `XP_RAFT_ENABLE_ELECT` reference
+under Optional Raft election knob above. Emergency manual `xp-ops xp transfer-leader` remains
+usable on a node with `XP_RAFT_ENABLE_ELECT=false`.
 
 If quorum is permanently lost, the surviving healthy node cannot elect a leader by itself. In this
 case you can force a single-node Raft membership on the chosen surviving node to restore write

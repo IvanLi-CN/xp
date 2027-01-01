@@ -35,7 +35,7 @@ struct RemovingRaft {
 }
 
 impl RaftFacade for RemovingRaft {
-    fn metrics(&self) -> tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         self.inner.metrics()
     }
 

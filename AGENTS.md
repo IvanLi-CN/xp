@@ -35,10 +35,17 @@
   `enable_elect` switch across systemd, OpenRC, and Docker/Compose. Invalid or empty values fail
   startup. Setting `false` keeps the node a full Raft voter for quorum, replication, and traffic
   forwarding while disabling timeout-driven automatic elections; manual `xp-ops xp transfer-leader`
-  (`Trigger::elect()`) still works. No Raft protocol, schema, capability barrier, timeout, or
-  membership invariant changes. Multi-node clusters must keep at least two stable `true` voters.
-  Host-managed `/etc/xp/xp.env` regeneration preserves the entry; shipped Compose templates forward
-  it defaulting to `true`.
+  (`Trigger::elect(false)`, skip Pre-Vote) still works. XP runs OpenRaft 0.10.2 with Pre-Vote
+  enabled (`Config::enable_pre_vote = Some(true)`): timeout automatic elections ask peers over the
+  signed `/raft/pre-vote` RPC without persisting a vote or changing term, so a lagging or
+  one-way-partitioned voter cannot inflate its term and disrupt a healthy leader. A 0.9 peer's 404
+  on `/raft/pre-vote` is treated as granting for rolling-upgrade liveness; transport failures are
+  never grants, and full protection requires every voter upgraded.
+  `Config::enable_leader_restore = Some(true)` means a restarted former leader campaigns in a
+  higher term regardless of `enable_elect` (quorum approval still required), so hand leadership to
+  a stable `true` voter before stopping the former leader. Multi-node clusters must keep at least
+  two stable `true` voters. Host-managed `/etc/xp/xp.env` regeneration preserves the entry;
+  shipped Compose templates forward it defaulting to `true`.
 - Quota usage is sampled only from the selected Ingress Runtime's Traffic Source. A missing
   counter is never applied as a zero delta; cycle rollover and auto-unban continue while the
   source is unreadable; a membership's previous-cycle usage is zeroed at the boundary so it is

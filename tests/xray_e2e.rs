@@ -310,7 +310,8 @@ async fn xray_e2e_apply_endpoints_and_grants_via_reconcile() {
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
+            .unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = tokio::sync::watch::channel(metrics);
@@ -515,7 +516,8 @@ async fn xray_e2e_quota_enforcement_ss2022() {
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
+            .unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = tokio::sync::watch::channel(metrics);

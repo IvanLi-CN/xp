@@ -33,15 +33,15 @@ mod unreachable_eviction;
 #[derive(Clone)]
 struct RepairingRaft {
     inner: LocalRaft,
-    metrics: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
-    metrics_tx: watch::Sender<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    metrics: watch::Receiver<crate::raft::types::RaftMetrics>,
+    metrics_tx: watch::Sender<crate::raft::types::RaftMetrics>,
     retain_values: Arc<Mutex<Vec<bool>>>,
     fail_next_membership_change: Arc<AtomicBool>,
 }
 
 impl RaftFacade for RepairingRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>> {
-        self.metrics.clone()
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
+        self.metrics.clone().into()
     }
 
     fn client_write(
@@ -78,7 +78,7 @@ impl RaftFacade for RepairingRaft {
                 .collect::<BTreeMap<_, _>>();
             next.membership_config = Arc::new(openraft::StoredMembership::new(
                 *previous.log_id(),
-                openraft::Membership::new(vec![voters], nodes),
+                openraft::Membership::new(vec![voters], nodes).unwrap(),
             ));
             metrics_tx.send_replace(next);
             Ok(())
@@ -118,7 +118,7 @@ impl RaftFacade for RepairingRaft {
                 .collect::<BTreeMap<_, _>>();
             next.membership_config = Arc::new(openraft::StoredMembership::new(
                 *previous.log_id(),
-                openraft::Membership::new(vec![voters], nodes),
+                openraft::Membership::new(vec![voters], nodes).unwrap(),
             ));
             metrics_tx.send_replace(next);
             Ok(())
@@ -195,7 +195,8 @@ async fn stale_learner_recovery_requires_an_exact_preview_and_completes_restore(
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
     let (metrics_tx, metrics_rx) = watch::channel(metrics);
     let recovery_metrics_tx = metrics_tx.clone();
@@ -218,7 +219,7 @@ async fn stale_learner_recovery_requires_an_exact_preview_and_completes_restore(
     nodes.get_mut(&target_raft_node_id).unwrap().name = "wrong-target".to_string();
     mismatched_metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         *previous.log_id(),
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
     recovery_metrics_tx.send_replace(mismatched_metrics);
     let error = preview_stale_learner_recovery(raft.clone(), store.clone(), &target_node_id)
@@ -383,7 +384,8 @@ async fn remove_node_operation_blocks_when_its_target_becomes_leader() {
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);
@@ -512,7 +514,8 @@ async fn orphan_voter_repair_resumes_after_an_uncertain_remove_voters_request() 
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
     let (metrics_tx, metrics_rx) = watch::channel(metrics);
     let retain_values = Arc::new(Mutex::new(Vec::new()));
@@ -627,7 +630,8 @@ async fn remove_node_cleanup_stays_recoverable_until_runtime_and_history_cleanup
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);
@@ -774,7 +778,8 @@ async fn remove_node_recovery_blocks_a_legacy_stale_endpoint_snapshot() {
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
     let (_metrics_tx, metrics_rx) = watch::channel(metrics);

@@ -1,5 +1,9 @@
 use std::sync::Arc;
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::PathBuf,
+};
 
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -287,8 +291,7 @@ async fn shared_quota_e2e_p3_is_banned_without_overflow_then_unbanned_with_overf
             raft_endpoint: cluster.api_base_url.clone(),
         },
     );
-    let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+    let membership = openraft::Membership::new(vec![BTreeSet::from([raft_id])], nodes).unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = tokio::sync::watch::channel(metrics);
@@ -553,8 +556,7 @@ async fn shared_quota_e2e_policy_change_weight_decrease_bans_without_new_traffic
             raft_endpoint: cluster.api_base_url.clone(),
         },
     );
-    let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+    let membership = openraft::Membership::new(vec![BTreeSet::from([raft_id])], nodes).unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = tokio::sync::watch::channel(metrics);
@@ -824,8 +826,7 @@ async fn shared_quota_e2e_cycle_rollover_unbans_and_resets() {
             raft_endpoint: cluster.api_base_url.clone(),
         },
     );
-    let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+    let membership = openraft::Membership::new(vec![BTreeSet::from([raft_id])], nodes).unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
     let (_tx, rx) = tokio::sync::watch::channel(metrics);

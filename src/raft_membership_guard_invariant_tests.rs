@@ -62,7 +62,7 @@ async fn context(
     metrics.current_leader = Some(local_id);
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], members),
+        openraft::Membership::new(vec![voters], members).unwrap(),
     ));
     let (_, metrics) = watch::channel(metrics);
     (

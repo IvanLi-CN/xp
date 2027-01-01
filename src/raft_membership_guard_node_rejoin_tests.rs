@@ -87,7 +87,8 @@ async fn absent_node_fixture(
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let (metrics_tx, metrics_rx) = watch::channel(metrics);
     // Keep the sender alive for the lifetime of the test's facade.

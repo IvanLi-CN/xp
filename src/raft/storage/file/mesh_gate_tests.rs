@@ -2,10 +2,10 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use super::*;
 use crate::{
-    raft::types::TypeConfig,
     reconcile::ReconcileHandle,
     state::{DesiredStateCommand, JsonSnapshotStore, StoreInit},
 };
+use openraft::vote::RaftLeaderId as _;
 use openraft::{EntryPayload, LogId};
 use tokio::sync::Mutex;
 
@@ -19,8 +19,8 @@ fn test_store_init(tmp_dir: &Path) -> StoreInit {
     }
 }
 
-fn build_entry(cmd: DesiredStateCommand, index: u64) -> openraft::impls::Entry<TypeConfig> {
-    let log_id = LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
+fn build_entry(cmd: DesiredStateCommand, index: u64) -> crate::raft::types::Entry {
+    let log_id = LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), index);
     openraft::impls::Entry {
         log_id,
         payload: EntryPayload::Normal(cmd),
@@ -42,10 +42,14 @@ async fn explicit_mesh_switch_apply_is_bounded_by_mesh_body_guard() {
 
     let mut apply = tokio::spawn(async move {
         state_machine
-            .apply(vec![build_entry(
-                DesiredStateCommand::SetMeshEnabled { enabled: false },
-                1,
-            )])
+            .apply(futures_util::stream::iter(
+                vec![build_entry(
+                    DesiredStateCommand::SetMeshEnabled { enabled: false },
+                    1,
+                )]
+                .into_iter()
+                .map(|entry| Ok((entry, None))),
+            ))
             .await
     });
     tokio::time::timeout(Duration::from_secs(4), &mut apply)
@@ -107,10 +111,14 @@ async fn initial_mesh_gate_apply_is_bounded_by_mesh_body_guard() {
 
     let mut apply = tokio::spawn(async move {
         state_machine
-            .apply(vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                1,
-            )])
+            .apply(futures_util::stream::iter(
+                vec![build_entry(
+                    DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+                    1,
+                )]
+                .into_iter()
+                .map(|entry| Ok((entry, None))),
+            ))
             .await
     });
     tokio::time::timeout(Duration::from_secs(4), &mut apply)
