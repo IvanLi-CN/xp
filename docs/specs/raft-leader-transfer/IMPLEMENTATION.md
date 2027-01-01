@@ -58,6 +58,7 @@
 
 - `cargo fmt --all -- --check`: passed
 - `python3 scripts/check-style-budget.py`: passed
+- `bun run check:fixture-policy`: 53 passed, 0 failed
 - `cargo check --lib --tests`: passed
 - `cargo clippy -- -D warnings`: passed
 - `cargo test --lib raft`: 137 passed, 0 failed

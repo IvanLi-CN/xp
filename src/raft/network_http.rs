@@ -709,7 +709,7 @@ mod tests {
         let mut factory = HttpNetworkFactory::new();
         let node = NodeMeta {
             name: "legacy-peer".to_owned(),
-            api_base_url: String::new(),
+            api_base_url: xp_test_fixtures::primary_api_url().to_owned(),
             raft_endpoint: format!("http://{addr}"),
         };
         let mut client = factory.new_client(2, &node).await;
@@ -736,7 +736,7 @@ mod tests {
         let mut factory = HttpNetworkFactory::new();
         let node = NodeMeta {
             name: "unreachable-peer".to_owned(),
-            api_base_url: String::new(),
+            api_base_url: xp_test_fixtures::primary_api_url().to_owned(),
             raft_endpoint: format!("http://{addr}"),
         };
         let mut client = factory.new_client(2, &node).await;
@@ -769,7 +769,7 @@ mod tests {
         let mut factory = HttpNetworkFactory::new();
         let node = NodeMeta {
             name: "legacy-peer".to_owned(),
-            api_base_url: String::new(),
+            api_base_url: xp_test_fixtures::primary_api_url().to_owned(),
             raft_endpoint: format!("http://{addr}"),
         };
         let mut client = factory.new_client(2, &node).await;
