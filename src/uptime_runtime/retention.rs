@@ -254,7 +254,15 @@ mod tests {
             .unwrap();
         assert_eq!(obs_ids, vec!["new-observation"]);
         assert_eq!(runtime.buffer_entries, 1);
-        assert!(runtime.buffer_bytes > 0);
+        let expected_bytes: i64 = runtime
+            .connection
+            .query_row(
+                "SELECT length(payload) FROM uptime_observations WHERE id = 'new-observation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runtime.buffer_bytes, u64::try_from(expected_bytes).unwrap());
 
         let gap_ids: Vec<String> = runtime
             .connection

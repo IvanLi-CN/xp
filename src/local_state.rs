@@ -16,6 +16,9 @@ use std::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tracing::warn;
 
+mod migration_lock;
+use migration_lock::MigrationLock;
+
 pub(crate) const STATE_KEY: &str = "persistent_state";
 pub(crate) const USAGE_KEY: &str = "traffic_usage";
 pub(crate) const INBOUND_IP_USAGE_KEY: &str = "inbound_ip_usage";
@@ -411,7 +414,10 @@ pub(crate) fn read_legacy_mesh_telemetry(data_dir: &Path) -> Result<Option<Vec<u
 }
 
 pub(crate) fn read_desired_state_for_downgrade(data_dir: &Path) -> Result<Option<Vec<u8>>> {
-    if json_fallback_path(data_dir).exists() || legacy_json_fallback_path(data_dir).exists() {
+    if json_fallback_path(data_dir).exists()
+        || (legacy_json_fallback_path(data_dir).exists()
+            && !local_state_migration_completed(data_dir))
+    {
         return read_json(source_path(data_dir, STATE_KEY));
     }
     for file in [SQLITE_FILE, LEGACY_SQLITE_FILE] {
@@ -508,7 +514,9 @@ fn open_backend(data_dir: &Path) -> Backend {
     let db_path = data_dir.join(SQLITE_FILE);
     match fs::metadata(&db_path) {
         Ok(metadata) if metadata.is_file() => {
-            if json_fallback_path(data_dir).exists() || legacy_json_fallback_path(data_dir).exists()
+            if json_fallback_path(data_dir).exists()
+                || (legacy_json_fallback_path(data_dir).exists()
+                    && !local_state_migration_completed(data_dir))
             {
                 return Backend::Json;
             }
@@ -574,6 +582,7 @@ fn open_sqlite(data_dir: &Path) -> Result<Connection> {
             let mut connection = Connection::open(&db_path).map_err(sqlite_error)?;
             crate::sqlite_maintenance::configure_local_sqlite(&connection).map_err(sqlite_error)?;
             ensure_schema(&mut connection)?;
+            clear_legacy_json_fallback_marker(data_dir);
             Ok(connection)
         }
         Ok(_) => Err(LocalStateError(
@@ -603,50 +612,11 @@ fn open_sqlite(data_dir: &Path) -> Result<Connection> {
                 return Err(error);
             }
             if legacy_json_fallback {
-                let _ = fs::remove_file(legacy_json_fallback_path(data_dir));
+                clear_legacy_json_fallback_marker(data_dir);
             }
             Ok(connection)
         }
         Err(error) => Err(io_error(error)),
-    }
-}
-
-struct MigrationLock {
-    _file: fs::File,
-}
-
-impl MigrationLock {
-    fn try_acquire(data_dir: &Path) -> Result<Option<Self>> {
-        use std::os::fd::AsRawFd;
-        let path = data_dir.join("local_state.sqlite3.migration.lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(io_error)?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            return Ok(Some(Self { _file: file }));
-        }
-        let error = io::Error::last_os_error();
-        let lock_busy = matches!(error.raw_os_error(), Some(code)
-            if code == libc::EWOULDBLOCK || code == libc::EAGAIN);
-        if lock_busy {
-            Ok(None)
-        } else {
-            Err(io_error(error))
-        }
-    }
-
-    fn acquire(data_dir: &Path) -> Result<Self> {
-        loop {
-            if let Some(lock) = Self::try_acquire(data_dir)? {
-                return Ok(lock);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
     }
 }
 
@@ -954,6 +924,19 @@ fn clear_json_fallback_marker(data_dir: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(error)),
+    }
+}
+
+fn clear_legacy_json_fallback_marker(data_dir: &Path) {
+    let path = legacy_json_fallback_path(data_dir);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            error = %error,
+            path = %path.display(),
+            "cannot remove migrated legacy JSON fallback marker"
+        ),
     }
 }
 

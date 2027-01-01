@@ -679,6 +679,14 @@ pub(crate) fn local_buffer_status(
     ))
 }
 
+#[cfg(test)]
+pub(crate) fn clear_buffer_cache_for(data_dir: &Path) {
+    TCP_BUFFER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&cache_key(data_dir));
+}
+
 pub(crate) fn warm_buffer_cache(
     data_dir: &Path,
 ) -> Result<history_buffer::HistoryBufferStatus, TcpConnectionHistoryError> {

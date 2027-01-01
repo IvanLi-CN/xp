@@ -249,6 +249,22 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
 }
 
 #[tokio::test]
+async fn scrape_omits_unavailable_buffer_store_series() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = scrape_app_without_resource_worker(&tmp, scrape_token_hash());
+    crate::tcp_connection_history::clear_buffer_cache_for(tmp.path());
+    let response = app
+        .oneshot(get("/api/metrics", Some(SCRAPE_TOKEN), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_text(response).await;
+    assert!(body.contains("xp_history_buffer_entries{store=\"uptime\"}"));
+    assert!(body.contains("xp_history_buffer_entries{store=\"resource\"}"));
+    assert!(!body.contains("store=\"tcp\""));
+}
+
+#[tokio::test]
 async fn scrape_credential_serves_the_current_resource_sample() {
     let tmp = tempfile::tempdir().unwrap();
     let (app, monitor) = scrape_app_with_monitor(&tmp, scrape_token_hash());

@@ -132,6 +132,13 @@ async function setupServiceMonitorMocks(page: Page) {
 			],
 		}),
 	);
+	await page.route("**/api/admin/history-buffers**", (route) =>
+		json(route, {
+			partial: false,
+			unreachable_node_ids: [],
+			items: [],
+		}),
+	);
 	let draftTest: Record<string, unknown> | null = null;
 	await page.route("**/api/admin/monitor-draft-tests**", async (route) => {
 		const request = route.request();

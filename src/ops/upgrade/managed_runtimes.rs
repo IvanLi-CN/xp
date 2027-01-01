@@ -68,7 +68,6 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
     checksums: &HashMap<String, [u8; 32]>,
     platform: Platform,
     xp_backup: &Path,
-    data_dir: &Path,
     rollback_xp_on_failure: bool,
 ) -> Result<Vec<RuntimeBinaryBackup>, ExitError> {
     let target = upgrade_runtime_target(paths).map_err(|error| {
@@ -89,7 +88,6 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             return Err(finish_runtime_failure(
                 paths,
                 xp_backup,
-                data_dir,
                 err,
                 rollback_xp_on_failure,
                 true,
@@ -104,7 +102,6 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             return Err(finish_runtime_failure(
                 paths,
                 xp_backup,
-                data_dir,
                 err,
                 rollback_xp_on_failure,
                 true,
@@ -120,15 +117,10 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             ),
             rollback_runtime_binaries(&backups),
         );
-        return Err(finish_runtime_failure(
-            paths,
-            xp_backup,
-            data_dir,
-            err,
-            rollback_xp_on_failure,
-            true,
-        )
-        .expect_err("runtime failure helper must return an error"));
+        return Err(
+            finish_runtime_failure(paths, xp_backup, err, rollback_xp_on_failure, true)
+                .expect_err("runtime failure helper must return an error"),
+        );
     }
     if !stop_xp_proxy_service(paths) {
         let runtime_rollback = rollback_runtime_binaries(&backups);
@@ -143,7 +135,6 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
         return Err(finish_runtime_failure(
             paths,
             xp_backup,
-            data_dir,
             err,
             rollback_xp_on_failure,
             restart_xp,
@@ -174,7 +165,6 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
         return Err(finish_runtime_failure(
             paths,
             xp_backup,
-            data_dir,
             err,
             rollback_xp_on_failure,
             restart_xp,
@@ -190,7 +180,6 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
         return Err(finish_runtime_failure(
             paths,
             xp_backup,
-            data_dir,
             err,
             rollback_xp_on_failure,
             restart_xp,
@@ -219,7 +208,6 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
         return Err(finish_runtime_failure(
             paths,
             xp_backup,
-            data_dir,
             err,
             rollback_xp_on_failure,
             restart_xp,
@@ -265,7 +253,6 @@ fn rollback_snapshot_error(paths: &Paths) -> ExitError {
 fn finish_runtime_failure(
     paths: &Paths,
     xp_backup: &Path,
-    _data_dir: &Path,
     error: ExitError,
     rollback_xp_on_failure: bool,
     restart_xp: bool,

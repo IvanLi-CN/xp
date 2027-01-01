@@ -38,7 +38,8 @@ payload），而 `runtime.v1`、`traffic.v1`、`path_health.v1`、`connections.v
    指标族（entries/bytes/capacity/dropped_oldest/last_drop；`store` 取 `uptime`、
    `resource`、`tcp`），不新增 uptime/TCP/traffic 业务历史指标；新增
    `GET /api/admin/history-buffers` 及内部 fan-out endpoint 返回各可达节点缓冲状态与不可达
-   节点；Web 不新增页面，只在既有状态区域显示缓冲饱和/丢弃告警。
+   节点；Web 不新增页面，只在 Service Monitor 详情页既有状态区域显示当前缓冲占用压力与
+   partial 状态，累计丢弃通过 `/api/admin/history-buffers` 与 `/api/metrics` 暴露。
 5. **Prometheus 边界与 1 GiB 软指标**：现有 `/api/metrics` 资源快照指标保持不变；
    Prometheus 作为外部监控，不回接 XP UI。`srv-101` 的预算按 XP 数据目录加同机 Prometheus
    合计，Prometheus `--storage.tsdb.retention.size` 调整到约 600 MiB；其他节点只计算 XP 数据
@@ -46,7 +47,8 @@ payload），而 `runtime.v1`、`traffic.v1`、`path_health.v1`、`connections.v
 6. **单向破坏性升级与清理**：作为 one-way 破坏性大版本处理，要求维护窗口内整集群升级，
    禁止混合版本与降级；旧仓库 API 返回 404，旧 Web/CLI 仓库命令移除。新版本启动时迁移或
    忽略旧仓库 Raft 状态；升级后逐节点执行本地签名 `xp-ops` 清理命令（默认预览，
-   `--apply --yes` 执行），校验无活跃仓库角色后删除 `history.sqlite3*`，不保留备份。
+   `--apply --yes` 执行），校验本地状态迁移已完成且无进行中的迁移后删除 `history.sqlite3*`，
+   不保留备份。
 
 ## 备选方案
 

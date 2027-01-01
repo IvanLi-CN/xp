@@ -117,8 +117,8 @@
 - Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
   client.
 - Metrics publication is read-only and node-local: `GET /api/metrics` renders the current Resource
-  Sample, fixed local history-buffer gauges, and `GET /api/metrics/targets` the scrape directory
-  derived from the cluster's node
+  Sample, fixed local history-buffer metrics (2 counters, 5 gauges), and
+  `GET /api/metrics/targets` the scrape directory derived from the cluster's node
   records. Both accept only a Bearer plaintext whose argon2id hash is the one configured in
   `XP_METRICS_SCRAPE_TOKEN_HASH` (that hash never authenticates), not the admin token, a login
   JWT or an internal signature, and they carry no browser CORS headers. A hash this build cannot
@@ -129,7 +129,7 @@
   it from the `environment:` entry both shipped Compose templates forward, so a credential change
   needs the same restart or recreate as the admin token. An unconfigured or unparseable hash
   answers 404, advertises no `admin.metrics-scrape-v1`, and stays out of every target directory.
-  The export serves no Rollup or history range query; local history-buffer gauges are bounded
+  The export serves no Rollup or history range query; local history-buffer metrics are bounded
   status reads, not business history.
 - A scrape credential that duplicates the admin credential is refused in both directions:
   `xp-ops metrics-token set` rejects the identical hash and the admin plaintext behind it, and
@@ -228,8 +228,9 @@
 - The 1 GiB per-node budget is a soft target only: no hard quota and no automatic history
   deletion. For `srv-101` include XP data plus same-host Prometheus; set Prometheus
   `--storage.tsdb.retention.size` to about 600 MiB as an ops step, not XP code. Other nodes count
-  only XP data. No new Web history-buffer page is added; existing status surfaces show buffer
-  saturation/drop warnings and the Web never queries Prometheus.
+  only XP data. No new Web history-buffer page is added; Service Monitor details show current
+  buffer occupancy pressure and partial status, while cumulative drop counters stay in
+  `/api/admin/history-buffers` and `/api/metrics`; the Web never queries Prometheus.
 - Service Monitoring persists observations and capture gaps locally in
   `${XP_DATA_DIR}/uptime.sqlite3`; systemd, OpenRC, and Docker/Compose upgrades preserve that
   file. No monitor sidecar or external `ping` command is supported. Linux ICMP datagram/raw

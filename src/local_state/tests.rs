@@ -156,6 +156,39 @@ fn legacy_json_fallback_migrates_json_snapshots_and_removes_old_marker() {
 }
 
 #[test]
+fn completed_sqlite_ignores_leftover_legacy_fallback_marker() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("state.json"), b"json-state").unwrap();
+    fs::write(
+        legacy_json_fallback_path(directory.path()),
+        b"json-fallback\n",
+    )
+    .unwrap();
+    {
+        let storage = LocalStateStorage::open(directory.path());
+        assert_eq!(storage.mode(), LocalStateMode::Sqlite);
+    }
+    // Simulate a crash between the SQLite rename and legacy marker removal.
+    fs::write(
+        legacy_json_fallback_path(directory.path()),
+        b"json-fallback\n",
+    )
+    .unwrap();
+
+    let reopened = LocalStateStorage::open(directory.path());
+    assert_eq!(reopened.mode(), LocalStateMode::Sqlite);
+    assert_eq!(
+        reopened.read(STATE_KEY).unwrap(),
+        Some(b"json-state".to_vec())
+    );
+    assert!(!legacy_json_fallback_path(directory.path()).exists());
+    assert_eq!(
+        read_desired_state_for_downgrade(directory.path()).unwrap(),
+        Some(b"json-state".to_vec())
+    );
+}
+
+#[test]
 fn migration_backup_cleanup_removes_json_after_retention() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(directory.path().join("state.json"), b"state").unwrap();

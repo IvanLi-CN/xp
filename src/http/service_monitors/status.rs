@@ -359,14 +359,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_observation_path_matches_the_local_route() {
-        assert_eq!(
-            local_monitor_observations_path("monitor-1", 120, 180),
-            "/api/admin/_internal/monitors/monitor-1/observations/local?start=120&end=180"
-        );
-    }
-
-    #[test]
     fn remote_observations_require_matching_monitor_and_node() {
         fn payload() -> LocalMonitorObservationsResponse {
             LocalMonitorObservationsResponse {

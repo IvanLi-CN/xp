@@ -442,7 +442,6 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
             &checksums,
             platform,
             &xp_backup,
-            &lock_data_dir,
             rollback_xp_on_runtime_failure,
         )
         .await?;

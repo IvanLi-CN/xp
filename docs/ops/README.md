@@ -404,7 +404,8 @@ Host-managed mode assumptions:
 - `GET /api/admin/history-buffers` reports local buffer entries, bytes, capacities, drop counters,
   last drop timestamps, and retention for `uptime`, `resource`, and `tcp` across reachable nodes;
   unreachable nodes appear in `unreachable_node_ids` with `partial=true`. `/api/metrics` exports
-  the same fixed low-cardinality gauges with a `store` label. The 1 GiB/node budget is a soft
+  the same fixed low-cardinality metrics (2 counters, 5 gauges) with a `store` label. The 1 GiB/node
+  budget is a soft
   target only; no hard quota or automatic history deletion exists. On `srv-101` include XP data
   plus same-host Prometheus and set `--storage.tsdb.retention.size` to about 600 MiB as an ops step.
 - During `xp-ops init` or upgrade, XP may remove an already-stored legacy `mesh-proxy` Xray
