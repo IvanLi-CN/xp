@@ -182,10 +182,10 @@ async fn monitor_status_marks_unreachable_remote_observer_partial() {
         let mut store = store.lock().await;
         crate::state::DesiredStateCommand::UpsertNode {
             node: crate::domain::Node {
-                node_id: remote_id.clone(),
+                node_id: xp_test_fixtures::identifier_ulid_a().to_owned(),
                 node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
                 access_host: xp_test_fixtures::label_empty().to_owned(),
-                api_base_url: "https://127.0.0.1:1".to_owned(),
+                api_base_url: xp_test_fixtures::label_empty().to_owned(),
                 quota_limit_bytes: 0,
                 quota_reset: crate::domain::NodeQuotaReset::default(),
             },

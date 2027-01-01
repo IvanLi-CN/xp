@@ -2,6 +2,8 @@
 
 - Status: accepted
 
+注：`history_repository` 源流表已随 ADR 0062 移除；本记录仅保留历史决定。
+
 ## 背景
 
 `schema → stream` 的映射与「哪些流可以被显式重置」原本各有多份副本：

@@ -44,6 +44,7 @@ mod stale_learner_retirement;
 mod status_events;
 mod subscription_routes;
 mod tcp_connection_compact;
+mod tcp_connection_gaps;
 mod tcp_connection_peer;
 mod tcp_connections;
 mod unreachable_voter_eviction;

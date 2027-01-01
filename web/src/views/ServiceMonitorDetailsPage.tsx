@@ -2,10 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useState } from "react";
 
-import {
-	type AdminHistoryBuffersResponse,
-	fetchAdminHistoryBuffers,
-} from "../api/adminHistoryBuffers";
+import { fetchAdminHistoryBuffers } from "../api/adminHistoryBuffers";
 import {
 	type ServiceMonitorHistoryResponse,
 	type ServiceMonitorStatus,
@@ -40,6 +37,7 @@ import {
 } from "../components/ui/card";
 import { TableRow } from "../components/ui/table";
 import { useAppRuntime } from "../offline/appRuntime";
+import { bufferWarning, qualityMessage } from "./serviceMonitorWarnings";
 
 function errorMessage(error: unknown): string {
 	if (isBackendApiError(error)) return `${error.code}: ${error.message}`;
@@ -64,68 +62,6 @@ function time(value: number | null | undefined): string {
 				.toISOString()
 				.replace("T", " ")
 				.replace(".000Z", " UTC");
-}
-
-export function qualityMessage(
-	quality: "complete" | "partial" | "local_only",
-	unreachableNodeIds: string[] = [],
-): string | null {
-	if (quality === "complete") return null;
-	return quality === "partial"
-		? [
-				"History coverage is partial because some observers or slots are unavailable.",
-				unreachableNodeIds.length > 0
-					? `Unreachable observers: ${unreachableNodeIds.join(", ")}.`
-					: "",
-				"Coverage and availability only reflect received data.",
-			]
-				.filter(Boolean)
-				.join(" ")
-		: "Showing observations from this node only; other observers were not queried.";
-}
-
-export type BufferNotice = {
-	title: string;
-	description: string;
-};
-
-export function bufferWarning(
-	data: AdminHistoryBuffersResponse | undefined,
-): BufferNotice | null {
-	if (!data) return null;
-	const pressured = data.items.flatMap((item) =>
-		item.buffers
-			.filter(
-				(buffer) =>
-					buffer.entries >= buffer.capacity_entries ||
-					buffer.bytes >= buffer.capacity_bytes ||
-					buffer.entries * 100 >= buffer.capacity_entries * 80 ||
-					buffer.bytes * 100 >= buffer.capacity_bytes * 80,
-			)
-			.map((buffer) => `${item.node_id}/${buffer.store}`),
-	);
-	const parts: string[] = [];
-	if (pressured.length > 0) {
-		parts.push(
-			`Local history buffer pressure on ${pressured.join(", ")}.`,
-			"Oldest entries are dropped first and capture continues.",
-		);
-	}
-	if (data.partial) {
-		const unreachable =
-			data.unreachable_node_ids.length > 0
-				? data.unreachable_node_ids.join(", ")
-				: "unknown nodes";
-		parts.push(`Buffer status is partial; unreachable nodes: ${unreachable}.`);
-	}
-	if (parts.length === 0) return null;
-	return {
-		title:
-			pressured.length > 0
-				? "History buffer pressure"
-				: "History buffer status partial",
-		description: parts.join(" "),
-	};
 }
 
 function Metric({

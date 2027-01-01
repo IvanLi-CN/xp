@@ -117,8 +117,9 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   与有界增量 vacuum。
 - 本地历史缓冲区上限为 1,000,000 条或 64 MiB；达到上限时按时间删除最旧记录并继续采集，
   丢弃不是 capture gap；丢弃统计持久化到 `history_buffer_stats`，查询按 coverage 标 `partial`。
-- SQLite 原始文件达到维护阈值时先执行有界 incremental vacuum 再写入，不跳过该分钟采集；
-  只有 SQLite 不可写才使 raw 缺失区间成为 gap。
+- SQLite 原始文件达到维护阈值时先执行有界 incremental vacuum（存量 `auto_vacuum=NONE` 库
+  按空间门禁执行一次 `VACUUM` 切换）再写入，不跳过该分钟采集；任何未写入样本的分钟
+  （SQLite 不可写、`/proc` 采样失败或不支持平台）都形成 raw gap。
 - 不再有 enqueued/delivered/ACK、Source Delivery Journal、History Repository 或 capture
   suspension；`connections.v1` 与 `node_tcp_connections.v1` 历史 stream 已按 ADR 0062 移除。
 - 30d/90d 查询由接收请求的节点向可达节点读取本地 daily rollup；远端经既有签名 mesh
@@ -173,9 +174,9 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - `auto` 映射：24h → 1m、7d → 5m、30d/90d → daily；显式分辨率不得细于保留层。
 - `subjects` 单页还受 64 KiB 序列化负载上限约束，与 `subjects_limit` 先到者为准；超出时返回
   `subjects_truncated=true` 与 `subjects_next_cursor`，total / classes 始终完整。
-  `subjects_omitted=true` 表示入库时已按分片预算丢弃明细，不能通过 cursor 取回。
+  `subjects_omitted` 为兼容字段；当前本地实现始终为 false。
 - `total` / `classes` 固定为 5 条 series（total + 四类），桶由窗口与分辨率决定；admin API
-  不复用仓库 256 KiB 查询预算，`subjects` 另有 64 KiB 页限（compact 形状下按编码后字节计）。
+  不设仓库查询预算，`subjects` 另有 64 KiB 页限（compact 形状下按编码后字节计）。
 - 响应在语义上恒含 `total`、`classes`、`subjects`；每个 series 独立带 `approximate`。
   `endpoint_id` 过滤只收窄 `inbound` 的 class/subject，total 与其他类别不变。线形状见
   「响应 wire encoding」。
@@ -238,7 +239,8 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 超过 16,384 行：`truncated=true`，`quality=partial`，`total` 明确为下界。
 - 目标节点离线：30d/90d 与 24h/7d 一样返回 `partial` 空历史与 `target_node_unreachable`，
   不提供离线历史。
-- SQLite 不可写：raw 缺失区间成为 gap；缓冲满只丢弃最旧记录，不停止采集。
+- SQLite 不可写、`/proc` 采样失败或不支持平台：raw 缺失区间成为 gap；缓冲满只丢弃最旧记录，
+  不停止采集。
 - 24h 内节点重启：重启后首分钟重新采样，不补跑，不伪造旧窗口。
 - 旧节点不认识新 schema 时返回 `quality=unsupported` + `target_node_unsupported`；新 Web 按 capability
   降级窗口与类别。
@@ -391,11 +393,11 @@ compact 形状示意（`total` 为稠密示例，`subjects` 省略）：
 `subjects_next_cursor` 是不透明值，只在本响应窗口与过滤条件下有效。
 `subjects_truncated` 只表示明细分页，不降低 total / classes 的 quality；`deleted_subjects`
 也不改写 total / classes。
-`subjects_omitted=true` 表示入库时已按分片预算丢弃明细；此时 cursor 为 null。
+`subjects_omitted` 为兼容字段；当前本地实现始终为 false。
 `watermark` 是最后成功聚合的 bucket_start；无数据或 `quality=unsupported` 时为 null。
 
-写路径容量拒绝返回 `409 node_tcp_connections_capacity_rejected` 与
-`required_bytes`/`allowed_bytes`；读路径返回 `400 invalid_request`、`404` 与既有 peer failure 合同。
+写路径没有容量拒绝；缓冲超限时按时间驱逐最旧记录并继续采集。读路径返回
+`400 invalid_request`、`404` 与既有 peer failure 合同。
 capability `admin.node-tcp-connections-history` 为 additive，按目标节点判断；接收节点不得
 用自己的版本代广告。
 
@@ -434,8 +436,7 @@ capability `admin.node-tcp-connections-history` 为 additive，按目标节点�
 - Given 90d 窗口内一分钟截断，Then 仅对应 `Point.truncated=true`，顶层 `truncated=true`。
 - Given `subjects` 超过 `subjects_limit` 或单页 64 KiB，Then 返回 `subjects_truncated=true` 与
   cursor，total / classes 完整。
-- Given daily 明细超过固定响应预算，Then `subjects_omitted=true` 且 cursor 为 null，
-  total / classes 完整。
+- Given daily 明细超过固定响应预算，Then 返回 `subjects_truncated=true`，total / classes 完整。
 - Given 本地 1m / 5m / daily 存储超过时间窗口，Then 按保留期裁剪旧数据；不停止采集。
 - Given 从新版本降级到旧 XP，Then 旧 XP 只显示 inbound 7 天 JSON 视图；total / classes /
   30d/90d 不可见，底层数据保留。

@@ -351,7 +351,7 @@ mod tests {
             observed_at_unix_seconds: 60,
             outcome: ObservationOutcome::Success,
             error: None,
-            latency_ms: Some(10),
+            latency_ms: Some(xp_test_fixtures::number_value10()),
             status_code: Some(200),
             packet_loss_percent: 0,
             ad_hoc: false,
@@ -363,22 +363,34 @@ mod tests {
         fn payload() -> LocalMonitorObservationsResponse {
             LocalMonitorObservationsResponse {
                 monitor_id: "monitor-1".to_owned(),
-                node_id: "node-1".to_owned(),
+                node_id: xp_test_fixtures::identifier_ulid_a().to_owned(),
                 observations: vec![observation("monitor-1", "node-1")],
             }
         }
-        let parsed = remote_monitor_observations(Some(payload()), "monitor-1", "node-1");
+        let parsed = remote_monitor_observations(
+            Some(payload()),
+            "monitor-1",
+            xp_test_fixtures::identifier_ulid_a(),
+        );
         assert_eq!(parsed.as_ref().map(Vec::len), Some(1));
         assert_eq!(
-            remote_monitor_observations(Some(payload()), "monitor-2", "node-1"),
+            remote_monitor_observations(
+                Some(payload()),
+                "monitor-2",
+                xp_test_fixtures::identifier_ulid_a()
+            ),
             None
         );
         assert_eq!(
-            remote_monitor_observations(Some(payload()), "monitor-1", "node-2"),
+            remote_monitor_observations(
+                Some(payload()),
+                "monitor-1",
+                xp_test_fixtures::identifier_ulid_b()
+            ),
             None
         );
         assert_eq!(
-            remote_monitor_observations(None, "monitor-1", "node-1"),
+            remote_monitor_observations(None, "monitor-1", xp_test_fixtures::identifier_ulid_a()),
             None
         );
     }

@@ -2,8 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import type { AdminHistoryBuffersResponse } from "../api/adminHistoryBuffers";
 import type { ServiceMonitorSummary } from "../api/adminServiceMonitors";
-import { bufferWarning, qualityMessage } from "./ServiceMonitorDetailsPage";
-import { historyDetail, isAttention, isHealthy } from "./ServiceMonitorsPage";
+import { fixtureCatalog } from "../fixture-policy/catalog";
+import {
+	bufferWarning,
+	historyDetail,
+	isAttention,
+	isHealthy,
+	qualityMessage,
+} from "./serviceMonitorWarnings";
 
 const zeroBuffer = {
 	store: "uptime",
@@ -22,7 +28,12 @@ describe("service monitor history warnings", () => {
 		const data: AdminHistoryBuffersResponse = {
 			partial: true,
 			unreachable_node_ids: ["node-b", "node-c"],
-			items: [{ node_id: "node-a", buffers: [zeroBuffer] }],
+			items: [
+				{
+					node_id: fixtureCatalog.identifier.nodePrimary(),
+					buffers: [zeroBuffer],
+				},
+			],
 		};
 		expect(bufferWarning(data)).toEqual({
 			title: "History buffer status partial",
@@ -50,7 +61,7 @@ describe("service monitor history warnings", () => {
 			unreachable_node_ids: [],
 			items: [
 				{
-					node_id: "node-a",
+					node_id: fixtureCatalog.identifier.nodePrimary(),
 					buffers: [{ ...zeroBuffer, dropped_oldest_total: 25 }],
 				},
 			],
@@ -64,14 +75,14 @@ describe("service monitor history warnings", () => {
 			unreachable_node_ids: [],
 			items: [
 				{
-					node_id: "node-a",
+					node_id: fixtureCatalog.identifier.nodePrimary(),
 					buffers: [{ ...zeroBuffer, entries: 80, capacity_entries: 100 }],
 				},
 			],
 		};
 		expect(bufferWarning(data)?.title).toBe("History buffer pressure");
 		expect(bufferWarning(data)?.description).toContain(
-			"Local history buffer pressure on node-a/uptime.",
+			`Local history buffer pressure on ${fixtureCatalog.identifier.nodePrimary()}/uptime.`,
 		);
 		expect(bufferWarning(undefined)).toBeNull();
 	});

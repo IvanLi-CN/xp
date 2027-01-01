@@ -198,7 +198,7 @@
 - auth 或 protocol failure 会释放 half-open 探测槽，但不触发公网降级或改变 breaker 失败计数。
 - Mesh 预算为 `min(5s, max(500ms, total/3))`；公网取得剩余预算。
 - Mesh gate admission 消耗同一请求的 Mesh slice；admission deadline 到期表示请求尚未 dispatch，
-  只读、Raft 幂等和 durable history 请求仍可用剩余预算走 Public fallback。已签名响应头之后的
+  只读和 Raft 幂等请求仍可用剩余预算走 Public fallback。已签名响应头之后的
   body deadline 属于权威响应的终止，不得改走 Public 或其他路径重试。普通内部读在首字节后由
   固定 60 秒 body lease 接管，足以覆盖 1 MiB 级 admin 载荷在公网回落上的传输；runtime-events
   SSE 的 3 秒 slice 在首字节后由固定 15 分钟内部 stream lease 接管；EOF、body error、客户端
@@ -211,7 +211,7 @@
   校验而不排队写 barrier；显式 Mesh 开关切换和首次认证初始化仍必须取得 write barrier。
 - 有效 ack 的任何 HTTP status 都是权威结果，禁止降级。
 - 公网边缘返回无签名 `502`、`503`、`504`、`520`、`522`、`523` 或 `524` 时，
-  只读、Raft 幂等和 durable history 请求可在原请求预算内按 `200ms`、`500ms` 退避重试两次；
+  只读和 Raft 幂等请求可在原请求预算内按 `200ms`、`500ms` 退避重试两次；
   请求在响应头之前遇到连接、DNS、TLS 或超时错误时，对同一组幂等请求使用相同的有界重试；
   认证错误、协议错误和带签名响应不得重试。
 - auth、protocol error 与 headers 后的流中断不得触发公网降级。

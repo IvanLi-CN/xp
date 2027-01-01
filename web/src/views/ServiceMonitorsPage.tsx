@@ -20,6 +20,11 @@ import { readAdminToken } from "../components/auth";
 import { Badge } from "../components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { useAppRuntime } from "../offline/appRuntime";
+import {
+	historyDetail,
+	isAttention,
+	isHealthy,
+} from "./serviceMonitorWarnings";
 
 type MonitorFilter = "all" | "attention" | "up";
 
@@ -33,35 +38,6 @@ function age(value: number | null): string {
 	if (seconds < 60) return `${seconds}s ago`;
 	if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
 	return `${Math.floor(seconds / 3600)}h ago`;
-}
-
-export function isAttention(monitor: ServiceMonitorSummary): boolean {
-	return monitor.status !== "up" || monitor.stale || monitor.partial === true;
-}
-
-export function isHealthy(monitor: ServiceMonitorSummary): boolean {
-	return monitor.status === "up" && !monitor.stale && monitor.partial !== true;
-}
-
-function qualityLabel(quality: ServiceMonitorSummary["quality"]): string {
-	if (quality === "local_only") return "Local history";
-	return quality === "complete" ? "Complete history" : "Partial history";
-}
-
-export function historyDetail(monitor: ServiceMonitorSummary): string {
-	const rolling = monitor.recent_6h;
-	const checks = `${rolling.executed}/${rolling.expected} local checks`;
-	if (monitor.partial) {
-		const unreachable = monitor.unreachable_node_ids?.length ?? 0;
-		return `${checks} · ${qualityLabel(monitor.quality)} · ${unreachable} unreachable`;
-	}
-	if (monitor.quality !== "complete") {
-		return `${checks} · ${qualityLabel(monitor.quality)}`;
-	}
-	if (rolling.coverage_percent !== null && rolling.coverage_percent < 100) {
-		return `${checks} · ${percent(rolling.coverage_percent)} coverage`;
-	}
-	return checks;
 }
 
 function MonitorRosterRow({ monitor }: { monitor: ServiceMonitorSummary }) {

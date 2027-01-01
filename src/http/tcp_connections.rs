@@ -298,10 +298,16 @@ pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnap
     }
     let truncated = series.total.iter().any(|point| point.truncated);
     let partial = series.total.iter().any(|point| point.partial);
+    let coverage_incomplete = series
+        .total
+        .iter()
+        .any(|point| point.samples_actual < point.samples_expected);
     let quality = if reasons.iter().any(|item| item == "unsupported") {
         "unsupported"
     } else if truncated
         || partial
+        || coverage_incomplete
+        || !gaps.is_empty()
         || series.total.is_empty()
         || reasons.iter().any(|item| {
             matches!(
@@ -490,6 +496,7 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Histo
         }
     };
     let series = class_filter(&series, classes);
+    let gaps = super::tcp_connection_gaps::local_gaps(&series, resolved);
     build_history_snapshot(HistoryRequest {
         series: &series,
         window,
@@ -499,7 +506,7 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Histo
         endpoint_filter,
         subjects_limit,
         reasons: Vec::new(),
-        gaps: Vec::new(),
+        gaps,
     })
 }
 
