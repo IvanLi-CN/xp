@@ -863,8 +863,10 @@ async fn open_routed(
             .clone()
             .or_else(|| domain.clone())
             .unwrap_or_else(|| target.host_string())
-    } else {
+    } else if dest.is_none() {
         domain.clone().unwrap_or_else(|| target.host_string())
+    } else {
+        target.host_string()
     };
     let dial_target = Target::new(dial_host, target.port());
     match &decision.target {

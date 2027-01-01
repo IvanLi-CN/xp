@@ -765,10 +765,12 @@ async fn pump_flow(
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    let dial_host = if sniff_override {
+    let dial_host = if fake || sniff_override {
         sniff_host.as_deref().or(domain.as_deref())
-    } else {
+    } else if decision.target == ResolvedTarget::Direct {
         domain.as_deref()
+    } else {
+        None
     };
     let dial_target = match dial_host {
         Some(host) => Target::new(host.to_owned(), port),
