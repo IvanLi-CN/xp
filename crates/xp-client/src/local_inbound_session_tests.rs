@@ -35,8 +35,20 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     assert!(
         view.local_inbounds
             .iter()
-            .all(|entry| entry.key.starts_with("ap:"))
+            .all(|entry| entry.key.starts_with("ap:") || entry.key.starts_with("landing:"))
     );
+    let landing_key = view
+        .local_inbounds
+        .iter()
+        .find(|entry| entry.key.starts_with("landing:"))
+        .expect("landing group entry")
+        .key
+        .clone();
+    let landing = local_inbound_entry(&view, &landing_key);
+    assert!(landing.label.starts_with("🛬 "));
+    assert!(landing.available);
+    assert!(!landing.enabled);
+    assert!(landing.port_text.is_empty());
     let ap = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(!ap.enabled);
     assert!(ap.port_text.is_empty());
@@ -52,6 +64,32 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let port: u16 = ap.port_text.parse().expect("auto assigned port");
     assert_ne!(port, 0);
     assert_eq!(ap.status_text, "未连接");
+
+    session
+        .set_local_inbound_enabled(&landing_key, true)
+        .await
+        .unwrap();
+    let view = session.snapshot_view(false);
+    let landing = local_inbound_entry(&view, &landing_key);
+    assert!(landing.enabled);
+    let landing_port: u16 = landing.port_text.parse().expect("landing auto port");
+    assert_ne!(landing_port, port);
+    session
+        .set_local_inbound_enabled(&landing_key, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        local_inbound_entry(&session.snapshot_view(false), &landing_key).port_text,
+        landing_port.to_string()
+    );
+    session
+        .set_local_inbound_enabled(&landing_key, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        local_inbound_entry(&session.snapshot_view(false), &landing_key).port_text,
+        landing_port.to_string()
+    );
 
     let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
     let reloaded_view = reloaded.snapshot_view(false);
@@ -143,7 +181,8 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         random_port.to_string()
     );
 
-    let edited_port = free_local_port_excluding(&[port, random_port, occupied_port, mixed_port]);
+    let edited_port =
+        free_local_port_excluding(&[port, landing_port, random_port, occupied_port, mixed_port]);
     session
         .set_local_inbound_port("ap:ep-ss-1", edited_port)
         .await
@@ -155,7 +194,8 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
 
     let removed = VALID_PROJECTION
         .replace("ep-ss-1", "ep-ss-2")
-        .replace("HK-01", "HK-02");
+        .replace("HK-01", "HK-02")
+        .replace("198.51.100.10", "198.51.100.20");
     session.import_text_or_url_offline(&removed).await.unwrap();
     let view = session.snapshot_view(false);
     let retained = local_inbound_entry(&view, "ap:ep-ss-1");
@@ -170,6 +210,19 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     assert!(!new_ap.enabled);
     assert!(new_ap.port_text.is_empty());
     assert!(!new_ap.allow_lan);
+    let retained_landing = local_inbound_entry(&view, &landing_key);
+    assert!(!retained_landing.available);
+    assert!(retained_landing.enabled);
+    assert_eq!(retained_landing.port_text, landing_port.to_string());
+    let new_landing = view
+        .local_inbounds
+        .iter()
+        .find(|entry| {
+            entry.key.starts_with("landing:") && entry.key != landing_key && entry.available
+        })
+        .expect("new landing group entry");
+    assert!(!new_landing.enabled);
+    assert!(new_landing.port_text.is_empty());
 
     session
         .import_text_or_url_offline(VALID_PROJECTION)
@@ -181,5 +234,9 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     assert!(restored.enabled);
     assert!(restored.allow_lan);
     assert_eq!(restored.port_text, edited_port.to_string());
+    let restored_landing = local_inbound_entry(&view, &landing_key);
+    assert!(restored_landing.available);
+    assert!(restored_landing.enabled);
+    assert_eq!(restored_landing.port_text, landing_port.to_string());
     drop(occupied);
 }

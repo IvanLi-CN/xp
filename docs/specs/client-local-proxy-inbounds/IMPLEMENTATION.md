@@ -11,8 +11,9 @@
 ## Implementation Coverage
 
 - Requirement coverage:
-  - `REQ-CLPI-001`：`crates/xp-client/src/local_inbounds.rs` 为每个当前 **Access Point**
-    （直接、非链式 endpoint，协议不限）生成独立 Entry，默认关闭；新 Entry 不自动启用。
+  - `REQ-CLPI-001`：`crates/xp-client/src/local_inbounds.rs` 为每个当前 `🛬 {base}` 落地组
+    与每个当前 **Access Point**（直接、非链式 endpoint，协议不限）生成独立 Entry，默认关闭；
+    新 Entry 不自动启用。`🛬 *` 表示全部当前落地组，不生成字面占位入口。
     目标不可用或被移除时保留端口、启用偏好和 LAN 配置，`runtime.rs` 停止监听；目标恢复后按原
     配置重新监听。
   - `REQ-CLPI-002`：`session.rs` 首次启用时通过 `local_inbounds::allocate_port` 自动分配端口并持久化；
@@ -28,27 +29,29 @@
     保留原始主机名并 fail-closed，不回落 DIRECT 或全局规则。监听器可同时接受多个程序连接。
   - `REQ-CLPI-007`：`runtime.rs` 在 SystemProxy 与 TUN 模式下独立启动/停止每个启用且可用的
     Entry，并暴露 `LocalInboundRuntimeStatus::Listening` / `Error`；`session_view.rs` 生成逐 Entry
-    状态与错误；设置页以紧凑两行展示入口、端口操作、启用、状态/错误与 LAN Sharing。客户端
-    未运行时监听器随 runtime 关闭，重启按配置恢复；单个 Entry 绑定失败不影响其他 Entry。
-  - `REQ-CLPI-008`：未修改 **Access Point** 或订阅投影语义；未新增公网代理、认证、远程
+    状态与错误；设置页以紧凑两行展示入口、端口操作、启用、状态/错误与 LAN Sharing，使用
+    端口胶囊、编辑/随机图标、状态圆点和无认证徽标。客户端未运行时监听器随 runtime 关闭，
+    重启按配置恢复；单个 Entry 绑定失败不影响其他 Entry。
+  - `REQ-CLPI-008`：未修改 `🛬 {base}` 落地组、**Access Point** 或订阅投影语义；未新增公网代理、认证、远程
     管理、协议扩展或按程序自动匹配。
 - Verification commands:
   - `cargo fmt --all -- --check`
   - `cargo clippy -p xp-client -p xp-client-ui --all-targets -- -D warnings`
-  - `cargo test -p xp-client`（338 passed）
-  - `cargo test -p xp-client-ui`（6 passed）
+  - `cargo test -p xp-client`（341 passed）
+  - `cargo test -p xp-client-ui`（7 passed）
   - `bun run check:style-budget`
   - `bunx --no-install dprint check`
-  - `spec_contract_check.ts`（`docs/specs/client-local-proxy-inbounds`）
+  - `spec_contract_check.ts --path docs/specs/client-local-proxy-inbounds/SPEC.md`
 - Visual evidence:
-  - `视觉证据=不存在`：当前没有可用于该 Slint 桌面/移动设置页的 `ui_demo` 或 Storybook 证据源，
-    `target_app_window` 捕获需要主人逐次确认 `target_program` 与范围；已使用 headless Slint
-    模型与回调测试验证设置行、启用、LAN Sharing、随机和编辑状态更新。
+  - 已提供 light/dark 两套 headless Slint 设置页渲染快照（`render_local_inbound_settings_snapshot`）
+    供设计审查；该快照是组件级渲染，不是 WindowServer 真实窗口证据。真实应用窗口捕获仍需主人
+    逐次确认 `target_program` 与范围。
 - Rollout facts:
   - 配置字段 `ingress.local_inbounds` 默认空列表并在为空时省略序列化；旧配置无需迁移。
-  - Entry key 为 `ap:<endpoint_id>`；列表只包含当前 **Access Point**，不包含占位或合成入口。
-    **Access Point** 由 `local_inbounds::is_access_point` 单点分类为 `dialer_proxy.is_none()`
-    的 endpoint。
+  - Entry key 为 `ap:<endpoint_id>` 或 `landing:<group_name>`；列表枚举当前可见的
+    `🛬 {base}` 落地组与当前 **Access Point**，不包含字面 `🛬 *` 占位或 `🔒 落地` /
+    `🤯 落地` 聚合组。**Access Point** 由 `local_inbounds::is_access_point` 单点分类为
+    `dialer_proxy.is_none()` 的 endpoint。
   - 本地入站端口与系统代理 `ingress.mixed_listen` 端口独立；两者同时监听，端口分配与校验
     互相避让。
   - `bind_listener` 关闭地址复用检测占用；Unix 下仅在连接探测确认无监听者时允许复用
@@ -56,7 +59,7 @@
   - LAN Sharing 当前绑定 IPv4 通配地址，由接受阶段的对端地址过滤保证不向公网提供代理服务；
     未新增 IPv6 监听器。
 - Remaining Gaps:
-  - 视觉证据待捕获；需要主人授权真实应用窗口捕获或提供可复现的 `ui_demo` 来源。
+  - 真实应用窗口视觉证据待捕获；需要主人授权捕获目标程序与范围。
   - LAN Sharing 的 IPv6 监听地址未实现；当前只监听 IPv4 通配地址。
 
 ## Coverage / rollout summary
@@ -69,7 +72,8 @@
 ## Related Changes
 
 - 2027-01-01：实现客户端本地混合代理入站端口、逐 Entry 运行时状态和设置页交互。
-- 2027-01-01：按产品反馈移除误加的 `🛬 *` 占位入口，并将设置行压缩为两行。
+- 2027-01-01：按产品反馈为全部当前 `🛬 {base}` 落地组与 Access Point 提供端口，移除字面
+  `🛬 *` 占位行，并将设置行压缩为两行、补充图标化控件与状态圆点。
 
 ## References
 

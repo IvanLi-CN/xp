@@ -66,22 +66,25 @@ pub struct LocalInboundConfig {
     pub allow_lan: bool,
 }
 
-/// The Access Point a local inbound port is bound to.
+/// The product entry a local inbound port is bound to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalInboundTarget {
+    LandingGroup { name: String },
     AccessPoint { endpoint_id: String, name: String },
 }
 
 impl LocalInboundTarget {
     pub fn key(&self) -> String {
         match self {
+            Self::LandingGroup { name } => format!("landing:{name}"),
             Self::AccessPoint { endpoint_id, .. } => format!("ap:{endpoint_id}"),
         }
     }
 
     pub fn label(&self) -> String {
         match self {
+            Self::LandingGroup { name } => name.clone(),
             Self::AccessPoint { name, .. } => name.clone(),
         }
     }
@@ -139,11 +142,16 @@ pub(crate) fn validate_ingress_config(ingress: &ClientIngressConfig) -> Result<(
             keys.insert(key.clone()),
             "ingress.local_inbounds contains duplicate entry '{key}'"
         );
-        let LocalInboundTarget::AccessPoint { endpoint_id, .. } = &entry.target;
-        anyhow::ensure!(
-            !endpoint_id.trim().is_empty(),
-            "ingress.local_inbounds entry '{key}' has an empty endpoint id"
-        );
+        match &entry.target {
+            LocalInboundTarget::LandingGroup { name } => anyhow::ensure!(
+                !name.trim().is_empty(),
+                "ingress.local_inbounds entry '{key}' has an empty landing group name"
+            ),
+            LocalInboundTarget::AccessPoint { endpoint_id, .. } => anyhow::ensure!(
+                !endpoint_id.trim().is_empty(),
+                "ingress.local_inbounds entry '{key}' has an empty endpoint id"
+            ),
+        }
         if let Some(port) = entry.port {
             anyhow::ensure!(port != 0, "ingress.local_inbounds '{key}' port is 0");
             if let Some(owner) = ports.insert(port, key.clone()) {

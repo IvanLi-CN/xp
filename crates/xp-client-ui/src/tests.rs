@@ -116,6 +116,124 @@ rules:
 }
 
 #[test]
+fn render_local_inbound_settings_snapshot() {
+    use slint::ComponentHandle;
+    use xp_client::session_view::LocalInboundView;
+
+    let Ok(path) = std::env::var("XP_CLIENT_UI_SNAPSHOT_PATH") else {
+        return;
+    };
+    let window = init_headless_platform();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let cfg_path = scratch_config();
+    let session =
+        ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).expect("session");
+    let mut view = session.snapshot_view(false);
+    view.connected = true;
+    view.has_endpoints = true;
+    if let Ok(theme) = std::env::var("XP_CLIENT_UI_SNAPSHOT_THEME") {
+        view.theme_mode = theme;
+    }
+    view.subscription_title = "XP 托管订阅".into();
+    view.subscription_meta = "4 个节点 · 最近更新于 2 分钟前".into();
+    view.local_inbounds = vec![
+        LocalInboundView {
+            key: "landing:🛬 香港 01".into(),
+            label: "🛬 香港 01".into(),
+            enabled: true,
+            port_text: "17891".into(),
+            allow_lan: false,
+            available: true,
+            status_text: "监听中".into(),
+            status_tone: "ok".into(),
+            error_text: String::new(),
+            listening_addr: "127.0.0.1:17891".into(),
+        },
+        LocalInboundView {
+            key: "landing:🛬 香港 02".into(),
+            label: "🛬 香港 02".into(),
+            enabled: true,
+            port_text: "17892".into(),
+            allow_lan: true,
+            available: true,
+            status_text: "监听中".into(),
+            status_tone: "ok".into(),
+            error_text: String::new(),
+            listening_addr: "0.0.0.0:17892".into(),
+        },
+        LocalInboundView {
+            key: "ap:ep-hk1".into(),
+            label: "香港 01".into(),
+            enabled: true,
+            port_text: "17893".into(),
+            allow_lan: false,
+            available: true,
+            status_text: "启动失败".into(),
+            status_tone: "danger".into(),
+            error_text: "端口不可用，可能已被占用".into(),
+            listening_addr: String::new(),
+        },
+        LocalInboundView {
+            key: "ap:ep-hk2".into(),
+            label: "香港 02".into(),
+            enabled: false,
+            port_text: "17894".into(),
+            allow_lan: false,
+            available: true,
+            status_text: "已关闭".into(),
+            status_tone: "muted".into(),
+            error_text: String::new(),
+            listening_addr: String::new(),
+        },
+        LocalInboundView {
+            key: "ap:ep-tokyo".into(),
+            label: "东京 01".into(),
+            enabled: false,
+            port_text: String::new(),
+            allow_lan: false,
+            available: true,
+            status_text: "已关闭".into(),
+            status_tone: "muted".into(),
+            error_text: String::new(),
+            listening_addr: String::new(),
+        },
+    ];
+    let win = MainWindow::new().expect("main window");
+    let mut state = crate::controller::UiFilterState {
+        initialized_screen: true,
+        ..Default::default()
+    };
+    window.set_size(slint::PhysicalSize::new(396, 668));
+    win.show().expect("show window");
+    crate::apply::apply_view_to_window(&win, &view, &mut state);
+    win.set_active_screen("settings".into());
+    slint::platform::update_timers_and_animations();
+    let width = 396u32;
+    let height = 668u32;
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
+    window.request_redraw();
+    let drawn = window.draw_if_needed(|renderer| {
+        renderer.render(buffer.make_mut_slice(), width as usize);
+    });
+    assert!(drawn, "headless window must render");
+    let file = std::fs::File::create(&path).expect("create snapshot");
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().expect("png header");
+    writer
+        .write_image_data(buffer.as_bytes())
+        .expect("png data");
+    rt.shutdown_background();
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn unconfigured_cold_start_routes_to_onboard_until_imported() {
     let _sw = init_headless_platform();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -189,6 +307,11 @@ proxies:
     port: 8388
     cipher: 2022-blake3-aes-128-gcm
     password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+proxy-groups:
+  - name: 🛬 HK-01
+    type: select
+    proxies:
+      - HK-01
 rules:
   - MATCH,HK-01
 "#;
@@ -231,11 +354,16 @@ rules:
             .unwrap_or_else(|| panic!("missing row {key}"))
     };
     let rows = win.get_local_inbounds();
-    assert_eq!(rows.row_count(), 1);
+    assert_eq!(rows.row_count(), 2);
     assert!(
         (0..rows.row_count())
             .filter_map(|index| rows.row_data(index))
-            .all(|item| item.key.starts_with("ap:"))
+            .all(|item| item.key.starts_with("ap:") || item.key.starts_with("landing:"))
+    );
+    assert!(
+        (0..rows.row_count())
+            .filter_map(|index| rows.row_data(index))
+            .any(|item| item.label.as_str() == "🛬 HK-01")
     );
     let initial = find_row(&key);
     assert!(!initial.enabled);

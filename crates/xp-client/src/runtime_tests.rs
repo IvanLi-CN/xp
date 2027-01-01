@@ -187,6 +187,61 @@ async fn free_loopback_port() -> u16 {
     listener.local_addr().expect("temp addr").port()
 }
 
+fn landing_group(name: &str, proxies: &[&str]) -> crate::policy_groups::ProxyGroup {
+    crate::policy_groups::ProxyGroup {
+        name: name.to_owned(),
+        kind: crate::policy_groups::GroupType::Select,
+        proxies: proxies.iter().map(|proxy| (*proxy).to_owned()).collect(),
+        url: None,
+        interval: None,
+        tolerance: None,
+        timeout: None,
+        default_selected: None,
+        strategy: None,
+        lazy: true,
+        max_failed_times: None,
+        hidden: false,
+        disable_udp: false,
+    }
+}
+
+#[tokio::test]
+async fn landing_group_local_inbound_binds_and_releases() {
+    let port = free_loopback_port().await;
+    let mut cfg = base_config();
+    cfg.endpoints = vec![local_inbound_endpoint("ep-1", "us3-a")];
+    cfg.selected = "ep-1".into();
+    cfg.routing.proxy_groups = vec![landing_group("🛬 us3", &["ep-1"])];
+    cfg.ingress = Some(ClientIngressConfig {
+        local_inbounds: vec![LocalInboundConfig {
+            target: LocalInboundTarget::LandingGroup {
+                name: "🛬 us3".into(),
+            },
+            enabled: true,
+            port: Some(port),
+            allow_lan: false,
+        }],
+        ..Default::default()
+    });
+    let options = RuntimeOptions {
+        profile: ResourceProfile::Soft,
+        protector: None,
+        local_proxy_listen: None,
+        vlan_priority_cidrs: None,
+        vlan_tcp_dialer: None,
+    };
+    let runtime = ClientRuntime::start(&cfg, options).await.expect("start");
+    assert!(matches!(
+        runtime.local_inbound_statuses().get("landing:🛬 us3"),
+        Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == port
+    ));
+    cfg.routing.proxy_groups.clear();
+    runtime.reload(&cfg).await.expect("reload removed group");
+    assert!(runtime.local_inbound_statuses().is_empty());
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("group port released");
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn local_inbounds_bind_reconcile_and_restore_across_restart() {
     let port = free_loopback_port().await;

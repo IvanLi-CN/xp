@@ -10326,6 +10326,7 @@ name = "xp-client-ui"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "png",
  "slint",
  "slint-build",
  "tokio",

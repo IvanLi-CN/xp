@@ -2,6 +2,7 @@
 
 use crate::config::{ClientConfig, Endpoint};
 use crate::ingress_config::{ClientIngressConfig, LocalInboundConfig, LocalInboundTarget};
+use crate::policy_groups::ProxyGroup;
 use crate::routing::PolicyTarget;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,16 +27,24 @@ pub fn is_access_point(endpoint: &Endpoint) -> bool {
     endpoint.server.dialer_proxy.is_none()
 }
 
+/// Whether a policy group is one of the current per-node `🛬 {base}` landing groups.
+///
+/// The wildcard `🛬 *` is a notation for all such groups, never a literal group entry.
+pub fn is_landing_group(group: &ProxyGroup) -> bool {
+    !group.hidden && group.name.starts_with("🛬 ") && group.name != "🛬 *"
+}
+
 pub fn target_policy_target(target: &LocalInboundTarget) -> PolicyTarget {
     match target {
+        LocalInboundTarget::LandingGroup { name } => PolicyTarget::Group(name.clone()),
         LocalInboundTarget::AccessPoint { endpoint_id, .. } => {
             PolicyTarget::Endpoint(endpoint_id.clone())
         }
     }
 }
 
-/// Builds the ordered entry list: current Access Points, then retained unavailable entries that
-/// still carry meaningful configuration.
+/// Builds the ordered entry list: current `🛬 {base}` landing groups, current Access Points, then
+/// retained unavailable entries that still carry meaningful configuration.
 pub fn entries(config: &ClientConfig) -> Vec<LocalInboundEntry> {
     let stored: BTreeMap<String, &LocalInboundConfig> = config
         .ingress
@@ -46,6 +55,37 @@ pub fn entries(config: &ClientConfig) -> Vec<LocalInboundEntry> {
         .collect();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+
+    for group in config
+        .routing
+        .proxy_groups
+        .iter()
+        .filter(|group| is_landing_group(group))
+    {
+        let target = LocalInboundTarget::LandingGroup {
+            name: group.name.clone(),
+        };
+        let key = target.key();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let entry_config = stored
+            .get(&key)
+            .map(|entry| (*entry).clone())
+            .unwrap_or_else(|| LocalInboundConfig {
+                target: target.clone(),
+                enabled: false,
+                port: None,
+                allow_lan: false,
+            });
+        out.push(LocalInboundEntry {
+            key,
+            label: group.name.clone(),
+            target,
+            available: !group.proxies.is_empty(),
+            config: entry_config,
+        });
+    }
 
     for endpoint in config
         .endpoints
@@ -370,6 +410,82 @@ mod tests {
         }
     }
 
+    fn group(name: &str, proxies: &[&str], hidden: bool) -> crate::policy_groups::ProxyGroup {
+        crate::policy_groups::ProxyGroup {
+            name: name.to_owned(),
+            kind: crate::policy_groups::GroupType::Select,
+            proxies: proxies.iter().map(|proxy| (*proxy).to_owned()).collect(),
+            url: None,
+            interval: None,
+            tolerance: None,
+            timeout: None,
+            default_selected: None,
+            strategy: None,
+            lazy: true,
+            max_failed_times: None,
+            hidden,
+            disable_udp: false,
+        }
+    }
+
+    #[test]
+    fn entries_include_landing_groups_and_exclude_aggregates_and_wildcard() {
+        let mut cfg = config();
+        cfg.routing.proxy_groups = vec![
+            group("🛬 us3", &["ep-r"], false),
+            group("🔒 落地", &["🛬 us3"], false),
+            group("🤯 落地", &["ep-r"], true),
+            group("🛬 *", &["ep-r"], false),
+            group("🛬 hk2", &[], false),
+        ];
+        let entries = entries(&cfg);
+        let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+        assert_eq!(labels, vec!["🛬 us3", "🛬 hk2"]);
+        assert_eq!(entries[0].key, "landing:🛬 us3");
+        assert!(entries[0].available);
+        assert!(!entries[1].available);
+        assert!(matches!(
+            target_policy_target(&entries[0].target),
+            PolicyTarget::Group(name) if name == "🛬 us3"
+        ));
+    }
+
+    #[test]
+    fn removed_landing_group_is_retained_and_restored() {
+        let mut cfg = config();
+        cfg.routing.proxy_groups = vec![group("🛬 us3", &["ep-r"], false)];
+        cfg.ingress
+            .as_mut()
+            .unwrap()
+            .local_inbounds
+            .push(LocalInboundConfig {
+                target: LocalInboundTarget::LandingGroup {
+                    name: "🛬 us3".into(),
+                },
+                enabled: true,
+                port: Some(45679),
+                allow_lan: false,
+            });
+        cfg.routing.proxy_groups.clear();
+        let retained_entries = entries(&cfg);
+        let retained = retained_entries
+            .iter()
+            .find(|entry| entry.key == "landing:🛬 us3")
+            .expect("retained landing group");
+        assert!(!retained.available);
+        assert_eq!(retained.config.port, Some(45679));
+
+        cfg.routing.proxy_groups = vec![group("🛬 us3", &["ep-r"], false)];
+        let restored_entries = entries(&cfg);
+        let restored = restored_entries
+            .iter()
+            .find(|entry| entry.key == "landing:🛬 us3")
+            .expect("restored landing group");
+        assert!(restored.available);
+        assert_eq!(restored.config.port, Some(45679));
+        assert!(restored.config.enabled);
+    }
+
     #[test]
     fn entries_include_direct_access_points() {
         let mut cfg = config();
@@ -453,6 +569,7 @@ mod tests {
         cfg.selected = "ep-a".into();
         cfg.routing.mode = crate::routing::RoutingMode::Direct;
         cfg.routing.rules = vec!["MATCH,DIRECT".into()];
+        cfg.routing.proxy_groups = vec![group("🛬 us3", &["ep-b"], false)];
         let snapshot =
             crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
                 .await
@@ -460,6 +577,11 @@ mod tests {
         let endpoint_decision = snapshot.decide_pinned(&PolicyTarget::Endpoint("ep-b".into()));
         assert_eq!(
             endpoint_decision.target,
+            crate::routing::ResolvedTarget::Endpoint("ep-b".into())
+        );
+        let group_decision = snapshot.decide_pinned(&PolicyTarget::Group("🛬 us3".into()));
+        assert_eq!(
+            group_decision.target,
             crate::routing::ResolvedTarget::Endpoint("ep-b".into())
         );
         let missing_decision = snapshot.decide_pinned(&PolicyTarget::Endpoint("missing".into()));

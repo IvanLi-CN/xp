@@ -1,7 +1,16 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { LocalInboundItem, QuotaLimitItem } from "models.slint";
-import { IconBack, IconChevronDown, IconChevronRight, ToggleSwitch } from "icons.slint";
+import {
+    IconBack,
+    IconCheck,
+    IconChevronDown,
+    IconChevronRight,
+    IconClose,
+    IconEdit,
+    IconShuffle,
+    ToggleSwitch,
+} from "icons.slint";
 
 export component SettingsView inherits Rectangle {
     in property <string> app-version: "0.2.0";
@@ -237,12 +246,6 @@ export component SettingsView inherits Rectangle {
                         font-size: 11.5px;
                         font-weight: 600;
                     }
-                    Text {
-                        text: "为每个入口开放本地混合代理端口；程序将代理指向对应端口即可。";
-                        color: Theme.fg-soft;
-                        font-size: 11px;
-                        wrap: word-wrap;
-                    }
                     Rectangle {
                         border-radius: 13px;
                         border-width: 1px;
@@ -257,8 +260,8 @@ export component SettingsView inherits Rectangle {
                             spacing: 0px;
 
                             if root.local-inbounds.length == 0: VerticalLayout {
-                                padding-top: 10px;
-                                padding-bottom: 10px;
+                                padding-top: 12px;
+                                padding-bottom: 12px;
                                 Text {
                                     text: "当前没有可配置的入口";
                                     color: Theme.fg-soft;
@@ -269,12 +272,12 @@ export component SettingsView inherits Rectangle {
                             for item in root.local-inbounds: VerticalLayout {
                                 padding-top: 8px;
                                 padding-bottom: 8px;
-                                spacing: 6px;
+                                spacing: 5px;
 
-                                // Line 1: entry, port actions, enable switch.
+                                // Line 1: entry, port control, enable switch.
                                 HorizontalLayout {
                                     alignment: start;
-                                    spacing: 5px;
+                                    spacing: 4px;
                                     Text {
                                         text: item.label;
                                         color: item.available ? Theme.fg : Theme.fg-soft;
@@ -293,17 +296,15 @@ export component SettingsView inherits Rectangle {
                                             placeholder-text: "端口";
                                         }
                                         Rectangle {
-                                            width: 34px;
-                                            height: 24px;
-                                            border-radius: 6px;
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 7px;
                                             background: Theme.accent;
-                                            Text {
-                                                text: "保存";
-                                                color: Theme.accent-fg;
-                                                font-size: 10.5px;
-                                                font-weight: 600;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
+                                            IconCheck {
+                                                tint: Theme.accent-fg;
+                                                icon-size: 14px;
+                                                x: 6px;
+                                                y: 6px;
                                             }
                                             TouchArea {
                                                 clicked => {
@@ -315,19 +316,15 @@ export component SettingsView inherits Rectangle {
                                             }
                                         }
                                         Rectangle {
-                                            width: 34px;
-                                            height: 24px;
-                                            border-radius: 6px;
-                                            border-width: 1px;
-                                            border-color: Theme.line;
-                                            background: Theme.bg;
-                                            Text {
-                                                text: "取消";
-                                                color: Theme.fg;
-                                                font-size: 10.5px;
-                                                font-weight: 600;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 7px;
+                                            background: Theme.surface-alt;
+                                            IconClose {
+                                                tint: Theme.fg-soft;
+                                                icon-size: 14px;
+                                                x: 6px;
+                                                y: 6px;
                                             }
                                             TouchArea {
                                                 clicked => {
@@ -339,31 +336,21 @@ export component SettingsView inherits Rectangle {
                                     }
                                     if root.local-inbound-editing-key != item.key: HorizontalLayout {
                                         spacing: 4px;
-                                        Text {
-                                            text: item.port-text == ""
-                                                ? "未分配"
-                                                : "端口 " + item.port-text;
-                                            color: Theme.fg;
-                                            font-size: 11.5px;
-                                            font-weight: 600;
-                                            vertical-alignment: center;
-                                        }
                                         Rectangle {
-                                            width: 30px;
+                                            width: 52px;
                                             height: 24px;
                                             border-radius: 6px;
-                                            border-width: 1px;
-                                            border-color: Theme.line;
-                                            background: Theme.bg;
+                                            background: port-ta.has-hover
+                                                ? Theme.accent-soft : Theme.surface-alt;
                                             Text {
-                                                text: "编辑";
-                                                color: Theme.fg;
-                                                font-size: 10.5px;
+                                                text: item.port-text == "" ? "未分配" : item.port-text;
+                                                color: item.port-text == "" ? Theme.fg-faint : Theme.fg;
+                                                font-size: 11px;
                                                 font-weight: 600;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
                                             }
-                                            TouchArea {
+                                            port-ta := TouchArea {
                                                 clicked => {
                                                     root.local-inbound-editing-key = item.key;
                                                     root.local-inbound-port-draft = item.port-text;
@@ -371,36 +358,62 @@ export component SettingsView inherits Rectangle {
                                             }
                                         }
                                         Rectangle {
-                                            width: 36px;
-                                            height: 24px;
-                                            border-radius: 6px;
-                                            border-width: 1px;
-                                            border-color: Theme.line;
-                                            background: Theme.bg;
-                                            Text {
-                                                text: "随机";
-                                                color: Theme.fg;
-                                                font-size: 10.5px;
-                                                font-weight: 600;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 7px;
+                                            background: edit-ta.has-hover
+                                                ? Theme.surface-alt : transparent;
+                                            IconEdit {
+                                                tint: Theme.fg-soft;
+                                                icon-size: 14px;
+                                                x: 6px;
+                                                y: 6px;
                                             }
-                                            TouchArea {
+                                            edit-ta := TouchArea {
+                                                clicked => {
+                                                    root.local-inbound-editing-key = item.key;
+                                                    root.local-inbound-port-draft = item.port-text;
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 7px;
+                                            background: random-ta.has-hover
+                                                ? Theme.surface-alt : transparent;
+                                            IconShuffle {
+                                                tint: Theme.fg-soft;
+                                                icon-size: 14px;
+                                                x: 6px;
+                                                y: 6px;
+                                            }
+                                            random-ta := TouchArea {
                                                 clicked => { root.randomize-local-inbound-port(item.key); }
                                             }
                                         }
                                     }
                                     ToggleSwitch {
                                         checked: item.enabled;
-                                        y: 1px;
+                                        y: 2px;
                                         toggled => { root.toggle-local-inbound(item.key); }
                                     }
                                 }
 
-                                // Line 2: status/error and LAN sharing.
+                                // Line 2: status dot, readable state, LAN sharing.
                                 HorizontalLayout {
                                     alignment: start;
                                     spacing: 5px;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        y: 8px;
+                                        background: item.status-tone == "ok" ? Theme.ok
+                                            : item.status-tone == "danger" ? Theme.danger
+                                            : item.status-tone == "warn" ? Theme.warn
+                                            : Theme.fg-faint;
+                                    }
                                     Text {
                                         text: item.error-text != "" ? item.error-text
                                             : (item.listening-addr != ""
@@ -415,11 +428,20 @@ export component SettingsView inherits Rectangle {
                                         overflow: elide;
                                         vertical-alignment: center;
                                     }
-                                    if item.allow-lan: Text {
-                                        text: "无认证";
-                                        color: Theme.warn;
-                                        font-size: 10px;
-                                        vertical-alignment: center;
+                                    if item.allow-lan: Rectangle {
+                                        width: 40px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        background: Theme.warn-soft;
+                                        y: 2px;
+                                        Text {
+                                            text: "无认证";
+                                            color: Theme.warn;
+                                            font-size: 9.5px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                     Text {
                                         text: "局域网共享";

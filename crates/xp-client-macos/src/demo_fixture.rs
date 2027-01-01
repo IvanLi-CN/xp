@@ -33,6 +33,22 @@ proxies:
     cipher: 2022-blake3-aes-128-gcm
     password: "AQEBAQEBAQEBAQEBAQEBAQ==:BQUFBQUFBQUFBQUFBQUFBQ=="
 proxy-groups:
+  - name: 🛬 香港 01
+    type: select
+    proxies:
+      - 香港 01
+  - name: 🛬 香港 02
+    type: select
+    proxies:
+      - 香港 02
+  - name: 🛬 东京 01
+    type: select
+    proxies:
+      - 东京 01
+  - name: 🛬 新加坡 01
+    type: select
+    proxies:
+      - 新加坡 01
   - name: 节点选择
     type: select
     proxies:
