@@ -93,8 +93,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `OutboundConfig` 的等价结构。
 - **Package**：管理面导入的单位，可以是一条 `vless://` / `ss://` / `hysteria2://` URI，也可以
   是订阅 URL 的解析结果。
-- **Routing Mode**：客户端对非 DNS 连接的分流模式：`global` 全走 `GLOBAL` 策略组当前选中成员、`rule` 按有序规则
-  匹配、`direct` 全部直连。
+- **Routing Mode**：客户端对客户端流量的分流模式：`global` 全走 `GLOBAL` 策略组当前选中成员、`rule` 按有序规则匹配、
+  `direct` 全部直连；DNS 上游默认直连，仅当 `respect-rules` 或 `#RULES` 选择出口时按规则分流。
 - **Routing Rule**：一条 Mihomo 风格的匹配条件加一个 **Policy Target**；首个匹配生效，
   `MATCH` 作为列表末尾的兜底。
 - **Policy Target**：连接决策的结果：`DIRECT`、`PROXY`（当前选中端点）、`REJECT`/`REJECT-DROP`、命名 Policy Group 或端点名。
@@ -102,7 +102,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `preHandle`），`redir-host` 记录有界 IP→域名映射，`fake-ip` 返回可反查域名的合成地址。
 - **Redir-Host Mapping**：本地 DNS 解析器从全局单播 A/AAAA 应答建立的有界 `IP → 域名` 映射，按 LRU 淘汰且不按 TTL 过期。
 - **Fake-IP**：按域名从配置地址池分配的唯一合成地址，连接进入时反查域名；映射无 TTL。
-- **Sniffer**：规则匹配前对 TCP 首包的有界协议检查（TLS SNI、HTTP/1 Host 或 HTTP/2 authority），用于恢复 IP 目标的域名。
+- **Sniffer**：规则匹配前对 TCP 首包的有界协议检查（TLS SNI、HTTP/1 Host 或 HTTP/2 authority），用于恢复或覆盖 TCP 连接
+  （含纯 IP 目标与 `force-dns-mapping` 允许的 DNS 映射连接）的域名。
 - **Rule Host**：域名规则使用的 Host：存在嗅探结果时取嗅探 Host，否则取恢复或协议携带的 Host。
 - **Default Resolver / Direct Resolver / Proxy Server Resolver**：三种解析器角色；分别用于规则 GEOIP 懒解析与 fake-ip 真
   实解析、DIRECT 拨号与 DIRECT 健康探测、代理端点引导与控制面/VLAN 引导。
@@ -181,18 +182,25 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `dns.cache_entries` 仅作为加载迁移输入（`bootstrap_upstream` 同时映射到 `proxy-server-nameserver` 与
   `direct-nameserver`），新文档只写新字段。
 - `nameserver`/`fallback`/`nameserver-policy` 的上游连接默认直连，不经过规则或代理；套接字必须经 `SocketProtector` 保护（TUN 模式下
-  未保护即 fail-closed）。`respect-rules: true` 让未带显式 fragment 的条目按规则选择出口且要求非空 `proxy-server-nameserver`；
-  `#RULES` 与 `#<proxy|group>`/`#DIRECT` 显式指定出口。代理出口仅 TCP，经代理/组或 `#RULES` 命中代理的 DNS 上游强制使用
-  DNS-over-TCP，`udp://#<proxy>` 在校验期拒绝。
-- 首期上游协议只支持 UDP 与 TCP（裸 `ip:port` 默认 UDP，`tcp://` 显式 TCP，直连 UDP 在 TC 或超时后回落 TCP）；DoH/DoT/DoQ、
-  `system`/`dhcp`、`prefer-h3` 与 ECS 不在本次范围。服务器主机名由 `default-nameserver` 的纯 IP 列表解析；`#RULES` 评估使用已解析服
-  务器地址并带递归保护，不触发 GEOIP 懒解析递归。
+  未保护即 fail-closed）。`respect-rules: true` 仅让上述列表中未带显式 fragment 的条目按规则选择出口且要求非空
+  `proxy-server-nameserver`；`#RULES` 与 `#<proxy|group>`/`#DIRECT` 显式指定出口。`proxy-server-nameserver`、
+  `proxy-server-nameserver-policy`、`direct-nameserver` 与 `default-nameserver` 不应用 `respect-rules`（显式
+  fragment 仍生效）；
+  `proxy-server-nameserver-policy` 非空时要求 `proxy-server-nameserver` 非空，否则校验失败。代理出口仅 TCP，经代理/组或
+  `#RULES` 命中代理的 DNS 上游强制使用 DNS-over-TCP，`udp://#<proxy>` 在校验期拒绝。
+- 首期上游协议只支持 UDP 与 TCP（裸 `ip:port` 默认 UDP，`tcp://` 显式 TCP；直连 UDP 在 TC 或超时后回落 TCP，这是产品增强，
+  Mihomo 仅在 TC 时重试）；DoH/DoT/DoQ、`system`/`dhcp`、`prefer-h3` 与 ECS 不在本次范围。服务器主机名由
+  `default-nameserver` 的纯 IP 列表解析；`#RULES` 评估使用已解析服务器地址并带递归保护，不触发 GEOIP 懒解析递归。
 - **Default Resolver**：`nameserver-policy` 命中优先并绕过 fallback；`fallback-filter.domain` 命中只查 fallback；否
-  则主 `nameserver` 与 `fallback` 并发（`fallback-lazy-query: true` 时先主后 fallback），主结果全部为未污染公网 IP（属于
-  `geoip-code` 或不在 `ipcidr`）时采用主结果，任一 IP 非 CN 或在 `ipcidr` 时采用 fallback 结果；私网、回环与链路本地地址视为未污染，不触发
-  fallback；同列表多服务器并发查询、首个成功答案胜出；非 A/AAAA/CNAME 查询只走 `nameserver-policy` 或主 `nameserver`；应答缓存按记录 TTL
-  生效，上游失败返回 `SERVFAIL`。`fallback-filter.geoip: true` 要求 `routing.geoip` 含对应 `geoip-code`（默认 `cn`）表，本
-  地缺表时校验失败，Mihomo profile 导入时补充拉取对应国家表。
+  则主
+  `nameserver` 与 `fallback` 并发（`fallback-lazy-query: true` 时先主后 fallback）。主结果全部为未污染 IP（启用 `geoip` 时属
+  于
+  `geoip-code`（默认 `cn`），且不在 `ipcidr`）时采用主结果；任一启用过滤器判定为污染（非 `geoip-code` 或落入 `ipcidr`）时采用
+  fallback 结果。`geoip` 过滤器将私网、回环、链路本地、未指定与组播地址视为未污染，`ipcidr` 不做该豁免。同列表多服务器并发查询、
+  首个成功答案胜出；非 A/AAAA/CNAME 查询只走 `nameserver-policy` 或主 `nameserver`；应答缓存遵循本规范 TTL 语义（见下），
+  不采用 Mihomo 的 stale-while-revalidate 与 5 秒 `SERVFAIL` 缓存。`fallback-filter.geoip: true` 要求
+  `routing.geoip` 含对应
+  `geoip-code`（默认 `cn`）表，本地缺表时校验失败，Mihomo profile 导入时补充拉取对应国家表。
 - 解析器角色：**Default Resolver** 用于规则 GEOIP 懒解析、fake-ip 真实解析与未配置 direct 解析器时的 DIRECT 拨号；
   **Direct Resolver** 使用 `direct-nameserver`（未配置时回退 Default Resolver，
   `direct-nameserver-follow-policy` 决定是否复用 `nameserver-policy`）用于 DIRECT 出站拨号与 DIRECT 健康探测；
@@ -319,11 +327,11 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `proxy-server-nameserver`/`direct-nameserver` 以及 `nameserver-policy`/
   `proxy-server-nameserver-policy` 的值（单值或列表）必须解析为受支持的 UDP/TCP `ip:port` 或 host:port（端口非零、非回环；
   `default-nameserver` 只接受纯 IP），拒绝 `https://`/`tls://`/`quic://`/`dhcp://`/`system`；
-  `respect-rules: true` 要求非空 `proxy-server-nameserver`；`udp://#<proxy>` 拒绝；
+  `respect-rules: true` 要求非空 `proxy-server-nameserver`；`proxy-server-nameserver-policy` 非空时要求
+  `proxy-server-nameserver` 非空；`udp://#<proxy>` 拒绝；
   `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应国家表。
-- `sniffer` 端口非零，域名/CIDR matcher 复用规则语法，`sniff.QUIC` 拒绝；`fake-ip-range` 为 IPv4 CIDR 且不与
-  `198.18.0.0/15` 外私有/VLAN 优先级网段冲突；`fake-ip-ttl >= 1`；`fake-ip-filter-mode` 取 `blacklist`/
-  `whitelist`/`rule`。
+- `sniffer` 端口非零，域名/CIDR matcher 复用规则语法，`sniff.QUIC` 拒绝；`fake-ip-range` 为 IPv4 CIDR 且不与回环、
+  链路本地及 RFC 1918 私有网段重叠；`fake-ip-ttl >= 1`；`fake-ip-filter-mode` 取 `blacklist`/`whitelist`/`rule`。
 - 非空的 `selected` 必须解析到端点；解析不到是错误，不得静默回退。
 - 配置读写必须原子：一个进程级保存锁、同目录的每进程 staging
   文件 `.config.json.<pid>.tmp`（`0600`）、`sync_all`、一次原子 `rename`，随后对目录 `fsync`。
@@ -424,7 +432,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 
 - 支持 `global`、`rule`、`direct` 三种模式；模式与规则由 `Prepare` / `Activate` 热切换，
   已建立连接保留原路径，不得为模式切换重启 core 或重建 TUN。
-- `global` 的非 DNS 连接全部交给 `GLOBAL` 策略组当前选中的成员；`direct` 全部由 core 直接拨号
+- `global` 的客户端流量全部交给 `GLOBAL` 策略组当前选中的成员（DNS 上游默认直连，仅当 `respect-rules` 或 `#RULES` 选择出口时按规则分流）；
+  `direct` 全部由 core 直接拨号
   （存在 `wan_iface` 时绑定 WAN 接口）；`rule` 按本地规则、订阅规则顺序匹配，首条命中决定 `Direct` / `Proxy` /
   `Reject`，未命中时兜底 `Direct`。
 - 支持 Mihomo 规则类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、

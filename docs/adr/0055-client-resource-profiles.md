@@ -35,16 +35,17 @@ Accepted（2026-12-21）。约束 `xp-client` 的启动参数、配置上限、�
    | ----------------------------- | -------------- | -------------- |
    | `limits.max_connections` 上限 | 10000          | 256            |
    | `limits.tcp_buffer_kib` 上限  | 1024           | 16             |
-   | `dns.cache_entries` 上限      | 65536          | 512            |
+   | `dns.cache-max-size` 上限     | 65536          | 512            |
    | 编译规则上限                  | 4096           | 1024           |
-   | Domain Association 上限       | 4096           | 1024           |
+   | Redir-Host Mapping 上限       | 4096           | 1024           |
+   | Fake-IP 池上限（每方向）      | 1000           | 512            |
    | DNS 在途请求                  | 64             | 16             |
    | 管理 API 并发连接             | 64             | 16             |
    | tokio worker 线程（每进程）   | 默认（CPU 数） | 1              |
 
 5. **生效位置**：daemon 的 `/api/status` 返回解析后的 `profile`；core 的 `Prepare` 用同一档位校验
-   快照；DNS 应答缓存容量来自配置（受档位上限约束），Domain Association、DNS 在途请求、管理 API
-   并发连接与编译规则上限由档位决定；`hard` 档每个进程一个 tokio worker。本地规则超过档位上限
+   快照；DNS 应答缓存容量来自配置（受档位上限约束），Redir-Host Mapping、Fake-IP 池、DNS 在途请求、
+   管理 API 并发连接与编译规则上限由档位决定；`hard` 档每个进程一个 tokio worker。本地规则超过档位上限
    报错；订阅规则超过上限时沿用宽松语义，在达到上限后停止编译并产生诊断。
 6. **偏好规范**：
    - **硬路由**（128–255 MiB，auto 会选 hard）：保持随包 `config.json` 的 256 连接 / 8 KiB 缓冲 /

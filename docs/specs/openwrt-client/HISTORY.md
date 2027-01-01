@@ -3,7 +3,7 @@
 ## 2027-01-01：Mihomo DNS、域名还原与嗅探合同对齐（ADR 0062）
 
 - 新增 [ADR 0062](../../adr/0062-client-mihomo-dns-and-sniffing.md)，取代 ADR 0049 第 3/4 条、第 6 条引导解析路径、第
-  7 条与 ADR 0054 第 6 条的相关约束；同步 `openwrt-client` 与 `desktop-mobile-client` 的
+  7 条与 ADR 0054 第 6 条及第 2 条中的 `Reject` 时序约束；同步 `openwrt-client` 与 `desktop-mobile-client` 的
   SPEC/IMPLEMENTATION/HISTORY 及 `GLOSSARY.md`。
 - `REQ-DNS` 更新为 Mihomo 对齐契约：上游 DNS 默认直连并受 `SocketProtector` 保护、`nameserver`/`fallback`/
   `fallback-filter`/`nameserver-policy` 分流、`respect-rules` 与 `#RULES`/`#<proxy>`（代理上游强制

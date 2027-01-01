@@ -72,7 +72,8 @@
   受理 `SOCKS5 CONNECT` 与 `HTTP/1.1 CONNECT` / 普通 HTTP 代理请求。
 - 本地代理入口必须拒绝 `SOCKS5 UDP ASSOCIATE` 与其他非 TCP 转发请求并返回明确协议错误，
   不得静默丢弃请求。
-- 当代理请求携带域名目标时，入口必须先将主机名注入 `FlowContext.host` 评估前置域名与端口规则（命中时零 DNS 查询）；规则引擎必须保留并执行 `no-resolve` 语义——
+- 当代理请求携带域名目标时，入口必须先将主机名写入 `FlowContext` 的 `Host` 槽位（实现可沿用现有字段名）评估前置域名与端口规则（命中时零 DNS 查询）；规则引擎必须保留并执行
+  `no-resolve` 语义——
   仅当 `FlowContext.dest` 为空且评估到未声明 `no-resolve` 的目的 IP、`GEOIP` 或 IP 类 `RULE-SET` 规则时，才必须经
   **Default Resolver**（`nameserver` + `fallback` + `nameserver-policy`，不得经旧隧道 `dns_route()` 或宿主系统明文
   DNS）惰性解析一次并填入 `FlowContext.dest`，声明 `no-resolve` 的规则在无目的 IP 时必须直接跳过。
@@ -176,25 +177,35 @@
   `dns.bootstrap_upstream`/`dns.cache_entries` 仅作为加载迁移输入，其中 `bootstrap_upstream` 同时映射到
   `proxy-server-nameserver` 与 `direct-nameserver`，新文档只写新字段；`schema_version` 保持 1，旧二进制降级前需恢复旧字段。
 - `nameserver`/`fallback`/`nameserver-policy` 的上游连接默认直连且必须受 **Socket Protection** 保护（TUN 下未保护即
-  fail-closed），支持 `respect-rules: true`（要求非空 `proxy-server-nameserver`）与 `#RULES`/`#<proxy|group>`/
-  `#DIRECT` fragment；代理出口仅 TCP，经代理/组或 `#RULES` 命中代理的 DNS 上游必须使用 DNS-over-TCP，`udp://#<proxy>` 在校验期拒
-  绝。首期上游协议仅 UDP/TCP（裸 `ip:port` 默认 UDP、`tcp://` 显式 TCP、直连 UDP 在 TC 或超时后回落 TCP），不支持 DoH/DoT/DoQ、
-  `system`/`dhcp`、`prefer-h3` 与 ECS；服务器主机名由 `default-nameserver` 的纯 IP 列表解析，`#RULES` 评估带递归保护。
+  fail-closed）。`respect-rules: true` 仅让上述列表中未带显式 fragment 的条目按规则选择出口并要求非空
+  `proxy-server-nameserver`；`#RULES` 与 `#<proxy|group>`/`#DIRECT` fragment 显式指定出口。
+  `proxy-server-nameserver`、
+  `proxy-server-nameserver-policy`、`direct-nameserver` 与 `default-nameserver` 不应用 `respect-rules`（显式
+  fragment
+  仍生效）；`proxy-server-nameserver-policy` 非空时要求 `proxy-server-nameserver` 非空，否则校验失败。代理出口仅 TCP，
+  经代理/组或 `#RULES` 命中代理的 DNS 上游必须使用 DNS-over-TCP，`udp://#<proxy>` 在校验期拒绝。首期上游协议仅 UDP/TCP
+  （裸 `ip:port` 默认 UDP、`tcp://` 显式 TCP、直连 UDP 在 TC 或超时后回落 TCP，这是产品增强，Mihomo 仅 TC 时重试），
+  不支持 DoH/DoT/DoQ、`system`/`dhcp`、`prefer-h3` 与 ECS；服务器主机名由 `default-nameserver` 的纯 IP 列表解析，`#RULES`
+  评估带递归保护。
 - **Default Resolver** 必须实现：`nameserver-policy` 命中优先并绕过 fallback；`fallback-filter.domain` 命中只查
-  `fallback`；否则主 `nameserver` 与 `fallback` 并发（`fallback-lazy-query: true` 时先主后 fallback），主结果全部为未污染公网
-  IP（属于 `geoip-code`（默认 `cn`）或不在 `ipcidr`）时采用主结果，任一 IP 非 CN 或在 `ipcidr` 时采用 fallback 结果，私网/回环/链路本地视为
-  未污染；同列表多服务器并发首胜；非 A/AAAA/CNAME 只走 `nameserver-policy` 或主 `nameserver`；应答缓存按 TTL 生效，上游失败返回
-  `SERVFAIL`。`fallback-filter.geoip: true` 要求 `routing.geoip` 含对应国家表，本地缺表时校验失败，profile 导入时补充拉取。
-- **Direct Resolver** 使用 `direct-nameserver`（未配置时回退 **Default Resolver**，
-  `direct-nameserver-follow-policy` 决定是否复用 `nameserver-policy`）负责 DIRECT 出站拨号与 DIRECT 健康探测；
-  **Proxy Server Resolver** 使用 `proxy-server-nameserver-policy`（与 `nameserver-policy` 相同的 domain
-  pattern/`rule-set:` 形式匹配代理端点域名并优先）与 `proxy-server-nameserver`（未配置时回退 **Default Resolver**）负责代理端点域名
-  引导、控制面拉取与 VLAN 引导；规则 GEOIP 懒解析使用 **Default Resolver**。
+  `fallback`；否则主 `nameserver` 与 `fallback` 并发（`fallback-lazy-query: true` 时先主后 fallback）。主结果全部为未污染
+  IP（启用 `geoip` 时属于 `geoip-code`（默认 `cn`），且不在 `ipcidr`）时采用主结果；任一启用过滤器判定为污染（非
+  `geoip-code` 或落入 `ipcidr`）时采用 fallback 结果。`geoip` 过滤器将私网、回环、链路本地、未指定与组播地址视为未污染，
+  `ipcidr` 不做该豁免。同列表多服务器并发首胜；非 A/AAAA/CNAME 只走 `nameserver-policy` 或主 `nameserver`；应答缓存遵循本规范
+  TTL 语义（TTL 0 不缓存、命中公布剩余 TTL 夹在 1..3600、过期不续长），不采用 Mihomo 的 stale-while-revalidate 与 5 秒
+  `SERVFAIL` 缓存。`fallback-filter.geoip: true` 要求 `routing.geoip` 含对应国家表，本地缺表时校验失败，profile 导入时补充拉取。
+- **Default Resolver** 用于规则 GEOIP 懒解析、fake-ip 真实解析与未配置 direct 解析器时的 DIRECT 拨号；**Direct Resolver**
+  使用 `direct-nameserver`（未配置时回退 **Default Resolver**，`direct-nameserver-follow-policy` 决定是否复用
+  `nameserver-policy`）负责 DIRECT 出站拨号与 DIRECT 健康探测；**Proxy Server Resolver** 使用
+  `proxy-server-nameserver-policy`（与 `nameserver-policy` 相同的 domain pattern/`rule-set:` 形式匹配代理端点域名并优
+  先）与
+  `proxy-server-nameserver`（未配置时回退 **Default Resolver**）负责代理端点域名引导、控制面拉取与 VLAN 引导。
 - `enhanced-mode` 支持 `normal`、`redir-host`、`fake-ip`；库默认 `redir-host`，终端产品默认配置使用 `fake-ip`。`normal`
   只保留解析器与应答缓存，不记录 `IP → 域名` 映射、不分配 fake-ip，也不做 `preHandle` 恢复。`redir-host` 的 **Redir-Host Mapping**
   为 LRU（soft 4096 / hard 1024）且不按 TTL 过期，只记录全局单播 A/AAAA 应答；`fake-ip` 同样记录映射，除非
   `fake-ip-disable-mapping: true`；`fake-ip` 使用 `198.18.0.1/16` 池（gateway `.1`、first `.4`、last
-  `.255.255`），按域名顺序分配、回绕并冲突先删旧映射，双 LRU（soft 1000 / hard 512）且无 TTL，持久化不在本次范围；`fake-ip-ttl` 默认 1；
+  `.255.255`），按域名顺序分配、回绕并冲突先删旧映射，`fake-ip-range` 必须为 IPv4 CIDR 且不与回环、链路本地及 RFC 1918
+  私有网段重叠，双 LRU（soft 1000 / hard 512）且无 TTL，持久化不在本次范围；`fake-ip-ttl` 默认 1；
   `fake-ip-filter` 支持 `blacklist`（默认）/`whitelist`/`rule` 与 domain/`rule-set:` 条目（`geosite:` 不支持）；无
   IPv6 range 时 AAAA 返回空，SVCB/HTTPS 在 `fake-ip` 下返回空 `NOERROR`，在 `redir-host`/`normal` 下转发主
   `nameserver`。
@@ -204,13 +215,15 @@
   /absolute-URI 与 HTTP/2 `:authority`（HPACK），不做 QUIC 嗅探与 UDP 中继。`sniffer` 字段与默认值对齐 Mihomo：`enable` 默
   认 false（终端产品默认配置为 true）、`override-destination`/`force-dns-mapping`/`parse-pure-ip` 默认 true、
   `sniff.TLS` 端口默认 443、`sniff.HTTP` 端口默认 80、协议级 `override-destination`、`skip-domain`/`force-domain`/
-  `skip-src-address`/`skip-dst-address`；`shouldOverride` 按 skip、`Host` 为空且 `parse-pure-ip`、
-  `DNSMapping` 且 `force-dns-mapping`、`force-domain` 判定；失败缓存 LRU 128、600 秒、同目的超过 5 次失败跳过
-  （`force-domain` 除外）。
+  `skip-src-address`/`skip-dst-address`；`shouldOverride` 按 `skip-src-address`/`skip-dst-address`、
+  `Host` 为空且
+  `parse-pure-ip`、`DNSMapping` 且 `force-dns-mapping`、`force-domain` 判定；`skip-domain` 在嗅探成功后拒绝替换。失败缓存
+  LRU 128、600 秒、同目的超过 5 次失败跳过（`force-domain` 除外）。
 - 嗅探成功设置 `sniff_host`：`override-destination` 为 true 时令 `Host = sniff_host` 并清空目的 IP，否则保留原 `Host`/目的
   IP，域规则使用 `RuleHost = sniff_host.or(host)`；GEOIP/IP 规则仅在目的 IP 为空时用 `Host` 经 **Default Resolver** 懒解
-  析一次，`no-resolve` 跳过；嗅探开启且触发嗅探时 `Reject` 可先读取嗅探字节再关闭，未开启或跳过嗅探时保持读取首包前关闭。`local_proxy` 域名目标与 IP 目标、
-  TUN 共用同一 `FlowContext` 语义。
+  析一次，`no-resolve` 跳过；嗅探开启且未因 `skip-src-address`/`skip-dst-address` 跳过嗅探时，`Reject` 可先读取嗅探字节再关闭
+  （包括随后被 `skip-domain` 拒绝替换的情况），未开启或地址跳过嗅探时保持读取首包前关闭。`local_proxy` 域名目标与 IP 目标、TUN 共用同一
+  `FlowContext` 语义。
 - DNS 与嗅探配置必须随 `Prepare` / `Activate` 与路由快照同代热切换；DNS 配置变化清空应答缓存，映射与 fake-ip 池跨重载保留，代理端点切换不再清空缓存或映射；配
   置变化不得要求重启客户端运行时。
 - 客户端必须提供可开关的 `diagnostics.flow_decisions`（默认 false），开启时按流记录入站、源、目的、`Host`、嗅探结果、解析目的 IP、命中规则（来源/行号/原
@@ -260,20 +273,23 @@
 
 ### VER-DMC-DNS
 
-- Method：单元测试与端到端测试覆盖 **Default Resolver**（并发/懒查 fallback、geoip CN 过滤、私网不触发 fallback、
+- Method：单元测试与端到端测试覆盖 **Default Resolver**（并发/懒查 fallback、geoip CN 过滤与私网豁免、`ipcidr` 不豁免、
   `nameserver-policy` 绕过、`fallback-filter.domain`、多服务器并发首胜、非 IP qtype、TTL 缓存）、上游拨号（默认直连受保护、`#DIRECT`
-  /`#RULES`/`#<proxy>`、代理强制 TCP、`udp://#<proxy>` 拒绝、`respect-rules` 校验、主机名服务器经 `default-nameserver`、
-  `proxy-server-nameserver-policy` 匹配与回退）、**Direct Resolver** / **Proxy Server Resolver** 接线、
+  /`#RULES`/`#<proxy>`、代理强制 TCP、`udp://#<proxy>` 拒绝、`respect-rules` 作用域校验、主机名服务器经
+  `default-nameserver`、
+  `proxy-server-nameserver-policy` 匹配与回退及非空校验）、**Direct Resolver** / **Proxy Server Resolver** 接线、
   `normal` 模式（无映射、无 `preHandle`）、`redir-host` 映射（无 TTL、LRU）、`fake-ip`（分配/回绕/过滤/TTL/SVCB/HTTPS/AAAA/
   `fake-ip-disable-mapping`）、`preHandle`、嗅探（分片 TLS、HTTP/1、HTTP/2 HPACK、skip/force/`parse-pure-ip`/
   `override-destination`、失败缓存、`Reject` 时机、`local_proxy` IP 目标）、`RuleHost` 与 GEOIP 语义、
   `fallback-filter.geoip` 缺国家表时校验失败、DNS 热重载（清应答缓存、保留映射/fake 池）、`diagnostics.flow_decisions` 限流与
   `client_log` 路径重建，以及 rule 模式下海外代理节点的国内 GeoDNS 与短 TTL/共享 CDN/DoH 端到端场景。
 - covers: `REQ-DMC-DNS`
-- Pass condition：`nameserver` + `fallback` + `fallback-filter` 按 Mihomo 语义选择答案，未列入域名白名单但国内解析为 CN IP
+- Pass condition：`nameserver` + `fallback` + `fallback-filter` 按 Mihomo 语义选择答案（启用 `geoip` 且不在
+  `ipcidr` 才采用主结果），未列入域名白名单但国内解析为 CN IP
   的站点/CDN 在 TUN 与混合代理下命中 `GEOIP,CN,DIRECT`，境外域名采用 fallback 且不采用国内污染答案；短 TTL、应用缓存 IP、共享 CDN IP 与 DoH
   场景下白名单域名经 fake-ip 或 redir-host + 嗅探仍命中域名规则直连；代理上游仅走 DNS-over-TCP；`normal` 不记录映射且不执行 `preHandle`；缺对
-  应 GeoIP 表时校验失败；`proxy-server-nameserver-policy` 按匹配与回退规则生效；DNS 与嗅探热重载不中断映射；日志开关可验证单条流的命中规则与出口，日志文件
+  应 GeoIP 表时校验失败；`proxy-server-nameserver-policy` 按匹配与回退规则生效且非空时要求 `proxy-server-nameserver` 非空；DNS
+  与嗅探热重载不中断映射；日志开关可验证单条流的命中规则与出口，日志文件
   或目录被外部删除后仍写入重建路径。
 
 ### VER-DMC-MACOS-HOST

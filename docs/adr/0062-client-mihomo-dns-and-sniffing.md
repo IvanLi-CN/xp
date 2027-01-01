@@ -28,17 +28,24 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      `fake-ip-disable-mapping`、`cache-max-size`；旧 `dns.upstream`、`dns.bootstrap_upstream`、
      `dns.cache_entries` 仅作为加载时迁移输入，其中 `bootstrap_upstream` 同时映射到 `proxy-server-nameserver` 与
      `direct-nameserver`。
-   - `nameserver`/`fallback`/`nameserver-policy` 的上游连接默认直连，不经过规则或代理；套接字必须受 `SocketProtector` 保护，TUN
-     模式下未完成保护即 fail-closed。`respect-rules: true` 让未带显式 fragment 的条目按规则选择出口，并强制要求非空
-     `proxy-server-nameserver`；`#RULES` 与 `#<proxy|group>`/`#DIRECT` fragment 显式指定出口。代理出口仅支持 TCP，因此经
-     代理/组或 `#RULES` 命中代理的 DNS 上游强制使用 DNS-over-TCP，`udp://#<proxy>` 在校验期拒绝。
-   - 首期上游协议只支持 UDP 与 TCP（裸 `ip:port` 默认 UDP，`tcp://` 显式 TCP，直连 UDP 在 TC 或超时后回落 TCP）；DoH/DoT/DoQ、
-     `system`/`dhcp`、`prefer-h3` 与 ECS 不在本次范围。服务器主机名由 `default-nameserver` 的纯 IP 列表解析；`#RULES` 评估使用已
-     解析服务器地址且带递归保护，不触发 GEOIP 懒解析递归。
+   - `nameserver`/`fallback`/`nameserver-policy` 的上游连接默认直连，不经过规则或代理；套接字必须受 `SocketProtector`
+     保护，TUN 模式下未完成保护即 fail-closed。`respect-rules: true` 仅让上述列表中未带显式 fragment 的条目按规则选择出口，
+     并强制要求非空 `proxy-server-nameserver`；`#RULES` 与 `#<proxy|group>`/`#DIRECT` fragment 显式指定出口。
+     `proxy-server-nameserver`、`proxy-server-nameserver-policy`、`direct-nameserver` 与
+     `default-nameserver` 不应用
+     `respect-rules`（显式 fragment 仍生效）；`proxy-server-nameserver-policy` 非空时要求
+     `proxy-server-nameserver` 非空，
+     否则校验失败。代理出口仅支持 TCP，因此经代理/组或 `#RULES` 命中代理的 DNS 上游强制使用 DNS-over-TCP，`udp://#<proxy>`
+     在校验期拒绝。
+   - 首期上游协议只支持 UDP 与 TCP（裸 `ip:port` 默认 UDP，`tcp://` 显式 TCP；直连 UDP 在 TC 或超时后回落 TCP，这是产品增强，
+     Mihomo 仅在 TC 时重试）；DoH/DoT/DoQ、`system`/`dhcp`、`prefer-h3` 与 ECS 不在本次范围。服务器主机名由
+     `default-nameserver` 的纯 IP 列表解析；`#RULES` 评估使用已解析服务器地址且带递归保护，不触发 GEOIP 懒解析递归。
    - `nameserver-policy` 命中优先并绕过 fallback；`fallback-filter.domain` 命中只查 fallback；否则主 `nameserver` 与
-     `fallback` 并发（`fallback-lazy-query: true` 时先主后 fallback），主结果全部为未污染公网 IP（属于 `geoip-code` 或不在
-     `ipcidr`）时采用主结果，任一 IP 非 CN 或在 `ipcidr` 时采用 fallback 结果；私网、回环与链路本地地址视为未污染，不触发 fallback。同列表多服务器并发
-     查询、首个成功答案胜出；非 A/AAAA/CNAME 查询只走 `nameserver-policy` 或主 `nameserver`；应答缓存按记录 TTL 生效。
+     `fallback` 并发（`fallback-lazy-query: true` 时先主后 fallback）。主结果全部为未污染 IP（启用 `geoip` 时属于
+     `geoip-code`，且不在 `ipcidr`）时采用主结果；任一启用过滤器判定为污染（非 `geoip-code` 或落入 `ipcidr`）时采用 fallback 结果。
+     `geoip` 过滤器将私网、回环、链路本地、未指定与组播地址视为未污染，`ipcidr` 不做该豁免。同列表多服务器并发查询、
+     首个成功答案胜出；非 A/AAAA/CNAME 查询只走 `nameserver-policy` 或主 `nameserver`。应答缓存遵循产品规范：TTL 0 不进入缓存，
+     命中只公布实际剩余 TTL 并夹在 1..3600，过期记录不续长；不采用 Mihomo 的 stale-while-revalidate 与 5 秒 `SERVFAIL` 缓存。
    - `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应 `geoip-code`（默认 `cn`）表；本地配置缺表时校验失败，Mihomo
      profile 导入时补充拉取对应国家表。上游失败返回 `SERVFAIL`。
    - 解析器角色拆分为 `DefaultResolver`（`nameserver`+`fallback`+`nameserver-policy`，用于规则 GEOIP 懒解析、fake-ip 真
@@ -54,11 +61,16 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      `fake-ip` 模式同样记录映射，除非 `fake-ip-disable-mapping: true`。映射与 fake-ip 池跨配置重载保留，DNS 配置变化时清空应答缓存；代理端点
      切换不再清空缓存或映射。
    - `fake-ip` 池默认 `198.18.0.1/16`（gateway `.1`、first `.4`、last `.255.255`），按域名顺序分配、回绕并在冲突时先删旧映射；
-     `host→ip` 与 `ip→host` 双 LRU（soft 1000 / hard 512），无 TTL，持久化存储不在本次范围。客户端应答 TTL 取 `fake-ip-ttl`（默
-     认 1，最小 1）；`fake-ip-filter` 支持 `blacklist`（默认）、`whitelist` 与 `rule` 三种模式，条目支持 domain pattern 与
-     `rule-set:`，`geosite:` 不支持；无 IPv6 range 时 AAAA 返回空，SVCB/HTTPS 在 fake-ip 下返回空 `NOERROR`，在
-     `redir-host`/`normal` 下按非 IP 查询转发主 `nameserver`。
-   - TUN 接收连接时先执行 `preHandle`：fake-ip 命中清空目的 IP 并记录域名（标记 `DNSFakeIP`），redir-host 映射命中保留目的 IP（标记
+     `fake-ip-range` 必须为 IPv4 CIDR 且不与回环、链路本地及 RFC 1918 私有网段重叠；`host→ip` 与 `ip→host` 双 LRU（soft 1000
+     /
+     hard 512），无 TTL，持久化存储不在本次范围。客户端应答 TTL 取 `fake-ip-ttl`（默认 1，最小 1）；`fake-ip-filter` 支持
+     `blacklist`（默认）、`whitelist` 与 `rule` 三种模式，条目支持 domain pattern 与 `rule-set:`，`geosite:` 不支持；无
+     IPv6 range
+     时 AAAA 返回空，SVCB/HTTPS 在 fake-ip 下返回空 `NOERROR`，在 `redir-host`/`normal` 下按非 IP 查询转发主
+     `nameserver`。
+   - TUN 与 `local_proxy` 的 IP 目标在 `enhanced-mode` 为 `fake-ip`/`redir-host` 时先执行 `preHandle`
+     （`local_proxy` 域名目标已携带
+     `Host`，不查映射）：fake-ip 命中清空目的 IP 并记录域名（标记 `DNSFakeIP`），redir-host 映射命中保留目的 IP（标记
      `DNSMapping`）；fake 记录缺失时返回明确错误，TCP 在启用嗅探时可先尝试嗅探恢复，UDP 直接丢弃。
 3. **嗅探前移与规则匹配语义**：
    - 处理顺序为 `preHandle` → 嗅探 → `resolveMetadata`/GEOIP → 规则匹配 → 拨号。嗅探仅处理 TCP，支持 TLS ClientHello SNI、
@@ -66,18 +78,22 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
    - `sniffer` 字段与默认值对齐 Mihomo：`enable` 默认 false（终端产品默认配置为 true）、`override-destination` 默认 true、
      `force-dns-mapping` 默认 true、`parse-pure-ip` 默认 true、`sniff.TLS` 默认端口 443、`sniff.HTTP` 默认端口 80、协
      议级 `override-destination`、`skip-domain`、`force-domain`、`skip-src-address`、`skip-dst-address`。
-     `shouldOverride` 按 Mihomo 判定：skip 命中为 false；`Host` 为空且 `parse-pure-ip` 为 true；`DNSMapping` 且
-     `force-dns-mapping` 为 true；`force-domain` 命中 Host；否则 false。嗅探失败缓存为 LRU 128、年龄 600 秒，同目的超过 5 次失败
-     后跳过（`force-domain` 除外）。
+     `shouldOverride` 按 Mihomo 判定：`skip-src-address`/`skip-dst-address` 命中为 false；`Host` 为空且
+     `parse-pure-ip` 为 true；
+     `DNSMapping` 且 `force-dns-mapping` 为 true；`force-domain` 命中 Host；否则 false。`skip-domain` 在嗅探成功后拒
+     绝替换
+     （已读取首字节）。嗅探失败缓存为 LRU 128、年龄 600 秒，同目的超过 5 次失败后跳过（`force-domain` 除外）。
    - 嗅探成功记录 `sniff_host`；`override-destination` 为 true（全局或协议级）时令 `Host = sniff_host` 并清空目的 IP，否则保留原
-     `Host`/目的 IP，仅域规则通过 `RuleHost = sniff_host.or(host)` 使用嗅探结果。嗅探开启且 `shouldOverride` 为 true 时，
-     `Reject` 规则可能先读取嗅探所需首字节；未开启或跳过嗅探时保持读取首包前关闭。
+     `Host`/目的 IP，仅域规则通过 `RuleHost = sniff_host.or(host)` 使用嗅探结果。嗅探开启且未因 `skip-src-address`/
+     `skip-dst-address` 跳过嗅探时，`Reject` 规则可能先读取嗅探所需首字节（包括随后被 `skip-domain` 拒绝替换的情况）；
+     未开启或地址跳过嗅探时保持读取首包前关闭。
    - 域规则使用 `RuleHost`；GEOIP/IP 规则仅当目的 IP 为空时使用 `Host` 经 `DefaultResolver` 懒解析一次并写回目的 IP，`no-resolve`
      跳过解析；`host` 为空的纯 IP 嗅探（`override-destination: false`）保留目的 IP 供 GEOIP 匹配。`local_proxy` 的域名目标与 IP
      目标、TUN 连接共用同一 `FlowContext` 语义；IP 目标在启用嗅探时按相同顺序读取并保留前缀字节后转发。
 4. **配置、导入与热重载**：
-   - 配置继续使用 `schema_version: 1` 并增量添加字段；新文档只写 Mihomo 字段，旧字段仅迁移读取。旧版二进制无法读取缺少 `upstream` 的新文档，降级前必须恢复
-     旧字段（在主题 `HISTORY.md` 与 `IMPLEMENTATION.md` 记录）。
+   - 配置继续使用 `schema_version: 1` 并增量添加字段；新文档只写 Mihomo 字段，旧字段仅迁移读取。旧版二进制无法读取缺少
+     `upstream` 的新文档，降级前必须恢复 `dns.upstream` 与 `dns.cache_entries` 等旧字段（在主题 `HISTORY.md` 与
+     `IMPLEMENTATION.md` 记录）。
    - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在配置开关 `subscription.import_profile_network: true` 时导入；导入
      保持宽松语义，不支持字段进入诊断而不使订阅失败；开关关闭时本地配置始终权威。profile 启用 `fallback-filter.geoip` 时在导入/刷新阶段补充拉取对应国家表。
    - DNS 与嗅探配置随 `Prepare` / `Activate` 热切换：候选 DNS 计划与路由快照同代校验并原子激活；DNS 配置变化清空应答缓存，映射与 fake-ip 池按第 2
