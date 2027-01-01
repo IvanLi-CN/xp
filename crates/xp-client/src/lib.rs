@@ -51,4 +51,6 @@ pub mod vlan_config;
 pub mod vlan_view;
 
 #[cfg(test)]
+mod dns_integration_tests;
+#[cfg(test)]
 mod e2e_client_tests;

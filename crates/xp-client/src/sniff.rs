@@ -660,4 +660,89 @@ mod tests {
         assert_eq!(outcome.domain.as_deref(), Some("api.example.com"));
         assert_eq!(outcome.source, Some("tls"));
     }
+
+    fn http2_request(header_block: &[u8]) -> Vec<u8> {
+        let mut data = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        let len = header_block.len() as u32;
+        data.extend_from_slice(&len.to_be_bytes()[1..]);
+        data.push(0x01);
+        data.push(0x04);
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(header_block);
+        data
+    }
+
+    #[test]
+    fn parses_http2_authority_literal_and_huffman() {
+        let literal = b"allowed.example";
+        let mut block = vec![0x01, literal.len() as u8];
+        block.extend_from_slice(literal);
+        let outcome = sniff_http(&http2_request(&block));
+        assert_eq!(outcome.domain.as_deref(), Some("allowed.example"));
+        assert_eq!(outcome.source, Some("http2"));
+
+        let encoded = [
+            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+        ];
+        let mut huffman = vec![0x01, 0x80 | encoded.len() as u8];
+        huffman.extend_from_slice(&encoded);
+        let outcome = sniff_http(&http2_request(&huffman));
+        assert_eq!(outcome.domain.as_deref(), Some("www.example.com"));
+    }
+
+    #[test]
+    fn failure_cache_skips_after_threshold_and_force_domain_is_exempt() {
+        let mut config = SnifferConfig {
+            enable: true,
+            ..SnifferConfig::default()
+        };
+        config.force_domain = vec!["force.example".into()];
+        let sniffer = Sniffer::new(config, crate::profile::ResourceProfile::Soft);
+        assert!(!sniffer.failure_skipped("skip.example"));
+        for _ in 0..5 {
+            sniffer.record_failure("skip.example");
+            assert!(!sniffer.failure_skipped("skip.example"));
+        }
+        sniffer.record_failure("skip.example");
+        assert!(sniffer.failure_skipped("skip.example"));
+        for _ in 0..10 {
+            sniffer.record_failure("force.example");
+        }
+        assert!(!sniffer.failure_skipped("force.example"));
+    }
+
+    #[test]
+    fn override_and_skip_rules_follow_config() {
+        let mut config = SnifferConfig {
+            enable: true,
+            override_destination: false,
+            parse_pure_ip: false,
+            force_dns_mapping: false,
+            ..SnifferConfig::default()
+        };
+        config.force_domain = vec!["forced.example".into()];
+        config.sniff.tls.ports = Some(vec![443]);
+        config.sniff.http.ports = Some(vec![80]);
+        config.skip_src_address = vec!["192.0.2.1".into()];
+        config.skip_dst_address = vec!["198.51.100.0/24".into()];
+        let sniffer = Sniffer::new(config, crate::profile::ResourceProfile::Soft);
+        assert!(!sniffer.should_override(None, true, false));
+        assert!(!sniffer.should_override(Some("plain.example"), true, false));
+        assert!(sniffer.should_override(Some("forced.example"), true, false));
+        assert!(sniffer.should_sniff(None, None, 443));
+        assert!(!sniffer.should_sniff(None, None, 8443));
+        assert!(!sniffer.should_sniff(Some("192.0.2.1".parse().unwrap()), None, 443));
+        assert!(!sniffer.should_sniff(None, Some("198.51.100.7".parse().unwrap()), 443));
+
+        let mut mapping = SnifferConfig {
+            enable: true,
+            override_destination: false,
+            parse_pure_ip: false,
+            force_dns_mapping: true,
+            ..SnifferConfig::default()
+        };
+        mapping.force_domain.clear();
+        let sniffer = Sniffer::new(mapping, crate::profile::ResourceProfile::Soft);
+        assert!(sniffer.should_override(Some("mapped.example"), true, true));
+    }
 }

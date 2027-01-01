@@ -571,6 +571,52 @@ mod tests {
     }
 
     #[test]
+    fn profile_network_import_requires_opt_in() {
+        use crate::config::{DnsEnhancedMode, SubscriptionConfig};
+        let report = || crate::subscription::ImportReport {
+            endpoints: Vec::new(),
+            skipped: Vec::new(),
+            mode: None,
+            policy: None,
+            rules: None,
+            groups: None,
+            rule_providers: None,
+            geoip: None,
+            sub_rules: None,
+            dns: Some(crate::config::DnsConfig {
+                enhanced_mode: DnsEnhancedMode::FakeIp,
+                ..Default::default()
+            }),
+            sniffer: Some(crate::config::SnifferConfig {
+                enable: true,
+                ..Default::default()
+            }),
+        };
+        let mut current = config();
+        assert_eq!(current.dns.enhanced_mode, DnsEnhancedMode::RedirHost);
+        let (_, skipped) = apply_imported_report(&mut current, report());
+        assert_eq!(current.dns.enhanced_mode, DnsEnhancedMode::RedirHost);
+        assert!(!current.sniffer.enable);
+        assert!(
+            skipped
+                .iter()
+                .any(|item| item.contains("import-profile-network")),
+            "{skipped:?}"
+        );
+
+        current.subscription = Some(SubscriptionConfig {
+            url: "https://example.test/sub".into(),
+            updated_at: String::new(),
+            interval_secs: None,
+            import_profile_network: true,
+        });
+        let (_, skipped) = apply_imported_report(&mut current, report());
+        assert_eq!(current.dns.enhanced_mode, DnsEnhancedMode::FakeIp);
+        assert!(current.sniffer.enable);
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
     fn a_stamp_round_trips_through_the_parser() {
         for seconds in [0, 1_767_225_600, 951_782_400, 4_102_444_800] {
             let stamp = rfc3339(seconds);

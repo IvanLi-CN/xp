@@ -6,7 +6,8 @@ use arc_swap::ArcSwap;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use tokio::net::TcpSocket;
 use tokio::sync::Notify;
 use xp_transport::{Flow, Pool, SocketProtector, Target};
@@ -151,6 +152,13 @@ pub(crate) fn log_flow_decision(
     if !resolver.flow_decisions_enabled() {
         return;
     }
+    let Some(suppressed) = flow_limiter()
+        .lock()
+        .expect("flow limiter")
+        .check(Instant::now())
+    else {
+        return;
+    };
     let matched = snapshot.rules.matched_rule(snapshot.mode, context);
     let rule = matched
         .map(|rule| format!("{}:{} \"{}\"", rule.source, rule.line, rule.raw))
@@ -163,17 +171,63 @@ pub(crate) fn log_flow_decision(
         ResolvedTarget::Direct => "direct",
         _ => "default",
     };
-    crate::client_log::warn_throttled(
-        "flow_decision",
-        std::time::Duration::from_secs(1),
-        format!(
-            "flow inbound={inbound} src={src} dst={dst} host={} sniff={} resolved={resolved} \
-             rule={rule} {} dns={role}",
-            host.unwrap_or("-"),
-            sniff_host.unwrap_or("-"),
-            snapshot.format_route_context(decision),
-        ),
-    );
+    let suffix = if suppressed > 0 {
+        format!(" (+{suppressed} suppressed)")
+    } else {
+        String::new()
+    };
+    crate::client_log::warn(format!(
+        "flow inbound={inbound} src={src} dst={dst} host={} sniff={} resolved={resolved} \
+         rule={rule} {} dns={role}{suffix}",
+        host.unwrap_or("-"),
+        sniff_host.unwrap_or("-"),
+        snapshot.format_route_context(decision),
+    ));
+}
+
+struct FlowDecisionLimiter {
+    tokens: f64,
+    last: Instant,
+    suppressed: u64,
+}
+
+impl FlowDecisionLimiter {
+    const CAPACITY: f64 = 20.0;
+    const REFILL_PER_SECOND: f64 = 10.0;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: Self::CAPACITY,
+            last: now,
+            suppressed: 0,
+        }
+    }
+
+    fn check(&mut self, now: Instant) -> Option<u64> {
+        self.check_at(now)
+    }
+
+    fn check_at(&mut self, now: Instant) -> Option<u64> {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * Self::REFILL_PER_SECOND).min(Self::CAPACITY);
+            self.last = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            let suppressed = self.suppressed;
+            self.suppressed = 0;
+            Some(suppressed)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+fn flow_limiter() -> &'static Mutex<FlowDecisionLimiter> {
+    static LIMITER: OnceLock<Mutex<FlowDecisionLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(FlowDecisionLimiter::new(Instant::now())))
 }
 
 impl RoutingSnapshot {
@@ -736,4 +790,22 @@ pub(crate) async fn direct_connect_addresses_with_timeout(
         }
     }
     Err(last_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn flow_limiter_token_bucket_reports_suppressed() {
+        let start = Instant::now();
+        let mut limiter = FlowDecisionLimiter::new(start);
+        for _ in 0..20 {
+            assert_eq!(limiter.check_at(start), Some(0));
+        }
+        assert_eq!(limiter.check_at(start), None);
+        assert_eq!(limiter.check_at(start), None);
+        assert_eq!(limiter.check_at(start + Duration::from_secs(1)), Some(2));
+    }
 }

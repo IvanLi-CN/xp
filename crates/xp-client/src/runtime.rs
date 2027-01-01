@@ -357,9 +357,23 @@ impl ClientRuntime {
 
     /// Returns protected `no_proxy` fetch options matching this runtime's active protector.
     pub fn fetch_options(&self) -> FetchOptions {
+        let (dns_policy, default_nameserver) = self
+            .network
+            .lock()
+            .expect("network")
+            .as_ref()
+            .map(|network| {
+                (
+                    network.0.proxy_server_nameserver_policy.clone(),
+                    network.0.default_nameserver.clone(),
+                )
+            })
+            .unwrap_or_default();
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
             dns_upstream: Some(self.bootstrap_dns),
+            dns_policy,
+            default_nameserver,
             skip_builtin_external_fetch: false,
         }
     }

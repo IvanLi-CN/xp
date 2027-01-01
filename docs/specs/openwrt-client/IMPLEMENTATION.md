@@ -708,10 +708,10 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 与 SPEC 的已知差距
 
-- **Mihomo DNS/嗅探对齐（ADR 0062）**：核心实现已落地（解析器角色、redir-host/fake-ip、
+- **Mihomo DNS/嗅探对齐（ADR 0062）**：已对齐（解析器角色、redir-host/fake-ip、
   TUN/本地代理 preHandle 与嗅探、HTTP/2 HPACK Huffman 权威头、profile 显式导入、流级日志
-  与日志路径重建）；仍待补齐 e2e 场景矩阵与 VLAN/部分拉取路径全部解析器接线。新配置只写
-  Mihomo 字段，旧 core 无法读取缺少 `dns.upstream` 的文档，降级前需恢复旧字段。
+  与日志路径重建、VLAN/控制面拉取策略解析）。新配置只写 Mihomo 字段，旧 core 无法读取
+  缺少 `dns.upstream` 的文档，降级前需恢复旧字段。
 - **订阅自动刷新**：已实现，证据见下方「订阅自动刷新（agent VM 门禁）」。
 - **计数跨重启**：取 REQ-UPGRADE 的上报路径。`/api/status` 新增 `counters`：`since` 由 core
   uptime 反推，`reset_at` 只在同一 daemon 观察到 core 的 pid 变化时出现；daemon 门禁在升级前

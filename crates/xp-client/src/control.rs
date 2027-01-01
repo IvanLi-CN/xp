@@ -423,7 +423,11 @@ fn sync_core_vlan_manager(state: &CoreState, config: &ClientConfig) {
     state.vlan_manager.notify_network_changed(protector);
     state
         .vlan_manager
-        .set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), false);
+        .set_bootstrap_dns(Some(state.dispatcher.snapshot().dns_upstream), false);
+    state.vlan_manager.set_proxy_dns_policy(
+        config.dns.proxy_server_nameserver_policy.clone(),
+        config.dns.default_nameserver.clone(),
+    );
     let vlans = config
         .projection
         .as_ref()

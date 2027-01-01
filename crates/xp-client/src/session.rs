@@ -76,6 +76,10 @@ impl ClientSession {
         ));
         vlan_manager.set_peer_seed(vlan_peer_seed);
         vlan_manager.set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), true);
+        vlan_manager.set_proxy_dns_policy(
+            config.dns.proxy_server_nameserver_policy.clone(),
+            config.dns.default_nameserver.clone(),
+        );
         if let Some(vlans) = config
             .projection
             .as_ref()
@@ -247,6 +251,10 @@ impl ClientSession {
             .unwrap_or(&[]);
         self.vlan_manager
             .set_bootstrap_dns(self.config.dns.effective_bootstrap_addr().ok(), true);
+        self.vlan_manager.set_proxy_dns_policy(
+            self.config.dns.proxy_server_nameserver_policy.clone(),
+            self.config.dns.default_nameserver.clone(),
+        );
         self.vlan_manager.update_topology(
             vlans,
             &self.config.endpoints,
@@ -652,6 +660,8 @@ impl ClientSession {
             .unwrap_or_else(|| crate::fetch::FetchOptions {
                 protector: self.protector.clone(),
                 dns_upstream: candidate.dns.effective_bootstrap_addr().ok(),
+                dns_policy: candidate.dns.proxy_server_nameserver_policy.clone(),
+                default_nameserver: candidate.dns.default_nameserver.clone(),
                 skip_builtin_external_fetch: false,
             });
         fetch_options.skip_builtin_external_fetch = skip_builtin_external_fetch;

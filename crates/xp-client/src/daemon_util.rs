@@ -573,6 +573,8 @@ pub(crate) fn fetch_options_for_config(config: &ClientConfig) -> crate::fetch::F
     crate::fetch::FetchOptions {
         protector,
         dns_upstream: config.dns.effective_bootstrap_addr().ok(),
+        dns_policy: config.dns.proxy_server_nameserver_policy.clone(),
+        default_nameserver: config.dns.default_nameserver.clone(),
         skip_builtin_external_fetch: false,
     }
 }

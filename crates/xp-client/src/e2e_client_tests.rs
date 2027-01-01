@@ -456,21 +456,21 @@ fn pump_utun_peer(peer_fd: &OwnedFd, dev: &mut VecDevice) {
 }
 
 #[tokio::test]
-async fn tun_utun_dns_domain_association_routes_via_ss2022() {
+async fn tun_utun_fake_ip_prehandle_routes_via_ss2022() {
     let dir = scratch_dir("tun");
     let (ss_addr, ss_task) = spawn_ss2022_server(None).await;
     let session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
     cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
-    cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+    cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
     cfg.dns.respect_rules = true;
     cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
     cfg.routing.mode = RoutingMode::Rule;
-    // MATCH,REJECT guarantees TCP only succeeds if DNS populated DomainAssociation.
+    // MATCH,REJECT guarantees TCP only succeeds if fake-ip preHandle recovered the host.
     cfg.routing.rules = vec![
         "IP-CIDR,198.51.100.0/24,PROXY".to_owned(),
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
@@ -527,33 +527,37 @@ async fn tun_utun_dns_domain_association_routes_via_ss2022() {
         u.send_slice(&query, IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 53))
             .unwrap();
     }
-    let mut dns_ok = false;
+    let mut fake_target: Option<[u8; 4]> = None;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && !dns_ok {
+    while Instant::now() < deadline && fake_target.is_none() {
         let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
         iface.poll(now, &mut dev, &mut sockets);
         pump_utun_peer(&peer_fd, &mut dev);
         let u = sockets.get_mut::<udp::Socket>(udp_h);
         if let Ok((data, _)) = u.recv()
             && data.len() >= 4
-            && data[data.len() - 4..] == FAKE_ORIGIN_IP
         {
-            dns_ok = true;
-            break;
+            let ip = [
+                data[data.len() - 4],
+                data[data.len() - 3],
+                data[data.len() - 2],
+                data[data.len() - 1],
+            ];
+            if ip[0] == 198 && ip[1] == 18 {
+                fake_target = Some(ip);
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(dns_ok, "expected DNS A answer 198.51.100.42 over utun");
+    let fake_target = fake_target.expect("expected fake-ip DNS answer over utun");
 
-    // Phase 2: TCP HTTP request from 10.0.0.2 -> 198.51.100.42:8080.
+    // Phase 2: TCP HTTP request from 10.0.0.2 -> fake IP:8080.
     {
         let t = sockets.get_mut::<tcp::Socket>(tcp_h);
         t.connect(
             iface.context(),
-            IpEndpoint::new(
-                IpAddress::Ipv4(Ipv4Address::from_octets(FAKE_ORIGIN_IP)),
-                8080,
-            ),
+            IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_octets(fake_target)), 8080),
             40001,
         )
         .unwrap();

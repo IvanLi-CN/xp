@@ -335,9 +335,9 @@ impl DnsConfig {
         for entry in self
             .proxy_server_nameserver
             .iter()
-            .chain(self.direct_nameserver.iter())
-            .chain(self.default_nameserver.iter())
             .chain(self.nameserver.iter())
+            .chain(self.default_nameserver.iter())
+            .chain(self.direct_nameserver.iter())
         {
             if let Ok(addr) = parse_plain_socket_addr(entry) {
                 return Ok(addr);

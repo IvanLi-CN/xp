@@ -83,6 +83,8 @@ struct SharedState {
     peer_seed: Option<[u8; 32]>,
     protector: Option<Arc<dyn SocketProtector>>,
     dns_upstream: Option<SocketAddr>,
+    proxy_dns_policy: BTreeMap<String, Vec<String>>,
+    default_nameserver: Vec<String>,
     allow_system_fallback: bool,
     desired: BTreeMap<String, DesiredVlan>,
     statuses: BTreeMap<String, StatusSlot>,
@@ -151,6 +153,17 @@ impl VlanManager {
         let mut st = self.state.lock().expect("vlan state");
         st.dns_upstream = dns_upstream;
         st.allow_system_fallback = allow_system_fallback;
+    }
+
+    /// Installs the proxy-server DNS policy used to resolve VLAN hub hostnames.
+    pub fn set_proxy_dns_policy(
+        &self,
+        policy: BTreeMap<String, Vec<String>>,
+        default_nameserver: Vec<String>,
+    ) {
+        let mut st = self.state.lock().expect("vlan state");
+        st.proxy_dns_policy = policy;
+        st.default_nameserver = default_nameserver;
     }
 
     pub fn notify_network_changed(&self, protector: Option<Arc<dyn SocketProtector>>) {
@@ -483,6 +496,51 @@ struct SupervisorArgs<P> {
     network_rx: watch::Receiver<u64>,
 }
 
+async fn resolve_vlan_upstream(
+    state: &Arc<Mutex<SharedState>>,
+    endpoint: &ResolvedHubEndpoint,
+    fallback: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+) -> SocketAddr {
+    let Ok((host, _)) = crate::config::split_host_port(&endpoint.address) else {
+        return fallback;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return fallback;
+    }
+    let (raw, defaults) = {
+        let st = state.lock().expect("vlan state");
+        let raw = st
+            .proxy_dns_policy
+            .iter()
+            .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, &host))
+            .and_then(|(_, servers)| servers.first())
+            .cloned();
+        (raw, st.default_nameserver.clone())
+    };
+    let Some(raw) = raw else {
+        return fallback;
+    };
+    let Some(server) = crate::dns_plan::parse_server(&raw) else {
+        return fallback;
+    };
+    if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
+        return SocketAddr::new(ip, server.port);
+    }
+    for bootstrap in defaults {
+        let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
+            continue;
+        };
+        if let Ok(addresses) =
+            crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
+            && let Some(ip) = addresses.first()
+        {
+            return SocketAddr::new(*ip, server.port);
+        }
+    }
+    fallback
+}
+
 async fn run_vlan_supervisor<P: PacketIo + Send + 'static>(mut args: SupervisorArgs<P>) {
     let mut consecutive_auth_reject_rounds = 0u32;
     let mut transient_backoff = args.timing.transient_backoff_min;
@@ -524,13 +582,20 @@ async fn run_vlan_supervisor<P: PacketIo + Send + 'static>(mut args: SupervisorA
                 vlan_id: args.vlan_id.clone(),
                 user_id: current.vlan.user_id.clone(),
             };
+            let dns_upstream = resolve_vlan_upstream(
+                &args.state,
+                endpoint,
+                args.dns_upstream,
+                protector.as_deref(),
+            )
+            .await;
             let result = perform_client_handshake(
                 args.dialer.as_ref(),
                 endpoint,
                 &ctx,
                 &args.peer_seed,
                 protector.clone(),
-                args.dns_upstream,
+                dns_upstream,
                 args.allow_system_fallback,
             )
             .await;
