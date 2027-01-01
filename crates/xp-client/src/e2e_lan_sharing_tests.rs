@@ -39,13 +39,20 @@ fn scratch_dir(tag: &str) -> PathBuf {
 
 fn pick_free_ports<const N: usize>() -> [u16; N] {
     let mut ports = Vec::with_capacity(N);
-    while ports.len() < N {
-        let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("bind ephemeral port");
-        let port = listener.local_addr().expect("local_addr").port();
-        if !ports.contains(&port) {
+    // Stay below the OS ephemeral range so proxy dials in earlier phases cannot
+    // grab a future listener port as their local source port.
+    for port in 20000u16..30000 {
+        let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) else {
+            continue;
+        };
+        if listener.local_addr().is_ok_and(|addr| addr.port() == port) {
             ports.push(port);
+            if ports.len() == N {
+                break;
+            }
         }
     }
+    assert_eq!(ports.len(), N, "not enough free ports in 20000..30000");
     ports.try_into().expect("exact port count")
 }
 
