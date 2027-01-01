@@ -866,7 +866,9 @@ impl RepositoryReplicaRuntime {
             .collect::<Vec<_>>();
         let state = if storage_degraded || !self.storage.is_sqlite() {
             "journal_unavailable"
-        } else if filesystem_available_bytes < 256 * 1024 * 1024 {
+        } else if filesystem_available_bytes
+            < crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES
+        {
             "source_storage_guard"
         } else if summary.order_repairing {
             "journal_order_repairing"

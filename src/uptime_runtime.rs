@@ -67,6 +67,7 @@ pub struct CaptureState {
 pub struct UptimeHandle {
     inner: Arc<Mutex<UptimeRuntime>>,
     ad_hoc_permits: Arc<Semaphore>,
+    journal_capture_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct UptimeRuntime {
@@ -201,6 +202,7 @@ impl UptimeHandle {
         Ok(Self {
             inner: Arc::new(Mutex::new(runtime)),
             ad_hoc_permits: Arc::new(Semaphore::new(AD_HOC_CONCURRENCY)),
+            journal_capture_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -216,7 +218,10 @@ impl UptimeHandle {
     ) -> Result<bool, rusqlite::Error> {
         let mut runtime = self.inner.lock().await;
         runtime.refresh_capture_state()?;
-        if runtime.capture_suspended || runtime.capture_gaps_suspended {
+        if runtime.capture_suspended
+            || runtime.capture_gaps_suspended
+            || (observation.ad_hoc && self.journal_capture_paused())
+        {
             return Ok(false);
         }
         let payload = serde_json::to_vec(&observation)
@@ -382,7 +387,9 @@ impl UptimeHandle {
     pub async fn capture_state(&self) -> Result<CaptureState, rusqlite::Error> {
         let mut runtime = self.inner.lock().await;
         runtime.refresh_capture_state()?;
-        runtime.capture_state()
+        let mut state = runtime.capture_state()?;
+        state.suspended |= self.journal_capture_paused();
+        Ok(state)
     }
     pub async fn pending(&self, limit: usize) -> Result<Vec<PendingObservation>, rusqlite::Error> {
         let runtime = self.inner.lock().await;

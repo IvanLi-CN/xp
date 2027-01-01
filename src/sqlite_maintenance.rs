@@ -14,7 +14,7 @@ pub(crate) const DRAIN_VACUUM_PAGES: u32 = 512;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_VACUUM_NONE: i64 = 0;
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
-const COMPACT_MAX_LIVE_BYTES: u64 = 32 * 1024 * 1024;
+const COMPACT_MAX_LIVE_BYTES: u64 = 64 * 1024 * 1024;
 const COMPACT_SAFETY_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
 const COMPACT_LIVE_MULTIPLIER: u64 = 3;
 const SQLITE_UNIX_TEMP_FALLBACKS: [&str; 4] = ["/var/tmp", "/usr/tmp", "/tmp", "."];
@@ -348,9 +348,9 @@ mod tests {
     #[test]
     fn compact_allowed_for_space_guards_small_disks_and_large_live_sets() {
         let mib = 1024 * 1024;
-        assert!(compact_allowed_for_space(32 * mib, 128 * mib, 128 * mib));
+        assert!(compact_allowed_for_space(64 * mib, 224 * mib, 224 * mib));
         assert!(!compact_allowed_for_space(
-            32 * mib + 1,
+            64 * mib + 1,
             500 * mib,
             500 * mib
         ));

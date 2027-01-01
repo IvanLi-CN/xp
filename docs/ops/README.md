@@ -1368,16 +1368,20 @@ Notes:
   `tcp_connections.sqlite3`) use the same baseline WAL and incremental-vacuum defaults as
   `history.sqlite3` on new databases (`auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 256`,
   `journal_size_limit = 1 MiB`, and bounded incremental vacuum), and add a one-time space-guarded
-  `VACUUM` conversion for legacy `auto_vacuum = NONE` copies when `live_bytes <= 32 MiB` and free
+  `VACUUM` conversion for legacy `auto_vacuum = NONE` copies when `live_bytes <= 64 MiB` and free
   space on both `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`,
   `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, `.`) is at least `3 * live_bytes + 32 MiB`:
   - `uptime.sqlite3`: runs a background worker (5s initial delay, 5s drain / 60s idle; 64 pages
     idle or 512 pages while draining rows or freelist) pruning already-enqueued (`enqueued = 1`)
-    observations and capture gaps older than 24 hours, ad-hoc `uptime_runs` older than 24 hours,
+    observations and capture gaps older than 6 hours, ad-hoc `uptime_runs` older than 6 hours,
     expired `uptime_draft_tests` (any state past expiry plus a 15-minute tombstone window, sharing
     the 1,000-row table budget with >10,000 `interrupted` tombstone overflow), and expired
     `uptime_draft_test_idempotency` rows in batches of 1,000 rows per table. Legacy `VACUUM`
-    conversion runs only when the batch deletes fewer than 1,000 rows per table.
+    conversion runs only when the batch deletes fewer than 1,000 rows per table. Source delivery
+    journal pause (`source_storage_guard` below 64 MiB free or `journal_capacity_guard`) or
+    quarantine of `service_monitor_observation-v1` propagates to `capture_suspended`, pausing new
+    scheduled probes (recording coalesced gaps) and rejecting ad-hoc writes. Repository-side
+    history writes retain the 256 MiB low-space guard.
   - `resource_metrics.sqlite3`: uses 64-page bounded post-commit incremental vacuum only; periodic
     rollup/gap/alert writes may run the guarded legacy `VACUUM`, enqueue acknowledgements skip
     empty batches and never trigger `VACUUM`, and startup `open` never runs blocking `VACUUM`.

@@ -87,6 +87,9 @@ pub(super) use ready_peers::{
     ready_repository_peers_with_metadata_status,
 };
 use repair::remove_unavailable_repair_segment_ids;
+pub(crate) use source::refresh_uptime_journal_capture_paused;
+#[cfg(test)]
+use source::refresh_uptime_journal_capture_paused_inner;
 #[cfg(test)]
 pub(super) use source::should_fanout_tombstone_acknowledgements;
 use source::{
@@ -322,18 +325,11 @@ async fn publish_local_history_segment(
         // collector lacks usable metadata. Keep the page lossless and retry remote delivery later.
         (state.cluster.node_id.clone(), state.cluster.node_id.clone())
     };
-    let mut capture_paused = !capture_live
-        || repository_op(&state.repository_replica, |runtime| {
-            runtime.source_delivery_capture_paused()
-        })
-        .await?;
+    let (mut capture_paused, quarantined) =
+        source::prepare_source_capture(state, capture_live).await?;
     let mut source_batch = if capture_paused {
         SourceRecordBatch::empty()
     } else {
-        let quarantined = repository_op(&state.repository_replica, |runtime| {
-            runtime.local_source_quarantined_streams()
-        })
-        .await;
         source_records(state, now, &quarantined).await?
     };
     let mut queued_uptime_records = false;
@@ -411,10 +407,9 @@ async fn publish_local_history_segment(
                             segments
                         }
                     }
-                    Err(RepositoryRuntimeError::Storage(error))
-                        if error.contains("source delivery journal capacity guard") =>
-                    {
+                    Err(error) if source::is_capture_pause_error(&error) => {
                         capture_paused = true;
+                        state.uptime.set_journal_capture_paused(true);
                         // Re-enter through the empty-record path so the capacity preflight is
                         // bypassed while the durable journal page is still replayed.
                         let mut page = runtime.local_source_pending_segments_page_with_budget(

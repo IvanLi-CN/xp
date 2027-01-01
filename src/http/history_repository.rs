@@ -55,7 +55,7 @@ pub(crate) use error_map::repository_error;
 pub(super) use status_query::{MonitorHistoryWindow, query_service_monitor_histories};
 mod worker;
 use initial_backfill_query::RepositoryInitialBackfillQuery;
-pub(crate) use worker::spawn_repository_replica_worker;
+pub(crate) use worker::{refresh_uptime_journal_capture_paused, spawn_repository_replica_worker};
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct RepositoryHistoryQuery {
     pub(super) start_unix_seconds: u64,

@@ -163,7 +163,7 @@ root 常驻服务来解决可观测性问题。
   与 Resource Alert 状态；不得保存 15 秒原始样本。新库启用 `auto_vacuum = INCREMENTAL`，配置
   `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB` 与 64 页有界增量 vacuum；启动打开
   不执行阻塞式 `VACUUM`。存量 `NONE` 库仅在周期性 Rollup、gap 或 alert 写入后且满足
-  `live_bytes <= 32 MiB` 与双目录可用空间 `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM`
+  `live_bytes <= 64 MiB` 与双目录可用空间 `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM`
   切换。异步投递确认跳过空批次，仅执行 64 页有界增量回收，不触发整库 `VACUUM`。
 - 已确认 Rollup 仅在本地保留 24 小时，未确认 Rollup 仍受 source journal 上限约束。每节点 Resource Alert transition 最多保留
   30 天或 1,000 条，以先到者为准。

@@ -349,7 +349,8 @@ impl RepositoryReplicaRuntime {
                     .storage
                     .available_bytes()
                     .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-                if available < 256 * 1024 * 1024 {
+                if available < crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES
+                {
                     return Err(RepositoryRuntimeError::WriteStopped(
                         HistoryWriteAvailability::DegradedLowSpace,
                     ));

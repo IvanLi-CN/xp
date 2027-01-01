@@ -245,6 +245,7 @@ pub(super) async fn admin_list_service_monitors(
         )
     };
     let now = now_unix_seconds();
+    let _ = super::history_repository::refresh_uptime_journal_capture_paused(&state).await;
     let capture = state.uptime.capture_state().await.map_err(storage_error)?;
     let selected = monitors
         .into_iter()
@@ -490,6 +491,7 @@ pub(super) async fn admin_run_service_monitor(
         ));
     }
     let now = now_unix_seconds();
+    let _ = super::history_repository::refresh_uptime_journal_capture_paused(&state).await;
     let Some(permit) = state
         .uptime
         .acquire_ad_hoc(now, &ad_hoc_token_fingerprint(&headers))

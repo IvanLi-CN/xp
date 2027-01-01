@@ -125,6 +125,7 @@ pub(super) async fn admin_get_service_monitor_status(
 ) -> Result<Json<ServiceMonitorStatusResponse>, ApiError> {
     let monitor = super::monitor_for(&state, &monitor_id).await?;
     let now = super::now_unix_seconds();
+    let _ = super::super::history_repository::refresh_uptime_journal_capture_paused(&state).await;
     let capture = state
         .uptime
         .capture_state()

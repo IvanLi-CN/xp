@@ -1,9 +1,19 @@
+use std::sync::atomic::Ordering;
+
 use rusqlite::{OptionalExtension, params};
 
 use super::UptimeHandle;
 use crate::uptime_monitor::Observation;
 
 impl UptimeHandle {
+    pub(crate) fn journal_capture_paused(&self) -> bool {
+        self.journal_capture_paused.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_journal_capture_paused(&self, paused: bool) {
+        self.journal_capture_paused.store(paused, Ordering::Relaxed);
+    }
+
     /// Whether the local observer already persisted a scheduled observation or a capture gap
     /// covering the slot. A wall-clock rollback that re-crosses a slot boundary must not probe
     /// the target again or turn an observed slot into a capture gap.

@@ -53,7 +53,7 @@ impl RepositoryReplicaRuntime {
             .storage
             .available_bytes()
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-        Ok(available < 256 * 1024 * 1024)
+        Ok(available < crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES)
     }
 
     pub(super) fn ensure_source_delivery_capacity(

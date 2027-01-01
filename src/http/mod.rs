@@ -148,7 +148,7 @@ mod capabilities;
 mod client_devices;
 mod console_runtime_policy;
 mod endpoint_create;
-mod history_repository;
+pub(crate) mod history_repository;
 mod hysteria2_downgrade;
 mod hysteria2_tls;
 mod join_capability;
