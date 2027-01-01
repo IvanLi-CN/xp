@@ -4,7 +4,7 @@
 
 ## Current Status
 
-- Implementation: 代码与自动化测试完成；视觉证据待捕获
+- Implementation: 代码、单元测试与端到端网络验证完成；真实窗口视觉证据待捕获
 - Lifecycle: active
 - Catalog note: local ports + UI
 
@@ -15,7 +15,8 @@
     与每个当前 **Access Point**（直接、非链式 endpoint，协议不限）生成独立 Entry，默认关闭；
     新 Entry 不自动启用。`🛬 *` 表示全部当前落地组，不生成字面占位入口。
     目标不可用或被移除时保留端口与启用偏好，`runtime.rs` 停止监听；目标恢复后按原配置与当前
-    全局 LAN Sharing 设置重新监听。
+    全局 LAN Sharing 设置重新监听。`snapshot_build.rs` 将已启用 Entry 的目标纳入传输池构建，
+    未选中的 Access Point 与落地组也能经固定入口转发。
   - `REQ-CLPI-002`：`session.rs` 首次启用时通过 `local_inbounds::allocate_port` 自动分配端口并持久化；
     停用保留端口；重启按配置恢复。已保存端口被占用时由 `bind_listener` 拒绝，运行时记录逐 Entry
     错误，不静默改绑。
@@ -43,7 +44,8 @@
 - Verification commands:
   - `cargo fmt --all -- --check`
   - `cargo clippy -p xp-client -p xp-client-ui --all-targets -- -D warnings`
-  - `cargo test -p xp-client`（345 passed）
+  - `cargo test -p xp-client`（346 passed）
+  - 端到端：`cargo test -p xp-client global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds`
   - `cargo test -p xp-client-ui`（7 passed）
   - `bun run check:style-budget`
   - `bunx --no-install dprint check`
@@ -75,6 +77,10 @@
 - 代码覆盖全部 `REQ-CLPI-001..010`；自动化测试覆盖 Entry 枚举、默认关闭、首次启用、停用保留、
   端口冲突/占用、随机、全局 LAN 过滤与全部监听器重绑、系统代理端口编辑/随机/局域网共享与
   通配监听、目标移除/恢复、运行时启停/重启恢复、固定出口 fail-closed 和 Slint 设置页回调。
+- `e2e_lan_sharing_tests.rs` 使用真实 `ClientSession`、真实系统代理与本地入站监听器、真实
+  SS2022 上游与 HTTP 源站，对系统代理 + 两个 Access Point + 一个落地组入口验证：全局开关
+  关闭时全部仅回环监听且局域网地址连接被拒；开启后全部切换为 `0.0.0.0`、持久化
+  `ingress.allow_lan`、局域网地址与回环地址均可完成真实代理请求；再次关闭后全部恢复回环监听。
 - light/dark headless Slint 设置页渲染快照已落盘；真实应用窗口视觉证据待主人授权捕获。
 
 ## Related Changes
@@ -85,6 +91,8 @@
 - 2027-01-01：按产品反馈将局域网共享改为列表顶部唯一全局开关，每个 Entry 仅保留一个启用开关。
 - 2027-01-01：按产品反馈补充系统代理入站端口的编辑/随机；局域网共享统一为页面顶部唯一全局开关，
   同时控制系统代理与全部本地入站。
+- 2027-01-01：新增全局 LAN Sharing 端到端网络验证；修复未选中 Access Point/落地组入口因缺少
+  传输池而返回 403 的问题。
 
 ## References
 

@@ -475,9 +475,23 @@ pub async fn build_routing_snapshot_with_protector(
         protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
     let mut resolved_cache: HashMap<String, std::result::Result<std::net::IpAddr, String>> =
         HashMap::new();
-    if compiled.requires_proxy(config.routing.mode) {
+    let local_inbound_targets: Vec<PolicyTarget> = config
+        .ingress
+        .as_ref()
+        .into_iter()
+        .flat_map(|ingress| ingress.local_inbounds.iter())
+        .filter(|entry| entry.enabled)
+        .map(|entry| crate::local_inbounds::target_policy_target(&entry.target))
+        .collect();
+    let local_inbound_needs_proxy = local_inbound_targets
+        .iter()
+        .any(|target| compiled.groups.requires_proxy(target));
+    if compiled.requires_proxy(config.routing.mode) || local_inbound_needs_proxy {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
+        for target in &local_inbound_targets {
+            compiled.groups.collect_dialed(target, &mut needed);
+        }
         let mut selected_added = match config.routing.mode {
             RoutingMode::Rule => {
                 needed.insert(selected_id.clone());
