@@ -244,21 +244,21 @@ pub fn validate_mixed_listen_port(
     Ok(())
 }
 
-/// Binds a TCP listener without address reuse so an occupied port fails closed on every platform.
+/// Binds a TCP listener while rejecting an active listener on the same port.
+///
+/// Unix listeners enable `SO_REUSEADDR` from the first bind so a later rebind can reuse
+/// sockets left in `TIME_WAIT`; an explicit probe still rejects a live listener.
 pub fn bind_listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
-    match bind_with_reuse(addr, false) {
-        Ok(listener) => Ok(listener),
-        Err(first) if first.kind() == io::ErrorKind::AddrInUse && addr.port() != 0 => {
-            // An active listener must still be rejected; a TIME_WAIT socket may be reused.
-            #[cfg(unix)]
-            if !port_has_listener(addr.port(), addr.ip().is_unspecified())
-                && let Ok(listener) = bind_with_reuse(addr, true)
-            {
-                return Ok(listener);
-            }
-            Err(first).with_context(|| format!("bind local inbound {addr}"))
+    #[cfg(unix)]
+    {
+        if addr.port() != 0 && port_has_listener(addr.port(), addr.ip().is_unspecified()) {
+            anyhow::bail!("bind local inbound {addr}: address already in use");
         }
-        Err(error) => Err(error).with_context(|| format!("bind local inbound {addr}")),
+        bind_with_reuse(addr, true).with_context(|| format!("bind local inbound {addr}"))
+    }
+    #[cfg(not(unix))]
+    {
+        bind_with_reuse(addr, false).with_context(|| format!("bind local inbound {addr}"))
     }
 }
 
@@ -610,6 +610,25 @@ mod tests {
         assert!(err.to_string().contains("conflicts"));
         let err = validate_port(&cfg, "other", 40001, false).unwrap_err();
         assert!(err.to_string().contains("conflicts"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebind_after_time_wait_and_reject_active_listener() {
+        let listener = bind_listener("127.0.0.1:0".parse().expect("addr")).expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        drop(accepted);
+        drop(client);
+        drop(listener);
+
+        let rebind = bind_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+            .expect("TIME_WAIT port should rebind for LAN sharing");
+        let error = bind_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+            .expect_err("active listener must be rejected");
+        assert!(error.to_string().contains("address already in use"));
+        drop(rebind);
     }
 
     #[tokio::test]
