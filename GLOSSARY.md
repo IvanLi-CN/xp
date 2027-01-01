@@ -239,6 +239,17 @@ One rendering of a user's **Membership** set for a specific consumer; the Mihomo
 the **Managed Client** feed are two projections of the same membership state, not two sources.
 _Avoid_: Second subscription, client-specific membership
 
+### Local Inbound Ports
+
+**Local Inbound Port**:
+A user-configured local mixed-proxy endpoint bound to one selectable entry, such as `🛬 *` or an
+**Access Point**, through which a program uses that entry's egress.
+_Avoid_: Local proxy port, mixed port, node port
+
+**LAN Sharing**:
+Whether a **Local Inbound Port** accepts connections from other devices on the local network.
+_Avoid_: Public port, remote access
+
 ### Virtual LAN
 
 **Virtual LAN**:
