@@ -206,19 +206,13 @@ fn render_local_inbound_settings_snapshot() {
         initialized_screen: true,
         ..Default::default()
     };
-    let width = std::env::var("XP_CLIENT_UI_SNAPSHOT_WIDTH")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(396u32);
-    let height = std::env::var("XP_CLIENT_UI_SNAPSHOT_HEIGHT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(668u32);
-    window.set_size(slint::PhysicalSize::new(width, height));
+    window.set_size(slint::PhysicalSize::new(396, 668));
     win.show().expect("show window");
     crate::apply::apply_view_to_window(&win, &view, &mut state);
     win.set_active_screen("settings".into());
     slint::platform::update_timers_and_animations();
+    let width = 396u32;
+    let height = 668u32;
     let mut buffer = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
     window.request_redraw();
     let drawn = window.draw_if_needed(|renderer| {
