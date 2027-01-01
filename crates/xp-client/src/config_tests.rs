@@ -844,6 +844,7 @@ fn session_view_uses_live_routing_and_https_latency() {
         metrics: crate::metrics::Metrics::new().snapshot(),
         vlan_statuses: &[],
         vlan_peer_public_key: None,
+        local_inbound_statuses: &std::collections::BTreeMap::new(),
     });
     let fallback = view
         .groups

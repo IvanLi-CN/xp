@@ -1,10 +1,12 @@
 //! Credential-free Mihomo-faithful view-model builder for desktop and mobile UIs.
 
 use crate::config::{ClientConfig, ClientIngressMode, ProjectedQuotaReset, ProjectionQuotaLimit};
+use crate::local_inbounds;
 use crate::metrics::MetricsSnapshot;
 use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
 use crate::routing::{RoutingConfig, RoutingMode, RuleDiagnostic, RuleProviderBehavior};
+use crate::runtime::LocalInboundRuntimeStatus;
 use crate::vlan::VlanRuntimeStatus;
 use crate::vlan_view::{VirtualLanView, build_virtual_lan_views, summarize_virtual_lans};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +26,7 @@ pub struct SessionView {
     pub routing_mode: RoutingMode,
     pub ingress_mode: ClientIngressMode,
     pub mixed_listen: SocketAddr,
+    pub local_inbounds: Vec<LocalInboundView>,
     pub disallowed_apps: Vec<String>,
     pub theme_mode: String,
     pub launch_at_login: bool,
@@ -135,6 +138,20 @@ pub struct QuotaLimitView {
 }
 
 #[derive(Debug, Clone)]
+pub struct LocalInboundView {
+    pub key: String,
+    pub label: String,
+    pub enabled: bool,
+    pub port_text: String,
+    pub allow_lan: bool,
+    pub available: bool,
+    pub status_text: String,
+    pub status_tone: String,
+    pub error_text: String,
+    pub listening_addr: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ViewInputs<'a> {
     pub config: &'a ClientConfig,
     pub profile: ResourceProfile,
@@ -147,6 +164,7 @@ pub struct ViewInputs<'a> {
     pub metrics: MetricsSnapshot,
     pub vlan_statuses: &'a [VlanRuntimeStatus],
     pub vlan_peer_public_key: Option<&'a str>,
+    pub local_inbound_statuses: &'a BTreeMap<String, LocalInboundRuntimeStatus>,
 }
 
 pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
@@ -300,6 +318,78 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
     );
     let virtual_lans = build_virtual_lan_views(config, inputs.vlan_statuses);
     let (vlans_summary, any_vlan_connected) = summarize_virtual_lans(&virtual_lans);
+    let local_inbounds = local_inbounds::entries(config)
+        .into_iter()
+        .map(|entry| {
+            let port_text = entry
+                .config
+                .port
+                .map(|port| port.to_string())
+                .unwrap_or_default();
+            let (status_text, status_tone, error_text, listening_addr) = if !entry.available {
+                (
+                    "目标不可用".to_owned(),
+                    "warn".to_owned(),
+                    "目标不可用，已停止服务".to_owned(),
+                    String::new(),
+                )
+            } else if !entry.config.enabled {
+                (
+                    "已关闭".to_owned(),
+                    "muted".to_owned(),
+                    String::new(),
+                    String::new(),
+                )
+            } else if !inputs.connected {
+                (
+                    "未连接".to_owned(),
+                    "muted".to_owned(),
+                    String::new(),
+                    String::new(),
+                )
+            } else if entry.config.port.is_none() {
+                (
+                    "未分配端口".to_owned(),
+                    "warn".to_owned(),
+                    "尚未分配端口".to_owned(),
+                    String::new(),
+                )
+            } else {
+                match inputs.local_inbound_statuses.get(&entry.key) {
+                    Some(LocalInboundRuntimeStatus::Listening { addr }) => (
+                        "监听中".to_owned(),
+                        "ok".to_owned(),
+                        String::new(),
+                        addr.to_string(),
+                    ),
+                    Some(LocalInboundRuntimeStatus::Error(error)) => (
+                        "启动失败".to_owned(),
+                        "danger".to_owned(),
+                        error.clone(),
+                        String::new(),
+                    ),
+                    None => (
+                        "等待生效".to_owned(),
+                        "warn".to_owned(),
+                        String::new(),
+                        String::new(),
+                    ),
+                }
+            };
+            LocalInboundView {
+                key: entry.key,
+                label: entry.label,
+                enabled: entry.config.enabled,
+                port_text,
+                allow_lan: entry.config.allow_lan,
+                available: entry.available,
+                status_text,
+                status_tone,
+                error_text,
+                listening_addr,
+            }
+        })
+        .collect();
 
     SessionView {
         version: crate::version(),
@@ -310,6 +400,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         routing_mode: config.routing.mode,
         ingress_mode: ingress.mode,
         mixed_listen: ingress.mixed_listen,
+        local_inbounds,
         disallowed_apps: ingress.disallowed_apps,
         theme_mode: ingress.theme_mode,
         launch_at_login: ingress.launch_at_login,

@@ -4,13 +4,17 @@ use crate::config::{ClientConfig, TunConfig, build_routing_snapshot_with_protect
 use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::fetch::FetchOptions;
-use crate::local_proxy::{self, LocalProxyHandle, VlanDialerSlot, VlanPriorityCidrs};
+use crate::local_inbounds;
+use crate::local_proxy::{
+    self, LocalProxyContext, LocalProxyHandle, VlanDialerSlot, VlanPriorityCidrs,
+};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::netstack::{Netstack, NetstackConfig};
 use crate::packet_io::PacketIo;
 use crate::profile::ResourceProfile;
 use anyhow::{Context, Result};
 use smoltcp::wire::IpAddress;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +54,23 @@ pub struct RuntimeStatus {
     pub metrics: MetricsSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalInboundRuntimeStatus {
+    Listening { addr: SocketAddr },
+    Error(String),
+}
+
+struct InboundSlot {
+    listen: SocketAddr,
+    target: crate::routing::PolicyTarget,
+    state: InboundState,
+}
+
+enum InboundState {
+    Running(LocalProxyHandle),
+    Failed(String),
+}
+
 struct PendingSnapshot {
     generation: u64,
     snapshot: crate::dispatch::RoutingSnapshot,
@@ -70,6 +91,8 @@ pub struct ClientRuntime {
     health_task: Mutex<Option<JoinHandle<()>>>,
     local_proxy: Mutex<Option<LocalProxyHandle>>,
     local_proxy_addr: Mutex<Option<SocketAddr>>,
+    local_inbounds: Mutex<BTreeMap<String, InboundSlot>>,
+    local_inbound_reconcile: tokio::sync::Mutex<()>,
     vlan_priority_cidrs: VlanPriorityCidrs,
     vlan_dialer: VlanDialerSlot,
     tun_task: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
@@ -120,6 +143,14 @@ impl ClientRuntime {
             }
             None => (None, None),
         };
+        let local_inbound_context = LocalProxyContext {
+            dispatcher: Arc::clone(&dispatcher),
+            resolver: Arc::clone(&resolver),
+            metrics: Arc::clone(&metrics),
+            vlan_cidrs: Arc::clone(&vlan_priority_cidrs),
+            vlan_dialer: Arc::clone(&vlan_dialer),
+        };
+        let local_inbounds = spawn_local_inbounds(config, &local_inbound_context).await;
         let health_task = tokio::spawn(crate::health::run(
             Arc::clone(&dispatcher),
             Arc::clone(&resolver),
@@ -138,6 +169,8 @@ impl ClientRuntime {
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
             local_proxy_addr: Mutex::new(local_proxy_addr),
+            local_inbounds: Mutex::new(local_inbounds),
+            local_inbound_reconcile: tokio::sync::Mutex::new(()),
             vlan_priority_cidrs,
             vlan_dialer,
             tun_task: Mutex::new(None),
@@ -146,6 +179,23 @@ impl ClientRuntime {
 
     pub fn local_proxy_addr(&self) -> Option<SocketAddr> {
         *self.local_proxy_addr.lock().expect("local proxy addr")
+    }
+
+    pub fn local_inbound_statuses(&self) -> BTreeMap<String, LocalInboundRuntimeStatus> {
+        self.local_inbounds
+            .lock()
+            .expect("local inbounds")
+            .iter()
+            .map(|(key, slot)| {
+                let status = match &slot.state {
+                    InboundState::Running(handle) => LocalInboundRuntimeStatus::Listening {
+                        addr: handle.local_addr(),
+                    },
+                    InboundState::Failed(error) => LocalInboundRuntimeStatus::Error(error.clone()),
+                };
+                (key.clone(), status)
+            })
+            .collect()
     }
 
     /// Attaches a pre-bound loopback mixed proxy listener to this running runtime.
@@ -267,7 +317,73 @@ impl ClientRuntime {
     /// Convenience helper combining [`prepare`](Self::prepare) and [`activate`](Self::activate).
     pub async fn reload(&self, config: &ClientConfig) -> Result<u64> {
         let generation = self.prepare(config).await?;
-        self.activate(generation)
+        let generation = self.activate(generation)?;
+        self.reconcile_local_inbounds(config).await;
+        Ok(generation)
+    }
+
+    async fn reconcile_local_inbounds(&self, config: &ClientConfig) {
+        let _guard = self.local_inbound_reconcile.lock().await;
+        let desired = desired_local_inbounds(config);
+        let mut removed = Vec::new();
+        {
+            let mut slots = self.local_inbounds.lock().expect("local inbounds");
+            let keys: Vec<String> = slots.keys().cloned().collect();
+            for key in keys {
+                let keep = slots.get(&key).is_some_and(|slot| {
+                    desired.get(&key).is_some_and(|want| {
+                        slot.listen == want.listen
+                            && slot.target == want.target
+                            && matches!(slot.state, InboundState::Running(_))
+                    })
+                });
+                if !keep && let Some(slot) = slots.remove(&key) {
+                    removed.push(slot);
+                }
+            }
+        }
+        for slot in removed {
+            if let InboundState::Running(handle) = slot.state {
+                handle.shutdown().await;
+            }
+        }
+        let mut started = Vec::new();
+        let context = LocalProxyContext {
+            dispatcher: Arc::clone(&self.dispatcher),
+            resolver: Arc::clone(&self.resolver),
+            metrics: Arc::clone(&self.metrics),
+            vlan_cidrs: Arc::clone(&self.vlan_priority_cidrs),
+            vlan_dialer: Arc::clone(&self.vlan_dialer),
+        };
+        for (key, want) in desired {
+            if self
+                .local_inbounds
+                .lock()
+                .expect("local inbounds")
+                .contains_key(&key)
+            {
+                continue;
+            }
+            let state = spawn_local_inbound(
+                want.listen,
+                want.allow_lan,
+                want.target.clone(),
+                context.clone(),
+            )
+            .await;
+            started.push((
+                key,
+                InboundSlot {
+                    listen: want.listen,
+                    target: want.target,
+                    state,
+                },
+            ));
+        }
+        let mut slots = self.local_inbounds.lock().expect("local inbounds");
+        for (key, slot) in started {
+            slots.insert(key, slot);
+        }
     }
 
     /// Immediately evicts cached DNS answers and active transport pools without reloading.
@@ -375,6 +491,75 @@ impl ClientRuntime {
         if let Some(proxy) = proxy {
             proxy.shutdown().await;
         }
+        let slots = std::mem::take(&mut *self.local_inbounds.lock().expect("local inbounds"));
+        for slot in slots.into_values() {
+            if let InboundState::Running(handle) = slot.state {
+                handle.shutdown().await;
+            }
+        }
+    }
+}
+
+struct DesiredInbound {
+    listen: SocketAddr,
+    allow_lan: bool,
+    target: crate::routing::PolicyTarget,
+}
+
+fn desired_local_inbounds(config: &ClientConfig) -> BTreeMap<String, DesiredInbound> {
+    local_inbounds::entries(config)
+        .into_iter()
+        .filter(|entry| entry.available && entry.config.enabled)
+        .filter_map(|entry| {
+            let port = entry.config.port?;
+            let listen = local_inbounds::bind_addr(port, entry.config.allow_lan);
+            let target = local_inbounds::target_policy_target(&entry.target);
+            Some((
+                entry.key,
+                DesiredInbound {
+                    listen,
+                    allow_lan: entry.config.allow_lan,
+                    target,
+                },
+            ))
+        })
+        .collect()
+}
+
+async fn spawn_local_inbounds(
+    config: &ClientConfig,
+    context: &LocalProxyContext,
+) -> BTreeMap<String, InboundSlot> {
+    let mut slots = BTreeMap::new();
+    for (key, want) in desired_local_inbounds(config) {
+        let state = spawn_local_inbound(
+            want.listen,
+            want.allow_lan,
+            want.target.clone(),
+            context.clone(),
+        )
+        .await;
+        slots.insert(
+            key,
+            InboundSlot {
+                listen: want.listen,
+                target: want.target,
+                state,
+            },
+        );
+    }
+    slots
+}
+
+async fn spawn_local_inbound(
+    listen: SocketAddr,
+    allow_lan: bool,
+    target: crate::routing::PolicyTarget,
+    context: LocalProxyContext,
+) -> InboundState {
+    match local_proxy::spawn_local_inbound(listen, allow_lan, target, context).await {
+        Ok(handle) => InboundState::Running(handle),
+        Err(error) => InboundState::Failed(format!("{error:#}")),
     }
 }
 

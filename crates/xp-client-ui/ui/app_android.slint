@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import {
+    LocalInboundItem,
     PolicyGroupItem,
     QuotaLimitItem,
     RuleDiagnosticItem,
@@ -93,6 +94,9 @@ export component MainWindow inherits Window {
     in property <string> sync-error: "";
     in property <bool> has-quota: false;
     in property <[QuotaLimitItem]> quota-limits: [];
+    in property <[LocalInboundItem]> local-inbounds: [];
+    in-out property <string> local-inbound-editing-key: "";
+    in-out property <string> local-inbound-port-draft: "";
     in property <bool> show-desktop-prefs: false;
     in property <bool> launch-at-login: false;
     in property <bool> close-to-tray: true;
@@ -133,6 +137,10 @@ export component MainWindow inherits Window {
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
     callback select-theme(string);
+    callback toggle-local-inbound(string);
+    callback save-local-inbound-port(string, string);
+    callback randomize-local-inbound-port(string);
+    callback toggle-local-inbound-lan(string);
     callback toggle-vlan(string);
     callback toggle-vlan-subnet(string, string);
     callback confirm-vlan-conflict();
@@ -295,6 +303,9 @@ export component MainWindow inherits Window {
                 sync-error: root.sync-error;
                 has-quota: root.has-quota;
                 quota-limits: root.quota-limits;
+                local-inbounds: root.local-inbounds;
+                local-inbound-editing-key <=> root.local-inbound-editing-key;
+                local-inbound-port-draft <=> root.local-inbound-port-draft;
                 show-desktop-prefs: false;
                 launch-at-login: root.launch-at-login;
                 close-to-tray: root.close-to-tray;
@@ -317,6 +328,10 @@ export component MainWindow inherits Window {
                 save-disallowed-apps(raw) => { root.save-disallowed-apps(raw); }
                 copy-proxy-cmd => { root.copy-proxy-cmd(); }
                 select-theme(mode) => { root.select-theme(mode); }
+                toggle-local-inbound(key) => { root.toggle-local-inbound(key); }
+                save-local-inbound-port(key, port) => { root.save-local-inbound-port(key, port); }
+                randomize-local-inbound-port(key) => { root.randomize-local-inbound-port(key); }
+                toggle-local-inbound-lan(key) => { root.toggle-local-inbound-lan(key); }
             }
 
             if root.active-screen == "onboard": OnboardView {

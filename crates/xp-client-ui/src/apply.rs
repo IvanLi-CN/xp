@@ -3,8 +3,9 @@
 use crate::controller::UiFilterState;
 use crate::platform::VlanSubnetHostState;
 use crate::{
-    GroupMemberItem, MainWindow, PolicyGroupItem, QuotaLimitItem, RuleDiagnosticItem,
-    RuleProviderItem, RuleRowItem, SyntaxChipItem, VirtualLanItem, VirtualLanSubnetItem,
+    GroupMemberItem, LocalInboundItem, MainWindow, PolicyGroupItem, QuotaLimitItem,
+    RuleDiagnosticItem, RuleProviderItem, RuleRowItem, SyntaxChipItem, VirtualLanItem,
+    VirtualLanSubnetItem,
 };
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
@@ -396,6 +397,33 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
         })
         .collect();
     win.set_quota_limits(ModelRc::from(Rc::new(VecModel::from(quota_items))));
+    let local_inbound_items: Vec<LocalInboundItem> = view
+        .local_inbounds
+        .iter()
+        .map(|entry| LocalInboundItem {
+            key: entry.key.clone().into(),
+            label: entry.label.clone().into(),
+            enabled: entry.enabled,
+            port_text: entry.port_text.clone().into(),
+            allow_lan: entry.allow_lan,
+            available: entry.available,
+            status_text: entry.status_text.clone().into(),
+            status_tone: entry.status_tone.clone().into(),
+            error_text: entry.error_text.clone().into(),
+            listening_addr: entry.listening_addr.clone().into(),
+        })
+        .collect();
+    win.set_local_inbounds(ModelRc::from(Rc::new(VecModel::from(local_inbound_items))));
+    let editing_key = win.get_local_inbound_editing_key();
+    if !editing_key.is_empty()
+        && !view
+            .local_inbounds
+            .iter()
+            .any(|entry| entry.key == editing_key.as_str())
+    {
+        win.set_local_inbound_editing_key("".into());
+        win.set_local_inbound_port_draft("".into());
+    }
     state.close_to_tray = view.close_to_tray;
     state.hide_dock_icon = view.hide_dock_icon;
     state.launch_at_login = view.launch_at_login;

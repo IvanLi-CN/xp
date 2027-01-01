@@ -2,7 +2,12 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+
+/// The built-in aggregate group used by the `🛬 *` local inbound entry.
+pub const LANDING_ANY_GROUP: &str = "🔒 落地";
+pub const LANDING_ANY_LABEL: &str = "🛬 *";
 
 /// How an endpoint device steers local traffic into the data plane (ADR 0057).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -20,6 +25,9 @@ pub struct ClientIngressConfig {
     pub mode: ClientIngressMode,
     #[serde(default = "default_mixed_listen")]
     pub mixed_listen: SocketAddr,
+    /// Per-entry local mixed-proxy inbound ports. Empty on older documents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_inbounds: Vec<LocalInboundConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disallowed_apps: Vec<String>,
     #[serde(default = "default_theme_mode")]
@@ -39,6 +47,7 @@ impl Default for ClientIngressConfig {
         Self {
             mode: ClientIngressMode::SystemProxy,
             mixed_listen: default_mixed_listen(),
+            local_inbounds: Vec::new(),
             disallowed_apps: Vec::new(),
             theme_mode: default_theme_mode(),
             launch_at_login: false,
@@ -46,6 +55,53 @@ impl Default for ClientIngressConfig {
             hide_dock_icon: false,
             low_memory_hard: false,
         }
+    }
+}
+
+/// One local mixed-proxy inbound configured for a selectable entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalInboundConfig {
+    #[serde(default)]
+    pub target: LocalInboundTarget,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub allow_lan: bool,
+}
+
+/// The selectable entry a local inbound port is bound to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalInboundTarget {
+    #[default]
+    LandingAny,
+    AccessPoint {
+        endpoint_id: String,
+        name: String,
+    },
+}
+
+impl LocalInboundTarget {
+    pub fn key(&self) -> String {
+        match self {
+            Self::LandingAny => "landing-any".to_owned(),
+            Self::AccessPoint { endpoint_id, .. } => format!("ap:{endpoint_id}"),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::LandingAny => LANDING_ANY_LABEL.to_owned(),
+            Self::AccessPoint { name, .. } => name.clone(),
+        }
+    }
+}
+
+impl LocalInboundConfig {
+    pub fn key(&self) -> String {
+        self.target.key()
     }
 }
 
@@ -81,6 +137,35 @@ pub(crate) fn validate_ingress_config(ingress: &ClientIngressConfig) -> Result<(
         anyhow::ensure!(
             !app.trim().is_empty(),
             "ingress.disallowed_apps contains an empty entry"
+        );
+    }
+    let mut ports = BTreeMap::new();
+    ports.insert(
+        ingress.mixed_listen.port(),
+        "ingress.mixed_listen".to_owned(),
+    );
+    let mut keys = BTreeSet::new();
+    for entry in &ingress.local_inbounds {
+        let key = entry.key();
+        anyhow::ensure!(
+            keys.insert(key.clone()),
+            "ingress.local_inbounds contains duplicate entry '{key}'"
+        );
+        if let LocalInboundTarget::AccessPoint { endpoint_id, .. } = &entry.target {
+            anyhow::ensure!(
+                !endpoint_id.trim().is_empty(),
+                "ingress.local_inbounds entry '{key}' has an empty endpoint id"
+            );
+        }
+        if let Some(port) = entry.port {
+            anyhow::ensure!(port != 0, "ingress.local_inbounds '{key}' port is 0");
+            if let Some(owner) = ports.insert(port, key.clone()) {
+                anyhow::bail!("ingress.local_inbounds '{key}' port {port} conflicts with {owner}");
+            }
+        }
+        anyhow::ensure!(
+            !entry.enabled || entry.port.is_some(),
+            "ingress.local_inbounds '{key}' is enabled without a port"
         );
     }
     Ok(())

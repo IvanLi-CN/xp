@@ -1,6 +1,6 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { QuotaLimitItem } from "models.slint";
+import { LocalInboundItem, QuotaLimitItem } from "models.slint";
 import { IconBack, IconChevronDown, IconChevronRight, ToggleSwitch } from "icons.slint";
 
 export component SettingsView inherits Rectangle {
@@ -11,6 +11,9 @@ export component SettingsView inherits Rectangle {
     in property <string> sync-error: "";
     in property <bool> has-quota: false;
     in property <[QuotaLimitItem]> quota-limits: [];
+    in property <[LocalInboundItem]> local-inbounds: [];
+    in-out property <string> local-inbound-editing-key: "";
+    in-out property <string> local-inbound-port-draft: "";
     in property <bool> show-desktop-prefs: true;
     in property <bool> launch-at-login: false;
     in property <bool> close-to-tray: true;
@@ -34,6 +37,10 @@ export component SettingsView inherits Rectangle {
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
     callback select-theme(string);
+    callback toggle-local-inbound(string);
+    callback save-local-inbound-port(string, string);
+    callback randomize-local-inbound-port(string);
+    callback toggle-local-inbound-lan(string);
 
     background: Theme.bg;
 
@@ -216,6 +223,231 @@ export component SettingsView inherits Rectangle {
                                     }
                                     chg-ta := TouchArea { clicked => { root.open-onboard(); } }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Local Inbound Ports
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "本地入站端口";
+                        color: Theme.fg-soft;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "为每个入口开放本地混合代理端口；程序将代理指向对应端口即可。";
+                        color: Theme.fg-soft;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        border-radius: 13px;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.surface;
+                        clip: true;
+                        VerticalLayout {
+                            padding-left: 13px;
+                            padding-right: 13px;
+                            padding-top: 2px;
+                            padding-bottom: 2px;
+                            spacing: 0px;
+
+                            if root.local-inbounds.length == 0: VerticalLayout {
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                Text {
+                                    text: "当前没有可配置的入口";
+                                    color: Theme.fg-soft;
+                                    font-size: 11.5px;
+                                }
+                            }
+
+                            for item in root.local-inbounds: VerticalLayout {
+                                padding-top: 9px;
+                                padding-bottom: 9px;
+                                spacing: 7px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text {
+                                            text: item.label;
+                                            color: item.available ? Theme.fg : Theme.fg-soft;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: item.listening-addr != ""
+                                                ? item.status-text + " · " + item.listening-addr
+                                                : item.status-text;
+                                            color: item.status-tone == "ok" ? Theme.ok
+                                                : item.status-tone == "danger" ? Theme.danger
+                                                : item.status-tone == "warn" ? Theme.warn
+                                                : Theme.fg-soft;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    ToggleSwitch {
+                                        checked: item.enabled;
+                                        y: 4px;
+                                        toggled => { root.toggle-local-inbound(item.key); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    Text {
+                                        text: "端口";
+                                        color: Theme.fg-soft;
+                                        font-size: 11.5px;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.local-inbound-editing-key == item.key: HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            width: 86px;
+                                            height: 28px;
+                                            text <=> root.local-inbound-port-draft;
+                                            placeholder-text: "1-65535";
+                                        }
+                                        Rectangle {
+                                            width: 48px;
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            background: Theme.accent;
+                                            Text {
+                                                text: "保存";
+                                                color: Theme.accent-fg;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.save-local-inbound-port(
+                                                        item.key,
+                                                        root.local-inbound-port-draft,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 48px;
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.line;
+                                            background: Theme.bg;
+                                            Text {
+                                                text: "取消";
+                                                color: Theme.fg;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.local-inbound-editing-key = "";
+                                                    root.local-inbound-port-draft = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.local-inbound-editing-key != item.key: HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: item.port-text == "" ? "未分配" : item.port-text;
+                                            color: Theme.fg;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle {
+                                            width: 48px;
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.line;
+                                            background: Theme.bg;
+                                            Text {
+                                                text: "编辑";
+                                                color: Theme.fg;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.local-inbound-editing-key = item.key;
+                                                    root.local-inbound-port-draft = item.port-text;
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 48px;
+                                            height: 28px;
+                                            border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: Theme.line;
+                                            background: Theme.bg;
+                                            Text {
+                                                text: "随机";
+                                                color: Theme.fg;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                clicked => { root.randomize-local-inbound-port(item.key); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "允许局域网共享";
+                                        color: Theme.fg;
+                                        font-size: 11.5px;
+                                        vertical-alignment: center;
+                                    }
+                                    ToggleSwitch {
+                                        checked: item.allow-lan;
+                                        y: 2px;
+                                        toggled => { root.toggle-local-inbound-lan(item.key); }
+                                    }
+                                }
+
+                                if item.allow-lan: Text {
+                                    text: "局域网共享已开启：无认证，局域网内设备可使用此端口。";
+                                    color: Theme.warn;
+                                    font-size: 10.5px;
+                                    wrap: word-wrap;
+                                }
+                                if item.error-text != "": Text {
+                                    text: item.error-text;
+                                    color: Theme.danger;
+                                    font-size: 10.5px;
+                                    wrap: word-wrap;
+                                }
+
+                                Rectangle { height: 1px; background: Theme.line; }
                             }
                         }
                     }

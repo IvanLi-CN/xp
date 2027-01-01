@@ -39,7 +39,7 @@ rules:
 const PROJECTION_FIXTURE: &str =
     include_str!("../../../docs/specs/managed-client/fixtures/projection-v1.json");
 
-const VALID_PROJECTION: &str = r#"{
+pub(super) const VALID_PROJECTION: &str = r#"{
   "schema_version": 1,
   "generation": "gen-1",
   "endpoints": [
@@ -76,10 +76,10 @@ const VALID_PROJECTION: &str = r#"{
   }
 }"#;
 
-struct ScratchDir(PathBuf);
+pub(super) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -92,7 +92,7 @@ impl ScratchDir {
         Self(dir)
     }
 
-    fn config_path(&self) -> PathBuf {
+    pub(super) fn config_path(&self) -> PathBuf {
         self.0.join("config.json")
     }
 }

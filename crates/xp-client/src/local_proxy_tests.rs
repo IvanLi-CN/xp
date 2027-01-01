@@ -91,6 +91,20 @@ async fn start_proxy(cfg: &ClientConfig) -> (LocalProxyHandle, Arc<Metrics>) {
     (handle, metrics)
 }
 
+fn proxy_context(
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+) -> LocalProxyContext {
+    LocalProxyContext {
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs: empty_vlan_priority_cidrs(),
+        vlan_dialer: empty_vlan_dialer_slot(),
+    }
+}
+
 #[tokio::test]
 async fn rejects_non_loopback_listen_address() {
     let cfg = direct_config(Vec::new(), RoutingMode::Direct);
@@ -107,6 +121,97 @@ async fn rejects_non_loopback_listen_address() {
     .err()
     .expect("must reject non-loopback");
     assert!(error.to_string().contains("loopback"), "{error}");
+}
+
+#[test]
+fn lan_sharing_peer_filter_rejects_public_addresses() {
+    assert!(peer_allowed("127.0.0.1".parse().unwrap(), false));
+    assert!(!peer_allowed("192.168.1.20".parse().unwrap(), false));
+    assert!(peer_allowed("192.168.1.20".parse().unwrap(), true));
+    assert!(peer_allowed("10.1.2.3".parse().unwrap(), true));
+    assert!(peer_allowed("172.16.5.6".parse().unwrap(), true));
+    assert!(peer_allowed("100.64.5.6".parse().unwrap(), true));
+    assert!(peer_allowed("169.254.1.2".parse().unwrap(), true));
+    assert!(!peer_allowed("8.8.8.8".parse().unwrap(), true));
+    assert!(!peer_allowed("203.0.113.9".parse().unwrap(), true));
+    assert!(peer_allowed("::1".parse().unwrap(), true));
+    assert!(peer_allowed("fd00::1".parse().unwrap(), true));
+    assert!(peer_allowed("fe80::1".parse().unwrap(), true));
+    assert!(!peer_allowed("2001:4860:4860::8888".parse().unwrap(), true));
+    assert!(!peer_allowed("::ffff:8.8.8.8".parse().unwrap(), true));
+}
+
+#[tokio::test]
+async fn local_inbound_lan_binding_accepts_unspecified_and_rejects_loopback() {
+    let cfg = direct_config(Vec::new(), RoutingMode::Direct);
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    let dispatcher = Arc::new(Dispatcher::new(snapshot));
+    let resolver = Arc::new(Resolver::new("1.1.1.1:53".parse().unwrap(), 64));
+    let metrics = Arc::new(Metrics::new());
+    let error = spawn_local_inbound(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        PolicyTarget::Endpoint("ep".into()),
+        proxy_context(
+            Arc::clone(&dispatcher),
+            Arc::clone(&resolver),
+            Arc::clone(&metrics),
+        ),
+    )
+    .await
+    .err()
+    .expect("LAN sharing requires unspecified bind");
+    assert!(error.to_string().contains("unspecified"), "{error}");
+
+    let handle = spawn_local_inbound(
+        "0.0.0.0:0".parse().unwrap(),
+        true,
+        PolicyTarget::Endpoint("ep".into()),
+        proxy_context(dispatcher, resolver, metrics),
+    )
+    .await
+    .expect("LAN bind");
+    assert!(handle.local_addr().ip().is_unspecified());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn pinned_listener_fails_closed_instead_of_global_direct() {
+    let echo = echo_server().await;
+    let cfg = direct_config(vec!["MATCH,DIRECT".into()], RoutingMode::Direct);
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    let handle = spawn_local_inbound(
+        "127.0.0.1:0".parse().unwrap(),
+        false,
+        PolicyTarget::Endpoint("missing".into()),
+        proxy_context(
+            Arc::new(Dispatcher::new(snapshot)),
+            Arc::new(Resolver::new("1.1.1.1:53".parse().unwrap(), 64)),
+            Arc::new(Metrics::new()),
+        ),
+    )
+    .await
+    .expect("spawn pinned listener");
+    let mut client = TcpStream::connect(handle.local_addr()).await.unwrap();
+    client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    client.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [0x05, 0x00]);
+    let IpAddr::V4(ip) = echo.ip() else {
+        panic!("ipv4");
+    };
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&ip.octets());
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    client.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0x02, "pinned missing target must not fall back");
+    handle.shutdown().await;
 }
 
 #[tokio::test]

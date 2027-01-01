@@ -65,6 +65,19 @@ export struct QuotaLimitItem {
     reset-text: string,
 }
 
+export struct LocalInboundItem {
+    key: string,
+    label: string,
+    enabled: bool,
+    port-text: string,
+    allow-lan: bool,
+    available: bool,
+    status-text: string,
+    status-tone: string, // "ok" | "warn" | "danger" | "muted"
+    error-text: string,
+    listening-addr: string,
+}
+
 export struct VirtualLanSubnetItem {
     cidr: string,
     label: string,

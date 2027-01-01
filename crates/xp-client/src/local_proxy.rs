@@ -67,6 +67,16 @@ pub fn empty_vlan_dialer_slot() -> VlanDialerSlot {
     Arc::new(ArcSwapOption::empty())
 }
 
+/// Shared routing, DNS, metrics, and Virtual LAN dependencies of a local proxy listener.
+#[derive(Clone)]
+pub struct LocalProxyContext {
+    pub dispatcher: Arc<Dispatcher>,
+    pub resolver: Arc<Resolver>,
+    pub metrics: Arc<Metrics>,
+    pub vlan_cidrs: VlanPriorityCidrs,
+    pub vlan_dialer: VlanDialerSlot,
+}
+
 /// Binds a loopback-only mixed proxy listener and spawns its accept loop.
 pub async fn spawn(
     listen: SocketAddr,
@@ -123,11 +133,45 @@ pub async fn spawn_with_vlan_dialer(
     Ok(spawn_tokio_listener(
         listener,
         addr,
-        dispatcher,
-        resolver,
-        metrics,
-        vlan_cidrs,
-        vlan_dialer,
+        LocalProxyContext {
+            dispatcher,
+            resolver,
+            metrics,
+            vlan_cidrs,
+            vlan_dialer,
+        },
+        false,
+        None,
+    ))
+}
+
+/// Binds a listener for one local inbound entry, optionally sharing it on the LAN.
+pub async fn spawn_local_inbound(
+    listen: SocketAddr,
+    allow_lan: bool,
+    pinned: crate::routing::PolicyTarget,
+    context: LocalProxyContext,
+) -> Result<LocalProxyHandle> {
+    if allow_lan {
+        ensure!(
+            listen.ip().is_unspecified(),
+            "local inbound listen {listen} must be unspecified for LAN sharing"
+        );
+    } else {
+        ensure!(
+            listen.ip().is_loopback(),
+            "local inbound listen {listen} must be a loopback address"
+        );
+    }
+    let listener = crate::local_inbounds::bind_listener(listen)?;
+    let listener = TcpListener::from_std(listener).context("register local inbound listener")?;
+    let addr = listener.local_addr().context("local inbound local_addr")?;
+    Ok(spawn_tokio_listener(
+        listener,
+        addr,
+        context,
+        allow_lan,
+        Some(pinned),
     ))
 }
 
@@ -188,22 +232,24 @@ pub fn spawn_with_listener_and_vlan_dialer(
     Ok(spawn_tokio_listener(
         listener,
         addr,
-        dispatcher,
-        resolver,
-        metrics,
-        vlan_cidrs,
-        vlan_dialer,
+        LocalProxyContext {
+            dispatcher,
+            resolver,
+            metrics,
+            vlan_cidrs,
+            vlan_dialer,
+        },
+        false,
+        None,
     ))
 }
 
 fn spawn_tokio_listener(
     listener: TcpListener,
     addr: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-    vlan_dialer: VlanDialerSlot,
+    context: LocalProxyContext,
+    allow_lan: bool,
+    pinned: Option<crate::routing::PolicyTarget>,
 ) -> LocalProxyHandle {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -214,16 +260,14 @@ fn spawn_tokio_listener(
                     let Ok((stream, peer)) = accepted else {
                         break;
                     };
-                    let dispatcher = Arc::clone(&dispatcher);
-                    let resolver = Arc::clone(&resolver);
-                    let metrics = Arc::clone(&metrics);
-                    let vlan_cidrs = Arc::clone(&vlan_cidrs);
-                    let vlan_dialer = Arc::clone(&vlan_dialer);
+                    if !peer_allowed(peer.ip(), allow_lan) {
+                        drop(stream);
+                        continue;
+                    }
+                    let context = context.clone();
+                    let pinned = pinned.clone();
                     handlers.spawn(async move {
-                        let _ = handle_client(
-                            stream, peer, dispatcher, resolver, metrics, vlan_cidrs, vlan_dialer,
-                        )
-                        .await;
+                        let _ = handle_client(stream, peer, &context, pinned).await;
                     });
                 }
                 Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
@@ -242,6 +286,30 @@ fn spawn_tokio_listener(
         addr,
         stop_tx,
         task,
+    }
+}
+
+fn peer_allowed(ip: IpAddr, allow_lan: bool) -> bool {
+    if allow_lan {
+        is_lan_peer(ip)
+    } else {
+        ip.is_loopback()
+    }
+}
+
+fn is_lan_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_lan_peer(IpAddr::V4(v4));
+            }
+            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
     }
 }
 
@@ -310,13 +378,10 @@ impl RequestTarget {
 async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-    vlan_dialer: VlanDialerSlot,
+    context: &LocalProxyContext,
+    pinned: Option<crate::routing::PolicyTarget>,
 ) -> io::Result<()> {
-    let active_metrics = Arc::clone(&metrics);
+    let active_metrics = Arc::clone(&context.metrics);
     let _active = ActiveConnGuard::enter(&active_metrics);
     let mut first = [0u8; 1];
     let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first))
@@ -326,38 +391,17 @@ async fn handle_client(
         return Ok(());
     }
     if first[0] == 0x05 {
-        handle_socks5(
-            stream,
-            peer,
-            dispatcher,
-            resolver,
-            metrics,
-            vlan_cidrs,
-            vlan_dialer,
-        )
-        .await
+        handle_socks5(stream, peer, context, pinned.clone()).await
     } else {
-        handle_http(
-            stream,
-            peer,
-            dispatcher,
-            resolver,
-            metrics,
-            vlan_cidrs,
-            vlan_dialer,
-        )
-        .await
+        handle_http(stream, peer, context, pinned).await
     }
 }
 
 async fn handle_socks5(
     mut stream: TcpStream,
     peer: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-    vlan_dialer: VlanDialerSlot,
+    context: &LocalProxyContext,
+    pinned: Option<crate::routing::PolicyTarget>,
 ) -> io::Result<()> {
     let mut header = [0u8; 2];
     tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut header))
@@ -392,24 +436,14 @@ async fn handle_socks5(
         let _ = stream.write_all(&socks5_reply(0x08)).await;
         return Ok(());
     };
-    let Some(mut upstream) = open_routed(
-        &target,
-        peer,
-        "SOCKS5",
-        &dispatcher,
-        &resolver,
-        &metrics,
-        &vlan_cidrs,
-        &vlan_dialer,
-    )
-    .await
+    let Some(mut upstream) = open_routed(&target, peer, "SOCKS5", context, pinned.as_ref()).await
     else {
         let _ = stream.write_all(&socks5_reply(0x02)).await;
         return Ok(());
     };
     let _ = &mut upstream;
     stream.write_all(&socks5_reply(0x00)).await?;
-    relay_counted(stream, upstream, &metrics).await
+    relay_counted(stream, upstream, &context.metrics).await
 }
 
 async fn read_socks5_target(stream: &mut TcpStream, atyp: u8) -> io::Result<Option<RequestTarget>> {
@@ -456,11 +490,8 @@ fn socks5_reply(code: u8) -> [u8; 10] {
 async fn handle_http(
     mut stream: TcpStream,
     peer: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-    vlan_dialer: VlanDialerSlot,
+    context: &LocalProxyContext,
+    pinned: Option<crate::routing::PolicyTarget>,
 ) -> io::Result<()> {
     let Some((header_bytes, leftover)) = read_http_header(&mut stream).await? else {
         return Ok(());
@@ -485,17 +516,7 @@ async fn handle_http(
             return Ok(());
         };
         let target = RequestTarget::from_host_port(&host, port);
-        let Some(upstream) = open_routed(
-            &target,
-            peer,
-            "HTTP",
-            &dispatcher,
-            &resolver,
-            &metrics,
-            &vlan_cidrs,
-            &vlan_dialer,
-        )
-        .await
+        let Some(upstream) = open_routed(&target, peer, "HTTP", context, pinned.as_ref()).await
         else {
             let _ = stream
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -507,9 +528,9 @@ async fn handle_http(
             .await?;
         if !leftover.is_empty() {
             // Re-inject pipelined bytes sent immediately after CONNECT headers.
-            return relay_counted_with_prefix(stream, upstream, &leftover, &metrics).await;
+            return relay_counted_with_prefix(stream, upstream, &leftover, &context.metrics).await;
         }
-        return relay_counted(stream, upstream, &metrics).await;
+        return relay_counted(stream, upstream, &context.metrics).await;
     }
 
     let Ok(parsed) = url::Url::parse(uri) else {
@@ -526,17 +547,7 @@ async fn handle_http(
     };
     let port = parsed.port().unwrap_or(80);
     let target = RequestTarget::from_host_port(host, port);
-    let Some(mut upstream) = open_routed(
-        &target,
-        peer,
-        "HTTP",
-        &dispatcher,
-        &resolver,
-        &metrics,
-        &vlan_cidrs,
-        &vlan_dialer,
-    )
-    .await
+    let Some(mut upstream) = open_routed(&target, peer, "HTTP", context, pinned.as_ref()).await
     else {
         let _ = stream
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -545,17 +556,19 @@ async fn handle_http(
     };
     let origin = rewrite_http_request(method, &parsed, version, lines);
     upstream.write_all(&origin).await?;
-    metrics
+    context
+        .metrics
         .bytes_from_lan
         .fetch_add(origin.len() as u64, Ordering::Relaxed);
     if !leftover.is_empty() {
         upstream.write_all(&leftover).await?;
-        metrics
+        context
+            .metrics
             .bytes_from_lan
             .fetch_add(leftover.len() as u64, Ordering::Relaxed);
     }
     upstream.flush().await?;
-    relay_counted(stream, upstream, &metrics).await
+    relay_counted(stream, upstream, &context.metrics).await
 }
 
 fn rewrite_http_request<'a>(
@@ -658,62 +671,77 @@ async fn dial_vlan_bypass(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn open_routed(
     target: &RequestTarget,
     peer: SocketAddr,
     inbound: &str,
-    dispatcher: &Arc<Dispatcher>,
-    resolver: &Arc<Resolver>,
-    metrics: &Metrics,
-    vlan_cidrs: &VlanPriorityCidrs,
-    vlan_dialer: &VlanDialerSlot,
+    context: &LocalProxyContext,
+    pinned: Option<&crate::routing::PolicyTarget>,
 ) -> Option<xp_transport::Flow> {
     // Highest-priority zero-DNS bypass for literal IP targets matching mounted or
     // local-overlap-suspended Virtual LAN CIDRs. Explicitly skips `SocketProtector`.
-    if let RequestTarget::Ip(ip, port) = *target {
-        let cidrs = vlan_cidrs.load();
+    if pinned.is_none()
+        && let RequestTarget::Ip(ip, port) = *target
+    {
+        let cidrs = context.vlan_cidrs.load();
         if ip_matches_vlan_cidrs(ip, &cidrs) {
-            return dial_vlan_bypass(ip, port, inbound, metrics, vlan_dialer).await;
+            return dial_vlan_bypass(ip, port, inbound, &context.metrics, &context.vlan_dialer)
+                .await;
         }
     }
-    let snapshot = dispatcher.snapshot();
-    let context = FlowContext {
-        dest: target.initial_dest(),
-        port: target.port(),
-        domain: target.initial_domain(),
-        src: Some(peer.ip()),
-        src_port: Some(peer.port()),
-        network: "tcp",
-        inbound,
-        process: None,
+    let snapshot = context.dispatcher.snapshot();
+    let (decision, resolved_dest) = if let Some(pinned) = pinned {
+        (snapshot.decide_pinned(pinned), None)
+    } else {
+        let flow = FlowContext {
+            dest: target.initial_dest(),
+            port: target.port(),
+            domain: target.initial_domain(),
+            src: Some(peer.ip()),
+            src_port: Some(peer.port()),
+            network: "tcp",
+            inbound,
+            process: None,
+        };
+        snapshot
+            .decide_routed_async(flow, |host| {
+                let resolver = Arc::clone(&context.resolver);
+                let dispatcher = Arc::clone(&context.dispatcher);
+                async move { resolver.resolve_ip(&host, &dispatcher).await }
+            })
+            .await
     };
-    let (decision, resolved_dest) = snapshot
-        .decide_routed_async(context, |host| {
-            let resolver = Arc::clone(resolver);
-            let dispatcher = Arc::clone(dispatcher);
-            async move { resolver.resolve_ip(&host, &dispatcher).await }
-        })
-        .await;
     // In `rule` mode, if a non-`no-resolve` rule triggered controlled lazy resolution and the
     // resolved IP matches a priority Virtual LAN CIDR, override any `Proxy`/`Reject` decision and
     // dial the literal IP directly without `SocketProtector` (never calling host `lookup_host`).
-    if let Some(resolved_ip) = resolved_dest {
-        let cidrs = vlan_cidrs.load();
+    if pinned.is_none()
+        && let Some(resolved_ip) = resolved_dest
+    {
+        let cidrs = context.vlan_cidrs.load();
         if ip_matches_vlan_cidrs(resolved_ip, &cidrs) {
-            return dial_vlan_bypass(resolved_ip, target.port(), inbound, metrics, vlan_dialer)
-                .await;
+            return dial_vlan_bypass(
+                resolved_ip,
+                target.port(),
+                inbound,
+                &context.metrics,
+                &context.vlan_dialer,
+            )
+            .await;
         }
     }
     let dial_target = Target::new(target.host_string(), target.port());
     match &decision.target {
         ResolvedTarget::Reject => {
-            metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
+            context
+                .metrics
+                .rejected_flows
+                .fetch_add(1, Ordering::Relaxed);
             None
         }
         ResolvedTarget::Direct => {
-            metrics.direct_flows.fetch_add(1, Ordering::Relaxed);
-            match dispatcher
+            context.metrics.direct_flows.fetch_add(1, Ordering::Relaxed);
+            match context
+                .dispatcher
                 .connect_routed_flow(&snapshot, &dial_target, &decision, resolved_dest)
                 .await
             {
@@ -728,9 +756,10 @@ async fn open_routed(
             }
         }
         _ => {
-            metrics.proxy_flows.fetch_add(1, Ordering::Relaxed);
+            context.metrics.proxy_flows.fetch_add(1, Ordering::Relaxed);
             // Always preserve the original hostname for proxied upstreams.
-            match dispatcher
+            match context
+                .dispatcher
                 .connect_routed_flow(&snapshot, &dial_target, &decision, None)
                 .await
             {

@@ -167,6 +167,165 @@ rules:
     }
 }
 
+#[test]
+fn local_inbound_settings_rows_and_callbacks_update_session() {
+    use slint::Model;
+
+    let _sw = init_headless_platform();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let cfg_path = scratch_config();
+    let session = Arc::new(Mutex::new(
+        ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).expect("session"),
+    ));
+    let sample = r#"
+mode: rule
+proxies:
+  - name: HK-01
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+rules:
+  - MATCH,HK-01
+"#;
+    rt.block_on(async {
+        session
+            .lock()
+            .await
+            .import_text_or_url(sample)
+            .await
+            .expect("import");
+    });
+    let key = rt.block_on(async {
+        session
+            .lock()
+            .await
+            .snapshot_view(false)
+            .local_inbounds
+            .iter()
+            .find(|entry| entry.key.starts_with("ap:"))
+            .expect("access point entry")
+            .key
+            .clone()
+    });
+    let win = MainWindow::new().expect("create main window");
+    let controller = UiController::new(
+        &win,
+        Arc::clone(&session),
+        rt.handle().clone(),
+        None,
+        UiOptions::default(),
+    );
+    controller.refresh_now();
+    win.set_active_screen("settings".into());
+
+    let find_row = |key: &str| {
+        let rows = win.get_local_inbounds();
+        (0..rows.row_count())
+            .filter_map(|index| rows.row_data(index))
+            .find(|item| item.key.as_str() == key)
+            .unwrap_or_else(|| panic!("missing row {key}"))
+    };
+    assert!(win.get_local_inbounds().row_count() >= 2);
+    let initial = find_row(&key);
+    assert!(!initial.enabled);
+    assert!(initial.port_text.is_empty());
+    assert!(!initial.allow_lan);
+
+    let wait_for = |condition: &mut dyn FnMut() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !condition() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(condition(), "condition timed out");
+    };
+
+    win.invoke_toggle_local_inbound(key.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .local_inbounds
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.enabled && !entry.port_text.is_empty())
+        })
+    });
+    controller.refresh_now();
+    let enabled_row = find_row(&key);
+    assert!(enabled_row.enabled);
+    let assigned_port = enabled_row.port_text.to_string();
+    assert!(!assigned_port.is_empty());
+
+    win.invoke_toggle_local_inbound_lan(key.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .local_inbounds
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.allow_lan)
+        })
+    });
+    controller.refresh_now();
+    assert!(find_row(&key).allow_lan);
+
+    win.invoke_randomize_local_inbound_port(key.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .local_inbounds
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.port_text != assigned_port)
+        })
+    });
+    controller.refresh_now();
+    let randomized_port = find_row(&key).port_text.to_string();
+    assert_ne!(randomized_port, assigned_port);
+
+    let edited_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+    let edited_port = edited_listener
+        .local_addr()
+        .expect("edited port")
+        .port()
+        .to_string();
+    drop(edited_listener);
+    win.set_local_inbound_editing_key(key.clone().into());
+    win.set_local_inbound_port_draft(edited_port.clone().into());
+    win.invoke_save_local_inbound_port(key.clone().into(), edited_port.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .local_inbounds
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.port_text == edited_port)
+        })
+    });
+    controller.refresh_now();
+    assert_eq!(find_row(&key).port_text.as_str(), edited_port);
+
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 #[allow(dead_code, unused_imports, clippy::all)]
 mod android_slint {

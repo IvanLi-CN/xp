@@ -1,0 +1,529 @@
+//! Local mixed-proxy inbound entries and port allocation.
+
+use crate::config::{ClientConfig, Endpoint};
+use crate::ingress_config::{
+    ClientIngressConfig, LANDING_ANY_GROUP, LANDING_ANY_LABEL, LocalInboundConfig,
+    LocalInboundTarget,
+};
+use crate::routing::PolicyTarget;
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+/// An entry the local inbound list can bind a port to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInboundEntry {
+    pub key: String,
+    pub label: String,
+    pub target: LocalInboundTarget,
+    pub available: bool,
+    pub config: LocalInboundConfig,
+}
+
+/// Whether an endpoint is a current Access Point: a direct, non-chained egress entry.
+///
+/// The protocol set is not fixed; any direct, non-chained egress endpoint is an Access Point.
+pub fn is_access_point(endpoint: &Endpoint) -> bool {
+    endpoint.server.dialer_proxy.is_none()
+}
+
+pub fn target_policy_target(target: &LocalInboundTarget) -> PolicyTarget {
+    match target {
+        LocalInboundTarget::LandingAny => PolicyTarget::Group(LANDING_ANY_GROUP.to_owned()),
+        LocalInboundTarget::AccessPoint { endpoint_id, .. } => {
+            PolicyTarget::Endpoint(endpoint_id.clone())
+        }
+    }
+}
+
+pub fn landing_any_available(config: &ClientConfig) -> bool {
+    config
+        .routing
+        .proxy_groups
+        .iter()
+        .any(|group| group.name == LANDING_ANY_GROUP && !group.proxies.is_empty())
+}
+
+/// Builds the ordered entry list: `🛬 *`, current Access Points, then retained unavailable
+/// entries that still carry meaningful configuration.
+pub fn entries(config: &ClientConfig) -> Vec<LocalInboundEntry> {
+    let stored: BTreeMap<String, &LocalInboundConfig> = config
+        .ingress
+        .as_ref()
+        .into_iter()
+        .flat_map(|ingress| ingress.local_inbounds.iter())
+        .map(|entry| (entry.key(), entry))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+
+    let landing_key = LocalInboundTarget::LandingAny.key();
+    let landing_config = stored
+        .get(&landing_key)
+        .map(|entry| (*entry).clone())
+        .unwrap_or_else(|| LocalInboundConfig {
+            target: LocalInboundTarget::LandingAny,
+            enabled: false,
+            port: None,
+            allow_lan: false,
+        });
+    seen.insert(landing_key.clone());
+    out.push(LocalInboundEntry {
+        key: landing_key,
+        label: LANDING_ANY_LABEL.to_owned(),
+        target: LocalInboundTarget::LandingAny,
+        available: landing_any_available(config),
+        config: landing_config,
+    });
+
+    for endpoint in config
+        .endpoints
+        .iter()
+        .filter(|endpoint| is_access_point(endpoint))
+    {
+        let target = LocalInboundTarget::AccessPoint {
+            endpoint_id: endpoint.id.clone(),
+            name: endpoint.name.clone(),
+        };
+        let key = target.key();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let entry_config = stored
+            .get(&key)
+            .map(|entry| {
+                let mut entry = (*entry).clone();
+                entry.target = target.clone();
+                entry
+            })
+            .unwrap_or_else(|| LocalInboundConfig {
+                target: target.clone(),
+                enabled: false,
+                port: None,
+                allow_lan: false,
+            });
+        out.push(LocalInboundEntry {
+            key,
+            label: endpoint.name.clone(),
+            target,
+            available: true,
+            config: entry_config,
+        });
+    }
+
+    let mut retained: Vec<LocalInboundConfig> = config
+        .ingress
+        .as_ref()
+        .into_iter()
+        .flat_map(|ingress| ingress.local_inbounds.iter())
+        .filter(|entry| !seen.contains(&entry.key()))
+        .filter(|entry| entry.enabled || entry.port.is_some() || entry.allow_lan)
+        .cloned()
+        .collect();
+    retained.sort_by_key(|a| (a.target.label(), a.key()));
+    for entry_config in retained {
+        let target = entry_config.target.clone();
+        out.push(LocalInboundEntry {
+            key: entry_config.key(),
+            label: target.label(),
+            target,
+            available: false,
+            config: entry_config,
+        });
+    }
+    out
+}
+
+pub fn find_entry(config: &ClientConfig, key: &str) -> Option<LocalInboundEntry> {
+    entries(config).into_iter().find(|entry| entry.key == key)
+}
+
+pub fn ensure_config<'a>(
+    ingress: &'a mut ClientIngressConfig,
+    entry: &LocalInboundEntry,
+) -> &'a mut LocalInboundConfig {
+    if !ingress
+        .local_inbounds
+        .iter()
+        .any(|stored| stored.key() == entry.key)
+    {
+        ingress.local_inbounds.push(entry.config.clone());
+    }
+    let stored = ingress
+        .local_inbounds
+        .iter_mut()
+        .find(|stored| stored.key() == entry.key)
+        .expect("entry inserted above");
+    stored.target = entry.target.clone();
+    stored
+}
+
+pub fn bind_addr(port: u16, allow_lan: bool) -> SocketAddr {
+    let ip = if allow_lan {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    SocketAddr::new(ip, port)
+}
+
+/// Binds a TCP listener without address reuse so an occupied port fails closed on every platform.
+pub fn bind_listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
+    match bind_with_reuse(addr, false) {
+        Ok(listener) => Ok(listener),
+        Err(first) if first.kind() == io::ErrorKind::AddrInUse && addr.port() != 0 => {
+            // An active listener must still be rejected; a TIME_WAIT socket may be reused.
+            #[cfg(unix)]
+            if !port_has_listener(addr.port(), addr.ip().is_unspecified())
+                && let Ok(listener) = bind_with_reuse(addr, true)
+            {
+                return Ok(listener);
+            }
+            Err(first).with_context(|| format!("bind local inbound {addr}"))
+        }
+        Err(error) => Err(error).with_context(|| format!("bind local inbound {addr}")),
+    }
+}
+
+fn bind_with_reuse(addr: SocketAddr, reuse: bool) -> io::Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(reuse)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+#[cfg(unix)]
+fn port_has_listener(port: u16, allow_lan: bool) -> bool {
+    let mut addresses = vec![Ipv4Addr::LOCALHOST];
+    if allow_lan {
+        addresses.extend(local_ipv4_addresses());
+    }
+    addresses.sort();
+    addresses.dedup();
+    for ip in addresses {
+        let addr = SocketAddr::new(IpAddr::V4(ip), port);
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)) {
+            Ok(_) => return true,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable
+                ) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut addresses = Vec::new();
+    // SAFETY: `getifaddrs` allocates a linked list freed by `freeifaddrs`; each node is
+    // checked for a non-null IPv4 `sockaddr` before reading it.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return addresses;
+        }
+        let mut current = list;
+        while !current.is_null() {
+            let entry = &*current;
+            if !entry.ifa_addr.is_null() && (*entry.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let sin = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                addresses.push(Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes()));
+            }
+            current = entry.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    addresses
+}
+
+/// Picks an OS-assigned port that is not reserved by the system proxy port or another entry.
+pub fn allocate_port(
+    config: &ClientConfig,
+    ignore_key: Option<&str>,
+    allow_lan: bool,
+) -> Result<u16> {
+    let mut reserved = BTreeSet::new();
+    if let Some(ingress) = config.ingress.as_ref() {
+        reserved.insert(ingress.mixed_listen.port());
+        for entry in &ingress.local_inbounds {
+            if ignore_key.is_some_and(|key| entry.key() == key) {
+                continue;
+            }
+            if let Some(port) = entry.port {
+                reserved.insert(port);
+            }
+        }
+    }
+    let bind_ip = if allow_lan {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    for _ in 0..128 {
+        let listener = bind_listener(SocketAddr::new(bind_ip, 0))?;
+        let port = listener
+            .local_addr()
+            .context("local inbound local_addr")?
+            .port();
+        if port != 0 && !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    bail!("no available local inbound port")
+}
+
+/// Validates a manually selected port against the configuration and optionally the OS.
+pub fn validate_port(
+    config: &ClientConfig,
+    key: &str,
+    port: u16,
+    allow_lan: bool,
+    check_bind: bool,
+) -> Result<()> {
+    anyhow::ensure!(port != 0, "local inbound port is 0");
+    if let Some(ingress) = config.ingress.as_ref() {
+        anyhow::ensure!(
+            port != ingress.mixed_listen.port(),
+            "port {port} conflicts with local proxy port {}",
+            ingress.mixed_listen.port()
+        );
+        for entry in &ingress.local_inbounds {
+            if entry.key() == key {
+                continue;
+            }
+            anyhow::ensure!(
+                entry.port != Some(port),
+                "port {port} conflicts with entry '{}'",
+                entry.key()
+            );
+        }
+    }
+    if check_bind {
+        let addr = bind_addr(port, allow_lan);
+        bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DnsConfig, LimitsConfig, ServerConfig, TransportConfig, TunConfig};
+    use crate::routing::RoutingConfig;
+
+    fn endpoint(
+        id: &str,
+        name: &str,
+        transport: TransportConfig,
+        dialer_proxy: Option<&str>,
+    ) -> Endpoint {
+        Endpoint {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            node_id: None,
+            node_name: None,
+            region: None,
+            server: ServerConfig {
+                address: "198.51.100.10:443".to_owned(),
+                transport,
+                dialer_proxy: dialer_proxy.map(str::to_owned),
+            },
+        }
+    }
+
+    fn config() -> ClientConfig {
+        ClientConfig {
+            schema_version: 1,
+            wan_iface: None,
+            tun: TunConfig {
+                name: "xp0".into(),
+                mtu: 1420,
+            },
+            limits: LimitsConfig {
+                max_connections: 256,
+                tcp_buffer_kib: 8,
+            },
+            dns: DnsConfig {
+                upstream: "1.1.1.1:53".into(),
+                bootstrap_upstream: None,
+                cache_entries: 128,
+            },
+            server: None,
+            endpoints: Vec::new(),
+            selected: String::new(),
+            subscription: None,
+            projection: None,
+            reality_private_key: None,
+            vlan_peer_private_key: None,
+            vlan_peer_name: None,
+            vlan_mounts: BTreeMap::new(),
+            ingress: Some(ClientIngressConfig::default()),
+            routing: RoutingConfig::default(),
+        }
+    }
+
+    fn reality() -> TransportConfig {
+        TransportConfig::Reality {
+            server_name: "example.com".into(),
+            server_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            short_id: "0123456789abcdef".into(),
+            path: "/xp".into(),
+            uuid: "00000000-0000-0000-0000-000000000000".into(),
+        }
+    }
+
+    fn hy2() -> TransportConfig {
+        TransportConfig::Hysteria2 {
+            server_name: "example.com".into(),
+            auth: "secret".into(),
+            cert_pin_sha256: None,
+            obfs_password: None,
+            allow_insecure: false,
+        }
+    }
+
+    fn ss() -> TransportConfig {
+        TransportConfig::Ss2022 {
+            server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".into(),
+            user_psk: "AgICAgICAgICAgICAgICAg==".into(),
+        }
+    }
+
+    #[test]
+    fn entries_include_landing_any_and_direct_access_points() {
+        let mut cfg = config();
+        cfg.endpoints = vec![
+            endpoint("ep-r", "us3-reality", reality(), None),
+            endpoint("ep-h", "us3-hy2", hy2(), None),
+            endpoint("ep-s", "us3-ss", ss(), None),
+            endpoint("ep-c", "us3-reality-chain", reality(), Some("🛣️ us3")),
+        ];
+        cfg.routing.proxy_groups = vec![crate::policy_groups::ProxyGroup {
+            name: LANDING_ANY_GROUP.into(),
+            kind: crate::policy_groups::GroupType::UrlTest,
+            proxies: vec!["🛬 us3".into()],
+            url: None,
+            interval: None,
+            tolerance: None,
+            timeout: None,
+            default_selected: None,
+            strategy: None,
+            lazy: true,
+            max_failed_times: None,
+            hidden: false,
+            disable_udp: false,
+        }];
+        let entries = entries(&cfg);
+        let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+        assert_eq!(labels, vec!["🛬 *", "us3-reality", "us3-hy2", "us3-ss"]);
+        assert!(entries[0].available);
+        assert!(entries[1].config.port.is_none());
+        assert!(!entries[1].config.enabled);
+    }
+
+    #[test]
+    fn removed_access_point_is_retained_when_configured() {
+        let mut cfg = config();
+        cfg.endpoints = vec![endpoint("ep-r", "us3-reality", reality(), None)];
+        let target = LocalInboundTarget::AccessPoint {
+            endpoint_id: "ep-r".into(),
+            name: "us3-reality".into(),
+        };
+        cfg.ingress
+            .as_mut()
+            .unwrap()
+            .local_inbounds
+            .push(LocalInboundConfig {
+                target,
+                enabled: true,
+                port: Some(45678),
+                allow_lan: true,
+            });
+        cfg.endpoints.clear();
+        let entries = entries(&cfg);
+        let retained = entries
+            .iter()
+            .find(|entry| entry.key == "ap:ep-r")
+            .expect("retained");
+        assert!(!retained.available);
+        assert_eq!(retained.label, "us3-reality");
+        assert_eq!(retained.config.port, Some(45678));
+        assert!(retained.config.enabled);
+    }
+
+    #[test]
+    fn allocation_and_validation_avoid_conflicts() {
+        let mut cfg = config();
+        cfg.ingress.as_mut().unwrap().mixed_listen = "127.0.0.1:40000".parse().unwrap();
+        cfg.ingress
+            .as_mut()
+            .unwrap()
+            .local_inbounds
+            .push(LocalInboundConfig {
+                target: LocalInboundTarget::LandingAny,
+                enabled: false,
+                port: Some(40001),
+                allow_lan: false,
+            });
+        let port = allocate_port(&cfg, None, false).expect("allocate");
+        assert_ne!(port, 40000);
+        assert_ne!(port, 40001);
+        let err = validate_port(&cfg, "other", 40000, false, false).unwrap_err();
+        assert!(err.to_string().contains("conflicts"));
+        let err = validate_port(&cfg, "other", 40001, false, false).unwrap_err();
+        assert!(err.to_string().contains("conflicts"));
+    }
+
+    #[tokio::test]
+    async fn pinned_decision_bypasses_rules_and_mode() {
+        let mut cfg = config();
+        cfg.endpoints = vec![
+            endpoint("ep-a", "us3-a", ss(), None),
+            endpoint("ep-b", "us3-b", ss(), None),
+        ];
+        cfg.selected = "ep-a".into();
+        cfg.routing.mode = crate::routing::RoutingMode::Direct;
+        cfg.routing.rules = vec!["MATCH,DIRECT".into()];
+        cfg.routing.proxy_groups = vec![crate::policy_groups::ProxyGroup {
+            name: LANDING_ANY_GROUP.into(),
+            kind: crate::policy_groups::GroupType::UrlTest,
+            proxies: vec!["ep-a".into(), "ep-b".into()],
+            url: None,
+            interval: None,
+            tolerance: None,
+            timeout: None,
+            default_selected: None,
+            strategy: None,
+            lazy: true,
+            max_failed_times: None,
+            hidden: false,
+            disable_udp: false,
+        }];
+        let snapshot =
+            crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
+                .await
+                .expect("snapshot");
+        let endpoint_decision = snapshot.decide_pinned(&PolicyTarget::Endpoint("ep-b".into()));
+        assert_eq!(
+            endpoint_decision.target,
+            crate::routing::ResolvedTarget::Endpoint("ep-b".into())
+        );
+        let group_decision = snapshot.decide_pinned(&PolicyTarget::Group(LANDING_ANY_GROUP.into()));
+        assert!(matches!(
+            &group_decision.target,
+            crate::routing::ResolvedTarget::Endpoint(id) if id == "ep-a" || id == "ep-b"
+        ));
+    }
+}

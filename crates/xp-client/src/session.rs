@@ -8,6 +8,7 @@ use crate::daemon_util::{
     apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
     remap_endpoint_references, usable_endpoints,
 };
+use crate::local_inbounds;
 use crate::local_proxy::{
     SharedVlanDialer, VlanDialerSlot, VlanPriorityCidrs, empty_vlan_dialer_slot,
     empty_vlan_priority_cidrs,
@@ -525,6 +526,89 @@ impl ClientSession {
         self.config.ingress.clone().unwrap_or_default()
     }
 
+    fn local_inbound_entry(&self, key: &str) -> Result<local_inbounds::LocalInboundEntry> {
+        local_inbounds::find_entry(&self.config, key)
+            .with_context(|| format!("unknown local inbound entry '{key}'"))
+    }
+
+    /// Enables or disables one local inbound entry; first enable allocates a port.
+    pub async fn set_local_inbound_enabled(&mut self, key: &str, enabled: bool) -> Result<()> {
+        let entry = self.local_inbound_entry(key)?;
+        let mut candidate = self.config.clone();
+        let allocated = if enabled && entry.config.port.is_none() {
+            Some(local_inbounds::allocate_port(
+                &candidate,
+                None,
+                entry.config.allow_lan,
+            )?)
+        } else {
+            None
+        };
+        let ingress = candidate
+            .ingress
+            .get_or_insert_with(ClientIngressConfig::default);
+        let stored = local_inbounds::ensure_config(ingress, &entry);
+        stored.enabled = enabled;
+        if let Some(port) = allocated {
+            stored.port = Some(port);
+        }
+        let assigned_port = stored.port;
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!(
+            "local inbound '{key}' {} (port={:?})",
+            if enabled { "enabled" } else { "disabled" },
+            assigned_port
+        ));
+        Ok(())
+    }
+
+    /// Edits one local inbound port; invalid or occupied ports keep the previous value.
+    pub async fn set_local_inbound_port(&mut self, key: &str, port: u16) -> Result<()> {
+        let entry = self.local_inbound_entry(key)?;
+        let mut candidate = self.config.clone();
+        if entry.config.port != Some(port) {
+            local_inbounds::validate_port(&candidate, key, port, entry.config.allow_lan, true)?;
+        }
+        let ingress = candidate
+            .ingress
+            .get_or_insert_with(ClientIngressConfig::default);
+        local_inbounds::ensure_config(ingress, &entry).port = Some(port);
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!("local inbound '{key}' port updated to {port}"));
+        Ok(())
+    }
+
+    /// Picks and applies a new available port for one local inbound entry.
+    pub async fn randomize_local_inbound_port(&mut self, key: &str) -> Result<u16> {
+        let entry = self.local_inbound_entry(key)?;
+        let port = local_inbounds::allocate_port(&self.config, None, entry.config.allow_lan)?;
+        local_inbounds::validate_port(&self.config, key, port, entry.config.allow_lan, true)?;
+        let mut candidate = self.config.clone();
+        let ingress = candidate
+            .ingress
+            .get_or_insert_with(ClientIngressConfig::default);
+        local_inbounds::ensure_config(ingress, &entry).port = Some(port);
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!("local inbound '{key}' randomized port to {port}"));
+        Ok(port)
+    }
+
+    /// Enables or disables LAN sharing for one local inbound entry.
+    pub async fn set_local_inbound_allow_lan(&mut self, key: &str, allow_lan: bool) -> Result<()> {
+        let entry = self.local_inbound_entry(key)?;
+        let mut candidate = self.config.clone();
+        let ingress = candidate
+            .ingress
+            .get_or_insert_with(ClientIngressConfig::default);
+        local_inbounds::ensure_config(ingress, &entry).allow_lan = allow_lan;
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!(
+            "local inbound '{key}' LAN sharing {}",
+            if allow_lan { "enabled" } else { "disabled" }
+        ));
+        Ok(())
+    }
+
     /// Updates optional terminal shell preferences atomically without restarting the runtime.
     pub fn update_ingress_prefs<F>(&mut self, edit: F) -> Result<()>
     where
@@ -787,6 +871,11 @@ impl ClientSession {
             .unwrap_or(0);
         let vlan_statuses = self.vlan_manager.statuses();
         let vlan_peer_public_key = self.vlan_peer_public_key();
+        let local_inbound_statuses = self
+            .runtime
+            .as_ref()
+            .map(ClientRuntime::local_inbound_statuses)
+            .unwrap_or_default();
         build_session_view(ViewInputs {
             config: &self.config,
             profile: self.profile,
@@ -799,6 +888,7 @@ impl ClientSession {
             metrics,
             vlan_statuses: &vlan_statuses,
             vlan_peer_public_key: vlan_peer_public_key.as_deref(),
+            local_inbound_statuses: &local_inbound_statuses,
         })
     }
 }
@@ -869,3 +959,7 @@ fn zero_metrics() -> MetricsSnapshot {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "local_inbound_session_tests.rs"]
+mod local_inbound_tests;

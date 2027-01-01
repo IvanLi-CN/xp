@@ -6,6 +6,8 @@
 
 - 2027-01-01：新增主题 `client-local-proxy-inbounds`（`active`、`not started`），定义客户端为
   `🛬 *` 与每个 **Access Point** 提供本地混合代理入站端口的能力。
+- 2027-01-01：主题进入实现与自动化验证阶段（`in progress`）。`ingress.local_inbounds`
+  向后兼容旧配置；本地入站监听器与系统代理端口独立，随客户端 runtime 启停。
 
 ## Replacements / Background
 
@@ -14,10 +16,13 @@
   代理入口背景一致；本主题新增逐入口端口与 **LAN Sharing** 需求。
 - 已确认的产品约束：逐入口默认关闭；首次启用自动分配端口；**LAN Sharing** 默认关闭且仅限
   局域网；随机端口立即生效；目标不可用时保留配置并停用。
+- `🛬 *` 当前绑定 `PolicyTarget::Group("🔒 落地")`；**Access Point** 按直接、非链式 endpoint
+  单点分类。LAN Sharing 使用 IPv4 通配监听并由接受阶段的对端过滤限制在局域网地址范围。
 
 ## Related Changes
 
-- None.
+- 2027-01-01：实现逐 Entry 本地混合代理入站端口、端口分配/校验、LAN Sharing、运行时状态与
+  设置页交互；视觉证据待捕获。
 
 ## References
 

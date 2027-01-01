@@ -1,5 +1,9 @@
 use super::*;
-use crate::config::{DnsConfig, LimitsConfig, ProjectedQuotaReset, ProjectionState};
+use crate::config::{
+    DnsConfig, Endpoint, LimitsConfig, ProjectedQuotaReset, ProjectionState, ServerConfig,
+    TransportConfig,
+};
+use crate::ingress_config::{ClientIngressConfig, LocalInboundConfig, LocalInboundTarget};
 use crate::packet_io::memory;
 use crate::routing::{RoutingConfig, RoutingMode};
 use std::io;
@@ -145,6 +149,133 @@ async fn start_failure_on_occupied_port_does_not_leak_health_task() {
     .err()
     .expect("occupied port must fail");
     assert!(format!("{err:#}").contains("bind local proxy"), "{err:#}");
+    drop(occupied);
+}
+
+fn local_inbound_endpoint(id: &str, name: &str) -> Endpoint {
+    Endpoint {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: ServerConfig {
+            address: "127.0.0.1:1".to_owned(),
+            transport: TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".to_owned(),
+            },
+            dialer_proxy: None,
+        },
+    }
+}
+
+fn local_inbound_entry(id: &str, name: &str, port: u16, enabled: bool) -> LocalInboundConfig {
+    LocalInboundConfig {
+        target: LocalInboundTarget::AccessPoint {
+            endpoint_id: id.to_owned(),
+            name: name.to_owned(),
+        },
+        enabled,
+        port: Some(port),
+        allow_lan: false,
+    }
+}
+
+async fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
+    listener.local_addr().expect("temp addr").port()
+}
+
+#[tokio::test]
+async fn local_inbounds_bind_reconcile_and_restore_across_restart() {
+    let port = free_loopback_port().await;
+    let mut cfg = base_config();
+    cfg.endpoints = vec![local_inbound_endpoint("ep-1", "us3-a")];
+    cfg.selected = "ep-1".into();
+    cfg.ingress = Some(ClientIngressConfig {
+        local_inbounds: vec![local_inbound_entry("ep-1", "us3-a", port, true)],
+        ..Default::default()
+    });
+    let options = || RuntimeOptions {
+        profile: ResourceProfile::Soft,
+        protector: None,
+        local_proxy_listen: None,
+        vlan_priority_cidrs: None,
+        vlan_tcp_dialer: None,
+    };
+    let runtime = ClientRuntime::start(&cfg, options()).await.expect("start");
+    assert!(runtime.local_proxy_addr().is_none());
+    assert!(matches!(
+        runtime.local_inbound_statuses().get("ap:ep-1"),
+        Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == port
+    ));
+
+    cfg.ingress.as_mut().expect("ingress").local_inbounds[0].enabled = false;
+    runtime.reload(&cfg).await.expect("reload disable");
+    assert!(runtime.local_inbound_statuses().is_empty());
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("disabled port must be released");
+
+    cfg.ingress.as_mut().expect("ingress").local_inbounds[0].enabled = true;
+    runtime.reload(&cfg).await.expect("reload enable");
+    assert!(matches!(
+        runtime.local_inbound_statuses().get("ap:ep-1"),
+        Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == port
+    ));
+    runtime.shutdown().await;
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("shutdown port must be released");
+
+    let restarted = ClientRuntime::start(&cfg, options())
+        .await
+        .expect("restart");
+    assert!(matches!(
+        restarted.local_inbound_statuses().get("ap:ep-1"),
+        Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == port
+    ));
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn occupied_local_inbound_port_reports_error_without_blocking_others() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy");
+    let occupied_port = occupied.local_addr().expect("occupied addr").port();
+    let free_port = free_loopback_port().await;
+    let mut cfg = base_config();
+    cfg.endpoints = vec![
+        local_inbound_endpoint("ep-1", "us3-a"),
+        local_inbound_endpoint("ep-2", "us3-b"),
+    ];
+    cfg.selected = "ep-1".into();
+    cfg.ingress = Some(ClientIngressConfig {
+        local_inbounds: vec![
+            local_inbound_entry("ep-1", "us3-a", occupied_port, true),
+            local_inbound_entry("ep-2", "us3-b", free_port, true),
+        ],
+        ..Default::default()
+    });
+    let runtime = ClientRuntime::start(
+        &cfg,
+        RuntimeOptions {
+            profile: ResourceProfile::Soft,
+            protector: None,
+            local_proxy_listen: Some("127.0.0.1:0".parse().unwrap()),
+            vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
+        },
+    )
+    .await
+    .expect("start with one occupied local inbound");
+    assert!(runtime.local_proxy_addr().is_some());
+    let statuses = runtime.local_inbound_statuses();
+    assert!(matches!(
+        statuses.get("ap:ep-1"),
+        Some(LocalInboundRuntimeStatus::Error(error)) if !error.is_empty()
+    ));
+    assert!(matches!(
+        statuses.get("ap:ep-2"),
+        Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == free_port
+    ));
+    runtime.shutdown().await;
     drop(occupied);
 }
 

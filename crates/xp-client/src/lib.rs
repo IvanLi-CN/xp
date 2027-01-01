@@ -20,6 +20,7 @@ mod fetch_proxy;
 pub mod health;
 pub mod http;
 pub mod ingress_config;
+pub mod local_inbounds;
 pub mod local_proxy;
 pub mod metrics;
 pub mod netstack;

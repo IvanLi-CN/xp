@@ -28,7 +28,165 @@ pub(crate) fn bind_prefs_and_import_callbacks(
         win_weak.clone(),
         tray_weak.clone(),
     );
+    bind_local_inbound_callbacks(
+        window,
+        Arc::clone(&session),
+        rt.clone(),
+        Arc::clone(&filters),
+        win_weak.clone(),
+        tray_weak.clone(),
+    );
     bind_shell_pref_callbacks(window, session, rt, hooks, filters, win_weak, tray_weak);
+}
+
+fn bind_local_inbound_callbacks(
+    window: &MainWindow,
+    session: Arc<AsyncMutex<ClientSession>>,
+    rt: Handle,
+    filters: Arc<Mutex<UiFilterState>>,
+    win_weak: slint::Weak<MainWindow>,
+    tray_weak: OptionalTray,
+) {
+    {
+        let (s, r, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_toggle_local_inbound(move |key| {
+            let key = key.to_string();
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let enabled = guard
+                    .snapshot_view(false)
+                    .local_inbounds
+                    .into_iter()
+                    .find(|entry| entry.key == key)
+                    .is_some_and(|entry| entry.enabled);
+                let res = guard.set_local_inbound_enabled(&key, !enabled).await;
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                if let Err(err) = res {
+                    toast_on_ui(w, &format!("切换本地入站失败：{err}"));
+                }
+            });
+        });
+    }
+    {
+        let (s, r, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_save_local_inbound_port(move |key, raw| {
+            let key = key.to_string();
+            let raw = raw.to_string();
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let parsed = raw
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| anyhow::anyhow!("端口必须是 1-65535 的数字"));
+                let mut guard = s.lock().await;
+                let res = match parsed {
+                    Ok(port) => guard.set_local_inbound_port(&key, port).await,
+                    Err(err) => Err(err),
+                };
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(()) => {
+                        let key = key.clone();
+                        let w_clear = w.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = w_clear.upgrade()
+                                && win.get_local_inbound_editing_key().as_str() == key
+                            {
+                                win.set_local_inbound_editing_key("".into());
+                                win.set_local_inbound_port_draft("".into());
+                            }
+                        });
+                        toast_on_ui(w, "端口已更新");
+                    }
+                    Err(err) => toast_on_ui(w, &format!("保存端口失败：{err}")),
+                }
+            });
+        });
+    }
+    {
+        let (s, r, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_randomize_local_inbound_port(move |key| {
+            let key = key.to_string();
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let res = guard.randomize_local_inbound_port(&key).await;
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(port) => toast_on_ui(w, &format!("已随机分配端口 {port}")),
+                    Err(err) => toast_on_ui(w, &format!("随机分配端口失败：{err}")),
+                }
+            });
+        });
+    }
+    {
+        let (s, r, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_toggle_local_inbound_lan(move |key| {
+            let key = key.to_string();
+            let s = Arc::clone(&s);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let mut guard = s.lock().await;
+                let allow_lan = guard
+                    .snapshot_view(false)
+                    .local_inbounds
+                    .into_iter()
+                    .find(|entry| entry.key == key)
+                    .is_some_and(|entry| entry.allow_lan);
+                let res = guard.set_local_inbound_allow_lan(&key, !allow_lan).await;
+                let view = guard.snapshot_view(false);
+                drop(guard);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(()) if !allow_lan => toast_on_ui(w, "已开启局域网共享（无认证）"),
+                    Ok(()) => toast_on_ui(w, "已关闭局域网共享"),
+                    Err(err) => toast_on_ui(w, &format!("切换局域网共享失败：{err}")),
+                }
+            });
+        });
+    }
 }
 
 fn bind_subscription_callbacks(
