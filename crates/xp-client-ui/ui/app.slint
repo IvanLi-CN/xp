@@ -113,6 +113,13 @@ export component MainWindow inherits Window {
     in property <int> disallowed-app-count: 0;
     in-out property <string> disallowed-apps-draft: "";
     in property <string> mixed-listen: "127.0.0.1:7890";
+    in property <string> mixed-listen-bind: "127.0.0.1:7890";
+    in property <string> mixed-listen-port-text: "7890";
+    in property <bool> mixed-listen-allow-lan: false;
+    in property <string> mixed-listen-status-text: "未连接";
+    in property <string> mixed-listen-status-tone: "muted";
+    in-out property <bool> mixed-listen-editing: false;
+    in-out property <string> mixed-listen-port-draft: "";
     in-out property <string> import-input: "";
     in property <string> onboard-error: "";
     in property <bool> onboard-busy: false;
@@ -144,6 +151,9 @@ export component MainWindow inherits Window {
     callback toggle-low-memory();
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
+    callback save-mixed-listen-port(string);
+    callback randomize-mixed-listen-port();
+    callback toggle-mixed-listen-lan();
     callback select-theme(string);
     callback toggle-local-inbound(string);
     callback save-local-inbound-port(string, string);
@@ -273,6 +283,13 @@ export component MainWindow inherits Window {
         disallowed-app-count: root.disallowed-app-count;
         disallowed-apps-draft <=> root.disallowed-apps-draft;
         mixed-listen: root.mixed-listen;
+        mixed-listen-bind: root.mixed-listen-bind;
+        mixed-listen-port-text: root.mixed-listen-port-text;
+        mixed-listen-allow-lan: root.mixed-listen-allow-lan;
+        mixed-listen-status-text: root.mixed-listen-status-text;
+        mixed-listen-status-tone: root.mixed-listen-status-tone;
+        mixed-listen-editing <=> root.mixed-listen-editing;
+        mixed-listen-port-draft <=> root.mixed-listen-port-draft;
         theme-mode: root.theme-mode;
 
         go-back => { root.active-screen = "home"; }
@@ -285,6 +302,9 @@ export component MainWindow inherits Window {
         toggle-low-memory => { root.toggle-low-memory(); }
         save-disallowed-apps(raw) => { root.save-disallowed-apps(raw); }
         copy-proxy-cmd => { root.copy-proxy-cmd(); }
+        save-mixed-listen-port(port) => { root.save-mixed-listen-port(port); }
+        randomize-mixed-listen-port => { root.randomize-mixed-listen-port(); }
+        toggle-mixed-listen-lan => { root.toggle-mixed-listen-lan(); }
         select-theme(mode) => { root.select-theme(mode); }
         toggle-local-inbound(key) => { root.toggle-local-inbound(key); }
         save-local-inbound-port(key, port) => { root.save-local-inbound-port(key, port); }

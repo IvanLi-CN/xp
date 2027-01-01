@@ -122,10 +122,60 @@ pub async fn spawn_with_vlan_dialer(
     vlan_cidrs: VlanPriorityCidrs,
     vlan_dialer: VlanDialerSlot,
 ) -> Result<LocalProxyHandle> {
-    ensure!(
-        listen.ip().is_loopback(),
-        "local proxy listen {listen} must be a loopback address"
-    );
+    spawn_mixed_proxy(
+        listen,
+        false,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
+    )
+    .await
+}
+
+/// Binds the system proxy mixed listener, optionally sharing it on the LAN.
+pub async fn spawn_system_proxy_with_vlan_dialer(
+    listen: SocketAddr,
+    allow_lan: bool,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
+) -> Result<LocalProxyHandle> {
+    spawn_mixed_proxy(
+        listen,
+        allow_lan,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
+    )
+    .await
+}
+
+async fn spawn_mixed_proxy(
+    listen: SocketAddr,
+    allow_lan: bool,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
+) -> Result<LocalProxyHandle> {
+    if allow_lan {
+        ensure!(
+            listen.ip().is_unspecified(),
+            "local proxy listen {listen} must be unspecified for LAN sharing"
+        );
+    } else {
+        ensure!(
+            listen.ip().is_loopback(),
+            "local proxy listen {listen} must be a loopback address"
+        );
+    }
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind local proxy {listen}"))?;
@@ -140,7 +190,7 @@ pub async fn spawn_with_vlan_dialer(
             vlan_cidrs,
             vlan_dialer,
         },
-        false,
+        allow_lan,
         None,
     ))
 }
@@ -218,13 +268,61 @@ pub fn spawn_with_listener_and_vlan_dialer(
     vlan_cidrs: VlanPriorityCidrs,
     vlan_dialer: VlanDialerSlot,
 ) -> Result<LocalProxyHandle> {
+    spawn_listener_with_vlan_dialer(
+        std_listener,
+        false,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
+    )
+}
+
+/// Adopts a loopback or LAN-shared system proxy listener.
+pub fn spawn_with_listener_and_vlan_dialer_and_lan(
+    std_listener: std::net::TcpListener,
+    allow_lan: bool,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
+) -> Result<LocalProxyHandle> {
+    spawn_listener_with_vlan_dialer(
+        std_listener,
+        allow_lan,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
+    )
+}
+
+fn spawn_listener_with_vlan_dialer(
+    std_listener: std::net::TcpListener,
+    allow_lan: bool,
+    dispatcher: Arc<Dispatcher>,
+    resolver: Arc<Resolver>,
+    metrics: Arc<Metrics>,
+    vlan_cidrs: VlanPriorityCidrs,
+    vlan_dialer: VlanDialerSlot,
+) -> Result<LocalProxyHandle> {
     let addr = std_listener
         .local_addr()
         .context("local proxy local_addr")?;
-    ensure!(
-        addr.ip().is_loopback(),
-        "local proxy listen {addr} must be a loopback address"
-    );
+    if allow_lan {
+        ensure!(
+            addr.ip().is_unspecified(),
+            "local proxy listen {addr} must be unspecified for LAN sharing"
+        );
+    } else {
+        ensure!(
+            addr.ip().is_loopback(),
+            "local proxy listen {addr} must be a loopback address"
+        );
+    }
     std_listener
         .set_nonblocking(true)
         .context("set local proxy listener nonblocking")?;
@@ -239,7 +337,7 @@ pub fn spawn_with_listener_and_vlan_dialer(
             vlan_cidrs,
             vlan_dialer,
         },
-        false,
+        allow_lan,
         None,
     ))
 }

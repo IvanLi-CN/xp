@@ -441,6 +441,25 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
         win.set_disallowed_apps_draft(view.disallowed_apps.join(", ").into());
     }
     win.set_mixed_listen(view.mixed_listen.to_string().into());
+    let mixed_bind = if view.mixed_listen_allow_lan {
+        format!("0.0.0.0:{}", view.mixed_listen.port())
+    } else {
+        view.mixed_listen.to_string()
+    };
+    win.set_mixed_listen_bind(mixed_bind.clone().into());
+    win.set_mixed_listen_port_text(view.mixed_listen.port().to_string().into());
+    win.set_mixed_listen_allow_lan(view.mixed_listen_allow_lan);
+    let (mixed_status, mixed_tone) = if view.connecting {
+        ("连接中".to_owned(), "warn")
+    } else if !view.connected {
+        ("未连接".to_owned(), "muted")
+    } else if view.ingress_mode == ClientIngressMode::Tun {
+        ("TUN 模式".to_owned(), "muted")
+    } else {
+        (format!("监听中 · {mixed_bind}"), "ok")
+    };
+    win.set_mixed_listen_status_text(mixed_status.into());
+    win.set_mixed_listen_status_tone(mixed_tone.into());
     win.set_onboard_error(state.onboard_error.clone().into());
     win.set_onboard_busy(state.onboard_busy);
 }

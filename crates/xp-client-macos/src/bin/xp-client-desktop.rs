@@ -159,7 +159,8 @@ impl PlatformHooks for MacosHostHooks {
                 if self.sandbox_host {
                     return Ok(());
                 }
-                if let Some(listen) = mixed_listen {
+                if mixed_listen.is_some() {
+                    let listen = session.mixed_listen();
                     let bypass = self.vlan_host.current_bypass_domains();
                     self.proxy_mgr.enable_for(listen, &bypass)?;
                     xp_client::client_log::info(format!(
@@ -197,9 +198,9 @@ impl PlatformHooks for MacosHostHooks {
                 let utun_name = helper.utun_name().to_owned();
                 let utun_io = UtunPacketIo::new(utun_fd, usize::from(mtu))?;
                 session.attach_packet_io(utun_io)?;
-                // Keep 127.0.0.1:7890 listening (without enabling system proxy) so existing
-                // proxy-aware clients and mid-switch pools do not hit ECONNREFUSED in TUN mode.
-                if let Ok(listener) = std::net::TcpListener::bind(session.mixed_listen()) {
+                // Keep the local mixed proxy listening (without enabling system proxy) so
+                // existing proxy-aware clients do not hit ECONNREFUSED in TUN mode.
+                if let Ok(listener) = std::net::TcpListener::bind(session.mixed_bind_addr()) {
                     let _ = session.attach_local_proxy(listener);
                 }
                 xp_client::client_log::info(format!(

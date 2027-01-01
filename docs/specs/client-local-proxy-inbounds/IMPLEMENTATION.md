@@ -35,10 +35,15 @@
     客户端未运行时监听器随 runtime 关闭，重启按配置恢复；单个 Entry 绑定失败不影响其他 Entry。
   - `REQ-CLPI-008`：未修改 `🛬 {base}` 落地组、**Access Point** 或订阅投影语义；未新增公网代理、认证、远程
     管理、协议扩展或按程序自动匹配。
+  - `REQ-CLPI-009` / `REQ-CLPI-010`：系统代理入站端口使用 `ingress.mixed_listen` 与
+    `ingress.mixed_listen_allow_lan`；`session.rs` 提供端口编辑、随机与局域网共享开关，
+    `local_inbounds.rs` 校验与本地入站端口冲突并分配可用端口；`local_proxy.rs` 支持回环或 IPv4
+    通配监听并沿用局域网对端过滤；连接中切换会断开并按新配置重连，系统代理配置仍写入回环地址；
+    设置页提供独立系统代理入站卡片，含端口编辑/随机、状态与一个局域网共享开关。
 - Verification commands:
   - `cargo fmt --all -- --check`
   - `cargo clippy -p xp-client -p xp-client-ui --all-targets -- -D warnings`
-  - `cargo test -p xp-client`（342 passed）
+  - `cargo test -p xp-client`（345 passed）
   - `cargo test -p xp-client-ui`（7 passed）
   - `bun run check:style-budget`
   - `bunx --no-install dprint check`
@@ -49,7 +54,8 @@
     逐次确认 `target_program` 与范围。
 - Rollout facts:
   - 配置字段 `ingress.local_inbounds` 默认空列表并在为空时省略序列化；`ingress.local_inbound_allow_lan`
-    默认 `false` 并在为 `false` 时省略序列化；旧配置中的逐 Entry `allow_lan` 字段不再使用。
+    默认 `false` 并在为 `false` 时省略序列化；`ingress.mixed_listen_allow_lan` 默认 `false`
+    并在为 `false` 时省略序列化；旧配置中的逐 Entry `allow_lan` 字段不再使用。
   - Entry key 为 `ap:<endpoint_id>` 或 `landing:<group_name>`；列表枚举当前可见的
     `🛬 {base}` 落地组与当前 **Access Point**，不包含字面 `🛬 *` 占位或 `🔒 落地` /
     `🤯 落地` 聚合组。**Access Point** 由 `local_inbounds::is_access_point` 单点分类为
@@ -60,15 +66,17 @@
     `TIME_WAIT` 端口，避免重启恢复失败。
   - 全局 LAN Sharing 开启时全部本地入站绑定 IPv4 通配地址，由接受阶段的对端地址过滤保证不向
     公网提供代理服务；未新增 IPv6 监听器。
+  - 系统代理入站端口局域网共享开启时绑定 `0.0.0.0`，但系统代理设置与终端代理命令仍使用
+    `127.0.0.1`；TUN 模式下的兼容本地代理监听同样遵循该开关。
 - Remaining Gaps:
   - 真实应用窗口视觉证据待捕获；需要主人授权捕获目标程序与范围。
   - LAN Sharing 的 IPv6 监听地址未实现；当前只监听 IPv4 通配地址。
 
 ## Coverage / rollout summary
 
-- 代码覆盖全部 `REQ-CLPI-001..008`；自动化测试覆盖 Entry 枚举、默认关闭、首次启用、停用保留、
-  端口冲突/占用、随机、全局 LAN 过滤与全部监听器重绑、目标移除/恢复、运行时启停/重启恢复、
-  固定出口 fail-closed 和 Slint 设置页回调。
+- 代码覆盖全部 `REQ-CLPI-001..010`；自动化测试覆盖 Entry 枚举、默认关闭、首次启用、停用保留、
+  端口冲突/占用、随机、全局 LAN 过滤与全部监听器重绑、系统代理端口编辑/随机/局域网共享与
+  通配监听、目标移除/恢复、运行时启停/重启恢复、固定出口 fail-closed 和 Slint 设置页回调。
 - light/dark headless Slint 设置页渲染快照已落盘；真实应用窗口视觉证据待主人授权捕获。
 
 ## Related Changes
@@ -77,6 +85,7 @@
 - 2027-01-01：按产品反馈为全部当前 `🛬 {base}` 落地组与 Access Point 提供端口，移除字面
   `🛬 *` 占位行，并将设置行压缩为两行、补充图标化控件与状态圆点。
 - 2027-01-01：按产品反馈将局域网共享改为列表顶部唯一全局开关，每个 Entry 仅保留一个启用开关。
+- 2027-01-01：按产品反馈补充系统代理入站端口的编辑/随机与独立局域网共享开关。
 
 ## References
 

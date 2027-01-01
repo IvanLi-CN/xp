@@ -184,6 +184,74 @@ pub fn local_inbound_allow_lan(config: &ClientConfig) -> bool {
         .is_some_and(|ingress| ingress.local_inbound_allow_lan)
 }
 
+/// Whether the system proxy inbound port accepts LAN peers.
+pub fn mixed_listen_allow_lan(config: &ClientConfig) -> bool {
+    config
+        .ingress
+        .as_ref()
+        .is_some_and(|ingress| ingress.mixed_listen_allow_lan)
+}
+
+/// Actual bind address of the system proxy inbound port.
+pub fn mixed_listen_bind_addr(config: &ClientConfig) -> SocketAddr {
+    match config.ingress.as_ref() {
+        Some(ingress) => bind_addr(ingress.mixed_listen.port(), ingress.mixed_listen_allow_lan),
+        None => SocketAddr::from((Ipv4Addr::LOCALHOST, 7890)),
+    }
+}
+
+/// Picks an OS-assigned system proxy port that conflicts with no local inbound entry.
+pub fn allocate_mixed_listen_port(config: &ClientConfig) -> Result<u16> {
+    let mut reserved = BTreeSet::new();
+    if let Some(ingress) = config.ingress.as_ref() {
+        reserved.insert(ingress.mixed_listen.port());
+        for entry in &ingress.local_inbounds {
+            if let Some(port) = entry.port {
+                reserved.insert(port);
+            }
+        }
+    }
+    let bind_ip = if mixed_listen_allow_lan(config) {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    for _ in 0..128 {
+        let listener = bind_listener(SocketAddr::new(bind_ip, 0))?;
+        let port = listener
+            .local_addr()
+            .context("system proxy local_addr")?
+            .port();
+        if port != 0 && !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    bail!("no available system proxy port")
+}
+
+/// Validates a system proxy port against local inbound entries and optionally the OS.
+pub fn validate_mixed_listen_port(
+    config: &ClientConfig,
+    port: u16,
+    check_bind: bool,
+) -> Result<()> {
+    anyhow::ensure!(port != 0, "system proxy port is 0");
+    if let Some(ingress) = config.ingress.as_ref() {
+        for entry in &ingress.local_inbounds {
+            anyhow::ensure!(
+                entry.port != Some(port),
+                "port {port} conflicts with entry '{}'",
+                entry.key()
+            );
+        }
+        if check_bind {
+            let addr = bind_addr(port, ingress.mixed_listen_allow_lan);
+            bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Binds a TCP listener without address reuse so an occupied port fails closed on every platform.
 pub fn bind_listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
     match bind_with_reuse(addr, false) {

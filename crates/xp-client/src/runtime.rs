@@ -129,8 +129,10 @@ impl ClientRuntime {
             .unwrap_or_else(local_proxy::empty_vlan_dialer_slot);
         let (local_proxy, local_proxy_addr) = match options.local_proxy_listen {
             Some(listen) => {
-                let handle = local_proxy::spawn_with_vlan_dialer(
+                let allow_lan = local_inbounds::mixed_listen_allow_lan(config);
+                let handle = local_proxy::spawn_system_proxy_with_vlan_dialer(
                     listen,
+                    allow_lan,
                     Arc::clone(&dispatcher),
                     Arc::clone(&resolver),
                     Arc::clone(&metrics),
@@ -202,11 +204,20 @@ impl ClientRuntime {
     pub fn attach_local_proxy(&self, listener: std::net::TcpListener) -> Result<SocketAddr> {
         let _guard = tokio::runtime::Handle::try_current()
             .context("attach_local_proxy requires active Tokio runtime")?;
+        let local_addr = listener.local_addr().context("local proxy local_addr")?;
+        let allow_lan = if local_addr.ip().is_unspecified() {
+            true
+        } else if local_addr.ip().is_loopback() {
+            false
+        } else {
+            anyhow::bail!("local proxy listen {local_addr} must be loopback or unspecified");
+        };
         if let Some(prev) = self.local_proxy.lock().expect("local proxy").take() {
             tokio::spawn(prev.shutdown());
         }
-        let handle = local_proxy::spawn_with_listener_and_vlan_dialer(
+        let handle = local_proxy::spawn_with_listener_and_vlan_dialer_and_lan(
             listener,
+            allow_lan,
             Arc::clone(&self.dispatcher),
             Arc::clone(&self.resolver),
             Arc::clone(&self.metrics),

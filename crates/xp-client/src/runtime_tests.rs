@@ -360,6 +360,36 @@ async fn global_lan_sharing_rebinds_all_enabled_local_inbounds() {
 }
 
 #[tokio::test]
+async fn system_proxy_lan_binding_uses_global_flag() {
+    let port = free_wildcard_port().await;
+    let mut cfg = base_config();
+    cfg.ingress = Some(ClientIngressConfig {
+        mixed_listen: format!("127.0.0.1:{port}").parse().unwrap(),
+        mixed_listen_allow_lan: true,
+        ..Default::default()
+    });
+    let listen = local_inbounds::mixed_listen_bind_addr(&cfg);
+    assert!(listen.ip().is_unspecified());
+    let runtime = ClientRuntime::start(
+        &cfg,
+        RuntimeOptions {
+            profile: ResourceProfile::Soft,
+            protector: None,
+            local_proxy_listen: Some(listen),
+            vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
+        },
+    )
+    .await
+    .expect("start");
+    assert!(matches!(
+        runtime.local_proxy_addr(),
+        Some(addr) if addr.port() == port && addr.ip().is_unspecified()
+    ));
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn occupied_local_inbound_port_reports_error_without_blocking_others() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy");
     let occupied_port = occupied.local_addr().expect("occupied addr").port();

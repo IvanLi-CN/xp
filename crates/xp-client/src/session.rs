@@ -280,6 +280,17 @@ impl ClientSession {
             .mixed_listen
     }
 
+    pub fn mixed_listen_allow_lan(&self) -> bool {
+        self.config
+            .ingress
+            .as_ref()
+            .is_some_and(|ingress| ingress.mixed_listen_allow_lan)
+    }
+
+    pub fn mixed_bind_addr(&self) -> std::net::SocketAddr {
+        local_inbounds::mixed_listen_bind_addr(&self.config)
+    }
+
     pub fn active_local_proxy_addr(&self) -> Option<std::net::SocketAddr> {
         self.runtime
             .as_ref()
@@ -293,7 +304,7 @@ impl ClientSession {
         }
         let ingress = self.config.ingress.clone().unwrap_or_default();
         let listen = match ingress.mode {
-            ClientIngressMode::SystemProxy => Some(ingress.mixed_listen),
+            ClientIngressMode::SystemProxy => Some(self.mixed_bind_addr()),
             ClientIngressMode::Tun => None,
         };
         let options = RuntimeOptions {
@@ -954,6 +965,9 @@ fn zero_metrics() -> MetricsSnapshot {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[path = "session_system_proxy.rs"]
+mod system_proxy;
 
 #[cfg(test)]
 #[path = "local_inbound_session_tests.rs"]

@@ -32,6 +32,13 @@ export component SettingsView inherits Rectangle {
     in property <bool> low-memory-hard: false;
     in property <int> disallowed-app-count: 0;
     in property <string> mixed-listen: "127.0.0.1:7890";
+    in property <string> mixed-listen-bind: "127.0.0.1:7890";
+    in property <string> mixed-listen-port-text: "7890";
+    in property <bool> mixed-listen-allow-lan: false;
+    in property <string> mixed-listen-status-text: "未连接";
+    in property <string> mixed-listen-status-tone: "muted";
+    in-out property <bool> mixed-listen-editing: false;
+    in-out property <string> mixed-listen-port-draft: "";
     in property <string> theme-mode: "auto";
     in-out property <bool> advanced-expanded: false;
     in-out property <string> disallowed-apps-draft: "";
@@ -46,6 +53,9 @@ export component SettingsView inherits Rectangle {
     callback toggle-low-memory();
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
+    callback save-mixed-listen-port(string);
+    callback randomize-mixed-listen-port();
+    callback toggle-mixed-listen-lan();
     callback select-theme(string);
     callback toggle-local-inbound(string);
     callback save-local-inbound-port(string, string);
@@ -232,6 +242,243 @@ export component SettingsView inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                     chg-ta := TouchArea { clicked => { root.open-onboard(); } }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // System Proxy Inbound
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "系统代理入站";
+                        color: Theme.fg-soft;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                    }
+                    Rectangle {
+                        border-radius: 13px;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.surface;
+                        clip: true;
+                        VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 2px;
+                            padding-bottom: 2px;
+                            spacing: 0px;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                alignment: space-between;
+                                spacing: 8px;
+                                padding-top: 9px;
+                                padding-bottom: 9px;
+                                Text {
+                                    text: "局域网共享";
+                                    color: root.mixed-listen-allow-lan
+                                        ? Theme.warn : Theme.fg-soft;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 5px;
+                                    if root.mixed-listen-allow-lan: Rectangle {
+                                        width: 40px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        background: Theme.warn-soft;
+                                        Text {
+                                            text: "无认证";
+                                            color: Theme.warn;
+                                            font-size: 9.5px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    ToggleSwitch {
+                                        checked: root.mixed-listen-allow-lan;
+                                        toggled => { root.toggle-mixed-listen-lan(); }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.line; }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: space-between;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "混合代理端口";
+                                        color: Theme.fg;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.mixed-listen-editing: HorizontalLayout {
+                                        spacing: 4px;
+                                        LineEdit {
+                                            width: 58px;
+                                            height: 24px;
+                                            text <=> root.mixed-listen-port-draft;
+                                            placeholder-text: "端口";
+                                        }
+                                        Rectangle {
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 7px;
+                                            background: Theme.accent;
+                                            IconCheck {
+                                                tint: Theme.accent-fg;
+                                                icon-size: 14px;
+                                                x: 6px;
+                                                y: 6px;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.save-mixed-listen-port(
+                                                        root.mixed-listen-port-draft,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 26px;
+                                            height: 26px;
+                                            border-radius: 7px;
+                                            background: Theme.surface-alt;
+                                            IconClose {
+                                                tint: Theme.fg-soft;
+                                                icon-size: 14px;
+                                                x: 6px;
+                                                y: 6px;
+                                            }
+                                            TouchArea {
+                                                clicked => {
+                                                    root.mixed-listen-editing = false;
+                                                    root.mixed-listen-port-draft = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !root.mixed-listen-editing: Rectangle {
+                                        width: 104px;
+                                        height: 28px;
+                                        border-radius: 8px;
+                                        background: Theme.surface-alt;
+                                        HorizontalLayout {
+                                            padding-left: 2px;
+                                            padding-right: 2px;
+                                            padding-top: 2px;
+                                            padding-bottom: 2px;
+                                            spacing: 0px;
+                                            Rectangle {
+                                                width: 48px;
+                                                height: 24px;
+                                                border-radius: 6px;
+                                                background: mixed-port-ta.has-hover
+                                                    ? Theme.accent-soft : transparent;
+                                                Text {
+                                                    text: root.mixed-listen-port-text;
+                                                    color: Theme.fg;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                                mixed-port-ta := TouchArea {
+                                                    clicked => {
+                                                        root.mixed-listen-editing = true;
+                                                        root.mixed-listen-port-draft =
+                                                            root.mixed-listen-port-text;
+                                                    }
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 26px;
+                                                height: 24px;
+                                                border-radius: 6px;
+                                                background: mixed-edit-ta.has-hover
+                                                    ? Theme.bg : transparent;
+                                                IconEdit {
+                                                    tint: Theme.fg-soft;
+                                                    icon-size: 14px;
+                                                    x: 6px;
+                                                    y: 5px;
+                                                }
+                                                mixed-edit-ta := TouchArea {
+                                                    clicked => {
+                                                        root.mixed-listen-editing = true;
+                                                        root.mixed-listen-port-draft =
+                                                            root.mixed-listen-port-text;
+                                                    }
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 26px;
+                                                height: 24px;
+                                                border-radius: 6px;
+                                                background: mixed-random-ta.has-hover
+                                                    ? Theme.bg : transparent;
+                                                IconShuffle {
+                                                    tint: Theme.fg-soft;
+                                                    icon-size: 14px;
+                                                    x: 6px;
+                                                    y: 5px;
+                                                }
+                                                mixed-random-ta := TouchArea {
+                                                    clicked => {
+                                                        root.randomize-mixed-listen-port();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 5px;
+                                    alignment: start;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        y: 8px;
+                                        background: root.mixed-listen-status-tone == "ok"
+                                            ? Theme.ok
+                                            : root.mixed-listen-status-tone == "danger"
+                                                ? Theme.danger
+                                                : root.mixed-listen-status-tone == "warn"
+                                                    ? Theme.warn
+                                                    : Theme.fg-faint;
+                                    }
+                                    Text {
+                                        text: root.mixed-listen-status-text;
+                                        color: root.mixed-listen-status-tone == "ok"
+                                            ? Theme.ok
+                                            : root.mixed-listen-status-tone == "danger"
+                                                ? Theme.danger
+                                                : root.mixed-listen-status-tone == "warn"
+                                                    ? Theme.warn
+                                                    : Theme.fg-soft;
+                                        font-size: 10.5px;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
@@ -731,7 +978,7 @@ export component SettingsView inherits Rectangle {
                             HorizontalLayout {
                                 alignment: space-between;
                                 Text {
-                                    text: "本地代理端口：" + root.mixed-listen;
+                                    text: "终端代理命令";
                                     color: Theme.fg-soft;
                                     font-size: 11.5px;
                                     vertical-alignment: center;

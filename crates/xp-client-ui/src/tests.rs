@@ -140,6 +140,7 @@ fn render_local_inbound_settings_snapshot() {
     view.subscription_title = "XP 托管订阅".into();
     view.subscription_meta = "4 个节点 · 最近更新于 2 分钟前".into();
     view.local_inbound_allow_lan = true;
+    view.mixed_listen_allow_lan = true;
     view.local_inbounds = vec![
         LocalInboundView {
             key: "landing:🛬 香港 01".into(),
@@ -447,6 +448,48 @@ rules:
     });
     controller.refresh_now();
     assert_eq!(find_row(&key).port_text.as_str(), edited_port);
+
+    let initial_mixed_port = win.get_mixed_listen_port_text().to_string();
+    assert!(!win.get_mixed_listen_allow_lan());
+    win.invoke_toggle_mixed_listen_lan();
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .mixed_listen_allow_lan
+        })
+    });
+    controller.refresh_now();
+    assert!(win.get_mixed_listen_allow_lan());
+
+    win.invoke_randomize_mixed_listen_port();
+    wait_for(&mut || {
+        rt.block_on(async {
+            session.lock().await.mixed_listen().port().to_string() != initial_mixed_port
+        })
+    });
+    controller.refresh_now();
+    let randomized_mixed_port = win.get_mixed_listen_port_text().to_string();
+    assert_ne!(randomized_mixed_port, initial_mixed_port);
+
+    let edited_mixed_listener = std::net::TcpListener::bind("0.0.0.0:0").expect("free port");
+    let edited_mixed_port = edited_mixed_listener
+        .local_addr()
+        .expect("edited port")
+        .port()
+        .to_string();
+    drop(edited_mixed_listener);
+    win.set_mixed_listen_port_draft(edited_mixed_port.clone().into());
+    win.invoke_save_mixed_listen_port(edited_mixed_port.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session.lock().await.mixed_listen().port().to_string() == edited_mixed_port
+        })
+    });
+    controller.refresh_now();
+    assert_eq!(win.get_mixed_listen_port_text().as_str(), edited_mixed_port);
 
     if let Some(dir) = cfg_path.parent() {
         let _ = std::fs::remove_dir_all(dir);

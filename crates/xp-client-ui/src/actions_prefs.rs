@@ -36,6 +36,15 @@ pub(crate) fn bind_prefs_and_import_callbacks(
         win_weak.clone(),
         tray_weak.clone(),
     );
+    bind_system_proxy_inbound_callbacks(
+        window,
+        Arc::clone(&session),
+        rt.clone(),
+        Arc::clone(&hooks),
+        Arc::clone(&filters),
+        win_weak.clone(),
+        tray_weak.clone(),
+    );
     bind_shell_pref_callbacks(window, session, rt, hooks, filters, win_weak, tray_weak);
 }
 
@@ -177,6 +186,178 @@ fn bind_local_inbound_callbacks(
                     Ok(()) if !allow_lan => toast_on_ui(w, "已开启局域网共享（无认证）"),
                     Ok(()) => toast_on_ui(w, "已关闭局域网共享"),
                     Err(err) => toast_on_ui(w, &format!("切换局域网共享失败：{err}")),
+                }
+            });
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MixedListenChange {
+    SetPort(u16),
+    Randomize,
+    SetAllowLan(bool),
+}
+
+async fn apply_mixed_listen_change(
+    session: &Arc<AsyncMutex<ClientSession>>,
+    hooks: &Arc<dyn PlatformHooks>,
+    change: MixedListenChange,
+) -> anyhow::Result<u16> {
+    let mut guard = session.lock().await;
+    let was_connected = guard.is_connected();
+    let mode = guard.ingress_config().mode;
+    let prev_allow_lan = guard.mixed_listen_allow_lan();
+    let prev_port = guard.mixed_listen().port();
+    if was_connected {
+        let _ = hooks.on_before_disconnect();
+        guard.disconnect().await;
+    }
+    let mut result = match change {
+        MixedListenChange::SetPort(port) => guard.set_mixed_listen_port(port).await,
+        MixedListenChange::Randomize => guard.randomize_mixed_listen_port().await.map(|_| ()),
+        MixedListenChange::SetAllowLan(allow_lan) => {
+            guard.set_mixed_listen_allow_lan(allow_lan).await
+        }
+    };
+    if result.is_ok() && was_connected {
+        let protector = hooks.protector_for(mode);
+        result = match guard.connect(protector).await {
+            Ok(()) => {
+                let listen = guard.active_local_proxy_addr();
+                hooks.on_after_connect(&mut guard, mode, listen)
+            }
+            Err(err) => Err(err),
+        };
+    }
+    if result.is_err() && was_connected {
+        let _ = hooks.on_before_disconnect();
+        guard.disconnect().await;
+        let _ = guard.set_mixed_listen_allow_lan(prev_allow_lan).await;
+        let _ = guard.set_mixed_listen_port(prev_port).await;
+        let protector = hooks.protector_for(mode);
+        if guard.connect(protector).await.is_ok() {
+            let listen = guard.active_local_proxy_addr();
+            if hooks.on_after_connect(&mut guard, mode, listen).is_err() {
+                let _ = hooks.on_before_disconnect();
+                guard.disconnect().await;
+            }
+        }
+    }
+    match result {
+        Ok(()) => Ok(guard.mixed_listen().port()),
+        Err(err) => Err(err),
+    }
+}
+
+fn bind_system_proxy_inbound_callbacks(
+    window: &MainWindow,
+    session: Arc<AsyncMutex<ClientSession>>,
+    rt: Handle,
+    hooks: Arc<dyn PlatformHooks>,
+    filters: Arc<Mutex<UiFilterState>>,
+    win_weak: slint::Weak<MainWindow>,
+    tray_weak: OptionalTray,
+) {
+    {
+        let (s, r, h, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&hooks),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_save_mixed_listen_port(move |raw| {
+            let raw = raw.to_string();
+            let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let parsed = raw
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| anyhow::anyhow!("端口必须是 1-65535 的数字"));
+                let res = match parsed {
+                    Ok(port) => {
+                        apply_mixed_listen_change(&s, &h, MixedListenChange::SetPort(port)).await
+                    }
+                    Err(err) => Err(err),
+                };
+                let view = s.lock().await.snapshot_view(false);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(port) => {
+                        let w_clear = w.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = w_clear.upgrade() {
+                                win.set_mixed_listen_editing(false);
+                                win.set_mixed_listen_port_draft("".into());
+                            }
+                        });
+                        toast_on_ui(w, &format!("系统代理端口已更新为 {port}"));
+                    }
+                    Err(err) => toast_on_ui(w, &format!("保存系统代理端口失败：{err}")),
+                }
+            });
+        });
+    }
+    {
+        let (s, r, h, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&hooks),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_randomize_mixed_listen_port(move || {
+            let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let res = apply_mixed_listen_change(&s, &h, MixedListenChange::Randomize).await;
+                let view = s.lock().await.snapshot_view(false);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(port) => toast_on_ui(w, &format!("已随机分配系统代理端口 {port}")),
+                    Err(err) => toast_on_ui(w, &format!("随机分配系统代理端口失败：{err}")),
+                }
+            });
+        });
+    }
+    {
+        let (s, r, h, f, w, t) = (
+            Arc::clone(&session),
+            rt.clone(),
+            Arc::clone(&hooks),
+            Arc::clone(&filters),
+            win_weak.clone(),
+            tray_weak.clone(),
+        );
+        window.on_toggle_mixed_listen_lan(move || {
+            let s = Arc::clone(&s);
+            let h = Arc::clone(&h);
+            let f = Arc::clone(&f);
+            let w = w.clone();
+            let t = t.clone();
+            r.spawn(async move {
+                let allow_lan = s.lock().await.snapshot_view(false).mixed_listen_allow_lan;
+                let res =
+                    apply_mixed_listen_change(&s, &h, MixedListenChange::SetAllowLan(!allow_lan))
+                        .await;
+                let view = s.lock().await.snapshot_view(false);
+                dispatch_view(w.clone(), t, f, view);
+                match res {
+                    Ok(_) if !allow_lan => toast_on_ui(w, "已开启系统代理局域网共享（无认证）"),
+                    Ok(_) => toast_on_ui(w, "已关闭系统代理局域网共享"),
+                    Err(err) => toast_on_ui(w, &format!("切换系统代理局域网共享失败：{err}")),
                 }
             });
         });

@@ -178,6 +178,58 @@ async fn local_inbound_lan_binding_accepts_unspecified_and_rejects_loopback() {
 }
 
 #[tokio::test]
+async fn system_proxy_lan_binding_accepts_unspecified_and_rejects_loopback() {
+    let cfg = direct_config(Vec::new(), RoutingMode::Direct);
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    let dispatcher = Arc::new(Dispatcher::new(snapshot));
+    let resolver = Arc::new(Resolver::new("1.1.1.1:53".parse().unwrap(), 64));
+    let metrics = Arc::new(Metrics::new());
+    let error = spawn_system_proxy_with_vlan_dialer(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        Arc::clone(&dispatcher),
+        Arc::clone(&resolver),
+        Arc::clone(&metrics),
+        empty_vlan_priority_cidrs(),
+        empty_vlan_dialer_slot(),
+    )
+    .await
+    .err()
+    .expect("LAN sharing requires unspecified bind");
+    assert!(error.to_string().contains("unspecified"), "{error}");
+
+    let error = spawn_system_proxy_with_vlan_dialer(
+        "0.0.0.0:0".parse().unwrap(),
+        false,
+        Arc::clone(&dispatcher),
+        Arc::clone(&resolver),
+        Arc::clone(&metrics),
+        empty_vlan_priority_cidrs(),
+        empty_vlan_dialer_slot(),
+    )
+    .await
+    .err()
+    .expect("loopback mode must reject unspecified bind");
+    assert!(error.to_string().contains("loopback"), "{error}");
+
+    let handle = spawn_system_proxy_with_vlan_dialer(
+        "0.0.0.0:0".parse().unwrap(),
+        true,
+        dispatcher,
+        resolver,
+        metrics,
+        empty_vlan_priority_cidrs(),
+        empty_vlan_dialer_slot(),
+    )
+    .await
+    .expect("LAN bind");
+    assert!(handle.local_addr().ip().is_unspecified());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn pinned_listener_fails_closed_instead_of_global_direct() {
     let echo = echo_server().await;
     let cfg = direct_config(vec!["MATCH,DIRECT".into()], RoutingMode::Direct);

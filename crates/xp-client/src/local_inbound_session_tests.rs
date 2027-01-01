@@ -238,3 +238,79 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     assert_eq!(restored_landing.port_text, landing_port.to_string());
     drop(occupied);
 }
+
+#[tokio::test]
+async fn system_proxy_inbound_port_and_lan_lifecycle() {
+    let dir = ScratchDir::new("system-proxy-inbound");
+    let path = dir.config_path();
+    let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    session
+        .import_text_or_url_offline(VALID_PROJECTION)
+        .await
+        .unwrap();
+
+    let initial_port = session.mixed_listen().port();
+    assert!(!session.mixed_listen_allow_lan());
+    assert!(session.mixed_bind_addr().ip().is_loopback());
+    let view = session.snapshot_view(false);
+    assert_eq!(view.mixed_listen.port(), initial_port);
+    assert!(!view.mixed_listen_allow_lan);
+
+    let new_port = free_local_port_excluding(&[initial_port]);
+    session.set_mixed_listen_port(new_port).await.unwrap();
+    assert_eq!(session.mixed_listen().port(), new_port);
+    let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    assert_eq!(reloaded.mixed_listen().port(), new_port);
+
+    session
+        .set_local_inbound_enabled("ap:ep-ss-1", true)
+        .await
+        .unwrap();
+    let local_port: u16 = session
+        .snapshot_view(false)
+        .local_inbounds
+        .iter()
+        .find(|entry| entry.key == "ap:ep-ss-1")
+        .expect("local inbound")
+        .port_text
+        .parse()
+        .expect("local port");
+    let err = session
+        .set_mixed_listen_port(local_port)
+        .await
+        .expect_err("local inbound port conflict must fail");
+    assert!(err.to_string().contains("conflicts"), "{err}");
+    assert_eq!(session.mixed_listen().port(), new_port);
+
+    let occupied = loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy");
+        let port = listener.local_addr().expect("occupied addr").port();
+        if port != new_port && port != local_port {
+            break (listener, port);
+        }
+    };
+    let (occupied_listener, occupied_port) = occupied;
+    let err = session
+        .set_mixed_listen_port(occupied_port)
+        .await
+        .expect_err("occupied port must fail");
+    assert!(format!("{err:#}").contains("unavailable"), "{err:#}");
+    assert_eq!(session.mixed_listen().port(), new_port);
+
+    let random_port = session.randomize_mixed_listen_port().await.unwrap();
+    assert_ne!(random_port, new_port);
+    assert_ne!(random_port, local_port);
+    assert_eq!(session.mixed_listen().port(), random_port);
+
+    session.set_mixed_listen_allow_lan(true).await.unwrap();
+    assert!(session.mixed_listen_allow_lan());
+    assert!(session.mixed_bind_addr().ip().is_unspecified());
+    let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    assert!(reloaded.mixed_listen_allow_lan());
+    assert_eq!(reloaded.mixed_listen().port(), random_port);
+
+    session.set_mixed_listen_allow_lan(false).await.unwrap();
+    assert!(!session.mixed_listen_allow_lan());
+    assert!(session.mixed_bind_addr().ip().is_loopback());
+    drop(occupied_listener);
+}
