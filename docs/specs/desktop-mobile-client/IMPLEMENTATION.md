@@ -95,8 +95,9 @@
   补齐 `quota{}` 反序列化、持久化缓存与切换 Mihomo 时清空；`ClientConfig` 保持
   `schema_version: 1` 兼容并支持可选 `ingress` 块；`store::ensure_device_id` 落地原子 `0600`
   持久化；macOS Keychain 与 Android 应用私有沙箱路径已接入，Keychain 实机读写待人工确认）。
-- `REQ-DMC-DNS`：未实现（ADR 0062 合同已生效，等待第 5 阶段「Mihomo DNS 与嗅探对齐」交付；当前实现仍为隧道内 DNS、`DomainAssociation` 按
-  TTL 过期与无嗅探，issue #609 的两类分流缺陷仍存在）。
+- `REQ-DMC-DNS`：核心已实现（ADR 0062：Mihomo 字段与旧字段迁移、三角色解析器与上游直连/
+  `#RULES`/代理 TCP、`redir-host` 映射与 `fake-ip` 池、TUN/本地代理 `preHandle` 与
+  TLS/HTTP1/HTTP2 嗅探、`RuleHost`、热重载、profile 显式导入、流级日志与 `client_log` 路径重建）。
 
 ## Planned Delivery Phases
 
@@ -125,7 +126,7 @@
 ## Known Boundaries and Risks
 
 - **仅代理 TCP，不做非 DNS UDP 中继与 QUIC 嗅探**：沿用 OpenWrt 客户端策略，非 DNS UDP 不中继（强依赖原生 UDP 的游戏与实时语音暂不可用）；DNS 上游与
-  域名还原将按 ADR 0062 执行（尚未实现，见 Remaining Gaps），后续如需 UDP 中继应作为独立主题设计。
+  域名还原按 ADR 0062 的 preHandle/嗅探执行，后续如需 UDP 中继应作为独立主题设计。
 - **Slint 多行大文本规则编辑**：大量 Mihomo 本地规则文本的编辑与滚动性能需在实现阶段实测，
   必要时提供分页、筛选或外部编辑器协同兜底。
 - **Android 厂商后台省电策略**：不同厂商 ROM 可能激进回收后台进程，需在界面内提供明确的前台
@@ -139,9 +140,9 @@
 
 ## Remaining Gaps
 
-- `VER-DMC-DNS`（ADR 0062）：未实现。当前 `xp-client` 仍按 ADR 0049/0054 旧契约运行（rule 模式 DNS 全部经代理隧道、
-  `DomainAssociation` 严格按 TTL 过期、无嗅探、无流级决策日志），issue #609 的 `GEOIP,CN` 击穿与白名单域名退化尚未修复；待按 ADR 0062 实现并
-  补齐单元测试与端到端验证。
+- `VER-DMC-DNS`（ADR 0062）：核心实现已落地并通过 `cargo test -p xp-client --lib`
+  （343 passed）与 `clippy --all-targets -D warnings`；仍待补齐 HTTP/2 HPACK Huffman
+  权威头嗅探、health/fetch/vlan 全部走三角色解析器及 e2e 场景矩阵验证。
 - 已在 macOS `x86_64` 宿主通过的验证：
   - `VER-DMC-BUILD-DEPS`：`cargo tree -p <crate> -i aws-lc-sys` 与 `rcgen` 在 `xp-client`、
     `xp-client-ui`、`xp-client-macos` 与 `xp-client-android` 均返回无匹配包；

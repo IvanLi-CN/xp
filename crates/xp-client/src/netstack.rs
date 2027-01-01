@@ -705,6 +705,7 @@ async fn pump_flow(
     }
     prefix.truncate(first_len);
     let mut sniff_host: Option<String> = None;
+    let mut sniff_override = false;
     if sniff_planned {
         let key = domain
             .clone()
@@ -713,13 +714,12 @@ async fn pump_flow(
         loop {
             let outcome = resolver.sniff_prefix(target.port, &prefix);
             if let Some(host) = outcome.domain {
-                if !resolver.sniff_skip_domain(&host)
-                    && resolver.sniff_should_override(
+                if !resolver.sniff_skip_domain(&host) {
+                    sniff_override = resolver.sniff_should_override(
                         domain.as_deref(),
                         dest_ip.is_some(),
                         domain.is_some(),
-                    )
-                {
+                    );
                     sniff_host = Some(host);
                 }
                 break;
@@ -742,7 +742,7 @@ async fn pump_flow(
         }
     }
     let context = FlowContext {
-        dest: dest_ip,
+        dest: if sniff_override { None } else { dest_ip },
         port: target.port,
         domain: domain.as_deref(),
         sniff_host: sniff_host.as_deref(),
@@ -765,17 +765,31 @@ async fn pump_flow(
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    let rule_host = sniff_host.as_deref().or(domain.as_deref());
-    let dial_target = match rule_host {
+    let dial_host = if sniff_override {
+        sniff_host.as_deref().or(domain.as_deref())
+    } else {
+        domain.as_deref()
+    };
+    let dial_target = match dial_host {
         Some(host) => Target::new(host.to_owned(), port),
         None => target,
     };
     let fallback_ip = match decision.target {
-        ResolvedTarget::Direct => resolved_dest.or(dest_ip),
+        ResolvedTarget::Direct => {
+            if sniff_override {
+                resolved_dest
+            } else {
+                resolved_dest.or(dest_ip)
+            }
+        }
         _ => None,
     };
     let final_context = FlowContext {
-        dest: resolved_dest.or(dest_ip),
+        dest: if sniff_override {
+            resolved_dest
+        } else {
+            resolved_dest.or(dest_ip)
+        },
         port,
         domain: domain.as_deref(),
         sniff_host: sniff_host.as_deref(),

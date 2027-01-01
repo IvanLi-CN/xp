@@ -378,6 +378,41 @@ async fn handle_socks5(
         let _ = stream.write_all(&socks5_reply(0x08)).await;
         return Ok(());
     };
+    if should_sniff_target(&resolver, peer, &target) {
+        stream.write_all(&socks5_reply(0x00)).await?;
+        let dest_ip = match &target {
+            RequestTarget::Ip(ip, _) => Some(*ip),
+            RequestTarget::Domain(_, _) => None,
+        };
+        let (prefix, sniffed) = sniff_local_prefix(
+            &mut stream,
+            &resolver,
+            target.port(),
+            dest_ip,
+            None,
+            Vec::new(),
+        )
+        .await;
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let Some(upstream) = open_routed(
+            &target,
+            peer,
+            "SOCKS5",
+            &dispatcher,
+            &resolver,
+            &metrics,
+            &vlan_cidrs,
+            &vlan_dialer,
+            sniffed,
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        return relay_counted_with_prefix(stream, upstream, &prefix, &metrics).await;
+    }
     let Some(mut upstream) = open_routed(
         &target,
         peer,
@@ -387,6 +422,7 @@ async fn handle_socks5(
         &metrics,
         &vlan_cidrs,
         &vlan_dialer,
+        None,
     )
     .await
     else {
@@ -471,6 +507,36 @@ async fn handle_http(
             return Ok(());
         };
         let target = RequestTarget::from_host_port(&host, port);
+        if should_sniff_target(&resolver, peer, &target) {
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            let dest_ip = match &target {
+                RequestTarget::Ip(ip, _) => Some(*ip),
+                RequestTarget::Domain(_, _) => None,
+            };
+            let (prefix, sniffed) =
+                sniff_local_prefix(&mut stream, &resolver, port, dest_ip, None, leftover).await;
+            if prefix.is_empty() {
+                return Ok(());
+            }
+            let Some(upstream) = open_routed(
+                &target,
+                peer,
+                "HTTP",
+                &dispatcher,
+                &resolver,
+                &metrics,
+                &vlan_cidrs,
+                &vlan_dialer,
+                sniffed,
+            )
+            .await
+            else {
+                return Ok(());
+            };
+            return relay_counted_with_prefix(stream, upstream, &prefix, &metrics).await;
+        }
         let Some(upstream) = open_routed(
             &target,
             peer,
@@ -480,6 +546,7 @@ async fn handle_http(
             &metrics,
             &vlan_cidrs,
             &vlan_dialer,
+            None,
         )
         .await
         else {
@@ -521,6 +588,7 @@ async fn handle_http(
         &metrics,
         &vlan_cidrs,
         &vlan_dialer,
+        None,
     )
     .await
     else {
@@ -644,6 +712,58 @@ async fn dial_vlan_bypass(
     }
 }
 
+fn should_sniff_target(resolver: &Resolver, peer: SocketAddr, target: &RequestTarget) -> bool {
+    let RequestTarget::Ip(ip, port) = target else {
+        return false;
+    };
+    resolver.should_sniff(Some(peer.ip()), Some(*ip), *port)
+        && !resolver.sniff_failure_skipped(&ip.to_string())
+}
+
+async fn sniff_local_prefix(
+    stream: &mut TcpStream,
+    resolver: &Resolver,
+    port: u16,
+    dest_ip: Option<IpAddr>,
+    domain: Option<&str>,
+    mut prefix: Vec<u8>,
+) -> (Vec<u8>, Option<(String, bool)>) {
+    let key = domain
+        .map(str::to_owned)
+        .or_else(|| dest_ip.map(|ip| ip.to_string()))
+        .unwrap_or_default();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let outcome = resolver.sniff_prefix(port, &prefix);
+        if let Some(host) = outcome.domain {
+            if resolver.sniff_skip_domain(&host) {
+                return (prefix, None);
+            }
+            let override_dest =
+                resolver.sniff_should_override(domain, dest_ip.is_some(), domain.is_some());
+            return (prefix, Some((host, override_dest)));
+        }
+        if outcome.need_more && prefix.len() < 16 * 1024 {
+            let read = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                stream.read(&mut buffer),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0);
+            if read == 0 {
+                resolver.record_sniff_failure(&key);
+                return (prefix, None);
+            }
+            prefix.extend_from_slice(&buffer[..read]);
+            continue;
+        }
+        resolver.record_sniff_failure(&key);
+        return (prefix, None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_routed(
     target: &RequestTarget,
@@ -654,6 +774,7 @@ async fn open_routed(
     metrics: &Metrics,
     vlan_cidrs: &VlanPriorityCidrs,
     vlan_dialer: &VlanDialerSlot,
+    sniffed: Option<(String, bool)>,
 ) -> Option<xp_transport::Flow> {
     // Highest-priority zero-DNS bypass for literal IP targets matching mounted or
     // local-overlap-suspended Virtual LAN CIDRs. Explicitly skips `SocketProtector`.
@@ -677,11 +798,16 @@ async fn open_routed(
             }
         }
     };
+    let (sniff_host, override_dest) = match sniffed {
+        Some((host, override_dest)) => (Some(host), override_dest),
+        None => (None, false),
+    };
+    let context_dest = if override_dest { None } else { dest };
     let context = FlowContext {
-        dest,
+        dest: context_dest,
         port: target.port(),
         domain: domain.as_deref(),
-        sniff_host: None,
+        sniff_host: sniff_host.as_deref(),
         src: Some(peer.ip()),
         src_port: Some(peer.port()),
         network: "tcp",
@@ -706,10 +832,14 @@ async fn open_routed(
         }
     }
     let final_context = FlowContext {
-        dest: resolved_dest.or(dest),
+        dest: if override_dest {
+            resolved_dest
+        } else {
+            resolved_dest.or(dest)
+        },
         port: target.port(),
         domain: domain.as_deref(),
-        sniff_host: None,
+        sniff_host: sniff_host.as_deref(),
         src: Some(peer.ip()),
         src_port: Some(peer.port()),
         network: "tcp",
@@ -721,14 +851,21 @@ async fn open_routed(
         Some(peer.ip()),
         &format!("{}:{}", target.host_string(), target.port()),
         domain.as_deref(),
-        None,
+        sniff_host.as_deref(),
         resolved_dest,
         &snapshot,
         &decision,
         &final_context,
         resolver,
     );
-    let dial_host = domain.clone().unwrap_or_else(|| target.host_string());
+    let dial_host = if override_dest {
+        sniff_host
+            .clone()
+            .or_else(|| domain.clone())
+            .unwrap_or_else(|| target.host_string())
+    } else {
+        domain.clone().unwrap_or_else(|| target.host_string())
+    };
     let dial_target = Target::new(dial_host, target.port());
     match &decision.target {
         ResolvedTarget::Reject => {
