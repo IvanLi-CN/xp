@@ -12,6 +12,91 @@ import {
     ToggleSwitch,
 } from "icons.slint";
 
+component PortEditor inherits Rectangle {
+    in-out property <string> draft: "";
+    callback save();
+    callback cancel();
+
+    width: 126px;
+    height: 28px;
+    border-radius: 8px;
+    background: Theme.surface-alt;
+
+    HorizontalLayout {
+        padding-left: 2px;
+        padding-right: 2px;
+        padding-top: 2px;
+        padding-bottom: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            width: 70px;
+            height: 24px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.accent : Theme.line;
+            background: Theme.bg;
+            forward-focus: input;
+
+            if root.draft == "": Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: "端口";
+                color: Theme.fg-faint;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            input := TextInput {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.draft;
+                color: Theme.fg;
+                font-size: 11px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                selection-background-color: Theme.accent-soft;
+                selection-foreground-color: Theme.fg;
+                accepted => { root.save(); }
+            }
+        }
+
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: 6px;
+            background: Theme.accent;
+            IconCheck {
+                tint: Theme.accent-fg;
+                icon-size: 14px;
+                x: 5px;
+                y: 5px;
+            }
+            TouchArea { clicked => { root.save(); } }
+        }
+
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: 6px;
+            background: cancel-ta.has-hover ? Theme.bg : transparent;
+            IconClose {
+                tint: Theme.fg-soft;
+                icon-size: 14px;
+                x: 5px;
+                y: 5px;
+            }
+            cancel-ta := TouchArea { clicked => { root.cancel(); } }
+        }
+    }
+}
+
 export component SettingsView inherits Rectangle {
     in property <string> app-version: "0.2.0";
     in property <string> subscription-title: "尚未配置订阅";
@@ -328,50 +413,16 @@ export component SettingsView inherits Rectangle {
                                         overflow: elide;
                                         vertical-alignment: center;
                                     }
-                                    if root.mixed-listen-editing: HorizontalLayout {
-                                        spacing: 4px;
-                                        LineEdit {
-                                            width: 58px;
-                                            height: 24px;
-                                            text <=> root.mixed-listen-port-draft;
-                                            placeholder-text: "端口";
+                                    if root.mixed-listen-editing: PortEditor {
+                                        draft <=> root.mixed-listen-port-draft;
+                                        save => {
+                                            root.save-mixed-listen-port(
+                                                root.mixed-listen-port-draft,
+                                            );
                                         }
-                                        Rectangle {
-                                            width: 26px;
-                                            height: 26px;
-                                            border-radius: 7px;
-                                            background: Theme.accent;
-                                            IconCheck {
-                                                tint: Theme.accent-fg;
-                                                icon-size: 14px;
-                                                x: 6px;
-                                                y: 6px;
-                                            }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.save-mixed-listen-port(
-                                                        root.mixed-listen-port-draft,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Rectangle {
-                                            width: 26px;
-                                            height: 26px;
-                                            border-radius: 7px;
-                                            background: Theme.surface-alt;
-                                            IconClose {
-                                                tint: Theme.fg-soft;
-                                                icon-size: 14px;
-                                                x: 6px;
-                                                y: 6px;
-                                            }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.mixed-listen-editing = false;
-                                                    root.mixed-listen-port-draft = "";
-                                                }
-                                            }
+                                        cancel => {
+                                            root.mixed-listen-editing = false;
+                                            root.mixed-listen-port-draft = "";
                                         }
                                     }
                                     if !root.mixed-listen-editing: Rectangle {
@@ -580,53 +631,19 @@ export component SettingsView inherits Rectangle {
                                     HorizontalLayout {
                                         alignment: end;
                                         spacing: 6px;
-                                    if root.local-inbound-editing-key == item.key: HorizontalLayout {
-                                        spacing: 4px;
-                                        LineEdit {
-                                            width: 58px;
-                                            height: 24px;
-                                            text <=> root.local-inbound-port-draft;
-                                            placeholder-text: "端口";
-                                            }
-                                        Rectangle {
-                                            width: 26px;
-                                            height: 26px;
-                                            border-radius: 7px;
-                                            background: Theme.accent;
-                                            IconCheck {
-                                                tint: Theme.accent-fg;
-                                                icon-size: 14px;
-                                                x: 6px;
-                                                y: 6px;
-                                                }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.save-local-inbound-port(
-                                                        item.key,
-                                                        root.local-inbound-port-draft,
-                                                    );
-                                                    }
-                                                }
-                                            }
-                                        Rectangle {
-                                            width: 26px;
-                                            height: 26px;
-                                            border-radius: 7px;
-                                            background: Theme.surface-alt;
-                                            IconClose {
-                                                tint: Theme.fg-soft;
-                                                icon-size: 14px;
-                                                x: 6px;
-                                                y: 6px;
-                                                }
-                                            TouchArea {
-                                                clicked => {
-                                                    root.local-inbound-editing-key = "";
-                                                    root.local-inbound-port-draft = "";
-                                                    }
-                                                }
-                                            }
+                                    if root.local-inbound-editing-key == item.key: PortEditor {
+                                        draft <=> root.local-inbound-port-draft;
+                                        save => {
+                                            root.save-local-inbound-port(
+                                                item.key,
+                                                root.local-inbound-port-draft,
+                                            );
                                         }
+                                        cancel => {
+                                            root.local-inbound-editing-key = "";
+                                            root.local-inbound-port-draft = "";
+                                        }
+                                    }
                                         if root.local-inbound-editing-key != item.key: Rectangle {
                                             width: 104px;
                                             height: 28px;
