@@ -36,6 +36,7 @@ README 均已明示。
   经 WAN 直连同一 `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA 答案写入有界（soft 4096 /
   hard 1024）、带 TTL 的 `IP → 域名` 关联表，TTL 0 仍以最小有界 TTL 写入关联但不进入应答缓存，
   域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配 IP/端口规则。
+  （ADR 0062 已取代该 DNS 路径与 Domain Association 契约，迁移差距见「与 SPEC 的已知差距」。）
 - 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
   本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。Mihomo `mode:` 导入到
   `routing.mode`，使 `mode: rule` 的订阅应用后立即按规则分流。
@@ -707,6 +708,9 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 与 SPEC 的已知差距
 
+- **Mihomo DNS/嗅探对齐（ADR 0062）**：合同已更新，后续阶段（ADR 0062 对齐）尚未实现；当前代码仍按 ADR 0049/0054 旧契约运行（rule 模式 DNS 全
+  部经代理隧道、`DomainAssociation` 严格按 TTL 过期、无嗅探与无流级决策日志），issue #609 的两类分流缺陷仍存在。新配置只写 Mihomo 字段，旧 core 无法
+  读取缺少 `dns.upstream` 的文档，降级前需恢复旧字段。
 - **订阅自动刷新**：已实现，证据见下方「订阅自动刷新（agent VM 门禁）」。
 - **计数跨重启**：取 REQ-UPGRADE 的上报路径。`/api/status` 新增 `counters`：`since` 由 core
   uptime 反推，`reset_at` 只在同一 daemon 观察到 core 的 pid 变化时出现；daemon 门禁在升级前

@@ -2,7 +2,9 @@
 
 ## 状态
 
-Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析、DNS 域名关联与订阅规则导入。
+Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析、DNS 域名关联与订阅规则导入。第 6 条由
+[ADR 0062](0062-client-mihomo-dns-and-sniffing.md) 取代；第 2 条中 `Reject` 在读取首包前关闭的约束由 ADR 0062 收窄（嗅探开启且
+`shouldOverride` 为 true 时可先读取嗅探字节）；其余决定继续有效。
 
 ## 背景
 
@@ -60,6 +62,11 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
    `GET /api/status.routing`、`GET /api/routing` 与 `PUT /api/routing`，页面参考 Zashboard 提供“策略”/“规则”
    视图、模式分段选择、策略组筛选/收起与选择卡片（`select` 组成员点击即切换，非 `select`
    组只读展示）；策略内规则保持 Mihomo 原文编辑，不提供图形化逐条规则配置器。
+
+> 第 6 条由 [ADR 0062](0062-client-mihomo-dns-and-sniffing.md) 取代：域名规则使用 `RuleHost`（嗅探 Host 优先，其次恢复/协议
+> Host），DNS 上游默认直连并按 `DefaultResolver`/`DirectHostResolver`/`ProxyServerHostResolver` 分流，TUN 与本地混合代理
+> 在规则匹配前执行 `preHandle` 与 TCP TLS/HTTP 嗅探；`fake-ip` 恢复后目的 IP 清空，`redir-host` 映射与 TTL 解耦。第 2 条中
+> `Reject` 在读取首包前关闭的约束在嗅探开启且 `shouldOverride` 为 true 时由 ADR 0062 收窄为可先读取嗅探字节。
 
 ## 后果
 

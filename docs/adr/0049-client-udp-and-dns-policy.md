@@ -2,7 +2,8 @@
 
 ## 状态
 
-Accepted（2026-12-13）。约束 S1 的 flow 派发与 DNS 子系统。
+Accepted（2026-12-13）。约束 S1 的 flow 派发与 DNS 子系统。第 3、4 条、第 6 条中的引导解析路径与第 7 条由
+[ADR 0062](0062-client-mihomo-dns-and-sniffing.md) 取代；第 1、2、5 条与第 6 条的 WAN 绑定继续有效。
 
 ## 背景
 
@@ -29,6 +30,12 @@ Accepted（2026-12-13）。约束 S1 的 flow 派发与 DNS 子系统。
    `wan_iface` 非空时保留。**Hysteria2 是例外**：该传输不支持绑定接口，用它时必须把
    `wan_iface` 置空（daemon 会拒绝写入并说明原因），此时剩下的保证只有宿主默认路由不经过 `xp0`。
 7. **v1 不做 fake-ip**。解析结果直接返回真实地址，缓存按 TTL 生效。
+
+> 部分取代：[ADR 0062](0062-client-mihomo-dns-and-sniffing.md) 将 DNS 上游改为默认直连并支持经代理时的 DNS-over-TCP，引入
+> `enhanced-mode`（`fake-ip` / `redir-host` / `normal`）、映射与 fake-ip 池不随 TTL 过期、规则匹配前嗅探，以及
+> `ProxyServerHostResolver`（引导解析）与 `DirectHostResolver`（DIRECT 拨号与健康探测）解析器角色；本 ADR 其余决定继续有效。`否决的备选`
+> 中对 DoH/DoT 与明文 DNS 的拒绝理由、`后果` 中「隧道断则解析失败 / 隧道断开时清空缓存 / 引导解析是唯一明文 DNS」以及 `验证` 中「WAN 抓包无 53 端口明文流量 /
+> 断开隧道后仍无明文 53」均随第 3、4、6、7 条一并由 ADR 0062 取代；需要更强隐私的部署可按 ADR 0062 后续引入 DoH/DoT 或经代理上游。
 
 ## 否决的备选
 
