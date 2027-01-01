@@ -273,8 +273,9 @@ A Source writes every unacknowledged signed segment to its SQLite delivery
 journal before attempting transfer, and removes it only after its Collector
 acknowledges the continuous watermark. The journal uses Zstandard level 1 when
 beneficial and is released incrementally after acknowledgement. Below the
-existing 256 MiB filesystem safety guard, a Source enters explicit capture
-suspension rather than creating a cursor, acknowledgement, or permanent gap.
+64 MiB source-side filesystem safety guard, a Source enters explicit capture
+suspension (`source_storage_guard`) rather than creating a cursor, acknowledgement, or permanent
+gap. Repository-side writes retain the 256 MiB low-space guard.
 
 The delivery status is additive and durable. It exposes `byte_counter_unit=canonical-v1` together
 with cumulative generated, durable-ACK, and

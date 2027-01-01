@@ -389,9 +389,12 @@ Host-managed mode assumptions:
   WAL-backed `${XP_DATA_DIR}/uptime.sqlite3` capture journal; configured repository nodes retain
   the signed observations and rollups in `${XP_DATA_DIR}/history.sqlite3`. Preserve both files on
   host-managed upgrades and mount the complete `XP_DATA_DIR` volume for Docker/Compose.
-  Scheduled checks begin only when a repository is ready and the local capture journal is below
-  its safety limit. At 80% of the 64 MiB or 100,000-observation limit, XP reports
-  `capture_suspended` and does not start new checks; capture resumes only below 60%.
+  Scheduled checks begin only when a repository is ready and capture is not suspended. XP reports
+  `capture_suspended` and does not start new checks when the local `uptime.sqlite3` pending
+  observation backlog reaches 80% of 64 MiB or 100,000 observations, when compressed capture gaps
+  reach 80% of 100,000 rows, when source delivery pauses (`source_storage_guard` below 64 MiB free
+  or `journal_capacity_guard`), or when `service_monitor_observation-v1` is quarantined; local
+  backlog suspension clears only below 60%.
 - HTTP/HTTPS/TCPING monitoring requires no init-system permissions or sidecar. PING uses a Linux
   ICMP datagram socket and may use a raw ICMP socket only as the same-semantic fallback. A
   systemd/OpenRC service or container that lacks both capabilities advertises no ICMP monitoring
@@ -1356,10 +1359,12 @@ Notes:
   delivery ACKs do not rewrite the control snapshot per page. A terminal stream quarantine or
   original-source identity binding rides the ACK transaction.
   Pending-head status reads indexed cursor columns; a legacy head with an empty cursor may read
-  its signed wire once. The source-delivery outbox is additionally
-  bounded at 128 MiB or 20,000 segments; at 80% either limit source capture pauses with durable
-  `journal_capacity_guard`, retaining every unacknowledged row and resuming oldest-first once both
-  limits are below 60%. Each replay page is capped at 256 segments and 1 MiB of wire data. Operators
+  its signed wire once. Source-side capture stops with `source_storage_guard` below 64 MiB free,
+  while repository-side history writes retain the 256 MiB low-space guard. The source-delivery
+  outbox is additionally bounded at 128 MiB or 20,000 segments; at 80% either limit source capture
+  pauses with durable `journal_capacity_guard`, retaining every unacknowledged row and resuming
+  oldest-first once both limits are below 60%. Each replay page is capped at 256 segments and 1 MiB
+  of wire data. Operators
   can inspect member capacity,
   coverage, watermarks, gaps, clock skew and `complete` / `partial` / `local_only` query quality
   through the admin repository endpoints; requests have a bounded range, page size and cursor, so
@@ -1368,16 +1373,20 @@ Notes:
   `tcp_connections.sqlite3`) use the same baseline WAL and incremental-vacuum defaults as
   `history.sqlite3` on new databases (`auto_vacuum = INCREMENTAL`, `wal_autocheckpoint = 256`,
   `journal_size_limit = 1 MiB`, and bounded incremental vacuum), and add a one-time space-guarded
-  `VACUUM` conversion for legacy `auto_vacuum = NONE` copies when `live_bytes <= 32 MiB` and free
+  `VACUUM` conversion for legacy `auto_vacuum = NONE` copies when `live_bytes <= 64 MiB` and free
   space on both `XP_DATA_DIR` and SQLite's resolved writable temporary directory (`SQLITE_TMPDIR`,
   `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, `.`) is at least `3 * live_bytes + 32 MiB`:
   - `uptime.sqlite3`: runs a background worker (5s initial delay, 5s drain / 60s idle; 64 pages
     idle or 512 pages while draining rows or freelist) pruning already-enqueued (`enqueued = 1`)
-    observations and capture gaps older than 24 hours, ad-hoc `uptime_runs` older than 24 hours,
+    observations and capture gaps older than 6 hours, ad-hoc `uptime_runs` older than 6 hours,
     expired `uptime_draft_tests` (any state past expiry plus a 15-minute tombstone window, sharing
     the 1,000-row table budget with >10,000 `interrupted` tombstone overflow), and expired
     `uptime_draft_test_idempotency` rows in batches of 1,000 rows per table. Legacy `VACUUM`
-    conversion runs only when the batch deletes fewer than 1,000 rows per table.
+    conversion runs only when the batch deletes fewer than 1,000 rows per table. Source delivery
+    journal pause (`source_storage_guard` or `journal_capacity_guard`) or quarantine of
+    `service_monitor_observation-v1` propagates to `capture_suspended`, pausing new scheduled
+    probes (recording coalesced gaps) and returning `409 capture_suspended` from
+    `POST /api/admin/monitors/:id/run` without probing the target or writing `uptime_runs`.
   - `resource_metrics.sqlite3`: uses 64-page bounded post-commit incremental vacuum only; periodic
     rollup/gap/alert writes may run the guarded legacy `VACUUM`, enqueue acknowledgements skip
     empty batches and never trigger `VACUUM`, and startup `open` never runs blocking `VACUUM`.

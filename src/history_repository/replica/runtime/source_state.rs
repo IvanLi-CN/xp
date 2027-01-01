@@ -24,6 +24,11 @@ pub(crate) struct LocalSourceState {
     pub(super) replay_window_cursor: Option<String>,
     #[serde(skip)]
     pub(super) deletion_marker_scan_cursor: Option<String>,
+    /// Runtime-only `(pending_segments, pending_bytes)` recorded when `insert_journal_rows()`
+    /// rejects a write at the physical hard cap. Keeps `source_delivery_capture_paused()` true
+    /// until total usage drops below this watermark or a write succeeds.
+    #[serde(skip)]
+    pub(super) hard_cap_rejection_watermark: Option<(usize, u64)>,
     /// Durable marker-to-cursor mapping. Tombstones use their own stream, so their sequence
     /// cannot be reconstructed from the affected schema's live cursor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

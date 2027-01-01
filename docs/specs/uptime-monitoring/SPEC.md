@@ -80,12 +80,15 @@ Raft 也不应承载高频 Observation。
 
 - REQ-MONITOR-PERSISTENCE: 每个 Observation 先写 Source Delivery Journal，再投递到 History
   Repository。
-- journal 无法接收记录时停止新检查并显示 `capture_suspended`；停止期间的已知 Slot 以有界、
+- journal 无法接收记录（含源端低空间护栏 `< 64 MiB`、`journal_capacity_guard`、或
+  `service_monitor_observation-v1` 流被隔离）时停止新检查并显示 `capture_suspended`（
+  `POST /api/admin/monitors/:id/run` 直接返回 `409 capture_suspended`，不发目标请求也不写
+  `uptime_runs`；已入飞行的计划检查仍可落库）；停止期间的已知 Slot 以有界、
   连续范围记录为 gap，不得探测后丢弃或把缺口伪装成未排期。
 - uptime observation backlog 上限为 64 MiB 或 100,000 条，以先到者为准；压缩 gap
   range backlog 也以 100,000 条为界；两者都在 80% 停止新采集，并低于 60% 后恢复。
-- `uptime.sqlite3` 仅在本地保留已入队（`enqueued = 1`）的观测记录与压缩 gap 24 小时，
-  并清理创建时间超过 24 小时的 ad-hoc `uptime_runs`（无 `enqueued` 列，按
+- `uptime.sqlite3` 仅在本地保留已入队（`enqueued = 1`）的观测记录与压缩 gap 6 小时，
+  并清理创建时间超过 6 小时的 ad-hoc `uptime_runs`（无 `enqueued` 列，按
   `(created_at_unix_seconds, run_id)` 索引）、过期超过 15 分钟墓碑窗口的
   `uptime_draft_tests`（不限状态）及过期 `uptime_draft_test_idempotency`。后台维护任务
   初始延迟 5 秒、排空 5 秒、空闲 60 秒；五张表均按每表每批最多 1,000 条清理，任一表满批
@@ -93,7 +96,7 @@ Raft 也不应承载高频 Observation。
   共享同表 1,000 条预算），不触碰未入队积压。新库启用 `auto_vacuum = INCREMENTAL`，配置
   `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB` 与有界增量 vacuum（空闲 64
   页，排空待删行或剩余空闲页时 512 页）；存量 `NONE` 库在本轮清理每表少于 1,000 条、
-  活跃字节 `<= 32 MiB` 且 `XP_DATA_DIR` 与 SQLite 可写临时目录可用空间均
+  活跃字节 `<= 64 MiB` 且 `XP_DATA_DIR` 与 SQLite 可写临时目录可用空间均
   `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM` 切换。
 - Observation stream 为 `service_monitor_observation-v1`，
   复用签名、cursor、ack 与 fork 防护。

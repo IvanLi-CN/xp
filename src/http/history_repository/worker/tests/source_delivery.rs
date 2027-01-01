@@ -377,3 +377,327 @@ async fn rejected_stream_case(tombstone: bool, with_gaps: bool, delay: Duration)
         pending.len()
     );
 }
+
+#[tokio::test]
+async fn refresh_uptime_journal_pause_checks_capacity_quarantine_errors_and_lock_contention() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = HistoryStorage::open(directory.path());
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let identity = RepositoryNodeIdentity::new(
+        RepositoryNodeId::try_from("node-a".to_owned()).unwrap(),
+        Ed25519PublicKey::from_bytes(signing_key.verifying_key().to_bytes()).unwrap(),
+        X25519PublicKey::from_bytes([12; 32]).unwrap(),
+    )
+    .unwrap();
+    let mut runtime = RepositoryReplicaRuntime::load(storage).unwrap();
+    runtime
+        .queue_local_source_segment(
+            "cluster-a",
+            identity.clone(),
+            &signing_key,
+            vec![SyncRecord::new(
+                "node-a",
+                "node-a",
+                "runtime.v1",
+                1,
+                b"runtime:0".to_vec(),
+                b"sample".to_vec(),
+                false,
+            )],
+            100,
+        )
+        .unwrap();
+    let replica = std::sync::Arc::new(tokio::sync::Mutex::new(runtime));
+    let uptime_dir = tempfile::tempdir().unwrap();
+    let uptime = crate::uptime_runtime::UptimeHandle::load(uptime_dir.path()).unwrap();
+
+    // Startup initialization clears the initial fail-closed state once the lock is verified.
+    uptime.set_journal_capture_paused(true);
+    super::super::source::initialize_uptime_journal_capture_paused(
+        std::sync::Arc::clone(&replica),
+        uptime.clone(),
+    )
+    .await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    // Mark the journal capacity-suspended; refresh must pause uptime capture.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET capacity_suspended = 1 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+
+    // Held replica lock returns promptly without overwriting the cached pause state.
+    {
+        let _held = replica.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            refresh_uptime_journal_capture_paused(&replica, &uptime),
+        )
+        .await
+        .expect("refresh must not block on held replica lock");
+        assert!(uptime.journal_capture_paused());
+        uptime.set_journal_capture_paused(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            refresh_uptime_journal_capture_paused(&replica, &uptime),
+        )
+        .await
+        .expect("refresh must not block on held replica lock");
+        assert!(!uptime.journal_capture_paused());
+    }
+
+    // Clear capacity suspension; unrelated stream quarantine must not pause uptime.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET capacity_suspended = 0 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
+    assert!(
+        replica
+            .lock()
+            .await
+            .record_local_source_stream_quarantine(&crate::history_sync::StreamQuarantine {
+                source_node_id: "node-a".to_owned(),
+                stream: "runtime".to_owned(),
+                quarantined_epoch: 1,
+                receiver_watermark: 0,
+                next_epoch: 2,
+            })
+            .unwrap()
+    );
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    // An unrelated quarantined stream that fills the physical hard cap still pauses capture.
+    let max_segments = crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_SEGMENTS;
+    let max_bytes = crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_BYTES;
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = ?1, pending_bytes = 1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![max_segments as i64],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = 1, pending_bytes = ?1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![max_bytes as i64],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+
+    // Sub-cap byte rejection latches pause so refresh does not flap back to unpaused.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = 1, pending_bytes = ?1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![(max_bytes - 1) as i64],
+            )
+            .unwrap();
+    }
+    let byte_error = replica
+        .lock()
+        .await
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            identity.clone(),
+            &signing_key,
+            vec![SyncRecord::new(
+                "node-a",
+                "node-a",
+                "traffic.v1",
+                1,
+                b"traffic:0".to_vec(),
+                b"sample".to_vec(),
+                false,
+            )],
+            101,
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        byte_error
+            .to_string()
+            .contains("source delivery journal capacity guard")
+    );
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_bytes = 1, capacity_suspended = 0 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    // Sub-cap multi-segment rejection latches pause until total usage drops below it.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = ?1, pending_bytes = 1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![(max_segments - 1) as i64],
+            )
+            .unwrap();
+    }
+    let segment_error = replica
+        .lock()
+        .await
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            identity,
+            &signing_key,
+            vec![
+                SyncRecord::new(
+                    "node-a",
+                    "node-a",
+                    "traffic.v1",
+                    1,
+                    b"traffic:0".to_vec(),
+                    b"sample".to_vec(),
+                    false,
+                ),
+                SyncRecord::new(
+                    "node-a",
+                    "node-a",
+                    "connections.v1",
+                    1,
+                    b"connections:0".to_vec(),
+                    b"sample".to_vec(),
+                    false,
+                ),
+            ],
+            102,
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        segment_error
+            .to_string()
+            .contains("source delivery journal capacity guard")
+    );
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = 1, pending_bytes = 1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    // Quarantining the uptime stream pauses uptime while leaving non-uptime capture active.
+    assert!(
+        replica
+            .lock()
+            .await
+            .record_local_source_stream_quarantine(&crate::history_sync::StreamQuarantine {
+                source_node_id: "node-a".to_owned(),
+                stream: crate::uptime_monitor::UPTIME_HISTORY_STREAM.to_owned(),
+                quarantined_epoch: 1,
+                receiver_watermark: 0,
+                next_epoch: 2,
+            })
+            .unwrap()
+    );
+    let (journal_paused, quarantined) =
+        super::super::source::prepare_source_capture(&replica, &uptime, true)
+            .await
+            .unwrap();
+    assert!(!journal_paused);
+    assert!(quarantined.contains(crate::uptime_monitor::UPTIME_HISTORY_STREAM));
+    assert!(uptime.capture_state().await.unwrap().suspended);
+
+    // Replay pages (`capture_live = false`) leave cached pause state untouched.
+    uptime.set_journal_capture_paused(false);
+    let (replay_paused, replay_quarantined) =
+        super::super::source::prepare_source_capture(&replica, &uptime, false)
+            .await
+            .unwrap();
+    assert!(replay_paused);
+    assert!(replay_quarantined.is_empty());
+    assert!(!uptime.journal_capture_paused());
+
+    // Storage errors fail closed and pause uptime in both refresh and prepare paths.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute("DROP TABLE source_delivery_journal_state", [])
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.journal_capture_paused());
+    uptime.set_journal_capture_paused(false);
+    assert!(
+        super::super::source::prepare_source_capture(&replica, &uptime, true)
+            .await
+            .is_err()
+    );
+    assert!(uptime.journal_capture_paused());
+
+    // Error classifier matches both journal capacity guard and DegradedLowSpace only.
+    assert!(super::super::source::is_capture_pause_error(
+        &RepositoryRuntimeError::Storage("source delivery journal capacity guard".to_owned())
+    ));
+    assert!(super::super::source::is_capture_pause_error(
+        &RepositoryRuntimeError::WriteStopped(
+            crate::state::history_repository::control::HistoryWriteAvailability::DegradedLowSpace,
+        )
+    ));
+    assert!(!super::super::source::is_capture_pause_error(
+        &RepositoryRuntimeError::Storage("other error".to_owned())
+    ));
+}

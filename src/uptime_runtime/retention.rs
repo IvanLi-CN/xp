@@ -8,7 +8,7 @@ use crate::sqlite_maintenance::{
 
 use super::UptimeHandle;
 
-pub(super) const LOCAL_UPTIME_RETENTION_SECONDS: u64 = 24 * 60 * 60;
+pub(super) const LOCAL_UPTIME_RETENTION_SECONDS: u64 = 6 * 60 * 60;
 pub(super) const PRUNE_BATCH_LIMIT: usize = 1_000;
 pub(super) const MAINTENANCE_INITIAL_DELAY_SECS: u64 = 5;
 pub(super) const MAINTENANCE_DRAIN_INTERVAL_SECS: u64 = 5;
@@ -530,5 +530,113 @@ mod tests {
             .unwrap();
         assert_eq!(mode, AUTO_VACUUM_INCREMENTAL);
         assert_eq!(limit, 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn journal_capture_pause_suspends_capture_and_rejects_only_ad_hoc_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = UptimeHandle::load(dir.path()).unwrap();
+        let monitor = crate::uptime_monitor::ServiceMonitor {
+            monitor_id: "m1".to_owned(),
+            name: "Example".to_owned(),
+            target: crate::uptime_monitor::MonitorTarget::Tcping {
+                host: xp_test_fixtures::primary_host().to_owned(),
+                port: 443,
+            },
+            interval_seconds: 60,
+            observer_policy: crate::uptime_monitor::ObserverPolicy {
+                mode: crate::uptime_monitor::ObserverPolicyMode::Include,
+                node_ids: vec!["node-1".to_owned()],
+            },
+            lifecycle: crate::uptime_monitor::MonitorLifecycle::Active,
+            revision: 1,
+            revision_effective_at_unix_seconds: 60,
+        };
+
+        handle.set_journal_capture_paused(true);
+        assert!(handle.capture_state().await.unwrap().suspended);
+
+        let mut ad_hoc = obs("m1", 120);
+        ad_hoc.ad_hoc = true;
+        assert!(
+            !handle
+                .record_with_id("adhoc-1".into(), ad_hoc)
+                .await
+                .unwrap()
+        );
+        assert!(
+            handle
+                .record_with_id("sched-1".into(), obs("m1", 120))
+                .await
+                .unwrap()
+        );
+        let stored_ids: Vec<String> = handle
+            .inner
+            .lock()
+            .await
+            .connection
+            .prepare("SELECT id FROM uptime_observations ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stored_ids, vec!["sched-1"]);
+        assert!(
+            handle
+                .record_capture_gap(&monitor, "node-1".into(), vec!["node-1".into()], 180)
+                .await
+                .unwrap()
+        );
+        assert!(
+            handle
+                .record_capture_gap(&monitor, "node-1".into(), vec!["node-1".into()], 240)
+                .await
+                .unwrap()
+        );
+        let gaps = handle.capture_gaps("m1", 0, 300, 10).await.unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].range.start_slot_unix_seconds, 180);
+        assert_eq!(gaps[0].range.end_slot_unix_seconds, 240);
+
+        handle.set_journal_capture_paused(false);
+        assert!(!handle.capture_state().await.unwrap().suspended);
+        let mut ad_hoc_after = obs("m1", 300);
+        ad_hoc_after.ad_hoc = true;
+        assert!(
+            handle
+                .record_with_id("adhoc-2".into(), ad_hoc_after)
+                .await
+                .unwrap()
+        );
+
+        // Enforce the 6-hour absolute retention boundary (cutoff = now - 6 * 3600).
+        let now = 100_000_u64;
+        let six_hours = 6 * 60 * 60;
+        handle
+            .record_with_id("expired-6h".into(), obs("m1", now - six_hours - 1))
+            .await
+            .unwrap();
+        handle
+            .record_with_id("boundary-6h".into(), obs("m1", now - six_hours))
+            .await
+            .unwrap();
+        handle
+            .mark_enqueued(&["expired-6h".into(), "boundary-6h".into()])
+            .await
+            .unwrap();
+        let _ = handle.maintain_retention(now, false).await.unwrap();
+        let kept_ids: Vec<String> = handle
+            .inner
+            .lock()
+            .await
+            .connection
+            .prepare("SELECT id FROM uptime_observations ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept_ids, vec!["adhoc-2", "boundary-6h", "sched-1"]);
     }
 }

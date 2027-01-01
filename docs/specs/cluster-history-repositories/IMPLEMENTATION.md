@@ -371,7 +371,9 @@
   journal; the journal is replayed oldest-first after restart and released incrementally only after
   a continuous acknowledgement. Transport failures and legacy queue pressure remain recoverable
   backlog, never a permanent gap. The source enters `source_storage_guard` rather than advancing a
-  cursor when the existing 256 MiB filesystem guard is reached. The SQLite outbox also enforces a
+  cursor when available space drops below the 64 MiB source-side filesystem guard
+  (`SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES`), while repository-side writes retain the 256 MiB guard
+  (`HISTORY_REPOSITORY_LOW_SPACE_GUARD_BYTES`). The SQLite outbox also enforces a
   fixed 128 MiB or 20,000-segment cap with a durable `capacity_suspended` marker: at 80% either
   dimension it reports `journal_capacity_guard`, rejects new source rows before the transaction
   writes, and resumes only after both dimensions fall below 60%; no unacknowledged row is deleted.

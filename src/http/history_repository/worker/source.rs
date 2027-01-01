@@ -5,7 +5,88 @@ use crate::state::history_repository::replica::{RepositoryReplicaGap, Repository
 use std::{future::Future, time::Duration};
 
 use super::super::AppState;
+use crate::state::history_repository::control::HistoryWriteAvailability;
+use crate::state::history_repository::replica::{RepositoryReplicaRuntime, RepositoryRuntimeError};
+use std::collections::BTreeSet;
 pub(super) const MAX_SOURCE_PAYLOAD_BYTES: usize = 32 * 1024;
+
+fn evaluate_and_store_uptime_pause(
+    runtime: &RepositoryReplicaRuntime,
+    uptime: &crate::uptime_runtime::UptimeHandle,
+) -> (Result<bool, RepositoryRuntimeError>, BTreeSet<String>) {
+    let paused_result = runtime.source_delivery_capture_paused();
+    let quarantined = runtime.local_source_quarantined_streams();
+    let uptime_paused = match &paused_result {
+        Ok(true) => true,
+        Ok(false) => quarantined.contains(crate::uptime_monitor::UPTIME_HISTORY_STREAM),
+        Err(error) => {
+            tracing::warn!(%error, "source delivery pause state unreadable; pausing uptime");
+            true
+        }
+    };
+    uptime.set_journal_capture_paused(uptime_paused);
+    (paused_result, quarantined)
+}
+
+async fn evaluate_owned_uptime_pause(
+    runtime: tokio::sync::OwnedMutexGuard<RepositoryReplicaRuntime>,
+    uptime: &crate::uptime_runtime::UptimeHandle,
+) {
+    let uptime_for_task = uptime.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        let _ = evaluate_and_store_uptime_pause(&runtime, &uptime_for_task);
+    })
+    .await
+    {
+        tracing::warn!(%error, "uptime journal pause check task failed");
+        uptime.set_journal_capture_paused(true);
+    }
+}
+
+pub(crate) async fn refresh_uptime_journal_capture_paused(
+    replica: &std::sync::Arc<tokio::sync::Mutex<RepositoryReplicaRuntime>>,
+    uptime: &crate::uptime_runtime::UptimeHandle,
+) {
+    let Ok(runtime) = std::sync::Arc::clone(replica).try_lock_owned() else {
+        return;
+    };
+    evaluate_owned_uptime_pause(runtime, uptime).await;
+}
+
+pub(super) async fn initialize_uptime_journal_capture_paused(
+    replica: std::sync::Arc<tokio::sync::Mutex<RepositoryReplicaRuntime>>,
+    uptime: crate::uptime_runtime::UptimeHandle,
+) {
+    let runtime = replica.lock_owned().await;
+    evaluate_owned_uptime_pause(runtime, &uptime).await;
+}
+
+pub(super) async fn prepare_source_capture(
+    replica: &std::sync::Arc<tokio::sync::Mutex<RepositoryReplicaRuntime>>,
+    uptime: &crate::uptime_runtime::UptimeHandle,
+    capture_live: bool,
+) -> Result<(bool, BTreeSet<String>), RepositoryRuntimeError> {
+    if !capture_live {
+        return Ok((true, BTreeSet::new()));
+    }
+    let uptime_for_task = uptime.clone();
+    let (paused_result, quarantined) = super::repository_op(replica, move |runtime| {
+        evaluate_and_store_uptime_pause(runtime, &uptime_for_task)
+    })
+    .await;
+    Ok((paused_result?, quarantined))
+}
+
+pub(super) fn is_capture_pause_error(error: &RepositoryRuntimeError) -> bool {
+    matches!(
+        error,
+        RepositoryRuntimeError::Storage(message)
+            if message.contains("source delivery journal capacity guard")
+    ) || matches!(
+        error,
+        RepositoryRuntimeError::WriteStopped(HistoryWriteAvailability::DegradedLowSpace)
+    )
+}
 
 pub(super) async fn run_local_source_worker_cycle<Capacity, Lifecycle, Source>(
     capacity: Capacity,

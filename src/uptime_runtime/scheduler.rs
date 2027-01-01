@@ -58,6 +58,11 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                 )
             };
             let repository_ready = repository_capture_ready(&state).await;
+            crate::http::history_repository::refresh_uptime_journal_capture_paused(
+                &state.repository_replica,
+                &state.uptime,
+            )
+            .await;
             let capture_ready = state
                 .uptime
                 .capture_state()

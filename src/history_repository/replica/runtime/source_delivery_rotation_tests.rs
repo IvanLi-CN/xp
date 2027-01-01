@@ -377,3 +377,36 @@ fn deferred_source_journal_ack_failure_does_not_advance_replay_cursor() {
     );
     assert_eq!(runtime.local_source_replay_window_cursor(), None);
 }
+
+#[test]
+fn source_delivery_low_space_guard_allows_small_disks_above_64_mib() {
+    use crate::state::history_repository::replica::source::below_source_low_space_guard;
+    let mib = 1024 * 1024;
+    assert!(below_source_low_space_guard(64 * mib - 1));
+    assert!(!below_source_low_space_guard(64 * mib));
+    assert!(!below_source_low_space_guard(108 * mib));
+
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let runtime = super::load(temporary.path());
+    assert_eq!(
+        runtime
+            .source_delivery_status(100, false, 64 * mib - 1)
+            .expect("below source guard")
+            .state,
+        "source_storage_guard"
+    );
+    assert_eq!(
+        runtime
+            .source_delivery_status(100, false, 64 * mib)
+            .expect("at source guard")
+            .state,
+        "idle"
+    );
+    assert_eq!(
+        runtime
+            .source_delivery_status(100, false, 108 * mib)
+            .expect("small disk above source guard")
+            .state,
+        "idle"
+    );
+}

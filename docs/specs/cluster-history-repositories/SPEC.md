@@ -511,8 +511,9 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
   传输失败、重试耗尽或有界 outbox 满载只形成可恢复积压；仅当 source 与全部 ready 仓库均无法
   提供已过期的 cursor 范围时，才报告 permanent gap。
 - source 在 SQLite delivery journal 中持久化未确认的已签名 segment，并在 collector 确认后增量
-  释放空间。若文件系统可用空间低于既有 256 MiB 安全护栏，source 停止新的仓库采集并报告
-  `source_storage_guard`；不得前推 cursor、伪造确认或改变普通节点的数据保留策略。
+  释放空间。若源端文件系统可用空间低于 64 MiB 安全护栏（`SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES`），
+  source 停止新的采集并报告 `source_storage_guard`；仓库侧历史写入仍保留既有 256 MiB 安全护栏
+  （`HISTORY_REPOSITORY_LOW_SPACE_GUARD_BYTES`）。不得前推 cursor、伪造确认或改变普通节点的数据保留策略。
 - source delivery journal 另有不可配置的 `128 MiB` 或 `20,000` 段 hard cap。达到任一项的
   80% 即持久化 `capacity_suspended` 并报告 `journal_capacity_guard`，停止新的 source capture
   但保留全部未 ACK 行；只有 segment 与 byte 均低于 60% 才清除暂停位。容量预检在追加事务
@@ -639,8 +640,9 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
   与页游标；未确认段仍保留，不能把局部记录或单个 cursor 样本判为完成。
 - Given 查询仓库部分缺失，When 管理员读取历史，Then 返回 partial 及覆盖/水位/缺口信息，
   不伪装为 complete。
-- Given 磁盘可用空间低于 256 MiB，When 触发历史写入，Then 写入停止、容量状态 degraded，
-  Raft 和 join 仍可用。
+- Given 源端可用空间低于 64 MiB，When 触发源采集，Then 源端停止新采集并报告
+  `source_storage_guard`，不推进 cursor 或删除未确认 outbox；Given 仓库磁盘可用空间低于
+  256 MiB，When 触发仓库历史写入，Then 写入停止、容量状态 degraded，Raft 和 join 仍可用。
 - Given source segment 已在目标 repository 持久化，When tombstone ACK fanout 暂时失败，Then
   目标仍返回签名 receipt，fanout 记录并重试，不把已落盘投递转换成 5xx。
 - VER-JOURNAL-BOUNDED covers: REQ-JOURNAL-BOUNDED and REQ-JOURNAL-RESOURCE.
