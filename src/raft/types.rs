@@ -85,12 +85,6 @@ impl openraft::RaftTypeConfig for TypeConfig {
     type ErrorSource = openraft::impls::BoxedErrorSource;
 }
 
-impl fmt::Display for ClientResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
 impl fmt::Display for DesiredStateCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
@@ -105,6 +99,13 @@ pub type SnapshotMeta = openraft::type_config::alias::SnapshotMetaOf<TypeConfig>
 pub type RaftMetrics = openraft::RaftMetrics<TypeConfig>;
 pub type Raft = openraft::Raft<TypeConfig, crate::raft::storage::FileStateMachine>;
 
+pub fn snapshot_id_for_log_id(last_log_id: Option<&LogId>) -> String {
+    format!(
+        "snapshot-{}",
+        last_log_id.map(|log_id| log_id.index).unwrap_or(0)
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MetricsRecvError;
 
@@ -117,37 +118,52 @@ impl fmt::Display for MetricsRecvError {
 impl std::error::Error for MetricsRecvError {}
 
 #[derive(Clone)]
-pub enum RaftMetricsReceiver {
+enum MetricsReceiverInner {
     Openraft(openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>),
+    #[cfg(test)]
     Tokio(tokio::sync::watch::Receiver<RaftMetrics>),
 }
+
+/// Opaque adapter over OpenRaft's runtime-owned metrics receiver. The test-only variant lets
+/// facade mocks publish metrics without exposing the implementation choice in production APIs.
+#[derive(Clone)]
+pub struct RaftMetricsReceiver(MetricsReceiverInner);
 
 impl RaftMetricsReceiver {
     pub fn from_openraft(
         inner: openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>,
     ) -> Self {
-        Self::Openraft(inner)
+        Self(MetricsReceiverInner::Openraft(inner))
     }
 
     pub fn borrow(&self) -> tokio::sync::watch::Ref<'_, RaftMetrics> {
         use openraft::async_runtime::WatchReceiver as _;
-        match self {
-            Self::Openraft(rx) => rx.borrow_watched(),
-            Self::Tokio(rx) => rx.borrow(),
+        match &self.0 {
+            MetricsReceiverInner::Openraft(rx) => rx.borrow_watched(),
+            #[cfg(test)]
+            MetricsReceiverInner::Tokio(rx) => rx.borrow(),
         }
     }
 
     pub async fn changed(&mut self) -> Result<(), MetricsRecvError> {
         use openraft::async_runtime::WatchReceiver as _;
-        match self {
-            Self::Openraft(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
-            Self::Tokio(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
+        match &mut self.0 {
+            MetricsReceiverInner::Openraft(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
+            #[cfg(test)]
+            MetricsReceiverInner::Tokio(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
         }
     }
 }
 
+impl From<openraft_rt_tokio::TokioWatchReceiver<RaftMetrics>> for RaftMetricsReceiver {
+    fn from(rx: openraft_rt_tokio::TokioWatchReceiver<RaftMetrics>) -> Self {
+        Self(MetricsReceiverInner::Openraft(rx))
+    }
+}
+
+#[cfg(test)]
 impl From<tokio::sync::watch::Receiver<RaftMetrics>> for RaftMetricsReceiver {
     fn from(rx: tokio::sync::watch::Receiver<RaftMetrics>) -> Self {
-        Self::Tokio(rx)
+        Self(MetricsReceiverInner::Tokio(rx))
     }
 }

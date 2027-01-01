@@ -10,7 +10,8 @@
 - In scope: a signed local election request, the matching `xp-ops xp transfer-leader` command, the
   node-local `XP_RAFT_ENABLE_ELECT` automatic election switch, OpenRaft 0.10 Pre-Vote through the
   signed internal `/raft/pre-vote` RPC, the signed `/raft/transfer-leader` RPC used by OpenRaft
-  when a removed leader steps down, and operator documentation.
+  when a removed leader steps down, `/api/cluster/info` follower health signals, `xp-infra audit`
+  leaderless/apply-lag checks, and operator documentation.
 - Out of scope: operator-facing target-directed leadership transfer, Web actions, bulk election,
   election-timeout tuning, membership changes, permanent learners, and automatic retries.
 
@@ -102,14 +103,33 @@
   without forcing a leader step-down or term change.
 - `HttpNetworkV2::pre_vote` MUST treat an old peer's HTTP 404 (missing route) as a Pre-Vote grant
   so a mixed-version rolling upgrade stays live, and MUST treat transport failure as
-  `RPCError::Unreachable`, never as a grant.
+  `RPCError::Unreachable`, never as a grant. The 404 fallback MUST accept the unsigned 404 from a
+  0.9 node's outer SPA fallback on the production signed/Mesh path without recording a protocol
+  failure or opening a peer circuit breaker.
 - OpenRaft 0.10 removed-leader step-down MUST use the signed internal
   `POST /raft/transfer-leader` RPC when available; an old peer's 404 or transport failure MUST be
-  reported unreachable and fall back to normal lease expiry.
+  reported unreachable and fall back to normal lease expiry; the legacy-404 allowance MUST NOT
+  open a peer circuit breaker on the first attempt.
 - Named-field JSON Vote, AppendEntries, and ForwardToLeader messages MUST remain compatible with
   0.9 peers (new fields optional); serialized error bodies are not cross-version compatible.
   Chunked snapshot and append v1 wire compatibility MUST be preserved through
-  `openraft-legacy`.
+  `openraft-legacy`. When a 0.10 leader sends a legacy v1 snapshot to a 0.9 follower, the legacy
+  `SnapshotMeta.snapshot_id` MUST equal the payload's derived `snapshot-{last_log_id.index or 0}`
+  identity so the 0.9 receiver's payload validation succeeds.
+
+### REQ-LEADER-HANDOFF-007
+
+- `GET /api/cluster/info` MUST expose the actual OpenRaft `state`, `last_applied` index,
+  `last_log_index`, and `leaderless_for_secs` (null while leader or while a leader is known;
+  otherwise elapsed seconds since last leader contact or process start).
+- `xp-infra audit` MUST fail `cluster_leader` for a follower with empty `leader_api_base_url` once
+  `leaderless_for_secs` reaches 300 seconds, while reporting shorter startup transients as
+  `INFO cluster_leader_startup_transient`. It MUST fail `cluster_applied` when local
+  `last_log_index - last_applied` exceeds 1000 entries.
+- Additive fields absent from an older server MUST preserve the prior audit behavior; explicit
+  malformed values MUST fail normalization.
+- The existing `cluster_role` and `cluster_sync` checks and `/api/health` readiness contract MUST
+  remain unchanged.
 
 ## Verification
 
@@ -151,13 +171,25 @@
 
 ### VER-LEADER-HANDOFF-006
 
-- Method: OpenRaft config assertions, a three-voter in-process runtime test with one-way inbound
-  partition of a lagging voter, and network tests for legacy 404 and unreachable Pre-Vote.
+- Method: OpenRaft config assertions, three-voter in-process runtime tests for one-way inbound
+  partition and leader-loss failover, network tests for legacy signed/unsigned 404 and unreachable
+  Pre-Vote, and a legacy snapshot transfer-id test.
 - covers: `REQ-LEADER-HANDOFF-006`
 - Pass condition: `enable_pre_vote` and `enable_leader_restore` are `Some(true)`; the lagging
   voter's term and vote do not change across multiple election timeouts and after healing; the
-  healthy leader remains leader at the same term; 404 grants Pre-Vote while transport failure is
-  unreachable.
+  healthy leader remains leader at the same term; a surviving voter wins a higher-term leader
+  election through the counted `/raft/pre-vote` RPC after leader shutdown; 404 grants Pre-Vote
+  while transport failure is unreachable; the normalized legacy snapshot id equals
+  `snapshot-{index}`.
+
+### VER-LEADER-HANDOFF-007
+
+- Method: HTTP `/api/cluster/info` leader/follower tests and `xp-infra` audit normalization and
+  decision tests.
+- covers: `REQ-LEADER-HANDOFF-007`
+- Pass condition: follower response exposes `state`, `last_applied`, `last_log_index`, and
+  `leaderless_for_secs`; transient leaderless followers pass with INFO, persistent leaderless
+  followers and applied-lag followers fail; leader fixture remains compatible.
 
 ## Related ADRs
 

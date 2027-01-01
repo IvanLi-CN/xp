@@ -172,6 +172,7 @@ use {browser_cors::browser_cors, capabilities::api_capabilities};
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    pub(crate) started_at: StdInstant,
     pub store: Arc<Mutex<JsonSnapshotStore>>,
     pub(crate) repository_replica: Arc<Mutex<RepositoryReplicaRuntime>>,
     pub(crate) repository_query_gate: Arc<Semaphore>,
@@ -1162,6 +1163,7 @@ fn build_router_with_mesh_telemetry_inner(
     let exported_monitor = resource_monitoring.clone();
     let app_state = AppState {
         config: Arc::new(config),
+        started_at: StdInstant::now(),
         store,
         repository_replica: Arc::new(Mutex::new(repository_replica)),
         repository_query_gate: Arc::new(Semaphore::new(1)),

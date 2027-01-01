@@ -49,6 +49,30 @@ export type RuntimeIdentity =
   | { mode: "host"; pid: string; starttime: string }
   | { mode: "container"; id: string; startedAt: string; ingressProcessIdentity: string };
 export type Observation = Record<string, string | boolean>;
+export const CLUSTER_LEADERLESS_FAIL_SECS = 300;
+export const CLUSTER_APPLIED_LAG_FAIL = 1000;
+function clusterIndex(value: unknown, name: string): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  ensure(
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+    `invalid ${name}`,
+  );
+  return value;
+}
+function clusterAppliedHealthy(
+  lastApplied: number | null | undefined,
+  lastLogIndex: number | null | undefined,
+): boolean {
+  if (lastApplied === undefined && lastLogIndex === undefined) return true;
+  if (lastApplied === null && lastLogIndex === null) return true;
+  return (
+    typeof lastApplied === "number" &&
+    typeof lastLogIndex === "number" &&
+    lastApplied <= lastLogIndex &&
+    lastLogIndex - lastApplied <= CLUSTER_APPLIED_LAG_FAIL
+  );
+}
 function jsonObject(text: string, name: string, required = false): ObjectValue {
   ensure(text !== "" || !required, `missing ${name}`);
   return text === "" ? {} : object(strictJson(text), name);
@@ -95,6 +119,41 @@ export function normalizeBasic(text: string, now = Date.now()): Observation {
   );
   const health = jsonObject(r.health_json, "health_json", true);
   const cluster = jsonObject(r.cluster_json, "cluster_json", true);
+  const clusterRole =
+    typeof cluster.role === "string" && ["leader", "follower"].includes(cluster.role)
+      ? cluster.role
+      : "missing";
+  const leaderApiBaseUrl = cluster.leader_api_base_url == null ? "" : cluster.leader_api_base_url;
+  ensure(typeof leaderApiBaseUrl === "string", "invalid cluster leader_api_base_url");
+  const leaderlessForSecs =
+    cluster.leaderless_for_secs === undefined
+      ? undefined
+      : cluster.leaderless_for_secs === null
+        ? null
+        : cluster.leaderless_for_secs;
+  ensure(
+    leaderlessForSecs === undefined ||
+      leaderlessForSecs === null ||
+      (typeof leaderlessForSecs === "number" &&
+        Number.isSafeInteger(leaderlessForSecs) &&
+        leaderlessForSecs >= 0),
+    "invalid cluster leaderless_for_secs",
+  );
+  const lastApplied = clusterIndex(cluster.last_applied, "cluster last_applied");
+  const lastLogIndex = clusterIndex(cluster.last_log_index, "cluster last_log_index");
+  const clusterLeaderTransient =
+    clusterRole === "follower" &&
+    leaderApiBaseUrl === "" &&
+    typeof leaderlessForSecs === "number" &&
+    leaderlessForSecs < CLUSTER_LEADERLESS_FAIL_SECS;
+  const clusterLeader =
+    clusterRole === "leader" ||
+    (clusterRole === "follower" &&
+      (leaderApiBaseUrl !== "" ||
+        leaderlessForSecs === undefined ||
+        (typeof leaderlessForSecs === "number" &&
+          leaderlessForSecs < CLUSTER_LEADERLESS_FAIL_SECS)));
+  const clusterApplied = clusterAppliedHealthy(lastApplied, lastLogIndex);
   const ddnsEnabled = explicitBoolean(r.ddns_enabled, "ddns_enabled");
   const ddns = jsonObject(r.ddns_state_json, "ddns_state_json", ddnsEnabled);
   const snapshot = ddnsEnabled ? object(ddns.snapshot, "ddns snapshot") : {};
@@ -204,10 +263,10 @@ export function normalizeBasic(text: string, now = Date.now()): Observation {
       canary.last_error == null &&
       certExpiry !== undefined &&
       certExpiry > now,
-    cluster_role:
-      typeof cluster.role === "string" && ["leader", "follower"].includes(cluster.role)
-        ? cluster.role
-        : "missing",
+    cluster_role: clusterRole,
+    cluster_leader: clusterLeader,
+    cluster_leader_transient: clusterLeaderTransient,
+    cluster_applied: clusterApplied,
     node_name: r.node_name,
     node_name_valid: /^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/.test(r.node_name),
     api_host: api[1],
@@ -277,6 +336,8 @@ export function auditDecisions(
     "xp_service",
     "ingress_service",
     "cluster_sync",
+    "cluster_leader",
+    "cluster_applied",
     "local_health",
     "ingress_runtime",
   ])
@@ -298,6 +359,8 @@ export function auditDecisions(
   if (privateNode(p)) skip("public_health");
   else check("public_health", o.public_health);
   check("cluster_role", o.cluster_role === "leader" || o.cluster_role === "follower");
+  if (o.cluster_leader_transient === true)
+    lines.push("INFO cluster_leader_startup_transient=present");
   return { ok, lines };
 }
 export { encodeRecords };

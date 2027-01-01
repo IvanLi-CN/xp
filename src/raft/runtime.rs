@@ -141,6 +141,7 @@ pub async fn start_raft_with_options(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::*;
@@ -340,15 +341,31 @@ mod tests {
         next.run(req).await
     }
 
-    #[tokio::test]
-    async fn pre_vote_prevents_lagging_one_way_partitioned_voter_from_inflating_term() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn count_pre_vote_requests(
+        axum::extract::State(count): axum::extract::State<Arc<AtomicUsize>>,
+        req: axum::http::Request<axum::body::Body>,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        if req.uri().path() == "/raft/pre-vote" {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        next.run(req).await
+    }
 
-        use crate::raft::http_rpc::{RaftRpcState, build_raft_rpc_router};
-        use crate::state::DesiredStateCommand;
+    struct TestCluster {
+        _tmp: tempfile::TempDir,
+        stores: Vec<Arc<tokio::sync::Mutex<JsonSnapshotStore>>>,
+        rafts: Vec<RealRaft>,
+        servers: Vec<TestRpcServer>,
+        pre_vote_requests: Arc<AtomicUsize>,
+        lagging_blocked: Option<Arc<AtomicBool>>,
+    }
 
+    async fn spawn_test_cluster(
+        cluster_name: &str,
+        lagging_blocked: Option<Arc<AtomicBool>>,
+    ) -> TestCluster {
         let tmp = tempfile::tempdir().unwrap();
-        let cluster_name = "pre-vote-regression".to_owned();
         let mut stores = Vec::new();
         let mut rafts = Vec::new();
         for node_id in 1..=3u64 {
@@ -357,7 +374,7 @@ mod tests {
             let store = test_store(&dir);
             let raft = start_raft_with_options(
                 &dir,
-                cluster_name.clone(),
+                cluster_name.to_owned(),
                 node_id,
                 store.clone(),
                 ReconcileHandle::noop(),
@@ -370,18 +387,28 @@ mod tests {
             rafts.push(raft);
         }
 
-        let lagging_blocked = Arc::new(AtomicBool::new(false));
+        let pre_vote_requests = Arc::new(AtomicUsize::new(0));
         let mut servers = Vec::new();
         for (index, raft) in rafts.iter().enumerate() {
+            use crate::raft::http_rpc::{RaftRpcState, build_raft_rpc_router};
+
             let router = build_raft_rpc_router(RaftRpcState {
                 raft: raft.raft(),
                 reconcile: ReconcileHandle::noop(),
-            });
+            })
+            .layer(axum::middleware::from_fn_with_state(
+                pre_vote_requests.clone(),
+                count_pre_vote_requests,
+            ));
             let router = if index == 2 {
-                router.layer(axum::middleware::from_fn_with_state(
-                    lagging_blocked.clone(),
-                    block_inbound_requests,
-                ))
+                if let Some(blocked) = &lagging_blocked {
+                    router.layer(axum::middleware::from_fn_with_state(
+                        blocked.clone(),
+                        block_inbound_requests,
+                    ))
+                } else {
+                    router
+                }
             } else {
                 router
             };
@@ -423,6 +450,60 @@ mod tests {
         .await
         .unwrap();
 
+        TestCluster {
+            _tmp: tmp,
+            stores,
+            rafts,
+            servers,
+            pre_vote_requests,
+            lagging_blocked,
+        }
+    }
+
+    async fn wait_for_any_leader(
+        rafts: &[RealRaft],
+        candidates: &[NodeId],
+        timeout: Duration,
+    ) -> anyhow::Result<NodeId> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            for raft in rafts {
+                let metrics = raft.metrics().borrow().clone();
+                if metrics.state == openraft::ServerState::Leader
+                    && candidates.contains(&metrics.id)
+                {
+                    return Ok(metrics.id);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("timeout waiting for any leader among {candidates:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn shutdown_test_cluster(cluster: TestCluster) {
+        for server in cluster.servers {
+            let _ = server.shutdown().await;
+        }
+        for raft in cluster.rafts {
+            let _ = raft.raft().shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_vote_prevents_lagging_one_way_partitioned_voter_from_inflating_term() {
+        use crate::state::DesiredStateCommand;
+
+        let cluster = spawn_test_cluster(
+            "pre-vote-regression",
+            Some(Arc::new(AtomicBool::new(false))),
+        )
+        .await;
+        let stores = &cluster.stores;
+        let rafts = &cluster.rafts;
+        let lagging_blocked = cluster.lagging_blocked.as_ref().unwrap();
+
         let first_user = pre_vote_test_user("pre-vote-user-1");
         rafts[0]
             .client_write(DesiredStateCommand::UpsertUser {
@@ -430,7 +511,7 @@ mod tests {
             })
             .await
             .unwrap();
-        for store in &stores {
+        for store in stores {
             wait_for_user(store, &first_user.user_id, Duration::from_secs(5))
                 .await
                 .unwrap();
@@ -469,6 +550,10 @@ mod tests {
         // lease is valid and the candidate's log is behind, so the candidate never increments
         // its term or disrupts the leader.
         tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            cluster.pre_vote_requests.load(Ordering::Relaxed) > 0,
+            "the lagging voter must have attempted at least one Pre-Vote round"
+        );
         let after_lagging = rafts[2].metrics().borrow().clone();
         assert_eq!(
             after_lagging.current_term, baseline_lagging.current_term,
@@ -492,12 +577,36 @@ mod tests {
         assert_eq!(healed_leader.current_leader, Some(1));
         assert_eq!(healed_leader.current_term, baseline_leader.current_term);
 
-        for server in servers {
-            server.shutdown().await.unwrap();
-        }
-        for raft in rafts {
-            raft.raft().shutdown().await.unwrap();
-        }
+        shutdown_test_cluster(cluster).await;
+    }
+
+    #[tokio::test]
+    async fn pre_vote_grants_multi_voter_failover_after_leader_stops() {
+        let cluster = spawn_test_cluster("pre-vote-failover", None).await;
+        let baseline_term = cluster.rafts[0].metrics().borrow().current_term;
+        assert_eq!(cluster.rafts[0].metrics().borrow().current_leader, Some(1));
+
+        cluster.rafts[0].raft().shutdown().await.unwrap();
+        let new_leader = wait_for_any_leader(&cluster.rafts, &[2, 3], Duration::from_secs(10))
+            .await
+            .expect("a surviving voter must win a Pre-Vote-backed election");
+        let metrics = cluster.rafts[(new_leader - 1) as usize]
+            .metrics()
+            .borrow()
+            .clone();
+        assert_eq!(metrics.current_leader, Some(new_leader));
+        assert!(
+            metrics.current_term > baseline_term,
+            "new leader term {} must exceed baseline {}",
+            metrics.current_term,
+            baseline_term
+        );
+        assert!(
+            cluster.pre_vote_requests.load(Ordering::Relaxed) > 0,
+            "failover must use the signed Pre-Vote RPC"
+        );
+
+        shutdown_test_cluster(cluster).await;
     }
 
     async fn seed_initialized_follower_store(data_dir: &std::path::Path) {

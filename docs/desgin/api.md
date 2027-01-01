@@ -206,10 +206,18 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
   "cluster_id": "01J...",
   "node_id": "01J...",
   "role": "leader|follower",
+  "state": "leader|follower|candidate|learner|shutdown",
   "leader_api_base_url": "https://...",
-  "term": 1
+  "term": 1,
+  "last_applied": 10,
+  "last_log_index": 10,
+  "leaderless_for_secs": null
 }
 ```
+
+`last_applied` / `last_log_index` 为本地已应用与已追加日志索引；`leaderless_for_secs` 仅在
+非 leader 且当前无已知 leader 时报告自上次 leader 接触（无接触则自进程启动）以来的秒数，
+供 `xp-infra audit` 区分启动瞬态与持久无主。
 
 ### 2.2 生成 Join Token（leader 写）
 

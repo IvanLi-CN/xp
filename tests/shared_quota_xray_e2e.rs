@@ -8,6 +8,7 @@ use std::{
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::{body::Body, http::Request};
+use openraft::async_runtime::Watch as _;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use tokio::{
@@ -16,7 +17,6 @@ use tokio::{
     time::{Duration, Instant, sleep},
 };
 use tower::util::ServiceExt;
-
 use xp::{
     cluster_metadata::ClusterMetadata,
     domain::UserPriorityTier,
@@ -294,7 +294,7 @@ async fn shared_quota_e2e_p3_is_banned_without_overflow_then_unbanned_with_overf
     let membership = openraft::Membership::new(vec![BTreeSet::from([raft_id])], nodes).unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = tokio::sync::watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: std::sync::Arc<dyn xp::raft::app::RaftFacade> =
         std::sync::Arc::new(LocalRaft::new(store.clone(), rx));
 
@@ -559,7 +559,7 @@ async fn shared_quota_e2e_policy_change_weight_decrease_bans_without_new_traffic
     let membership = openraft::Membership::new(vec![BTreeSet::from([raft_id])], nodes).unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = tokio::sync::watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: std::sync::Arc<dyn xp::raft::app::RaftFacade> =
         std::sync::Arc::new(LocalRaft::new(store.clone(), rx));
 
@@ -829,7 +829,7 @@ async fn shared_quota_e2e_cycle_rollover_unbans_and_resets() {
     let membership = openraft::Membership::new(vec![BTreeSet::from([raft_id])], nodes).unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = tokio::sync::watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: std::sync::Arc<dyn xp::raft::app::RaftFacade> =
         std::sync::Arc::new(LocalRaft::new(store.clone(), rx));
 

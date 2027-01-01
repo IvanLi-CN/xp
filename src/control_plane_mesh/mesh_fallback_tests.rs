@@ -3,6 +3,7 @@ use super::peer_target_tests::{
     spawn_reverse_relay_counter, spawn_signed_public,
 };
 use super::*;
+use axum::{Router, http::StatusCode};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -77,6 +78,59 @@ async fn capability_probe_rechecks_public_fallback_after_gate_closes() {
     assert!(result.is_ok(), "public fallback should recover the probe");
     assert_eq!(public_requests.load(Ordering::SeqCst), 1);
     public_task.abort();
+}
+
+#[tokio::test]
+async fn legacy_raft_pre_vote_accepts_unsigned_404_without_protocol_failure() {
+    let ca = crate::cluster_identity::generate_cluster_ca(xp_test_fixtures::cluster_fixture53())
+        .expect("cluster CA");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("legacy listener");
+    let address = listener.local_addr().expect("legacy address");
+    let task = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async { StatusCode::NOT_FOUND });
+        let _ = axum::serve(listener, app).await;
+    });
+    let peer = primary_reverse_target(None, format!("http://{address}"));
+    let client =
+        MeshAwareHttpClient::from_transport_clients(reqwest::Client::new(), reqwest::Client::new());
+    let request = |path: &str| MeshRequest {
+        method: reqwest::Method::POST,
+        path_and_query: path.to_string(),
+        content_type: Some("application/json".to_string()),
+        body: b"{}".to_vec(),
+        total_budget: Duration::from_secs(1),
+        allow_ambiguous_fallback: true,
+        request_id: format!("legacy-{path}"),
+        route: InternalRoute::MeshV2,
+        cluster_id: xp_test_fixtures::cluster_fixture53().to_string(),
+        sender_id: xp_test_fixtures::primary_node_id().to_string(),
+        updates_active_path: true,
+    };
+
+    let result = client
+        .send_raft_rpc_request_allowing_legacy_not_found(
+            &peer,
+            request("/raft/pre-vote"),
+            &ca.key_pem,
+            &ca.cert_pem,
+        )
+        .await
+        .expect("legacy pre-vote 404 must not fail as a protocol error");
+    assert!(matches!(result, LegacyRaftRpcResponse::LegacyRouteNotFound));
+
+    let error = client
+        .send_raft_rpc_request_allowing_legacy_not_found(
+            &peer,
+            request("/raft/vote"),
+            &ca.key_pem,
+            &ca.cert_pem,
+        )
+        .await
+        .expect_err("legacy-404 policy must stay limited to new Raft routes");
+    assert!(matches!(error, MeshRequestError::Protocol(_)));
+    task.abort();
 }
 
 #[tokio::test]

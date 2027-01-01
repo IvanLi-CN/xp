@@ -128,11 +128,5 @@ pub(super) fn normalize_snapshot_payload(
 }
 
 pub(super) fn snapshot_identity(meta: &SnapshotMeta) -> String {
-    format!(
-        "snapshot-{}",
-        meta.last_log_id
-            .as_ref()
-            .map(|log_id| log_id.index)
-            .unwrap_or(0)
-    )
+    crate::raft::types::snapshot_id_for_log_id(meta.last_log_id.as_ref())
 }

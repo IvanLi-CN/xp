@@ -1,8 +1,7 @@
 use crate::{
-    control_plane_mesh::MeshRequestError,
     control_plane_mesh::{
-        MeshAwareHttpClient, MeshPeerTarget, MeshRequest, build_mesh_http_client,
-        build_unauthenticated_mesh_http_client, peer_target_from_node,
+        LegacyRaftRpcResponse, MeshAwareHttpClient, MeshPeerTarget, MeshRequest, MeshRequestError,
+        build_mesh_http_client, build_unauthenticated_mesh_http_client, peer_target_from_node,
     },
     internal_auth::InternalRoute,
     mesh_telemetry::MeshTelemetryHandle,
@@ -206,6 +205,28 @@ impl HttpNetwork {
         req: &Req,
         option: RPCOption,
     ) -> anyhow::Result<reqwest::Response> {
+        self.post_json_raw_with_policy(path, req, option, false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("raft rpc unexpectedly reported a legacy route"))
+    }
+
+    async fn post_json_raw_allow_legacy_raft_not_found<Req: serde::Serialize>(
+        &self,
+        path: &str,
+        req: &Req,
+        option: RPCOption,
+    ) -> anyhow::Result<Option<reqwest::Response>> {
+        self.post_json_raw_with_policy(path, req, option, true)
+            .await
+    }
+
+    async fn post_json_raw_with_policy<Req: serde::Serialize>(
+        &self,
+        path: &str,
+        req: &Req,
+        option: RPCOption,
+        allow_legacy_raft_not_found: bool,
+    ) -> anyhow::Result<Option<reqwest::Response>> {
         let url = self.url(path);
         tracing::trace!(
             target = "xp::raft::network_http",
@@ -219,31 +240,48 @@ impl HttpNetwork {
             let body = serde_json::to_vec(req).context("serialize raft rpc")?;
             let target = mesh_target_for_raft(&mesh_auth.store, self.target).await?;
             let request_id = ulid::Ulid::new().to_string();
-            match self
-                .client
-                .send_peer_request(
-                    &target,
-                    MeshRequest {
-                        method: reqwest::Method::POST,
-                        path_and_query: path.to_string(),
-                        content_type: Some("application/json".to_string()),
-                        body: body.clone(),
-                        total_budget: option.hard_ttl(),
-                        // Raft RPCs are protocol-idempotent. The same request id is preserved
-                        // across the Mesh/public attempt inside this call.
-                        allow_ambiguous_fallback: true,
-                        request_id: request_id.clone(),
-                        route: InternalRoute::MeshV2,
-                        cluster_id: mesh_auth.cluster_id.clone(),
-                        sender_id: mesh_auth.sender_id.clone(),
-                        updates_active_path: true,
-                    },
-                    &mesh_auth.cluster_ca_key_pem,
-                    &mesh_auth.cluster_ca_cert_pem,
-                )
-                .await
-            {
-                Ok(response) => response,
+            let request = MeshRequest {
+                method: reqwest::Method::POST,
+                path_and_query: path.to_string(),
+                content_type: Some("application/json".to_string()),
+                body: body.clone(),
+                total_budget: option.hard_ttl(),
+                // Raft RPCs are protocol-idempotent. The same request id is preserved
+                // across the Mesh/public attempt inside this call.
+                allow_ambiguous_fallback: true,
+                request_id: request_id.clone(),
+                route: InternalRoute::MeshV2,
+                cluster_id: mesh_auth.cluster_id.clone(),
+                sender_id: mesh_auth.sender_id.clone(),
+                updates_active_path: true,
+            };
+            let result = if allow_legacy_raft_not_found {
+                self.client
+                    .send_raft_rpc_request_allowing_legacy_not_found(
+                        &target,
+                        request,
+                        &mesh_auth.cluster_ca_key_pem,
+                        &mesh_auth.cluster_ca_cert_pem,
+                    )
+                    .await
+                    .map(|response| match response {
+                        LegacyRaftRpcResponse::Verified(response) => Some(response),
+                        LegacyRaftRpcResponse::LegacyRouteNotFound => None,
+                    })
+            } else {
+                self.client
+                    .send_peer_request(
+                        &target,
+                        request,
+                        &mesh_auth.cluster_ca_key_pem,
+                        &mesh_auth.cluster_ca_cert_pem,
+                    )
+                    .await
+                    .map(Some)
+            };
+            match result {
+                Ok(Some(response)) => response,
+                Ok(None) => return Ok(None),
                 Err(MeshRequestError::CircuitOpen { .. }) => {
                     let uri = path.parse::<Uri>().context("parse Raft request URI")?;
                     let mut headers = HeaderMap::new();
@@ -299,7 +337,7 @@ impl HttpNetwork {
             status = %resp.status(),
             "raft rpc response"
         );
-        Ok(resp)
+        Ok(Some(resp))
     }
 
     async fn pre_vote(
@@ -308,16 +346,27 @@ impl HttpNetwork {
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let path = "/raft/pre-vote";
-        let response = self.post_json_raw(path, rpc, option).await.map_err(|e| {
-            tracing::warn!(
+        let response = self
+            .post_json_raw_allow_legacy_raft_not_found(path, rpc, option)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    target = "xp::raft::network_http",
+                    target_id = self.target,
+                    url = %self.url(path),
+                    error = %e,
+                    "raft pre-vote rpc unreachable"
+                );
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
+            })?;
+        let Some(response) = response else {
+            tracing::debug!(
                 target = "xp::raft::network_http",
                 target_id = self.target,
-                url = %self.url(path),
-                error = %e,
-                "raft pre-vote rpc unreachable"
+                "raft peer does not implement pre-vote; granting for rolling-upgrade compatibility"
             );
-            RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
-        })?;
+            return Ok(VoteResponse::new(rpc.vote, None, true));
+        };
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             // A 0.9 peer has no pre-vote route. Treat it as granting, matching OpenRaft's
             // default network behavior so a mixed-version rolling upgrade stays live.
@@ -349,21 +398,24 @@ impl HttpNetwork {
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
         let path = "/raft/transfer-leader";
-        let response = self.post_json_raw(path, rpc, option).await.map_err(|e| {
-            tracing::warn!(
-                target = "xp::raft::network_http",
-                target_id = self.target,
-                url = %self.url(path),
-                error = %e,
-                "raft transfer-leader rpc unreachable"
-            );
-            RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
-        })?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let response = self
+            .post_json_raw_allow_legacy_raft_not_found(path, rpc, option)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    target = "xp::raft::network_http",
+                    target_id = self.target,
+                    url = %self.url(path),
+                    error = %e,
+                    "raft transfer-leader rpc unreachable"
+                );
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
+            })?;
+        let Some(response) = response else {
             return Err(RPCError::Unreachable(Unreachable::new(
                 &std::io::Error::other("raft peer does not implement transfer-leader"),
             )));
-        }
+        };
         let result: Result<TransferLeaderResponse<TypeConfig>, RaftError<TypeConfig>> = response
             .error_for_status()
             .map_err(|e| {
@@ -486,12 +538,13 @@ impl LegacyRaftNetwork<TypeConfig> for HttpNetwork {
 
     async fn install_snapshot(
         &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
+        mut rpc: InstallSnapshotRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<
         InstallSnapshotResponse<TypeConfig>,
         RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>,
     > {
+        normalize_legacy_snapshot_request(&mut rpc);
         self.post_raft_result("/raft/snapshot", &rpc, option).await
     }
 
@@ -502,6 +555,11 @@ impl LegacyRaftNetwork<TypeConfig> for HttpNetwork {
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>> {
         self.post_raft_result("/raft/vote", &rpc, option).await
     }
+}
+
+fn normalize_legacy_snapshot_request(rpc: &mut InstallSnapshotRequest<TypeConfig>) {
+    rpc.meta.snapshot_id =
+        crate::raft::types::snapshot_id_for_log_id(rpc.meta.last_log_id.as_ref());
 }
 
 /// An unreachable voter must not be retried at the default 500 ms cadence forever. Start at two
@@ -518,9 +576,10 @@ mod tests {
     use super::*;
     use crate::{
         domain::{Node, NodeQuotaReset},
-        raft::types::{Vote, raft_node_id_from_ulid},
+        raft::types::{LogId, SnapshotMeta, StoredMembership, Vote, raft_node_id_from_ulid},
         state::{JsonSnapshotStore, StoreInit},
     };
+    use openraft::vote::RaftLeaderId as _;
 
     #[test]
     fn build_mtls_network_factory_succeeds() {
@@ -672,7 +731,8 @@ mod tests {
     async fn pre_vote_transport_failure_is_unreachable_not_grant() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Keep the listener bound but never accept: the request must fail through the hard
+        // timeout instead of racing another test for a released port.
         let mut factory = HttpNetworkFactory::new();
         let node = NodeMeta {
             name: "unreachable-peer".to_owned(),
@@ -688,6 +748,7 @@ mod tests {
         .await
         .expect_err("an unreachable peer must not synthesize a Pre-Vote grant");
         assert!(matches!(error, RPCError::Unreachable(_)));
+        drop(listener);
     }
 
     #[tokio::test]
@@ -722,6 +783,29 @@ mod tests {
         assert!(matches!(error, RPCError::Unreachable(_)));
         let _ = shutdown_tx.send(());
         join.await.unwrap();
+    }
+
+    #[test]
+    fn legacy_snapshot_request_uses_derived_payload_identity() {
+        let meta = openraft_legacy::network_v1::SnapshotMeta::<TypeConfig>::new(
+            SnapshotMeta {
+                last_log_id: Some(LogId::new(
+                    openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+                    7,
+                )),
+                last_membership: StoredMembership::default(),
+            },
+            "7-123-456".to_string(),
+        );
+        let mut rpc = InstallSnapshotRequest::<TypeConfig> {
+            vote: Vote::new_committed(1, 1),
+            meta,
+            offset: 0,
+            data: vec![],
+            done: true,
+        };
+        normalize_legacy_snapshot_request(&mut rpc);
+        assert_eq!(rpc.meta.snapshot_id, "snapshot-7");
     }
 }
 

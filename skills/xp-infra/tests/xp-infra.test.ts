@@ -409,6 +409,8 @@ describe("VER-FOUNDATION-XP-05 audit decisions and bootstrap selection", () => {
       "cloudflare_ddns",
       "ip_geo_enrichment",
       "cluster_sync",
+      "cluster_leader",
+      "cluster_applied",
       "local_health",
       "ingress_runtime",
       "public_health",
@@ -417,6 +419,74 @@ describe("VER-FOUNDATION-XP-05 audit decisions and bootstrap selection", () => {
     ])
       expect(auditDecisions(p, { ...observed, [key]: false }).ok).toBe(false);
     expect(auditDecisions(p, { ...observed, cluster_role: "unknown" }).ok).toBe(false);
+  });
+  test("cluster follower leaderless and applied lag checks", () => {
+    const p = policy(validPolicy, hosts, hosts[0]);
+    const withCluster = (cluster: unknown) => ({
+      ...normalizeBasic(basic({ cluster_json: JSON.stringify(cluster) }), now),
+      public_health: true,
+      local_canary: true,
+      vless_ingress: true,
+    });
+    const transient = auditDecisions(
+      p,
+      withCluster({
+        role: "follower",
+        leader_api_base_url: "",
+        leaderless_for_secs: 30,
+        last_applied: 10,
+        last_log_index: 10,
+      }),
+    );
+    expect(transient.ok).toBe(true);
+    expect(transient.lines).toContain("INFO cluster_leader_startup_transient=present");
+    expect(auditDecisions(p, withCluster({ role: "follower" })).ok).toBe(true);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({ role: "follower", leader_api_base_url: "", leaderless_for_secs: null }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({
+          role: "follower",
+          leader_api_base_url: "",
+          leaderless_for_secs: 301,
+          last_applied: 10,
+          last_log_index: 10,
+        }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          last_applied: 10,
+          last_log_index: 10,
+        }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          last_applied: 10,
+          last_log_index: 2000,
+        }),
+      ).ok,
+    ).toBe(false);
+    expect(() =>
+      normalizeBasic(
+        basic({ cluster_json: '{"role":"follower","last_log_index":"bad"}' }),
+        now,
+      ),
+    ).toThrow();
   });
   test("private exception requires container and explicit feature disable", () => {
     const p = policy(privatePolicy, hosts, hosts[0]);

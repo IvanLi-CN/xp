@@ -23,11 +23,17 @@
   former leader's persisted vote becomes a follower vote at a higher term.
 - Rolling upgrade compatibility: 0.10 peers send signed `/raft/pre-vote` and
   `/raft/transfer-leader` RPCs. A 0.9 peer lacking `/raft/pre-vote` answers 404 and XP treats it as
-  granting to keep a mixed cluster live; transport failures are never grants. Full Pre-Vote
+  granting to keep a mixed cluster live, including the unsigned 404 from a 0.9 outer SPA fallback
+  on the production Mesh/public path; transport failures are never grants. Full Pre-Vote
   protection requires every voter upgraded. Named-field JSON Vote, AppendEntries, and
   ForwardToLeader messages are cross-version compatible (new fields optional); serialized error
-  bodies are not. XP keeps the chunked v1 snapshot and append wire through `openraft-legacy`.
-  OpenRaft 0.10 data is forward-only unless a verified backup restores under 0.9.
+  bodies are not. XP keeps the chunked v1 snapshot and append wire through `openraft-legacy`, and
+  rewrites the v1 `SnapshotMeta.snapshot_id` to the payload's derived `snapshot-{index}` identity
+  so 0.9 receivers accept 0.10 leader snapshots. OpenRaft 0.10 data is forward-only unless a
+  verified backup restores under 0.9.
+- `/api/cluster/info` exposes `state`, `last_applied`, `last_log_index`, and
+  `leaderless_for_secs`. `xp-infra audit` fails persistent leaderless followers and local
+  apply-lag while keeping the existing `cluster_role` and `cluster_sync` checks.
 
 ## Replacements / Background
 

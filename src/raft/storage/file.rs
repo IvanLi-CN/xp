@@ -427,10 +427,7 @@ impl openraft::RaftSnapshotBuilder<TypeConfig> for FileSnapshotBuilder {
             store.state().clone()
         };
 
-        let snapshot_id = format!(
-            "snapshot-{}",
-            last_applied.as_ref().map(|l| l.index).unwrap_or(0)
-        );
+        let snapshot_id = crate::raft::types::snapshot_id_for_log_id(last_applied.as_ref());
         let payload = serde_json::json!({
             "state": state,
             "mesh_state_applied": mesh_state_applied,

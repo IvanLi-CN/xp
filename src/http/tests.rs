@@ -1851,8 +1851,43 @@ async fn cluster_info_is_single_node_leader_and_ids_present() {
     assert_eq!(cluster_id, meta.cluster_id);
     assert_eq!(node_id, meta.node_id);
     assert_eq!(json["role"], "leader");
+    assert_eq!(json["state"], "leader");
     assert_eq!(json["term"], 1);
     assert_eq!(json["leader_api_base_url"], meta.api_base_url);
+    assert!(json["leaderless_for_secs"].is_null());
+}
+
+#[tokio::test]
+async fn cluster_info_exposes_follower_leaderless_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let cluster = ClusterMetadata::init_new_cluster(
+        tmp.path(),
+        config.node_name.clone(),
+        config.access_host.clone(),
+        config.api_base_url.clone(),
+    )
+    .unwrap();
+    let store = Arc::new(Mutex::new(
+        JsonSnapshotStore::load_or_init(test_store_init(&config, Some(cluster.node_id.clone())))
+            .unwrap(),
+    ));
+    let raft = no_leader_raft(store.clone(), &cluster);
+    let app = build_app_with_cluster_store_and_raft(
+        config,
+        cluster,
+        store,
+        raft,
+        ReconcileHandle::noop(),
+    );
+
+    let res = app.oneshot(req("GET", "/api/cluster/info")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json = body_json(res).await;
+    assert_eq!(json["role"], "follower");
+    assert_eq!(json["state"], "follower");
+    assert_eq!(json["leader_api_base_url"], "");
+    assert!(json["leaderless_for_secs"].as_u64().is_some());
 }
 
 #[tokio::test]

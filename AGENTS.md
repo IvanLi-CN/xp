@@ -46,6 +46,10 @@
   a stable `true` voter before stopping the former leader. Multi-node clusters must keep at least
   two stable `true` voters. Host-managed `/etc/xp/xp.env` regeneration preserves the entry;
   shipped Compose templates forward it defaulting to `true`.
+- `GET /api/cluster/info` exposes `state`, `last_applied`, `last_log_index`, and
+  `leaderless_for_secs`; `xp-infra audit` fails a follower with empty `leader_api_base_url` after
+  300 seconds leaderless and fails local `last_log_index - last_applied > 1000` while keeping
+  `/api/health` readiness semantics unchanged.
 - Quota usage is sampled only from the selected Ingress Runtime's Traffic Source. A missing
   counter is never applied as a zero delta; cycle rollover and auto-unban continue while the
   source is unreadable; a membership's previous-cycle usage is zeroed at the boundary so it is
