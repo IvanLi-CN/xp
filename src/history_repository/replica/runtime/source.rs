@@ -17,6 +17,8 @@ mod source_reset;
 
 #[path = "source_state.rs"]
 mod source_state;
+#[cfg(test)]
+pub(in crate::state::history_repository::replica) use source_capacity::below_source_low_space_guard;
 pub(crate) use source_state::*;
 impl RepositoryReplicaRuntime {
     pub(super) fn validate_existing_tombstone_receiver(
@@ -349,8 +351,7 @@ impl RepositoryReplicaRuntime {
                     .storage
                     .available_bytes()
                     .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-                if available < crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES
-                {
+                if source_capacity::below_source_low_space_guard(available) {
                     return Err(RepositoryRuntimeError::WriteStopped(
                         HistoryWriteAvailability::DegradedLowSpace,
                     ));

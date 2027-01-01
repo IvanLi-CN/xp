@@ -640,8 +640,9 @@ sequence，不能改变已经排队的历史页。tombstone 使用对应的 back
   与页游标；未确认段仍保留，不能把局部记录或单个 cursor 样本判为完成。
 - Given 查询仓库部分缺失，When 管理员读取历史，Then 返回 partial 及覆盖/水位/缺口信息，
   不伪装为 complete。
-- Given 磁盘可用空间低于 256 MiB，When 触发历史写入，Then 写入停止、容量状态 degraded，
-  Raft 和 join 仍可用。
+- Given 源端可用空间低于 64 MiB，When 触发源采集，Then 源端停止新采集并报告
+  `source_storage_guard`，不推进 cursor 或删除未确认 outbox；Given 仓库磁盘可用空间低于
+  256 MiB，When 触发仓库历史写入，Then 写入停止、容量状态 degraded，Raft 和 join 仍可用。
 - Given source segment 已在目标 repository 持久化，When tombstone ACK fanout 暂时失败，Then
   目标仍返回签名 receipt，fanout 记录并重试，不把已落盘投递转换成 5xx。
 - VER-JOURNAL-BOUNDED covers: REQ-JOURNAL-BOUNDED and REQ-JOURNAL-RESOURCE.

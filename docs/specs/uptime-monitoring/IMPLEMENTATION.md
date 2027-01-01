@@ -67,9 +67,11 @@
   `capture_suspended`，低于 60% 才恢复；压缩 gap range backlog 也按 100,000 条、同一
   80%/60% 水位进入和恢复。同时，源端 delivery journal 暂停（`< 64 MiB` 低空间护栏或
   `journal_capacity_guard`）或 `service_monitor_observation-v1` 流被隔离也会通过非阻塞
-  `try_lock_owned()` + `spawn_blocking` 与 `AtomicBool` 缓存传播到 `capture_suspended`（锁忙时
-  读取缓存状态，读取出错时 fail-closed），暂停新的计划检查（写入连续 gap）并拒绝新的 ad-hoc 写入，
-  但不丢弃已执行结果或静默吞掉缺口。
+  `try_lock_owned()` + `spawn_blocking` 与持锁更新的 `AtomicBool` 缓存传播到 `capture_suspended`
+  （锁忙时保持缓存值，启动时先 fail-closed 为 `true` 直至首次持锁评估，读取出错时 fail-closed），
+  暂停新的计划检查（写入连续 gap）并在 `POST /api/admin/monitors/:id/run` 入口直接返回
+  `409 capture_suspended`（不发起目标请求、不写 `uptime_runs`），`record_with_id` 保留 ad-hoc
+  拒写兜底，不丢弃已入飞行计划检查结果或静默吞掉缺口。
 - 后台维护任务与 `create_draft_test_idempotent` 均在 `spawn_blocking` 中运行（维护任务初始延迟
   5 秒、排空 5 秒、空闲 60 秒），按每表每批 1,000 条清理已入队（`enqueued = 1`）且超过 6 小时的
   observation/gap、超过 6 小时的 `uptime_runs`（走 `uptime_runs_created_at` 索引）、过期超过

@@ -1,5 +1,11 @@
 use super::*;
 
+pub(in crate::state::history_repository::replica) fn below_source_low_space_guard(
+    available_bytes: u64,
+) -> bool {
+    available_bytes < crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES
+}
+
 impl RepositoryReplicaRuntime {
     /// Streams a terminal quarantine owns. Their rows can only leave through an explicit operator
     /// reset, so they must never suspend capture for the remaining streams.
@@ -53,7 +59,7 @@ impl RepositoryReplicaRuntime {
             .storage
             .available_bytes()
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
-        Ok(available < crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES)
+        Ok(below_source_low_space_guard(available))
     }
 
     pub(super) fn ensure_source_delivery_capacity(

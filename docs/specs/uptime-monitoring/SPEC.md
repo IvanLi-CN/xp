@@ -81,8 +81,9 @@ Raft 也不应承载高频 Observation。
 - REQ-MONITOR-PERSISTENCE: 每个 Observation 先写 Source Delivery Journal，再投递到 History
   Repository。
 - journal 无法接收记录（含源端低空间护栏 `< 64 MiB`、`journal_capacity_guard`、或
-  `service_monitor_observation-v1` 流被隔离）时停止新检查并显示 `capture_suspended`（拒绝新的
-  ad-hoc 写入，已入飞行的计划检查仍可落库）；停止期间的已知 Slot 以有界、
+  `service_monitor_observation-v1` 流被隔离）时停止新检查并显示 `capture_suspended`（
+  `POST /api/admin/monitors/:id/run` 直接返回 `409 capture_suspended`，不发目标请求也不写
+  `uptime_runs`；已入飞行的计划检查仍可落库）；停止期间的已知 Slot 以有界、
   连续范围记录为 gap，不得探测后丢弃或把缺口伪装成未排期。
 - uptime observation backlog 上限为 64 MiB 或 100,000 条，以先到者为准；压缩 gap
   range backlog 也以 100,000 条为界；两者都在 80% 停止新采集，并低于 60% 后恢复。

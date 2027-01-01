@@ -379,7 +379,7 @@ async fn rejected_stream_case(tombstone: bool, with_gaps: bool, delay: Duration)
 }
 
 #[tokio::test]
-async fn refresh_uptime_journal_pause_checks_capacity_quarantine_and_lock_contention() {
+async fn refresh_uptime_journal_pause_checks_capacity_quarantine_errors_and_lock_contention() {
     let directory = tempfile::tempdir().unwrap();
     let storage = HistoryStorage::open(directory.path());
     let signing_key = SigningKey::from_bytes(&[11; 32]);
@@ -411,7 +411,7 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_and_lock_conten
     let uptime_dir = tempfile::tempdir().unwrap();
     let uptime = crate::uptime_runtime::UptimeHandle::load(uptime_dir.path()).unwrap();
 
-    assert!(!refresh_uptime_journal_capture_paused_inner(&replica, &uptime).await);
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
     assert!(!uptime.capture_state().await.unwrap().suspended);
 
     // Mark the journal capacity-suspended; refresh must pause uptime capture.
@@ -426,18 +426,30 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_and_lock_conten
             )
             .unwrap();
     }
-    assert!(refresh_uptime_journal_capture_paused_inner(&replica, &uptime).await);
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
     assert!(uptime.capture_state().await.unwrap().suspended);
 
-    // Held replica lock returns cached pause state without blocking.
+    // Held replica lock returns promptly without overwriting the cached pause state.
     {
         let _held = replica.lock().await;
-        assert!(refresh_uptime_journal_capture_paused_inner(&replica, &uptime).await);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            refresh_uptime_journal_capture_paused(&replica, &uptime),
+        )
+        .await
+        .expect("refresh must not block on held replica lock");
+        assert!(uptime.journal_capture_paused());
         uptime.set_journal_capture_paused(false);
-        assert!(!refresh_uptime_journal_capture_paused_inner(&replica, &uptime).await);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            refresh_uptime_journal_capture_paused(&replica, &uptime),
+        )
+        .await
+        .expect("refresh must not block on held replica lock");
+        assert!(!uptime.journal_capture_paused());
     }
 
-    // Clear capacity suspension; quarantined uptime stream must still keep capture paused.
+    // Clear capacity suspension; unrelated stream quarantine must not pause uptime.
     {
         let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
             .expect("open history database");
@@ -449,7 +461,23 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_and_lock_conten
             )
             .unwrap();
     }
-    assert!(!refresh_uptime_journal_capture_paused_inner(&replica, &uptime).await);
+    assert!(
+        replica
+            .lock()
+            .await
+            .record_local_source_stream_quarantine(&crate::history_sync::StreamQuarantine {
+                source_node_id: "node-a".to_owned(),
+                stream: "runtime".to_owned(),
+                quarantined_epoch: 1,
+                receiver_watermark: 0,
+                next_epoch: 2,
+            })
+            .unwrap()
+    );
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    // Quarantining the uptime stream pauses uptime while leaving non-uptime capture active.
     assert!(
         replica
             .lock()
@@ -463,6 +491,52 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_and_lock_conten
             })
             .unwrap()
     );
-    assert!(refresh_uptime_journal_capture_paused_inner(&replica, &uptime).await);
+    let (journal_paused, quarantined) =
+        super::super::source::prepare_source_capture(&replica, &uptime, true)
+            .await
+            .unwrap();
+    assert!(!journal_paused);
+    assert!(quarantined.contains(crate::uptime_monitor::UPTIME_HISTORY_STREAM));
     assert!(uptime.capture_state().await.unwrap().suspended);
+
+    // Replay pages (`capture_live = false`) leave cached pause state untouched.
+    uptime.set_journal_capture_paused(false);
+    let (replay_paused, replay_quarantined) =
+        super::super::source::prepare_source_capture(&replica, &uptime, false)
+            .await
+            .unwrap();
+    assert!(replay_paused);
+    assert!(replay_quarantined.is_empty());
+    assert!(!uptime.journal_capture_paused());
+
+    // Storage errors fail closed and pause uptime in both refresh and prepare paths.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute("DROP TABLE source_delivery_journal_state", [])
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.journal_capture_paused());
+    uptime.set_journal_capture_paused(false);
+    assert!(
+        super::super::source::prepare_source_capture(&replica, &uptime, true)
+            .await
+            .is_err()
+    );
+    assert!(uptime.journal_capture_paused());
+
+    // Error classifier matches both journal capacity guard and DegradedLowSpace only.
+    assert!(super::super::source::is_capture_pause_error(
+        &RepositoryRuntimeError::Storage("source delivery journal capacity guard".to_owned())
+    ));
+    assert!(super::super::source::is_capture_pause_error(
+        &RepositoryRuntimeError::WriteStopped(
+            crate::state::history_repository::control::HistoryWriteAvailability::DegradedLowSpace,
+        )
+    ));
+    assert!(!super::super::source::is_capture_pause_error(
+        &RepositoryRuntimeError::Storage("other error".to_owned())
+    ));
 }

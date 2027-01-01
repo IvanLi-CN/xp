@@ -89,8 +89,6 @@ pub(super) use ready_peers::{
 use repair::remove_unavailable_repair_segment_ids;
 pub(crate) use source::refresh_uptime_journal_capture_paused;
 #[cfg(test)]
-use source::refresh_uptime_journal_capture_paused_inner;
-#[cfg(test)]
 pub(super) use source::should_fanout_tombstone_acknowledgements;
 use source::{
     receive_local_source_segments, repair_legacy_tombstone_metadata, source_record,
@@ -100,6 +98,13 @@ use source::{
 use source_records::source_records_with_deletions;
 use source_records::{SourceRecordBatch, source_records};
 pub(crate) fn spawn_repository_replica_worker(state: AppState) {
+    // Evaluate pause state synchronously when the lock is free; otherwise fail closed until the
+    // first background acquisition completes.
+    if let Ok(runtime) = state.repository_replica.try_lock() {
+        let _ = source::evaluate_and_store_uptime_pause(&runtime, &state.uptime);
+    } else {
+        state.uptime.set_journal_capture_paused(true);
+    }
     legacy_segment_index::spawn(state.clone());
     page_index::spawn(state.clone());
     sequence_summary::spawn(state.clone());
@@ -326,7 +331,8 @@ async fn publish_local_history_segment(
         (state.cluster.node_id.clone(), state.cluster.node_id.clone())
     };
     let (mut capture_paused, quarantined) =
-        source::prepare_source_capture(state, capture_live).await?;
+        source::prepare_source_capture(&state.repository_replica, &state.uptime, capture_live)
+            .await?;
     let mut source_batch = if capture_paused {
         SourceRecordBatch::empty()
     } else {

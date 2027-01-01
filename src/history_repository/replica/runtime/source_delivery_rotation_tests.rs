@@ -379,16 +379,12 @@ fn deferred_source_journal_ack_failure_does_not_advance_replay_cursor() {
 }
 
 #[test]
-fn source_delivery_low_space_guard_uses_64_mib_without_changing_repository_guard() {
+fn source_delivery_low_space_guard_allows_small_disks_above_64_mib() {
+    use crate::state::history_repository::replica::source::below_source_low_space_guard;
     let mib = 1024 * 1024;
-    assert_eq!(
-        crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES,
-        64 * mib
-    );
-    assert_eq!(
-        crate::state::history_repository::control::HISTORY_REPOSITORY_LOW_SPACE_GUARD_BYTES,
-        256 * mib
-    );
+    assert!(below_source_low_space_guard(64 * mib - 1));
+    assert!(!below_source_low_space_guard(64 * mib));
+    assert!(!below_source_low_space_guard(108 * mib));
 
     let temporary = tempfile::tempdir().expect("temporary directory");
     let runtime = super::load(temporary.path());

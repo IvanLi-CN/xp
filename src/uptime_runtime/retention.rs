@@ -534,7 +534,6 @@ mod tests {
 
     #[tokio::test]
     async fn journal_capture_pause_suspends_capture_and_rejects_only_ad_hoc_writes() {
-        assert_eq!(LOCAL_UPTIME_RETENTION_SECONDS, 6 * 60 * 60);
         let dir = tempfile::tempdir().unwrap();
         let handle = UptimeHandle::load(dir.path()).unwrap();
         let monitor = crate::uptime_monitor::ServiceMonitor {
@@ -571,6 +570,18 @@ mod tests {
                 .await
                 .unwrap()
         );
+        let stored_ids: Vec<String> = handle
+            .inner
+            .lock()
+            .await
+            .connection
+            .prepare("SELECT id FROM uptime_observations ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stored_ids, vec!["sched-1"]);
         assert!(
             handle
                 .record_capture_gap(&monitor, "node-1".into(), vec!["node-1".into()], 180)
@@ -598,5 +609,34 @@ mod tests {
                 .await
                 .unwrap()
         );
+
+        // Enforce the 6-hour absolute retention boundary (cutoff = now - 6 * 3600).
+        let now = 100_000_u64;
+        let six_hours = 6 * 60 * 60;
+        handle
+            .record_with_id("expired-6h".into(), obs("m1", now - six_hours - 1))
+            .await
+            .unwrap();
+        handle
+            .record_with_id("boundary-6h".into(), obs("m1", now - six_hours))
+            .await
+            .unwrap();
+        handle
+            .mark_enqueued(&["expired-6h".into(), "boundary-6h".into()])
+            .await
+            .unwrap();
+        let _ = handle.maintain_retention(now, false).await.unwrap();
+        let kept_ids: Vec<String> = handle
+            .inner
+            .lock()
+            .await
+            .connection
+            .prepare("SELECT id FROM uptime_observations ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept_ids, vec!["adhoc-2", "boundary-6h", "sched-1"]);
     }
 }
