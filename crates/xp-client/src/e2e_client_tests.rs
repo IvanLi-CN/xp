@@ -216,7 +216,14 @@ async fn system_proxy_e2e_routes_ss2022_and_direct_with_metrics() {
     let mut session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let cfg = session.config().clone();
-    assert_eq!(cfg.dns.bootstrap_upstream.as_deref(), Some("223.5.5.5:53"));
+    assert_eq!(
+        cfg.dns.proxy_server_nameserver.first().map(String::as_str),
+        Some("223.5.5.5:53")
+    );
+    assert_eq!(
+        cfg.dns.direct_nameserver.first().map(String::as_str),
+        Some("223.5.5.5:53")
+    );
 
     session
         .update_ingress_prefs(|ingress| {
@@ -318,7 +325,7 @@ async fn persisted_shell_prefs_and_hard_profile_roundtrip() {
     let mut small = session.config().clone();
     small.limits.max_connections = 64;
     small.limits.tcp_buffer_kib = 8;
-    small.dns.cache_entries = 256;
+    small.dns.cache_max_size = 256;
     crate::store::save(&cfg_path, &small).unwrap();
     let mut session = ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).unwrap();
     session
@@ -440,8 +447,9 @@ async fn tun_utun_dns_domain_association_routes_via_ss2022() {
     let session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
-    cfg.dns.upstream = "198.51.100.53:53".to_owned();
-    cfg.dns.bootstrap_upstream = Some("198.51.100.53:53".to_owned());
+    cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
     cfg.routing.mode = RoutingMode::Rule;
@@ -578,8 +586,9 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
     let session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
-    cfg.dns.upstream = "198.51.100.53:53".to_owned();
-    cfg.dns.bootstrap_upstream = Some("198.51.100.53:53".to_owned());
+    cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
     cfg.routing.mode = RoutingMode::Rule;
@@ -803,10 +812,11 @@ async fn snapshot_dialer_proxy_tunnels_two_ss2022_hops_end_to_end() {
             tcp_buffer_kib: 16,
         },
         dns: crate::config::DnsConfig {
-            upstream: "1.1.1.1:53".into(),
-            bootstrap_upstream: Some("223.5.5.5:53".into()),
-            cache_entries: 512,
+            cache_max_size: 512,
+            ..crate::config::DnsConfig::default()
         },
+        sniffer: Default::default(),
+        diagnostics: Default::default(),
         server: None,
         endpoints: vec![
             mk_ep("hop-ss", hop_addr, None),

@@ -10,11 +10,19 @@ pub use crate::vlan_config::{
     ProjectionQuota, ProjectionQuotaLimit, VlanMountPrefs, VlanSnatMode,
 };
 use anyhow::{Context, Result};
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+
+#[path = "dns_config.rs"]
+mod dns_config;
+pub use dns_config::{
+    DiagnosticsConfig, DnsConfig, DnsEnhancedMode, FakeIpFilterMode, FallbackFilter, SnifferConfig,
+    SnifferProtocol, SnifferProtocols,
+};
 
 #[path = "snapshot_build.rs"]
 mod snapshot_build;
@@ -42,6 +50,12 @@ pub struct ClientConfig {
     pub tun: TunConfig,
     pub limits: LimitsConfig,
     pub dns: DnsConfig,
+    /// TCP sniffing before rule matching (ADR 0062).
+    #[serde(default)]
+    pub sniffer: SnifferConfig,
+    /// Optional flow-level diagnostics.
+    #[serde(default)]
+    pub diagnostics: DiagnosticsConfig,
     /// Legacy single server. Kept readable so S1 documents keep working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerConfig>,
@@ -100,6 +114,9 @@ pub struct SubscriptionConfig {
     /// whatever the operator set here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_secs: Option<u64>,
+    /// Import `dns`/`sniffer` sections from a Mihomo profile. Local config wins when false.
+    #[serde(default)]
+    pub import_profile_network: bool,
 }
 
 /// What the cluster asked for, cached beside the endpoints it produced.
@@ -135,31 +152,6 @@ pub struct TunConfig {
 pub struct LimitsConfig {
     pub max_connections: usize,
     pub tcp_buffer_kib: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DnsConfig {
-    pub upstream: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap_upstream: Option<String>,
-    pub cache_entries: usize,
-}
-
-impl DnsConfig {
-    /// Returns the DNS endpoint used for direct/protected bootstrap lookups.
-    pub fn effective_bootstrap_addr(&self) -> Result<SocketAddr> {
-        let raw = self
-            .bootstrap_upstream
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(self.upstream.as_str());
-        let addr = raw
-            .parse::<SocketAddr>()
-            .with_context(|| format!("dns bootstrap upstream {raw} is not host:port"))?;
-        anyhow::ensure!(addr.port() != 0, "dns bootstrap upstream port is 0");
-        Ok(addr)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,9 +403,9 @@ impl ClientConfig {
             self.limits.tcp_buffer_kib
         );
         anyhow::ensure!(
-            (16..=65_536).contains(&self.dns.cache_entries),
-            "dns.cache_entries {} is outside 16..65536",
-            self.dns.cache_entries
+            (16..=65_536).contains(&self.dns.cache_max_size),
+            "dns.cache-max-size {} is outside 16..65536",
+            self.dns.cache_max_size
         );
         anyhow::ensure!(
             self.limits.max_connections <= profile.max_connections(),
@@ -432,32 +424,15 @@ impl ClientConfig {
             profile.max_tcp_buffer_kib()
         );
         anyhow::ensure!(
-            self.dns.cache_entries <= profile.max_dns_cache_entries(),
-            "dns.cache_entries {} exceeds the {} profile ceiling of {}; \
+            self.dns.cache_max_size <= profile.max_dns_cache_entries(),
+            "dns.cache-max-size {} exceeds the {} profile ceiling of {}; \
              lower it or use a profile with a higher ceiling",
-            self.dns.cache_entries,
+            self.dns.cache_max_size,
             profile.name(),
             profile.max_dns_cache_entries()
         );
-        let upstream = self
-            .dns
-            .upstream
-            .parse::<SocketAddr>()
-            .with_context(|| format!("dns.upstream {} is not host:port", self.dns.upstream))?;
-        anyhow::ensure!(upstream.port() != 0, "dns.upstream port is 0");
-        // The core forwards DNS through its own tunnel, so a loopback upstream would send
-        // every query back into this responder.
-        anyhow::ensure!(
-            !upstream.ip().is_loopback(),
-            "dns.upstream {} is loopback",
-            upstream
-        );
-        let bootstrap = self.dns.effective_bootstrap_addr()?;
-        anyhow::ensure!(
-            !bootstrap.ip().is_loopback() || self.dns.bootstrap_upstream.is_some(),
-            "dns.bootstrap_upstream {} is loopback",
-            bootstrap
-        );
+        self.validate_dns()?;
+        self.validate_sniffer()?;
         if let Some(iface) = &self.wan_iface {
             validate_iface("wan_iface", iface)?;
         }
@@ -623,6 +598,278 @@ fn collect_config_target_hops<'a>(
         for member in &group.proxies {
             collect_config_target_hops(member.as_str(), ep_by_ref, groups, seen_groups, out);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsEntryMode {
+    Normal,
+    BootstrapDirect,
+    PureIp,
+}
+
+struct ParsedDnsEntry {
+    uses_proxy: bool,
+}
+
+fn parse_dns_entry(field: &str, raw: &str, mode: DnsEntryMode) -> Result<ParsedDnsEntry> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "{field} contains an empty DNS upstream"
+    );
+    let (base, fragment) = match trimmed.split_once('#') {
+        Some((base, fragment)) => (base.trim(), Some(fragment.trim())),
+        None => (trimmed, None),
+    };
+    anyhow::ensure!(!base.is_empty(), "{field} {raw} has no upstream host");
+    let (scheme, rest) = match base.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, base),
+    };
+    if let Some(scheme) = scheme.as_deref() {
+        anyhow::ensure!(
+            matches!(scheme, "udp" | "tcp"),
+            "{field} {raw} uses unsupported DNS scheme {scheme}:// (only UDP/TCP supported)"
+        );
+    }
+    let (host, port) =
+        split_host_port(rest).with_context(|| format!("{field} {raw} is not host:port"))?;
+    anyhow::ensure!(port != 0, "{field} {raw} has port 0");
+    let host = host.trim().to_owned();
+    anyhow::ensure!(!host.is_empty(), "{field} {raw} has no host");
+    let ip = host.parse::<IpAddr>().ok();
+    if let Some(ip) = ip {
+        anyhow::ensure!(!ip.is_loopback(), "{field} {raw} is loopback");
+    } else {
+        let lower = host.to_ascii_lowercase();
+        anyhow::ensure!(
+            lower != "localhost" && !lower.ends_with(".localhost"),
+            "{field} {raw} is loopback"
+        );
+    }
+    let mut uses_proxy = false;
+    if let Some(fragment) = fragment {
+        anyhow::ensure!(!fragment.is_empty(), "{field} {raw} has an empty fragment");
+        match fragment {
+            "DIRECT" => {}
+            "RULES" => uses_proxy = true,
+            _ => {
+                uses_proxy = true;
+                anyhow::ensure!(
+                    scheme.as_deref() != Some("udp"),
+                    "{field} {raw} uses udp:// with proxy fragment #{fragment}; \
+                     proxy egress requires tcp://"
+                );
+            }
+        }
+    }
+    match mode {
+        DnsEntryMode::Normal => {}
+        DnsEntryMode::BootstrapDirect => {
+            anyhow::ensure!(
+                !uses_proxy,
+                "{field} {raw} must be a direct bootstrap entry (reject #RULES and proxy fragments)"
+            );
+        }
+        DnsEntryMode::PureIp => {
+            anyhow::ensure!(scheme.is_none(), "{field} {raw} must be a bare IP:port");
+            anyhow::ensure!(
+                fragment.is_none(),
+                "{field} {raw} must not carry a fragment"
+            );
+            anyhow::ensure!(ip.is_some(), "{field} {raw} must be a pure IP:port");
+        }
+    }
+    Ok(ParsedDnsEntry { uses_proxy })
+}
+
+fn validate_domain_matcher(field: &str, raw: &str) -> Result<()> {
+    let value = raw.trim();
+    anyhow::ensure!(!value.is_empty(), "{field} contains an empty matcher");
+    anyhow::ensure!(
+        !value.starts_with("geosite:"),
+        "{field} does not support geosite: ({value})"
+    );
+    if let Some(name) = value.strip_prefix("rule-set:") {
+        anyhow::ensure!(
+            !name.trim().is_empty(),
+            "{field} has an empty rule-set name"
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !value.chars().any(char::is_whitespace),
+        "{field} {value} contains whitespace"
+    );
+    Ok(())
+}
+
+fn parse_cidr(field: &str, raw: &str) -> Result<IpNet> {
+    raw.trim()
+        .parse::<IpNet>()
+        .with_context(|| format!("{field} {raw} is not a CIDR"))
+}
+
+fn parse_ipv4_cidr(field: &str, raw: &str) -> Result<Ipv4Net> {
+    let trimmed = raw.trim();
+    let (addr, prefix) = trimmed
+        .split_once('/')
+        .with_context(|| format!("{field} {raw} is not a CIDR"))?;
+    let ip: Ipv4Addr = addr
+        .parse()
+        .with_context(|| format!("{field} {raw} is not an IPv4 address"))?;
+    let prefix: u8 = prefix
+        .parse()
+        .with_context(|| format!("{field} {raw} has an invalid prefix"))?;
+    let net = Ipv4Net::new(ip, prefix)
+        .map_err(|_| anyhow::anyhow!("{field} {raw} has an invalid prefix"))?;
+    Ok(net.trunc())
+}
+
+fn ipv4_overlaps(left: Ipv4Net, right: Ipv4Net) -> bool {
+    let left_start = u32::from(left.network());
+    let left_end = u32::from(left.broadcast());
+    let right_start = u32::from(right.network());
+    let right_end = u32::from(right.broadcast());
+    left_start <= right_end && right_start <= left_end
+}
+
+impl ClientConfig {
+    fn validate_dns(&self) -> Result<()> {
+        let dns = &self.dns;
+        if dns.enable {
+            anyhow::ensure!(
+                !dns.nameserver.is_empty(),
+                "dns.nameserver must not be empty when dns.enable is true"
+            );
+        }
+        let mut needs_proxy_bootstrap = dns.respect_rules;
+        for (field, entries) in [
+            ("dns.nameserver", &dns.nameserver),
+            ("dns.fallback", &dns.fallback),
+        ] {
+            for entry in entries {
+                if parse_dns_entry(field, entry, DnsEntryMode::Normal)?.uses_proxy {
+                    needs_proxy_bootstrap = true;
+                }
+            }
+        }
+        for (key, entries) in &dns.nameserver_policy {
+            validate_domain_matcher("dns.nameserver-policy", key)?;
+            for entry in entries {
+                if parse_dns_entry("dns.nameserver-policy", entry, DnsEntryMode::Normal)?.uses_proxy
+                {
+                    needs_proxy_bootstrap = true;
+                }
+            }
+        }
+        for entry in &dns.default_nameserver {
+            parse_dns_entry("dns.default-nameserver", entry, DnsEntryMode::PureIp)?;
+        }
+        for entry in &dns.proxy_server_nameserver {
+            parse_dns_entry(
+                "dns.proxy-server-nameserver",
+                entry,
+                DnsEntryMode::BootstrapDirect,
+            )?;
+        }
+        for (key, entries) in &dns.proxy_server_nameserver_policy {
+            validate_domain_matcher("dns.proxy-server-nameserver-policy", key)?;
+            for entry in entries {
+                parse_dns_entry(
+                    "dns.proxy-server-nameserver-policy",
+                    entry,
+                    DnsEntryMode::BootstrapDirect,
+                )?;
+            }
+        }
+        for entry in &dns.direct_nameserver {
+            parse_dns_entry(
+                "dns.direct-nameserver",
+                entry,
+                DnsEntryMode::BootstrapDirect,
+            )?;
+        }
+        if !dns.proxy_server_nameserver_policy.is_empty() {
+            anyhow::ensure!(
+                !dns.proxy_server_nameserver.is_empty(),
+                "dns.proxy-server-nameserver-policy requires a non-empty \
+                 dns.proxy-server-nameserver"
+            );
+        }
+        if needs_proxy_bootstrap {
+            anyhow::ensure!(
+                !dns.proxy_server_nameserver.is_empty(),
+                "dns.proxy-server-nameserver must not be empty when respect-rules or a \
+                 proxy/#RULES DNS fragment is configured"
+            );
+        }
+        if dns.fallback_filter.geoip {
+            let code = dns.fallback_filter.geoip_code.trim();
+            anyhow::ensure!(!code.is_empty(), "dns.fallback-filter.geoip-code is empty");
+            anyhow::ensure!(
+                self.routing
+                    .geoip
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(code)),
+                "dns.fallback-filter.geoip requires routing.geoip table {code}"
+            );
+        }
+        for cidr in &dns.fallback_filter.ipcidr {
+            parse_cidr("dns.fallback-filter.ipcidr", cidr)?;
+        }
+        for domain in &dns.fallback_filter.domain {
+            validate_domain_matcher("dns.fallback-filter.domain", domain)?;
+        }
+        let fake_net = parse_ipv4_cidr("dns.fake-ip-range", &dns.fake_ip_range)?;
+        for blocked in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+        ] {
+            let blocked = parse_ipv4_cidr("reserved range", blocked)?;
+            anyhow::ensure!(
+                !ipv4_overlaps(fake_net, blocked),
+                "dns.fake-ip-range {} overlaps reserved range {}",
+                dns.fake_ip_range,
+                blocked
+            );
+        }
+        anyhow::ensure!(dns.fake_ip_ttl >= 1, "dns.fake-ip-ttl must be at least 1");
+        for entry in &dns.fake_ip_filter {
+            validate_domain_matcher("dns.fake-ip-filter", entry)?;
+        }
+        Ok(())
+    }
+
+    fn validate_sniffer(&self) -> Result<()> {
+        let sniffer = &self.sniffer;
+        for (name, protocol, defaults) in [
+            ("TLS", &sniffer.sniff.tls, &[443u16][..]),
+            ("HTTP", &sniffer.sniff.http, &[80u16][..]),
+        ] {
+            for port in protocol.ports_or(defaults) {
+                anyhow::ensure!(port != 0, "sniffer.sniff.{name}.ports contains 0");
+            }
+        }
+        for domain in sniffer
+            .skip_domain
+            .iter()
+            .chain(sniffer.force_domain.iter())
+        {
+            validate_domain_matcher("sniffer domain matcher", domain)?;
+        }
+        for cidr in sniffer
+            .skip_src_address
+            .iter()
+            .chain(sniffer.skip_dst_address.iter())
+        {
+            parse_cidr("sniffer address matcher", cidr)?;
+        }
+        Ok(())
     }
 }
 

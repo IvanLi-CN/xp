@@ -15,10 +15,11 @@ fn config() -> ClientConfig {
             tcp_buffer_kib: 8,
         },
         dns: DnsConfig {
-            upstream: "1.1.1.1:53".into(),
-            bootstrap_upstream: None,
-            cache_entries: 512,
+            cache_max_size: 512,
+            ..DnsConfig::default()
         },
+        sniffer: Default::default(),
+        diagnostics: Default::default(),
         server: None,
         endpoints: Vec::new(),
         selected: String::new(),
@@ -90,7 +91,7 @@ fn names_the_fields_a_restart_owns() {
     assert!(restart_required(&previous, &config()).is_empty());
     let mut next = config();
     next.tun.mtu = 1400;
-    next.dns.cache_entries = 128;
+    next.dns.cache_max_size = 128;
     assert_eq!(restart_required(&previous, &next), vec!["tun", "dns"]);
 }
 

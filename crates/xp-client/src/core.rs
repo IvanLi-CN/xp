@@ -38,10 +38,10 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     let snapshot = build_routing_snapshot(&config, options.profile).await?;
     let metrics = Arc::new(Metrics::new());
     let dispatcher = Arc::new(Dispatcher::new(snapshot));
-    let upstream = config.dns.upstream.parse().context("dns.upstream")?;
+    let upstream = config.dns.primary_upstream_addr()?;
     let resolver = Arc::new(Resolver::with_profile(
         upstream,
-        config.dns.cache_entries,
+        config.dns.cache_max_size,
         options.profile,
     ));
     let vlan_manager = Arc::new(VlanManager::new(

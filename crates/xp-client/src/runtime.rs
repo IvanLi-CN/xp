@@ -86,16 +86,13 @@ impl ClientRuntime {
         )
         .await?;
         let bootstrap_dns = snapshot.dns_upstream;
-        let tunnel_dns: SocketAddr =
-            config.dns.upstream.parse().with_context(|| {
-                format!("dns.upstream {} is not host:port", config.dns.upstream)
-            })?;
+        let tunnel_dns = config.dns.primary_upstream_addr()?;
         let active_protector = snapshot.protector.clone();
         let metrics = Arc::new(Metrics::new());
         let dispatcher = Arc::new(Dispatcher::new(snapshot));
         let resolver = Arc::new(Resolver::with_profile(
             tunnel_dns,
-            config.dns.cache_entries,
+            config.dns.cache_max_size,
             options.profile,
         ));
         let vlan_priority_cidrs = options

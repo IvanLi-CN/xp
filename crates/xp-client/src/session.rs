@@ -1,8 +1,8 @@
 //! Stateful in-process session manager shared by desktop and mobile shells (ADR 0056).
 
 use crate::config::{
-    ClientConfig, ClientIngressConfig, ClientIngressMode, DnsConfig, LimitsConfig,
-    SubscriptionConfig, TunConfig, ensure_client_key,
+    ClientConfig, ClientIngressConfig, ClientIngressMode, DiagnosticsConfig, DnsConfig,
+    DnsEnhancedMode, LimitsConfig, SnifferConfig, SubscriptionConfig, TunConfig, ensure_client_key,
 };
 use crate::daemon_util::{
     apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
@@ -717,6 +717,7 @@ impl ClientSession {
                 url,
                 updated_at: crate::refresh::now_stamp(),
                 interval_secs,
+                import_profile_network: false,
             });
         }
 
@@ -823,13 +824,21 @@ fn default_terminal_config(profile: ResourceProfile) -> ClientConfig {
         },
         limits,
         dns: DnsConfig {
-            upstream: "1.1.1.1:53".to_owned(),
-            bootstrap_upstream: Some("223.5.5.5:53".to_owned()),
-            cache_entries: match profile {
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            nameserver: vec!["1.1.1.1:53".to_owned()],
+            proxy_server_nameserver: vec!["223.5.5.5:53".to_owned()],
+            direct_nameserver: vec!["223.5.5.5:53".to_owned()],
+            cache_max_size: match profile {
                 ResourceProfile::Soft => 4096,
                 ResourceProfile::Hard => 512,
             },
+            ..DnsConfig::default()
         },
+        sniffer: SnifferConfig {
+            enable: true,
+            ..SnifferConfig::default()
+        },
+        diagnostics: DiagnosticsConfig::default(),
         server: None,
         endpoints: Vec::new(),
         selected: String::new(),

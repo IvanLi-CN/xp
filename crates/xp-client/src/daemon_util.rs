@@ -85,9 +85,7 @@ pub(crate) fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> 
     {
         fields.push("limits");
     }
-    if previous.dns.upstream != next.dns.upstream
-        || previous.dns.cache_entries != next.dns.cache_entries
-    {
+    if previous.dns != next.dns {
         fields.push("dns");
     }
     if previous.wan_iface != next.wan_iface {

@@ -153,6 +153,7 @@ pub(crate) async fn install(
         url: url.to_owned(),
         updated_at: updated_at.clone(),
         interval_secs,
+        import_profile_network: false,
     });
     // A projection is authoritative about the set: an empty answer and a vanished pin are
     // both its decisions, not failures.
