@@ -111,36 +111,37 @@ from a leader. Disabling it keeps the node a full **Raft Voter** participating i
 voting, replication, and explicit **Leader Election Handoff**.
 _Avoid_: Passive voter, standby voter, non-voter, priority voter
 
-### Cluster History
+### Local History
 
-**Repository**:
-A node whose Raft membership records it as holding the cluster's long-term history union, together
-with the retained records and segments that back that history.
-_Avoid_: Database, archive server
+**Local History Window**:
+The bounded recent time range a node retains in its own local history stores; it is served only by
+that node and is not a cluster-wide history union.
+_Avoid_: Repository, archive, long-term history
 
-**History Record**:
-One retained observation of a subject, identified by source, epoch, stream and sequence, and
-carrying the observation time range it actually covers.
-_Avoid_: Row, sample, event
+**Local History Buffer**:
+A bounded local store that holds observations for a **Local History Window**; when full it evicts the
+oldest entries rather than stopping capture.
+_Avoid_: Delivery queue, pending queue, history repository
 
-**Observation Span**:
-The time range one History Record covers, from its observation start to its observation end. It is
-bounded by the ingestion schedule of its stream and never equal to the query window that returned it.
-_Avoid_: Retention window, sampling period
+**Buffer Saturation**:
+The state in which a **Local History Buffer** is at its capacity limit, so admitting a new
+observation evicts the oldest retained entries.
+_Avoid_: Backpressure, capture suspended
+
+**Drop-Oldest**:
+The buffer capacity policy that removes the oldest retained entries to admit newer observations;
+eviction is not a capture failure and does not create a **Gap**.
+_Avoid_: Backpressure drop, overflow error
 
 **Coverage**:
-The observed and received time ranges a Repository actually holds. Coverage describes what exists;
-it is not a promise about what was measured.
+The observed time range a node's local history actually retains for a subject. Coverage describes
+what exists; it is not a promise about what was measured.
+_Avoid_: Repository coverage, complete history
 
 **Gap**:
-A time range inside a source stream for which no History Record exists. A Gap is recoverable,
-permanent or unclassified, and it is a durable signed fact rather than a transport error.
-_Avoid_: Missing data, failure, error
-
-**Completeness** (`complete` / `partial` / `local_only`):
-Whether a query result was answered from a completeness-verified Repository, from a Repository with
-a relevant permanent Gap, or only from a node's local history window.
-_Avoid_: Success, freshness
+A time range for which capture failed and no local observation exists. A Gap is distinct from data
+that was evicted by **Drop-Oldest** or fell outside the **Local History Window**.
+_Avoid_: Missing data, eviction, dropped oldest
 
 **Query Window**:
 The administrator-chosen time range a history query asks about. It is bounded by the request
@@ -561,7 +562,7 @@ _Avoid_: Stats backend, metrics endpoint
 **Traffic Scope**:
 The set of **Memberships** a **Traffic Source** can attribute byte counters to, as declared by the
 data plane itself. It is not inferred from endpoint kind, reachability or subscription state.
-_Avoid_: Coverage (Repository), supported endpoints, sampling state
+_Avoid_: Repository coverage, supported endpoints, sampling state
 
 **Uncounted Membership**:
 A current **Membership** outside its node's **Traffic Source**'s **Traffic Scope** when that source
