@@ -10,7 +10,7 @@ use crate::state::history_repository::replica::{RepositoryReplicaRuntime, Reposi
 use std::collections::BTreeSet;
 pub(super) const MAX_SOURCE_PAYLOAD_BYTES: usize = 32 * 1024;
 
-pub(super) fn evaluate_and_store_uptime_pause(
+fn evaluate_and_store_uptime_pause(
     runtime: &RepositoryReplicaRuntime,
     uptime: &crate::uptime_runtime::UptimeHandle,
 ) -> (Result<bool, RepositoryRuntimeError>, BTreeSet<String>) {
@@ -28,13 +28,10 @@ pub(super) fn evaluate_and_store_uptime_pause(
     (paused_result, quarantined)
 }
 
-pub(crate) async fn refresh_uptime_journal_capture_paused(
-    replica: &std::sync::Arc<tokio::sync::Mutex<RepositoryReplicaRuntime>>,
+async fn evaluate_owned_uptime_pause(
+    runtime: tokio::sync::OwnedMutexGuard<RepositoryReplicaRuntime>,
     uptime: &crate::uptime_runtime::UptimeHandle,
 ) {
-    let Ok(runtime) = std::sync::Arc::clone(replica).try_lock_owned() else {
-        return;
-    };
     let uptime_for_task = uptime.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || {
         let _ = evaluate_and_store_uptime_pause(&runtime, &uptime_for_task);
@@ -44,6 +41,24 @@ pub(crate) async fn refresh_uptime_journal_capture_paused(
         tracing::warn!(%error, "uptime journal pause check task failed");
         uptime.set_journal_capture_paused(true);
     }
+}
+
+pub(crate) async fn refresh_uptime_journal_capture_paused(
+    replica: &std::sync::Arc<tokio::sync::Mutex<RepositoryReplicaRuntime>>,
+    uptime: &crate::uptime_runtime::UptimeHandle,
+) {
+    let Ok(runtime) = std::sync::Arc::clone(replica).try_lock_owned() else {
+        return;
+    };
+    evaluate_owned_uptime_pause(runtime, uptime).await;
+}
+
+pub(super) async fn initialize_uptime_journal_capture_paused(
+    replica: std::sync::Arc<tokio::sync::Mutex<RepositoryReplicaRuntime>>,
+    uptime: crate::uptime_runtime::UptimeHandle,
+) {
+    let runtime = replica.lock_owned().await;
+    evaluate_owned_uptime_pause(runtime, &uptime).await;
 }
 
 pub(super) async fn prepare_source_capture(

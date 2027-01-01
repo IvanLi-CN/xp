@@ -98,13 +98,12 @@ use source::{
 use source_records::source_records_with_deletions;
 use source_records::{SourceRecordBatch, source_records};
 pub(crate) fn spawn_repository_replica_worker(state: AppState) {
-    // Evaluate pause state synchronously when the lock is free; otherwise fail closed until the
-    // first background acquisition completes.
-    if let Ok(runtime) = state.repository_replica.try_lock() {
-        let _ = source::evaluate_and_store_uptime_pause(&runtime, &state.uptime);
-    } else {
-        state.uptime.set_journal_capture_paused(true);
-    }
+    // Fail closed until the initial async lock acquisition verifies pause state.
+    state.uptime.set_journal_capture_paused(true);
+    tokio::spawn(source::initialize_uptime_journal_capture_paused(
+        std::sync::Arc::clone(&state.repository_replica),
+        state.uptime.clone(),
+    ));
     legacy_segment_index::spawn(state.clone());
     page_index::spawn(state.clone());
     sequence_summary::spawn(state.clone());

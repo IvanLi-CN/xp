@@ -70,7 +70,8 @@ wire contract；所有时间字段均为 UTC Unix seconds，延迟为整数毫�
 - `DELETE /api/admin/monitors/:id?expected_revision=<revision>`：写入
   `deleted` lifecycle，不执行 history purge，成功为 `204`。
 - `POST /api/admin/monitors/:id/run`：创建 ad-hoc run，返回
-  `202 { "run_id": "01J...", "state": "queued" }`。
+  `202 { "run_id": "01J...", "state": "queued" }`；本地捕获暂停时直接返回
+  `409 capture_suspended`，不发起目标请求、不写 `uptime_runs`。
 - `GET /api/admin/monitor-runs/:run_id`：返回 queued、running、succeeded、
   failed 或 rejected；完成后含 Observation 或拒绝原因。
 - `GET /api/admin/monitors/:id/status`：返回聚合状态、freshness、capture
@@ -111,6 +112,7 @@ history response 包含 `quality`（`complete`、`partial`、`local_only`）、
 - `observation_budget_exceeded`
 - `revision_conflict`
 - `monitor_deleted`
+- `capture_suspended`
 - `run_rate_limited`
 - `draft_test_rate_limited`
 - `idempotency_conflict`

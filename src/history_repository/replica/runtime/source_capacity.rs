@@ -26,6 +26,15 @@ impl RepositoryReplicaRuntime {
             .storage
             .source_delivery_journal_summary()
             .map_err(|error| RepositoryRuntimeError::Storage(error.to_string()))?;
+        // Match insert_journal_rows(): physical hard-cap rejection checks total rows including
+        // quarantined streams, so pause immediately once the total cap is reached.
+        if summary.pending_segments
+            >= crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_SEGMENTS
+            || summary.pending_bytes
+                >= crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_BYTES
+        {
+            return Ok(true);
+        }
         let quarantined = self.quarantined_journal_streams();
         let (pending_segments, pending_bytes) = if quarantined.is_empty() {
             (summary.pending_segments, summary.pending_bytes)

@@ -68,7 +68,7 @@
   80%/60% 水位进入和恢复。同时，源端 delivery journal 暂停（`< 64 MiB` 低空间护栏或
   `journal_capacity_guard`）或 `service_monitor_observation-v1` 流被隔离也会通过非阻塞
   `try_lock_owned()` + `spawn_blocking` 与持锁更新的 `AtomicBool` 缓存传播到 `capture_suspended`
-  （锁忙时保持缓存值，启动时先 fail-closed 为 `true` 直至首次持锁评估，读取出错时 fail-closed），
+  （锁忙时保持缓存值，节点启动 replica worker 时先 fail-closed 为 `true`，再由异步任务首次持锁评估，读取出错时 fail-closed），
   暂停新的计划检查（写入连续 gap）并在 `POST /api/admin/monitors/:id/run` 入口直接返回
   `409 capture_suspended`（不发起目标请求、不写 `uptime_runs`），`record_with_id` 保留 ad-hoc
   拒写兜底，不丢弃已入飞行计划检查结果或静默吞掉缺口。

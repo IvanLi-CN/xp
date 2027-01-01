@@ -411,6 +411,15 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_errors_and_lock
     let uptime_dir = tempfile::tempdir().unwrap();
     let uptime = crate::uptime_runtime::UptimeHandle::load(uptime_dir.path()).unwrap();
 
+    // Startup initialization clears the initial fail-closed state once the lock is verified.
+    uptime.set_journal_capture_paused(true);
+    super::super::source::initialize_uptime_journal_capture_paused(
+        std::sync::Arc::clone(&replica),
+        uptime.clone(),
+    )
+    .await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
     refresh_uptime_journal_capture_paused(&replica, &uptime).await;
     assert!(!uptime.capture_state().await.unwrap().suspended);
 
@@ -474,6 +483,34 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_errors_and_lock
             })
             .unwrap()
     );
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    // An unrelated quarantined stream that fills the physical hard cap still pauses capture.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = 20000 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = 1 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
     refresh_uptime_journal_capture_paused(&replica, &uptime).await;
     assert!(!uptime.capture_state().await.unwrap().suspended);
 
