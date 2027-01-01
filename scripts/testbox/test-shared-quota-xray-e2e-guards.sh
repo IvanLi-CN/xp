@@ -81,6 +81,14 @@ expect_failure \
     XP_MESH_RESOURCE_DURATION_SECS=900 \
     "$RUNNER"
 
+expect_failure \
+  'XP_MESH_RESOURCE_SUMMARY_ONLY is retired; run the 50-peer Mesh resource workload' \
+  env \
+    TESTBOX=ssh-target \
+    XP_TESTBOX_REMOTE_ROOT=/tmp/xp-testbox-guard \
+    XP_MESH_RESOURCE_SUMMARY_ONLY=1 \
+    "$RUNNER"
+
 (
   set -euo pipefail
   guard_root="$(mktemp -d "${TMPDIR:-/tmp}/xp-testbox-remote-guard.XXXXXX")"

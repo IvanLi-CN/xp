@@ -92,7 +92,6 @@ export function bufferWarning(
 		item.buffers
 			.filter(
 				(buffer) =>
-					buffer.dropped_oldest_total > 0 ||
 					buffer.entries >= buffer.capacity_entries ||
 					buffer.bytes >= buffer.capacity_bytes ||
 					buffer.entries * 100 >= buffer.capacity_entries * 80 ||
@@ -162,6 +161,7 @@ export function ServiceMonitorDetailsPage() {
 	const adminToken = readAdminToken();
 	const runtime = useAppRuntime();
 	const capability = useApiCapability("admin.service-monitors");
+	const buffersCapability = useApiCapability("admin.history-buffers");
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
 	const { pushToast } = useToast();
@@ -193,7 +193,10 @@ export function ServiceMonitorDetailsPage() {
 	});
 	const buffersQuery = useQuery({
 		queryKey: ["adminHistoryBuffers", adminToken],
-		enabled: adminToken.length > 0,
+		enabled:
+			adminToken.length > 0 &&
+			capability.available &&
+			buffersCapability.available,
 		queryFn: ({ signal }) => fetchAdminHistoryBuffers(adminToken, signal),
 		refetchInterval: runtime.isOnline ? 30_000 : false,
 	});

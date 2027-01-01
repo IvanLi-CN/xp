@@ -184,4 +184,5 @@ History Repository 已按 ADR 0062 移除。`/api/metrics` 仅增加以下固定
 7. `xp_history_buffer_last_drop_timestamp_seconds`：最近一次丢弃发生时的 Unix 秒，无丢弃时为 0。
 
 这些序列是本地缓冲状态，不是业务历史导出；不提供历史区间、回放端点或独立回放凭据。
+某个本地缓冲状态不可读时，该 `store` 的序列从本次抓取中省略，其余指标继续正常返回。
 管理面可通过 `GET /api/admin/history-buffers` 与签名 internal local endpoint 读取同样的状态。

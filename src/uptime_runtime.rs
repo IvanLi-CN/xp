@@ -33,6 +33,7 @@ const AD_HOC_RUNS_PER_MINUTE: u8 = 10;
 mod capture_gaps;
 mod draft;
 mod http_client;
+mod migration;
 mod observations;
 mod retention;
 mod scheduler;
@@ -167,7 +168,7 @@ impl UptimeHandle {
             ",
         )?;
         draft::initialize_idempotency_tables(&connection)?;
-        migrate_observation_idempotency(&connection)?;
+        migration::migrate_observation_idempotency(&connection)?;
         history_buffer::ensure_stats_table(&connection)?;
         let (buffer_entries, buffer_bytes) = buffer_usage(&connection)?;
         let buffer_stats = history_buffer::load_stats(&connection)?;
@@ -442,59 +443,6 @@ impl UptimeHandle {
             ad_hoc,
         }
     }
-}
-
-fn migrate_observation_idempotency(connection: &Connection) -> Result<(), rusqlite::Error> {
-    let schema: Option<String> = connection
-        .query_row(
-            "SELECT sql FROM sqlite_master
-             WHERE type = 'table' AND name = 'uptime_observations'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(schema) = schema else {
-        return Ok(());
-    };
-    if !schema
-        .contains("UNIQUE (monitor_id, revision, observer_node_id, slot_unix_seconds, ad_hoc)")
-    {
-        return Ok(());
-    }
-
-    connection.execute_batch(
-        "
-        BEGIN IMMEDIATE;
-        CREATE TABLE uptime_observations_rebuilt (
-            id TEXT PRIMARY KEY,
-            monitor_id TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            observer_node_id TEXT NOT NULL,
-            slot_unix_seconds INTEGER NOT NULL,
-            observed_at_unix_seconds INTEGER NOT NULL,
-            ad_hoc INTEGER NOT NULL,
-            payload BLOB NOT NULL
-        );
-        INSERT INTO uptime_observations_rebuilt
-            SELECT id, monitor_id, revision, observer_node_id, slot_unix_seconds,
-                   observed_at_unix_seconds, ad_hoc, payload
-            FROM uptime_observations;
-        DROP TABLE uptime_observations;
-        ALTER TABLE uptime_observations_rebuilt RENAME TO uptime_observations;
-        CREATE UNIQUE INDEX uptime_observations_scheduled_slot
-            ON uptime_observations
-            (monitor_id, revision, observer_node_id, slot_unix_seconds)
-            WHERE ad_hoc = 0;
-        CREATE INDEX uptime_observations_retention
-            ON uptime_observations (observed_at_unix_seconds, id);
-        CREATE INDEX uptime_observations_monitor_history
-            ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
-        CREATE INDEX uptime_observations_local_slot
-            ON uptime_observations (monitor_id, observer_node_id, slot_unix_seconds)
-            WHERE ad_hoc = 0;
-        COMMIT;
-        ",
-    )
 }
 
 impl UptimeRuntime {

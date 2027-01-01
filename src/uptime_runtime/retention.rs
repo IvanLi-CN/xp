@@ -37,16 +37,26 @@ impl UptimeHandle {
         let mut runtime = Arc::clone(&self.inner).lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let tx = runtime.connection.transaction()?;
-            let deleted_observations = tx.execute(
-                "DELETE FROM uptime_observations
-                 WHERE id IN (
-                     SELECT id FROM uptime_observations
+            let victims = {
+                let mut statement = tx.prepare(
+                    "SELECT id, length(payload) FROM uptime_observations
                      WHERE observed_at_unix_seconds < ?1
                      ORDER BY observed_at_unix_seconds, id
-                     LIMIT ?2
-                 )",
-                params![cutoff, limit],
-            )?;
+                     LIMIT ?2",
+                )?;
+                statement
+                    .query_map(params![cutoff, limit], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut deleted_bytes = 0_u64;
+            for (id, payload_bytes) in &victims {
+                tx.execute("DELETE FROM uptime_observations WHERE id = ?1", [id])?;
+                deleted_bytes =
+                    deleted_bytes.saturating_add(u64::try_from(*payload_bytes).unwrap_or(0));
+            }
+            let deleted_observations = victims.len();
             let deleted_capture_gaps = tx.execute(
                 "DELETE FROM uptime_capture_gaps
                  WHERE id IN (
@@ -73,9 +83,10 @@ impl UptimeHandle {
                 batch_limit,
             )?;
             tx.commit()?;
-            let (buffer_entries, buffer_bytes) = super::buffer_usage(&runtime.connection)?;
-            runtime.buffer_entries = buffer_entries;
-            runtime.buffer_bytes = buffer_bytes;
+            runtime.buffer_entries = runtime
+                .buffer_entries
+                .saturating_sub(u64::try_from(deleted_observations).unwrap_or(u64::MAX));
+            runtime.buffer_bytes = runtime.buffer_bytes.saturating_sub(deleted_bytes);
 
             let has_more_rows = deleted_observations >= cap
                 || deleted_capture_gaps >= cap
@@ -242,6 +253,8 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(obs_ids, vec!["new-observation"]);
+        assert_eq!(runtime.buffer_entries, 1);
+        assert!(runtime.buffer_bytes > 0);
 
         let gap_ids: Vec<String> = runtime
             .connection

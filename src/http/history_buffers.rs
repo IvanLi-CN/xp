@@ -118,31 +118,35 @@ pub(super) async fn local_history_buffers(
 
 pub(super) async fn local_history_buffers_for_metrics(
     state: &AppState,
-) -> Result<Vec<HistoryBufferStatus>, ApiError> {
+) -> Vec<HistoryBufferStatus> {
     let mut buffers = Vec::with_capacity(3);
-    buffers.push(
-        state
-            .uptime
-            .buffer_status()
-            .await
-            .map_err(|error| ApiError::internal(format!("read uptime buffer status: {error}")))?,
-    );
-    buffers.push(
-        state
-            .resource_monitoring
-            .buffer_status()
-            .await
-            .map_err(ApiError::internal)?,
-    );
+    match state.uptime.buffer_status().await {
+        Ok(status) => buffers.push(status),
+        Err(error) => {
+            tracing::warn!(%error, "uptime history buffer metrics unavailable");
+        }
+    }
+    match state.resource_monitoring.buffer_status().await {
+        Ok(status) => buffers.push(status),
+        Err(error) => {
+            tracing::warn!(%error, "resource history buffer metrics unavailable");
+        }
+    }
     let data_dir = state.config.data_dir.clone();
-    let tcp = tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         crate::tcp_connection_history::local_buffer_status(&data_dir)
     })
     .await
-    .map_err(|error| ApiError::internal(format!("tcp buffer task failed: {error}")))?
-    .map_err(|error| ApiError::internal(format!("read tcp buffer status: {error}")))?;
-    buffers.push(tcp);
-    Ok(buffers)
+    {
+        Ok(Ok(status)) => buffers.push(status),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "tcp history buffer metrics unavailable");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "tcp history buffer metrics task failed");
+        }
+    }
+    buffers
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,12 +238,11 @@ fn cleanup_history_repository(
         });
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
-    let local_state_ready = data_dir.join("local_state.sqlite3").exists()
-        || data_dir.join("local_state.sqlite3.json-fallback").exists();
-    let migration_complete = files.is_empty() || local_state_ready;
+    let migration_complete =
+        files.is_empty() || crate::local_state::local_state_migration_completed(data_dir);
     if !migration_complete {
         return Err(ApiError::conflict(
-            "history_repository_migration_not_complete: local_state.sqlite3 is missing",
+            "history_repository_migration_not_complete: local_state migration is not complete",
         ));
     }
     if !apply {
@@ -300,10 +303,24 @@ fn migration_in_progress(data_dir: &std::path::Path) -> bool {
 mod tests {
     use super::*;
 
+    fn write_local_state_ready(dir: &std::path::Path) {
+        let connection = rusqlite::Connection::open(dir.join("local_state.sqlite3")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE local_storage_meta (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value INTEGER NOT NULL
+                );
+                INSERT INTO local_storage_meta (key, value)
+                VALUES ('migration_completed_at', 1);",
+            )
+            .unwrap();
+    }
+
     #[test]
     fn cleanup_previews_then_deletes_legacy_database_without_backup() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("local_state.sqlite3"), b"local").unwrap();
+        write_local_state_ready(dir.path());
         std::fs::write(dir.path().join("history.sqlite3"), b"legacy").unwrap();
         std::fs::write(dir.path().join("history.sqlite3-wal"), b"wal").unwrap();
         std::fs::write(dir.path().join("history.sqlite3-shm"), b"shm").unwrap();
@@ -340,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_rejects_active_migration_lock_and_accepts_json_fallback_ready() {
+    fn cleanup_rejects_active_migration_lock_and_incomplete_fallback() {
         use std::os::fd::AsRawFd as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -367,6 +384,9 @@ mod tests {
         unsafe {
             libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
         }
+        let error = cleanup_history_repository(dir.path(), false).unwrap_err();
+        assert_eq!(error.code, "conflict");
+        write_local_state_ready(dir.path());
         let preview = cleanup_history_repository(dir.path(), false).unwrap();
         assert!(preview.migration_complete);
         assert_eq!(preview.files.len(), 1);

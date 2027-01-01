@@ -27,9 +27,11 @@ payload），而 `runtime.v1`、`traffic.v1`、`path_health.v1`、`connections.v
    mesh/internal 路径），离线节点不提供历史；uptime 本地保留 24 小时历史，多观察者当前状态
    通过新增的签名 mesh internal endpoint 向 observer 节点拉取最新观测，不可达时返回
    `partial` 与 `unreachable_node_ids`；traffic、IP usage、runtime 的现有 JSON 窗口不变。
-3. **本地历史缓冲区取代投递队列**：uptime/resource/TCP 不再有
-   `enqueued`/`delivered`/ACK 或 capture suspension 语义，改为按时间窗口裁剪的本地历史
-   缓冲区；达到容量上限时按 store 删除最旧记录并继续采集。丢弃不生成 capture gap；查询按
+3. **本地历史缓冲区取代投递队列**：uptime/resource/TCP 不再有 history-delivery 队列驱动的
+   `enqueued`/`delivered`/ACK 或 delivery capture suspension 语义；uptime 不再有 capture
+   suspension，resource 的真实采集失败仍保留 `capture_state=suspended` 与
+   `resource_capture_suspended` 告警；改为按时间窗口裁剪的本地历史缓冲区；达到容量上限时
+   按 store 删除最旧记录并继续采集。丢弃不生成 capture gap；查询按
    实际 coverage 标 `partial`，gap 只表示真实采集失败。默认上限为 uptime 100,000 条/64
    MiB、resource 64 MiB、TCP 64 MiB，实现前可按当前窗口实测微调。
 4. **保留并扩展可观测性**：Prometheus `/api/metrics` 只增加固定、无高基数标签的本地缓冲

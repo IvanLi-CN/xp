@@ -441,6 +441,22 @@ pub(crate) fn read_desired_state_for_downgrade(data_dir: &Path) -> Result<Option
     read_json(source_path(data_dir, STATE_KEY))
 }
 
+pub(crate) fn local_state_migration_completed(data_dir: &Path) -> bool {
+    let path = data_dir.join(SQLITE_FILE);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(connection) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let _ = connection.busy_timeout(Duration::from_secs(2));
+    read_meta_i64(&connection, MIGRATION_COMPLETED_KEY)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
 fn shared_backend(data_dir: &Path) -> Arc<Mutex<Backend>> {
     let registry = backend_registry();
     let mut registry = registry
@@ -600,7 +616,7 @@ struct MigrationLock {
 }
 
 impl MigrationLock {
-    fn acquire(data_dir: &Path) -> Result<Self> {
+    fn try_acquire(data_dir: &Path) -> Result<Option<Self>> {
         use std::os::fd::AsRawFd;
         let path = data_dir.join("local_state.sqlite3.migration.lock");
         let file = fs::OpenOptions::new()
@@ -610,16 +626,24 @@ impl MigrationLock {
             .write(true)
             .open(path)
             .map_err(io_error)?;
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        let error = io::Error::last_os_error();
+        let lock_busy = matches!(error.raw_os_error(), Some(code)
+            if code == libc::EWOULDBLOCK || code == libc::EAGAIN);
+        if lock_busy {
+            Ok(None)
+        } else {
+            Err(io_error(error))
+        }
+    }
+
+    fn acquire(data_dir: &Path) -> Result<Self> {
         loop {
-            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if result == 0 {
-                return Ok(Self { _file: file });
-            }
-            let error = io::Error::last_os_error();
-            let lock_busy = matches!(error.raw_os_error(), Some(code)
-                if code == libc::EWOULDBLOCK || code == libc::EAGAIN);
-            if !lock_busy {
-                return Err(io_error(error));
+            if let Some(lock) = Self::try_acquire(data_dir)? {
+                return Ok(lock);
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }

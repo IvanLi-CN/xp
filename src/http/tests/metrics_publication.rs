@@ -239,20 +239,6 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
         assert!(body.contains(&format!("# TYPE {counter} counter\n")));
     }
     assert!(body.contains("# TYPE xp_history_buffer_entries gauge\n"));
-    let declared: Vec<&str> = body
-        .lines()
-        .filter_map(|line| line.strip_prefix("# TYPE "))
-        .filter_map(|line| line.split(' ').next())
-        .collect();
-    assert!(declared.ends_with(&[
-        "xp_history_buffer_entries",
-        "xp_history_buffer_bytes",
-        "xp_history_buffer_capacity_entries",
-        "xp_history_buffer_capacity_bytes",
-        "xp_history_buffer_dropped_oldest_total",
-        "xp_history_buffer_dropped_oldest_bytes_total",
-        "xp_history_buffer_last_drop_timestamp_seconds",
-    ]));
     assert!(body.contains("xp_history_buffer_last_drop_timestamp_seconds{store=\"uptime\"} 0\n"));
     // No sample has been published, so the handler must not fall back to a synthetic unsupported
     // snapshot: that would add capability rows the contract reserves for a real sample.

@@ -64,15 +64,7 @@ pub(super) async fn monitor_status_snapshot(
                 let Some(node) = node else {
                     return (node_id, None);
                 };
-                let path = format!(
-                    concat!(
-                        "/api/admin/_internal/monitors/{monitor_id}/observations/local",
-                        "?start={start}&end={now}"
-                    ),
-                    monitor_id = monitor_id,
-                    start = start,
-                    now = now,
-                );
+                let path = local_monitor_observations_path(&monitor_id, start, now);
                 let response = send_mesh_internal_read(
                     state,
                     &state.mesh_client,
@@ -82,14 +74,14 @@ pub(super) async fn monitor_status_snapshot(
                 )
                 .await;
                 let payload = match response {
-                    Ok(response) if response.status().is_success() => response
-                        .json::<LocalMonitorObservationsResponse>()
-                        .await
-                        .ok()
-                        .filter(|payload| {
-                            payload.monitor_id == monitor_id && payload.node_id == node_id
-                        })
-                        .map(|payload| payload.observations),
+                    Ok(response) if response.status().is_success() => remote_monitor_observations(
+                        response
+                            .json::<LocalMonitorObservationsResponse>()
+                            .await
+                            .ok(),
+                        &monitor_id,
+                        &node_id,
+                    ),
                     _ => None,
                 };
                 (node_id, payload)
@@ -122,6 +114,28 @@ pub(super) async fn monitor_status_snapshot(
         quality,
         unreachable_node_ids,
     ))
+}
+
+fn local_monitor_observations_path(monitor_id: &str, start: u64, now: u64) -> String {
+    format!(
+        concat!(
+            "/api/admin/_internal/monitors/{monitor_id}/observations/local",
+            "?start={start}&end={now}"
+        ),
+        monitor_id = monitor_id,
+        start = start,
+        now = now,
+    )
+}
+
+fn remote_monitor_observations(
+    payload: Option<LocalMonitorObservationsResponse>,
+    monitor_id: &str,
+    node_id: &str,
+) -> Option<Vec<Observation>> {
+    payload
+        .filter(|payload| payload.monitor_id == monitor_id && payload.node_id == node_id)
+        .map(|payload| payload.observations)
 }
 
 fn monitor_status_snapshot_from_parts_with_quality(
@@ -318,5 +332,62 @@ pub(super) fn insert_latest_observation(
         });
     if should_replace {
         latest_by_observer.insert(observation.observer_node_id.clone(), observation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uptime_monitor::ObservationOutcome;
+
+    fn observation(monitor_id: &str, node_id: &str) -> Observation {
+        Observation {
+            monitor_id: monitor_id.to_owned(),
+            revision: 1,
+            observer_node_id: node_id.to_owned(),
+            observer_set_node_ids: vec![node_id.to_owned()],
+            expected_observer_count: 1,
+            slot_unix_seconds: 60,
+            observed_at_unix_seconds: 60,
+            outcome: ObservationOutcome::Success,
+            error: None,
+            latency_ms: Some(10),
+            status_code: Some(200),
+            packet_loss_percent: 0,
+            ad_hoc: false,
+        }
+    }
+
+    #[test]
+    fn remote_observation_path_matches_the_local_route() {
+        assert_eq!(
+            local_monitor_observations_path("monitor-1", 120, 180),
+            "/api/admin/_internal/monitors/monitor-1/observations/local?start=120&end=180"
+        );
+    }
+
+    #[test]
+    fn remote_observations_require_matching_monitor_and_node() {
+        fn payload() -> LocalMonitorObservationsResponse {
+            LocalMonitorObservationsResponse {
+                monitor_id: "monitor-1".to_owned(),
+                node_id: "node-1".to_owned(),
+                observations: vec![observation("monitor-1", "node-1")],
+            }
+        }
+        let parsed = remote_monitor_observations(Some(payload()), "monitor-1", "node-1");
+        assert_eq!(parsed.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            remote_monitor_observations(Some(payload()), "monitor-2", "node-1"),
+            None
+        );
+        assert_eq!(
+            remote_monitor_observations(Some(payload()), "monitor-1", "node-2"),
+            None
+        );
+        assert_eq!(
+            remote_monitor_observations(None, "monitor-1", "node-1"),
+            None
+        );
     }
 }

@@ -39,8 +39,8 @@ export function isAttention(monitor: ServiceMonitorSummary): boolean {
 	return monitor.status !== "up" || monitor.stale || monitor.partial === true;
 }
 
-function isHealthy(monitor: ServiceMonitorSummary): boolean {
-	return monitor.status === "up" && !monitor.stale;
+export function isHealthy(monitor: ServiceMonitorSummary): boolean {
+	return monitor.status === "up" && !monitor.stale && monitor.partial !== true;
 }
 
 function qualityLabel(quality: ServiceMonitorSummary["quality"]): string {

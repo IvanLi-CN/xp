@@ -1325,6 +1325,7 @@ async fn history_repository_cleanup_internal_endpoint_requires_auth() {
 async fn history_repository_cleanup_internal_endpoint_requires_local_sender_and_apply_yes() {
     let tmp = tempfile::tempdir().unwrap();
     let app = app(&tmp);
+    drop(crate::local_state::LocalStateStorage::open(tmp.path()));
     let cluster = ClusterMetadata::load(tmp.path()).unwrap();
     let ca_pem = cluster.read_cluster_ca_pem(tmp.path()).unwrap();
     let ca_key_pem = cluster

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { AdminHistoryBuffersResponse } from "../api/adminHistoryBuffers";
 import type { ServiceMonitorSummary } from "../api/adminServiceMonitors";
 import { bufferWarning, qualityMessage } from "./ServiceMonitorDetailsPage";
-import { historyDetail, isAttention } from "./ServiceMonitorsPage";
+import { historyDetail, isAttention, isHealthy } from "./ServiceMonitorsPage";
 
 const zeroBuffer = {
 	store: "uptime",
@@ -29,11 +29,54 @@ describe("service monitor history warnings", () => {
 		);
 	});
 
+	it("falls back to unknown nodes when partial status has no node ids", () => {
+		const data: AdminHistoryBuffersResponse = {
+			partial: true,
+			unreachable_node_ids: [],
+			items: [],
+		};
+		expect(bufferWarning(data)).toBe(
+			"Buffer status is partial; unreachable nodes: unknown nodes.",
+		);
+	});
+
+	it("does not treat historical drops as current pressure", () => {
+		const data: AdminHistoryBuffersResponse = {
+			partial: false,
+			unreachable_node_ids: [],
+			items: [
+				{
+					node_id: "node-a",
+					buffers: [{ ...zeroBuffer, dropped_oldest_total: 25 }],
+				},
+			],
+		};
+		expect(bufferWarning(data)).toBeNull();
+	});
+
+	it("reports current occupancy pressure at the warning threshold", () => {
+		const data: AdminHistoryBuffersResponse = {
+			partial: false,
+			unreachable_node_ids: [],
+			items: [
+				{
+					node_id: "node-a",
+					buffers: [{ ...zeroBuffer, entries: 80, capacity_entries: 100 }],
+				},
+			],
+		};
+		expect(bufferWarning(data)).toContain(
+			"Local history buffer pressure on node-a/uptime.",
+		);
+		expect(bufferWarning(undefined)).toBeNull();
+	});
+
 	it("includes unreachable observers in partial quality messages", () => {
 		expect(qualityMessage("partial", ["node-b"])).toContain(
 			"Unreachable observers: node-b.",
 		);
 		expect(qualityMessage("local_only")).toContain("this node only");
+		expect(qualityMessage("complete")).toBeNull();
 	});
 
 	it("marks partial monitors for attention and shows unreachable counts", () => {
@@ -55,6 +98,7 @@ describe("service monitor history warnings", () => {
 			},
 		} as unknown as ServiceMonitorSummary;
 		expect(isAttention(monitor)).toBe(true);
+		expect(isHealthy(monitor)).toBe(false);
 		expect(historyDetail(monitor)).toBe(
 			"4/6 local checks · Partial history · 2 unreachable",
 		);

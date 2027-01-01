@@ -25,6 +25,7 @@ export const API_CAPABILITIES = [
 	"admin.mihomo-tools",
 	"admin.mihomo-subscription-import",
 	"admin.mihomo-resource-policy",
+	"admin.history-buffers",
 	"node.mihomo-resource-private-cidrs-v1",
 ] as const;
 export const API_CAPABILITIES_PATH = "/api/capabilities";

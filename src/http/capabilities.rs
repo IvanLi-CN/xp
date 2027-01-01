@@ -79,6 +79,7 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "admin.alerts",
         "admin.resource-monitoring",
         crate::metrics_publication::METRICS_SCRAPE_CAPABILITY,
+        "admin.history-buffers",
         crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY,
         "admin.config",
         "admin.quota-policy",

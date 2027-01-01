@@ -125,6 +125,7 @@ async function setupServiceMonitorMocks(page: Page) {
 			capabilities: [
 				...apiCapabilitiesFixture.capabilities,
 				"admin.service-monitors",
+				"admin.history-buffers",
 				"admin.service-monitor-observer-policy-v1",
 				"admin.service-monitor-draft-tests-v1",
 				"admin.service-monitor-draft-tests-same-origin-v1",

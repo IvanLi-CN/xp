@@ -209,7 +209,9 @@
   `${XP_DATA_DIR}/uptime.sqlite3`; multi-observer current status fans out to observer nodes
   through a signed mesh internal endpoint and reports `partial` plus `unreachable_node_ids`
   when any observer is unreachable. Traffic, IP usage and runtime JSON windows are unchanged.
-- Local history buffers have no enqueued/delivered/ACK or capture-suspension semantics. Each
+- Local history buffers have no history-delivery enqueued/delivered/ACK or delivery-driven
+  capture-suspension semantics; uptime has no capture suspension, while real Resource capture
+  failures still report `capture_state=suspended` and `resource_capture_suspended`. Each
   store trims by its time window and, when full, drops oldest entries and keeps capturing:
   uptime 100,000 entries/64 MiB, resource 1,440 entries/64 MiB, TCP 1,000,000 entries/64 MiB.
   Eviction is not a capture gap; queries mark `partial` from actual coverage. Each store keeps
@@ -452,14 +454,6 @@
 Raft WAL persistence borrows entries under its existing lock and transfers the serialized buffer
 to the blocking writer. It must preserve the JSON format and atomic replacement while avoiding
 deep copies of the retained log and serialized bytes on small-memory nodes.
-
-序列汇总维护每次持有 replica 锁最多处理一个 4096 序号块，并在块间释放锁、让出调度。
-
-后台每轮最多处理 16 个切片，达到两秒调度预算后停止安排新切片；已开始的 SQLite 事务正常完成。
-
-查询与反熵准备最多推进一个块，不在同一次持锁期间重建整页摘要。
-
-摘要完成前继续使用既有版本回退，保持原始数据、接收顺序和真实 ACK 规则。
 
 ## Build, Test, and Development Commands
 

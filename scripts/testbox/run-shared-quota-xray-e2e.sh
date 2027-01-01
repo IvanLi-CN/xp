@@ -18,7 +18,6 @@ if [ "${XP_MESH_RESOURCE_SUMMARY_ONLY:-0}" = "1" ]; then
   echo "XP_MESH_RESOURCE_SUMMARY_ONLY is retired; run the 50-peer Mesh resource workload" >&2
   exit 2
 fi
-MESH_RESOURCE_SUMMARY_ONLY=0
 # Compare resource changes with the checked-out development baseline. Older hard-coded
 # Mesh baselines can no longer exercise the current signed control-plane protocol.
 MESH_RESOURCE_BASELINE_SHA="${XP_MESH_RESOURCE_BASELINE_SHA:-origin/main}"
@@ -192,7 +191,6 @@ RUN_MESH_RESOURCE_B64="$(printf '%s' "$RUN_MESH_RESOURCE" | base64 | tr -d '\n')
 ONLY_MESH_RESOURCE_B64="$(printf '%s' "$ONLY_MESH_RESOURCE" | base64 | tr -d '\n')"
 MESH_RESOURCE_DURATION_B64="$(printf '%s' "$MESH_RESOURCE_DURATION_SECS" | base64 | tr -d '\n')"
 MESH_RESOURCE_CACHE_SMOKE_B64="$(printf '%s' "$MESH_RESOURCE_CACHE_SMOKE" | base64 | tr -d '\n')"
-MESH_RESOURCE_SUMMARY_ONLY_B64="$(printf '%s' "$MESH_RESOURCE_SUMMARY_ONLY" | base64 | tr -d '\n')"
 GIT_SHA_FULL_B64="$(printf '%s' "$GIT_SHA_FULL" | base64 | tr -d '\n')"
 RUN_ID_B64="$(printf '%s' "$RUN_ID" | base64 | tr -d '\n')"
 REMOTE_WORKSPACE_B64="$(printf '%s' "$REMOTE_WORKSPACE" | base64 | tr -d '\n')"
@@ -402,7 +400,7 @@ rsync -a "$WEB_DIST_ARCHIVE" "$TESTBOX:$REMOTE_RUN/web-dist.tar"
 ssh -o BatchMode=yes "$TESTBOX" \
   "test \"\$(sha256sum '$REMOTE_RUN/web-dist.tar' | awk '{print \$1}')\" = '$WEB_DIST_ARCHIVE_SHA' && mkdir -p '$REMOTE_RUN/web/dist' '$REMOTE_RUN/candidate-source/web/dist' && tar -xf '$REMOTE_RUN/web-dist.tar' -C '$REMOTE_RUN/web/dist' && tar -xf '$REMOTE_RUN/web-dist.tar' -C '$REMOTE_RUN/candidate-source/web/dist' && rm -f '$REMOTE_RUN/web-dist.tar'"
 
-if [ "$RUN_MESH_RESOURCE" = "1" ] && [ "$MESH_RESOURCE_SUMMARY_ONLY" != "1" ]; then
+if [ "$RUN_MESH_RESOURCE" = "1" ]; then
   git -C "$REPO_ROOT" cat-file -e "$MESH_RESOURCE_BASELINE_SHA^{commit}"
   BASELINE_ARCHIVE="$(mktemp -t xp-testbox-baseline.XXXXXX.tar)"
   git -C "$REPO_ROOT" archive --format=tar "$MESH_RESOURCE_BASELINE_SHA" > "$BASELINE_ARCHIVE"
@@ -416,7 +414,7 @@ BASELINE_ARCHIVE_SHA_B64="$(printf '%s' "${BASELINE_ARCHIVE_SHA:-none}" | base64
 
 # 5) Run on testbox.
 if ssh -o BatchMode=yes "$TESTBOX" \
-  "REMOTE_RUN_B64='$REMOTE_RUN_B64' TESTBOX_REMOTE_ROOT_B64='$TESTBOX_REMOTE_ROOT_B64' REMOTE_WORKSPACE_B64='$REMOTE_WORKSPACE_B64' COMPOSE_PROJECT_B64='$COMPOSE_PROJECT_B64' SUBNET_CLAIM_ROOT_B64='$SUBNET_CLAIM_ROOT_B64' REMOTE_RESOURCE_BASELINE_B64='$REMOTE_RESOURCE_BASELINE_B64' RUN_MESH_RESOURCE_B64='$RUN_MESH_RESOURCE_B64' ONLY_MESH_RESOURCE_B64='$ONLY_MESH_RESOURCE_B64' MESH_RESOURCE_DURATION_B64='$MESH_RESOURCE_DURATION_B64' MESH_RESOURCE_CACHE_SMOKE_B64='$MESH_RESOURCE_CACHE_SMOKE_B64' MESH_RESOURCE_SUMMARY_ONLY_B64='$MESH_RESOURCE_SUMMARY_ONLY_B64' GIT_SHA_FULL_B64='$GIT_SHA_FULL_B64' RUN_ID_B64='$RUN_ID_B64' TESTBOX_CARGO_CACHE_ROOT_B64='$TESTBOX_CARGO_CACHE_ROOT_B64' TESTBOX_CARGO_HOME_B64='$TESTBOX_CARGO_HOME_B64' SOURCE_ARCHIVE_SHA_B64='$SOURCE_ARCHIVE_SHA_B64' WEB_DIST_ARCHIVE_SHA_B64='$WEB_DIST_ARCHIVE_SHA_B64' BASELINE_ARCHIVE_SHA_B64='$BASELINE_ARCHIVE_SHA_B64' bash -s" 2>&1 <<'REMOTE' | tee "$EVIDENCE_OUTPUT_PATH"
+  "REMOTE_RUN_B64='$REMOTE_RUN_B64' TESTBOX_REMOTE_ROOT_B64='$TESTBOX_REMOTE_ROOT_B64' REMOTE_WORKSPACE_B64='$REMOTE_WORKSPACE_B64' COMPOSE_PROJECT_B64='$COMPOSE_PROJECT_B64' SUBNET_CLAIM_ROOT_B64='$SUBNET_CLAIM_ROOT_B64' REMOTE_RESOURCE_BASELINE_B64='$REMOTE_RESOURCE_BASELINE_B64' RUN_MESH_RESOURCE_B64='$RUN_MESH_RESOURCE_B64' ONLY_MESH_RESOURCE_B64='$ONLY_MESH_RESOURCE_B64' MESH_RESOURCE_DURATION_B64='$MESH_RESOURCE_DURATION_B64' MESH_RESOURCE_CACHE_SMOKE_B64='$MESH_RESOURCE_CACHE_SMOKE_B64' GIT_SHA_FULL_B64='$GIT_SHA_FULL_B64' RUN_ID_B64='$RUN_ID_B64' TESTBOX_CARGO_CACHE_ROOT_B64='$TESTBOX_CARGO_CACHE_ROOT_B64' TESTBOX_CARGO_HOME_B64='$TESTBOX_CARGO_HOME_B64' SOURCE_ARCHIVE_SHA_B64='$SOURCE_ARCHIVE_SHA_B64' WEB_DIST_ARCHIVE_SHA_B64='$WEB_DIST_ARCHIVE_SHA_B64' BASELINE_ARCHIVE_SHA_B64='$BASELINE_ARCHIVE_SHA_B64' bash -s" 2>&1 <<'REMOTE' | tee "$EVIDENCE_OUTPUT_PATH"
 set -euo pipefail
 
 REMOTE_RUN="$(printf '%s' "${REMOTE_RUN_B64:?}" | base64 -d)"
@@ -429,7 +427,6 @@ RUN_MESH_RESOURCE="$(printf '%s' "${RUN_MESH_RESOURCE_B64:?}" | base64 -d)"
 ONLY_MESH_RESOURCE="$(printf '%s' "${ONLY_MESH_RESOURCE_B64:?}" | base64 -d)"
 MESH_RESOURCE_DURATION="$(printf '%s' "${MESH_RESOURCE_DURATION_B64:?}" | base64 -d)"
 MESH_RESOURCE_CACHE_SMOKE="$(printf '%s' "${MESH_RESOURCE_CACHE_SMOKE_B64:?}" | base64 -d)"
-MESH_RESOURCE_SUMMARY_ONLY="$(printf '%s' "${MESH_RESOURCE_SUMMARY_ONLY_B64:?}" | base64 -d)"
 GIT_SHA_FULL="$(printf '%s' "${GIT_SHA_FULL_B64:?}" | base64 -d)"
 RUN_ID="$(printf '%s' "${RUN_ID_B64:?}" | base64 -d)"
 TESTBOX_CARGO_CACHE_ROOT="$(printf '%s' "${TESTBOX_CARGO_CACHE_ROOT_B64:?}" | base64 -d)"
@@ -1218,13 +1215,11 @@ if [ "$RUN_MESH_RESOURCE" = "1" ]; then
     "$candidate_resource_source" \
     "source_archive_sha256=$SOURCE_ARCHIVE_SHA web_dist_archive_sha256=$WEB_DIST_ARCHIVE_SHA build_version=$GIT_SHA_FULL" \
     candidate
-  if [ "$MESH_RESOURCE_SUMMARY_ONLY" != "1" ]; then
-    sync_cache_source \
-      "$REMOTE_RESOURCE_BASELINE" \
-      "$baseline_resource_source" \
-      "source_archive_sha256=$BASELINE_ARCHIVE_SHA web_dist_archive_sha256=$WEB_DIST_ARCHIVE_SHA build_version=package" \
-      baseline
-  fi
+  sync_cache_source \
+    "$REMOTE_RESOURCE_BASELINE" \
+    "$baseline_resource_source" \
+    "source_archive_sha256=$BASELINE_ARCHIVE_SHA web_dist_archive_sha256=$WEB_DIST_ARCHIVE_SHA build_version=package" \
+    baseline
   cache_tool="$REMOTE_RUN/scripts/cargo-cache/with-cargo-target.sh"
   cargo_phase_started=$SECONDS
   XP_BUILD_VERSION="$GIT_SHA_FULL" \
@@ -1236,17 +1231,15 @@ if [ "$RUN_MESH_RESOURCE" = "1" ]; then
     -- cargo build --release --locked --features resource-fixture --bin xp
   echo "cargo_phase=resource_candidate_build duration_secs=$((SECONDS - cargo_phase_started))"
   cp "$candidate_resource_target/release/xp" "$REMOTE_RUN/xp-resource-candidate"
-  if [ "$MESH_RESOURCE_SUMMARY_ONLY" != "1" ]; then
-    cargo_phase_started=$SECONDS
-    "$cache_tool" \
-      --cache-root "$TESTBOX_CARGO_CACHE_ROOT" \
-      --cargo-home "$TESTBOX_CARGO_HOME" \
-      --slot baseline \
-      --source "$baseline_resource_source" \
-      -- cargo build --release --locked --bin xp
-    echo "cargo_phase=resource_baseline_build duration_secs=$((SECONDS - cargo_phase_started))"
-    cp "$baseline_resource_target/release/xp" "$REMOTE_RUN/xp-resource-baseline"
-  fi
+  cargo_phase_started=$SECONDS
+  "$cache_tool" \
+    --cache-root "$TESTBOX_CARGO_CACHE_ROOT" \
+    --cargo-home "$TESTBOX_CARGO_HOME" \
+    --slot baseline \
+    --source "$baseline_resource_source" \
+    -- cargo build --release --locked --bin xp
+  echo "cargo_phase=resource_baseline_build duration_secs=$((SECONDS - cargo_phase_started))"
+  cp "$baseline_resource_target/release/xp" "$REMOTE_RUN/xp-resource-baseline"
   xray_container="$(docker ps -q \
     --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" \
     --filter "label=com.docker.compose.service=xray")"

@@ -113,6 +113,8 @@
   `uptime`、`resource`、`tcp` 缓冲状态；不可达节点通过 `partial` 与 `unreachable_node_ids` 报告。
 - 状态包含 entries、bytes、capacity_entries、capacity_bytes、dropped_oldest_total、
   dropped_oldest_bytes_total、last_drop_timestamp_seconds 与 retention_seconds。
+- 服务端上报 `admin.history-buffers` 能力；Web 仅在能力可用时查询缓冲状态，旧版本不显示
+  该面板且不产生持续 404。
 - `/api/metrics` 导出同名 `xp_history_buffer_*` 固定指标（2 个 counter、5 个 gauge；`store="resource"` 对应本主题）；
   不提供历史区间或业务历史指标。
 

@@ -1,6 +1,4 @@
 use std::fs;
-use std::os::fd::AsRawFd;
-use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use rusqlite::Connection;
@@ -191,33 +189,22 @@ fn fresh_json_migration_failure_uses_persistent_fallback() {
 }
 
 #[test]
-fn migration_lock_waits_for_active_migration() {
+fn migration_lock_is_exclusive_and_released() {
     let directory = tempfile::tempdir().unwrap();
-    let lock_path = directory.path().join("local_state.sqlite3.migration.lock");
-    let lock_file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .unwrap();
-    assert_eq!(
-        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
+    let held = MigrationLock::try_acquire(directory.path())
+        .unwrap()
+        .expect("first migration lock");
+    assert!(
+        MigrationLock::try_acquire(directory.path())
+            .unwrap()
+            .is_none(),
+        "a second migration lock must fail while the first is held"
     );
-    let (sender, receiver) = mpsc::channel();
-    let path = directory.path().to_path_buf();
-    let handle = std::thread::spawn(move || {
-        let storage = LocalStateStorage::open(&path);
-        sender.send(storage.mode()).unwrap();
-    });
-    assert!(receiver.recv_timeout(Duration::from_millis(150)).is_err());
-    unsafe {
-        libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
-    }
-    assert_eq!(
-        receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
-        LocalStateMode::Sqlite
+    drop(held);
+    assert!(
+        MigrationLock::try_acquire(directory.path())
+            .unwrap()
+            .is_some(),
+        "migration lock must be released when dropped"
     );
-    handle.join().unwrap();
 }
