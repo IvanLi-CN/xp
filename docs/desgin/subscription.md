@@ -252,14 +252,14 @@ proxy-groups:
 - 中转组：按 `Node.access_host` 聚合的隐藏 `🛣️ {relay-base}`。
 
 `🤯 {Region}` 不生成。`🔒 落地` 继续列实际 `🛬 {base}`；`🤯 落地` 只列当前订阅实际生成的
-`*-reality` 与 `*-hy2` 接入点，没有接入点时不生成。`🤯 All` 继续先列实际 `🛬 {base}`，再列七个
+全部接入点，没有接入点时不生成。`🤯 All` 继续先列实际 `🛬 {base}`，再列七个
 `🌟 {Region}`，按稳定顺序去重。`💎 高质量` 的 fallback 顺序固定为 `🔒 高质量`、`🤯 落地`、
 `🤯 All`、`DIRECT`；`💎 节点选择` 的 fallback 顺序固定为 `🚀 节点选择`、`🤯 落地`、`🤯 All`、
 `DIRECT`。末位 `DIRECT` 是唯一授权的逃逸成员，只在全部系统候选不可用时生效。
 
 成员完全由 provider `use` + `filter` 派生的系统组（`🛬 {base}`、`🤯 落地`、`🔒 {Region}`）必须显式声明 `empty-fallback: REJECT`。provider payload 为空或 filter 未命中时，这些组显示 `REJECT` 而不是 Mihomo 默认的 `COMPATIBLE` 占位符，也不会静默回落直连。
 
-每个存在 Reality access proxy 或链式候选的订阅节点都生成 `🛬 {base}`；如果存在 Reality access proxy，Reality 直连必须排在该落地组首位。`🚀 节点选择` 在落地组后追加 Reality 直连，不追加 `{base}-ss`。
+每个存在接入点或链式候选的订阅节点都生成 `🛬 {base}`；直连接入点必须排在链式候选之前，存在 Reality 直连时 Reality 必须排在首位。`🚀 节点选择` 在落地组后追加 Reality 直连，不追加 `{base}-ss`。
 
 地区归类以节点主动探测得到的 `subscription_region` 为主。尚未产生首次成功探测结果的历史节点可以使用 legacy slug fallback；未命中 fallback 的节点归入 `Other`。
 
@@ -283,7 +283,7 @@ proxy-groups:
 - Relay 必须使用其他订阅节点的 `*-reality` 与 `*-hy2`，排除目标节点、链式节点和 `DIRECT`。
 - 没有合法 relay 候选时使用 `REJECT` 与 `empty-fallback: REJECT`，不得因为外部 provider 存在而回退直连。
 - `🔒 落地` 使用原有 `url-test`，成员必须完整覆盖最终生成的所有 `🛬 {base}`。
-- `🤯 落地` 使用隐藏 `url-test`，成员必须完整覆盖最终生成的所有 `*-reality` 与 `*-hy2` 接入点；没有接入点时省略该组及其 fallback 引用。
+- `🤯 落地` 使用隐藏 `url-test`，成员必须完整覆盖最终生成的全部接入点；没有接入点时省略该组及其 fallback 引用。
 
 #### 6.4.3 输入与兼容校验
 

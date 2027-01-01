@@ -154,7 +154,7 @@ A node with an endpoint membership in the current user's subscription.
 _Avoid_: Unsubscribed node, invisible node
 
 **Access Point**:
-The direct Reality proxy generated for a Subscription Node and exposed as its `*-reality` entry.
+A direct, non-chained egress entry chosen by the subscription projection; protocol set is not fixed.
 _Avoid_: Relay node, landing group
 
 **Landing Group**:
@@ -166,7 +166,7 @@ The `🔒 落地` `url-test` group that health-tests the generated `🛬 {base}`
 _Avoid_: Automatic landing pool, access point pool
 
 **Automatic Landing Pool**:
-The hidden `🤯 落地` group that health-tests every subscribed `*-reality` Access Point.
+The hidden `🤯 落地` group that health-tests every subscribed Access Point, regardless of protocol.
 _Avoid_: Manual landing group, `🤯 All`
 
 **Empty Fallback**:
