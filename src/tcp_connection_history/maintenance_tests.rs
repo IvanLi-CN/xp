@@ -5,14 +5,14 @@ use rusqlite::Connection;
 
 use super::{
     ConnectionClass, FullSiteMinuteSample, STORE_FILE, TcpConnectionHistoryStore,
-    persist_connections_minute, persist_connections_minute_with_budget,
+    persist_connections_minute, persist_connections_minute_with_threshold,
 };
 use crate::{
     sqlite_maintenance::DRAIN_VACUUM_PAGES, tcp_connection_history::test_support::legacy_usage,
 };
 
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
-const TEST_BUDGET_GUARD_THRESHOLD: u64 = 3 * 1024 * 1024 * 80;
+const TEST_RAW_DRAIN_THRESHOLD: u64 = 3 * 1024 * 1024 * 80;
 
 fn sample_for(endpoint: &str) -> FullSiteMinuteSample {
     let mut counts = BTreeMap::new();
@@ -87,16 +87,14 @@ fn tcp_connection_history_store_uses_incremental_vacuum_and_converts_legacy() {
 
     let sample = sample_for(endpoint);
     let prior_legacy = legacy_usage(minute - chrono::Duration::minutes(1));
-    assert!(
-        persist_connections_minute(
-            legacy_dir.path(),
-            node,
-            minute,
-            &prior_legacy,
-            Some(&sample)
-        )
-        .unwrap()
-    );
+    persist_connections_minute(
+        legacy_dir.path(),
+        node,
+        minute,
+        &prior_legacy,
+        Some(&sample),
+    )
+    .unwrap();
 
     let check = TcpConnectionHistoryStore::open(legacy_dir.path()).unwrap();
     assert_eq!(
@@ -114,7 +112,7 @@ fn tcp_connection_history_store_uses_incremental_vacuum_and_converts_legacy() {
 }
 
 #[test]
-fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
+fn persist_connections_minute_reclaims_bloated_store_above_drain_threshold() {
     let node = xp_test_fixtures::label_node1_variant2();
     let endpoint = xp_test_fixtures::endpoint_fixtureinline_a();
     let minute = Utc.with_ymd_and_hms(2026, 12, 30, 12, 0, 0).unwrap();
@@ -138,19 +136,17 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
         .unwrap()
         .raw_bytes()
         .unwrap();
-    assert!(before.saturating_mul(100) >= TEST_BUDGET_GUARD_THRESHOLD);
+    assert!(before.saturating_mul(100) >= TEST_RAW_DRAIN_THRESHOLD);
 
-    assert!(
-        persist_connections_minute_with_budget(
-            legacy_dir.path(),
-            node,
-            minute,
-            &legacy,
-            Some(&sample),
-            TEST_BUDGET_GUARD_THRESHOLD,
-        )
-        .unwrap()
-    );
+    persist_connections_minute_with_threshold(
+        legacy_dir.path(),
+        node,
+        minute,
+        &legacy,
+        Some(&sample),
+        TEST_RAW_DRAIN_THRESHOLD,
+    )
+    .unwrap();
     let after_store = TcpConnectionHistoryStore::open(legacy_dir.path()).unwrap();
     assert_eq!(
         after_store
@@ -161,12 +157,12 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
     );
     let after = after_store.raw_bytes().unwrap();
     assert!(
-        after.saturating_mul(100) < TEST_BUDGET_GUARD_THRESHOLD,
+        after.saturating_mul(100) < TEST_RAW_DRAIN_THRESHOLD,
         "expected bloat reclaimed: before={before}, after={after}"
     );
     drop(after_store);
 
-    // Case 2: INCREMENTAL store above threshold drains DRAIN_VACUUM_PAGES and still rejects.
+    // Case 2: INCREMENTAL store above threshold drains free pages and still writes the minute.
     let inc_dir = tempfile::tempdir().unwrap();
     let mut inc_store = TcpConnectionHistoryStore::open(inc_dir.path()).unwrap();
     inc_store.import_legacy(node, &legacy).unwrap();
@@ -188,29 +184,31 @@ fn persist_connections_minute_reclaims_bloated_store_above_budget_guard() {
         .conn
         .query_row("PRAGMA freelist_count", [], |r| r.get(0))
         .unwrap();
-    assert!(inc_store.raw_bytes().unwrap().saturating_mul(100) >= TEST_BUDGET_GUARD_THRESHOLD);
+    assert!(inc_store.raw_bytes().unwrap().saturating_mul(100) >= TEST_RAW_DRAIN_THRESHOLD);
     drop(inc_store);
 
-    assert!(
-        !persist_connections_minute_with_budget(
-            inc_dir.path(),
-            node,
-            minute,
-            &legacy,
-            Some(&sample),
-            TEST_BUDGET_GUARD_THRESHOLD,
-        )
-        .unwrap()
-    );
+    persist_connections_minute_with_threshold(
+        inc_dir.path(),
+        node,
+        minute,
+        &legacy,
+        Some(&sample),
+        TEST_RAW_DRAIN_THRESHOLD,
+    )
+    .unwrap();
     let after_inc = TcpConnectionHistoryStore::open(inc_dir.path()).unwrap();
+    assert_eq!(
+        after_inc.load_minutes(node, minute, minute).unwrap().len(),
+        1,
+        "threshold maintenance must not skip the minute"
+    );
     let free_after: u32 = after_inc
         .conn
         .query_row("PRAGMA freelist_count", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(
-        free_before.saturating_sub(free_after),
-        DRAIN_VACUUM_PAGES,
-        "expected exactly {DRAIN_VACUUM_PAGES} freed: before={free_before}, after={free_after}"
+    assert!(
+        free_before.saturating_sub(free_after) >= DRAIN_VACUUM_PAGES,
+        "expected at least {DRAIN_VACUUM_PAGES} freed: before={free_before}, after={free_after}"
     );
 }
 
@@ -241,7 +239,7 @@ fn persist_connections_minute_reclaims_at_most_64_pages_on_regular_write() {
     assert!(free_before > 128);
     drop(store);
 
-    assert!(persist_connections_minute(dir.path(), node, minute, &legacy, Some(&sample)).unwrap());
+    persist_connections_minute(dir.path(), node, minute, &legacy, Some(&sample)).unwrap();
     let after = TcpConnectionHistoryStore::open(dir.path()).unwrap();
     let free_after: u32 = after
         .conn

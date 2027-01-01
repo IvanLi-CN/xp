@@ -201,7 +201,9 @@ fn cleanup_history_repository(
     data_dir: &std::path::Path,
     apply: bool,
 ) -> Result<HistoryCleanupResponse, ApiError> {
-    if migration_in_progress(data_dir) {
+    if crate::local_state::migration_in_progress(data_dir)
+        .map_err(|error| ApiError::internal(format!("check local state migration: {error}")))?
+    {
         return Err(ApiError::conflict(
             "history_repository_migration_in_progress: wait for local state migration to finish",
         ));
@@ -271,34 +273,6 @@ fn cleanup_history_repository(
     })
 }
 
-fn migration_in_progress(data_dir: &std::path::Path) -> bool {
-    use std::os::fd::AsRawFd;
-
-    if data_dir.join("local_state.sqlite3.migrating").exists() {
-        return true;
-    }
-    let lock_path = data_dir.join("local_state.sqlite3.migration.lock");
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path)
-    else {
-        return false;
-    };
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-        }
-        return false;
-    }
-    let error = std::io::Error::last_os_error();
-    matches!(
-        error.raw_os_error(),
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,7 +298,7 @@ mod tests {
         std::fs::write(dir.path().join("history.sqlite3"), b"legacy").unwrap();
         std::fs::write(dir.path().join("history.sqlite3-wal"), b"wal").unwrap();
         std::fs::write(dir.path().join("history.sqlite3-shm"), b"shm").unwrap();
-        std::fs::write(dir.path().join("local_state.sqlite3.migration.lock"), b"").unwrap();
+        std::fs::write(crate::local_state::migration_lock_path(dir.path()), b"").unwrap();
 
         let preview = cleanup_history_repository(dir.path(), false).unwrap();
         assert!(preview.dry_run);
@@ -351,7 +325,11 @@ mod tests {
         assert_eq!(error.code, "conflict");
 
         std::fs::write(dir.path().join("local_state.sqlite3"), b"local").unwrap();
-        std::fs::write(dir.path().join("local_state.sqlite3.migrating"), b"busy").unwrap();
+        std::fs::write(
+            crate::local_state::migration_staging_path(dir.path()),
+            b"busy",
+        )
+        .unwrap();
         let error = cleanup_history_repository(dir.path(), false).unwrap_err();
         assert_eq!(error.code, "conflict");
     }
@@ -367,7 +345,7 @@ mod tests {
             b"json-fallback\n",
         )
         .unwrap();
-        let lock_path = dir.path().join("local_state.sqlite3.migration.lock");
+        let lock_path = crate::local_state::migration_lock_path(dir.path());
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

@@ -226,7 +226,8 @@
   `xp_history_buffer_last_drop_timestamp_seconds`. Buffer metrics are not business history;
   no uptime/TCP/traffic business history metrics are added.
 - The 1 GiB per-node budget is a soft target only: no hard quota and no automatic history
-  deletion. For `srv-101` include XP data plus same-host Prometheus; set Prometheus
+  deletion beyond each bounded local buffer's oldest-entry eviction. For `srv-101` include XP data
+  plus same-host Prometheus; set Prometheus
   `--storage.tsdb.retention.size` to about 600 MiB as an ops step, not XP code. Other nodes count
   only XP data. No new Web history-buffer page is added; Service Monitor details show current
   buffer occupancy pressure and partial status, while cumulative drop counters stay in

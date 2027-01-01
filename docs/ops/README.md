@@ -405,8 +405,8 @@ Host-managed mode assumptions:
   last drop timestamps, and retention for `uptime`, `resource`, and `tcp` across reachable nodes;
   unreachable nodes appear in `unreachable_node_ids` with `partial=true`. `/api/metrics` exports
   the same fixed low-cardinality metrics (2 counters, 5 gauges) with a `store` label. The 1 GiB/node
-  budget is a soft
-  target only; no hard quota or automatic history deletion exists. On `srv-101` include XP data
+  budget is a soft target only; no hard quota and no automatic history deletion beyond each bounded
+  local buffer's oldest-entry eviction exists. On `srv-101` include XP data
   plus same-host Prometheus and set `--storage.tsdb.retention.size` to about 600 MiB as an ops step.
 - During `xp-ops init` or upgrade, XP may remove an already-stored legacy `mesh-proxy` Xray
   inbound and its routing rules. This is removal-only migration cleanup: it has no configuration
@@ -769,12 +769,12 @@ reach that peer and other Raft calls fail locally with a retry deadline. Status 
 availability.
 
 When a public edge returns `502`, `503`, `504`, `520`, `522`, `523`, or `524` without the XP
-signed acknowledgement, Raft-idempotent, read-only, and durable-history requests retry twice with
+signed acknowledgement, Raft-idempotent and read-only requests retry twice with
 `200ms` and `500ms` backoff inside their existing request budget. Authentication failures,
 protocol errors, and any response carrying a signed acknowledgement are never retried. A
 connection/DNS/TLS failure or timeout before response headers uses the same bounded retry only for
 those idempotent request classes; after the retry budget is exhausted, the operation remains
-outcome-unknown and a History request does not advance its ACK.
+outcome-unknown.
 
 An owner-approved private ingress exception may intentionally have no managed-default
 VLESS/REALITY endpoint. Its registered `api_base_url` is then a private control-plane origin for
@@ -1361,8 +1361,9 @@ Notes:
   (preview) and append `--apply --yes` to delete. Cleanup verifies the local-state migration completed and deletes
   `history.sqlite3*` without a backup. Old repository APIs return 404 and old repository Raft
   commands are ignored as no-ops.
-- The 1 GiB per-node budget is a soft target only; no hard quota or automatic history deletion is
-  enforced. On `srv-101`, include XP data plus same-host Prometheus and set Prometheus
+- The 1 GiB per-node budget is a soft target only; no hard quota and no automatic history deletion
+  beyond each bounded local buffer's oldest-entry eviction is enforced. On `srv-101`, include XP
+  data plus same-host Prometheus and set Prometheus
   `--storage.tsdb.retention.size` to about 600 MiB as an ops step. Other nodes count only XP data.
   The Web never queries Prometheus; resource history defaults to 24 hours.
 - `inbound_ip_usage.json` is a local-only high-frequency store for inbound IP presence (7-day retention, 1-minute bitmap window, Geo cache). It is **not** replicated via raft.

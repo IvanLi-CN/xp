@@ -84,9 +84,14 @@ export function qualityMessage(
 		: "Showing observations from this node only; other observers were not queried.";
 }
 
+export type BufferNotice = {
+	title: string;
+	description: string;
+};
+
 export function bufferWarning(
 	data: AdminHistoryBuffersResponse | undefined,
-): string | null {
+): BufferNotice | null {
 	if (!data) return null;
 	const pressured = data.items.flatMap((item) =>
 		item.buffers
@@ -113,7 +118,14 @@ export function bufferWarning(
 				: "unknown nodes";
 		parts.push(`Buffer status is partial; unreachable nodes: ${unreachable}.`);
 	}
-	return parts.length > 0 ? parts.join(" ") : null;
+	if (parts.length === 0) return null;
+	return {
+		title:
+			pressured.length > 0
+				? "History buffer pressure"
+				: "History buffer status partial",
+		description: parts.join(" "),
+	};
 }
 
 function Metric({
@@ -385,8 +397,8 @@ export function ServiceMonitorDetailsPage() {
 			{bufferNotice ? (
 				<ReadStateBanner
 					tone="warning"
-					title="History buffer pressure"
-					description={bufferNotice}
+					title={bufferNotice.title}
+					description={bufferNotice.description}
 				/>
 			) : null}
 			{buffersQuery.isError ? (

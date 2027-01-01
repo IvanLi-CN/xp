@@ -24,9 +24,11 @@ describe("service monitor history warnings", () => {
 			unreachable_node_ids: ["node-b", "node-c"],
 			items: [{ node_id: "node-a", buffers: [zeroBuffer] }],
 		};
-		expect(bufferWarning(data)).toBe(
-			"Buffer status is partial; unreachable nodes: node-b, node-c.",
-		);
+		expect(bufferWarning(data)).toEqual({
+			title: "History buffer status partial",
+			description:
+				"Buffer status is partial; unreachable nodes: node-b, node-c.",
+		});
 	});
 
 	it("falls back to unknown nodes when partial status has no node ids", () => {
@@ -35,9 +37,11 @@ describe("service monitor history warnings", () => {
 			unreachable_node_ids: [],
 			items: [],
 		};
-		expect(bufferWarning(data)).toBe(
-			"Buffer status is partial; unreachable nodes: unknown nodes.",
-		);
+		expect(bufferWarning(data)).toEqual({
+			title: "History buffer status partial",
+			description:
+				"Buffer status is partial; unreachable nodes: unknown nodes.",
+		});
 	});
 
 	it("does not treat historical drops as current pressure", () => {
@@ -65,7 +69,8 @@ describe("service monitor history warnings", () => {
 				},
 			],
 		};
-		expect(bufferWarning(data)).toContain(
+		expect(bufferWarning(data)?.title).toBe("History buffer pressure");
+		expect(bufferWarning(data)?.description).toContain(
 			"Local history buffer pressure on node-a/uptime.",
 		);
 		expect(bufferWarning(undefined)).toBeNull();

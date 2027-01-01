@@ -312,10 +312,7 @@ async fn run_quota_tick_at_with_source(
             })
             .await
             {
-                Ok(Ok(false)) => {
-                    warn!("quota tick: tcp connection history reached its local budget");
-                }
-                Ok(Ok(true)) => {}
+                Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     warn!(%err, "quota tick: failed to persist full-site tcp connection sample");
                 }

@@ -106,7 +106,6 @@ export const DEFAULT_API_CAPABILITIES = {
 		...API_CAPABILITIES,
 		"admin.endpoint-mihomo-smux",
 		"admin.endpoint-vless-xmux-settings-v1",
-		"admin.history-buffers",
 		"admin.service-monitors",
 		"admin.service-monitor-observer-policy-v1",
 		"admin.service-monitor-draft-tests-v1",

@@ -169,11 +169,16 @@ fn completed_sqlite_ignores_leftover_legacy_fallback_marker() {
         assert_eq!(storage.mode(), LocalStateMode::Sqlite);
     }
     // Simulate a crash between the SQLite rename and legacy marker removal.
+    fs::write(directory.path().join("state.json"), b"stale-json-state").unwrap();
     fs::write(
         legacy_json_fallback_path(directory.path()),
         b"json-fallback\n",
     )
     .unwrap();
+    assert_eq!(
+        read_desired_state_for_downgrade(directory.path()).unwrap(),
+        Some(b"json-state".to_vec())
+    );
 
     let reopened = LocalStateStorage::open(directory.path());
     assert_eq!(reopened.mode(), LocalStateMode::Sqlite);

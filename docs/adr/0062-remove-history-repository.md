@@ -43,7 +43,8 @@ payload），而 `runtime.v1`、`traffic.v1`、`path_health.v1`、`connections.v
 5. **Prometheus 边界与 1 GiB 软指标**：现有 `/api/metrics` 资源快照指标保持不变；
    Prometheus 作为外部监控，不回接 XP UI。`srv-101` 的预算按 XP 数据目录加同机 Prometheus
    合计，Prometheus `--storage.tsdb.retention.size` 调整到约 600 MiB；其他节点只计算 XP 数据
-   目录。1 GiB 仅作为设计与验收软指标，增加只读容量告警，不新增硬配额或自动删除历史数据。
+   目录。1 GiB 仅作为设计与验收软指标，增加只读容量告警；不新增硬配额，也不在各 store 有界
+   缓冲驱逐最旧记录之外自动删除历史数据。
 6. **单向破坏性升级与清理**：作为 one-way 破坏性大版本处理，要求维护窗口内整集群升级，
    禁止混合版本与降级；旧仓库 API 返回 404，旧 Web/CLI 仓库命令移除。新版本启动时迁移或
    忽略旧仓库 Raft 状态；升级后逐节点执行本地签名 `xp-ops` 清理命令（默认预览，

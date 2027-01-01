@@ -41,7 +41,7 @@ pub const MINUTES_WINDOW: usize = 7 * 24 * 60;
 pub const MAX_ESTABLISHED_TCP_CONNECTIONS: usize = 16_384;
 const STORE_FILE: &str = "tcp_connections.sqlite3";
 const LEGACY_IMPORT_MARKER: &str = "legacy_import_v1";
-const BUDGET_GUARD_THRESHOLD: u64 = 96 * 1024 * 1024 * 80;
+const RAW_DRAIN_THRESHOLD: u64 = 96 * 1024 * 1024 * 80;
 
 #[derive(Clone, Copy)]
 struct CachedTcpBuffer {
@@ -877,43 +877,41 @@ pub fn persist_connections_minute(
     minute: DateTime<Utc>,
     legacy: &PersistedTcpConnectionUsage,
     sample: Option<&FullSiteMinuteSample>,
-) -> Result<bool, TcpConnectionHistoryError> {
-    persist_connections_minute_with_budget(
+) -> Result<(), TcpConnectionHistoryError> {
+    persist_connections_minute_with_threshold(
         data_dir,
         node_id,
         minute,
         legacy,
         sample,
-        BUDGET_GUARD_THRESHOLD,
+        RAW_DRAIN_THRESHOLD,
     )
 }
 
-fn persist_connections_minute_with_budget(
+fn persist_connections_minute_with_threshold(
     data_dir: &Path,
     node_id: &str,
     minute: DateTime<Utc>,
     legacy: &PersistedTcpConnectionUsage,
     sample: Option<&FullSiteMinuteSample>,
-    budget_guard_threshold: u64,
-) -> Result<bool, TcpConnectionHistoryError> {
+    raw_drain_threshold: u64,
+) -> Result<(), TcpConnectionHistoryError> {
     let mut store = TcpConnectionHistoryStore::open(data_dir)?;
     store.import_legacy(node_id, legacy)?;
     let Some(sample) = sample else {
-        return Ok(true);
+        return Ok(());
     };
-    // Budget guard: stop writing new minutes near the local ceiling.
-    if store.raw_bytes()?.saturating_mul(100) >= budget_guard_threshold {
+    // Reclaim free pages before writing when the raw file reaches the maintenance threshold.
+    // This never skips the minute: the bounded buffer cap evicts oldest entries instead.
+    if store.raw_bytes()?.saturating_mul(100) >= raw_drain_threshold {
         maintain_local_sqlite(&store.conn, &store.data_dir, DRAIN_VACUUM_PAGES, true);
         store.refresh_buffer_cache();
-        if store.raw_bytes()?.saturating_mul(100) >= budget_guard_threshold {
-            return Ok(false);
-        }
     }
     store.record_minute(node_id, minute, sample)?;
     store.refresh_rollups_for_minute(node_id, minute)?;
     maintain_local_sqlite(&store.conn, &store.data_dir, INCREMENTAL_VACUUM_PAGES, true);
     store.refresh_buffer_cache();
-    Ok(true)
+    Ok(())
 }
 
 pub fn floor_minute(at: DateTime<Utc>) -> DateTime<Utc> {

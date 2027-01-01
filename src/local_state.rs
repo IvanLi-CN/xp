@@ -463,6 +463,22 @@ pub(crate) fn local_state_migration_completed(data_dir: &Path) -> bool {
         .is_some()
 }
 
+#[cfg(test)]
+pub(crate) fn migration_lock_path(data_dir: &Path) -> PathBuf {
+    migration_lock::lock_path(data_dir)
+}
+
+pub(crate) fn migration_staging_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SQLITE_STAGING_FILE)
+}
+
+pub(crate) fn migration_in_progress(data_dir: &Path) -> Result<bool> {
+    if migration_staging_path(data_dir).exists() {
+        return Ok(true);
+    }
+    MigrationLock::is_held(data_dir)
+}
+
 fn shared_backend(data_dir: &Path) -> Arc<Mutex<Backend>> {
     let registry = backend_registry();
     let mut registry = registry
@@ -699,7 +715,7 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
 }
 
 fn migrate_json_snapshots(data_dir: &Path, db_path: &Path) -> Result<()> {
-    let staging_path = data_dir.join(SQLITE_STAGING_FILE);
+    let staging_path = migration_staging_path(data_dir);
     if staging_path.exists() {
         fs::remove_file(&staging_path).map_err(io_error)?;
     }

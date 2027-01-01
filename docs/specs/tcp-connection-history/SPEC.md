@@ -117,6 +117,8 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   与有界增量 vacuum。
 - 本地历史缓冲区上限为 1,000,000 条或 64 MiB；达到上限时按时间删除最旧记录并继续采集，
   丢弃不是 capture gap；丢弃统计持久化到 `history_buffer_stats`，查询按 coverage 标 `partial`。
+- SQLite 原始文件达到维护阈值时先执行有界 incremental vacuum 再写入，不跳过该分钟采集；
+  只有 SQLite 不可写才使 raw 缺失区间成为 gap。
 - 不再有 enqueued/delivered/ACK、Source Delivery Journal、History Repository 或 capture
   suspension；`connections.v1` 与 `node_tcp_connections.v1` 历史 stream 已按 ADR 0062 移除。
 - 30d/90d 查询由接收请求的节点向可达节点读取本地 daily rollup；远端经既有签名 mesh
