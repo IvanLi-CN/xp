@@ -647,9 +647,9 @@ pub(crate) async fn sniff_local_prefix(
     domain: Option<&str>,
     mut prefix: Vec<u8>,
 ) -> Option<(Vec<u8>, Option<(String, bool, Option<&'static str>)>)> {
-    let key = domain
-        .map(str::to_owned)
-        .or_else(|| dest_ip.map(|ip| ip.to_string()))
+    let key = dest_ip
+        .map(|ip| ip.to_string())
+        .or_else(|| domain.map(str::to_owned))
         .unwrap_or_default();
     let mut buffer = [0u8; 4096];
     loop {

@@ -778,7 +778,7 @@ async fn pump_flow(
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    let dial_host = if sniff_override {
+    let dial_host = if sniff_override || (fake && domain.is_none()) {
         sniff_host.as_deref().or(domain.as_deref())
     } else if fake || decision.target == ResolvedTarget::Direct {
         domain.as_deref()
