@@ -236,6 +236,9 @@ async fn switching_to_normal_mode_drops_stale_mappings() {
         .await
         .expect("normal answer");
     assert!(resolver.domain_for(ip).is_none());
+    dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+    resolver.reload(&dns, &BTreeMap::new(), ResourceProfile::Soft);
+    assert!(resolver.domain_for(ip).is_none());
 }
 
 #[tokio::test]
@@ -279,6 +282,43 @@ async fn geoip_fallback_lookup_is_case_insensitive() {
         first_ip(&response, TYPE_A),
         Some("198.51.100.9".parse().unwrap())
     );
+    let resolver = resolver_for(&dns, &BTreeMap::new());
+    let response = resolver
+        .answer(&a_query("degraded.example"), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("degraded geoip filter");
+    assert_eq!(
+        first_ip(&response, TYPE_A),
+        Some("203.0.113.5".parse().unwrap())
+    );
+    let fallback_queries = fallback.queries.load(Ordering::SeqCst);
+
+    let policy = spawn_dns(answer_server("203.0.113.5")).await;
+    let policy_dns = DnsConfig {
+        nameserver: vec![format!("127.0.0.1:{}", main.addr.port())],
+        fallback: vec![format!("127.0.0.1:{}", fallback.addr.port())],
+        nameserver_policy: BTreeMap::from([(
+            "+.policy.example".to_owned(),
+            vec![format!("127.0.0.1:{}", policy.addr.port())],
+        )]),
+        fallback_filter: FallbackFilter {
+            geoip: true,
+            geoip_code: "cn".into(),
+            ..Default::default()
+        },
+        ..DnsConfig::default()
+    };
+    let resolver = resolver_for(&policy_dns, &geoip);
+    let response = resolver
+        .answer(&a_query("a.policy.example"), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("policy");
+    assert_eq!(
+        first_ip(&response, TYPE_A),
+        Some("203.0.113.5".parse().unwrap())
+    );
+    assert!(policy.queries.load(Ordering::SeqCst) >= 1);
+    assert_eq!(fallback.queries.load(Ordering::SeqCst), fallback_queries);
 }
 
 #[tokio::test]

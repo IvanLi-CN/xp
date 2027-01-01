@@ -79,13 +79,8 @@ impl Pool {
 - 抽取会移动约六个模块，服务端回归依赖现有测试基线：`outbound_tests`、`ipv6_tests`、
   `ss2022_tests`、`hysteria2_tests` 必须在抽取前后都通过。
 - `bind_iface` 需要 root 或 `CAP_NET_RAW`；只有客户端会设置，服务端保持 `None`。
-- `bind_iface` 只覆盖 TCP 拨号（REALITY、SS2022）。Hysteria2 走 QUIC，底层
-  `xp_proxy_core::hysteria2` 客户端没有 `SO_BINDTODEVICE`，因此两者互斥，而不是运行时才失败：
-  `ClientConfig::validate` 拒绝同时带 `wan_iface` 和 hysteria2 端点的文档，报
-  `{label}: hysteria2 cannot run with wan_iface set; clear wan_iface to use it`；导入时丢弃
-  这类端点并在 `skipped` 里给出 `<name>: hysteria2 needs wan_iface cleared`。运维动作是清空
-  `wan_iface`；包内默认配置写的是 `"wan"`，所以默认安装下 hysteria2 端点不可用。补齐需要给
-  `xp_proxy_core::hysteria2::ClientConfig` 增加绑定选项。
+- `bind_iface` 覆盖 REALITY、SS2022 TCP 拨号；Hysteria2 的 QUIC UDP socket 由
+  `SocketProtector` 保护并可绑定 WAN 接口，因此可与 `wan_iface` 共存，不再在导入或校验阶段拒绝。
 - 服务端 `reality_tls::accept` 的 CertificateVerify 签名依赖 `rustls/aws_lc_rs`，因此该 crate
   必须开启 aws-lc-rs provider；客户端是否会把这份 C 依赖链进二进制，需在 S1 用体积实测确认。
 - 客户端拿到的 `Flow` 是异步读写对象，flow 派发不需要知道底层是 XHTTP 还是 QUIC。

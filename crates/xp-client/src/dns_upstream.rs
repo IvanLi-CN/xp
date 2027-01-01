@@ -155,10 +155,9 @@ pub(crate) async fn query_server_plan(
             }
         }
     }
-    let flow = match &server.egress {
-        DnsEgress::Direct => crate::dispatch::direct_connect(&target, protector, addr).await?,
-        other => dispatcher.connect_dns_egress(&target, other).await?,
-    };
+    let flow = dispatcher
+        .connect_dns_egress(&target, &server.egress)
+        .await?;
     tcp_dns_exchange(flow, &query).await
 }
 

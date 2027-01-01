@@ -299,18 +299,6 @@ impl Resolver {
         None
     }
 
-    /// Resolves a direct-dial hostname through `direct-nameserver` (ADR 0062).
-    pub async fn resolve_direct_host(
-        &self,
-        name: &str,
-        dispatcher: &Arc<Dispatcher>,
-    ) -> Option<IpAddr> {
-        self.resolve_direct_hosts(name, dispatcher)
-            .await
-            .into_iter()
-            .next()
-    }
-
     /// Resolves every address of a direct-dial hostname through `direct-nameserver`.
     pub async fn resolve_direct_hosts(
         &self,
@@ -683,6 +671,7 @@ impl Resolver {
         dispatcher: &Arc<Dispatcher>,
         plan: Arc<DnsPlan>,
     ) -> io::Result<Vec<u8>> {
+        let policy_hit = plan.policy_for(&parsed.name).is_some();
         let main = plan
             .policy_for(&parsed.name)
             .unwrap_or(&plan.nameserver)
@@ -690,7 +679,7 @@ impl Resolver {
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
             return query_servers(&main, query, dispatcher, plan).await;
         }
-        if plan.fallback.is_empty() {
+        if policy_hit || plan.fallback.is_empty() {
             return query_servers(&main, query, dispatcher, plan).await;
         }
         if plan.domain_fallback(&parsed.name) {

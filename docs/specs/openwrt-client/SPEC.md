@@ -179,7 +179,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   ADR 0062 和 `GLOSSARY.md` 为准；OpenWrt 默认配置显式启用 `fake-ip`、`nameserver=223.5.5.5:53`、
   `fallback=1.1.1.1:53` 与 `fallback-filter.geoip=true`，`sniffer.enable=true`。
 - 解析器必须实现：`nameserver-policy` 优先；`fallback-filter` 按 Mihomo 语义筛选；主/备并发（或 `fallback-lazy-query`）；
-  多服务器并发首胜；`fallback-filter.geoip` 在本地缺国家表且无 `fallback` 时校验失败、有 `fallback` 时降级并在表加载后生效；
+  多服务器并发首胜；`fallback-filter.geoip` 在本地缺国家表且无 `fallback` 时校验失败、有 `fallback` 时降级，
+  导入含 GEOIP 规则的 profile 后拉取国家表并启用过滤，手动本地规则须先提供表；
   服务器主机名经 `default-nameserver` 解析；上游应答必须校验 ID 与 question，失败时回落 fallback 或返回 `SERVFAIL`。
 - TTL 0 不缓存；命中公布剩余 TTL 并夹在 1..3600；缓存键小写；同名并发合并；非 IN 返回 `NOTIMP`；UDP 超过 1232 字节置 TC；
   EDNS0 `OPT` 应答公布 1232 且有效上限不低于 512；并发上限 soft 64 / hard 16；DNS 应答缓存与 Redir-Host Mapping 均为 LRU。

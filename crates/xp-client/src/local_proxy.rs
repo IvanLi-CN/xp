@@ -4,6 +4,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::routing::{FlowContext, ResolvedTarget};
+use crate::sniff::sniff_local_prefix;
 use crate::vlan::tcp_dial::VlanDirectDialer;
 use anyhow::{Context, Result, ensure};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -387,18 +388,20 @@ async fn handle_socks5(
             RequestTarget::Ip(ip, _) => Some(*ip),
             RequestTarget::Domain(_, _) => None,
         };
-        let (prefix, sniffed) = sniff_local_prefix(
+        let mapped_domain =
+            dest_ip.and_then(|ip| resolver.domain_for(ip).or_else(|| resolver.fake_domain(ip)));
+        let Some((prefix, sniffed)) = sniff_local_prefix(
             &mut stream,
             &resolver,
             target.port(),
             dest_ip,
-            None,
+            mapped_domain.as_deref(),
             Vec::new(),
         )
-        .await;
-        if prefix.is_empty() {
+        .await
+        else {
             return Ok(());
-        }
+        };
         let Some(upstream) = open_routed(
             &target,
             peer,
@@ -519,11 +522,20 @@ async fn handle_http(
                 RequestTarget::Ip(ip, _) => Some(*ip),
                 RequestTarget::Domain(_, _) => None,
             };
-            let (prefix, sniffed) =
-                sniff_local_prefix(&mut stream, &resolver, port, dest_ip, None, leftover).await;
-            if prefix.is_empty() {
+            let mapped_domain =
+                dest_ip.and_then(|ip| resolver.domain_for(ip).or_else(|| resolver.fake_domain(ip)));
+            let Some((prefix, sniffed)) = sniff_local_prefix(
+                &mut stream,
+                &resolver,
+                port,
+                dest_ip,
+                mapped_domain.as_deref(),
+                leftover,
+            )
+            .await
+            else {
                 return Ok(());
-            }
+            };
             let Some(upstream) = open_routed(
                 &target,
                 peer,
@@ -724,55 +736,6 @@ fn should_sniff_target(resolver: &Resolver, peer: SocketAddr, target: &RequestTa
         && !resolver.sniff_failure_skipped(&ip.to_string())
 }
 
-async fn sniff_local_prefix(
-    stream: &mut TcpStream,
-    resolver: &Resolver,
-    port: u16,
-    dest_ip: Option<IpAddr>,
-    domain: Option<&str>,
-    mut prefix: Vec<u8>,
-) -> (Vec<u8>, Option<(String, bool, Option<&'static str>)>) {
-    let key = domain
-        .map(str::to_owned)
-        .or_else(|| dest_ip.map(|ip| ip.to_string()))
-        .unwrap_or_default();
-    let mut buffer = [0u8; 4096];
-    loop {
-        let outcome = resolver.sniff_prefix(port, &prefix);
-        if let Some(host) = outcome.domain {
-            if resolver.sniff_skip_domain(&host) {
-                return (prefix, None);
-            }
-            let source = outcome.source.unwrap_or("");
-            let override_dest = resolver.sniff_should_override(
-                domain,
-                dest_ip.is_some(),
-                domain.is_some(),
-                Some((host.as_str(), source)),
-            );
-            return (prefix, Some((host, override_dest, outcome.source)));
-        }
-        if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
-            let read = tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                stream.read(&mut buffer),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(0);
-            if read == 0 {
-                resolver.record_sniff_failure(&key);
-                return (prefix, None);
-            }
-            prefix.extend_from_slice(&buffer[..read]);
-            continue;
-        }
-        resolver.record_sniff_failure(&key);
-        return (prefix, None);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn open_routed(
     target: &RequestTarget,
@@ -810,9 +773,9 @@ async fn open_routed(
             }
         }
     };
-    let (sniff_host, override_dest) = match sniffed {
-        Some((host, override_dest, _source)) => (Some(host), override_dest),
-        None => (None, false),
+    let (sniff_host, override_dest, sniff_source) = match sniffed {
+        Some((host, override_dest, source)) => (Some(host), override_dest, source),
+        None => (None, false, None),
     };
     let context_dest = if override_dest { None } else { dest };
     let context = FlowContext {
@@ -864,6 +827,7 @@ async fn open_routed(
         &format!("{}:{}", target.host_string(), target.port()),
         domain.as_deref(),
         sniff_host.as_deref(),
+        sniff_source,
         resolved_dest,
         &snapshot,
         &decision,

@@ -27,8 +27,8 @@ Accepted（2026-12-13）。约束 S1 的 flow 派发与 DNS 子系统。第 3、
    引导解析也走这条绑定路径，用同一个 DNS 客户端、明文、只针对服务器主机名；它发生在每一次
    准备快照时——进程启动、订阅刷新、管理员切换端点——而不是只在启动与刷新时。
    绑定需要 `CAP_NET_RAW`，core 在降权后只保留这一个 capability（ADR 0052），并且只在
-   `wan_iface` 非空时保留。**Hysteria2 是例外**：该传输不支持绑定接口，用它时必须把
-   `wan_iface` 置空（daemon 会拒绝写入并说明原因），此时剩下的保证只有宿主默认路由不经过 `xp0`。
+   `wan_iface` 非空时保留。Hysteria2 的 QUIC UDP socket 也由 `SocketProtector` / WAN 接口绑定保护，
+   可与 `wan_iface` 共存，不再要求清空绑定。
 7. **v1 不做 fake-ip**。解析结果直接返回真实地址，缓存按 TTL 生效。
 
 > 部分取代：[ADR 0062](0062-client-mihomo-dns-and-sniffing.md) 将 DNS 上游改为默认直连并支持经代理时的 DNS-over-TCP，引入

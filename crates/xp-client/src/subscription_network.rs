@@ -578,32 +578,7 @@ mod tests {
         assert!(skipped.iter().any(|item| item.contains("geosite:")));
         assert!(skipped.iter().any(|item| item.contains("udp://")));
         assert!(skipped.iter().any(|item| item.contains("not-a-cidr")));
-        let config = crate::config::ClientConfig {
-            schema_version: 1,
-            wan_iface: None,
-            tun: crate::config::TunConfig {
-                name: "xp0".into(),
-                mtu: 1420,
-            },
-            limits: crate::config::LimitsConfig {
-                max_connections: 256,
-                tcp_buffer_kib: 8,
-            },
-            dns,
-            sniffer,
-            diagnostics: Default::default(),
-            server: None,
-            endpoints: Vec::new(),
-            selected: String::new(),
-            subscription: None,
-            projection: None,
-            reality_private_key: None,
-            vlan_peer_private_key: None,
-            vlan_peer_name: None,
-            vlan_mounts: BTreeMap::new(),
-            ingress: None,
-            routing: Default::default(),
-        };
+        let config = crate::dns_integration_tests::config_with(dns, sniffer, Vec::new());
         config
             .validate_with(crate::profile::ResourceProfile::Soft)
             .expect("lenient profile must remain valid");

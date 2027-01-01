@@ -335,16 +335,22 @@ async fn direct_and_proxy_resolver_roles_select_their_servers() {
     let resolver = resolver_for(&dns, &BTreeMap::new());
     assert_eq!(
         resolver
-            .resolve_direct_host("node.example", &dispatcher)
+            .resolve_direct_hosts("node.example", &dispatcher)
             .await,
-        Some("10.0.0.1".parse().unwrap())
+        vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
     );
     assert_eq!(
         resolver
-            .resolve_direct_host("a.corp.example", &dispatcher)
+            .resolve_direct_hosts("a.corp.example", &dispatcher)
             .await,
-        Some("10.0.0.5".parse().unwrap())
+        vec!["10.0.0.5".parse::<IpAddr>().unwrap()]
     );
+    let config = config_with(dns.clone(), SnifferConfig::default(), Vec::new());
+    let address = crate::config::resolve_address(&config, "proxy.example:443")
+        .await
+        .expect("proxy bootstrap address");
+    assert_eq!(address.ip(), "10.0.0.2".parse::<IpAddr>().unwrap());
+    assert!(proxy.queries.load(Ordering::SeqCst) >= 1);
 }
 
 #[tokio::test]

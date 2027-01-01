@@ -70,7 +70,6 @@ pub struct ClientRuntime {
     state: Mutex<RuntimeState>,
     pending: Mutex<Option<PendingSnapshot>>,
     protector: Mutex<Option<Arc<dyn SocketProtector>>>,
-    bootstrap_dns: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
     network: Mutex<Option<NetworkConfig>>,
@@ -93,7 +92,6 @@ impl ClientRuntime {
             options.protector.clone(),
         )
         .await?;
-        let bootstrap_dns = snapshot.dns_upstream;
         let active_protector = snapshot.protector.clone();
         let metrics = Arc::new(Metrics::new());
         let dispatcher = Arc::new(Dispatcher::new(snapshot));
@@ -138,7 +136,6 @@ impl ClientRuntime {
             state: Mutex::new(RuntimeState::Active),
             pending: Mutex::new(None),
             protector: Mutex::new(active_protector),
-            bootstrap_dns,
             dispatcher,
             resolver,
             network: Mutex::new(Some((
@@ -376,7 +373,7 @@ impl ClientRuntime {
             .unwrap_or_default();
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
-            dns_upstream: Some(self.bootstrap_dns),
+            dns_upstream: Some(self.dispatcher.snapshot().dns_upstream),
             dns_policy,
             default_nameserver,
             skip_builtin_external_fetch: false,

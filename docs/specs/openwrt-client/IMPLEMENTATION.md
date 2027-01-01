@@ -356,7 +356,8 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
   71，相对抽取前的 69 基线新增两个用例（目标地址分类、同池双目标）。
 - 按流目标 API：完成。`Pool::connect(&Target) -> Flow`；同池双目标用例通过。
 - `crates/xp-client` 取包层：完成。`PacketIo`、Linux opener、内存实现、双角色骨架。
-- `SO_BINDTODEVICE` 拨号：完成（TCP）。REALITY / SS2022 生效；hysteria2 与绑定同时设置时，校验拒绝、导入跳过。
+- `SO_BINDTODEVICE` 拨号：完成。REALITY / SS2022 走 TCP 绑定；hysteria2 的 QUIC UDP socket 由
+  `SocketProtector` 覆盖，可与 `wan_iface` 共存。
 - netstack 桥接：完成（ADR 0048）。smoltcp 0.13.1 + AnyIP；SYN 预扫描建监听、按流目标拨号、
   CUBIC 拥塞控制、连接空闲与握手超时回收。
 - DNS 子系统：完成（ADR 0049）。UDP 53 与 TCP 53 本地应答、TTL 缓存与合并、1232 字节 TC、

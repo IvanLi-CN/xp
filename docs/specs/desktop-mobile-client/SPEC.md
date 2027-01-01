@@ -222,7 +222,8 @@
 - Pass condition：请求包含有效 `X-XP-Client-Device` 与 `X-XP-Client-Version`；拉取失败后
   旧端点集合与选择保持不变；空集合触发停流且无错误状态；`quota.limits[]` 冷启动可读且切换
   Mihomo 后清空；不含终端扩展字段的既有 `schema_version: 1` 配置可直接加载；旧 DNS 字段迁移为 Mihomo 字段且 `bootstrap_upstream` 同时映
-  射 `proxy-server-nameserver` 与 `direct-nameserver`；profile 导入仅在开关开启时覆盖本地配置并触发对应国家 GeoIP 表补充拉取，开关关闭时
+  射 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`；profile 导入仅在开关开启时覆盖本地配置并触发
+  对应国家 GeoIP 表补充拉取，开关关闭时
   本地配置与 GeoIP 表不变；本地不执行流量配额封禁。
 
 ### VER-DMC-DNS
@@ -238,7 +239,7 @@
   `fake-ip-disable-mapping`）、`preHandle`（`fake-ip-range` 内缺映射报错与范围外真实 IP 放行）、嗅探（分片 TLS、HTTP/1、
   HTTP/2 HPACK、skip/force/`parse-pure-ip`/`override-destination`、失败缓存、`Reject` 时机、
   `local_proxy` IP 目标）、
-  `RuleHost` 与 GEOIP 语义、`fallback-filter.geoip` 缺国家表时校验失败、DNS 热重载（清应答缓存、保留映射/fake 池）、
+  `RuleHost` 与 GEOIP 语义、`fallback-filter.geoip` 缺国家表且无 `fallback` 时校验失败、DNS 热重载（清应答缓存、保留映射/fake 池）、
   `diagnostics.flow_decisions` 限流与 `client_log` 路径重建，以及 rule 模式下海外代理节点的国内 GeoDNS 与短 TTL/共享
   CDN/DoH 端到端场景。
 - covers: `REQ-DMC-DNS`
@@ -248,7 +249,8 @@
   `SERVFAIL`；短 TTL、应用缓存 IP、共享 CDN IP 与 DoH 场景下白名单域名经 fake-ip 或 redir-host + 嗅探仍命中域名规则
   直连；代理上游仅走 DNS-over-TCP；bootstrap 字段非法 fragment 被拒绝且 `proxy-server-nameserver` 非空要求生效；
   `normal` 不记录映射且不执行 `preHandle`；`preHandle` 对 `fake-ip-range` 内缺映射报错、范围外真实 IP 放行并可按序嗅探；
-  缺对应 GeoIP 表时校验失败；`proxy-server-nameserver-policy` 按匹配与回退规则生效且非空时要求
+  缺对应 GeoIP 表且未配置 `fallback` 时校验失败，配置 `fallback` 时仅停用 geoip 过滤；
+  `proxy-server-nameserver-policy` 按匹配与回退规则生效且非空时要求
   `proxy-server-nameserver` 非空；DNS 与嗅探热重载不中断映射；日志开关可验证单条流的命中规则与出口，日志文件或目录被
   外部删除后仍写入重建路径。
 

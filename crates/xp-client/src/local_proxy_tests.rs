@@ -802,3 +802,63 @@ async fn vlan_rule_mode_resolved_ip_overrides_reject_and_proxy_without_protector
     assert_eq!(protector.calls.load(Ordering::SeqCst), 0);
     proxy.shutdown().await;
 }
+
+#[tokio::test]
+async fn sniff_timeout_does_not_close_acknowledged_tunnel() {
+    let echo = echo_server().await;
+    let mut cfg = direct_config(Vec::new(), RoutingMode::Direct);
+    cfg.sniffer = crate::config::SnifferConfig {
+        enable: true,
+        parse_pure_ip: true,
+        ..Default::default()
+    };
+    cfg.sniffer.sniff.tls.ports = Some(vec![echo.port()]);
+    let snapshot = build_routing_snapshot(&cfg, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    let resolver = Arc::new(Resolver::with_config(
+        &cfg.dns,
+        &std::collections::BTreeMap::new(),
+        &cfg.sniffer,
+        &cfg.diagnostics,
+        ResourceProfile::Soft,
+    ));
+    let proxy = spawn(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(Dispatcher::new(snapshot)),
+        resolver,
+        Arc::new(Metrics::new()),
+    )
+    .await
+    .expect("spawn proxy");
+
+    let mut http = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let request = format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n");
+    http.write_all(request.as_bytes()).await.unwrap();
+    let mut hdr = [0u8; 64];
+    let n = http.read(&mut hdr).await.unwrap();
+    assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    http.write_all(b"slow-http").await.unwrap();
+    let mut back = [0u8; 9];
+    http.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"slow-http");
+
+    let mut socks = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    socks.read_exact(&mut greeting).await.unwrap();
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    socks.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    socks.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0x00);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    socks.write_all(b"slow-socks").await.unwrap();
+    let mut back = [0u8; 10];
+    socks.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"slow-socks");
+    proxy.shutdown().await;
+}

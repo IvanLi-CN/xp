@@ -707,6 +707,7 @@ async fn pump_flow(
     prefix.truncate(first_len);
     let mut sniff_host: Option<String> = None;
     let mut sniff_override = false;
+    let mut sniff_source: Option<&'static str> = None;
     if sniff_planned {
         let key = domain
             .clone()
@@ -724,6 +725,7 @@ async fn pump_flow(
                         Some((host.as_str(), source)),
                     );
                     sniff_host = Some(host);
+                    sniff_source = outcome.source;
                 }
                 break;
             }
@@ -776,9 +778,9 @@ async fn pump_flow(
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
         return Ok(());
     }
-    let dial_host = if fake || sniff_override {
+    let dial_host = if sniff_override {
         sniff_host.as_deref().or(domain.as_deref())
-    } else if decision.target == ResolvedTarget::Direct {
+    } else if fake || decision.target == ResolvedTarget::Direct {
         domain.as_deref()
     } else {
         None
@@ -818,6 +820,7 @@ async fn pump_flow(
         &format!("{}:{}", dial_target.host, dial_target.port),
         domain.as_deref(),
         sniff_host.as_deref(),
+        sniff_source,
         resolved_dest,
         &snapshot,
         &decision,

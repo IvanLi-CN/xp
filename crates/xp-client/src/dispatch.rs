@@ -144,6 +144,7 @@ pub(crate) fn log_flow_decision(
     dst: &str,
     host: Option<&str>,
     sniff_host: Option<&str>,
+    sniff_source: Option<&str>,
     resolved: Option<IpAddr>,
     snapshot: &RoutingSnapshot,
     decision: &RouteDecision,
@@ -165,23 +166,25 @@ pub(crate) fn log_flow_decision(
         .map(|rule| format!("{}:{} \"{}\"", rule.source, rule.line, rule.raw))
         .unwrap_or_else(|| "-".into());
     let src = src.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into());
+    let role = match (&decision.target, resolved) {
+        (ResolvedTarget::Direct, Some(_)) => "default+direct",
+        (ResolvedTarget::Direct, None) => "direct",
+        _ => "default",
+    };
     let resolved = resolved
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "-".into());
-    let role = match decision.target {
-        ResolvedTarget::Direct => "direct",
-        _ => "default",
-    };
     let suffix = if suppressed > 0 {
         format!(" (+{suppressed} suppressed)")
     } else {
         String::new()
     };
     crate::client_log::warn(format!(
-        "flow inbound={inbound} src={src} dst={dst} host={} sniff={} resolved={resolved} \
-         rule={rule} {} dns={role}{suffix}",
+        "flow inbound={inbound} src={src} dst={dst} host={} sniff={} sniff_source={} \
+         resolved={resolved} rule={rule} {} dns={role}{suffix}",
         host.unwrap_or("-"),
         sniff_host.unwrap_or("-"),
+        sniff_source.unwrap_or("-"),
         snapshot.format_route_context(decision),
     ));
 }
@@ -604,9 +607,7 @@ impl Dispatcher {
             }
             DnsEgress::Rules => self.connect_dns(target).await,
             DnsEgress::Proxy(name) => {
-                let resolved = if name == "DIRECT" {
-                    ResolvedTarget::Direct
-                } else if snapshot.pools.contains_key(name) {
+                let resolved = if snapshot.pools.contains_key(name) {
                     ResolvedTarget::Endpoint(name.clone())
                 } else {
                     snapshot

@@ -56,7 +56,8 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      TTL 0 不进入缓存，命中只公布实际剩余 TTL 并夹在 1..3600，过期记录不续长；不采用 Mihomo 的
      stale-while-revalidate 与 5 秒 `SERVFAIL` 缓存。
    - `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应 `geoip-code`（默认 `cn`）表；本地配置缺表且未配置
-     `fallback` 时校验失败，配置了 `fallback` 时缺表仅停用 geoip 过滤，待表加载后生效；Mihomo profile 导入时补充拉取对应国家表。
+     `fallback` 时校验失败，配置了 `fallback` 时缺表仅停用 geoip 过滤；Mihomo profile 导入/刷新时会按 profile 规则或
+     `fallback-filter.geoip` 补充拉取对应国家表，手动本地规则须先提供该表后才启用过滤。
      上游失败返回 `SERVFAIL`。
    - 解析器角色拆分为 `DefaultResolver`（`nameserver`+`fallback`+`nameserver-policy`，用于规则 GEOIP 懒解析、fake-ip 真
      实解析与未配置 direct 解析器时的 DIRECT 拨号）、`DirectHostResolver`（`direct-nameserver` 优先，否则

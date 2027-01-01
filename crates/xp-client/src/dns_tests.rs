@@ -122,7 +122,7 @@ fn cached_ttl_never_rounds_down_to_zero() {
         let entry = cache
             .get_mut(&("soon.example".to_owned(), TYPE_A))
             .expect("cached");
-        entry.expires = Instant::now() + Duration::from_millis(10);
+        entry.expires = Instant::now() + Duration::from_millis(500);
     }
     let (_, ttl) = resolver.lookup("soon.example", TYPE_A).expect("hit");
     assert_eq!(ttl, MIN_TTL);

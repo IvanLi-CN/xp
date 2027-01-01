@@ -12,8 +12,8 @@
   **Rule Host**/GEOIP 解析语义、DNS/嗅探热重载。
 - 配置合同新增 Mihomo `dns`/`sniffer` 字段、`subscription.import_profile_network` 显式导入开关与
   `diagnostics.flow_decisions`；旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 仅作为迁移输入
-  （`bootstrap_upstream` 同时映射到 `proxy-server-nameserver` 与 `direct-nameserver`），新文档只写新字段，旧 core 降级前需恢
-  复旧字段。
+  （`bootstrap_upstream` 同时映射到 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`），
+  新文档只写新字段，旧 core 降级前需恢复旧字段。
 - `REQ-PROFILE` 更新为 `dns.cache-max-size`、Redir-Host Mapping（4096/1024）、Fake-IP 池（1000/512）与嗅探失败缓存
   （128）上限；`PUT /api/config` 的 `restart_required` 不再包含 `dns`/`sniffer`。
 - 实现已交付：DNS/嗅探对齐、解析器角色、热重载与诊断日志已落地，验证与差距记录见 IMPLEMENTATION.md。

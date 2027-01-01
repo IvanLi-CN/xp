@@ -155,21 +155,6 @@ mod tests {
     }
 
     #[test]
-    fn evicts_lru_and_clears_both_directions() {
-        let pool = FakeIpPool::new("198.18.0.1/16", 2).expect("pool");
-        let a = pool.allocate("a.example").expect("a");
-        let b = pool.allocate("b.example").expect("b");
-        let _ = pool.lookup(a);
-        let c = pool.allocate("c.example").expect("c");
-        assert_eq!(pool.lookup(b), None);
-        assert_eq!(pool.lookup(a).as_deref(), Some("a.example"));
-        assert_eq!(pool.lookup(c).as_deref(), Some("c.example"));
-        pool.clear();
-        assert_eq!(pool.lookup(a), None);
-        assert_eq!(pool.allocate("a.example"), Some(a));
-    }
-
-    #[test]
     fn lookup_refreshes_host_lru_and_evicts_both_maps() {
         let pool = FakeIpPool::new("198.18.0.1/16", 2).expect("pool");
         let a = pool.allocate("a.example").expect("a");
@@ -179,9 +164,17 @@ mod tests {
         assert_eq!(pool.lookup(b), None, "b must be evicted from ip_to_host");
         assert_eq!(pool.lookup(a).as_deref(), Some("a.example"));
         assert_eq!(pool.lookup(c).as_deref(), Some("c.example"));
+        assert_eq!(
+            pool.allocate("a.example"),
+            Some(a),
+            "a must remain in host_to_ip LRU after lookup"
+        );
         let b2 = pool.allocate("b.example").expect("b again");
         assert_ne!(b, b2);
         assert_eq!(pool.lookup(b), None);
         assert_eq!(pool.lookup(b2).as_deref(), Some("b.example"));
+        pool.clear();
+        assert_eq!(pool.lookup(a), None);
+        assert_eq!(pool.allocate("a.example"), Some(a));
     }
 }

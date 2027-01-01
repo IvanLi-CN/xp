@@ -1,6 +1,7 @@
 //! Bounded TCP protocol sniffer: TLS ClientHello SNI, HTTP/1 Host, HTTP/2 :authority.
 
 use crate::config::{SnifferConfig, SnifferProtocol};
+use crate::dns::Resolver;
 use crate::profile::ResourceProfile;
 use ipnet::IpNet;
 use lru::LruCache;
@@ -8,6 +9,8 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
 
 const FAILURE_TTL: Duration = Duration::from_secs(600);
 const FAILURE_THRESHOLD: u32 = 5;
@@ -98,7 +101,7 @@ impl Sniffer {
         }
     }
 
-    pub(crate) fn force_domain(&self, host: &str) -> bool {
+    fn force_domain(&self, host: &str) -> bool {
         self.config
             .force_domain
             .iter()
@@ -151,15 +154,7 @@ impl Sniffer {
     }
 
     pub(crate) fn failure_skipped(&self, key: &str) -> bool {
-        if !self.config.force_domain.is_empty() && key.parse::<IpAddr>().is_ok() {
-            return false;
-        }
-        if self
-            .config
-            .force_domain
-            .iter()
-            .any(|p| domain_matches(p, key))
-        {
+        if self.failure_exempt(key) {
             return false;
         }
         let mut failures = self.failures.lock().expect("sniffer failures");
@@ -174,15 +169,7 @@ impl Sniffer {
     }
 
     pub(crate) fn record_failure(&self, key: &str) {
-        if !self.config.force_domain.is_empty() && key.parse::<IpAddr>().is_ok() {
-            return;
-        }
-        if self
-            .config
-            .force_domain
-            .iter()
-            .any(|p| domain_matches(p, key))
-        {
+        if self.failure_exempt(key) {
             return;
         }
         let now = Instant::now();
@@ -198,6 +185,16 @@ impl Sniffer {
                 updated: now,
             },
         );
+    }
+
+    fn failure_exempt(&self, key: &str) -> bool {
+        if !self.config.force_domain.is_empty() && key.parse::<IpAddr>().is_ok() {
+            return true;
+        }
+        self.config
+            .force_domain
+            .iter()
+            .any(|p| domain_matches(p, key))
     }
 
     pub(crate) fn sniff(&self, port: u16, prefix: &[u8]) -> SniffOutcome {
@@ -639,6 +636,57 @@ fn static_name(index: usize) -> Option<&'static str> {
     NAMES.get(index).copied().filter(|name| !name.is_empty())
 }
 
+/// Reads the bounded TCP prefix needed for protocol sniffing and returns `None` only when the
+/// client closed the connection or the read failed. A slow client after the proxy acknowledgement
+/// keeps its tunnel: the timeout stops sniffing without recording a protocol failure.
+pub(crate) async fn sniff_local_prefix(
+    stream: &mut TcpStream,
+    resolver: &Resolver,
+    port: u16,
+    dest_ip: Option<IpAddr>,
+    domain: Option<&str>,
+    mut prefix: Vec<u8>,
+) -> Option<(Vec<u8>, Option<(String, bool, Option<&'static str>)>)> {
+    let key = domain
+        .map(str::to_owned)
+        .or_else(|| dest_ip.map(|ip| ip.to_string()))
+        .unwrap_or_default();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let outcome = resolver.sniff_prefix(port, &prefix);
+        if let Some(host) = outcome.domain {
+            if resolver.sniff_skip_domain(&host) {
+                return Some((prefix, None));
+            }
+            let source = outcome.source.unwrap_or("");
+            let override_dest = resolver.sniff_should_override(
+                domain,
+                dest_ip.is_some(),
+                domain.is_some(),
+                Some((host.as_str(), source)),
+            );
+            return Some((prefix, Some((host, override_dest, outcome.source))));
+        }
+        if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
+            let read =
+                match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buffer))
+                    .await
+                {
+                    Ok(Ok(read)) => read,
+                    Ok(Err(_)) => return None,
+                    Err(_) => return Some((prefix, None)),
+                };
+            if read == 0 {
+                return None;
+            }
+            prefix.extend_from_slice(&buffer[..read]);
+            continue;
+        }
+        resolver.record_sniff_failure(&key);
+        return Some((prefix, None));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,9 +702,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parses_tls_client_hello_sni() {
-        let mut hello = vec![0x16, 0x03, 0x01];
+    fn tls_handshake(sni: &str) -> Vec<u8> {
         let mut body = vec![0x03, 0x03];
         body.extend_from_slice(&[0u8; 32]);
         body.push(0); // session id
@@ -664,7 +710,7 @@ mod tests {
         body.extend_from_slice(&[0x13, 0x01]);
         body.push(1);
         body.push(0);
-        let sni = b"api.example.com";
+        let sni = sni.as_bytes();
         let mut ext = Vec::new();
         ext.extend_from_slice(&0u16.to_be_bytes());
         ext.extend_from_slice(&((sni.len() + 5) as u16).to_be_bytes());
@@ -678,6 +724,13 @@ mod tests {
         let len = body.len() as u32;
         handshake[1..4].copy_from_slice(&len.to_be_bytes()[1..4]);
         handshake.extend_from_slice(&body);
+        handshake
+    }
+
+    #[test]
+    fn parses_tls_client_hello_sni() {
+        let handshake = tls_handshake("api.example.com");
+        let mut hello = vec![0x16, 0x03, 0x01];
         hello.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
         hello.extend_from_slice(&handshake);
         let outcome = sniff_tls(&hello);
@@ -688,27 +741,7 @@ mod tests {
     #[test]
     fn parses_tls_client_hello_split_across_records() {
         let mut hello = vec![0x16, 0x03, 0x01];
-        let mut body = vec![0x03, 0x03];
-        body.extend_from_slice(&[0u8; 32]);
-        body.push(0);
-        body.extend_from_slice(&2u16.to_be_bytes());
-        body.extend_from_slice(&[0x13, 0x01]);
-        body.push(1);
-        body.push(0);
-        let sni = b"split.example.com";
-        let mut ext = Vec::new();
-        ext.extend_from_slice(&0u16.to_be_bytes());
-        ext.extend_from_slice(&((sni.len() + 5) as u16).to_be_bytes());
-        ext.extend_from_slice(&((sni.len() + 3) as u16).to_be_bytes());
-        ext.push(0);
-        ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-        ext.extend_from_slice(sni);
-        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-        body.extend_from_slice(&ext);
-        let mut handshake = vec![0x01, 0, 0, 0];
-        let len = body.len() as u32;
-        handshake[1..4].copy_from_slice(&len.to_be_bytes()[1..4]);
-        handshake.extend_from_slice(&body);
+        let handshake = tls_handshake("split.example.com");
         let first = handshake[..12].to_vec();
         let second = handshake[12..].to_vec();
         hello.extend_from_slice(&(first.len() as u16).to_be_bytes());

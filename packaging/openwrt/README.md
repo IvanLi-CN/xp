@@ -57,8 +57,8 @@ Operator preferences:
 
 - **Hard router (128–255 MiB), `hard` (auto)**: keep the shipped
   `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries,
-  1024 domain associations, 512 fake-IP pool entries per direction, 128 sniffer
-  failure entries, 16 KiB sniff buffer, `fake-ip` and sniffer enabled).
+  `fake-ip` and sniffer enabled); the hard profile ceilings above remain
+  authoritative.
   Keep rules ≤1024 and avoid oversized rule subscriptions. Do not raise the
   limits or force `soft`.
 - **Soft router (ample RAM/disk), `soft` (auto)**: start from the shipped
@@ -119,11 +119,14 @@ new tab keeps the page and LuCI under separate origins.
   other UDP protocol do not traverse the tunnel; unhandled UDP answers ICMP port
   unreachable instead of being silently dropped. DNS still works because the
   core answers it locally on port 53 (TCP and UDP).
-- A hysteria2 endpoint cannot run while `wan_iface` is set, because the QUIC
-  client has no interface binding. Such entries are reported as skipped at
-  import (`<name>: hysteria2 needs wan_iface cleared`) and config validation
-  rejects them with `hysteria2 cannot run with wan_iface set; clear wan_iface to use it`.
-  Clearing `wan_iface` is the operator action that enables them.
+- Hysteria2 QUIC UDP sockets are covered by `SocketProtector` / WAN interface
+  binding, so hysteria2 endpoints can coexist with `wan_iface`; operators do
+  not need to clear the binding.
+- The shipped `fallback-filter.geoip` flag becomes effective once a GeoIP table
+  is present; importing a Mihomo profile with `GEOIP` rules or
+  `fallback-filter.geoip` fetches the country table. Manual local rules must
+  provide the table first; without it the resolver runs with geoip filtering
+  disabled rather than rejecting the configuration.
 
 ## LAN steering
 

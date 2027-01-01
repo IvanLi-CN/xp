@@ -196,7 +196,7 @@ fn android_engine_honors_persisted_low_memory_hard_profile() {
         let mut small = s.config().clone();
         small.limits.max_connections = 64;
         small.limits.tcp_buffer_kib = 8;
-        small.dns.cache_entries = 256;
+        small.dns.cache_max_size = 256;
         xp_client::store::save(&cfg_path, &small).unwrap();
         *s = xp_client::session::ClientSession::load_or_init(
             cfg_path.clone(),
