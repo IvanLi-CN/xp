@@ -158,7 +158,7 @@ jobs:
 
   release-caches:
     # Performance caches are keyed by run+attempt+sample and are never reusable. Leaving them
-    # resident evicts the resource-evidence build cache, which turns every evidence run into a
+    # resident evicts the release-performance build cache, which turns every measurement into a
     # full cold compile. Deletion runs last so the assertion job can still read the entries.
     needs: [assert]
     if: ${{ always() && !cancelled() }}

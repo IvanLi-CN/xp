@@ -48,13 +48,6 @@ mod tests;
 #[cfg(test)]
 mod migration_tests;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub struct CaptureState {
-    pub suspended: bool,
-    pub pending_observations: u64,
-    pub pending_bytes: u64,
-}
-
 #[derive(Clone)]
 pub struct UptimeHandle {
     inner: Arc<Mutex<UptimeRuntime>>,
@@ -65,6 +58,9 @@ struct UptimeRuntime {
     connection: Connection,
     data_dir: PathBuf,
     ad_hoc_runs: BTreeMap<String, AdHocRateLimit>,
+    buffer_entries: u64,
+    buffer_bytes: u64,
+    buffer_stats: history_buffer::BufferDropStats,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,10 +169,15 @@ impl UptimeHandle {
         draft::initialize_idempotency_tables(&connection)?;
         migrate_observation_idempotency(&connection)?;
         history_buffer::ensure_stats_table(&connection)?;
+        let (buffer_entries, buffer_bytes) = buffer_usage(&connection)?;
+        let buffer_stats = history_buffer::load_stats(&connection)?;
         let runtime = UptimeRuntime {
             connection,
             data_dir: data_dir.to_path_buf(),
             ad_hoc_runs: BTreeMap::new(),
+            buffer_entries,
+            buffer_bytes,
+            buffer_stats,
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(runtime)),
@@ -197,6 +198,7 @@ impl UptimeHandle {
         let mut runtime = self.inner.lock().await;
         let payload = serde_json::to_vec(&observation)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let payload_bytes = payload.len() as u64;
         let changed = runtime.connection.execute(
             "INSERT OR IGNORE INTO uptime_observations
              (id, monitor_id, revision, observer_node_id, slot_unix_seconds,
@@ -213,10 +215,11 @@ impl UptimeHandle {
                 payload,
             ],
         )? == 1;
-        enforce_buffer_cap(
-            &mut runtime.connection,
-            observation.observed_at_unix_seconds,
-        )?;
+        if changed {
+            runtime.buffer_entries = runtime.buffer_entries.saturating_add(1);
+            runtime.buffer_bytes = runtime.buffer_bytes.saturating_add(payload_bytes);
+            enforce_buffer_cap(&mut runtime)?;
+        }
         Ok(changed)
     }
 
@@ -277,9 +280,7 @@ impl UptimeHandle {
         let runtime = self.inner.lock().await;
         let state = match observation.outcome {
             ObservationOutcome::Success => "succeeded",
-            ObservationOutcome::Failure
-            | ObservationOutcome::Unsupported
-            | ObservationOutcome::Suspended => "failed",
+            ObservationOutcome::Failure | ObservationOutcome::Unsupported => "failed",
         };
         runtime.connection.execute(
             "UPDATE uptime_runs
@@ -357,10 +358,6 @@ impl UptimeHandle {
                 },
             )
             .optional()
-    }
-    pub async fn capture_state(&self) -> Result<CaptureState, rusqlite::Error> {
-        let runtime = self.inner.lock().await;
-        runtime.capture_state()
     }
     pub(crate) async fn buffer_status(
         &self,
@@ -501,26 +498,15 @@ fn migrate_observation_idempotency(connection: &Connection) -> Result<(), rusqli
 }
 
 impl UptimeRuntime {
-    fn capture_state(&self) -> Result<CaptureState, rusqlite::Error> {
-        let (count, bytes) = buffer_usage(&self.connection)?;
-        Ok(CaptureState {
-            suspended: false,
-            pending_observations: count,
-            pending_bytes: bytes,
-        })
-    }
-
     fn buffer_status(&self) -> Result<history_buffer::HistoryBufferStatus, rusqlite::Error> {
-        let (entries, bytes) = buffer_usage(&self.connection)?;
-        let stats = history_buffer::load_stats(&self.connection)?;
         Ok(history_buffer::status(
             UPTIME_STORE,
-            entries,
-            bytes,
+            self.buffer_entries,
+            self.buffer_bytes,
             UPTIME_MAX_ENTRIES,
             UPTIME_MAX_BYTES,
             UPTIME_RETENTION_SECONDS,
-            stats,
+            self.buffer_stats,
         ))
     }
 }
@@ -537,25 +523,29 @@ fn buffer_usage(connection: &Connection) -> Result<(u64, u64), rusqlite::Error> 
     ))
 }
 
-fn enforce_buffer_cap(
-    connection: &mut Connection,
-    now_unix_seconds: u64,
+fn enforce_buffer_cap(runtime: &mut UptimeRuntime) -> Result<(), rusqlite::Error> {
+    enforce_buffer_cap_with_limits(runtime, UPTIME_MAX_ENTRIES, UPTIME_MAX_BYTES)
+}
+
+fn enforce_buffer_cap_with_limits(
+    runtime: &mut UptimeRuntime,
+    max_entries: u64,
+    max_bytes: u64,
 ) -> Result<(), rusqlite::Error> {
     let mut dropped_entries = 0_u64;
     let mut dropped_bytes = 0_u64;
     loop {
-        let (entries, bytes) = buffer_usage(connection)?;
-        if entries <= UPTIME_MAX_ENTRIES && bytes <= UPTIME_MAX_BYTES {
+        if runtime.buffer_entries <= max_entries && runtime.buffer_bytes <= max_bytes {
             break;
         }
-        let entry_excess = entries.saturating_sub(UPTIME_MAX_ENTRIES);
-        let batch = if bytes <= UPTIME_MAX_BYTES && entry_excess > 0 {
+        let entry_excess = runtime.buffer_entries.saturating_sub(max_entries);
+        let batch = if runtime.buffer_bytes <= max_bytes && entry_excess > 0 {
             entry_excess.min(64)
         } else {
             64
         };
         let victims = {
-            let mut statement = connection.prepare(
+            let mut statement = runtime.connection.prepare(
                 "SELECT id, length(payload) FROM uptime_observations
                  ORDER BY observed_at_unix_seconds ASC, id ASC LIMIT ?1",
             )?;
@@ -568,15 +558,31 @@ fn enforce_buffer_cap(
         if victims.is_empty() {
             break;
         }
-        let transaction = connection.transaction()?;
+        let transaction = runtime.connection.transaction()?;
+        let mut batch_entries = 0_u64;
+        let mut batch_bytes = 0_u64;
         for (id, bytes) in &victims {
             transaction.execute("DELETE FROM uptime_observations WHERE id = ?1", [id])?;
-            dropped_entries = dropped_entries.saturating_add(1);
-            dropped_bytes = dropped_bytes.saturating_add(u64::try_from(*bytes).unwrap_or(0));
+            batch_entries = batch_entries.saturating_add(1);
+            batch_bytes = batch_bytes.saturating_add(u64::try_from(*bytes).unwrap_or(0));
         }
         transaction.commit()?;
+        runtime.buffer_entries = runtime.buffer_entries.saturating_sub(batch_entries);
+        runtime.buffer_bytes = runtime.buffer_bytes.saturating_sub(batch_bytes);
+        dropped_entries = dropped_entries.saturating_add(batch_entries);
+        dropped_bytes = dropped_bytes.saturating_add(batch_bytes);
     }
-    history_buffer::record_drop(connection, dropped_entries, dropped_bytes, now_unix_seconds)
+    if dropped_entries > 0 || dropped_bytes > 0 {
+        let now = history_buffer::current_unix_seconds();
+        history_buffer::record_drop(&runtime.connection, dropped_entries, dropped_bytes, now)?;
+        history_buffer::apply_drop_stats(
+            &mut runtime.buffer_stats,
+            dropped_entries,
+            dropped_bytes,
+            now,
+        );
+    }
+    Ok(())
 }
 
 fn ad_hoc_run_state_name(state: &AdHocRunState) -> &'static str {

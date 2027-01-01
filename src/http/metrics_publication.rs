@@ -41,7 +41,11 @@ async fn metrics_render(Extension(state): Extension<AppState>, headers: HeaderMa
         traffic.as_ref(),
         now,
     ));
-    let history_buffers = super::history_buffers::local_history_buffers_for_metrics(&state).await;
+    let history_buffers =
+        match super::history_buffers::local_history_buffers_for_metrics(&state).await {
+            Ok(buffers) => buffers,
+            Err(error) => return error.into_response(),
+        };
     body.push_str(&crate::history_buffer::render_metrics(&history_buffers));
     (
         StatusCode::OK,

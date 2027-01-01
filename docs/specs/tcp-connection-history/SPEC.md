@@ -238,7 +238,8 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   不提供离线历史。
 - SQLite 不可写：raw 缺失区间成为 gap；缓冲满只丢弃最旧记录，不停止采集。
 - 24h 内节点重启：重启后首分钟重新采样，不补跑，不伪造旧窗口。
-- 旧节点不认识新 schema 时继续读 `connections.v1`；新 Web 按 capability 降级窗口与类别。
+- 旧节点不认识新 schema 时返回 `quality=unsupported` + `target_node_unsupported`；新 Web 按 capability
+  降级窗口与类别。
 
 ## 接口契约（Interfaces & Contracts）
 
@@ -469,7 +470,7 @@ capability `admin.node-tcp-connections-history` 为 additive，按目标节点�
 ## 文档更新（Docs to Update）
 
 - `docs/desgin/api.md`：窗口、分辨率、类别、质量、分页、兼容字段、endpoint 删除后可见语义，
-  以及 `series=compact` 参数、`series_encoding` 回显与 `per_endpoint_series` 归并形状。
+  以及 `series=compact` 参数、`series_encoding` 回显与 `per_endpoint_series` 归并形状（已同步）。
 - `docs/ops/README.md`：全站 socket 采样范围、容器网络命名空间边界、本地缓冲与 mesh fan-out。
 - `docs/specs/node-tcp-connection-count/SPEC.md`：扩展并取代其端点求和展示语义。
 - `GLOSSARY.md`：新增 Connection Bucket，区分「桶」与「采样点」。

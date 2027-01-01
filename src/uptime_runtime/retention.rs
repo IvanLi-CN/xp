@@ -73,6 +73,9 @@ impl UptimeHandle {
                 batch_limit,
             )?;
             tx.commit()?;
+            let (buffer_entries, buffer_bytes) = super::buffer_usage(&runtime.connection)?;
+            runtime.buffer_entries = buffer_entries;
+            runtime.buffer_bytes = buffer_bytes;
 
             let has_more_rows = deleted_observations >= cap
                 || deleted_capture_gaps >= cap

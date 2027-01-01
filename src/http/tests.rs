@@ -1273,6 +1273,40 @@ async fn history_buffers_admin_lists_local_buffers_and_internal_requires_auth() 
 }
 
 #[tokio::test]
+async fn history_buffers_admin_marks_unreachable_remote_nodes_partial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    let remote_id = xp_test_fixtures::identifier_ulid_a().to_owned();
+    let node = Node {
+        node_id: remote_id.clone(),
+        node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
+        access_host: xp_test_fixtures::label_empty().to_owned(),
+        api_base_url: "https://127.0.0.1:1".to_owned(),
+        quota_limit_bytes: 0,
+        quota_reset: NodeQuotaReset::default(),
+    };
+    {
+        let mut store = store.lock().await;
+        DesiredStateCommand::UpsertNode {
+            node,
+            join_session: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+
+    let response = app
+        .oneshot(req_authed("GET", "/api/admin/history-buffers"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["partial"], true);
+    assert_eq!(body["unreachable_node_ids"], json!([remote_id]));
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn history_repository_cleanup_internal_endpoint_requires_auth() {
     let tmp = tempfile::tempdir().unwrap();
     let app = app(&tmp);
@@ -1285,6 +1319,99 @@ async fn history_repository_cleanup_internal_endpoint_requires_auth() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn history_repository_cleanup_internal_endpoint_requires_local_sender_and_apply_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app(&tmp);
+    let cluster = ClusterMetadata::load(tmp.path()).unwrap();
+    let ca_pem = cluster.read_cluster_ca_pem(tmp.path()).unwrap();
+    let ca_key_pem = cluster
+        .read_cluster_ca_key_pem(tmp.path())
+        .unwrap()
+        .expect("cluster CA key");
+    let uri: axum::http::Uri = "/api/admin/_internal/history-repository/cleanup"
+        .parse()
+        .unwrap();
+    let content_type = "application/json";
+
+    let signed_request = |sender_id: &str, body: &str| {
+        let context = crate::internal_auth::RequestContext::now(
+            crate::internal_auth::InternalRoute::MeshV2,
+            &cluster.cluster_id,
+            sender_id,
+            &cluster.node_id,
+            new_ulid_string(),
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        crate::internal_auth::sign_request_v2(
+            &ca_key_pem,
+            &ca_pem,
+            &axum::http::Method::POST,
+            &uri,
+            Some(content_type),
+            body.as_bytes(),
+            &context,
+            &mut headers,
+        )
+        .unwrap();
+        let mut request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(uri.clone())
+            .header(header::CONTENT_TYPE, content_type)
+            .body(axum::body::Body::from(body.to_owned()))
+            .unwrap();
+        request.headers_mut().extend(headers);
+        request
+    };
+
+    let response = app
+        .clone()
+        .oneshot(signed_request(
+            "other-node",
+            r#"{"apply":false,"yes":false}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    std::fs::write(tmp.path().join("history.sqlite3"), b"legacy").unwrap();
+    let response = app
+        .clone()
+        .oneshot(signed_request(
+            &cluster.node_id,
+            r#"{"apply":true,"yes":false}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = app
+        .clone()
+        .oneshot(signed_request(
+            &cluster.node_id,
+            r#"{"apply":false,"yes":false}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["deleted"], false);
+    assert_eq!(body["files"].as_array().unwrap().len(), 1);
+
+    let response = app
+        .oneshot(signed_request(
+            &cluster.node_id,
+            r#"{"apply":true,"yes":true}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["deleted"], true);
+    assert!(!tmp.path().join("history.sqlite3").exists());
 }
 
 #[tokio::test]

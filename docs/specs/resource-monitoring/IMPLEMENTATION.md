@@ -14,7 +14,7 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
 
 ## 已冻结的合同
 
-- Resource Domain、指标集合、采样频率、容量护栏、专用 history reducer、policy、API 和 UI
+- Resource Domain、指标集合、采样频率、容量护栏、policy、API 和 UI
   均由 `./SPEC.md` 与 `./contracts/api.md` 定义。
 
 ## 已覆盖的实现面

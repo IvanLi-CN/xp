@@ -80,7 +80,8 @@
   - query：`metric=<name>`、可选 `role=<role?>`、`from=<unix>`、`to=<unix>`。
   - query：`resolution=auto|1m|15m|1h` 与 `limit=<1..1500>`。
   - 从节点本地 24 小时缓冲返回一个语义 Rollup series，并携带 `quality`、coverage、watermark、gaps、
-    freshness 与 `truncated`；远端节点经签名 mesh internal 路径读取，不可达时返回 `partial`。
+    freshness 与 `truncated`；远端节点经签名 mesh internal 路径读取，不可达时返回结构化 peer 失败
+    （503/504/502），仅成功响应的 coverage/gap 标记 `partial` 或 `local_only`。
   - 默认时间范围为 24 小时；超出本地窗口不得伪造 history。
 - `GET /api/admin/resource-monitoring/policy`
   - 返回 revisioned cluster default 及显式 node/role overrides。
@@ -112,7 +113,7 @@
   `uptime`、`resource`、`tcp` 缓冲状态；不可达节点通过 `partial` 与 `unreachable_node_ids` 报告。
 - 状态包含 entries、bytes、capacity_entries、capacity_bytes、dropped_oldest_total、
   dropped_oldest_bytes_total、last_drop_timestamp_seconds 与 retention_seconds。
-- `/api/metrics` 导出同名 `xp_history_buffer_*` 固定 gauge（`store="resource"` 对应本主题）；
+- `/api/metrics` 导出同名 `xp_history_buffer_*` 固定指标（2 个 counter、5 个 gauge；`store="resource"` 对应本主题）；
   不提供历史区间或业务历史指标。
 
 ## Alerts and events
@@ -142,8 +143,6 @@
 ## Stable errors
 
 - `resource_monitoring_unsupported`
-- `resource_history_capacity_rejected`
-- `resource_history_unavailable`
 - `resource_payload_budget_exceeded`
 - `revision_conflict`
 - `invalid_request`

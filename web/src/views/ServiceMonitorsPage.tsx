@@ -35,8 +35,8 @@ function age(value: number | null): string {
 	return `${Math.floor(seconds / 3600)}h ago`;
 }
 
-function isAttention(monitor: ServiceMonitorSummary): boolean {
-	return monitor.status !== "up" || monitor.stale;
+export function isAttention(monitor: ServiceMonitorSummary): boolean {
+	return monitor.status !== "up" || monitor.stale || monitor.partial === true;
 }
 
 function isHealthy(monitor: ServiceMonitorSummary): boolean {
@@ -48,9 +48,13 @@ function qualityLabel(quality: ServiceMonitorSummary["quality"]): string {
 	return quality === "complete" ? "Complete history" : "Partial history";
 }
 
-function historyDetail(monitor: ServiceMonitorSummary): string {
+export function historyDetail(monitor: ServiceMonitorSummary): string {
 	const rolling = monitor.recent_6h;
 	const checks = `${rolling.executed}/${rolling.expected} local checks`;
+	if (monitor.partial) {
+		const unreachable = monitor.unreachable_node_ids?.length ?? 0;
+		return `${checks} · ${qualityLabel(monitor.quality)} · ${unreachable} unreachable`;
+	}
 	if (monitor.quality !== "complete") {
 		return `${checks} · ${qualityLabel(monitor.quality)}`;
 	}
@@ -85,6 +89,11 @@ function MonitorRosterRow({ monitor }: { monitor: ServiceMonitorSummary }) {
 						status={monitor.status}
 						stale={monitor.stale}
 					/>
+					{monitor.partial ? (
+						<Badge variant="warning" size="sm">
+							{monitor.unreachable_node_ids?.length ?? 0} unreachable
+						</Badge>
+					) : null}
 				</div>
 				<p className="mt-1 truncate text-xs text-muted-foreground">
 					{monitorKind(monitor.target).toUpperCase()} ·{" "}

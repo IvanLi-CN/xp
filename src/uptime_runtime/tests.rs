@@ -101,6 +101,27 @@ async fn records_local_buffer_status_without_pending_queue() {
 }
 
 #[tokio::test]
+async fn buffer_cap_drops_oldest_observation_and_records_wall_clock_drop() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    handle.record(observation(60)).await.unwrap();
+    handle.record(observation(120)).await.unwrap();
+    let before = history_buffer::current_unix_seconds();
+    {
+        let mut runtime = handle.inner.lock().await;
+        enforce_buffer_cap_with_limits(&mut runtime, 1, UPTIME_MAX_BYTES).unwrap();
+    }
+    let status = handle.buffer_status().await.unwrap();
+    assert_eq!(status.entries, 1);
+    assert_eq!(status.dropped_oldest_total, 1);
+    assert!(status.dropped_oldest_bytes_total > 0);
+    assert!(status.last_drop_timestamp_seconds.unwrap() >= before);
+    let remaining = handle.observations("monitor", 0, 1_000, 10).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].slot_unix_seconds, 120);
+}
+
+#[tokio::test]
 async fn recent_observations_keeps_the_newest_rows_in_ascending_order() {
     let temporary = TempDir::new().unwrap();
     let handle = UptimeHandle::load(temporary.path()).unwrap();

@@ -476,13 +476,7 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
                     service_backups: &service_backups,
                 },
             ) {
-                let error = match rollback_complete_phase_binaries(
-                    &paths,
-                    &lock_data_dir,
-                    &service_backups,
-                )
-                .await
-                {
+                let error = match rollback_complete_phase_binaries(&paths, &service_backups).await {
                     Ok(()) => error,
                     Err(rollback) => ExitError::new(
                         rollback.code,

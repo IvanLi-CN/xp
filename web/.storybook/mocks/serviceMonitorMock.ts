@@ -152,11 +152,6 @@ export function monitorStatus(
 		status: monitor.status,
 		stale: monitor.stale,
 		freshness_seconds: 18,
-		capture: {
-			suspended: false,
-			pending_observations: 3,
-			pending_bytes: 7_680,
-		},
 		quality: monitor.quality,
 		observers: [
 			{
@@ -205,7 +200,6 @@ export function monitorHistory(
 				successes,
 				failures,
 				unsupported: 0,
-				suspended: 0,
 				latency_count: successes,
 				latency_sum_ms: successes * (36 + index),
 				latency_min_ms: 29,

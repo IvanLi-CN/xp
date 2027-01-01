@@ -180,15 +180,11 @@
   Linux/glibc XP startup caps allocator arenas at two before creating Tokio workers unless
   the operator supplies MALLOC_ARENA_MAX. musl and other allocators retain their native behavior.
   SQLite releases idle WAL at normal reset with a 1 MiB retained-journal limit.
-  The 128 MiB/no-swap actual-XP summary resource run is a required SHA-bound GitHub Actions
-  source/release-candidate gate before rollout. The dedicated
-  `.github/workflows/resource-evidence.yml` workflow binds the clean commit and generated Web shell
-  by SHA, runs the candidate in a 128 MiB/no-swap cgroup, and uploads `resource-evidence-<run_id>`.
-  The owner-triggered `release.yml` workflow verifies and consumes that artifact directly from
-  `main` (auto-resolved for `head_sha` or pinned with optional `resource_evidence_run_id`), safely
-  extracts the two evidence files, validates v2 readiness, and retains
-  `resource-evidence-manifest.txt`. Ordinary GitHub CI and release jobs do not synthesize or
-  replace that evidence.
+  The former History Repository resource-evidence gate
+  (`.github/workflows/resource-evidence.yml` and `release_resource_evidence.py`) was retired with
+  ADR 0062 because its workloads exercised removed repository paths. Releases no longer require a
+  resource-evidence artifact; the 50-peer Mesh resource workload remains an explicit shared-testbox
+  run (`XP_RUN_MESH_RESOURCE=1`) and is not synthesized by GitHub CI or release jobs.
   musl 修复候选必须选择 `candidate_target=x86_64-unknown-linux-musl`，通过 Linux 原生
   musl 工具链构建并测试实际候选，再部署该 run 保留的校验和绑定二进制；GNU 门禁结果
   不覆盖另行本地交叉构建的 musl 二进制。资源流程同时验证较大格式化 Node History JSON
@@ -201,7 +197,9 @@
   once and ignored afterwards. Per-node cleanup is the local signed
   `xp-ops xp cleanup-history-repository` command: preview by default, `--apply --yes` deletes
   `history.sqlite3*` only after the local-state migration is complete, keeps no backup, and
-  containers without `xp.env` must pass `--data-dir /var/lib/xp/data`.
+  containers without `xp.env` run
+  `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`
+  (with `--apply --yes` for deletion).
 - Local history windows replace repository queries. Resource Monitoring keeps 24-hour local
   minute rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3` (UI default 24 hours; XP UI never
   queries Prometheus). TCP connection history keeps 1m raw/5m rollups for 7 days and daily

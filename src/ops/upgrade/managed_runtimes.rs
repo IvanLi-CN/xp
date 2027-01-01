@@ -265,13 +265,13 @@ fn rollback_snapshot_error(paths: &Paths) -> ExitError {
 fn finish_runtime_failure(
     paths: &Paths,
     xp_backup: &Path,
-    data_dir: &Path,
+    _data_dir: &Path,
     error: ExitError,
     rollback_xp_on_failure: bool,
     restart_xp: bool,
 ) -> Result<(), ExitError> {
     let outcome = if rollback_xp_on_failure {
-        rollback_xp_after_runtime_failure(paths, data_dir, xp_backup, error, restart_xp)
+        rollback_xp_after_runtime_failure(paths, xp_backup, error, restart_xp)
     } else if restart_xp && !start_xp_service(paths) {
         Err(retain_original_error(
             error,
@@ -711,7 +711,6 @@ pub(super) fn rollback_runtime_binaries(backups: &[RuntimeBinaryBackup]) -> Resu
 
 pub(super) async fn rollback_complete_phase_binaries(
     paths: &Paths,
-    _data_dir: &Path,
     backups: &[RuntimeBinaryBackup],
 ) -> Result<(), ExitError> {
     let target = upgrade_runtime_target(paths).map_err(|error| {

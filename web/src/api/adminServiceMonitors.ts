@@ -103,7 +103,7 @@ const ObservationSchema = z.object({
 	observer_node_id: z.string(),
 	slot_unix_seconds: z.number().int(),
 	observed_at_unix_seconds: z.number().int(),
-	outcome: z.enum(["success", "failure", "unsupported", "suspended"]),
+	outcome: z.enum(["success", "failure", "unsupported"]),
 	error: z.string().nullable().optional(),
 	latency_ms: z.number().int().nullable().optional(),
 	status_code: z.number().int().nullable().optional(),
@@ -113,12 +113,6 @@ const ObservationSchema = z.object({
 
 export type ServiceMonitorObservation = z.infer<typeof ObservationSchema>;
 
-const CaptureStateSchema = z.object({
-	suspended: z.boolean(),
-	pending_observations: z.number().int(),
-	pending_bytes: z.number().int(),
-});
-
 export const ServiceMonitorStatusResponseSchema = z.object({
 	monitor_id: z.string(),
 	status: z.enum(["up", "degraded", "down", "unknown"]),
@@ -126,7 +120,6 @@ export const ServiceMonitorStatusResponseSchema = z.object({
 	partial: z.boolean().optional(),
 	unreachable_node_ids: z.array(z.string()).optional(),
 	freshness_seconds: z.number().int().nullable().optional(),
-	capture: CaptureStateSchema,
 	quality: z.enum(["complete", "partial", "local_only"]),
 	observers: z.array(
 		z.object({
@@ -154,7 +147,6 @@ const ObservationRollupSchema = z.object({
 	successes: z.number().int(),
 	failures: z.number().int(),
 	unsupported: z.number().int(),
-	suspended: z.number().int(),
 	latency_count: z.number().int(),
 	latency_sum_ms: z.number().int(),
 	latency_min_ms: z.number().int().nullable().optional(),

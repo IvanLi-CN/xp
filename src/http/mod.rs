@@ -1134,6 +1134,9 @@ fn build_router_with_mesh_telemetry_inner(
     let raft = crate::raft::app::PanicBoundaryRaft::wrap(raft);
     let uptime = crate::uptime_runtime::UptimeHandle::load(&config.data_dir)
         .expect("open uptime observation storage");
+    if let Err(error) = crate::tcp_connection_history::warm_buffer_cache(&config.data_dir) {
+        tracing::warn!(%error, "failed to initialize tcp history buffer metrics cache");
+    }
     let mihomo_resource_policy = Arc::new(
         MihomoResourcePolicy::load(&config.data_dir)
             .expect("parse Mihomo private CIDR deployment policy"),

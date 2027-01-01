@@ -1050,8 +1050,9 @@ Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供�
 `GET /api/admin/nodes/{node_id}/tcp-connections?window=24h|7d|30d|90d`
 
 可选参数：`resolution=auto|1m|5m|daily`、可重复 `class`、可重复 `endpoint_id`、
-`subjects_limit`、`series=compact`。24h/7d 走目标节点本地；30d/90d 查询支持
-`history.node-tcp-connections.v1` 的 ready Repository。24h/7d 的 `window` 与上述全部参数必须原样
+`subjects_limit`、`series=compact`。24h/7d 走目标节点本地；30d/90d 同样读取目标节点本地
+daily rollup，远端经既有签名 mesh internal 路径读取，不可达返回 `partial` 与
+`target_node_unreachable`。24h/7d 的 `window` 与上述全部参数必须原样
 转发给目标节点的 local 路由，否则跨节点视图的过滤会静默失效。
 
 下方 JSON 仅为 24h/7d 旧兼容子集。响应同时保留 `warnings`、`endpoints`、
@@ -1126,11 +1127,10 @@ Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供�
   过滤，不能返回 stale endpoint。
 - `quality` 只描述 total / classes；subject 完整性由 `subjects_truncated` / `subjects_omitted` /
   `deleted_subjects` 表达；只有 total / classes 无 gap、truncated、partial bucket，且没有
-  repository/target unsupported reason 时才为 `complete`。`subjects` 单页受 `subjects_limit` 与
+  target unsupported / target unreachable reason 时才为 `complete`。`subjects` 单页受 `subjects_limit` 与
   64 KiB 负载上限约束。
-- 24h/7d 目标节点旧版本返回 `quality=unsupported` + `target_node_unsupported`；30d/90d 只看
-  Repository capability，没有支持 `history.node-tcp-connections.v1` 的 Repository 时返回
-  `partial` + `repository_unsupported`。
+- 24h/7d/30d/90d 目标节点旧版本返回 `quality=unsupported` + `target_node_unsupported`；目标节点
+  不可达返回 `partial` + `target_node_unreachable`。
 - 统计口径固定为节点本机 socket 视角；全站四类分类、total 与分层历史见
   [`tcp-connection-history`](../specs/tcp-connection-history/SPEC.md)。
 - `warnings` 可能包含：

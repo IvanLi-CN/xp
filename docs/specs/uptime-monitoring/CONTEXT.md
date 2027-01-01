@@ -92,7 +92,7 @@ _Avoid_: browser redirect, cross-origin test request, CORS forwarding
 
 **Availability**:
 The proportion of successful executable Observations for a selected period.
-Unsupported, suspended, and otherwise uncaptured Schedule Slots do not enter
+Unsupported and otherwise uncaptured Schedule Slots do not enter
 the denominator.
 _Avoid_: uptime percentage when coverage is unknown
 

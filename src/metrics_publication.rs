@@ -1,9 +1,9 @@
 //! Bounded read-only publication of one node's current Resource Sample.
 //!
 //! The exporter serves exactly one point-in-time reading: trend, rate and retention stay with the
-//! collector, while Resource Monitoring keeps owning sampling, Rollups and the History Repository.
-//! Rendering reads only the in-process snapshot, so a scrape never touches SQLite, history
-//! delivery, Mesh or a new sample.
+//! collector, while Resource Monitoring keeps owning sampling and Rollups and each local history
+//! buffer maintains its own in-process counters. Rendering reads only in-process snapshots, so a
+//! scrape never touches SQLite, Mesh or a new sample.
 
 use std::{
     borrow::Cow,

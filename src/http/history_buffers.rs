@@ -1,9 +1,13 @@
 use axum::{Extension, Json};
+use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
 
 use crate::history_buffer::HistoryBufferStatus;
 
-use super::{ApiError, AppState, InternalSignatureAuth, mesh, send_mesh_internal_read};
+use super::{
+    ApiError, AppState, CLUSTER_RUNTIME_FANOUT_TIMEOUT, InternalSignatureAuth,
+    send_mesh_internal_read,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct LocalHistoryBuffersResponse {
@@ -27,27 +31,43 @@ pub(super) async fn admin_list_history_buffers(
     };
     let mut items = Vec::new();
     let mut unreachable_node_ids = Vec::new();
-    for node in nodes {
-        if node.node_id == state.cluster.node_id {
-            items.push(local_history_buffers(&state).await?);
-            continue;
+    let local_node_id = state.cluster.node_id.clone();
+    if nodes.iter().any(|node| node.node_id == local_node_id) {
+        items.push(local_history_buffers(&state).await?);
+    }
+    let remote_nodes = nodes
+        .into_iter()
+        .filter(|node| node.node_id != local_node_id);
+    let results = stream::iter(remote_nodes.map(|node| {
+        let state = &state;
+        async move {
+            let node_id = node.node_id.clone();
+            let response = send_mesh_internal_read(
+                state,
+                &state.mesh_client,
+                &node,
+                "/api/admin/_internal/history-buffers/local".to_string(),
+                CLUSTER_RUNTIME_FANOUT_TIMEOUT,
+            )
+            .await;
+            let item = match response {
+                Ok(response) if response.status().is_success() => response
+                    .json::<LocalHistoryBuffersResponse>()
+                    .await
+                    .ok()
+                    .filter(|item| item.node_id == node_id),
+                _ => None,
+            };
+            (node_id, item)
         }
-        let response = send_mesh_internal_read(
-            &state,
-            &state.mesh_client,
-            &node,
-            "/api/admin/_internal/history-buffers/local".to_string(),
-            mesh::PEER_READ_FIRST_BYTE_BUDGET,
-        )
-        .await;
-        match response {
-            Ok(response) if response.status().is_success() => {
-                match response.json::<LocalHistoryBuffersResponse>().await {
-                    Ok(item) if item.node_id == node.node_id => items.push(item),
-                    _ => unreachable_node_ids.push(node.node_id),
-                }
-            }
-            _ => unreachable_node_ids.push(node.node_id),
+    }))
+    .buffer_unordered(8)
+    .collect::<Vec<_>>()
+    .await;
+    for (node_id, item) in results {
+        match item {
+            Some(item) => items.push(item),
+            None => unreachable_node_ids.push(node_id),
         }
     }
     items.sort_by(|left, right| left.node_id.cmp(&right.node_id));
@@ -78,7 +98,11 @@ pub(super) async fn local_history_buffers(
         .buffer_status()
         .await
         .map_err(|error| ApiError::internal(format!("read uptime buffer status: {error}")))?;
-    let resource = state.resource_monitoring.buffer_status().await;
+    let resource = state
+        .resource_monitoring
+        .buffer_status()
+        .await
+        .map_err(ApiError::internal)?;
     let data_dir = state.config.data_dir.clone();
     let tcp = tokio::task::spawn_blocking(move || {
         crate::tcp_connection_history::local_buffer_status(&data_dir)
@@ -94,21 +118,31 @@ pub(super) async fn local_history_buffers(
 
 pub(super) async fn local_history_buffers_for_metrics(
     state: &AppState,
-) -> Vec<HistoryBufferStatus> {
+) -> Result<Vec<HistoryBufferStatus>, ApiError> {
     let mut buffers = Vec::with_capacity(3);
-    if let Ok(status) = state.uptime.buffer_status().await {
-        buffers.push(status);
-    }
-    buffers.push(state.resource_monitoring.buffer_status().await);
+    buffers.push(
+        state
+            .uptime
+            .buffer_status()
+            .await
+            .map_err(|error| ApiError::internal(format!("read uptime buffer status: {error}")))?,
+    );
+    buffers.push(
+        state
+            .resource_monitoring
+            .buffer_status()
+            .await
+            .map_err(ApiError::internal)?,
+    );
     let data_dir = state.config.data_dir.clone();
-    if let Ok(Ok(status)) = tokio::task::spawn_blocking(move || {
+    let tcp = tokio::task::spawn_blocking(move || {
         crate::tcp_connection_history::local_buffer_status(&data_dir)
     })
     .await
-    {
-        buffers.push(status);
-    }
-    buffers
+    .map_err(|error| ApiError::internal(format!("tcp buffer task failed: {error}")))?
+    .map_err(|error| ApiError::internal(format!("read tcp buffer status: {error}")))?;
+    buffers.push(tcp);
+    Ok(buffers)
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,7 +162,6 @@ pub(super) struct HistoryCleanupResponse {
     dry_run: bool,
     data_dir: String,
     migration_complete: bool,
-    active_repository_role: Option<String>,
     files: Vec<HistoryCleanupFile>,
     deleted: bool,
     deleted_files: Vec<String>,
@@ -139,8 +172,13 @@ pub(super) async fn admin_internal_cleanup_history_repository(
     internal: Option<Extension<InternalSignatureAuth>>,
     Json(request): Json<HistoryCleanupRequest>,
 ) -> Result<Json<HistoryCleanupResponse>, ApiError> {
-    if internal.is_none() {
-        return Err(ApiError::unauthorized("internal auth required"));
+    let verified = internal
+        .and_then(|Extension(auth)| auth.verified)
+        .ok_or_else(|| ApiError::unauthorized("internal auth required"))?;
+    if verified.context.sender_id != state.cluster.node_id {
+        return Err(ApiError::unauthorized(
+            "history repository cleanup requires the local node identity",
+        ));
     }
     if request.apply && !request.yes {
         return Err(ApiError::invalid_request(
@@ -209,7 +247,6 @@ fn cleanup_history_repository(
             dry_run: true,
             data_dir: data_dir.display().to_string(),
             migration_complete,
-            active_repository_role: None,
             files,
             deleted: false,
             deleted_files: Vec::new(),
@@ -225,7 +262,6 @@ fn cleanup_history_repository(
         dry_run: false,
         data_dir: data_dir.display().to_string(),
         migration_complete,
-        active_repository_role: None,
         files,
         deleted: true,
         deleted_files,
@@ -277,7 +313,7 @@ mod tests {
         assert!(preview.dry_run);
         assert!(!preview.deleted);
         assert_eq!(preview.files.len(), 3);
-        assert!(preview.active_repository_role.is_none());
+
         assert!(dir.path().join("history.sqlite3").exists());
 
         let applied = cleanup_history_repository(dir.path(), true).unwrap();
@@ -301,5 +337,38 @@ mod tests {
         std::fs::write(dir.path().join("local_state.sqlite3.migrating"), b"busy").unwrap();
         let error = cleanup_history_repository(dir.path(), false).unwrap_err();
         assert_eq!(error.code, "conflict");
+    }
+
+    #[test]
+    fn cleanup_rejects_active_migration_lock_and_accepts_json_fallback_ready() {
+        use std::os::fd::AsRawFd as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("history.sqlite3"), b"legacy").unwrap();
+        std::fs::write(
+            dir.path().join("local_state.sqlite3.json-fallback"),
+            b"json-fallback\n",
+        )
+        .unwrap();
+        let lock_path = dir.path().join("local_state.sqlite3.migration.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let error = cleanup_history_repository(dir.path(), false).unwrap_err();
+        assert_eq!(error.code, "conflict");
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+        let preview = cleanup_history_repository(dir.path(), false).unwrap();
+        assert!(preview.migration_complete);
+        assert_eq!(preview.files.len(), 1);
     }
 }

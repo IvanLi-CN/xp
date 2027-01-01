@@ -15,6 +15,9 @@ use crate::history_buffer::{
 pub(super) struct ResourceStore {
     connection: Option<Connection>,
     data_dir: Option<PathBuf>,
+    buffer_entries: u64,
+    buffer_bytes: u64,
+    buffer_stats: history_buffer::BufferDropStats,
 }
 
 impl ResourceStore {
@@ -46,9 +49,18 @@ impl ResourceStore {
              ON resource_rollups(bucket);",
         )?;
         history_buffer::ensure_stats_table(&connection)?;
+        let (buffer_entries, buffer_bytes): (i64, i64) = connection.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM resource_rollups",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let buffer_stats = history_buffer::load_stats(&connection)?;
         Ok(Self {
             connection: Some(connection),
             data_dir: Some(data_dir.to_path_buf()),
+            buffer_entries: u64::try_from(buffer_entries).unwrap_or(u64::MAX),
+            buffer_bytes: u64::try_from(buffer_bytes).unwrap_or(u64::MAX),
+            buffer_stats,
         })
     }
 
@@ -56,6 +68,9 @@ impl ResourceStore {
         Self {
             connection: None,
             data_dir: None,
+            buffer_entries: 0,
+            buffer_bytes: 0,
+            buffer_stats: history_buffer::BufferDropStats::default(),
         }
     }
 
@@ -75,48 +90,58 @@ impl ResourceStore {
     }
 
     pub(super) fn save_rollup(&mut self, rollup: &ResourceRollup) -> rusqlite::Result<()> {
+        let mut buffer_entries = self.buffer_entries;
+        let mut buffer_bytes = self.buffer_bytes;
+        let mut buffer_stats = self.buffer_stats;
         let Some(connection) = self.connection.as_mut() else {
             return Ok(());
         };
         let payload = serde_json::to_string(rollup)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let payload_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let tx = connection.transaction()?;
+        let previous_len: Option<i64> = tx
+            .query_row(
+                "SELECT length(payload) FROM resource_rollups WHERE bucket = ?1",
+                [rollup.bucket_start_unix_seconds],
+                |row| row.get(0),
+            )
+            .optional()?;
         tx.execute(
             "INSERT OR REPLACE INTO resource_rollups (bucket, payload) VALUES (?1, ?2)",
             params![rollup.bucket_start_unix_seconds, payload],
         )?;
-        enforce_buffer_cap(&tx, rollup.bucket_start_unix_seconds)?;
+        if let Some(previous) = previous_len {
+            buffer_bytes = buffer_bytes
+                .saturating_sub(u64::try_from(previous).unwrap_or(0))
+                .saturating_add(payload_bytes);
+        } else {
+            buffer_entries = buffer_entries.saturating_add(1);
+            buffer_bytes = buffer_bytes.saturating_add(payload_bytes);
+        }
+        enforce_buffer_cap(
+            &tx,
+            &mut buffer_entries,
+            &mut buffer_bytes,
+            &mut buffer_stats,
+        )?;
         tx.commit()?;
+        self.buffer_entries = buffer_entries;
+        self.buffer_bytes = buffer_bytes;
+        self.buffer_stats = buffer_stats;
         self.maintain_sqlite(true);
         Ok(())
     }
 
     pub(super) fn buffer_status(&self) -> rusqlite::Result<history_buffer::HistoryBufferStatus> {
-        let Some(connection) = self.connection.as_ref() else {
-            return Ok(history_buffer::status(
-                RESOURCE_STORE,
-                0,
-                0,
-                RESOURCE_MAX_ENTRIES,
-                RESOURCE_MAX_BYTES,
-                RESOURCE_RETENTION_SECONDS,
-                history_buffer::BufferDropStats::default(),
-            ));
-        };
-        let (entries, bytes): (i64, i64) = connection.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM resource_rollups",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let stats = history_buffer::load_stats(connection)?;
         Ok(history_buffer::status(
             RESOURCE_STORE,
-            u64::try_from(entries).unwrap_or(u64::MAX),
-            u64::try_from(bytes).unwrap_or(u64::MAX),
+            self.buffer_entries,
+            self.buffer_bytes,
             RESOURCE_MAX_ENTRIES,
             RESOURCE_MAX_BYTES,
             RESOURCE_RETENTION_SECONDS,
-            stats,
+            self.buffer_stats,
         ))
     }
 
@@ -357,21 +382,18 @@ impl HistoryAggregate {
 /// Drop the oldest local rollups until the buffer fits both its entry and byte budget.
 fn enforce_buffer_cap(
     tx: &rusqlite::Transaction<'_>,
-    now_unix_seconds: i64,
+    entries: &mut u64,
+    bytes: &mut u64,
+    stats: &mut history_buffer::BufferDropStats,
 ) -> rusqlite::Result<()> {
     let mut dropped_entries = 0_u64;
     let mut dropped_bytes = 0_u64;
     loop {
-        let (entries, bytes): (i64, i64) = tx.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM resource_rollups",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if entries <= RESOURCE_MAX_ENTRIES as i64 && bytes <= RESOURCE_MAX_BYTES as i64 {
+        if *entries <= RESOURCE_MAX_ENTRIES && *bytes <= RESOURCE_MAX_BYTES {
             break;
         }
-        let entry_excess = entries.saturating_sub(RESOURCE_MAX_ENTRIES as i64);
-        let batch = if bytes <= RESOURCE_MAX_BYTES as i64 && entry_excess > 0 {
+        let entry_excess = (*entries).saturating_sub(RESOURCE_MAX_ENTRIES);
+        let batch = if *bytes <= RESOURCE_MAX_BYTES && entry_excess > 0 {
             entry_excess.min(64)
         } else {
             64
@@ -390,18 +412,21 @@ fn enforce_buffer_cap(
         if victims.is_empty() {
             break;
         }
-        for (bucket, bytes) in &victims {
+        for (bucket, victim_bytes) in &victims {
             tx.execute("DELETE FROM resource_rollups WHERE bucket = ?1", [bucket])?;
+            let removed_bytes = u64::try_from(*victim_bytes).unwrap_or(0);
+            *entries = entries.saturating_sub(1);
+            *bytes = bytes.saturating_sub(removed_bytes);
             dropped_entries = dropped_entries.saturating_add(1);
-            dropped_bytes = dropped_bytes.saturating_add(u64::try_from(*bytes).unwrap_or(0));
+            dropped_bytes = dropped_bytes.saturating_add(removed_bytes);
         }
     }
-    history_buffer::record_drop(
-        tx,
-        dropped_entries,
-        dropped_bytes,
-        u64::try_from(now_unix_seconds).unwrap_or(0),
-    )
+    if dropped_entries > 0 || dropped_bytes > 0 {
+        let now = history_buffer::current_unix_seconds();
+        history_buffer::record_drop(tx, dropped_entries, dropped_bytes, now)?;
+        history_buffer::apply_drop_stats(stats, dropped_entries, dropped_bytes, now);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -538,6 +563,7 @@ mod tests {
             .collect(),
         };
         let total = RESOURCE_MAX_ENTRIES as i64 + 5;
+        let before = history_buffer::current_unix_seconds();
         for bucket in 0..total {
             store
                 .save_rollup(&make_rollup(bucket * 60))
@@ -547,10 +573,7 @@ mod tests {
         assert_eq!(status.entries, RESOURCE_MAX_ENTRIES);
         assert_eq!(status.dropped_oldest_total, 5);
         assert!(status.dropped_oldest_bytes_total > 0);
-        assert_eq!(
-            status.last_drop_timestamp_seconds,
-            Some(((total - 1) * 60) as u64)
-        );
+        assert!(status.last_drop_timestamp_seconds.unwrap() >= before);
         let newest: i64 = store
             .connection
             .as_ref()

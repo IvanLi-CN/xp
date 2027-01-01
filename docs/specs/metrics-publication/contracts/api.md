@@ -89,7 +89,8 @@ xp_runtime_rss_bytes{role="xp"} 21495808
 
 ## 指标族
 
-全部为 gauge。缺测时整条序列消失，不发布零值；可读性由 capability 序列表达。
+资源渲染器全部为 gauge；本地历史缓冲指标见下节（2 个 counter、5 个 gauge）。缺测时整条序列消失，
+不发布零值；可读性由 capability 序列表达。
 每行族名后的代码是该 measurement 的 `metric` 标签取值（capability 序列使用）。
 
 ### 身份与质量
@@ -166,11 +167,12 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   永不触发截断。有限 `f64` 在绝对值 ≥ 1e18 或非零且 < 1e-4 时改用指数形式（exposition 同样
   接受），因此任何一条序列都不会在两端把上界花在数字位上。`mount` 取 265 字节、状态标签取
   `not_managed` 且每个值取最宽形式时实测 13543 字节，低于 13.5 KiB（13824 字节）的资源渲染冻结上界；
-  `/api/metrics` 追加状态卡片指标后的总响应上界为 46592 字节。
+  `/api/metrics` 包含状态卡片与本地历史缓冲指标后的总响应上界为 46592 字节，由形态门禁在真实响应上断言。
 
 ## 本地历史缓冲指标
 
-History Repository 已按 ADR 0062 移除。`/api/metrics` 仅增加以下固定、低基数 gauge，标签固定为
+History Repository 已按 ADR 0062 移除。`/api/metrics` 仅增加以下固定、低基数指标（2 个 counter、
+5 个 gauge），标签固定为
 `store`（`uptime`、`resource`、`tcp`），不带 `node`、用户、membership、IP 或 Endpoint 标签：
 
 1. `xp_history_buffer_entries`：当前缓冲条目数。
@@ -179,7 +181,7 @@ History Repository 已按 ADR 0062 移除。`/api/metrics` 仅增加以下固定
 4. `xp_history_buffer_capacity_bytes`：字节容量。
 5. `xp_history_buffer_dropped_oldest_total`：按最旧优先丢弃的累计条目数。
 6. `xp_history_buffer_dropped_oldest_bytes_total`：按最旧优先丢弃的累计字节数。
-7. `xp_history_buffer_last_drop_timestamp_seconds`：最近一次丢弃的 Unix 秒，无丢弃时为 0。
+7. `xp_history_buffer_last_drop_timestamp_seconds`：最近一次丢弃发生时的 Unix 秒，无丢弃时为 0。
 
 这些序列是本地缓冲状态，不是业务历史导出；不提供历史区间、回放端点或独立回放凭据。
 管理面可通过 `GET /api/admin/history-buffers` 与签名 internal local endpoint 读取同样的状态。

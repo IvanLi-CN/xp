@@ -220,12 +220,6 @@ const preview: Preview = {
 				component: () => null,
 			});
 
-			const nodesRepositoriesRoute = createRoute({
-				getParentRoute: () => nodesRoute,
-				path: "repositories",
-				component: () => null,
-			});
-
 			const nodeDetailsRoute = createRoute({
 				getParentRoute: () => appRoute,
 				path: "/nodes/$nodeId",
@@ -314,10 +308,7 @@ const preview: Preview = {
 				component: ToolsPage,
 			});
 
-			const nodesRouteTree = nodesRoute.addChildren([
-				nodesJoinRoute,
-				nodesRepositoriesRoute,
-			]);
+			const nodesRouteTree = nodesRoute.addChildren([nodesJoinRoute]);
 
 			const appRouteTree = appRoute.addChildren([
 				dashboardRoute,

@@ -6,7 +6,7 @@ use axum::{
 };
 
 use super::{
-    AppState, CaptureState, CurrentStatus, HistoryGap, HistoryPoint, HistoryQuality, HistoryQuery,
+    AppState, CurrentStatus, HistoryGap, HistoryPoint, HistoryQuality, HistoryQuery,
     MAX_HISTORY_POINTS, Observation, ObservationRollup, RECENT_SUMMARY_BUCKET_COUNT,
     RECENT_SUMMARY_BUCKET_SECONDS, RecentHistorySummary, ServiceMonitor,
     ServiceMonitorHistoryResponse,
@@ -220,7 +220,6 @@ pub(super) fn expected_observations_in_bucket(
 
 pub(super) fn recent_history_summary(
     monitor: &ServiceMonitor,
-    capture: CaptureState,
     now: u64,
     latest: Option<&Observation>,
     observations: Vec<Observation>,
@@ -264,7 +263,7 @@ pub(super) fn recent_history_summary(
                 monitor.interval_seconds,
             ));
             total.merge(rollup);
-            status_for_rollup(rollup, capture)
+            status_for_rollup(rollup)
         })
         .collect();
     RecentHistorySummary {
@@ -279,17 +278,10 @@ pub(super) fn recent_history_summary(
     }
 }
 
-fn status_for_rollup(rollup: &ObservationRollup, capture: CaptureState) -> CurrentStatus {
-    if capture.suspended {
-        return CurrentStatus::CaptureSuspended;
-    }
+fn status_for_rollup(rollup: &ObservationRollup) -> CurrentStatus {
     let usable = rollup.successes.saturating_add(rollup.failures);
     if usable == 0 {
-        return if rollup.suspended > 0 {
-            CurrentStatus::CaptureSuspended
-        } else {
-            CurrentStatus::Unknown
-        };
+        return CurrentStatus::Unknown;
     }
     if rollup.successes == usable {
         CurrentStatus::Up
@@ -339,14 +331,8 @@ pub(super) fn select_resolution(
     Ok((resolution.0.to_owned(), resolution.1))
 }
 
-pub(super) fn status_for(
-    observations: Vec<Observation>,
-    capture: CaptureState,
-    stale: bool,
-) -> CurrentStatus {
-    if capture.suspended {
-        CurrentStatus::CaptureSuspended
-    } else if stale {
+pub(super) fn status_for(observations: Vec<Observation>, stale: bool) -> CurrentStatus {
+    if stale {
         CurrentStatus::Unknown
     } else {
         current_status(observations)
@@ -358,13 +344,9 @@ pub(super) fn status_for(
 /// a stale success hide a missing observer or an older failure distort the current status.
 pub(super) fn latest_complete_slot_status(
     observations: Vec<Observation>,
-    capture: CaptureState,
     now_unix_seconds: u64,
     interval_seconds: u32,
 ) -> (CurrentStatus, bool) {
-    if capture.suspended {
-        return (CurrentStatus::CaptureSuspended, true);
-    }
     let fresh = observations
         .into_iter()
         .filter(|observation| {
@@ -438,36 +420,15 @@ mod tests {
     }
 
     #[test]
-    fn stale_observations_are_unknown_unless_capture_is_suspended() {
-        let capture = CaptureState {
-            suspended: false,
-            pending_observations: 0,
-            pending_bytes: 0,
-        };
+    fn stale_observations_are_unknown() {
         assert_eq!(
-            status_for(vec![observation()], capture, true),
+            status_for(vec![observation()], true),
             CurrentStatus::Unknown
-        );
-        assert_eq!(
-            status_for(
-                vec![observation()],
-                CaptureState {
-                    suspended: true,
-                    ..capture
-                },
-                true,
-            ),
-            CurrentStatus::CaptureSuspended
         );
     }
 
     #[test]
     fn latest_status_requires_one_complete_observer_set_slot() {
-        let capture = CaptureState {
-            suspended: false,
-            pending_observations: 0,
-            pending_bytes: 0,
-        };
         let mut tokyo = observation();
         tokyo.observer_node_id = "tokyo".to_owned();
         tokyo.observer_set_node_ids = vec!["tokyo".to_owned(), "singapore".to_owned()];
@@ -480,18 +441,13 @@ mod tests {
         singapore.outcome = ObservationOutcome::Failure;
 
         assert_eq!(
-            latest_complete_slot_status(vec![tokyo, singapore], capture, 121, 60),
+            latest_complete_slot_status(vec![tokyo, singapore], 121, 60),
             (CurrentStatus::Unknown, false)
         );
     }
 
     #[test]
     fn latest_status_uses_results_from_the_same_complete_slot() {
-        let capture = CaptureState {
-            suspended: false,
-            pending_observations: 0,
-            pending_bytes: 0,
-        };
         let mut tokyo = observation();
         tokyo.observer_node_id = "tokyo".to_owned();
         tokyo.observer_set_node_ids = vec!["tokyo".to_owned(), "singapore".to_owned()];
@@ -502,7 +458,7 @@ mod tests {
         singapore.outcome = ObservationOutcome::Failure;
 
         assert_eq!(
-            latest_complete_slot_status(vec![tokyo, singapore], capture, 121, 60),
+            latest_complete_slot_status(vec![tokyo, singapore], 121, 60),
             (CurrentStatus::Degraded, true)
         );
     }

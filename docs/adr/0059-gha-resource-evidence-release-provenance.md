@@ -1,6 +1,6 @@
 # Consume GitHub Actions resource-evidence artifacts directly in releases
 
-Status: accepted
+Status: superseded by ADR 0062 (History Repository resource-evidence gate retired)
 
 ## Context
 

@@ -10,7 +10,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -28,6 +28,9 @@ const SQLITE_FILE: &str = "local_state.sqlite3";
 const LEGACY_SQLITE_FILE: &str = "history.sqlite3";
 const SQLITE_STAGING_FILE: &str = "local_state.sqlite3.migrating";
 const JSON_FALLBACK_FILE: &str = "local_state.sqlite3.json-fallback";
+const LEGACY_JSON_FALLBACK_FILE: &str = "history.sqlite3.json-fallback";
+const BACKUP_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const MIGRATION_COMPLETED_KEY: &str = "migration_completed_at";
 
 const SOURCES: [LocalSource; 5] = [
     LocalSource::new(STATE_KEY, "state.json"),
@@ -99,7 +102,43 @@ impl LocalStateStorage {
     pub(crate) fn open(data_dir: &Path) -> Self {
         let data_dir = Arc::new(normalize_data_dir(data_dir));
         let backend = shared_backend(&data_dir);
-        Self { data_dir, backend }
+        let storage = Self { data_dir, backend };
+        storage.cleanup_expired_backups_at(SystemTime::now());
+        storage
+    }
+
+    fn cleanup_expired_backups_at(&self, now: SystemTime) {
+        let mut backend = self.lock_backend();
+        let Backend::Sqlite(connection) = &mut *backend else {
+            return;
+        };
+        let Ok(Some(completed_at)) = read_meta_i64(connection, MIGRATION_COMPLETED_KEY) else {
+            return;
+        };
+        let completed_at =
+            UNIX_EPOCH + Duration::from_secs(u64::try_from(completed_at).unwrap_or(0));
+        if now.duration_since(completed_at).unwrap_or_default() < BACKUP_RETENTION {
+            return;
+        }
+        for source in SOURCES {
+            if read_meta_i64(connection, &migrated_meta_key(source.key))
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                continue;
+            }
+            let path = source.path(&self.data_dir);
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                warn!(
+                    error = %error,
+                    path = %path.display(),
+                    "remove expired JSON state backup"
+                );
+            }
+        }
     }
 
     pub(crate) fn read(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -155,7 +194,7 @@ impl LocalStateStorage {
     }
 
     pub(crate) fn is_sqlite(&self) -> bool {
-        self.mode() != LocalStateMode::DegradedJson
+        matches!(&*self.lock_backend(), Backend::Sqlite(_))
     }
 
     pub(crate) fn mode(&self) -> LocalStateMode {
@@ -372,6 +411,9 @@ pub(crate) fn read_legacy_mesh_telemetry(data_dir: &Path) -> Result<Option<Vec<u
 }
 
 pub(crate) fn read_desired_state_for_downgrade(data_dir: &Path) -> Result<Option<Vec<u8>>> {
+    if json_fallback_path(data_dir).exists() || legacy_json_fallback_path(data_dir).exists() {
+        return read_json(source_path(data_dir, STATE_KEY));
+    }
     for file in [SQLITE_FILE, LEGACY_SQLITE_FILE] {
         let path = data_dir.join(file);
         match fs::metadata(&path) {
@@ -438,21 +480,35 @@ fn json_fallback_path(data_dir: &Path) -> PathBuf {
     data_dir.join(JSON_FALLBACK_FILE)
 }
 
+fn legacy_json_fallback_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(LEGACY_JSON_FALLBACK_FILE)
+}
+
+fn migrated_meta_key(key: &str) -> String {
+    format!("migrated:{key}")
+}
+
 fn open_backend(data_dir: &Path) -> Backend {
     let db_path = data_dir.join(SQLITE_FILE);
     match fs::metadata(&db_path) {
-        Ok(metadata) if metadata.is_file() => match open_sqlite(data_dir) {
-            Ok(connection) => Backend::Sqlite(connection),
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    path = %db_path.display(),
-                    local_state_mode = "unavailable",
-                    "existing local state SQLite failed startup preparation"
-                );
-                Backend::Unavailable(error)
+        Ok(metadata) if metadata.is_file() => {
+            if json_fallback_path(data_dir).exists() || legacy_json_fallback_path(data_dir).exists()
+            {
+                return Backend::Json;
             }
-        },
+            match open_sqlite(data_dir) {
+                Ok(connection) => Backend::Sqlite(connection),
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        path = %db_path.display(),
+                        local_state_mode = "unavailable",
+                        "existing local state SQLite failed startup preparation"
+                    );
+                    Backend::Unavailable(error)
+                }
+            }
+        }
         Ok(_) => Backend::Unavailable(LocalStateError(
             "local state SQLite path is not a file".into(),
         )),
@@ -463,12 +519,25 @@ fn open_backend(data_dir: &Path) -> Backend {
                 match open_sqlite(data_dir) {
                     Ok(connection) => Backend::Sqlite(connection),
                     Err(error) => {
+                        if legacy_json_fallback_path(data_dir).exists() {
+                            return Backend::Json;
+                        }
+                        if data_dir.join(LEGACY_SQLITE_FILE).is_file() {
+                            warn!(
+                                error = %error,
+                                path = %db_path.display(),
+                                local_state_mode = "unavailable",
+                                "history SQLite migration failed; refusing JSON fallback"
+                            );
+                            return Backend::Unavailable(error);
+                        }
                         warn!(
                             error = %error,
                             path = %db_path.display(),
                             local_state_mode = "degraded_json",
                             "local state storage degraded; continuing with JSON snapshots"
                         );
+                        let _ = mark_json_fallback(data_dir);
                         Backend::Json
                     }
                 }
@@ -499,15 +568,27 @@ fn open_sqlite(data_dir: &Path) -> Result<Connection> {
             if db_path.is_file() {
                 return open_sqlite(data_dir);
             }
+            let legacy_json_fallback = legacy_json_fallback_path(data_dir).exists();
             let legacy = data_dir.join(LEGACY_SQLITE_FILE);
-            if legacy.is_file() {
+            if legacy_json_fallback {
+                migrate_json_snapshots(data_dir, &db_path)?;
+            } else if legacy.is_file() {
                 migrate_legacy_history_db(data_dir, &db_path)?;
             } else {
                 migrate_json_snapshots(data_dir, &db_path)?;
             }
             let mut connection = Connection::open(&db_path).map_err(sqlite_error)?;
-            crate::sqlite_maintenance::configure_local_sqlite(&connection).map_err(sqlite_error)?;
-            ensure_schema(&mut connection)?;
+            if let Err(error) = crate::sqlite_maintenance::configure_local_sqlite(&connection)
+                .map_err(sqlite_error)
+                .and_then(|_| ensure_schema(&mut connection))
+            {
+                drop(connection);
+                let _ = fs::remove_file(&db_path);
+                return Err(error);
+            }
+            if legacy_json_fallback {
+                let _ = fs::remove_file(legacy_json_fallback_path(data_dir));
+            }
             Ok(connection)
         }
         Err(error) => Err(io_error(error)),
@@ -602,6 +683,16 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
                 )
                 .map_err(sqlite_error)?;
         }
+        for source in SOURCES {
+            if source.path(data_dir).exists() {
+                write_meta_i64(&transaction, &migrated_meta_key(source.key), 1)?;
+            }
+        }
+        write_meta_i64(
+            &transaction,
+            MIGRATION_COMPLETED_KEY,
+            unix_seconds(SystemTime::now()),
+        )?;
         transaction.commit().map_err(sqlite_error)?;
         drop(staging);
         fs::rename(&staging_path, db_path).map_err(io_error)?;
@@ -638,7 +729,13 @@ fn migrate_json_snapshots(data_dir: &Path, db_path: &Path) -> Result<()> {
                     params![source.key, payload, unix_seconds(SystemTime::now())],
                 )
                 .map_err(sqlite_error)?;
+            write_meta_i64(&transaction, &migrated_meta_key(source.key), 1)?;
         }
+        write_meta_i64(
+            &transaction,
+            MIGRATION_COMPLETED_KEY,
+            unix_seconds(SystemTime::now()),
+        )?;
         transaction.commit().map_err(sqlite_error)?;
         drop(connection);
         fs::rename(&staging_path, db_path).map_err(io_error)?;
@@ -670,6 +767,28 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
             );
             ",
         )
+        .map_err(sqlite_error)
+}
+
+fn read_meta_i64(connection: &Connection, key: &str) -> Result<Option<i64>> {
+    connection
+        .query_row(
+            "SELECT value FROM local_storage_meta WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_error)
+}
+
+fn write_meta_i64(connection: &Connection, key: &str, value: i64) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO local_storage_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map(|_| ())
         .map_err(sqlite_error)
 }
 
@@ -844,3 +963,6 @@ fn io_error(error: io::Error) -> LocalStateError {
 fn sqlite_error(error: rusqlite::Error) -> LocalStateError {
     LocalStateError(error.to_string())
 }
+
+#[cfg(test)]
+mod tests;

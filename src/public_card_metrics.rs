@@ -21,7 +21,6 @@ use crate::{
 };
 
 pub const HOURS: usize = 24;
-pub const STATUS_CARD_BODY_BOUND_BYTES: usize = 32_768;
 pub const FIVE_MINUTE_STEP_SECONDS: i64 = 5 * 60;
 const FIVE_MINUTE_BUCKETS_PER_HOUR: usize = 12;
 const COMPONENT_ORDER: [&str; 5] = ["xp", "xray", RUNTIME_ROLE_XP_PROXY, "cloudflared", "ddns"];

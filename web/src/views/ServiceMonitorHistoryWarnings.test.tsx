@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+
+import type { AdminHistoryBuffersResponse } from "../api/adminHistoryBuffers";
+import type { ServiceMonitorSummary } from "../api/adminServiceMonitors";
+import { bufferWarning, qualityMessage } from "./ServiceMonitorDetailsPage";
+import { historyDetail, isAttention } from "./ServiceMonitorsPage";
+
+const zeroBuffer = {
+	store: "uptime",
+	entries: 1,
+	bytes: 10,
+	capacity_entries: 100,
+	capacity_bytes: 1_000,
+	dropped_oldest_total: 0,
+	dropped_oldest_bytes_total: 0,
+	last_drop_timestamp_seconds: null,
+	retention_seconds: 86_400,
+};
+
+describe("service monitor history warnings", () => {
+	it("reports partial buffer status with unreachable nodes", () => {
+		const data: AdminHistoryBuffersResponse = {
+			partial: true,
+			unreachable_node_ids: ["node-b", "node-c"],
+			items: [{ node_id: "node-a", buffers: [zeroBuffer] }],
+		};
+		expect(bufferWarning(data)).toBe(
+			"Buffer status is partial; unreachable nodes: node-b, node-c.",
+		);
+	});
+
+	it("includes unreachable observers in partial quality messages", () => {
+		expect(qualityMessage("partial", ["node-b"])).toContain(
+			"Unreachable observers: node-b.",
+		);
+		expect(qualityMessage("local_only")).toContain("this node only");
+	});
+
+	it("marks partial monitors for attention and shows unreachable counts", () => {
+		const monitor = {
+			monitor_id: "monitor-1",
+			status: "up",
+			stale: false,
+			partial: true,
+			unreachable_node_ids: ["node-b", "node-c"],
+			quality: "partial",
+			recent_6h: {
+				expected: 6,
+				executed: 4,
+				coverage_percent: 66.67,
+				availability_percent: 100,
+				latest_latency_ms: 10,
+				latest_observed_at_unix_seconds: 1,
+				slots: [],
+			},
+		} as unknown as ServiceMonitorSummary;
+		expect(isAttention(monitor)).toBe(true);
+		expect(historyDetail(monitor)).toBe(
+			"4/6 local checks · Partial history · 2 unreachable",
+		);
+	});
+});

@@ -179,9 +179,10 @@ root 常驻服务来解决可观测性问题。
 - 当前内存样本与 24 小时分钟 Rollup 保留 min/mean/max/last、counter delta、capability 和预期/实际
   采样数；15 分钟/小时查询从本地分钟 Rollup 聚合。Web 默认查询 24 小时，且绝不查询 Prometheus。
 - 历史查询必须返回 `complete`、`partial` 或 `local_only`，并包含 coverage、watermark、gap、freshness、
-  capability 和响应是否截断；远端节点不可达时返回 `partial`。
+  capability 和响应是否截断；远端节点不可达时返回结构化 peer 失败（503/504/502），仅成功响应的
+  coverage/gap 标记 `partial` 或 `local_only`。
 - 缓冲状态通过 `GET /api/admin/history-buffers` 与签名 mesh internal local endpoint 暴露；
-  `/api/metrics` 只增加固定 `xp_history_buffer_*` gauge，`store="resource"`。
+  `/api/metrics` 只增加固定 `xp_history_buffer_*` 指标（2 个 counter、5 个 gauge），`store="resource"`。
 
 #### Alerts and policy
 
@@ -205,7 +206,7 @@ root 常驻服务来解决可观测性问题。
 - 集群 current 聚合遵循现有 internal signature fan-out：不可达节点返回 `partial` 与 `unreachable_nodes`，
   可达节点结果继续返回。
 - 历史由专用 Resource History API 从节点本地 24 小时缓冲读取；远端节点经既有签名 mesh internal
-  路径读取，不可达时返回 `partial`；不得让 Web 解释 generic `unknown[]` records 或扫描所有 schema。
+  路径读取，不可达时返回结构化 peer 失败；不得让 Web 解释 generic `unknown[]` records 或扫描所有 schema。
 - Web 提供集群资源总览与 Node Details 的 Resources Tab。当前值每 15 秒轮询，历史每 30 秒轮询；不通过 SSE 传输 15 秒原始样本。
 - Node Details Resources Tab 的 current 与每个 history query 在失败后暂停自身自动轮询；只有该 query 成功 refetch 后才恢复正常轮询。
   资源快照只在当前页面会话中保留，不写入浏览器离线缓存或其他资源数据持久化。
@@ -270,8 +271,8 @@ root 常驻服务来解决可观测性问题。
   不因该字段失败停止整个采样器。
 - cloudflared、canary 或相应 role 未托管时，role 状态为 `not_managed`，不同于 `unsupported`。
 - 采样器超时、时钟跳变、数据库不可写时，历史质量必须明确降级；当前窗口继续可用的前提是不阻塞该 tick。缓冲区满只丢弃最旧记录，不降级 capture。
-- 远端节点不可达时，current 总览保留最后可用节点数据并报告 partial；历史请求返回 partial，绝不假定
-  complete。
+- 远端节点不可达时，current 总览保留最后可用节点数据并报告 partial；历史请求返回结构化 peer 失败
+  （503/504/502），绝不假定 complete。
 - 旧节点或不认识资源 schema 的节点保持原有行为；新 Web 根据 capability 隐藏交互，而不是将其视为零或错误。
 - Node Details 的资源 peer 读取使用结构化失败合同：circuit open 返回 503 `peer_circuit_open` 并带有界
   `Retry-After`，已派发但没有 verified response 的 timeout 返回 504，signed acknowledgement 无效返回 502；已验证的远端业务
@@ -361,7 +362,7 @@ root 常驻服务来解决可观测性问题。
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 
-- `resource_metrics.v1` payload、大小上限、专用 reducer 与历史查询 fixture 已冻结。
+- 本地 24 小时缓冲上限、coverage/gap 语义与历史查询 fixture 已冻结。
 - Resource Alert Policy 的 revision、默认阈值、override precedence 与稳定错误码已冻结。
 - Linux host/cgroup capability matrix、三种部署形态的测试夹具和 256 MiB 资源基线可用。
 - 本地 24 小时缓冲上限、丢弃统计和 fan-out 状态接口已冻结。

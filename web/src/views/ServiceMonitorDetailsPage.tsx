@@ -66,19 +66,25 @@ function time(value: number | null | undefined): string {
 				.replace(".000Z", " UTC");
 }
 
-function qualityMessage(
+export function qualityMessage(
 	quality: "complete" | "partial" | "local_only",
+	unreachableNodeIds: string[] = [],
 ): string | null {
 	if (quality === "complete") return null;
 	return quality === "partial"
 		? [
 				"History coverage is partial because some observers or slots are unavailable.",
+				unreachableNodeIds.length > 0
+					? `Unreachable observers: ${unreachableNodeIds.join(", ")}.`
+					: "",
 				"Coverage and availability only reflect received data.",
-			].join(" ")
+			]
+				.filter(Boolean)
+				.join(" ")
 		: "Showing observations from this node only; other observers were not queried.";
 }
 
-function bufferWarning(
+export function bufferWarning(
 	data: AdminHistoryBuffersResponse | undefined,
 ): string | null {
 	if (!data) return null;
@@ -94,11 +100,21 @@ function bufferWarning(
 			)
 			.map((buffer) => `${item.node_id}/${buffer.store}`),
 	);
-	if (pressured.length === 0) return null;
-	return [
-		`Local history buffer pressure on ${pressured.join(", ")}.`,
-		"Oldest entries are dropped first and capture continues.",
-	].join(" ");
+	const parts: string[] = [];
+	if (pressured.length > 0) {
+		parts.push(
+			`Local history buffer pressure on ${pressured.join(", ")}.`,
+			"Oldest entries are dropped first and capture continues.",
+		);
+	}
+	if (data.partial) {
+		const unreachable =
+			data.unreachable_node_ids.length > 0
+				? data.unreachable_node_ids.join(", ")
+				: "unknown nodes";
+		parts.push(`Buffer status is partial; unreachable nodes: ${unreachable}.`);
+	}
+	return parts.length > 0 ? parts.join(" ") : null;
 }
 
 function Metric({
@@ -267,7 +283,9 @@ export function ServiceMonitorDetailsPage() {
 	const status = statusQuery.data;
 	const history = historyQuery.data;
 	const quality = history?.quality ?? status?.quality;
-	const qualityNotice = quality ? qualityMessage(quality) : null;
+	const qualityNotice = quality
+		? qualityMessage(quality, status?.unreachable_node_ids ?? [])
+		: null;
 	const bufferNotice = bufferWarning(buffersQuery.data);
 	const historyRollup = history?.points.reduce(
 		(total, point) => ({
@@ -368,6 +386,13 @@ export function ServiceMonitorDetailsPage() {
 					description={bufferNotice}
 				/>
 			) : null}
+			{buffersQuery.isError ? (
+				<ReadStateBanner
+					tone="warning"
+					title="History buffer status unavailable"
+					description={errorMessage(buffersQuery.error)}
+				/>
+			) : null}
 			{qualityNotice ? (
 				<ReadStateBanner
 					tone="warning"
@@ -462,45 +487,59 @@ export function ServiceMonitorDetailsPage() {
 							{ key: "capability", label: "ICMP" },
 						]}
 					>
-						{(status?.observers ?? []).map((observer) => (
-							<TableRow key={observer.node_id}>
-								<TableCell className="font-medium">
-									{observer.node_id}
-								</TableCell>
-								<TableCell>
-									<ServiceMonitorStatusBadge status={observer.state} />
-								</TableCell>
-								<TableCell>
-									<span className="text-sm">
-										{observer.latest
-											? `${observer.latest.outcome}${
-													observer.latest.latency_ms === null ||
-													observer.latest.latency_ms === undefined
-														? ""
-														: ` · ${observer.latest.latency_ms} ms`
-												}`
-											: "No local observation"}
-									</span>
-									<p className="mt-0.5 text-xs text-muted-foreground">
-										{time(observer.latest?.observed_at_unix_seconds)}
-									</p>
-								</TableCell>
-								<TableCell>
-									<Badge
-										variant={
-											observer.icmp_supported === true ? "success" : "ghost"
-										}
-										size="sm"
-									>
-										{observer.icmp_supported === true
-											? "Supported"
-											: observer.icmp_supported === false
-												? "Unsupported"
-												: "Unknown"}
-									</Badge>
-								</TableCell>
-							</TableRow>
-						))}
+						{(status?.observers ?? []).map((observer) => {
+							const unreachable = (status?.unreachable_node_ids ?? []).includes(
+								observer.node_id,
+							);
+							return (
+								<TableRow key={observer.node_id}>
+									<TableCell className="font-medium">
+										<div className="flex flex-wrap items-center gap-2">
+											{observer.node_id}
+											{unreachable ? (
+												<Badge variant="warning" size="sm">
+													Unreachable
+												</Badge>
+											) : null}
+										</div>
+									</TableCell>
+									<TableCell>
+										<ServiceMonitorStatusBadge status={observer.state} />
+									</TableCell>
+									<TableCell>
+										<span className="text-sm">
+											{unreachable
+												? "Observer unreachable"
+												: observer.latest
+													? `${observer.latest.outcome}${
+															observer.latest.latency_ms === null ||
+															observer.latest.latency_ms === undefined
+																? ""
+																: ` · ${observer.latest.latency_ms} ms`
+														}`
+													: "No local observation"}
+										</span>
+										<p className="mt-0.5 text-xs text-muted-foreground">
+											{time(observer.latest?.observed_at_unix_seconds)}
+										</p>
+									</TableCell>
+									<TableCell>
+										<Badge
+											variant={
+												observer.icmp_supported === true ? "success" : "ghost"
+											}
+											size="sm"
+										>
+											{observer.icmp_supported === true
+												? "Supported"
+												: observer.icmp_supported === false
+													? "Unsupported"
+													: "Unknown"}
+										</Badge>
+									</TableCell>
+								</TableRow>
+							);
+						})}
 					</DataTable>
 				</CardContent>
 			</Card>

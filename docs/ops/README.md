@@ -343,8 +343,8 @@ The release and rollback workflows use `.github/scripts/deploy-edgeone.sh` for t
 
 Only complete preflight transport failures receive at most three bounded attempts. Once deployment
 may have started, or evidence is ambiguous, the helper stops without retrying. A recovery must reuse
-the same `head_sha`, expected version, resource-evidence run (if pinned), and verified Web
-archive; it must not compute a successor version or replace an exact existing tag. The manifest
+the same `head_sha`, expected version, and verified Web archive; it must not compute a successor
+version or replace an exact existing tag. The manifest
 artifact name must
 also equal `xp-web-<web_build_id>-<target_sha>.tar.gz`; release and rollback jobs load their
 deployment helper from the immutable workflow commit. The owner should verify that the
@@ -1346,14 +1346,18 @@ Notes:
   minute rollups in `resource_metrics.sqlite3`, uptime keeps 24-hour observations and capture gaps
   in `uptime.sqlite3`, and TCP keeps 7-day raw/5m plus 90-day daily rollups in
   `tcp_connections.sqlite3`. Full buffers drop oldest entries and keep capturing; dropped data is
-  not a capture gap and queries mark `partial` from coverage. Fixed buffer gauges are exported on
+  not a capture gap and queries mark `partial` from coverage. Fixed buffer metrics (2 counters,
+  5 gauges) are exported on
   `/api/metrics` with `store` in `{uptime, resource, tcp}`, and
   `GET /api/admin/history-buffers` reports per-node status plus unreachable nodes.
 - `history.sqlite3*` is obsolete after the one-way breaking upgrade. Per node, preview and then
   apply the local signed cleanup command:
   `sudo xp-ops xp cleanup-history-repository` and
-  `sudo xp-ops xp cleanup-history-repository --apply --yes`. Containers without `xp.env` pass
-  `--data-dir /var/lib/xp/data`. Cleanup verifies the local-state migration completed and deletes
+  `sudo xp-ops xp cleanup-history-repository --apply --yes`. For Docker/Compose nodes, run the
+  command inside the container because `/var/lib/xp/data` is a named volume and `xp-ops` is packaged
+  in the image:
+  `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`
+  (preview) and append `--apply --yes` to delete. Cleanup verifies the local-state migration completed and deletes
   `history.sqlite3*` without a backup. Old repository APIs return 404 and old repository Raft
   commands are ignored as no-ops.
 - The 1 GiB per-node budget is a soft target only; no hard quota or automatic history deletion is
@@ -1523,7 +1527,9 @@ Useful flags:
 removed as a one-way breaking major (ADR 0062): upgrade the whole cluster in a maintenance window,
 expect old repository APIs to answer 404, and then run the per-node local signed
 `xp-ops xp cleanup-history-repository --apply --yes` to delete `history.sqlite3*` after verifying
-the `local_state.sqlite3` migration. Downgrade and mixed-version operation are unsupported.
+the `local_state.sqlite3` migration. On Docker/Compose nodes run it inside the container:
+`docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data --apply --yes`.
+Downgrade and mixed-version operation are unsupported.
 
 UI notes:
 
@@ -1670,29 +1676,14 @@ not authoritative, and historical PR labels must not be edited to trigger a rele
 published only after the target SHA has successful `ci`, `fixture-policy`, and `xp-proxy-perf` push
 runs on `main`.
 
-For a corrective release, an owner ensures a successful `resource-evidence` run exists on `main`
-for the exact merged SHA (either its `push` run or an owner `workflow_dispatch` run on `main`
-whose `head_sha` matches `head_sha`; because `resource-evidence.yml` pins
-`github.workflow_sha == TARGET_SHA`, `workflow_dispatch` on `main` can regenerate an expired
-artifact only while `head_sha` is still `main` tip, otherwise release from a newer `main` commit),
-then dispatches the `release` workflow with the exact merged `head_sha`, `release_type`, `channel`,
-`expected_version`, `reason`, and an optional `resource_evidence_run_id` to pin a specific run.
-The workflow pins `.github/workflows/resource-evidence.yml` by exact path, requires `completed` /
-`success` on `main` matching `head_sha` (plus owner actor/triggering actor for
-`workflow_dispatch`), verifies non-null repository and `workflow_run` binding, paginates run and
-artifact listings fail-closed, downloads the unexpired `resource-evidence-<run_id>` artifact,
-rejects empty/malformed digests and verifies declared `sha256` digests (recording digest source in
-`manifest.txt`), safely extracts exactly `resource-evidence.json` and `resource-workload.log` in
-memory, and runs `release_readiness.py` against the v2 attestation contract. Evidence remains
-source-level: the measured candidate is built with `--features resource-fixture`, the published
-musl binaries are not, so their digests cannot match and the release neither compares them nor
-claims that the shipped bytes were measured.
-The workflow requires the dispatch actor and re-run actor to be the repository owner, recomputes
-the log digest, publishes `resource-evidence.json`, `resource-workload.log`, and
-`resource-evidence-manifest.txt` as release assets, then fails before tag creation if the target is
-not on `main`, the expected version does not match, evidence is missing, expired, malformed, or
-mismatched, or any required workflow is missing or unsuccessful. This is an owner-dispatched
-Manual Backfill; there is no automatic release path without verified resource evidence. Stable
+The History Repository resource-evidence gate was retired with ADR 0062; its workloads exercised
+removed repository paths. For a corrective release, an owner dispatches the `release` workflow
+with the exact merged `head_sha`, `release_type`, `channel`, `expected_version`, and `reason`.
+`release_readiness.py` verifies the target SHA's `ci`, `fixture-policy`, and `xp-proxy-perf` push
+runs on `main`, then fails before tag creation if the target is not on `main`, the expected version
+does not match, or any required workflow is missing or unsuccessful. The owner-triggered workflow
+requires the dispatch actor and re-run actor to be the repository owner. This is an owner-dispatched
+Manual Backfill; there is no automatic release path. Stable
 releases publish `latest`; prereleases do not. If the target commit changes a workflow file, the
 Actions `GITHUB_TOKEN` cannot create its tag; an owner must first push the exact annotated tag with a
 credential that has workflow scope, after which the workflow's idempotent tag step reuses it.
@@ -1714,14 +1705,13 @@ the tighter regression signal after cache population.
 The SS2022 test helper reserves its loopback port pair with retry, so a reservation collision no
 longer fails a cold sample; the listener's own bind is unchanged.
 
-The three cache-heavy workflows — `ci-performance`, `release-performance`, and
-`resource-evidence` — share one concurrency group per ref, so runs against the same ref queue instead
-of running together. Together they write far more than the 10 GiB repository cache pool, and an
+The two cache-heavy workflows — `ci-performance` and `release-performance` — share one concurrency
+group per ref, so runs against the same ref queue instead of running together. Together they write
+far more than the 10 GiB repository cache pool, and an
 overlapping measurement evicts the cached build another one needs, which is the difference between a
 312-second workload and a 30-minute cold compile. The group must be keyed by ref and not shared
 globally: `ci-performance` and `release-performance` cancel superseded pull-request runs, and a
-global group let a pull-request sync cancel the main-branch resource gate mid-measurement.
-`resource-evidence` never cancels, because its evidence is bound to one SHA. The Web and Storybook
+global group let a pull-request sync cancel a main-branch measurement mid-run. The Web and Storybook
 jobs share their Bun/Playwright dependency cache key while retaining separate jobs and cache
 receipts.
 

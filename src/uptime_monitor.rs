@@ -8,8 +8,6 @@ pub use observer_policy::{ObserverPolicy, ObserverPolicyMode};
 pub use ranges::ExpectedSlotRange;
 
 pub const DEFAULT_INTERVAL_SECONDS: u32 = 60;
-pub const UPTIME_HISTORY_SCHEMA: &str = "service_monitor_observation.v1";
-pub const UPTIME_HISTORY_STREAM: &str = "service_monitor_observation-v1";
 pub const DEFAULT_CONNECT_TIMEOUT_SECONDS: u32 = 5;
 pub const DEFAULT_TOTAL_TIMEOUT_SECONDS: u32 = 10;
 pub const MAX_MONITOR_TIMEOUT_SECONDS: u32 = 30;
@@ -233,7 +231,6 @@ pub enum ObservationOutcome {
     Success,
     Failure,
     Unsupported,
-    Suspended,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -250,7 +247,6 @@ pub enum ObservationError {
     IcmpUnsupported,
     IcmpTimeout,
     TcpConnect,
-    CaptureSuspended,
     Internal,
 }
 
@@ -281,159 +277,6 @@ pub struct Observation {
     pub ad_hoc: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UptimeHistoryPayload {
-    pub monitor_id: String,
-    pub revision: u64,
-    pub observer_node_id: String,
-    #[serde(default)]
-    pub ad_hoc: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolution: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bucket_start_unix_seconds: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bucket_end_unix_seconds: Option<u64>,
-    /// One count per UTC slot, merged by max while repository retention rolls records up.
-    /// Raw observer records for the same slot therefore retain a single stable denominator.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub expected_observer_counts_by_slot: BTreeMap<u64, u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub observer_sets_by_slot: BTreeMap<u64, Vec<String>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expected_slot_ranges: Vec<ExpectedSlotRange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_observation: Option<Observation>,
-    #[serde(default)]
-    pub record_count: u64,
-    #[serde(default)]
-    pub first_sequence: u64,
-    #[serde(default)]
-    pub last_sequence: u64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub payload_sha256: String,
-    #[serde(default = "default_true")]
-    pub complete: bool,
-    pub rollup: ObservationRollup,
-}
-
-impl UptimeHistoryPayload {
-    pub fn from_observation(observation: &Observation) -> Self {
-        let mut rollup = ObservationRollup::default();
-        rollup.record_expected(1);
-        rollup.record(observation);
-        let mut expected_observer_counts_by_slot = BTreeMap::new();
-        let mut observer_sets_by_slot = BTreeMap::new();
-        if !observation.ad_hoc {
-            let observer_set_node_ids = normalized_observer_set(&observation.observer_set_node_ids)
-                .unwrap_or_else(|| vec![observation.observer_node_id.clone()]);
-            expected_observer_counts_by_slot.insert(
-                observation.slot_unix_seconds,
-                u32::try_from(observer_set_node_ids.len())
-                    .unwrap_or(u32::MAX)
-                    .max(observation.expected_observer_count)
-                    .max(1),
-            );
-            observer_sets_by_slot.insert(observation.slot_unix_seconds, observer_set_node_ids);
-        }
-        Self {
-            monitor_id: observation.monitor_id.clone(),
-            revision: observation.revision,
-            observer_node_id: observation.observer_node_id.clone(),
-            ad_hoc: observation.ad_hoc,
-            resolution: None,
-            bucket_start_unix_seconds: None,
-            bucket_end_unix_seconds: None,
-            expected_observer_counts_by_slot,
-            observer_sets_by_slot,
-            expected_slot_ranges: Vec::new(),
-            latest_observation: Some(observation.clone()),
-            record_count: 1,
-            first_sequence: 0,
-            last_sequence: 0,
-            payload_sha256: String::new(),
-            complete: true,
-            rollup,
-        }
-    }
-
-    pub fn from_capture_gap(
-        monitor_id: String,
-        revision: u64,
-        observer_node_id: String,
-        range: ExpectedSlotRange,
-    ) -> Self {
-        let skipped_slots =
-            range.slot_count_in(range.start_slot_unix_seconds, range.end_slot_unix_seconds);
-        let mut rollup = ObservationRollup {
-            suspended: skipped_slots,
-            ..ObservationRollup::default()
-        };
-        rollup
-            .errors
-            .insert(ObservationError::CaptureSuspended, skipped_slots);
-        Self {
-            monitor_id,
-            revision,
-            observer_node_id,
-            ad_hoc: false,
-            resolution: None,
-            bucket_start_unix_seconds: None,
-            bucket_end_unix_seconds: None,
-            expected_observer_counts_by_slot: BTreeMap::new(),
-            observer_sets_by_slot: BTreeMap::new(),
-            expected_slot_ranges: vec![range],
-            latest_observation: None,
-            record_count: 1,
-            first_sequence: 0,
-            last_sequence: 0,
-            payload_sha256: String::new(),
-            complete: true,
-            rollup,
-        }
-    }
-
-    pub fn is_aggregate(&self) -> bool {
-        self.resolution.is_some()
-    }
-
-    pub fn merge_rollup(&mut self, other: &Self) {
-        self.rollup.merge(&other.rollup);
-        self.record_count = self.record_count.saturating_add(other.record_count.max(1));
-        for (slot, expected_observer_count) in &other.expected_observer_counts_by_slot {
-            self.expected_observer_counts_by_slot
-                .entry(*slot)
-                .and_modify(|current| *current = (*current).max(*expected_observer_count))
-                .or_insert(*expected_observer_count);
-        }
-        for (slot, observer_set_node_ids) in &other.observer_sets_by_slot {
-            let incoming = normalized_observer_set(observer_set_node_ids).unwrap_or_default();
-            self.observer_sets_by_slot
-                .entry(*slot)
-                .and_modify(|current| {
-                    current.extend(incoming.iter().cloned());
-                    current.sort();
-                    current.dedup();
-                })
-                .or_insert(incoming);
-        }
-        self.expected_slot_ranges
-            .extend(other.expected_slot_ranges.iter().cloned());
-        self.expected_slot_ranges.sort();
-        self.expected_slot_ranges.dedup();
-        if other.latest_observation.as_ref().is_some_and(|incoming| {
-            self.latest_observation.as_ref().is_none_or(|current| {
-                (
-                    incoming.observed_at_unix_seconds,
-                    incoming.slot_unix_seconds,
-                ) >= (current.observed_at_unix_seconds, current.slot_unix_seconds)
-            })
-        }) {
-            self.latest_observation = other.latest_observation.clone();
-        }
-    }
-}
-
 pub fn normalized_observer_set(node_ids: &[String]) -> Option<Vec<String>> {
     let mut node_ids = node_ids
         .iter()
@@ -452,13 +295,11 @@ pub enum CurrentStatus {
     Degraded,
     Down,
     Unknown,
-    CaptureSuspended,
 }
 
 pub fn current_status(observations: impl IntoIterator<Item = Observation>) -> CurrentStatus {
     let mut usable = 0_usize;
     let mut successes = 0_usize;
-    let mut suspended = false;
     for observation in observations {
         match observation.outcome {
             ObservationOutcome::Success => {
@@ -466,16 +307,11 @@ pub fn current_status(observations: impl IntoIterator<Item = Observation>) -> Cu
                 successes += 1;
             }
             ObservationOutcome::Failure => usable += 1,
-            ObservationOutcome::Suspended => suspended = true,
             ObservationOutcome::Unsupported => {}
         }
     }
     if usable == 0 {
-        return if suspended {
-            CurrentStatus::CaptureSuspended
-        } else {
-            CurrentStatus::Unknown
-        };
+        return CurrentStatus::Unknown;
     }
     if successes == usable {
         CurrentStatus::Up
@@ -548,7 +384,6 @@ pub struct ObservationRollup {
     pub successes: u64,
     pub failures: u64,
     pub unsupported: u64,
-    pub suspended: u64,
     pub latency_count: u64,
     pub latency_sum_ms: u64,
     pub latency_min_ms: Option<u32>,
@@ -570,7 +405,6 @@ impl ObservationRollup {
             ObservationOutcome::Unsupported => {
                 self.unsupported = self.unsupported.saturating_add(1);
             }
-            ObservationOutcome::Suspended => self.suspended = self.suspended.saturating_add(1),
         }
         if let Some(error) = observation.error.clone() {
             let count = self.errors.entry(error).or_default();
@@ -597,7 +431,6 @@ impl ObservationRollup {
         self.successes = self.successes.saturating_add(other.successes);
         self.failures = self.failures.saturating_add(other.failures);
         self.unsupported = self.unsupported.saturating_add(other.unsupported);
-        self.suspended = self.suspended.saturating_add(other.suspended);
         self.latency_count = self.latency_count.saturating_add(other.latency_count);
         self.latency_sum_ms = self.latency_sum_ms.saturating_add(other.latency_sum_ms);
         self.latency_min_ms = match (self.latency_min_ms, other.latency_min_ms) {
@@ -667,10 +500,6 @@ fn default_interval_seconds() -> u32 {
 
 fn default_revision() -> u64 {
     1
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn validate_http_target(
@@ -912,43 +741,6 @@ mod tests {
         assert_eq!(merged.successes, 1);
         assert_eq!(merged.failures, 1);
         assert_eq!(merged.latency_histogram.percentile(95), Some(32));
-    }
-
-    #[test]
-    fn history_payload_retains_slot_denominators_and_latest_observation() {
-        let mut first = observation(ObservationOutcome::Success);
-        first.expected_observer_count = 3;
-        first.observer_set_node_ids = vec![
-            "node-a".to_owned(),
-            "node-b".to_owned(),
-            "node-c".to_owned(),
-        ];
-        let mut second = first.clone();
-        second.observer_node_id = "node-b".to_owned();
-        second.observed_at_unix_seconds = 61;
-        second.outcome = ObservationOutcome::Failure;
-
-        let mut payload = UptimeHistoryPayload::from_observation(&first);
-        payload.merge_rollup(&UptimeHistoryPayload::from_observation(&second));
-
-        assert_eq!(payload.expected_observer_counts_by_slot.get(&60), Some(&3));
-        assert_eq!(
-            payload.observer_sets_by_slot.get(&60),
-            Some(&vec![
-                "node-a".to_owned(),
-                "node-b".to_owned(),
-                "node-c".to_owned(),
-            ])
-        );
-        assert_eq!(payload.rollup.executed, 2);
-        assert_eq!(
-            payload
-                .latest_observation
-                .as_ref()
-                .expect("latest observation")
-                .observer_node_id,
-            "node-b"
-        );
     }
 
     #[test]

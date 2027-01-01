@@ -33,8 +33,6 @@ pub use resource_monitoring_targets::ManagedRuntimeTargets;
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 pub const MAX_SAMPLES: usize = 240;
 pub const RESOURCE_MINUTE_PAYLOAD_LIMIT: usize = 8 * 1024; // ~2 KiB baseline, keep headroom.
-pub const RESOURCE_15_MINUTE_PAYLOAD_LIMIT: usize = 1024;
-pub const RESOURCE_HOUR_PAYLOAD_LIMIT: usize = 768;
 pub const CONTAINER_RUNTIME_IDENTITIES_FILE: &str = "resource-runtime-identities.json";
 pub const RESOURCE_XP_PROXY_ROLE_CAPABILITY: &str = "admin.resource-monitoring.xp-proxy-role-v1";
 pub const RESOURCE_SNAPSHOT_ROLE_SET_QUERY: &str = "role_set";
@@ -278,40 +276,6 @@ pub struct ResourceAlert {
     pub severity: String,
     pub opened_at: String,
     pub latest_bucket_start_unix_seconds: i64,
-}
-
-#[derive(Debug, Clone)]
-pub enum ResourceHistoryPayload {
-    Rollup {
-        resolution: String,
-        rollup: ResourceRollup,
-    },
-    CaptureGap {
-        resolution: String,
-        gap: ResourceGap,
-    },
-}
-
-impl ResourceHistoryPayload {
-    pub fn encoded_size(&self) -> usize {
-        serde_json::to_vec(self).map_or(usize::MAX, |payload| payload.len())
-    }
-
-    pub fn validate_budget(&self) -> Result<(), &'static str> {
-        let limit = match self {
-            Self::Rollup { resolution, .. } | Self::CaptureGap { resolution, .. } => {
-                match resolution.as_str() {
-                    "1m" => RESOURCE_MINUTE_PAYLOAD_LIMIT,
-                    "15m" => RESOURCE_15_MINUTE_PAYLOAD_LIMIT,
-                    "1h" => RESOURCE_HOUR_PAYLOAD_LIMIT,
-                    _ => return Err("resource_resolution_unsupported"),
-                }
-            }
-        };
-        (self.encoded_size() <= limit)
-            .then_some(())
-            .ok_or("resource_payload_budget_exceeded")
-    }
 }
 
 struct RollupAccumulator {
@@ -914,21 +878,13 @@ impl ResourceMonitorHandle {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn buffer_status(&self) -> crate::history_buffer::HistoryBufferStatus {
-        self.with_store(|store| store.buffer_status().ok())
+    pub(crate) async fn buffer_status(
+        &self,
+    ) -> Result<crate::history_buffer::HistoryBufferStatus, &'static str> {
+        self.with_store(|store| store.buffer_status())
             .await
-            .flatten()
-            .unwrap_or_else(|| {
-                crate::history_buffer::status(
-                    crate::history_buffer::RESOURCE_STORE,
-                    0,
-                    0,
-                    crate::history_buffer::RESOURCE_MAX_ENTRIES,
-                    crate::history_buffer::RESOURCE_MAX_BYTES,
-                    crate::history_buffer::RESOURCE_RETENTION_SECONDS,
-                    crate::history_buffer::BufferDropStats::default(),
-                )
-            })
+            .ok_or("resource buffer status task failed")?
+            .map_err(|_| "resource buffer status unavailable")
     }
 }
 

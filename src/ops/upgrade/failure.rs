@@ -83,7 +83,6 @@ pub(super) fn rollback_xp_ops_after_resumed_failure(
 
 pub(super) fn rollback_xp_after_runtime_failure(
     paths: &Paths,
-    _data_dir: &Path,
     backup: &Path,
     original_err: ExitError,
     restart_service: bool,

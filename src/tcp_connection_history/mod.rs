@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
 
 use chrono::{DateTime, Duration, Timelike as _, Utc};
@@ -11,13 +12,20 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Config,
     domain::{Endpoint, EndpointKind},
-    history_buffer::{self, TCP_MAX_BYTES, TCP_MAX_ENTRIES, TCP_RETENTION_SECONDS, TCP_STORE},
+    history_buffer::{
+        self, BufferDropStats, TCP_MAX_BYTES, TCP_MAX_ENTRIES, TCP_RETENTION_SECONDS, TCP_STORE,
+    },
     sqlite_maintenance::{DRAIN_VACUUM_PAGES, INCREMENTAL_VACUUM_PAGES, maintain_local_sqlite},
     tcp_connection_usage::{
         PersistedTcpConnectionUsage, TcpConnectionMinuteSample, TcpConnectionUsageWarning,
     },
 };
 
+#[cfg(test)]
+use buffer::enforce_buffer_cap_with_limits;
+use buffer::{enforce_buffer_cap, tcp_buffer_bytes};
+
+mod buffer;
 mod collector;
 mod rollup;
 #[cfg(test)]
@@ -34,6 +42,16 @@ pub const MAX_ESTABLISHED_TCP_CONNECTIONS: usize = 16_384;
 const STORE_FILE: &str = "tcp_connections.sqlite3";
 const LEGACY_IMPORT_MARKER: &str = "legacy_import_v1";
 const BUDGET_GUARD_THRESHOLD: u64 = 96 * 1024 * 1024 * 80;
+
+#[derive(Clone, Copy)]
+struct CachedTcpBuffer {
+    entries: u64,
+    bytes: u64,
+    stats: BufferDropStats,
+}
+
+static TCP_BUFFER_CACHE: LazyLock<Mutex<BTreeMap<PathBuf, CachedTcpBuffer>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConnectionClass {
@@ -147,6 +165,9 @@ impl From<rusqlite::Error> for TcpConnectionHistoryError {
 pub struct TcpConnectionHistoryStore {
     conn: Connection,
     data_dir: PathBuf,
+    buffer_entries: u64,
+    buffer_bytes: u64,
+    buffer_stats: BufferDropStats,
 }
 
 impl TcpConnectionHistoryStore {
@@ -197,10 +218,30 @@ impl TcpConnectionHistoryStore {
              );",
         )?;
         history_buffer::ensure_stats_table(&conn)?;
-        Ok(Self {
+        let key = cache_key(data_dir);
+        let cached = TCP_BUFFER_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .copied();
+        let buffer_entries = match cached {
+            Some(cached) => cached.entries,
+            None => tcp_buffer_entries(&conn)?,
+        };
+        let buffer_bytes = tcp_buffer_bytes(&conn)?;
+        let buffer_stats = match cached {
+            Some(cached) => cached.stats,
+            None => history_buffer::load_stats(&conn)?,
+        };
+        let store = Self {
             conn,
             data_dir: data_dir.to_path_buf(),
-        })
+            buffer_entries,
+            buffer_bytes,
+            buffer_stats,
+        };
+        store.publish_buffer_cache();
+        Ok(store)
     }
 
     pub fn record_minute(
@@ -221,14 +262,14 @@ impl TcpConnectionHistoryStore {
         .map_err(|err| TcpConnectionHistoryError::Unsupported(err.to_string()))?;
 
         let tx = self.conn.transaction()?;
-        tx.execute(
+        let mut removed = tx.execute(
             "DELETE FROM minute_header WHERE node_id = ?1 AND minute_unix = ?2",
             params![node_id, minute_unix],
-        )?;
-        tx.execute(
+        )? as u64;
+        removed = removed.saturating_add(tx.execute(
             "DELETE FROM minute_subject WHERE node_id = ?1 AND minute_unix = ?2",
             params![node_id, minute_unix],
-        )?;
+        )? as u64);
         tx.execute(
             "INSERT INTO minute_header
              (node_id, minute_unix, total, truncated, partial, classes_observed)
@@ -242,6 +283,7 @@ impl TcpConnectionHistoryStore {
                 observed
             ],
         )?;
+        let mut inserted = 1_u64;
         for ((class, subject), count) in &sample.counts {
             if *count == 0 {
                 continue;
@@ -257,18 +299,26 @@ impl TcpConnectionHistoryStore {
                     i64::from(*count)
                 ],
             )?;
+            inserted = inserted.saturating_add(1);
         }
         let cutoff = (minute - Duration::days(7)).timestamp();
-        tx.execute(
+        removed = removed.saturating_add(tx.execute(
             "DELETE FROM minute_header WHERE node_id = ?1 AND minute_unix < ?2",
             params![node_id, cutoff],
-        )?;
-        tx.execute(
+        )? as u64);
+        removed = removed.saturating_add(tx.execute(
             "DELETE FROM minute_subject WHERE node_id = ?1 AND minute_unix < ?2",
             params![node_id, cutoff],
-        )?;
+        )? as u64);
         tx.commit()?;
-        enforce_buffer_cap(&mut self.conn, &self.data_dir, minute.timestamp())?;
+        self.buffer_entries = update_entry_count(self.buffer_entries, inserted, removed);
+        enforce_buffer_cap(
+            &mut self.conn,
+            &self.data_dir,
+            &mut self.buffer_entries,
+            &mut self.buffer_stats,
+        )?;
+        self.refresh_buffer_cache();
         Ok(())
     }
 
@@ -300,6 +350,7 @@ impl TcpConnectionHistoryStore {
         };
 
         let mut inserted = false;
+        let mut inserted_rows = 0_u64;
         for index in 0..MINUTES_WINDOW {
             let minute = latest - Duration::minutes((MINUTES_WINDOW - 1 - index) as i64);
             let minute_unix = minute.timestamp();
@@ -349,6 +400,7 @@ impl TcpConnectionHistoryStore {
                     serde_json::json!(["inbound"]).to_string()
                 ],
             )?;
+            inserted_rows = inserted_rows.saturating_add(1);
             for ((class, subject), count) in counts {
                 tx.execute(
                     "INSERT INTO minute_subject (node_id, minute_unix, class, subject, count)
@@ -361,6 +413,7 @@ impl TcpConnectionHistoryStore {
                         i64::from(count)
                     ],
                 )?;
+                inserted_rows = inserted_rows.saturating_add(1);
             }
             inserted = true;
         }
@@ -369,6 +422,8 @@ impl TcpConnectionHistoryStore {
             params![LEGACY_IMPORT_MARKER, "1"],
         )?;
         tx.commit()?;
+        self.buffer_entries = self.buffer_entries.saturating_add(inserted_rows);
+        self.refresh_buffer_cache();
         Ok(inserted)
     }
 
@@ -462,11 +517,12 @@ impl TcpConnectionHistoryStore {
             let series = aggregate_points(&raw, resolution, bucket_start, bucket_end);
 
             let tx = self.conn.transaction()?;
-            tx.execute(
+            let mut removed = tx.execute(
                 "DELETE FROM rollup_bucket
                  WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix = ?3",
                 params![node_id, resolution.as_str(), bucket_start.timestamp()],
-            )?;
+            )? as u64;
+            let mut inserted = 0_u64;
             {
                 let mut insert = tx.prepare(
                     "INSERT INTO rollup_bucket
@@ -491,6 +547,7 @@ impl TcpConnectionHistoryStore {
                                 point.truncated as i64,
                                 point.partial as i64,
                             ])?;
+                            inserted = inserted.saturating_add(1);
                         }
                         Ok(())
                     };
@@ -502,7 +559,7 @@ impl TcpConnectionHistoryStore {
                     write_points(class.as_str(), subject, points)?;
                 }
             }
-            tx.execute(
+            removed = removed.saturating_add(tx.execute(
                 "DELETE FROM rollup_bucket
                  WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix < ?3",
                 params![
@@ -510,10 +567,17 @@ impl TcpConnectionHistoryStore {
                     resolution.as_str(),
                     floor_bucket(minute - Duration::days(retention_days), resolution).timestamp()
                 ],
-            )?;
+            )? as u64);
             tx.commit()?;
+            self.buffer_entries = update_entry_count(self.buffer_entries, inserted, removed);
         }
-        enforce_buffer_cap(&mut self.conn, &self.data_dir, minute.timestamp())?;
+        enforce_buffer_cap(
+            &mut self.conn,
+            &self.data_dir,
+            &mut self.buffer_entries,
+            &mut self.buffer_stats,
+        )?;
+        self.refresh_buffer_cache();
         Ok(())
     }
 
@@ -540,18 +604,37 @@ impl TcpConnectionHistoryStore {
     pub(crate) fn buffer_status(
         &self,
     ) -> Result<history_buffer::HistoryBufferStatus, TcpConnectionHistoryError> {
-        let entries = tcp_buffer_entries(&self.conn)?;
-        let bytes = self.raw_bytes()?;
-        let stats = history_buffer::load_stats(&self.conn)?;
         Ok(history_buffer::status(
             TCP_STORE,
-            entries,
-            bytes,
+            self.buffer_entries,
+            self.buffer_bytes,
             TCP_MAX_ENTRIES,
             TCP_MAX_BYTES,
             TCP_RETENTION_SECONDS,
-            stats,
+            self.buffer_stats,
         ))
+    }
+
+    fn publish_buffer_cache(&self) {
+        let key = cache_key(&self.data_dir);
+        TCP_BUFFER_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                key,
+                CachedTcpBuffer {
+                    entries: self.buffer_entries,
+                    bytes: self.buffer_bytes,
+                    stats: self.buffer_stats,
+                },
+            );
+    }
+
+    fn refresh_buffer_cache(&mut self) {
+        if let Ok(bytes) = tcp_buffer_bytes(&self.conn) {
+            self.buffer_bytes = bytes;
+        }
+        self.publish_buffer_cache();
     }
 
     pub fn has_minute(
@@ -574,7 +657,40 @@ impl TcpConnectionHistoryStore {
 pub(crate) fn local_buffer_status(
     data_dir: &Path,
 ) -> Result<history_buffer::HistoryBufferStatus, TcpConnectionHistoryError> {
+    let key = cache_key(data_dir);
+    let cached = TCP_BUFFER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .copied()
+        .ok_or_else(|| {
+            TcpConnectionHistoryError::Unsupported(
+                "tcp buffer metrics cache is not initialized".into(),
+            )
+        })?;
+    Ok(history_buffer::status(
+        TCP_STORE,
+        cached.entries,
+        cached.bytes,
+        TCP_MAX_ENTRIES,
+        TCP_MAX_BYTES,
+        TCP_RETENTION_SECONDS,
+        cached.stats,
+    ))
+}
+
+pub(crate) fn warm_buffer_cache(
+    data_dir: &Path,
+) -> Result<history_buffer::HistoryBufferStatus, TcpConnectionHistoryError> {
     TcpConnectionHistoryStore::open(data_dir)?.buffer_status()
+}
+
+fn cache_key(data_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+}
+
+fn update_entry_count(current: u64, inserted: u64, removed: u64) -> u64 {
+    current.saturating_add(inserted).saturating_sub(removed)
 }
 
 fn tcp_buffer_entries(connection: &Connection) -> Result<u64, rusqlite::Error> {
@@ -586,84 +702,6 @@ fn tcp_buffer_entries(connection: &Connection) -> Result<u64, rusqlite::Error> {
         |row| row.get(0),
     )?;
     Ok(u64::try_from(count).unwrap_or(u64::MAX))
-}
-
-fn tcp_buffer_bytes(connection: &Connection) -> Result<u64, rusqlite::Error> {
-    let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    Ok(pages.max(0) as u64 * page_size.max(0) as u64)
-}
-
-fn enforce_buffer_cap(
-    connection: &mut Connection,
-    data_dir: &Path,
-    now_unix_seconds: i64,
-) -> Result<(), rusqlite::Error> {
-    let mut dropped_entries = 0_u64;
-    let mut dropped_bytes = 0_u64;
-    loop {
-        let entries = tcp_buffer_entries(connection)?;
-        let bytes = tcp_buffer_bytes(connection)?;
-        if entries <= TCP_MAX_ENTRIES && bytes <= TCP_MAX_BYTES {
-            break;
-        }
-        let entry_excess = entries.saturating_sub(TCP_MAX_ENTRIES);
-        let batch = if bytes <= TCP_MAX_BYTES && entry_excess > 0 {
-            entry_excess.min(64) as i64
-        } else {
-            64
-        };
-        let victims = {
-            let mut statement = connection.prepare(
-                "SELECT node_id, minute_unix FROM minute_header
-                 ORDER BY minute_unix ASC, node_id ASC LIMIT ?1",
-            )?;
-            statement
-                .query_map([batch], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        if victims.is_empty() {
-            let dropped_rollups = connection.execute(
-                "DELETE FROM rollup_bucket WHERE rowid IN (
-                    SELECT rowid FROM rollup_bucket
-                    ORDER BY bucket_unix ASC, node_id ASC LIMIT ?1
-                 )",
-                params![batch],
-            )?;
-            if dropped_rollups == 0 {
-                break;
-            }
-            dropped_entries = dropped_entries.saturating_add(dropped_rollups as u64);
-            continue;
-        }
-        let transaction = connection.transaction()?;
-        for (node_id, minute_unix) in &victims {
-            let subjects = transaction.execute(
-                "DELETE FROM minute_subject WHERE node_id = ?1 AND minute_unix = ?2",
-                params![node_id, minute_unix],
-            )?;
-            let headers = transaction.execute(
-                "DELETE FROM minute_header WHERE node_id = ?1 AND minute_unix = ?2",
-                params![node_id, minute_unix],
-            )?;
-            dropped_entries = dropped_entries
-                .saturating_add(subjects as u64)
-                .saturating_add(headers as u64);
-        }
-        transaction.commit()?;
-        let before_vacuum = tcp_buffer_bytes(connection)?;
-        let _ = maintain_local_sqlite(connection, data_dir, DRAIN_VACUUM_PAGES, false);
-        let after_vacuum = tcp_buffer_bytes(connection)?;
-        dropped_bytes = dropped_bytes.saturating_add(before_vacuum.saturating_sub(after_vacuum));
-    }
-    history_buffer::record_drop(
-        connection,
-        dropped_entries,
-        dropped_bytes,
-        u64::try_from(now_unix_seconds).unwrap_or(0),
-    )
 }
 
 #[derive(Debug)]
@@ -858,6 +896,7 @@ fn persist_connections_minute_with_budget(
     // Budget guard: stop writing new minutes near the local ceiling.
     if store.raw_bytes()?.saturating_mul(100) >= budget_guard_threshold {
         maintain_local_sqlite(&store.conn, &store.data_dir, DRAIN_VACUUM_PAGES, true);
+        store.refresh_buffer_cache();
         if store.raw_bytes()?.saturating_mul(100) >= budget_guard_threshold {
             return Ok(false);
         }
@@ -865,6 +904,7 @@ fn persist_connections_minute_with_budget(
     store.record_minute(node_id, minute, sample)?;
     store.refresh_rollups_for_minute(node_id, minute)?;
     maintain_local_sqlite(&store.conn, &store.data_dir, INCREMENTAL_VACUUM_PAGES, true);
+    store.refresh_buffer_cache();
     Ok(true)
 }
 

@@ -6,17 +6,15 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    uptime_monitor::{CurrentStatus, Observation, ServiceMonitor, status_is_stale},
-    uptime_runtime::CaptureState,
-};
+use crate::uptime_monitor::{CurrentStatus, Observation, ServiceMonitor, status_is_stale};
 
 use super::history::{latest_complete_slot_status, status_for};
 use super::{
     ApiError, AppState, HistoryQuality, MAX_HISTORY_POINTS, ObserverStatus,
     ServiceMonitorStatusResponse,
 };
-use crate::http::{InternalSignatureAuth, mesh, send_mesh_internal_read};
+use crate::http::{CLUSTER_RUNTIME_FANOUT_TIMEOUT, InternalSignatureAuth, send_mesh_internal_read};
+use futures_util::{StreamExt as _, stream};
 
 pub(super) struct MonitorStatusSnapshot {
     pub(super) quality: HistoryQuality,
@@ -33,7 +31,6 @@ pub(super) async fn monitor_status_snapshot(
     state: &AppState,
     monitor: &ServiceMonitor,
     now: u64,
-    capture: CaptureState,
 ) -> Result<MonitorStatusSnapshot, ApiError> {
     let observer_node_ids = super::observer_node_ids(state, monitor).await;
     let start = now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2));
@@ -59,36 +56,52 @@ pub(super) async fn monitor_status_snapshot(
             let store = state.store.lock().await;
             store.list_nodes()
         };
-        for node_id in &remote_observer_ids {
-            let Some(node) = nodes.iter().find(|node| &node.node_id == node_id) else {
-                unreachable_node_ids.push(node_id.clone());
-                continue;
-            };
-            let path = format!(
-                "/api/admin/_internal/monitors/{}/observations/local?start={}&end={}",
-                monitor.monitor_id, start, now
-            );
-            let response = send_mesh_internal_read(
-                state,
-                &state.mesh_client,
-                node,
-                path,
-                mesh::PEER_READ_FIRST_BYTE_BUDGET,
-            )
-            .await;
-            match response {
-                Ok(response) if response.status().is_success() => {
-                    match response.json::<LocalMonitorObservationsResponse>().await {
-                        Ok(payload)
-                            if payload.monitor_id == monitor.monitor_id
-                                && payload.node_id == *node_id =>
-                        {
-                            observations.extend(payload.observations);
-                        }
-                        _ => unreachable_node_ids.push(node_id.clone()),
-                    }
-                }
-                _ => unreachable_node_ids.push(node_id.clone()),
+        let monitor_id = monitor.monitor_id.clone();
+        let results = stream::iter(remote_observer_ids.iter().cloned().map(|node_id| {
+            let monitor_id = monitor_id.clone();
+            let node = nodes.iter().find(|node| node.node_id == node_id).cloned();
+            async move {
+                let Some(node) = node else {
+                    return (node_id, None);
+                };
+                let path = format!(
+                    concat!(
+                        "/api/admin/_internal/monitors/{monitor_id}/observations/local",
+                        "?start={start}&end={now}"
+                    ),
+                    monitor_id = monitor_id,
+                    start = start,
+                    now = now,
+                );
+                let response = send_mesh_internal_read(
+                    state,
+                    &state.mesh_client,
+                    &node,
+                    path,
+                    CLUSTER_RUNTIME_FANOUT_TIMEOUT,
+                )
+                .await;
+                let payload = match response {
+                    Ok(response) if response.status().is_success() => response
+                        .json::<LocalMonitorObservationsResponse>()
+                        .await
+                        .ok()
+                        .filter(|payload| {
+                            payload.monitor_id == monitor_id && payload.node_id == node_id
+                        })
+                        .map(|payload| payload.observations),
+                    _ => None,
+                };
+                (node_id, payload)
+            }
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+        for (node_id, remote_observations) in results {
+            match remote_observations {
+                Some(remote_observations) => observations.extend(remote_observations),
+                None => unreachable_node_ids.push(node_id),
             }
         }
     }
@@ -104,7 +117,6 @@ pub(super) async fn monitor_status_snapshot(
     Ok(monitor_status_snapshot_from_parts_with_quality(
         monitor,
         now,
-        capture,
         observer_node_ids,
         &observations,
         quality,
@@ -115,7 +127,6 @@ pub(super) async fn monitor_status_snapshot(
 fn monitor_status_snapshot_from_parts_with_quality(
     monitor: &ServiceMonitor,
     now: u64,
-    capture: CaptureState,
     observer_node_ids: Vec<String>,
     local_observations: &[Observation],
     initial_quality: HistoryQuality,
@@ -129,7 +140,7 @@ fn monitor_status_snapshot_from_parts_with_quality(
                 && observation.observed_at_unix_seconds <= now
         })
         .cloned();
-    let (_, latest_by_observer, recent_observations) =
+    let (latest_by_observer, recent_observations) =
         merged_status_observations(monitor, local_in_window);
     let mut quality = initial_quality;
     let latest = observer_node_ids
@@ -150,7 +161,7 @@ fn monitor_status_snapshot_from_parts_with_quality(
         monitor.interval_seconds,
     );
     let (status, latest_slot_complete) =
-        latest_complete_slot_status(recent_observations, capture, now, monitor.interval_seconds);
+        latest_complete_slot_status(recent_observations, now, monitor.interval_seconds);
     if !latest_slot_complete && quality != HistoryQuality::LocalOnly {
         quality = HistoryQuality::Partial;
     }
@@ -171,12 +182,7 @@ pub(super) async fn admin_get_service_monitor_status(
 ) -> Result<Json<ServiceMonitorStatusResponse>, ApiError> {
     let monitor = super::monitor_for(&state, &monitor_id).await?;
     let now = super::now_unix_seconds();
-    let capture = state
-        .uptime
-        .capture_state()
-        .await
-        .map_err(super::storage_error)?;
-    let snapshot = monitor_status_snapshot(&state, &monitor, now, capture).await?;
+    let snapshot = monitor_status_snapshot(&state, &monitor, now).await?;
     let observers = snapshot
         .observer_node_ids
         .iter()
@@ -191,7 +197,7 @@ pub(super) async fn admin_get_service_monitor_status(
                 monitor.interval_seconds,
             );
             ObserverStatus {
-                state: status_for(latest.clone().into_iter().collect(), capture, stale),
+                state: status_for(latest.clone().into_iter().collect(), stale),
                 latest,
                 icmp_supported: (node_id == state.cluster.node_id)
                     .then(crate::uptime_runtime::icmp_supported),
@@ -209,7 +215,6 @@ pub(super) async fn admin_get_service_monitor_status(
         stale: snapshot.stale,
         status: snapshot.status,
         monitor_id,
-        capture,
         quality: snapshot.quality,
         observers,
     }))
@@ -260,14 +265,9 @@ pub(super) async fn admin_internal_local_monitor_observations(
 fn merged_status_observations(
     monitor: &ServiceMonitor,
     local_observations: impl IntoIterator<Item = Observation>,
-) -> (
-    HistoryQuality,
-    BTreeMap<String, Observation>,
-    Vec<Observation>,
-) {
+) -> (BTreeMap<String, Observation>, Vec<Observation>) {
     let mut latest_by_observer = BTreeMap::new();
     let mut observations_by_key = BTreeMap::new();
-    let quality = HistoryQuality::LocalOnly;
     for observation in local_observations {
         insert_status_observation(
             &mut latest_by_observer,
@@ -277,7 +277,6 @@ fn merged_status_observations(
         );
     }
     (
-        quality,
         latest_by_observer,
         observations_by_key.into_values().collect(),
     )

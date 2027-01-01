@@ -96,9 +96,9 @@ Raft 也不应承载高频 Observation。
   活跃字节 `<= 32 MiB` 且 `XP_DATA_DIR` 与 SQLite 可写临时目录可用空间均
   `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM` 切换。
 - REQ-MONITOR-ROLLUP: 查询从本地 24 小时观测按 `1m`/`5m`/`1h` 聚合；bucket 保存
-  expected、executed、success、failure、unsupported、suspended 与延迟分布。
+  expected、executed、success、failure、unsupported 与延迟分布。
 - 可用率为 `success / (success + failure)`；覆盖率为 executable / expected。
-- unsupported、suspended、未采集 Slot 不计入可用率分母，
+- unsupported 与未采集 Slot 不计入可用率分母，
   但必须影响覆盖率或 quality。
 - 当前状态：全成功 `up`、全失败 `down`、混合 `degraded`、无结果 `unknown`。
 - 当前状态只使用最新、同 revision 且 Observer Set 完整的 Slot；缺少任一 Observer 或最新完整

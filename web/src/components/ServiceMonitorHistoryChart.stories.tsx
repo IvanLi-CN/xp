@@ -16,7 +16,6 @@ function history(points = 18): ServiceMonitorHistoryResponse {
 				successes: index === 9 ? 3 : 5,
 				failures: index === 9 ? 2 : 0,
 				unsupported: 0,
-				suspended: 0,
 				latency_count: 5,
 				latency_sum_ms: 190 + index * 3,
 				latency_min_ms: 25,

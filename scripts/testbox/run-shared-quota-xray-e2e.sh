@@ -14,14 +14,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/runner-env.sh"
 RUN_MESH_RESOURCE="${XP_RUN_MESH_RESOURCE:-0}"
 ONLY_MESH_RESOURCE="${XP_E2E_ONLY_MESH_RESOURCE:-0}"
-MESH_RESOURCE_SUMMARY_ONLY="${XP_MESH_RESOURCE_SUMMARY_ONLY:-0}"
-if [ "$MESH_RESOURCE_SUMMARY_ONLY" = "1" ]; then
-  if [ "$RUN_MESH_RESOURCE" != "1" ]; then
-    echo "XP_MESH_RESOURCE_SUMMARY_ONLY=1 requires XP_RUN_MESH_RESOURCE=1" >&2
-    exit 2
-  fi
-  ONLY_MESH_RESOURCE=1
+if [ "${XP_MESH_RESOURCE_SUMMARY_ONLY:-0}" = "1" ]; then
+  echo "XP_MESH_RESOURCE_SUMMARY_ONLY is retired; run the 50-peer Mesh resource workload" >&2
+  exit 2
 fi
+MESH_RESOURCE_SUMMARY_ONLY=0
 # Compare resource changes with the checked-out development baseline. Older hard-coded
 # Mesh baselines can no longer exercise the current signed control-plane protocol.
 MESH_RESOURCE_BASELINE_SHA="${XP_MESH_RESOURCE_BASELINE_SHA:-origin/main}"
@@ -42,13 +39,13 @@ if [ "$RUN_MESH_RESOURCE" = "1" ]; then
   fi
   if [ "$MESH_RESOURCE_CACHE_SMOKE" = "1" ]; then
     MESH_RESOURCE_DURATION_SECS="${XP_MESH_RESOURCE_DURATION_SECS:-600}"
-    if [ "$MESH_RESOURCE_SUMMARY_ONLY" != "1" ] && [ "$MESH_RESOURCE_DURATION_SECS" != "600" ]; then
+    if [ "$MESH_RESOURCE_DURATION_SECS" != "600" ]; then
       echo "cache smoke requires XP_MESH_RESOURCE_DURATION_SECS=600" >&2
       exit 2
     fi
   else
     MESH_RESOURCE_DURATION_SECS="${XP_MESH_RESOURCE_DURATION_SECS:-900}"
-    if [ "$MESH_RESOURCE_SUMMARY_ONLY" != "1" ] && [ "$MESH_RESOURCE_DURATION_SECS" != "900" ]; then
+    if [ "$MESH_RESOURCE_DURATION_SECS" != "900" ]; then
       echo "the final Mesh resource gate requires XP_MESH_RESOURCE_DURATION_SECS=900" >&2
       exit 2
     fi
@@ -1311,37 +1308,17 @@ print(executables[0])
   esac
   cp "$resource_test_bin" "$REMOTE_RUN/mesh_transport_resource_e2e"
   resource_test_bin="$REMOTE_RUN/mesh_transport_resource_e2e"
-  if [ "$MESH_RESOURCE_SUMMARY_ONLY" = "1" ]; then
-    echo "running source journal resource workload in the actual XP process (XP memory=128MiB, swap=0)"
-    env \
-      XP_MESH_RESOURCE_MODE=shared-testbox \
-      XP_MESH_RESOURCE_CHILD_CGROUP=1 \
-      XP_MESH_RESOURCE_RUN_ID="$RUN_ID" \
-      XP_MESH_RESOURCE_CANDIDATE_BIN="$REMOTE_RUN/xp-resource-candidate" \
-      XP_MESH_RESOURCE_EXPECT_MEMORY_LIMIT=128MiB \
-      "$resource_test_bin" xp_source_delivery_journal_memory_e2e --ignored --nocapture
-    echo "running repository summary resource workload (XP memory=128MiB, swap=0)"
-    env \
-      XP_MESH_RESOURCE_MODE=shared-testbox \
-      XP_MESH_RESOURCE_SUMMARY_ONLY=1 \
-      XP_MESH_RESOURCE_CHILD_CGROUP=1 \
-      XP_MESH_RESOURCE_RUN_ID="$RUN_ID" \
-      XP_MESH_RESOURCE_CANDIDATE_BIN="$REMOTE_RUN/xp-resource-candidate" \
-      XP_MESH_RESOURCE_EXPECT_MEMORY_LIMIT=128MiB \
-      "$resource_test_bin" xp_repository_summary_memory_e2e --ignored --nocapture
-  else
-    echo "running 50-peer resource workload for ${MESH_RESOURCE_DURATION}s (xray_pid=$xray_pid, XP memory=128MiB, swap=0)"
-    env \
-      XP_MESH_RESOURCE_MODE=shared-testbox \
-      XP_MESH_RESOURCE_CHILD_CGROUP=1 \
-      XP_MESH_RESOURCE_RUN_ID="$RUN_ID" \
-      XP_MESH_RESOURCE_BASELINE_BIN="$REMOTE_RUN/xp-resource-baseline" \
-      XP_MESH_RESOURCE_CANDIDATE_BIN="$REMOTE_RUN/xp-resource-candidate" \
-      XP_MESH_RESOURCE_SUPPORT_PIDS="$xray_pid" \
-      XP_MESH_RESOURCE_DURATION_SECS="$MESH_RESOURCE_DURATION" \
-      XP_MESH_RESOURCE_EXPECT_MEMORY_LIMIT=128MiB \
-      "$resource_test_bin" --ignored --nocapture
-  fi
+  echo "running 50-peer resource workload for ${MESH_RESOURCE_DURATION}s (xray_pid=$xray_pid, XP memory=128MiB, swap=0)"
+  env \
+    XP_MESH_RESOURCE_MODE=shared-testbox \
+    XP_MESH_RESOURCE_CHILD_CGROUP=1 \
+    XP_MESH_RESOURCE_RUN_ID="$RUN_ID" \
+    XP_MESH_RESOURCE_BASELINE_BIN="$REMOTE_RUN/xp-resource-baseline" \
+    XP_MESH_RESOURCE_CANDIDATE_BIN="$REMOTE_RUN/xp-resource-candidate" \
+    XP_MESH_RESOURCE_SUPPORT_PIDS="$xray_pid" \
+    XP_MESH_RESOURCE_DURATION_SECS="$MESH_RESOURCE_DURATION" \
+    XP_MESH_RESOURCE_EXPECT_MEMORY_LIMIT=128MiB \
+    "$resource_test_bin" --ignored --nocapture
 fi
 REMOTE
 then

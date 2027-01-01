@@ -64,12 +64,11 @@ class CiPerformanceTests(unittest.TestCase):
         # can overlap must queue instead of evicting each other. The group is keyed by
         # ref rather than shared globally: a pull_request sync carries
         # cancel-in-progress=true, and a global group let it cancel the main-branch
-        # resource gate mid-measurement, which is what run 46157450319 recorded.
+        # performance gate mid-measurement, which is what run 46157450319 recorded.
         workflows = SCRIPT_DIR.parent / "workflows"
         for name in (
             "ci-performance.yml",
             "release-performance.yml",
-            "resource-evidence.yml",
         ):
             workflow = (workflows / name).read_text()
             self.assertIn("concurrency:", workflow)
@@ -118,14 +117,10 @@ class CiPerformanceTests(unittest.TestCase):
         self.assertIn('git ls-files -z', timestamp_source)
         self.assertIn('find web/dist -type f -print0', timestamp_source)
         release_build = (workflows / "release-build.yml").read_text()
-        resource = (workflows / "resource-evidence.yml").read_text()
         self.assertIn("normalize Cargo input timestamps", release_build)
-        self.assertIn("normalize Cargo input timestamps before toolchain setup", resource)
-        self.assertIn("normalize Cargo input timestamps after Web build", resource)
         fallback = "if [[ -x .github/scripts/normalize-cargo-input-timestamps.sh ]]"
         self.assertEqual(ci.count(fallback), 5)
         self.assertEqual(release_build.count(fallback), 1)
-        self.assertEqual(resource.count(fallback), 2)
         mihomo = (SCRIPT_DIR / "test-mihomo-fixture.sh").read_text()
         self.assertIn('readonly api_asset_id="481454521"', mihomo)
         self.assertIn('Accept: application/octet-stream', mihomo)
@@ -570,42 +565,6 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("--cache-scope release-perf", text)
         self.assertEqual(text.count("cache_scope: release-perf"), 1)
         self.assertEqual(text.count("--cache-scope release-perf"), 1)
-
-    def test_resource_gate_harness_skips_fat_lto_but_candidate_keeps_it(self):
-        # The candidate binaries are the measured artifact, so they must keep the
-        # full release profile. The test harness only launches that candidate with
-        # Command::new, so its own fat LTO and panic=abort cost dominates its build
-        # without changing any measurement. Measured on a scaled crate: 4.84s of
-        # harness build under release against 0.44s under the resource-gate profile.
-        root = Path(__file__).parents[2]
-        manifest = (root / "Cargo.toml").read_text()
-        self.assertIn('[profile.resource-gate]', manifest)
-        gate = manifest.split('[profile.resource-gate]', 1)[1].split('\n[', 1)[0]
-        self.assertIn('inherits = "release"', gate)
-        self.assertIn("lto = false", gate)
-        # Every extra difference adds another dependency fingerprint set on top of
-        # the rebuild a separate profile already forces.
-        self.assertNotIn("panic", gate)
-        self.assertNotIn("opt-level", gate)
-        release = manifest.split('[profile.release]', 1)[1].split('\n[', 1)[0]
-        self.assertIn('lto = "fat"', release, "the measured candidate must keep fat LTO")
-
-        workflow = (root / ".github/workflows/resource-evidence.yml").read_text()
-        self.assertIn('cargo build --locked --release', workflow)
-        self.assertNotIn('cargo test --locked --release', workflow)
-        self.assertEqual(workflow.count('--profile resource-gate'), 6)
-
-    def test_resource_evidence_restore_prefix_ignores_lockfile_hash(self):
-        # The restore prefix used to repeat hashFiles(Cargo.lock, web/bun.lock), so
-        # any dependency change made it point at a key that did not exist yet and
-        # the 30-minute job compiled from scratch. Seven of the last eight runs
-        # missed for this reason. A stable prefix lets Cargo revalidate a warmer
-        # starting point instead.
-        workflows = Path(__file__).parents[1] / "workflows"
-        text = (workflows / "resource-evidence.yml").read_text()
-        self.assertIn("${{ runner.os }}-resource-evidence-${{ hashFiles(", text)
-        restore = text.split("restore-keys:", 1)[1].split("\n      - name:", 1)[0]
-        self.assertNotIn("hashFiles", restore)
 
     def test_musl_cache_key_is_not_per_commit(self):
         # Keying by target_sha guarantees a cold build for every commit, because

@@ -47,7 +47,7 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - Grafana datasource 模板、provisioning 自动化、告警规则仓库化。
 - 容器节点缺少已注册 `api_base_url` 时的兜底采集入口。
 - 从 History Repository 回放历史到 Prometheus；History Repository 已按 ADR 0062 移除，
-  本主题只发布固定本地缓冲 gauge，不提供历史回放。
+  本主题只发布固定本地缓冲指标（2 个 counter、5 个 gauge），不提供历史回放。
 - 用户、membership、IP、Endpoint 级序列的导出，无论 live 还是回放。
 
 ## Related ADRs
@@ -61,8 +61,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 ### MUST
 
 - REQ-MET-RENDER: `GET /api/metrics` 必须以 `text/plain; version=0.0.4` 返回本节点当前
-  Resource Sample 与固定本地历史缓冲 gauge。资源快照只读取进程内快照；缓冲 gauge 只读取
-  固定本地缓冲计数/容量/丢弃统计，不得触发历史区间聚合、Rollup 计算、Mesh 请求或新的采样。
+  Resource Sample 与固定本地历史缓冲指标（2 个 counter、5 个 gauge）。资源快照只读取进程内快照；
+  缓冲指标只读取进程内计数快照，不得触发 SQLite 聚合、Rollup 计算、Mesh 请求或新的采样。
 - REQ-MET-TARGETS: `GET /api/metrics/targets` 必须以 HTTP SD 文档返回集群 scrape 目标。每个
   节点一个对象，标签携带该节点身份与抓取参数。
 - REQ-MET-AUTH: 两个端点只接受 scrape 凭据。admin token、登录 JWT 与内部签名一律不接受。
@@ -118,7 +118,7 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
   `/api/metrics`。
 - 节点加入或重入后，其目标在下一次目标目录拉取后出现；节点被驱逐后，其目标消失，采集器按
   自身规则判定序列 stale。
-- 采集器只读取瞬时 gauge；趋势、`rate`、聚合与留存全部由采集器侧完成。
+- 采集器读取瞬时 gauge 与累计 counter；趋势、`rate`、聚合与留存全部由采集器侧完成。
 - 运维轮换凭据时逐节点替换哈希并重启，最后更新采集器凭据；先改采集器会反向留出同样的窗口，
   即尚未重启的节点拒绝新明文。摘要缓存不跨进程，重启后旧凭据立即失效；未重启的节点继续接受
   旧凭据。
@@ -129,7 +129,7 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - 凭据错误或缺失：401；与未配置区分，便于定位配置漂移。
 - 校验缓存繁忙：503 `metrics_auth_busy`，采集器本轮抓取失败，不影响 XP 其他功能。
 - 快照尚未产生（节点刚启动）：发布 `xp_metrics_info`、`xp_metrics_capture_suspended` 与
-  本地历史缓冲 gauge，不发布资源 measurement 零值序列。
+  本地历史缓冲指标，不发布资源 measurement 零值序列。
 - 两个节点注册了同一 `api_base_url`：该地址的整批目标被丢弃，并在节点日志记录原因。
 - 节点能力串未上报（滚动升级中）：该节点不进目标目录，不产生 `up=0` 噪音。
 - `resource_domain` 为 `cgroup` 的容器节点：族名与语义相同，measurement 覆盖不同，不可读的
@@ -199,14 +199,15 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
   以 `supervise-daemon` 启动 `docs/ops/openrc/xp-wrapper`。三者共跑
   `.github/scripts/metrics_endpoint_gate.sh`：带 scrape 凭据 200 且含 `xp_metrics_info`、
   `xp_metrics_capture_suspended`、资源族；admin token 与匿名请求 401；无浏览器 CORS；
-  `Cache-Control: no-store`；响应体 ≤ 46592 字节；目标目录为 JSON 数组。
-  128 MiB/no-swap `resource-evidence` 门禁以该 commit 的 SHA 运行并要求通过。
+  `Cache-Control: no-store`；响应体 ≤ 46592 字节；目标目录为 JSON 数组。原 History Repository
+  `resource-evidence` 门禁已随 ADR 0062 退役，不再阻塞发布。
 - VER-MET-EXPOSITION (REQ-MET-DETERMINISTIC, REQ-MET-NO-STORE, REQ-MET-CORS,
   REQ-MET-LABELS): 单元测试断言固定族顺序、`# TYPE` 唯一，以及每条序列的标签名都落在有界集合
   内；路由测试断言两端点无 CORS 头，并断言 `Cache-Control: no-store`。
 - VER-MET-BOUNDARY (REQ-MET-NO-HISTORY, REQ-MET-STATE): 资源渲染器
   `families_are_ordered_and_declared_once` 以相等而非子集比较声明序列，任何新增资源族或重排都会失败；
-  历史缓冲指标由独立 `render_metrics` 测试固定 7 个族与 `store` 标签；`scrape_targets`
+  历史缓冲指标由独立 `render_metrics` 单元测试与完整 `/api/metrics` 路由测试固定 7 个族、
+  2 个 counter / 5 个 gauge 类型与 `store` 标签；`scrape_targets`
   只接收 `&[Node]`、能力闭包与 cluster id，没有 Store、Raft 或历史句柄参数，因此目标目录是
   纯函数式的节点本地派生结果。
 
@@ -223,10 +224,9 @@ REQ-MET-NO-HISTORY, REQ-MET-STATE, REQ-MET-CORS, REQ-MET-DETERMINISTIC, REQ-MET-
 
 - Unit tests: 渲染顺序与转义、缺测省略、capability 映射、SD 过滤与地址推导、凭据缓存状态机。
 - Integration tests: 三种部署形态的端点可达性与错误码由上述 CI 门禁执行，见 M4。
-- Resource: 渲染缓冲以 4 KiB 初始容量构建，只随响应体增长，响应体受契约冻结的 13.5 KiB
-  （13824 字节，追加状态卡片指标后总响应为 46592 字节）上界约束，该上界由形态门禁在真实响应上断言。每次抓取 clone 当前快照一次，
-  其规模受 runtimes 与 filesystems 的结构性上界约束，不随历史或留存增长。128 MiB/no-swap
-  门禁运行的是包含本模块的同一二进制，但抓取负载尚未纳入其工作负载集。
+- Resource: 渲染缓冲以 4 KiB 初始容量构建，只随响应体增长；资源渲染冻结上界为 13.5 KiB
+  （13824 字节），包含状态卡片与本地历史缓冲指标后的总响应上界为 46592 字节，该上界由形态门禁在真实响应上断言。每次抓取 clone 当前快照一次，
+  其规模受 runtimes 与 filesystems 的结构性上界约束，不随历史或留存增长。
 
 ### UI / Storybook
 

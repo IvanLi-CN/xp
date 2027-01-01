@@ -6,6 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
+use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -17,7 +18,7 @@ use crate::{
         Observation, ObservationError, ObservationOutcome, ObservationRollup, ObserverPolicy,
         ObserverPolicyMode, ServiceMonitor, next_slot,
     },
-    uptime_runtime::{AdHocRun, AdHocRunState, CaptureState},
+    uptime_runtime::{AdHocRun, AdHocRunState},
 };
 
 use super::{ApiError, ApiJson, AppState, Items, raft_write};
@@ -185,7 +186,6 @@ pub(super) struct ServiceMonitorStatusResponse {
     partial: bool,
     unreachable_node_ids: Vec<String>,
     freshness_seconds: Option<u64>,
-    capture: CaptureState,
     quality: HistoryQuality,
     observers: Vec<ObserverStatus>,
 }
@@ -246,7 +246,6 @@ pub(super) async fn admin_list_service_monitors(
         store.list_service_monitors()
     };
     let now = now_unix_seconds();
-    let capture = state.uptime.capture_state().await.map_err(storage_error)?;
     let selected = monitors
         .into_iter()
         .filter(|monitor| {
@@ -260,41 +259,47 @@ pub(super) async fn admin_list_service_monitors(
                     .is_some_and(|kind| kind != &monitor.target.kind())
         })
         .collect::<Vec<_>>();
-    let mut items = Vec::with_capacity(selected.len());
-    for monitor in selected {
-        // The status window is read on its own so a large 6h history can never truncate the
-        // newest observations and make the list disagree with `/status`.
-        let snapshot = status::monitor_status_snapshot(&state, &monitor, now, capture).await?;
-        let observations = state
-            .uptime
-            .recent_observations(
-                &monitor.monitor_id,
-                now.saturating_sub(
-                    RECENT_SUMMARY_BUCKET_SECONDS
-                        .saturating_mul(RECENT_SUMMARY_BUCKET_COUNT as u64),
-                ),
-                now,
-                MAX_HISTORY_POINTS.saturating_mul(32),
-            )
-            .await
-            .map_err(storage_error)?;
-        let latest = state
-            .uptime
-            .latest(&monitor.monitor_id)
-            .await
-            .map_err(storage_error)?;
-        let recent_6h =
-            recent_history_summary(&monitor, capture, now, latest.as_ref(), observations);
-        items.push(ServiceMonitorSummary {
-            stale: snapshot.stale,
-            status: snapshot.status,
-            monitor,
-            quality: snapshot.quality,
-            partial: !snapshot.unreachable_node_ids.is_empty(),
-            unreachable_node_ids: snapshot.unreachable_node_ids,
-            recent_6h,
-        });
-    }
+    let items = futures_util::stream::iter(selected.into_iter().map(|monitor| {
+        let state = &state;
+        async move {
+            // The status window is read on its own so a large 6h history can never truncate the
+            // newest observations and make the list disagree with `/status`.
+            let snapshot = status::monitor_status_snapshot(state, &monitor, now).await?;
+            let observations = state
+                .uptime
+                .recent_observations(
+                    &monitor.monitor_id,
+                    now.saturating_sub(
+                        RECENT_SUMMARY_BUCKET_SECONDS
+                            .saturating_mul(RECENT_SUMMARY_BUCKET_COUNT as u64),
+                    ),
+                    now,
+                    MAX_HISTORY_POINTS.saturating_mul(32),
+                )
+                .await
+                .map_err(storage_error)?;
+            let latest = state
+                .uptime
+                .latest(&monitor.monitor_id)
+                .await
+                .map_err(storage_error)?;
+            let recent_6h = recent_history_summary(&monitor, now, latest.as_ref(), observations);
+            Ok::<_, ApiError>(ServiceMonitorSummary {
+                stale: snapshot.stale,
+                status: snapshot.status,
+                monitor,
+                quality: snapshot.quality,
+                partial: !snapshot.unreachable_node_ids.is_empty(),
+                unreachable_node_ids: snapshot.unreachable_node_ids,
+                recent_6h,
+            })
+        }
+    }))
+    .buffered(8)
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(Items { items }))
 }
 
@@ -882,11 +887,6 @@ mod tests {
 
         let summary = recent_history_summary(
             &monitor,
-            CaptureState {
-                suspended: false,
-                pending_observations: 0,
-                pending_bytes: 0,
-            },
             86_430,
             Some(&failure),
             vec![success, failure.clone()],

@@ -16,6 +16,27 @@ pub(crate) const UPTIME_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub(crate) const RESOURCE_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub(crate) const TCP_RETENTION_SECONDS: u64 = 90 * 24 * 60 * 60;
 
+pub(crate) fn current_unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn apply_drop_stats(
+    stats: &mut BufferDropStats,
+    dropped_entries: u64,
+    dropped_bytes: u64,
+    now_unix_seconds: u64,
+) {
+    if dropped_entries == 0 && dropped_bytes == 0 {
+        return;
+    }
+    stats.dropped_entries = stats.dropped_entries.saturating_add(dropped_entries);
+    stats.dropped_bytes = stats.dropped_bytes.saturating_add(dropped_bytes);
+    stats.last_drop_timestamp_seconds = Some(now_unix_seconds);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct HistoryBufferStatus {
     pub store: String,
@@ -173,4 +194,64 @@ pub(crate) fn render_metrics(statuses: &[HistoryBufferStatus]) -> String {
         }
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(
+        store: &str,
+        entries: u64,
+        bytes: u64,
+        dropped: u64,
+        last: Option<u64>,
+    ) -> HistoryBufferStatus {
+        HistoryBufferStatus {
+            store: store.to_owned(),
+            entries,
+            bytes,
+            capacity_entries: 10,
+            capacity_bytes: 1_024,
+            dropped_oldest_total: dropped,
+            dropped_oldest_bytes_total: dropped * 2,
+            last_drop_timestamp_seconds: last,
+            retention_seconds: 60,
+        }
+    }
+
+    #[test]
+    fn render_metrics_freezes_families_types_and_values() {
+        let body = render_metrics(&[
+            status("uptime", 1, 20, 2, Some(100)),
+            status("resource", 3, 40, 0, None),
+            status("tcp", 5, 60, 4, Some(200)),
+        ]);
+        let declared: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .map(|line| line.split(' ').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                "xp_history_buffer_entries",
+                "xp_history_buffer_bytes",
+                "xp_history_buffer_capacity_entries",
+                "xp_history_buffer_capacity_bytes",
+                "xp_history_buffer_dropped_oldest_total",
+                "xp_history_buffer_dropped_oldest_bytes_total",
+                "xp_history_buffer_last_drop_timestamp_seconds",
+            ]
+        );
+        assert!(body.contains("# TYPE xp_history_buffer_entries gauge\n"));
+        assert!(body.contains("# TYPE xp_history_buffer_dropped_oldest_total counter\n"));
+        assert!(body.contains("# TYPE xp_history_buffer_dropped_oldest_bytes_total counter\n"));
+        assert!(body.contains("xp_history_buffer_entries{store=\"uptime\"} 1\n"));
+        assert!(body.contains("xp_history_buffer_bytes{store=\"tcp\"} 60\n"));
+        assert!(body.contains("xp_history_buffer_dropped_oldest_total{store=\"uptime\"} 2\n"));
+        assert!(
+            body.contains("xp_history_buffer_last_drop_timestamp_seconds{store=\"resource\"} 0\n")
+        );
+    }
 }

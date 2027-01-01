@@ -39,11 +39,6 @@ function monitorStatus(monitor: Monitor) {
 		status: "up",
 		stale: false,
 		freshness_seconds: 18,
-		capture: {
-			suspended: false,
-			pending_observations: 0,
-			pending_bytes: 0,
-		},
 		quality: "complete",
 		observers: [
 			{
@@ -82,7 +77,6 @@ function monitorHistory(monitor: Monitor) {
 					successes: 1,
 					failures: 0,
 					unsupported: 0,
-					suspended: 0,
 					latency_count: 1,
 					latency_sum_ms: fixtureCatalog.number.value42(),
 					latency_min_ms: fixtureCatalog.number.value42(),

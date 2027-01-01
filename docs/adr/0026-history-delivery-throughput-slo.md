@@ -3,7 +3,8 @@
 ## Status
 
 Accepted (evidence transport in Decision 6 superseded by
-[ADR 0059](./0059-gha-resource-evidence-release-provenance.md))
+[ADR 0059](./0059-gha-resource-evidence-release-provenance.md); resource-evidence release gate
+retired by ADR 0062)
 
 ## Context
 

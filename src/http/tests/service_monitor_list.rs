@@ -171,6 +171,85 @@ async fn monitor_list_shares_status_with_detail_and_reports_incomplete_slot_as_u
 }
 
 #[tokio::test]
+async fn monitor_status_marks_unreachable_remote_observer_partial() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (app, store, _resource_monitor) =
+        app_with_config(&tmp, ReconcileHandle::noop(), config.clone());
+    let local_node_id = ClusterMetadata::load(tmp.path()).unwrap().node_id;
+    let remote_id = xp_test_fixtures::identifier_ulid_a().to_owned();
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertNode {
+            node: crate::domain::Node {
+                node_id: remote_id.clone(),
+                node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
+                access_host: xp_test_fixtures::label_empty().to_owned(),
+                api_base_url: "https://127.0.0.1:1".to_owned(),
+                quota_limit_bytes: 0,
+                quota_reset: crate::domain::NodeQuotaReset::default(),
+            },
+            join_session: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let observer_set = vec![local_node_id.clone(), remote_id.clone()];
+    let created = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/monitors",
+            json!({
+                "name": "Remote observer",
+                "target": {
+                    "kind": "https",
+                    "url": format!("{}/health", xp_test_fixtures::primary_api_url()),
+                },
+                "interval_seconds": 60,
+                "observer_policy": {
+                    "mode": "include",
+                    "node_ids": observer_set.clone(),
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let monitor_id = body_json(created).await["monitor_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    let slot = now / 60 * 60;
+    let uptime = UptimeHandle::load(&config.data_dir).unwrap();
+    uptime
+        .record(status_observation(
+            &monitor_id,
+            &local_node_id,
+            &observer_set,
+            slot,
+            now,
+            ObservationOutcome::Success,
+        ))
+        .await
+        .unwrap();
+
+    let detail = detail_status(&app, &monitor_id).await;
+    assert_eq!(detail["partial"], true);
+    assert_eq!(detail["unreachable_node_ids"], json!([remote_id]));
+    let item = list_monitor(&app, &monitor_id).await;
+    assert_eq!(item["partial"], true);
+    assert_list_matches_detail(&item, &detail);
+}
+
+#[tokio::test]
 async fn internal_local_monitor_observations_requires_signed_request_and_returns_local_rows() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(tmp.path().to_path_buf());

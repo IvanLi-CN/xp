@@ -89,7 +89,7 @@ fn xp_proxy_snapshot() -> ResourceSnapshot {
 }
 
 #[test]
-fn xp_proxy_role_round_trips_through_the_compact_wire() {
+fn xp_proxy_role_round_trips_through_rollup_accumulator() {
     let mut snapshot = xp_proxy_snapshot();
     snapshot.runtimes[1].state = "managed".to_string();
     snapshot.runtimes[1].capability = Capability::Supported;
@@ -99,15 +99,6 @@ fn xp_proxy_role_round_trips_through_the_compact_wire() {
     let mut accumulator = RollupAccumulator::new();
     assert!(accumulator.add(&snapshot, 60).is_none());
     let rollup = accumulator.add(&snapshot, 120).unwrap();
-    let payload = ResourceHistoryPayload::Rollup {
-        resolution: "1m".to_string(),
-        rollup,
-    };
-    let encoded = serde_json::to_vec(&payload).unwrap();
-    let decoded: ResourceHistoryPayload = serde_json::from_slice(&encoded).unwrap();
-    let ResourceHistoryPayload::Rollup { rollup, .. } = decoded else {
-        panic!("expected rollup payload");
-    };
     assert!(rollup.values.contains_key("xp_proxy.cpu_percent"));
     assert!(rollup.values.contains_key("xp_proxy.pss_bytes"));
 }
@@ -163,108 +154,6 @@ fn rollup_records_expected_and_captured_samples() {
     assert_eq!(value.min, Some(10.0));
     assert_eq!(value.max, Some(20.0));
     assert_eq!(value.mean, Some(15.0));
-}
-
-#[test]
-fn history_payload_budget_is_resolution_specific() {
-    let mut accumulator = RollupAccumulator::new();
-    assert!(accumulator.add(&snapshot(10.0), 60).is_none());
-    assert!(accumulator.add(&snapshot(20.0), 60).is_none());
-    let rollup = accumulator.add(&snapshot(30.0), 120).unwrap();
-    let payload = ResourceHistoryPayload::Rollup {
-        resolution: "1m".to_string(),
-        rollup,
-    };
-    assert!(payload.validate_budget().is_ok());
-    let mut hourly = payload.clone();
-    if let ResourceHistoryPayload::Rollup { resolution, .. } = &mut hourly {
-        *resolution = "1h".to_string();
-    }
-    assert!(hourly.validate_budget().is_ok());
-    let mut invalid = payload;
-    if let ResourceHistoryPayload::Rollup { resolution, .. } = &mut invalid {
-        *resolution = "5m".to_string();
-    }
-    assert_eq!(
-        invalid.validate_budget(),
-        Err("resource_resolution_unsupported")
-    );
-}
-
-#[test]
-fn compact_history_payload_round_trips_unavailable_capabilities() {
-    let mut accumulator = RollupAccumulator::new();
-    assert!(accumulator.add(&snapshot(10.0), 60).is_none());
-    assert!(accumulator.add(&snapshot(20.0), 60).is_none());
-    let rollup = accumulator.add(&snapshot(30.0), 120).unwrap();
-    let payload = ResourceHistoryPayload::Rollup {
-        resolution: "1m".to_string(),
-        rollup,
-    };
-    let encoded = serde_json::to_vec(&payload).unwrap();
-    assert!(encoded.len() <= RESOURCE_MINUTE_PAYLOAD_LIMIT);
-    let decoded: ResourceHistoryPayload = serde_json::from_slice(&encoded).unwrap();
-    let ResourceHistoryPayload::Rollup { rollup, .. } = decoded else {
-        panic!("expected rollup payload");
-    };
-    assert_eq!(
-        rollup.values["domain.cpu_iowait_percent"].capability,
-        Capability::Unsupported
-    );
-    assert_eq!(rollup.values["domain.cpu_busy_percent"].mean, Some(15.0));
-}
-
-#[test]
-fn fully_supported_minute_payload_fits_the_history_budget() {
-    let mut accumulator = RollupAccumulator::new();
-    assert!(accumulator.add(&snapshot(10.0), 60).is_none());
-    assert!(accumulator.add(&snapshot(20.0), 60).is_none());
-    let mut rollup = accumulator.add(&snapshot(30.0), 120).unwrap();
-    for value in rollup.values.values_mut() {
-        *value = RollupValue {
-            min: Some(1.0),
-            mean: Some(2.0),
-            max: Some(3.0),
-            last: Some(4.0),
-            counter_delta: Some(5.0),
-            capability: Capability::Supported,
-        };
-    }
-    // The legacy snapshot omits the xp-proxy role; a native node reports it too.
-    for metric in [
-        "cpu_percent",
-        "rss_bytes",
-        "pss_bytes",
-        "read_bytes_per_second",
-        "write_bytes_per_second",
-        "fd_count",
-        "thread_count",
-    ] {
-        rollup.values.insert(
-            format!("xp_proxy.{metric}"),
-            RollupValue {
-                min: Some(1.0),
-                mean: Some(2.0),
-                max: Some(3.0),
-                last: Some(4.0),
-                counter_delta: Some(5.0),
-                capability: Capability::Supported,
-            },
-        );
-    }
-    let payload = ResourceHistoryPayload::Rollup {
-        resolution: "1m".to_string(),
-        rollup,
-    };
-    let size = payload.encoded_size();
-    assert!(
-        size > 2 * 1024,
-        "expected a fully supported payload above the old 2 KiB budget, got {size}"
-    );
-    assert!(
-        payload.validate_budget().is_ok(),
-        "fully supported payload is {size} bytes"
-    );
 }
 
 #[test]

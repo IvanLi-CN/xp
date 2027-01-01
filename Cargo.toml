@@ -98,23 +98,6 @@ opt-level = "z"
 panic = "abort"
 strip = "symbols"
 
-# The resource gate compiles two kinds of binary. The candidate `xp`/`xp-ops` are
-# measured, so they keep the full release profile above. The test harness only
-# launches that candidate via `Command::new` and asserts on its behaviour, so its
-# own optimization level cannot change what is measured, while fat LTO dominates
-# its build for no benefit.
-#
-# Only lto and codegen-units differ, because every extra difference adds another
-# set of dependency fingerprints. Dependencies still rebuild once per profile:
-# `-C lto` is part of the codegen fingerprint, so a separate profile cannot share
-# them with [profile.release]. That duplicate build is still the cheaper trade --
-# measured on the gate, 1080s of compilation against 1388s when the harness used
-# [profile.release] and paid fat LTO on every test link.
-[profile.resource-gate]
-inherits = "release"
-lto = false
-codegen-units = 16
-
 [dev-dependencies]
 ctor = "0.4"
 tokio-rustls = "0.26"
