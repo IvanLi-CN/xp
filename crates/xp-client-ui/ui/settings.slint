@@ -363,9 +363,12 @@ export component SettingsView inherits Rectangle {
                         HorizontalLayout {
                             alignment: end;
                             spacing: 5px;
+                            padding-top: 3px;
+                            padding-bottom: 3px;
                             if root.allow-lan: Rectangle {
                                 width: 40px;
                                 height: 18px;
+                                y: 2px;
                                 border-radius: 5px;
                                 background: Theme.warn-soft;
                                 Text {
