@@ -5,7 +5,7 @@ use crate::config::{DiagnosticsConfig, DnsConfig, DnsEnhancedMode, SnifferConfig
 use crate::dispatch::Dispatcher;
 use crate::dns_codec::*;
 pub(crate) use crate::dns_codec::{STREAM_LIMIT, UDP_LIMIT};
-use crate::dns_plan::{DnsPlan, DnsServer};
+use crate::dns_plan::{DnsPlan, DnsServer, is_global_unicast};
 use crate::dns_upstream::{build_fake_pool, query_servers};
 use crate::domain_association::DomainAssociation;
 use crate::fake_ip::FakeIpPool;
@@ -72,22 +72,20 @@ impl Drop for InflightGuard<'_> {
 }
 
 impl Resolver {
+    #[cfg(test)]
     pub fn new(upstream: SocketAddr, cache_capacity: usize) -> Self {
-        Self::with_profile(upstream, cache_capacity, ResourceProfile::Soft)
-    }
-
-    /// Builds a resolver whose domain-association table follows the active profile.
-    pub fn with_profile(
-        upstream: SocketAddr,
-        cache_capacity: usize,
-        profile: ResourceProfile,
-    ) -> Self {
-        Self::from_plan(
-            Arc::new(DnsPlan::legacy(upstream, profile)),
-            cache_capacity,
-            profile,
+        let dns = DnsConfig {
+            nameserver: vec![upstream.to_string()],
+            fallback: Vec::new(),
+            cache_max_size: cache_capacity,
+            ..DnsConfig::default()
+        };
+        Self::with_config(
+            &dns,
+            &BTreeMap::new(),
             &SnifferConfig::default(),
-            false,
+            &DiagnosticsConfig::default(),
+            ResourceProfile::Soft,
         )
     }
 
@@ -100,7 +98,7 @@ impl Resolver {
         profile: ResourceProfile,
     ) -> Self {
         Self::from_plan(
-            Arc::new(DnsPlan::from_config(dns, geoip, profile)),
+            Arc::new(DnsPlan::from_config(dns, geoip)),
             dns.cache_max_size,
             profile,
             sniffer,
@@ -139,10 +137,17 @@ impl Resolver {
     ) {
         let previous = self.plan.load_full();
         let range_changed = previous.fake_ip_range != dns.fake_ip_range;
-        let next = Arc::new(DnsPlan::from_config(dns, geoip, profile));
+        let next = Arc::new(DnsPlan::from_config(dns, geoip));
+        let mode_changed = previous.mode != next.mode;
         self.plan.store(next);
         if range_changed {
             *self.fake.lock().expect("fake-ip pool") = build_fake_pool(&dns.fake_ip_range, profile);
+        }
+        if mode_changed
+            && (previous.mode == DnsEnhancedMode::Normal
+                || self.plan.load().mode == DnsEnhancedMode::Normal)
+        {
+            self.domains.clear();
         }
         let capacity = NonZeroUsize::new(dns.cache_max_size.max(16)).expect("capacity");
         {
@@ -226,20 +231,10 @@ impl Resolver {
         self.generation.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
-    pub(crate) fn seed_test_record(&self, name: &str, ip: IpAddr) {
-        let folded = name.trim_end_matches('.').to_ascii_lowercase();
-        let qtype = if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A };
-        self.cache.lock().expect("cache").put(
-            (folded, qtype),
-            CacheEntry {
-                addresses: vec![ip],
-                expires: Instant::now() + Duration::from_secs(60),
-            },
-        );
-    }
-
     pub fn domain_for(&self, address: IpAddr) -> Option<String> {
+        if self.plan.load().mode == DnsEnhancedMode::Normal {
+            return None;
+        }
         self.domains.lookup(address)
     }
 
@@ -310,6 +305,18 @@ impl Resolver {
         name: &str,
         dispatcher: &Arc<Dispatcher>,
     ) -> Option<IpAddr> {
+        self.resolve_direct_hosts(name, dispatcher)
+            .await
+            .into_iter()
+            .next()
+    }
+
+    /// Resolves every address of a direct-dial hostname through `direct-nameserver`.
+    pub async fn resolve_direct_hosts(
+        &self,
+        name: &str,
+        dispatcher: &Arc<Dispatcher>,
+    ) -> Vec<IpAddr> {
         let plan = self.plan.load_full();
         let servers = if plan.direct_follow_policy {
             plan.policy_for(name).cloned().unwrap_or_default()
@@ -326,25 +333,6 @@ impl Resolver {
             .await
     }
 
-    /// Resolves an endpoint hostname through `proxy-server-nameserver(-policy)`.
-    pub async fn resolve_proxy_host(
-        &self,
-        name: &str,
-        dispatcher: &Arc<Dispatcher>,
-    ) -> Option<IpAddr> {
-        let plan = self.plan.load_full();
-        let servers = plan
-            .proxy_policy_for(name)
-            .cloned()
-            .or_else(|| {
-                (!plan.proxy_server_nameserver.is_empty())
-                    .then(|| plan.proxy_server_nameserver.clone())
-            })
-            .unwrap_or_else(|| plan.nameserver.clone());
-        self.resolve_with_servers(name, &servers, &[], dispatcher, plan)
-            .await
-    }
-
     async fn resolve_with_servers(
         &self,
         name: &str,
@@ -352,11 +340,18 @@ impl Resolver {
         fallback: &[DnsServer],
         dispatcher: &Arc<Dispatcher>,
         plan: Arc<DnsPlan>,
-    ) -> Option<IpAddr> {
+    ) -> Vec<IpAddr> {
         let folded = name.trim_end_matches('.').to_ascii_lowercase();
+        if folded.is_empty() {
+            return Vec::new();
+        }
         for qtype in [TYPE_A, TYPE_AAAA] {
-            let query = build_query(next_query_id(), &folded, qtype)?;
-            let parsed = parse_query(&query)?;
+            let Some(query) = build_query(next_query_id(), &folded, qtype) else {
+                continue;
+            };
+            let Some(parsed) = parse_query(&query) else {
+                continue;
+            };
             let mut response = if servers.is_empty() {
                 Err(io::Error::other("no DNS server"))
             } else {
@@ -371,12 +366,12 @@ impl Resolver {
             if let Ok(response) = response
                 && answers_the_question(&query, &parsed, &response)
                 && let Some((addresses, _)) = parse_answers(&response, qtype)
-                && let Some(first) = addresses.first().copied()
+                && !addresses.is_empty()
             {
-                return Some(first);
+                return addresses;
             }
         }
-        None
+        Vec::new()
     }
 
     /// Answers from the cache alone, without taking an upstream permit.
@@ -390,12 +385,15 @@ impl Resolver {
             return None;
         }
         if parsed.qtype == TYPE_SVCB || parsed.qtype == TYPE_HTTPS {
-            if plan.mode == DnsEnhancedMode::FakeIp || plan.legacy_route {
+            if plan.mode == DnsEnhancedMode::FakeIp {
                 return Some(build_response(query, &parsed, &[], 60, limit));
             }
             return None;
         }
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
+            return None;
+        }
+        if plan.mode == DnsEnhancedMode::FakeIp && plan.should_use_fake(&parsed.name) {
             return None;
         }
         let (addresses, ttl) = self.lookup(&parsed.name, parsed.qtype)?;
@@ -419,7 +417,7 @@ impl Resolver {
             return Some(build_error(query, &parsed, 2));
         }
         if parsed.qtype == TYPE_SVCB || parsed.qtype == TYPE_HTTPS {
-            if plan.mode == DnsEnhancedMode::FakeIp || plan.legacy_route {
+            if plan.mode == DnsEnhancedMode::FakeIp {
                 return Some(build_response(query, &parsed, &[], 60, limit));
             }
             return Some(self.forward(query, &parsed, dispatcher, limit).await);
@@ -427,11 +425,13 @@ impl Resolver {
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
             return Some(self.forward(query, &parsed, dispatcher, limit).await);
         }
+        let fake_eligible =
+            plan.mode == DnsEnhancedMode::FakeIp && plan.should_use_fake(&parsed.name);
         if plan.mode == DnsEnhancedMode::FakeIp {
             if parsed.qtype == TYPE_AAAA {
                 return Some(build_response(query, &parsed, &[], 60, limit));
             }
-            if plan.should_use_fake(&parsed.name)
+            if fake_eligible
                 && let Some(ip) = self
                     .fake
                     .lock()
@@ -453,7 +453,9 @@ impl Resolver {
         }
         let key = (parsed.name.clone(), parsed.qtype);
         loop {
-            if let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype) {
+            if !fake_eligible
+                && let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype)
+            {
                 return Some(build_response(query, &parsed, &addresses, ttl, limit));
             }
             let leader = {
@@ -486,7 +488,9 @@ impl Resolver {
             if !still_pending {
                 continue;
             }
-            if let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype) {
+            if !fake_eligible
+                && let Some((addresses, ttl)) = self.lookup(&parsed.name, parsed.qtype)
+            {
                 return Some(build_response(query, &parsed, &addresses, ttl, limit));
             }
             notified.await;
@@ -499,9 +503,10 @@ impl Resolver {
         let mut cache = self.cache.lock().expect("cache");
         let expired = match cache.get(&key) {
             Some(entry) if entry.expires > now => {
-                let left =
-                    u32::try_from(entry.expires.duration_since(now).as_secs()).unwrap_or(MAX_TTL);
-                return Some((entry.addresses.clone(), left.min(MAX_TTL)));
+                let left = u32::try_from(entry.expires.duration_since(now).as_secs())
+                    .unwrap_or(MAX_TTL)
+                    .clamp(MIN_TTL, MAX_TTL);
+                return Some((entry.addresses.clone(), left));
             }
             Some(_) => true,
             None => return None,
@@ -522,9 +527,15 @@ impl Resolver {
         if plan.mode != DnsEnhancedMode::Normal
             && !(plan.mode == DnsEnhancedMode::FakeIp && plan.fake_ip_disable_mapping)
         {
-            let mut mapped = addresses.clone();
+            let mut mapped: Vec<IpAddr> = addresses
+                .iter()
+                .copied()
+                .filter(|address| is_global_unicast(*address))
+                .collect();
             mapped.truncate(MAX_CACHED_ADDRESSES);
-            self.domains.record(name, &mapped);
+            if !mapped.is_empty() {
+                self.domains.record(name, &mapped);
+            }
         }
         self.store_cache(name, qtype, addresses, ttl);
     }

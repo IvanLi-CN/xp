@@ -423,7 +423,8 @@ mod tests {
             "schema_version": 1,
             "tun": {"name": "xp0", "mtu": 1420},
             "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
-            "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+        "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512},
+        "sniffer": {"enable": false}
         }))
         .expect("config")
     }

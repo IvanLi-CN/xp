@@ -34,6 +34,7 @@ impl xp_transport::SocketProtector for NoopProtector {
 pub(crate) enum MockReply {
     Addresses(Vec<IpAddr>, u32),
     Rcode(u8),
+    Mismatch,
 }
 
 pub(crate) struct MockDns {
@@ -72,6 +73,18 @@ where
                     build_response(request, &parsed, &addresses, ttl, UDP_LIMIT)
                 }
                 MockReply::Rcode(rcode) => build_error(request, &parsed, rcode),
+                MockReply::Mismatch => {
+                    let other =
+                        build_query(0x9999, "other.example", parsed.qtype).expect("other query");
+                    let other_parsed = parse_query(&other).expect("other parse");
+                    build_response(
+                        &other,
+                        &other_parsed,
+                        &["203.0.113.66".parse().expect("ip")],
+                        60,
+                        UDP_LIMIT,
+                    )
+                }
             };
             let _ = socket.send_to(&response, peer).await;
         }
@@ -328,18 +341,6 @@ async fn direct_and_proxy_resolver_roles_select_their_servers() {
     );
     assert_eq!(
         resolver
-            .resolve_proxy_host("node.example", &dispatcher)
-            .await,
-        Some("10.0.0.2".parse().unwrap())
-    );
-    assert_eq!(
-        resolver
-            .resolve_proxy_host("a.special.example", &dispatcher)
-            .await,
-        Some("10.0.0.4".parse().unwrap())
-    );
-    assert_eq!(
-        resolver
             .resolve_direct_host("a.corp.example", &dispatcher)
             .await,
         Some("10.0.0.5".parse().unwrap())
@@ -347,7 +348,7 @@ async fn direct_and_proxy_resolver_roles_select_their_servers() {
 }
 
 #[tokio::test]
-async fn enhanced_modes_mapping_filters_and_hot_reload() {
+async fn enhanced_modes_mapping_and_hot_reload() {
     let real = spawn_dns(|_name, qtype| {
         if qtype == TYPE_AAAA {
             Some(MockReply::Addresses(Vec::new(), 60))
@@ -422,24 +423,6 @@ async fn enhanced_modes_mapping_filters_and_hot_reload() {
         Some("fake.example")
     );
 
-    // rule mode evaluates DOMAIN-SUFFIX-style rule entries instead of literal matching.
-    let dns = DnsConfig {
-        enhanced_mode: DnsEnhancedMode::FakeIp,
-        nameserver: vec![format!("127.0.0.1:{}", real.addr.port())],
-        fake_ip_filter: vec!["DOMAIN-SUFFIX,real.example".into()],
-        fake_ip_filter_mode: FakeIpFilterMode::Rule,
-        ..DnsConfig::default()
-    };
-    let rule_resolver = resolver_for(&dns, &BTreeMap::new());
-    let filtered = rule_resolver
-        .answer(&a_query("a.real.example"), &dispatcher, UDP_LIMIT)
-        .await
-        .expect("rule filtered");
-    assert_eq!(
-        first_ip(&filtered, TYPE_A),
-        Some("198.51.100.7".parse().unwrap())
-    );
-
     // Hot reload clears answers but preserves the fake pool/mapping unless range changes.
     let generation = resolver.cache_generation();
     let mut reloaded = dns.clone();
@@ -478,6 +461,42 @@ async fn enhanced_modes_mapping_filters_and_hot_reload() {
     let ip = first_ip(&response, TYPE_A).expect("nomap ip");
     assert_eq!(resolver.fake_domain(ip).as_deref(), Some("nomap.example"));
     assert!(resolver.domain_for(ip).is_none());
+}
+
+#[tokio::test]
+async fn fake_ip_filter_modes() {
+    let real = spawn_dns(|_name, qtype| {
+        if qtype == TYPE_AAAA {
+            Some(MockReply::Addresses(Vec::new(), 60))
+        } else {
+            Some(answer_ip("198.51.100.7"))
+        }
+    })
+    .await;
+    let dispatcher = dispatcher_for(&config_with(
+        DnsConfig::default(),
+        SnifferConfig::default(),
+        Vec::new(),
+    ))
+    .await;
+
+    // rule mode evaluates DOMAIN-SUFFIX-style rule entries instead of literal matching.
+    let dns = DnsConfig {
+        enhanced_mode: DnsEnhancedMode::FakeIp,
+        nameserver: vec![format!("127.0.0.1:{}", real.addr.port())],
+        fake_ip_filter: vec!["DOMAIN-SUFFIX,real.example".into()],
+        fake_ip_filter_mode: FakeIpFilterMode::Rule,
+        ..DnsConfig::default()
+    };
+    let rule_resolver = resolver_for(&dns, &BTreeMap::new());
+    let filtered = rule_resolver
+        .answer(&a_query("a.real.example"), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("rule filtered");
+    assert_eq!(
+        first_ip(&filtered, TYPE_A),
+        Some("198.51.100.7".parse().unwrap())
+    );
 
     // whitelist mode only fakes matching domains; others use the real answer.
     let dns = DnsConfig {
@@ -506,7 +525,7 @@ async fn enhanced_modes_mapping_filters_and_hot_reload() {
     );
 }
 
-async fn echo_origin() -> SocketAddr {
+pub(crate) async fn echo_origin() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let addr = listener.local_addr().expect("echo addr");
     tokio::spawn(async move {
@@ -810,28 +829,33 @@ async fn flow_decision_flag_reloads_and_is_off_by_default() {
 
 #[tokio::test]
 async fn snapshot_proxy_resolution_uses_policy_and_default_nameserver() {
-    let mock = spawn_dns(|name, qtype| {
+    let default_ns = spawn_dns(|name, qtype| {
         if qtype == TYPE_AAAA {
             return Some(MockReply::Addresses(Vec::new(), 60));
         }
-        match name {
-            "dns.node.internal" | "node.example" => Some(answer_ip("127.0.0.1")),
-            _ => Some(answer_ip("127.0.0.2")),
+        if name == "dns.node.internal" {
+            Some(answer_ip("127.0.0.1"))
+        } else {
+            Some(answer_ip("127.0.0.2"))
         }
     })
     .await;
+    let policy_ns = spawn_dns(answer_server("127.0.0.1")).await;
+    let proxy_ns = spawn_dns(answer_server("127.0.0.3")).await;
     let mut config = config_with(DnsConfig::default(), SnifferConfig::default(), Vec::new());
-    config.dns.default_nameserver = vec![format!("127.0.0.1:{}", mock.addr.port())];
-    config.dns.proxy_server_nameserver = vec![format!("127.0.0.1:{}", mock.addr.port())];
+    config.dns.default_nameserver = vec![format!("127.0.0.1:{}", default_ns.addr.port())];
+    config.dns.proxy_server_nameserver = vec![format!("127.0.0.1:{}", proxy_ns.addr.port())];
     config.dns.proxy_server_nameserver_policy = BTreeMap::from([(
         "+.node.example".to_owned(),
-        vec![format!("dns.node.internal:{}", mock.addr.port())],
+        vec![format!("dns.node.internal:{}", policy_ns.addr.port())],
     )]);
     let address = crate::config::resolve_address(&config, "node.example:8443")
         .await
         .expect("proxy resolution");
     assert_eq!(address, "127.0.0.1:8443".parse::<SocketAddr>().unwrap());
-    assert!(mock.queries.load(Ordering::SeqCst) >= 2);
+    assert!(default_ns.queries.load(Ordering::SeqCst) >= 1);
+    assert!(policy_ns.queries.load(Ordering::SeqCst) >= 1);
+    assert_eq!(proxy_ns.queries.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

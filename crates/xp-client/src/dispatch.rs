@@ -1,5 +1,6 @@
 //! Flow dispatch: every accepted socket becomes one routed outbound flow (ADR 0050).
 
+use crate::dns::Resolver;
 use crate::policy_groups::RouteDecision;
 use crate::routing::{CompiledRouting, FlowContext, PolicyTarget, ResolvedTarget, RoutingMode};
 use arc_swap::ArcSwap;
@@ -399,6 +400,7 @@ impl RoutingSnapshot {
 pub struct Dispatcher {
     snapshot: ArcSwap<RoutingSnapshot>,
     changed: Arc<Notify>,
+    resolver: OnceLock<Arc<Resolver>>,
 }
 
 impl Dispatcher {
@@ -406,7 +408,13 @@ impl Dispatcher {
         Self {
             snapshot: ArcSwap::from_pointee(snapshot),
             changed: Arc::new(Notify::new()),
+            resolver: OnceLock::new(),
         }
+    }
+
+    /// Attaches the runtime resolver so DIRECT dials use `direct-nameserver(-policy)`.
+    pub fn set_resolver(&self, resolver: Arc<Resolver>) {
+        let _ = self.resolver.set(resolver);
     }
 
     /// Installs a new snapshot for subsequent dials. Returns true when the selected endpoint
@@ -431,28 +439,9 @@ impl Dispatcher {
         self.snapshot.load_full().reset_pools().await;
     }
 
-    /// Opens one already-decided flow using the snapshot that chose its path.
-    pub async fn connect_routed(
-        &self,
-        snapshot: &RoutingSnapshot,
-        target: &Target,
-        decision: ResolvedTarget,
-    ) -> io::Result<Flow> {
-        self.connect_routed_flow(
-            snapshot,
-            target,
-            &RouteDecision {
-                target: decision,
-                dynamic_groups: Vec::new(),
-            },
-            None,
-        )
-        .await
-    }
-
     /// Opens one routed flow, reporting dial outcomes to dynamic groups and honoring local DNS.
     pub async fn connect_routed_flow(
-        &self,
+        self: &Arc<Self>,
         snapshot: &RoutingSnapshot,
         target: &Target,
         decision: &RouteDecision,
@@ -460,6 +449,30 @@ impl Dispatcher {
     ) -> io::Result<Flow> {
         match &decision.target {
             ResolvedTarget::Direct => {
+                let host = target
+                    .host
+                    .strip_prefix('[')
+                    .and_then(|value| value.strip_suffix(']'))
+                    .unwrap_or(&target.host);
+                if host.parse::<IpAddr>().is_err()
+                    && let Some(resolver) = self.resolver.get()
+                {
+                    let resolved = resolver.resolve_direct_hosts(host, self).await;
+                    if !resolved.is_empty() {
+                        let addresses: Vec<SocketAddr> = resolved
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, target.port))
+                            .collect();
+                        return direct_connect_addresses_with_timeout(
+                            &addresses,
+                            host,
+                            snapshot.protector.as_deref(),
+                            DIRECT_DIAL_TIMEOUT,
+                            Some(DIRECT_DIAL_TIMEOUT),
+                        )
+                        .await;
+                    }
+                }
                 direct_connect_with_fallback(
                     target,
                     fallback_direct_ip,
@@ -589,22 +602,7 @@ impl Dispatcher {
                 )
                 .await
             }
-            DnsEgress::Rules => {
-                let context = FlowContext {
-                    dest: target.host.parse::<IpAddr>().ok(),
-                    port: target.port,
-                    domain: None,
-                    sniff_host: None,
-                    src: None,
-                    src_port: None,
-                    network: "tcp",
-                    inbound: "DNS",
-                    process: None,
-                };
-                let decision = snapshot.decide_routed(&context);
-                self.connect_routed_flow(&snapshot, target, &decision, None)
-                    .await
-            }
+            DnsEgress::Rules => self.connect_dns(target).await,
             DnsEgress::Proxy(name) => {
                 let resolved = if name == "DIRECT" {
                     ResolvedTarget::Direct

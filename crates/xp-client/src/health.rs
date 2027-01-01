@@ -152,11 +152,17 @@ struct ProbeOutcome {
 }
 
 pub async fn run(dispatcher: Arc<Dispatcher>, resolver: Arc<Resolver>) {
+    let probe_dispatcher = Arc::clone(&dispatcher);
+    let probe_resolver = Arc::clone(&resolver);
     run_with_prober_detailed(
         dispatcher,
         resolver,
         Duration::from_millis(FAST_RECHECK_DELAY_MS),
-        |snapshot, target| async move { execute_probe(&snapshot, &target).await },
+        move |snapshot, target| {
+            let dispatcher = Arc::clone(&probe_dispatcher);
+            let resolver = Arc::clone(&probe_resolver);
+            async move { execute_probe(&snapshot, &target, &dispatcher, &resolver).await }
+        },
     )
     .await;
 }
@@ -623,7 +629,12 @@ where
     rechecks
 }
 
-async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> ProbeOutcome {
+async fn execute_probe(
+    snapshot: &RoutingSnapshot,
+    target: &ProbeTarget,
+    dispatcher: &Arc<Dispatcher>,
+    resolver: &Arc<Resolver>,
+) -> ProbeOutcome {
     let direct = target.endpoint_id == DIRECT_PROBE_ID;
     let pool = if direct {
         None
@@ -645,7 +656,9 @@ async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> Prob
         if let Some(pool) = &pool {
             return probe_pool_url(pool, &target.url, &host, port).await;
         }
-        let Some(addresses) = resolve_direct_probe(&host, port, snapshot).await else {
+        let Some(addresses) =
+            resolve_direct_probe(&host, port, snapshot, dispatcher, resolver).await
+        else {
             return Err("direct dns resolve failed".to_owned());
         };
         let mut tasks = JoinSet::new();
@@ -868,22 +881,32 @@ async fn resolve_direct_probe(
     host: &str,
     port: u16,
     snapshot: &RoutingSnapshot,
+    dispatcher: &Arc<Dispatcher>,
+    resolver: &Arc<Resolver>,
 ) -> Option<Vec<SocketAddr>> {
     let addresses = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
-    } else if snapshot.protector.is_some() {
-        crate::dns::resolve_host_protected(
-            host,
-            snapshot.direct_dns_upstream,
-            snapshot.protector.as_deref(),
-        )
-        .await
-        .ok()?
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect()
     } else {
-        resolve(host, port).await
+        let resolved = resolver.resolve_direct_hosts(host, dispatcher).await;
+        if !resolved.is_empty() {
+            resolved
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        } else if snapshot.protector.is_some() {
+            crate::dns::resolve_host_protected(
+                host,
+                snapshot.direct_dns_upstream,
+                snapshot.protector.as_deref(),
+            )
+            .await
+            .ok()?
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+        } else {
+            resolve(host, port).await
+        }
     };
     if addresses.is_empty()
         || addresses

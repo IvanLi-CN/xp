@@ -105,7 +105,12 @@ Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。DNS �
   "wan_iface": "wan",
   "tun": { "name": "xp0", "mtu": 1420 },
   "limits": { "max_connections": 256, "tcp_buffer_kib": 8 },
-  "dns": { "enhanced-mode": "redir-host", "nameserver": ["1.1.1.1:53"], "cache-max-size": 512 },
+  "dns": {
+    "enhanced-mode": "redir-host",
+    "nameserver": ["223.5.5.5:53"],
+    "fallback": ["1.1.1.1:53"],
+    "cache-max-size": 512
+  },
   "endpoints": [
     {
       "id": "edge",

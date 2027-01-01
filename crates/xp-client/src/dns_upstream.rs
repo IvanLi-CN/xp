@@ -29,11 +29,26 @@ pub(crate) async fn resolve_dns_server_addr(
     if let Ok(ip) = server.host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, server.port));
     }
+    let key = (server.host.clone(), server.port);
+    if let Some(address) = plan
+        .server_addr_cache
+        .lock()
+        .expect("dns server cache")
+        .get(&key)
+        .copied()
+    {
+        return Ok(address);
+    }
     let mut last = None;
     for bootstrap in &plan.default_nameserver {
         match resolve_host_protected(&server.host, *bootstrap, protector).await {
             Ok(addresses) if !addresses.is_empty() => {
-                return Ok(SocketAddr::new(addresses[0], server.port));
+                let address = SocketAddr::new(addresses[0], server.port);
+                plan.server_addr_cache
+                    .lock()
+                    .expect("dns server cache")
+                    .insert(key, address);
+                return Ok(address);
             }
             Ok(_) => {}
             Err(error) => last = Some(error),
@@ -57,12 +72,13 @@ pub(crate) async fn query_servers(
         return Err(io::Error::other("no DNS server configured"));
     }
     if servers.len() == 1 {
-        return tokio::time::timeout(
+        let response = tokio::time::timeout(
             UPSTREAM_TIMEOUT,
             query_server_plan(plan, servers[0].clone(), query.to_vec(), dispatcher.clone()),
         )
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))??;
+        return validate_response(query, &response);
     }
     let mut set = JoinSet::new();
     for server in servers {
@@ -82,26 +98,38 @@ pub(crate) async fn query_servers(
     let mut last = None;
     while let Some(result) = set.join_next().await {
         match result {
-            Ok(Ok(response)) => {
-                let Some(parsed) = parse_query(query) else {
-                    set.abort_all();
-                    return Ok(response);
-                };
-                let rcode = response.get(3).map_or(0, |byte| byte & 0x0f);
-                if answers_the_question(query, &parsed, &response) && matches!(rcode, 0 | 3) {
+            Ok(Ok(response)) => match validate_response(query, &response) {
+                Ok(response) => {
                     set.abort_all();
                     return Ok(response);
                 }
-                last = Some(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "dns response did not answer the query",
-                ));
-            }
+                Err(error) => last = Some(error),
+            },
             Ok(Err(error)) => last = Some(error),
             Err(error) => last = Some(io::Error::other(error)),
         }
     }
     Err(last.unwrap_or_else(|| io::Error::other("all DNS servers failed")))
+}
+
+fn validate_response(query: &[u8], response: &[u8]) -> io::Result<Vec<u8>> {
+    let Some(parsed) = parse_query(query) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid dns query",
+        ));
+    };
+    if !answers_the_question(query, &parsed, response) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dns response did not answer the query",
+        ));
+    }
+    let rcode = response.get(3).map_or(0, |byte| byte & 0x0f);
+    if !matches!(rcode, 0 | 3) {
+        return Err(io::Error::other(format!("dns upstream rcode {rcode}")));
+    }
+    Ok(response.to_vec())
 }
 
 pub(crate) async fn query_server_plan(
@@ -114,10 +142,6 @@ pub(crate) async fn query_server_plan(
     let protector = snapshot.protector.as_deref();
     let addr = resolve_dns_server_addr(&server, &plan, protector).await?;
     let target = Target::new(addr.ip().to_string(), addr.port());
-    if plan.legacy_route {
-        let flow = dispatcher.connect_dns(&target).await?;
-        return tcp_dns_exchange(flow, &query).await;
-    }
     if matches!(server.egress, DnsEgress::Direct) && !server.tcp_only {
         match direct_udp_exchange(addr, &query, protector).await {
             Ok(response) if response.get(2).is_some_and(|byte| byte & 0x02 != 0) => {

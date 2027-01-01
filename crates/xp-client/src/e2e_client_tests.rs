@@ -358,7 +358,7 @@ async fn persisted_shell_prefs_and_hard_profile_roundtrip() {
     assert!(view.launch_at_login);
     assert!(view.low_memory_hard);
     assert_eq!(view.bootstrap_dns, "223.5.5.5:53");
-    assert_eq!(view.tunnel_dns, "1.1.1.1:53");
+    assert_eq!(view.tunnel_dns, "223.5.5.5:53");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -2,6 +2,24 @@
 
 use super::*;
 
+impl Resolver {
+    pub(crate) fn seed_test_record(&self, name: &str, ip: IpAddr) {
+        let folded = name.trim_end_matches('.').to_ascii_lowercase();
+        let qtype = if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A };
+        self.cache.lock().expect("cache").put(
+            (folded, qtype),
+            CacheEntry {
+                addresses: vec![ip],
+                expires: Instant::now() + Duration::from_secs(60),
+            },
+        );
+    }
+
+    pub(crate) fn seed_test_mapping(&self, name: &str, ip: IpAddr) {
+        self.domains.record(name, &[ip]);
+    }
+}
+
 /// Adds the OPT pseudo-record an EDNS0 resolver puts in its query.
 fn edns_query(name: &str, qtype: u16, payload: u16) -> Vec<u8> {
     let mut message = query(name, qtype);
@@ -60,6 +78,54 @@ fn clear_cache_preserves_domain_association_until_ttl() {
     assert_eq!(resolver.domain_for(ip).as_deref(), Some("cn.example"));
     resolver.clear();
     assert!(resolver.domain_for(ip).is_none());
+}
+
+#[test]
+fn mapping_ignores_non_global_unicast_answers() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    resolver.store(
+        "private.example",
+        TYPE_A,
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+        60,
+    );
+    assert!(
+        resolver
+            .domain_for(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            .is_none()
+    );
+    resolver.store(
+        "public.example",
+        TYPE_A,
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))],
+        60,
+    );
+    assert_eq!(
+        resolver
+            .domain_for(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)))
+            .as_deref(),
+        Some("public.example")
+    );
+}
+
+#[test]
+fn cached_ttl_never_rounds_down_to_zero() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    resolver.store(
+        "soon.example",
+        TYPE_A,
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))],
+        60,
+    );
+    {
+        let mut cache = resolver.cache.lock().expect("cache");
+        let entry = cache
+            .get_mut(&("soon.example".to_owned(), TYPE_A))
+            .expect("cached");
+        entry.expires = Instant::now() + Duration::from_millis(10);
+    }
+    let (_, ttl) = resolver.lookup("soon.example", TYPE_A).expect("hit");
+    assert_eq!(ttl, MIN_TTL);
 }
 
 #[test]
@@ -343,7 +409,16 @@ fn expired_answers_do_not_evict_live_entries() {
 
 #[test]
 fn svcb_and_https_queries_return_instant_empty_noerror() {
-    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    let resolver = Resolver::with_config(
+        &DnsConfig {
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            ..DnsConfig::default()
+        },
+        &BTreeMap::new(),
+        &SnifferConfig::default(),
+        &DiagnosticsConfig::default(),
+        ResourceProfile::Soft,
+    );
     for qtype in [TYPE_SVCB, TYPE_HTTPS] {
         let q = query("example.com", qtype);
         let resp = resolver
@@ -446,8 +521,7 @@ async fn resolve_host_protected_returns_promptly_on_aaaa_nodata() {
 
 #[tokio::test]
 async fn fake_ip_mode_answers_fake_ttl_and_empty_aaaa_svcb() {
-    use crate::config::{ClientConfig, DnsConfig, DnsEnhancedMode};
-    use crate::routing::RoutingMode;
+    use crate::config::{DnsConfig, DnsEnhancedMode};
     use std::collections::BTreeMap;
 
     let dns = DnsConfig {
@@ -463,35 +537,11 @@ async fn fake_ip_mode_answers_fake_ttl_and_empty_aaaa_svcb() {
         &Default::default(),
         ResourceProfile::Soft,
     );
-    let config = ClientConfig {
-        schema_version: 1,
-        wan_iface: None,
-        tun: crate::config::TunConfig {
-            name: "xp0".into(),
-            mtu: 1420,
-        },
-        limits: crate::config::LimitsConfig {
-            max_connections: 64,
-            tcp_buffer_kib: 8,
-        },
-        dns: DnsConfig::default(),
-        sniffer: Default::default(),
-        diagnostics: Default::default(),
-        server: None,
-        endpoints: Vec::new(),
-        selected: String::new(),
-        subscription: None,
-        projection: None,
-        reality_private_key: None,
-        vlan_peer_private_key: None,
-        vlan_peer_name: None,
-        vlan_mounts: BTreeMap::new(),
-        ingress: None,
-        routing: crate::routing::RoutingConfig {
-            mode: RoutingMode::Direct,
-            ..Default::default()
-        },
-    };
+    let config = crate::dns_integration_tests::config_with(
+        DnsConfig::default(),
+        Default::default(),
+        Vec::new(),
+    );
     let snapshot = crate::config::build_routing_snapshot(&config, ResourceProfile::Soft)
         .await
         .expect("snapshot");

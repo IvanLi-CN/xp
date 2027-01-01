@@ -104,6 +104,7 @@ impl ClientRuntime {
             &config.diagnostics,
             options.profile,
         ));
+        dispatcher.set_resolver(Arc::clone(&resolver));
         let vlan_priority_cidrs = options
             .vlan_priority_cidrs
             .unwrap_or_else(local_proxy::empty_vlan_priority_cidrs);
@@ -286,11 +287,11 @@ impl ClientRuntime {
         drop(active);
         let endpoint_changed = self.dispatcher.replace(staged.snapshot);
         if endpoint_changed {
-            self.resolver.clear_cache();
+            self.resolver.clear();
         }
         crate::client_log::info(format!(
             "runtime activated generation={generation} mode={mode:?} pools={pools} \
-             dns_route={dns_route} dns_cache_cleared={}",
+             dns_route={dns_route} dns_state_cleared={}",
             dns_changed || endpoint_changed
         ));
         self.generation.store(generation, Ordering::SeqCst);
@@ -320,7 +321,7 @@ impl ClientRuntime {
         crate::client_log::info(
             "runtime network changed: resetting pools, dns cache, and health state",
         );
-        self.resolver.clear_cache();
+        self.resolver.clear();
         self.dispatcher.reset_pools().await;
         let generation = self
             .prepare_inner(config, true, false, protector.clone())

@@ -28,8 +28,10 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      `proxy-server-nameserver-policy`、`direct-nameserver`、`direct-nameserver-follow-policy`、
      `respect-rules`、`fake-ip-range`、`fake-ip-ttl`、`fake-ip-filter`、`fake-ip-filter-mode`、
      `fake-ip-disable-mapping`、`cache-max-size`；旧 `dns.upstream`、`dns.bootstrap_upstream`、
-     `dns.cache_entries` 仅作为加载时迁移输入，其中 `bootstrap_upstream` 同时映射到 `proxy-server-nameserver` 与
-     `direct-nameserver`。
+     `dns.cache_entries` 仅作为加载时迁移输入，其中 `bootstrap_upstream` 同时映射到 `nameserver`、
+     `proxy-server-nameserver` 与 `direct-nameserver`，`upstream` 迁移为 `fallback`（无 bootstrap 时默认
+     `nameserver` 为 `223.5.5.5:53`）；终端与 OpenWrt 默认配置显式使用 `nameserver: 223.5.5.5:53` 与
+     `fallback: 1.1.1.1:53`，库默认 `nameserver` 同为 `223.5.5.5:53`、`fallback` 为空。
    - `nameserver`/`fallback`/`nameserver-policy` 的上游连接默认直连，不经过规则或代理；套接字必须受
      `SocketProtector` 保护，TUN 模式下未完成保护即 fail-closed。`respect-rules: true` 仅让上述列表中未带显式
      fragment 的条目按规则选择出口；`#RULES` 与 `#<proxy|group>`/`#DIRECT` fragment 显式指定出口。任一
@@ -53,8 +55,9 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      首个成功答案胜出；非 A/AAAA/CNAME 查询只走 `nameserver-policy` 或主 `nameserver`。应答缓存遵循产品规范：
      TTL 0 不进入缓存，命中只公布实际剩余 TTL 并夹在 1..3600，过期记录不续长；不采用 Mihomo 的
      stale-while-revalidate 与 5 秒 `SERVFAIL` 缓存。
-   - `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应 `geoip-code`（默认 `cn`）表；本地配置缺表时校验失败，Mihomo
-     profile 导入时补充拉取对应国家表。上游失败返回 `SERVFAIL`。
+   - `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应 `geoip-code`（默认 `cn`）表；本地配置缺表且未配置
+     `fallback` 时校验失败，配置了 `fallback` 时缺表仅停用 geoip 过滤，待表加载后生效；Mihomo profile 导入时补充拉取对应国家表。
+     上游失败返回 `SERVFAIL`。
    - 解析器角色拆分为 `DefaultResolver`（`nameserver`+`fallback`+`nameserver-policy`，用于规则 GEOIP 懒解析、fake-ip 真
      实解析与未配置 direct 解析器时的 DIRECT 拨号）、`DirectHostResolver`（`direct-nameserver` 优先，否则
      `DefaultResolver`，`direct-nameserver-follow-policy` 决定是否复用 `nameserver-policy`，用于 DIRECT 出站拨号与
@@ -83,13 +86,14 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
 3. **嗅探前移与规则匹配语义**：
    - 处理顺序为 `preHandle` → 嗅探 → `resolveMetadata`/GEOIP → 规则匹配 → 拨号。嗅探仅处理 TCP，支持 TLS ClientHello SNI、
      HTTP/1 `Host`/absolute-URI 与 HTTP/2 `:authority`（HPACK）；不实现 QUIC 嗅探与 UDP 中继。
-   - `sniffer` 字段与默认值对齐 Mihomo：`enable` 默认 false（终端产品默认配置为 true）、`override-destination` 默认
+   - `sniffer` 字段与默认值对齐 Mihomo：库 `SnifferConfig::default()` 的 `enable` 默认 false，但 `ClientConfig`
+     缺少 `sniffer` 字段时默认启用（兼容已有 rule/TUN 配置），终端产品默认配置也显式启用；`override-destination` 默认
      true、`force-dns-mapping` 默认 true、`parse-pure-ip` 默认 true、`sniff.TLS` 默认端口 443、`sniff.HTTP` 默认端口
      80、协议级 `override-destination`、`skip-domain`、`force-domain`、`skip-src-address`、
      `skip-dst-address`。
      `shouldOverride` 按 Mihomo 判定：`skip-src-address`/`skip-dst-address` 命中为 false；`Host` 为空且
-     `parse-pure-ip` 为 true；`DNSMapping` 且 `force-dns-mapping` 为 true；`force-domain` 命中 Host；
-     否则 false。
+     `parse-pure-ip` 为 true 时仍遵循全局/协议级 `override-destination`；`DNSMapping` 且 `force-dns-mapping`
+     为 true；`force-domain` 命中 Host；否则 false。
      `skip-domain` 在嗅探成功后拒绝替换（已读取首字节）。嗅探失败缓存为 LRU 128、年龄 600 秒，同目的超过 5 次失败
      后跳过（`force-domain` 除外）。
    - 嗅探成功记录 `sniff_host`；`override-destination` 为 true（全局或协议级）时令 `Host = sniff_host` 并清空目的 IP，

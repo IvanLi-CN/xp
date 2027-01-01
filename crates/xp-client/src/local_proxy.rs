@@ -205,6 +205,7 @@ fn spawn_tokio_listener(
     vlan_cidrs: VlanPriorityCidrs,
     vlan_dialer: VlanDialerSlot,
 ) -> LocalProxyHandle {
+    dispatcher.set_resolver(Arc::clone(&resolver));
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut handlers = tokio::task::JoinSet::new();

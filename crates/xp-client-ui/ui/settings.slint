@@ -478,7 +478,7 @@ export component SettingsView inherits Rectangle {
                                 }
                             }
                             Text {
-                                text: "当前仅转发 TCP 与隧道内 DNS，不包含非 DNS UDP 中继。";
+                                text: "当前仅转发 TCP，DNS 由客户端本地解析；不支持非 DNS UDP 中继与 QUIC。";
                                 color: Theme.fg-soft;
                                 font-size: 11px;
                                 wrap: word-wrap;

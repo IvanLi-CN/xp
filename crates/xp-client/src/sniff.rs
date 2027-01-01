@@ -123,9 +123,16 @@ impl Sniffer {
         if sniffed_domain.is_some_and(|domain| self.force_domain(domain)) {
             return true;
         }
+        let protocol_override = sniffed
+            .and_then(|(_, source)| match source {
+                "tls" => self.config.sniff.tls.override_destination,
+                "http" | "http2" => self.config.sniff.http.override_destination,
+                _ => None,
+            })
+            .unwrap_or(self.config.override_destination);
         if host.is_none() {
             if self.config.parse_pure_ip && dest_is_ip {
-                return true;
+                return protocol_override;
             }
             if self.config.force_dns_mapping && has_mapping {
                 return true;
@@ -140,12 +147,7 @@ impl Sniffer {
                 return true;
             }
         }
-        let protocol_override = sniffed.and_then(|(_, source)| match source {
-            "tls" => self.config.sniff.tls.override_destination,
-            "http" | "http2" => self.config.sniff.http.override_destination,
-            _ => None,
-        });
-        protocol_override.unwrap_or(self.config.override_destination)
+        protocol_override
     }
 
     pub(crate) fn failure_skipped(&self, key: &str) -> bool {
@@ -260,26 +262,44 @@ fn sniff_tls(prefix: &[u8]) -> SniffOutcome {
     if prefix[0] != 0x16 {
         return SniffOutcome::none();
     }
-    if prefix.len() < 5 {
-        return SniffOutcome::need_more();
+    let mut handshake = Vec::new();
+    let mut body_len = None;
+    let mut offset = 0usize;
+    loop {
+        if prefix.len() < offset + 5 {
+            return SniffOutcome::need_more();
+        }
+        if prefix[offset] != 0x16 {
+            return SniffOutcome::none();
+        }
+        if prefix[offset + 1] != 0x03 {
+            return SniffOutcome::none();
+        }
+        let record_len = u16::from_be_bytes([prefix[offset + 3], prefix[offset + 4]]) as usize;
+        if prefix.len() < offset + 5 + record_len {
+            return SniffOutcome::need_more();
+        }
+        let record = &prefix[offset + 5..offset + 5 + record_len];
+        handshake.extend_from_slice(record);
+        offset += 5 + record_len;
+        if body_len.is_none() && handshake.len() >= 4 {
+            if handshake[0] != 0x01 {
+                return SniffOutcome::none();
+            }
+            body_len =
+                Some(u32::from_be_bytes([0, handshake[1], handshake[2], handshake[3]]) as usize);
+        }
+        if let Some(len) = body_len
+            && handshake.len() >= 4 + len
+        {
+            break;
+        }
+        if offset >= prefix.len() {
+            return SniffOutcome::need_more();
+        }
     }
-    if prefix[1] != 0x03 {
-        return SniffOutcome::none();
-    }
-    let record_len = u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
-    if prefix.len() < 5 + record_len {
-        return SniffOutcome::need_more();
-    }
-    let record = &prefix[5..5 + record_len];
-    if record.len() < 4 || record[0] != 0x01 {
-        return SniffOutcome::none();
-    }
-    let body_len = u32::from_be_bytes([0, record[1], record[2], record[3]]) as usize;
-    let body = &record[4..];
-    if body.len() < body_len {
-        return SniffOutcome::need_more();
-    }
-    let body = &body[..body_len];
+    let body_len = body_len.unwrap_or_default();
+    let body = &handshake[4..4 + body_len];
     if body.len() < 34 {
         return SniffOutcome::none();
     }
@@ -665,6 +685,42 @@ mod tests {
         assert_eq!(outcome.source, Some("tls"));
     }
 
+    #[test]
+    fn parses_tls_client_hello_split_across_records() {
+        let mut hello = vec![0x16, 0x03, 0x01];
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        let sni = b"split.example.com";
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&0u16.to_be_bytes());
+        ext.extend_from_slice(&((sni.len() + 5) as u16).to_be_bytes());
+        ext.extend_from_slice(&((sni.len() + 3) as u16).to_be_bytes());
+        ext.push(0);
+        ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        ext.extend_from_slice(sni);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut handshake = vec![0x01, 0, 0, 0];
+        let len = body.len() as u32;
+        handshake[1..4].copy_from_slice(&len.to_be_bytes()[1..4]);
+        handshake.extend_from_slice(&body);
+        let first = handshake[..12].to_vec();
+        let second = handshake[12..].to_vec();
+        hello.extend_from_slice(&(first.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&first);
+        hello.extend_from_slice(&[0x16, 0x03, 0x01]);
+        hello.extend_from_slice(&(second.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&second);
+        let outcome = sniff_tls(&hello);
+        assert_eq!(outcome.domain.as_deref(), Some("split.example.com"));
+        assert_eq!(outcome.source, Some("tls"));
+    }
+
     fn http2_request(header_block: &[u8]) -> Vec<u8> {
         let mut data = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
         let len = header_block.len() as u32;
@@ -770,5 +826,22 @@ mod tests {
             Some(("plain.example", "http")),
         ));
         assert!(sniffer.should_override(None, true, false, Some(("forced-sniff.example", "tls")),));
+    }
+
+    #[test]
+    fn pure_ip_sniff_respects_override_destination() {
+        let mut config = SnifferConfig {
+            enable: true,
+            override_destination: false,
+            parse_pure_ip: true,
+            ..SnifferConfig::default()
+        };
+        let sniffer = Sniffer::new(config.clone(), crate::profile::ResourceProfile::Soft);
+        assert!(!sniffer.should_override(None, true, false, Some(("pure.example", "tls")),));
+        assert!(!sniffer.should_override(None, true, false, Some(("pure.example", "http")),));
+        config.sniff.tls.override_destination = Some(true);
+        let sniffer = Sniffer::new(config, crate::profile::ResourceProfile::Soft);
+        assert!(sniffer.should_override(None, true, false, Some(("pure.example", "tls")),));
+        assert!(!sniffer.should_override(None, true, false, Some(("pure.example", "http")),));
     }
 }

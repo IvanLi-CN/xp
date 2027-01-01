@@ -31,9 +31,10 @@
   `SocketProtector`、`FnSocketProtector`、`InterfaceSocketProtector` 与
   `IfIndexSocketProtector`，覆盖 `xp-transport` TCP、`xp-proxy-core` `Hysteria2` QUIC UDP
   （`Client::connect_with_protector`）、引导 DNS、`direct_connect` 及
-  `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；终端 `DnsConfig` 分离
-  `bootstrap_upstream`（默认 `223.5.5.5:53`，仅终端无保护系统代理模式允许回退系统解析器）与
-  隧道内 `upstream`（默认 `1.1.1.1:53`）；解除 `config.rs`/`daemon_util.rs` 中 `Hysteria2` 与
+  `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；终端 `DnsConfig` 使用 Mihomo 字段：
+  `nameserver` 默认 `223.5.5.5:53`，终端默认配置显式设置 `fallback: 1.1.1.1:53`，
+  `proxy-server-nameserver`/`direct-nameserver` 默认 `223.5.5.5:53`；旧 `upstream`/
+  `bootstrap_upstream` 仅作迁移输入；解除 `config.rs`/`daemon_util.rs` 中 `Hysteria2` 与
   `wan_iface` 互斥；`health.rs` 代理成员探测直接经候选隧道传主机名、仅 `DIRECT` 探测走受保护
   直连解析；macOS `net_route` `IfIndexSocketProtector`（含 3 秒物理上联变化监听与连接池刷新）
   与 Android `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待
@@ -140,9 +141,12 @@
 
 ## Remaining Gaps
 
-- `VER-DMC-DNS`（ADR 0062）：已实现并通过 `cargo test -p xp-client --lib`（361 passed）、
+- `VER-DMC-DNS`（ADR 0062）：已实现并通过 `cargo test -p xp-client --lib`（377 passed）、
   `cargo clippy --all-targets -D warnings` 与 style budget；覆盖 fallback-filter、三角色解析器、
   fake-ip/redir-host、TUN/本地代理嗅探、profile 导入、热重载与流级日志/路径重建。
+  降级到不支持 ADR 0062 的旧客户端前需恢复 `dns.upstream`/`dns.bootstrap_upstream`/
+  `dns.cache_entries` 并移除 `sniffer`/`diagnostics.flow_decisions`/
+  `subscription.import_profile_network`。
 - 已在 macOS `x86_64` 宿主通过的验证：
   - `VER-DMC-BUILD-DEPS`：`cargo tree -p <crate> -i aws-lc-sys` 与 `rcgen` 在 `xp-client`、
     `xp-client-ui`、`xp-client-macos` 与 `xp-client-android` 均返回无匹配包；

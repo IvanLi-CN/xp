@@ -46,6 +46,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
         &config.diagnostics,
         options.profile,
     ));
+    dispatcher.set_resolver(Arc::clone(&resolver));
     let vlan_manager = Arc::new(VlanManager::new(
         Arc::new(RealHubDialer),
         cfg!(target_os = "linux"),

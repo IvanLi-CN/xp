@@ -5,7 +5,9 @@
   "limits": { "max_connections": 256, "tcp_buffer_kib": 8 },
   "dns": {
     "enhanced-mode": "fake-ip",
-    "nameserver": ["1.1.1.1:53"],
+    "nameserver": ["223.5.5.5:53"],
+    "fallback": ["1.1.1.1:53"],
+    "fallback-filter": { "geoip": true },
     "proxy-server-nameserver": ["223.5.5.5:53"],
     "direct-nameserver": ["223.5.5.5:53"],
     "cache-max-size": 512

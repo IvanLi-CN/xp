@@ -67,6 +67,7 @@ Accepted（2026-12-19）。约束 `xp-client` 的三模式路由、规则解析�
 > Host），DNS 上游默认直连并按 `DefaultResolver`/`DirectHostResolver`/`ProxyServerHostResolver` 分流，TUN 与本地混合代理
 > 在规则匹配前执行 `preHandle` 与 TCP TLS/HTTP 嗅探；`fake-ip` 恢复后目的 IP 清空，`redir-host` 映射与 TTL 解耦。第 2 条中
 > `Reject` 在读取首包前关闭的约束在嗅探实际执行时由 ADR 0062 收窄为可先读取嗅探字节（包括随后被 `skip-domain` 拒绝替换的情况）。
+> 第 6 条中 DNS 配置重载改为清空应答缓存并保留映射/fake-ip 池，仅代理端点切换时清空缓存与映射。
 
 ## 后果
 

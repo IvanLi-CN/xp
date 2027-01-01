@@ -56,7 +56,7 @@ fn default_true() -> bool {
 }
 
 fn default_nameserver() -> Vec<String> {
-    vec!["1.1.1.1:53".into()]
+    vec!["223.5.5.5:53".into()]
 }
 
 fn default_default_nameserver() -> Vec<String> {
@@ -221,6 +221,8 @@ impl<'de> Deserialize<'de> for DnsConfig {
     {
         let raw = RawDnsConfig::deserialize(deserializer)?;
         let has_nameserver = raw.nameserver.is_some();
+        let has_fallback = raw.fallback.is_some();
+        let has_fallback_filter = raw.fallback_filter.is_some();
         let has_proxy_server_nameserver = raw.proxy_server_nameserver.is_some();
         let has_direct_nameserver = raw.direct_nameserver.is_some();
         let has_cache_max_size = raw.cache_max_size.is_some();
@@ -282,12 +284,28 @@ impl<'de> Deserialize<'de> for DnsConfig {
         if let Some(value) = raw.cache_max_size {
             dns.cache_max_size = value;
         }
-        if let Some(value) = raw.upstream
-            && !has_nameserver
-        {
-            dns.nameserver = vec![value];
+        let legacy_upstream = raw.upstream;
+        let legacy_bootstrap = raw.bootstrap_upstream;
+        if !has_nameserver {
+            if let Some(bootstrap) = legacy_bootstrap.as_ref() {
+                dns.nameserver = vec![bootstrap.clone()];
+            } else if legacy_upstream.is_some() {
+                dns.nameserver = default_nameserver();
+            }
         }
-        if let Some(value) = raw.bootstrap_upstream {
+        if !has_fallback
+            && let Some(upstream) = legacy_upstream.as_ref()
+            && (legacy_bootstrap.is_some() || !has_nameserver)
+        {
+            dns.fallback = vec![upstream.clone()];
+        }
+        if (legacy_upstream.is_some() || legacy_bootstrap.is_some())
+            && !has_fallback_filter
+            && !dns.fallback.is_empty()
+        {
+            dns.fallback_filter.geoip = true;
+        }
+        if let Some(value) = legacy_bootstrap {
             if !has_proxy_server_nameserver {
                 dns.proxy_server_nameserver = vec![value.clone()];
             }
@@ -310,7 +328,7 @@ impl DnsConfig {
         self.nameserver
             .first()
             .cloned()
-            .unwrap_or_else(|| "1.1.1.1:53".into())
+            .unwrap_or_else(|| "223.5.5.5:53".into())
     }
 
     /// Human-readable bootstrap nameserver for status views.
@@ -393,7 +411,15 @@ impl Default for SnifferConfig {
     }
 }
 
+pub(crate) fn default_client_sniffer() -> SnifferConfig {
+    SnifferConfig {
+        enable: true,
+        ..SnifferConfig::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SnifferProtocols {
     #[serde(rename = "TLS", alias = "tls", default)]
     pub tls: SnifferProtocol,
@@ -403,6 +429,7 @@ pub struct SnifferProtocols {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
 pub struct SnifferProtocol {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports: Option<Vec<u16>>,

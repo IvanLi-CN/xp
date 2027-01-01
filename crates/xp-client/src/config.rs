@@ -19,6 +19,7 @@ use std::path::Path;
 
 #[path = "dns_config.rs"]
 mod dns_config;
+use dns_config::default_client_sniffer;
 pub use dns_config::{
     DiagnosticsConfig, DnsConfig, DnsEnhancedMode, FakeIpFilterMode, FallbackFilter, SnifferConfig,
     SnifferProtocol, SnifferProtocols,
@@ -50,8 +51,9 @@ pub struct ClientConfig {
     pub tun: TunConfig,
     pub limits: LimitsConfig,
     pub dns: DnsConfig,
-    /// TCP sniffing before rule matching (ADR 0062).
-    #[serde(default)]
+    /// TCP sniffing before rule matching (ADR 0062). Missing fields in older documents
+    /// default to enabled so existing rule/TUN configs get the short-TTL recovery path.
+    #[serde(default = "default_client_sniffer")]
     pub sniffer: SnifferConfig,
     /// Optional flow-level diagnostics.
     #[serde(default)]
@@ -602,7 +604,7 @@ fn collect_config_target_hops<'a>(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DnsEntryMode {
+pub(crate) enum DnsEntryMode {
     Normal,
     BootstrapDirect,
     PureIp,
@@ -684,7 +686,11 @@ fn parse_dns_entry(field: &str, raw: &str, mode: DnsEntryMode) -> Result<ParsedD
     Ok(ParsedDnsEntry { uses_proxy })
 }
 
-fn validate_domain_matcher(field: &str, raw: &str) -> Result<()> {
+pub(crate) fn validate_dns_entry(field: &str, raw: &str, mode: DnsEntryMode) -> Result<()> {
+    parse_dns_entry(field, raw, mode).map(|_| ())
+}
+
+pub(crate) fn validate_domain_matcher(field: &str, raw: &str) -> Result<()> {
     let value = raw.trim();
     anyhow::ensure!(!value.is_empty(), "{field} contains an empty matcher");
     anyhow::ensure!(
@@ -722,6 +728,24 @@ fn parse_ipv4_cidr(field: &str, raw: &str) -> Result<Ipv4Net> {
     let net = Ipv4Net::new(ip, prefix)
         .map_err(|_| anyhow::anyhow!("{field} {raw} has an invalid prefix"))?;
     Ok(net.trunc())
+}
+
+pub(crate) fn validate_fake_ip_range(raw: &str) -> Result<()> {
+    let fake_net = parse_ipv4_cidr("dns.fake-ip-range", raw)?;
+    for blocked in [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+    ] {
+        let blocked = parse_ipv4_cidr("reserved range", blocked)?;
+        anyhow::ensure!(
+            !ipv4_overlaps(fake_net, blocked),
+            "dns.fake-ip-range {raw} overlaps reserved range {blocked}"
+        );
+    }
+    Ok(())
 }
 
 fn ipv4_overlaps(left: Ipv4Net, right: Ipv4Net) -> bool {
@@ -805,13 +829,14 @@ impl ClientConfig {
         if dns.fallback_filter.geoip {
             let code = dns.fallback_filter.geoip_code.trim();
             anyhow::ensure!(!code.is_empty(), "dns.fallback-filter.geoip-code is empty");
-            anyhow::ensure!(
-                self.routing
-                    .geoip
-                    .keys()
-                    .any(|key| key.eq_ignore_ascii_case(code)),
-                "dns.fallback-filter.geoip requires routing.geoip table {code}"
-            );
+            let has_table = self
+                .routing
+                .geoip
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(code));
+            if !has_table && dns.fallback.is_empty() {
+                anyhow::bail!("dns.fallback-filter.geoip requires routing.geoip table {code}");
+            }
         }
         for cidr in &dns.fallback_filter.ipcidr {
             parse_cidr("dns.fallback-filter.ipcidr", cidr)?;
@@ -819,22 +844,7 @@ impl ClientConfig {
         for domain in &dns.fallback_filter.domain {
             validate_domain_matcher("dns.fallback-filter.domain", domain)?;
         }
-        let fake_net = parse_ipv4_cidr("dns.fake-ip-range", &dns.fake_ip_range)?;
-        for blocked in [
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-        ] {
-            let blocked = parse_ipv4_cidr("reserved range", blocked)?;
-            anyhow::ensure!(
-                !ipv4_overlaps(fake_net, blocked),
-                "dns.fake-ip-range {} overlaps reserved range {}",
-                dns.fake_ip_range,
-                blocked
-            );
-        }
+        validate_fake_ip_range(&dns.fake_ip_range)?;
         anyhow::ensure!(dns.fake_ip_ttl >= 1, "dns.fake-ip-ttl must be at least 1");
         for entry in &dns.fake_ip_filter {
             validate_domain_matcher("dns.fake-ip-filter", entry)?;

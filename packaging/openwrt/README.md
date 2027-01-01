@@ -57,7 +57,8 @@ Operator preferences:
 
 - **Hard router (128–255 MiB), `hard` (auto)**: keep the shipped
   `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries,
-  `fake-ip` and sniffer enabled).
+  1024 domain associations, 512 fake-IP pool entries per direction, 128 sniffer
+  failure entries, 16 KiB sniff buffer, `fake-ip` and sniffer enabled).
   Keep rules ≤1024 and avoid oversized rule subscriptions. Do not raise the
   limits or force `soft`.
 - **Soft router (ample RAM/disk), `soft` (auto)**: start from the shipped

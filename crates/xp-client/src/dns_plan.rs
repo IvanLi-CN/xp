@@ -1,10 +1,10 @@
 //! Parsed DNS plan derived from the Mihomo-compatible configuration (ADR 0062).
 
 use crate::config::{DnsConfig, DnsEnhancedMode, FakeIpFilterMode};
-use crate::profile::ResourceProfile;
 use ipnet::IpNet;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DnsEgress {
@@ -33,8 +33,6 @@ pub(crate) struct DnsPlan {
     pub fallback_lazy_query: bool,
     pub nameserver_policy: BTreeMap<String, Vec<DnsServer>>,
     pub default_nameserver: Vec<SocketAddr>,
-    pub proxy_server_nameserver: Vec<DnsServer>,
-    pub proxy_server_nameserver_policy: BTreeMap<String, Vec<DnsServer>>,
     pub direct_nameserver: Vec<DnsServer>,
     pub direct_follow_policy: bool,
     pub fake_ip_range: String,
@@ -43,18 +41,16 @@ pub(crate) struct DnsPlan {
     pub fake_ip_filter_mode: FakeIpFilterMode,
     pub fake_ip_disable_mapping: bool,
     pub geoip_table: Vec<IpNet>,
-    pub legacy_route: bool,
+    pub(crate) server_addr_cache: Arc<Mutex<HashMap<(String, u16), SocketAddr>>>,
 }
 
 impl DnsPlan {
-    pub(crate) fn from_config(
-        dns: &DnsConfig,
-        geoip: &BTreeMap<String, Vec<String>>,
-        _profile: ResourceProfile,
-    ) -> Self {
+    pub(crate) fn from_config(dns: &DnsConfig, geoip: &BTreeMap<String, Vec<String>>) -> Self {
         let geoip_code = dns.fallback_filter.geoip_code.trim().to_ascii_lowercase();
-        let geoip_table = geoip
-            .get(&geoip_code)
+        let geoip_table: Vec<IpNet> = geoip
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&geoip_code))
+            .map(|(_, cidrs)| cidrs)
             .map(|cidrs| {
                 cidrs
                     .iter()
@@ -67,7 +63,7 @@ impl DnsPlan {
             mode: dns.enhanced_mode,
             nameserver: parse_servers_with_respect(&dns.nameserver, dns.respect_rules),
             fallback: parse_servers_with_respect(&dns.fallback, dns.respect_rules),
-            fallback_geoip: dns.fallback_filter.geoip,
+            fallback_geoip: dns.fallback_filter.geoip && !geoip_table.is_empty(),
             fallback_ipcidr: dns
                 .fallback_filter
                 .ipcidr
@@ -82,11 +78,6 @@ impl DnsPlan {
                 .iter()
                 .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
                 .collect(),
-            proxy_server_nameserver: parse_servers(&dns.proxy_server_nameserver),
-            proxy_server_nameserver_policy: parse_policy(
-                &dns.proxy_server_nameserver_policy,
-                false,
-            ),
             direct_nameserver: parse_servers(&dns.direct_nameserver),
             direct_follow_policy: dns.direct_nameserver_follow_policy,
             fake_ip_range: dns.fake_ip_range.clone(),
@@ -95,50 +86,12 @@ impl DnsPlan {
             fake_ip_filter_mode: dns.fake_ip_filter_mode,
             fake_ip_disable_mapping: dns.fake_ip_disable_mapping,
             geoip_table,
-            legacy_route: false,
-        }
-    }
-
-    pub(crate) fn legacy(upstream: SocketAddr, _profile: ResourceProfile) -> Self {
-        Self {
-            enabled: true,
-            mode: DnsEnhancedMode::RedirHost,
-            nameserver: vec![DnsServer {
-                host: upstream.ip().to_string(),
-                port: upstream.port(),
-                tcp_only: true,
-                egress: DnsEgress::Direct,
-            }],
-            fallback: Vec::new(),
-            fallback_geoip: false,
-            fallback_ipcidr: Vec::new(),
-            fallback_domain: Vec::new(),
-            fallback_lazy_query: false,
-            nameserver_policy: BTreeMap::new(),
-            default_nameserver: Vec::new(),
-            proxy_server_nameserver: Vec::new(),
-            proxy_server_nameserver_policy: BTreeMap::new(),
-            direct_nameserver: Vec::new(),
-            direct_follow_policy: false,
-            fake_ip_range: "198.18.0.1/16".into(),
-            fake_ip_ttl: 1,
-            fake_ip_filter: Vec::new(),
-            fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
-            fake_ip_disable_mapping: false,
-            geoip_table: Vec::new(),
-            legacy_route: true,
+            server_addr_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub(crate) fn policy_for(&self, domain: &str) -> Option<&Vec<DnsServer>> {
         self.nameserver_policy
-            .iter()
-            .find(|(pattern, _)| domain_matches(pattern, domain))
-            .map(|(_, servers)| servers)
-    }
-
-    pub(crate) fn proxy_policy_for(&self, domain: &str) -> Option<&Vec<DnsServer>> {
-        self.proxy_server_nameserver_policy
             .iter()
             .find(|(pattern, _)| domain_matches(pattern, domain))
             .map(|(_, servers)| servers)
@@ -211,6 +164,29 @@ fn is_geoip_exempt(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || ((v6.segments()[0] & 0xfe00) == 0xfc00)
                 || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// True only for globally routable unicast addresses; mapping private, loopback,
+/// link-local, multicast or unspecified answers would let a LAN peer poison `preHandle`.
+pub(crate) fn is_global_unicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !matches!(v4.octets(), [100, 64..=127, _, _])
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.segments()[0] & 0xfe00) != 0xfc00
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
         }
     }
 }

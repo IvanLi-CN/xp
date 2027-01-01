@@ -1,6 +1,7 @@
 //! Bounded in-memory fake-ip pool (ADR 0062).
 
 use lru::LruCache;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
@@ -21,7 +22,7 @@ struct Range {
 struct Inner {
     next: u32,
     host_to_ip: LruCache<String, Ipv4Addr>,
-    ip_to_host: LruCache<Ipv4Addr, String>,
+    ip_to_host: HashMap<Ipv4Addr, String>,
 }
 
 impl FakeIpPool {
@@ -33,7 +34,7 @@ impl FakeIpPool {
             inner: Mutex::new(Inner {
                 next: range.first,
                 host_to_ip: LruCache::new(capacity),
-                ip_to_host: LruCache::new(capacity),
+                ip_to_host: HashMap::with_capacity(capacity.get()),
             }),
         })
     }
@@ -71,25 +72,27 @@ impl FakeIpPool {
                 continue;
             }
             let ip = Ipv4Addr::from(candidate);
-            if let Some(previous) = inner.ip_to_host.pop(&ip) {
+            if let Some(previous) = inner.ip_to_host.remove(&ip) {
                 inner.host_to_ip.pop(&previous);
             }
-            inner.host_to_ip.put(host.clone(), ip);
-            if let Some(old_ip) = inner.ip_to_host.put(ip, host.clone()) {
-                inner.host_to_ip.pop(&old_ip);
+            if let Some(old_ip) = inner.host_to_ip.put(host.clone(), ip) {
+                inner.ip_to_host.remove(&old_ip);
             }
+            inner.ip_to_host.insert(ip, host.clone());
             return Some(ip);
         }
         None
     }
 
     pub(crate) fn lookup(&self, ip: Ipv4Addr) -> Option<String> {
-        self.inner
-            .lock()
-            .expect("fake-ip pool")
-            .ip_to_host
-            .get(&ip)
-            .cloned()
+        let mut inner = self.inner.lock().expect("fake-ip pool");
+        let host = inner.ip_to_host.get(&ip)?.clone();
+        if inner.host_to_ip.get(&host).copied() == Some(ip) {
+            Some(host)
+        } else {
+            inner.ip_to_host.remove(&ip);
+            None
+        }
     }
 
     pub(crate) fn clear(&self) {
@@ -164,5 +167,21 @@ mod tests {
         pool.clear();
         assert_eq!(pool.lookup(a), None);
         assert_eq!(pool.allocate("a.example"), Some(a));
+    }
+
+    #[test]
+    fn lookup_refreshes_host_lru_and_evicts_both_maps() {
+        let pool = FakeIpPool::new("198.18.0.1/16", 2).expect("pool");
+        let a = pool.allocate("a.example").expect("a");
+        let b = pool.allocate("b.example").expect("b");
+        assert_eq!(pool.lookup(a).as_deref(), Some("a.example"));
+        let c = pool.allocate("c.example").expect("c");
+        assert_eq!(pool.lookup(b), None, "b must be evicted from ip_to_host");
+        assert_eq!(pool.lookup(a).as_deref(), Some("a.example"));
+        assert_eq!(pool.lookup(c).as_deref(), Some("c.example"));
+        let b2 = pool.allocate("b.example").expect("b again");
+        assert_ne!(b, b2);
+        assert_eq!(pool.lookup(b), None);
+        assert_eq!(pool.lookup(b2).as_deref(), Some("b.example"));
     }
 }

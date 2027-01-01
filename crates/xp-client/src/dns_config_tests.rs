@@ -19,12 +19,14 @@ fn legacy_dns_fields_migrate_to_mihomo_fields() {
         "bootstrap_upstream": "223.5.5.5:53",
         "cache_entries": 512
     }));
-    assert_eq!(cfg.dns.nameserver, vec!["1.1.1.1:53"]);
+    assert_eq!(cfg.dns.nameserver, vec!["223.5.5.5:53"]);
+    assert_eq!(cfg.dns.fallback, vec!["1.1.1.1:53"]);
+    assert!(cfg.dns.fallback_filter.geoip);
     assert_eq!(cfg.dns.proxy_server_nameserver, vec!["223.5.5.5:53"]);
     assert_eq!(cfg.dns.direct_nameserver, vec!["223.5.5.5:53"]);
     assert_eq!(cfg.dns.cache_max_size, 512);
     assert_eq!(cfg.dns.enhanced_mode, DnsEnhancedMode::RedirHost);
-    assert!(!cfg.sniffer.enable);
+    assert!(cfg.sniffer.enable);
     assert!(!cfg.diagnostics.flow_decisions);
     cfg.validate_with(ResourceProfile::Soft).expect("valid");
     let value = serde_json::to_value(&cfg).expect("serialize");
@@ -205,4 +207,16 @@ fn sniffer_validation_rejects_zero_port_and_bad_cidr() {
         .validate_with(ResourceProfile::Soft)
         .expect_err("bad cidr");
     assert!(error.to_string().contains("not a CIDR"), "{error}");
+}
+
+#[test]
+fn sniffer_quic_protocol_is_rejected() {
+    let error = serde_json::from_value::<ClientConfig>(serde_json::json!({
+        "schema_version": 1,
+        "tun": {"name": "xp0", "mtu": 1420},
+        "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+        "sniffer": {"enable": true, "sniff": {"QUIC": {}}}
+    }))
+    .expect_err("QUIC sniffing must be rejected");
+    assert!(error.to_string().contains("QUIC"), "{error}");
 }
