@@ -74,8 +74,6 @@ pub struct TcpConnectionUsageEndpointSeries {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TcpConnectionUsageWindowView {
-    pub window_start: String,
-    pub window_end: String,
     pub warnings: Vec<TcpConnectionUsageWarning>,
     pub endpoints: Vec<TcpConnectionUsageEndpointOption>,
     pub per_endpoint_series: Vec<TcpConnectionUsageEndpointSeries>,
@@ -480,8 +478,6 @@ pub fn build_window_view(
     }
 
     TcpConnectionUsageWindowView {
-        window_start: rfc3339_minute(window_start_dt),
-        window_end: rfc3339_minute(latest),
         warnings: build_warnings(usage.linux_only, usage.last_warning.clone()),
         endpoints: endpoint_options,
         per_endpoint_series,

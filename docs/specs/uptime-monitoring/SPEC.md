@@ -151,8 +151,10 @@ Raft 也不应承载高频 Observation。
 - VER-MONITOR-SAFETY covers: REQ-MONITOR-SAFETY: PING 无能力时标记 unsupported，不改用
   TCPING。
 - 私网初始解析或重定向地址在请求前被拒绝。
-- VER-MONITOR-QUALITY covers: REQ-MONITOR-PERSISTENCE, REQ-MONITOR-ROLLUP: 本地历史超出 24
-  小时或 observer 不可达时返回 partial 与 unreachable_node_ids，不伪装完整。
+- VER-MONITOR-QUALITY covers: REQ-MONITOR-PERSISTENCE, REQ-MONITOR-ROLLUP: status/list 在
+  observer 不可达或最新 Slot 不完整时返回 partial 与 unreachable_node_ids；history 仅在
+  truncated、缺少 expected 快照或存在 gaps 时返回 quality=partial，不包含 unreachable_node_ids，
+  不触发 observer fan-out。
 - 计划统计不包含 Ad Hoc Observation；过期状态显示 unknown 而非 down。
 - 预算超过 300 Slot/分钟时，Leader 拒绝配置变更。
 - VER-MONITOR-WORKSPACE covers: REQ-MONITOR-WORKSPACE, REQ-MONITOR-API: Web 可完成 CRUD、暂停、

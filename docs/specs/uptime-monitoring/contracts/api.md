@@ -58,7 +58,8 @@ wire contract；所有时间字段均为 UTC Unix seconds，延迟为整数毫�
   不得用本节点局部探测结果代替集群状态。多观察者状态经签名 mesh internal endpoint
   拉取 observer 本地观测；任一 observer 不可达时 `quality` 为 `partial`，并在详情
   响应返回 `partial=true` 与 `unreachable_node_ids`。`quality` 在仅本节点观测时为
-  `local_only`；本地历史超过 24 小时或最新 Slot 不完整时降为 `partial`。`recent_6h` 含
+  `local_only`；多 observer 且最新 Slot 不完整时降为 `partial`；全部 observer 可达且
+  Slot 完整时为 `complete`。`recent_6h` 含
   availability、coverage、expected/executed、latest observation metadata 和
   72 个五分钟状态槽；它只汇总本节点最近六小时的 scheduled Observation，
   必须按局部观测解释。
@@ -73,10 +74,12 @@ wire contract；所有时间字段均为 UTC Unix seconds，延迟为整数毫�
   `202 { "run_id": "01J...", "state": "queued" }`。
 - `GET /api/admin/monitor-runs/:run_id`：返回 queued、running、succeeded、
   failed 或 rejected；完成后含 Observation 或拒绝原因。
-- `GET /api/admin/monitors/:id/status`：返回聚合状态、freshness、capture
-  state、quality、`partial`、`unreachable_node_ids` 与 Observer 状态。`icmp_supported` 只在本机已自检时出现；
+- `GET /api/admin/monitors/:id/status`：返回聚合状态、freshness、quality、`partial`、
+  `unreachable_node_ids` 与 Observer 状态。`icmp_supported` 只在本机已自检时出现；
   远端未知时省略，客户端必须显示 `unknown` 而非 `unsupported`。
-- `GET /api/admin/monitors/:id/history`：返回本地 24 小时 rollup 点和读取质量。支持
+- `GET /api/admin/monitors/:id/history`：返回本地观测聚合后的历史窗口与 `quality`，不触发
+  observer fan-out。`quality` 初始为 `local_only`，仅在 `truncated`、缺少 expected 快照或
+  存在 `gaps` 时降为 `partial`，不因 `from` 早于 24 小时降级。支持
   `from`、`to`、`resolution`、`observer_id`、`limit`；resolution 为
   `auto`、`1m`、`5m` 或 `1h`，limit 被限制为 1 至 1,500。
 - `POST /api/admin/monitor-draft-tests`：接受 target 与 observer_policy，返回

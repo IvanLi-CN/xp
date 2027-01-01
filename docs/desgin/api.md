@@ -1052,7 +1052,7 @@ Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供�
 可选参数：`resolution=auto|1m|5m|daily`、可重复 `class`、可重复 `endpoint_id`、
 `subjects_limit`、`series=compact`。24h/7d 走目标节点本地；30d/90d 同样读取目标节点本地
 daily rollup，远端经既有签名 mesh internal 路径读取，不可达返回 `partial` 与
-`target_node_unreachable`。24h/7d 的 `window` 与上述全部参数必须原样
+`target_node_unreachable`。24h/7d/30d/90d 的 `window` 与上述全部参数必须原样
 转发给目标节点的 local 路由，否则跨节点视图的过滤会静默失效。
 
 下方 JSON 仅为 24h/7d 旧兼容子集。响应同时保留 `warnings`、`endpoints`、
@@ -1142,6 +1142,6 @@ daily rollup，远端经既有签名 mesh internal 路径读取，不可达返�
 
 仅供节点间 fan-out 聚合使用，要求 internal signature：
 
-- `GET /api/admin/_internal/nodes/tcp-connections/local`：只接受 24h/7d；除 `window` 外还必须
+- `GET /api/admin/_internal/nodes/tcp-connections/local`：接受 24h/7d/30d/90d；除 `window` 外还必须
   接受 `resolution`、可重复 `class` / `endpoint_id`、`subjects_limit` 与 `series`，并原样生效。
   fan-out 不得丢弃调用方的任何查询参数。

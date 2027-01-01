@@ -201,6 +201,7 @@ pub(super) struct HistoryRequest<'a> {
     pub(super) subjects_limit: usize,
     pub(super) reasons: Vec<String>,
     pub(super) gaps: Vec<GapView>,
+    pub(super) now: DateTime<Utc>,
 }
 
 pub(super) struct SnapshotSeries {
@@ -232,6 +233,51 @@ pub(super) struct HistorySnapshot {
     pub(super) subjects: Vec<SnapshotSubject>,
 }
 
+fn coverage_expected(point: &Point, resolution: Option<Resolution>, now: DateTime<Utc>) -> u32 {
+    let Some(resolution) = resolution else {
+        return point.samples_expected;
+    };
+    let bucket_start = crate::tcp_connection_history::floor_bucket(point.bucket_start, resolution);
+    let bucket_end = bucket_start + Duration::minutes(resolution.minutes());
+    if now >= bucket_end {
+        return point.samples_expected;
+    }
+    if now <= bucket_start {
+        return 0;
+    }
+    let elapsed = (now - bucket_start).num_minutes();
+    u32::try_from(elapsed.clamp(0, i64::from(point.samples_expected)))
+        .unwrap_or(point.samples_expected)
+}
+
+fn trailing_incomplete(
+    series: &PointSeries,
+    resolution: Option<Resolution>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(last) = series.total.last() else {
+        return true;
+    };
+    let last_complete = match resolution {
+        None => now - Duration::minutes(1),
+        Some(resolution) => {
+            let bucket = crate::tcp_connection_history::floor_bucket(now, resolution);
+            if bucket + Duration::minutes(resolution.minutes()) <= now {
+                bucket
+            } else {
+                bucket - Duration::minutes(resolution.minutes())
+            }
+        }
+    };
+    match resolution {
+        None => crate::tcp_connection_history::floor_minute(last.bucket_start) < last_complete,
+        Some(resolution) => {
+            crate::tcp_connection_history::floor_bucket(last.bucket_start, resolution)
+                < last_complete
+        }
+    }
+}
+
 /// Shared semantic model of one response. Both the legacy point shape and the compact columnar
 /// shape serialize this same snapshot, so they cannot drift apart.
 pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnapshot {
@@ -245,7 +291,9 @@ pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnap
         subjects_limit,
         reasons,
         gaps,
+        now,
     } = request;
+    let now = crate::tcp_connection_history::floor_minute(now);
     let deleted_subjects = deleted
         .iter()
         .filter(|(_, record)| record.node_id == node_id)
@@ -298,10 +346,25 @@ pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnap
     }
     let truncated = series.total.iter().any(|point| point.truncated);
     let partial = series.total.iter().any(|point| point.partial);
-    let coverage_incomplete = series
-        .total
-        .iter()
-        .any(|point| point.samples_actual < point.samples_expected);
+    let expected_start = now - window.duration() + Duration::minutes(1);
+    let leading_incomplete = match series.total.first() {
+        None => true,
+        Some(first) => match resolution {
+            None => {
+                crate::tcp_connection_history::floor_minute(first.bucket_start) > expected_start
+            }
+            Some(resolution) => {
+                crate::tcp_connection_history::floor_bucket(first.bucket_start, resolution)
+                    > crate::tcp_connection_history::floor_bucket(expected_start, resolution)
+            }
+        },
+    };
+    let coverage_incomplete = leading_incomplete
+        || trailing_incomplete(series, resolution, now)
+        || series
+            .total
+            .iter()
+            .any(|point| point.samples_actual < coverage_expected(point, resolution, now));
     let quality = if reasons.iter().any(|item| item == "unsupported") {
         "unsupported"
     } else if truncated
@@ -325,7 +388,6 @@ pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnap
         .total
         .last()
         .map(|point| point.bucket_start.to_rfc3339());
-    let now = crate::tcp_connection_history::floor_minute(Utc::now());
     let window_start = series
         .total
         .first()
@@ -483,11 +545,13 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Histo
         deleted,
     } = request;
     let resolved = resolution.resolve(window);
+    let now = crate::tcp_connection_history::floor_minute(Utc::now());
     let series = match crate::tcp_connection_history::local_series(
         data_dir,
         node_id,
         window.duration(),
         resolved,
+        now,
     ) {
         Ok(series) => series,
         Err(err) => {
@@ -496,9 +560,7 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Histo
         }
     };
     let series = class_filter(&series, classes);
-    let now = crate::tcp_connection_history::floor_minute(Utc::now());
-    let expected_start = now - window.duration() + Duration::minutes(1);
-    let gaps = super::tcp_connection_gaps::local_gaps(&series, resolved, expected_start, now);
+    let gaps = super::tcp_connection_gaps::local_gaps(&series, resolved);
     build_history_snapshot(HistoryRequest {
         series: &series,
         window,
@@ -509,6 +571,7 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Histo
         subjects_limit,
         reasons: Vec::new(),
         gaps,
+        now,
     })
 }
 
@@ -646,7 +709,7 @@ async fn load_local_tcp_connections(
     query: &TcpConnectionUsageQuery,
     subjects_limit: usize,
 ) -> Result<(TcpConnectionUsageWindowView, HistorySnapshot), ApiError> {
-    let (mut report, deleted) = {
+    let (report, deleted) = {
         let store = state.store.lock().await;
         let report = match legacy_window {
             Some(legacy) => build_local_node_tcp_connections_report(&store, node_id, legacy),
@@ -662,8 +725,6 @@ async fn load_local_tcp_connections(
                     })
                     .collect();
                 TcpConnectionUsageWindowView {
-                    window_start: String::new(),
-                    window_end: String::new(),
                     warnings: Vec::new(),
                     endpoints,
                     per_endpoint_series: Vec::new(),
@@ -693,14 +754,6 @@ async fn load_local_tcp_connections(
         tracing::warn!(%err, "local tcp connection history task failed");
         ApiError::internal("local tcp connection history task failed")
     })?;
-    if legacy_window.is_none() {
-        report.window_start = snapshot
-            .window_start
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        report.window_end = snapshot
-            .window_end
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    }
     Ok((report, snapshot))
 }
 
@@ -792,8 +845,6 @@ pub(super) async fn admin_get_node_tcp_connections(
         let (report, snapshot) = {
             let store = state.store.lock().await;
             let report = TcpConnectionUsageWindowView {
-                window_start: String::new(),
-                window_end: String::new(),
                 warnings: Vec::new(),
                 endpoints: Vec::new(),
                 per_endpoint_series: Vec::new(),
@@ -811,6 +862,7 @@ pub(super) async fn admin_get_node_tcp_connections(
                     "unsupported".to_string(),
                 ],
                 gaps: Vec::new(),
+                now: crate::tcp_connection_history::floor_minute(Utc::now()),
             });
             (report, snapshot)
         };
@@ -843,8 +895,6 @@ async fn empty_remote_tcp_response(
     let (report, snapshot) = {
         let store = state.store.lock().await;
         let report = TcpConnectionUsageWindowView {
-            window_start: String::new(),
-            window_end: String::new(),
             warnings: Vec::new(),
             endpoints: Vec::new(),
             per_endpoint_series: Vec::new(),
@@ -859,6 +909,7 @@ async fn empty_remote_tcp_response(
             subjects_limit,
             reasons: vec![reason.to_string()],
             gaps: Vec::new(),
+            now: crate::tcp_connection_history::floor_minute(Utc::now()),
         });
         (report, snapshot)
     };

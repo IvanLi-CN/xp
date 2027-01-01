@@ -332,6 +332,7 @@ mod tests {
             subjects_limit: 20,
             reasons: Vec::new(),
             gaps: Vec::new(),
+            now: base() + Duration::days(2),
         })
     }
 

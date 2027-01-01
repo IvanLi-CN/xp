@@ -858,15 +858,16 @@ pub fn local_series(
     node_id: &str,
     window: Duration,
     resolution: Option<Resolution>,
+    now: DateTime<Utc>,
 ) -> Result<PointSeries, TcpConnectionHistoryError> {
     let store = TcpConnectionHistoryStore::open(data_dir)?;
-    let now = Utc::now();
-    let start = floor_minute(now) - window + Duration::minutes(1);
+    let now = floor_minute(now);
+    let start = now - window + Duration::minutes(1);
     match resolution {
         None => Ok(minute_series(&store.load_minutes(node_id, start, now)?)),
         Some(resolution) => {
             let bucket_start = floor_bucket(start, resolution);
-            store.load_rollup_series(node_id, resolution, bucket_start, floor_minute(now))
+            store.load_rollup_series(node_id, resolution, bucket_start, now)
         }
     }
 }

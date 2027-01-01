@@ -89,12 +89,15 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 单节点总量上限 16,384 行；达到上限后停止解析并持久化 `truncated=true`，已计数部分保留，
   此时 `total` 是下界而非全量。
 - raw 记录 `samples_expected=1` 与 `samples_actual`；聚合点的 `samples_expected` 为名义桶分钟数
-  （5m=5、daily=1440），仅窗口首尾的不完整桶按实际覆盖分钟缩减；桶内缺口不降低 `expected`。
-  `samples_actual` 为实际观测分钟数，缺口只体现在它和 gap 上。
-- 缺失分钟是 gap，不是 0。
+  （5m=5、daily=1440）；查询对当前未结束桶按已流逝分钟计算 coverage expected，已完成桶使用
+  存储 expected；桶内缺口不降低 `expected`。
+  `samples_actual` 为实际观测分钟数；首个与最后一个已观测桶之间缺失的已完成分钟/桶由
+  `gaps[]` 表达，容量驱逐、历史起点之前、当前未结束的分钟/桶与尾部陈旧缺失不生成 gap，均
+  体现在 coverage/`partial` 上。
+- 缺失分钟不是 0；落在已观测区间内的缺失已完成分钟/桶是 gap。
 - 非 Linux 节点全部返回 `unsupported`，不产生零值记录。
 - 单个 `/proc` 文件或部分行解析失败时标记 `partial`，可读部分照常写入，对应 `Point.partial=true`；
-  两个文件都不可读时本分钟为 gap。
+  两个文件都不可读时本分钟不写入，若落在已观测区间内则查询推导为 gap。
 
 #### 数据模型与 Rollup
 
@@ -118,8 +121,9 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 本地历史缓冲区上限为 1,000,000 条或 64 MiB；达到上限时按时间删除最旧记录并继续采集，
   丢弃不是 capture gap；丢弃统计持久化到 `history_buffer_stats`，查询按 coverage 标 `partial`。
 - SQLite 原始文件达到维护阈值时先执行有界 incremental vacuum（存量 `auto_vacuum=NONE` 库
-  按空间门禁执行一次 `VACUUM` 切换）再写入，不跳过该分钟采集；任何未写入样本的分钟
-  （SQLite 不可写、`/proc` 采样失败或不支持平台）都形成 raw gap。
+  按空间门禁执行一次 `VACUUM` 切换）再写入，不跳过该分钟采集；查询只在首个与最后一个已
+  观测桶之间推导缺失 gap，容量驱逐、历史起点之前、当前未结束的分钟/桶与尾部陈旧缺失不生成
+  gap；SQLite 不可写、`/proc` 采样失败或不支持平台造成的缺失由 coverage/`partial` 表达。
 - 不再有 enqueued/delivered/ACK、Source Delivery Journal、History Repository 或 capture
   suspension；`connections.v1` 与 `node_tcp_connections.v1` 历史 stream 已按 ADR 0062 移除。
 - 30d/90d 查询由接收请求的节点向可达节点读取本地 daily rollup；远端经既有签名 mesh
@@ -133,7 +137,7 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 继续写 7 天 `tcp_connection_usage.json` 兼容镜像；旧 XP 只看到 inbound 7 天视图，
   total / classes / outbound 与 30d/90d 在旧版本不可见；底层数据保留，重新升级后按保留期恢复。
 - 本地 daily subject 明细按固定响应预算截断；total / 四类小计仍完整，响应带
-  `subjects_truncated=true` 与 `subjects_omitted=true`，`subjects_next_cursor=null`。
+  `subjects_truncated=true`、`subjects_omitted=false`，`subjects_next_cursor=null`。
 - endpoint 删除的持久化事实是 Raft-backed `deleted_endpoints` registry（endpoint_id、node_id、
   generation）；删除入口必须把 registry 写入与 endpoint 删除作为同一 cluster operation 提交，
   任一失败都不返回成功。该元数据不是连接样本，允许写 Raft。
@@ -185,13 +189,16 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   `reasons[]`、`watermark`、`gaps[]`、`truncated`、`truncated_buckets[]`、`partial_buckets[]`、
   `deleted_subjects[]`、`subjects_truncated`、`subjects_omitted`、`subjects_next_cursor`、
   `resolution` 与旧字段。
-- 只有 total / classes 没有 gap、truncated、partial bucket，且没有 `target_node_unsupported` /
-  `target_node_unreachable` / `legacy_inbound_only` 时 `quality=complete`；否则 `partial`
+- 只有 total / classes 覆盖请求窗口且没有 gap、truncated、partial bucket，且没有
+  `target_node_unsupported` / `target_node_unreachable` / `legacy_inbound_only` 时
+  `quality=complete`；否则 `partial`
   （或非 Linux / 旧目标的 `unsupported`）。
 - `reasons` 至少包含 `target_node_unsupported`、`target_node_unreachable`、
   `runtime_identity_unresolved`、
   `legacy_inbound_only`、`partial_read`、`subjects_omitted`。
-- `gaps[].reason` 只允许 `socket_read_failed`、`capture_failed`；
+- `gaps[].reason` 只允许 `socket_read_failed`、`capture_failed`；本地历史 gap 仅在首个与最后
+  一个已观测桶之间推导缺失，容量驱逐、历史起点之前、当前未结束的分钟/桶与尾部陈旧缺失不
+  生成 gap；
   `partial_buckets[].reason` 只描述 total / classes 下界，允许 `partial_read`、`legacy_inbound_only`；
   subject 明细缺失只进 `subjects_truncated` / `subjects_omitted`，不把 total / classes 标成下界。
 - 30d/90d 的远端节点不可达时返回 `partial` 与 `target_node_unreachable`，不得把空结果伪装成 complete。
@@ -239,8 +246,9 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 超过 16,384 行：`truncated=true`，`quality=partial`，`total` 明确为下界。
 - 目标节点离线：30d/90d 与 24h/7d 一样返回 `partial` 空历史与 `target_node_unreachable`，
   不提供离线历史。
-- SQLite 不可写、`/proc` 采样失败或不支持平台：raw 缺失区间成为 gap；缓冲满只丢弃最旧记录，
-  不停止采集。
+- SQLite 不可写、`/proc` 采样失败或不支持平台：缺失分钟通过 coverage 使 `quality=partial`；
+  查询 gap 只描述首个与最后一个已观测桶之间缺失的已完成桶，缓冲满只丢弃最旧记录，不停止
+  采集。
 - 24h 内节点重启：重启后首分钟重新采样，不补跑，不伪造旧窗口。
 - 旧节点不认识新 schema 时返回 `quality=unsupported` + `target_node_unsupported`；新 Web 按 capability
   降级窗口与类别。

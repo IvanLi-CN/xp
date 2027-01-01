@@ -115,3 +115,43 @@ async fn tcp_connections_compact_projection_uses_the_shared_grid() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn node_tcp_connections_local_long_window_returns_compact_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    let node_id = {
+        let store = store.lock().await;
+        store
+            .state()
+            .nodes
+            .keys()
+            .next()
+            .cloned()
+            .expect("bootstrap node")
+    };
+
+    for window in ["30d", "90d"] {
+        let res = app
+            .clone()
+            .oneshot(req_authed(
+                "GET",
+                &format!(
+                    "/api/admin/nodes/{node_id}/tcp-connections?window={window}&series=compact"
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json["window"], window);
+        assert_eq!(json["series_encoding"], "compact");
+        assert!(json["per_endpoint_series"].as_array().unwrap().is_empty());
+        assert!(json["endpoints"].is_array());
+        for field in ["window_start", "window_end"] {
+            let value = json[field].as_str().expect("window timestamp");
+            assert!(chrono::DateTime::parse_from_rfc3339(value).is_ok());
+        }
+        assert_eq!(json["quality"], "partial");
+    }
+}
