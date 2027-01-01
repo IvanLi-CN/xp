@@ -32,7 +32,11 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         .unwrap();
 
     let view = session.snapshot_view(false);
-    assert!(local_inbound_entry(&view, "landing-any").available);
+    assert!(
+        view.local_inbounds
+            .iter()
+            .all(|entry| entry.key.starts_with("ap:"))
+    );
     let ap = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(!ap.enabled);
     assert!(ap.port_text.is_empty());
@@ -81,7 +85,6 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         .unwrap();
     let view = session.snapshot_view(false);
     assert!(local_inbound_entry(&view, "ap:ep-ss-1").allow_lan);
-    assert!(!local_inbound_entry(&view, "landing-any").allow_lan);
 
     let err = session
         .set_local_inbound_port("ap:ep-ss-1", 0)
@@ -111,17 +114,16 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         port.to_string()
     );
 
-    session
-        .set_local_inbound_enabled("landing-any", true)
-        .await
-        .unwrap();
-    let landing_port: u16 = local_inbound_entry(&session.snapshot_view(false), "landing-any")
-        .port_text
-        .parse()
-        .expect("landing port");
-    assert_ne!(landing_port, port);
+    let mixed_port = session
+        .config()
+        .ingress
+        .as_ref()
+        .expect("ingress")
+        .mixed_listen
+        .port();
+    assert_ne!(mixed_port, port);
     let err = session
-        .set_local_inbound_port("ap:ep-ss-1", landing_port)
+        .set_local_inbound_port("ap:ep-ss-1", mixed_port)
         .await
         .expect_err("duplicate port must fail");
     assert!(err.to_string().contains("conflicts"), "{err}");
@@ -135,13 +137,13 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         .await
         .expect("random port");
     assert_ne!(random_port, port);
-    assert_ne!(random_port, landing_port);
+    assert_ne!(random_port, mixed_port);
     assert_eq!(
         local_inbound_entry(&session.snapshot_view(false), "ap:ep-ss-1").port_text,
         random_port.to_string()
     );
 
-    let edited_port = free_local_port_excluding(&[port, landing_port, random_port, occupied_port]);
+    let edited_port = free_local_port_excluding(&[port, random_port, occupied_port, mixed_port]);
     session
         .set_local_inbound_port("ap:ep-ss-1", edited_port)
         .await

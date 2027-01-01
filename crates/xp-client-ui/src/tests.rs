@@ -230,7 +230,13 @@ rules:
             .find(|item| item.key.as_str() == key)
             .unwrap_or_else(|| panic!("missing row {key}"))
     };
-    assert!(win.get_local_inbounds().row_count() >= 2);
+    let rows = win.get_local_inbounds();
+    assert_eq!(rows.row_count(), 1);
+    assert!(
+        (0..rows.row_count())
+            .filter_map(|index| rows.row_data(index))
+            .all(|item| item.key.starts_with("ap:"))
+    );
     let initial = find_row(&key);
     assert!(!initial.enabled);
     assert!(initial.port_text.is_empty());

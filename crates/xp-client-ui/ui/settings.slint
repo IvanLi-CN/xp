@@ -250,8 +250,8 @@ export component SettingsView inherits Rectangle {
                         background: Theme.surface;
                         clip: true;
                         VerticalLayout {
-                            padding-left: 13px;
-                            padding-right: 13px;
+                            padding-left: 12px;
+                            padding-right: 12px;
                             padding-top: 2px;
                             padding-bottom: 2px;
                             spacing: 0px;
@@ -267,68 +267,40 @@ export component SettingsView inherits Rectangle {
                             }
 
                             for item in root.local-inbounds: VerticalLayout {
-                                padding-top: 9px;
-                                padding-bottom: 9px;
-                                spacing: 7px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 6px;
 
+                                // Line 1: entry, port actions, enable switch.
                                 HorizontalLayout {
-                                    alignment: space-between;
-                                    spacing: 8px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        Text {
-                                            text: item.label;
-                                            color: item.available ? Theme.fg : Theme.fg-soft;
-                                            font-size: 12.5px;
-                                            font-weight: 600;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            text: item.listening-addr != ""
-                                                ? item.status-text + " · " + item.listening-addr
-                                                : item.status-text;
-                                            color: item.status-tone == "ok" ? Theme.ok
-                                                : item.status-tone == "danger" ? Theme.danger
-                                                : item.status-tone == "warn" ? Theme.warn
-                                                : Theme.fg-soft;
-                                            font-size: 11px;
-                                            wrap: word-wrap;
-                                        }
-                                    }
-                                    ToggleSwitch {
-                                        checked: item.enabled;
-                                        y: 4px;
-                                        toggled => { root.toggle-local-inbound(item.key); }
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    spacing: 6px;
                                     alignment: start;
+                                    spacing: 5px;
                                     Text {
-                                        text: "端口";
-                                        color: Theme.fg-soft;
-                                        font-size: 11.5px;
+                                        text: item.label;
+                                        color: item.available ? Theme.fg : Theme.fg-soft;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
                                         vertical-alignment: center;
                                     }
                                     if root.local-inbound-editing-key == item.key: HorizontalLayout {
-                                        spacing: 6px;
+                                        spacing: 4px;
                                         LineEdit {
-                                            width: 86px;
-                                            height: 28px;
+                                            width: 58px;
+                                            height: 24px;
                                             text <=> root.local-inbound-port-draft;
-                                            placeholder-text: "1-65535";
+                                            placeholder-text: "端口";
                                         }
                                         Rectangle {
-                                            width: 48px;
-                                            height: 28px;
-                                            border-radius: 7px;
+                                            width: 34px;
+                                            height: 24px;
+                                            border-radius: 6px;
                                             background: Theme.accent;
                                             Text {
                                                 text: "保存";
                                                 color: Theme.accent-fg;
-                                                font-size: 11px;
+                                                font-size: 10.5px;
                                                 font-weight: 600;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
@@ -343,16 +315,16 @@ export component SettingsView inherits Rectangle {
                                             }
                                         }
                                         Rectangle {
-                                            width: 48px;
-                                            height: 28px;
-                                            border-radius: 7px;
+                                            width: 34px;
+                                            height: 24px;
+                                            border-radius: 6px;
                                             border-width: 1px;
                                             border-color: Theme.line;
                                             background: Theme.bg;
                                             Text {
                                                 text: "取消";
                                                 color: Theme.fg;
-                                                font-size: 11px;
+                                                font-size: 10.5px;
                                                 font-weight: 600;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
@@ -366,25 +338,27 @@ export component SettingsView inherits Rectangle {
                                         }
                                     }
                                     if root.local-inbound-editing-key != item.key: HorizontalLayout {
-                                        spacing: 6px;
+                                        spacing: 4px;
                                         Text {
-                                            text: item.port-text == "" ? "未分配" : item.port-text;
+                                            text: item.port-text == ""
+                                                ? "未分配"
+                                                : "端口 " + item.port-text;
                                             color: Theme.fg;
-                                            font-size: 12px;
+                                            font-size: 11.5px;
                                             font-weight: 600;
                                             vertical-alignment: center;
                                         }
                                         Rectangle {
-                                            width: 48px;
-                                            height: 28px;
-                                            border-radius: 7px;
+                                            width: 30px;
+                                            height: 24px;
+                                            border-radius: 6px;
                                             border-width: 1px;
                                             border-color: Theme.line;
                                             background: Theme.bg;
                                             Text {
                                                 text: "编辑";
                                                 color: Theme.fg;
-                                                font-size: 11px;
+                                                font-size: 10.5px;
                                                 font-weight: 600;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
@@ -397,16 +371,16 @@ export component SettingsView inherits Rectangle {
                                             }
                                         }
                                         Rectangle {
-                                            width: 48px;
-                                            height: 28px;
-                                            border-radius: 7px;
+                                            width: 36px;
+                                            height: 24px;
+                                            border-radius: 6px;
                                             border-width: 1px;
                                             border-color: Theme.line;
                                             background: Theme.bg;
                                             Text {
                                                 text: "随机";
                                                 color: Theme.fg;
-                                                font-size: 11px;
+                                                font-size: 10.5px;
                                                 font-weight: 600;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
@@ -416,35 +390,48 @@ export component SettingsView inherits Rectangle {
                                             }
                                         }
                                     }
+                                    ToggleSwitch {
+                                        checked: item.enabled;
+                                        y: 1px;
+                                        toggled => { root.toggle-local-inbound(item.key); }
+                                    }
                                 }
 
+                                // Line 2: status/error and LAN sharing.
                                 HorizontalLayout {
-                                    alignment: space-between;
-                                    spacing: 8px;
+                                    alignment: start;
+                                    spacing: 5px;
                                     Text {
-                                        text: "允许局域网共享";
-                                        color: Theme.fg;
-                                        font-size: 11.5px;
+                                        text: item.error-text != "" ? item.error-text
+                                            : (item.listening-addr != ""
+                                                ? item.status-text + " · " + item.listening-addr
+                                                : item.status-text);
+                                        color: item.status-tone == "ok" ? Theme.ok
+                                            : item.status-tone == "danger" ? Theme.danger
+                                            : item.status-tone == "warn" ? Theme.warn
+                                            : Theme.fg-soft;
+                                        font-size: 10.5px;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if item.allow-lan: Text {
+                                        text: "无认证";
+                                        color: Theme.warn;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: "局域网共享";
+                                        color: Theme.fg-soft;
+                                        font-size: 10.5px;
                                         vertical-alignment: center;
                                     }
                                     ToggleSwitch {
                                         checked: item.allow-lan;
-                                        y: 2px;
+                                        y: 0px;
                                         toggled => { root.toggle-local-inbound-lan(item.key); }
                                     }
-                                }
-
-                                if item.allow-lan: Text {
-                                    text: "局域网共享已开启：无认证，局域网内设备可使用此端口。";
-                                    color: Theme.warn;
-                                    font-size: 10.5px;
-                                    wrap: word-wrap;
-                                }
-                                if item.error-text != "": Text {
-                                    text: item.error-text;
-                                    color: Theme.danger;
-                                    font-size: 10.5px;
-                                    wrap: word-wrap;
                                 }
 
                                 Rectangle { height: 1px; background: Theme.line; }

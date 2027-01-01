@@ -5,10 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
-/// The built-in aggregate group used by the `🛬 *` local inbound entry.
-pub const LANDING_ANY_GROUP: &str = "🔒 落地";
-pub const LANDING_ANY_LABEL: &str = "🛬 *";
-
 /// How an endpoint device steers local traffic into the data plane (ADR 0057).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -61,7 +57,6 @@ impl Default for ClientIngressConfig {
 /// One local mixed-proxy inbound configured for a selectable entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalInboundConfig {
-    #[serde(default)]
     pub target: LocalInboundTarget,
     #[serde(default)]
     pub enabled: bool,
@@ -71,29 +66,22 @@ pub struct LocalInboundConfig {
     pub allow_lan: bool,
 }
 
-/// The selectable entry a local inbound port is bound to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// The Access Point a local inbound port is bound to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalInboundTarget {
-    #[default]
-    LandingAny,
-    AccessPoint {
-        endpoint_id: String,
-        name: String,
-    },
+    AccessPoint { endpoint_id: String, name: String },
 }
 
 impl LocalInboundTarget {
     pub fn key(&self) -> String {
         match self {
-            Self::LandingAny => "landing-any".to_owned(),
             Self::AccessPoint { endpoint_id, .. } => format!("ap:{endpoint_id}"),
         }
     }
 
     pub fn label(&self) -> String {
         match self {
-            Self::LandingAny => LANDING_ANY_LABEL.to_owned(),
             Self::AccessPoint { name, .. } => name.clone(),
         }
     }
@@ -151,12 +139,11 @@ pub(crate) fn validate_ingress_config(ingress: &ClientIngressConfig) -> Result<(
             keys.insert(key.clone()),
             "ingress.local_inbounds contains duplicate entry '{key}'"
         );
-        if let LocalInboundTarget::AccessPoint { endpoint_id, .. } = &entry.target {
-            anyhow::ensure!(
-                !endpoint_id.trim().is_empty(),
-                "ingress.local_inbounds entry '{key}' has an empty endpoint id"
-            );
-        }
+        let LocalInboundTarget::AccessPoint { endpoint_id, .. } = &entry.target;
+        anyhow::ensure!(
+            !endpoint_id.trim().is_empty(),
+            "ingress.local_inbounds entry '{key}' has an empty endpoint id"
+        );
         if let Some(port) = entry.port {
             anyhow::ensure!(port != 0, "ingress.local_inbounds '{key}' port is 0");
             if let Some(owner) = ports.insert(port, key.clone()) {

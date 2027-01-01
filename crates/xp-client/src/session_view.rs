@@ -365,7 +365,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
                     Some(LocalInboundRuntimeStatus::Error(error)) => (
                         "启动失败".to_owned(),
                         "danger".to_owned(),
-                        error.clone(),
+                        local_inbound_error_text(error),
                         String::new(),
                     ),
                     None => (
@@ -445,6 +445,17 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         vlan_peer_public_key: inputs.vlan_peer_public_key.map(str::to_owned),
         last_sync_error: inputs.last_sync_error.map(str::to_owned),
         metrics: inputs.metrics,
+    }
+}
+
+fn local_inbound_error_text(error: &str) -> String {
+    if error.contains("unavailable")
+        || error.contains("Address already in use")
+        || error.contains("bind local inbound")
+    {
+        "端口不可用，可能已被占用".to_owned()
+    } else {
+        "监听启动失败".to_owned()
     }
 }
 

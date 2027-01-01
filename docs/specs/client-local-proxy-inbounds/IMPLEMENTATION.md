@@ -11,7 +11,7 @@
 ## Implementation Coverage
 
 - Requirement coverage:
-  - `REQ-CLPI-001`：`crates/xp-client/src/local_inbounds.rs` 为 `🛬 *` 与每个当前 **Access Point**
+  - `REQ-CLPI-001`：`crates/xp-client/src/local_inbounds.rs` 为每个当前 **Access Point**
     （直接、非链式 endpoint，协议不限）生成独立 Entry，默认关闭；新 Entry 不自动启用。
     目标不可用或被移除时保留端口、启用偏好和 LAN 配置，`runtime.rs` 停止监听；目标恢复后按原
     配置重新监听。
@@ -28,9 +28,9 @@
     保留原始主机名并 fail-closed，不回落 DIRECT 或全局规则。监听器可同时接受多个程序连接。
   - `REQ-CLPI-007`：`runtime.rs` 在 SystemProxy 与 TUN 模式下独立启动/停止每个启用且可用的
     Entry，并暴露 `LocalInboundRuntimeStatus::Listening` / `Error`；`session_view.rs` 生成逐 Entry
-    状态与错误；设置页展示端口、启用、LAN Sharing、可用性与错误。客户端未运行时监听器随
-    runtime 关闭，重启按配置恢复；单个 Entry 绑定失败不影响其他 Entry。
-  - `REQ-CLPI-008`：未修改 `🛬 *`、**Access Point** 或订阅投影语义；未新增公网代理、认证、远程
+    状态与错误；设置页以紧凑两行展示入口、端口操作、启用、状态/错误与 LAN Sharing。客户端
+    未运行时监听器随 runtime 关闭，重启按配置恢复；单个 Entry 绑定失败不影响其他 Entry。
+  - `REQ-CLPI-008`：未修改 **Access Point** 或订阅投影语义；未新增公网代理、认证、远程
     管理、协议扩展或按程序自动匹配。
 - Verification commands:
   - `cargo fmt --all -- --check`
@@ -46,9 +46,9 @@
     模型与回调测试验证设置行、启用、LAN Sharing、随机和编辑状态更新。
 - Rollout facts:
   - 配置字段 `ingress.local_inbounds` 默认空列表并在为空时省略序列化；旧配置无需迁移。
-  - Entry key 为 `landing-any`（`🛬 *`）或 `ap:<endpoint_id>`；`🛬 *` 当前映射到
-    `PolicyTarget::Group("🔒 落地")`，不存在或为空时标记不可用。**Access Point** 由
-    `local_inbounds::is_access_point` 单点分类为 `dialer_proxy.is_none()` 的 endpoint。
+  - Entry key 为 `ap:<endpoint_id>`；列表只包含当前 **Access Point**，不包含占位或合成入口。
+    **Access Point** 由 `local_inbounds::is_access_point` 单点分类为 `dialer_proxy.is_none()`
+    的 endpoint。
   - 本地入站端口与系统代理 `ingress.mixed_listen` 端口独立；两者同时监听，端口分配与校验
     互相避让。
   - `bind_listener` 关闭地址复用检测占用；Unix 下仅在连接探测确认无监听者时允许复用
@@ -69,6 +69,7 @@
 ## Related Changes
 
 - 2027-01-01：实现客户端本地混合代理入站端口、逐 Entry 运行时状态和设置页交互。
+- 2027-01-01：按产品反馈移除误加的 `🛬 *` 占位入口，并将设置行压缩为两行。
 
 ## References
 

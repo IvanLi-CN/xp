@@ -242,8 +242,8 @@ _Avoid_: Second subscription, client-specific membership
 ### Local Inbound Ports
 
 **Local Inbound Port**:
-A user-configured local mixed-proxy endpoint bound to one selectable entry, such as `🛬 *` or an
-**Access Point**, through which a program uses that entry's egress.
+A user-configured local mixed-proxy endpoint bound to one current **Access Point**, through which
+a program uses that Access Point's egress.
 _Avoid_: Local proxy port, mixed port, node port
 
 **LAN Sharing**:
