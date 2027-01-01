@@ -6,19 +6,21 @@ use crate::tcp_connection_history::{PointSeries, Resolution};
 
 use super::tcp_connections::GapView;
 
-pub(super) fn local_gaps(series: &PointSeries, resolution: Option<Resolution>) -> Vec<GapView> {
-    let Some(first) = series.total.first() else {
+pub(super) fn local_gaps(
+    series: &PointSeries,
+    resolution: Option<Resolution>,
+    expected_start: DateTime<Utc>,
+    expected_end: DateTime<Utc>,
+) -> Vec<GapView> {
+    if series.total.is_empty() {
         return Vec::new();
-    };
-    let Some(last) = series.total.last() else {
-        return Vec::new();
-    };
+    }
     let (step_minutes, mut cursor, last_bucket) = match resolution {
-        None => (1_i64, first.bucket_start, last.bucket_start),
+        None => (1_i64, expected_start, expected_end),
         Some(resolution) => (
             resolution.minutes(),
-            crate::tcp_connection_history::floor_bucket(first.bucket_start, resolution),
-            crate::tcp_connection_history::floor_bucket(last.bucket_start, resolution),
+            crate::tcp_connection_history::floor_bucket(expected_start, resolution),
+            crate::tcp_connection_history::floor_bucket(expected_end, resolution),
         ),
     };
     let existing: BTreeSet<i64> = series
@@ -87,7 +89,7 @@ mod tests {
             ],
             ..PointSeries::default()
         };
-        let gaps = local_gaps(&series, None);
+        let gaps = local_gaps(&series, None, base, base + Duration::minutes(4));
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].start, "2026-01-01T00:02:00Z");
         assert_eq!(gaps[0].end, "2026-01-01T00:03:00Z");
@@ -101,7 +103,12 @@ mod tests {
             total: vec![point(base, 5, 5), point(base + Duration::minutes(10), 5, 5)],
             ..PointSeries::default()
         };
-        let gaps = local_gaps(&series, Some(Resolution::FiveMinute));
+        let gaps = local_gaps(
+            &series,
+            Some(Resolution::FiveMinute),
+            base,
+            base + Duration::minutes(10),
+        );
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].start, "2026-01-01T00:05:00Z");
         assert_eq!(gaps[0].end, "2026-01-01T00:09:00Z");

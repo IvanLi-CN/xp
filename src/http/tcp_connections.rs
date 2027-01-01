@@ -496,7 +496,9 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Histo
         }
     };
     let series = class_filter(&series, classes);
-    let gaps = super::tcp_connection_gaps::local_gaps(&series, resolved);
+    let now = crate::tcp_connection_history::floor_minute(Utc::now());
+    let expected_start = now - window.duration() + Duration::minutes(1);
+    let gaps = super::tcp_connection_gaps::local_gaps(&series, resolved, expected_start, now);
     build_history_snapshot(HistoryRequest {
         series: &series,
         window,

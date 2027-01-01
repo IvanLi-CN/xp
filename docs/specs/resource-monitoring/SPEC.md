@@ -174,8 +174,9 @@ root 常驻服务来解决可观测性问题。
   达到任一上限时按 bucket 删除最旧记录并继续采集；不再有 enqueued/delivered/ACK 或 capture
   suspension 语义。
 - 丢弃不是采集 gap；每次丢弃持久累加 `history_buffer_stats` 的条目数、字节数与最后丢弃时间。
-  查询按实际 coverage 标记 `partial`；gap 只表示真实采集失败（例如采样超时或 Resource Store
-  不可写）。
+  查询按真实 capture gap 标记 `partial`；缓冲区丢弃不伪造 capture gap，丢弃统计通过
+  `/api/admin/history-buffers` 与 `/api/metrics` 暴露；gap 只表示真实采集失败（例如采样超时
+  或 Resource Store 不可写）。
 - 当前内存样本与 24 小时分钟 Rollup 保留 min/mean/max/last、counter delta、capability 和预期/实际
   采样数；15 分钟/小时查询从本地分钟 Rollup 聚合。Web 默认查询 24 小时，且绝不查询 Prometheus。
 - 历史查询必须返回 `complete`、`partial` 或 `local_only`，并包含 coverage、watermark、gap、freshness、
@@ -317,7 +318,7 @@ root 常驻服务来解决可观测性问题。
 - Given Xray PSS 不可读而 RSS/CPU 可读，When 读取 current 或 history，Then PSS 为 `unsupported`、节点为
   `partial`，RSS/CPU 仍保留，且没有零值伪装。
 - Given 本地缓冲达到 1,440 条或 64 MiB，When 继续采样，Then 删除最旧 bucket 并继续采集；
-  丢弃不产生 capture gap，查询按 coverage 标 `partial`。
+  丢弃不产生 capture gap；查询按真实 capture gap 标 `partial`，丢弃统计通过缓冲状态暴露。
 - Given 节点本地 24 小时缓冲已有分钟 Rollup，When 查询 24 小时历史，Then 从本地返回并保留数值聚合、counter
   delta、capability 和 capture completeness。
 - Given CPU 连续十分钟高于 85%，When policy evaluator 完成该分钟，Then `admin.alerts` 出现一个 resource warning；

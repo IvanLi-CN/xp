@@ -1347,7 +1347,8 @@ Notes:
   minute rollups in `resource_metrics.sqlite3`, uptime keeps 24-hour observations and capture gaps
   in `uptime.sqlite3`, and TCP keeps 7-day raw/5m plus 90-day daily rollups in
   `tcp_connections.sqlite3`. Full buffers drop oldest entries and keep capturing; dropped data is
-  not a capture gap and queries mark `partial` from coverage. Fixed buffer metrics (2 counters,
+  not a capture gap; uptime/TCP queries mark `partial` from coverage and resource queries mark
+  `partial` from real capture gaps. Fixed buffer metrics (2 counters,
   5 gauges) are exported on
   `/api/metrics` with `store` in `{uptime, resource, tcp}`, and
   `GET /api/admin/history-buffers` reports per-node status plus unreachable nodes.

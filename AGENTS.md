@@ -214,7 +214,8 @@
   failures still report `capture_state=suspended` and `resource_capture_suspended`. Each
   store trims by its time window and, when full, drops oldest entries and keeps capturing:
   uptime 100,000 entries/64 MiB, resource 1,440 entries/64 MiB, TCP 1,000,000 entries/64 MiB.
-  Eviction is not a capture gap; queries mark `partial` from actual coverage. Each store keeps
+  Eviction is not a capture gap; uptime/TCP queries mark `partial` from actual coverage while
+  resource queries mark `partial` from real capture gaps. Each store keeps
   drop statistics in `history_buffer_stats` and exposes status through
   `GET /api/admin/history-buffers` plus the signed internal local endpoint, with
   `unreachable_node_ids` and `partial` for fan-out failures.

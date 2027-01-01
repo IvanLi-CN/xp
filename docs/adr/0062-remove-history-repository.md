@@ -31,8 +31,9 @@ payload），而 `runtime.v1`、`traffic.v1`、`path_health.v1`、`connections.v
    `enqueued`/`delivered`/ACK 或 delivery capture suspension 语义；uptime 不再有 capture
    suspension，resource 的真实采集失败仍保留 `capture_state=suspended` 与
    `resource_capture_suspended` 告警；改为按时间窗口裁剪的本地历史缓冲区；达到容量上限时
-   按 store 删除最旧记录并继续采集。丢弃不生成 capture gap；查询按
-   实际 coverage 标 `partial`，gap 只表示真实采集失败。默认上限为 uptime 100,000 条/64
+   按 store 删除最旧记录并继续采集。丢弃不生成 capture gap；uptime/TCP 查询按
+   实际 coverage 标 `partial`，resource 查询按真实 capture gap 标 `partial`；gap 只表示真实
+   采集失败。默认上限为 uptime 100,000 条/64
    MiB、resource 64 MiB、TCP 64 MiB，实现前可按当前窗口实测微调。
 4. **保留并扩展可观测性**：Prometheus `/api/metrics` 只增加固定、无高基数标签的本地缓冲
    指标族（entries/bytes/capacity/dropped_oldest/last_drop；`store` 取 `uptime`、
