@@ -241,46 +241,11 @@ export component SettingsView inherits Rectangle {
                 // Local Inbound Ports
                 VerticalLayout {
                     spacing: 6px;
-                    HorizontalLayout {
-                        horizontal-stretch: 1;
-                        alignment: space-between;
-                        spacing: 8px;
-                        Text {
-                            text: "本地入站端口";
-                            color: Theme.fg-soft;
-                            font-size: 11.5px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        HorizontalLayout {
-                            alignment: end;
-                            spacing: 5px;
-                            if root.local-inbound-allow-lan: Rectangle {
-                                width: 40px;
-                                height: 18px;
-                                border-radius: 5px;
-                                background: Theme.warn-soft;
-                                Text {
-                                    text: "无认证";
-                                    color: Theme.warn;
-                                    font-size: 9.5px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            Text {
-                                text: "局域网共享";
-                                color: root.local-inbound-allow-lan
-                                    ? Theme.warn : Theme.fg-soft;
-                                font-size: 11.5px;
-                                vertical-alignment: center;
-                            }
-                            ToggleSwitch {
-                                checked: root.local-inbound-allow-lan;
-                                toggled => { root.toggle-local-inbound-lan(); }
-                            }
-                        }
+                    Text {
+                        text: "本地入站端口";
+                        color: Theme.fg-soft;
+                        font-size: 11.5px;
+                        font-weight: 600;
                     }
                     Rectangle {
                         border-radius: 13px;
@@ -294,6 +259,46 @@ export component SettingsView inherits Rectangle {
                             padding-top: 2px;
                             padding-bottom: 2px;
                             spacing: 0px;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                alignment: space-between;
+                                spacing: 8px;
+                                padding-top: 9px;
+                                padding-bottom: 9px;
+                                Text {
+                                    text: "局域网共享";
+                                    color: root.local-inbound-allow-lan
+                                        ? Theme.warn : Theme.fg-soft;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 5px;
+                                    if root.local-inbound-allow-lan: Rectangle {
+                                        width: 40px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        background: Theme.warn-soft;
+                                        Text {
+                                            text: "无认证";
+                                            color: Theme.warn;
+                                            font-size: 9.5px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    ToggleSwitch {
+                                        checked: root.local-inbound-allow-lan;
+                                        toggled => { root.toggle-local-inbound-lan(); }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.line; }
 
                             if root.local-inbounds.length == 0: VerticalLayout {
                                 padding-top: 12px;
