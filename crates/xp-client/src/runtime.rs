@@ -507,18 +507,19 @@ struct DesiredInbound {
 }
 
 fn desired_local_inbounds(config: &ClientConfig) -> BTreeMap<String, DesiredInbound> {
+    let allow_lan = local_inbounds::local_inbound_allow_lan(config);
     local_inbounds::entries(config)
         .into_iter()
         .filter(|entry| entry.available && entry.config.enabled)
         .filter_map(|entry| {
             let port = entry.config.port?;
-            let listen = local_inbounds::bind_addr(port, entry.config.allow_lan);
+            let listen = local_inbounds::bind_addr(port, allow_lan);
             let target = local_inbounds::target_policy_target(&entry.target);
             Some((
                 entry.key,
                 DesiredInbound {
                     listen,
-                    allow_lan: entry.config.allow_lan,
+                    allow_lan,
                     target,
                 },
             ))

@@ -247,7 +247,8 @@ A user-configured local mixed-proxy endpoint bound to one current `🛬 {base}` 
 _Avoid_: Local proxy port, mixed port, node port
 
 **LAN Sharing**:
-Whether a **Local Inbound Port** accepts connections from other devices on the local network.
+A global setting that controls whether all **Local Inbound Ports** accept connections from other
+devices on the local network.
 _Avoid_: Public port, remote access
 
 ### Virtual LAN

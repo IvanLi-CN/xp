@@ -27,6 +27,7 @@ pub struct SessionView {
     pub ingress_mode: ClientIngressMode,
     pub mixed_listen: SocketAddr,
     pub local_inbounds: Vec<LocalInboundView>,
+    pub local_inbound_allow_lan: bool,
     pub disallowed_apps: Vec<String>,
     pub theme_mode: String,
     pub launch_at_login: bool,
@@ -143,7 +144,6 @@ pub struct LocalInboundView {
     pub label: String,
     pub enabled: bool,
     pub port_text: String,
-    pub allow_lan: bool,
     pub available: bool,
     pub status_text: String,
     pub status_tone: String,
@@ -170,6 +170,7 @@ pub struct ViewInputs<'a> {
 pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
     let config = inputs.config;
     let ingress = config.ingress.clone().unwrap_or_default();
+    let local_inbound_allow_lan = ingress.local_inbound_allow_lan;
     let endpoint_names: BTreeMap<String, String> = config
         .endpoints
         .iter()
@@ -381,7 +382,6 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
                 label: entry.label,
                 enabled: entry.config.enabled,
                 port_text,
-                allow_lan: entry.config.allow_lan,
                 available: entry.available,
                 status_text,
                 status_tone,
@@ -401,6 +401,7 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         ingress_mode: ingress.mode,
         mixed_listen: ingress.mixed_listen,
         local_inbounds,
+        local_inbound_allow_lan,
         disallowed_apps: ingress.disallowed_apps,
         theme_mode: ingress.theme_mode,
         launch_at_login: ingress.launch_at_login,

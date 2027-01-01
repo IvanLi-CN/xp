@@ -52,7 +52,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let ap = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(!ap.enabled);
     assert!(ap.port_text.is_empty());
-    assert!(!ap.allow_lan);
+    assert!(!view.local_inbound_allow_lan);
 
     session
         .set_local_inbound_enabled("ap:ep-ss-1", true)
@@ -96,7 +96,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let persisted = local_inbound_entry(&reloaded_view, "ap:ep-ss-1");
     assert!(persisted.enabled);
     assert_eq!(persisted.port_text, port.to_string());
-    assert!(!persisted.allow_lan);
+    assert!(!reloaded_view.local_inbound_allow_lan);
 
     session
         .set_local_inbound_enabled("ap:ep-ss-1", false)
@@ -117,12 +117,11 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         port.to_string()
     );
 
-    session
-        .set_local_inbound_allow_lan("ap:ep-ss-1", true)
-        .await
-        .unwrap();
+    session.set_local_inbound_allow_lan(true).await.unwrap();
     let view = session.snapshot_view(false);
-    assert!(local_inbound_entry(&view, "ap:ep-ss-1").allow_lan);
+    assert!(view.local_inbound_allow_lan);
+    let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
+    assert!(reloaded.snapshot_view(false).local_inbound_allow_lan);
 
     let err = session
         .set_local_inbound_port("ap:ep-ss-1", 0)
@@ -201,7 +200,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let retained = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(!retained.available);
     assert!(retained.enabled);
-    assert!(retained.allow_lan);
+    assert!(view.local_inbound_allow_lan);
     assert_eq!(retained.port_text, edited_port.to_string());
     assert_eq!(retained.status_text, "目标不可用");
     assert!(retained.error_text.contains("已停止服务"));
@@ -209,7 +208,6 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     assert!(new_ap.available);
     assert!(!new_ap.enabled);
     assert!(new_ap.port_text.is_empty());
-    assert!(!new_ap.allow_lan);
     let retained_landing = local_inbound_entry(&view, &landing_key);
     assert!(!retained_landing.available);
     assert!(retained_landing.enabled);
@@ -232,7 +230,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let restored = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(restored.available);
     assert!(restored.enabled);
-    assert!(restored.allow_lan);
+    assert!(view.local_inbound_allow_lan);
     assert_eq!(restored.port_text, edited_port.to_string());
     let restored_landing = local_inbound_entry(&view, &landing_key);
     assert!(restored_landing.available);

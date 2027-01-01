@@ -76,7 +76,6 @@ pub fn entries(config: &ClientConfig) -> Vec<LocalInboundEntry> {
                 target: target.clone(),
                 enabled: false,
                 port: None,
-                allow_lan: false,
             });
         out.push(LocalInboundEntry {
             key,
@@ -111,7 +110,6 @@ pub fn entries(config: &ClientConfig) -> Vec<LocalInboundEntry> {
                 target: target.clone(),
                 enabled: false,
                 port: None,
-                allow_lan: false,
             });
         out.push(LocalInboundEntry {
             key,
@@ -128,7 +126,7 @@ pub fn entries(config: &ClientConfig) -> Vec<LocalInboundEntry> {
         .into_iter()
         .flat_map(|ingress| ingress.local_inbounds.iter())
         .filter(|entry| !seen.contains(&entry.key()))
-        .filter(|entry| entry.enabled || entry.port.is_some() || entry.allow_lan)
+        .filter(|entry| entry.enabled || entry.port.is_some())
         .cloned()
         .collect();
     retained.sort_by_key(|a| (a.target.label(), a.key()));
@@ -176,6 +174,14 @@ pub fn bind_addr(port: u16, allow_lan: bool) -> SocketAddr {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
     SocketAddr::new(ip, port)
+}
+
+/// Whether every local inbound listener accepts LAN peers.
+pub fn local_inbound_allow_lan(config: &ClientConfig) -> bool {
+    config
+        .ingress
+        .as_ref()
+        .is_some_and(|ingress| ingress.local_inbound_allow_lan)
 }
 
 /// Binds a TCP listener without address reuse so an occupied port fails closed on every platform.
@@ -257,11 +263,7 @@ fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
 }
 
 /// Picks an OS-assigned port that is not reserved by the system proxy port or another entry.
-pub fn allocate_port(
-    config: &ClientConfig,
-    ignore_key: Option<&str>,
-    allow_lan: bool,
-) -> Result<u16> {
+pub fn allocate_port(config: &ClientConfig, ignore_key: Option<&str>) -> Result<u16> {
     let mut reserved = BTreeSet::new();
     if let Some(ingress) = config.ingress.as_ref() {
         reserved.insert(ingress.mixed_listen.port());
@@ -274,7 +276,7 @@ pub fn allocate_port(
             }
         }
     }
-    let bind_ip = if allow_lan {
+    let bind_ip = if local_inbound_allow_lan(config) {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -293,13 +295,7 @@ pub fn allocate_port(
 }
 
 /// Validates a manually selected port against the configuration and optionally the OS.
-pub fn validate_port(
-    config: &ClientConfig,
-    key: &str,
-    port: u16,
-    allow_lan: bool,
-    check_bind: bool,
-) -> Result<()> {
+pub fn validate_port(config: &ClientConfig, key: &str, port: u16, check_bind: bool) -> Result<()> {
     anyhow::ensure!(port != 0, "local inbound port is 0");
     if let Some(ingress) = config.ingress.as_ref() {
         anyhow::ensure!(
@@ -319,7 +315,7 @@ pub fn validate_port(
         }
     }
     if check_bind {
-        let addr = bind_addr(port, allow_lan);
+        let addr = bind_addr(port, local_inbound_allow_lan(config));
         bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
     }
     Ok(())
@@ -464,7 +460,6 @@ mod tests {
                 },
                 enabled: true,
                 port: Some(45679),
-                allow_lan: false,
             });
         cfg.routing.proxy_groups.clear();
         let retained_entries = entries(&cfg);
@@ -519,7 +514,6 @@ mod tests {
                 target,
                 enabled: true,
                 port: Some(45678),
-                allow_lan: true,
             });
         cfg.endpoints.clear();
         let entries = entries(&cfg);
@@ -548,14 +542,13 @@ mod tests {
                 },
                 enabled: false,
                 port: Some(40001),
-                allow_lan: false,
             });
-        let port = allocate_port(&cfg, None, false).expect("allocate");
+        let port = allocate_port(&cfg, None).expect("allocate");
         assert_ne!(port, 40000);
         assert_ne!(port, 40001);
-        let err = validate_port(&cfg, "other", 40000, false, false).unwrap_err();
+        let err = validate_port(&cfg, "other", 40000, false).unwrap_err();
         assert!(err.to_string().contains("conflicts"));
-        let err = validate_port(&cfg, "other", 40001, false, false).unwrap_err();
+        let err = validate_port(&cfg, "other", 40001, false).unwrap_err();
         assert!(err.to_string().contains("conflicts"));
     }
 

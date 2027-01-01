@@ -178,12 +178,16 @@ fn local_inbound_entry(id: &str, name: &str, port: u16, enabled: bool) -> LocalI
         },
         enabled,
         port: Some(port),
-        allow_lan: false,
     }
 }
 
 async fn free_loopback_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
+    listener.local_addr().expect("temp addr").port()
+}
+
+async fn free_wildcard_port() -> u16 {
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("bind temp wildcard port");
     listener.local_addr().expect("temp addr").port()
 }
 
@@ -219,7 +223,6 @@ async fn landing_group_local_inbound_binds_and_releases() {
             },
             enabled: true,
             port: Some(port),
-            allow_lan: false,
         }],
         ..Default::default()
     });
@@ -288,6 +291,72 @@ async fn local_inbounds_bind_reconcile_and_restore_across_restart() {
         Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == port
     ));
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn global_lan_sharing_rebinds_all_enabled_local_inbounds() {
+    let port_a = free_wildcard_port().await;
+    let port_b = loop {
+        let candidate = free_wildcard_port().await;
+        if candidate != port_a {
+            break candidate;
+        }
+    };
+    let mut cfg = base_config();
+    cfg.endpoints = vec![
+        local_inbound_endpoint("ep-1", "us3-a"),
+        local_inbound_endpoint("ep-2", "us3-b"),
+    ];
+    cfg.selected = "ep-1".into();
+    cfg.ingress = Some(ClientIngressConfig {
+        local_inbounds: vec![
+            local_inbound_entry("ep-1", "us3-a", port_a, true),
+            local_inbound_entry("ep-2", "us3-b", port_b, true),
+        ],
+        ..Default::default()
+    });
+    let options = || RuntimeOptions {
+        profile: ResourceProfile::Soft,
+        protector: None,
+        local_proxy_listen: None,
+        vlan_priority_cidrs: None,
+        vlan_tcp_dialer: None,
+    };
+    let runtime = ClientRuntime::start(&cfg, options()).await.expect("start");
+    for (key, port) in [("ap:ep-1", port_a), ("ap:ep-2", port_b)] {
+        assert!(matches!(
+            runtime.local_inbound_statuses().get(key),
+            Some(LocalInboundRuntimeStatus::Listening { addr })
+                if addr.port() == port && addr.ip().is_loopback()
+        ));
+    }
+
+    cfg.ingress
+        .as_mut()
+        .expect("ingress")
+        .local_inbound_allow_lan = true;
+    runtime.reload(&cfg).await.expect("reload global LAN on");
+    for (key, port) in [("ap:ep-1", port_a), ("ap:ep-2", port_b)] {
+        assert!(matches!(
+            runtime.local_inbound_statuses().get(key),
+            Some(LocalInboundRuntimeStatus::Listening { addr })
+                if addr.port() == port && addr.ip().is_unspecified()
+        ));
+    }
+
+    cfg.ingress
+        .as_mut()
+        .expect("ingress")
+        .local_inbound_allow_lan = false;
+    runtime.reload(&cfg).await.expect("reload global LAN off");
+    for (key, port) in [("ap:ep-1", port_a), ("ap:ep-2", port_b)] {
+        assert!(matches!(
+            runtime.local_inbound_statuses().get(key),
+            Some(LocalInboundRuntimeStatus::Listening { addr })
+                if addr.port() == port && addr.ip().is_loopback()
+        ));
+    }
+    runtime.shutdown().await;
 }
 
 #[tokio::test]

@@ -536,11 +536,7 @@ impl ClientSession {
         let entry = self.local_inbound_entry(key)?;
         let mut candidate = self.config.clone();
         let allocated = if enabled && entry.config.port.is_none() {
-            Some(local_inbounds::allocate_port(
-                &candidate,
-                None,
-                entry.config.allow_lan,
-            )?)
+            Some(local_inbounds::allocate_port(&candidate, None)?)
         } else {
             None
         };
@@ -567,7 +563,7 @@ impl ClientSession {
         let entry = self.local_inbound_entry(key)?;
         let mut candidate = self.config.clone();
         if entry.config.port != Some(port) {
-            local_inbounds::validate_port(&candidate, key, port, entry.config.allow_lan, true)?;
+            local_inbounds::validate_port(&candidate, key, port, true)?;
         }
         let ingress = candidate
             .ingress
@@ -581,8 +577,8 @@ impl ClientSession {
     /// Picks and applies a new available port for one local inbound entry.
     pub async fn randomize_local_inbound_port(&mut self, key: &str) -> Result<u16> {
         let entry = self.local_inbound_entry(key)?;
-        let port = local_inbounds::allocate_port(&self.config, None, entry.config.allow_lan)?;
-        local_inbounds::validate_port(&self.config, key, port, entry.config.allow_lan, true)?;
+        let port = local_inbounds::allocate_port(&self.config, None)?;
+        local_inbounds::validate_port(&self.config, key, port, true)?;
         let mut candidate = self.config.clone();
         let ingress = candidate
             .ingress
@@ -593,17 +589,16 @@ impl ClientSession {
         Ok(port)
     }
 
-    /// Enables or disables LAN sharing for one local inbound entry.
-    pub async fn set_local_inbound_allow_lan(&mut self, key: &str, allow_lan: bool) -> Result<()> {
-        let entry = self.local_inbound_entry(key)?;
+    /// Enables or disables LAN sharing for every local inbound listener.
+    pub async fn set_local_inbound_allow_lan(&mut self, allow_lan: bool) -> Result<()> {
         let mut candidate = self.config.clone();
         let ingress = candidate
             .ingress
             .get_or_insert_with(ClientIngressConfig::default);
-        local_inbounds::ensure_config(ingress, &entry).allow_lan = allow_lan;
+        ingress.local_inbound_allow_lan = allow_lan;
         self.commit_config(candidate).await?;
         crate::client_log::info(format!(
-            "local inbound '{key}' LAN sharing {}",
+            "local inbound LAN sharing {}",
             if allow_lan { "enabled" } else { "disabled" }
         ));
         Ok(())

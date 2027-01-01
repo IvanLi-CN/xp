@@ -101,6 +101,7 @@ export component MainWindow inherits Window {
     in property <bool> has-quota: false;
     in property <[QuotaLimitItem]> quota-limits: [];
     in property <[LocalInboundItem]> local-inbounds: [];
+    in property <bool> local-inbound-allow-lan: false;
     in-out property <string> local-inbound-editing-key: "";
     in-out property <string> local-inbound-port-draft: "";
     in property <bool> show-desktop-prefs: true;
@@ -147,7 +148,7 @@ export component MainWindow inherits Window {
     callback toggle-local-inbound(string);
     callback save-local-inbound-port(string, string);
     callback randomize-local-inbound-port(string);
-    callback toggle-local-inbound-lan(string);
+    callback toggle-local-inbound-lan();
     callback toggle-vlan(string);
     callback toggle-vlan-subnet(string, string);
     callback confirm-vlan-conflict();
@@ -260,6 +261,7 @@ export component MainWindow inherits Window {
         has-quota: root.has-quota;
         quota-limits: root.quota-limits;
         local-inbounds: root.local-inbounds;
+        local-inbound-allow-lan: root.local-inbound-allow-lan;
         local-inbound-editing-key <=> root.local-inbound-editing-key;
         local-inbound-port-draft <=> root.local-inbound-port-draft;
         show-desktop-prefs: root.show-desktop-prefs;
@@ -287,7 +289,7 @@ export component MainWindow inherits Window {
         toggle-local-inbound(key) => { root.toggle-local-inbound(key); }
         save-local-inbound-port(key, port) => { root.save-local-inbound-port(key, port); }
         randomize-local-inbound-port(key) => { root.randomize-local-inbound-port(key); }
-        toggle-local-inbound-lan(key) => { root.toggle-local-inbound-lan(key); }
+        toggle-local-inbound-lan() => { root.toggle-local-inbound-lan(); }
     }
 
     if root.active-screen == "onboard": OnboardView {

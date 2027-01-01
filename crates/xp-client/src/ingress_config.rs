@@ -24,6 +24,9 @@ pub struct ClientIngressConfig {
     /// Per-entry local mixed-proxy inbound ports. Empty on older documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_inbounds: Vec<LocalInboundConfig>,
+    /// Whether every local inbound listener accepts LAN peers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local_inbound_allow_lan: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disallowed_apps: Vec<String>,
     #[serde(default = "default_theme_mode")]
@@ -44,6 +47,7 @@ impl Default for ClientIngressConfig {
             mode: ClientIngressMode::SystemProxy,
             mixed_listen: default_mixed_listen(),
             local_inbounds: Vec::new(),
+            local_inbound_allow_lan: false,
             disallowed_apps: Vec::new(),
             theme_mode: default_theme_mode(),
             launch_at_login: false,
@@ -62,8 +66,6 @@ pub struct LocalInboundConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    #[serde(default)]
-    pub allow_lan: bool,
 }
 
 /// The product entry a local inbound port is bound to.
@@ -106,6 +108,10 @@ fn default_theme_mode() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Validates optional desktop/mobile shell settings before persistence or activation.

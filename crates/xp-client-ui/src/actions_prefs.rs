@@ -161,21 +161,15 @@ fn bind_local_inbound_callbacks(
             win_weak.clone(),
             tray_weak.clone(),
         );
-        window.on_toggle_local_inbound_lan(move |key| {
-            let key = key.to_string();
+        window.on_toggle_local_inbound_lan(move || {
             let s = Arc::clone(&s);
             let f = Arc::clone(&f);
             let w = w.clone();
             let t = t.clone();
             r.spawn(async move {
                 let mut guard = s.lock().await;
-                let allow_lan = guard
-                    .snapshot_view(false)
-                    .local_inbounds
-                    .into_iter()
-                    .find(|entry| entry.key == key)
-                    .is_some_and(|entry| entry.allow_lan);
-                let res = guard.set_local_inbound_allow_lan(&key, !allow_lan).await;
+                let allow_lan = guard.snapshot_view(false).local_inbound_allow_lan;
+                let res = guard.set_local_inbound_allow_lan(!allow_lan).await;
                 let view = guard.snapshot_view(false);
                 drop(guard);
                 dispatch_view(w.clone(), t, f, view);

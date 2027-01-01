@@ -139,25 +139,24 @@ fn render_local_inbound_settings_snapshot() {
     }
     view.subscription_title = "XP 托管订阅".into();
     view.subscription_meta = "4 个节点 · 最近更新于 2 分钟前".into();
+    view.local_inbound_allow_lan = true;
     view.local_inbounds = vec![
         LocalInboundView {
             key: "landing:🛬 香港 01".into(),
             label: "🛬 香港 01".into(),
             enabled: true,
             port_text: "17891".into(),
-            allow_lan: false,
             available: true,
             status_text: "监听中".into(),
             status_tone: "ok".into(),
             error_text: String::new(),
-            listening_addr: "127.0.0.1:17891".into(),
+            listening_addr: "0.0.0.0:17891".into(),
         },
         LocalInboundView {
             key: "landing:🛬 香港 02".into(),
             label: "🛬 香港 02".into(),
             enabled: true,
             port_text: "17892".into(),
-            allow_lan: true,
             available: true,
             status_text: "监听中".into(),
             status_tone: "ok".into(),
@@ -169,7 +168,6 @@ fn render_local_inbound_settings_snapshot() {
             label: "香港 01".into(),
             enabled: true,
             port_text: "17893".into(),
-            allow_lan: false,
             available: true,
             status_text: "启动失败".into(),
             status_tone: "danger".into(),
@@ -181,7 +179,6 @@ fn render_local_inbound_settings_snapshot() {
             label: "香港 02".into(),
             enabled: false,
             port_text: "17894".into(),
-            allow_lan: false,
             available: true,
             status_text: "已关闭".into(),
             status_tone: "muted".into(),
@@ -193,7 +190,6 @@ fn render_local_inbound_settings_snapshot() {
             label: "东京 01".into(),
             enabled: false,
             port_text: String::new(),
-            allow_lan: false,
             available: true,
             status_text: "已关闭".into(),
             status_tone: "muted".into(),
@@ -368,7 +364,7 @@ rules:
     let initial = find_row(&key);
     assert!(!initial.enabled);
     assert!(initial.port_text.is_empty());
-    assert!(!initial.allow_lan);
+    assert!(!win.get_local_inbound_allow_lan());
 
     let wait_for = |condition: &mut dyn FnMut() -> bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -397,21 +393,18 @@ rules:
     let assigned_port = enabled_row.port_text.to_string();
     assert!(!assigned_port.is_empty());
 
-    win.invoke_toggle_local_inbound_lan(key.clone().into());
+    win.invoke_toggle_local_inbound_lan();
     wait_for(&mut || {
         rt.block_on(async {
             session
                 .lock()
                 .await
                 .snapshot_view(false)
-                .local_inbounds
-                .iter()
-                .find(|entry| entry.key == key)
-                .is_some_and(|entry| entry.allow_lan)
+                .local_inbound_allow_lan
         })
     });
     controller.refresh_now();
-    assert!(find_row(&key).allow_lan);
+    assert!(win.get_local_inbound_allow_lan());
 
     win.invoke_randomize_local_inbound_port(key.clone().into());
     wait_for(&mut || {

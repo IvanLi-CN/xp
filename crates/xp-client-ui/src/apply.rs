@@ -405,7 +405,6 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
             label: entry.label.clone().into(),
             enabled: entry.enabled,
             port_text: entry.port_text.clone().into(),
-            allow_lan: entry.allow_lan,
             available: entry.available,
             status_text: entry.status_text.clone().into(),
             status_tone: entry.status_tone.clone().into(),
@@ -414,6 +413,7 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
         })
         .collect();
     win.set_local_inbounds(ModelRc::from(Rc::new(VecModel::from(local_inbound_items))));
+    win.set_local_inbound_allow_lan(view.local_inbound_allow_lan);
     let editing_key = win.get_local_inbound_editing_key();
     if !editing_key.is_empty()
         && !view
