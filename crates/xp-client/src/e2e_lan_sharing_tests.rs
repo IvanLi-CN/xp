@@ -72,7 +72,7 @@ fn local_lan_ipv4() -> Option<Ipv4Addr> {
         let mut chosen = None;
         while !current.is_null() {
             let ifa = &*current;
-            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family == libc::AF_INET as u8 {
+            if !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
                 let sin = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 if !ip.is_loopback() && !ip.is_link_local() && is_private_lan(ip) {
