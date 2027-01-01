@@ -2,8 +2,6 @@ use crate::ops::admin_token;
 use crate::ops::cloudflare;
 use crate::ops::container;
 use crate::ops::deploy;
-use crate::ops::history_quota;
-use crate::ops::history_recovery;
 use crate::ops::ingress_guard;
 use crate::ops::init;
 use crate::ops::install;
@@ -221,18 +219,9 @@ pub enum XpCommand {
     TransferLeader(XpTransferLeaderArgs),
     #[command(subcommand)]
     MembershipOperation(MembershipOperationCommand),
-    HistoryRepositoryRecover(XpHistoryRepositoryRecoverArgs),
-    HistoryRepositoryQuota(XpHistoryRepositoryQuotaArgs),
     PrepareHysteria2Downgrade(super::hysteria2_downgrade::PrepareArgs),
     PrepareVirtualLanDowngrade(super::virtual_lan_downgrade::PrepareArgs),
-    /// Abandon a quarantined source stream and resume it at a new epoch.
-    HistoryStreamReset(XpHistoryStreamResetArgs),
-    /// Preview or acknowledge an original outbox page after verified collector storage.
-    HistoryOriginalSource(XpHistoryOriginalArgs),
-    /// Import unchanged signed history from an absent source identity.
-    HistoryOriginalImport(XpHistoryOriginalArgs),
-    /// Preserve source aggregates and explicitly recover an unrecoverable signed prefix.
-    HistoryPrefixRecovery(XpHistoryPrefixArgs),
+    CleanupHistoryRepository(super::history_cleanup::CleanupArgs),
     /// Disaster recovery: force this node to become the only Raft voter.
     ///
     /// This is only meant for cases where quorum is permanently lost (e.g. a voter node is wiped).
@@ -466,116 +455,6 @@ pub struct XpRecoverSingleNodeArgs {
 
     #[arg(long)]
     pub dry_run: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct XpHistoryOriginalArgs {
-    #[arg(long)]
-    pub data_dir: Option<PathBuf>,
-    #[arg(long, default_value = "http://127.0.0.1:62416")]
-    pub api_base_url: String,
-    /// Configured Ready collector (source operation only).
-    #[arg(long)]
-    pub collector_node_id: Option<String>,
-    /// Bounded JSON source-preview file (import operation only).
-    #[arg(long)]
-    pub page_file: Option<PathBuf>,
-    #[arg(long)]
-    pub apply: bool,
-    #[arg(long, requires = "apply")]
-    pub yes: bool,
-    #[arg(long, requires = "apply")]
-    pub expected_fingerprint: Option<String>,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct XpHistoryPrefixArgs {
-    #[arg(long)]
-    pub data_dir: Option<PathBuf>,
-    #[arg(long, default_value = "http://127.0.0.1:62416")]
-    pub api_base_url: String,
-    /// Export a source-signed bundle using a collector/plans JSON file.
-    #[arg(long, conflicts_with = "bundle_file")]
-    pub source_plan: Option<PathBuf>,
-    /// Preview or apply an exported source-signed bundle on its collector.
-    #[arg(long)]
-    pub bundle_file: Option<PathBuf>,
-    #[arg(long)]
-    pub apply: bool,
-    #[arg(long)]
-    pub yes: bool,
-    #[arg(long)]
-    pub expected_fingerprint: Option<String>,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct XpHistoryRepositoryRecoverArgs {
-    /// Existing local XP data directory (required for containers without xp.env).
-    #[arg(long, value_name = "PATH")]
-    pub data_dir: Option<PathBuf>,
-
-    /// Local xp API base URL.
-    #[arg(long, value_name = "ORIGIN", default_value = "http://127.0.0.1:62416")]
-    pub api_base_url: String,
-
-    /// Exact ready-peer node id whose retained-anchor checkpoint is stale.
-    #[arg(long, value_name = "NODE_ID")]
-    pub peer_node_id: String,
-
-    /// Apply the one-time recovery generation. Omit for a zero-write preview.
-    #[arg(long)]
-    pub apply: bool,
-
-    /// Explicitly request the zero-write preview mode.
-    #[arg(long, conflicts_with = "apply")]
-    pub dry_run: bool,
-
-    /// Confirm the in-place recovery mutation.
-    #[arg(long)]
-    pub yes: bool,
-
-    /// Fingerprint returned by the dry-run preview. Required with --apply.
-    #[arg(long, value_name = "FINGERPRINT")]
-    pub expected_recovery_fingerprint: Option<String>,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct XpHistoryRepositoryQuotaArgs {
-    /// Existing local XP data directory (required for containers without xp.env).
-    #[arg(long, value_name = "PATH")]
-    pub data_dir: Option<PathBuf>,
-    #[arg(long, default_value = "http://127.0.0.1:62416")]
-    pub api_base_url: String,
-    /// Physical database/WAL admission quota in bytes; reserve space below any external limit.
-    #[arg(long, value_name = "BYTES", value_parser = clap::value_parser!(u64).range(1..))]
-    pub quota_bytes: u64,
-    /// Persist the new quota. Omit for a read-only preview.
-    #[arg(long)]
-    pub apply: bool,
-    #[arg(long, conflicts_with = "apply")]
-    pub dry_run: bool,
-    #[arg(long)]
-    pub yes: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct XpHistoryStreamResetArgs {
-    /// Existing local XP data directory (required for containers without xp.env).
-    #[arg(long, value_name = "PATH")]
-    pub data_dir: Option<PathBuf>,
-    #[arg(long, default_value = "http://127.0.0.1:62416")]
-    pub api_base_url: String,
-    /// Live source stream name (for example `runtime` or `traffic`).
-    #[arg(long, value_name = "STREAM")]
-    pub stream: String,
-    /// Drop the abandoned epoch and resume the stream. Omit for a read-only preview.
-    #[arg(long)]
-    pub apply: bool,
-    #[arg(long)]
-    pub yes: bool,
-    /// Fingerprint returned by the preview; required to apply.
-    #[arg(long, value_name = "FINGERPRINT")]
-    pub expected_fingerprint: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -914,24 +793,9 @@ pub async fn run() -> i32 {
             XpCommand::MembershipOperation(MembershipOperationCommand::Status(args)) => {
                 membership_lifecycle::cmd_xp_membership_operation_status(paths, args).await
             }
-            XpCommand::HistoryRepositoryRecover(args) => {
-                history_recovery::cmd_xp_history_repository_recover(paths, args).await
-            }
-            XpCommand::HistoryOriginalSource(args) => {
-                super::history_original::run(paths, args, false).await
-            }
-            XpCommand::HistoryOriginalImport(args) => {
-                super::history_original::run(paths, args, true).await
-            }
-            XpCommand::HistoryPrefixRecovery(args) => super::history_prefix::run(paths, args).await,
-            XpCommand::HistoryRepositoryQuota(args) => {
-                history_quota::cmd_xp_history_repository_quota(paths, args).await
-            }
             XpCommand::PrepareHysteria2Downgrade(args) => args.run(paths).await,
             XpCommand::PrepareVirtualLanDowngrade(args) => args.run(paths).await,
-            XpCommand::HistoryStreamReset(args) => {
-                super::history_stream::cmd_xp_history_stream_reset(paths, args).await
-            }
+            XpCommand::CleanupHistoryRepository(args) => args.run(paths).await,
             XpCommand::RecoverSingleNode(args) => raft_recovery::run(paths, args).await,
         },
         Some(Command::Deploy(args)) => deploy::cmd_deploy(paths, args).await,

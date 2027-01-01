@@ -14,9 +14,7 @@ describe("Nodes route matching", () => {
 		expect(router.matchRoutes("/nodes/join").at(-1)?.routeId).toBe(
 			"/app/nodes/join",
 		);
-		expect(router.matchRoutes("/nodes/repositories").at(-1)?.routeId).toBe(
-			"/app/nodes/repositories",
-		);
+
 		expect(router.matchRoutes("/nodes/node-123").at(-1)?.routeId).toBe(
 			"/app/nodes/$nodeId",
 		);

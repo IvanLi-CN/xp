@@ -50,7 +50,8 @@ Reverse also lacked an enforceable proof that dynamic removal closed every physi
   field.
 - Route generic control-plane requests Direct Mesh first, then bounded Public HTTPS. Only
   transport setup failures may fall back; signed ACK, authentication, protocol, and
-  response-start failures remain terminal. History Repository traffic stays public-only.
+  response-start failures remain terminal. Local history fan-out uses signed Mesh/internal paths;
+  History Repository traffic was removed by ADR 0062.
 - Require all-voter directed Direct-only `health-v2` validation before enabling the durable Mesh
   gate. Keep a five-minute validation freshness window and move changed or restarted peers to
   Public-only until they prove the path again.

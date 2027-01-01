@@ -176,11 +176,13 @@ impl From<DesiredStateCommandCompat> for DesiredStateCommand {
                 samples,
             },
             DesiredStateCommandCompat::ReplaceRepositoryMembership { membership } => {
-                Self::ReplaceRepositoryMembership { membership }
+                Self::CompatNoop {
+                    note: format!("ignored legacy repository membership command: {membership}"),
+                }
             }
-            DesiredStateCommandCompat::UpdateRepositoryMemberRuntime(patch) => {
-                Self::UpdateRepositoryMemberRuntime(patch)
-            }
+            DesiredStateCommandCompat::UpdateRepositoryMemberRuntime(patch) => Self::CompatNoop {
+                note: format!("ignored legacy repository runtime command: {patch}"),
+            },
             DesiredStateCommandCompat::SetResourcePolicy {
                 policy,
                 expected_revision,

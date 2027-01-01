@@ -165,12 +165,6 @@ const nodesJoinRoute = createRoute({
 	component: () => null,
 });
 
-const nodesRepositoriesRoute = createRoute({
-	getParentRoute: () => nodesRoute,
-	path: "repositories",
-	component: () => null,
-});
-
 const nodeDetailsRoute = createRoute({
 	getParentRoute: () => appRoute,
 	path: "/nodes/$nodeId",
@@ -284,10 +278,7 @@ const toolsRoute = createRoute({
 	component: ToolsPage,
 });
 
-const nodesRouteTree = nodesRoute.addChildren([
-	nodesJoinRoute,
-	nodesRepositoriesRoute,
-]);
+const nodesRouteTree = nodesRoute.addChildren([nodesJoinRoute]);
 
 const appRouteTree = appRoute.addChildren([
 	dashboardRoute,

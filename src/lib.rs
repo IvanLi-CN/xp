@@ -10,7 +10,8 @@ pub mod cycle;
 pub mod ddns;
 pub mod domain;
 pub mod endpoint_probe;
-pub mod history_sync;
+
+pub(crate) mod history_buffer;
 pub mod http;
 pub mod id;
 pub mod inbound_ip_usage;
@@ -22,6 +23,7 @@ pub mod ip_geo_db;
 pub mod join_admission;
 pub mod join_coordinator;
 pub mod join_session;
+pub(crate) mod local_state;
 pub mod login_token;
 pub mod managed_default_endpoints;
 mod mesh_gate_body;

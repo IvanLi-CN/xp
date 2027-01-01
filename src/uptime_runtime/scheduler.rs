@@ -57,16 +57,6 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                         .collect::<Vec<_>>(),
                 )
             };
-            let repository_ready = repository_capture_ready(&state).await;
-            let capture_ready = state
-                .uptime
-                .capture_state()
-                .await
-                .map(|capture| !capture.suspended)
-                .unwrap_or_else(|error| {
-                    tracing::debug!(%error, "uptime capture state could not be read");
-                    false
-                });
             for monitor in monitors {
                 if !is_scheduled_on_local_node(&monitor, &state.cluster.node_id, now) {
                     continue;
@@ -82,30 +72,6 @@ pub(crate) fn spawn_uptime_worker(state: AppState) {
                 let uptime = state.uptime.clone();
                 let observer_node_id = state.cluster.node_id.clone();
                 let observer_set_node_ids = monitor.observer_policy.resolve(&all_observer_node_ids);
-                if !repository_ready || !capture_ready {
-                    tokio::spawn(async move {
-                        let _guard = guard;
-                        let settled = uptime
-                            .slot_handled(&monitor.monitor_id, &observer_node_id, now)
-                            .await
-                            .unwrap_or_else(|error| {
-                                tracing::debug!(%error, "uptime slot state could not be read");
-                                false
-                            });
-                        if settled {
-                            return;
-                        }
-                        record_capture_gap(
-                            uptime,
-                            monitor,
-                            observer_node_id,
-                            observer_set_node_ids,
-                            now,
-                        )
-                        .await;
-                    });
-                    continue;
-                }
                 let slot_deadline =
                     slot_deadline(tick_instant, now_millis, now, monitor.interval_seconds);
                 let permits = permits.clone();
@@ -415,7 +381,7 @@ async fn record_capture_gap(
         Ok(true) => {}
         Ok(false) => tracing::warn!(
             monitor_id = %monitor.monitor_id,
-            "uptime capture gap backlog is suspended"
+            "uptime capture gap report was coalesced"
         ),
         Err(error) => {
             tracing::debug!(error = %error, "persist uptime capture gap failed")
@@ -534,15 +500,6 @@ pub(super) fn slot_contains(
     now_unix_seconds: u64,
 ) -> bool {
     (slot_unix_seconds..slot_end_unix_seconds).contains(&now_unix_seconds)
-}
-
-async fn repository_capture_ready(state: &AppState) -> bool {
-    let store = state.store.lock().await;
-    store
-        .state()
-        .repository_membership
-        .as_ref()
-        .is_some_and(|membership| membership.ready_members().next().is_some())
 }
 
 pub(super) fn is_scheduled_on_local_node(

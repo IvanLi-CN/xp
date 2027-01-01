@@ -33,12 +33,7 @@ export const ServiceMonitorTargetSchema = z.discriminatedUnion("kind", [
 export type ServiceMonitorTarget = z.infer<typeof ServiceMonitorTargetSchema>;
 export type ServiceMonitorKind = "http" | "https" | "ping" | "tcping";
 export type ServiceMonitorLifecycle = "active" | "paused" | "deleted";
-export type ServiceMonitorStatus =
-	| "up"
-	| "degraded"
-	| "down"
-	| "unknown"
-	| "capture_suspended";
+export type ServiceMonitorStatus = "up" | "degraded" | "down" | "unknown";
 export type HistoryQuality = "complete" | "partial" | "local_only";
 
 export const ObserverPolicySchema = z.object({
@@ -76,8 +71,10 @@ export type AdminServiceMonitor = z.infer<typeof AdminServiceMonitorSchema>;
 
 export const ServiceMonitorSummarySchema = AdminServiceMonitorWireSchema.extend(
 	{
-		status: z.enum(["up", "degraded", "down", "unknown", "capture_suspended"]),
+		status: z.enum(["up", "degraded", "down", "unknown"]),
 		stale: z.boolean(),
+		partial: z.boolean().optional(),
+		unreachable_node_ids: z.array(z.string()).optional(),
 		quality: z.enum(["complete", "partial", "local_only"]),
 		recent_6h: z.object({
 			availability_percent: z.number().nullable(),
@@ -86,9 +83,7 @@ export const ServiceMonitorSummarySchema = AdminServiceMonitorWireSchema.extend(
 			executed: z.number().int(),
 			latest_latency_ms: z.number().int().nullable(),
 			latest_observed_at_unix_seconds: z.number().int().nullable(),
-			slots: z.array(
-				z.enum(["up", "degraded", "down", "unknown", "capture_suspended"]),
-			),
+			slots: z.array(z.enum(["up", "degraded", "down", "unknown"])),
 		}),
 	},
 ).transform(({ observer_policy, observer_node_ids, ...monitor }) => ({
@@ -126,15 +121,17 @@ const CaptureStateSchema = z.object({
 
 export const ServiceMonitorStatusResponseSchema = z.object({
 	monitor_id: z.string(),
-	status: z.enum(["up", "degraded", "down", "unknown", "capture_suspended"]),
+	status: z.enum(["up", "degraded", "down", "unknown"]),
 	stale: z.boolean(),
+	partial: z.boolean().optional(),
+	unreachable_node_ids: z.array(z.string()).optional(),
 	freshness_seconds: z.number().int().nullable().optional(),
 	capture: CaptureStateSchema,
 	quality: z.enum(["complete", "partial", "local_only"]),
 	observers: z.array(
 		z.object({
 			node_id: z.string(),
-			state: z.enum(["up", "degraded", "down", "unknown", "capture_suspended"]),
+			state: z.enum(["up", "degraded", "down", "unknown"]),
 			latest: ObservationSchema.nullable().optional(),
 			icmp_supported: z.boolean().nullable().optional(),
 		}),

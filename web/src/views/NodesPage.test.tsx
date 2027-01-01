@@ -4,7 +4,6 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fixtureCatalog } from "../fixture-policy/catalog";
 
-import { fetchAdminHistoryRepositories } from "../api/adminHistoryRepositories";
 import { createAdminJoinToken } from "../api/adminJoinTokens";
 import { fetchAdminNodesRuntime } from "../api/adminNodeRuntime";
 import { BackendApiError } from "../api/backendError";
@@ -56,7 +55,6 @@ vi.mock("@tanstack/react-router", async (importOriginal) => {
 });
 
 vi.mock("../api/adminJoinTokens");
-vi.mock("../api/adminHistoryRepositories");
 vi.mock("../api/adminNodeRuntime");
 vi.mock("../api/clusterInfo");
 vi.mock("../offline/useQueryWithOfflineFallback", () => ({
@@ -118,12 +116,6 @@ describe("<NodesPage />", () => {
 		});
 		vi.mocked(createAdminJoinToken).mockResolvedValue({
 			join_token: "join-token-1",
-		});
-		vi.mocked(fetchAdminHistoryRepositories).mockResolvedValue({
-			configured: false,
-			partial: false,
-			unreachable_node_ids: [],
-			items: [],
 		});
 		vi.mocked(fetchAdminNodesRuntime).mockResolvedValue({
 			partial: false,
@@ -212,7 +204,6 @@ describe("<NodesPage />", () => {
 	it.each([
 		["/nodes", "Nodes"],
 		["/nodes/join", "Join node"],
-		["/nodes/repositories", "History repositories"],
 	] as const)("restores the active module tab from %s", async (path, label) => {
 		window.history.pushState({}, fixtureCatalog.host.fixture99(), path);
 		renderPage();
@@ -229,24 +220,6 @@ describe("<NodesPage />", () => {
 		expect(
 			screen.queryByRole("heading", { name: "Node inventory" }),
 		).not.toBeInTheDocument();
-	});
-
-	it("keeps the join token state mounted while switching module paths", async () => {
-		window.history.pushState(
-			{},
-			fixtureCatalog.host.fixture99(),
-			"/nodes/join",
-		);
-		renderPage();
-
-		await userEvent.click(screen.getByRole("button", { name: "Create token" }));
-		await screen.findByText("join-token-1");
-		await userEvent.click(
-			screen.getByRole("tab", { name: "History repositories" }),
-		);
-
-		expect(window.location.pathname).toBe("/nodes/repositories");
-		expect(screen.getByText("join-token-1")).toBeInTheDocument();
 	});
 
 	it("offers sign-in recovery for an unauthorized nodes request", async () => {

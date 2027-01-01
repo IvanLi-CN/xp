@@ -7,18 +7,6 @@ use super::AppState;
 
 pub(super) const STATIC_CONSOLE_CAPABILITY: &str = "web.static-console-v1";
 
-pub(super) fn repository_summary_ready(
-    replica: &tokio::sync::Mutex<
-        crate::state::history_repository::replica::RepositoryReplicaRuntime,
-    >,
-) -> bool {
-    // History maintenance must not prevent signed membership capability checks. A busy
-    // repository conservatively withholds only its optional ready-summary capability.
-    replica
-        .try_lock()
-        .is_ok_and(|runtime| runtime.sequence_summary_blocks_ready())
-}
-
 #[derive(Debug, Serialize)]
 pub(super) struct ApiCapabilitiesResponse {
     pub(super) release_tag: String,
@@ -74,8 +62,6 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "api.health",
         "api.cluster-info",
         "admin.nodes",
-        "admin.history-repositories",
-        "admin.repository-history",
         "admin.users",
         "admin.endpoints",
         "admin.service-monitors",
@@ -94,7 +80,6 @@ pub(super) fn base_capabilities() -> Vec<&'static str> {
         "admin.resource-monitoring",
         crate::metrics_publication::METRICS_SCRAPE_CAPABILITY,
         crate::resource_monitoring::RESOURCE_XP_PROXY_ROLE_CAPABILITY,
-        crate::tcp_connection_history::REPOSITORY_CAPABILITY,
         "admin.config",
         "admin.quota-policy",
         "admin.status-events",
@@ -155,27 +140,6 @@ fn capability_fingerprint() -> BTreeMap<&'static str, Vec<&'static str>> {
 #[cfg(test)]
 mod tests {
     use super::{STATIC_CONSOLE_CAPABILITY, capabilities_for};
-
-    #[tokio::test]
-    async fn membership_capabilities_remain_available_while_history_is_locked() {
-        let directory = tempfile::tempdir().unwrap();
-        let runtime = crate::state::history_repository::replica::RepositoryReplicaRuntime::load(
-            crate::state::history_storage::HistoryStorage::open(directory.path()),
-        )
-        .unwrap();
-        let replica = tokio::sync::Mutex::new(runtime);
-        let held = replica.lock().await;
-        assert!(!super::repository_summary_ready(&replica));
-        let response = capabilities_for(true);
-        assert!(
-            response
-                .capabilities
-                .contains(&"cluster.membership-lifecycle-v1")
-        );
-        assert!(response.capabilities.contains(&"cluster.join.staged-v1"));
-        drop(held);
-        assert!(!super::repository_summary_ready(&replica));
-    }
 
     #[tokio::test]
     async fn exposes_stable_capability_ids_and_release_tag() {

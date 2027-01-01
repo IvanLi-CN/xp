@@ -8,6 +8,9 @@ use crate::{
     id::new_ulid_string,
     inbound_ip_usage::{GeoLookup, InboundIpMinuteSample, PersistedInboundIpUsage},
     join_session::JoinSession,
+    local_state::{
+        INBOUND_IP_USAGE_KEY, LocalStateStorage, STATE_KEY, TCP_CONNECTION_USAGE_KEY, USAGE_KEY,
+    },
     protocol::{
         RealityServerNamesSource, RotateShortIdResult, VlessRealityVisionTcpEndpointMeta,
         normalize_accepted_authorities, rotate_short_ids_in_place, validate_canary_upstream,
@@ -15,13 +18,6 @@ use crate::{
     },
     resource_monitoring::ResourcePolicy,
     reverse_mesh::ReverseMeshAssignment,
-    state::history_repository::{
-        HistoryStorage, INBOUND_IP_USAGE_KEY, STATE_KEY, TCP_CONNECTION_USAGE_KEY, USAGE_KEY,
-        control::{
-            RepositoryMemberRuntimePatch, RepositoryMembership,
-            apply_repository_member_runtime_update, apply_repository_membership,
-        },
-    },
     tcp_connection_usage::{
         PersistedTcpConnectionUsage, TcpConnectionEndpointView, TcpConnectionMinuteSample,
         TcpConnectionUsageWarning,
@@ -50,10 +46,6 @@ pub use membership_operation::{
     MembershipOperation, MembershipOperationKind, MembershipOperationPhase,
 };
 mod config_types;
-#[path = "history_repository/mod.rs"]
-pub(crate) mod history_repository;
-#[path = "history_storage/mod.rs"]
-pub(crate) mod history_storage;
 mod probe_state;
 mod reality_domains;
 use reality_domains::{derive_global_reality_server_names, serialize_vless_meta_preserving_smux};
@@ -273,8 +265,8 @@ impl From<DomainError> for StoreError {
     }
 }
 
-fn read_history_snapshot(
-    storage: &HistoryStorage,
+fn read_local_snapshot(
+    storage: &LocalStateStorage,
     key: &str,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     storage.read(key).map_err(|error| StoreError::Migration {
@@ -282,8 +274,8 @@ fn read_history_snapshot(
     })
 }
 
-fn write_history_snapshot(
-    storage: &HistoryStorage,
+fn write_local_snapshot(
+    storage: &LocalStateStorage,
     key: &str,
     bytes: &[u8],
 ) -> Result<(), StoreError> {
@@ -362,8 +354,6 @@ pub struct PersistedState {
     #[serde(default)]
     pub mihomo_delivery_mode: MihomoDeliveryMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repository_membership: Option<RepositoryMembership>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_policy: Option<serde_json::Value>,
     /// Raft-authoritative reverse relay epoch. Runtime link state is intentionally not persisted.
     #[serde(default)]
@@ -414,7 +404,6 @@ impl PersistedState {
             user_auto_assign_endpoint_kinds: BTreeMap::new(),
             user_mihomo_profiles: BTreeMap::new(),
             mihomo_delivery_mode: MihomoDeliveryMode::Legacy,
-            repository_membership: None,
             resource_policy: None,
             reverse_mesh_epoch: 0,
             reverse_mesh_assignments: BTreeMap::new(),
@@ -1842,10 +1831,6 @@ pub enum DesiredStateCommand {
         from_node_id: String,
         samples: Vec<EndpointProbeAppendSample>,
     },
-    ReplaceRepositoryMembership {
-        membership: RepositoryMembership,
-    },
-    UpdateRepositoryMemberRuntime(RepositoryMemberRuntimePatch),
     SetResourcePolicy {
         policy: ResourcePolicy,
         expected_revision: u64,
@@ -2073,9 +2058,10 @@ enum DesiredStateCommandCompat {
         samples: Vec<EndpointProbeAppendSample>,
     },
     ReplaceRepositoryMembership {
-        membership: RepositoryMembership,
+        #[serde(default)]
+        membership: serde_json::Value,
     },
-    UpdateRepositoryMemberRuntime(RepositoryMemberRuntimePatch),
+    UpdateRepositoryMemberRuntime(#[serde(default)] serde_json::Value),
     SetResourcePolicy {
         policy: ResourcePolicy,
         expected_revision: u64,
@@ -3103,18 +3089,6 @@ impl DesiredStateCommand {
                 }
                 Ok(DesiredStateApplyResult::Applied)
             }
-            Self::ReplaceRepositoryMembership { membership } => {
-                apply_repository_membership(state, membership)?;
-                Ok(DesiredStateApplyResult::Applied)
-            }
-            Self::UpdateRepositoryMemberRuntime(patch) => {
-                apply_repository_member_runtime_update(state, patch).map_err(|error| {
-                    StoreError::Migration {
-                        message: error.to_string(),
-                    }
-                })?;
-                Ok(DesiredStateApplyResult::Applied)
-            }
             Self::SetResourcePolicy {
                 policy,
                 expected_revision,
@@ -3248,7 +3222,7 @@ pub struct UsageSnapshot {
 
 #[derive(Debug)]
 pub struct JsonSnapshotStore {
-    history_storage: HistoryStorage,
+    local_state: LocalStateStorage,
     state: PersistedState,
     usage: PersistedUsage,
     inbound_ip_usage: PersistedInboundIpUsage,
@@ -3259,9 +3233,9 @@ impl JsonSnapshotStore {
     pub fn load_or_init(init: StoreInit) -> Result<Self, StoreError> {
         fs::create_dir_all(&init.data_dir)?;
 
-        let history_storage = HistoryStorage::open(&init.data_dir);
+        let local_state = LocalStateStorage::open(&init.data_dir);
         let (mut state, grant_id_to_membership_key, is_new_state, mut migrated) =
-            if let Some(bytes) = read_history_snapshot(&history_storage, STATE_KEY)? {
+            if let Some(bytes) = read_local_snapshot(&local_state, STATE_KEY)? {
                 let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
                 let schema_version = raw
                     .get("schema_version")
@@ -3487,7 +3461,7 @@ impl JsonSnapshotStore {
             .collect::<BTreeMap<_, _>>();
 
         let mut usage_migrated = false;
-        let mut usage = if let Some(bytes) = read_history_snapshot(&history_storage, USAGE_KEY)? {
+        let mut usage = if let Some(bytes) = read_local_snapshot(&local_state, USAGE_KEY)? {
             let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
             let usage_schema_version = raw
                 .get("schema_version")
@@ -3553,7 +3527,7 @@ impl JsonSnapshotStore {
 
         let mut inbound_ip_usage_migrated = false;
         let mut inbound_ip_usage =
-            if let Some(bytes) = read_history_snapshot(&history_storage, INBOUND_IP_USAGE_KEY)? {
+            if let Some(bytes) = read_local_snapshot(&local_state, INBOUND_IP_USAGE_KEY)? {
                 serde_json::from_slice::<PersistedInboundIpUsage>(&bytes)?
             } else {
                 PersistedInboundIpUsage::default()
@@ -3563,19 +3537,18 @@ impl JsonSnapshotStore {
         }
 
         let mut tcp_connection_usage_migrated = false;
-        let mut tcp_connection_usage = if let Some(bytes) =
-            read_history_snapshot(&history_storage, TCP_CONNECTION_USAGE_KEY)?
-        {
-            serde_json::from_slice::<PersistedTcpConnectionUsage>(&bytes)?
-        } else {
-            PersistedTcpConnectionUsage::default()
-        };
+        let mut tcp_connection_usage =
+            if let Some(bytes) = read_local_snapshot(&local_state, TCP_CONNECTION_USAGE_KEY)? {
+                serde_json::from_slice::<PersistedTcpConnectionUsage>(&bytes)?
+            } else {
+                PersistedTcpConnectionUsage::default()
+            };
         if tcp_connection_usage.normalize(&allowed_tcp_endpoints) {
             tcp_connection_usage_migrated = true;
         }
 
         let store = Self {
-            history_storage,
+            local_state,
             state,
             usage,
             inbound_ip_usage,
@@ -3624,13 +3597,13 @@ impl JsonSnapshotStore {
 
     pub fn save(&self) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(&self.state)?;
-        write_history_snapshot(&self.history_storage, STATE_KEY, &bytes)?;
+        write_local_snapshot(&self.local_state, STATE_KEY, &bytes)?;
         Ok(())
     }
 
     pub fn save_usage(&self) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(&self.usage)?;
-        write_history_snapshot(&self.history_storage, USAGE_KEY, &bytes)?;
+        write_local_snapshot(&self.local_state, USAGE_KEY, &bytes)?;
         Ok(())
     }
 
@@ -3644,13 +3617,13 @@ impl JsonSnapshotStore {
 
     pub fn save_inbound_ip_usage(&self) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(&self.inbound_ip_usage)?;
-        write_history_snapshot(&self.history_storage, INBOUND_IP_USAGE_KEY, &bytes)?;
+        write_local_snapshot(&self.local_state, INBOUND_IP_USAGE_KEY, &bytes)?;
         Ok(())
     }
 
     pub fn save_tcp_connection_usage(&self) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec_pretty(&self.tcp_connection_usage)?;
-        write_history_snapshot(&self.history_storage, TCP_CONNECTION_USAGE_KEY, &bytes)?;
+        write_local_snapshot(&self.local_state, TCP_CONNECTION_USAGE_KEY, &bytes)?;
         Ok(())
     }
 

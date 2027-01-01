@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use tempfile::TempDir;
 
 use super::*;
@@ -76,18 +76,28 @@ fn tcp_connect_timeout_never_exceeds_the_shared_total_deadline() {
 }
 
 #[tokio::test]
-async fn persists_pending_observations_before_history_delivery() {
+async fn records_local_buffer_status_without_pending_queue() {
     let temporary = TempDir::new().unwrap();
     let handle = UptimeHandle::load(temporary.path()).unwrap();
     handle.record(observation(60)).await.unwrap();
     handle.record(observation(60)).await.unwrap();
-    let pending = handle.pending(10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    handle
-        .mark_enqueued(&[pending[0].id.clone()])
-        .await
-        .unwrap();
-    assert!(handle.pending(10).await.unwrap().is_empty());
+    assert_eq!(
+        handle
+            .observations("monitor", 0, 120, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let status = handle.buffer_status().await.unwrap();
+    assert_eq!(status.store, crate::history_buffer::UPTIME_STORE);
+    assert_eq!(status.entries, 1);
+    assert!(status.bytes > 0);
+    assert_eq!(
+        status.capacity_entries,
+        crate::history_buffer::UPTIME_MAX_ENTRIES
+    );
+    assert_eq!(status.dropped_oldest_total, 0);
 }
 
 #[tokio::test]
@@ -147,26 +157,10 @@ async fn coalesces_skipped_slots_into_a_persisted_capture_gap() {
             .await
             .unwrap()
     );
-    let pending = handle.pending_capture_gaps(10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].range.start_slot_unix_seconds, 60);
-    assert_eq!(pending[0].range.end_slot_unix_seconds, 120);
-
-    let claimed = handle.claim_pending_capture_gaps(10).await.unwrap();
-    assert_eq!(claimed.len(), 1);
-    handle
-        .mark_capture_gaps_enqueued(&[claimed[0].id.clone()])
-        .await
-        .unwrap();
-    assert!(handle.pending_capture_gaps(10).await.unwrap().is_empty());
-    assert_eq!(
-        handle
-            .capture_gaps("monitor", 0, 180, 10)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let gaps = handle.capture_gaps("monitor", 0, 180, 10).await.unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
+    assert_eq!(gaps[0].range.end_slot_unix_seconds, 120);
 }
 
 #[tokio::test]
@@ -197,199 +191,17 @@ async fn coalesces_a_delayed_gap_into_both_adjacent_ranges() {
                 .unwrap()
         );
     }
-    assert_eq!(handle.pending_capture_gaps(10).await.unwrap().len(), 2);
     assert!(
         handle
             .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
             .await
             .unwrap()
     );
-    let pending = handle.pending_capture_gaps(10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].range.start_slot_unix_seconds, 60);
-    assert_eq!(pending[0].range.end_slot_unix_seconds, 180);
+    let gaps = handle.capture_gaps("monitor", 0, 240, 10).await.unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
+    assert_eq!(gaps[0].range.end_slot_unix_seconds, 180);
 }
-
-#[tokio::test]
-async fn claimed_capture_gaps_stay_frozen_for_the_delivery_batch() {
-    let temporary = TempDir::new().unwrap();
-    let handle = UptimeHandle::load(temporary.path()).unwrap();
-    let monitor = capture_gap_monitor();
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-            .await
-            .unwrap()
-    );
-    let claimed = handle.claim_pending_capture_gaps(10).await.unwrap();
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].range.start_slot_unix_seconds, 60);
-    assert_eq!(claimed[0].range.end_slot_unix_seconds, 60);
-
-    // A delayed adjacent gap must neither extend nor delete the claimed row.
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
-            .await
-            .unwrap()
-    );
-    // A repeated report for a slot already covered by the claimed range is a no-op.
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-            .await
-            .unwrap()
-    );
-    let pending = handle.pending_capture_gaps(10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].range.start_slot_unix_seconds, 120);
-    assert_eq!(pending[0].range.end_slot_unix_seconds, 120);
-    let claimed_range = handle
-        .capture_gaps("monitor", 0, 240, 10)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|gap| gap.id == claimed[0].id)
-        .map(|gap| {
-            (
-                gap.range.start_slot_unix_seconds,
-                gap.range.end_slot_unix_seconds,
-            )
-        });
-    assert_eq!(claimed_range, Some((60, 60)));
-
-    handle
-        .mark_capture_gaps_enqueued(&[claimed[0].id.clone()])
-        .await
-        .unwrap();
-    let pending = handle.pending_capture_gaps(10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].range.start_slot_unix_seconds, 120);
-}
-
-#[tokio::test]
-async fn released_capture_gaps_return_to_pending_for_the_next_batch() {
-    let temporary = TempDir::new().unwrap();
-    let handle = UptimeHandle::load(temporary.path()).unwrap();
-    let monitor = capture_gap_monitor();
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-            .await
-            .unwrap()
-    );
-    let claimed = handle.claim_pending_capture_gaps(10).await.unwrap();
-    handle
-        .release_capture_gaps(&[claimed[0].id.clone()])
-        .await
-        .unwrap();
-    // The released row is pending again and coalesces with the delayed adjacent slot.
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
-            .await
-            .unwrap()
-    );
-    let pending = handle.pending_capture_gaps(10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].range.start_slot_unix_seconds, 60);
-    assert_eq!(pending[0].range.end_slot_unix_seconds, 120);
-}
-
-#[tokio::test]
-async fn a_restart_returns_claimed_capture_gaps_to_pending() {
-    let temporary = TempDir::new().unwrap();
-    {
-        let handle = UptimeHandle::load(temporary.path()).unwrap();
-        let monitor = capture_gap_monitor();
-        assert!(
-            handle
-                .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            handle.claim_pending_capture_gaps(10).await.unwrap().len(),
-            1
-        );
-        assert!(handle.pending_capture_gaps(10).await.unwrap().is_empty());
-    }
-    let reopened = UptimeHandle::load(temporary.path()).unwrap();
-    let pending = reopened.pending_capture_gaps(10).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].range.start_slot_unix_seconds, 60);
-}
-
-#[tokio::test]
-async fn suspends_capture_when_the_gap_backlog_reaches_its_high_watermark() {
-    let temporary = TempDir::new().unwrap();
-    let handle = UptimeHandle::load(temporary.path()).unwrap();
-    {
-        let runtime = handle.inner.lock().await;
-        let transaction = runtime.connection.unchecked_transaction().unwrap();
-        for index in 0..(MAX_PENDING_CAPTURE_GAPS * HIGH_WATERMARK_PERCENT / 100) {
-            transaction
-                .execute(
-                    "INSERT INTO uptime_capture_gaps
-                     (id, monitor_id, revision, observer_node_id, interval_seconds,
-                      observer_set_node_ids_json, start_slot_unix_seconds, end_slot_unix_seconds)
-                     VALUES (?1, ?2, 1, 'node', 60, ?3, 60, 60)",
-                    params![
-                        format!("gap-{index}"),
-                        format!("monitor-{index}"),
-                        br#"["node"]"#,
-                    ],
-                )
-                .unwrap();
-        }
-        transaction.commit().unwrap();
-    }
-
-    assert!(handle.capture_state().await.unwrap().suspended);
-    let monitor = ServiceMonitor {
-        monitor_id: "monitor".to_owned(),
-        name: "Example".to_owned(),
-        target: MonitorTarget::Tcping {
-            host: xp_test_fixtures::primary_host().to_owned(),
-            port: 443,
-        },
-        interval_seconds: 60,
-        observer_policy: crate::uptime_monitor::ObserverPolicy {
-            mode: crate::uptime_monitor::ObserverPolicyMode::Include,
-            node_ids: vec!["node".to_owned()],
-        },
-        lifecycle: MonitorLifecycle::Active,
-        revision: 1,
-        revision_effective_at_unix_seconds: 60,
-    };
-    assert!(
-        !handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-            .await
-            .unwrap()
-    );
-    let pending = handle
-        .claim_pending_capture_gaps(
-            usize::try_from(
-                MAX_PENDING_CAPTURE_GAPS * (HIGH_WATERMARK_PERCENT - LOW_WATERMARK_PERCENT) / 100,
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    handle
-        .mark_capture_gaps_enqueued(&pending.iter().map(|gap| gap.id.clone()).collect::<Vec<_>>())
-        .await
-        .unwrap();
-    assert!(!handle.capture_state().await.unwrap().suspended);
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-            .await
-            .unwrap()
-    );
-}
-
 #[tokio::test]
 async fn ad_hoc_run_persists_its_terminal_observation() {
     let temporary = TempDir::new().unwrap();

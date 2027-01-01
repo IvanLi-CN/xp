@@ -5,38 +5,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    MAX_ALERT_TRANSITIONS, MAX_LOCAL_ROLLUPS, RESOURCE_MINUTE_PAYLOAD_LIMIT, ResourceAlert,
-    ResourceGap, ResourceHistoryPayload, ResourcePolicy, ResourceRole, ResourceRollup,
-    ResourceSeriesPoint,
+    MAX_ALERT_TRANSITIONS, RESOURCE_MINUTE_PAYLOAD_LIMIT, ResourceAlert, ResourceGap,
+    ResourcePolicy, ResourceRole, ResourceRollup, ResourceSeriesPoint,
 };
-
-const MAX_RESOURCE_JOURNAL_ITEMS: usize = 10_000;
-const MAX_RESOURCE_JOURNAL_BYTES: usize = 32 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResourceCapacityError {
-    pub required_bytes: u64,
-    pub allowed_bytes: u64,
-}
-
-pub fn resource_history_capacity_preflight(
-    collectible_nodes: u64,
-    history_repository_quota_bytes: u64,
-) -> Result<(), ResourceCapacityError> {
-    let required_bytes =
-        super::RESOURCE_HISTORY_PER_NODE_CAPACITY_BYTES.saturating_mul(collectible_nodes);
-    let allowed_bytes = history_repository_quota_bytes
-        .saturating_mul(40)
-        .saturating_div(100)
-        .min(super::RESOURCE_HISTORY_MAX_QUOTA_BYTES);
-    if required_bytes > allowed_bytes {
-        return Err(ResourceCapacityError {
-            required_bytes,
-            allowed_bytes,
-        });
-    }
-    Ok(())
-}
+use crate::history_buffer::{
+    self, RESOURCE_MAX_BYTES, RESOURCE_MAX_ENTRIES, RESOURCE_RETENTION_SECONDS, RESOURCE_STORE,
+};
 
 pub(super) struct ResourceStore {
     connection: Option<Connection>,
@@ -68,21 +42,10 @@ impl ResourceStore {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
                 payload TEXT NOT NULL\n\
              );\n\
-             CREATE TABLE IF NOT EXISTS resource_history_pending (\n\
-                bucket INTEGER PRIMARY KEY,\n\
-                payload TEXT NOT NULL,\n\
-                enqueued INTEGER NOT NULL DEFAULT 0\n\
-             );\n\
              CREATE INDEX IF NOT EXISTS resource_rollups_bucket\n\
              ON resource_rollups(bucket);",
         )?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS resource_history_gap_pending (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                payload TEXT NOT NULL,
-                enqueued INTEGER NOT NULL DEFAULT 0
-            );",
-        )?;
+        history_buffer::ensure_stats_table(&connection)?;
         Ok(Self {
             connection: Some(connection),
             data_dir: Some(data_dir.to_path_buf()),
@@ -122,124 +85,39 @@ impl ResourceStore {
             "INSERT OR REPLACE INTO resource_rollups (bucket, payload) VALUES (?1, ?2)",
             params![rollup.bucket_start_unix_seconds, payload],
         )?;
-        tx.execute(
-            "DELETE FROM resource_rollups\n\
-             WHERE bucket NOT IN (\n\
-                SELECT bucket FROM resource_rollups\n\
-                ORDER BY bucket DESC LIMIT ?1\n\
-             )",
-            params![MAX_LOCAL_ROLLUPS as i64],
-        )?;
-        let history_payload = serde_json::to_string(&ResourceHistoryPayload::Rollup {
-            resolution: "1m".to_string(),
-            rollup: rollup.clone(),
-        })
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        if history_payload.len() > RESOURCE_MINUTE_PAYLOAD_LIMIT {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "resource_payload_budget_exceeded".to_string(),
-            ));
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO resource_history_pending (bucket, payload, enqueued)\n\
-             VALUES (?1, ?2, 0)",
-            params![rollup.bucket_start_unix_seconds, history_payload],
-        )?;
-        shed_excess_journal(&tx)?;
+        enforce_buffer_cap(&tx, rollup.bucket_start_unix_seconds)?;
         tx.commit()?;
         self.maintain_sqlite(true);
         Ok(())
     }
 
-    pub(super) fn pending_rollups(&self, limit: usize) -> rusqlite::Result<Vec<ResourceRollup>> {
+    pub(super) fn buffer_status(&self) -> rusqlite::Result<history_buffer::HistoryBufferStatus> {
         let Some(connection) = self.connection.as_ref() else {
-            return Ok(Vec::new());
+            return Ok(history_buffer::status(
+                RESOURCE_STORE,
+                0,
+                0,
+                RESOURCE_MAX_ENTRIES,
+                RESOURCE_MAX_BYTES,
+                RESOURCE_RETENTION_SECONDS,
+                history_buffer::BufferDropStats::default(),
+            ));
         };
-        let mut statement = connection.prepare(
-            "SELECT payload FROM resource_history_pending\n\
-             WHERE enqueued = 0 ORDER BY bucket ASC LIMIT ?1",
+        let (entries, bytes): (i64, i64) = connection.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM resource_rollups",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let rows =
-            statement.query_map(params![limit.min(64) as i64], |row| row.get::<_, String>(0))?;
-        rows.map(|row| {
-            let payload = row?;
-            match serde_json::from_str(&payload).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })? {
-                ResourceHistoryPayload::Rollup { rollup, .. } => Ok(rollup),
-                ResourceHistoryPayload::CaptureGap { .. } => {
-                    Err(rusqlite::Error::InvalidParameterName(
-                        "resource gap is not a rollup".to_string(),
-                    ))
-                }
-            }
-        })
-        .collect()
-    }
-
-    pub(super) fn mark_rollups_enqueued(&mut self, buckets: &[i64]) -> rusqlite::Result<()> {
-        if buckets.is_empty() {
-            return Ok(());
-        }
-        let Some(connection) = self.connection.as_mut() else {
-            return Ok(());
-        };
-        let tx = connection.transaction()?;
-        for bucket in buckets {
-            tx.execute(
-                "DELETE FROM resource_history_pending WHERE bucket = ?1",
-                params![bucket],
-            )?;
-        }
-        tx.commit()?;
-        self.maintain_sqlite(false);
-        Ok(())
-    }
-
-    pub(super) fn pending_gaps(&self, limit: usize) -> rusqlite::Result<Vec<(i64, ResourceGap)>> {
-        let Some(connection) = self.connection.as_ref() else {
-            return Ok(Vec::new());
-        };
-        let mut statement = connection.prepare(
-            "SELECT id, payload FROM resource_history_gap_pending
-             WHERE enqueued = 0 ORDER BY id ASC LIMIT ?1",
-        )?;
-        let rows = statement.query_map(params![limit.min(64) as i64], |row| {
-            let id = row.get::<_, i64>(0)?;
-            let payload = row.get::<_, String>(1)?;
-            let gap = serde_json::from_str(&payload).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-            Ok((id, gap))
-        })?;
-        rows.collect()
-    }
-
-    pub(super) fn mark_gaps_enqueued(&mut self, ids: &[i64]) -> rusqlite::Result<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let Some(connection) = self.connection.as_mut() else {
-            return Ok(());
-        };
-        let tx = connection.transaction()?;
-        for id in ids {
-            tx.execute(
-                "DELETE FROM resource_history_gap_pending WHERE id = ?1",
-                params![id],
-            )?;
-        }
-        tx.commit()?;
-        self.maintain_sqlite(false);
-        Ok(())
+        let stats = history_buffer::load_stats(connection)?;
+        Ok(history_buffer::status(
+            RESOURCE_STORE,
+            u64::try_from(entries).unwrap_or(u64::MAX),
+            u64::try_from(bytes).unwrap_or(u64::MAX),
+            RESOURCE_MAX_ENTRIES,
+            RESOURCE_MAX_BYTES,
+            RESOURCE_RETENTION_SECONDS,
+            stats,
+        ))
     }
 
     pub(super) fn history(
@@ -342,11 +220,6 @@ impl ResourceStore {
             "INSERT INTO resource_gaps (payload) VALUES (?1)",
             params![&payload],
         )?;
-        tx.execute(
-            "INSERT INTO resource_history_gap_pending (payload, enqueued) VALUES (?1, 0)",
-            params![&payload],
-        )?;
-        shed_excess_journal(&tx)?;
         tx.execute(
             "DELETE FROM resource_gaps WHERE id NOT IN (\n\
              SELECT id FROM resource_gaps ORDER BY id DESC LIMIT ?1\n\
@@ -481,6 +354,56 @@ impl HistoryAggregate {
     }
 }
 
+/// Drop the oldest local rollups until the buffer fits both its entry and byte budget.
+fn enforce_buffer_cap(
+    tx: &rusqlite::Transaction<'_>,
+    now_unix_seconds: i64,
+) -> rusqlite::Result<()> {
+    let mut dropped_entries = 0_u64;
+    let mut dropped_bytes = 0_u64;
+    loop {
+        let (entries, bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM resource_rollups",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if entries <= RESOURCE_MAX_ENTRIES as i64 && bytes <= RESOURCE_MAX_BYTES as i64 {
+            break;
+        }
+        let entry_excess = entries.saturating_sub(RESOURCE_MAX_ENTRIES as i64);
+        let batch = if bytes <= RESOURCE_MAX_BYTES as i64 && entry_excess > 0 {
+            entry_excess.min(64)
+        } else {
+            64
+        };
+        let victims = {
+            let mut statement = tx.prepare(
+                "SELECT bucket, length(payload) FROM resource_rollups
+                 ORDER BY bucket ASC LIMIT ?1",
+            )?;
+            statement
+                .query_map([batch], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if victims.is_empty() {
+            break;
+        }
+        for (bucket, bytes) in &victims {
+            tx.execute("DELETE FROM resource_rollups WHERE bucket = ?1", [bucket])?;
+            dropped_entries = dropped_entries.saturating_add(1);
+            dropped_bytes = dropped_bytes.saturating_add(u64::try_from(*bytes).unwrap_or(0));
+        }
+    }
+    history_buffer::record_drop(
+        tx,
+        dropped_entries,
+        dropped_bytes,
+        u64::try_from(now_unix_seconds).unwrap_or(0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn rollup_store_has_bounded_pending_rows_and_gap_ack() {
+    fn rollup_store_reports_buffer_status_and_saves_gaps() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = ResourceStore::open(directory.path()).unwrap();
         let rollup = ResourceRollup {
@@ -528,17 +451,19 @@ mod tests {
             .collect(),
         };
         store.save_rollup(&rollup).unwrap();
-        assert_eq!(store.pending_rollups(8).unwrap().len(), 1);
+        let status = store.buffer_status().unwrap();
+        assert_eq!(status.store, RESOURCE_STORE);
+        assert_eq!(status.entries, 1);
+        assert!(status.bytes > 0);
+        assert_eq!(status.capacity_entries, RESOURCE_MAX_ENTRIES);
+        assert_eq!(status.capacity_bytes, RESOURCE_MAX_BYTES);
         let gap = ResourceGap {
             from_bucket_start_unix_seconds: 120,
             to_bucket_start_unix_seconds: 180,
             reason_code: "repository_unavailable".to_string(),
         };
         store.save_gap(&gap).unwrap();
-        let pending_gaps = store.pending_gaps(8).unwrap();
-        assert_eq!(pending_gaps.len(), 1);
-        store.mark_gaps_enqueued(&[pending_gaps[0].0]).unwrap();
-        assert!(store.pending_gaps(8).unwrap().is_empty());
+        assert_eq!(store.gaps().unwrap().len(), 1);
         let tables: Vec<String> = store
             .connection
             .as_ref()
@@ -588,13 +513,8 @@ mod tests {
         assert_eq!(points[0].value, Some(15.0));
         assert_eq!(points[1].value, Some(40.0));
     }
-    /// A saturated journal must keep capturing instead of refusing the newest minute.
-    ///
-    /// Refusing the write used to mark capture suspended, and a suspended capture never recovers
-    /// on its own: every panel chart stayed empty until an operator intervened, even though the
-    /// local store was healthy the whole time.
     #[test]
-    fn saturated_journal_sheds_oldest_and_keeps_newest() {
+    fn saturated_buffer_drops_oldest_and_keeps_newest() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = ResourceStore::open(directory.path()).unwrap();
         let make_rollup = |bucket: i64| ResourceRollup {
@@ -617,37 +537,27 @@ mod tests {
             .into_iter()
             .collect(),
         };
-        // Fill the journal past its item budget. Every write must succeed: a full queue drops
-        // its oldest entry instead of rejecting the newest minute.
-        let total = MAX_RESOURCE_JOURNAL_ITEMS as i64 + 5;
+        let total = RESOURCE_MAX_ENTRIES as i64 + 5;
         for bucket in 0..total {
             store
                 .save_rollup(&make_rollup(bucket * 60))
-                .expect("a full journal must not reject the write");
+                .expect("a full buffer must not reject the write");
         }
-        let pending_rows: i64 = store
-            .connection
-            .as_ref()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM resource_history_pending WHERE enqueued = 0",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(
-            pending_rows <= MAX_RESOURCE_JOURNAL_ITEMS as i64,
-            "the journal must stay within its item budget, got {pending_rows}"
+        let status = store.buffer_status().unwrap();
+        assert_eq!(status.entries, RESOURCE_MAX_ENTRIES);
+        assert_eq!(status.dropped_oldest_total, 5);
+        assert!(status.dropped_oldest_bytes_total > 0);
+        assert_eq!(
+            status.last_drop_timestamp_seconds,
+            Some(((total - 1) * 60) as u64)
         );
         let newest: i64 = store
             .connection
             .as_ref()
             .unwrap()
-            .query_row(
-                "SELECT MAX(bucket) FROM resource_history_pending WHERE enqueued = 0",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT MAX(bucket) FROM resource_rollups", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(
             newest,
@@ -658,11 +568,9 @@ mod tests {
             .connection
             .as_ref()
             .unwrap()
-            .query_row(
-                "SELECT MIN(bucket) FROM resource_history_pending WHERE enqueued = 0",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT MIN(bucket) FROM resource_rollups", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert!(oldest > 0, "the oldest buckets must be the ones dropped");
     }
@@ -765,7 +673,7 @@ mod tests {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))
             .unwrap();
         assert!(free_before > 0);
-        reopened.mark_rollups_enqueued(&buckets).unwrap();
+        reopened.maintain_sqlite(false);
         let free_after: i64 = reopened
             .connection
             .as_ref()
@@ -780,108 +688,5 @@ mod tests {
             free_before - free_after <= 64,
             "expected bounded reclaim <= 64: before={free_before}, after={free_after}"
         );
-
-        // Verify allow_legacy_compact = false never compacts a legacy NONE database.
-        let none_dir = tempfile::tempdir().unwrap();
-        let none_path = none_dir.path().join("resource_metrics.sqlite3");
-        let none_conn = Connection::open(&none_path).unwrap();
-        none_conn
-            .execute_batch(
-                "CREATE TABLE resource_history_pending (
-                    bucket INTEGER PRIMARY KEY,
-                    payload TEXT NOT NULL,
-                    enqueued INTEGER NOT NULL DEFAULT 0
-                );
-                INSERT INTO resource_history_pending (bucket, payload, enqueued)
-                VALUES (60, '{}', 0);",
-            )
-            .unwrap();
-        let mut none_store = ResourceStore {
-            connection: Some(none_conn),
-            data_dir: Some(none_dir.path().to_path_buf()),
-        };
-        none_store.mark_rollups_enqueued(&[]).unwrap();
-        assert_eq!(
-            none_store
-                .connection
-                .as_ref()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM resource_history_pending", [], |r| r
-                    .get::<_, i64>(
-                    0
-                ))
-                .unwrap(),
-            1
-        );
-        none_store.mark_rollups_enqueued(&[60]).unwrap();
-        assert_eq!(
-            none_store
-                .connection
-                .as_ref()
-                .unwrap()
-                .query_row("SELECT COUNT(*) FROM resource_history_pending", [], |r| r
-                    .get::<_, i64>(
-                    0
-                ))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            none_store
-                .connection
-                .as_ref()
-                .unwrap()
-                .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
     }
-}
-
-/// Drop the oldest undelivered journal entries until the queue fits its budget.
-///
-/// A full journal must not stop local capture: the queue only exists to ship history to a
-/// repository, so the oldest undelivered entries are the least valuable. Dropping them keeps the
-/// newest history flowing and keeps the panel alive, where rejecting the write stopped capture
-/// entirely and left every chart permanently empty until an operator intervened.
-fn shed_excess_journal(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
-    let (mut items, mut bytes): (i64, i64) = tx.query_row(
-        "SELECT (SELECT COUNT(*) FROM resource_history_pending WHERE enqueued = 0)
-                + (SELECT COUNT(*) FROM resource_history_gap_pending WHERE enqueued = 0),
-                (SELECT COALESCE(SUM(length(payload)), 0) FROM resource_history_pending
-                  WHERE enqueued = 0)
-                + (SELECT COALESCE(SUM(length(payload)), 0) FROM resource_history_gap_pending
-                  WHERE enqueued = 0)",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    while items > MAX_RESOURCE_JOURNAL_ITEMS as i64 || bytes > MAX_RESOURCE_JOURNAL_BYTES as i64 {
-        let dropped = tx.execute(
-            "DELETE FROM resource_history_pending WHERE bucket = (
-                SELECT bucket FROM resource_history_pending
-                WHERE enqueued = 0 ORDER BY bucket ASC LIMIT 1
-            )",
-            [],
-        )?;
-        if dropped > 0 {
-            items = items.saturating_sub(1);
-            bytes = bytes.saturating_sub(RESOURCE_MINUTE_PAYLOAD_LIMIT as i64);
-            continue;
-        }
-        let dropped_gap = tx.execute(
-            "DELETE FROM resource_history_gap_pending WHERE id = (
-                SELECT id FROM resource_history_gap_pending
-                WHERE enqueued = 0 ORDER BY id ASC LIMIT 1
-            )",
-            [],
-        )?;
-        if dropped_gap == 0 {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "resource_history_journal_full".to_string(),
-            ));
-        }
-        items = items.saturating_sub(1);
-        bytes = bytes.saturating_sub(RESOURCE_MINUTE_PAYLOAD_LIMIT as i64);
-    }
-    Ok(())
 }

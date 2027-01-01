@@ -44,7 +44,7 @@ function isHealthy(monitor: ServiceMonitorSummary): boolean {
 }
 
 function qualityLabel(quality: ServiceMonitorSummary["quality"]): string {
-	if (quality === "local_only") return "Local cache";
+	if (quality === "local_only") return "Local history";
 	return quality === "complete" ? "Complete history" : "Partial history";
 }
 

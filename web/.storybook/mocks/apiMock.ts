@@ -82,10 +82,6 @@ import {
 	normalizeFixtureUserPatch,
 } from "./fixtureMutationPolicy";
 import {
-	buildHistoryRepositories,
-	buildRepositoryHistory,
-} from "./historyRepositoryMock";
-import {
 	clone,
 	errorResponse,
 	jsonResponse,
@@ -1250,10 +1246,12 @@ async function handleRequest(
 		return jsonResponse(clone(state.capabilities));
 	}
 
-	if (path === "/api/admin/history-repositories" && method === "GET")
-		return jsonResponse(buildHistoryRepositories(state.nodes));
-	if (path === "/api/admin/history-repository" && method === "GET")
-		return jsonResponse(buildRepositoryHistory(state.nodes));
+	if (path === "/api/admin/history-buffers" && method === "GET")
+		return jsonResponse({
+			partial: false,
+			unreachable_node_ids: [],
+			items: [],
+		});
 
 	const serviceResponse = handleServiceMonitorMockRequest(
 		serviceMonitors,

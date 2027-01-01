@@ -120,17 +120,10 @@ const MONITORS: ServiceMonitorSummary[] = [
 		lifecycle: "active",
 		revision: 2,
 		revision_effective_at_unix_seconds: NOW - 900,
-		status: "capture_suspended",
+		status: "unknown",
 		stale: false,
 		quality: "local_only",
-		recent_6h: recentSummary(
-			null,
-			0,
-			24,
-			0,
-			statusSlots("capture_suspended"),
-			null,
-		),
+		recent_6h: recentSummary(null, 0, 24, 0, statusSlots("unknown"), null),
 	},
 ];
 
@@ -160,7 +153,7 @@ export function monitorStatus(
 		stale: monitor.stale,
 		freshness_seconds: 18,
 		capture: {
-			suspended: monitor.status === "capture_suspended",
+			suspended: false,
 			pending_observations: 3,
 			pending_bytes: 7_680,
 		},
@@ -175,12 +168,7 @@ export function monitorStatus(
 					observer_node_id: fixtureCatalog.identifier.nodePrimary(),
 					slot_unix_seconds: NOW - 60,
 					observed_at_unix_seconds: NOW - 18,
-					outcome:
-						monitor.status === "up"
-							? "success"
-							: monitor.status === "capture_suspended"
-								? "suspended"
-								: "failure",
+					outcome: monitor.status === "up" ? "success" : "failure",
 					error: monitor.status === "up" ? null : "connect_timeout",
 					latency_ms:
 						monitor.status === "up"

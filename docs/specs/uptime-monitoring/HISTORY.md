@@ -5,7 +5,8 @@
 ## Lifecycle / Compatibility
 
 - 主题以 slug-only `uptime-monitoring` 新增。
-- v1 复用 Cluster History Repository 的 stream、cursor、ready、quality 与 retention 合同。
+- v1 使用本地 24 小时 `uptime.sqlite3` 缓冲与有界 rollup；History Repository 已按 ADR 0062
+  移除，多 observer 当前状态改由签名 mesh internal endpoint 拉取。
 - 新增 HTTP API、`service_monitor_observation-v1` 与 SQLite uptime schema。
 - 不改变既有 endpoint probe 和节点局部历史行为。
 - Observer Policy 兼容旧 `observer_node_ids`，并以独立的短期 Draft Cluster Test
@@ -15,8 +16,8 @@
 
 ## Replacements / Background
 
-- 采集暂停、不变 revision/不补跑、Repository-first 持久化分别由
-  ADR 0006、0007、0008 冻结。
+- 不变 revision/不补跑、本地缓冲丢弃最旧与 observer fan-out 分别由 ADR 0007、0008、0062
+  冻结；ADR 0006 的采集暂停语义已随 History Repository 移除。
 - Observer Policy、临时测试和同源转发分别由 ADR 0009、0010 冻结。
 - 未来 Incident/告警应扩展读模型，不能把告警状态写回 Observation outcome。
 

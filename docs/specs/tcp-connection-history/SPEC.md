@@ -22,8 +22,8 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 
 - 每分钟对当前网络命名空间内的 `ESTABLISHED` TCP 连接做一次有界瞬时采样，并分类记录。
 - total 与类别拆分均可查询、可 rollup；解析到的每一行都必须落入一个类别。
-- 1m / 5m / daily 分层聚合，local raw 7 天，daily 90 天。
-- 通过 Source Delivery Journal 与 History Repository 保存长期历史；连接样本不写 Raft，
+- 1m / 5m / daily 分层聚合，local raw/5m 7 天，daily 90 天。
+- 通过本地有界 SQLite 缓冲保存历史；30d/90d 从可达节点经既有签名 mesh internal 路径读取；连接样本不写 Raft，
   endpoint 删除元数据使用 Raft registry。
 - 缺口、截断、平台不支持与部分失败有明确质量语义，绝不伪装成零值。
 - `series=compact` 的 24h/1m 响应不超过 400 KB、7d/5m 不超过 900 KB；默认 24h/1m 视图在
@@ -44,7 +44,7 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 
 - Linux 网络命名空间内 IPv4 / IPv6 / loopback 的 `ESTABLISHED` TCP 有界分类采样
   （16,384 行上限）。
-- 分钟瞬时样本、本地二进制历史、5m / daily Rollup、专用 History Stream 与保留。
+- 分钟瞬时样本、本地二进制历史、5m / daily Rollup 与本地保留缓冲。
 - 现有 node TCP connection API 的类别、窗口、分辨率与质量扩展。
 - Node Details `TCP connections` tab 的总线与类别拆分展示。
 - endpoint registry、node 删除与 snapshot install 的可见视图清理。
@@ -98,8 +98,7 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 
 #### 数据模型与 Rollup
 
-- 每个节点每分钟至少一条稀疏记录，元素为 `(class, subject, count)`；按 `shard_index` 可分多条，
-  本地使用二进制编码。
+- 每个节点每分钟至少一条稀疏记录，元素为 `(class, subject, count)`；本地使用二进制编码。
 - 写入时同时计算四类小计与 `total`。
 - 5m 与 daily Rollup 由 raw 生成，禁止跨源累加或改写已确认记录。
 - 每个桶保存逐 subject 的 `min/avg/max/samples`；5m 桶另存逐分钟 subject 值与四类小计，
@@ -111,26 +110,17 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 节点级 total 在四类完整样本上保持精确；导入分钟是下界。1m / 5m 类别 series 与四类完整
   样本的节点级 total 为 `approximate=false`。
 
-#### 保留与投递
+#### 本地保留与缓冲
 
-- 保留：节点本地 1m raw 与 5m 各 7 天；History Repository 只保留 daily 90 天。1m 不得延长到
-  7 天以外，Repository 不得被要求保存 1m / 5m。节点本地 `tcp_connections.sqlite3` 新库启用
+- 保留：节点本地 1m raw 与 5m 各 7 天，daily 90 天；节点本地 `tcp_connections.sqlite3` 新库启用
   `auto_vacuum = INCREMENTAL`，配置 `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB`
-  与有界增量 vacuum（平时 64 页、触发 80% 守卫时 512 页）；常规分钟写入以及达 80% 本地预算门禁前
-  均允许对存量 `NONE` 库执行一次空间受限的 `VACUUM` 切换（达门禁前在 `INCREMENTAL` 库改为 512 页
-  有界增量回收），空间门禁见 `docs/ops/README.md`。
-- 新 History Stream 为 `node_tcp_connections.v1`，必须使用专用 reducer；通用 hash reducer 视为回归。
-- `connections.v1` 继续投递 latest 摘要，仅作旧读者兼容，不承担历史。
-- `node_tcp_connections.v1` 的未确认 journal 是既有全局 128 MiB / 20,000 段硬上限之下的流级
-  预算：16 MiB 或 10,000 段，先到者为准。80% 持久化 `capacity_suspended` 并报告
-  `journal_capacity_guard`，停止新采集，低于 60% 恢复。
-- History Repository 配额为 `min(2 GiB, repository quota 的 25%)`；新增节点、启用仓库或恢复历史前
-  按 20 MiB × 可采集节点数预检，失败返回容量拒绝，不缩短保留或丢弃旧数据。
-- 单节点 20 MiB 预留覆盖 daily 90 天与 SQLite / WAL / 索引余量；daily 每节点每天最多 4 个
-  6 KiB 分片（total 与四类小计在 shard 0，subject 明细分片），daily payload 上界约 2.2 MiB。
-  2 GiB 配额上限最多覆盖 102 个节点；超过时预检必须拒绝，不得自动降低单节点预留。
-- 本地 1m / 5m 存储预算为 96 MiB / 节点；达到 80% 停止新采集并形成 gap，不裁剪已确认的
-  7 天数据。
+  与有界增量 vacuum。
+- 本地历史缓冲区上限为 1,000,000 条或 64 MiB；达到上限时按时间删除最旧记录并继续采集，
+  丢弃不是 capture gap；丢弃统计持久化到 `history_buffer_stats`，查询按 coverage 标 `partial`。
+- 不再有 enqueued/delivered/ACK、Source Delivery Journal、History Repository 或 capture
+  suspension；`connections.v1` 与 `node_tcp_connections.v1` 历史 stream 已按 ADR 0062 移除。
+- 30d/90d 查询由接收请求的节点向可达节点读取本地 daily rollup；远端经既有签名 mesh
+  internal 路径读取，不可达节点不提供历史并返回 `partial` 与 `target_node_unreachable`。
 - 升级导入由本地一次性 marker `legacy_import_v1` 控制；只插入 binary store 中
   不存在的分钟，禁止用 mirror 覆盖已确认的 full-class 记录。导入后 mirror 仅作旧版兼容，
   不再作为数据源。
@@ -139,34 +129,23 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   的 `Point.partial=true`；inbound subject 仍可保持精确。
 - 继续写 7 天 `tcp_connection_usage.json` 兼容镜像；旧 XP 只看到 inbound 7 天视图，
   total / classes / outbound 与 30d/90d 在旧版本不可见；底层数据保留，重新升级后按保留期恢复。
-- 单条 payload 上限：1m 4 KiB、5m 6 KiB、daily 6 KiB；超出按 subject 排序分片，payload 带
-  `shard_index` / `shard_count`。`record_key` 必须为
-  `node-history:node:{node_id}:{resolution}:{bucket_start_unix}:{shard_index}`，不得只写序号；
-  `bucket_start_unix` 是 UTC Unix 秒（daily 为当日 00:00Z），`shard_index` 零基，确认后不可变。
-- total 与四类小计只出现在 shard 0；subject 明细可分布在其余分片。shard 0 缺失时 total / classes
-  的 `Point.partial=true`；仅 subject shard 缺失时 total / classes 保持精确，subject 侧标
-  `subjects_truncated=true` 与 `subjects_omitted=true`，cursor 为 null，不得用已有分片求和伪装
-  完整值。
-- daily subject 明细超过 4 个分片预算时按 subject 排序截断；total / 四类小计仍完整，响应带
+- 本地 daily subject 明细按固定响应预算截断；total / 四类小计仍完整，响应带
   `subjects_truncated=true` 与 `subjects_omitted=true`，`subjects_next_cursor=null`。
 - endpoint 删除的持久化事实是 Raft-backed `deleted_endpoints` registry（endpoint_id、node_id、
   generation）；删除入口必须把 registry 写入与 endpoint 删除作为同一 cluster operation 提交，
   任一失败都不返回成功。该元数据不是连接样本，允许写 Raft。
-- 24h/7d 本地查询与 30d/90d 仓库查询都按 registry 过滤 subject；仓库历史本身不可变，不要求
+- 24h/7d/30d/90d 本地与 mesh 查询都按 registry 过滤 subject；历史本身不可变，不要求
   重写 record。
-- 不引入 endpoint 级仓库 tombstone：分片记录按 `(bucket, class, subject)` 混合存放，仓库 tombstone
-  只能按 record key 前缀整条删除，无法只删记录内的一个 subject。subject 可见性因此完全由 registry
-  在查询期决定，仓库侧不做 endpoint 级删除写入。
+- subject 可见性完全由 `deleted_endpoints` registry 在查询期决定；本地历史不做 endpoint 级删除写入。
 - 查询把被覆盖的 subject 移出 `subjects`，并在 `deleted_subjects` 返回。total / classes 仍是
   节点历史事实，允许大于返回的 subject 之和。
-- 节点删除使用 `node-history:node:{node_id}:` 前缀 tombstone，清理全部本地与仓库历史；
-  snapshot install 按同一 tombstone 集重建可见视图。
+- 节点删除清理本地历史，snapshot install 按同一 tombstone 集重建可见视图。
 
 #### API
 
-- `GET /api/admin/nodes/{node_id}/tcp-connections`：24h/7d 由目标节点本地或 internal local 返回；
-  30d/90d 由接收请求的节点直接查询广告 `history.node-tcp-connections.v1` 的 ready Repository，
-  不依赖目标节点在线。
+- `GET /api/admin/nodes/{node_id}/tcp-connections`：24h/7d/30d/90d 都由目标节点本地或 internal local 返回；
+  远端经既有签名 mesh internal 路径读取，不可达节点返回 `partial` 与
+  `target_node_unreachable`，不提供离线历史。
 - 兼容窗口内响应保留旧字段 `warnings`、`endpoints`、`per_endpoint_series` 与完整 `node`；
   新字段只增不改。不带 `series=compact` 时，24h/7d 的 `per_endpoint_series` 保持旧 inbound
   字段名与逐分钟补零形状，30d/90d 返回空数组；compact 形状下才按解析后的分辨率归并。
@@ -174,20 +153,20 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   不替换 `warnings`。`endpoints` 保持 `{endpoint_id, endpoint_tag, port}` 元数据，供旧 Web 与
   新 `subjects` 按 `endpoint_id` 关联；旧 `endpoints` / `per_endpoint_series` 也必须按 registry
   过滤已删除 endpoint，不能只在 `subjects` 过滤。
-- 24h/7d 的目标节点是旧版本时不伪造 total / classes / subjects：返回旧字段 + 新字段空集，
+- 24h/7d/30d/90d 的目标节点是旧版本时不伪造 total / classes / subjects：返回旧字段 + 新字段空集，
   `quality=unsupported`、`reasons=["target_node_unsupported"]`；capability 按目标节点判断，
-  接收节点不得用自己的版本代广告。30d/90d 只看 Repository capability，不受目标节点版本影响。
-- `GET /api/admin/_internal/nodes/tcp-connections/local` 只接受 24h/7d；长期窗口返回 `400`，
-  且必须同时返回旧形状字段，供旧版 admin 路由解析。
-- 长期仓库查询使用仓库历史预算，不复用普通 peer 读的首字节预算。
-- 24h/7d 的 peer 读只为 admission 与首字节消耗共享的 peer 读预算；签名响应头验证后由独立
+  接收节点不得用自己的版本代广告。
+- `GET /api/admin/_internal/nodes/tcp-connections/local` 支持 24h/7d/30d/90d；长期窗口返回本地
+  daily rollup，且必须同时返回旧形状字段。
+- 30d/90d 的 peer 读使用既有签名 mesh internal 路径与 peer 读预算。
+- 24h/7d/30d/90d 的 peer 读只为 admission 与首字节消耗共享的 peer 读预算；签名响应头验证后由独立
   180 秒 body lease 接管，不得因 body 读取被同一 deadline 截断而返回
   `error decoding response body`。该预算是所有 peer 读共享的，`series=compact` 落地后按实测
   重新标定；重标定以所有 peer 读中最大的剩余 payload 与三次路由尝试所需时间为准，不得只
   依据本响应体积。
 - 查询参数：`window=24h|7d|30d|90d`、`resolution=auto|1m|5m|daily`、可重复 `class`、
   可重复 `endpoint_id`、`subjects_limit`（默认 20，最大 100）、`series=compact`。
-- 24h/7d 的 fan-out 必须把 `resolution`、`class`、`endpoint_id`、`subjects_limit` 与
+- 全部窗口的 fan-out 必须把 `resolution`、`class`、`endpoint_id`、`subjects_limit` 与
   `series` 原样转发给目标节点或内部 local 路由；跨节点视图与本地视图的过滤结果必须一致。
 - `auto` 映射：24h → 1m、7d → 5m、30d/90d → daily；显式分辨率不得细于保留层。
 - `subjects` 单页还受 64 KiB 序列化负载上限约束，与 `subjects_limit` 先到者为准；超出时返回
@@ -203,20 +182,18 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
   `reasons[]`、`watermark`、`gaps[]`、`truncated`、`truncated_buckets[]`、`partial_buckets[]`、
   `deleted_subjects[]`、`subjects_truncated`、`subjects_omitted`、`subjects_next_cursor`、
   `resolution` 与旧字段。
-- 只有 total / classes 没有 gap、truncated、partial bucket，且没有 `repository_unavailable` /
-  `repository_unsupported` / `target_node_unsupported` 时 `quality=complete`；否则 `partial`
+- 只有 total / classes 没有 gap、truncated、partial bucket，且没有 `target_node_unsupported` /
+  `target_node_unreachable` / `legacy_inbound_only` 时 `quality=complete`；否则 `partial`
   （或非 Linux / 旧目标的 `unsupported`）。
-- `reasons` 至少包含 `repository_unavailable`、`repository_unsupported`、`target_node_unsupported`、
-  `runtime_identity_unresolved`、`legacy_inbound_only`、`capture_suspended`、`partial_read`、
-  `shard_missing`。
-- `gaps[].reason` 只允许 `capture_suspended`、`socket_read_failed`、`capture_failed`；
-  `partial_buckets[].reason` 只描述 total / classes 下界，允许 `partial_read`、
-  `legacy_inbound_only`、`shard_missing`；subject shard 缺失只进 `subjects_truncated` /
-  `subjects_omitted`，不把 total / classes 标成下界。
-- 30d/90d 没有支持 schema 的 Repository 时返回 `partial` + `repository_unsupported`，不得把旧
-  Repository 的空结果伪装成 complete。
-- 类别或主体非法、分辨率越界、窗口非法返回 `400`；24h/7d 的目标节点不可达沿用现有 fan-out
-  错误语义。
+- `reasons` 至少包含 `target_node_unsupported`、`target_node_unreachable`、
+  `runtime_identity_unresolved`、
+  `legacy_inbound_only`、`partial_read`、`subjects_omitted`。
+- `gaps[].reason` 只允许 `socket_read_failed`、`capture_failed`；
+  `partial_buckets[].reason` 只描述 total / classes 下界，允许 `partial_read`、`legacy_inbound_only`；
+  subject 明细缺失只进 `subjects_truncated` / `subjects_omitted`，不把 total / classes 标成下界。
+- 30d/90d 的远端节点不可达时返回 `partial` 与 `target_node_unreachable`，不得把空结果伪装成 complete。
+- 类别或主体非法、分辨率越界、窗口非法返回 `400`；24h/7d/30d/90d 目标节点不可达均返回
+  `partial` 空历史与 `target_node_unreachable`。
 
 #### UI
 
@@ -224,7 +201,7 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 新 Web 必须同时解析旧响应形状（无 total / classes / subjects）；目标节点 capability 缺失时
   降级到旧 inbound 视图，不能因新字段缺失而报错。
 - `outbound_other` 默认聚合展示，tooltip 给 UID；不展开任意进程列表。
-- gap 不连线，`partial`、`truncated`、`unsupported`、`capture_suspended` 显示明确状态。
+- gap 不连线，`partial`、`truncated`、`unsupported` 显示明确状态。
 - 24h/7d 的端点多选只影响 `inbound`；total 与其他类别不受影响。
 - 沿用现有 ECharts 阶梯线、主题与 tooltip 视觉合同；新增类别使用固定中性色序列。
 
@@ -233,7 +210,7 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 采样器复用 resource monitoring 已解析的固定 runtime 身份，不新增提权路径。
 - 采样节拍必须有独立的每分钟机会，不因 quota 轮询间隔被放宽到 60 秒以上而丢分钟。
 - 分类与编码保持在单次顺序扫描内，单分钟采样耗时有固定上限。
-- 本地读取路径与当前值查询不经过仓库；30d/90d 由接收请求的节点查询最完整健康的 ready Repository。
+- 本地读取路径与当前值查询不经过仓库；30d/90d 由接收请求的节点经签名 mesh internal 路径读取可达节点。
 
 ### COULD
 
@@ -244,10 +221,9 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 ### Core flows
 
 1. 固定分钟节拍（独立于 quota 轮询）读取两个 `/proc` 文件，逐行分类，得到四类 subject 计数与 total。
-2. 记录先写本地 SQLite raw，再由 Source Delivery Journal 投递。
-3. 节点本地生成 1m / 5m；Repository 幂等接收 1m，生成 daily，只保留 daily。
-4. Web 查询 total 与拆分；本地窗口读本地，长期窗口读 Repository。
-5. 端点删除与 `deleted_endpoints` registry 在同一 cluster operation 提交；查询按 registry 过滤
+2. 记录写入本地 SQLite raw 缓冲；节点本地生成 5m / daily rollup。
+3. Web 查询 total 与拆分；24h/7d/30d/90d 都从节点本地缓冲读取（远端经签名 mesh 路径）。
+4. 端点删除与 `deleted_endpoints` registry 在同一 cluster operation 提交；查询按 registry 过滤
    subject。节点删除清理全部历史；snapshot install 按 tombstone 集重建视图。
 
 ### Edge cases / errors
@@ -258,20 +234,19 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - UID 不可解析或容器身份文件缺失：保持已解析行的计数，runtime 部分降级为 `outbound_other`，
   返回 `partial` 与 `runtime_identity_unresolved`。
 - 超过 16,384 行：`truncated=true`，`quality=partial`，`total` 明确为下界。
-- 目标节点离线但 Repository ready：30d/90d 仍返回仓库历史；24h/7d 仍返回节点不可达。
-- SQLite 不可写、journal 满或仓库拒绝容量：进入 suspension，raw 缺失区间成为 gap。
+- 目标节点离线：30d/90d 与 24h/7d 一样返回 `partial` 空历史与 `target_node_unreachable`，
+  不提供离线历史。
+- SQLite 不可写：raw 缺失区间成为 gap；缓冲满只丢弃最旧记录，不停止采集。
 - 24h 内节点重启：重启后首分钟重新采样，不补跑，不伪造旧窗口。
 - 旧节点不认识新 schema 时继续读 `connections.v1`；新 Web 按 capability 降级窗口与类别。
 
 ## 接口契约（Interfaces & Contracts）
 
 - node TCP connection admin/local API：HTTP JSON，external/internal，Modify；使用方 Web/backend。
-- `node_tcp_connections.v1`：signed source history，internal，New；使用方 Repository。必须注册到
-  `KNOWN_SCHEMAS`、source/receiver stream 映射、查询投影与删除 marker。
-- `connections.v1`：signed source history，internal，Keep；payload schema 保持旧 inbound-only
-  形状不变，兼容旧 Repository 读者；全站数据只走 `node_tcp_connections.v1`。
-- Repository capability：`history.node-tcp-connections.v1`，用于 30d/90d 选择支持新 schema 的
-  ready Repository。
+- `node_tcp_connections.v1` 与 `connections.v1` 历史 stream 已按 ADR 0062 移除；不再有
+  `history.node-tcp-connections.v1` Repository capability。
+- `GET /api/admin/history-buffers` 与 `/api/metrics` 暴露本地 `store="tcp"` 缓冲状态；
+  状态包含 entries、bytes、容量、丢弃计数与最后丢弃时间。
 - category / resolution 参数：HTTP query，external/internal，New；使用方 Web。
 - `series` 查询参数与 `admin.node-tcp-connections-compact-v1` capability：HTTP query，
   external/internal，additive，New；使用方 Web。capability 按目标节点判断，30d/90d 由组装响应的
@@ -334,11 +309,12 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 
 `truncated_buckets` 按 `bucket_start`（compact 形状下为网格索引）列出至少一分钟截断的桶；
 对应 `Point.truncated=true`，该点的 total / 类别值是该桶下界。
-`partial_buckets` 列出 total / classes 的其它下界
-（partial `/proc` 读取、legacy 导入、shard 0 缺失）；对应 `Point.partial=true`。仅 subject shard
-缺失时只标 `subjects_truncated=true`，不把精确的 total / classes 标成下界。
-`approximate=true` 只表示聚合形状由逐 subject 极值重建，截断/下界由 `truncated` 与 `partial`
-单独表达。
+
+- `partial_buckets` 列出 total / classes 的其它下界
+  （partial `/proc` 读取、legacy 导入）；对应 `Point.partial=true`。subject 明细缺失时只标
+  `subjects_truncated=true`，不把精确的 total / classes 标成下界。
+  `approximate=true` 只表示聚合形状由逐 subject 极值重建，截断/下界由 `truncated` 与 `partial`
+  单独表达。
 
 ### 响应 wire encoding（`series=compact`）
 
@@ -429,21 +405,18 @@ capability `admin.node-tcp-connections-history` 为 additive，按目标节点�
 - Given 5m 桶内只有 3 个观测分钟，When 聚合，Then `samples_expected=5`、`samples_actual=3`。
 - Given 超过 16,384 行，Then `truncated=true`、`quality=partial`，分类计数仍在。
 - Given 非 Linux，Then `quality=unsupported`，`warnings` 含旧 `unsupported_platform`，无零值曲线。
-- Given journal 达 80%，Then `capacity_suspended` / `journal_capacity_guard` 且停止新写入；
-  降至 60% 以下恢复。
+- Given 本地缓冲达到 1,000,000 条或 64 MiB，Then 删除最旧记录并继续采集，丢弃不产生 gap。
 - Given 24h 窗口选择 3 个 endpoint，Then 只有 `inbound` 拆分被过滤，total 不变。
 - Given 30d 查询并过滤 endpoint，Then daily 类别 series `approximate=true`，total 不变。
-- Given 目标节点离线且支持 schema 的 Repository ready，When 查询 30d，Then 返回仓库历史而不是
-  节点不可达。
+- Given 目标节点离线，When 查询 30d，Then 返回节点不可达/`partial`，不提供离线历史。
 - Given 24h/7d 查询，Then 响应同时包含旧 `warnings` / `endpoints` / `per_endpoint_series` 与
   新 `total` / `classes` / `subjects`，旧 Web schema 仍可解析。
 - Given 24h/7d 目标节点是旧版本，Then `quality=unsupported` + `target_node_unsupported`，
   不伪造 total。
-- Given 30d/90d 目标节点是旧版本但支持 schema 的 Repository 有数据，Then 仍返回仓库历史。
+- Given 30d/90d 目标节点不可达，Then 返回 `partial` 且不提供离线历史；可达节点返回本地 daily 历史。
 - Given 新 Web 在 24h/7d 查询旧目标节点，Then 解析旧响应形状并降级到 inbound 视图，不因新
   字段缺失报错。
-- Given 没有支持 `history.node-tcp-connections.v1` 的 Repository，Then `partial` +
-  `repository_unsupported`，不是空 complete。
+- Given 本地缓冲达到 1,000,000 条或 64 MiB，Then 删除最旧记录并继续采集，丢弃不产生 gap，查询按 coverage 标 `partial`。
 - Given 升级前存在 7 天 JSON 历史，When 启动完成，Then 导入为 `inbound`，查询标
   `partial` + `legacy_inbound_only`。
 - Given endpoint 删除成功，Then registry 与删除在同一 operation 提交，marker 发布失败也按
@@ -455,13 +428,12 @@ capability `admin.node-tcp-connections-history` 为 additive，按目标节点�
   已确认记录。
 - Given partial `/proc` 读取或 legacy 导入，Then 对应 `Point.partial=true` 且 `partial_buckets[]`
   带原因。
-- Given subject shard 缺失，Then 只标 `subjects_omitted`，total / classes 保持精确。
 - Given 90d 窗口内一分钟截断，Then 仅对应 `Point.truncated=true`，顶层 `truncated=true`。
 - Given `subjects` 超过 `subjects_limit` 或单页 64 KiB，Then 返回 `subjects_truncated=true` 与
   cursor，total / classes 完整。
-- Given daily 明细超过 4 个分片预算，Then `subjects_omitted=true` 且 cursor 为 null，
+- Given daily 明细超过固定响应预算，Then `subjects_omitted=true` 且 cursor 为 null，
   total / classes 完整。
-- Given 本地 1m / 5m 存储达 80%，Then 停止新采集并形成 gap，已确认的 7 天数据不裁剪。
+- Given 本地 1m / 5m / daily 存储超过时间窗口，Then 按保留期裁剪旧数据；不停止采集。
 - Given 从新版本降级到旧 XP，Then 旧 XP 只显示 inbound 7 天 JSON 视图；total / classes /
   30d/90d 不可见，底层数据保留。
 - Given 请求不含 `series`，Then 响应与当前实现逐字节一致（legacy golden fixture）。
@@ -491,14 +463,14 @@ capability `admin.node-tcp-connections-history` 为 additive，按目标节点�
   测试必须使用固定时钟与冻结存储，不得对同一活动节点发两次实时请求比较。
 - Web：`cd web && bun run lint && bun run typecheck && bun run test`
 - Storybook：`cd web && bun run test-storybook`
-- 视觉证据：total 默认态、类别堆叠态、gap/partial/truncated/unsupported/capture_suspended 态，
+- 视觉证据：total 默认态、类别堆叠态、gap/partial/truncated/unsupported 态，
   以及 `deleted_subjects` / `subjects_omitted` 的说明态。
 
 ## 文档更新（Docs to Update）
 
 - `docs/desgin/api.md`：窗口、分辨率、类别、质量、分页、兼容字段、endpoint 删除后可见语义，
   以及 `series=compact` 参数、`series_encoding` 回显与 `per_endpoint_series` 归并形状。
-- `docs/ops/README.md`：全站 socket 采样范围、容器网络命名空间边界、容量预检。
+- `docs/ops/README.md`：全站 socket 采样范围、容器网络命名空间边界、本地缓冲与 mesh fan-out。
 - `docs/specs/node-tcp-connection-count/SPEC.md`：扩展并取代其端点求和展示语义。
 - `GLOSSARY.md`：新增 Connection Bucket，区分「桶」与「采样点」。
 - `docs/adr/0043-compact-tcp-connection-series-wire.md`：编码取舍与兼容策略。

@@ -151,7 +151,7 @@ fn single_node_recovery_retired_report_is_stable() {
 #[test]
 fn missing_persisted_state_fails_closed() {
     let temp = tempfile::tempdir().expect("temporary directory");
-    let storage = crate::state::history_storage::HistoryStorage::open(temp.path());
+    let storage = crate::local_state::LocalStateStorage::open(temp.path());
 
     assert!(read_persisted_state(&storage).is_err());
 }

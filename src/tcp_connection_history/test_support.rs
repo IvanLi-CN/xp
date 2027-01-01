@@ -15,20 +15,6 @@ pub(super) fn parse_minute(value: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-pub(super) fn stored_minute(at: &str, total: u32) -> StoredMinute {
-    stored_minute_with_counts(
-        at,
-        total,
-        BTreeMap::from([(
-            (
-                ConnectionClass::Inbound,
-                xp_test_fixtures::endpoint_fixtureinline_a().to_string(),
-            ),
-            total,
-        )]),
-    )
-}
-
 pub(super) fn stored_minute_with_counts(
     at: &str,
     total: u32,

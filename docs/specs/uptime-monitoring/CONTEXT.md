@@ -50,14 +50,14 @@ only globally routable addresses.
 _Avoid_: unrestricted target, private target
 
 **Observation Capture Suspension**:
-The explicit state in which due checks are not started because their Source
-cannot durably accept new Observations for History Repository delivery.
-_Avoid_: target down, monitor disabled, silent data loss
+Removed with History Repository (ADR 0062). Local buffers drop oldest entries
+and keep capturing; real capture failures are recorded as gaps.
+_Avoid_: buffer full, target down, monitor disabled, silent data loss
 
 **Observation Budget**:
 The cluster-wide admission limit on expected Schedule Slots per minute. It is
 computed from active Service Monitors and their Observer Sets.
-_Avoid_: request rate, History Repository quota
+_Avoid_: request rate, buffer capacity
 
 **Monitor Revision**:
 An immutable version of a Service Monitor configuration. An edit creates a new
@@ -105,7 +105,7 @@ _Avoid_: data completeness without a denominator
 The aggregate of the latest complete scheduled slot for each selected Observer
 Node: `up` when all valid results pass, `down` when all valid results fail,
 `degraded` when results are mixed, and `unknown` when no valid result exists.
-`capture_suspended` is a separate capture state, not a target outcome.
+`capture_suspended` is not emitted; local history buffers never suspend capture.
 _Avoid_: incident, alert state
 
 **Monitor Lifecycle**:
@@ -115,7 +115,7 @@ checks, `paused` intentionally schedules none while retaining history, and
 _Avoid_: maintenance window, incident state
 
 **Observation Quality**:
-The repository-backed description of historical completeness, including
+The local-buffer and observer-fan-out description of historical completeness, including
 coverage, watermark, gaps, and whether data is `complete`, `partial`, or
 `local_only`.
 _Avoid_: confidence score, health status

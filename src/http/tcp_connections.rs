@@ -12,10 +12,7 @@ use axum::{
 use crate::{
     domain::Node,
     state::{DeletedEndpointRegistry, JsonSnapshotStore},
-    tcp_connection_history::{
-        ConnectionClass, Point, PointSeries, Resolution, parse_daily_payload,
-        series_from_daily_payloads,
-    },
+    tcp_connection_history::{ConnectionClass, Point, PointSeries, Resolution},
     tcp_connection_usage::{
         TcpConnectionEndpointView, TcpConnectionUsageEndpointOption,
         TcpConnectionUsageEndpointSeries, TcpConnectionUsageWarning, TcpConnectionUsageWindow,
@@ -28,9 +25,7 @@ use super::tcp_connection_compact::{
     step_seconds as compact_step_seconds,
 };
 use super::tcp_connection_peer::{forward_peer_payload, peer_local_query};
-use super::{
-    ApiError, AppState, InternalSignatureAuth, history_repository, mesh, send_mesh_internal_read,
-};
+use super::{ApiError, AppState, InternalSignatureAuth, mesh, send_mesh_internal_read};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryWindow {
@@ -58,10 +53,6 @@ impl HistoryWindow {
             Self::Days30 => "30d",
             Self::Days90 => "90d",
         }
-    }
-
-    pub(super) fn is_long_term(self) -> bool {
-        matches!(self, Self::Days30 | Self::Days90)
     }
 
     pub(super) fn duration(self) -> Duration {
@@ -315,11 +306,7 @@ pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnap
         || reasons.iter().any(|item| {
             matches!(
                 item.as_str(),
-                "repository_unavailable"
-                    | "repository_unsupported"
-                    | "target_node_unsupported"
-                    | "legacy_inbound_only"
-                    | "capture_suspended"
+                "target_node_unsupported" | "target_node_unreachable" | "legacy_inbound_only"
             )
         })
     {
@@ -424,15 +411,6 @@ pub(super) fn legacy_view(snapshot: &HistorySnapshot) -> ConnectionHistoryView {
             })
             .collect(),
     }
-}
-
-pub(super) fn repository_series(payloads: &[Vec<u8>]) -> (PointSeries, bool) {
-    let parsed = payloads
-        .iter()
-        .filter_map(|payload| parse_daily_payload(payload))
-        .collect::<Vec<_>>();
-    let omitted = parsed.iter().any(|payload| payload.subjects_omitted);
-    (series_from_daily_payloads(&parsed), omitted)
 }
 
 fn deleted_by_class(
@@ -625,11 +603,6 @@ pub(super) async fn admin_internal_get_local_node_tcp_connections(
     }
     let window =
         HistoryWindow::parse(query.window.as_deref()).map_err(ApiError::invalid_request)?;
-    if window.is_long_term() {
-        return Err(ApiError::invalid_request(
-            "long-term windows must be queried from a repository",
-        ));
-    }
     let resolution = RequestedResolution::parse(query.resolution.as_deref())
         .map_err(ApiError::invalid_request)?;
     validate_connection_classes(&query.class)?;
@@ -641,8 +614,7 @@ pub(super) async fn admin_internal_get_local_node_tcp_connections(
             ApiError::not_found(format!("node not found: {}", state.cluster.node_id))
         })?
     };
-    let legacy_window = TcpConnectionUsageWindow::parse(query.window.as_deref())
-        .map_err(ApiError::invalid_request)?;
+    let legacy_window = legacy_tcp_window(window, query.window.as_deref())?;
     let (report, snapshot) = load_local_tcp_connections(
         &state,
         &node.node_id,
@@ -660,17 +632,36 @@ async fn load_local_tcp_connections(
     state: &AppState,
     node_id: &str,
     window: HistoryWindow,
-    legacy_window: TcpConnectionUsageWindow,
+    legacy_window: Option<TcpConnectionUsageWindow>,
     resolution: RequestedResolution,
     query: &TcpConnectionUsageQuery,
     subjects_limit: usize,
 ) -> Result<(TcpConnectionUsageWindowView, HistorySnapshot), ApiError> {
-    let (report, deleted) = {
+    let (mut report, deleted) = {
         let store = state.store.lock().await;
-        (
-            build_local_node_tcp_connections_report(&store, node_id, legacy_window),
-            store.state().deleted_endpoints.clone(),
-        )
+        let report = match legacy_window {
+            Some(legacy) => build_local_node_tcp_connections_report(&store, node_id, legacy),
+            None => {
+                let deleted = &store.state().deleted_endpoints;
+                let endpoints = build_tcp_connection_endpoint_views(&store, node_id)
+                    .into_iter()
+                    .filter(|endpoint| !deleted.contains_key(&endpoint.endpoint_id))
+                    .map(|endpoint| TcpConnectionUsageEndpointOption {
+                        endpoint_id: endpoint.endpoint_id,
+                        endpoint_tag: endpoint.endpoint_tag,
+                        port: endpoint.port,
+                    })
+                    .collect();
+                TcpConnectionUsageWindowView {
+                    window_start: String::new(),
+                    window_end: String::new(),
+                    warnings: Vec::new(),
+                    endpoints,
+                    per_endpoint_series: Vec::new(),
+                }
+            }
+        };
+        (report, store.state().deleted_endpoints.clone())
     };
     let data_dir = state.config.data_dir.clone();
     let node_id = node_id.to_owned();
@@ -693,7 +684,27 @@ async fn load_local_tcp_connections(
         tracing::warn!(%err, "local tcp connection history task failed");
         ApiError::internal("local tcp connection history task failed")
     })?;
+    if legacy_window.is_none() {
+        report.window_start = snapshot
+            .window_start
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        report.window_end = snapshot
+            .window_end
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    }
     Ok((report, snapshot))
+}
+
+fn legacy_tcp_window(
+    window: HistoryWindow,
+    raw: Option<&str>,
+) -> Result<Option<TcpConnectionUsageWindow>, ApiError> {
+    match window {
+        HistoryWindow::Hours24 | HistoryWindow::Days7 => TcpConnectionUsageWindow::parse(raw)
+            .map(Some)
+            .map_err(ApiError::invalid_request),
+        HistoryWindow::Days30 | HistoryWindow::Days90 => Ok(None),
+    }
 }
 
 pub(super) async fn admin_get_node_tcp_connections(
@@ -715,25 +726,7 @@ pub(super) async fn admin_get_node_tcp_connections(
             .ok_or_else(|| ApiError::not_found(format!("node not found: {node_id}")))?
     };
 
-    // 30d/90d come from a ready repository and never depend on the target node being online.
-    if window.is_long_term() {
-        return admin_get_node_tcp_connections_from_repository(
-            &state,
-            node,
-            window,
-            resolution,
-            RepositoryHistoryParams {
-                classes: &query.class,
-                endpoint_filter: &query.endpoint_id,
-                subjects_limit,
-                compact,
-            },
-        )
-        .await;
-    }
-
-    let legacy_window = TcpConnectionUsageWindow::parse(query.window.as_deref())
-        .map_err(ApiError::invalid_request)?;
+    let legacy_window = legacy_tcp_window(window, query.window.as_deref())?;
     if node.node_id == state.cluster.node_id {
         let (report, snapshot) = load_local_tcp_connections(
             &state,
@@ -750,21 +743,40 @@ pub(super) async fn admin_get_node_tcp_connections(
 
     let base = node.api_base_url.trim_end_matches('/');
     if base.is_empty() {
-        return Err(ApiError::internal(format!(
-            "node is unreachable: {}",
-            node.node_id
-        )));
+        return Ok(empty_remote_tcp_response(
+            &state,
+            node,
+            window,
+            resolution,
+            &query,
+            "target_node_unreachable",
+        )
+        .await);
     }
 
     let client = state.mesh_client.clone();
-    let response = send_mesh_internal_read(
+    let response = match send_mesh_internal_read(
         &state,
         &client,
         &node,
         peer_local_query(window, &query, subjects_limit, compact),
         mesh::PEER_READ_FIRST_BYTE_BUDGET,
     )
-    .await?;
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            return Ok(empty_remote_tcp_response(
+                &state,
+                node,
+                window,
+                resolution,
+                &query,
+                "target_node_unreachable",
+            )
+            .await);
+        }
+    };
 
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         // An older target node has no new history fields; degrade instead of fabricating them.
@@ -809,6 +821,41 @@ pub(super) async fn admin_get_node_tcp_connections(
     forward_peer_payload(response)
 }
 
+async fn empty_remote_tcp_response(
+    state: &AppState,
+    node: Node,
+    window: HistoryWindow,
+    resolution: RequestedResolution,
+    query: &TcpConnectionUsageQuery,
+    reason: &str,
+) -> Response {
+    let subjects_limit = query.subjects_limit.unwrap_or(20).min(100);
+    let compact = matches!(query.series.as_deref(), Some("compact"));
+    let (report, snapshot) = {
+        let store = state.store.lock().await;
+        let report = TcpConnectionUsageWindowView {
+            window_start: String::new(),
+            window_end: String::new(),
+            warnings: Vec::new(),
+            endpoints: Vec::new(),
+            per_endpoint_series: Vec::new(),
+        };
+        let snapshot = build_history_snapshot(HistoryRequest {
+            series: &crate::tcp_connection_history::PointSeries::default(),
+            window,
+            resolution: resolution.resolve(window),
+            deleted: &store.state().deleted_endpoints,
+            node_id: &node.node_id,
+            endpoint_filter: &query.endpoint_id,
+            subjects_limit,
+            reasons: vec![reason.to_string()],
+            gaps: Vec::new(),
+        });
+        (report, snapshot)
+    };
+    admin_tcp_response(node, report, snapshot, compact)
+}
+
 pub(super) fn validate_connection_classes(classes: &[String]) -> Result<(), ApiError> {
     for class in classes {
         if crate::tcp_connection_history::ConnectionClass::parse(class).is_none() {
@@ -829,137 +876,6 @@ pub(super) fn parse_series(raw: Option<&str>) -> Result<bool, ApiError> {
             "invalid series, expected compact: {other}"
         ))),
     }
-}
-
-/// Filters and shape selected by the caller, forwarded into the repository query.
-pub(super) struct RepositoryHistoryParams<'a> {
-    pub(super) classes: &'a [String],
-    pub(super) endpoint_filter: &'a [String],
-    pub(super) subjects_limit: usize,
-    pub(super) compact: bool,
-}
-
-pub(super) async fn admin_get_node_tcp_connections_from_repository(
-    state: &AppState,
-    node: Node,
-    window: HistoryWindow,
-    resolution: RequestedResolution,
-    params: RepositoryHistoryParams<'_>,
-) -> Result<Response, ApiError> {
-    let RepositoryHistoryParams {
-        classes,
-        endpoint_filter,
-        subjects_limit,
-        compact,
-    } = params;
-    let now = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
-    let start = now.saturating_sub(window.duration().num_seconds().max(0) as u64);
-    let mut payloads = Vec::new();
-    let mut reasons = Vec::new();
-    let mut gaps = Vec::<GapView>::new();
-    let mut page_cursor = None;
-    for _ in 0..16 {
-        let request = crate::http::history_repository::RepositoryHistoryQuery {
-            start_unix_seconds: start,
-            end_unix_seconds: now,
-            page_size: 512,
-            page_cursor: page_cursor.clone(),
-            subject_node_id: Some(node.node_id.clone()),
-            schema_id: Some(
-                crate::tcp_connection_history::TCP_CONNECTION_HISTORY_SCHEMA.to_string(),
-            ),
-        };
-        let response = match history_repository::query_history_repository(state, request).await {
-            Ok(response) => response,
-            Err(_) => {
-                reasons.push("repository_unavailable".to_string());
-                break;
-            }
-        };
-        let plan = response.plan();
-        if plan.repository_id().is_none() {
-            reasons.push("repository_unsupported".to_string());
-            break;
-        }
-        // Repository gaps are part of the managed response contract, not an empty placeholder.
-        for gap in plan.gaps() {
-            let (from, to) = (
-                gap.range().start_unix_seconds(),
-                gap.range().end_unix_seconds(),
-            );
-            let (Ok(from), Ok(to)) = (i64::try_from(from), i64::try_from(to)) else {
-                continue;
-            };
-            let (Some(from), Some(to)) = (
-                DateTime::from_timestamp(from, 0),
-                DateTime::from_timestamp(to, 0),
-            ) else {
-                continue;
-            };
-            gaps.push(GapView {
-                start: from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                end: to.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                reason: gap.reason().unwrap_or("repository_gap").to_string(),
-            });
-        }
-        for record in response.records() {
-            if record.schema_id() == crate::tcp_connection_history::TCP_CONNECTION_HISTORY_SCHEMA {
-                payloads.push(record.payload().to_vec());
-            }
-        }
-        let Some(cursor) = response.next_page_cursor().map(ToOwned::to_owned) else {
-            break;
-        };
-        page_cursor = Some(cursor);
-    }
-
-    let (series, subjects_omitted) = repository_series(&payloads);
-    let series = class_filter(&series, classes);
-    let store = state.store.lock().await;
-    let mut snapshot = build_history_snapshot(HistoryRequest {
-        series: &series,
-        window,
-        resolution: resolution.resolve(window),
-        deleted: &store.state().deleted_endpoints,
-        node_id: &node.node_id,
-        endpoint_filter,
-        subjects_limit,
-        reasons,
-        gaps,
-    });
-    snapshot.subjects_omitted = subjects_omitted;
-    let endpoints = build_tcp_connection_endpoint_views(&store, &node.node_id)
-        .into_iter()
-        .filter(|endpoint| {
-            !store
-                .state()
-                .deleted_endpoints
-                .contains_key(&endpoint.endpoint_id)
-        })
-        .map(|endpoint| TcpConnectionUsageEndpointOption {
-            endpoint_id: endpoint.endpoint_id,
-            endpoint_tag: endpoint.endpoint_tag,
-            port: endpoint.port,
-        })
-        .collect::<Vec<_>>();
-    drop(store);
-
-    Ok(admin_tcp_response(
-        node,
-        TcpConnectionUsageWindowView {
-            window_start: snapshot
-                .window_start
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            window_end: snapshot
-                .window_end
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            warnings: Vec::new(),
-            endpoints,
-            per_endpoint_series: Vec::new(),
-        },
-        snapshot,
-        compact,
-    ))
 }
 
 #[derive(Debug, Deserialize)]

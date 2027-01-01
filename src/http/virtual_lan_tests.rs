@@ -76,11 +76,6 @@ fn make_state(directory: &std::path::Path) -> AppState {
         node_history: NodeHistoryHandle::from_config(&config),
         node_egress_probe: NodeEgressProbeHandle::new_noop(cluster.node_id.clone(), store.clone()),
         resource_monitoring: ResourceMonitorHandle::start(directory, cluster.node_id.clone()),
-        repository_replica: Arc::new(Mutex::new(
-            RepositoryReplicaRuntime::load(HistoryStorage::open(directory)).unwrap(),
-        )),
-        repository_query_gate: Arc::new(Semaphore::new(1)),
-        repository_summary_gate: Arc::new(Semaphore::new(1)),
         geo_db_update: test_geo_db_update_handle(&config, store.clone()),
         uptime: crate::uptime_runtime::UptimeHandle::load(directory).unwrap(),
         mihomo_resource_policy: Arc::new(MihomoResourcePolicy::load(directory).unwrap()),

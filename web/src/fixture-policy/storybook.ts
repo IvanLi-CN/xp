@@ -189,7 +189,7 @@ function report(
 	seeds: EndpointSeed[],
 ): AdminNodeTcpConnectionsResponse {
 	const totalMinutes = totalMinutesFor(window);
-	// Long-term windows are served from repository daily payloads; the legacy per-endpoint
+	// Long-term windows are served from node-local daily rollups; the legacy per-endpoint
 	// series is intentionally empty there, matching the backend contract.
 	const perEndpointSeries =
 		window === "24h" || window === "7d"

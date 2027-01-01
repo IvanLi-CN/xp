@@ -22,7 +22,7 @@ use std::{
     time::Instant as StdInstant,
 };
 use tokio::{
-    sync::{Mutex, Semaphore, mpsc},
+    sync::{Mutex, mpsc},
     time::Duration,
 };
 mod api_error;
@@ -37,7 +37,6 @@ mod node_rejoin;
 mod raft_admin;
 mod raft_write_error;
 mod resource_alerts;
-mod resource_history_capacity;
 mod resource_mesh_error;
 mod resource_monitoring;
 mod runtime_slots;
@@ -75,6 +74,7 @@ use crate::{
         StoredResult,
     },
     ip_geo_db::{COUNTRY_IS_ORIGIN, GeoDbUpdateHandle, IpGeoSource},
+    local_state::LocalStateStorage,
     managed_default_endpoints::{
         DEFAULT_VLESS_FINGERPRINT, DefaultVlessEndpointSpec, build_managed_default_vless_endpoint,
     },
@@ -110,7 +110,6 @@ use crate::{
     state::{
         DesiredStateCommand, JsonSnapshotStore, NodeEgressProbeState, NodeSubscriptionRegion,
         StoreError,
-        history_repository::{HistoryStorage, replica::RepositoryReplicaRuntime},
     },
     subscription,
     upgrade_job::{
@@ -148,7 +147,7 @@ mod capabilities;
 mod client_devices;
 mod console_runtime_policy;
 mod endpoint_create;
-mod history_repository;
+mod history_buffers;
 mod hysteria2_downgrade;
 mod hysteria2_tls;
 mod join_capability;
@@ -173,9 +172,6 @@ use {browser_cors::browser_cors, capabilities::api_capabilities};
 pub struct AppState {
     pub config: Arc<Config>,
     pub store: Arc<Mutex<JsonSnapshotStore>>,
-    pub(crate) repository_replica: Arc<Mutex<RepositoryReplicaRuntime>>,
-    pub(crate) repository_query_gate: Arc<Semaphore>,
-    pub(crate) repository_summary_gate: Arc<Semaphore>,
     pub reconcile: ReconcileHandle,
     pub xray_health: XrayHealthHandle,
     pub cloudflared_health: CloudflaredHealthHandle,
@@ -1136,14 +1132,6 @@ fn build_router_with_mesh_telemetry_inner(
         .expect("build reqwest client");
 
     let raft = crate::raft::app::PanicBoundaryRaft::wrap(raft);
-    let repository_storage = HistoryStorage::open(&config.data_dir);
-    let repository_replica =
-        RepositoryReplicaRuntime::load(repository_storage).unwrap_or_else(|error| {
-            // An empty control snapshot cannot safely describe existing SQLite history rows. Refuse
-            // startup instead of serving a silently rebuilt repository that could lose tombstones or
-            // advertise incomplete data as a fresh replica.
-            panic!("repository replica checkpoint is unusable: {error}");
-        });
     let uptime = crate::uptime_runtime::UptimeHandle::load(&config.data_dir)
         .expect("open uptime observation storage");
     let mihomo_resource_policy = Arc::new(
@@ -1163,9 +1151,6 @@ fn build_router_with_mesh_telemetry_inner(
     let app_state = AppState {
         config: Arc::new(config),
         store,
-        repository_replica: Arc::new(Mutex::new(repository_replica)),
-        repository_query_gate: Arc::new(Semaphore::new(1)),
-        repository_summary_gate: Arc::new(Semaphore::new(1)),
         reconcile,
         xray_health,
         cloudflared_health,
@@ -1201,7 +1186,6 @@ fn build_router_with_mesh_telemetry_inner(
     spawn_mesh_public_probe_worker(app_state.clone());
     spawn_reverse_assignment_worker(app_state.clone());
     spawn_reverse_link_probe_worker(app_state.clone());
-    history_repository::spawn_repository_replica_worker(app_state.clone());
     crate::uptime_runtime::spawn_uptime_worker(app_state.clone());
     crate::sqlite_write_probe::spawn(app_state.config.data_dir.clone());
     node_capability_report::spawn_capability_report_worker(app_state.clone());
@@ -1289,41 +1273,6 @@ fn build_router_with_mesh_telemetry_inner(
             post(service_monitors::admin_internal_test_service_monitor),
         )
         .route(
-            "/_internal/history-repository/sync",
-            post(history_repository::admin_internal_receive_history_repository_segment),
-        )
-        .route(
-            "/_internal/history-repository/sync-batch",
-            post(history_repository::batch::admin_internal_receive_history_repository_batch),
-        )
-        .route(
-            "/_internal/history-repository/sync-gaps",
-            post(history_repository::gaps::admin_internal_receive_history_repository_gaps),
-        )
-        .route(
-            "/_internal/history-repository/initial-backfill",
-            get(history_repository::admin_internal_initial_history_repository_backfill),
-        )
-        .route(
-            "/_internal/history-repository/summary",
-            get(history_repository::admin_internal_history_repository_summary),
-        )
-        .route(
-            "/_internal/history-repository/status",
-            get(history_repository::admin_internal_history_repository_status),
-        )
-        .merge(history_repository::original_source::routes())
-        .merge(history_repository::prefix_recovery::routes())
-        .merge(history_repository::stream_reset::routes())
-        .route(
-            "/_internal/history-repository/recovery",
-            post(history_repository::recovery::admin_internal_history_repository_recovery),
-        )
-        .route(
-            "/_internal/history-repository/quota",
-            post(history_repository::quota::admin_internal_history_repository_quota),
-        )
-        .route(
             "/_internal/raft/prepare-hysteria2-downgrade",
             post(hysteria2_downgrade::prepare),
         )
@@ -1332,26 +1281,6 @@ fn build_router_with_mesh_telemetry_inner(
             post(virtual_lan_downgrade::prepare),
         )
         .merge(virtual_lan_routes::routes())
-        .route(
-            "/_internal/history-repository/recovery-preflight",
-            get(history_repository::recovery_preflight::admin_internal_recovery_preflight),
-        )
-        .route(
-            "/_internal/history-repository/repair",
-            post(history_repository::admin_internal_history_repository_repair),
-        )
-        .route(
-            "/_internal/history-repository/query",
-            post(history_repository::admin_internal_query_history_repository),
-        )
-        .route(
-            "/_internal/history-repository/relay-deliver",
-            post(history_repository::admin_internal_deliver_history_repository_relay),
-        )
-        .route(
-            "/_internal/history-repository/tombstone-ack",
-            post(history_repository::admin_internal_acknowledge_history_repository_tombstones),
-        )
         .route("/cluster/join-tokens", post(admin_create_join_token))
         .route("/config", get(admin_get_config))
         .route(
@@ -1573,6 +1502,14 @@ fn build_router_with_mesh_telemetry_inner(
             get(admin_internal_get_local_node_resources_history),
         )
         .route(
+            "/_internal/history-buffers/local",
+            get(history_buffers::admin_internal_local_history_buffers),
+        )
+        .route(
+            "/_internal/history-repository/cleanup",
+            post(history_buffers::admin_internal_cleanup_history_repository),
+        )
+        .route(
             "/_internal/nodes/mihomo-resource-policy/local",
             get(admin_internal_get_local_node_mihomo_resource_policy)
                 .put(admin_internal_put_local_node_mihomo_resource_policy)
@@ -1629,13 +1566,8 @@ fn build_router_with_mesh_telemetry_inner(
         )
         .route("/alerts", get(admin_get_alerts))
         .route(
-            "/history-repositories",
-            get(history_repository::admin_list_history_repositories)
-                .put(history_repository::admin_replace_history_repository_membership),
-        )
-        .route(
-            "/history-repository",
-            get(history_repository::admin_query_history_repository),
+            "/history-buffers",
+            get(history_buffers::admin_list_history_buffers),
         )
         .merge(service_monitors::router())
         .layer(middleware::from_fn_with_state(auth_state, admin_auth))
@@ -1735,16 +1667,7 @@ async fn admin_auth(
                 .get(crate::reverse_mesh::RELAY_URI_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|uri| uri.starts_with("/raft/") || uri.contains("snapshot"));
-        let limit = if req.uri().path().contains("history-repository/sync-batch")
-            || req
-                .uri()
-                .path()
-                .ends_with("/history-repository/original-repair")
-        {
-            // Batch wires are base64-encoded inside the signed JSON body. Keep a route-specific
-            // envelope budget so the declared 1 MiB decoded wire limit remains usable.
-            2 * 1024 * 1024
-        } else if req.uri().path().contains("/raft/") || relay_is_raft {
+        let limit = if req.uri().path().contains("/raft/") || relay_is_raft {
             8 * 1024 * 1024
         } else {
             1024 * 1024
@@ -2161,12 +2084,6 @@ async fn admin_internal_capabilities(
         return Err(ApiError::unauthorized("internal auth required"));
     }
     let mut response = capabilities::capabilities_response(&state);
-    let summary_v2_ready = capabilities::repository_summary_ready(&state.repository_replica);
-    if summary_v2_ready {
-        response
-            .capabilities
-            .push("admin.repository-history-summary-v3");
-    }
     let managed_vless_endpoint = {
         let store = state.store.lock().await;
         store.list_endpoints().into_iter().any(|endpoint| {
@@ -3980,7 +3897,7 @@ async fn admin_internal_clear_node_history(
     // A failed Raft state save can leave an uncommitted in-memory removal, so require the saved
     // snapshot to agree before discarding any prepared or active destination.
     let store = state.store.lock().await;
-    let durable_absence = HistoryStorage::open(&state.config.data_dir)
+    let durable_absence = LocalStateStorage::open(&state.config.data_dir)
         .saved_state_lacks_node(&node_id)
         .map_err(|error| ApiError::internal(format!("verify durable node removal: {error}")))?;
     if store.get_node(&node_id).is_some() || !durable_absence {

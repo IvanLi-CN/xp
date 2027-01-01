@@ -18,22 +18,14 @@ use crate::{
     control_plane_mesh::{MeshAwareHttpClient, peer_target_from_node},
     cycle::{CycleTimeZone, current_cycle_window_at},
     domain::{Node, NodeQuotaReset, User, UserQuotaReset},
+    local_state::{LocalStateMode, LocalStateStorage, NODE_HISTORY_KEY},
     node_runtime::{
         LocalNodeRuntimeSnapshot, NodeRuntimeEventKind, NodeRuntimeHandle, RuntimeComponent,
         RuntimeStatus,
     },
-    state::{
-        JsonSnapshotStore,
-        history_repository::{HistoryStorage, NODE_HISTORY_KEY},
-    },
+    state::JsonSnapshotStore,
 };
 
-#[cfg(test)]
-#[path = "node_history_deletion_intent_tests.rs"]
-mod deletion_intent_tests;
-
-#[path = "node_history_deletion_export.rs"]
-mod deletion_export;
 #[path = "node_history_points.rs"]
 mod points;
 #[path = "node_history_routing.rs"]
@@ -106,29 +98,6 @@ pub struct NodeHistorySnapshot {
     /// Bounded user ID index mirrored with node history for post-membership queries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_traffic_users: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepositoryHistoryDeletionMarker {
-    pub schema_id: String,
-    pub record_key: Vec<u8>,
-    pub(crate) generation: u64,
-    kind: RepositoryHistoryDeletionKind,
-}
-
-impl RepositoryHistoryDeletionMarker {
-    pub fn target_node_id(&self) -> Option<&str> {
-        match &self.kind {
-            RepositoryHistoryDeletionKind::Node(node_id) => Some(node_id),
-            RepositoryHistoryDeletionKind::User(_) => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RepositoryHistoryDeletionKind {
-    Node(String),
-    User(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -525,7 +494,7 @@ impl PersistedNodeHistoryCache {
 #[derive(Clone)]
 pub struct NodeHistoryHandle {
     inner: Arc<RwLock<PersistedNodeHistoryCache>>,
-    history_storage: HistoryStorage,
+    local_state: LocalStateStorage,
     persistence_lock: Arc<Mutex<()>>,
     user_deletion_lock: Arc<Mutex<()>>,
     durable_deletion_version: Arc<std::sync::atomic::AtomicU64>,
@@ -539,15 +508,15 @@ impl NodeHistoryHandle {
 
     pub(crate) fn new(persistence_path: PathBuf) -> Self {
         let data_dir = persistence_path.parent().unwrap_or_else(|| Path::new("."));
-        let history_storage = HistoryStorage::open(data_dir);
-        let loaded = load_history_cache(&history_storage);
+        let local_state = LocalStateStorage::open(data_dir);
+        let loaded = load_history_cache(&local_state);
         let deletion_proof_healthy =
-            loaded.is_some() || matches!(history_storage.read(NODE_HISTORY_KEY), Ok(None));
+            loaded.is_some() || matches!(local_state.read(NODE_HISTORY_KEY), Ok(None));
         let durable_version = loaded.as_ref().map_or(0, |cache| cache.deletion_version);
         let cache = loaded.unwrap_or_else(PersistedNodeHistoryCache::empty);
         Self {
             inner: Arc::new(RwLock::new(cache)),
-            history_storage,
+            local_state,
             persistence_lock: Arc::new(Mutex::new(())),
             user_deletion_lock: Arc::new(Mutex::new(())),
             durable_deletion_version: Arc::new(std::sync::atomic::AtomicU64::new(durable_version)),
@@ -786,11 +755,8 @@ impl NodeHistoryHandle {
         }
         let _guard = self.persistence_lock.lock().await;
         let state = self.inner.read().await.clone();
-        match persist_history_cache(&self.history_storage, &state) {
-            Ok(())
-                if self.history_storage.mode()
-                    == crate::state::history_storage::HistoryStorageMode::Sqlite =>
-            {
+        match persist_history_cache(&self.local_state, &state) {
+            Ok(()) if self.local_state.mode() == LocalStateMode::Sqlite => {
                 self.durable_deletion_version
                     .store(state.deletion_version, std::sync::atomic::Ordering::Release);
             }
@@ -2211,7 +2177,7 @@ async fn sync_remote_node_histories(
     }
 }
 
-fn load_history_cache(storage: &HistoryStorage) -> Option<PersistedNodeHistoryCache> {
+fn load_history_cache(storage: &LocalStateStorage) -> Option<PersistedNodeHistoryCache> {
     let bytes = storage.read(NODE_HISTORY_KEY).ok()??;
     let mut cache: PersistedNodeHistoryCache = serde_json::from_slice(&bytes).ok()?;
     if cache.schema_version == 1 {
@@ -2223,15 +2189,15 @@ fn load_history_cache(storage: &HistoryStorage) -> Option<PersistedNodeHistoryCa
 }
 
 fn persist_history_cache(
-    storage: &HistoryStorage,
+    storage: &LocalStateStorage,
     cache: &PersistedNodeHistoryCache,
 ) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec_pretty(cache)?;
-    let result = if storage.mode() == crate::state::history_storage::HistoryStorageMode::Sqlite {
+    let result = if storage.mode() == LocalStateMode::Sqlite {
         storage.write_node_history_guarded(
             &bytes,
             cache.deletion_version,
-            &deletion_export::deletion_state_digest(cache)?,
+            &deletions::deletion_state_digest(cache)?,
         )
     } else {
         storage.write(NODE_HISTORY_KEY, &bytes)

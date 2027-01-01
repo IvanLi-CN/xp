@@ -349,8 +349,8 @@ export function TcpConnectionHistoryChart({
 			{report.subjects_omitted ? (
 				<Alert tone="info" className="py-2">
 					<span>
-						Subject detail was omitted at repository ingest to stay inside the
-						per-record budget; totals and classes are complete.
+						Subject detail was omitted to stay inside the local response budget;
+						totals and classes are complete.
 					</span>
 				</Alert>
 			) : null}

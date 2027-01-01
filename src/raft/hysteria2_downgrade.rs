@@ -140,7 +140,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>
 
 pub(crate) fn inspect(data_dir: &Path) -> anyhow::Result<Hysteria2Residue> {
     let paths = StorePaths::new(data_dir);
-    let live = crate::state::history_storage::read_desired_state_for_downgrade(data_dir)?
+    let live = crate::local_state::read_desired_state_for_downgrade(data_dir)?
         .map(|bytes| serde_json::from_slice::<State>(&bytes))
         .transpose()
         .context("read persisted DesiredState")?
@@ -319,10 +319,10 @@ mod tests {
 
     #[test]
     fn reads_current_sqlite_state_not_the_legacy_backup() {
-        use crate::state::history_storage::{HistoryStorage, STATE_KEY};
+        use crate::local_state::{LocalStateStorage, STATE_KEY};
 
         let root = tempfile::tempdir().unwrap();
-        let database = HistoryStorage::open(root.path());
+        let database = LocalStateStorage::open(root.path());
         let legacy = root.path().join("state.json");
         let active = br#"{"endpoints":{"hy2":{"kind":"hysteria2"}}}"#;
         std::fs::write(&legacy, b"{}").unwrap();

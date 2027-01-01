@@ -1,4 +1,35 @@
 use super::*;
+use sha2::{Digest as _, Sha256};
+
+pub(super) fn deletion_state_digest(state: &PersistedNodeHistoryCache) -> anyhow::Result<[u8; 32]> {
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(
+        &mut writer,
+        &(
+            &state.pending_user_traffic_cleanup,
+            &state.pending_node_history_cleanup,
+            &state.deleted_users,
+            &state.deleted_nodes,
+        ),
+    )?;
+    if !state.deletion_generations.is_empty() {
+        serde_json::to_writer(&mut writer, &state.deletion_generations)?;
+    }
+    if !state.prepared_user_deletions.is_empty() {
+        serde_json::to_writer(&mut writer, &state.prepared_user_deletions)?;
+    }
+    Ok(writer.0.finalize().into())
+}
 
 impl PersistedNodeHistoryCache {
     fn remove_prepared_destination(&mut self, node_id: &str) {
@@ -88,13 +119,9 @@ impl NodeHistoryHandle {
             "source deletion state could not be loaded"
         );
         let mut state = self.inner.write().await;
-        if self.history_storage.mode() == crate::state::history_storage::HistoryStorageMode::Sqlite
-        {
-            self.history_storage
-                .check_node_history_guard(
-                    state.deletion_version,
-                    &deletion_export::deletion_state_digest(&state)?,
-                )
+        if self.local_state.mode() == crate::local_state::LocalStateMode::Sqlite {
+            self.local_state
+                .check_node_history_guard(state.deletion_version, &deletion_state_digest(&state)?)
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
         anyhow::ensure!(
@@ -107,7 +134,7 @@ impl NodeHistoryHandle {
             return Ok(());
         }
         state.bump_deletion_version();
-        if let Err(error) = persist_history_cache(&self.history_storage, &state) {
+        if let Err(error) = persist_history_cache(&self.local_state, &state) {
             *state = previous;
             return Err(error);
         }
@@ -205,7 +232,7 @@ impl NodeHistoryHandle {
                 && !removed.contains(node_id)
                 && store.get_node(node_id).is_none()
                 && self
-                    .history_storage
+                    .local_state
                     .saved_state_confirms_node_removal(node_id, &operation.operation_id)?
             {
                 removed.insert(node_id.clone());
@@ -449,33 +476,6 @@ impl NodeHistoryHandle {
                 return false;
             }
             let changed = state.remove_cleanup(destination, id, node);
-            if changed {
-                state.retire_generation(node, id);
-            }
-            changed
-        })
-        .await
-    }
-
-    pub async fn complete_repository_deletion_marker(
-        &self,
-        destination: &str,
-        marker: &RepositoryHistoryDeletionMarker,
-    ) -> anyhow::Result<()> {
-        let (node, id) = match &marker.kind {
-            RepositoryHistoryDeletionKind::Node(id) => (true, id),
-            RepositoryHistoryDeletionKind::User(id) => (false, id),
-        };
-        self.change_deletion(|state, _| {
-            if state.deletion_generation(node, id) != marker.generation {
-                return false;
-            }
-            let mut changed = state.remove_cleanup(destination, id, node);
-            changed |= if node {
-                state.deleted_nodes.remove(id)
-            } else {
-                state.deleted_users.remove(id)
-            };
             if changed {
                 state.retire_generation(node, id);
             }

@@ -49,7 +49,7 @@
   scheduled idempotency，且不进入 availability/coverage 分母。
 - Draft Cluster Test 使用 `uptime_draft_tests` 独立表和 JSON runtime payload，
   复用 token/concurrency limiter，以 0--750ms 确定性偏移并行调用各 Observer；
-  结果只保留 15 分钟，永不进入 observation capture 或 repository stream。
+  结果只保留 15 分钟，永不进入 observation capture 或本地历史缓冲。
 - Draft Cluster Test 的浏览器 create/status 永远由访问页面的同源节点响应。follower
   在本地完成 admin token 验证后，经签名内部 route 将 target、policy、调用者
   fingerprint 与 idempotency key 发送到 Coordinator；不得对 browser POST 返回 307，
@@ -58,16 +58,12 @@
 
 ## Persistence and query
 
-- 每个 node 使用 `${XP_DATA_DIR}/uptime.sqlite3` 的 WAL-backed pending store。
-  计划检查只在 Repository 已 ready 且 capture store 可接受记录时开始；否则每个已知计划 Slot
-  写入可合并的连续 gap range，并通过相同签名 stream 投递，历史因此呈现 coverage gap。
-  gap 合并同时检查前、后相邻 pending Slot；已被当前投递批次领取（claimed）的 gap range
-  保持冻结，延迟到达的边界 gap 另起 pending 行，不会留下重叠或重复投递的范围。
-- pending observation backlog 在 80%（64 MiB 或 100,000 条的任一限制）进入
-  `capture_suspended`，低于 60% 才恢复；压缩 gap range backlog 也按 100,000 条、同一
-  80%/60% 水位进入和恢复。该状态会停止新检查，不会丢弃已执行结果或静默吞掉缺口。
+- 每个 node 使用 `${XP_DATA_DIR}/uptime.sqlite3` 的 WAL-backed 本地缓冲。
+  计划检查在本地存储可用时开始；真实未执行或失败的 Slot 写入可合并的连续 gap range。
+- 本地缓冲上限为 100,000 条观测或 64 MiB；满时删除最旧观测并继续采集，丢弃不是 capture gap。
+  不再有 pending/claimed/enqueued 状态或 capture suspension。
 - 后台维护任务与 `create_draft_test_idempotent` 均在 `spawn_blocking` 中运行（维护任务初始延迟
-  5 秒、排空 5 秒、空闲 60 秒），按每表每批 1,000 条清理已入队（`enqueued = 1`）且超过 24 小时的
+  5 秒、排空 5 秒、空闲 60 秒），按每表每批 1,000 条清理超过 24 小时的
   observation/gap、超过 24 小时的 `uptime_runs`（走 `uptime_runs_created_at` 索引）、过期超过
   15 分钟墓碑窗口的 `uptime_draft_tests`（不限状态，与超 `10,000` 条 `interrupted` 溢出共享预算，
   溢出清理走 `uptime_draft_tests_interrupted` 部分索引并通过 `uptime_draft_test_idempotency_run_id`
@@ -75,38 +71,30 @@
   时通过 `INSERT OR REPLACE` 覆盖）。同时启用 `auto_vacuum = INCREMENTAL`、`wal_autocheckpoint = 256`、
   `journal_size_limit = 1 MiB`、空闲 64 页 / 排空（待删行或剩余空闲页）512 页有界增量 vacuum，以及满足
   双目录空间守卫的一次性 `NONE -> INCREMENTAL` 切换。`history` 查询通过 `latest_scheduled`（仅
-  `ad_hoc = 0`，按 `observer_id` 过滤）与 Repository 最新观测时间取 `max(local, repo)` 作为
-  watermark 与 freshness。
-- worker 将 `service_monitor_observation.v1` 作为
-  `service_monitor_observation-v1` signed Source Delivery stream 投递；本地 observation
-  仅在 segment 成功入队后才标记已入队。pending gap range 在生成 segment 前于同一事务内
-  领取（claimed），未入队或进程重启时回到 pending。
-- History Repository 沿用现有 SQLite row store、签名 cursor/ack 和 fork isolation。
-  retention 将 uptime payload 合并为 minute、five-minute、hour bucket，并保留
-  expected/executed/outcome、错误统计和可合并 latency histogram。
+  `ad_hoc = 0`，按 `observer_id` 过滤）取本地 watermark 与 freshness。
+- 本地观测缓冲保留 24 小时，`history` 查询按 `1m`/`5m`/`1h` 从本地观测聚合，保留
+  expected/executed/outcome、错误统计和 latency histogram。
 - history API 根据查询窗口在 `1m`、`5m`、`1h` 之间选择粒度，最多返回 1,500
   点，且明确返回 `complete`、`partial` 或 `local_only`、coverage、watermark、gap、
   skew 和 freshness。
-- History query 的 `subject_node_id` 只保留该节点自己的 stream（含其 uptime
-  observer stream 的 watermark 与 gap）；显式 `service_monitor_observation.v1`
-  schema 查询按 monitor subject 过滤，不因 `subject_node_id` 丢弃其他 observer 的
-  uptime stream。
+- 多观察者当前状态通过签名 internal route
+  `/_internal/monitors/:monitor_id/observations/local?start=&end=` 向 observer 节点拉取本地
+  观测；不可达 observer 返回 `partial=true` 与 `unreachable_node_ids`。
 
 ## API and Web
 
 - 后端提供 monitor list/create/get/patch/delete、status、history、run 和 run status
   routes，以及 `monitor-draft-tests` create/status routes；定义、fixture 和 Web Zod
   schema 共同使用 internally-tagged `target.kind`
-  wire shape。每个持久化 Observation 都带有 UTC Slot 的 Observer Set 快照；Repository
-  status 读取按 observer 保留的最新 Observation 供矩阵展示，但总状态仅聚合最新、同 revision
+  wire shape。每个持久化 Observation 都带有 UTC Slot 的 Observer Set 快照；status
+  按 observer 保留的最新 Observation 供矩阵展示，但总状态仅聚合最新、同 revision
   且完整的 Observer Set Slot；缺失、不同 Slot 或不同快照时总状态为 `unknown`，
-  可读的 Repository 历史同时把 `quality` 降为 `partial`。历史分母
+  多 observer fan-out 不可达时把 `quality` 降为 `partial`。历史分母
   不随当前 allowlist 改写。monitor list 摘要的 `status`、`stale` 与 `quality`
   复用同一份合并观测，其中 `status` 与 `quality` 共享完整 Slot 判定；`quality` 在
-  Repository 未配置或只返回本地观测时保持 `local_only`。monitor list 只做一次
-  本地 Repository 批量状态读取（一次 query gate 与 replica 锁）；本地未覆盖的窗口
-  并发向 ready peer 查询。状态窗口单独读取本地 Observation，`recent_6h` 另读本节点
-  最近六小时的 scheduled Observation，因此六小时数据量不会截断状态窗口。
+  仅本节点观测时保持 `local_only`。状态窗口单独读取本地 Observation 并向可达 observer
+  并发拉取；`recent_6h` 另读本节点最近六小时的 scheduled Observation，因此六小时数据量
+  不会截断状态窗口。
 - Web 注册一级“Service monitoring”导航以及 overview、new、edit、detail routes。
   overview 在在线时每 30 秒刷新，并以状态、6h uptime、五分钟连续性格带和最近检查
   组成 uptime roster；列表里的 6h 检查计数标注为 `local checks`，不随 history
@@ -135,8 +123,8 @@
 - Linux PING 需要内核允许 ICMP datagram socket，或运行身份拥有同一 ICMP 语义的
   raw socket capability；无法满足时只隐藏 ICMP capability 并记录 unsupported，
   HTTP/HTTPS/TCPING 不受影响。
-- host-managed upgrade 与 Docker volume 都必须保留 `${XP_DATA_DIR}/uptime.sqlite3`
-  和 Repository 节点的 `${XP_DATA_DIR}/history.sqlite3`。旧 uptime SQLite 的 broad
+- host-managed upgrade 与 Docker volume 都必须保留 `${XP_DATA_DIR}/uptime.sqlite3` 与
+  `${XP_DATA_DIR}/local_state.sqlite3`。旧 uptime SQLite 的 broad
   `(monitor, revision, observer, slot, ad_hoc)` unique key 会自动迁移为仅对 scheduled
   slot 幂等，以保留同一秒的多个 ad-hoc run。
 
@@ -148,7 +136,7 @@
 
 ## 实现里程碑（Milestones）
 
-1. 状态、SQLite schema、journal stream、签名与 rollup 数据结构。
+1. 状态、SQLite schema、本地缓冲与 rollup 数据结构。
 2. 四类 executor、公网地址保护、ICMP capability 与 scheduler。
-3. Repository receiver、quality、rollup、retention 和 API。
+3. 本地 24 小时 history、多 observer fan-out、quality、rollup 和 API。
 4. Web 工作台、Storybook、E2E、部署矩阵和视觉证据。

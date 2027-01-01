@@ -5,7 +5,7 @@ use crate::{
     uptime_monitor::{ExpectedSlotRange, ServiceMonitor, normalized_observer_set},
 };
 
-use super::{MAX_PENDING_CAPTURE_GAPS, UptimeHandle, UptimeRuntime};
+use super::UptimeHandle;
 
 #[derive(Debug, Clone)]
 pub struct PendingCaptureGap {
@@ -18,7 +18,7 @@ pub struct PendingCaptureGap {
 
 impl UptimeHandle {
     /// Records that a scheduled local observer could not execute a slot. The row coalesces
-    /// contiguous slots before delivery, so a prolonged capture suspension remains bounded.
+    /// contiguous slots, so the local gap ledger remains bounded.
     pub async fn record_capture_gap(
         &self,
         monitor: &ServiceMonitor,
@@ -31,7 +31,6 @@ impl UptimeHandle {
         let observer_set_node_ids_json = serde_json::to_vec(&observer_set_node_ids)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let mut runtime = self.inner.lock().await;
-        runtime.refresh_capture_state()?;
         let interval_seconds = i64::from(monitor.interval_seconds);
         let revision = i64::try_from(monitor.revision).unwrap_or(i64::MAX);
         let slot = i64::try_from(slot_unix_seconds).unwrap_or(i64::MAX);
@@ -56,8 +55,7 @@ impl UptimeHandle {
                 transaction.commit()?;
                 return Ok(true);
             }
-            // A slot already covered by a pending, claimed or enqueued range is a duplicate
-            // report. Claimed ranges are frozen for the in-flight delivery batch, so a delayed
+            // A slot already covered by an existing range is a duplicate report, so a delayed
             // gap that falls inside one must not create a second overlapping range.
             let covered: Option<i64> = transaction
                 .query_row(
@@ -86,7 +84,7 @@ impl UptimeHandle {
                     "SELECT id FROM uptime_capture_gaps
                      WHERE monitor_id = ?1 AND revision = ?2 AND observer_node_id = ?3
                        AND interval_seconds = ?4 AND observer_set_node_ids_json = ?5
-                       AND enqueued = 0 AND end_slot_unix_seconds = ?6
+                       AND end_slot_unix_seconds = ?6
                      ORDER BY id DESC LIMIT 1",
                     params![
                         monitor.monitor_id,
@@ -104,7 +102,7 @@ impl UptimeHandle {
                     "SELECT id FROM uptime_capture_gaps
                      WHERE monitor_id = ?1 AND revision = ?2 AND observer_node_id = ?3
                        AND interval_seconds = ?4 AND observer_set_node_ids_json = ?5
-                       AND enqueued = 0 AND start_slot_unix_seconds = ?6
+                       AND start_slot_unix_seconds = ?6
                      ORDER BY id ASC LIMIT 1",
                     params![
                         monitor.monitor_id,
@@ -152,12 +150,6 @@ impl UptimeHandle {
         if coalesced {
             return Ok(true);
         }
-        if runtime.capture_gaps_suspended
-            || runtime.pending_capture_gap_count()? >= MAX_PENDING_CAPTURE_GAPS
-        {
-            runtime.capture_gaps_suspended = true;
-            return Ok(false);
-        }
         runtime.connection.execute(
             "INSERT INTO uptime_capture_gaps
              (id, monitor_id, revision, observer_node_id, interval_seconds,
@@ -174,60 +166,7 @@ impl UptimeHandle {
                 i64::try_from(slot_unix_seconds).unwrap_or(i64::MAX),
             ],
         )?;
-        runtime.refresh_capture_state()?;
         Ok(true)
-    }
-
-    /// Selects pending gap rows for one delivery batch and marks them claimed
-    /// (`enqueued = 2`) in the same transaction, so coalescing cannot mutate or delete a row
-    /// whose range is already being serialized into a segment.
-    pub async fn claim_pending_capture_gaps(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<PendingCaptureGap>, rusqlite::Error> {
-        let mut runtime = self.inner.lock().await;
-        let transaction = runtime.connection.transaction()?;
-        let rows = {
-            let mut statement = transaction.prepare(
-                "SELECT id, monitor_id, revision, observer_node_id, interval_seconds,
-                        observer_set_node_ids_json, start_slot_unix_seconds, end_slot_unix_seconds
-                 FROM uptime_capture_gaps WHERE enqueued = 0
-                 ORDER BY end_slot_unix_seconds, id LIMIT ?1",
-            )?;
-            statement
-                .query_map(
-                    [i64::try_from(limit).unwrap_or(i64::MAX)],
-                    capture_gap_from_row,
-                )?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        for row in &rows {
-            transaction.execute(
-                "UPDATE uptime_capture_gaps SET enqueued = 2 WHERE id = ?1 AND enqueued = 0",
-                [&row.id],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(rows)
-    }
-
-    pub async fn pending_capture_gaps(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<PendingCaptureGap>, rusqlite::Error> {
-        let runtime = self.inner.lock().await;
-        let mut statement = runtime.connection.prepare(
-            "SELECT id, monitor_id, revision, observer_node_id, interval_seconds,
-                    observer_set_node_ids_json, start_slot_unix_seconds, end_slot_unix_seconds
-             FROM uptime_capture_gaps WHERE enqueued = 0
-             ORDER BY end_slot_unix_seconds, id LIMIT ?1",
-        )?;
-        statement
-            .query_map(
-                [i64::try_from(limit).unwrap_or(i64::MAX)],
-                capture_gap_from_row,
-            )?
-            .collect()
     }
 
     pub async fn capture_gaps(
@@ -259,37 +198,6 @@ impl UptimeHandle {
             )?
             .collect()
     }
-
-    pub async fn mark_capture_gaps_enqueued(&self, ids: &[String]) -> Result<(), rusqlite::Error> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut runtime = self.inner.lock().await;
-        let transaction = runtime.connection.transaction()?;
-        for id in ids {
-            transaction.execute(
-                "UPDATE uptime_capture_gaps SET enqueued = 1 WHERE id = ?1 AND enqueued = 2",
-                [id],
-            )?;
-        }
-        transaction.commit()
-    }
-
-    /// Returns claimed rows to pending when their delivery batch was not queued.
-    pub async fn release_capture_gaps(&self, ids: &[String]) -> Result<(), rusqlite::Error> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut runtime = self.inner.lock().await;
-        let transaction = runtime.connection.transaction()?;
-        for id in ids {
-            transaction.execute(
-                "UPDATE uptime_capture_gaps SET enqueued = 0 WHERE id = ?1 AND enqueued = 2",
-                [id],
-            )?;
-        }
-        transaction.commit()
-    }
 }
 
 fn capture_gap_from_row(row: &Row<'_>) -> Result<PendingCaptureGap, rusqlite::Error> {
@@ -314,14 +222,4 @@ fn capture_gap_from_row(row: &Row<'_>) -> Result<PendingCaptureGap, rusqlite::Er
             end_slot_unix_seconds: u64::try_from(row.get::<_, i64>(7)?).unwrap_or_default(),
         },
     })
-}
-
-impl UptimeRuntime {
-    pub(super) fn pending_capture_gap_count(&self) -> Result<u64, rusqlite::Error> {
-        self.connection.query_row(
-            "SELECT COUNT(*) FROM uptime_capture_gaps WHERE enqueued IN (0, 2)",
-            [],
-            |row| row.get::<_, u64>(0),
-        )
-    }
 }

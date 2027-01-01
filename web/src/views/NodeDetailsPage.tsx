@@ -46,7 +46,6 @@ import {
 	ModuleTabsPanel,
 } from "../components/ModuleTabsLayout";
 import { NodeQuotaEditor } from "../components/NodeQuotaEditor";
-import { NodeRepositoryQuality } from "../components/NodeRepositoryHistoryQuality";
 import { useObjectNavigationDirtySections } from "../components/ObjectNavigationGuard";
 import { PageHeader } from "../components/PageHeader";
 import { CapabilityUnavailableState, PageState } from "../components/PageState";
@@ -987,7 +986,6 @@ export function NodeDetailsPage() {
 					</ModuleTabsPanel>
 					<ModuleTabsPanel value="runtime">
 						<section className="space-y-4">
-							<NodeRepositoryQuality adminToken={adminToken} nodeId={nodeId} />
 							<div className="flex items-center justify-between gap-3">
 								<div>
 									<p className="text-sm text-muted-foreground">
@@ -1751,7 +1749,6 @@ export function NodeDetailsPage() {
 
 					<ModuleTabsPanel value="traffic">
 						<div className="space-y-4">
-							<NodeRepositoryQuality adminToken={adminToken} nodeId={nodeId} />
 							{trafficQuery.isLoading && !trafficDisplay.data ? (
 								<PageState
 									variant="loading"
@@ -1802,7 +1799,6 @@ export function NodeDetailsPage() {
 
 					<ModuleTabsPanel value="ipUsage">
 						<div className="space-y-4">
-							<NodeRepositoryQuality adminToken={adminToken} nodeId={nodeId} />
 							{ipUsageQuery.isLoading && !ipUsageDisplay.data ? (
 								<PageState
 									variant="loading"
@@ -1859,7 +1855,6 @@ export function NodeDetailsPage() {
 
 					<ModuleTabsPanel value="tcpConnections">
 						<div className="space-y-4">
-							<NodeRepositoryQuality adminToken={adminToken} nodeId={nodeId} />
 							{tcpConnectionsQuery.isLoading && !tcpConnectionsDisplay.data ? (
 								<PageState
 									variant="loading"

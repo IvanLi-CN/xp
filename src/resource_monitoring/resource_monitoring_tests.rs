@@ -152,19 +152,6 @@ fn snapshot_rejects_ambiguous_or_container_xp_proxy_roles() {
 }
 
 #[test]
-fn legacy_history_delivery_strips_only_the_xp_proxy_role() {
-    let mut accumulator = RollupAccumulator::new();
-    assert!(accumulator.add(&xp_proxy_snapshot(), 60).is_none());
-    let mut rollup = accumulator.add(&xp_proxy_snapshot(), 120).unwrap();
-    assert!(rollup.values.contains_key("xp_proxy.cpu_percent"));
-    assert!(rollup.values.contains_key("xp.cpu_percent"));
-    rollup.strip_xp_proxy_role();
-    assert!(!rollup.values.contains_key("xp_proxy.cpu_percent"));
-    assert!(rollup.values.contains_key("xp.cpu_percent"));
-    assert!(rollup.values.contains_key("domain.cpu_busy_percent"));
-}
-
-#[test]
 fn rollup_records_expected_and_captured_samples() {
     let mut accumulator = RollupAccumulator::new();
     assert!(accumulator.add(&snapshot(10.0), 60).is_none());
@@ -292,17 +279,6 @@ fn rollup_records_fixed_domain_fields() {
     assert_eq!(rollup.values["domain.load1"].last, Some(1.5));
     assert_eq!(rollup.values["domain.swap_total_bytes"].last, Some(4_096.0));
     assert_eq!(rollup.values["domain.swap_free_bytes"].last, Some(2_048.0));
-}
-
-#[test]
-fn history_capacity_preflight_is_bounded_by_quota_share() {
-    assert!(resource_history_capacity_preflight(10, 3 * 1024 * 1024 * 1024).is_ok());
-    let error = resource_history_capacity_preflight(100, 10 * 1024 * 1024 * 1024).unwrap_err();
-    assert_eq!(
-        error.required_bytes,
-        100 * RESOURCE_HISTORY_PER_NODE_CAPACITY_BYTES
-    );
-    assert_eq!(error.allowed_bytes, RESOURCE_HISTORY_MAX_QUOTA_BYTES);
 }
 
 #[test]

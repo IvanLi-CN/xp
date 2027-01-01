@@ -50,20 +50,6 @@ impl ResourceSnapshot {
     }
 }
 
-impl ResourceRollup {
-    /// Keep the legacy history stream readable by repositories that predate the
-    /// xp-proxy role. Local storage and current/recent reads keep the role.
-    pub(crate) fn strip_xp_proxy_role(&mut self) {
-        self.values.retain(|key, _| !key.starts_with("xp_proxy."));
-        self.capability = self
-            .values
-            .values()
-            .fold(Capability::Supported, |current, value| {
-                current.worst(value.capability)
-            });
-    }
-}
-
 impl ResourceRecentSeries {
     pub fn validate_wire_shape(
         &self,

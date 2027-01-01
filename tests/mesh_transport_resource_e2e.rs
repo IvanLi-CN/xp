@@ -5,16 +5,9 @@ mod mesh_transport_resource_warmup;
 
 use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
-use mesh_transport_resource_support::{
-    ResourceRun, run_repository_summary_resource_workload, run_resource_workload,
-    run_source_delivery_journal_resource_workload,
-};
+use mesh_transport_resource_support::{ResourceRun, run_resource_workload};
 
 const DEFAULT_DURATION: Duration = Duration::from_secs(15 * 60);
-// Keep a 2x PSS margin inside the required 128 MiB/no-swap cgroup. The cgroup is the hard
-// memory limit; this catches unexpected resident-memory growth without making shared-page
-// accounting noise a throughput failure.
-const XP_TOTAL_PSS_LIMIT_KIB: u64 = 64 * 1024;
 const XP_ANON_PSS_LIMIT_KIB: u64 = 18_432;
 const XP_PSS_DELTA_LIMIT_KIB: u64 = 1_024;
 const STACK_PSS_DELTA_LIMIT_KIB: u64 = 1_024;
@@ -240,37 +233,4 @@ async fn fifty_peer_mesh_transport_meets_connection_and_resource_budgets() {
     println!("mesh_resource_baseline={baseline:?}");
     println!("mesh_resource_candidate={candidate:?}");
     assert_resource_budget(&baseline, &candidate);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn xp_repository_summary_memory_e2e() {
-    if std::env::var("XP_MESH_RESOURCE_MODE").ok().as_deref() != Some("shared-testbox") {
-        return;
-    }
-    let _workload_guard = resource_workload_lock().lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let candidate_path = required_path("XP_MESH_RESOURCE_CANDIDATE_BIN");
-    let peak_pss_kib = run_repository_summary_resource_workload(&candidate_path).await;
-    println!("repository_summary_resource_candidate_peak_pss_kib={peak_pss_kib}");
-    assert!(
-        peak_pss_kib < XP_TOTAL_PSS_LIMIT_KIB,
-        "candidate XP summary peak PSS {peak_pss_kib} KiB is not below {XP_TOTAL_PSS_LIMIT_KIB} KiB"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn xp_source_delivery_journal_memory_e2e() {
-    if std::env::var("XP_MESH_RESOURCE_MODE").ok().as_deref() != Some("shared-testbox") {
-        return;
-    }
-    let _workload_guard = resource_workload_lock().lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let candidate_path = required_path("XP_MESH_RESOURCE_CANDIDATE_BIN");
-    let peak_pss_kib = run_source_delivery_journal_resource_workload(&candidate_path).await;
-    assert!(
-        peak_pss_kib < XP_TOTAL_PSS_LIMIT_KIB,
-        "source journal PSS {peak_pss_kib} KiB exceeds {XP_TOTAL_PSS_LIMIT_KIB} KiB"
-    );
 }

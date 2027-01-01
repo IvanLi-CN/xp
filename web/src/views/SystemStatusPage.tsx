@@ -4,10 +4,6 @@ import { useMemo, useState } from "react";
 
 import { fetchAdminAlerts } from "@/api/adminAlerts";
 import {
-	type AdminHistoryRepositoriesResponse,
-	fetchAdminHistoryRepositories,
-} from "@/api/adminHistoryRepositories";
-import {
 	type AdminMeshPeer,
 	type AdminMeshStatus,
 	fetchAdminMeshStatus,
@@ -15,7 +11,6 @@ import {
 } from "@/api/adminMesh";
 import { fetchAdminNodesRuntime } from "@/api/adminNodeRuntime";
 import { Button, IconButton } from "@/components/Button";
-import { RepositoryStatusSummary } from "@/components/HistoryRepositoryStatus";
 import { Icon } from "@/components/Icon";
 import { MeshUptimeStrip } from "@/components/MeshUptimeStrip";
 import { PageHeader } from "@/components/PageHeader";
@@ -42,7 +37,6 @@ import { localRuntimeComponents } from "./systemStatusRuntimeComponents";
 
 export type SystemStatusSurfaceProps = {
 	status: AdminMeshStatus;
-	repositoryStatus?: AdminHistoryRepositoriesResponse;
 	components?: Array<{ component: string; status: string }>;
 	isRefreshing?: boolean;
 	isProbing?: boolean;
@@ -553,7 +547,6 @@ function PeerRows({
 
 export function SystemStatusSurface({
 	status,
-	repositoryStatus,
 	components = [],
 	isRefreshing,
 	isProbing,
@@ -743,10 +736,6 @@ export function SystemStatusSurface({
 					</ol>
 				</div>
 			</section>
-
-			{repositoryStatus ? (
-				<RepositoryStatusSummary status={repositoryStatus} compact />
-			) : null}
 		</div>
 	);
 }
@@ -774,9 +763,6 @@ export function SystemStatusPage() {
 	);
 	const nodesCapability = useApiCapability("admin.nodes");
 	const alertsCapability = useApiCapability("admin.alerts");
-	const historyRepositoriesCapability = useApiCapability(
-		"admin.history-repositories",
-	);
 	const meshQuery = useQuery({
 		queryKey: ["adminMeshStatus", adminToken],
 		enabled: adminToken.length > 0 && meshCapability.available,
@@ -804,19 +790,6 @@ export function SystemStatusPage() {
 		refetchOnMount: runtime.isOnline,
 		refetchOnWindowFocus: false,
 	});
-	const repositoriesQuery = useQuery({
-		queryKey: ["adminHistoryRepositories", adminToken],
-		enabled:
-			adminToken.length > 0 &&
-			(historyRepositoriesCapability.available || !runtime.isOnline),
-		queryFn: ({ signal }) => fetchAdminHistoryRepositories(adminToken, signal),
-		refetchOnMount: runtime.isOnline,
-		refetchOnWindowFocus: false,
-	});
-	const repositoriesState = useQueryWithOfflineFallback(
-		["adminHistoryRepositories", adminToken],
-		repositoriesQuery,
-	);
 	const meshData = meshCapability.available ? meshState.data : undefined;
 	const probe = useMutation({
 		mutationFn: (nodeIds: string[]) => runAdminMeshProbes(adminToken, nodeIds),
@@ -826,7 +799,6 @@ export function SystemStatusPage() {
 		meshCapability.available ? meshState : null,
 		runtimeQuery,
 		alertsQuery,
-		historyRepositoriesCapability.available ? repositoriesState : null,
 	]);
 	const localRuntimeItem = runtimeQuery.data?.items.find(
 		(item) => item.node_id === meshData?.local.node_id,
@@ -923,21 +895,11 @@ export function SystemStatusPage() {
 					loading: alertsQuery.isFetching,
 				}
 			: null,
-		repositoriesState.isError
-			? {
-					key: "repositories",
-					title: "Repository status unavailable",
-					description: formatBackendError(repositoriesState.error),
-					onRetry: () => repositoriesState.refetch(),
-					loading: repositoriesState.isFetching,
-				}
-			: null,
 	].filter((item): item is NonNullable<typeof item> => item !== null);
 
 	return (
 		<div className="space-y-5">
-			{latestAt !== null &&
-			(!runtime.isOnline || meshState.isError || repositoriesState.isError) ? (
+			{latestAt !== null && (!runtime.isOnline || meshState.isError) ? (
 				<ReadStateBanner
 					tone={!runtime.isOnline ? "warning" : "info"}
 					variant="inline"
@@ -961,9 +923,7 @@ export function SystemStatusPage() {
 									? meshState.error
 									: item.key === "runtime"
 										? runtimeQuery.error
-										: item.key === "alerts"
-											? alertsQuery.error
-											: repositoriesState.error
+										: alertsQuery.error
 							}
 							loading={item.loading}
 							onRetry={item.onRetry}
@@ -974,7 +934,6 @@ export function SystemStatusPage() {
 			) : null}
 			<SystemStatusSurface
 				status={meshData}
-				repositoryStatus={repositoriesState.data}
 				components={localComponents}
 				isRefreshing={meshState.isFetching}
 				isProbing={probe.isPending}

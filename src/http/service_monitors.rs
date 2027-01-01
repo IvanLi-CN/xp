@@ -72,6 +72,10 @@ pub(super) fn router() -> Router {
             "/monitors/{monitor_id}/history",
             get(history::admin_get_service_monitor_history),
         )
+        .route(
+            "/_internal/monitors/{monitor_id}/observations/local",
+            get(status::admin_internal_local_monitor_observations),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +161,8 @@ pub(super) struct ServiceMonitorSummary {
     status: CurrentStatus,
     stale: bool,
     quality: HistoryQuality,
+    partial: bool,
+    unreachable_node_ids: Vec<String>,
     recent_6h: RecentHistorySummary,
 }
 
@@ -176,6 +182,8 @@ pub(super) struct ServiceMonitorStatusResponse {
     monitor_id: String,
     status: CurrentStatus,
     stale: bool,
+    partial: bool,
+    unreachable_node_ids: Vec<String>,
     freshness_seconds: Option<u64>,
     capture: CaptureState,
     quality: HistoryQuality,
@@ -233,16 +241,9 @@ pub(super) async fn admin_list_service_monitors(
     Extension(state): Extension<AppState>,
     Query(query): Query<MonitorListQuery>,
 ) -> Result<Json<Items<ServiceMonitorSummary>>, ApiError> {
-    let (monitors, all_node_ids) = {
+    let monitors = {
         let store = state.store.lock().await;
-        (
-            store.list_service_monitors(),
-            store
-                .list_nodes()
-                .into_iter()
-                .map(|node| node.node_id)
-                .collect::<Vec<_>>(),
-        )
+        store.list_service_monitors()
     };
     let now = now_unix_seconds();
     let capture = state.uptime.capture_state().await.map_err(storage_error)?;
@@ -259,40 +260,11 @@ pub(super) async fn admin_list_service_monitors(
                     .is_some_and(|kind| kind != &monitor.target.kind())
         })
         .collect::<Vec<_>>();
-    let windows = selected
-        .iter()
-        .map(|monitor| super::history_repository::MonitorHistoryWindow {
-            monitor_id: &monitor.monitor_id,
-            start_unix_seconds: now
-                .saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2)),
-            end_unix_seconds: now,
-        })
-        .collect::<Vec<_>>();
-    let repositories =
-        super::history_repository::query_service_monitor_histories(&state, &windows).await;
     let mut items = Vec::with_capacity(selected.len());
-    for (monitor, repository) in selected.into_iter().zip(repositories) {
-        let observer_node_ids = monitor.observer_policy.resolve(&all_node_ids);
+    for monitor in selected {
         // The status window is read on its own so a large 6h history can never truncate the
         // newest observations and make the list disagree with `/status`.
-        let status_observations = state
-            .uptime
-            .observations(
-                &monitor.monitor_id,
-                now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2)),
-                now,
-                MAX_HISTORY_POINTS.saturating_mul(32),
-            )
-            .await
-            .map_err(storage_error)?;
-        let snapshot = status::monitor_status_snapshot_from_parts(
-            &monitor,
-            now,
-            capture,
-            observer_node_ids,
-            repository.as_ref(),
-            &status_observations,
-        );
+        let snapshot = status::monitor_status_snapshot(&state, &monitor, now, capture).await?;
         let observations = state
             .uptime
             .recent_observations(
@@ -318,6 +290,8 @@ pub(super) async fn admin_list_service_monitors(
             status: snapshot.status,
             monitor,
             quality: snapshot.quality,
+            partial: !snapshot.unreachable_node_ids.is_empty(),
+            unreachable_node_ids: snapshot.unreachable_node_ids,
             recent_6h,
         });
     }
@@ -541,7 +515,7 @@ pub(super) async fn admin_run_service_monitor(
             }
             Ok(false) => {
                 let _ = uptime
-                    .reject_ad_hoc_run(&task_run_id, now_unix_seconds(), "capture_suspended")
+                    .reject_ad_hoc_run(&task_run_id, now_unix_seconds(), "duplicate_observation")
                     .await;
             }
             Err(error) => {

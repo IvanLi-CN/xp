@@ -210,6 +210,35 @@ async fn scrape_credential_renders_prometheus_text_without_browser_cors() {
     let body = body_text(response).await;
     assert!(body.contains("# TYPE xp_metrics_info gauge"));
     assert!(body.contains("xp_metrics_capture_suspended"));
+    for family in [
+        "xp_history_buffer_entries",
+        "xp_history_buffer_bytes",
+        "xp_history_buffer_capacity_entries",
+        "xp_history_buffer_capacity_bytes",
+        "xp_history_buffer_dropped_oldest_total",
+        "xp_history_buffer_dropped_oldest_bytes_total",
+        "xp_history_buffer_last_drop_timestamp_seconds",
+    ] {
+        assert!(
+            body.contains(&format!("{family}{{store=\"uptime\"}}")),
+            "missing {family} for uptime"
+        );
+        assert!(
+            body.contains(&format!("{family}{{store=\"resource\"}}")),
+            "missing {family} for resource"
+        );
+        assert!(
+            body.contains(&format!("{family}{{store=\"tcp\"}}")),
+            "missing {family} for tcp"
+        );
+    }
+    for counter in [
+        "xp_history_buffer_dropped_oldest_total",
+        "xp_history_buffer_dropped_oldest_bytes_total",
+    ] {
+        assert!(body.contains(&format!("# TYPE {counter} counter\n")));
+    }
+    assert!(body.contains("# TYPE xp_history_buffer_entries gauge\n"));
     // No sample has been published, so the handler must not fall back to a synthetic unsupported
     // snapshot: that would add capability rows the contract reserves for a real sample.
     assert!(!body.contains("xp_metrics_capability"));

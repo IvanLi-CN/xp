@@ -22,6 +22,3 @@ export const Up: Story = { args: { status: "up" } };
 export const Degraded: Story = { args: { status: "degraded" } };
 export const Down: Story = { args: { status: "down" } };
 export const Stale: Story = { args: { status: "up", stale: true } };
-export const CaptureSuspended: Story = {
-	args: { status: "capture_suspended" },
-};

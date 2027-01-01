@@ -711,7 +711,7 @@ pub(super) fn rollback_runtime_binaries(backups: &[RuntimeBinaryBackup]) -> Resu
 
 pub(super) async fn rollback_complete_phase_binaries(
     paths: &Paths,
-    data_dir: &Path,
+    _data_dir: &Path,
     backups: &[RuntimeBinaryBackup],
 ) -> Result<(), ExitError> {
     let target = upgrade_runtime_target(paths).map_err(|error| {
@@ -720,13 +720,6 @@ pub(super) async fn rollback_complete_phase_binaries(
             error.message
         ))
     })?;
-    if let Some(backup) = backups
-        .iter()
-        .find(|item| item.dest == paths.usr_local_bin_xp())
-        .and_then(|item| item.backup.as_deref())
-    {
-        super::history_compatibility::ensure_rollback(data_dir, backup)?;
-    }
     if service_commands_are_disabled(paths) {
         return rollback_runtime_binaries(backups);
     }

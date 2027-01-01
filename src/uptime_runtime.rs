@@ -15,6 +15,9 @@ use tokio::{
 };
 
 use crate::{
+    history_buffer::{
+        self, UPTIME_MAX_BYTES, UPTIME_MAX_ENTRIES, UPTIME_RETENTION_SECONDS, UPTIME_STORE,
+    },
     id::new_ulid_string,
     uptime_monitor::{
         DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_TOTAL_TIMEOUT_SECONDS, HttpMethod,
@@ -23,11 +26,6 @@ use crate::{
     },
 };
 
-const MAX_PENDING_OBSERVATIONS: u64 = 100_000;
-const MAX_PENDING_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PENDING_CAPTURE_GAPS: u64 = 100_000;
-const HIGH_WATERMARK_PERCENT: u64 = 80;
-const LOW_WATERMARK_PERCENT: u64 = 60;
 const MAX_REDIRECTS: usize = 3;
 const BODY_LIMIT_BYTES: usize = 64 * 1024;
 const AD_HOC_CONCURRENCY: usize = 4;
@@ -50,12 +48,6 @@ mod tests;
 #[cfg(test)]
 mod migration_tests;
 
-#[derive(Debug, Clone)]
-pub struct PendingObservation {
-    pub id: String,
-    pub observation: Observation,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CaptureState {
     pub suspended: bool,
@@ -72,8 +64,6 @@ pub struct UptimeHandle {
 struct UptimeRuntime {
     connection: Connection,
     data_dir: PathBuf,
-    capture_suspended: bool,
-    capture_gaps_suspended: bool,
     ad_hoc_runs: BTreeMap<String, AdHocRateLimit>,
 }
 
@@ -122,15 +112,14 @@ impl UptimeHandle {
                 slot_unix_seconds INTEGER NOT NULL,
                 observed_at_unix_seconds INTEGER NOT NULL,
                 ad_hoc INTEGER NOT NULL,
-                enqueued INTEGER NOT NULL DEFAULT 0,
                 payload BLOB NOT NULL
             );
             CREATE UNIQUE INDEX IF NOT EXISTS uptime_observations_scheduled_slot
                 ON uptime_observations
                 (monitor_id, revision, observer_node_id, slot_unix_seconds)
                 WHERE ad_hoc = 0;
-            CREATE INDEX IF NOT EXISTS uptime_observations_pending
-                ON uptime_observations (enqueued, observed_at_unix_seconds, id);
+            CREATE INDEX IF NOT EXISTS uptime_observations_retention
+                ON uptime_observations (observed_at_unix_seconds, id);
             CREATE INDEX IF NOT EXISTS uptime_observations_monitor_history
                 ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
             CREATE INDEX IF NOT EXISTS uptime_observations_local_slot
@@ -144,14 +133,13 @@ impl UptimeHandle {
                 interval_seconds INTEGER NOT NULL,
                 observer_set_node_ids_json BLOB NOT NULL,
                 start_slot_unix_seconds INTEGER NOT NULL,
-                end_slot_unix_seconds INTEGER NOT NULL,
-                enqueued INTEGER NOT NULL DEFAULT 0
+                end_slot_unix_seconds INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS uptime_capture_gaps_pending
-                ON uptime_capture_gaps (enqueued, end_slot_unix_seconds, id);
+            CREATE INDEX IF NOT EXISTS uptime_capture_gaps_retention
+                ON uptime_capture_gaps (end_slot_unix_seconds, id);
             CREATE INDEX IF NOT EXISTS uptime_capture_gaps_coalesce
                 ON uptime_capture_gaps
-                (monitor_id, revision, observer_node_id, interval_seconds, enqueued,
+                (monitor_id, revision, observer_node_id, interval_seconds,
                  end_slot_unix_seconds);
             CREATE INDEX IF NOT EXISTS uptime_capture_gaps_local_slot
                 ON uptime_capture_gaps
@@ -184,20 +172,12 @@ impl UptimeHandle {
         )?;
         draft::initialize_idempotency_tables(&connection)?;
         migrate_observation_idempotency(&connection)?;
-        // Delivery claims are process-local; rows left claimed by a crashed cycle return to
-        // pending so the next cycle delivers their ranges.
-        connection.execute(
-            "UPDATE uptime_capture_gaps SET enqueued = 0 WHERE enqueued = 2",
-            [],
-        )?;
-        let mut runtime = UptimeRuntime {
+        history_buffer::ensure_stats_table(&connection)?;
+        let runtime = UptimeRuntime {
             connection,
             data_dir: data_dir.to_path_buf(),
-            capture_suspended: false,
-            capture_gaps_suspended: false,
             ad_hoc_runs: BTreeMap::new(),
         };
-        runtime.refresh_capture_state()?;
         Ok(Self {
             inner: Arc::new(Mutex::new(runtime)),
             ad_hoc_permits: Arc::new(Semaphore::new(AD_HOC_CONCURRENCY)),
@@ -215,10 +195,6 @@ impl UptimeHandle {
         observation: Observation,
     ) -> Result<bool, rusqlite::Error> {
         let mut runtime = self.inner.lock().await;
-        runtime.refresh_capture_state()?;
-        if runtime.capture_suspended || runtime.capture_gaps_suspended {
-            return Ok(false);
-        }
         let payload = serde_json::to_vec(&observation)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let changed = runtime.connection.execute(
@@ -237,7 +213,10 @@ impl UptimeHandle {
                 payload,
             ],
         )? == 1;
-        runtime.refresh_capture_state()?;
+        enforce_buffer_cap(
+            &mut runtime.connection,
+            observation.observed_at_unix_seconds,
+        )?;
         Ok(changed)
     }
 
@@ -380,48 +359,14 @@ impl UptimeHandle {
             .optional()
     }
     pub async fn capture_state(&self) -> Result<CaptureState, rusqlite::Error> {
-        let mut runtime = self.inner.lock().await;
-        runtime.refresh_capture_state()?;
+        let runtime = self.inner.lock().await;
         runtime.capture_state()
     }
-    pub async fn pending(&self, limit: usize) -> Result<Vec<PendingObservation>, rusqlite::Error> {
+    pub(crate) async fn buffer_status(
+        &self,
+    ) -> Result<history_buffer::HistoryBufferStatus, rusqlite::Error> {
         let runtime = self.inner.lock().await;
-        let mut statement = runtime.connection.prepare(
-            "SELECT id, payload FROM uptime_observations
-             WHERE enqueued = 0
-             ORDER BY observed_at_unix_seconds, id
-             LIMIT ?1",
-        )?;
-        let rows = statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-            let payload: Vec<u8> = row.get(1)?;
-            let observation = serde_json::from_slice(&payload).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Blob,
-                    Box::new(error),
-                )
-            })?;
-            Ok(PendingObservation {
-                id: row.get(0)?,
-                observation,
-            })
-        })?;
-        rows.collect()
-    }
-    pub async fn mark_enqueued(&self, ids: &[String]) -> Result<(), rusqlite::Error> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut runtime = self.inner.lock().await;
-        let transaction = runtime.connection.transaction()?;
-        for id in ids {
-            transaction.execute(
-                "UPDATE uptime_observations SET enqueued = 1 WHERE id = ?1",
-                [id],
-            )?;
-        }
-        transaction.commit()?;
-        runtime.refresh_capture_state()
+        runtime.buffer_status()
     }
     pub async fn latest(&self, monitor_id: &str) -> Result<Option<Observation>, rusqlite::Error> {
         let runtime = self.inner.lock().await;
@@ -531,12 +476,11 @@ fn migrate_observation_idempotency(connection: &Connection) -> Result<(), rusqli
             slot_unix_seconds INTEGER NOT NULL,
             observed_at_unix_seconds INTEGER NOT NULL,
             ad_hoc INTEGER NOT NULL,
-            enqueued INTEGER NOT NULL DEFAULT 0,
             payload BLOB NOT NULL
         );
         INSERT INTO uptime_observations_rebuilt
             SELECT id, monitor_id, revision, observer_node_id, slot_unix_seconds,
-                   observed_at_unix_seconds, ad_hoc, enqueued, payload
+                   observed_at_unix_seconds, ad_hoc, payload
             FROM uptime_observations;
         DROP TABLE uptime_observations;
         ALTER TABLE uptime_observations_rebuilt RENAME TO uptime_observations;
@@ -544,8 +488,8 @@ fn migrate_observation_idempotency(connection: &Connection) -> Result<(), rusqli
             ON uptime_observations
             (monitor_id, revision, observer_node_id, slot_unix_seconds)
             WHERE ad_hoc = 0;
-        CREATE INDEX uptime_observations_pending
-            ON uptime_observations (enqueued, observed_at_unix_seconds, id);
+        CREATE INDEX uptime_observations_retention
+            ON uptime_observations (observed_at_unix_seconds, id);
         CREATE INDEX uptime_observations_monitor_history
             ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
         CREATE INDEX uptime_observations_local_slot
@@ -558,42 +502,81 @@ fn migrate_observation_idempotency(connection: &Connection) -> Result<(), rusqli
 
 impl UptimeRuntime {
     fn capture_state(&self) -> Result<CaptureState, rusqlite::Error> {
-        let (count, bytes): (i64, i64) = self.connection.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0)
-             FROM uptime_observations WHERE enqueued = 0",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (count, bytes) = buffer_usage(&self.connection)?;
         Ok(CaptureState {
-            suspended: self.capture_suspended || self.capture_gaps_suspended,
-            pending_observations: u64::try_from(count).unwrap_or(u64::MAX),
-            pending_bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
+            suspended: false,
+            pending_observations: count,
+            pending_bytes: bytes,
         })
     }
 
-    fn refresh_capture_state(&mut self) -> Result<(), rusqlite::Error> {
-        let state = self.capture_state()?;
-        let high_count = MAX_PENDING_OBSERVATIONS * HIGH_WATERMARK_PERCENT / 100;
-        let high_bytes = MAX_PENDING_BYTES * HIGH_WATERMARK_PERCENT / 100;
-        let low_count = MAX_PENDING_OBSERVATIONS * LOW_WATERMARK_PERCENT / 100;
-        let low_bytes = MAX_PENDING_BYTES * LOW_WATERMARK_PERCENT / 100;
-        if self.capture_suspended {
-            self.capture_suspended =
-                state.pending_observations > low_count || state.pending_bytes > low_bytes;
-        } else {
-            self.capture_suspended =
-                state.pending_observations >= high_count || state.pending_bytes >= high_bytes;
-        }
-        let pending_capture_gaps = self.pending_capture_gap_count()?;
-        let high_gaps = MAX_PENDING_CAPTURE_GAPS * HIGH_WATERMARK_PERCENT / 100;
-        let low_gaps = MAX_PENDING_CAPTURE_GAPS * LOW_WATERMARK_PERCENT / 100;
-        self.capture_gaps_suspended = if self.capture_gaps_suspended {
-            pending_capture_gaps > low_gaps
-        } else {
-            pending_capture_gaps >= high_gaps
-        };
-        Ok(())
+    fn buffer_status(&self) -> Result<history_buffer::HistoryBufferStatus, rusqlite::Error> {
+        let (entries, bytes) = buffer_usage(&self.connection)?;
+        let stats = history_buffer::load_stats(&self.connection)?;
+        Ok(history_buffer::status(
+            UPTIME_STORE,
+            entries,
+            bytes,
+            UPTIME_MAX_ENTRIES,
+            UPTIME_MAX_BYTES,
+            UPTIME_RETENTION_SECONDS,
+            stats,
+        ))
     }
+}
+
+fn buffer_usage(connection: &Connection) -> Result<(u64, u64), rusqlite::Error> {
+    let (count, bytes): (i64, i64) = connection.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(length(payload)), 0) FROM uptime_observations",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((
+        u64::try_from(count).unwrap_or(u64::MAX),
+        u64::try_from(bytes).unwrap_or(u64::MAX),
+    ))
+}
+
+fn enforce_buffer_cap(
+    connection: &mut Connection,
+    now_unix_seconds: u64,
+) -> Result<(), rusqlite::Error> {
+    let mut dropped_entries = 0_u64;
+    let mut dropped_bytes = 0_u64;
+    loop {
+        let (entries, bytes) = buffer_usage(connection)?;
+        if entries <= UPTIME_MAX_ENTRIES && bytes <= UPTIME_MAX_BYTES {
+            break;
+        }
+        let entry_excess = entries.saturating_sub(UPTIME_MAX_ENTRIES);
+        let batch = if bytes <= UPTIME_MAX_BYTES && entry_excess > 0 {
+            entry_excess.min(64)
+        } else {
+            64
+        };
+        let victims = {
+            let mut statement = connection.prepare(
+                "SELECT id, length(payload) FROM uptime_observations
+                 ORDER BY observed_at_unix_seconds ASC, id ASC LIMIT ?1",
+            )?;
+            statement
+                .query_map([batch], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if victims.is_empty() {
+            break;
+        }
+        let transaction = connection.transaction()?;
+        for (id, bytes) in &victims {
+            transaction.execute("DELETE FROM uptime_observations WHERE id = ?1", [id])?;
+            dropped_entries = dropped_entries.saturating_add(1);
+            dropped_bytes = dropped_bytes.saturating_add(u64::try_from(*bytes).unwrap_or(0));
+        }
+        transaction.commit()?;
+    }
+    history_buffer::record_drop(connection, dropped_entries, dropped_bytes, now_unix_seconds)
 }
 
 fn ad_hoc_run_state_name(state: &AdHocRunState) -> &'static str {

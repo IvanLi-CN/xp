@@ -161,3 +161,36 @@ fn tcp_port_map_ignores_udp_only_hysteria2_endpoints() {
     assert_eq!(shared.len(), 1);
     assert!(tcp_listen_ports(&[hysteria2]).is_empty());
 }
+
+#[test]
+fn local_buffer_status_reports_capacity_entries_and_drop_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TcpConnectionHistoryStore::open(dir.path()).unwrap();
+    let minute = floor_minute(Utc::now());
+    let node = xp_test_fixtures::label_node1_variant2();
+    let sample = FullSiteMinuteSample::new(
+        BTreeMap::from([(
+            (
+                ConnectionClass::Inbound,
+                xp_test_fixtures::endpoint_fixtureinline_a().to_string(),
+            ),
+            3_u32,
+        )]),
+        false,
+        false,
+        vec![ConnectionClass::Inbound],
+    );
+    store.record_minute(node, minute, &sample).unwrap();
+    store.refresh_rollups_for_minute(node, minute).unwrap();
+    history_buffer::record_drop(&store.conn, 2, 128, 60).unwrap();
+    let status = store.buffer_status().unwrap();
+    assert_eq!(status.store, TCP_STORE);
+    assert!(status.entries > 0);
+    assert!(status.bytes > 0);
+    assert_eq!(status.capacity_entries, TCP_MAX_ENTRIES);
+    assert_eq!(status.capacity_bytes, TCP_MAX_BYTES);
+    assert_eq!(status.retention_seconds, TCP_RETENTION_SECONDS);
+    assert_eq!(status.dropped_oldest_total, 2);
+    assert_eq!(status.dropped_oldest_bytes_total, 128);
+    assert_eq!(status.last_drop_timestamp_seconds, Some(60));
+}

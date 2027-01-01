@@ -41,7 +41,7 @@ impl UptimeHandle {
                 "DELETE FROM uptime_observations
                  WHERE id IN (
                      SELECT id FROM uptime_observations
-                     WHERE enqueued = 1 AND observed_at_unix_seconds < ?1
+                     WHERE observed_at_unix_seconds < ?1
                      ORDER BY observed_at_unix_seconds, id
                      LIMIT ?2
                  )",
@@ -51,7 +51,7 @@ impl UptimeHandle {
                 "DELETE FROM uptime_capture_gaps
                  WHERE id IN (
                      SELECT id FROM uptime_capture_gaps
-                     WHERE enqueued = 1 AND end_slot_unix_seconds < ?1
+                     WHERE end_slot_unix_seconds < ?1
                      ORDER BY end_slot_unix_seconds, id
                      LIMIT ?2
                  )",
@@ -131,7 +131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maintenance_prunes_only_enqueued_and_expired_rows() {
+    async fn maintenance_prunes_expired_rows() {
         let dir = tempfile::tempdir().unwrap();
         let handle = UptimeHandle::load(dir.path()).unwrap();
         let now = 200_000_u64;
@@ -139,19 +139,15 @@ mod tests {
         let recent = now - 60;
 
         handle
-            .record_with_id("old-enqueued".into(), obs("m1", old))
+            .record_with_id("old-observation".into(), obs("m1", old))
             .await
             .unwrap();
         handle
-            .record_with_id("old-pending".into(), obs("m1", old + 1))
+            .record_with_id("old-observation-2".into(), obs("m1", old + 1))
             .await
             .unwrap();
         handle
-            .record_with_id("new-enqueued".into(), obs("m1", recent))
-            .await
-            .unwrap();
-        handle
-            .mark_enqueued(&["old-enqueued".into(), "new-enqueued".into()])
+            .record_with_id("new-observation".into(), obs("m1", recent))
             .await
             .unwrap();
 
@@ -182,11 +178,11 @@ mod tests {
 
         {
             let runtime = handle.inner.lock().await;
-            for (id, end_slot, enqueued) in [
-                ("gap-old-done", old, 1),
-                ("gap-old-pending", old, 0),
-                ("gap-old-claimed", old, 2),
-                ("gap-new-done", recent, 1),
+            for (id, end_slot) in [
+                ("gap-old-1", old - 120),
+                ("gap-old-2", old - 60),
+                ("gap-old-3", old),
+                ("gap-new", recent),
             ] {
                 runtime
                     .connection
@@ -194,9 +190,9 @@ mod tests {
                         "INSERT INTO uptime_capture_gaps
                          (id, monitor_id, revision, observer_node_id, interval_seconds,
                           observer_set_node_ids_json, start_slot_unix_seconds,
-                          end_slot_unix_seconds, enqueued)
-                         VALUES (?1, 'm1', 1, 'node-1', 60, '[]', ?2, ?2, ?3)",
-                        params![id, end_slot as i64, enqueued],
+                          end_slot_unix_seconds)
+                         VALUES (?1, 'm1', 1, 'node-1', 60, '[]', ?2, ?2)",
+                        params![id, end_slot as i64],
                     )
                     .unwrap();
             }
@@ -242,7 +238,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(obs_ids, vec!["new-enqueued", "old-pending"]);
+        assert_eq!(obs_ids, vec!["new-observation"]);
 
         let gap_ids: Vec<String> = runtime
             .connection
@@ -252,10 +248,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(
-            gap_ids,
-            vec!["gap-new-done", "gap-old-claimed", "gap-old-pending"]
-        );
+        assert_eq!(gap_ids, vec!["gap-new"]);
 
         let run_ids: Vec<String> = runtime
             .connection
@@ -305,7 +298,6 @@ mod tests {
             item.error = Some(ObservationError::TotalTimeout);
             item.monitor_id = format!("m-{padding}");
             handle.record_with_id(id.clone(), item).await.unwrap();
-            handle.mark_enqueued(&[id]).await.unwrap();
         }
         let mut needs_drain = handle.maintain_retention(now, false).await.unwrap();
         assert!(needs_drain);
@@ -363,7 +355,6 @@ mod tests {
                 .record_with_id(id.clone(), obs("m1", old + i * 60))
                 .await
                 .unwrap();
-            handle.mark_enqueued(&[id]).await.unwrap();
         }
         {
             let runtime = handle.inner.lock().await;
@@ -461,7 +452,6 @@ mod tests {
                 .record_with_id(id.clone(), obs("m1", old + i * 60))
                 .await
                 .unwrap();
-            handle.mark_enqueued(&[id]).await.unwrap();
         }
         let before: u32 = {
             let runtime = handle.inner.lock().await;

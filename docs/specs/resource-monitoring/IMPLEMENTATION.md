@@ -33,19 +33,17 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
   `journal_size_limit = 1 MiB` 与 64 页有界增量 vacuum。`ResourceStore::open` 不执行阻塞式
   `VACUUM`；`ResourceMonitorHandle` 使用 `tokio::sync::Mutex`，`sample_once` 在
   `spawn_blocking` 中落盘并仅在满足空间守卫时执行一次性 `NONE -> INCREMENTAL` 切换。
-  `mark_*_enqueued` 跳过空批次，仅执行 64 页有界增量回收。
+  周期性维护仅执行 64 页有界增量回收。
 - policy 写入通过 `SetResourcePolicy` Raft state-machine command 完成 revision CAS；节点和固定
   role override 先做字段级校验，再由本地 evaluator 合并，SQLite 只保留可用缓存。
-- Resource history payload 使用固定 metric code 的紧凑 wire 格式，按 resolution 执行
-  2 KiB/1 KiB/768 B 预算；source delivery journal 仅在实际投递确认后清理资源 pending
-  行，并保留 32 MiB/10000 项上限。
+- 本地 Resource Store 是 1,440 条/64 MiB 的有界缓冲；满时按 bucket 删除最旧记录并记录
+  `history_buffer_stats` 丢弃统计，继续采集；丢弃不是 capture gap。
 - XP `pss_bytes` 由本地 evaluator 使用固定 28 MiB warning、32 MiB critical 与 1 分钟
   streak 生成既有 Resource Alert transition；它不写入 Resource Policy，也不负责重启进程。
-- admin/internal current、recent、history、policy 路由；签名 Mesh fan-out 的
-  partial/unreachable 返回；history 查询按 `resource_metrics.v1` schema 过滤并消费有界
-  分页；admin.alerts 资源告警扩展。
+- admin/internal current、recent、history、policy 与 history-buffers 路由；签名 Mesh fan-out 的
+  partial/unreachable 返回；history 查询从本地 24 小时缓冲返回；admin.alerts 资源告警扩展。
 - 集群总览和 Node Details Resources Tab，current 15 秒轮询、history 30 秒轮询，以及
-  unsupported/partial/suspended 状态。Resources Tab 始终显示四个固定 Domain 图；四个角色卡可展开其固定
+  unsupported/partial/缓冲压力状态。Resources Tab 始终显示四个固定 Domain 图；四个角色卡可展开其固定
   五图详情（CPU、RSS/PSS、读/写、FD、线程），一次只查询一个角色；底层仍固定查询七项单指标历史。
 - structured Node Details resource failure diagnostics for XP API, peer transport, peer protocol,
   circuit breaker, verified remote-node errors, browser offline state, and unknown fallback.
@@ -54,17 +52,15 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
   the page session, with observed time, last successful read time, and stale age kept distinct.
 - systemd/OpenRC/Docker 共用完整 `XP_DATA_DIR`，升级路径必须保留
   `resource_metrics.sqlite3`。
-- 跨版本资源 history 以 `admin.resource-monitoring.xp-proxy-role-v1` 能力报告为闸门：只有所有 Raft member 与所有
-  Ready History Repository 都支持时，
-  source 才把 `xp_proxy` metric key 写入 signed `resource_metrics.v1`；否则投递前剥离。含 `xp_proxy`
-  role override 的 policy 写入使用同一 voter 能力闸门，旧 voter 未升级前返回 `coordinated_upgrade_required`。
-- Repository membership 变更和新节点加入在提交前按 82 MiB/可采集节点和 40%/4 GiB quota
-  上限执行资源历史 capacity preflight，并返回稳定 `resource_history_capacity_rejected` 详情。
+- `xp_proxy` metric key 保存在本地 Resource Store；含 `xp_proxy` role override 的 policy 写入使用
+  `admin.resource-monitoring.xp-proxy-role-v1` voter 能力闸门，旧 voter 未升级前返回
+  `coordinated_upgrade_required`。
+- History Repository 与 source delivery journal 已按 ADR 0062 移除；不再存在容量预检、投递队列、
+  ACK 或 capture suspension。
 
 ## 后续收敛面
 
-1. 将资源历史的 82 MiB/节点容量预检继续接入历史恢复专用控制流程。
-2. 增加三种升级 fixture、Playwright 和 shared-testbox 性能基线，并把 Storybook 截图证据
+1. 增加三种升级 fixture、Playwright 和 shared-testbox 性能基线，并把 Storybook 截图证据
    持久化到本主题的 assets 目录。
 
 ## Remaining gaps
@@ -72,7 +68,5 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
 - 当固定 systemd/OpenRC/container 身份不可读取、PID 已替换或权限不足时，Xray/cloudflared 的字段保持
   `unsupported`；没有新增 PID 枚举或提权路径。canary 始终不伪装为独立进程，启用时以
   `runtime_not_separable` 降级。
-- 本地 history 已实现 minute/15-minute/hour 查询和 gap 质量；ready History Repository 已通过
-  既有 signed query selector 提供资源流查询。新节点自动加入路径和恢复专用路径的 quota
-  preflight 仍需后续收敛。
+- 本地 history 已实现 24 小时 minute/15-minute/hour 查询、缓冲满丢弃最旧与 gap 质量。
 - 首版不拥有读取受限 PSS/I/O 的 root 权限；这些字段必须通过 capability 降级。

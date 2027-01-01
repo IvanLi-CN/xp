@@ -87,10 +87,10 @@ Mount all three of these paths:
 They persist:
 
 - cluster metadata / raft state / certificates
-- the local `history.sqlite3` repository replica database, including its WAL and incremental
-  release state
-- the local `resource_metrics.sqlite3` WAL store containing bounded resource Rollups, capture
-  gaps, policy and alert state
+- the local `local_state.sqlite3` snapshot store, plus `uptime.sqlite3` and
+  `tcp_connections.sqlite3` WAL stores with their bounded history buffers
+- the local `resource_metrics.sqlite3` WAL store containing bounded 24-hour resource Rollups,
+  capture gaps, policy, alert state, and buffer drop statistics
 - VLESS HTTPS canary ACME account key / cert / key under `/var/lib/xp/data/vless-https-canary`
 - `cloudflared` credentials and config
 - Cloudflare Tunnel settings (`settings.json`)

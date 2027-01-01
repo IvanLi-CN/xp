@@ -165,27 +165,6 @@ export const WithJoinToken: Story = {
 	},
 };
 
-export const HistoryRepositories: Story = {
-	parameters: {
-		router: {
-			initialEntry: "/nodes/repositories",
-		},
-	},
-	play: async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await expect(
-			canvas.getByRole("tab", { name: "History repositories" }),
-		).toHaveAttribute("aria-selected", "true");
-		await expect(await canvas.findByText("reachable")).toBeInTheDocument();
-		await expect(
-			await canvas.findByText(fixtureCatalog.story.nodesPagePrimaryNodeName()),
-		).toBeInTheDocument();
-		await expect(
-			await canvas.findByText(fixtureCatalog.story.nodesPagePrimaryNodeId()),
-		).toBeInTheDocument();
-	},
-};
-
 export const Mobile393x852: Story = {
 	parameters: {
 		viewport: {

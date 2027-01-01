@@ -6,7 +6,8 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, Uri, header},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+use base64::Engine as _;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
@@ -28,10 +29,6 @@ mod admin_auth_tests;
 mod browser_cors_routes;
 #[path = "tests/follower_draft.rs"]
 mod follower_draft;
-#[path = "tests/history_recovery_preflight.rs"]
-mod history_recovery_preflight;
-#[path = "tests/history_repository.rs"]
-mod history_repository;
 #[path = "tests/ingress_runtime.rs"]
 mod ingress_runtime;
 mod managed_vless_create;
@@ -65,7 +62,6 @@ use crate::{
     config::Config,
     ddns::{DdnsHealthHandle, DdnsStatus},
     domain::{EndpointKind, Node, NodeQuotaReset, QuotaResetSource},
-    history_sync::{CanonicalSegment, Cursor, RelayFrame, RelayKeypair, SyncRecord},
     http::build_router,
     id::{is_ulid_string, new_ulid_string},
     inbound_ip_usage::PersistedInboundIpGeo,
@@ -80,15 +76,7 @@ use crate::{
     reconcile::{ReconcileHandle, ReconcileRequest},
     state::{
         DesiredStateCommand, EndpointProbeNodeSample, JsonSnapshotStore, NodeEgressProbeState,
-        NodeSubscriptionRegion, StoreInit,
-        history_repository::{
-            control::{RepositoryCapacity, RepositoryMember, RepositoryMembership},
-            identity::{
-                Ed25519PublicKey, RepositoryNodeId, RepositoryNodeIdentity, X25519PublicKey,
-            },
-            replica::rendezvous_collectors,
-        },
-        membership_key,
+        NodeSubscriptionRegion, StoreInit, membership_key,
     },
     xray_supervisor::XrayHealthHandle,
 };
@@ -1213,169 +1201,43 @@ async fn internal_mihomo_resource_policy_requires_internal_auth() {
 }
 
 #[tokio::test]
-async fn repository_history_query_preserves_local_metadata_and_bounds_pages() {
+async fn history_buffers_admin_lists_local_buffers_and_internal_requires_auth() {
     let tmp = tempfile::tempdir().unwrap();
     let app = app(&tmp);
 
-    let res = app
+    let response = app
         .clone()
-        .oneshot(req_authed(
-            "GET",
-            "/api/admin/history-repository?start_unix_seconds=1&end_unix_seconds=2&page_size=10",
-        ))
+        .oneshot(req_authed("GET", "/api/admin/history-buffers"))
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = body_json(res).await;
-    assert_eq!(body["completeness"], "local_only");
-    assert!(body["coverage"].is_object());
-    assert!(body["watermarks"].is_array());
-    assert!(body["gaps"].is_array());
-    assert_eq!(body["clock_skew_seconds"], 0);
-    assert_eq!(body["records"], json!([]));
-
-    let invalid = app
-        .clone()
-        .oneshot(req_authed(
-            "GET",
-            "/api/admin/history-repository?start_unix_seconds=2&end_unix_seconds=1&page_size=1001",
-        ))
-        .await
-        .unwrap();
-    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-
-    let invalid_cursor = app
-        .clone()
-        .oneshot(req_authed(
-            "GET",
-            concat!(
-                "/api/admin/history-repository?start_unix_seconds=1&end_unix_seconds=2",
-                "&page_size=10&page_cursor=not-a-cursor",
-            ),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(invalid_cursor.status(), StatusCode::BAD_REQUEST);
-
-    let invalid_subject = app
-        .oneshot(req_authed(
-            "GET",
-            concat!(
-                "/api/admin/history-repository?start_unix_seconds=1&end_unix_seconds=2",
-                "&page_size=10&subject_node_id=",
-            ),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(invalid_subject.status(), StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn repository_membership_is_raft_backed_and_reports_local_runtime() {
-    let tmp = tempfile::tempdir().unwrap();
-    let app = app(&tmp);
-
-    let nodes = app
-        .clone()
-        .oneshot(req_authed("GET", "/api/admin/nodes"))
-        .await
-        .unwrap();
-    assert_eq!(nodes.status(), StatusCode::OK);
-    let node_id = body_json(nodes).await["items"][0]["node_id"]
-        .as_str()
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["partial"], false);
+    assert_eq!(body["unreachable_node_ids"], json!([]));
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let stores = items[0]["buffers"]
+        .as_array()
         .unwrap()
-        .to_owned();
-    let membership = json!({
-        "node_ids": [node_id],
-    });
-    let updated = app
+        .iter()
+        .filter_map(|buffer| buffer["store"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(stores, vec!["uptime", "resource", "tcp"]);
+
+    let response = app
         .clone()
-        .oneshot(req_authed_json(
-            "PUT",
-            "/api/admin/history-repositories",
-            membership,
-        ))
+        .oneshot(req("GET", "/api/admin/_internal/history-buffers/local"))
         .await
         .unwrap();
-    assert_eq!(updated.status(), StatusCode::OK);
-    assert_eq!(
-        body_json(updated).await["members"][0]["identity"]["node_id"],
-        node_id
-    );
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-    let forged_ready = app
-        .clone()
-        .oneshot(req_authed_json(
-            "PUT",
-            "/api/admin/history-repositories",
-            json!({
-                "node_ids": [node_id],
-                "lifecycle": "ready",
-                "catch_up_completed_at": 1,
-                "ready_at": 301,
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(forged_ready.status(), StatusCode::BAD_REQUEST);
-
-    let status = app
-        .oneshot(req_authed("GET", "/api/admin/history-repositories"))
-        .await
-        .unwrap();
-    assert_eq!(status.status(), StatusCode::OK);
-    let status = body_json(status).await;
-    assert_eq!(status["configured"], true);
-    assert_eq!(status["partial"], false);
-    assert_eq!(status["items"][0]["member"]["lifecycle"], "syncing");
-    assert!(status["items"][0]["runtime"].is_object());
-}
-
-#[tokio::test]
-async fn internal_repository_sync_rejects_an_unpinned_sender_identity() {
-    let tmp = tempfile::tempdir().unwrap();
-    let router = app(&tmp);
     let cluster = ClusterMetadata::load(tmp.path()).unwrap();
     let ca_pem = cluster.read_cluster_ca_pem(tmp.path()).unwrap();
     let ca_key_pem = cluster
         .read_cluster_ca_key_pem(tmp.path())
         .unwrap()
-        .unwrap();
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&[37; 32]);
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
-    let identity = RepositoryNodeIdentity::new(
-        RepositoryNodeId::try_from(cluster.node_id.clone()).unwrap(),
-        Ed25519PublicKey::from_bytes(signing_key.verifying_key().to_bytes()).unwrap(),
-        X25519PublicKey::from_bytes([38; 32]).unwrap(),
-    )
-    .unwrap();
-    let segment = CanonicalSegment::new(
-        cluster.cluster_id.clone(),
-        Cursor::new(cluster.node_id.clone(), 1, "runtime", 0).unwrap(),
-        vec![SyncRecord::new(
-            cluster.node_id.clone(),
-            cluster.node_id.clone(),
-            "runtime.v1",
-            1,
-            b"record".to_vec(),
-            b"payload".to_vec(),
-            false,
-        )],
-        None,
-        now,
-        now,
-    )
-    .unwrap()
-    .sign(&signing_key)
-    .unwrap();
-    let wire = segment.wire_bytes().unwrap();
-    let body = json!({
-        "identity": identity,
-        "wire_base64": URL_SAFE_NO_PAD.encode(&wire),
-        "canonical_len": wire.len(),
-    })
-    .to_string();
-    let uri: Uri = "/api/admin/_internal/history-repository/sync"
+        .expect("cluster CA key");
+    let uri: axum::http::Uri = "/api/admin/_internal/history-buffers/local"
         .parse()
         .unwrap();
     let context = crate::internal_auth::RequestContext::now(
@@ -1389,22 +1251,39 @@ async fn internal_repository_sync_rejects_an_unpinned_sender_identity() {
     crate::internal_auth::sign_request_v2(
         &ca_key_pem,
         &ca_pem,
-        &Method::POST,
+        &axum::http::Method::GET,
         &uri,
-        Some("application/json"),
-        body.as_bytes(),
+        None,
+        &[],
         &context,
         &mut headers,
     )
     .unwrap();
-    let mut request = Request::builder()
-        .method(Method::POST)
+    let mut request = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
         .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
+        .body(axum::body::Body::empty())
         .unwrap();
     request.headers_mut().extend(headers);
-    let response = router.clone().oneshot(request).await.unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["node_id"], cluster.node_id);
+    assert_eq!(body["buffers"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn history_repository_cleanup_internal_endpoint_requires_auth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app(&tmp);
+    let response = app
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/_internal/history-repository/cleanup",
+            json!({"apply": false, "yes": false}),
+        ))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -9947,4 +9826,51 @@ async fn reality_domains_reject_invalid_server_names() {
         let body = body_json(res).await;
         assert_eq!(body["error"]["code"], "invalid_request");
     }
+}
+
+#[tokio::test]
+async fn node_tcp_connections_unreachable_peer_returns_partial_empty_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, store) = app_with(&tmp, ReconcileHandle::noop());
+    let node = Node {
+        node_id: xp_test_fixtures::identifier_ulid_e().to_owned(),
+        node_name: xp_test_fixtures::label_tcp_node().to_owned(),
+        access_host: xp_test_fixtures::label_empty().to_owned(),
+        api_base_url: xp_test_fixtures::label_empty().to_owned(),
+        quota_limit_bytes: 0,
+        quota_reset: NodeQuotaReset::default(),
+    };
+    {
+        let mut store = store.lock().await;
+        DesiredStateCommand::UpsertNode {
+            node: node.clone(),
+            join_session: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+
+    let res = app
+        .oneshot(req_authed(
+            "GET",
+            &format!(
+                "/api/admin/nodes/{}/tcp-connections?window=30d&series=compact",
+                node.node_id
+            ),
+        ))
+        .await
+        .unwrap();
+    let status = res.status();
+    let body = body_text(res).await;
+    assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["quality"], "partial");
+    assert!(
+        json["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "target_node_unreachable")
+    );
+    assert!(json["total"]["at"].as_array().unwrap().is_empty());
 }

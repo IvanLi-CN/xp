@@ -13,7 +13,6 @@ const statusClass: Record<ServiceMonitorStatus, string> = {
 	degraded: "bg-warning",
 	down: "bg-destructive",
 	unknown: "bg-muted-foreground/20",
-	capture_suspended: "bg-destructive/55",
 };
 
 const statusLabel: Record<ServiceMonitorStatus, string> = {
@@ -21,7 +20,6 @@ const statusLabel: Record<ServiceMonitorStatus, string> = {
 	degraded: "degraded",
 	down: "down",
 	unknown: "missing",
-	capture_suspended: "capture suspended",
 };
 
 export function ServiceMonitorUptimeBar({
@@ -35,7 +33,6 @@ export function ServiceMonitorUptimeBar({
 		degraded: 0,
 		down: 0,
 		unknown: 0,
-		capture_suspended: 0,
 	};
 	for (const status of slots) counts[status] += 1;
 	const summary = (

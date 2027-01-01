@@ -3,6 +3,10 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useState } from "react";
 
 import {
+	type AdminHistoryBuffersResponse,
+	fetchAdminHistoryBuffers,
+} from "../api/adminHistoryBuffers";
+import {
 	type ServiceMonitorHistoryResponse,
 	type ServiceMonitorStatus,
 	deleteAdminServiceMonitor,
@@ -68,10 +72,33 @@ function qualityMessage(
 	if (quality === "complete") return null;
 	return quality === "partial"
 		? [
-				"Repository history has known gaps or a bounded response.",
+				"History coverage is partial because some observers or slots are unavailable.",
 				"Coverage and availability only reflect received data.",
 			].join(" ")
-		: "Showing node-local observations. Repository history is not ready for a complete cluster view.";
+		: "Showing observations from this node only; other observers were not queried.";
+}
+
+function bufferWarning(
+	data: AdminHistoryBuffersResponse | undefined,
+): string | null {
+	if (!data) return null;
+	const pressured = data.items.flatMap((item) =>
+		item.buffers
+			.filter(
+				(buffer) =>
+					buffer.dropped_oldest_total > 0 ||
+					buffer.entries >= buffer.capacity_entries ||
+					buffer.bytes >= buffer.capacity_bytes ||
+					buffer.entries * 100 >= buffer.capacity_entries * 80 ||
+					buffer.bytes * 100 >= buffer.capacity_bytes * 80,
+			)
+			.map((buffer) => `${item.node_id}/${buffer.store}`),
+	);
+	if (pressured.length === 0) return null;
+	return [
+		`Local history buffer pressure on ${pressured.join(", ")}.`,
+		"Oldest entries are dropped first and capture continues.",
+	].join(" ");
 }
 
 function Metric({
@@ -101,13 +128,12 @@ function historyTimelineSlots(
 			(total, point) => ({
 				successes: total.successes + point.rollup.successes,
 				failures: total.failures + point.rollup.failures,
-				suspended: total.suspended + point.rollup.suspended,
 			}),
-			{ successes: 0, failures: 0, suspended: 0 },
+			{ successes: 0, failures: 0 },
 		);
 		const executable = rollup.successes + rollup.failures;
 		if (executable === 0) {
-			return rollup.suspended > 0 ? "capture_suspended" : "unknown";
+			return "unknown";
 		}
 		if (rollup.successes === executable) return "up";
 		if (rollup.successes === 0) return "down";
@@ -147,6 +173,12 @@ export function ServiceMonitorDetailsPage() {
 				{ from: Math.floor(Date.now() / 1000) - 86_400, limit: 1_500 },
 				signal,
 			),
+		refetchInterval: runtime.isOnline ? 30_000 : false,
+	});
+	const buffersQuery = useQuery({
+		queryKey: ["adminHistoryBuffers", adminToken],
+		enabled: adminToken.length > 0,
+		queryFn: ({ signal }) => fetchAdminHistoryBuffers(adminToken, signal),
 		refetchInterval: runtime.isOnline ? 30_000 : false,
 	});
 
@@ -236,6 +268,7 @@ export function ServiceMonitorDetailsPage() {
 	const history = historyQuery.data;
 	const quality = history?.quality ?? status?.quality;
 	const qualityNotice = quality ? qualityMessage(quality) : null;
+	const bufferNotice = bufferWarning(buffersQuery.data);
 	const historyRollup = history?.points.reduce(
 		(total, point) => ({
 			expected: total.expected + point.rollup.expected,
@@ -328,14 +361,11 @@ export function ServiceMonitorDetailsPage() {
 					</div>
 				}
 			/>
-			{status?.capture.suspended ? (
+			{bufferNotice ? (
 				<ReadStateBanner
 					tone="warning"
-					title="Capture suspended"
-					description={[
-						"The local delivery journal is above its safety limit.",
-						"New scheduled checks stay stopped until it recovers.",
-					].join(" ")}
+					title="History buffer pressure"
+					description={bufferNotice}
 				/>
 			) : null}
 			{qualityNotice ? (

@@ -117,7 +117,8 @@
 - Endpoint probing uses a spawned Xray client for SS and VLESS traffic; Hysteria2 uses the native
   client.
 - Metrics publication is read-only and node-local: `GET /api/metrics` renders the current Resource
-  Sample and `GET /api/metrics/targets` the scrape directory derived from the cluster's node
+  Sample, fixed local history-buffer gauges, and `GET /api/metrics/targets` the scrape directory
+  derived from the cluster's node
   records. Both accept only a Bearer plaintext whose argon2id hash is the one configured in
   `XP_METRICS_SCRAPE_TOKEN_HASH` (that hash never authenticates), not the admin token, a login
   JWT or an internal signature, and they carry no browser CORS headers. A hash this build cannot
@@ -128,8 +129,8 @@
   it from the `environment:` entry both shipped Compose templates forward, so a credential change
   needs the same restart or recreate as the admin token. An unconfigured or unparseable hash
   answers 404, advertises no `admin.metrics-scrape-v1`, and stays out of every target directory.
-  The export serves no Rollup, history range or retention; history replay needs its own endpoint
-  and credential.
+  The export serves no Rollup or history range query; local history-buffer gauges are bounded
+  status reads, not business history.
 - A scrape credential that duplicates the admin credential is refused in both directions:
   `xp-ops metrics-token set` rejects the identical hash and the admin plaintext behind it, and
   `xp-ops admin-token set` refuses a scrape secret, so neither command installs a read-only
@@ -176,193 +177,9 @@
   target image's `container mark-internal-auth-v2-cutover` command. Web upgrade must return
   `coordinated_upgrade_required` until the durable epoch has been established; once consumed, v1
   rollback is unsupported.
-- Cluster history repositories persist their replica state in `${XP_DATA_DIR}/history.sqlite3` on
-  each configured repository node. Membership, lifecycle and capacity are Raft-backed; repository
-  summary, repair, initial-backfill and anti-entropy direct requests use the peer's registered
-  public HTTPS `api_base_url` only and do not select or probe Mesh or Reverse Mesh. Source delivery
-  also uses only that public HTTPS path; a transport failure leaves the durable outbox pending for
-  the next bounded retry and never opens a history Mesh relay.
-  Receiver repair gaps inferred from local repository state are local-replay evidence only; remote
-  source delivery never treats a missing local receiver baseline as a gap at its collector.
-  Background sequence summaries and payload encoding run only on configured repository members;
-  former repositories keep their retained archive readable without recurring metadata rewrites.
-
-  A legacy initial-backfill page already queued in the live source journal retains its original
-  signed stream. Recovery verifies and durably imports missing predecessors over registered public
-  HTTPS before atomically accepting the original page, advancing its checkpoint and recording a real
-  ACK. New backfill pages use independent signed streams; unavailable predecessors remain retryable.
-  If a receiver is stale and a legacy page is pending, Ready peers first supply a deletion baseline
-  bound to the page, peer identities, addresses and membership. Recovery retains the original data
-  and resumes the committed generation after restart; a missing peer or changed binding retries.
-  Without Ready peers, recovery scans the registered sources' version-bound deletion intent before
-  replay. Later deletions follow the durable source delivery path when a repository becomes Ready.
-  Repeated deletion intents have durable generations bound to tombstones and cleanup ACKs; an older
-  ACK cannot clear a newer deletion. Deletion export counts complete JSON arrays in its page limit.
-  ACK completion removes receipt mappings before intent; a bounded version-checked scan reclaims
-  orphan mappings from older versions without changing unacknowledged journal rows.
-
-  Signed membership capabilities never wait for the history replica lock.
-  A busy replica withholds only its optional ready-summary capability.
-
-  Bounded incremental vacuum drains every returned SQLite row to completion, reclaiming up to
-  64 pages after ordinary commits when free pages exist, and 512 pages after each payload migration
-  page. A zero budget performs no work; it never enables SQLite's unbounded zero-budget behavior.
-
-  History control state is persisted by urgency. Capture progress, receiver checkpoints,
-  tombstones, gaps and backfill cursors commit immediately with their rows. Maintenance cursors
-  and delivery observability are coalesced to a bounded five-minute flush; a crash replays only
-  idempotent maintenance. A retention page whose rows and aggregate metadata are unchanged and
-  whose expiry probe is empty writes no history rows and leaves the sweep cursor to the next
-  coalesced flush; it still prunes expired repair-cache segments. Delivery ACKs delete journal rows
-  and update the durable journal state without rewriting the control snapshot per page; hydration
-  reconstructs the bounded replay window, while a terminal stream quarantine or original-source
-  identity binding rides the ACK transaction. Pending-head status reads indexed cursor columns
-  only; a legacy head with an empty
-  cursor may read its signed wire once. Partition-summary rebuild advances 2048-row pages; the
-  five-second replication worker drains up to 16 pages inside a local two-second slice, while
-  query and catch-up paths advance one page, and the control snapshot follows the same flush.
-
-  Repository receiver stream states are stored per `(source, stream)` in
-  `repository_receiver_streams` and merged into the control snapshot on read; commits rewrite only
-  changed streams. A pre-split binary fails to deserialize a split replica snapshot that still has
-  stream state instead of starting empty. `xp-ops` restores binaries only and never backs up
-  `${XP_DATA_DIR}`; before an upgrade that can split the database, take a consistent
-  `history.sqlite3` copy with its `-wal`/`-shm`, and restore that copy before downgrading.
-
   Linux/glibc XP startup caps allocator arenas at two before creating Tokio workers unless
   the operator supplies MALLOC_ARENA_MAX. musl and other allocators retain their native behavior.
-
-  The root-operated `xp-ops xp history-repository-quota --quota-bytes BYTES` command previews a
-  local physical database/WAL admission quota; persistence requires `--apply --yes` and a request
-  signed by that same node. Containers without xp.env use `--data-dir /var/lib/xp/data`.
-  systemd, OpenRC and Docker/Compose preserve this local admission quota across restart. The
-  existing Raft capacity patch publishes usage and free space only; it preserves the configured
-  membership quota. Runtime capacity is authoritative for the local guard. Lowering quota never
-  evicts retained history or outbox rows;
-  at or above quota, new history writes stop. Reserve WAL/transaction headroom below an external
-  file-size limit: this admission setting is not an operating-system filesystem hard quota.
-
   SQLite releases idle WAL at normal reset with a 1 MiB retained-journal limit.
-
-  Repository record and signed-segment BLOBs use a checksummed Zstandard level-1 envelope when
-  smaller.
-  Reads decode before hashing or export, preserving original bytes and signed wires.
-  Existing JSON rows migrate in bounded, transactional rowid pages with durable cursors.
-  Restart resumes; failed pages preserve rows and cursor. New and legacy rows may coexist.
-  systemd, OpenRC and Docker/Compose share this codec and incremental space release.
-  Builds without the decoder cannot read migrated repositories and must not be deployed over them.
-
-  Active frames and readers remain safe; capacity admission still counts the full WAL.
-
-  systemd, OpenRC and Docker/Compose share this setting; manual checkpointing stays prohibited.
-
-  Summary continuation resolves its opaque segment ID to the durable five-column keyset and seeks
-  the additive `repository_history_segments_sync_order_v2` SQLite index; an existing database
-  creates that index idempotently at startup without replacing the legacy index or signed payloads.
-  An external-history database whose startup index creation fails preserves its durable rows on
-  disk and returns a storage failure; it never falls back to a potentially stale JSON snapshot.
-  Canonical v3 sequence-block summaries exclude local receive time and require explicit
-  `summary_version=3`; older requests retain v1 fallback. A five-second blocking worker advances
-  bounded metadata pages without resetting migration on late writes and publishes completion on
-  the page that clears the last dirty block, without waiting for an idle tick. Dirty `1` with
-  `append_only=1` resumes the committed digest over only newer records; `append_only=0` forces a
-  full rebuild after an update, delete, tombstone, late insert, or predecessor ambiguity. Startup
-  recreates the trigger bodies; predecessor rows default `append_only=0`, so they rebuild fully.
-  Dirty blocks are served oldest-first by first-dirty time; second-resolution ties fall back to
-  source order, so an active tail cannot starve later sources. Canonical payload normalization
-  keeps nested values raw and is byte-identical to the predecessor path. Sequence blocks are
-  included only for explicit deep-verification requests. New clients opt in with
-  `sequence_blocks=all`; without it, a page above 1024 blocks keeps the predecessor v1 fallback.
-  The page is bounded at 4096 blocks and the sender enforces the 2 MiB direct-response budget by
-  falling back to v1, rejecting a summary that still exceeds the budget instead of sending it.
-  Ready local source
-  standbys remain eligible; a failed standby returns the next cycle to the registered public HTTPS
-  primary without changing the outbox or source epoch. Old metadata is rebuilt
-  in place; predecessor rollback cannot consume v3-prefixed digests. Permanent gaps keep
-  queries partial and replica convergence false even after retained-data verification.
-  Deep-verification retained partition summaries rebuild under the same 2048-row page and
-  16-page worker slice limits stated above. A retention backlog pauses the rebuild; the barrier
-  is derived from the durable retention cursor at startup, and a dedicated five-second worker
-  advances byte-bounded retention pages independently of historical ingest. The rebuild starts
-  only after the cursor clears, so changed pages cannot restart it repeatedly. The cached
-  snapshot is written on the coalesced control-state boundary, and a summary whose cache is not
-  rebuilt returns
-  `partitions_included=false` without reading payloads.
-  Prefix tombstones block matching subject, observer, schema and key prefixes across sources and
-  epochs; exact tombstones protect the affected target and backfill streams. Repository transactions
-  apply deletions after record upserts so a batch cannot resurrect a record it also deletes.
-  Historical recovery and repair retain verified original wires while suppressing records covered by
-  known tombstones; ordinary live delivery continues to reject resurrection.
-  Source deletion capture uses bounded complete-intent batches, retains every node's five schema
-  markers together, and resumes from durable intent and real ACK after restart. Partial batches do
-  not authorize orphan-map cleanup; failed capture rolls back staged source state.
-  User deletion persists its full cleanup fanout as an inactive prepared operation before Raft
-  deletion; a five-second worker resumes it and activates all destinations atomically only after a
-  successful Raft response. Remove-node cleanup records every destination before the
-  membership operation completes.
-  Durable node removal also prunes active and prepared user-cleanup destinations; remote cleanup
-  retries until the receiving node's in-memory and saved membership both reflect removal.
-  Before pruning a prepared target at activation, the saved node set and matching saved removal
-  operation must both prove removal; unavailable proof preserves the target for later cleanup.
-  Before downgrading to a build without prepared-deletion recovery, the node must first drain its
-  `prepared_user_deletions` state.
-  Tombstone expiry is committed atomically with the corresponding receiver state and history writes.
-  Repository runtime status reads exact record and segment counts from a durable singleton updated
-  by insert/delete triggers in each history transaction; existing databases backfill it once at
-  startup. Status requests do not traverse retained history tables and run off Tokio workers.
-  Capacity synchronization checks configured repository membership before locking the replica or
-  querying SQLite; ordinary sources and former repositories do not advertise archive capacity.
-  Request windows and stored metadata are separate contracts: a query window is bounded to two
-  years, while stored Coverage, gaps and watermarks only require an ordered range. An
-  operator-confirmed permanent gap may start at the Unix epoch and keeps affected queries
-  `partial`; it never rejects the query itself. Record pages keep the published
-  `(observed_start, source_node_id, source_epoch, stream, sequence)` continuation order and are
-  served by a `subject_node_id`-leading page index. Query SQL must stay sargable: no
-  `(?N IS NULL OR column ...)` forms, and every time filter also supplies an `observed_start`
-  lower bound widened by `MAX_OBSERVED_SPAN_SECONDS`, which ingestion enforces. Whole-repository
-  Coverage uses independent index boundary seeks rather than a full index aggregate. The
-  response body and the `complete`/`partial` decision share one predicate. Intersecting gaps are
-  reported and counted, and a prefix gap starting at the Unix epoch is always reported and counted:
-  its lower bound is unprovable, so filtering it by intersection would let a narrow window claim
-  `complete` while records are still missing.
-  A `history_truncated=true` initial-backfill repair page may cross an existing source watermark
-  once per stream over an expired retained prefix. One page may require multiple wire-bounded
-  responses; each response has its own content digest, while the per-stream allowance remains until
-  that page drains. XP records a permanent `source_retention_expired` gap and keeps later pages,
-  ordinary anti-entropy, and live delivery sequence-strict. Interrupted responses are bound to a
-  digest of their actual contents; older peers that omit the digest are checked locally. When a
-  serving batch changes during an interrupted pending page, XP clears only the stale response
-  identity and retries the same durable segment set; malformed or non-advancing responses fail
-  closed.
-  History recovery checks signed public-HTTPS voter preflight, equal versions and leader quorum.
-
-  Missing or changed cluster facts fail closed before recovery apply.
-
-  Recovery refresh validates each gap page at the existing 64-gap limit.
-  Tiered backfill uses the canonical retention-start five-column SQLite key for ordering and
-  continuation while preserving original wire observation times. Version-2 keyset cursors reject
-  predecessor continuations before seeking and use bounded idempotent export restart; this does
-  not rearm recovery generations.
-
-  Both pages merge with the checkpoint atomically without rearming the generation.
-  Tiered handoff completion snapshots the receiver watermark in the same history transaction as
-  its permanent gap, completed range and generation consumption; failed commits restore all state.
-  Initial source backfill attempts at most three pending sources per cycle. A process-local sweep
-  gives every pending source one attempt before retrying earlier sources, ordered by durable
-  import progress within each sweep. Record each attempt only when processing that source begins;
-  an earlier import error leaves unrequested peers eligible. Failed requests never advance
-  checkpoints or ACKs. Restart resets scheduling order only.
-  Initial-source baseline prioritization applies only to configured repository members. Ordinary
-  source nodes and former repositories keep replaying their own durable outbox when a new node
-  joins; missing repository-import checkpoints on those sources must never suspend source delivery.
-  Signed recovery may finish an exactly audited predecessor partial commit while arming a new
-  generation; dry-run exposes the proposed watermark repair and remains read-only. Final export
-  pages retain the existing 15-minute lease until natural expiry to protect the repair handoff.
-  Initial backfill receivers cap the JSON response body at four times the semantic page budget,
-  reject record-count overflow before typed decoding, then enforce the 128-record / 192 KiB page
-  bound. They validate both historical-source and Ready-tiered opaque cursor formats for length,
-  forward progress, page-tail binding and stable snapshot/export state before checkpointing;
-  tiered pages use the sender's canonical segment-byte budget.
   The 128 MiB/no-swap actual-XP summary resource run is a required SHA-bound GitHub Actions
   source/release-candidate gate before rollout. The dedicated
   `.github/workflows/resource-evidence.yml` workflow binds the clean commit and generated Web shell
@@ -376,59 +193,69 @@
   musl 工具链构建并测试实际候选，再部署该 run 保留的校验和绑定二进制；GNU 门禁结果
   不覆盖另行本地交叉构建的 musl 二进制。资源流程同时验证较大格式化 Node History JSON
   的删除版本检查耗时，避免 libc 字符串扫描退化阻塞服务。
-  Reverse uses XP-owned loopback `127.0.0.1:10086` with authenticated TCP-only SOCKS and does
-  not add a public listener. No static Mesh proxy environment or compatibility path exists.
-- Container history recovery requires `--data-dir /var/lib/xp/data` when `xp.env` is absent.
-- Service Monitoring persists each node's bounded capture journal in
-  `${XP_DATA_DIR}/uptime.sqlite3` and delivers observations through the existing signed History
-  Repository path. systemd, OpenRC, and Docker/Compose upgrades must preserve that file together
-  with `history.sqlite3`; no monitor sidecar or external `ping` command is supported. Linux ICMP
-  datagram/raw capability is optional and fail-closed as `unsupported`, while HTTP/HTTPS/TCPING
-  remain available. Local `uptime.sqlite3` runs bounded background retention cleanup for
-  already-enqueued observations/gaps, ad-hoc runs, expired draft tests (plus `interrupted`
-  tombstone overflow), and expired idempotency keys without touching pending rows; see
-  `docs/specs/uptime-monitoring/SPEC.md`.
-- Resource Monitoring persists bounded minute Rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3`.
-  It reads only fixed XP, active ingress runtime, cloudflared, and canary identities: configured
-  systemd cgroups, fixed OpenRC supervisor PID files and direct children, or the official container
-  entrypoint's private PID/start-time identity file. The ingress role is `xray` or `xp_proxy`
-  selected by node-local runtime state; the two are mutually exclusive and containers stay
-  Xray-only. Legacy consumers receive the four-role snapshot unless they opt into
-  `role_set=ingress-runtime-v1`; `xp_proxy` history keys are delivered only after every Raft
-  member and every ready history repository advertises
-  `admin.resource-monitoring.xp-proxy-role-v1`, and policy overrides for that role use a voter
-  barrier. Once the local Resource Store contains `xp_proxy` history keys, do not
-  downgrade to a build without the role decoder. It never enumerates arbitrary processes, starts
-  a helper, or treats XP-internal canary work as a separate process. Upgrades preserve the
-  Resource Store.
-- TCP connection history persists 1m raw samples and 5m/daily rollups for the local node in
-  `${XP_DATA_DIR}/tcp_connections.sqlite3`, with a 7-day raw/5m and 90-day daily retention on the
-  node and daily-only retention on a History Repository. The legacy 7-day
-  `tcp_connection_usage.json` inbound mirror stays readable by older XP but is imported only once,
-  guarded by the `legacy_import_v1` marker, and never overwrites a fully classified minute.
-  Endpoint deletions are recorded in the Raft `deleted_endpoints` registry, which filters
-  subject detail at query time while node totals and class series stay immutable historical
-  facts. systemd, OpenRC, and Docker/Compose upgrades must preserve both files.
-- Node-local `uptime.sqlite3`, `resource_metrics.sqlite3`, and `tcp_connections.sqlite3` use the
-  same baseline WAL and incremental-vacuum defaults as `history.sqlite3` on new databases and run
-  a one-time space-guarded legacy `NONE -> INCREMENTAL` `VACUUM` conversion; per-store triggers,
-  budgets, and limits live in `docs/ops/README.md` and each topic's `SPEC.md`.
-- XP source-delivery history is a durable SQLite outbox with a fixed 128 MiB or 20,000-segment cap.
-  Live capture and replay release their duplicate in-memory wire window before receiver rollback
-  checkpoints; SQLite retains unacknowledged wires until real ACK, while JSON fallback keeps them.
-  Local replay proofs decode one original wire at a time and retain only chain metadata;
-  every wire must decode successfully, including entries beyond the receiver watermark.
-  At 80% either dimension it persists `capacity_suspended`, reports `journal_capacity_guard`, and
-  stops source capture without advancing the cursor or deleting unacknowledged rows; ACK drain
-  clears the marker only below 60% on both dimensions. Replay pages are limited to 256 segments and
-  1 MiB wire data, with tombstone-first live-stream rotation through a replay cursor that is
-  written durably in the ACK transaction and a stable unacknowledged window across retries. The
-  public source batch receiver stays atomic. A signed sequence-gap or hash-chain rejection may
-  trigger at most eight independent stream retries from that rejected batch within the shared
-  60-second repository request budget, only when no gap evidence is attached. Tombstones run first
-  and a failed tombstone,
-  ambiguous transport, authentication or storage failure stops recovery. Only real receipts
-  remove source rows; missing prefixes remain pending without creating permanent gaps.
+- History Repository is removed (ADR 0062): no repository roles, Raft membership or capacity
+  state, replica database, delivery outbox, sync/backfill/repair protocol, `history.sqlite3`
+  replica, repository CLI/API/Web surface, or history streams exist. Old repository APIs answer
+  404; legacy repository Raft commands are ignored as no-ops; snapshots formerly stored in
+  `history.sqlite3` live in `${XP_DATA_DIR}/local_state.sqlite3` and the legacy file is migrated
+  once and ignored afterwards. Per-node cleanup is the local signed
+  `xp-ops xp cleanup-history-repository` command: preview by default, `--apply --yes` deletes
+  `history.sqlite3*` only after the local-state migration is complete, keeps no backup, and
+  containers without `xp.env` must pass `--data-dir /var/lib/xp/data`.
+- Local history windows replace repository queries. Resource Monitoring keeps 24-hour local
+  minute rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3` (UI default 24 hours; XP UI never
+  queries Prometheus). TCP connection history keeps 1m raw/5m rollups for 7 days and daily
+  rollups for 90 days in `${XP_DATA_DIR}/tcp_connections.sqlite3`; 30d/90d windows are served
+  from reachable nodes through the existing signed mesh/internal path, while unreachable nodes
+  return no history or partial. Service Monitoring keeps 24-hour local observations in
+  `${XP_DATA_DIR}/uptime.sqlite3`; multi-observer current status fans out to observer nodes
+  through a signed mesh internal endpoint and reports `partial` plus `unreachable_node_ids`
+  when any observer is unreachable. Traffic, IP usage and runtime JSON windows are unchanged.
+- Local history buffers have no enqueued/delivered/ACK or capture-suspension semantics. Each
+  store trims by its time window and, when full, drops oldest entries and keeps capturing:
+  uptime 100,000 entries/64 MiB, resource 1,440 entries/64 MiB, TCP 1,000,000 entries/64 MiB.
+  Eviction is not a capture gap; queries mark `partial` from actual coverage. Each store keeps
+  drop statistics in `history_buffer_stats` and exposes status through
+  `GET /api/admin/history-buffers` plus the signed internal local endpoint, with
+  `unreachable_node_ids` and `partial` for fan-out failures.
+- `/api/metrics` keeps the existing Resource Sample and target-directory contract and adds only
+  fixed low-cardinality local buffer families with `store` in `{uptime, resource, tcp}`:
+  `xp_history_buffer_entries`, `xp_history_buffer_bytes`,
+  `xp_history_buffer_capacity_entries`, `xp_history_buffer_capacity_bytes`,
+  `xp_history_buffer_dropped_oldest_total`, `xp_history_buffer_dropped_oldest_bytes_total`, and
+  `xp_history_buffer_last_drop_timestamp_seconds`. Buffer metrics are not business history;
+  no uptime/TCP/traffic business history metrics are added.
+- The 1 GiB per-node budget is a soft target only: no hard quota and no automatic history
+  deletion. For `srv-101` include XP data plus same-host Prometheus; set Prometheus
+  `--storage.tsdb.retention.size` to about 600 MiB as an ops step, not XP code. Other nodes count
+  only XP data. No new Web history-buffer page is added; existing status surfaces show buffer
+  saturation/drop warnings and the Web never queries Prometheus.
+- Service Monitoring persists observations and capture gaps locally in
+  `${XP_DATA_DIR}/uptime.sqlite3`; systemd, OpenRC, and Docker/Compose upgrades preserve that
+  file. No monitor sidecar or external `ping` command is supported. Linux ICMP datagram/raw
+  capability is optional and fail-closed as `unsupported`, while HTTP/HTTPS/TCPING remain
+  available. Local `uptime.sqlite3` runs bounded background retention cleanup for observations,
+  gaps, ad-hoc runs, expired draft tests (plus `interrupted` tombstone overflow), and expired
+  idempotency keys; see `docs/specs/uptime-monitoring/SPEC.md`.
+- Resource Monitoring reads only fixed XP, active ingress runtime, cloudflared, and canary
+  identities: configured systemd cgroups, fixed OpenRC supervisor PID files and direct children,
+  or the official container entrypoint's private PID/start-time identity file. The ingress role
+  is `xray` or `xp_proxy` selected by node-local runtime state; the two are mutually exclusive
+  and containers stay Xray-only. Legacy consumers receive the four-role snapshot unless they opt
+  into `role_set=ingress-runtime-v1`; `xp_proxy` keys and policy overrides use the existing
+  `admin.resource-monitoring.xp-proxy-role-v1` capability/voter barrier. It never enumerates
+  arbitrary processes, starts a helper, or treats XP-internal canary work as a separate process.
+  Upgrades preserve the Resource Store.
+- TCP connection history keeps the legacy 7-day `tcp_connection_usage.json` inbound mirror
+  readable and imported once behind `legacy_import_v1`, never overwriting a fully classified
+  minute. Endpoint deletions remain in the Raft `deleted_endpoints` registry, filtering subject
+  detail at query time while node totals and class series stay immutable historical facts.
+  systemd, OpenRC, and Docker/Compose upgrades preserve `tcp_connections.sqlite3` and the legacy
+  mirror.
+- Node-local `uptime.sqlite3`, `resource_metrics.sqlite3`, `tcp_connections.sqlite3`, and
+  `local_state.sqlite3` use the baseline WAL and incremental-vacuum defaults and run the
+  one-time space-guarded legacy `NONE -> INCREMENTAL` conversion; per-store triggers, budgets,
+  and limits live in `docs/ops/README.md` and each topic's `SPEC.md`.
   The Resource Alert path reports fixed XP PSS
   warning/critical thresholds at 28/32 MiB
   for one minute and never restarts XP. Generated OpenRC XP services use `supervise-daemon`,
@@ -693,54 +520,3 @@ Directory, and pass both `XP_TESTBOX_CARGO_CACHE_ROOT` and
 - Commit subject/body must be English-only; subject must start lowercase; header ≤72 chars.
 - Prefer a short commit body explaining “why” for non-trivial changes.
 - PRs: include a summary, testing notes (commands run), and screenshots for UI changes; update `docs/` when behavior changes.
-
-旧身份历史恢复仅允许本机签名的正式运维入口。普通上报认证不放宽，仓库仅导入已离开集群的原始来源身份。
-
-源端使用 `xp-ops xp history-original-source`，仓库使用 `xp-ops xp history-original-import`。
-
-两个命令默认只预览，提交需 `--apply --yes --expected-fingerprint`。指纹绑定原始页与集群事实。
-
-原始 wire 保持签名、严格链与删除语义，整页事务提交后才生成收据。导入保留现有 15 分钟交接租约。
-
-源端通过注册仓库公网 HTTPS 的签名查询确认逐段持久 wire 和接收链，再由现有 ACK 事务清理队列。
-
-新身份必须等旧队列、背压和删除映射清空，再启动独立 epoch 与零序号。最后一页 ACK 原子保存旧身份。
-
-systemd、OpenRC、Docker/Compose 共用实现。无 xp.env 的容器必须指定 `--data-dir /var/lib/xp/data`。
-
-已提交的历史页若原始观测时间早于当前 15 分钟，派生摘要维护让行最多 30 秒。仅成功提交可开启窗口；持续历史提交不能续期。
-
-窗口到期后，下一个维护检查消费该窗口并允许有界维护尝试；后续成功历史提交才可开启新窗口，避免摘要维护饥饿。此进程内状态重启即清除；实时上报不触发窗口，配额、提交后保留期清理与载荷压缩继续执行。
-
-## Explicit source-prefix history recovery
-
-- `xp-ops xp history-prefix-recovery` is an explicit local signed recovery operation.
-- Source exports bind their first durable pending heads, retained aggregates and deletion version.
-- The Ready collector re-attests over registered public HTTPS and requires quorum/version preflight.
-- Apply requires `--apply --yes --expected-fingerprint`; evidence, deletion baseline, explicit
-  unrecoverable gaps and original-head receipts commit atomically.
-- Overlapping aggregates stay inspectable in bounded evidence, outside ordinary statistics.
-- Existing and later tombstones govern evidence copies; only real ACK drains the source journal.
-- Historical loss stays partial. No source identity, epoch or repository membership changes.
-
-- A source stream rejected by a collector as a fork is terminal for that `(source, stream)`.
-  The receiver persists the quarantined epoch, its watermark and `next_epoch`, keeps that state
-  across batch rollback and restart, and reports it in `quarantined_streams`; the batch endpoint
-  answers `409 history_stream_quarantined` once per stream, not with a growing gap ledger.
-  A fork records one permanent `stream_fork_reset` gap; repeats add no evidence.
-  The source records the same identity, stops capturing that stream, leaves producer buffers
-  (uptime/resource pending rows) untouched so their only copy survives, excludes its rows from
-  replay and delivery pages, and keeps the unacknowledged rows as evidence. Only the local signed
-  `xp-ops xp history-stream-reset` (`--apply --yes --expected-fingerprint`) may abandon them: one
-  SQLite transaction deletes that stream's rows below the target epoch, writes the new control
-  snapshot, and continues the stream at the receiver-suggested epoch with sequence zero and no
-  predecessor hash.
-  Any collector that missed an intermediate epoch accepts the same signed fresh chain as a
-  declared forward loss instead of retrying forever; retained-anchor handoff keeps one strict step.
-  The receiver clears the quarantine on that chain and never deletes or rewrites old-epoch
-  records. A tombstone reset also clears the durable marker mapping so the next capture re-emits
-  every deletion intent in the new epoch; `*-backfill-*` streams keep their own handoff path.
-- A persisted prefix recovery ledger requires XP 3.47.9 or newer.
-  Host upgrades reject older targets before downloads; rollback verifies the actual XP backup.
-  An incompatible or unverifiable backup preserves installed binaries, transaction backups,
-  diagnostics and current xp-ops protection. Container replacements honor the same reader floor.

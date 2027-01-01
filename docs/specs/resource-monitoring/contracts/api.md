@@ -1,4 +1,4 @@
-# Resource Monitoring API and stream contract
+# Resource Monitoring API and local buffer contract
 
 所有 external Resource Monitoring API 都在 admin token 保护的 `/api/admin` 管理面下。写请求沿用 Leader/follower
 转发与 revision conflict 语义；internal local API 只接受现有内部签名。
@@ -79,9 +79,9 @@
 - `GET /api/admin/nodes/:node_id/resources/history`
   - query：`metric=<name>`、可选 `role=<role?>`、`from=<unix>`、`to=<unix>`。
   - query：`resolution=auto|1m|15m|1h` 与 `limit=<1..1500>`。
-  - 从最完整健康的 ready History Repository 返回一个语义 Rollup series，并携带 `quality`、coverage、watermark、gaps、
-    freshness 与 `truncated`。
-  - 没有 ready Repository 时可返回本地 24 小时 minute 数据并标记 `local_only`；超出本地窗口不得伪造 history。
+  - 从节点本地 24 小时缓冲返回一个语义 Rollup series，并携带 `quality`、coverage、watermark、gaps、
+    freshness 与 `truncated`；远端节点经签名 mesh internal 路径读取，不可达时返回 `partial`。
+  - 默认时间范围为 24 小时；超出本地窗口不得伪造 history。
 - `GET /api/admin/resource-monitoring/policy`
   - 返回 revisioned cluster default 及显式 node/role overrides。
 - `PUT /api/admin/resource-monitoring/policy`
@@ -99,24 +99,21 @@
 - `GET /api/admin/_internal/nodes/resources/local/recent`
   - query：`metric=<name>`、可选 `role=<role?>` 与可选 `role_set=ingress-runtime-v1`。
   - 返回本节点的一个 bounded recent series；`role_set` 语义与 external recent 相同。
+- `GET /api/admin/_internal/nodes/resources/local/history`
+  - 从本节点 24 小时 Resource Store 返回一个语义 Rollup series；query 与 external history 相同。
+- `GET /api/admin/_internal/history-buffers/local`
+  - 返回本节点 `uptime`、`resource`、`tcp` 缓冲状态；仅接受签名内部请求。
 
-外部聚合只能调用这两个 internal route；它不能读取另一个节点的 Resource Store 文件。
+外部聚合只能调用这些 internal route；它不能读取另一个节点的 Resource Store 文件。
 
-## History stream
+## Local buffer status
 
-- schema ID 为 `resource_metrics.v1`，stream 为 `resource_metrics-v1`。
-- identity 是 `(source_node_id, source_epoch, stream, sequence)`；subject 是资源所属 node。
-- payload 的 `kind` 为 `rollup` 或 `capture_gap`。`rollup` 包含固定 Resource Domain、固定 role、bucket、
-  expected/captured sample count、数值 aggregates 与 field capability。 `capture_gap` 只含连续的已知 minute
-  范围和原因。
-- 紧凑 payload 的 role 前缀包含 `xp_proxy`（`pc`/`pr`/`pp`/`pi`/`po`/`pf`/`pt`）。仅当所有 Raft member 与所有
-  Ready History Repository 都报告 `admin.resource-monitoring.xp-proxy-role-v1` 时，source 才把该 role 写入
-  history；否则投递前剥离这些 key。
-  旧 Repository 必须继续只接收 legacy role key。
-- payload 超过当前 resolution 的 2 KiB、1 KiB 或 768 B 上限时，source 必须拒绝入队并报告
-  `resource_payload_budget_exceeded`；不得截断字段或添加动态压缩后例外。
-- Repository 按资源流专用 reducer 生成 15-minute 和 hour Rollup，保留数值、counter、capability 与 capture
-  completeness；不能退化为通用 hash-only aggregate。
+- `GET /api/admin/history-buffers` 与签名 internal local endpoint 返回每个可达节点的
+  `uptime`、`resource`、`tcp` 缓冲状态；不可达节点通过 `partial` 与 `unreachable_node_ids` 报告。
+- 状态包含 entries、bytes、capacity_entries、capacity_bytes、dropped_oldest_total、
+  dropped_oldest_bytes_total、last_drop_timestamp_seconds 与 retention_seconds。
+- `/api/metrics` 导出同名 `xp_history_buffer_*` 固定 gauge（`store="resource"` 对应本主题）；
+  不提供历史区间或业务历史指标。
 
 ## Alerts and events
 

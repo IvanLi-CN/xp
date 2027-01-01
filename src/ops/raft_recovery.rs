@@ -18,10 +18,10 @@ struct PersistedStateMachineMeta {
 }
 
 pub(crate) fn read_persisted_state(
-    storage: &crate::state::history_storage::HistoryStorage,
+    storage: &crate::local_state::LocalStateStorage,
 ) -> Result<crate::state::PersistedState, ExitError> {
     let Some(bytes) = storage
-        .read(crate::state::history_storage::STATE_KEY)
+        .read(crate::local_state::STATE_KEY)
         .map_err(|error| {
             ExitError::new(
                 5,
@@ -177,7 +177,7 @@ pub async fn run(paths: Paths, args: XpRecoverSingleNodeArgs) -> Result<(), Exit
     // Read the durable DesiredState without starting the service so the retired nodes can be
     // reported while `xp` is stopped. Recovery never rewrites it: these nodes may still serve user
     // traffic, and their endpoints must survive a later rejoin unchanged.
-    let desired_state_storage = crate::state::history_storage::HistoryStorage::open(&abs_data_dir);
+    let desired_state_storage = crate::local_state::LocalStateStorage::open(&abs_data_dir);
     let desired_state = read_persisted_state(&desired_state_storage)?;
     let retired_nodes = plan_retired_desired_state(&desired_state, &cluster_meta.node_id);
 

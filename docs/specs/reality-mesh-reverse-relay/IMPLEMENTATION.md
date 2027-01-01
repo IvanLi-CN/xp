@@ -18,11 +18,9 @@ or automatic restarts in the current release.
   state barrier is schema v13, and the coordinator refuses to write the first epoch until every
   voter advertises the assignment capability and at least one candidate reports signed Xray
   readiness plus a managed VLESS endpoint.
-- History repository direct sync uses the target node's public HTTPS `api_base_url` only; it never
-  probes or opens the assigned Reverse route or the legacy encrypted dynamic relay. Public failures
-  leave the durable checkpoint or outbox for the next bounded retry.
-  Control-plane fallback URL handling preserves the registered public endpoint for non-history
-  callers while keeping this history-specific HTTPS-only boundary explicit.
+- History Repository direct sync was removed by ADR 0062; local history fan-out uses signed
+  Mesh/internal paths and never probes or opens the assigned Reverse route or the legacy encrypted
+  dynamic relay.
 - Fresh joins and join retries return no `reverse_mesh_bootstrap` marker while Native Reverse is
   quarantined. They do not probe voters or write Reverse epoch/assignment state; existing durable
   assignment data remains untouched for diagnosis and future rework.

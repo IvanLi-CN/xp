@@ -28,24 +28,18 @@ use resource_monitoring_logic::{
 };
 pub use resource_monitoring_policy::{ResourcePolicy, ResourcePolicyOverride};
 use resource_monitoring_store::ResourceStore;
-pub use resource_monitoring_store::{ResourceCapacityError, resource_history_capacity_preflight};
 pub use resource_monitoring_targets::ManagedRuntimeTargets;
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 pub const MAX_SAMPLES: usize = 240;
-pub const RESOURCE_HISTORY_SCHEMA: &str = "resource_metrics.v1";
-pub const RESOURCE_HISTORY_STREAM: &str = "resource_metrics-v1";
 pub const RESOURCE_MINUTE_PAYLOAD_LIMIT: usize = 8 * 1024; // ~2 KiB baseline, keep headroom.
 pub const RESOURCE_15_MINUTE_PAYLOAD_LIMIT: usize = 1024;
 pub const RESOURCE_HOUR_PAYLOAD_LIMIT: usize = 768;
-pub const RESOURCE_HISTORY_PER_NODE_CAPACITY_BYTES: u64 = 82 * 1024 * 1024;
-pub const RESOURCE_HISTORY_MAX_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const CONTAINER_RUNTIME_IDENTITIES_FILE: &str = "resource-runtime-identities.json";
 pub const RESOURCE_XP_PROXY_ROLE_CAPABILITY: &str = "admin.resource-monitoring.xp-proxy-role-v1";
 pub const RESOURCE_SNAPSHOT_ROLE_SET_QUERY: &str = "role_set";
 pub const RESOURCE_SNAPSHOT_ROLE_SET_INGRESS_RUNTIME: &str = "ingress-runtime-v1";
 const RESOURCE_SAMPLE_TIMEOUT: Duration = Duration::from_millis(250);
-const MAX_LOCAL_ROLLUPS: usize = 1_440;
 const MAX_ALERT_TRANSITIONS: usize = 1_000;
 const RESOURCE_MINUTE_WINDOW_SECONDS: i64 = 14 * 24 * 60 * 60;
 const RESOURCE_15_MINUTE_WINDOW_SECONDS: i64 = 104 * 24 * 60 * 60;
@@ -678,9 +672,6 @@ impl ResourceMonitorHandle {
             (snapshot, rollup, alert_actions)
         };
         if let Some(rollup) = rollup {
-            // The local rollup table is what the panel reads; the journal is only a ship queue.
-            // A saturated journal must not mark capture suspended, because doing so left every
-            // chart permanently empty even though local history kept accumulating.
             let rollup_to_save = rollup.clone();
             let save_result = self
                 .with_store(move |store| {
@@ -691,8 +682,8 @@ impl ResourceMonitorHandle {
                 })
                 .await
                 .unwrap_or(Err(()));
-            // A journal that is still full after shedding means the local store itself is
-            // unhealthy, so let that keep the suspended marker.
+            // A local store write failure means capture cannot persist, so mark the sample
+            // suspended and keep a gap until a later rollup saves successfully.
             if save_result.is_err() {
                 let mut state = self.inner.write().await;
                 let was_suspended = state
@@ -923,40 +914,21 @@ impl ResourceMonitorHandle {
             .unwrap_or_default()
     }
 
-    pub async fn pending_rollups(&self, limit: usize) -> Vec<ResourceRollup> {
-        self.with_store(move |store| store.pending_rollups(limit).unwrap_or_default())
+    pub(crate) async fn buffer_status(&self) -> crate::history_buffer::HistoryBufferStatus {
+        self.with_store(|store| store.buffer_status().ok())
             .await
-            .unwrap_or_default()
-    }
-
-    pub async fn mark_rollups_enqueued(&self, buckets: &[i64]) {
-        if buckets.is_empty() {
-            return;
-        }
-        let buckets = buckets.to_vec();
-        let _ = self
-            .with_store(move |store| {
-                let _ = store.mark_rollups_enqueued(&buckets);
+            .flatten()
+            .unwrap_or_else(|| {
+                crate::history_buffer::status(
+                    crate::history_buffer::RESOURCE_STORE,
+                    0,
+                    0,
+                    crate::history_buffer::RESOURCE_MAX_ENTRIES,
+                    crate::history_buffer::RESOURCE_MAX_BYTES,
+                    crate::history_buffer::RESOURCE_RETENTION_SECONDS,
+                    crate::history_buffer::BufferDropStats::default(),
+                )
             })
-            .await;
-    }
-
-    pub async fn pending_gaps(&self, limit: usize) -> Vec<(i64, ResourceGap)> {
-        self.with_store(move |store| store.pending_gaps(limit).unwrap_or_default())
-            .await
-            .unwrap_or_default()
-    }
-
-    pub async fn mark_gaps_enqueued(&self, ids: &[i64]) {
-        if ids.is_empty() {
-            return;
-        }
-        let ids = ids.to_vec();
-        let _ = self
-            .with_store(move |store| {
-                let _ = store.mark_gaps_enqueued(&ids);
-            })
-            .await;
     }
 }
 

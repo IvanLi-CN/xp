@@ -15,7 +15,6 @@ mod download;
 use download::{download_to_path, upgrade_http_client};
 mod control_cutover;
 mod failure;
-mod history_compatibility;
 mod inputs;
 mod managed_runtimes;
 mod reexec;
@@ -309,8 +308,6 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
             ""
         }
     );
-
-    history_compatibility::ensure_target(&lock_data_dir, &release.tag_name)?;
 
     if mode == Mode::DryRun {
         if args.allow_internal_auth_v2_cutover {
@@ -647,7 +644,6 @@ async fn upgrade_xp(
 
     if (!is_test_root(paths.root()) || test_enable_service_restart()) && !restart_xp_service(paths)
     {
-        history_compatibility::ensure_rollback(&paths.map_abs(data_dir), backup)?;
         match crate::internal_auth_epoch::is_v2_epoch(data_dir) {
             Ok(true) => {
                 return Err(ExitError::new(

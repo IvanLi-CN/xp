@@ -257,7 +257,4 @@ pub(super) fn request_allows_public_gateway_retry(request: &MeshRequest) -> bool
         || request.method == reqwest::Method::OPTIONS
         || request.path_and_query.starts_with("/raft/")
         || request.path_and_query == "/api/admin/_internal/raft/client-write"
-        || request
-            .path_and_query
-            .starts_with("/api/admin/_internal/history-repository/")
 }

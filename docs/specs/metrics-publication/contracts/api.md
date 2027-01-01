@@ -151,7 +151,10 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   `write_bytes_per_second`、`fd_count`、`thread_count`）。`xp_metrics_capability` 内先按
   measurement 名称输出 domain 行，再按 `mount`、measurement 名称输出 filesystem 行；其余族的
   每条序列都是单值。上文的样本块是节选，不是连续输出。
-- `_total` 后缀只用于计数器；本主题没有计数器，因此所有指标都是 gauge。
+- `_total` 后缀只用于计数器；资源渲染器没有计数器，因此资源指标都是 gauge。
+- 资源渲染器只输出 gauge；`/api/metrics` 追加的本地历史缓冲指标中
+  `xp_history_buffer_dropped_oldest_total` 与 `xp_history_buffer_dropped_oldest_bytes_total`
+  为 counter，其余 5 个缓冲指标为 gauge。
 - 标签值转义 `\\`、`"`、`\n`；measurement 缺失即整条序列缺失。
 - 序列数有结构性上限 128：五个运行时角色加两个 filesystem 时 108 条，四个角色加一个
   filesystem 的典型节点 85 条；单个集群的总量是「可抓取节点数 × 128」，随节点数线性增长。
@@ -165,18 +168,18 @@ xp_runtime_rss_bytes{role="xp"} 21495808
   `not_managed` 且每个值取最宽形式时实测 13543 字节，低于 13.5 KiB（13824 字节）的资源渲染冻结上界；
   `/api/metrics` 追加状态卡片指标后的总响应上界为 46592 字节。
 
-## 历史导出预留
+## 本地历史缓冲指标
 
-本主题不实现历史导出。以下三条在本主题冻结，供后续从 History Repository 回放时遵守，避免与
-live 序列合流后静默算错。
+History Repository 已按 ADR 0062 移除。`/api/metrics` 仅增加以下固定、低基数 gauge，标签固定为
+`store`（`uptime`、`resource`、`tcp`），不带 `node`、用户、membership、IP 或 Endpoint 标签：
 
-1. `xp_history_*` 命名空间为回放与导入保留，永不复用 `xp_resource_*` 或 `xp_runtime_*`。
-   live 序列不带 `node`，回放序列必须带 `node`，同名 metric 的两种标签形状会让 `sum by`
-   把同一分钟计算两次。
-2. 回放系列必须带显式 `node` 与 `source`；同一时间窗内不得同时存在两个 `source`，dashboard
-   的变量查询与聚合必须带 `source` 过滤。
-3. 缺桶保持缺失，不写 0；完整性用 `xp_history_bucket_expected_samples` 与
-   `xp_history_bucket_captured_samples` 表达，与 live 的 capability 序列同构。
+1. `xp_history_buffer_entries`：当前缓冲条目数。
+2. `xp_history_buffer_bytes`：当前缓冲字节数。
+3. `xp_history_buffer_capacity_entries`：条目容量。
+4. `xp_history_buffer_capacity_bytes`：字节容量。
+5. `xp_history_buffer_dropped_oldest_total`：按最旧优先丢弃的累计条目数。
+6. `xp_history_buffer_dropped_oldest_bytes_total`：按最旧优先丢弃的累计字节数。
+7. `xp_history_buffer_last_drop_timestamp_seconds`：最近一次丢弃的 Unix 秒，无丢弃时为 0。
 
-运维边界：回放不得挂在 `/api/metrics` 或复用 scrape 凭据。那把只读凭据的撤销半径从当前快照
-扩大到全部历史。回放使用独立端点与独立凭据，或完全离线地用 `promtool tsdb create-blocks-from` 生成块后人工导入。
+这些序列是本地缓冲状态，不是业务历史导出；不提供历史区间、回放端点或独立回放凭据。
+管理面可通过 `GET /api/admin/history-buffers` 与签名 internal local endpoint 读取同样的状态。

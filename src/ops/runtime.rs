@@ -323,7 +323,7 @@ pub(crate) fn ensure_hysteria2_allows_runtime(
         return Err(unreadable(&"XP_DATA_DIR must be absolute"));
     }
     let data_dir = paths.map_abs(data_dir);
-    let Some(desired) = crate::state::history_storage::read_desired_state_for_downgrade(&data_dir)
+    let Some(desired) = crate::local_state::read_desired_state_for_downgrade(&data_dir)
         .map_err(|error| unreadable(&error))?
     else {
         return Ok(());
@@ -412,7 +412,7 @@ pub(crate) fn ensure_virtual_lan_allows_runtime(
         return Err(unreadable(&"XP_DATA_DIR must be absolute"));
     }
     let data_dir = paths.map_abs(data_dir);
-    let Some(desired) = crate::state::history_storage::read_desired_state_for_downgrade(&data_dir)
+    let Some(desired) = crate::local_state::read_desired_state_for_downgrade(&data_dir)
         .map_err(|error| unreadable(&error))?
     else {
         return Ok(());

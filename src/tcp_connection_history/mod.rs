@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Config,
     domain::{Endpoint, EndpointKind},
+    history_buffer::{self, TCP_MAX_BYTES, TCP_MAX_ENTRIES, TCP_RETENTION_SECONDS, TCP_STORE},
     sqlite_maintenance::{DRAIN_VACUUM_PAGES, INCREMENTAL_VACUUM_PAGES, maintain_local_sqlite},
     tcp_connection_usage::{
         PersistedTcpConnectionUsage, TcpConnectionMinuteSample, TcpConnectionUsageWarning,
@@ -18,12 +19,9 @@ use crate::{
 };
 
 mod collector;
-#[cfg(test)]
-mod daily_publish_tests;
 mod rollup;
 #[cfg(test)]
 mod test_support;
-mod wire;
 
 pub use collector::{
     ControlListener, ProcTcpRow, collect_full_site_minute, control_listeners, resolve_runtime_uids,
@@ -31,12 +29,6 @@ pub use collector::{
 pub use rollup::{
     Point, PointSeries, Resolution, aggregate_points, floor_bucket, load_rollups, minute_series,
 };
-pub use wire::{
-    DailyBucketPayload, REPOSITORY_CAPABILITY, REPOSITORY_RETENTION_DAYS,
-    TCP_CONNECTION_HISTORY_SCHEMA, TCP_CONNECTION_HISTORY_STREAM, daily_payload_from_series,
-    daily_record_key, parse_daily_payload, series_from_daily_payloads,
-};
-
 pub const MINUTES_WINDOW: usize = 7 * 24 * 60;
 pub const MAX_ESTABLISHED_TCP_CONNECTIONS: usize = 16_384;
 const STORE_FILE: &str = "tcp_connections.sqlite3";
@@ -195,7 +187,6 @@ impl TcpConnectionHistoryStore {
                  samples_actual INTEGER NOT NULL,
                  truncated INTEGER NOT NULL,
                  partial INTEGER NOT NULL,
-                 delivered INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (node_id, resolution, bucket_unix, class, subject)
              );
              CREATE INDEX IF NOT EXISTS rollup_lookup
@@ -205,6 +196,7 @@ impl TcpConnectionHistoryStore {
                  value TEXT NOT NULL
              );",
         )?;
+        history_buffer::ensure_stats_table(&conn)?;
         Ok(Self {
             conn,
             data_dir: data_dir.to_path_buf(),
@@ -276,6 +268,7 @@ impl TcpConnectionHistoryStore {
             params![node_id, cutoff],
         )?;
         tx.commit()?;
+        enforce_buffer_cap(&mut self.conn, &self.data_dir, minute.timestamp())?;
         Ok(())
     }
 
@@ -469,14 +462,6 @@ impl TcpConnectionHistoryStore {
             let series = aggregate_points(&raw, resolution, bucket_start, bucket_end);
 
             let tx = self.conn.transaction()?;
-            let was_delivered: i64 = tx
-                .query_row(
-                    "SELECT MAX(delivered) FROM rollup_bucket
-                     WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix = ?3",
-                    params![node_id, resolution.as_str(), bucket_start.timestamp()],
-                    |row| row.get::<_, Option<i64>>(0),
-                )?
-                .unwrap_or(0);
             tx.execute(
                 "DELETE FROM rollup_bucket
                  WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix = ?3",
@@ -486,8 +471,8 @@ impl TcpConnectionHistoryStore {
                 let mut insert = tx.prepare(
                     "INSERT INTO rollup_bucket
                      (node_id, resolution, bucket_unix, class, subject, min, avg, max,
-                      samples_expected, samples_actual, truncated, partial, delivered)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                      samples_expected, samples_actual, truncated, partial)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )?;
                 let mut write_points =
                     |class: &str, subject: &str, points: &[Point]| -> Result<(), rusqlite::Error> {
@@ -505,7 +490,6 @@ impl TcpConnectionHistoryStore {
                                 i64::from(point.samples_actual),
                                 point.truncated as i64,
                                 point.partial as i64,
-                                was_delivered
                             ])?;
                         }
                         Ok(())
@@ -529,6 +513,7 @@ impl TcpConnectionHistoryStore {
             )?;
             tx.commit()?;
         }
+        enforce_buffer_cap(&mut self.conn, &self.data_dir, minute.timestamp())?;
         Ok(())
     }
 
@@ -552,40 +537,21 @@ impl TcpConnectionHistoryStore {
         Ok(pages.max(0) as u64 * page_size.max(0) as u64)
     }
 
-    /// Only completed UTC days are published. Publishing the current day would send a payload
-    /// that changes every minute under the same record key.
-    pub fn pending_daily_buckets(
+    pub(crate) fn buffer_status(
         &self,
-        node_id: &str,
-        limit: usize,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<i64>, TcpConnectionHistoryError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT bucket_unix FROM rollup_bucket
-             WHERE node_id = ?1 AND resolution = 'daily' AND delivered = 0
-               AND bucket_unix + 86400 <= ?3
-             ORDER BY bucket_unix LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(
-            params![node_id, limit as i64, floor_minute(now).timestamp()],
-            |row| row.get::<_, i64>(0),
-        )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub fn mark_daily_buckets_delivered(
-        &self,
-        node_id: &str,
-        buckets: &[i64],
-    ) -> Result<(), TcpConnectionHistoryError> {
-        let mut stmt = self.conn.prepare(
-            "UPDATE rollup_bucket SET delivered = 1
-             WHERE node_id = ?1 AND resolution = 'daily' AND bucket_unix = ?2",
-        )?;
-        for bucket in buckets {
-            stmt.execute(params![node_id, bucket])?;
-        }
-        Ok(())
+    ) -> Result<history_buffer::HistoryBufferStatus, TcpConnectionHistoryError> {
+        let entries = tcp_buffer_entries(&self.conn)?;
+        let bytes = self.raw_bytes()?;
+        let stats = history_buffer::load_stats(&self.conn)?;
+        Ok(history_buffer::status(
+            TCP_STORE,
+            entries,
+            bytes,
+            TCP_MAX_ENTRIES,
+            TCP_MAX_BYTES,
+            TCP_RETENTION_SECONDS,
+            stats,
+        ))
     }
 
     pub fn has_minute(
@@ -603,6 +569,101 @@ impl TcpConnectionHistoryStore {
             .optional()?;
         Ok(exists.is_some())
     }
+}
+
+pub(crate) fn local_buffer_status(
+    data_dir: &Path,
+) -> Result<history_buffer::HistoryBufferStatus, TcpConnectionHistoryError> {
+    TcpConnectionHistoryStore::open(data_dir)?.buffer_status()
+}
+
+fn tcp_buffer_entries(connection: &Connection) -> Result<u64, rusqlite::Error> {
+    let count: i64 = connection.query_row(
+        "SELECT (SELECT COUNT(*) FROM minute_header)
+              + (SELECT COUNT(*) FROM minute_subject)
+              + (SELECT COUNT(*) FROM rollup_bucket)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(count).unwrap_or(u64::MAX))
+}
+
+fn tcp_buffer_bytes(connection: &Connection) -> Result<u64, rusqlite::Error> {
+    let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    Ok(pages.max(0) as u64 * page_size.max(0) as u64)
+}
+
+fn enforce_buffer_cap(
+    connection: &mut Connection,
+    data_dir: &Path,
+    now_unix_seconds: i64,
+) -> Result<(), rusqlite::Error> {
+    let mut dropped_entries = 0_u64;
+    let mut dropped_bytes = 0_u64;
+    loop {
+        let entries = tcp_buffer_entries(connection)?;
+        let bytes = tcp_buffer_bytes(connection)?;
+        if entries <= TCP_MAX_ENTRIES && bytes <= TCP_MAX_BYTES {
+            break;
+        }
+        let entry_excess = entries.saturating_sub(TCP_MAX_ENTRIES);
+        let batch = if bytes <= TCP_MAX_BYTES && entry_excess > 0 {
+            entry_excess.min(64) as i64
+        } else {
+            64
+        };
+        let victims = {
+            let mut statement = connection.prepare(
+                "SELECT node_id, minute_unix FROM minute_header
+                 ORDER BY minute_unix ASC, node_id ASC LIMIT ?1",
+            )?;
+            statement
+                .query_map([batch], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if victims.is_empty() {
+            let dropped_rollups = connection.execute(
+                "DELETE FROM rollup_bucket WHERE rowid IN (
+                    SELECT rowid FROM rollup_bucket
+                    ORDER BY bucket_unix ASC, node_id ASC LIMIT ?1
+                 )",
+                params![batch],
+            )?;
+            if dropped_rollups == 0 {
+                break;
+            }
+            dropped_entries = dropped_entries.saturating_add(dropped_rollups as u64);
+            continue;
+        }
+        let transaction = connection.transaction()?;
+        for (node_id, minute_unix) in &victims {
+            let subjects = transaction.execute(
+                "DELETE FROM minute_subject WHERE node_id = ?1 AND minute_unix = ?2",
+                params![node_id, minute_unix],
+            )?;
+            let headers = transaction.execute(
+                "DELETE FROM minute_header WHERE node_id = ?1 AND minute_unix = ?2",
+                params![node_id, minute_unix],
+            )?;
+            dropped_entries = dropped_entries
+                .saturating_add(subjects as u64)
+                .saturating_add(headers as u64);
+        }
+        transaction.commit()?;
+        let before_vacuum = tcp_buffer_bytes(connection)?;
+        let _ = maintain_local_sqlite(connection, data_dir, DRAIN_VACUUM_PAGES, false);
+        let after_vacuum = tcp_buffer_bytes(connection)?;
+        dropped_bytes = dropped_bytes.saturating_add(before_vacuum.saturating_sub(after_vacuum));
+    }
+    history_buffer::record_drop(
+        connection,
+        dropped_entries,
+        dropped_bytes,
+        u64::try_from(now_unix_seconds).unwrap_or(0),
+    )
 }
 
 #[derive(Debug)]
@@ -713,44 +774,6 @@ pub fn sample_connections_minute(
             }),
         },
     }
-}
-
-/// Reads at most `limit` undelivered daily buckets and renders their repository payloads.
-pub fn pending_daily_payloads(
-    data_dir: &Path,
-    node_id: &str,
-    limit: usize,
-) -> Result<Vec<(i64, serde_json::Value)>, TcpConnectionHistoryError> {
-    let store = TcpConnectionHistoryStore::open(data_dir)?;
-    let buckets = store.pending_daily_buckets(node_id, limit, Utc::now())?;
-    let mut payloads = Vec::with_capacity(buckets.len());
-    for bucket in buckets {
-        let Some(start) = DateTime::from_timestamp(bucket, 0) else {
-            continue;
-        };
-        let end = start + Duration::days(1) - Duration::minutes(1);
-        let series = store.load_rollup_series(node_id, Resolution::Daily, start, end)?;
-        let Some(payload) = daily_payload_from_series(&series, start) else {
-            continue;
-        };
-        payloads.push((
-            bucket,
-            serde_json::to_value(payload)
-                .map_err(|err| TcpConnectionHistoryError::Unsupported(err.to_string()))?,
-        ));
-    }
-    Ok(payloads)
-}
-
-pub fn mark_daily_payloads_delivered(
-    data_dir: &Path,
-    node_id: &str,
-    buckets: &[i64],
-) -> Result<(), TcpConnectionHistoryError> {
-    if buckets.is_empty() {
-        return Ok(());
-    }
-    TcpConnectionHistoryStore::open(data_dir)?.mark_daily_buckets_delivered(node_id, buckets)
 }
 
 /// Query-time subject filter built from the Raft-backed deleted-endpoints registry.

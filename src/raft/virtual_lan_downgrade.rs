@@ -117,7 +117,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>
 
 pub(crate) fn inspect(data_dir: &Path) -> anyhow::Result<VirtualLanResidue> {
     let paths = StorePaths::new(data_dir);
-    let live = crate::state::history_storage::read_desired_state_for_downgrade(data_dir)?
+    let live = crate::local_state::read_desired_state_for_downgrade(data_dir)?
         .map(|bytes| serde_json::from_slice::<State>(&bytes))
         .transpose()
         .context("read persisted DesiredState")?

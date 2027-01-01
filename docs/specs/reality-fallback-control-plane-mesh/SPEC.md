@@ -170,7 +170,7 @@
   `direct_validation` 仅为 admission 诊断且 MUST NOT 覆盖它；public fallback probe 成功 MUST NOT
   使 Direct 路径显示为 healthy，也 MUST NOT 覆盖 active path。
 - **REQ-CONNECTION-BUDGET**: 无 Direct Mesh 资格时，稳态控制面连接 MUST 只包含 leader Raft
-  outbound 和必要的 history source→repository；不得为 public probe 维持每 peer 常驻连接。
+  outbound；不得为 public probe 维持每 peer 常驻连接。
 
 ## 传输与幂等
 

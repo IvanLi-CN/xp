@@ -2,33 +2,33 @@ use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::{Extension, Path},
+    extract::{Extension, Path, Query},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    state::history_repository::{query::Completeness, replica::RepositoryHistoryQueryResponse},
-    uptime_monitor::{
-        CurrentStatus, Observation, ServiceMonitor, UPTIME_HISTORY_SCHEMA, UptimeHistoryPayload,
-        status_is_stale,
-    },
+    uptime_monitor::{CurrentStatus, Observation, ServiceMonitor, status_is_stale},
     uptime_runtime::CaptureState,
 };
 
 use super::history::{latest_complete_slot_status, status_for};
-use super::{ApiError, AppState, HistoryQuality, ObserverStatus, ServiceMonitorStatusResponse};
+use super::{
+    ApiError, AppState, HistoryQuality, MAX_HISTORY_POINTS, ObserverStatus,
+    ServiceMonitorStatusResponse,
+};
+use crate::http::{InternalSignatureAuth, mesh, send_mesh_internal_read};
 
 pub(super) struct MonitorStatusSnapshot {
     pub(super) quality: HistoryQuality,
     pub(super) latest: Option<Observation>,
     pub(super) latest_by_observer: BTreeMap<String, Observation>,
     pub(super) observer_node_ids: Vec<String>,
+    pub(super) unreachable_node_ids: Vec<String>,
     pub(super) status: CurrentStatus,
     pub(super) stale: bool,
 }
 
-/// Computes the cluster-wide monitor status from the merged repository and local observations of
-/// the newest complete slot. The status endpoint and the monitor list share this so a list entry
-/// never reports one node's local probe result as the cluster status.
+/// Computes monitor status from the newest complete slot across every reachable observer.
 pub(super) async fn monitor_status_snapshot(
     state: &AppState,
     monitor: &ServiceMonitor,
@@ -37,45 +37,89 @@ pub(super) async fn monitor_status_snapshot(
 ) -> Result<MonitorStatusSnapshot, ApiError> {
     let observer_node_ids = super::observer_node_ids(state, monitor).await;
     let start = now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2));
-    let repository = super::super::history_repository::query_service_monitor_history(
-        state,
-        &monitor.monitor_id,
-        start,
-        now,
-    )
-    .await
-    .ok();
-    let local_observations = state
+    let local_node_id = state.cluster.node_id.clone();
+    let mut observations = state
         .uptime
         .observations(
             &monitor.monitor_id,
             start,
             now,
-            super::MAX_HISTORY_POINTS.saturating_mul(32),
+            MAX_HISTORY_POINTS.saturating_mul(32),
         )
         .await
         .map_err(super::storage_error)?;
-    Ok(monitor_status_snapshot_from_parts(
+    let remote_observer_ids = observer_node_ids
+        .iter()
+        .filter(|node_id| **node_id != local_node_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut unreachable_node_ids = Vec::new();
+    if !remote_observer_ids.is_empty() {
+        let nodes = {
+            let store = state.store.lock().await;
+            store.list_nodes()
+        };
+        for node_id in &remote_observer_ids {
+            let Some(node) = nodes.iter().find(|node| &node.node_id == node_id) else {
+                unreachable_node_ids.push(node_id.clone());
+                continue;
+            };
+            let path = format!(
+                "/api/admin/_internal/monitors/{}/observations/local?start={}&end={}",
+                monitor.monitor_id, start, now
+            );
+            let response = send_mesh_internal_read(
+                state,
+                &state.mesh_client,
+                node,
+                path,
+                mesh::PEER_READ_FIRST_BYTE_BUDGET,
+            )
+            .await;
+            match response {
+                Ok(response) if response.status().is_success() => {
+                    match response.json::<LocalMonitorObservationsResponse>().await {
+                        Ok(payload)
+                            if payload.monitor_id == monitor.monitor_id
+                                && payload.node_id == *node_id =>
+                        {
+                            observations.extend(payload.observations);
+                        }
+                        _ => unreachable_node_ids.push(node_id.clone()),
+                    }
+                }
+                _ => unreachable_node_ids.push(node_id.clone()),
+            }
+        }
+    }
+    unreachable_node_ids.sort();
+    unreachable_node_ids.dedup();
+    let quality = if remote_observer_ids.is_empty() {
+        HistoryQuality::LocalOnly
+    } else if unreachable_node_ids.is_empty() {
+        HistoryQuality::Complete
+    } else {
+        HistoryQuality::Partial
+    };
+    Ok(monitor_status_snapshot_from_parts_with_quality(
         monitor,
         now,
         capture,
         observer_node_ids,
-        repository.as_ref(),
-        &local_observations,
+        &observations,
+        quality,
+        unreachable_node_ids,
     ))
 }
 
-/// Shared by the status endpoint and the monitor list: merges repository records with local
-/// observations, then decides the current status from the newest complete slot. `quality` stays
-/// `local_only` when no repository history is configured; an incomplete latest slot only
-/// downgrades readable repository history to `partial`.
-pub(super) fn monitor_status_snapshot_from_parts(
+fn monitor_status_snapshot_from_parts_with_quality(
     monitor: &ServiceMonitor,
     now: u64,
     capture: CaptureState,
     observer_node_ids: Vec<String>,
-    repository: Option<&RepositoryHistoryQueryResponse>,
     local_observations: &[Observation],
+    initial_quality: HistoryQuality,
+    unreachable_node_ids: Vec<String>,
 ) -> MonitorStatusSnapshot {
     let start = now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2));
     let local_in_window = local_observations
@@ -85,8 +129,9 @@ pub(super) fn monitor_status_snapshot_from_parts(
                 && observation.observed_at_unix_seconds <= now
         })
         .cloned();
-    let (mut quality, latest_by_observer, recent_observations) =
-        merged_status_observations(monitor, repository, local_in_window);
+    let (_, latest_by_observer, recent_observations) =
+        merged_status_observations(monitor, local_in_window);
+    let mut quality = initial_quality;
     let latest = observer_node_ids
         .iter()
         .filter_map(|node_id| latest_by_observer.get(node_id))
@@ -114,6 +159,7 @@ pub(super) fn monitor_status_snapshot_from_parts(
         latest,
         latest_by_observer,
         observer_node_ids,
+        unreachable_node_ids,
         status,
         stale,
     }
@@ -154,6 +200,8 @@ pub(super) async fn admin_get_service_monitor_status(
         })
         .collect::<Vec<_>>();
     Ok(Json(ServiceMonitorStatusResponse {
+        partial: !snapshot.unreachable_node_ids.is_empty(),
+        unreachable_node_ids: snapshot.unreachable_node_ids.clone(),
         freshness_seconds: snapshot
             .latest
             .as_ref()
@@ -167,9 +215,50 @@ pub(super) async fn admin_get_service_monitor_status(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct LocalMonitorObservationsQuery {
+    start: u64,
+    end: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct LocalMonitorObservationsResponse {
+    pub monitor_id: String,
+    pub node_id: String,
+    pub observations: Vec<Observation>,
+}
+
+pub(super) async fn admin_internal_local_monitor_observations(
+    Extension(state): Extension<AppState>,
+    Path(monitor_id): Path<String>,
+    Query(query): Query<LocalMonitorObservationsQuery>,
+    internal: Option<Extension<InternalSignatureAuth>>,
+) -> Result<Json<LocalMonitorObservationsResponse>, ApiError> {
+    if internal.is_none() {
+        return Err(ApiError::unauthorized("internal auth required"));
+    }
+    if query.start > query.end {
+        return Err(ApiError::invalid_request("start must not be after end"));
+    }
+    let observations = state
+        .uptime
+        .observations(
+            &monitor_id,
+            query.start,
+            query.end,
+            MAX_HISTORY_POINTS.saturating_mul(32),
+        )
+        .await
+        .map_err(super::storage_error)?;
+    Ok(Json(LocalMonitorObservationsResponse {
+        monitor_id,
+        node_id: state.cluster.node_id.clone(),
+        observations,
+    }))
+}
+
 fn merged_status_observations(
     monitor: &ServiceMonitor,
-    repository: Option<&RepositoryHistoryQueryResponse>,
     local_observations: impl IntoIterator<Item = Observation>,
 ) -> (
     HistoryQuality,
@@ -178,35 +267,7 @@ fn merged_status_observations(
 ) {
     let mut latest_by_observer = BTreeMap::new();
     let mut observations_by_key = BTreeMap::new();
-    let mut quality = HistoryQuality::LocalOnly;
-    if let Some(repository) = repository {
-        quality = history_quality(repository.plan().completeness());
-        if repository.records_truncated() {
-            quality = HistoryQuality::Partial;
-        }
-        if repository.plan().completeness() != Completeness::LocalOnly {
-            for record in repository.records() {
-                if record.schema_id() != UPTIME_HISTORY_SCHEMA {
-                    continue;
-                }
-                let Ok(payload) = serde_json::from_slice::<UptimeHistoryPayload>(record.payload())
-                else {
-                    continue;
-                };
-                if payload.ad_hoc {
-                    continue;
-                }
-                if let Some(observation) = payload.latest_observation {
-                    insert_status_observation(
-                        &mut latest_by_observer,
-                        &mut observations_by_key,
-                        &monitor.monitor_id,
-                        observation,
-                    );
-                }
-            }
-        }
-    }
+    let quality = HistoryQuality::LocalOnly;
     for observation in local_observations {
         insert_status_observation(
             &mut latest_by_observer,
@@ -258,13 +319,5 @@ pub(super) fn insert_latest_observation(
         });
     if should_replace {
         latest_by_observer.insert(observation.observer_node_id.clone(), observation);
-    }
-}
-
-pub(super) fn history_quality(completeness: Completeness) -> HistoryQuality {
-    match completeness {
-        Completeness::Complete => HistoryQuality::Complete,
-        Completeness::Partial => HistoryQuality::Partial,
-        Completeness::LocalOnly => HistoryQuality::LocalOnly,
     }
 }

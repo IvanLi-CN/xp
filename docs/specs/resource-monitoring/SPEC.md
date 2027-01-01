@@ -4,8 +4,8 @@
 
 ## 背景 / 问题陈述
 
-XP 当前可观测节点运行状态、服务可用性、流量与 TCP 连接数，但不能回答托管运行栈或其所在执行边界是否受到 CPU、内存、磁盘容量或 I/O 压力。已有 History
-Repository 能安全保存有界、签名的长期历史，但其通用聚合器不会保留资源数值的语义。
+XP 当前可观测节点运行状态、服务可用性、流量与 TCP 连接数，但不能回答托管运行栈或其所在执行边界是否受到 CPU、内存、磁盘容量或 I/O 压力。
+资源历史必须保留数值语义并保持本地有界，不依赖已移除的 History Repository。
 
 资源监控必须同时适用于 host-managed systemd、OpenRC 与官方单镜像 Docker/Compose 节点，且不能用高频写入、无限标签、无限 backlog 或新增
 root 常驻服务来解决可观测性问题。
@@ -15,16 +15,16 @@ root 常驻服务来解决可观测性问题。
 ### Goals
 
 - 持续观测每个节点的 Resource Domain 与 Managed Runtime Stack 的固定资源指标。
-- 提供当前快照、短期高分辨率趋势、长期语义 Rollup、质量信息与站内 Resource Alert。
-- 通过受限的 Source Delivery Journal 和 History Repository 保存长期历史，不写入 Raft。
+- 提供当前快照、短期高分辨率趋势、24 小时本地分钟 Rollup、质量信息与站内 Resource Alert。
+- 通过有界本地历史缓冲区保存 24 小时分钟 Rollup，不写入 Raft。
 - 对权限、内核、cgroup 或文件系统限制明确返回 `supported`、`partial` 或 `unsupported`。
 - 在资源紧张的节点上保持采样、内存、磁盘和网络成本有界。
 
 ### Non-goals
 
 - 不提供任意进程选择、任意 label、任意查询、外部 TSDB 或脚本执行。
-- 不提供无限制指标平台；有界的只读抓取出口由 `metrics-publication` 主题单独定义，且只发布
-  当前 Resource Sample，不发布本主题的 Rollup、分钟桶或历史区间。
+- 不提供无限制指标平台；有界的只读抓取出口由 `metrics-publication` 主题单独定义，发布
+  当前 Resource Sample 与固定本地缓冲 gauge，不发布本主题的历史区间查询。
 - 不收集任意第三方进程、完整命令行、环境变量、网络五元组或重复的业务流量统计。
 - 不新增 XP 控制的 root daemon、sudo、doas、polkit 或自动提权路径。
 - 不把 15 秒原始样本长期持久化、跨升级回填，或在容量不足时静默缩短留存。
@@ -37,7 +37,7 @@ root 常驻服务来解决可观测性问题。
 - Linux Resource Domain 的 CPU、内存、Swap、文件系统容量/inode、可归属磁盘 I/O 与 I/O wait。
 - `xp`、当前 ingress runtime（`xray` 或 `xp_proxy`）、cloudflared、XP-owned canary 四个固定运行角色的
   CPU、RSS、PSS、I/O、FD、线程指标及字段级 Measurement Capability。
-- 每 15 秒采样、内存环形窗口、分钟/15 分钟/小时语义 Rollup、SQLite 持久化、History Repository 投递与容量护栏。
+- 每 15 秒采样、内存环形窗口、分钟/15 分钟/小时语义 Rollup、SQLite 本地 24 小时持久化与有界缓冲区。
 - 集群资源总览、节点 Resources Tab、专用 API、历史质量和站内 Resource Alert。
 - 集群默认阈值及显式 node/role override、滚动升级兼容和三种一等部署形态。
 
@@ -159,34 +159,29 @@ root 常驻服务来解决可观测性问题。
 - 最近 240 个 15 秒样本仅保留在内存中，提供约一小时的短期趋势；进程重启后不伪造或回填该窗口。
 - 每个 UTC 分钟生成一个 Resource Rollup，记录该分钟预期与实际样本数。gauge 保留 `min`、`mean`、`max`、`last`，counter 保留安全
   delta，capability 保留最差状态。
-- `${XP_DATA_DIR}/resource_metrics.sqlite3` 使用 WAL，只保存分钟 Rollup、持久 capture gap
-  与 Resource Alert 状态；不得保存 15 秒原始样本。新库启用 `auto_vacuum = INCREMENTAL`，配置
+- `${XP_DATA_DIR}/resource_metrics.sqlite3` 使用 WAL，只保存 24 小时分钟 Rollup、持久 capture gap、
+  丢弃统计与 Resource Alert 状态；不得保存 15 秒原始样本。新库启用 `auto_vacuum = INCREMENTAL`，配置
   `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB` 与 64 页有界增量 vacuum；启动打开
   不执行阻塞式 `VACUUM`。存量 `NONE` 库仅在周期性 Rollup、gap 或 alert 写入后且满足
   `live_bytes <= 32 MiB` 与双目录可用空间 `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM`
-  切换。异步投递确认跳过空批次，仅执行 64 页有界增量回收，不触发整库 `VACUUM`。
-- 已确认 Rollup 仅在本地保留 24 小时，未确认 Rollup 仍受 source journal 上限约束。每节点 Resource Alert transition 最多保留
-  30 天或 1,000 条，以先到者为准。
+  切换。周期性维护仅执行 64 页有界增量回收，不触发整库 `VACUUM`。
+- 本地 Rollup 保留 24 小时；每节点 Resource Alert transition 最多保留 30 天或 1,000 条，以先到者为准。
 - Resource Store 的失败不得影响 XP、Xray、cloudflared、Raft、join 或升级。
 
-#### History, retention, and pressure
+#### Local history buffer, retention, and pressure
 
-- 每个节点每分钟最多向 `resource_metrics.v1` Resource History Stream 投递一个 Rollup。它复用现有 Source Delivery
-  Journal 的签名、cursor、ACK、固定页与 oldest-first drain 行为。
-- Resource History Stream 必须有专用 reducer；它不能使用会把资源 payload 简化为 hash 和 record count 的通用 reducer。
-  15 分钟与小时 Rollup 必须保留 min/mean/max/last、counter delta、capability 和预期/实际采样数。
-- minute payload 最大为 2 KiB canonical，15-minute payload 最大为 1 KiB，hour payload 最大为 768 B。固定角色、
-  固定文件系统、无动态 label 是这些上限的前提。
-- 保留窗口依次为 14 天 minute、随后 90 天 15-minute、随后 365 天 hour。每节点最大有效载荷约 54 MiB；为 SQLite 索引、WAL 和元数据预留
-  50% 后，容量计划按 82 MiB/节点计算。
-- Resource History Stream 的配额为 `min(4 GiB, History Repository quota 的 40%)`。在新增节点、启用仓库或恢复历史写入前，
-  系统必须以 82 MiB 乘以可采集节点数进行预检。预检失败必须返回容量拒绝，而不是缩短 retention 或丢弃旧数据。
-- 本地未确认资源 history journal 的上限是 32 MiB 或 10,000 条，以先到者为准。达到上限、Resource Store 不可写或仓库拒绝容量时进入
-  Resource Capture Suspension。
-- Capture Suspension 期间当前内存样本继续更新，长期历史明确为 `partial`。恢复后以最后成功持久化的 minute 与首个恢复 minute 推导并写入一个有界
-  gap，不能把缺失区间表示为零。
+- Resource Store 是本地有界历史缓冲区：最多 1,440 条分钟 Rollup 或 64 MiB，保留窗口 24 小时。
+  达到任一上限时按 bucket 删除最旧记录并继续采集；不再有 enqueued/delivered/ACK 或 capture
+  suspension 语义。
+- 丢弃不是采集 gap；每次丢弃持久累加 `history_buffer_stats` 的条目数、字节数与最后丢弃时间。
+  查询按实际 coverage 标记 `partial`；gap 只表示真实采集失败（例如采样超时或 Resource Store
+  不可写）。
+- 当前内存样本与 24 小时分钟 Rollup 保留 min/mean/max/last、counter delta、capability 和预期/实际
+  采样数；15 分钟/小时查询从本地分钟 Rollup 聚合。Web 默认查询 24 小时，且绝不查询 Prometheus。
 - 历史查询必须返回 `complete`、`partial` 或 `local_only`，并包含 coverage、watermark、gap、freshness、
-  source/Repository capability 和响应是否截断。
+  capability 和响应是否截断；远端节点不可达时返回 `partial`。
+- 缓冲状态通过 `GET /api/admin/history-buffers` 与签名 mesh internal local endpoint 暴露；
+  `/api/metrics` 只增加固定 `xp_history_buffer_*` gauge，`store="resource"`。
 
 #### Alerts and policy
 
@@ -195,7 +190,8 @@ root 常驻服务来解决可观测性问题。
 - 默认 Domain CPU busy：`>=85%` 持续 10 分钟为 warning，`>=95%` 持续 5 分钟为 critical。
 - 默认 Domain 可用内存：`<=10%` 持续 10 分钟为 warning，`<=5%` 持续 5 分钟为 critical。
 - root/`XP_DATA_DIR` 空间或 inode 使用率 `>=85%` 为 warning，`>=95%` 为 critical。
-- 可读的 I/O wait `>=20%` 持续 10 分钟为 warning。Resource Capture Suspension 是 warning。
+- 可读的 I/O wait `>=20%` 持续 10 分钟为 warning。真实的 Resource Store/采样捕获失败是 warning；
+  缓冲区满并丢弃最旧记录本身不触发 capture suspension。
 - XP role 的 `pss_bytes` rollup 最大值 `>=28 MiB` 持续 1 分钟为 warning，`>=32 MiB` 持续
   1 分钟为 critical；该 safety alert 不进入 Resource Policy 写入面，也不得触发自动重启。
 - 每角色资源阈值默认关闭，只有存在 cgroup limit 或管理员显式 role override 时才可启用。
@@ -208,8 +204,8 @@ root 常驻服务来解决可观测性问题。
 - 资源 current、history 和 policy API 的字段、错误与认证以 `./contracts/api.md` 为准。
 - 集群 current 聚合遵循现有 internal signature fan-out：不可达节点返回 `partial` 与 `unreachable_nodes`，
   可达节点结果继续返回。
-- 历史由专用 Resource History API 从最完整健康的 ready History Repository 查询；不得让 Web 解释 generic `unknown[]`
-  Repository records 或扫描所有 schema。
+- 历史由专用 Resource History API 从节点本地 24 小时缓冲读取；远端节点经既有签名 mesh internal
+  路径读取，不可达时返回 `partial`；不得让 Web 解释 generic `unknown[]` records 或扫描所有 schema。
 - Web 提供集群资源总览与 Node Details 的 Resources Tab。当前值每 15 秒轮询，历史每 30 秒轮询；不通过 SSE 传输 15 秒原始样本。
 - Node Details Resources Tab 的 current 与每个 history query 在失败后暂停自身自动轮询；只有该 query 成功 refetch 后才恢复正常轮询。
   资源快照只在当前页面会话中保留，不写入浏览器离线缓存或其他资源数据持久化。
@@ -235,11 +231,9 @@ root 常驻服务来解决可观测性问题。
   down/degraded。没有历史回填，采样从新二进制首次成功 tick 后开始。
 - `role_set=ingress-runtime-v1` 是 current snapshot 的显式 opt-in；未携带它的请求只返回 legacy 四角色形状（xp-proxy
   节点以 `xray not_managed` 表示），因此旧 Web 与旧 XP 不解析 `xp_proxy`。新 Web 只在携带该参数时接收 `xp_proxy`。
-- 跨版本集群中，`xp_proxy` history metric key 只在所有 Raft member 与所有 Ready History Repository
-  都通过 `admin.resource-monitoring.xp-proxy-role-v1` 能力报告后写入 signed Resource History Stream；在此之前，
-  携带 `role_set=ingress-runtime-v1` 的 current 与任意 recent 请求仍显示 `xp_proxy`，但投递到旧
-  Repository 的 rollup 必须剥离该 role 的 key，
-  避免旧解码器拒绝整条记录。
+- `xp_proxy` history metric key 保存在本地 Resource Store；携带 `role_set=ingress-runtime-v1` 的
+  current 与 recent 请求显示 `xp_proxy`。跨版本策略变更仍由
+  `admin.resource-monitoring.xp-proxy-role-v1` 能力与 voter barrier 约束。
 - 含 `xp_proxy` role override 的 Resource Policy 只能在所有 voter 都暴露该能力时写入 Raft；否则返回
   `coordinated_upgrade_required`。升级完成后再写入，避免旧 voter 无法反序列化 Raft command。
 - 一旦本地 `resource_metrics.sqlite3` 已写入 `xp_proxy` compact history key，降级到不认识该 role 的二进制
@@ -264,9 +258,8 @@ root 常驻服务来解决可观测性问题。
 ### Core flows
 
 1. 每个节点的采样器读取固定的 Domain 与运行角色数据，更新内存环形窗口，并在 UTC 分钟边界写入一个语义 Rollup。
-2. Resource Store 将可投递 Rollup 交给 Source Delivery Journal；Repository ACK 后按现有有界投递路径释放 pending 数据。
-   Repository 对资源流执行专用分层聚合和 retention。
-3. 集群总览向每个节点读取 local current snapshot；Node Details 的当前窗口读取同一节点，长期趋势读取最完整的 ready Repository。
+2. Resource Store 将 Rollup 写入本地有界缓冲；超过 1,440 条或 64 MiB 时删除最旧 bucket 并记录丢弃统计，继续采集。
+3. 集群总览向每个节点读取 local current snapshot；Node Details 的当前窗口读取同一节点，24 小时趋势读取同一节点本地缓冲（远端经签名 mesh 路径）。
 4. Policy evaluator 在本地从完整分钟 Rollup 判断持续阈值，写入 Resource Alert 状态转换；管理页面从现有 alert 聚合与状态 SSE
    获得活动告警和恢复事件。
 
@@ -276,10 +269,10 @@ root 常驻服务来解决可观测性问题。
 - `/proc`、cgroup、diskstats 或 statvfs 不可读时，受影响 measurement 返回 `unsupported`；只读到部分字段时返回 `partial`。
   不因该字段失败停止整个采样器。
 - cloudflared、canary 或相应 role 未托管时，role 状态为 `not_managed`，不同于 `unsupported`。
-- 采样器超时、时钟跳变、数据库不可写、journal 满、Repository 低空间或 quota 拒绝时，历史质量必须明确降级；当前窗口继续可用的前提是不阻塞该 tick。
-- 远端节点不可达时，current 总览保留最后可用节点数据并报告 partial；历史 Repository 不可达时返回 local_only 或 partial，绝不假定
+- 采样器超时、时钟跳变、数据库不可写时，历史质量必须明确降级；当前窗口继续可用的前提是不阻塞该 tick。缓冲区满只丢弃最旧记录，不降级 capture。
+- 远端节点不可达时，current 总览保留最后可用节点数据并报告 partial；历史请求返回 partial，绝不假定
   complete。
-- 旧节点、旧仓库或不认识资源 schema 的节点保持原有行为；新 Web 根据 capability 隐藏交互，而不是将其视为零或错误。
+- 旧节点或不认识资源 schema 的节点保持原有行为；新 Web 根据 capability 隐藏交互，而不是将其视为零或错误。
 - Node Details 的资源 peer 读取使用结构化失败合同：circuit open 返回 503 `peer_circuit_open` 并带有界
   `Retry-After`，已派发但没有 verified response 的 timeout 返回 504，signed acknowledgement 无效返回 502；已验证的远端业务
   错误保留其 status 并标记 `failure_layer=remote_node`。仅 capability route 的 verified 404 映射为 `unsupported`。
@@ -302,18 +295,18 @@ root 常驻服务来解决可观测性问题。
   - 使用方：Web/backend；提供 fan-out 和 local snapshot。
 - Resource history API
   - 类型：HTTP JSON；范围：external；变更：New。
-  - 使用方：Web；从 ready Repository 执行专用查询。
+  - 使用方：Web；从节点本地 24 小时缓冲读取（远端经签名 mesh internal 路径）。
 - Resource policy API
   - 类型：HTTP JSON + Raft；范围：external；变更：New。
   - 使用方：Web；管理 revisioned default 与 override。
-- Resource History Stream
-  - 类型：signed source history；范围：internal；变更：New。
-  - 使用方：Repository；采用 `resource_metrics.v1` 专用 reducer。
+- Local history buffer status
+  - 类型：admin/mesh internal status；范围：node-local + fan-out；变更：New。
+  - 使用方：Web/ops；`GET /api/admin/history-buffers` 与 `xp_history_buffer_*` 指标。
 - Resource alerts
   - 类型：HTTP JSON + SSE；范围：external；变更：Modify。
   - 使用方：Web；向 `admin.alerts` 增加 additive variants。
 
-以上接口的详细契约见 [Resource Monitoring API and stream contract](./contracts/api.md)。
+以上接口的详细契约见 [Resource Monitoring API contract](./contracts/api.md)。
 
 ## 验收标准（Acceptance Criteria）
 
@@ -322,11 +315,9 @@ root 常驻服务来解决可观测性问题。
 - Given 一个 Docker/Compose 节点，When 查询其资源，Then Resource Domain 明示为 cgroup，且不会把宿主机容量表示为容器资源。
 - Given Xray PSS 不可读而 RSS/CPU 可读，When 读取 current 或 history，Then PSS 为 `unsupported`、节点为
   `partial`，RSS/CPU 仍保留，且没有零值伪装。
-- Given Repository 不可达直到本地 journal 达到任一上限，When 继续采样，Then 当前窗口仍更新、历史进入 Resource Capture
-  Suspension 并在恢复后返回明确 gap。
-- Given 50 个可采集节点，When 预估资源历史超过分配的 Resource History Stream 配额，Then 系统拒绝新的资源历史容量，而不缩短 retention
-  或影响集群控制面。
-- Given 一个分钟 Rollup 年龄跨越 retention 边界，When Repository 压缩它，Then 15-minute/hour 结果仍保留数值聚合、counter
+- Given 本地缓冲达到 1,440 条或 64 MiB，When 继续采样，Then 删除最旧 bucket 并继续采集；
+  丢弃不产生 capture gap，查询按 coverage 标 `partial`。
+- Given 节点本地 24 小时缓冲已有分钟 Rollup，When 查询 24 小时历史，Then 从本地返回并保留数值聚合、counter
   delta、capability 和 capture completeness。
 - Given CPU 连续十分钟高于 85%，When policy evaluator 完成该分钟，Then `admin.alerts` 出现一个 resource warning；
   条件恢复后只产生一个恢复转换。
@@ -336,7 +327,7 @@ root 常驻服务来解决可观测性问题。
 ## 验收清单（Acceptance checklist）
 
 - [ ] 固定指标集合、Resource Domain 与字段能力已被明确描述。
-- [ ] 采样、缓存、Rollup、容量、gap 与 retention 的长期行为已被明确描述。
+- [ ] 采样、缓存、Rollup、本地缓冲上限、gap 与 retention 的行为已被明确描述。
 - [ ] API、告警与 UI 契约已写清楚。
 - [ ] 三种部署形态、权限降级、滚动升级和存储失败已覆盖。
 
@@ -346,14 +337,14 @@ root 常驻服务来解决可观测性问题。
 
 - Unit tests：Linux 数据源解析、counter reset、capability 分类、minute reducer、alert hysteresis、SQLite
   migration/cap、payload size 和 retention reducer。
-- Integration tests：journal 背压与 gap、Repository quota/recovery、schema-aware history query、
+- Integration tests：本地缓冲满丢弃最旧与丢弃统计、真实 capture gap、schema-aware history query、
   fan-out partial、Raft policy revision 与旧节点 capability。
 - Shared testbox：在 256 MiB/no-swap Linux 节点上执行 systemd、OpenRC、单镜像容器路径；连续 15 分钟验证：采样器 p95 wall
   time 不超过 250 ms、稳态 RSS 增量不超过 1 MiB、CPU 不超过一个 CPU 核的 0.5%、每节点每分钟最多一次 Resource Store commit。
 - XP PSS safety gate：以实际 release `xp run` 进程置于 `MemoryMax=128M`、`MemorySwapMax=0`
   的 Linux cgroup，连续采样 `/proc/<pid>/smaps_rollup`，所有样本必须严格低于 32 MiB；该
   gate 不通过时不得以 allocator 替换或自动重启绕过。
-- 长时间测试：至少一个 Resource History Stream 到达 32 MiB journal、Repository quota 边界和恢复 drain，
+- 长时间测试：本地 Resource Store 达到 1,440 条或 64 MiB 边界并继续采集、丢弃统计持久化，
   验证控制面与现有采集不受影响。
 
 ### UI / Storybook
@@ -373,7 +364,7 @@ root 常驻服务来解决可观测性问题。
 - `resource_metrics.v1` payload、大小上限、专用 reducer 与历史查询 fixture 已冻结。
 - Resource Alert Policy 的 revision、默认阈值、override precedence 与稳定错误码已冻结。
 - Linux host/cgroup capability matrix、三种部署形态的测试夹具和 256 MiB 资源基线可用。
-- History Repository 容量预检和 Resource History Stream quota 已纳入其控制与状态模型。
+- 本地 24 小时缓冲上限、丢弃统计和 fan-out 状态接口已冻结。
 
 ## 文档更新（Docs to Update）
 
@@ -386,14 +377,15 @@ root 常驻服务来解决可观测性问题。
 ## 风险 / 开放问题 / 假设（Risks, Open Questions, Assumptions）
 
 - 风险：部分 hardened host 无法提供 role PSS/I/O；首版以字段能力降级保持正确性，而非扩大权限。
-- 风险：资源历史会与现有历史流争用默认 10 GiB Repository 配额；专用 quota 和预检是硬门禁。
+- 风险：1 GiB/节点只是软指标；不新增硬配额或自动删除历史，容量变化通过固定指标和运维步骤观察。
 - 风险：采样器本身可能在小内存节点上成为噪声；固定读取范围、内存环和性能质量门禁限制其成本。
 - 需要决策的问题：None。
 - 假设：一等部署目标均为 Linux，且至少能提供 Resource Domain 的基础 CPU/内存/文件系统读数；不满足时以 `unsupported` 呈现。
 
 ## 参考（References）
 
-- `../cluster-history-repositories/SPEC.md`
+- `../../adr/0062-remove-history-repository.md`
+- `../metrics-publication/SPEC.md`
 - `../uptime-monitoring/SPEC.md`
 - `../node-service-observability/SPEC.md`
 - `../node-tcp-connection-count/SPEC.md`

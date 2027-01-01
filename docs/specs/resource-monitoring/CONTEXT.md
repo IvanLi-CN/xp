@@ -34,14 +34,10 @@ A time-bucketed summary of Resource Samples that retains measurement meaning
 and capture completeness.
 _Avoid_: raw sample, status history
 
-**Resource History Stream**:
-The ordered history authored by a node for durable Resource Rollup storage.
-_Avoid_: Raft state, log export
-
 **Resource Store**:
-The node-local durable record of Resource Rollups, capture gaps, and Resource
-Alert state before history delivery.
-_Avoid_: History Repository, raw sample buffer
+The node-local bounded record of 24-hour Resource Rollups, capture gaps,
+buffer drop statistics, and Resource Alert state.
+_Avoid_: History Repository, delivery queue, raw sample buffer
 
 **Resource Completeness**:
 The explicit indication of whether every expected Resource Sample contributed

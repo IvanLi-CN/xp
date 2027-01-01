@@ -137,8 +137,14 @@ async fn monitor_list_shares_status_with_detail_and_reports_incomplete_slot_as_u
     let item = list_monitor(&app, &monitor_id).await;
     let detail = detail_status(&app, &monitor_id).await;
     assert_eq!(item["status"], "unknown");
-    assert_eq!(item["quality"], "local_only");
+    assert_eq!(item["quality"], "partial");
     assert_eq!(item["stale"], false);
+    assert_eq!(detail["partial"], true);
+    assert!(
+        detail["unreachable_node_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    );
     assert_list_matches_detail(&item, &detail);
 
     // Once every observer has a result for the same slot the aggregate status becomes degraded.
@@ -158,232 +164,86 @@ async fn monitor_list_shares_status_with_detail_and_reports_incomplete_slot_as_u
     let item = list_monitor(&app, &monitor_id).await;
     let detail = detail_status(&app, &monitor_id).await;
     assert_eq!(item["status"], "degraded");
-    assert_eq!(item["quality"], "local_only");
+    assert_eq!(item["quality"], "partial");
     assert_eq!(item["stale"], false);
+    assert_eq!(detail["partial"], true);
     assert_list_matches_detail(&item, &detail);
 }
 
 #[tokio::test]
-async fn monitor_history_watermark_uses_latest_scheduled_across_local_and_repository() {
-    use crate::{
-        history_sync::{CanonicalSegment, Cursor, SyncRecord},
-        state::history_repository::{
-            HistoryStorage,
-            control::{RepositoryCapacity, RepositoryMember, RepositoryMembership},
-            identity::{
-                Ed25519PublicKey, RepositoryNodeId, RepositoryNodeIdentity, X25519PublicKey,
-            },
-            replica::RepositoryReplicaRuntime,
-        },
-        uptime_monitor::{
-            ExpectedSlotRange, MonitorLifecycle, ObserverPolicy, ObserverPolicyMode,
-            ServiceMonitor, UPTIME_HISTORY_SCHEMA, UPTIME_HISTORY_STREAM, UptimeHistoryPayload,
-        },
-    };
-    use ed25519_dalek::SigningKey;
-
+async fn internal_local_monitor_observations_requires_signed_request_and_returns_local_rows() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(tmp.path().to_path_buf());
-    let local_node_id = xp_test_fixtures::identifier_ulid_d().to_owned();
-    let observer_a = xp_test_fixtures::identifier_ulid_a().to_owned();
-    let observer_b = xp_test_fixtures::identifier_ulid_b().to_owned();
-    let monitor_id = xp_test_fixtures::identifier_ulid_e().to_owned();
-    let observer_set = vec![observer_a.clone(), observer_b.clone()];
-    let now = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-    )
-    .unwrap();
-    let t_repo = (now / 60 * 60).saturating_sub(600);
-
-    // Seed the local history repository with one scheduled observation at t_repo and a newer gap.
-    let key = SigningKey::from_bytes(&[17; 32]);
-    let source_identity = RepositoryNodeIdentity::new(
-        RepositoryNodeId::try_from(observer_a.clone()).unwrap(),
-        Ed25519PublicKey::from_bytes(key.verifying_key().to_bytes()).unwrap(),
-        X25519PublicKey::from_bytes([18; 32]).unwrap(),
-    )
-    .unwrap();
-    let repo_obs = status_observation(
-        &monitor_id,
-        &observer_a,
-        &observer_set,
-        t_repo,
-        t_repo,
-        ObservationOutcome::Success,
-    );
-    let repo_obs_payload =
-        serde_json::to_vec(&UptimeHistoryPayload::from_observation(&repo_obs)).unwrap();
-    let gap_payload = serde_json::to_vec(&UptimeHistoryPayload::from_capture_gap(
-        monitor_id.clone(),
-        1,
-        observer_a.clone(),
-        ExpectedSlotRange {
-            start_slot_unix_seconds: t_repo + 60,
-            end_slot_unix_seconds: t_repo + 60,
-            interval_seconds: 60,
-            observer_set_node_ids: observer_set.clone(),
-        },
-    ))
-    .unwrap();
-    let segment = CanonicalSegment::new(
-        "cluster-test",
-        Cursor::new(&observer_a, 1, UPTIME_HISTORY_STREAM, 0).unwrap(),
-        vec![
-            SyncRecord::new(
-                &monitor_id,
-                &observer_a,
-                UPTIME_HISTORY_SCHEMA,
-                1,
-                format!("obs-{t_repo}").into_bytes(),
-                repo_obs_payload,
-                false,
-            ),
-            SyncRecord::new(
-                &monitor_id,
-                &observer_a,
-                UPTIME_HISTORY_SCHEMA,
-                1,
-                format!("gap-{}", t_repo + 60).into_bytes(),
-                gap_payload,
-                false,
-            ),
-        ],
-        None,
-        t_repo,
-        t_repo + 60,
-    )
-    .unwrap()
-    .sign(&key)
-    .unwrap();
-    {
-        let storage = HistoryStorage::open(&config.data_dir);
-        storage.build_repository_subject_indexes().unwrap();
-        let mut runtime = RepositoryReplicaRuntime::load(storage).unwrap();
-        runtime
-            .receive_wire(
-                "cluster-test",
-                &source_identity,
-                &segment.wire_bytes().unwrap(),
-                t_repo + 60,
-            )
-            .unwrap();
-    }
-
-    let (app, store, _resource_monitor) =
+    let (app, _store, _resource_monitor) =
         app_with_config(&tmp, ReconcileHandle::noop(), config.clone());
-    {
-        let mut store = store.lock().await;
-        store.state_mut().service_monitors.insert(
-            monitor_id.clone(),
-            ServiceMonitor {
-                monitor_id: monitor_id.clone(),
-                name: "History Watermark".to_owned(),
-                target: crate::uptime_monitor::MonitorTarget::Https {
-                    url: format!("{}/health", xp_test_fixtures::primary_api_url()),
-                    method: crate::uptime_monitor::HttpMethod::Get,
-                    accepted_statuses: vec![crate::uptime_monitor::StatusRange {
-                        start: 200,
-                        end: 299,
-                    }],
-                    body_contains: None,
-                },
-                interval_seconds: 60,
-                observer_policy: ObserverPolicy {
-                    mode: ObserverPolicyMode::Include,
-                    node_ids: observer_set.clone(),
-                },
-                lifecycle: MonitorLifecycle::Active,
-                revision: 1,
-                revision_effective_at_unix_seconds: t_repo.saturating_sub(600),
-            },
-        );
-        let local_repo_id = RepositoryNodeId::try_from(local_node_id.clone()).unwrap();
-        let local_identity = RepositoryNodeIdentity::new(
-            local_repo_id.clone(),
-            Ed25519PublicKey::from_bytes([1; 32]).unwrap(),
-            X25519PublicKey::from_bytes([2; 32]).unwrap(),
-        )
-        .unwrap();
-        let mut membership = RepositoryMembership::new(vec![
-            RepositoryMember::new(local_identity, RepositoryCapacity::default()).unwrap(),
-        ])
-        .unwrap();
-        membership
-            .mark_catch_up_complete(&local_repo_id, t_repo)
-            .unwrap();
-        membership.mark_ready(&local_repo_id, t_repo + 300).unwrap();
-        store.state_mut().repository_membership = Some(membership);
-    }
-
-    let fetch_history = |observer_filter: Option<&str>| {
-        let app = app.clone();
-        let url = match observer_filter {
-            Some(observer) => {
-                format!("/api/admin/monitors/{monitor_id}/history?observer_id={observer}")
-            }
-            None => format!("/api/admin/monitors/{monitor_id}/history"),
-        };
-        async move {
-            let response = app.oneshot(req_authed("GET", &url)).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            body_json(response).await
-        }
-    };
-
-    // 1. Local uptime store empty -> falls back to repository scheduled observation, ignoring gap.
-    let body = fetch_history(None).await;
-    assert_eq!(body["watermark_unix_seconds"], t_repo);
-    assert!(body["freshness_seconds"].is_u64());
-
+    let cluster = ClusterMetadata::load(tmp.path()).unwrap();
+    let ca_pem = cluster.read_cluster_ca_pem(tmp.path()).unwrap();
+    let ca_key_pem = cluster
+        .read_cluster_ca_key_pem(tmp.path())
+        .unwrap()
+        .expect("cluster CA key");
+    let monitor_id = xp_test_fixtures::identifier_ulid_e().to_owned();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let slot = now / 60 * 60;
     let uptime = UptimeHandle::load(&config.data_dir).unwrap();
-    // 2. Newer local ad-hoc observation must not advance the watermark.
-    let mut ad_hoc = status_observation(
-        &monitor_id,
-        &observer_a,
-        &observer_set,
-        t_repo + 300,
-        t_repo + 300,
-        ObservationOutcome::Success,
-    );
-    ad_hoc.ad_hoc = true;
-    uptime.record(ad_hoc).await.unwrap();
-    assert_eq!(fetch_history(None).await["watermark_unix_seconds"], t_repo);
-
-    // 3. Older local scheduled observation must not mask the newer repository observation.
     uptime
         .record(status_observation(
             &monitor_id,
-            &observer_a,
-            &observer_set,
-            t_repo - 120,
-            t_repo - 120,
+            &cluster.node_id,
+            std::slice::from_ref(&cluster.node_id),
+            slot,
+            now,
             ObservationOutcome::Success,
         ))
         .await
         .unwrap();
-    assert_eq!(fetch_history(None).await["watermark_unix_seconds"], t_repo);
 
-    // 4. Newer local scheduled observation for observer B updates unfiltered only.
-    uptime
-        .record(status_observation(
-            &monitor_id,
-            &observer_b,
-            &observer_set,
-            t_repo + 120,
-            t_repo + 120,
-            ObservationOutcome::Success,
-        ))
+    let uri: axum::http::Uri = format!(
+        "/api/admin/_internal/monitors/{monitor_id}/observations/local?start={}&end={}",
+        now.saturating_sub(120),
+        now
+    )
+    .parse()
+    .unwrap();
+    let unsigned = app
+        .clone()
+        .oneshot(req("GET", &uri.to_string()))
         .await
         .unwrap();
-    assert_eq!(
-        fetch_history(None).await["watermark_unix_seconds"],
-        t_repo + 120
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+
+    let context = crate::internal_auth::RequestContext::now(
+        crate::internal_auth::InternalRoute::MeshV2,
+        &cluster.cluster_id,
+        &cluster.node_id,
+        &cluster.node_id,
+        new_ulid_string(),
     );
-    assert_eq!(
-        fetch_history(Some(&observer_a)).await["watermark_unix_seconds"],
-        t_repo
-    );
+    let mut headers = axum::http::HeaderMap::new();
+    crate::internal_auth::sign_request_v2(
+        &ca_key_pem,
+        &ca_pem,
+        &axum::http::Method::GET,
+        &uri,
+        None,
+        &[],
+        &context,
+        &mut headers,
+    )
+    .unwrap();
+    let mut request = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    request.headers_mut().extend(headers);
+    let signed = app.oneshot(request).await.unwrap();
+    assert_eq!(signed.status(), StatusCode::OK);
+    let body = body_json(signed).await;
+    assert_eq!(body["monitor_id"], monitor_id);
+    assert_eq!(body["node_id"], cluster.node_id);
+    assert_eq!(body["observations"].as_array().unwrap().len(), 1);
 }

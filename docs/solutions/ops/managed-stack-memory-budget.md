@@ -2,11 +2,11 @@
 title: Managed stack memory budgets require bounded control-plane reads
 module: ops
 problem_type: production-oom
-component: managed stack and history repository
-tags: [memory, oom, sqlite, history-repository, openrc]
+component: managed stack
+tags: [memory, oom, sqlite, local-history, openrc]
 status: active
 related_specs:
-  - docs/specs/cluster-history-repositories/SPEC.md
+  - docs/adr/0062-remove-history-repository.md
 ---
 
 # Managed Stack Memory Budget

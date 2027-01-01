@@ -7,8 +7,6 @@ use axum::{
     response::Response,
     routing::any,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use futures_util::future::join_all;
 use rcgen::{CertificateParams, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256};
 use std::{
     fs::{self, File},
@@ -17,7 +15,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -32,8 +30,6 @@ use xp::{
     },
     state::{DesiredStateCommand, JsonSnapshotStore, StoreInit},
 };
-mod source_journal_resource;
-pub use source_journal_resource::run_source_delivery_journal_resource_workload;
 const PEER_COUNT: usize = 50;
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Debug)]
@@ -363,6 +359,48 @@ impl Drop for XpProcess {
         let _ = self.child.wait();
     }
 }
+
+async fn stop_child(child: &mut XpProcess) {
+    if let Some(unit) = child.unit.as_deref() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", unit])
+            .status();
+    } else {
+        unsafe {
+            libc::kill(child.child.id() as libc::pid_t, libc::SIGINT);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let child_stopped = child.child.try_wait().expect("poll stopped XP").is_some();
+        let unit_active = child.unit.as_deref().is_some_and(|unit| {
+            Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", unit])
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        if child_stopped && !unit_active {
+            return;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    if let Some(unit) = child.unit.as_deref() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "kill", "--kill-who=all", "--signal=SIGKILL", unit])
+            .status();
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", unit])
+            .status();
+    } else if child
+        .child
+        .try_wait()
+        .expect("poll XP after grace period")
+        .is_none()
+    {
+        child.child.kill().expect("kill XP after grace period");
+    }
+    let _ = child.child.wait();
+}
 impl XpProcess {
     fn id(&self) -> u32 {
         self.pid
@@ -445,341 +483,7 @@ fn spawn_xp(binary: &Path, data_dir: &Path, bind_port: u16, label: &str) -> XpPr
         })
         .expect("spawn XP resource candidate")
 }
-fn prepare_summary_storage(data_dir: &Path, cluster: &ClusterMetadata) {
-    let connection = rusqlite::Connection::open(data_dir.join("history.sqlite3"))
-        .expect("open summary resource database");
-    connection
-        .pragma_update(None, "cache_size", -1024_i64)
-        .expect("limit summary resource SQLite cache");
-    connection
-        .pragma_update(None, "wal_autocheckpoint", 100_i64)
-        .expect("limit summary resource WAL checkpoint");
-    let transaction = connection
-        .unchecked_transaction()
-        .expect("begin summary resource transaction");
-    let now_unix_seconds = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
-    let first_observed = now_unix_seconds.saturating_sub(60);
-    let source_identity = serde_json::to_vec(&serde_json::json!({
-        "node_id": "summary-source",
-        "ed25519_public_key": URL_SAFE_NO_PAD.encode([7_u8; 32]),
-        "x25519_relay_public_key": URL_SAFE_NO_PAD.encode([8_u8; 32]),
-    }))
-    .expect("encode source journal identity");
-    let segment_wire_len = 192 * 1024 - 1024;
-    let source_wire_len = 1024;
-    for sequence in 0..257_u64 {
-        let observed = first_observed.saturating_add(sequence);
-        transaction
-            .execute(
-                "INSERT INTO repository_history_segments
-                     (id, closed_at, contains_tombstone, source_node_id, source_epoch,
-                      stream, first_sequence, payload)
-                 VALUES (?1, ?2, 0, 'summary-source', 1, 'runtime', ?3, zeroblob(?4))",
-                rusqlite::params![
-                    format!("{sequence:064x}"),
-                    observed,
-                    sequence,
-                    segment_wire_len
-                ],
-            )
-            .expect("insert summary resource segment");
-        if sequence == 0 {
-            let record_payload = serde_json::to_vec(&serde_json::json!({
-                "observed_at_unix_seconds": observed,
-                "received_at_unix_seconds": observed,
-                "source_node_id": "summary-source",
-                "source_epoch": 1,
-                "stream": "runtime",
-                "sequence": sequence,
-                "subject_node_id": "summary-subject",
-                "observer_node_id": "summary-source",
-                "schema_id": "runtime.v1",
-                "schema_version": 1,
-                "record_key": "summary-record",
-                "payload": [],
-                "tombstone": false,
-            }))
-            .expect("encode summary resource record");
-            transaction
-                .execute(
-                    "INSERT INTO repository_history_records
-                         (source_node_id, source_epoch, stream, sequence, subject_node_id,
-                          observer_node_id, schema_id, schema_version, record_key, is_tombstone,
-                          observed_start, observed_end, received_at, aggregate_complete,
-                          aggregate_start, aggregate_end, payload)
-                     VALUES ('summary-source', 1, 'runtime', 0, 'summary-subject',
-                             'summary-source', 'runtime.v1', 1, 'summary-record', 0, ?1, ?1, ?1,
-                             1, NULL, NULL, ?2)",
-                    rusqlite::params![observed, record_payload],
-                )
-                .expect("insert summary resource record");
-        }
-        transaction
-            .execute(
-                "INSERT INTO source_delivery_journal
-                     (id, stream, closed_at, identity, wire, created_at,
-                      source_node_id, source_epoch, first_sequence)
-                 VALUES (?1, 'runtime', ?2, ?3, zeroblob(?4), ?2,
-                         'summary-source', 1, ?5)",
-                rusqlite::params![
-                    format!("{sequence:064x}"),
-                    observed,
-                    &source_identity,
-                    source_wire_len,
-                    sequence,
-                ],
-            )
-            .expect("insert source delivery resource segment");
-    }
-    transaction
-        .execute("DELETE FROM source_delivery_journal_stream_state", [])
-        .expect("reset source delivery stream counters");
-    transaction
-        .execute(
-            "INSERT INTO source_delivery_journal_stream_state (stream, pending_segments)
-             VALUES ('runtime', 257)",
-            [],
-        )
-        .expect("record source delivery stream counter");
-    transaction
-        .execute(
-            "UPDATE source_delivery_journal_state
-             SET pending_segments = 257,
-                 pending_bytes = ?1,
-                 epoch_high_water = 1,
-                 order_repair_completed = 1,
-                 capacity_suspended = 0,
-                 stream_counts_initialized = 1
-             WHERE singleton = 1",
-            [i64::from(source_wire_len * 257)],
-        )
-        .expect("record source delivery resource backlog");
-    let replica_snapshot = serde_json::json!({
-        "external_history": true,
-        "legacy_segment_cursor_index_complete": true,
-        "local_history_backfill_completed": true,
-        "partition_summaries": [{
-            "source_node_id": "summary-source",
-            "source_epoch": 1,
-            "stream": "runtime",
-            "partition": 0,
-            "first_sequence": 0,
-            "last_sequence": 256,
-            "hash": vec![0_u8; 32],
-            "record_count": 257,
-        }],
-        "partition_summary_cursor": {
-            "observed_start_unix_seconds": first_observed + 256,
-            "source_node_id": "summary-source",
-            "source_epoch": 1,
-            "stream": "runtime",
-            "sequence": 256,
-        },
-        "partition_summaries_complete": true,
-    });
-    let replica_payload =
-        serde_json::to_vec(&replica_snapshot).expect("encode summary resource replica snapshot");
-    transaction
-        .execute(
-            "INSERT OR REPLACE INTO history_snapshots (key, payload, updated_at)
-             VALUES ('repository_replica', ?1, 0)",
-            rusqlite::params![replica_payload],
-        )
-        .expect("write summary resource replica snapshot");
-    let state_payload = transaction
-        .query_row(
-            "SELECT payload FROM history_snapshots WHERE key = 'persistent_state'",
-            [],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .expect("read initialized state snapshot");
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&state_payload).expect("decode initialized state snapshot");
-    let key = URL_SAFE_NO_PAD.encode([1_u8; 32]);
-    let relay_key = URL_SAFE_NO_PAD.encode([2_u8; 32]);
-    state["repository_membership"] = serde_json::json!({
-        "members": [{
-            "identity": {
-                "node_id": cluster.node_id.clone(),
-                "ed25519_public_key": key,
-                "x25519_relay_public_key": relay_key
-            },
-            "lifecycle": "syncing",
-            "replica_converged": false,
-            "capacity": {
-                "quota_bytes": 10_u64 * 1024 * 1024 * 1024,
-                "used_bytes": 0,
-                "filesystem_available_bytes": u64::MAX
-            }
-        }]
-    });
-    let state_payload = serde_json::to_vec(&state).expect("encode summary resource state");
-    transaction
-        .execute(
-            "UPDATE history_snapshots SET payload = ?1 WHERE key = 'persistent_state'",
-            rusqlite::params![state_payload],
-        )
-        .expect("write summary resource state");
-    transaction
-        .commit()
-        .expect("commit summary resource fixtures");
-}
-pub async fn run_repository_summary_resource_workload(binary: &Path) -> u64 {
-    let temp = tempfile::tempdir().expect("summary resource data directory");
-    let bind_port = reserve_local_port();
-    run_init(binary, temp.path(), bind_port);
-    let cluster = ClusterMetadata::load(temp.path()).expect("load summary resource cluster");
-    prepare_summary_storage(temp.path(), &cluster);
-    let log_path = temp.path().join("summary.log");
-    let mut child = spawn_xp(binary, temp.path(), bind_port, "summary");
-    wait_for_xp(&mut child, bind_port, &log_path).await;
-    let pid = child.id();
-    assert_expected_memory_scope(pid);
-    let ca_pem = cluster
-        .read_cluster_ca_pem(temp.path())
-        .expect("read summary resource CA");
-    let ca_key_pem = cluster
-        .read_cluster_ca_key_pem(temp.path())
-        .expect("read summary resource CA key")
-        .expect("summary resource private CA key");
-    let uri: axum::http::Uri =
-        "/api/admin/_internal/history-repository/summary?deep_verification=true"
-            .parse()
-            .expect("summary resource URI");
-    let status_uri: axum::http::Uri = "/api/admin/_internal/history-repository/status"
-        .parse()
-        .expect("source delivery status URI");
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .expect("summary resource HTTP client");
-    let mut max_pss_kib = 0;
-    for _ in 0..5 {
-        let context = xp::internal_auth::RequestContext::now(
-            xp::internal_auth::InternalRoute::MeshV2,
-            &cluster.cluster_id,
-            &cluster.node_id,
-            &cluster.node_id,
-            xp::id::new_ulid_string(),
-        );
-        let mut headers = axum::http::HeaderMap::new();
-        xp::internal_auth::sign_request_v2(
-            &ca_key_pem,
-            &ca_pem,
-            &axum::http::Method::GET,
-            &uri,
-            None,
-            &[],
-            &context,
-            &mut headers,
-        )
-        .expect("sign summary resource request");
-        let mut request = client.get(format!("http://127.0.0.1:{bind_port}{uri}"));
-        for (name, value) in &headers {
-            request = request.header(name.as_str(), value.to_str().expect("signed header value"));
-        }
-        let sampling = Arc::new(AtomicBool::new(true));
-        let sampled_peak_pss_kib = Arc::new(AtomicU64::new(0));
-        let sample_count = Arc::new(AtomicUsize::new(0));
-        let sampler_started = Arc::new(AtomicBool::new(false));
-        let sampler_sampling = Arc::clone(&sampling);
-        let sampler_peak = Arc::clone(&sampled_peak_pss_kib);
-        let sampler_count = Arc::clone(&sample_count);
-        let sampler_ready = Arc::clone(&sampler_started);
-        let sampler = tokio::spawn(async move {
-            if let Some(sample) = read_pss(pid) {
-                sampler_peak.fetch_max(sample.total_kib, Ordering::Relaxed);
-                sampler_count.fetch_add(1, Ordering::Relaxed);
-            }
-            sampler_ready.store(true, Ordering::Release);
-            while sampler_sampling.load(Ordering::Relaxed) {
-                if let Some(sample) = read_pss(pid) {
-                    sampler_peak.fetch_max(sample.total_kib, Ordering::Relaxed);
-                    sampler_count.fetch_add(1, Ordering::Relaxed);
-                }
-                tokio::task::yield_now().await;
-            }
-        });
-        while !sampler_started.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-        tokio::task::yield_now().await;
-        let responses = join_all((0..4).map(|_| {
-            request
-                .try_clone()
-                .expect("clone summary resource request")
-                .send()
-        }))
-        .await;
-        let mut summary: Option<serde_json::Value> = None;
-        for response in responses {
-            let response = response.expect("summary resource response");
-            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                continue;
-            }
-            assert_eq!(response.status(), reqwest::StatusCode::OK);
-            summary = Some(response.json().await.expect("decode summary response"));
-        }
-        let summary = summary.expect("summary resource batch response");
-        sampling.store(false, Ordering::Relaxed);
-        sampler.await.expect("summary PSS sampler");
-        assert!(sample_count.load(Ordering::Relaxed) > 0);
-        assert_eq!(summary["segment_ids"].as_array().map(Vec::len), Some(256));
-        assert_eq!(summary["partitions_included"], serde_json::json!(true));
-        assert_eq!(
-            summary["partitions"][0]["record_count"],
-            serde_json::json!(257)
-        );
-        assert!(
-            summary["next_segment_id"]
-                .as_str()
-                .is_some_and(|cursor| { cursor.starts_with("r:") })
-        );
-        let status_context = xp::internal_auth::RequestContext::now(
-            xp::internal_auth::InternalRoute::MeshV2,
-            &cluster.cluster_id,
-            &cluster.node_id,
-            &cluster.node_id,
-            xp::id::new_ulid_string(),
-        );
-        let mut status_headers = axum::http::HeaderMap::new();
-        xp::internal_auth::sign_request_v2(
-            &ca_key_pem,
-            &ca_pem,
-            &axum::http::Method::GET,
-            &status_uri,
-            None,
-            &[],
-            &status_context,
-            &mut status_headers,
-        )
-        .expect("sign source delivery status request");
-        let mut status_request = client.get(format!("http://127.0.0.1:{bind_port}{status_uri}"));
-        for (name, value) in &status_headers {
-            status_request =
-                status_request.header(name.as_str(), value.to_str().expect("signed header value"));
-        }
-        let status_response = status_request
-            .send()
-            .await
-            .expect("source delivery status response");
-        assert_eq!(status_response.status(), reqwest::StatusCode::OK);
-        let runtime_status: serde_json::Value = status_response
-            .json()
-            .await
-            .expect("decode source delivery status");
-        assert_eq!(
-            runtime_status["source_delivery"]["pending_segments"],
-            serde_json::json!(257)
-        );
-        max_pss_kib = max_pss_kib
-            .max(sampled_peak_pss_kib.load(Ordering::Relaxed))
-            .max(read_pss(pid).expect("read summary XP PSS").total_kib);
-        sleep(Duration::from_secs(1)).await;
-    }
-    source_journal_resource::stop_child(&mut child).await;
-    max_pss_kib
-}
+
 async fn wait_for_xp(child: &mut XpProcess, bind_port: u16, log_path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -984,7 +688,7 @@ pub async fn run_resource_workload(
         .iter()
         .map(|counter| counter.peak_active.load(Ordering::SeqCst))
         .collect();
-    source_journal_resource::stop_child(&mut child).await;
+    stop_child(&mut child).await;
     ResourceRun {
         xp_peak_pss_kib,
         xp_peak_anon_pss_kib,

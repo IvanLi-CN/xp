@@ -7,7 +7,6 @@ import { fetchAdminNodesRuntime } from "../api/adminNodeRuntime";
 import { fetchClusterInfo } from "../api/clusterInfo";
 import { useApiCapability } from "../api/useApiCompatibility";
 import { Button } from "../components/Button";
-import { HistoryRepositoriesPanel } from "../components/HistoryRepositoriesPanel";
 import { JoinNodePanel } from "../components/JoinNodePanel";
 import {
 	ModuleTabsLayout,
@@ -29,24 +28,21 @@ import {
 import { useQueryWithOfflineFallback } from "../offline/useQueryWithOfflineFallback";
 import { formatBackendError } from "../utils/backendErrorMessage";
 
-type NodesTab = "nodes" | "join" | "repositories";
-type NodesTabPath = "/nodes" | "/nodes/join" | "/nodes/repositories";
+type NodesTab = "nodes" | "join";
+type NodesTabPath = "/nodes" | "/nodes/join";
 
 const NODES_TAB_OPTIONS = [
 	{ value: "nodes", label: "Nodes" },
 	{ value: "join", label: "Join node" },
-	{ value: "repositories", label: "History repositories" },
 ] satisfies Array<{ value: NodesTab; label: string }>;
 
 const NODES_TAB_PATHS: Record<NodesTab, NodesTabPath> = {
 	nodes: "/nodes",
 	join: "/nodes/join",
-	repositories: "/nodes/repositories",
 };
 
 function nodesTabFromPath(pathname: string): NodesTab {
 	if (pathname === NODES_TAB_PATHS.join) return "join";
-	if (pathname === NODES_TAB_PATHS.repositories) return "repositories";
 	return "nodes";
 }
 
@@ -308,14 +304,6 @@ export function NodesPage() {
 						joinToken={joinToken}
 						joinCommand={joinCommand}
 						deployCommand={deployCommand}
-					/>
-				</ModuleTabsPanel>
-
-				<ModuleTabsPanel value="repositories" keepMounted>
-					<HistoryRepositoriesPanel
-						adminToken={adminToken}
-						nodes={nodesState.data?.items ?? []}
-						showTitle={false}
 					/>
 				</ModuleTabsPanel>
 			</ModuleTabsLayout>

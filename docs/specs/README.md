@@ -21,7 +21,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Admin delete           | active     | complete       | [Spec][2]  | -          |               |
 | CI YAML fix            | archived   | complete       | [Spec][3]  | -          |               |
 | Cloudflare Tunnel      | active     | complete       | [Spec][4]  | -          |               |
-| History repositories   | active     | in progress    | [Spec][5]  | -          |               |
+| History repositories   | superseded | removed        | [Spec][5]  | ADR 0062   | local buffers |
 | Node onboarding        | active     | complete       | [Spec][6]  | -          |               |
 | IP geo                 | active     | complete       | [Spec][7]  | -          |               |
 | Shared node list       | active     | complete       | [Spec][8]  | -          |               |

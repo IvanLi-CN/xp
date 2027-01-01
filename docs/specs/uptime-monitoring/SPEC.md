@@ -11,7 +11,7 @@ XP 已有节点、流量、连接数和 endpoint probe 历史，但没有管理�
 远程服务可用性监控。普通节点的短期窗口不适合长期查询，
 Raft 也不应承载高频 Observation。
 
-本主题定义多节点远程检查、History Repository 长期持久化、分阶段 rollup，
+本主题定义多节点远程检查、本地 24 小时观测持久化、分阶段 rollup，
 以及独立服务监控工作台的稳定边界。
 
 ## 目标 / 非目标
@@ -20,7 +20,8 @@ Raft 也不应承载高频 Observation。
 
 - 支持 HTTP、HTTPS、PING、TCPING 公网目标检查。
 - 多个 Observer Node 从各自网络位置观察同一 Monitor。
-- 使用现有 Source Delivery Journal 和 History Repository 保存完整已知历史。
+- 使用有界本地 `uptime.sqlite3` 缓冲保存 24 小时已知历史，多观察者当前状态经签名
+  mesh internal endpoint 向 observer 节点 fan-out。
 - 提供独立的列表、配置、当前状态、历史图表和最近检查界面。
 - 在 systemd、OpenRC、Docker/Compose 上保持同一能力合同。
 
@@ -29,7 +30,7 @@ Raft 也不应承载高频 Observation。
 - v1 不含 Incident、通知、维护窗口、公开状态页或 WebSocket。
 - 不支持私网目标、任意请求方法、headers、认证、脚本、代理，
   也不持久化正文。
-- 不改写 endpoint probe、普通节点现有窗口或通用 Repository 同步协议。
+- 不改写 endpoint probe 或普通节点现有窗口。
 - 不补跑错过 Slot，也不用隐式重试、降频或减少 Observer 改变统计分母。
 
 ## Related ADRs
@@ -39,6 +40,7 @@ Raft 也不应承载高频 Observation。
 - [ADR 0008](../../adr/0008-repository-first-observation-persistence.md)
 - [ADR 0009](../../adr/0009-observer-policy-and-draft-cluster-tests.md)
 - [ADR 0010](../../adr/0010-same-origin-draft-test-forwarding.md)
+- [ADR 0062](../../adr/0062-remove-history-repository.md)
 
 ## Requirements
 
@@ -55,7 +57,7 @@ Raft 也不应承载高频 Observation。
   离开集群的 ID 保留在 policy 中，作为显式缺口而不静默删除。旧的
   `observer_node_ids: null` 迁移为空 exclude，旧非空数组迁移为 include。
 - REQ-MONITOR-SNAPSHOT: 每个 Slot 固定其 Observer Node 集合，并将该快照连同 Observation
-  进入 History Repository；未执行的已知 Slot 以压缩缺口范围持久化并进入同一 stream。进程重启不补跑，
+  写入本地缓冲；未执行的已知 Slot 以压缩缺口范围持久化。进程重启不补跑，
   计划检查不自动重试；墙钟回拨后对同一已调度 Slot 的等待与重执行不属于补跑或重试。
 - 默认 Observation Budget 是 300 个 `monitor × observer` Slot/分钟。
 - 超预算写入返回 `observation_budget_exceeded`，不得静默改变配置。
@@ -78,43 +80,34 @@ Raft 也不应承载高频 Observation。
 
 ### Persistence, rollup, and quality
 
-- REQ-MONITOR-PERSISTENCE: 每个 Observation 先写 Source Delivery Journal，再投递到 History
-  Repository。
-- journal 无法接收记录时停止新检查并显示 `capture_suspended`；停止期间的已知 Slot 以有界、
-  连续范围记录为 gap，不得探测后丢弃或把缺口伪装成未排期。
-- uptime observation backlog 上限为 64 MiB 或 100,000 条，以先到者为准；压缩 gap
-  range backlog 也以 100,000 条为界；两者都在 80% 停止新采集，并低于 60% 后恢复。
-- `uptime.sqlite3` 仅在本地保留已入队（`enqueued = 1`）的观测记录与压缩 gap 24 小时，
+- REQ-MONITOR-PERSISTENCE: 每个 Observation 直接写入本地 `uptime.sqlite3` 有界缓冲；
+  不再有 enqueued/delivered/ACK、Source Delivery Journal 或 capture suspension 语义。
+- 缓冲上限为 64 MiB 或 100,000 条，以先到者为准；达到上限时删除最旧观测并继续采集，
+  丢弃不是 capture gap；真实采集失败或未执行 Slot 仍以有界、连续范围记录为 gap。
+- `uptime.sqlite3` 在本地保留观测记录与压缩 gap 24 小时，
   并清理创建时间超过 24 小时的 ad-hoc `uptime_runs`（无 `enqueued` 列，按
   `(created_at_unix_seconds, run_id)` 索引）、过期超过 15 分钟墓碑窗口的
   `uptime_draft_tests`（不限状态）及过期 `uptime_draft_test_idempotency`。后台维护任务
   初始延迟 5 秒、排空 5 秒、空闲 60 秒；五张表均按每表每批最多 1,000 条清理，任一表满批
   即继续排空（`uptime_draft_tests` 的过期清理与超 `10,000` 条 `interrupted` 墓碑溢出清理
-  共享同表 1,000 条预算），不触碰未入队积压。新库启用 `auto_vacuum = INCREMENTAL`，配置
+  共享同表 1,000 条预算）。新库启用 `auto_vacuum = INCREMENTAL`，配置
   `wal_autocheckpoint = 256`、`journal_size_limit = 1 MiB` 与有界增量 vacuum（空闲 64
   页，排空待删行或剩余空闲页时 512 页）；存量 `NONE` 库在本轮清理每表少于 1,000 条、
   活跃字节 `<= 32 MiB` 且 `XP_DATA_DIR` 与 SQLite 可写临时目录可用空间均
   `>= 3 × live_bytes + 32 MiB` 时执行一次性 `VACUUM` 切换。
-- Observation stream 为 `service_monitor_observation-v1`，
-  复用签名、cursor、ack 与 fork 防护。
-- REQ-MONITOR-ROLLUP: Repository 以 source epoch、stream、sequence 幂等接收，并保存完整已知
-  并集。
-- 保存 3 天分钟级、90 天五分钟级、随后小时级，默认最长两年。
-- child 层必须先成功 rollup 并校验，再删除；
-  rollup 必须可重放且不重复累计。
-- bucket 保存 expected、executed、success、failure、unsupported、suspended 与延迟分布。
+- REQ-MONITOR-ROLLUP: 查询从本地 24 小时观测按 `1m`/`5m`/`1h` 聚合；bucket 保存
+  expected、executed、success、failure、unsupported、suspended 与延迟分布。
 - 可用率为 `success / (success + failure)`；覆盖率为 executable / expected。
 - unsupported、suspended、未采集 Slot 不计入可用率分母，
   但必须影响覆盖率或 quality。
 - 当前状态：全成功 `up`、全失败 `down`、混合 `degraded`、无结果 `unknown`。
 - 当前状态只使用最新、同 revision 且 Observer Set 完整的 Slot；缺少任一 Observer 或最新完整
-  Slot 超过约两个周期时为 `unknown`；`capture_suspended` 是独立采集状态。
+  Slot 超过约两个周期时为 `unknown`。多观察者状态通过新增的签名 mesh internal endpoint
+  向 observer 节点拉取本地观测；任一 observer 不可达时返回 `partial` 与
+  `unreachable_node_ids`，不得用本节点局部结果代替集群状态。
 - 查询必须返回 complete、partial 或 local_only，以及 coverage、watermark、gap、skew、
-  freshness；`history` 的 watermark 与 freshness 仅取计划观测（忽略 ad-hoc 与 gap），遵循
-  `observer_id` 过滤，并取本地 `uptime.sqlite3` 与所选 Repository 响应中的较新时间。
-- `subject_node_id` 节点作用域查询只保留该节点自己的 stream（含其 uptime observer
-  stream 的 watermark 与 gap）；显式 uptime schema 的 monitor 查询保留全部 observer
-  的 uptime stream。
+  freshness；`history` 的 watermark 与 freshness 仅取本地 24 小时计划观测（忽略 ad-hoc 与
+  gap），遵循 `observer_id` 过滤。
 
 ### API and Web
 
@@ -128,7 +121,7 @@ Raft 也不应承载高频 Observation。
   Draft Cluster Test。创建时冻结 target、Observer Policy 与解析后的 Observer Set，
   每个节点以确定性 0--750ms 偏移错峰执行；`GET .../:run_id` 返回 queued、running、
   succeeded、failed、unsupported 或 interrupted 以及逐节点结果。run 只保留 15 分钟
-  于协调节点的 `uptime.sqlite3`，不得写 Observation、journal、Repository 或 rollup。
+  于协调节点的 `uptime.sqlite3`，不得写 Observation 或 rollup。
   测试状态永远不禁用或改变 Monitor 创建请求；协调 Leader 变化导致无法恢复时返回
   `interrupted`，管理员可重新测试。浏览器从 follower 打开工作台时，create 与 status
   请求必须保持当前 origin：follower 先校验 admin token，再用签名内部请求转发到 Draft
@@ -153,12 +146,13 @@ Raft 也不应承载高频 Observation。
   两个分母各自正确。
 - VER-MONITOR-REVISION covers: REQ-MONITOR-REVISION: URL 或条件修改后，下一个 Slot 使用新
   revision，旧 Observation 保留其 revision。
-- journal 不可写时，不发送目标请求，并暴露 `capture_suspended` 或 quality gap。
+- `uptime.sqlite3` 不可写时，不发送目标请求，并暴露 quality gap；缓冲满只丢弃最旧记录，
+  不停止采集。
 - VER-MONITOR-SAFETY covers: REQ-MONITOR-SAFETY: PING 无能力时标记 unsupported，不改用
   TCPING。
 - 私网初始解析或重定向地址在请求前被拒绝。
-- VER-MONITOR-QUALITY covers: REQ-MONITOR-PERSISTENCE, REQ-MONITOR-ROLLUP: Repository 不可用时
-  历史返回 partial/local_only、watermark 与 gap，不伪装完整。
+- VER-MONITOR-QUALITY covers: REQ-MONITOR-PERSISTENCE, REQ-MONITOR-ROLLUP: 本地历史超出 24
+  小时或 observer 不可达时返回 partial 与 unreachable_node_ids，不伪装完整。
 - 计划统计不包含 Ad Hoc Observation；过期状态显示 unknown 而非 down。
 - 预算超过 300 Slot/分钟时，Leader 拒绝配置变更。
 - VER-MONITOR-WORKSPACE covers: REQ-MONITOR-WORKSPACE, REQ-MONITOR-API: Web 可完成 CRUD、暂停、
@@ -167,7 +161,7 @@ Raft 也不应承载高频 Observation。
 - VER-MONITOR-POLICY covers: REQ-MONITOR-POLICY: 空 exclude 解析为全部当前节点，include 必须非空，
   旧数组迁移保留离开节点 ID。
 - VER-MONITOR-DRAFT covers: REQ-MONITOR-DRAFT-TEST: Draft Test 使用冻结策略和节点集合，15 分钟后为
-  interrupted，且不写 Observation 或 Repository；follower ingress 的 create/status
+  interrupted，且不写 Observation；follower ingress 的 create/status
   保持同源、不出现 HTTP redirect，管理员 token 不进入内部转发 payload；同一幂等键的
   重试只创建一个 run。
 - VER-MONITOR-TARGET covers: REQ-MONITOR-HTTP, REQ-MONITOR-HTTPS: HTTP/HTTPS executor 遵守方法、
@@ -175,9 +169,9 @@ Raft 也不应承载高频 Observation。
 
 ## 非功能性验收 / 质量门槛（Quality Gates）
 
-- Rust 单测覆盖公共地址、执行器、状态/预算、journal、rollup、retention
+- Rust 单测覆盖公共地址、执行器、状态/预算、本地缓冲、rollup、retention
   和 API contract。
-- 集成测覆盖 SQLite migration、source 重放、Repository repair/quality 和重定向场景。
+- 集成测覆盖 SQLite migration、本地缓冲满丢弃最旧、多 observer fan-out/partial 和重定向场景。
 - Storybook 覆盖可复用状态组件；Playwright 覆盖主要 CRUD 与详情流程。
 - systemd、OpenRC、Docker/Compose 均验证 ICMP capability 与持久化重启行为。
 - 运行 `cargo fmt --check`、`cargo test`、`cargo clippy -- -D warnings`、
@@ -185,16 +179,13 @@ Raft 也不应承载高频 Observation。
 
 ## 实现前置条件（Definition of Ready / Preconditions）
 
-- 复用现有 History Repository stream、cursor、签名、ready、quality
-  与 retention 扩展点。
+- 本地 24 小时缓冲、丢弃统计与多 observer fan-out 状态接口已冻结。
 - 在实现前固定 API fixtures、错误枚举、histogram buckets 和 SQLite migration 编号。
-- 在运维文档中写清三种部署路径的 ICMP capability、journal 水位与
-  Repository prerequisite。
+- 在运维文档中写清三种部署路径的 ICMP capability、本地缓冲上限与 fan-out 行为。
 
 ## 参考（References）
 
-- `../cluster-history-repositories/SPEC.md`
-- `../cluster-history-repositories/IMPLEMENTATION.md`
+- `../../adr/0062-remove-history-repository.md`
 - `./contracts/api.md`
 - `./CONTEXT.md`
 

@@ -11,14 +11,13 @@ const labels: Record<ServiceMonitorStatus, string> = {
 	degraded: "Degraded",
 	down: "Down",
 	unknown: "Unknown",
-	capture_suspended: "Capture suspended",
 };
 
 export function ServiceMonitorStatusBadge({
 	status,
 	stale = false,
 }: ServiceMonitorStatusBadgeProps) {
-	if (stale && status !== "capture_suspended") {
+	if (stale) {
 		return (
 			<Badge variant="warning" size="sm">
 				Stale
