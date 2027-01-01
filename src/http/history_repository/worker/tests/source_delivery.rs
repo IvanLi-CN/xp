@@ -393,7 +393,7 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_errors_and_lock
     runtime
         .queue_local_source_segment(
             "cluster-a",
-            identity,
+            identity.clone(),
             &signing_key,
             vec![SyncRecord::new(
                 "node-a",
@@ -487,14 +487,17 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_errors_and_lock
     assert!(!uptime.capture_state().await.unwrap().suspended);
 
     // An unrelated quarantined stream that fills the physical hard cap still pauses capture.
+    let max_segments = crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_SEGMENTS;
+    let max_bytes = crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_BYTES;
     {
         let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
             .expect("open history database");
         connection
             .execute(
                 "UPDATE source_delivery_journal_state
-                 SET pending_segments = 20000 WHERE singleton = 1",
-                [],
+                 SET pending_segments = ?1, pending_bytes = 1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![max_segments as i64],
             )
             .unwrap();
     }
@@ -506,7 +509,128 @@ async fn refresh_uptime_journal_pause_checks_capacity_quarantine_errors_and_lock
         connection
             .execute(
                 "UPDATE source_delivery_journal_state
-                 SET pending_segments = 1 WHERE singleton = 1",
+                 SET pending_segments = 1, pending_bytes = ?1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![max_bytes as i64],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+
+    // Sub-cap byte rejection latches pause so refresh does not flap back to unpaused.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = 1, pending_bytes = ?1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![(max_bytes - 1) as i64],
+            )
+            .unwrap();
+    }
+    let byte_error = replica
+        .lock()
+        .await
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            identity.clone(),
+            &signing_key,
+            vec![SyncRecord::new(
+                "node-a",
+                "node-a",
+                "traffic.v1",
+                1,
+                b"traffic:0".to_vec(),
+                b"sample".to_vec(),
+                false,
+            )],
+            101,
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        byte_error
+            .to_string()
+            .contains("source delivery journal capacity guard")
+    );
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_bytes = 1, capacity_suspended = 0 WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(!uptime.capture_state().await.unwrap().suspended);
+
+    // Sub-cap multi-segment rejection latches pause until total usage drops below it.
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = ?1, pending_bytes = 1, capacity_suspended = 0
+                 WHERE singleton = 1",
+                rusqlite::params![(max_segments - 1) as i64],
+            )
+            .unwrap();
+    }
+    let segment_error = replica
+        .lock()
+        .await
+        .queue_local_source_segments_for_repositories(
+            "cluster-a",
+            identity,
+            &signing_key,
+            vec![
+                SyncRecord::new(
+                    "node-a",
+                    "node-a",
+                    "traffic.v1",
+                    1,
+                    b"traffic:0".to_vec(),
+                    b"sample".to_vec(),
+                    false,
+                ),
+                SyncRecord::new(
+                    "node-a",
+                    "node-a",
+                    "connections.v1",
+                    1,
+                    b"connections:0".to_vec(),
+                    b"sample".to_vec(),
+                    false,
+                ),
+            ],
+            102,
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        segment_error
+            .to_string()
+            .contains("source delivery journal capacity guard")
+    );
+    refresh_uptime_journal_capture_paused(&replica, &uptime).await;
+    assert!(uptime.capture_state().await.unwrap().suspended);
+    {
+        let connection = rusqlite::Connection::open(directory.path().join("history.sqlite3"))
+            .expect("open history database");
+        connection
+            .execute(
+                "UPDATE source_delivery_journal_state
+                 SET pending_segments = 1, pending_bytes = 1, capacity_suspended = 0
+                 WHERE singleton = 1",
                 [],
             )
             .unwrap();

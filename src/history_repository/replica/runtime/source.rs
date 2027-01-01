@@ -322,6 +322,7 @@ impl RepositoryReplicaRuntime {
                 Vec::new()
             });
         }
+        let mut hit_hard_cap = false;
         let capture_result: Result<(), RepositoryRuntimeError> = (|| {
             let source_node_id = if self.snapshot.local_source.node_id.is_empty() {
                 self.original_source_page()?
@@ -499,14 +500,13 @@ impl RepositoryReplicaRuntime {
                 }
             }
             if self.storage.is_sqlite() && !options.defer_journal {
-                if options.persist {
-                    self.persist_control_state_with_journal(
-                        &journal_rows,
-                        options.ready_repositories,
-                    )?;
-                } else {
-                    let result = self.storage.append_source_delivery_journal(&journal_rows);
-                    self.finish_storage_write(result)?;
+                if let Err(error) = self.persist_source_journal_rows(
+                    &journal_rows,
+                    options.persist,
+                    options.ready_repositories,
+                ) {
+                    hit_hard_cap = source_capacity::is_journal_capacity_guard_error(&error);
+                    return Err(error);
                 }
             } else if options.persist
                 && let Err(error) = self.persist_control_state()
@@ -518,6 +518,9 @@ impl RepositoryReplicaRuntime {
         if let Err(error) = capture_result {
             self.snapshot = previous_snapshot;
             self.tombstones = TombstoneLedger::from_checkpoint(previous_tombstones)?;
+            if hit_hard_cap {
+                self.record_source_journal_hard_cap_rejection();
+            }
             return Err(error);
         }
         let hydration = if options.defer_journal {

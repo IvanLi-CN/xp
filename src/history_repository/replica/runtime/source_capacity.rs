@@ -6,6 +6,14 @@ pub(in crate::state::history_repository::replica) fn below_source_low_space_guar
     available_bytes < crate::state::history_storage::SOURCE_DELIVERY_LOW_SPACE_GUARD_BYTES
 }
 
+pub(super) fn is_journal_capacity_guard_error(error: &RepositoryRuntimeError) -> bool {
+    matches!(
+        error,
+        RepositoryRuntimeError::Storage(message)
+            if message.contains("source delivery journal capacity guard")
+    )
+}
+
 impl RepositoryReplicaRuntime {
     /// Streams a terminal quarantine owns. Their rows can only leave through an explicit operator
     /// reset, so they must never suspend capture for the remaining streams.
@@ -32,6 +40,13 @@ impl RepositoryReplicaRuntime {
             >= crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_SEGMENTS
             || summary.pending_bytes
                 >= crate::state::history_storage::SOURCE_DELIVERY_JOURNAL_MAX_BYTES
+        {
+            return Ok(true);
+        }
+        if let Some((cap_segments, cap_bytes)) =
+            self.snapshot.local_source.hard_cap_rejection_watermark
+            && summary.pending_segments >= cap_segments
+            && summary.pending_bytes >= cap_bytes
         {
             return Ok(true);
         }
@@ -106,5 +121,28 @@ impl RepositoryReplicaRuntime {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn persist_source_journal_rows(
+        &mut self,
+        rows: &[SourceDeliveryJournalRow],
+        persist: bool,
+        ready_repositories: &[String],
+    ) -> Result<(), RepositoryRuntimeError> {
+        if persist {
+            self.persist_control_state_with_journal(rows, ready_repositories)?;
+        } else {
+            let result = self.storage.append_source_delivery_journal(rows);
+            self.finish_storage_write(result)?;
+        }
+        self.snapshot.local_source.hard_cap_rejection_watermark = None;
+        Ok(())
+    }
+
+    pub(super) fn record_source_journal_hard_cap_rejection(&mut self) {
+        if let Ok(summary) = self.storage.source_delivery_journal_summary() {
+            self.snapshot.local_source.hard_cap_rejection_watermark =
+                Some((summary.pending_segments, summary.pending_bytes));
+        }
     }
 }
