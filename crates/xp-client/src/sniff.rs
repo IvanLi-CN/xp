@@ -542,7 +542,7 @@ fn read_hpack_string(data: &[u8], offset: &mut usize) -> Option<Vec<u8>> {
     let bytes = data.get(*offset..*offset + len)?.to_vec();
     *offset += len;
     if huffman {
-        return None;
+        return crate::hpack_huffman::decode(&bytes);
     }
     Some(bytes)
 }

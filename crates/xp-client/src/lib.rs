@@ -22,6 +22,7 @@ mod fake_ip;
 pub mod fetch;
 mod fetch_proxy;
 pub mod health;
+mod hpack_huffman;
 pub mod http;
 pub mod ingress_config;
 pub mod local_proxy;

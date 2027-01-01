@@ -141,8 +141,8 @@
 ## Remaining Gaps
 
 - `VER-DMC-DNS`（ADR 0062）：核心实现已落地并通过 `cargo test -p xp-client --lib`
-  （343 passed）与 `clippy --all-targets -D warnings`；仍待补齐 HTTP/2 HPACK Huffman
-  权威头嗅探、health/fetch/vlan 全部走三角色解析器及 e2e 场景矩阵验证。
+  （344 passed）与 `clippy --all-targets -D warnings`；仍待补齐 e2e 场景矩阵验证与
+  VLAN/部分拉取路径全部切到三角色解析器。
 - 已在 macOS `x86_64` 宿主通过的验证：
   - `VER-DMC-BUILD-DEPS`：`cargo tree -p <crate> -i aws-lc-sys` 与 `rcgen` 在 `xp-client`、
     `xp-client-ui`、`xp-client-macos` 与 `xp-client-android` 均返回无匹配包；

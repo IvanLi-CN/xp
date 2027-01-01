@@ -651,7 +651,7 @@ async fn execute_probe(snapshot: &RoutingSnapshot, target: &ProbeTarget) -> Prob
         let mut tasks = JoinSet::new();
         for address in addresses {
             let protector = snapshot.protector.clone();
-            let dns_upstream = snapshot.dns_upstream;
+            let dns_upstream = snapshot.direct_dns_upstream;
             let raw_url = target.url.clone();
             let tls_host = host.clone();
             tasks.spawn(async move {
@@ -874,7 +874,7 @@ async fn resolve_direct_probe(
     } else if snapshot.protector.is_some() {
         crate::dns::resolve_host_protected(
             host,
-            snapshot.dns_upstream,
+            snapshot.direct_dns_upstream,
             snapshot.protector.as_deref(),
         )
         .await

@@ -448,6 +448,22 @@ fn expand_dialer_dependencies(
     }
 }
 
+fn direct_dns_upstream(config: &ClientConfig, fallback: SocketAddr) -> SocketAddr {
+    if let Some(server) = crate::dns_plan::parse_servers(&config.dns.direct_nameserver)
+        .into_iter()
+        .next()
+        && let Ok(ip) = server.host.parse::<std::net::IpAddr>()
+    {
+        return SocketAddr::new(ip, server.port);
+    }
+    config
+        .dns
+        .default_nameserver
+        .iter()
+        .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .unwrap_or(fallback)
+}
+
 /// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].
 pub async fn build_routing_snapshot_with_protector(
     config: &ClientConfig,
@@ -457,6 +473,7 @@ pub async fn build_routing_snapshot_with_protector(
 ) -> Result<RoutingSnapshot> {
     let protector = config_protector(config, explicit_protector.as_ref())?;
     let dns_upstream = config.dns.effective_bootstrap_addr()?;
+    let direct_dns_upstream = direct_dns_upstream(config, dns_upstream);
     let endpoint_fingerprints = config.endpoint_fingerprints();
     let mut compiled = config.compile_routing_with(profile.max_rules())?;
     compiled
@@ -723,6 +740,7 @@ pub async fn build_routing_snapshot_with_protector(
         wan_iface: config.wan_iface.clone(),
         protector,
         dns_upstream,
+        direct_dns_upstream,
         endpoint_key: None,
         endpoint_fingerprints,
         endpoint_labels: crate::daemon_util::endpoint_labels(config),

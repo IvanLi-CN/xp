@@ -53,6 +53,7 @@ fn empty_snapshot(groups: Vec<ProxyGroup>, endpoints: Vec<PolicyEndpoint>) -> Ro
         wan_iface: None,
         protector: None,
         dns_upstream: "1.1.1.1:53".parse().unwrap(),
+        direct_dns_upstream: "1.1.1.1:53".parse().unwrap(),
         endpoint_key: None,
         endpoint_fingerprints: BTreeMap::new(),
         endpoint_labels: BTreeMap::new(),

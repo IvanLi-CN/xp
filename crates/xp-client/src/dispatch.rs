@@ -36,6 +36,8 @@ pub struct RoutingSnapshot {
     pub protector: Option<Arc<dyn SocketProtector>>,
     /// Controlled bootstrap DNS upstream used when direct dials resolve hostnames under TUN.
     pub dns_upstream: SocketAddr,
+    /// Direct-dial resolver upstream from `direct-nameserver` (falls back to bootstrap).
+    pub direct_dns_upstream: SocketAddr,
     /// Identifies the selected endpoint without resolving it, so a mode/rule-only change does
     /// not discard the DNS cache while an endpoint replacement still does.
     pub endpoint_key: Option<String>,
@@ -408,7 +410,7 @@ impl Dispatcher {
                     target,
                     fallback_direct_ip,
                     snapshot.protector.as_deref(),
-                    snapshot.dns_upstream,
+                    snapshot.direct_dns_upstream,
                 )
                 .await
             }
@@ -526,7 +528,12 @@ impl Dispatcher {
         let snapshot = self.snapshot.load_full();
         match egress {
             DnsEgress::Direct => {
-                direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream).await
+                direct_connect(
+                    target,
+                    snapshot.protector.as_deref(),
+                    snapshot.direct_dns_upstream,
+                )
+                .await
             }
             DnsEgress::Rules => {
                 let context = FlowContext {
@@ -556,8 +563,12 @@ impl Dispatcher {
                 };
                 match resolved {
                     ResolvedTarget::Direct => {
-                        direct_connect(target, snapshot.protector.as_deref(), snapshot.dns_upstream)
-                            .await
+                        direct_connect(
+                            target,
+                            snapshot.protector.as_deref(),
+                            snapshot.direct_dns_upstream,
+                        )
+                        .await
                     }
                     ResolvedTarget::Endpoint(id) => connect_pool(&snapshot, &id, target)
                         .await
