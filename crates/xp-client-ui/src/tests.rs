@@ -139,8 +139,7 @@ fn render_local_inbound_settings_snapshot() {
     }
     view.subscription_title = "XP 托管订阅".into();
     view.subscription_meta = "4 个节点 · 最近更新于 2 分钟前".into();
-    view.local_inbound_allow_lan = true;
-    view.mixed_listen_allow_lan = true;
+    view.allow_lan = true;
     view.local_inbounds = vec![
         LocalInboundView {
             key: "landing:🛬 香港 01".into(),
@@ -365,7 +364,7 @@ rules:
     let initial = find_row(&key);
     assert!(!initial.enabled);
     assert!(initial.port_text.is_empty());
-    assert!(!win.get_local_inbound_allow_lan());
+    assert!(!win.get_allow_lan());
 
     let wait_for = |condition: &mut dyn FnMut() -> bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -393,19 +392,6 @@ rules:
     assert!(enabled_row.enabled);
     let assigned_port = enabled_row.port_text.to_string();
     assert!(!assigned_port.is_empty());
-
-    win.invoke_toggle_local_inbound_lan();
-    wait_for(&mut || {
-        rt.block_on(async {
-            session
-                .lock()
-                .await
-                .snapshot_view(false)
-                .local_inbound_allow_lan
-        })
-    });
-    controller.refresh_now();
-    assert!(win.get_local_inbound_allow_lan());
 
     win.invoke_randomize_local_inbound_port(key.clone().into());
     wait_for(&mut || {
@@ -450,19 +436,11 @@ rules:
     assert_eq!(find_row(&key).port_text.as_str(), edited_port);
 
     let initial_mixed_port = win.get_mixed_listen_port_text().to_string();
-    assert!(!win.get_mixed_listen_allow_lan());
-    win.invoke_toggle_mixed_listen_lan();
-    wait_for(&mut || {
-        rt.block_on(async {
-            session
-                .lock()
-                .await
-                .snapshot_view(false)
-                .mixed_listen_allow_lan
-        })
-    });
+    assert!(!win.get_allow_lan());
+    win.invoke_toggle_lan_sharing();
+    wait_for(&mut || rt.block_on(async { session.lock().await.snapshot_view(false).allow_lan }));
     controller.refresh_now();
-    assert!(win.get_mixed_listen_allow_lan());
+    assert!(win.get_allow_lan());
 
     win.invoke_randomize_mixed_listen_port();
     wait_for(&mut || {

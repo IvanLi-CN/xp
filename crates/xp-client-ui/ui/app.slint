@@ -101,7 +101,7 @@ export component MainWindow inherits Window {
     in property <bool> has-quota: false;
     in property <[QuotaLimitItem]> quota-limits: [];
     in property <[LocalInboundItem]> local-inbounds: [];
-    in property <bool> local-inbound-allow-lan: false;
+    in property <bool> allow-lan: false;
     in-out property <string> local-inbound-editing-key: "";
     in-out property <string> local-inbound-port-draft: "";
     in property <bool> show-desktop-prefs: true;
@@ -115,7 +115,6 @@ export component MainWindow inherits Window {
     in property <string> mixed-listen: "127.0.0.1:7890";
     in property <string> mixed-listen-bind: "127.0.0.1:7890";
     in property <string> mixed-listen-port-text: "7890";
-    in property <bool> mixed-listen-allow-lan: false;
     in property <string> mixed-listen-status-text: "未连接";
     in property <string> mixed-listen-status-tone: "muted";
     in-out property <bool> mixed-listen-editing: false;
@@ -153,12 +152,11 @@ export component MainWindow inherits Window {
     callback copy-proxy-cmd();
     callback save-mixed-listen-port(string);
     callback randomize-mixed-listen-port();
-    callback toggle-mixed-listen-lan();
+    callback toggle-lan-sharing();
     callback select-theme(string);
     callback toggle-local-inbound(string);
     callback save-local-inbound-port(string, string);
     callback randomize-local-inbound-port(string);
-    callback toggle-local-inbound-lan();
     callback toggle-vlan(string);
     callback toggle-vlan-subnet(string, string);
     callback confirm-vlan-conflict();
@@ -271,7 +269,7 @@ export component MainWindow inherits Window {
         has-quota: root.has-quota;
         quota-limits: root.quota-limits;
         local-inbounds: root.local-inbounds;
-        local-inbound-allow-lan: root.local-inbound-allow-lan;
+        allow-lan: root.allow-lan;
         local-inbound-editing-key <=> root.local-inbound-editing-key;
         local-inbound-port-draft <=> root.local-inbound-port-draft;
         show-desktop-prefs: root.show-desktop-prefs;
@@ -285,7 +283,6 @@ export component MainWindow inherits Window {
         mixed-listen: root.mixed-listen;
         mixed-listen-bind: root.mixed-listen-bind;
         mixed-listen-port-text: root.mixed-listen-port-text;
-        mixed-listen-allow-lan: root.mixed-listen-allow-lan;
         mixed-listen-status-text: root.mixed-listen-status-text;
         mixed-listen-status-tone: root.mixed-listen-status-tone;
         mixed-listen-editing <=> root.mixed-listen-editing;
@@ -304,12 +301,11 @@ export component MainWindow inherits Window {
         copy-proxy-cmd => { root.copy-proxy-cmd(); }
         save-mixed-listen-port(port) => { root.save-mixed-listen-port(port); }
         randomize-mixed-listen-port => { root.randomize-mixed-listen-port(); }
-        toggle-mixed-listen-lan => { root.toggle-mixed-listen-lan(); }
+        toggle-lan-sharing => { root.toggle-lan-sharing(); }
         select-theme(mode) => { root.select-theme(mode); }
         toggle-local-inbound(key) => { root.toggle-local-inbound(key); }
         save-local-inbound-port(key, port) => { root.save-local-inbound-port(key, port); }
         randomize-local-inbound-port(key) => { root.randomize-local-inbound-port(key); }
-        toggle-local-inbound-lan() => { root.toggle-local-inbound-lan(); }
     }
 
     if root.active-screen == "onboard": OnboardView {

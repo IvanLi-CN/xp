@@ -331,10 +331,7 @@ async fn global_lan_sharing_rebinds_all_enabled_local_inbounds() {
         ));
     }
 
-    cfg.ingress
-        .as_mut()
-        .expect("ingress")
-        .local_inbound_allow_lan = true;
+    cfg.ingress.as_mut().expect("ingress").allow_lan = true;
     runtime.reload(&cfg).await.expect("reload global LAN on");
     for (key, port) in [("ap:ep-1", port_a), ("ap:ep-2", port_b)] {
         assert!(matches!(
@@ -344,10 +341,7 @@ async fn global_lan_sharing_rebinds_all_enabled_local_inbounds() {
         ));
     }
 
-    cfg.ingress
-        .as_mut()
-        .expect("ingress")
-        .local_inbound_allow_lan = false;
+    cfg.ingress.as_mut().expect("ingress").allow_lan = false;
     runtime.reload(&cfg).await.expect("reload global LAN off");
     for (key, port) in [("ap:ep-1", port_a), ("ap:ep-2", port_b)] {
         assert!(matches!(
@@ -365,7 +359,7 @@ async fn system_proxy_lan_binding_uses_global_flag() {
     let mut cfg = base_config();
     cfg.ingress = Some(ClientIngressConfig {
         mixed_listen: format!("127.0.0.1:{port}").parse().unwrap(),
-        mixed_listen_allow_lan: true,
+        allow_lan: true,
         ..Default::default()
     });
     let listen = local_inbounds::mixed_listen_bind_addr(&cfg);

@@ -176,26 +176,18 @@ pub fn bind_addr(port: u16, allow_lan: bool) -> SocketAddr {
     SocketAddr::new(ip, port)
 }
 
-/// Whether every local inbound listener accepts LAN peers.
-pub fn local_inbound_allow_lan(config: &ClientConfig) -> bool {
+/// Whether all client inbound listeners accept LAN peers.
+pub fn allow_lan(config: &ClientConfig) -> bool {
     config
         .ingress
         .as_ref()
-        .is_some_and(|ingress| ingress.local_inbound_allow_lan)
-}
-
-/// Whether the system proxy inbound port accepts LAN peers.
-pub fn mixed_listen_allow_lan(config: &ClientConfig) -> bool {
-    config
-        .ingress
-        .as_ref()
-        .is_some_and(|ingress| ingress.mixed_listen_allow_lan)
+        .is_some_and(|ingress| ingress.allow_lan)
 }
 
 /// Actual bind address of the system proxy inbound port.
 pub fn mixed_listen_bind_addr(config: &ClientConfig) -> SocketAddr {
     match config.ingress.as_ref() {
-        Some(ingress) => bind_addr(ingress.mixed_listen.port(), ingress.mixed_listen_allow_lan),
+        Some(ingress) => bind_addr(ingress.mixed_listen.port(), ingress.allow_lan),
         None => SocketAddr::from((Ipv4Addr::LOCALHOST, 7890)),
     }
 }
@@ -211,7 +203,7 @@ pub fn allocate_mixed_listen_port(config: &ClientConfig) -> Result<u16> {
             }
         }
     }
-    let bind_ip = if mixed_listen_allow_lan(config) {
+    let bind_ip = if allow_lan(config) {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -245,7 +237,7 @@ pub fn validate_mixed_listen_port(
             );
         }
         if check_bind {
-            let addr = bind_addr(port, ingress.mixed_listen_allow_lan);
+            let addr = bind_addr(port, ingress.allow_lan);
             bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
         }
     }
@@ -344,7 +336,7 @@ pub fn allocate_port(config: &ClientConfig, ignore_key: Option<&str>) -> Result<
             }
         }
     }
-    let bind_ip = if local_inbound_allow_lan(config) {
+    let bind_ip = if allow_lan(config) {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -383,7 +375,7 @@ pub fn validate_port(config: &ClientConfig, key: &str, port: u16, check_bind: bo
         }
     }
     if check_bind {
-        let addr = bind_addr(port, local_inbound_allow_lan(config));
+        let addr = bind_addr(port, allow_lan(config));
         bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
     }
     Ok(())

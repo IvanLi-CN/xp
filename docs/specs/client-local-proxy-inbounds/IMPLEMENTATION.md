@@ -21,25 +21,25 @@
     错误，不静默改绑。
   - `REQ-CLPI-003` / `REQ-CLPI-004`：端口编辑和随机操作经 `validate_port` / `allocate_port` 校验；
     非法、冲突或占用输入返回错误并保留旧配置；随机结果写入配置并立即生效，之后仍可编辑。
-  - `REQ-CLPI-005`：全局配置字段 `ingress.local_inbound_allow_lan` 默认关闭。关闭时全部本地入站
-    绑定 `127.0.0.1`；开启时全部绑定 `0.0.0.0`，并在 `local_proxy.rs` 接受连接时只放行 loopback、
-    RFC1918、link-local、CGNAT 与 IPv6 ULA/link-local 对端，公网对端在握手前丢弃；切换开关会
-    重新绑定全部已启用 Entry；不新增认证，界面顶部显示一个全局开关和无认证风险提示。
+  - `REQ-CLPI-005`：全局配置字段 `ingress.allow_lan` 默认关闭，统一控制系统代理与全部本地入站。
+    关闭时全部绑定回环地址；开启时全部绑定 `0.0.0.0`，并在 `local_proxy.rs` 接受连接时只放行
+    loopback、RFC1918、link-local、CGNAT 与 IPv6 ULA/link-local 对端，公网对端在握手前丢弃；
+    切换开关会重绑系统代理与全部已启用 Entry；不新增认证，界面顶部显示唯一全局开关和无认证提示。
   - `REQ-CLPI-006`：`dispatch.rs::RoutingSnapshot::decide_pinned` 直接解析 Entry 绑定的
     `PolicyTarget`，绕过全局路由规则和模式；`local_proxy.rs` 为每个 Entry 端口固定该目标，
     保留原始主机名并 fail-closed，不回落 DIRECT 或全局规则。监听器可同时接受多个程序连接。
   - `REQ-CLPI-007`：`runtime.rs` 在 SystemProxy 与 TUN 模式下独立启动/停止每个启用且可用的
     Entry，并暴露 `LocalInboundRuntimeStatus::Listening` / `Error`；`session_view.rs` 生成逐 Entry
     状态与错误以及全局 LAN Sharing 状态；设置页以紧凑两行展示入口、端口操作、启用与状态/错误，
-    每个 Entry 只有一个启用开关；列表顶部提供唯一的全局局域网共享开关，开启时显示无认证徽标。
+    每个 Entry 只有一个启用开关；页面顶部提供唯一的全局局域网共享卡片，开启时显示无认证徽标。
     客户端未运行时监听器随 runtime 关闭，重启按配置恢复；单个 Entry 绑定失败不影响其他 Entry。
   - `REQ-CLPI-008`：未修改 `🛬 {base}` 落地组、**Access Point** 或订阅投影语义；未新增公网代理、认证、远程
     管理、协议扩展或按程序自动匹配。
-  - `REQ-CLPI-009` / `REQ-CLPI-010`：系统代理入站端口使用 `ingress.mixed_listen` 与
-    `ingress.mixed_listen_allow_lan`；`session.rs` 提供端口编辑、随机与局域网共享开关，
-    `local_inbounds.rs` 校验与本地入站端口冲突并分配可用端口；`local_proxy.rs` 支持回环或 IPv4
-    通配监听并沿用局域网对端过滤；连接中切换会断开并按新配置重连，系统代理配置仍写入回环地址；
-    设置页提供独立系统代理入站卡片，含端口编辑/随机、状态与一个局域网共享开关。
+  - `REQ-CLPI-009` / `REQ-CLPI-010`：系统代理入站端口使用 `ingress.mixed_listen`，由
+    `session_system_proxy.rs` 提供端口编辑与随机；`local_inbounds.rs` 校验与本地入站端口冲突并
+    分配可用端口；`local_proxy.rs` 支持回环或 IPv4 通配监听并沿用局域网对端过滤；连接中切换会
+    断开并按新配置重连，系统代理配置仍写入回环地址；设置页系统代理卡片只含端口编辑/随机与状态，
+    局域网共享仅由顶部全局卡片控制。
 - Verification commands:
   - `cargo fmt --all -- --check`
   - `cargo clippy -p xp-client -p xp-client-ui --all-targets -- -D warnings`
@@ -53,9 +53,8 @@
     供设计审查；该快照是组件级渲染，不是 WindowServer 真实窗口证据。真实应用窗口捕获仍需主人
     逐次确认 `target_program` 与范围。
 - Rollout facts:
-  - 配置字段 `ingress.local_inbounds` 默认空列表并在为空时省略序列化；`ingress.local_inbound_allow_lan`
-    默认 `false` 并在为 `false` 时省略序列化；`ingress.mixed_listen_allow_lan` 默认 `false`
-    并在为 `false` 时省略序列化；旧配置中的逐 Entry `allow_lan` 字段不再使用。
+  - 配置字段 `ingress.local_inbounds` 默认空列表并在为空时省略序列化；`ingress.allow_lan` 默认
+    `false` 并在为 `false` 时省略序列化；旧配置中的逐 Entry `allow_lan` 字段不再使用。
   - Entry key 为 `ap:<endpoint_id>` 或 `landing:<group_name>`；列表枚举当前可见的
     `🛬 {base}` 落地组与当前 **Access Point**，不包含字面 `🛬 *` 占位或 `🔒 落地` /
     `🤯 落地` 聚合组。**Access Point** 由 `local_inbounds::is_access_point` 单点分类为
@@ -64,10 +63,9 @@
     互相避让。
   - `bind_listener` 关闭地址复用检测占用；Unix 下仅在连接探测确认无监听者时允许复用
     `TIME_WAIT` 端口，避免重启恢复失败。
-  - 全局 LAN Sharing 开启时全部本地入站绑定 IPv4 通配地址，由接受阶段的对端地址过滤保证不向
-    公网提供代理服务；未新增 IPv6 监听器。
-  - 系统代理入站端口局域网共享开启时绑定 `0.0.0.0`，但系统代理设置与终端代理命令仍使用
-    `127.0.0.1`；TUN 模式下的兼容本地代理监听同样遵循该开关。
+  - 全局 LAN Sharing 开启时系统代理与全部本地入站绑定 IPv4 通配地址，由接受阶段的对端地址
+    过滤保证不向公网提供代理服务；系统代理设置与终端代理命令仍使用 `127.0.0.1`；TUN 模式下
+    的兼容本地代理监听同样遵循该开关；未新增 IPv6 监听器。
 - Remaining Gaps:
   - 真实应用窗口视觉证据待捕获；需要主人授权捕获目标程序与范围。
   - LAN Sharing 的 IPv6 监听地址未实现；当前只监听 IPv4 通配地址。
@@ -85,7 +83,8 @@
 - 2027-01-01：按产品反馈为全部当前 `🛬 {base}` 落地组与 Access Point 提供端口，移除字面
   `🛬 *` 占位行，并将设置行压缩为两行、补充图标化控件与状态圆点。
 - 2027-01-01：按产品反馈将局域网共享改为列表顶部唯一全局开关，每个 Entry 仅保留一个启用开关。
-- 2027-01-01：按产品反馈补充系统代理入站端口的编辑/随机与独立局域网共享开关。
+- 2027-01-01：按产品反馈补充系统代理入站端口的编辑/随机；局域网共享统一为页面顶部唯一全局开关，
+  同时控制系统代理与全部本地入站。
 
 ## References
 

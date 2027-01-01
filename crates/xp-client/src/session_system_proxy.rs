@@ -36,29 +36,29 @@ impl ClientSession {
         Ok(port)
     }
 
-    /// Enables or disables LAN sharing for the system proxy inbound port.
+    /// Enables or disables LAN sharing for all client inbound listeners.
     ///
     /// Requires a disconnected session.
-    pub async fn set_mixed_listen_allow_lan(&mut self, allow_lan: bool) -> Result<()> {
+    pub async fn set_allow_lan(&mut self, allow_lan: bool) -> Result<()> {
         ensure!(
             self.runtime.is_none(),
-            "disconnect before changing system proxy LAN sharing"
+            "disconnect before changing LAN sharing"
         );
-        if self.mixed_listen_allow_lan() == allow_lan {
+        if self.allow_lan() == allow_lan {
             return Ok(());
         }
         let mut candidate = self.config.clone();
         let ingress = candidate
             .ingress
             .get_or_insert_with(ClientIngressConfig::default);
-        ingress.mixed_listen_allow_lan = allow_lan;
+        ingress.allow_lan = allow_lan;
         let port = ingress.mixed_listen.port();
         local_inbounds::validate_mixed_listen_port(&candidate, port, true)?;
         candidate.validate_with(self.profile)?;
         store::save(&self.config_path, &candidate)?;
         self.config = candidate;
         crate::client_log::info(format!(
-            "system proxy LAN sharing {}",
+            "LAN sharing {}",
             if allow_lan { "enabled" } else { "disabled" }
         ));
         Ok(())

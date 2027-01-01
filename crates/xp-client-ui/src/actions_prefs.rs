@@ -162,34 +162,6 @@ fn bind_local_inbound_callbacks(
             });
         });
     }
-    {
-        let (s, r, f, w, t) = (
-            Arc::clone(&session),
-            rt.clone(),
-            Arc::clone(&filters),
-            win_weak.clone(),
-            tray_weak.clone(),
-        );
-        window.on_toggle_local_inbound_lan(move || {
-            let s = Arc::clone(&s);
-            let f = Arc::clone(&f);
-            let w = w.clone();
-            let t = t.clone();
-            r.spawn(async move {
-                let mut guard = s.lock().await;
-                let allow_lan = guard.snapshot_view(false).local_inbound_allow_lan;
-                let res = guard.set_local_inbound_allow_lan(!allow_lan).await;
-                let view = guard.snapshot_view(false);
-                drop(guard);
-                dispatch_view(w.clone(), t, f, view);
-                match res {
-                    Ok(()) if !allow_lan => toast_on_ui(w, "已开启局域网共享（无认证）"),
-                    Ok(()) => toast_on_ui(w, "已关闭局域网共享"),
-                    Err(err) => toast_on_ui(w, &format!("切换局域网共享失败：{err}")),
-                }
-            });
-        });
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -207,7 +179,7 @@ async fn apply_mixed_listen_change(
     let mut guard = session.lock().await;
     let was_connected = guard.is_connected();
     let mode = guard.ingress_config().mode;
-    let prev_allow_lan = guard.mixed_listen_allow_lan();
+    let prev_allow_lan = guard.allow_lan();
     let prev_port = guard.mixed_listen().port();
     if was_connected {
         let _ = hooks.on_before_disconnect();
@@ -216,9 +188,7 @@ async fn apply_mixed_listen_change(
     let mut result = match change {
         MixedListenChange::SetPort(port) => guard.set_mixed_listen_port(port).await,
         MixedListenChange::Randomize => guard.randomize_mixed_listen_port().await.map(|_| ()),
-        MixedListenChange::SetAllowLan(allow_lan) => {
-            guard.set_mixed_listen_allow_lan(allow_lan).await
-        }
+        MixedListenChange::SetAllowLan(allow_lan) => guard.set_allow_lan(allow_lan).await,
     };
     if result.is_ok() && was_connected {
         let protector = hooks.protector_for(mode);
@@ -233,7 +203,7 @@ async fn apply_mixed_listen_change(
     if result.is_err() && was_connected {
         let _ = hooks.on_before_disconnect();
         guard.disconnect().await;
-        let _ = guard.set_mixed_listen_allow_lan(prev_allow_lan).await;
+        let _ = guard.set_allow_lan(prev_allow_lan).await;
         let _ = guard.set_mixed_listen_port(prev_port).await;
         let protector = hooks.protector_for(mode);
         if guard.connect(protector).await.is_ok() {
@@ -341,23 +311,23 @@ fn bind_system_proxy_inbound_callbacks(
             win_weak.clone(),
             tray_weak.clone(),
         );
-        window.on_toggle_mixed_listen_lan(move || {
+        window.on_toggle_lan_sharing(move || {
             let s = Arc::clone(&s);
             let h = Arc::clone(&h);
             let f = Arc::clone(&f);
             let w = w.clone();
             let t = t.clone();
             r.spawn(async move {
-                let allow_lan = s.lock().await.snapshot_view(false).mixed_listen_allow_lan;
+                let allow_lan = s.lock().await.snapshot_view(false).allow_lan;
                 let res =
                     apply_mixed_listen_change(&s, &h, MixedListenChange::SetAllowLan(!allow_lan))
                         .await;
                 let view = s.lock().await.snapshot_view(false);
                 dispatch_view(w.clone(), t, f, view);
                 match res {
-                    Ok(_) if !allow_lan => toast_on_ui(w, "已开启系统代理局域网共享（无认证）"),
-                    Ok(_) => toast_on_ui(w, "已关闭系统代理局域网共享"),
-                    Err(err) => toast_on_ui(w, &format!("切换系统代理局域网共享失败：{err}")),
+                    Ok(_) if !allow_lan => toast_on_ui(w, "已开启局域网共享（无认证）"),
+                    Ok(_) => toast_on_ui(w, "已关闭局域网共享"),
+                    Err(err) => toast_on_ui(w, &format!("切换局域网共享失败：{err}")),
                 }
             });
         });

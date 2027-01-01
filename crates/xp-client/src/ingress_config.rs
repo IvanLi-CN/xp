@@ -21,15 +21,12 @@ pub struct ClientIngressConfig {
     pub mode: ClientIngressMode,
     #[serde(default = "default_mixed_listen")]
     pub mixed_listen: SocketAddr,
-    /// Whether the system proxy inbound port accepts LAN peers.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub mixed_listen_allow_lan: bool,
     /// Per-entry local mixed-proxy inbound ports. Empty on older documents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_inbounds: Vec<LocalInboundConfig>,
-    /// Whether every local inbound listener accepts LAN peers.
+    /// Whether all client inbound listeners accept LAN peers.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub local_inbound_allow_lan: bool,
+    pub allow_lan: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disallowed_apps: Vec<String>,
     #[serde(default = "default_theme_mode")]
@@ -49,9 +46,8 @@ impl Default for ClientIngressConfig {
         Self {
             mode: ClientIngressMode::SystemProxy,
             mixed_listen: default_mixed_listen(),
-            mixed_listen_allow_lan: false,
             local_inbounds: Vec::new(),
-            local_inbound_allow_lan: false,
+            allow_lan: false,
             disallowed_apps: Vec::new(),
             theme_mode: default_theme_mode(),
             launch_at_login: false,

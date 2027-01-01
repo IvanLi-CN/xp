@@ -52,7 +52,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let ap = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(!ap.enabled);
     assert!(ap.port_text.is_empty());
-    assert!(!view.local_inbound_allow_lan);
+    assert!(!view.allow_lan);
 
     session
         .set_local_inbound_enabled("ap:ep-ss-1", true)
@@ -96,7 +96,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let persisted = local_inbound_entry(&reloaded_view, "ap:ep-ss-1");
     assert!(persisted.enabled);
     assert_eq!(persisted.port_text, port.to_string());
-    assert!(!reloaded_view.local_inbound_allow_lan);
+    assert!(!reloaded_view.allow_lan);
 
     session
         .set_local_inbound_enabled("ap:ep-ss-1", false)
@@ -117,11 +117,11 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         port.to_string()
     );
 
-    session.set_local_inbound_allow_lan(true).await.unwrap();
+    session.set_allow_lan(true).await.unwrap();
     let view = session.snapshot_view(false);
-    assert!(view.local_inbound_allow_lan);
+    assert!(view.allow_lan);
     let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
-    assert!(reloaded.snapshot_view(false).local_inbound_allow_lan);
+    assert!(reloaded.snapshot_view(false).allow_lan);
 
     let err = session
         .set_local_inbound_port("ap:ep-ss-1", 0)
@@ -200,7 +200,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let retained = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(!retained.available);
     assert!(retained.enabled);
-    assert!(view.local_inbound_allow_lan);
+    assert!(view.allow_lan);
     assert_eq!(retained.port_text, edited_port.to_string());
     assert_eq!(retained.status_text, "目标不可用");
     assert!(retained.error_text.contains("已停止服务"));
@@ -230,7 +230,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     let restored = local_inbound_entry(&view, "ap:ep-ss-1");
     assert!(restored.available);
     assert!(restored.enabled);
-    assert!(view.local_inbound_allow_lan);
+    assert!(view.allow_lan);
     assert_eq!(restored.port_text, edited_port.to_string());
     let restored_landing = local_inbound_entry(&view, &landing_key);
     assert!(restored_landing.available);
@@ -250,11 +250,11 @@ async fn system_proxy_inbound_port_and_lan_lifecycle() {
         .unwrap();
 
     let initial_port = session.mixed_listen().port();
-    assert!(!session.mixed_listen_allow_lan());
+    assert!(!session.allow_lan());
     assert!(session.mixed_bind_addr().ip().is_loopback());
     let view = session.snapshot_view(false);
     assert_eq!(view.mixed_listen.port(), initial_port);
-    assert!(!view.mixed_listen_allow_lan);
+    assert!(!view.allow_lan);
 
     let new_port = free_local_port_excluding(&[initial_port]);
     session.set_mixed_listen_port(new_port).await.unwrap();
@@ -302,15 +302,15 @@ async fn system_proxy_inbound_port_and_lan_lifecycle() {
     assert_ne!(random_port, local_port);
     assert_eq!(session.mixed_listen().port(), random_port);
 
-    session.set_mixed_listen_allow_lan(true).await.unwrap();
-    assert!(session.mixed_listen_allow_lan());
+    session.set_allow_lan(true).await.unwrap();
+    assert!(session.allow_lan());
     assert!(session.mixed_bind_addr().ip().is_unspecified());
     let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
-    assert!(reloaded.mixed_listen_allow_lan());
+    assert!(reloaded.allow_lan());
     assert_eq!(reloaded.mixed_listen().port(), random_port);
 
-    session.set_mixed_listen_allow_lan(false).await.unwrap();
-    assert!(!session.mixed_listen_allow_lan());
+    session.set_allow_lan(false).await.unwrap();
+    assert!(!session.allow_lan());
     assert!(session.mixed_bind_addr().ip().is_loopback());
     drop(occupied_listener);
 }

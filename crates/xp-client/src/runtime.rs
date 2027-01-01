@@ -129,7 +129,7 @@ impl ClientRuntime {
             .unwrap_or_else(local_proxy::empty_vlan_dialer_slot);
         let (local_proxy, local_proxy_addr) = match options.local_proxy_listen {
             Some(listen) => {
-                let allow_lan = local_inbounds::mixed_listen_allow_lan(config);
+                let allow_lan = local_inbounds::allow_lan(config);
                 let handle = local_proxy::spawn_system_proxy_with_vlan_dialer(
                     listen,
                     allow_lan,
@@ -518,7 +518,7 @@ struct DesiredInbound {
 }
 
 fn desired_local_inbounds(config: &ClientConfig) -> BTreeMap<String, DesiredInbound> {
-    let allow_lan = local_inbounds::local_inbound_allow_lan(config);
+    let allow_lan = local_inbounds::allow_lan(config);
     local_inbounds::entries(config)
         .into_iter()
         .filter(|entry| entry.available && entry.config.enabled)

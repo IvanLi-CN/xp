@@ -247,13 +247,14 @@ A user-configured local mixed-proxy endpoint bound to one current `🛬 {base}` 
 _Avoid_: Local proxy port, mixed port, node port
 
 **LAN Sharing**:
-A per-surface global setting that controls whether all **Local Inbound Ports** or the **System
-Proxy Inbound Port** accept connections from other devices on the local network.
+A single global setting that controls whether all **Local Inbound Ports** and the **System Proxy
+Inbound Port** accept connections from other devices on the local network.
 _Avoid_: Public port, remote access
 
 **System Proxy Inbound Port**:
 The local mixed-proxy listener used by system proxy mode and terminal proxy commands, defaulting to
-`127.0.0.1:7890`, with editable/random port selection and its own LAN sharing switch.
+`127.0.0.1:7890`, with editable/random port selection; LAN sharing is controlled by the global
+**LAN Sharing** switch.
 _Avoid_: System proxy port, mixed port
 
 ### Virtual LAN

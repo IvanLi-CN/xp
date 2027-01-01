@@ -280,11 +280,8 @@ impl ClientSession {
             .mixed_listen
     }
 
-    pub fn mixed_listen_allow_lan(&self) -> bool {
-        self.config
-            .ingress
-            .as_ref()
-            .is_some_and(|ingress| ingress.mixed_listen_allow_lan)
+    pub fn allow_lan(&self) -> bool {
+        local_inbounds::allow_lan(&self.config)
     }
 
     pub fn mixed_bind_addr(&self) -> std::net::SocketAddr {
@@ -598,21 +595,6 @@ impl ClientSession {
         self.commit_config(candidate).await?;
         crate::client_log::info(format!("local inbound '{key}' randomized port to {port}"));
         Ok(port)
-    }
-
-    /// Enables or disables LAN sharing for every local inbound listener.
-    pub async fn set_local_inbound_allow_lan(&mut self, allow_lan: bool) -> Result<()> {
-        let mut candidate = self.config.clone();
-        let ingress = candidate
-            .ingress
-            .get_or_insert_with(ClientIngressConfig::default);
-        ingress.local_inbound_allow_lan = allow_lan;
-        self.commit_config(candidate).await?;
-        crate::client_log::info(format!(
-            "local inbound LAN sharing {}",
-            if allow_lan { "enabled" } else { "disabled" }
-        ));
-        Ok(())
     }
 
     /// Updates optional terminal shell preferences atomically without restarting the runtime.
