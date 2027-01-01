@@ -472,7 +472,7 @@ async fn tun_utun_fake_ip_prehandle_routes_via_ss2022() {
     cfg.routing.mode = RoutingMode::Rule;
     // MATCH,REJECT guarantees TCP only succeeds if fake-ip preHandle recovered the host.
     cfg.routing.rules = vec![
-        "IP-CIDR,198.51.100.0/24,PROXY".to_owned(),
+        "IP-CIDR,198.51.100.53/32,PROXY".to_owned(),
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
         "MATCH,REJECT".to_owned(),
     ];
@@ -615,9 +615,11 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
     cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
+    cfg.sniffer.enable = true;
+    cfg.sniffer.sniff.http.ports = Some(vec![8081]);
     cfg.routing.mode = RoutingMode::Rule;
     cfg.routing.rules = vec![
-        "IP-CIDR,198.51.100.0/24,PROXY".to_owned(),
+        "IP-CIDR,198.51.100.53/32,PROXY".to_owned(),
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
         "MATCH,REJECT".to_owned(),
     ];
@@ -731,6 +733,53 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
     assert!(
         resp_text.contains("tun-ss2022-ok"),
         "expected tun-ss2022-ok for 192.0.2.20 source, got: {resp_text}"
+    );
+
+    // Phase 3: unmapped IP + HTTP Host must recover the domain through TUN sniffing.
+    let tcp_h2 = sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 4096]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    ));
+    {
+        let t = sockets.get_mut::<tcp::Socket>(tcp_h2);
+        t.connect(
+            iface.context(),
+            IpEndpoint::new(
+                IpAddress::Ipv4(Ipv4Address::from_octets([198, 51, 100, 43])),
+                8081,
+            ),
+            40003,
+        )
+        .unwrap();
+    }
+    let mut sent = false;
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+        iface.poll(now, &mut dev, &mut sockets);
+        pump_utun_peer(&peer_fd, &mut dev);
+        let t = sockets.get_mut::<tcp::Socket>(tcp_h2);
+        if !sent && t.can_send() {
+            t.send_slice(b"GET / HTTP/1.1\r\nHost: lan.proxied.test\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            sent = true;
+        }
+        if t.can_recv() {
+            let mut tmp = [0u8; 512];
+            if let Ok(n) = t.recv_slice(&mut tmp) {
+                received.extend_from_slice(&tmp[..n]);
+            }
+        }
+        if String::from_utf8_lossy(&received).contains("tun-ss2022-ok") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        String::from_utf8_lossy(&received).contains("tun-ss2022-ok"),
+        "expected sniffed Host to reach proxy: {}",
+        String::from_utf8_lossy(&received)
     );
 
     session.disconnect().await;

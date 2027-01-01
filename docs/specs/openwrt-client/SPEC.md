@@ -100,7 +100,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - **Policy Target**：连接决策的结果：`DIRECT`、`PROXY`（当前选中端点）、`REJECT`/`REJECT-DROP`、命名 Policy Group 或端点名。
 - **DNS Enhanced Mode**：`normal`、`redir-host` 或 `fake-ip`；`normal` 只保留解析器与应答缓存（不记录映射、不做
   `preHandle`），`redir-host` 记录有界 IP→域名映射，`fake-ip` 返回可反查域名的合成地址。
-- **Redir-Host Mapping**：本地 DNS 解析器从全局单播 A/AAAA 应答建立的有界 `IP → 域名` 映射，按 LRU 淘汰且不按 TTL 过期。
+- **Redir-Host Mapping**：本地 DNS 解析器从全局单播 A/AAAA 应答建立的有界 `IP → 域名` 映射，按 LRU 淘汰、
+  不按 TTL 过期并保留 10 分钟宽限窗口。
 - **Fake-IP**：按域名从配置地址池分配的唯一合成地址，连接进入时反查域名；映射无 TTL。
 - **Sniffer**：规则匹配前对 TCP 首包的有界协议检查（TLS SNI、HTTP/1 Host 或 HTTP/2 authority），用于恢复或覆盖 TCP 连接
   （含纯 IP 目标与 `force-dns-mapping` 允许的 DNS 映射连接）的域名。
@@ -209,7 +210,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   **Direct Resolver** 使用 `direct-nameserver`（未配置时回退 Default Resolver，
   `direct-nameserver-follow-policy` 决定是否
   复用 `nameserver-policy`）用于 DIRECT 出站拨号与 DIRECT 健康探测；**Proxy Server Resolver** 使用
-  `proxy-server-nameserver-policy`（与 `nameserver-policy` 相同的 domain pattern/`rule-set:` 形式匹配代理端点域名并
+  `proxy-server-nameserver-policy`（与 `nameserver-policy` 相同的 domain pattern 匹配代理端点域名并
   优先）与 `proxy-server-nameserver`（未配置时回退 Default Resolver）用于代理端点域名引导、控制面拉取与 VLAN 引导。
 - TTL 为 0 的记录不进入应答缓存；缓存命中只公布实际剩余 TTL，夹在 1..3600 秒，不得把将过期的记录续长；fake-ip 应答 TTL 取 `fake-ip-ttl`（默认 1，最小
   1）。
@@ -225,11 +226,13 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   加。
 - `enhanced-mode` 支持 `normal`、`redir-host`、`fake-ip`；库默认 `redir-host`，终端产品默认配置使用 `fake-ip`。`normal`
   只保留解析器与应答缓存，不记录 `IP → 域名` 映射、不分配 fake-ip，也不做 `preHandle` 恢复。`redir-host` 的 **Redir-Host Mapping**
-  为 LRU（soft 4096 / hard 1024）且不按 TTL 过期，只记录全局单播 A/AAAA 应答；`fake-ip` 同样记录映射，除非
+  为 LRU（soft 4096 / hard 1024）且不按 TTL 过期，使用固定 10 分钟宽限窗口，只记录全局单播 A/AAAA 应答；`fake-ip` 同样记录映射，除非
   `fake-ip-disable-mapping: true`。
 - `fake-ip` 池默认 `198.18.0.1/16`（gateway `.1`、first `.4`、last `.255.255`），按域名顺序分配、回绕并在冲突时先删旧映射；
   `host→ip` 与 `ip→host` 双 LRU（soft 1000 / hard 512），无 TTL，持久化存储不在本次范围；`fake-ip-filter` 支持
-  `blacklist`（默认）、`whitelist` 与 `rule`，条目支持 domain pattern 与 `rule-set:`，`geosite:` 不支持；无 IPv6 range
+  `blacklist`（默认）、`whitelist` 与 `rule`（规则模式命中条目不使用 fake-ip），条目支持 domain pattern；
+  `rule-set:` 与 `geosite:`
+  不支持并在校验期拒绝；无 IPv6 range
   时 AAAA 返回空，SVCB/HTTPS 在 fake-ip 下返回空 `NOERROR`，在 `redir-host`/`normal` 下按非 IP 查询转发主 `nameserver`。
 - `enhanced-mode` 为 `fake-ip`/`redir-host` 时，TUN 接收连接先执行 `preHandle`：fake-ip 命中清空目的 IP 并记录域名
   （`DNSFakeIP`），redir-host 映射命中保留目的 IP（`DNSMapping`）；目的 IP 落在 `fake-ip-range` 内但 fake 映射缺失时返回
@@ -249,8 +252,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `Host` 经 **Default Resolver** 懒解析一次并写回目的 IP，`no-resolve` 跳过解析。嗅探实际执行时（未开启、命中
   `skip-src-address`/`skip-dst-address`、嗅探失败缓存跳过或协议/端口不适用时不预读），`Reject` 可先读取嗅探字节再关闭
   （包括随后被 `skip-domain` 拒绝替换的情况）；其余情况保持读取首包前关闭。
-- DNS 与嗅探配置随 `Prepare` / `Activate` 与路由快照同代热切换；DNS 配置变化清空应答缓存，**Redir-Host Mapping** 与 fake-ip 池跨重载保
-  留，代理端点切换不再清空缓存或映射。
+- DNS 与嗅探配置随 `Prepare` / `Activate` 与路由快照同代热切换；DNS 配置变化清空应答缓存，
+  **Redir-Host Mapping** 与 fake-ip 池跨 DNS 配置重载保留，代理端点切换清空缓存与映射。
 - 服务器地址是域名时，引导解析由 **Proxy Server Resolver** 执行，socket 绑定 `wan_iface`（Linux `SO_BINDTODEVICE`）；A 与
   AAAA 并行发出，各用独立 socket 以保证应答不串，每次最多两次尝试、5 秒超时；两条都拿到地址时优先返回 A。引导解析只查询该主机名，不使用系统解析器，也不查询其他主机；选中的地址写入日
   志：`xp-client: bootstrap <host> -> <ip> via <upstream>`。
@@ -550,8 +553,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 运营偏好：硬路由保持随包默认值（256 连接 / 8 KiB 缓冲 / 512 DNS 缓存），不调高上限，规则
   保持 ≤1024；软路由可按实际需要提高连接数、缓冲、缓存与规则数（上限见表）。跨设备复制配置前
   确认目标档位上限。
-- `dns.rs` 的 `Resolver::with_profile` 设置 Redir-Host Mapping 与 Fake-IP 池容量；`netstack.rs` 的 DNS 并发与嗅探缓
-  冲同样受档位约束。
+- `dns.rs` 的 `Resolver::with_config` 与 `Sniffer` 设置 Redir-Host Mapping、Fake-IP 池、嗅探失败缓存与
+  缓冲容量；`netstack.rs` 的 DNS 并发同样受档位约束。
 
 ### REQ-OPENWRT-PACKAGING：OpenWrt 打包
 

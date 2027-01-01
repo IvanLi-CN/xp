@@ -142,8 +142,7 @@ fn valid_mihomo_dns_and_sniffer_config() {
                 "domain": ["example.com"]
             },
             "nameserver-policy": {
-                "example.com": "1.1.1.1:53",
-                "rule-set:cn": ["223.5.5.5:53"]
+                "example.com": "1.1.1.1:53"
             },
             "proxy-server-nameserver": ["223.5.5.5:53#DIRECT"],
             "proxy-server-nameserver-policy": {"example.com": ["223.5.5.5:53"]},
@@ -151,7 +150,7 @@ fn valid_mihomo_dns_and_sniffer_config() {
             "respect-rules": true,
             "fake-ip-range": "198.18.0.1/16",
             "fake-ip-ttl": 1,
-            "fake-ip-filter": ["rule-set:cn"],
+            "fake-ip-filter": ["DOMAIN-SUFFIX,example.com"],
             "fake-ip-filter-mode": "rule",
             "cache-max-size": 1024
         },
@@ -171,13 +170,24 @@ fn valid_mihomo_dns_and_sniffer_config() {
     assert_eq!(cfg.dns.enhanced_mode, DnsEnhancedMode::FakeIp);
     assert!(cfg.sniffer.enable);
     assert_eq!(cfg.dns.nameserver_policy["example.com"], vec!["1.1.1.1:53"]);
-    assert_eq!(
-        cfg.dns.nameserver_policy["rule-set:cn"],
-        vec!["223.5.5.5:53"]
-    );
+    assert_eq!(cfg.dns.fake_ip_filter, vec!["DOMAIN-SUFFIX,example.com"]);
     assert_eq!(cfg.sniffer.sniff.tls.ports, Some(vec![443]));
     assert_eq!(cfg.sniffer.sniff.tls.override_destination, Some(false));
     assert_eq!(cfg.sniffer.sniff.http.ports_or(&[80]), vec![80]);
+}
+
+#[test]
+fn rule_set_matchers_are_rejected() {
+    for field in [
+        serde_json::json!({ "nameserver-policy": { "rule-set:cn": ["223.5.5.5:53"] } }),
+        serde_json::json!({ "fake-ip-filter": ["rule-set:cn"] }),
+    ] {
+        let cfg = config_from_dns(field);
+        let error = cfg
+            .validate_with(ResourceProfile::Soft)
+            .expect_err("rule-set matcher");
+        assert!(error.to_string().contains("rule-set:"), "{error}");
+    }
 }
 
 #[test]

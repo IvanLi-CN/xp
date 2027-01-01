@@ -1,7 +1,10 @@
 //! DNS upstream transport: direct protected UDP/TCP, rule and proxy egress (ADR 0062).
 
 use crate::dispatch::Dispatcher;
-use crate::dns::{BOOTSTRAP_UDP_TIMEOUT, bootstrap_socket, resolve_host_protected};
+use crate::dns::{
+    BOOTSTRAP_UDP_TIMEOUT, UPSTREAM_TIMEOUT, bootstrap_socket, resolve_host_protected,
+};
+use crate::dns_codec::{answers_the_question, parse_query};
 use crate::dns_plan::{DnsEgress, DnsPlan, DnsServer};
 use crate::fake_ip::FakeIpPool;
 use crate::profile::ResourceProfile;
@@ -54,8 +57,12 @@ pub(crate) async fn query_servers(
         return Err(io::Error::other("no DNS server configured"));
     }
     if servers.len() == 1 {
-        return query_server_plan(plan, servers[0].clone(), query.to_vec(), dispatcher.clone())
-            .await;
+        return tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            query_server_plan(plan, servers[0].clone(), query.to_vec(), dispatcher.clone()),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?;
     }
     let mut set = JoinSet::new();
     for server in servers {
@@ -63,14 +70,32 @@ pub(crate) async fn query_servers(
         let query = query.to_vec();
         let dispatcher = Arc::clone(dispatcher);
         let server = server.clone();
-        set.spawn(async move { query_server_plan(plan, server, query, dispatcher).await });
+        set.spawn(async move {
+            tokio::time::timeout(
+                UPSTREAM_TIMEOUT,
+                query_server_plan(plan, server, query, dispatcher),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?
+        });
     }
     let mut last = None;
     while let Some(result) = set.join_next().await {
         match result {
             Ok(Ok(response)) => {
-                set.abort_all();
-                return Ok(response);
+                let Some(parsed) = parse_query(query) else {
+                    set.abort_all();
+                    return Ok(response);
+                };
+                let rcode = response.get(3).map_or(0, |byte| byte & 0x0f);
+                if answers_the_question(query, &parsed, &response) && matches!(rcode, 0 | 3) {
+                    set.abort_all();
+                    return Ok(response);
+                }
+                last = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "dns response did not answer the query",
+                ));
             }
             Ok(Err(error)) => last = Some(error),
             Err(error) => last = Some(io::Error::other(error)),

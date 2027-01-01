@@ -163,15 +163,37 @@ impl DnsPlan {
         if self.mode != DnsEnhancedMode::FakeIp {
             return false;
         }
-        let matched = self
-            .fake_ip_filter
-            .iter()
-            .any(|pattern| domain_matches(pattern, domain));
         match self.fake_ip_filter_mode {
-            FakeIpFilterMode::Blacklist => !matched,
-            FakeIpFilterMode::Whitelist | FakeIpFilterMode::Rule => matched,
+            FakeIpFilterMode::Blacklist => !self
+                .fake_ip_filter
+                .iter()
+                .any(|pattern| domain_matches(pattern, domain)),
+            FakeIpFilterMode::Whitelist => self
+                .fake_ip_filter
+                .iter()
+                .any(|pattern| domain_matches(pattern, domain)),
+            FakeIpFilterMode::Rule => !self
+                .fake_ip_filter
+                .iter()
+                .any(|pattern| rule_domain_matches(pattern, domain)),
         }
     }
+}
+
+fn rule_domain_matches(rule: &str, domain: &str) -> bool {
+    let rule = rule.trim();
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some((kind, value)) = rule.split_once(',') {
+        let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
+        return match kind.trim().to_ascii_uppercase().as_str() {
+            "DOMAIN" => domain == value,
+            "DOMAIN-SUFFIX" => domain == value || domain.ends_with(&format!(".{value}")),
+            "DOMAIN-KEYWORD" => !value.is_empty() && domain.contains(&value),
+            "DOMAIN-WILDCARD" => wildcard_matches(&value, &domain),
+            _ => false,
+        };
+    }
+    domain_matches(rule, &domain)
 }
 
 fn is_geoip_exempt(ip: IpAddr) -> bool {

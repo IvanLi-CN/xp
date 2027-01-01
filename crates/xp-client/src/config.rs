@@ -691,13 +691,10 @@ fn validate_domain_matcher(field: &str, raw: &str) -> Result<()> {
         !value.starts_with("geosite:"),
         "{field} does not support geosite: ({value})"
     );
-    if let Some(name) = value.strip_prefix("rule-set:") {
-        anyhow::ensure!(
-            !name.trim().is_empty(),
-            "{field} has an empty rule-set name"
-        );
-        return Ok(());
-    }
+    anyhow::ensure!(
+        !value.starts_with("rule-set:"),
+        "{field} does not support rule-set: ({value})"
+    );
     anyhow::ensure!(
         !value.chars().any(char::is_whitespace),
         "{field} {value} contains whitespace"

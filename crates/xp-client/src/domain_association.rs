@@ -4,9 +4,20 @@ use lru::LruCache;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Fixed retention window for redir-host associations. It is independent of the upstream
+/// DNS TTL so short-TTL CDN answers survive OS/browser caches, while stale shared-CDN
+/// mappings are still bounded.
+const MAPPING_GRACE_TTL: Duration = Duration::from_secs(600);
+
+struct Mapping {
+    domain: String,
+    recorded: Instant,
+}
 
 pub(crate) struct DomainAssociation {
-    entries: Mutex<LruCache<IpAddr, String>>,
+    entries: Mutex<LruCache<IpAddr, Mapping>>,
 }
 
 impl DomainAssociation {
@@ -21,22 +32,40 @@ impl DomainAssociation {
         self.entries.lock().expect("domains").clear();
     }
 
-    /// Records the most recent domain for each address. Lifetime is governed by LRU
-    /// eviction only; DNS TTL never expires a mapping.
+    /// Records the most recent domain for each address within the fixed grace window.
     pub(crate) fn record(&self, name: &str, addresses: &[IpAddr]) {
+        self.record_at(name, addresses, Instant::now());
+    }
+
+    fn record_at(&self, name: &str, addresses: &[IpAddr], now: Instant) {
         let domain = name.trim_end_matches('.').to_ascii_lowercase();
         if domain.is_empty() {
             return;
         }
         let mut entries = self.entries.lock().expect("domains");
         for address in addresses {
-            entries.put(*address, domain.clone());
+            entries.put(
+                *address,
+                Mapping {
+                    domain: domain.clone(),
+                    recorded: now,
+                },
+            );
         }
     }
 
     /// The most recent domain whose answer contained `address`.
     pub(crate) fn lookup(&self, address: IpAddr) -> Option<String> {
-        self.entries.lock().expect("domains").get(&address).cloned()
+        let now = Instant::now();
+        let mut entries = self.entries.lock().expect("domains");
+        let expired = entries.get(&address).is_some_and(|mapping| {
+            now.saturating_duration_since(mapping.recorded) >= MAPPING_GRACE_TTL
+        });
+        if expired {
+            entries.pop(&address);
+            return None;
+        }
+        entries.get(&address).map(|mapping| mapping.domain.clone())
     }
 }
 
@@ -46,7 +75,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn records_answers_without_ttl_expiry() {
+    fn records_answers_within_grace_window() {
         let association = DomainAssociation::new(4096);
         let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
         let v6 = IpAddr::V6("2001:db8::7".parse::<Ipv6Addr>().expect("v6"));
@@ -57,6 +86,20 @@ mod tests {
         assert_eq!(association.lookup(v4).as_deref(), Some("latest.example"));
         association.clear();
         assert!(association.lookup(v4).is_none());
+    }
+
+    #[test]
+    fn expires_mapping_after_grace_window() {
+        let association = DomainAssociation::new(4096);
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8));
+        association.record_at("old.example", &[v4], Instant::now() - MAPPING_GRACE_TTL);
+        assert!(association.lookup(v4).is_none());
+        association.record_at(
+            "fresh.example",
+            &[v4],
+            Instant::now() - MAPPING_GRACE_TTL + Duration::from_secs(5),
+        );
+        assert_eq!(association.lookup(v4).as_deref(), Some("fresh.example"));
     }
 
     #[test]

@@ -108,15 +108,18 @@ async fn resolve_protected(
             .parse()
             .expect("default bootstrap dns")
     });
-    if let Some(raw) = dns_policy
+    if let Some((_, servers)) = dns_policy
         .iter()
         .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, host))
-        .and_then(|(_, servers)| servers.first())
-        && let Some(server) = crate::dns_plan::parse_server(raw)
     {
-        if let Ok(ip) = server.host.parse::<IpAddr>() {
-            upstream = SocketAddr::new(ip, server.port);
-        } else {
+        'servers: for raw in servers {
+            let Some(server) = crate::dns_plan::parse_server(raw) else {
+                continue;
+            };
+            if let Ok(ip) = server.host.parse::<IpAddr>() {
+                upstream = SocketAddr::new(ip, server.port);
+                break;
+            }
             for bootstrap in default_nameserver {
                 let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
                     continue;
@@ -127,7 +130,7 @@ async fn resolve_protected(
                     && let Some(ip) = addresses.first()
                 {
                     upstream = SocketAddr::new(*ip, server.port);
-                    break;
+                    break 'servers;
                 }
             }
         }

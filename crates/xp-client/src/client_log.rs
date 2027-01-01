@@ -80,6 +80,14 @@ fn sink_cell() -> &'static Mutex<Option<LogSink>> {
     LOGGER.get_or_init(|| Mutex::new(None))
 }
 
+/// Clears the process-wide sink after a test that installed one.
+#[cfg(test)]
+pub(crate) fn clear_log_file_for_tests() {
+    if let Some(cell) = LOGGER.get() {
+        *cell.lock().expect("client_log lock") = None;
+    }
+}
+
 fn throttle_cell() -> &'static Mutex<ThrottleTracker> {
     THROTTLER.get_or_init(|| Mutex::new(ThrottleTracker::default()))
 }

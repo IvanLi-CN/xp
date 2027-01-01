@@ -298,32 +298,19 @@ async fn proxy_server_upstream_for_host(
     fallback: SocketAddr,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
-    let raw = config
+    if let Some((_, servers)) = config
         .dns
         .proxy_server_nameserver_policy
         .iter()
         .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, host))
-        .and_then(|(_, servers)| servers.first())
-        .or_else(|| config.dns.proxy_server_nameserver.first());
-    let Some(raw) = raw else {
-        return Ok(fallback);
-    };
-    let Some(server) = crate::dns_plan::parse_server(raw) else {
-        return Ok(fallback);
-    };
-    if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, server.port));
+        && let Some(address) = resolve_server_entries(config, servers, protector).await
+    {
+        return Ok(address);
     }
-    for bootstrap in &config.dns.default_nameserver {
-        let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
-            continue;
-        };
-        if let Ok(addresses) =
-            crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
-            && let Some(ip) = addresses.first()
-        {
-            return Ok(SocketAddr::new(*ip, server.port));
-        }
+    if let Some(address) =
+        resolve_server_entries(config, &config.dns.proxy_server_nameserver, protector).await
+    {
+        return Ok(address);
     }
     Ok(fallback)
 }
@@ -515,20 +502,31 @@ async fn resolve_configured_server(
     entries: &[String],
     protector: Option<&dyn SocketProtector>,
 ) -> Option<SocketAddr> {
-    let raw = entries.first()?;
-    let server = crate::dns_plan::parse_server(raw)?;
-    if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
-        return Some(SocketAddr::new(ip, server.port));
-    }
-    for bootstrap in &config.dns.default_nameserver {
-        let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
+    resolve_server_entries(config, entries, protector).await
+}
+
+async fn resolve_server_entries(
+    config: &ClientConfig,
+    entries: &[String],
+    protector: Option<&dyn SocketProtector>,
+) -> Option<SocketAddr> {
+    for raw in entries {
+        let Some(server) = crate::dns_plan::parse_server(raw) else {
             continue;
         };
-        if let Ok(addresses) =
-            crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
-            && let Some(ip) = addresses.first()
-        {
-            return Some(SocketAddr::new(*ip, server.port));
+        if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
+            return Some(SocketAddr::new(ip, server.port));
+        }
+        for bootstrap in &config.dns.default_nameserver {
+            let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
+                continue;
+            };
+            if let Ok(addresses) =
+                crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
+                && let Some(ip) = addresses.first()
+            {
+                return Some(SocketAddr::new(*ip, server.port));
+            }
         }
     }
     None

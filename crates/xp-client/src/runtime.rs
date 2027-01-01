@@ -284,10 +284,14 @@ impl ClientRuntime {
             *active = Some(next);
         }
         drop(active);
-        self.dispatcher.replace(staged.snapshot);
+        let endpoint_changed = self.dispatcher.replace(staged.snapshot);
+        if endpoint_changed {
+            self.resolver.clear_cache();
+        }
         crate::client_log::info(format!(
             "runtime activated generation={generation} mode={mode:?} pools={pools} \
-             dns_route={dns_route} dns_cache_cleared={dns_changed}"
+             dns_route={dns_route} dns_cache_cleared={}",
+            dns_changed || endpoint_changed
         ));
         self.generation.store(generation, Ordering::SeqCst);
         *self.state.lock().expect("state") = RuntimeState::Active;

@@ -48,6 +48,7 @@ impl SniffOutcome {
 pub(crate) struct Sniffer {
     config: SnifferConfig,
     failures: Mutex<LruCache<String, Failure>>,
+    buffer_bytes: usize,
 }
 
 struct Failure {
@@ -56,16 +57,17 @@ struct Failure {
 }
 
 impl Sniffer {
-    pub(crate) fn new(config: SnifferConfig, _profile: ResourceProfile) -> Self {
-        let capacity = NonZeroUsize::new(128).expect("capacity");
+    pub(crate) fn new(config: SnifferConfig, profile: ResourceProfile) -> Self {
+        let capacity = NonZeroUsize::new(profile.sniffer_failure_entries()).expect("capacity");
         Self {
             config,
             failures: Mutex::new(LruCache::new(capacity)),
+            buffer_bytes: profile.sniffer_buffer_bytes(),
         }
     }
 
-    pub(crate) fn enabled(&self) -> bool {
-        self.config.enable
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
     }
 
     pub(crate) fn should_sniff(&self, src: Option<IpAddr>, dst: Option<IpAddr>, port: u16) -> bool {
@@ -115,7 +117,12 @@ impl Sniffer {
         host: Option<&str>,
         dest_is_ip: bool,
         has_mapping: bool,
+        sniffed: Option<(&str, &str)>,
     ) -> bool {
+        let sniffed_domain = sniffed.map(|(domain, _)| domain);
+        if sniffed_domain.is_some_and(|domain| self.force_domain(domain)) {
+            return true;
+        }
         if host.is_none() {
             if self.config.parse_pure_ip && dest_is_ip {
                 return true;
@@ -133,10 +140,18 @@ impl Sniffer {
                 return true;
             }
         }
-        self.config.override_destination
+        let protocol_override = sniffed.and_then(|(_, source)| match source {
+            "tls" => self.config.sniff.tls.override_destination,
+            "http" | "http2" => self.config.sniff.http.override_destination,
+            _ => None,
+        });
+        protocol_override.unwrap_or(self.config.override_destination)
     }
 
     pub(crate) fn failure_skipped(&self, key: &str) -> bool {
+        if !self.config.force_domain.is_empty() && key.parse::<IpAddr>().is_ok() {
+            return false;
+        }
         if self
             .config
             .force_domain
@@ -157,6 +172,9 @@ impl Sniffer {
     }
 
     pub(crate) fn record_failure(&self, key: &str) {
+        if !self.config.force_domain.is_empty() && key.parse::<IpAddr>().is_ok() {
+            return;
+        }
         if self
             .config
             .force_domain
@@ -214,21 +232,7 @@ fn address_matches(entries: &[String], ip: IpAddr) -> bool {
 }
 
 fn domain_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if pattern.is_empty() || host.is_empty() {
-        return false;
-    }
-    if let Some(rest) = pattern.strip_prefix("+.") {
-        return host == rest || host.ends_with(&format!(".{rest}"));
-    }
-    if let Some(rest) = pattern.strip_prefix('.') {
-        return host.ends_with(&format!(".{rest}"));
-    }
-    if let Some(rest) = pattern.strip_prefix("*.") {
-        return host.ends_with(&format!(".{rest}"));
-    }
-    host == pattern
+    crate::dns_plan::domain_matches(pattern, host)
 }
 
 fn normalize_host(raw: &str) -> Option<String> {
@@ -726,9 +730,9 @@ mod tests {
         config.skip_src_address = vec!["192.0.2.1".into()];
         config.skip_dst_address = vec!["198.51.100.0/24".into()];
         let sniffer = Sniffer::new(config, crate::profile::ResourceProfile::Soft);
-        assert!(!sniffer.should_override(None, true, false));
-        assert!(!sniffer.should_override(Some("plain.example"), true, false));
-        assert!(sniffer.should_override(Some("forced.example"), true, false));
+        assert!(!sniffer.should_override(None, true, false, None));
+        assert!(!sniffer.should_override(Some("plain.example"), true, false, None));
+        assert!(sniffer.should_override(Some("forced.example"), true, false, None));
         assert!(sniffer.should_sniff(None, None, 443));
         assert!(!sniffer.should_sniff(None, None, 8443));
         assert!(!sniffer.should_sniff(Some("192.0.2.1".parse().unwrap()), None, 443));
@@ -743,6 +747,28 @@ mod tests {
         };
         mapping.force_domain.clear();
         let sniffer = Sniffer::new(mapping, crate::profile::ResourceProfile::Soft);
-        assert!(sniffer.should_override(Some("mapped.example"), true, true));
+        assert!(sniffer.should_override(Some("mapped.example"), true, true, None));
+
+        let mut protocol = SnifferConfig {
+            enable: true,
+            override_destination: true,
+            ..SnifferConfig::default()
+        };
+        protocol.sniff.tls.override_destination = Some(false);
+        protocol.force_domain = vec!["forced-sniff.example".into()];
+        let sniffer = Sniffer::new(protocol, crate::profile::ResourceProfile::Soft);
+        assert!(!sniffer.should_override(
+            Some("plain.example"),
+            true,
+            false,
+            Some(("plain.example", "tls")),
+        ));
+        assert!(sniffer.should_override(
+            Some("plain.example"),
+            true,
+            false,
+            Some(("plain.example", "http")),
+        ));
+        assert!(sniffer.should_override(None, true, false, Some(("forced-sniff.example", "tls")),));
     }
 }

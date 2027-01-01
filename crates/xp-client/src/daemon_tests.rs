@@ -92,7 +92,7 @@ fn names_the_fields_a_restart_owns() {
     let mut next = config();
     next.tun.mtu = 1400;
     next.dns.cache_max_size = 128;
-    assert_eq!(restart_required(&previous, &next), vec!["tun", "dns"]);
+    assert_eq!(restart_required(&previous, &next), vec!["tun"]);
 }
 
 #[test]

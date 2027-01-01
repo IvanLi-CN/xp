@@ -392,21 +392,22 @@ impl Netstack {
             let dest_ip = target.host.parse::<std::net::IpAddr>().ok();
             let fake = dest_ip.is_some_and(|address| resolver.is_fake_ip(address));
             let domain = if fake {
-                match dest_ip.and_then(|address| resolver.fake_domain(address)) {
-                    Some(domain) => Some(domain),
-                    None => {
-                        crate::client_log::warn_throttled(
-                            "fake_ip:missing",
-                            std::time::Duration::from_secs(10),
-                            format!("fake-ip {dest_ip:?} has no live mapping; refusing flow"),
-                        );
-                        self.sockets.remove(handle);
-                        continue;
-                    }
-                }
+                dest_ip.and_then(|address| resolver.fake_domain(address))
             } else {
                 dest_ip.and_then(|address| resolver.domain_for(address))
             };
+            if fake && domain.is_none() {
+                let src_ip = remote.and_then(|endpoint| endpoint.addr.to_string().parse().ok());
+                if local.port == DNS_PORT || !resolver.should_sniff(src_ip, None, local.port) {
+                    crate::client_log::warn_throttled(
+                        "fake_ip:missing",
+                        std::time::Duration::from_secs(10),
+                        format!("fake-ip {dest_ip:?} has no live mapping; refusing flow"),
+                    );
+                    self.sockets.remove(handle);
+                    continue;
+                }
+            }
             self.conns.push(Conn {
                 handle,
                 shared: shared.clone(),
@@ -715,18 +716,24 @@ async fn pump_flow(
             let outcome = resolver.sniff_prefix(target.port, &prefix);
             if let Some(host) = outcome.domain {
                 if !resolver.sniff_skip_domain(&host) {
+                    let source = outcome.source.unwrap_or("");
                     sniff_override = resolver.sniff_should_override(
                         domain.as_deref(),
                         dest_ip.is_some(),
                         domain.is_some(),
+                        Some((host.as_str(), source)),
                     );
                     sniff_host = Some(host);
                 }
                 break;
             }
-            if outcome.need_more && prefix.len() < 16 * 1024 {
+            if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
                 let mut more = [0u8; COPY_CHUNK];
-                let n = stream.read(&mut more).await?;
+                let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut more))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(0);
                 if n == 0 {
                     failed = true;
                     break;
@@ -734,12 +741,16 @@ async fn pump_flow(
                 prefix.extend_from_slice(&more[..n]);
                 continue;
             }
-            failed = !outcome.need_more || prefix.len() >= 16 * 1024;
+            failed = !outcome.need_more || prefix.len() >= resolver.sniff_buffer_bytes();
             break;
         }
         if sniff_host.is_none() && failed {
             resolver.record_sniff_failure(&key);
         }
+    }
+    if fake && domain.is_none() && sniff_host.is_none() {
+        metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
+        return Ok(());
     }
     let context = FlowContext {
         dest: if sniff_override { None } else { dest_ip },

@@ -85,9 +85,7 @@ pub(crate) fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> 
     {
         fields.push("limits");
     }
-    if previous.dns != next.dns {
-        fields.push("dns");
-    }
+
     if previous.wan_iface != next.wan_iface {
         fields.push("wan_iface");
     }
@@ -746,7 +744,7 @@ pub(crate) fn apply_imported_report(
         }
     } else if dns.is_some() || sniffer.is_some() {
         skipped.push(
-            "profile dns/sniffer ignored: subscription.import-profile-network is disabled".into(),
+            "profile dns/sniffer ignored: subscription.import_profile_network is disabled".into(),
         );
     }
     let is_projection = policy.is_some();

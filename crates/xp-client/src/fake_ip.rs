@@ -1,7 +1,7 @@
 //! Bounded in-memory fake-ip pool (ADR 0062).
 
 use lru::LruCache;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
@@ -130,12 +130,6 @@ fn parse_range(raw: &str) -> Option<Range> {
         gateway,
         first,
     })
-}
-
-/// Ensures a mapped address is never confused with a real IPv6 address.
-#[allow(dead_code)]
-pub(crate) fn is_fake_ipv6(address: Ipv6Addr) -> bool {
-    address.to_ipv4_mapped().is_some()
 }
 
 #[cfg(test)]

@@ -600,7 +600,7 @@ mod tests {
         assert!(
             skipped
                 .iter()
-                .any(|item| item.contains("import-profile-network")),
+                .any(|item| item.contains("import_profile_network")),
             "{skipped:?}"
         );
 

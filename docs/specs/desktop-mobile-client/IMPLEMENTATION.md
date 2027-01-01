@@ -140,7 +140,7 @@
 
 ## Remaining Gaps
 
-- `VER-DMC-DNS`（ADR 0062）：已实现并通过 `cargo test -p xp-client --lib`（358 passed）、
+- `VER-DMC-DNS`（ADR 0062）：已实现并通过 `cargo test -p xp-client --lib`（361 passed）、
   `cargo clippy --all-targets -D warnings` 与 style budget；覆盖 fallback-filter、三角色解析器、
   fake-ip/redir-host、TUN/本地代理嗅探、profile 导入、热重载与流级日志/路径重建。
 - 已在 macOS `x86_64` 宿主通过的验证：

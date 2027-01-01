@@ -338,7 +338,9 @@ async fn dispatch(frame: &[u8], attached_fd: Option<OwnedFd>, state: &CoreState)
             let entry = pending.take().expect("generation matched");
             drop(pending);
             apply_network_config(state, &entry.config);
-            state.dispatcher.replace(entry.snapshot);
+            if state.dispatcher.replace(entry.snapshot) {
+                state.resolver.clear();
+            }
             sync_core_vlan_manager(state, &entry.config);
             state.generation.store(generation, Ordering::Relaxed);
             state.set_state(GenerationState::Active);

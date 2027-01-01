@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 
 use xp_transport::{InterfaceSocketProtector, SocketProtector};
 
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BOOTSTRAP_UDP_TIMEOUT: Duration = Duration::from_millis(1_500);
 const BOOTSTRAP_TCP_TIMEOUT: Duration = Duration::from_millis(2_500);
 const ALIDNS_BOOTSTRAP: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53);
@@ -48,7 +48,6 @@ pub struct Resolver {
     fake: Mutex<FakeIpPool>,
     inflight: Mutex<HashMap<(String, u16), Arc<Notify>>>,
     generation: AtomicU64,
-    legacy_upstream: Option<SocketAddr>,
     flow_decisions: AtomicBool,
 }
 
@@ -87,7 +86,6 @@ impl Resolver {
             Arc::new(DnsPlan::legacy(upstream, profile)),
             cache_capacity,
             profile,
-            Some(upstream),
             &SnifferConfig::default(),
             false,
         )
@@ -105,7 +103,6 @@ impl Resolver {
             Arc::new(DnsPlan::from_config(dns, geoip, profile)),
             dns.cache_max_size,
             profile,
-            None,
             sniffer,
             diagnostics.flow_decisions,
         )
@@ -115,7 +112,6 @@ impl Resolver {
         plan: Arc<DnsPlan>,
         cache_capacity: usize,
         profile: ResourceProfile,
-        legacy_upstream: Option<SocketAddr>,
         sniffer: &SnifferConfig,
         flow_decisions: bool,
     ) -> Self {
@@ -129,7 +125,6 @@ impl Resolver {
             fake: Mutex::new(fake),
             inflight: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
-            legacy_upstream,
             flow_decisions: AtomicBool::new(flow_decisions),
         }
     }
@@ -176,10 +171,6 @@ impl Resolver {
         self.flow_decisions.load(Ordering::Relaxed)
     }
 
-    pub fn sniff_enabled(&self) -> bool {
-        self.sniffer.load().enabled()
-    }
-
     pub fn should_sniff(&self, src: Option<IpAddr>, dst: Option<IpAddr>, port: u16) -> bool {
         self.sniffer.load().should_sniff(src, dst, port)
     }
@@ -193,10 +184,15 @@ impl Resolver {
         host: Option<&str>,
         dest_is_ip: bool,
         has_mapping: bool,
+        sniffed: Option<(&str, &str)>,
     ) -> bool {
         self.sniffer
             .load()
-            .should_override(host, dest_is_ip, has_mapping)
+            .should_override(host, dest_is_ip, has_mapping, sniffed)
+    }
+
+    pub fn sniff_buffer_bytes(&self) -> usize {
+        self.sniffer.load().buffer_bytes()
     }
 
     pub fn sniff_skip_domain(&self, host: &str) -> bool {
@@ -267,23 +263,6 @@ impl Resolver {
         }
     }
 
-    pub fn upstream_addr(&self) -> SocketAddr {
-        if let Some(upstream) = self.legacy_upstream {
-            return upstream;
-        }
-        let plan = self.plan.load_full();
-        plan.nameserver
-            .first()
-            .and_then(|server| {
-                server
-                    .host
-                    .parse::<IpAddr>()
-                    .ok()
-                    .map(|ip| SocketAddr::new(ip, server.port))
-            })
-            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 53)))
-    }
-
     /// Resolves `name` using the real default resolver, ignoring fake-ip answers.
     pub async fn resolve_ip(&self, name: &str, dispatcher: &Arc<Dispatcher>) -> Option<IpAddr> {
         let folded = name.trim_end_matches('.').to_ascii_lowercase();
@@ -291,25 +270,31 @@ impl Resolver {
             return None;
         }
         let plan = self.plan.load_full();
-        if plan.mode != DnsEnhancedMode::FakeIp {
-            for qtype in [TYPE_A, TYPE_AAAA] {
-                if let Some((addresses, _)) = self.lookup(&folded, qtype)
-                    && let Some(first) = addresses.first().copied()
-                {
-                    return Some(first);
-                }
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            if let Some((addresses, _)) = self.lookup(&folded, qtype)
+                && let Some(first) = addresses.first().copied()
+            {
+                return Some(first);
             }
         }
         for qtype in [TYPE_A, TYPE_AAAA] {
             let query = build_query(next_query_id(), &folded, qtype)?;
             let parsed = parse_query(&query)?;
             let response = self
-                .resolve_upstream(&query, &parsed, dispatcher, Arc::clone(&plan))
+                .resolve_upstream_timed(&query, &parsed, dispatcher, Arc::clone(&plan))
                 .await
-                .ok()?;
+                .ok();
+            let Some(response) = response else {
+                continue;
+            };
+            if !answers_the_question(&query, &parsed, &response) {
+                continue;
+            }
             if let Some((addresses, ttl)) = parse_answers(&response, qtype) {
                 if plan.mode != DnsEnhancedMode::FakeIp {
                     self.store_plan(&plan, &folded, qtype, addresses.clone(), ttl);
+                } else {
+                    self.store_cache(&folded, qtype, addresses.clone(), ttl);
                 }
                 if let Some(first) = addresses.first().copied() {
                     return Some(first);
@@ -371,15 +356,20 @@ impl Resolver {
         let folded = name.trim_end_matches('.').to_ascii_lowercase();
         for qtype in [TYPE_A, TYPE_AAAA] {
             let query = build_query(next_query_id(), &folded, qtype)?;
+            let parsed = parse_query(&query)?;
             let mut response = if servers.is_empty() {
                 Err(io::Error::other("no DNS server"))
             } else {
-                query_servers(servers, &query, dispatcher, Arc::clone(&plan)).await
+                self.query_servers_timed(servers, &query, dispatcher, Arc::clone(&plan))
+                    .await
             };
             if response.is_err() && !fallback.is_empty() {
-                response = query_servers(fallback, &query, dispatcher, Arc::clone(&plan)).await;
+                response = self
+                    .query_servers_timed(fallback, &query, dispatcher, Arc::clone(&plan))
+                    .await;
             }
             if let Ok(response) = response
+                && answers_the_question(&query, &parsed, &response)
                 && let Some((addresses, _)) = parse_answers(&response, qtype)
                 && let Some(first) = addresses.first().copied()
             {
@@ -529,13 +519,18 @@ impl Resolver {
     }
 
     fn store_plan(&self, plan: &DnsPlan, name: &str, qtype: u16, addresses: Vec<IpAddr>, ttl: u32) {
-        let mut addresses = addresses;
-        addresses.truncate(MAX_CACHED_ADDRESSES);
         if plan.mode != DnsEnhancedMode::Normal
             && !(plan.mode == DnsEnhancedMode::FakeIp && plan.fake_ip_disable_mapping)
         {
-            self.domains.record(name, &addresses);
+            let mut mapped = addresses.clone();
+            mapped.truncate(MAX_CACHED_ADDRESSES);
+            self.domains.record(name, &mapped);
         }
+        self.store_cache(name, qtype, addresses, ttl);
+    }
+
+    fn store_cache(&self, name: &str, qtype: u16, mut addresses: Vec<IpAddr>, ttl: u32) {
+        addresses.truncate(MAX_CACHED_ADDRESSES);
         let cacheable = ttl != 0;
         let ttl = ttl.clamp(MIN_TTL, MAX_TTL);
         let expires = Instant::now() + Duration::from_secs(u64::from(ttl));
@@ -555,6 +550,36 @@ impl Resolver {
             }
         }
         cache.put((name.to_owned(), qtype), CacheEntry { addresses, expires });
+    }
+
+    async fn query_servers_timed(
+        &self,
+        servers: &[DnsServer],
+        query: &[u8],
+        dispatcher: &Arc<Dispatcher>,
+        plan: Arc<DnsPlan>,
+    ) -> io::Result<Vec<u8>> {
+        tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            query_servers(servers, query, dispatcher, plan),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?
+    }
+
+    async fn resolve_upstream_timed(
+        &self,
+        query: &[u8],
+        parsed: &Query,
+        dispatcher: &Arc<Dispatcher>,
+        plan: Arc<DnsPlan>,
+    ) -> io::Result<Vec<u8>> {
+        tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            self.resolve_upstream(query, parsed, dispatcher, plan),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?
     }
 
     async fn fetch(
@@ -663,8 +688,10 @@ impl Resolver {
         }
         let accepted = |response: &[u8]| {
             parse_answers(response, parsed.qtype)
-                .map(|(addresses, _)| !addresses.iter().any(|ip| plan.is_polluted(*ip)))
-                .unwrap_or(true)
+                .map(|(addresses, _)| {
+                    !addresses.is_empty() && !addresses.iter().any(|ip| plan.is_polluted(*ip))
+                })
+                .unwrap_or(false)
         };
         if plan.fallback_lazy_query {
             let main_result = query_servers(&main, query, dispatcher, Arc::clone(&plan)).await;
@@ -676,10 +703,41 @@ impl Resolver {
             let fallback = plan.fallback.clone();
             return query_servers(&fallback, query, dispatcher, plan).await;
         }
-        let (main_result, fallback_result) = tokio::join!(
-            query_servers(&main, query, dispatcher, Arc::clone(&plan)),
-            query_servers(&plan.fallback, query, dispatcher, Arc::clone(&plan)),
-        );
+        let mut main_task = {
+            let query = query.to_vec();
+            let dispatcher = Arc::clone(dispatcher);
+            let plan = Arc::clone(&plan);
+            tokio::spawn(async move { query_servers(&main, &query, &dispatcher, plan).await })
+        };
+        let mut fallback_task = {
+            let query = query.to_vec();
+            let dispatcher = Arc::clone(dispatcher);
+            let plan = Arc::clone(&plan);
+            let fallback = plan.fallback.clone();
+            tokio::spawn(async move { query_servers(&fallback, &query, &dispatcher, plan).await })
+        };
+        let (main_result, fallback_result) = tokio::select! {
+            result = &mut main_task => {
+                let main_result = result.unwrap_or_else(|error| Err(io::Error::other(error)));
+                if let Ok(response) = &main_result
+                    && accepted(response)
+                {
+                    fallback_task.abort();
+                    return Ok(response.clone());
+                }
+                let fallback_result = (&mut fallback_task)
+                    .await
+                    .unwrap_or_else(|error| Err(io::Error::other(error)));
+                (main_result, fallback_result)
+            }
+            result = &mut fallback_task => {
+                let fallback_result = result.unwrap_or_else(|error| Err(io::Error::other(error)));
+                let main_result = (&mut main_task)
+                    .await
+                    .unwrap_or_else(|error| Err(io::Error::other(error)));
+                (main_result, fallback_result)
+            }
+        };
         if let Ok(response) = &main_result
             && accepted(response)
         {

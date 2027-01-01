@@ -307,8 +307,8 @@ pub(crate) fn build_truncated(query: &[u8], parsed: &Query, rcode: u8) -> Vec<u8
     out
 }
 
-/// Rewrites every answer TTL to the lifetime the resolver can honor, so the client's cache
-/// and the IP-to-domain association expire together.
+/// Rewrites every answer TTL to the lifetime the resolver can honor for its answer cache;
+/// IP-to-domain associations use their own bounded grace window.
 pub(crate) fn rewrite_answer_ttls(message: &mut [u8], ttl: u32) -> bool {
     if message.len() < 12 {
         return false;

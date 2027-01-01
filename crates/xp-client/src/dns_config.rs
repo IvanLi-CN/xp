@@ -305,13 +305,6 @@ impl<'de> Deserialize<'de> for DnsConfig {
 }
 
 impl DnsConfig {
-    /// First `nameserver` entry as a socket address for the current runtime path.
-    pub fn primary_upstream_addr(&self) -> Result<SocketAddr> {
-        let raw = self.nameserver.first().map(String::as_str).unwrap_or("");
-        parse_plain_socket_addr(raw)
-            .with_context(|| format!("dns.nameserver first entry {raw} is not an IP:port"))
-    }
-
     /// Human-readable primary nameserver for status views.
     pub fn primary_upstream_display(&self) -> String {
         self.nameserver

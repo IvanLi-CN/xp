@@ -2,8 +2,10 @@
 
 ## 状态
 
-Accepted（2027-01-01）。取代 [ADR 0049](0049-client-udp-and-dns-policy.md) 第 3、4 条、第 6 条中的引导解析路径与第 7 条，以及
-[ADR 0054](0054-client-routing-modes.md) 第 6 条与第 2 条中的 `Reject` 时序约束；约束 `xp-client` 的 DNS 上游拨号、增强模式、
+Accepted（2027-01-01）。取代 [ADR 0049](0049-client-udp-and-dns-policy.md) 第 3、4 条、第 6 条中的引导解析路径与第 7 条，
+[ADR 0054](0054-client-routing-modes.md) 第 6 条与第 2 条中的 `Reject` 时序约束，以及
+[ADR 0051](0051-client-config-and-control-protocol.md) 中 DNS 配置字段、校验与 `dns` 变更需要重启的条款；
+约束 `xp-client` 的 DNS 上游拨号、增强模式、
 嗅探、解析器角色与流级诊断。ADR 0049 第 1、2、5 条与第 6 条的 WAN 绑定继续有效。
 
 ## 背景
@@ -57,19 +59,21 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      实解析与未配置 direct 解析器时的 DIRECT 拨号）、`DirectHostResolver`（`direct-nameserver` 优先，否则
      `DefaultResolver`，`direct-nameserver-follow-policy` 决定是否复用 `nameserver-policy`，用于 DIRECT 出站拨号与
      DIRECT 健康探测）、`ProxyServerHostResolver`（`proxy-server-nameserver-policy` 按与 `nameserver-policy`
-     相同的 domain pattern/`rule-set:` 形式匹配代理端点域名并优先于 `proxy-server-nameserver`，未命中回退
+     相同的 domain pattern 匹配代理端点域名并优先于 `proxy-server-nameserver`，未命中回退
      `proxy-server-nameserver`，再回退 `DefaultResolver`，用于代理端点域名引导、控制面拉取与 VLAN 引导）。
 2. **增强模式与域名还原**：
    - `enhanced-mode` 支持 `fake-ip`、`redir-host`、`normal`；库默认 `redir-host`，终端产品默认配置使用 `fake-ip`。
      `normal` 只保留解析器与应答缓存，不记录 `IP → 域名` 映射、不分配 fake-ip，也不做 `preHandle` 恢复。
-   - `redir-host` 使用 `IP → 域名` 映射 LRU（soft 4096 / hard 1024），不按 DNS TTL 过期，只记录全局单播 A/AAAA 应答；
-     `fake-ip` 模式同样记录映射，除非 `fake-ip-disable-mapping: true`。映射与 fake-ip 池跨配置重载保留，DNS 配置变化时清空应答缓存；代理端点
-     切换不再清空缓存或映射。
+   - `redir-host` 使用 `IP → 域名` 映射 LRU（soft 4096 / hard 1024），不按 DNS TTL 过期，
+     使用固定 10 分钟宽限窗口，只记录全局单播 A/AAAA 应答；
+     `fake-ip` 模式同样记录映射，除非 `fake-ip-disable-mapping: true`。映射与 fake-ip 池跨 DNS 配置重载保留；
+     DNS 配置变化时清空应答缓存，
+     代理端点切换清空缓存与映射。
    - `fake-ip` 池默认 `198.18.0.1/16`（gateway `.1`、first `.4`、last `.255.255`），按域名顺序分配、回绕并在冲突时
      先删旧映射；`fake-ip-range` 必须为 IPv4 CIDR 且不与回环、链路本地及 RFC 1918 私有网段重叠；`host→ip` 与
      `ip→host` 双 LRU（soft 1000 / hard 512），无 TTL，持久化存储不在本次范围。客户端应答 TTL 取 `fake-ip-ttl`
      （默认 1，最小 1）；`fake-ip-filter` 支持 `blacklist`（默认）、`whitelist` 与 `rule` 三种模式，条目支持 domain
-     pattern 与 `rule-set:`，`geosite:` 不支持；无 IPv6 range 时 AAAA 返回空，SVCB/HTTPS 在 fake-ip 下返回空
+     pattern；`rule-set:` 与 `geosite:` 不支持，校验期拒绝；无 IPv6 range 时 AAAA 返回空，SVCB/HTTPS 在 fake-ip 下返回空
      `NOERROR`，在 `redir-host`/`normal` 下按非 IP 查询转发主 `nameserver`。
    - TUN 与 `local_proxy` 的 IP 目标在 `enhanced-mode` 为 `fake-ip`/`redir-host` 时先执行 `preHandle`
      （`local_proxy` 域名目标已携带 `Host`，不查映射）：fake-ip 命中清空目的 IP 并记录域名（标记 `DNSFakeIP`），
@@ -95,6 +99,7 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
    - 域规则使用 `RuleHost`；GEOIP/IP 规则仅当目的 IP 为空时使用 `Host` 经 `DefaultResolver` 懒解析一次并写回目的 IP，`no-resolve`
      跳过解析；`host` 为空的纯 IP 嗅探（`override-destination: false`）保留目的 IP 供 GEOIP 匹配。`local_proxy` 的域名目标与 IP
      目标、TUN 连接共用同一 `FlowContext` 语义；IP 目标在启用嗅探时按相同顺序读取并保留前缀字节后转发。
+     `local_proxy` 读取嗅探前缀前必须先返回协议成功应答，随后拒绝或拨号失败只能关闭连接。
 4. **配置、导入与热重载**：
    - 配置继续使用 `schema_version: 1` 并增量添加字段；新文档只写 Mihomo 字段，旧字段仅迁移读取。旧版二进制无法读取缺少
      `upstream` 的新文档，降级前必须恢复 `dns.upstream` 与 `dns.cache_entries` 等旧字段（在主题 `HISTORY.md` 与
@@ -102,7 +107,7 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
    - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在配置开关 `subscription.import_profile_network: true` 时导入；导入
      保持宽松语义，不支持字段进入诊断而不使订阅失败；开关关闭时本地配置始终权威。profile 启用 `fallback-filter.geoip` 时在导入/刷新阶段补充拉取对应国家表。
    - DNS 与嗅探配置随 `Prepare` / `Activate` 热切换：候选 DNS 计划与路由快照同代校验并原子激活；DNS 配置变化清空应答缓存，映射与 fake-ip 池按第 2
-     条保留；`restart_required` 不再因 `dns` 变化要求重启。
+     条保留；端点切换清空缓存与映射；`restart_required` 不再因 `dns`/`sniffer` 变化要求重启。
 5. **可观测性与日志**：
    - 新增可开关的 `diagnostics.flow_decisions`（默认 false）；开启时按流记录入站、源、目的、`Host`、嗅探来源与结果、解析目的 IP、命中规则（来源/行号/
      原文）、目标与策略组链路以及 DIRECT/GEOIP 使用的解析器角色，并以令牌桶限流与抑制计数避免日志轮转抖动。不实现 Mihomo `/connections` 管理 API。

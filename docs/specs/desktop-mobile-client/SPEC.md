@@ -202,15 +202,16 @@
 - **Default Resolver** 用于规则 GEOIP 懒解析、fake-ip 真实解析与未配置 direct 解析器时的 DIRECT 拨号；**Direct Resolver**
   使用 `direct-nameserver`（未配置时回退 **Default Resolver**，`direct-nameserver-follow-policy` 决定是否复用
   `nameserver-policy`）负责 DIRECT 出站拨号与 DIRECT 健康探测；**Proxy Server Resolver** 使用
-  `proxy-server-nameserver-policy`（与 `nameserver-policy` 相同的 domain pattern/`rule-set:` 形式匹配代理端点域名并
+  `proxy-server-nameserver-policy`（与 `nameserver-policy` 相同的 domain pattern 匹配代理端点域名并
   优先）与 `proxy-server-nameserver`（未配置时回退 **Default Resolver**）负责代理端点域名引导、控制面拉取与 VLAN 引导。
 - `enhanced-mode` 支持 `normal`、`redir-host`、`fake-ip`；库默认 `redir-host`，终端产品默认配置使用 `fake-ip`。`normal`
   只保留解析器与应答缓存，不记录 `IP → 域名` 映射、不分配 fake-ip，也不做 `preHandle` 恢复。`redir-host` 的 **Redir-Host Mapping**
-  为 LRU（soft 4096 / hard 1024）且不按 TTL 过期，只记录全局单播 A/AAAA 应答；`fake-ip` 同样记录映射，除非
+  为 LRU（soft 4096 / hard 1024）且不按 TTL 过期，使用固定 10 分钟宽限窗口，只记录全局单播 A/AAAA 应答；`fake-ip` 同样记录映射，除非
   `fake-ip-disable-mapping: true`；`fake-ip` 使用 `198.18.0.1/16` 池（gateway `.1`、first `.4`、last
   `.255.255`），按域名顺序分配、回绕并冲突先删旧映射，`fake-ip-range` 必须为 IPv4 CIDR 且不与回环、链路本地及 RFC 1918
   私有网段重叠，双 LRU（soft 1000 / hard 512）且无 TTL，持久化不在本次范围；`fake-ip-ttl` 默认 1；
-  `fake-ip-filter` 支持 `blacklist`（默认）/`whitelist`/`rule` 与 domain/`rule-set:` 条目（`geosite:` 不支持）；无
+  `fake-ip-filter` 支持 `blacklist`（默认）/`whitelist`/`rule`（规则模式命中条目不使用 fake-ip）与 domain 条目
+  （`rule-set:`/`geosite:` 不支持并在校验期拒绝）；无
   IPv6 range 时 AAAA 返回空，SVCB/HTTPS 在 `fake-ip` 下返回空 `NOERROR`，在 `redir-host`/`normal` 下转发主
   `nameserver`。
 - TUN 连接与本地混合代理 IP 目标必须在规则匹配前按 `preHandle`（`enhanced-mode` 为 `fake-ip`/`redir-host` 时执行：
@@ -231,7 +232,8 @@
   懒解析一次，`no-resolve` 跳过；嗅探实际执行时（未开启、命中 `skip-src-address`/`skip-dst-address`、嗅探失败缓存跳过或
   协议/端口不适用时不预读），`Reject` 可先读取嗅探字节再关闭（包括随后被 `skip-domain` 拒绝替换的情况），其余情况保持
   读取首包前关闭。`local_proxy` 域名目标与 IP 目标、TUN 共用同一 `FlowContext` 语义。
-- DNS 与嗅探配置必须随 `Prepare` / `Activate` 与路由快照同代热切换；DNS 配置变化清空应答缓存，映射与 fake-ip 池跨重载保留，代理端点切换不再清空缓存或映射；配
+- DNS 与嗅探配置必须随 `Prepare` / `Activate` 与路由快照同代热切换；DNS 配置变化清空应答缓存，
+  映射与 fake-ip 池跨 DNS 配置重载保留，代理端点切换清空缓存与映射；配
   置变化不得要求重启客户端运行时。
 - 客户端必须提供可开关的 `diagnostics.flow_decisions`（默认 false），开启时按流记录入站、源、目的、`Host`、嗅探结果、解析目的 IP、命中规则（来源/行号/原
   文）、目标与策略组链路及解析器角色，并以令牌桶限流与抑制计数；`client_log` 在文件或父目录被外部删除/替换时必须重建父目录（0700）并重新打开日志文件（0600），轮转失败不得继续写
@@ -286,7 +288,8 @@
   `respect-rules` 作用域与 `proxy-server-nameserver` 非空校验、bootstrap 字段直连校验：拒绝 `#RULES`/`#<proxy|group>`，
   允许无 fragment 或 `#DIRECT`，`default-nameserver` 仅纯 IP、主机名服务器经 `default-nameserver`、
   `proxy-server-nameserver-policy` 匹配与回退及非空校验）、**Direct Resolver** / **Proxy Server Resolver** 接线、
-  `normal` 模式（无映射、无 `preHandle`）、`redir-host` 映射（无 TTL、LRU）、`fake-ip`（分配/回绕/过滤/TTL/SVCB/HTTPS/AAAA/
+  `normal` 模式（无映射、无 `preHandle`）、`redir-host` 映射（10 分钟宽限、LRU）、
+  `fake-ip`（分配/回绕/过滤/TTL/SVCB/HTTPS/AAAA/
   `fake-ip-disable-mapping`）、`preHandle`（`fake-ip-range` 内缺映射报错与范围外真实 IP 放行）、嗅探（分片 TLS、HTTP/1、
   HTTP/2 HPACK、skip/force/`parse-pure-ip`/`override-destination`、失败缓存、`Reject` 时机、
   `local_proxy` IP 目标）、

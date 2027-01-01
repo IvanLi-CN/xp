@@ -379,6 +379,8 @@ async fn handle_socks5(
         return Ok(());
     };
     if should_sniff_target(&resolver, peer, &target) {
+        // The client waits for the SOCKS5 success reply before sending its TLS/HTTP prefix,
+        // so sniffing requires acknowledging the tunnel before the final route decision.
         stream.write_all(&socks5_reply(0x00)).await?;
         let dest_ip = match &target {
             RequestTarget::Ip(ip, _) => Some(*ip),
@@ -508,6 +510,7 @@ async fn handle_http(
         };
         let target = RequestTarget::from_host_port(&host, port);
         if should_sniff_target(&resolver, peer, &target) {
+            // CONNECT must complete before the client sends the prefix needed for sniffing.
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
@@ -727,7 +730,7 @@ async fn sniff_local_prefix(
     dest_ip: Option<IpAddr>,
     domain: Option<&str>,
     mut prefix: Vec<u8>,
-) -> (Vec<u8>, Option<(String, bool)>) {
+) -> (Vec<u8>, Option<(String, bool, Option<&'static str>)>) {
     let key = domain
         .map(str::to_owned)
         .or_else(|| dest_ip.map(|ip| ip.to_string()))
@@ -739,11 +742,16 @@ async fn sniff_local_prefix(
             if resolver.sniff_skip_domain(&host) {
                 return (prefix, None);
             }
-            let override_dest =
-                resolver.sniff_should_override(domain, dest_ip.is_some(), domain.is_some());
-            return (prefix, Some((host, override_dest)));
+            let source = outcome.source.unwrap_or("");
+            let override_dest = resolver.sniff_should_override(
+                domain,
+                dest_ip.is_some(),
+                domain.is_some(),
+                Some((host.as_str(), source)),
+            );
+            return (prefix, Some((host, override_dest, outcome.source)));
         }
-        if outcome.need_more && prefix.len() < 16 * 1024 {
+        if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
             let read = tokio::time::timeout(
                 std::time::Duration::from_millis(500),
                 stream.read(&mut buffer),
@@ -774,7 +782,7 @@ async fn open_routed(
     metrics: &Metrics,
     vlan_cidrs: &VlanPriorityCidrs,
     vlan_dialer: &VlanDialerSlot,
-    sniffed: Option<(String, bool)>,
+    sniffed: Option<(String, bool, Option<&'static str>)>,
 ) -> Option<xp_transport::Flow> {
     // Highest-priority zero-DNS bypass for literal IP targets matching mounted or
     // local-overlap-suspended Virtual LAN CIDRs. Explicitly skips `SocketProtector`.
@@ -791,7 +799,10 @@ async fn open_routed(
             if resolver.is_fake_ip(*ip) {
                 match resolver.fake_domain(*ip) {
                     Some(domain) => (Some(domain), None),
-                    None => return None,
+                    None => match sniffed.as_ref() {
+                        Some((host, _, _)) => (Some(host.clone()), None),
+                        None => return None,
+                    },
                 }
             } else {
                 (resolver.domain_for(*ip), Some(*ip))
@@ -799,7 +810,7 @@ async fn open_routed(
         }
     };
     let (sniff_host, override_dest) = match sniffed {
-        Some((host, override_dest)) => (Some(host), override_dest),
+        Some((host, override_dest, _source)) => (Some(host), override_dest),
         None => (None, false),
     };
     let context_dest = if override_dest { None } else { dest };

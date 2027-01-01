@@ -308,9 +308,7 @@ impl CompiledRouting {
                 let domain = context
                     .rule_host()
                     .map(|domain| domain.trim_end_matches('.').to_ascii_lowercase());
-                let host = context
-                    .domain
-                    .map(|host| host.trim_end_matches('.').to_ascii_lowercase());
+                let host = domain.clone();
                 let mut ctx = context;
                 let mut attempted = false;
                 for rule in &self.rules {

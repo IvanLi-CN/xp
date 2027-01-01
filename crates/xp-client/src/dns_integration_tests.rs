@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
@@ -32,14 +31,14 @@ impl xp_transport::SocketProtector for NoopProtector {
     }
 }
 
-enum MockReply {
+pub(crate) enum MockReply {
     Addresses(Vec<IpAddr>, u32),
     Rcode(u8),
 }
 
-struct MockDns {
-    addr: SocketAddr,
-    queries: Arc<AtomicUsize>,
+pub(crate) struct MockDns {
+    pub(crate) addr: SocketAddr,
+    pub(crate) queries: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -49,7 +48,7 @@ impl Drop for MockDns {
     }
 }
 
-async fn spawn_dns<F>(handler: F) -> MockDns
+pub(crate) async fn spawn_dns<F>(handler: F) -> MockDns
 where
     F: Fn(&str, u16) -> Option<MockReply> + Send + Sync + 'static,
 {
@@ -88,7 +87,7 @@ fn answer_ip(ip: &str) -> MockReply {
     MockReply::Addresses(vec![ip.parse().expect("ip")], 60)
 }
 
-fn answer_server(ip: &'static str) -> impl Fn(&str, u16) -> Option<MockReply> {
+pub(crate) fn answer_server(ip: &'static str) -> impl Fn(&str, u16) -> Option<MockReply> {
     move |_name, qtype| {
         if qtype == TYPE_AAAA {
             Some(MockReply::Addresses(Vec::new(), 60))
@@ -98,7 +97,11 @@ fn answer_server(ip: &'static str) -> impl Fn(&str, u16) -> Option<MockReply> {
     }
 }
 
-fn config_with(dns: DnsConfig, sniffer: SnifferConfig, rules: Vec<String>) -> ClientConfig {
+pub(crate) fn config_with(
+    dns: DnsConfig,
+    sniffer: SnifferConfig,
+    rules: Vec<String>,
+) -> ClientConfig {
     ClientConfig {
         schema_version: 1,
         wan_iface: None,
@@ -131,14 +134,14 @@ fn config_with(dns: DnsConfig, sniffer: SnifferConfig, rules: Vec<String>) -> Cl
     }
 }
 
-async fn dispatcher_for(config: &ClientConfig) -> Arc<Dispatcher> {
+pub(crate) async fn dispatcher_for(config: &ClientConfig) -> Arc<Dispatcher> {
     let snapshot = crate::config::build_routing_snapshot(config, ResourceProfile::Soft)
         .await
         .expect("snapshot");
     Arc::new(Dispatcher::new(snapshot))
 }
 
-fn resolver_for(dns: &DnsConfig, geoip: &BTreeMap<String, Vec<String>>) -> Resolver {
+pub(crate) fn resolver_for(dns: &DnsConfig, geoip: &BTreeMap<String, Vec<String>>) -> Resolver {
     Resolver::with_config(
         dns,
         geoip,
@@ -148,11 +151,11 @@ fn resolver_for(dns: &DnsConfig, geoip: &BTreeMap<String, Vec<String>>) -> Resol
     )
 }
 
-fn a_query(name: &str) -> Vec<u8> {
+pub(crate) fn a_query(name: &str) -> Vec<u8> {
     build_query(0x2222, name, TYPE_A).expect("query")
 }
 
-fn first_ip(response: &[u8], qtype: u16) -> Option<IpAddr> {
+pub(crate) fn first_ip(response: &[u8], qtype: u16) -> Option<IpAddr> {
     parse_answers(response, qtype).and_then(|(addresses, _)| addresses.first().copied())
 }
 
@@ -289,76 +292,6 @@ async fn default_resolver_applies_geoip_ipcidr_domain_and_policy_filters() {
 }
 
 #[tokio::test]
-async fn multi_server_race_servfail_and_non_ip_forwarding() {
-    let silent = spawn_dns(|_name, _qtype| None).await;
-    let fast = spawn_dns(answer_server("198.51.100.44")).await;
-    let fallback = spawn_dns(answer_server("203.0.113.44")).await;
-    let failing = spawn_dns(|_name, _qtype| Some(MockReply::Rcode(2))).await;
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
-
-    let dns = DnsConfig {
-        nameserver: vec![
-            format!("127.0.0.1:{}", silent.addr.port()),
-            format!("127.0.0.1:{}", fast.addr.port()),
-        ],
-        ..DnsConfig::default()
-    };
-    let resolver = resolver_for(&dns, &BTreeMap::new());
-    let started = Instant::now();
-    let response = resolver
-        .answer(&a_query("race.example"), &dispatcher, UDP_LIMIT)
-        .await
-        .expect("race");
-    assert_eq!(
-        first_ip(&response, TYPE_A),
-        Some("198.51.100.44".parse().unwrap())
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "elapsed {:?}",
-        started.elapsed()
-    );
-
-    let dns = DnsConfig {
-        nameserver: vec![format!("127.0.0.1:{}", failing.addr.port())],
-        ..DnsConfig::default()
-    };
-    let resolver = resolver_for(&dns, &BTreeMap::new());
-    let response = resolver
-        .answer(&a_query("fail.example"), &dispatcher, UDP_LIMIT)
-        .await
-        .expect("servfail");
-    assert_eq!(response[3] & 0x0f, 2);
-
-    // Non-A/AAAA goes only to the main nameserver; fallback is never queried.
-    let fallback_before = fallback.queries.load(Ordering::SeqCst);
-    let dns = DnsConfig {
-        nameserver: vec![format!("127.0.0.1:{}", fast.addr.port())],
-        fallback: vec![format!("127.0.0.1:{}", fallback.addr.port())],
-        fallback_filter: FallbackFilter {
-            geoip: false,
-            geoip_code: "cn".into(),
-            ipcidr: vec!["198.51.100.0/24".into()],
-            domain: Vec::new(),
-        },
-        ..DnsConfig::default()
-    };
-    let resolver = resolver_for(&dns, &BTreeMap::new());
-    let txt = build_query(0x3333, "txt.example", 16).expect("txt query");
-    let response = resolver
-        .answer(&txt, &dispatcher, UDP_LIMIT)
-        .await
-        .expect("txt");
-    assert_eq!(response[3] & 0x0f, 0);
-    assert_eq!(fallback.queries.load(Ordering::SeqCst), fallback_before);
-}
-
-#[tokio::test]
 async fn direct_and_proxy_resolver_roles_select_their_servers() {
     let default = spawn_dns(answer_server("10.0.0.3")).await;
     let direct = spawn_dns(answer_server("10.0.0.1")).await;
@@ -487,6 +420,24 @@ async fn enhanced_modes_mapping_filters_and_hot_reload() {
     assert_eq!(
         resolver.domain_for(fake_ip).as_deref(),
         Some("fake.example")
+    );
+
+    // rule mode evaluates DOMAIN-SUFFIX-style rule entries instead of literal matching.
+    let dns = DnsConfig {
+        enhanced_mode: DnsEnhancedMode::FakeIp,
+        nameserver: vec![format!("127.0.0.1:{}", real.addr.port())],
+        fake_ip_filter: vec!["DOMAIN-SUFFIX,real.example".into()],
+        fake_ip_filter_mode: FakeIpFilterMode::Rule,
+        ..DnsConfig::default()
+    };
+    let rule_resolver = resolver_for(&dns, &BTreeMap::new());
+    let filtered = rule_resolver
+        .answer(&a_query("a.real.example"), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("rule filtered");
+    assert_eq!(
+        first_ip(&filtered, TYPE_A),
+        Some("198.51.100.7".parse().unwrap())
     );
 
     // Hot reload clears answers but preserves the fake pool/mapping unless range changes.
@@ -672,7 +623,6 @@ async fn local_proxy_fake_ip_prehandle_routes_domain_rule_and_rejects_missing_ma
     stream.read_exact(&mut back).await.unwrap();
     assert_eq!(&back, b"hello");
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(metrics.snapshot().direct_flows, 1);
 
     // In-range fake address without a live mapping is refused.
@@ -696,7 +646,6 @@ async fn local_proxy_fake_ip_prehandle_routes_domain_rule_and_rejects_missing_ma
     real_stream.read_exact(&mut back).await.unwrap();
     assert_eq!(&back, b"real");
     drop(real_stream);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(metrics.snapshot().direct_flows, 2);
     proxy.shutdown().await;
 }
@@ -783,7 +732,6 @@ async fn local_proxy_sniffer_recovers_shared_cdn_host_and_reject_timing() {
     let text = String::from_utf8_lossy(&response[..n]);
     assert!(text.contains("pong"), "{text}");
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(metrics.snapshot().direct_flows, 1);
 
     // DoH-style flow with no local DNS mapping still recovers the host by sniffing.
@@ -805,7 +753,6 @@ async fn local_proxy_sniffer_recovers_shared_cdn_host_and_reject_timing() {
     let text = String::from_utf8_lossy(&doh_response[..n]);
     assert!(text.contains("pong"), "{text}");
     drop(doh_stream);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(metrics.snapshot().direct_flows, 2);
 
     // Reject may read the sniff prefix, then closes without dialing.
@@ -843,7 +790,6 @@ async fn local_proxy_sniffer_recovers_shared_cdn_host_and_reject_timing() {
     let mut buf = [0u8; 8];
     let n = rejected.read(&mut buf).await.unwrap_or(0);
     assert_eq!(n, 0);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(reject_metrics.snapshot().rejected_flows, 1);
     proxy.shutdown().await;
     reject_proxy.shutdown().await;
@@ -954,7 +900,6 @@ async fn flow_decisions_log_matched_rule_and_rebuild_deleted_log() {
     let mut back = [0u8; 5];
     stream.read_exact(&mut back).await.unwrap();
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let first_log = std::fs::read_to_string(&log_path).expect("read log");
     assert!(first_log.contains("flow inbound=SOCKS5"), "{first_log}");
     assert!(first_log.contains("host=edge.cdn.example"), "{first_log}");
@@ -962,7 +907,6 @@ async fn flow_decisions_log_matched_rule_and_rebuild_deleted_log() {
     assert!(first_log.contains("via=DIRECT"), "{first_log}");
 
     std::fs::remove_file(&log_path).expect("unlink log");
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     let (mut stream, status) = socks5_connect(proxy.local_addr(), fake_ip, origin.port())
         .await
         .expect("connect again");
@@ -971,9 +915,9 @@ async fn flow_decisions_log_matched_rule_and_rebuild_deleted_log() {
     let mut back = [0u8; 5];
     stream.read_exact(&mut back).await.unwrap();
     drop(stream);
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let rebuilt = std::fs::read_to_string(&log_path).expect("rebuilt log");
     assert!(rebuilt.contains("flow inbound=SOCKS5"), "{rebuilt}");
     proxy.shutdown().await;
+    crate::client_log::clear_log_file_for_tests();
     let _ = std::fs::remove_dir_all(&log_dir);
 }

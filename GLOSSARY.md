@@ -364,8 +364,8 @@ _Avoid_: DNS mode switch, fake DNS toggle
 
 **Redir-Host Mapping**:
 A bounded IP-to-domain association built from global-unicast A/AAAA answers returned by the client's
-local resolver; its lifetime is governed by LRU eviction, not by the DNS answer TTL, and it records
-the most recent domain for an address.
+local resolver; its lifetime is bounded by a fixed 10-minute grace window and LRU eviction, not by
+the DNS answer TTL, and it records the most recent domain for an address.
 _Avoid_: Domain Association, reverse DNS, host cache
 
 **Fake-IP**:

@@ -41,7 +41,17 @@ pub(crate) fn profile_dns(document: &Value, skipped: &mut Vec<String>) -> Option
         dns.nameserver_policy = parse_policy(values, "nameserver-policy", skipped);
     }
     if let Some(values) = map.get("default-nameserver") {
-        dns.default_nameserver = string_list(values);
+        dns.default_nameserver = string_list(values)
+            .into_iter()
+            .map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.contains(':') {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}:53")
+                }
+            })
+            .collect();
     }
     if let Some(values) = map.get("proxy-server-nameserver") {
         dns.proxy_server_nameserver =
@@ -186,9 +196,14 @@ fn parse_policy(
     };
     let mut policy = BTreeMap::new();
     for (key, value) in map {
+        let trimmed = key.trim();
+        if trimmed.starts_with("geosite:") || trimmed.starts_with("rule-set:") {
+            skipped.push(format!("dns.{label}: unsupported matcher {trimmed}"));
+            continue;
+        }
         let servers = filter_servers(string_list(value), label, skipped);
         if !servers.is_empty() {
-            policy.insert(key, servers);
+            policy.insert(key.clone(), servers);
         }
     }
     policy

@@ -16,7 +16,7 @@
   复旧字段。
 - `REQ-PROFILE` 更新为 `dns.cache-max-size`、Redir-Host Mapping（4096/1024）、Fake-IP 池（1000/512）与嗅探失败缓存
   （128）上限；`PUT /api/config` 的 `restart_required` 不再包含 `dns`/`sniffer`。
-- 实现尚未交付：当前代码仍按 ADR 0049/0054 旧契约运行，差距记录在 IMPLEMENTATION.md；issue #609 的两类分流缺陷与诊断缺口保持打开。
+- 实现已交付：DNS/嗅探对齐、解析器角色、热重载与诊断日志已落地，验证与差距记录见 IMPLEMENTATION.md。
 
 ## 2026-12-26：PR #587 六次评审整改
 

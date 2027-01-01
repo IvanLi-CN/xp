@@ -56,12 +56,13 @@ cluster projection or Raft.
 Operator preferences:
 
 - **Hard router (128–255 MiB), `hard` (auto)**: keep the shipped
-  `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries).
+  `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries,
+  `fake-ip` and sniffer enabled).
   Keep rules ≤1024 and avoid oversized rule subscriptions. Do not raise the
   limits or force `soft`.
 - **Soft router (ample RAM/disk), `soft` (auto)**: start from the shipped
   defaults, then raise `max_connections`, `tcp_buffer_kib` (64 KiB is a
-  reasonable high-RTT starting point), `dns.cache_entries` (4096–16384) and
+  reasonable high-RTT starting point), `dns.cache-max-size` (4096–16384) and
   rules (up to 4096) as needed. Disk is for upgrade staging/backups, not for
   DNS caches.
 
