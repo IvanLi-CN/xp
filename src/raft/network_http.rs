@@ -322,13 +322,18 @@ impl HttpNetwork {
                 Err(error) => return Err(anyhow::anyhow!(error.to_string())),
             }
         } else {
-            self.client
+            let resp = self
+                .client
                 .direct()
                 .post(url.clone())
                 .timeout(option.hard_ttl())
                 .json(req)
                 .send()
-                .await?
+                .await?;
+            if allow_legacy_raft_not_found && resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            resp
         };
         tracing::trace!(
             target = "xp::raft::network_http",
@@ -367,16 +372,6 @@ impl HttpNetwork {
             );
             return Ok(VoteResponse::new(rpc.vote, None, true));
         };
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            // A 0.9 peer has no pre-vote route. Treat it as granting, matching OpenRaft's
-            // default network behavior so a mixed-version rolling upgrade stays live.
-            tracing::debug!(
-                target = "xp::raft::network_http",
-                target_id = self.target,
-                "raft peer does not implement pre-vote; granting for rolling-upgrade compatibility"
-            );
-            return Ok(VoteResponse::new(rpc.vote, None, true));
-        }
         let result: Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>> = response
             .error_for_status()
             .map_err(|e| {

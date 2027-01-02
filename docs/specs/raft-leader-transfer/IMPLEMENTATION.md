@@ -29,8 +29,9 @@
   `Config::enable_leader_restore = Some(true)` are set in production and test configs. Timeout
   automatic elections run a Pre-Vote round over the signed internal `POST /raft/pre-vote` route;
   the handler calls `Raft::pre_vote` so a peer rejects a lagging candidate without persisting a
-  vote or changing its term. `HttpNetworkV2::pre_vote` treats a 0.9 peer's 404 as a grant for
-  rolling-upgrade liveness and treats transport failure as `RPCError::Unreachable`. The production
+  vote or changing its term. `HttpNetworkV2::pre_vote` treats a 0.9 peer's unsigned legacy 404
+  as a grant for rolling-upgrade liveness and treats signed 404 responses or transport failures
+  as `RPCError::Unreachable`. The production
   Mesh/public path uses a narrow unsigned-404 allowance for `/raft/pre-vote` and
   `/raft/transfer-leader` so a 0.9 node's outer SPA fallback does not record a protocol failure or
   open a circuit breaker; all other paths still require a signed acknowledgement.
@@ -67,13 +68,13 @@
 - `bun run check:fixture-policy`: 53 passed, 0 failed
 - `cargo check --lib --tests`: passed
 - `cargo clippy -- -D warnings`: passed
-- `cargo test --lib raft`: 139 passed, 0 failed
+- `cargo test --lib raft`: 140 passed, 0 failed
 - `cargo test --lib raft::storage::file`: 35 passed, 0 failed (includes the moved
   `snapshot_migration` tests and persisted legacy snapshot metadata layout)
 - `cargo test --lib control_plane_mesh::mesh_fallback_tests`: 6 passed, 0 failed (includes
   transfer-leader and signed Mesh legacy 404 coverage)
 - `cargo test --lib raft::network_http::tests`: 8 passed, 0 failed
-- `cargo test --lib pre_vote`: 5 passed, 0 failed (legacy 404 grant, production unsigned-404 Mesh
+- `cargo test --lib pre_vote`: 5 passed, 0 failed (unsigned legacy 404 grant, production Mesh
   fallback, unreachable failure, three-voter one-way-partition regression, and multi-voter
   failover); 10 consecutive runs passed
 - `cargo test --lib cluster_info`: 4 passed, 0 failed (leader, leaderless follower, stale leader

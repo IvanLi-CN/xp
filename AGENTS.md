@@ -38,9 +38,10 @@
   (`Trigger::elect(false)`, skip Pre-Vote) still works. XP runs OpenRaft 0.10.2 with Pre-Vote
   enabled (`Config::enable_pre_vote = Some(true)`): timeout automatic elections ask peers over the
   signed `/raft/pre-vote` RPC without persisting a vote or changing term, so a lagging or
-  one-way-partitioned voter cannot inflate its term and disrupt a healthy leader. A 0.9 peer's 404
-  on `/raft/pre-vote` is treated as granting for rolling-upgrade liveness; transport failures are
-  never grants, and full protection requires every voter upgraded.
+  one-way-partitioned voter cannot inflate its term and disrupt a healthy leader. A 0.9 peer's
+  unsigned legacy 404 on `/raft/pre-vote` is treated as granting for rolling-upgrade liveness;
+  signed 404 responses and transport failures are never grants, and full protection requires
+  every voter upgraded.
   `Config::enable_leader_restore = Some(true)` means a restarted former leader campaigns in a
   higher term regardless of `enable_elect` (quorum approval still required), so hand leadership to
   a stable `true` voter before stopping the former leader. Multi-node clusters must keep at least

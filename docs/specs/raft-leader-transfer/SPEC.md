@@ -102,11 +102,11 @@
 - A lagging or one-way-partitioned voter MUST NOT inflate its term or disrupt a healthy leader
   while its Pre-Vote requests are rejected. After connectivity heals, the voter MUST catch up
   without forcing a leader step-down or term change.
-- `HttpNetworkV2::pre_vote` MUST treat an old peer's HTTP 404 (missing route) as a Pre-Vote grant
-  so a mixed-version rolling upgrade stays live, and MUST treat transport failure as
-  `RPCError::Unreachable`, never as a grant. The 404 fallback MUST accept the unsigned 404 from a
-  0.9 node's outer SPA fallback on the production signed/Mesh path without recording a protocol
-  failure or opening a peer circuit breaker.
+- `HttpNetworkV2::pre_vote` MUST treat an old peer's unsigned HTTP 404 (missing route from a 0.9
+  node's outer SPA fallback) as a Pre-Vote grant so a mixed-version rolling upgrade stays live,
+  and MUST treat signed 404 responses or transport failures as `RPCError::Unreachable`, never as
+  a grant. The legacy 404 allowance MUST accept the unsigned 404 on the production signed/Mesh
+  path without recording a protocol failure or opening a peer circuit breaker.
 - OpenRaft 0.10 removed-leader step-down MUST use the signed internal
   `POST /raft/transfer-leader` RPC when available; an old peer's 404 or transport failure MUST be
   reported unreachable and fall back to normal lease expiry; the legacy-404 allowance MUST NOT
@@ -185,9 +185,9 @@
 - Pass condition: `enable_pre_vote` and `enable_leader_restore` are `Some(true)`; the lagging
   voter's term and vote do not change across multiple election timeouts and after healing; the
   healthy leader remains leader at the same term; a surviving voter wins a higher-term leader
-  election through the counted `/raft/pre-vote` RPC after leader shutdown; 404 grants Pre-Vote
-  while transport failure is unreachable; the normalized legacy snapshot id equals
-  `snapshot-{index}`.
+  election through the counted `/raft/pre-vote` RPC after leader shutdown; an unsigned legacy
+  404 grants Pre-Vote while signed 404 and transport failure are unreachable; the normalized
+  legacy snapshot id equals `snapshot-{index}`.
 
 ### VER-LEADER-HANDOFF-007
 

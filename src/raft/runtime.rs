@@ -45,8 +45,9 @@ fn build_production_openraft_config(
         install_snapshot_timeout: 30_000,
         enable_elect: options.enable_elect,
         enable_pre_vote: Some(true),
-        // OpenRaft 0.10 default: a restarted former leader campaigns in a higher term
-        // independent of enable_elect; hand leadership to a stable voter before stopping it.
+        // Preserve the documented startup behavior (ADR 0058): a restarted former leader
+        // campaigns in a higher term regardless of enable_elect; hand leadership to a
+        // stable voter before stopping it.
         enable_leader_restore: Some(true),
         ..Default::default()
     }
@@ -148,8 +149,9 @@ mod tests {
 
     use super::*;
     use crate::{
+        domain::{Endpoint, EndpointKind},
         raft::{app::RaftFacade as _, types::NodeMeta},
-        state::StoreInit,
+        state::{DesiredStateCommand, StoreInit},
     };
 
     fn test_store(data_dir: &std::path::Path) -> Arc<tokio::sync::Mutex<JsonSnapshotStore>> {
@@ -310,6 +312,49 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn client_write_conflict_returns_response_through_state_machine_responder() {
+        let cluster = spawn_test_cluster("conflict-response", None).await;
+        let leader = &cluster.rafts[0];
+        let node_id = xp_test_fixtures::identifier_ulid_a().to_owned();
+        let endpoint = Endpoint {
+            endpoint_id: xp_test_fixtures::endpoint_id_fixture538().to_owned(),
+            node_id: xp_test_fixtures::identifier_ulid_a().to_owned(),
+            tag: xp_test_fixtures::endpoint_tag_fixture539().to_owned(),
+            kind: EndpointKind::Ss2022_2022Blake3Aes128Gcm,
+            port: 8388,
+            meta: serde_json::json!({}),
+        };
+        let response = leader
+            .client_write(DesiredStateCommand::UpsertEndpoint {
+                endpoint,
+                expected: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            response,
+            crate::raft::types::ClientResponse::Ok { .. }
+        ));
+
+        let response = leader
+            .client_write(DesiredStateCommand::DeleteNode {
+                node_id,
+                delete_endpoints: false,
+                expected_endpoint_ids: Vec::new(),
+                join_session: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            response,
+            crate::raft::types::ClientResponse::Err { status: 409, ref code, .. }
+                if code == "conflict"
+        ));
+
+        shutdown_test_cluster(cluster).await;
     }
 
     struct TestRpcServer {
@@ -569,9 +614,9 @@ mod tests {
         // Multiple election timeouts elapse. Pre-Vote is rejected because the healthy leader's
         // lease is valid and the candidate's log is behind, so the candidate never increments
         // its term or disrupts the leader.
-        wait_for_pre_vote_requests(&cluster.pre_vote_requests, 2, Duration::from_secs(10))
+        wait_for_pre_vote_requests(&cluster.pre_vote_requests, 4, Duration::from_secs(10))
             .await
-            .expect("the lagging voter must have attempted multiple Pre-Vote rounds");
+            .expect("the lagging voter must have attempted at least two Pre-Vote rounds");
         let after_lagging = rafts[2].metrics().borrow().clone();
         assert_eq!(
             after_lagging.current_term, baseline_lagging.current_term,

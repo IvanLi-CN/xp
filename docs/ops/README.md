@@ -1216,8 +1216,9 @@ Optional Raft election knob:
     `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader's persisted vote becomes a
     follower vote at a higher term and restart does not trigger leader restore.
   - Rolling upgrade from a 0.9 node: 0.10 peers send signed `/raft/pre-vote` and
-    `/raft/transfer-leader` RPCs. A 0.9 peer without `/raft/pre-vote` answers HTTP 404, which XP
-    treats as granting so the mixed cluster stays live; transport failures are never grants.
+    `/raft/transfer-leader` RPCs. A 0.9 peer without `/raft/pre-vote` answers an unsigned HTTP
+    404 from its outer SPA fallback, which XP treats as granting so the mixed cluster stays live;
+    signed 404 responses and transport failures are never grants.
     Full Pre-Vote protection and prompt removed-leader transfer require every voter upgraded to
     0.10. Named-field JSON Vote, AppendEntries, and ForwardToLeader messages remain
     cross-version compatible (new fields are optional); serialized error bodies do not. XP keeps
