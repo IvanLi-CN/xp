@@ -2,17 +2,6 @@ use super::*;
 use pretty_assertions::assert_eq;
 use std::time::{Duration, Instant};
 
-fn node_with_api_base(node_id: &str, access_host: &str, api_base_url: &str) -> Node {
-    Node {
-        node_id: node_id.to_owned(),
-        node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
-        access_host: access_host.to_owned(),
-        api_base_url: api_base_url.to_owned(),
-        quota_limit_bytes: 0,
-        quota_reset: NodeQuotaReset::default(),
-    }
-}
-
 #[tokio::test]
 async fn history_buffers_admin_bounds_remote_fanout_budget() {
     let tmp = tempfile::tempdir().unwrap();
@@ -56,7 +45,7 @@ async fn history_buffers_admin_bounds_remote_fanout_budget() {
     let body = body_json(response).await;
     assert_eq!(body["partial"], true);
     assert_eq!(body["unreachable_node_ids"], json!(remote_ids));
-    assert!(started.elapsed() < Duration::from_millis(250));
+    assert!(started.elapsed() < Duration::from_millis(1_100));
     accept_task.abort();
 }
 

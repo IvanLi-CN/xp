@@ -166,18 +166,14 @@ async fn coalesces_skipped_slots_into_a_persisted_capture_gap() {
         revision_effective_at_unix_seconds: 60,
     };
 
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-            .await
-            .unwrap()
-    );
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
-            .await
-            .unwrap()
-    );
+    handle
+        .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
+        .await
+        .unwrap();
+    handle
+        .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+        .await
+        .unwrap();
     let gaps = handle.capture_gaps("monitor", 0, 180, 10).await.unwrap();
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
@@ -205,19 +201,15 @@ async fn coalesces_a_delayed_gap_into_both_adjacent_ranges() {
         revision_effective_at_unix_seconds: 60,
     };
     for slot in [60, 180] {
-        assert!(
-            handle
-                .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], slot)
-                .await
-                .unwrap()
-        );
-    }
-    assert!(
         handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], slot)
             .await
-            .unwrap()
-    );
+            .unwrap();
+    }
+    handle
+        .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+        .await
+        .unwrap();
     let gaps = handle.capture_gaps("monitor", 0, 240, 10).await.unwrap();
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
@@ -229,24 +221,18 @@ async fn duplicate_gap_is_ignored_and_earlier_slot_extends_next_range() {
     let temporary = TempDir::new().unwrap();
     let handle = UptimeHandle::load(temporary.path()).unwrap();
     let monitor = capture_gap_monitor();
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
-            .await
-            .unwrap()
-    );
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
-            .await
-            .unwrap()
-    );
-    assert!(
-        handle
-            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
-            .await
-            .unwrap()
-    );
+    handle
+        .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+        .await
+        .unwrap();
+    handle
+        .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+        .await
+        .unwrap();
+    handle
+        .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
+        .await
+        .unwrap();
     let gaps = handle.capture_gaps("monitor", 0, 180, 10).await.unwrap();
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
@@ -731,7 +717,7 @@ async fn a_capture_gap_is_not_recorded_for_a_slot_that_already_has_an_observatio
             .unwrap()
             .is_empty()
     );
-    let recorded = handle
+    handle
         .record_capture_gap(
             &monitor,
             "node".to_owned(),
@@ -740,7 +726,6 @@ async fn a_capture_gap_is_not_recorded_for_a_slot_that_already_has_an_observatio
         )
         .await
         .unwrap();
-    assert!(recorded);
     assert!(
         handle
             .slot_handled("monitor", "node", slot + 60)

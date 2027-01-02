@@ -238,10 +238,18 @@ export function ServiceMonitorDetailsPage() {
 	const status = statusQuery.data;
 	const history = historyQuery.data;
 	const quality = mergedHistoryQuality(status?.quality, history?.quality);
+	const observers = status?.observers ?? [];
 	const qualityNotice = quality
-		? qualityMessage(quality, status?.unreachable_node_ids ?? [])
+		? qualityMessage(
+				quality,
+				status?.unreachable_node_ids ?? [],
+				observers.length > 1,
+			)
 		: null;
-	const bufferNotice = bufferWarning(buffersQuery.data);
+	const bufferNotice = bufferWarning(
+		buffersQuery.data,
+		status ? observers.map((observer) => observer.node_id) : undefined,
+	);
 	const historyRollup = history?.points.reduce(
 		(total, point) => ({
 			expected: total.expected + point.rollup.expected,

@@ -1,5 +1,27 @@
 use rusqlite::{Connection, OptionalExtension};
 
+pub(super) fn migrate_legacy_observation_payloads(
+    connection: &Connection,
+) -> Result<(), rusqlite::Error> {
+    connection.execute(
+        "UPDATE uptime_observations
+         SET payload = CAST(
+             json_remove(
+                 json_set(CAST(payload AS TEXT), '$.outcome', 'unsupported'),
+                 '$.error'
+             ) AS BLOB
+         )
+         WHERE CASE
+             WHEN json_valid(CAST(payload AS TEXT)) THEN
+                 json_extract(CAST(payload AS TEXT), '$.outcome') = 'suspended'
+                 OR json_extract(CAST(payload AS TEXT), '$.error') = 'capture_suspended'
+             ELSE 0
+         END",
+        [],
+    )?;
+    Ok(())
+}
+
 pub(super) fn migrate_observation_idempotency(
     connection: &Connection,
 ) -> Result<(), rusqlite::Error> {

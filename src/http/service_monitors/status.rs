@@ -14,15 +14,27 @@ use super::{
     ApiError, AppState, HistoryQuality, MAX_HISTORY_POINTS, ObserverStatus,
     ServiceMonitorStatusResponse,
 };
-#[cfg(not(test))]
-use crate::http::CLUSTER_RUNTIME_FANOUT_TIMEOUT;
-use crate::http::{InternalSignatureAuth, send_mesh_internal_read};
+use crate::http::{CLUSTER_RUNTIME_FANOUT_TIMEOUT, InternalSignatureAuth, send_mesh_internal_read};
 use futures_util::{StreamExt as _, stream};
 
-#[cfg(not(test))]
 const MONITOR_STATUS_FANOUT_TIMEOUT: Duration = CLUSTER_RUNTIME_FANOUT_TIMEOUT;
 #[cfg(test)]
-const MONITOR_STATUS_FANOUT_TIMEOUT: Duration = Duration::from_millis(100);
+const MONITOR_STATUS_TEST_FANOUT_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn monitor_status_fanout_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        MONITOR_STATUS_TEST_FANOUT_TIMEOUT
+    }
+    #[cfg(not(test))]
+    {
+        MONITOR_STATUS_FANOUT_TIMEOUT
+    }
+}
+
+pub(super) fn monitor_status_deadline() -> Instant {
+    Instant::now() + monitor_status_fanout_timeout()
+}
 
 pub(super) struct MonitorStatusSnapshot {
     pub(super) quality: HistoryQuality,
@@ -39,6 +51,7 @@ pub(super) async fn monitor_status_snapshot(
     state: &AppState,
     monitor: &ServiceMonitor,
     now: u64,
+    fanout_deadline: Instant,
 ) -> Result<MonitorStatusSnapshot, ApiError> {
     let observer_node_ids = super::observer_node_ids(state, monitor).await;
     let start = now.saturating_sub(u64::from(monitor.interval_seconds).saturating_mul(2));
@@ -60,7 +73,6 @@ pub(super) async fn monitor_status_snapshot(
         .collect::<Vec<_>>();
     let mut unreachable_node_ids = Vec::new();
     if !remote_observer_ids.is_empty() {
-        let fanout_deadline = Instant::now() + MONITOR_STATUS_FANOUT_TIMEOUT;
         let nodes = {
             let store = state.store.lock().await;
             store.list_nodes()
@@ -212,7 +224,8 @@ pub(super) async fn admin_get_service_monitor_status(
 ) -> Result<Json<ServiceMonitorStatusResponse>, ApiError> {
     let monitor = super::monitor_for(&state, &monitor_id).await?;
     let now = super::now_unix_seconds();
-    let snapshot = monitor_status_snapshot(&state, &monitor, now).await?;
+    let fanout_deadline = monitor_status_deadline();
+    let snapshot = monitor_status_snapshot(&state, &monitor, now, fanout_deadline).await?;
     let observers = snapshot
         .observer_node_ids
         .iter()
@@ -246,7 +259,6 @@ pub(super) async fn admin_get_service_monitor_status(
         status: snapshot.status,
         monitor_id,
         quality: snapshot.quality,
-        capture: super::LegacyCaptureState::disabled(),
         observers,
     }))
 }
@@ -373,6 +385,11 @@ mod tests {
             packet_loss_percent: 0,
             ad_hoc: false,
         }
+    }
+
+    #[test]
+    fn production_fanout_budget_does_not_exceed_cluster_timeout() {
+        assert!(MONITOR_STATUS_FANOUT_TIMEOUT <= Duration::from_secs(8));
     }
 
     #[test]

@@ -171,6 +171,7 @@ impl UptimeHandle {
         )?;
         draft::initialize_idempotency_tables(&connection)?;
         migration::migrate_observation_idempotency(&connection)?;
+        migration::migrate_legacy_observation_payloads(&connection)?;
         history_buffer::ensure_stats_table(&connection)?;
         let (buffer_entries, buffer_bytes) = buffer_usage(&connection)?;
         let buffer_stats = history_buffer::load_stats(&connection)?;
@@ -197,12 +198,18 @@ impl UptimeHandle {
         Ok(())
     }
 
-    pub async fn record_with_id(
+    #[cfg(test)]
+    pub(crate) async fn record_with_id(
         &self,
         id: String,
         observation: Observation,
     ) -> Result<bool, rusqlite::Error> {
         self.insert_observation(id, observation, true).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_buffer_max_entries_for_test(&self, max_entries: u64) {
+        self.inner.lock().await.max_entries = max_entries;
     }
 
     /// Ad-hoc runs use a fresh run ID as the observation primary key and are excluded from the

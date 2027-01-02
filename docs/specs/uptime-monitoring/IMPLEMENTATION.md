@@ -100,7 +100,7 @@
   组成 uptime roster；列表里的 6h 检查计数标注为 `local checks`，不随 history
   `quality` 改变。
   detail status 每 15 秒、history 每 30 秒刷新。
-- 详情页展示 capture/quality 横幅、状态、availability/coverage/latency 图、
+- 详情页展示 quality/buffer 横幅、状态、availability/coverage/latency 图、
   Observer 矩阵和 ad-hoc 操作。远端 ICMP capability 未知时显示 `Unknown`，不会把
   本机自检结果投射到远端节点。
 - 正式编辑器仅在容器宽度至少 68rem 且配置栏至少 26rem 时启用 B 双栏；中等桌面

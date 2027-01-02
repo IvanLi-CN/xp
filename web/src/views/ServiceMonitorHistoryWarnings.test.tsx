@@ -43,6 +43,23 @@ describe("service monitor history warnings", () => {
 		});
 	});
 
+	it("filters buffer notices to the monitor observer set", () => {
+		const primary = fixtureCatalog.identifier.nodePrimary();
+		const secondary = fixtureCatalog.identifier.nodeSecondary();
+		const data: AdminHistoryBuffersResponse = {
+			partial: true,
+			unreachable_node_ids: [fixtureCatalog.identifier.nodeSecondary()],
+			items: [
+				{
+					node_id: fixtureCatalog.identifier.nodePrimary(),
+					buffers: [zeroBuffer],
+				},
+			],
+		};
+		expect(bufferWarning(data, [primary])).toBeNull();
+		expect(bufferWarning(data, [secondary])?.description).toContain(secondary);
+	});
+
 	it("falls back to unknown nodes when partial status has no node ids", () => {
 		const data: AdminHistoryBuffersResponse = {
 			partial: true,
@@ -138,6 +155,7 @@ describe("service monitor history warnings", () => {
 			"Unreachable observers: node-b.",
 		);
 		expect(qualityMessage("local_only")).toContain("this node only");
+		expect(qualityMessage("local_only", [], false)).toBeNull();
 		expect(qualityMessage("complete")).toBeNull();
 		expect(mergedHistoryQuality("partial", "local_only")).toBe("partial");
 		expect(mergedHistoryQuality("complete", "local_only")).toBe("local_only");

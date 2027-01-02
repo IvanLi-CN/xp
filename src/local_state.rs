@@ -659,16 +659,6 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
         ));
     }
     let legacy_guard = legacy_guard::read_legacy_node_history_guard(&legacy)?;
-    let mut statement = legacy
-        .prepare("SELECT key, payload FROM history_snapshots ORDER BY key")
-        .map_err(sqlite_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(sqlite_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sqlite_error)?;
 
     let staging_path = data_dir.join(SQLITE_STAGING_FILE);
     if staging_path.exists() {
@@ -690,14 +680,22 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
                 )
                 .map_err(sqlite_error)?;
         }
-        for (key, payload) in &rows {
-            if key == REPOSITORY_REPLICA_KEY {
-                continue;
-            }
+        let mut statement = legacy
+            .prepare(
+                "SELECT key, payload FROM history_snapshots
+                 WHERE key != ?1 ORDER BY key",
+            )
+            .map_err(sqlite_error)?;
+        let mut rows = statement
+            .query(params![REPOSITORY_REPLICA_KEY])
+            .map_err(sqlite_error)?;
+        while let Some(row) = rows.next().map_err(sqlite_error)? {
+            let key: String = row.get(0).map_err(sqlite_error)?;
+            let payload: Vec<u8> = row.get(1).map_err(sqlite_error)?;
             if key == MESH_TELEMETRY_KEY {
                 let telemetry_path = data_dir.join("mesh").join("telemetry.json");
                 if !telemetry_path.exists() {
-                    write_json(telemetry_path, payload)?;
+                    write_json(telemetry_path, &payload)?;
                 }
             }
             transaction
@@ -707,6 +705,8 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
                 )
                 .map_err(sqlite_error)?;
         }
+        drop(rows);
+        drop(statement);
         for source in SOURCES {
             if source.path(data_dir).exists() {
                 write_meta_i64(&transaction, &migrated_meta_key(source.key), 1)?;

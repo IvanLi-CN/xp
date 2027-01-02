@@ -96,7 +96,9 @@ pub(super) async fn admin_get_service_monitor_history(
         let rollup = buckets.entry(bucket_start).or_default();
         rollup.record(&observation);
     }
-    if monitor.lifecycle == MonitorLifecycle::Active {
+    if monitor.lifecycle == MonitorLifecycle::Active
+        && monitor.observer_policy.includes(&local_node_id)
+    {
         let retention_start = now.saturating_sub(24 * 60 * 60);
         let schedule_start = monitor
             .revision_effective_at_unix_seconds

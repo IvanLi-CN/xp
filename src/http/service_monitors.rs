@@ -187,25 +187,7 @@ pub(super) struct ServiceMonitorStatusResponse {
     unreachable_node_ids: Vec<String>,
     freshness_seconds: Option<u64>,
     quality: HistoryQuality,
-    capture: LegacyCaptureState,
     observers: Vec<ObserverStatus>,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct LegacyCaptureState {
-    suspended: bool,
-    pending_observations: u64,
-    pending_bytes: u64,
-}
-
-impl LegacyCaptureState {
-    pub(super) const fn disabled() -> Self {
-        Self {
-            suspended: false,
-            pending_observations: 0,
-            pending_bytes: 0,
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -277,12 +259,14 @@ pub(super) async fn admin_list_service_monitors(
                     .is_some_and(|kind| kind != &monitor.target.kind())
         })
         .collect::<Vec<_>>();
+    let fanout_deadline = status::monitor_status_deadline();
     let items = futures_util::stream::iter(selected.into_iter().map(|monitor| {
         let state = &state;
         async move {
             // The status window is read on its own so a large 6h history can never truncate the
             // newest observations and make the list disagree with `/status`.
-            let snapshot = status::monitor_status_snapshot(state, &monitor, now).await?;
+            let snapshot =
+                status::monitor_status_snapshot(state, &monitor, now, fanout_deadline).await?;
             let observations = state
                 .uptime
                 .recent_observations(

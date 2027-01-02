@@ -37,8 +37,10 @@ export function historyDetail(monitor: ServiceMonitorSummary): string {
 export function qualityMessage(
 	quality: "complete" | "partial" | "local_only",
 	unreachableNodeIds: string[] = [],
+	hasOtherObservers = true,
 ): string | null {
 	if (quality === "complete") return null;
+	if (quality === "local_only" && !hasOtherObservers) return null;
 	return quality === "partial"
 		? [
 				"History coverage is partial because some observers or slots are unavailable.",
@@ -69,9 +71,17 @@ type BufferNotice = {
 
 export function bufferWarning(
 	data: AdminHistoryBuffersResponse | undefined,
+	relevantNodeIds?: string[],
 ): BufferNotice | null {
 	if (!data) return null;
-	const pressured = data.items.flatMap((item) =>
+	const relevant = relevantNodeIds ? new Set(relevantNodeIds) : null;
+	const items = relevant
+		? data.items.filter((item) => relevant.has(item.node_id))
+		: data.items;
+	const unreachable = relevant
+		? data.unreachable_node_ids.filter((nodeId) => relevant.has(nodeId))
+		: data.unreachable_node_ids;
+	const pressured = items.flatMap((item) =>
 		item.buffers
 			.filter((buffer) => {
 				// Resource capacity equals its 24-hour retention window, so a full resource buffer is
@@ -94,12 +104,12 @@ export function bufferWarning(
 			"Oldest entries are dropped first and capture continues.",
 		);
 	}
-	if (data.partial) {
-		const unreachable =
-			data.unreachable_node_ids.length > 0
-				? data.unreachable_node_ids.join(", ")
-				: "unknown nodes";
-		parts.push(`Buffer status is partial; unreachable nodes: ${unreachable}.`);
+	if (data.partial && (!relevant || unreachable.length > 0)) {
+		const unreachableLabel =
+			unreachable.length > 0 ? unreachable.join(", ") : "unknown nodes";
+		parts.push(
+			`Buffer status is partial; unreachable nodes: ${unreachableLabel}.`,
+		);
 	}
 	if (parts.length === 0) return null;
 	return {

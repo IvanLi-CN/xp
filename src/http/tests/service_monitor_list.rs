@@ -11,17 +11,6 @@ use crate::{
     uptime_runtime::UptimeHandle,
 };
 
-fn node_with_api_base(node_id: &str, access_host: &str, api_base_url: &str) -> crate::domain::Node {
-    crate::domain::Node {
-        node_id: node_id.to_owned(),
-        node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
-        access_host: access_host.to_owned(),
-        api_base_url: api_base_url.to_owned(),
-        quota_limit_bytes: 0,
-        quota_reset: crate::domain::NodeQuotaReset::default(),
-    }
-}
-
 fn status_observation(
     monitor_id: &str,
     observer_node_id: &str,
@@ -277,21 +266,26 @@ async fn monitor_status_bounds_remote_observer_fanout_deadline() {
             });
         }
     });
-    let remote_id = xp_test_fixtures::identifier_ulid_a().to_owned();
+    let remote_ids: Vec<String> = (0..17)
+        .map(|index| format!("01K000000000000000000000{index:02}"))
+        .collect();
     {
         let mut store = store.lock().await;
-        crate::state::DesiredStateCommand::UpsertNode {
-            node: node_with_api_base(
-                xp_test_fixtures::identifier_ulid_a(),
-                xp_test_fixtures::label_empty(),
-                &format!("https://{addr}"),
-            ),
-            join_session: None,
+        for remote_id in &remote_ids {
+            crate::state::DesiredStateCommand::UpsertNode {
+                node: node_with_api_base(
+                    remote_id,
+                    xp_test_fixtures::label_empty(),
+                    &format!("https://{addr}"),
+                ),
+                join_session: None,
+            }
+            .apply(store.state_mut())
+            .unwrap();
         }
-        .apply(store.state_mut())
-        .unwrap();
     }
-    let observer_set = vec![local_node_id.clone(), remote_id.clone()];
+    let mut observer_set = vec![local_node_id.clone()];
+    observer_set.extend(remote_ids.iter().cloned());
     let created = app
         .clone()
         .oneshot(req_authed_json(
@@ -330,8 +324,82 @@ async fn monitor_status_bounds_remote_observer_fanout_deadline() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["partial"], true);
-    assert_eq!(body["unreachable_node_ids"], json!([remote_id]));
-    assert!(started.elapsed() < std::time::Duration::from_millis(250));
+    assert_eq!(body["unreachable_node_ids"], json!(remote_ids));
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_100));
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn monitor_list_shares_remote_observer_fanout_deadline() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (app, store, _resource_monitor) =
+        app_with_config(&tmp, ReconcileHandle::noop(), config.clone());
+    let local_node_id = ClusterMetadata::load(tmp.path()).unwrap().node_id;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _stream = stream;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    let remote_id = xp_test_fixtures::identifier_ulid_a().to_owned();
+    {
+        let mut store = store.lock().await;
+        crate::state::DesiredStateCommand::UpsertNode {
+            node: node_with_api_base(
+                xp_test_fixtures::identifier_ulid_a(),
+                xp_test_fixtures::label_empty(),
+                &format!("https://{addr}"),
+            ),
+            join_session: None,
+        }
+        .apply(store.state_mut())
+        .unwrap();
+    }
+    let observer_set = vec![local_node_id, remote_id.clone()];
+    for index in 0..17 {
+        let created = app
+            .clone()
+            .oneshot(req_authed_json(
+                "POST",
+                "/api/admin/monitors",
+                json!({
+                    "name": format!("List hanging observer {index}"),
+                    "target": {
+                        "kind": "https",
+                        "url": format!("{}/health", xp_test_fixtures::primary_api_url()),
+                    },
+                    "interval_seconds": 60,
+                    "observer_policy": {
+                        "mode": "include",
+                        "node_ids": observer_set.clone(),
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+    }
+
+    let started = std::time::Instant::now();
+    let response = app
+        .clone()
+        .oneshot(req_authed("GET", "/api/admin/monitors"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 17);
+    for item in items {
+        assert_eq!(item["partial"], true);
+        assert_eq!(item["unreachable_node_ids"], json!([remote_id.clone()]));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_100));
     accept_task.abort();
 }
 
@@ -577,6 +645,7 @@ async fn monitor_history_marks_partial_when_buffer_eviction_removes_scheduled_sl
         monitor.revision_effective_at_unix_seconds = slot;
     }
     let uptime = UptimeHandle::load(&config.data_dir).unwrap();
+    uptime.set_buffer_max_entries_for_test(3).await;
     for offset in [0, 60, 120, 180, 240] {
         uptime
             .record(status_observation(
@@ -590,14 +659,9 @@ async fn monitor_history_marks_partial_when_buffer_eviction_removes_scheduled_sl
             .await
             .unwrap();
     }
-    let connection = rusqlite::Connection::open(config.data_dir.join("uptime.sqlite3")).unwrap();
-    connection
-        .execute(
-            "DELETE FROM uptime_observations
-             WHERE monitor_id = ?1 AND slot_unix_seconds < ?2",
-            rusqlite::params![monitor_id, i64::try_from(slot + 120).unwrap()],
-        )
-        .unwrap();
+    let buffer_status = uptime.buffer_status().await.unwrap();
+    assert_eq!(buffer_status.entries, 3);
+    assert_eq!(buffer_status.dropped_oldest_total, 2);
 
     let response = app
         .clone()
@@ -628,4 +692,77 @@ async fn monitor_history_marks_partial_when_buffer_eviction_removes_scheduled_sl
     assert_eq!(expected, 5);
     assert_eq!(executed, 3);
     assert_eq!(body["coverage_percent"], json!(60.0));
+}
+
+#[tokio::test]
+async fn monitor_history_skips_schedule_expected_slots_when_local_node_is_excluded() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (app, store, _resource_monitor) =
+        app_with_config(&tmp, ReconcileHandle::noop(), config.clone());
+    let remote_id = xp_test_fixtures::identifier_ulid_a().to_owned();
+    let created = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/monitors",
+            json!({
+                "name": "Remote-only observer",
+                "target": {
+                    "kind": "https",
+                    "url": format!("{}/health", xp_test_fixtures::primary_api_url()),
+                },
+                "interval_seconds": 60,
+                "observer_policy": {
+                    "mode": "include",
+                    "node_ids": [remote_id],
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let monitor_id = body_json(created).await["monitor_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let slot = now / 60 * 60 - 300;
+    {
+        let mut store = store.lock().await;
+        let monitor = store
+            .state_mut()
+            .service_monitors
+            .get_mut(&monitor_id)
+            .unwrap();
+        monitor.revision_effective_at_unix_seconds = slot;
+    }
+
+    let response = app
+        .clone()
+        .oneshot(req_authed(
+            "GET",
+            &format!(
+                "/api/admin/monitors/{monitor_id}/history?from={}&to={}",
+                slot,
+                slot + 240
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["quality"], "local_only");
+    assert_eq!(body["coverage_percent"], serde_json::Value::Null);
+    assert!(body["gaps"].as_array().unwrap().is_empty());
+    assert!(
+        body["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|point| point["rollup"]["expected"] == 0)
+    );
 }

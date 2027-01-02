@@ -386,11 +386,7 @@ async fn record_capture_gap(
         )
         .await
     {
-        Ok(true) => {}
-        Ok(false) => tracing::warn!(
-            monitor_id = %monitor.monitor_id,
-            "uptime capture gap report was coalesced"
-        ),
+        Ok(()) => {}
         Err(error) => {
             tracing::debug!(error = %error, "persist uptime capture gap failed")
         }
@@ -517,11 +513,7 @@ pub(super) fn is_scheduled_on_local_node(
 ) -> bool {
     monitor.lifecycle == MonitorLifecycle::Active
         && monitor.revision_effective_at_unix_seconds <= now_unix_seconds
-        && monitor
-            .observer_policy
-            .resolve(std::slice::from_ref(&local_node_id.to_owned()))
-            .iter()
-            .any(|node_id| node_id == local_node_id)
+        && monitor.observer_policy.includes(local_node_id)
         && slot_for(now_unix_seconds, monitor.interval_seconds) == now_unix_seconds
 }
 

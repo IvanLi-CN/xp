@@ -25,7 +25,7 @@ impl UptimeHandle {
         observer_node_id: String,
         observer_set_node_ids: Vec<String>,
         slot_unix_seconds: u64,
-    ) -> Result<bool, rusqlite::Error> {
+    ) -> Result<(), rusqlite::Error> {
         let observer_set_node_ids = normalized_observer_set(&observer_set_node_ids)
             .unwrap_or_else(|| vec![observer_node_id.clone()]);
         let observer_set_node_ids_json = serde_json::to_vec(&observer_set_node_ids)
@@ -53,7 +53,7 @@ impl UptimeHandle {
                 .optional()?;
             if observed.is_some() {
                 transaction.commit()?;
-                return Ok(true);
+                return Ok(());
             }
             // A slot already covered by an existing range is a duplicate report, so a delayed
             // gap that falls inside one must not create a second overlapping range.
@@ -77,7 +77,7 @@ impl UptimeHandle {
                 .optional()?;
             if covered.is_some() {
                 transaction.commit()?;
-                return Ok(true);
+                return Ok(());
             }
             let previous_id: Option<String> = transaction
                 .query_row(
@@ -148,7 +148,7 @@ impl UptimeHandle {
             coalesced
         };
         if coalesced {
-            return Ok(true);
+            return Ok(());
         }
         runtime.connection.execute(
             "INSERT INTO uptime_capture_gaps
@@ -166,7 +166,7 @@ impl UptimeHandle {
                 i64::try_from(slot_unix_seconds).unwrap_or(i64::MAX),
             ],
         )?;
-        Ok(true)
+        Ok(())
     }
 
     pub async fn capture_gaps(

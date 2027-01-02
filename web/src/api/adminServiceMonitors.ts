@@ -456,7 +456,6 @@ export async function fetchAdminServiceMonitorHistory(
 		from?: number;
 		to?: number;
 		resolution?: string;
-		observerId?: string;
 		limit?: number;
 	},
 	signal?: AbortSignal,
@@ -465,7 +464,6 @@ export async function fetchAdminServiceMonitorHistory(
 	if (params.from !== undefined) search.set("from", String(params.from));
 	if (params.to !== undefined) search.set("to", String(params.to));
 	if (params.resolution) search.set("resolution", params.resolution);
-	if (params.observerId) search.set("observer_id", params.observerId);
 	if (params.limit !== undefined) search.set("limit", String(params.limit));
 	return fetchJson(
 		`/api/admin/monitors/${monitorId}/history?${search}`,

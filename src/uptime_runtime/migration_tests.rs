@@ -1,7 +1,71 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::TempDir;
 
 use super::UptimeHandle;
+
+#[tokio::test]
+async fn legacy_suspended_observations_are_normalized_on_load() {
+    let temporary = TempDir::new().unwrap();
+    let path = temporary.path().join("uptime.sqlite3");
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "
+            CREATE TABLE uptime_observations (
+                id TEXT PRIMARY KEY,
+                monitor_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                observer_node_id TEXT NOT NULL,
+                slot_unix_seconds INTEGER NOT NULL,
+                observed_at_unix_seconds INTEGER NOT NULL,
+                ad_hoc INTEGER NOT NULL,
+                payload BLOB NOT NULL
+            );
+            ",
+        )
+        .unwrap();
+    for (id, outcome, slot) in [
+        ("obs-suspended", "suspended", 60),
+        ("obs-error", "failure", 120),
+    ] {
+        let payload = serde_json::json!({
+            "monitor_id": "monitor",
+            "revision": 1,
+            "observer_node_id": "node",
+            "observer_set_node_ids": ["node"],
+            "expected_observer_count": 1,
+            "slot_unix_seconds": slot,
+            "observed_at_unix_seconds": slot,
+            "outcome": outcome,
+            "error": "capture_suspended",
+            "latency_ms": null,
+            "status_code": null,
+            "packet_loss_percent": 0,
+            "ad_hoc": false
+        });
+        connection
+            .execute(
+                "INSERT INTO uptime_observations
+                 (id, monitor_id, revision, observer_node_id, slot_unix_seconds,
+                  observed_at_unix_seconds, ad_hoc, payload)
+                 VALUES (?1, 'monitor', 1, 'node', ?2, ?2, 0, ?3)",
+                params![id, slot, serde_json::to_vec(&payload).unwrap()],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let observations = handle.observations("monitor", 0, 1000, 10).await.unwrap();
+    assert_eq!(observations.len(), 2);
+    for observation in observations {
+        assert_eq!(
+            observation.outcome,
+            crate::uptime_monitor::ObservationOutcome::Unsupported
+        );
+        assert_eq!(observation.error, None);
+    }
+}
 
 #[test]
 fn legacy_rebuild_recreates_the_local_slot_index() {

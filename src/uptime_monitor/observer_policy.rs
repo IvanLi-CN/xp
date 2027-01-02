@@ -72,6 +72,13 @@ impl ObserverPolicy {
             ObserverPolicyMode::Include => self.node_ids.clone(),
         }
     }
+
+    pub fn includes(&self, node_id: &str) -> bool {
+        match self.mode {
+            ObserverPolicyMode::Exclude => self.node_ids.iter().all(|excluded| excluded != node_id),
+            ObserverPolicyMode::Include => self.node_ids.iter().any(|included| included == node_id),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ServiceMonitor {
