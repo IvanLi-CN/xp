@@ -82,7 +82,10 @@ pub(super) async fn admin_list_nodes_resources(
         match response {
             Ok(response) if response.status().is_success() => {
                 match response.json::<ResourceSnapshot>().await {
-                    Ok(snapshot) if snapshot.validate_wire_shape().is_ok() => {
+                    Ok(snapshot)
+                        if snapshot.node_id == node.node_id
+                            && snapshot.validate_wire_shape().is_ok() =>
+                    {
                         items.push(if query.extended() {
                             snapshot
                         } else {
@@ -175,6 +178,9 @@ pub(super) async fn admin_get_node_resources(
     snapshot
         .validate_wire_shape()
         .map_err(|_| malformed_resource_response_error(&node_id))?;
+    if snapshot.node_id != node_id {
+        return Err(malformed_resource_response_error(&node_id));
+    }
     Ok(Json(if query.extended() {
         snapshot
     } else {

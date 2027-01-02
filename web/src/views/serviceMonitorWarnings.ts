@@ -52,6 +52,16 @@ export function qualityMessage(
 		: "Showing observations from this node only; other observers were not queried.";
 }
 
+export function mergedHistoryQuality(
+	statusQuality: ServiceMonitorSummary["quality"] | undefined,
+	historyQuality: ServiceMonitorSummary["quality"] | undefined,
+): ServiceMonitorSummary["quality"] | undefined {
+	if (statusQuality === "partial" || historyQuality === "partial") {
+		return "partial";
+	}
+	return historyQuality ?? statusQuality;
+}
+
 type BufferNotice = {
 	title: string;
 	description: string;
@@ -63,13 +73,18 @@ export function bufferWarning(
 	if (!data) return null;
 	const pressured = data.items.flatMap((item) =>
 		item.buffers
-			.filter(
-				(buffer) =>
-					buffer.entries >= buffer.capacity_entries ||
+			.filter((buffer) => {
+				// Resource capacity equals its 24-hour retention window, so a full resource buffer is
+				// normal steady state. Only its byte cap indicates real pressure.
+				const entriesPressured =
+					buffer.store !== "resource" &&
+					(buffer.entries >= buffer.capacity_entries ||
+						buffer.entries * 100 >= buffer.capacity_entries * 80);
+				const bytesPressured =
 					buffer.bytes >= buffer.capacity_bytes ||
-					buffer.entries * 100 >= buffer.capacity_entries * 80 ||
-					buffer.bytes * 100 >= buffer.capacity_bytes * 80,
-			)
+					buffer.bytes * 100 >= buffer.capacity_bytes * 80;
+				return entriesPressured || bytesPressured;
+			})
 			.map((buffer) => `${item.node_id}/${buffer.store}`),
 	);
 	const parts: string[] = [];

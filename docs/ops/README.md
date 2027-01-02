@@ -372,9 +372,11 @@ Host-managed mode assumptions:
   expired public circuit. A timeout or invalid acknowledgement leaves it retryable under the
   existing backoff. This behavior is shared by systemd, OpenRC and Docker/Compose nodes and
   introduces no environment override or alternate route.
-  Local history fan-out (resource, TCP 30d/90d, uptime multi-observer status) uses the signed
-  Mesh/internal path; unreachable nodes report `partial` and `unreachable_node_ids` or omit
-  history. History Repository is removed (ADR 0062): no repository membership, replica database,
+  Local history fan-out uses the signed Mesh/internal path with distinct failure contracts:
+  resource current/history returns structured peer failures (503/504/502); TCP 24h/7d/30d/90d
+  returns `partial` + `target_node_unreachable`; uptime multi-observer status/list returns
+  `partial=true` + `unreachable_node_ids` and omits history. History Repository is removed
+  (ADR 0062): no repository membership, replica database,
   source-delivery outbox, sync/backfill/repair protocol, or repository API/CLI/Web surface exists.
   Old repository APIs return 404 and legacy repository Raft commands are ignored as no-ops.
 - Raft WAL persistence borrows retained entries while holding the existing log lock and transfers
@@ -1220,7 +1222,7 @@ To expose minute-level inbound IP usage in the admin UI, the node must enable Xr
 1. Required: Xray static config enables `statsUserOnline=true` together with the existing traffic stats and reclaim profile (`handshake=4`, `connIdle=300`, `uplinkOnly=2`, `downlinkOnly=5`).
 2. When `XP_IP_GEO_ENABLED=true`, nodes need outbound HTTPS access to `https://api.country.is/` so new public IPs can be resolved on first sight.
 3. The node egress probe used by Mihomo region auto-grouping also relies on outbound HTTPS access to the public IP trace endpoint (default `https://cloudflare.com/cdn-cgi/trace`) and to `https://api.country.is/`.
-4. `xp` caches resolved IP geo/operator fields inside `inbound_ip_usage.json`; API lookup failures only leave the affected fields empty and do not interrupt quota collection (the admin UI will show an `ip_geo_lookup_failed` warning after failed lookups).
+4. `xp` caches resolved IP geo/operator fields inside `local_state.sqlite3` (migrated from the legacy `inbound_ip_usage.json`); API lookup failures only leave the affected fields empty and do not interrupt quota collection (the admin UI will show an `ip_geo_lookup_failed` warning after failed lookups).
 
 Operational notes:
 
@@ -1233,8 +1235,8 @@ Quick checks on a node:
 
 ```
 jq '.policy.levels["0"]' /etc/xray/config.json
-ls -l "${XP_DATA_DIR}/inbound_ip_usage.json" || true
-jq '.online_stats_unavailable' "${XP_DATA_DIR}/inbound_ip_usage.json" 2>/dev/null || true
+ls -l "${XP_DATA_DIR}/local_state.sqlite3" || true
+ls -l "${XP_DATA_DIR}/inbound_ip_usage.json" || true # legacy backup only
 ```
 
 ## Node TCP connection history prerequisites
@@ -1249,9 +1251,9 @@ To expose minute-level TCP connection history in the admin UI, the node must run
 4. Retained for compatibility: the legacy inbound chart still covers only business endpoint
    listen ports. The full-site chart above it already includes the XP admin port, Xray API,
    `cloudflared`, and outbound sockets.
-5. Storage: xp persists the most recent 7 days of inbound-compatible samples in
-   `${XP_DATA_DIR}/tcp_connection_usage.json` and full-site raw minutes in
-   `${XP_DATA_DIR}/tcp_connections.sqlite3`.
+5. Storage: xp persists full-site raw minutes, 5m/daily rollups, and the migrated legacy
+   inbound history in `${XP_DATA_DIR}/tcp_connections.sqlite3`; the legacy
+   `${XP_DATA_DIR}/tcp_connection_usage.json` is imported once and never written again.
 
 Operational notes:
 
@@ -1261,8 +1263,8 @@ Operational notes:
   the panel to read when Xray, `xp-proxy`, or another local process is the suspected source.
 - TCP history is independent from Xray `statsUserOnline`; missing online IP stats do not block TCP connection sampling.
 - Socket read failures surface as warnings in the admin UI and do not interrupt the quota worker main flow.
-- Preserve `tcp_connections.sqlite3` with the other data files on upgrade; the legacy JSON mirror
-  remains inbound-only.
+- Preserve `tcp_connections.sqlite3` and `local_state.sqlite3` with the other data files on upgrade;
+  the legacy JSON mirror is migration input only.
 - Set `XP_SQLITE_WRITE_DIAGNOSTICS=1` to log one `sqlite write diagnostics` line per 30 seconds per
   WAL database and publish `${XP_DATA_DIR}/sqlite-write-diagnostics.json` with appended and
   checkpoint-backfilled byte counts per SQLite store, plus rewrite counts for
@@ -1273,8 +1275,8 @@ Quick checks on a node:
 
 ```
 uname -s
-ls -l "${XP_DATA_DIR}/tcp_connection_usage.json" || true
 ls -l "${XP_DATA_DIR}/tcp_connections.sqlite3" || true
+ls -l "${XP_DATA_DIR}/tcp_connection_usage.json" || true # legacy backup only
 ss -tn state established '( sport = :443 or sport = :8443 )' || true
 head -n 5 /proc/net/tcp
 ```
@@ -1338,11 +1340,13 @@ Notes:
 
 - `cluster/` holds long-lived identity and TLS assets. Treat `cluster_ca_key.pem` as sensitive (private key).
 - `raft/` holds the raft write-ahead log and snapshots.
-- `state.json` and `usage.json` are raft-backed JSON snapshots; on schema mismatches, startup fails instead of silently migrating.
-- `local_state.sqlite3` stores local snapshots formerly kept in `history.sqlite3` (`persistent_state`,
-  traffic usage, inbound IP usage, TCP connection usage, and node history); the legacy
-  `history.sqlite3` is migrated once and ignored afterwards. `mesh_telemetry` migrates to
-  `mesh/telemetry.json`. Upgrades preserve the complete `XP_DATA_DIR`.
+- `local_state.sqlite3` is the authoritative local store for `persistent_state`, traffic usage,
+  inbound IP usage, TCP connection usage, and node history; on schema mismatches, startup fails
+  instead of silently migrating. `state.json`, `usage.json`, `inbound_ip_usage.json`,
+  `tcp_connection_usage.json`, and `node_history_cache.json` are migration/fallback backups kept for
+  30 days after a completed migration and then removed. The legacy `history.sqlite3` is migrated
+  once and ignored afterwards. `mesh_telemetry` migrates to `mesh/telemetry.json`. Upgrades
+  preserve the complete `XP_DATA_DIR`.
 - Local history windows replace the removed History Repository (ADR 0062): resource keeps 24-hour
   minute rollups in `resource_metrics.sqlite3`, uptime keeps 24-hour observations and capture gaps
   in `uptime.sqlite3`, and TCP keeps 7-day raw/5m plus 90-day daily rollups in
@@ -1362,13 +1366,18 @@ Notes:
   (preview) and append `--apply --yes` to delete. Cleanup verifies the local-state migration completed and deletes
   `history.sqlite3*` without a backup. Old repository APIs return 404 and old repository Raft
   commands are ignored as no-ops.
+  Cleanup calls the running local `xp` API at `http://127.0.0.1:62416`; if `XP_BIND` uses another
+  address, pass `--api-base-url`. Both preview and apply require the local-state migration to be
+  complete and no migration lock or staging file to be active. On OpenRC hosts without
+  `/etc/xp/xp.env`, pass `--data-dir` explicitly.
 - The 1 GiB per-node budget is a soft target only; no hard quota and no automatic history deletion
   beyond each bounded local buffer's oldest-entry eviction is enforced. On `srv-101`, include XP
   data plus same-host Prometheus and set Prometheus
   `--storage.tsdb.retention.size` to about 600 MiB as an ops step. Other nodes count only XP data.
   The Web never queries Prometheus; resource history defaults to 24 hours.
-- `inbound_ip_usage.json` is a local-only high-frequency store for inbound IP presence (7-day retention, 1-minute bitmap window, Geo cache). It is **not** replicated via raft.
-- `node_history_cache.json` stores local node history and Traffic analytics. Traffic sampling runs on
+- Inbound IP presence (7-day retention, 1-minute bitmap window, Geo cache) and node history/traffic
+  analytics live in `local_state.sqlite3`; their legacy JSON files are migration/fallback backups
+  only. Neither is replicated via raft. Traffic sampling runs on
   UTC five-minute boundaries and writes one counter delta to node and real-user rollups. The counter
   source follows the node's ingress runtime: an `xray` node reads Xray per-user stats, an
   `xp-proxy` node reads per-membership counters from the proxy's control socket. A node runs exactly
@@ -1816,7 +1825,12 @@ Ideal post-release path:
    - `GET /api/admin/config` returns healthy `vless_https_canary_status`
    - `curl -Ik https://<access_host[:vless_port]>/generate_204` succeeds from outside the node path you actually use
    - Mihomo provider render uses `https://<access_host[:managed_vless_port]>/generate_204`
-5. To change a managed-default port or remove an endpoint, use the Admin UI/API. Editing or removing
+5. When upgrading across the History Repository removal (ADR 0062), preview and apply cleanup
+   inside the running container:
+   `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`,
+   then append `--apply --yes` to delete `history.sqlite3*` without a backup. Downgrade and
+   mixed-version operation are unsupported.
+6. To change a managed-default port or remove an endpoint, use the Admin UI/API. Editing or removing
    bootstrap env alone has no effect on an existing endpoint. Retaining the env after an API
    deletion recreates the missing endpoint on next reconcile when no same-kind endpoint remains
    available for conservative adoption.
@@ -2103,20 +2117,22 @@ If `xp` starts cleanly, the upgrade is complete.
 `xp` validates on-disk schema versions and fails fast on mismatches for:
 
 - `cluster/metadata.json` schema version (`src/cluster_metadata.rs`)
-- `state.json` schema version (`src/state.rs`)
-- `usage.json` schema version (`src/state.rs`)
+- `local_state.sqlite3` schema/migration state (`src/local_state.rs`, `src/state.rs`)
 
-If you see startup failures mentioning schema/version mismatch, do not edit these files manually. The safe recovery path is:
+If you see startup failures mentioning schema/version mismatch, do not edit these files manually.
+History Repository removal (ADR 0062) is a one-way breaking upgrade: do not downgrade binaries or
+mix versions. The safe recovery path for a failed upgrade is:
 
 1. Stop `xp`.
-2. Roll back to the previous `xp` binary (the last known-good version).
-3. Restore the `XP_DATA_DIR` backup you took before the upgrade.
-4. Start `xp` again.
+2. Restore the `XP_DATA_DIR` backup you took before the upgrade.
+3. Only if the backup predates the History Repository removal and you are returning to a compatible
+   pre-ADR-0062 release, restore the previous binary; otherwise keep the target binary.
+4. Start `xp` again and verify `local_state.sqlite3` migration completed before cleanup.
 
 ### `xp init` compatibility check (high-level)
 
-`xp init` initializes `cluster/metadata.json` and then loads/initializes `state.json` using the new node identity.
-If `state.json` already exists but does not contain exactly one node matching the new `metadata.json` node ID,
+`xp init` initializes `cluster/metadata.json` and then loads/initializes `persistent_state` in `local_state.sqlite3` using the new node identity.
+If the persisted state already exists but does not contain exactly one node matching the new `metadata.json` node ID,
 `xp init` fails with a compatibility error.
 
 Practical guidance:

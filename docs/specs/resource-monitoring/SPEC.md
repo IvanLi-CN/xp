@@ -171,8 +171,9 @@ root 常驻服务来解决可观测性问题。
 #### Local history buffer, retention, and pressure
 
 - Resource Store 是本地有界历史缓冲区：最多 1,440 条分钟 Rollup 或 64 MiB，保留窗口 24 小时。
-  达到任一上限时按 bucket 删除最旧记录并继续采集；不再有 enqueued/delivered/ACK 或 capture
-  suspension 语义。
+  达到任一上限时按 bucket 删除最旧记录并继续采集；不再有 history-delivery 队列驱动的
+  enqueued/delivered/ACK 或 delivery capture suspension；真实采集失败仍通过
+  `capture_state=suspended` 与 `resource_capture_suspended` 告警暴露。
 - 丢弃不是采集 gap；每次丢弃持久累加 `history_buffer_stats` 的条目数、字节数与最后丢弃时间。
   查询按真实 capture gap 标记 `partial`；缓冲区丢弃不伪造 capture gap，丢弃统计通过
   `/api/admin/history-buffers` 与 `/api/metrics` 暴露；gap 只表示真实采集失败（例如采样超时

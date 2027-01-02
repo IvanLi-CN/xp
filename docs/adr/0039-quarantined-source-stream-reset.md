@@ -2,6 +2,8 @@
 
 - Status: accepted
 
+注：`xp-ops xp history-stream-reset` 与隔离流恢复实现已随 ADR 0062 移除；本记录仅保留历史决定。
+
 ## 背景
 
 接收方在 `(source_node_id, stream)` 上检测到 fork 后会写入 quarantine 并拒绝该流，

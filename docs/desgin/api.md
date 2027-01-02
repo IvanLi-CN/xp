@@ -113,6 +113,9 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
   有界历史与 `quality`、`coverage`、`watermark`、`gaps`、`freshness`。
 - `GET/PUT /api/admin/resource-monitoring/policy`：revisioned 阈值策略；过期 revision
   返回 `revision_conflict`，不支持或不可读的字段省略 value 并返回 capability reason。
+- `GET /api/admin/history-buffers`（`admin.history-buffers` capability）：返回本节点及经签名
+  mesh fan-out 可达节点的 uptime/resource/TCP 本地缓冲状态；不可达节点列入
+  `unreachable_node_ids` 且 `partial=true`。
 
 资源历史只使用 `${XP_DATA_DIR}/resource_metrics.sqlite3` 的分钟 Rollup 和 capture gap，
 不保存 15 秒原始样本；旧节点按 additive capability 显示 `unsupported`。
@@ -123,16 +126,20 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 不接受，响应也不带浏览器 CORS 头。未配置 `XP_METRICS_SCRAPE_TOKEN_HASH` 时两个端点都返回
 404 `metrics_publication_disabled`。
 
-- `GET /api/metrics`：当前 Resource Sample 的 Prometheus text 0.0.4，全部为 gauge；
-  不可读的 measurement 整条省略，由对应 `xp_metrics_capability`/`xp_runtime_capability`
-  记为 0，不发布零值；尚无快照时只发布 `xp_metrics_info` 与
-  `xp_metrics_capture_suspended`，不合成任何 capability 行。
+- `GET /api/metrics`：当前 Resource Sample、`xp_public_*` 状态卡片与固定本地缓冲指标的
+  Prometheus text 0.0.4；资源 measurement 不可读时整条省略，由对应
+  `xp_metrics_capability`/`xp_runtime_capability` 记为 0，不发布零值；尚无快照时只发布
+  `xp_metrics_info` 与 `xp_metrics_capture_suspended`，不合成任何 capability 行。
+  本地缓冲指标为 2 个 counter（`xp_history_buffer_dropped_oldest_total`、
+  `xp_history_buffer_dropped_oldest_bytes_total`）与 5 个 gauge，`store` 取
+  `uptime`/`resource`/`tcp`；不可读的 store 序列从本次抓取省略。
 - `GET /api/metrics/targets`：HTTP SD 目录，节点需同时具备 DesiredState 记录、已注册的
   HTTPS `api_base_url` 与 `admin.metrics-scrape-v1`（非 HTTPS origin 不进目录，也不被
   改写成 `__scheme__=https`）；地址取 `api_base_url` 的 host 与 port（origin 省略端口时
   用 443），以 `__scheme__`/`__metrics_path__` 标签表达抓取参数。
 
-本出口只提供瞬时值：Rollup、历史区间与留存都不经过它。完整指标族与错误码见
+本出口不提供历史区间查询：Rollup 聚合与业务历史不经过它，仅暴露固定瞬时值、状态卡片与
+本地缓冲累计计数。完整指标族与错误码见
 `docs/specs/metrics-publication/contracts/api.md`。
 
 ### 1.3.3 状态卡片指标（Status Card Metrics）
@@ -553,7 +560,9 @@ SSE 事件类型：
 - `GET /api/admin/_internal/nodes/traffic/local?window=24h|31d`
 - `GET /api/admin/_internal/users/{user_id}/traffic/local?window=24h|31d`
 
-Traffic storage 由节点本地 `${XP_DATA_DIR}/node_history_cache.json` 提供，最多保留 588 个五分钟桶（49 小时）和 90 个 UTC daily 桶；不保存 hourly rollup。
+Traffic storage 由节点本地 `${XP_DATA_DIR}/local_state.sqlite3`（key `node_history`，
+旧 `node_history_cache.json` 仅作迁移/回退备份）提供，最多保留 588 个五分钟桶（49 小时）
+和 90 个 UTC daily 桶；不保存 hourly rollup。
 
 ### 2.12 更新节点（管理员）
 

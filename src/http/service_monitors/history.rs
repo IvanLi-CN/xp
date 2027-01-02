@@ -23,6 +23,7 @@ pub(super) async fn admin_get_service_monitor_history(
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<ServiceMonitorHistoryResponse>, ApiError> {
     let _monitor = super::monitor_for(&state, &monitor_id).await?;
+    let local_node_id = state.cluster.node_id.clone();
     let now = super::now_unix_seconds();
     let end = query.to.unwrap_or(now).min(now);
     let start = query
@@ -61,9 +62,20 @@ pub(super) async fn admin_get_service_monitor_history(
         )
         .await
         .map_err(super::storage_error)?;
-    expected_slot_ranges.extend(capture_gaps.into_iter().map(|gap| gap.range));
+    expected_slot_ranges.extend(capture_gaps.into_iter().filter_map(|gap| {
+        if gap.observer_node_id != local_node_id
+            || query
+                .observer_id
+                .as_deref()
+                .is_some_and(|observer_id| observer_id != gap.observer_node_id)
+        {
+            return None;
+        }
+        Some(gap.range)
+    }));
     for observation in observations.into_iter().filter(|observation| {
         !observation.ad_hoc
+            && observation.observer_node_id == local_node_id
             && query
                 .observer_id
                 .as_deref()
@@ -118,7 +130,6 @@ pub(super) async fn admin_get_service_monitor_history(
                 &expected_slot_ranges,
                 bucket_start.max(start),
                 bucket_end,
-                query.observer_id.is_some(),
             );
             if expected == 0 && rollup.executed > 0 {
                 missing_expected_snapshot = true;
@@ -180,25 +191,17 @@ pub(super) async fn admin_get_service_monitor_history(
     }))
 }
 
+/// History is served from this node's local observations only. Every scheduled slot therefore
+/// contributes one expected local observation regardless of the full Observer Set size.
 pub(super) fn expected_observations_in_bucket(
     expected_observer_counts_by_slot: &BTreeMap<u64, u32>,
     expected_slot_ranges: &BTreeSet<ExpectedSlotRange>,
     start: u64,
     end: u64,
-    observer_filter: bool,
 ) -> u64 {
     let expected_from_ranges = expected_slot_ranges
         .iter()
-        .map(|range| {
-            let observer_count = if observer_filter {
-                1
-            } else {
-                u64::from(range.observer_count())
-            };
-            range
-                .slot_count_in(start, end)
-                .saturating_mul(observer_count)
-        })
+        .map(|range| range.slot_count_in(start, end))
         .sum::<u64>();
     let expected_from_slots = expected_observer_counts_by_slot
         .range(start..=end)
@@ -207,14 +210,7 @@ pub(super) fn expected_observations_in_bucket(
                 .iter()
                 .any(|range| range.slot_count_in(**slot, **slot) > 0)
         })
-        .map(|(_, expected_observer_count)| {
-            if observer_filter {
-                1
-            } else {
-                u64::from((*expected_observer_count).max(1))
-            }
-        })
-        .sum::<u64>();
+        .count() as u64;
     expected_from_ranges.saturating_add(expected_from_slots)
 }
 

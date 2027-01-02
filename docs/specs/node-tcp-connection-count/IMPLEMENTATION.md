@@ -3,7 +3,10 @@
 ## Backend
 
 - `src/tcp_connection_usage.rs` defines the Linux-only TCP connection history model, `/proc/net/tcp*` socket sampling helpers, warning semantics, and `24h` / `7d` window shaping.
-- `src/state.rs` persists `${XP_DATA_DIR}/tcp_connection_usage.json`, normalizes stale endpoint metadata on load, and exposes clear/prune/record helpers for node and endpoint lifecycle events.
+- `src/local_state.rs` persists TCP connection usage in `${XP_DATA_DIR}/local_state.sqlite3`;
+  `src/tcp_connection_history` stores raw minutes and rollups in
+  `${XP_DATA_DIR}/tcp_connections.sqlite3`, normalizes stale endpoint metadata on load, and exposes
+  clear/prune/record helpers for node and endpoint lifecycle events.
 - `src/quota.rs` now samples local business endpoint listen ports once per minute, counting only socket-level `ESTABLISHED` inbound TCP connections and recording them independently from inbound IP usage.
 - `src/http/mod.rs` exposes `GET /api/admin/nodes/{node_id}/tcp-connections` and `GET /api/admin/_internal/nodes/tcp-connections/local`, reusing existing local/remote node fan-out patterns.
 - `src/raft/app.rs` and `src/raft/storage/file.rs` clear or prune TCP history when endpoints or nodes are deleted or replaced.

@@ -254,4 +254,21 @@ mod tests {
             body.contains("xp_history_buffer_last_drop_timestamp_seconds{store=\"resource\"} 0\n")
         );
     }
+
+    #[test]
+    fn drop_stats_persist_and_accumulate_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buffer.sqlite3");
+        {
+            let connection = Connection::open(&path).unwrap();
+            ensure_stats_table(&connection).unwrap();
+            record_drop(&connection, 2, 100, 1_000).unwrap();
+            record_drop(&connection, 3, 200, 2_000).unwrap();
+        }
+        let connection = Connection::open(&path).unwrap();
+        let stats = load_stats(&connection).unwrap();
+        assert_eq!(stats.dropped_entries, 5);
+        assert_eq!(stats.dropped_bytes, 300);
+        assert_eq!(stats.last_drop_timestamp_seconds, Some(2_000));
+    }
 }

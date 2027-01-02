@@ -230,6 +230,7 @@ pub(super) async fn admin_get_service_monitor_status(
         status: snapshot.status,
         monitor_id,
         quality: snapshot.quality,
+        capture: super::LegacyCaptureState::disabled(),
         observers,
     }))
 }

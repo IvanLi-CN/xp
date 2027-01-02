@@ -23,7 +23,7 @@ payload），而 `runtime.v1`、`traffic.v1`、`path_health.v1`、`connections.v
    delivery journal、同步/backfill/repair 协议、`history.sqlite3` 副本、恢复 CLI/API、Web
    仓库状态页及全部 9 个历史 stream；不保留 dormant 代码或旧 API 兼容层。
 2. **保留本地历史窗口**：resource 本地保留 24 小时分钟 rollup，UI 默认范围改为 24 小时；
-   TCP 本地保留 24 小时/7 天及 90 天 daily，30 天/90 天对可达节点从本地读取（远端经既有签名
+   TCP 本地保留 7 天 1m raw/5m rollup 与 90 天 daily，30 天/90 天对可达节点从本地读取（远端经既有签名
    mesh/internal 路径），离线节点不提供历史；uptime 本地保留 24 小时历史，多观察者当前状态
    通过新增的签名 mesh internal endpoint 向 observer 节点拉取最新观测，不可达时返回
    `partial` 与 `unreachable_node_ids`；traffic、IP usage、runtime 的现有 JSON 窗口不变。

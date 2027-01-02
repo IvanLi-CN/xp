@@ -182,7 +182,16 @@ pub(super) fn compact_history(snapshot: &HistorySnapshot, step_seconds: u32) -> 
         .filter_map(|point| {
             bucket_index(point.bucket_start, origin, step).map(|index| CompactPartialBucket {
                 index,
-                reason: "partial_read".to_string(),
+                reason: if snapshot
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "legacy_inbound_only")
+                {
+                    "legacy_inbound_only"
+                } else {
+                    "partial_read"
+                }
+                .to_string(),
             })
         })
         .collect::<Vec<_>>();

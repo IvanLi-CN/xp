@@ -37,7 +37,11 @@ import {
 } from "../components/ui/card";
 import { TableRow } from "../components/ui/table";
 import { useAppRuntime } from "../offline/appRuntime";
-import { bufferWarning, qualityMessage } from "./serviceMonitorWarnings";
+import {
+	bufferWarning,
+	mergedHistoryQuality,
+	qualityMessage,
+} from "./serviceMonitorWarnings";
 
 function errorMessage(error: unknown): string {
 	if (isBackendApiError(error)) return `${error.code}: ${error.message}`;
@@ -233,7 +237,7 @@ export function ServiceMonitorDetailsPage() {
 	const monitor = monitorQuery.data;
 	const status = statusQuery.data;
 	const history = historyQuery.data;
-	const quality = history?.quality ?? status?.quality;
+	const quality = mergedHistoryQuality(status?.quality, history?.quality);
 	const qualityNotice = quality
 		? qualityMessage(quality, status?.unreachable_node_ids ?? [])
 		: null;

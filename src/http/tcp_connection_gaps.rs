@@ -5,6 +5,71 @@ use chrono::{DateTime, Duration, Utc};
 use crate::tcp_connection_history::{PointSeries, Resolution, floor_bucket, floor_minute};
 
 use super::tcp_connections::GapView;
+use crate::tcp_connection_history::Point;
+
+pub(super) fn coverage_expected(
+    point: &Point,
+    resolution: Option<Resolution>,
+    now: DateTime<Utc>,
+) -> u32 {
+    let Some(resolution) = resolution else {
+        return point.samples_expected;
+    };
+    let bucket_start = floor_bucket(point.bucket_start, resolution);
+    let bucket_end = bucket_start + Duration::minutes(resolution.minutes());
+    if now >= bucket_end {
+        return point.samples_expected;
+    }
+    if now <= bucket_start {
+        return 0;
+    }
+    let elapsed = (now - bucket_start).num_minutes();
+    u32::try_from(elapsed.clamp(0, i64::from(point.samples_expected)))
+        .unwrap_or(point.samples_expected)
+}
+
+pub(super) fn trailing_incomplete(
+    series: &PointSeries,
+    resolution: Option<Resolution>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(last) = series.total.last() else {
+        return true;
+    };
+    let last_complete = match resolution {
+        None => now - Duration::minutes(1),
+        Some(resolution) => {
+            let bucket = floor_bucket(now, resolution);
+            if bucket + Duration::minutes(resolution.minutes()) <= now {
+                bucket
+            } else {
+                bucket - Duration::minutes(resolution.minutes())
+            }
+        }
+    };
+    match resolution {
+        None => floor_minute(last.bucket_start) < last_complete,
+        Some(resolution) => floor_bucket(last.bucket_start, resolution) < last_complete,
+    }
+}
+
+pub(super) fn current_bucket_incomplete(
+    series: &PointSeries,
+    resolution: Option<Resolution>,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(resolution) = resolution else {
+        return false;
+    };
+    let current = floor_bucket(now, resolution);
+    if now <= current {
+        return false;
+    }
+    series
+        .total
+        .last()
+        .is_none_or(|last| floor_bucket(last.bucket_start, resolution) < current)
+}
 
 /// Gaps are only derived between observed buckets. Eviction, pre-history windows, the active
 /// incomplete bucket and trailing staleness are expressed through coverage/quality instead of
@@ -242,6 +307,34 @@ mod tests {
                     end: "2026-01-01T00:01:00Z".to_string(),
                     reason: "capture_failed".to_string(),
                 }],
+                now,
+            },
+        );
+        assert_eq!(snapshot.quality, "partial");
+    }
+
+    #[test]
+    fn missing_current_bucket_marks_quality_partial() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let now = base + Duration::minutes(4);
+        let mut points = window_points(now, Resolution::FiveMinute, 2);
+        points.pop();
+        let series = PointSeries {
+            total: points,
+            ..PointSeries::default()
+        };
+        let deleted = crate::state::DeletedEndpointRegistry::default();
+        let snapshot = crate::http::tcp_connections::build_history_snapshot(
+            crate::http::tcp_connections::HistoryRequest {
+                series: &series,
+                window: crate::http::tcp_connections::HistoryWindow::Hours24,
+                resolution: Some(Resolution::FiveMinute),
+                deleted: &deleted,
+                node_id: xp_test_fixtures::identifier_ulid_d(),
+                endpoint_filter: &[],
+                subjects_limit: 20,
+                reasons: Vec::new(),
+                gaps: Vec::new(),
                 now,
             },
         );

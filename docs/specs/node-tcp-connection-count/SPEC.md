@@ -37,7 +37,8 @@ None
 
 ### In scope
 
-- Backend：本地 `tcp_connection_usage.json` 分钟级历史、Linux `/proc/net/tcp*` 采样、node detail admin/internal APIs、endpoint/node 删除清理与 snapshot install 兼容。
+- Backend：本地 `tcp_connections.sqlite3` 分钟级历史与 `local_state.sqlite3` 快照、Linux
+  `/proc/net/tcp*` 采样、node detail admin/internal APIs、endpoint/node 删除清理与 snapshot install 兼容。
 - Frontend：`NodeDetailsPage` 新增 `TCP connections` tab、新 API client、endpoint 多选过滤、折线图与 warning/unsupported/empty/error 状态。
 - Storybook / tests：Node details TCP tab 场景、基础 Vitest 覆盖。
 - Docs：新增 topic spec，并同步 spec index。

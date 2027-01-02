@@ -222,6 +222,22 @@ describe("<NodesPage />", () => {
 		).not.toBeInTheDocument();
 	});
 
+	it("keeps the join token state mounted while switching module paths", async () => {
+		window.history.pushState(
+			{},
+			fixtureCatalog.host.fixture99(),
+			"/nodes/join",
+		);
+		renderPage();
+
+		await userEvent.click(screen.getByRole("button", { name: "Create token" }));
+		await screen.findByText("join-token-1");
+		await userEvent.click(screen.getByRole("tab", { name: "Nodes" }));
+
+		expect(window.location.pathname).toBe("/nodes");
+		expect(screen.getByText("join-token-1")).toBeInTheDocument();
+	});
+
 	it("offers sign-in recovery for an unauthorized nodes request", async () => {
 		window.history.pushState(
 			{},

@@ -2,7 +2,8 @@
 
 ## Backend
 
-- `src/node_history.rs` owns the local mirror file `${XP_DATA_DIR}/node_history_cache.json`.
+- `src/node_history.rs` owns the local mirror in `${XP_DATA_DIR}/local_state.sqlite3`
+  (key `node_history`); `${XP_DATA_DIR}/node_history_cache.json` is the migration/fallback backup.
 - Local sampling runs hourly and records node-level Xray uplink/downlink deltas, daily component snapshots, and runtime `status_changed` events.
 - Remote sync runs hourly and pulls `GET /api/admin/_internal/nodes/history/local` from other nodes with internal signature auth.
 - Admin API exposes `GET /api/admin/nodes/{node_id}/history` for Web fallback reads.

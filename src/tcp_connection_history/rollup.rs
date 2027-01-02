@@ -44,6 +44,7 @@ pub struct PointSeries {
     pub total: Vec<Point>,
     pub classes: BTreeMap<ConnectionClass, Vec<Point>>,
     pub subjects: BTreeMap<(ConnectionClass, String), Vec<Point>>,
+    pub legacy_inbound_only: bool,
 }
 
 pub fn floor_bucket(at: DateTime<Utc>, resolution: Resolution) -> DateTime<Utc> {
@@ -114,7 +115,10 @@ pub fn aggregate_points(
             .push(minute);
     }
 
-    let mut series = PointSeries::default();
+    let mut series = PointSeries {
+        legacy_inbound_only: minutes.iter().any(is_legacy_inbound_only),
+        ..PointSeries::default()
+    };
     for (bucket_unix, observed) in by_bucket {
         let Some(bucket_start) = DateTime::from_timestamp(bucket_unix, 0) else {
             continue;
@@ -172,6 +176,7 @@ pub fn aggregate_points(
 pub fn minute_series(minutes: &[StoredMinute]) -> PointSeries {
     let mut series = PointSeries::default();
     for minute in minutes {
+        series.legacy_inbound_only |= is_legacy_inbound_only(minute);
         let mut point = empty_point(minute.minute, 1);
         accumulate(&mut point, minute.total);
         point.truncated = minute.truncated;
@@ -186,6 +191,8 @@ pub fn minute_series(minutes: &[StoredMinute]) -> PointSeries {
                 .or_insert(*count);
             let mut subject_point = empty_point(minute.minute, 1);
             accumulate(&mut subject_point, *count);
+            subject_point.truncated = minute.truncated;
+            subject_point.partial = minute.partial;
             series
                 .subjects
                 .entry((*class, subject.clone()))
@@ -195,10 +202,20 @@ pub fn minute_series(minutes: &[StoredMinute]) -> PointSeries {
         for (class, value) in class_totals {
             let mut class_point = empty_point(minute.minute, 1);
             accumulate(&mut class_point, value);
+            class_point.truncated = minute.truncated;
+            class_point.partial = minute.partial;
             series.classes.entry(class).or_default().push(class_point);
         }
     }
     series
+}
+
+fn is_legacy_inbound_only(minute: &StoredMinute) -> bool {
+    !minute.classes_observed.is_empty()
+        && minute
+            .classes_observed
+            .iter()
+            .all(|class| *class == ConnectionClass::Inbound)
 }
 
 pub fn load_rollups(
@@ -210,7 +227,7 @@ pub fn load_rollups(
 ) -> Result<PointSeries, TcpConnectionHistoryError> {
     let mut stmt = conn.prepare(
         "SELECT bucket_unix, class, subject, min, avg, max, samples_expected, samples_actual,
-                truncated, partial
+                truncated, partial, legacy_inbound_only
          FROM rollup_bucket
          WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix >= ?3 AND bucket_unix <= ?4
          ORDER BY bucket_unix",
@@ -234,14 +251,27 @@ pub fn load_rollups(
                 row.get::<_, i64>(7)?,
                 row.get::<_, i64>(8)?,
                 row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         },
     )?;
 
     let mut series = PointSeries::default();
     for row in rows {
-        let (bucket_unix, class_raw, subject, min, avg, max, expected, actual, truncated, partial) =
-            row?;
+        let (
+            bucket_unix,
+            class_raw,
+            subject,
+            min,
+            avg,
+            max,
+            expected,
+            actual,
+            truncated,
+            partial,
+            legacy_inbound_only,
+        ) = row?;
+        series.legacy_inbound_only |= legacy_inbound_only != 0;
         let Some(bucket_start) = DateTime::from_timestamp(bucket_unix, 0) else {
             continue;
         };

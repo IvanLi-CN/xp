@@ -32,7 +32,8 @@ None
 
 ### In scope
 
-- Backend: `node_history_cache.json` 本地持久化、90 天/7 天裁剪、每小时 local sample 与 remote sync worker。
+- Backend: `local_state.sqlite3`（旧 `node_history_cache.json` 迁移/回退备份）本地持久化、
+  90 天/7 天裁剪、每小时 local sample 与 remote sync worker。
 - Backend API: 单节点 history admin API 与 local history internal API。
 - Web: `NodeDetailsPage` 在 live runtime 失败时展示 history fallback。
 - Storybook: 覆盖 runtime history fallback 状态。
@@ -48,7 +49,8 @@ None
 
 ### MUST
 
-- `${XP_DATA_DIR}/node_history_cache.json` 必须保存每节点历史镜像，不进入 Raft。
+- 每节点历史镜像保存在 `${XP_DATA_DIR}/local_state.sqlite3`（key `node_history`），不进入 Raft；
+  旧 `${XP_DATA_DIR}/node_history_cache.json` 仅作迁移与 30 天回退备份。
 - 每个节点本地采样必须按 Xray stats uplink/downlink 总计计算日级增量；counter reset 时重置 baseline，不产生负增量。
 - 今日数据必须在每小时 worker tick 后刷新；历史日数据保留最近 90 天。
 - 每日组件状态必须保存每组件当天最后一次可观测状态与 `observed_at`。
@@ -63,7 +65,7 @@ None
 ## 功能与行为规格
 
 - Local sample worker 每小时读取当前节点 memberships，对每个 membership 查询 Xray `uplink/downlink` 用户 stats，总和形成节点级累计总量。
-- `node_history_cache.json` 对当前节点保存 traffic baseline；同日后续 tick 用当前总量减去 baseline 累加到当日 `daily_traffic`。
+- `local_state.sqlite3` 的 `node_history` 对当前节点保存 traffic baseline；同日后续 tick 用当前总量减去 baseline 累加到当日 `daily_traffic`。
 - Local sample worker 同时读取 `NodeRuntimeHandle` snapshot，将 runtime components 写为当日 `daily_component_status`，并把 runtime `status_changed` 事件镜像到 `component_status_events`。
 - Remote sync worker 每小时遍历 Raft state 中的节点列表，对远端节点调用 internal local history API；成功后覆盖该节点镜像，失败后只更新 `last_sync_error`。
 - `NodeDetailsPage` 优先展示 live runtime；当 live runtime 查询失败且 history 存在时展示 fallback 面板。

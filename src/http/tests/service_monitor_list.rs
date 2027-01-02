@@ -326,3 +326,105 @@ async fn internal_local_monitor_observations_requires_signed_request_and_returns
     assert_eq!(body["node_id"], cluster.node_id);
     assert_eq!(body["observations"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn monitor_history_counts_local_observer_slots_and_ignores_ad_hoc_watermark() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(tmp.path().to_path_buf());
+    let (app, store, _resource_monitor) =
+        app_with_config(&tmp, ReconcileHandle::noop(), config.clone());
+    let local_node_id = ClusterMetadata::load(tmp.path()).unwrap().node_id;
+    let remote_id = xp_test_fixtures::identifier_ulid_a().to_owned();
+    let observer_set = vec![local_node_id.clone(), remote_id];
+    let created = app
+        .clone()
+        .oneshot(req_authed_json(
+            "POST",
+            "/api/admin/monitors",
+            json!({
+                "name": "Local history",
+                "target": {
+                    "kind": "https",
+                    "url": format!("{}/health", xp_test_fixtures::primary_api_url()),
+                },
+                "interval_seconds": 60,
+                "observer_policy": {
+                    "mode": "include",
+                    "node_ids": observer_set.clone(),
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let monitor_id = body_json(created).await["monitor_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let monitor = store.lock().await.get_service_monitor(&monitor_id).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let slot = now / 60 * 60 - 300;
+    let uptime = UptimeHandle::load(&config.data_dir).unwrap();
+    for (offset, outcome) in [
+        (0, ObservationOutcome::Success),
+        (60, ObservationOutcome::Failure),
+    ] {
+        uptime
+            .record(status_observation(
+                &monitor_id,
+                &local_node_id,
+                &observer_set,
+                slot + offset,
+                slot + offset,
+                outcome,
+            ))
+            .await
+            .unwrap();
+    }
+    let mut ad_hoc = status_observation(
+        &monitor_id,
+        &local_node_id,
+        &observer_set,
+        slot + 120,
+        slot + 120,
+        ObservationOutcome::Success,
+    );
+    ad_hoc.ad_hoc = true;
+    uptime.record(ad_hoc).await.unwrap();
+    uptime
+        .record_capture_gap(
+            &monitor,
+            local_node_id.clone(),
+            observer_set.clone(),
+            slot + 120,
+        )
+        .await
+        .unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(req_authed(
+            "GET",
+            &format!(
+                "/api/admin/monitors/{monitor_id}/history?from={}&to={}",
+                slot,
+                slot + 120
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let points = body["points"].as_array().unwrap();
+    assert_eq!(points.len(), 3);
+    assert_eq!(points[0]["rollup"]["expected"], 1);
+    assert_eq!(points[1]["rollup"]["expected"], 1);
+    assert_eq!(points[2]["rollup"]["expected"], 1);
+    assert_eq!(points[2]["rollup"]["executed"], 0);
+    assert_eq!(body["quality"], "partial");
+    assert_eq!(body["gaps"].as_array().unwrap().len(), 1);
+    assert_eq!(body["watermark_unix_seconds"], json!(slot + 60));
+}

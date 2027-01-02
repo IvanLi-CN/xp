@@ -129,13 +129,13 @@ TCP 连接，出站 socket 因本地端口是临时端口而被过滤掉，且�
 - 30d/90d 查询由接收请求的节点向可达节点读取本地 daily rollup；远端经既有签名 mesh
   internal 路径读取，不可达节点不提供历史并返回 `partial` 与 `target_node_unreachable`。
 - 升级导入由本地一次性 marker `legacy_import_v1` 控制；只插入 binary store 中
-  不存在的分钟，禁止用 mirror 覆盖已确认的 full-class 记录。导入后 mirror 仅作旧版兼容，
-  不再作为数据源。
+  不存在的分钟，禁止用 mirror 覆盖已确认的 full-class 记录。导入后 mirror 只作迁移输入，
+  新版本不再写 `tcp_connection_usage.json`，也不支持降级到旧 XP。
 - 导入分钟只观测了 `inbound`，必须标记 `classes_observed=["inbound"]`；这些分钟不得被当作
   完整四类样本，查询按 `quality=partial`、`reasons=["legacy_inbound_only"]` 降级，total / classes
   的 `Point.partial=true`；inbound subject 仍可保持精确。
-- 继续写 7 天 `tcp_connection_usage.json` 兼容镜像；旧 XP 只看到 inbound 7 天视图，
-  total / classes / outbound 与 30d/90d 在旧版本不可见；底层数据保留，重新升级后按保留期恢复。
+- 新版本只写 `tcp_connections.sqlite3` 与 `local_state.sqlite3`；旧的 7 天 JSON mirror
+  只导入一次，导入后按保留期保存在本地 store 中，不再更新兼容镜像。
 - 本地 daily subject 明细按固定响应预算截断；total / 四类小计仍完整，响应带
   `subjects_truncated=true`、`subjects_omitted=false`，`subjects_next_cursor=null`。
 - endpoint 删除的持久化事实是 Raft-backed `deleted_endpoints` registry（endpoint_id、node_id、
@@ -446,8 +446,7 @@ capability `admin.node-tcp-connections-history` 为 additive，按目标节点�
   cursor，total / classes 完整。
 - Given daily 明细超过固定响应预算，Then 返回 `subjects_truncated=true`，total / classes 完整。
 - Given 本地 1m / 5m / daily 存储超过时间窗口，Then 按保留期裁剪旧数据；不停止采集。
-- Given 从新版本降级到旧 XP，Then 旧 XP 只显示 inbound 7 天 JSON 视图；total / classes /
-  30d/90d 不可见，底层数据保留。
+- Given 从新版本降级到旧 XP，Then 该操作不受支持；旧 XP 不会看到新的本地 store 历史。
 - Given 请求不含 `series`，Then 响应与当前实现逐字节一致（legacy golden fixture）。
 - Given `series=compact` 且 capability 可用，Then 回显 `series_encoding=compact`；在 1 个业务
   端点、≤20 个 subject 的夹具上 24h/1m 总响应不超过 400 KB、7d/5m 不超过 900 KB，解码后逐

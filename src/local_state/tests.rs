@@ -246,3 +246,59 @@ fn migration_lock_is_exclusive_and_released() {
         "migration lock must be released when dropped"
     );
 }
+
+#[test]
+fn sqlite_write_failure_switches_to_json_and_survives_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = LocalStateStorage::open(directory.path());
+    storage.write(STATE_KEY, b"sqlite-state").unwrap();
+    {
+        let mut backend = storage.lock_backend();
+        let Backend::Sqlite(connection) = &mut *backend else {
+            panic!("expected SQLite backend");
+        };
+        connection.execute_batch("PRAGMA query_only = ON;").unwrap();
+    }
+    storage.write(STATE_KEY, b"json-state").unwrap();
+    assert_eq!(storage.mode(), LocalStateMode::DegradedJson);
+    assert_eq!(
+        storage.read(STATE_KEY).unwrap(),
+        Some(b"json-state".to_vec())
+    );
+    assert!(json_fallback_path(directory.path()).exists());
+    drop(storage);
+
+    let reopened = LocalStateStorage::open(directory.path());
+    assert_eq!(reopened.mode(), LocalStateMode::DegradedJson);
+    assert_eq!(
+        reopened.read(STATE_KEY).unwrap(),
+        Some(b"json-state".to_vec())
+    );
+}
+
+#[test]
+fn handles_for_one_directory_share_the_same_backend() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = LocalStateStorage::open(directory.path());
+    let second = LocalStateStorage::open(directory.path());
+    assert!(Arc::ptr_eq(&first.backend, &second.backend));
+}
+
+#[test]
+fn marker_write_failure_keeps_sqlite_and_returns_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = LocalStateStorage::open(directory.path());
+    storage.write(STATE_KEY, b"sqlite-state").unwrap();
+    let marker = json_fallback_path(directory.path());
+    fs::create_dir(&marker).unwrap();
+    {
+        let mut backend = storage.lock_backend();
+        let Backend::Sqlite(connection) = &mut *backend else {
+            panic!("expected SQLite backend");
+        };
+        connection.execute_batch("PRAGMA query_only = ON;").unwrap();
+    }
+    assert!(storage.write(STATE_KEY, b"json-state").is_err());
+    assert_eq!(storage.mode(), LocalStateMode::Sqlite);
+    assert!(marker.is_dir());
+}

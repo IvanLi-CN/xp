@@ -33,7 +33,8 @@ fallback；用户没有真实流量历史。管理员需要在节点和用户详
 
 ### In scope
 
-- `node_history_cache.json` schema v2 的五分钟/daily 节点与用户-节点 rollup、周期累加器、裁剪及生命周期清理。
+- `local_state.sqlite3` 中 `node_history`（由旧 `node_history_cache.json` 迁移）的五分钟/daily
+  节点与用户-节点 rollup、周期累加器、裁剪及生命周期清理。
 - Node/User admin traffic API 与 internal local API，包含 partial、warnings、缺失点及跨节点聚合。
 - NodeDetailsPage 与 UserDetailsPage 的 Traffic Tab、共享 ECharts 视图、Storybook 状态和视觉证据。
 - API 设计文档、运维数据目录说明及本 spec 的实现状态。

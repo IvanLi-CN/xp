@@ -5,7 +5,7 @@
 - 已实现：`/proc/net/tcp*` 有界分类采样、固定 runtime UID 解析、控制面监听项（含 wildcard）
   与 16,384 行截断。
 - 已实现：`tcp_connections.sqlite3` 1m raw、带 `legacy_import_v1` marker 的旧 JSON
-  一次性导入与 inbound-only 兼容镜像。
+  一次性导入（导入后不再写兼容镜像）与 5m/daily rollup 回填。
 - 已实现：5m / daily Rollup（逐桶增量重建，禁止跨源累加）、按保留期裁剪与 1,000,000 条/64 MiB
   本地缓冲；满时删除最旧记录并记录 `history_buffer_stats` 丢弃统计，继续采集；启用
   `auto_vacuum = INCREMENTAL`、
@@ -48,7 +48,7 @@
   5m/daily 同刻求和极值、`samples_expected`/`samples_actual` 缺口语义与 bucket 持久化；
   daily payload 绑定、subject 分页上限与 registry subject 过滤。
 - 已覆盖：旧 Web schema 仍可解析 additive 响应；旧 target 降级；registry 过滤 24h/7d 与 30d/90d；
-  mirror 重跑不降级 full-class 分钟。
+  旧 JSON 重跑不覆盖 full-class 分钟。
 - 已覆盖：full-site 图表渲染、legacy 回退解析、窗口对齐含 total/classes/subjects；
   demo mock 已提供 total/四类/subjects 与 24h/7d/30d/90d。
 - 已覆盖：30d/90d 窗口按钮、Storybook 全站 story；视觉证据见

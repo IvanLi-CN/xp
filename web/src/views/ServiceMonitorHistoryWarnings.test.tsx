@@ -8,6 +8,7 @@ import {
 	historyDetail,
 	isAttention,
 	isHealthy,
+	mergedHistoryQuality,
 	qualityMessage,
 } from "./serviceMonitorWarnings";
 
@@ -87,12 +88,61 @@ describe("service monitor history warnings", () => {
 		expect(bufferWarning(undefined)).toBeNull();
 	});
 
+	it("reports byte pressure independently of entry counts", () => {
+		const data: AdminHistoryBuffersResponse = {
+			partial: false,
+			unreachable_node_ids: [],
+			items: [
+				{
+					node_id: fixtureCatalog.identifier.nodePrimary(),
+					buffers: [
+						{
+							...zeroBuffer,
+							entries: 1,
+							bytes: 800,
+							capacity_bytes: 1_000,
+						},
+					],
+				},
+			],
+		};
+		expect(bufferWarning(data)?.title).toBe("History buffer pressure");
+		expect(bufferWarning(data)?.description).toContain("/uptime.");
+	});
+
+	it("does not treat a full resource retention window as pressure", () => {
+		const data: AdminHistoryBuffersResponse = {
+			partial: false,
+			unreachable_node_ids: [],
+			items: [
+				{
+					node_id: fixtureCatalog.identifier.nodePrimary(),
+					buffers: [
+						{
+							...zeroBuffer,
+							store: "resource",
+							entries: 1_440,
+							capacity_entries: 1_440,
+							bytes: 1_000,
+							capacity_bytes: 64 * 1024 * 1024,
+						},
+					],
+				},
+			],
+		};
+		expect(bufferWarning(data)).toBeNull();
+	});
+
 	it("includes unreachable observers in partial quality messages", () => {
 		expect(qualityMessage("partial", ["node-b"])).toContain(
 			"Unreachable observers: node-b.",
 		);
 		expect(qualityMessage("local_only")).toContain("this node only");
 		expect(qualityMessage("complete")).toBeNull();
+		expect(mergedHistoryQuality("partial", "local_only")).toBe("partial");
+		expect(mergedHistoryQuality("complete", "local_only")).toBe("local_only");
+		expect(mergedHistoryQuality("complete", "partial")).toBe("partial");
+		expect(mergedHistoryQuality("complete", undefined)).toBe("complete");
 	});
 
 	it("marks partial monitors for attention and shows unreachable counts", () => {
@@ -118,5 +168,27 @@ describe("service monitor history warnings", () => {
 		expect(historyDetail(monitor)).toBe(
 			"4/6 local checks · Partial history · 2 unreachable",
 		);
+	});
+
+	it("keeps healthy up monitors in the up filter", () => {
+		const monitor = {
+			monitor_id: "monitor-1",
+			status: "up",
+			stale: false,
+			partial: false,
+			unreachable_node_ids: [],
+			quality: "complete",
+			recent_6h: {
+				expected: 6,
+				executed: 6,
+				coverage_percent: 100,
+				availability_percent: 100,
+				latest_latency_ms: 10,
+				latest_observed_at_unix_seconds: 1,
+				slots: [],
+			},
+		} as unknown as ServiceMonitorSummary;
+		expect(isAttention(monitor)).toBe(false);
+		expect(isHealthy(monitor)).toBe(true);
 	});
 });

@@ -30,7 +30,9 @@ None
 
 ### In scope
 
-- Backend：Xray online IP 采集、本地持久化 `inbound_ip_usage.json`、Geo 解析缓存、node/user usage admin APIs、internal local fan-out APIs、删除/快照安装清理逻辑。
+- Backend：Xray online IP 采集、本地持久化 `local_state.sqlite3`（key `inbound_ip_usage`，
+  旧 `inbound_ip_usage.json` 仅作迁移/回退备份）、Geo 解析缓存、node/user usage admin APIs、
+  internal local fan-out APIs、删除/快照安装清理逻辑。
 - Frontend：NodeDetailsPage 新增 `IP usage` tab；UserDetailsPage 新增按节点 tabs 切换的 `Usage details` tab；24h/7d 切换、ECharts 面积折线图、泳道时间图、IP 列表、warning/empty/error 空态，以及图表/列表跨视图高亮联动。
 - Ops / config：不再提供专用 Geo env；节点只需能访问 `https://api.country.is/`，并在 Xray 静态配置中开启 `statsUserOnline=true`。
 - Docs：规格、HTTP API、文件格式、CLI/env、设计文档同步。
@@ -58,7 +60,7 @@ None
 - unique-IP 面积图、泳道图与 IP 列表必须共享 IP / 时间高亮状态；hover 或 click 任一 IP/时间后，其余视图同步高亮对应数据。
 - 占用时间图必须按 `endpoint_tag / IP` 输出已合并的连续时间段。
 - IP 列表必须返回 `ip`、`minutes`、`endpoint_tags`、`region`、`operator`、`last_seen_at`，并按 `minutes desc` 排序。
-- 首次见到新公网 IP 时必须尝试调用 `country.is` Hosted API 补全地区与运营商，并将结果持久化缓存到 `inbound_ip_usage.json`；调用失败时不阻断采集/API。
+- 首次见到新公网 IP 时必须尝试调用 `country.is` Hosted API 补全地区与运营商，并将结果持久化缓存到 `local_state.sqlite3` 的 `inbound_ip_usage`；调用失败时不阻断采集/API。
 - 当 Xray online stats 不可用时，collector/API 必须返回 warning，不得把它误判为“当前没有在线 IP”。
 - 不可用时不得推进 `latest_minute`：恢复后的第一次成功采样按真实分钟差跨过缺口，缺口不得写成零分钟。
 - native runtime 没有 online IP 能力：`online_stats_unavailable=true`，窗口停在上次成功采样的分钟。
@@ -103,7 +105,7 @@ None
 | ------------------------ | ------------ | ------------- | -------------- | --------------------------- | --------------- | ------------------- | -------------------------------- |
 | Node IP usage admin APIs | HTTP API     | internal      | New            | ./contracts/http-apis.md    | backend         | web/admin           | 节点详情与 local internal detail |
 | User IP usage admin APIs | HTTP API     | internal      | New            | ./contracts/http-apis.md    | backend         | web/admin           | 用户详情按节点分组聚合           |
-| inbound_ip_usage.json    | File format  | internal      | New            | ./contracts/file-formats.md | backend         | backend             | 本地高频历史与 Geo 缓存          |
+| local_state.sqlite3      | File format  | internal      | New            | ./contracts/file-formats.md | backend         | backend             | 本地高频历史与 Geo 缓存          |
 | IP usage config/env      | CLI          | internal      | Modify         | ./contracts/cli.md          | backend/ops     | xp/xp-ops/operators | Hosted API，无额外 Geo 配置      |
 
 ### 契约文档（按 Kind 拆分）
@@ -115,7 +117,7 @@ None
 
 ## 验收标准（Acceptance Criteria）
 
-- Given 某个 membership 在最近 7 天内持续有在线 IP，When quota worker 每分钟推进，Then `inbound_ip_usage.json` 仅保留最近 10080 个分钟位且旧窗口外数据被裁掉。
+- Given 某个 membership 在最近 7 天内持续有在线 IP，When quota worker 每分钟推进，Then `local_state.sqlite3` 的 `inbound_ip_usage` 仅保留最近 10080 个分钟位且旧窗口外数据被裁掉。
 - Given 节点详情打开 `IP usage` tab，When 选择 `24h` 或 `7d`，Then 页面显示对应窗口的 unique-IP 面积图、`endpoint_tag / IP` 泳道图与 IP 列表。
 - Given 某节点下同一 IP 同时占用多个 endpoint，When 渲染泳道图，Then 行维度按 `endpoint_tag / IP` 区分，连续分钟先合并为时间段。
 - Given 用户详情打开 `Usage details` tab，When 选择任一窗口，Then 页面以节点 tabs 展示该用户的 unique-IP 图、时间线与列表，且切换窗口后保持当前节点 tab 不变。
@@ -241,7 +243,7 @@ None.
 ## 方案概述（Approach, high-level）
 
 - 复用 quota worker 的 membership 枚举与 Xray client，避免引入第二个高频调度器。
-- 使用本地 `inbound_ip_usage.json` 做单节点高频存储，不进入 Raft；跨节点展示通过现有 internal signature fan-out 聚合。
+- 使用本地 `local_state.sqlite3` 的 `inbound_ip_usage` 做单节点高频存储，不进入 Raft；跨节点展示通过现有 internal signature fan-out 聚合。
 - 前端改为使用 ECharts 渲染面积图与泳道图，并保留现有 DaisyUI/Tailwind 布局语义。
 - Geo 解析只在首次见 IP 时写缓存，API 读缓存优先，避免在请求路径反复查库。
 

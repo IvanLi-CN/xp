@@ -223,6 +223,35 @@ async fn coalesces_a_delayed_gap_into_both_adjacent_ranges() {
     assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
     assert_eq!(gaps[0].range.end_slot_unix_seconds, 180);
 }
+
+#[tokio::test]
+async fn duplicate_gap_is_ignored_and_earlier_slot_extends_next_range() {
+    let temporary = TempDir::new().unwrap();
+    let handle = UptimeHandle::load(temporary.path()).unwrap();
+    let monitor = capture_gap_monitor();
+    assert!(
+        handle
+            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+            .await
+            .unwrap()
+    );
+    assert!(
+        handle
+            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 120)
+            .await
+            .unwrap()
+    );
+    assert!(
+        handle
+            .record_capture_gap(&monitor, "node".to_owned(), vec!["node".to_owned()], 60)
+            .await
+            .unwrap()
+    );
+    let gaps = handle.capture_gaps("monitor", 0, 180, 10).await.unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].range.start_slot_unix_seconds, 60);
+    assert_eq!(gaps[0].range.end_slot_unix_seconds, 120);
+}
 #[tokio::test]
 async fn ad_hoc_run_persists_its_terminal_observation() {
     let temporary = TempDir::new().unwrap();

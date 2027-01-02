@@ -384,6 +384,9 @@ pub struct ObservationRollup {
     pub successes: u64,
     pub failures: u64,
     pub unsupported: u64,
+    /// Retained on the wire as zero for Web/API compatibility; capture suspension is removed.
+    #[serde(default)]
+    pub suspended: u64,
     pub latency_count: u64,
     pub latency_sum_ms: u64,
     pub latency_min_ms: Option<u32>,
@@ -431,6 +434,7 @@ impl ObservationRollup {
         self.successes = self.successes.saturating_add(other.successes);
         self.failures = self.failures.saturating_add(other.failures);
         self.unsupported = self.unsupported.saturating_add(other.unsupported);
+        self.suspended = self.suspended.saturating_add(other.suspended);
         self.latency_count = self.latency_count.saturating_add(other.latency_count);
         self.latency_sum_ms = self.latency_sum_ms.saturating_add(other.latency_sum_ms);
         self.latency_min_ms = match (self.latency_min_ms, other.latency_min_ms) {

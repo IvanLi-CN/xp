@@ -208,6 +208,7 @@ impl TcpConnectionHistoryStore {
                  samples_actual INTEGER NOT NULL,
                  truncated INTEGER NOT NULL,
                  partial INTEGER NOT NULL,
+                 legacy_inbound_only INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (node_id, resolution, bucket_unix, class, subject)
              );
              CREATE INDEX IF NOT EXISTS rollup_lookup
@@ -217,6 +218,19 @@ impl TcpConnectionHistoryStore {
                  value TEXT NOT NULL
              );",
         )?;
+        let has_legacy_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rollup_bucket')
+                           WHERE name = 'legacy_inbound_only')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_legacy_column {
+            conn.execute(
+                "ALTER TABLE rollup_bucket
+                 ADD COLUMN legacy_inbound_only INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         history_buffer::ensure_stats_table(&conn)?;
         let key = cache_key(data_dir);
         let cached = TCP_BUFFER_CACHE
@@ -351,6 +365,7 @@ impl TcpConnectionHistoryStore {
 
         let mut inserted = false;
         let mut inserted_rows = 0_u64;
+        let mut imported_minutes = Vec::new();
         for index in 0..MINUTES_WINDOW {
             let minute = latest - Duration::minutes((MINUTES_WINDOW - 1 - index) as i64);
             let minute_unix = minute.timestamp();
@@ -416,6 +431,7 @@ impl TcpConnectionHistoryStore {
                 inserted_rows = inserted_rows.saturating_add(1);
             }
             inserted = true;
+            imported_minutes.push(minute);
         }
         tx.execute(
             "INSERT OR REPLACE INTO history_metadata (key, value) VALUES (?1, ?2)",
@@ -423,7 +439,11 @@ impl TcpConnectionHistoryStore {
         )?;
         tx.commit()?;
         self.buffer_entries = self.buffer_entries.saturating_add(inserted_rows);
-        self.refresh_buffer_cache();
+        if imported_minutes.is_empty() {
+            self.refresh_buffer_cache();
+        } else {
+            self.refresh_rollups_for_minutes(node_id, &imported_minutes)?;
+        }
         Ok(inserted)
     }
 
@@ -512,65 +532,105 @@ impl TcpConnectionHistoryStore {
             [(Resolution::FiveMinute, 7_i64), (Resolution::Daily, 90_i64)]
         {
             let bucket_start = floor_bucket(minute, resolution);
-            let bucket_end = bucket_start + Duration::minutes(resolution.minutes() - 1);
-            let raw = self.load_minutes(node_id, bucket_start, bucket_end)?;
-            let series = aggregate_points(&raw, resolution, bucket_start, bucket_end);
-
-            let tx = self.conn.transaction()?;
-            let mut removed = tx.execute(
-                "DELETE FROM rollup_bucket
-                 WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix = ?3",
-                params![node_id, resolution.as_str(), bucket_start.timestamp()],
-            )? as u64;
-            let mut inserted = 0_u64;
-            {
-                let mut insert = tx.prepare(
-                    "INSERT INTO rollup_bucket
-                     (node_id, resolution, bucket_unix, class, subject, min, avg, max,
-                      samples_expected, samples_actual, truncated, partial)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                )?;
-                let mut write_points =
-                    |class: &str, subject: &str, points: &[Point]| -> Result<(), rusqlite::Error> {
-                        for point in points {
-                            insert.execute(params![
-                                node_id,
-                                resolution.as_str(),
-                                bucket_start.timestamp(),
-                                class,
-                                subject,
-                                i64::from(point.min),
-                                point.avg,
-                                i64::from(point.max),
-                                i64::from(point.samples_expected),
-                                i64::from(point.samples_actual),
-                                point.truncated as i64,
-                                point.partial as i64,
-                            ])?;
-                            inserted = inserted.saturating_add(1);
-                        }
-                        Ok(())
-                    };
-                write_points("*", "", &series.total)?;
-                for (class, points) in &series.classes {
-                    write_points(class.as_str(), "", points)?;
-                }
-                for ((class, subject), points) in &series.subjects {
-                    write_points(class.as_str(), subject, points)?;
-                }
-            }
-            removed = removed.saturating_add(tx.execute(
-                "DELETE FROM rollup_bucket
-                 WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix < ?3",
-                params![
-                    node_id,
-                    resolution.as_str(),
-                    floor_bucket(minute - Duration::days(retention_days), resolution).timestamp()
-                ],
-            )? as u64);
-            tx.commit()?;
-            self.buffer_entries = update_entry_count(self.buffer_entries, inserted, removed);
+            let retention_cutoff =
+                floor_bucket(minute - Duration::days(retention_days), resolution).timestamp();
+            self.refresh_rollup_bucket(node_id, resolution, bucket_start, retention_cutoff)?;
         }
+        self.finish_rollup_refresh()
+    }
+
+    fn refresh_rollup_bucket(
+        &mut self,
+        node_id: &str,
+        resolution: Resolution,
+        bucket_start: DateTime<Utc>,
+        retention_cutoff: i64,
+    ) -> Result<(), TcpConnectionHistoryError> {
+        let bucket_end = bucket_start + Duration::minutes(resolution.minutes() - 1);
+        let raw = self.load_minutes(node_id, bucket_start, bucket_end)?;
+        let series = aggregate_points(&raw, resolution, bucket_start, bucket_end);
+        let tx = self.conn.transaction()?;
+        let mut removed = tx.execute(
+            "DELETE FROM rollup_bucket
+             WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix = ?3",
+            params![node_id, resolution.as_str(), bucket_start.timestamp()],
+        )? as u64;
+        let mut inserted = 0_u64;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO rollup_bucket
+                 (node_id, resolution, bucket_unix, class, subject, min, avg, max,
+                  samples_expected, samples_actual, truncated, partial, legacy_inbound_only)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            let mut write_points =
+                |class: &str, subject: &str, points: &[Point]| -> Result<(), rusqlite::Error> {
+                    for point in points {
+                        insert.execute(params![
+                            node_id,
+                            resolution.as_str(),
+                            bucket_start.timestamp(),
+                            class,
+                            subject,
+                            i64::from(point.min),
+                            point.avg,
+                            i64::from(point.max),
+                            i64::from(point.samples_expected),
+                            i64::from(point.samples_actual),
+                            point.truncated as i64,
+                            point.partial as i64,
+                            series.legacy_inbound_only as i64,
+                        ])?;
+                        inserted = inserted.saturating_add(1);
+                    }
+                    Ok(())
+                };
+            write_points("*", "", &series.total)?;
+            for (class, points) in &series.classes {
+                write_points(class.as_str(), "", points)?;
+            }
+            for ((class, subject), points) in &series.subjects {
+                write_points(class.as_str(), subject, points)?;
+            }
+        }
+        removed = removed.saturating_add(tx.execute(
+            "DELETE FROM rollup_bucket
+             WHERE node_id = ?1 AND resolution = ?2 AND bucket_unix < ?3",
+            params![node_id, resolution.as_str(), retention_cutoff],
+        )? as u64);
+        tx.commit()?;
+        self.buffer_entries = update_entry_count(self.buffer_entries, inserted, removed);
+        Ok(())
+    }
+
+    fn refresh_rollups_for_minutes(
+        &mut self,
+        node_id: &str,
+        minutes: &[DateTime<Utc>],
+    ) -> Result<(), TcpConnectionHistoryError> {
+        if minutes.is_empty() {
+            return Ok(());
+        }
+        for (resolution, retention_days) in
+            [(Resolution::FiveMinute, 7_i64), (Resolution::Daily, 90_i64)]
+        {
+            let mut buckets = minutes
+                .iter()
+                .map(|minute| floor_bucket(*minute, resolution))
+                .collect::<Vec<_>>();
+            buckets.sort_unstable();
+            buckets.dedup();
+            for bucket_start in buckets {
+                let retention_cutoff =
+                    floor_bucket(bucket_start - Duration::days(retention_days), resolution)
+                        .timestamp();
+                self.refresh_rollup_bucket(node_id, resolution, bucket_start, retention_cutoff)?;
+            }
+        }
+        self.finish_rollup_refresh()
+    }
+
+    fn finish_rollup_refresh(&mut self) -> Result<(), TcpConnectionHistoryError> {
         enforce_buffer_cap(
             &mut self.conn,
             &self.data_dir,

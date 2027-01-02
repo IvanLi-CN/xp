@@ -155,3 +155,24 @@ async fn node_tcp_connections_local_long_window_returns_compact_history() {
         assert_eq!(json["quality"], "partial");
     }
 }
+
+#[test]
+fn long_tcp_windows_coarsen_explicit_resolution_to_daily() {
+    use crate::http::tcp_connections::{HistoryWindow, RequestedResolution};
+    use crate::tcp_connection_history::Resolution;
+
+    assert_eq!(
+        RequestedResolution::Minute.resolve(HistoryWindow::Days7),
+        Some(Resolution::FiveMinute)
+    );
+    for window in [HistoryWindow::Days30, HistoryWindow::Days90] {
+        assert_eq!(
+            RequestedResolution::Minute.resolve(window),
+            Some(Resolution::Daily)
+        );
+        assert_eq!(
+            RequestedResolution::FiveMinute.resolve(window),
+            Some(Resolution::Daily)
+        );
+    }
+}

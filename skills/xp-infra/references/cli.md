@@ -55,6 +55,8 @@ sudo xp-ops upgrade --version VERSION
 `xp-ops upgrade` does not expose `--yes`，不得追加该参数。
 必须先通过私人策略、所选节点预检和完整审计，再凭独立修改授权执行官方命令。
 Docker/Compose 使用项目正式镜像替换和重启路径，保留现有配置合同。
+History Repository 移除（ADR 0062）为单向破坏性升级；升级后按 runbook 逐节点执行
+`xp-ops xp cleanup-history-repository` 预览与 `--apply --yes` 清理，不保留降级路径。
 
 ## 配置与有界输入
 

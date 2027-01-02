@@ -187,7 +187,25 @@ pub(super) struct ServiceMonitorStatusResponse {
     unreachable_node_ids: Vec<String>,
     freshness_seconds: Option<u64>,
     quality: HistoryQuality,
+    capture: LegacyCaptureState,
     observers: Vec<ObserverStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct LegacyCaptureState {
+    suspended: bool,
+    pending_observations: u64,
+    pending_bytes: u64,
+}
+
+impl LegacyCaptureState {
+    pub(super) const fn disabled() -> Self {
+        Self {
+            suspended: false,
+            pending_observations: 0,
+            pending_bytes: 0,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -781,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn history_uses_the_observer_count_snapshotted_for_each_slot() {
+    fn local_history_counts_one_expected_observation_per_slot() {
         let expected_by_slot = BTreeMap::from([(60, 3), (120, 3), (180, 1)]);
         assert_eq!(
             history::expected_observations_in_bucket(
@@ -789,17 +807,6 @@ mod tests {
                 &Default::default(),
                 60,
                 180,
-                false,
-            ),
-            7
-        );
-        assert_eq!(
-            history::expected_observations_in_bucket(
-                &expected_by_slot,
-                &Default::default(),
-                60,
-                180,
-                true,
             ),
             3
         );

@@ -242,7 +242,15 @@ pub(super) async fn run_due_monitor(
         ) {
             SlotCheck::InSlot => {
                 if let Err(error) = uptime.record(observation).await {
-                    tracing::debug!(error = %error, "persist uptime observation failed");
+                    tracing::warn!(error = %error, "persist uptime observation failed");
+                    record_capture_gap(
+                        uptime.clone(),
+                        monitor.clone(),
+                        observer_node_id.clone(),
+                        observer_set_node_ids.clone(),
+                        slot_unix_seconds,
+                    )
+                    .await;
                 }
                 return;
             }

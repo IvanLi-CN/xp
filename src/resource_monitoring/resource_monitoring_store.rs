@@ -46,7 +46,9 @@ impl ResourceStore {
                 payload TEXT NOT NULL\n\
              );\n\
              CREATE INDEX IF NOT EXISTS resource_rollups_bucket\n\
-             ON resource_rollups(bucket);",
+             ON resource_rollups(bucket);\n\
+             DROP TABLE IF EXISTS resource_history_pending;\n\
+             DROP TABLE IF EXISTS resource_history_gap_pending;",
         )?;
         history_buffer::ensure_stats_table(&connection)?;
         let (buffer_entries, buffer_bytes): (i64, i64) = connection.query_row(
@@ -449,6 +451,37 @@ mod tests {
         );
         let _ = ResourceStore::open(directory.path()).unwrap();
         assert!(directory.path().join("resource_metrics.sqlite3").exists());
+    }
+
+    #[test]
+    fn obsolete_delivery_queue_tables_are_dropped_on_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resource_metrics.sqlite3");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE resource_history_pending (\n\
+                     bucket INTEGER PRIMARY KEY, payload TEXT);\n\
+                     CREATE TABLE resource_history_gap_pending (\n\
+                     id INTEGER PRIMARY KEY, payload TEXT);",
+                )
+                .unwrap();
+        }
+        let store = ResourceStore::open(directory.path()).unwrap();
+        for table in ["resource_history_pending", "resource_history_gap_pending"] {
+            let exists: i64 = store
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 0, "{table} must be removed");
+        }
     }
 
     #[test]

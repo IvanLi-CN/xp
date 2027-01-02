@@ -224,7 +224,7 @@ export function monitorHistory(
 		resolution: "1m",
 		points,
 		truncated: false,
-		quality: monitor.quality,
+		quality: monitor.quality === "partial" ? "partial" : "local_only",
 		coverage_percent: 100,
 		watermark_unix_seconds: NOW - 18,
 		gaps: [],

@@ -21,6 +21,39 @@ fn fingerprint(local_port: u16, remote_port: u16) -> MeshConnectionFingerprint {
         remote_addr: SocketAddr::from(([127, 0, 0, 2], remote_port)),
     }
 }
+
+fn write_legacy_telemetry(dir: &std::path::Path, payload: &[u8]) {
+    let connection = rusqlite::Connection::open(dir.join("history.sqlite3")).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE history_snapshots (
+                key TEXT PRIMARY KEY NOT NULL,
+                payload BLOB NOT NULL
+            );",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO history_snapshots (key, payload) VALUES (?1, ?2)",
+            rusqlite::params![crate::local_state::MESH_TELEMETRY_KEY, payload],
+        )
+        .unwrap();
+}
+
+fn legacy_telemetry_payload(dir: &std::path::Path) -> Vec<u8> {
+    let connection = rusqlite::Connection::open_with_flags(
+        dir.join("history.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    connection
+        .query_row(
+            "SELECT payload FROM history_snapshots WHERE key = ?1",
+            [crate::local_state::MESH_TELEMETRY_KEY],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
 #[tokio::test]
 async fn persists_bounded_buckets_and_events() {
     let temp = tempfile::tempdir().unwrap();
@@ -355,8 +388,6 @@ async fn retries_a_dirty_sample_after_a_persistence_failure() {
 
 #[tokio::test]
 async fn migrates_legacy_sqlite_telemetry_to_json_without_removing_the_blob() {
-    use crate::local_state::{LocalStateStorage, MESH_TELEMETRY_KEY};
-
     let temp = tempfile::tempdir().unwrap();
     let legacy = br#"{
             "schema_version": 1,
@@ -364,9 +395,7 @@ async fn migrates_legacy_sqlite_telemetry_to_json_without_removing_the_blob() {
             "peers": {"peer-a": {"peer_id": "peer-a", "buckets": []}},
             "events": []
         }"#;
-    let storage = LocalStateStorage::open(temp.path());
-    storage.write(MESH_TELEMETRY_KEY, legacy).unwrap();
-    drop(storage);
+    write_legacy_telemetry(temp.path(), legacy);
 
     let telemetry = MeshTelemetryHandle::load(temp.path()).unwrap();
     assert_eq!(telemetry.snapshot().await.revision, 7);
@@ -387,21 +416,13 @@ async fn migrates_legacy_sqlite_telemetry_to_json_without_removing_the_blob() {
         "the migrated JSON is atomically reloadable"
     );
 
-    let storage = LocalStateStorage::open(temp.path());
-    assert_eq!(
-        storage.read(MESH_TELEMETRY_KEY).unwrap(),
-        Some(legacy.to_vec())
-    );
+    assert_eq!(legacy_telemetry_payload(temp.path()), legacy);
 }
 
 #[tokio::test]
 async fn json_telemetry_wins_over_legacy_sqlite_and_invalid_legacy_is_not_reset() {
-    use crate::local_state::{LocalStateStorage, MESH_TELEMETRY_KEY};
-
     let preferred = tempfile::tempdir().unwrap();
-    let storage = LocalStateStorage::open(preferred.path());
-    storage.write(MESH_TELEMETRY_KEY, b"not-json").unwrap();
-    drop(storage);
+    write_legacy_telemetry(preferred.path(), b"not-json");
     let json_path = preferred.path().join("mesh/telemetry.json");
     fs::create_dir_all(json_path.parent().unwrap()).unwrap();
     fs::write(
@@ -419,16 +440,10 @@ async fn json_telemetry_wins_over_legacy_sqlite_and_invalid_legacy_is_not_reset(
     );
 
     let invalid = tempfile::tempdir().unwrap();
-    let storage = LocalStateStorage::open(invalid.path());
-    storage.write(MESH_TELEMETRY_KEY, b"not-json").unwrap();
-    drop(storage);
+    write_legacy_telemetry(invalid.path(), b"not-json");
     assert!(MeshTelemetryHandle::load(invalid.path()).is_err());
     assert!(!invalid.path().join("mesh/telemetry.json").exists());
-    let storage = LocalStateStorage::open(invalid.path());
-    assert_eq!(
-        storage.read(MESH_TELEMETRY_KEY).unwrap(),
-        Some(b"not-json".to_vec())
-    );
+    assert_eq!(legacy_telemetry_payload(invalid.path()), b"not-json");
 }
 
 #[tokio::test]

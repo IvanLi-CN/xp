@@ -56,7 +56,8 @@ limit/current，不能把宿主机内存总量伪装成容器值。旧节点通�
   `admin.resource-monitoring.xp-proxy-role-v1` voter 能力闸门，旧 voter 未升级前返回
   `coordinated_upgrade_required`。
 - History Repository 与 source delivery journal 已按 ADR 0062 移除；不再存在容量预检、投递队列、
-  ACK 或 capture suspension。
+  ACK 或 delivery capture suspension；真实采集失败仍保留 `capture_state=suspended` 与
+  `resource_capture_suspended` 告警。
 
 ## 后续收敛面
 

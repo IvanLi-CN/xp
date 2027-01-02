@@ -24,6 +24,9 @@ use super::tcp_connection_compact::{
     CompactEndpointSeries, CompactHistoryView, compact_endpoint_series, compact_history,
     step_seconds as compact_step_seconds,
 };
+use super::tcp_connection_gaps::{
+    coverage_expected, current_bucket_incomplete, local_gaps, trailing_incomplete,
+};
 use super::tcp_connection_peer::{forward_peer_payload, peer_local_query};
 use super::{ApiError, AppState, InternalSignatureAuth, mesh, send_mesh_internal_read};
 
@@ -63,6 +66,10 @@ impl HistoryWindow {
             Self::Days90 => Duration::days(90),
         }
     }
+
+    pub(super) fn is_long_term(self) -> bool {
+        matches!(self, Self::Days30 | Self::Days90)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +94,16 @@ impl RequestedResolution {
     pub(super) fn resolve(self, window: HistoryWindow) -> Option<Resolution> {
         match (self, window) {
             (Self::Minute, HistoryWindow::Hours24) => None,
-            (Self::Minute, _) => Some(Resolution::FiveMinute),
-            (Self::FiveMinute, HistoryWindow::Hours24) => Some(Resolution::FiveMinute),
-            (Self::FiveMinute, _) => Some(Resolution::FiveMinute),
+            (Self::Minute, HistoryWindow::Days7) => Some(Resolution::FiveMinute),
+            (Self::Minute, HistoryWindow::Days30 | HistoryWindow::Days90) => {
+                Some(Resolution::Daily)
+            }
+            (Self::FiveMinute, HistoryWindow::Hours24 | HistoryWindow::Days7) => {
+                Some(Resolution::FiveMinute)
+            }
+            (Self::FiveMinute, HistoryWindow::Days30 | HistoryWindow::Days90) => {
+                Some(Resolution::Daily)
+            }
             (Self::Daily, _) => Some(Resolution::Daily),
             (Self::Auto, HistoryWindow::Hours24) => None,
             (Self::Auto, HistoryWindow::Days7) => Some(Resolution::FiveMinute),
@@ -233,51 +247,6 @@ pub(super) struct HistorySnapshot {
     pub(super) subjects: Vec<SnapshotSubject>,
 }
 
-fn coverage_expected(point: &Point, resolution: Option<Resolution>, now: DateTime<Utc>) -> u32 {
-    let Some(resolution) = resolution else {
-        return point.samples_expected;
-    };
-    let bucket_start = crate::tcp_connection_history::floor_bucket(point.bucket_start, resolution);
-    let bucket_end = bucket_start + Duration::minutes(resolution.minutes());
-    if now >= bucket_end {
-        return point.samples_expected;
-    }
-    if now <= bucket_start {
-        return 0;
-    }
-    let elapsed = (now - bucket_start).num_minutes();
-    u32::try_from(elapsed.clamp(0, i64::from(point.samples_expected)))
-        .unwrap_or(point.samples_expected)
-}
-
-fn trailing_incomplete(
-    series: &PointSeries,
-    resolution: Option<Resolution>,
-    now: DateTime<Utc>,
-) -> bool {
-    let Some(last) = series.total.last() else {
-        return true;
-    };
-    let last_complete = match resolution {
-        None => now - Duration::minutes(1),
-        Some(resolution) => {
-            let bucket = crate::tcp_connection_history::floor_bucket(now, resolution);
-            if bucket + Duration::minutes(resolution.minutes()) <= now {
-                bucket
-            } else {
-                bucket - Duration::minutes(resolution.minutes())
-            }
-        }
-    };
-    match resolution {
-        None => crate::tcp_connection_history::floor_minute(last.bucket_start) < last_complete,
-        Some(resolution) => {
-            crate::tcp_connection_history::floor_bucket(last.bucket_start, resolution)
-                < last_complete
-        }
-    }
-}
-
 /// Shared semantic model of one response. Both the legacy point shape and the compact columnar
 /// shape serialize this same snapshot, so they cannot drift apart.
 pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnapshot {
@@ -344,6 +313,9 @@ pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnap
     if !deleted_subjects.is_empty() && !reasons.iter().any(|item| item == "endpoint_deleted") {
         reasons.push("endpoint_deleted".to_string());
     }
+    if series.legacy_inbound_only && !reasons.iter().any(|item| item == "legacy_inbound_only") {
+        reasons.push("legacy_inbound_only".to_string());
+    }
     let truncated = series.total.iter().any(|point| point.truncated);
     let partial = series.total.iter().any(|point| point.partial);
     let expected_start = now - window.duration() + Duration::minutes(1);
@@ -361,6 +333,7 @@ pub(super) fn build_history_snapshot(request: HistoryRequest<'_>) -> HistorySnap
     };
     let coverage_incomplete = leading_incomplete
         || trailing_incomplete(series, resolution, now)
+        || current_bucket_incomplete(series, resolution, now)
         || series
             .total
             .iter()
@@ -432,7 +405,16 @@ pub(super) fn legacy_view(snapshot: &HistorySnapshot) -> ConnectionHistoryView {
         .filter(|point| point.partial)
         .map(|point| PartialBucket {
             bucket_start: point.bucket_start.clone(),
-            reason: "partial_read".to_string(),
+            reason: if snapshot
+                .reasons
+                .iter()
+                .any(|reason| reason == "legacy_inbound_only")
+            {
+                "legacy_inbound_only"
+            } else {
+                "partial_read"
+            }
+            .to_string(),
         })
         .collect::<Vec<_>>();
     ConnectionHistoryView {
@@ -505,6 +487,7 @@ pub(super) fn class_filter(series: &PointSeries, classes: &[String]) -> PointSer
         total: series.total.clone(),
         classes: BTreeMap::new(),
         subjects: BTreeMap::new(),
+        legacy_inbound_only: series.legacy_inbound_only,
     };
     for (class, points) in &series.classes {
         if classes.iter().any(|item| item == class.as_str()) {
@@ -560,7 +543,7 @@ pub(super) fn build_local_tcp_history(request: LocalHistoryRequest<'_>) -> Histo
         }
     };
     let series = class_filter(&series, classes);
-    let gaps = super::tcp_connection_gaps::local_gaps(&series, resolved);
+    let gaps = local_gaps(&series, resolved);
     build_history_snapshot(HistoryRequest {
         series: &series,
         window,
@@ -805,13 +788,14 @@ pub(super) async fn admin_get_node_tcp_connections(
 
     let base = node.api_base_url.trim_end_matches('/');
     if base.is_empty() {
-        return Ok(empty_remote_tcp_response(
+        return Ok(remote_tcp_fallback_response(
             &state,
             node,
             window,
             resolution,
             &query,
-            "target_node_unreachable",
+            None,
+            vec!["target_node_unreachable".to_string()],
         )
         .await);
     }
@@ -828,46 +812,37 @@ pub(super) async fn admin_get_node_tcp_connections(
     {
         Ok(response) => response,
         Err(_) => {
-            return Ok(empty_remote_tcp_response(
+            return Ok(remote_tcp_fallback_response(
                 &state,
                 node,
                 window,
                 resolution,
                 &query,
-                "target_node_unreachable",
+                None,
+                vec!["target_node_unreachable".to_string()],
             )
             .await);
         }
     };
 
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        // An older target node has no new history fields; degrade instead of fabricating them.
-        let (report, snapshot) = {
-            let store = state.store.lock().await;
-            let report = TcpConnectionUsageWindowView {
-                warnings: Vec::new(),
-                endpoints: Vec::new(),
-                per_endpoint_series: Vec::new(),
-            };
-            let snapshot = build_history_snapshot(HistoryRequest {
-                series: &crate::tcp_connection_history::PointSeries::default(),
-                window,
-                resolution: resolution.resolve(window),
-                deleted: &store.state().deleted_endpoints,
-                node_id: &node.node_id,
-                endpoint_filter: &query.endpoint_id,
-                subjects_limit,
-                reasons: vec![
-                    "target_node_unsupported".to_string(),
-                    "unsupported".to_string(),
-                ],
-                gaps: Vec::new(),
-                now: crate::tcp_connection_history::floor_minute(Utc::now()),
-            });
-            (report, snapshot)
-        };
-        // The local fallback must not claim a shape the target could not produce.
-        return Ok(admin_tcp_response(node, report, snapshot, false));
+    if response.status() == reqwest::StatusCode::NOT_FOUND
+        || (response.status() == reqwest::StatusCode::BAD_REQUEST && window.is_long_term())
+    {
+        // An older target node lacks the new history fields or rejects long-term local queries;
+        // degrade instead of fabricating them or surfacing a 500.
+        return Ok(remote_tcp_fallback_response(
+            &state,
+            node,
+            window,
+            resolution,
+            &query,
+            Some(false),
+            vec![
+                "target_node_unsupported".to_string(),
+                "unsupported".to_string(),
+            ],
+        )
+        .await);
     }
 
     if !response.status().is_success() {
@@ -882,16 +857,17 @@ pub(super) async fn admin_get_node_tcp_connections(
     forward_peer_payload(response)
 }
 
-async fn empty_remote_tcp_response(
+async fn remote_tcp_fallback_response(
     state: &AppState,
     node: Node,
     window: HistoryWindow,
     resolution: RequestedResolution,
     query: &TcpConnectionUsageQuery,
-    reason: &str,
+    compact_override: Option<bool>,
+    reasons: Vec<String>,
 ) -> Response {
     let subjects_limit = query.subjects_limit.unwrap_or(20).min(100);
-    let compact = matches!(query.series.as_deref(), Some("compact"));
+    let compact = compact_override.unwrap_or(matches!(query.series.as_deref(), Some("compact")));
     let (report, snapshot) = {
         let store = state.store.lock().await;
         let report = TcpConnectionUsageWindowView {
@@ -907,7 +883,7 @@ async fn empty_remote_tcp_response(
             node_id: &node.node_id,
             endpoint_filter: &query.endpoint_id,
             subjects_limit,
-            reasons: vec![reason.to_string()],
+            reasons,
             gaps: Vec::new(),
             now: crate::tcp_connection_history::floor_minute(Utc::now()),
         });

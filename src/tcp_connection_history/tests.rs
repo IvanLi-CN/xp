@@ -20,6 +20,13 @@ fn imports_legacy_minutes_once_and_never_overwrites_full_class_data() {
         minutes[0].counts[&(ConnectionClass::Inbound, endpoint.to_string())],
         3
     );
+    let bucket = floor_bucket(minute, Resolution::FiveMinute);
+    let rollup = store
+        .load_rollup_series(node, Resolution::FiveMinute, bucket, bucket)
+        .unwrap();
+    assert_eq!(rollup.total.len(), 1);
+    assert!(rollup.legacy_inbound_only);
+    assert!(rollup.total[0].partial);
 
     let full = FullSiteMinuteSample::new(
         BTreeMap::from([((ConnectionClass::Inbound, endpoint.to_string()), 5_u32)]),

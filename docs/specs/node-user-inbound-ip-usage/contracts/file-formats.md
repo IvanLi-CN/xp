@@ -1,8 +1,9 @@
 # File formats
 
-## inbound_ip_usage.json
+## inbound_ip_usage.json（legacy fallback）
 
-- 路径：`${XP_DATA_DIR}/inbound_ip_usage.json`
+- 权威路径：`${XP_DATA_DIR}/local_state.sqlite3`（key `inbound_ip_usage`）；
+  旧 `${XP_DATA_DIR}/inbound_ip_usage.json` 仅作迁移与 30 天回退备份。
 - 作用：本地节点保存最近 7 天 membership source IP 分钟 presence 与 Geo 缓存。
 - 不进入 Raft，不参与快照复制。
 

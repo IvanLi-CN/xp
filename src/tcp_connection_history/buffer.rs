@@ -57,18 +57,21 @@ pub(super) fn enforce_buffer_cap_with_limits(
         } else {
             64
         };
-        let victims = {
-            let mut statement = connection.prepare(
-                "SELECT node_id, minute_unix FROM minute_header
-                 ORDER BY minute_unix ASC, node_id ASC LIMIT ?1",
-            )?;
-            statement
-                .query_map([batch], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
+        let raw_min: Option<i64> =
+            connection.query_row("SELECT MIN(minute_unix) FROM minute_header", [], |row| {
+                row.get(0)
+            })?;
+        let rollup_min: Option<i64> =
+            connection.query_row("SELECT MIN(bucket_unix) FROM rollup_bucket", [], |row| {
+                row.get(0)
+            })?;
+        let delete_raw = match (raw_min, rollup_min) {
+            (Some(raw), Some(rollup)) => raw <= rollup,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
         };
-        if victims.is_empty() {
+        if !delete_raw {
             let dropped_rollups = connection.execute(
                 "DELETE FROM rollup_bucket WHERE rowid IN (
                     SELECT rowid FROM rollup_bucket
@@ -85,6 +88,20 @@ pub(super) fn enforce_buffer_cap_with_limits(
             let after_vacuum = tcp_buffer_bytes(connection)?;
             dropped_bytes = dropped_bytes.saturating_add(bytes.saturating_sub(after_vacuum));
             continue;
+        }
+        let victims = {
+            let mut statement = connection.prepare(
+                "SELECT node_id, minute_unix FROM minute_header
+                 ORDER BY minute_unix ASC, node_id ASC LIMIT ?1",
+            )?;
+            statement
+                .query_map([batch], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if victims.is_empty() {
+            break;
         }
         let transaction = connection.transaction()?;
         let mut batch_removed = 0_u64;

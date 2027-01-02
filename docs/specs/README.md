@@ -43,7 +43,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Runtime fan-out        | active     | complete       | [Spec][24] | -          |               |
 | Service observability  | active     | complete       | [Spec][25] | -          |               |
 | TCP connections        | superseded | complete       | [Spec][26] | [Spec][59] |               |
-| TCP connection history | active     | not started    | [Spec][59] | -          | full-site     |
+| TCP connection history | active     | complete       | [Spec][59] | -          | full-site     |
 | Inbound IP usage       | active     | complete       | [Spec][27] | -          |               |
 | Traffic analytics      | active     | complete       | [Spec][28] | -          |               |
 | OpenRC recovery        | active     | complete       | [Spec][29] | -          |               |
@@ -59,7 +59,7 @@ Each topic uses a stable lowercase-kebab-case directory and contains:
 | Release intent         | active     | in progress    | [Spec][37] | -          |               |
 | Remove Grant groups    | active     | complete       | [Spec][38] | -          |               |
 | Remove Grants          | active     | complete       | [Spec][39] | -          |               |
-| Resource monitoring    | active     | not started    | [Spec][40] | -          |               |
+| Resource monitoring    | active     | complete       | [Spec][40] | -          |               |
 | Scroll containers      | active     | complete       | [Spec][41] | -          |               |
 | Service log rotation   | active     | not started    | [Spec][42] | -          |               |
 | shadcn/ui migration    | active     | complete       | [Spec][43] | -          |               |

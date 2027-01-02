@@ -42,6 +42,20 @@ sudo xp-ops upgrade --version VERSION
 升级后重新运行完整审计，并校验实际版本、资产摘要、所选入口进程及真实代理通信。
 失败时保留原始证据，按项目正式回滚合同恢复，不随意改模式、端口或拓扑。
 
+### History Repository 移除（ADR 0062）
+
+该版本移除 History Repository，是单向破坏性升级：维护窗口内整集群升级，禁止混合版本与降级。
+升级后每个节点需在本地 `xp` API 运行时先预览再执行清理：
+
+```text
+sudo xp-ops xp cleanup-history-repository
+sudo xp-ops xp cleanup-history-repository --apply --yes
+```
+
+非默认 `XP_BIND` 用 `--api-base-url` 指定本地 API 地址；Docker/Compose 在容器内执行
+`docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`
+（确认后追加 `--apply --yes`）。清理只在本地状态迁移完成后删除 `history.sqlite3*`，不保留备份。
+
 ## 策略边界
 
 默认要求既有公网入口、Tunnel/DDNS/Geo 和托管端点，SS2022 保持关闭。

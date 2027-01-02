@@ -199,7 +199,8 @@
   `history.sqlite3*` only after the local-state migration is complete, keeps no backup, and
   containers without `xp.env` run
   `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`
-  (with `--apply --yes` for deletion).
+  (with `--apply --yes` for deletion). Cleanup calls the running local `xp` API; non-default
+  `XP_BIND` requires `--api-base-url`, and preview/apply both require migration completion.
 - Local history windows replace repository queries. Resource Monitoring keeps 24-hour local
   minute rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3` (UI default 24 hours; XP UI never
   queries Prometheus). TCP connection history keeps 1m raw/5m rollups for 7 days and daily
@@ -249,12 +250,13 @@
   `admin.resource-monitoring.xp-proxy-role-v1` capability/voter barrier. It never enumerates
   arbitrary processes, starts a helper, or treats XP-internal canary work as a separate process.
   Upgrades preserve the Resource Store.
-- TCP connection history keeps the legacy 7-day `tcp_connection_usage.json` inbound mirror
-  readable and imported once behind `legacy_import_v1`, never overwriting a fully classified
-  minute. Endpoint deletions remain in the Raft `deleted_endpoints` registry, filtering subject
+- TCP connection history imports the legacy 7-day `tcp_connection_usage.json` inbound mirror once
+  behind `legacy_import_v1`, never overwriting a fully classified minute; new versions stop
+  writing that mirror and do not support downgrade. Endpoint deletions remain in the Raft
+  `deleted_endpoints` registry, filtering subject
   detail at query time while node totals and class series stay immutable historical facts.
   systemd, OpenRC, and Docker/Compose upgrades preserve `tcp_connections.sqlite3` and the legacy
-  mirror.
+  migration input.
 - Node-local `uptime.sqlite3`, `resource_metrics.sqlite3`, `tcp_connections.sqlite3`, and
   `local_state.sqlite3` use the baseline WAL and incremental-vacuum defaults and run the
   one-time space-guarded legacy `NONE -> INCREMENTAL` conversion; per-store triggers, budgets,
