@@ -531,13 +531,10 @@ impl Resolver {
         let key = (name.to_owned(), qtype);
         let mut cache = self.cache.lock().expect("cache");
         let expired = match cache.get(&key) {
-            Some(entry) if entry.expires > now => {
-                let left = u32::try_from(entry.expires.duration_since(now).as_secs())
-                    .unwrap_or(MAX_TTL)
-                    .clamp(MIN_TTL, MAX_TTL);
-                return Some((entry.addresses.clone(), left));
-            }
-            Some(_) => true,
+            Some(entry) => match cached_ttl(entry.expires, now) {
+                Some(ttl) => return Some((entry.addresses.clone(), ttl)),
+                None => true,
+            },
             None => return None,
         };
         if expired {
@@ -769,6 +766,17 @@ impl Resolver {
             Err(error) => main_result.and(Err(error)),
         }
     }
+}
+
+fn cached_ttl(expires: Instant, now: Instant) -> Option<u32> {
+    if expires <= now {
+        return None;
+    }
+    Some(
+        u32::try_from(expires.duration_since(now).as_secs())
+            .unwrap_or(MAX_TTL)
+            .clamp(MIN_TTL, MAX_TTL),
+    )
 }
 
 /// Resolves `name` over plaintext UDP protected by `protector` before sending.

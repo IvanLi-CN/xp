@@ -715,12 +715,20 @@ fn parse_ipv4_cidr(field: &str, raw: &str) -> Result<Ipv4Net> {
 
 pub(crate) fn validate_fake_ip_range(raw: &str) -> Result<()> {
     let fake_net = parse_ipv4_cidr("dns.fake-ip-range", raw)?;
+    anyhow::ensure!(
+        fake_net.prefix_len() <= 30,
+        "dns.fake-ip-range {raw} must be at most /30"
+    );
     for blocked in [
+        "0.0.0.0/8",
         "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
+        "100.64.0.0/10",
         "127.0.0.0/8",
         "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
     ] {
         let blocked = parse_ipv4_cidr("reserved range", blocked)?;
         anyhow::ensure!(

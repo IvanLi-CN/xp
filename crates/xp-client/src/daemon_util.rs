@@ -720,6 +720,18 @@ fn collect_local_matcher_deps(
 
 /// Applies an imported subscription or `/xp-client` projection report onto `config` with
 /// consistent mode preservation, blueprint cleanup on feed switches, and local-rule safety.
+fn repair_geoip_fallback(config: &mut ClientConfig, import_network: bool, notes: &mut Vec<String>) {
+    if import_network && config.dns.fallback_filter.geoip {
+        let code = config.dns.fallback_filter.geoip_code.trim();
+        if !has_geoip_table(&config.routing.geoip, code) && config.dns.fallback.is_empty() {
+            config.dns.fallback_filter.geoip = false;
+            notes.push(format!(
+                "dns.fallback-filter.geoip: disabled; routing.geoip table {code} is unavailable"
+            ));
+        }
+    }
+}
+
 pub(crate) fn apply_imported_report(
     config: &mut ClientConfig,
     report: crate::subscription::ImportReport,
@@ -825,6 +837,7 @@ pub(crate) fn apply_imported_report(
             &prev_geoip,
             &usable,
         );
+        repair_geoip_fallback(config, import_network, &mut skipped);
         return (usable, [skipped, pre_dropped].concat());
     }
     if let Some(rules) = rules {
@@ -876,15 +889,7 @@ pub(crate) fn apply_imported_report(
         skipped
             .push("profile geoip ignored: subscription.import_profile_network is disabled".into());
     }
-    if import_network && config.dns.fallback_filter.geoip {
-        let code = config.dns.fallback_filter.geoip_code.trim();
-        if !has_geoip_table(&config.routing.geoip, code) && config.dns.fallback.is_empty() {
-            config.dns.fallback_filter.geoip = false;
-            skipped.push(format!(
-                "dns.fallback-filter.geoip: disabled; routing.geoip table {code} is unavailable"
-            ));
-        }
-    }
+    repair_geoip_fallback(config, import_network, &mut skipped);
     if let Some(sub_rules) = sub_rules {
         config.routing.sub_rules = sub_rules;
     } else if was_projection {

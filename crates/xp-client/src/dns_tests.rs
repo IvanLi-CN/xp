@@ -125,22 +125,13 @@ fn mapping_ignores_non_global_unicast_answers() {
 
 #[test]
 fn cached_ttl_never_rounds_down_to_zero() {
-    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
-    resolver.store(
-        "soon.example",
-        TYPE_A,
-        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))],
-        60,
+    let now = Instant::now();
+    assert_eq!(
+        cached_ttl(now + Duration::from_millis(900), now),
+        Some(MIN_TTL)
     );
-    {
-        let mut cache = resolver.cache.lock().expect("cache");
-        let entry = cache
-            .get_mut(&("soon.example".to_owned(), TYPE_A))
-            .expect("cached");
-        entry.expires = Instant::now() + Duration::from_millis(900);
-    }
-    let (_, ttl) = resolver.lookup("soon.example", TYPE_A).expect("hit");
-    assert_eq!(ttl, MIN_TTL);
+    assert_eq!(cached_ttl(now + Duration::from_secs(30), now), Some(30));
+    assert_eq!(cached_ttl(now, now), None);
 }
 
 #[test]

@@ -120,6 +120,26 @@ fn dns_validation_rejects_unsupported_and_unsafe_upstreams() {
             "overlaps reserved range",
         ),
         (
+            serde_json::json!({"fake-ip-range": "198.18.0.0/31"}),
+            "must be at most /30",
+        ),
+        (
+            serde_json::json!({"fake-ip-range": "198.18.0.0/32"}),
+            "must be at most /30",
+        ),
+        (
+            serde_json::json!({"fake-ip-range": "224.0.0.0/24"}),
+            "overlaps reserved range 224.0.0.0/4",
+        ),
+        (
+            serde_json::json!({"fake-ip-range": "240.0.0.0/16"}),
+            "overlaps reserved range 240.0.0.0/4",
+        ),
+        (
+            serde_json::json!({"fake-ip-range": "100.64.0.0/16"}),
+            "overlaps reserved range 100.64.0.0/10",
+        ),
+        (
             serde_json::json!({"fake-ip-ttl": 0}),
             "fake-ip-ttl must be at least 1",
         ),

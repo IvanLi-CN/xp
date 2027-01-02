@@ -286,8 +286,11 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `proxy-server-nameserver-policy` 非空时要求 `proxy-server-nameserver` 非空；`udp://#<proxy>` 拒绝；
   `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应国家表；配置了 `fallback` 时缺表将未豁免公网答案
   视为未分类并仅使用 `fallback`。
-- `sniffer` 端口非零，域名/CIDR matcher 复用规则语法，`sniff.QUIC` 拒绝；`fake-ip-range` 为 IPv4 CIDR 且不与回环、
-  链路本地及 RFC 1918 私有网段重叠；`fake-ip-ttl >= 1`；`fake-ip-filter-mode` 取 `blacklist`/`whitelist`/`rule`。
+- `sniffer` 端口非零；`force-domain`/`skip-domain` 与 `fallback-filter.domain` 使用域名 matcher 语法
+  （`+.example.com`、`.example.com`、`*.example.com`、通配符或精确域名），地址 matcher 接受 CIDR 或裸 IP；
+  仅 `fake-ip-filter-mode: rule` 使用路由规则语法；`sniff.QUIC` 拒绝；`fake-ip-range` 为 IPv4 CIDR（最多 `/30`）
+  且不与未指定、回环、链路本地、RFC 1918、CGNAT、组播及保留网段重叠；`fake-ip-ttl >= 1`；
+  `fake-ip-filter-mode` 取 `blacklist`/`whitelist`/`rule`。
 - 非空的 `selected` 必须解析到端点；解析不到是错误，不得静默回退。
 - 配置读写必须原子：一个进程级保存锁、同目录的每进程 staging
   文件 `.config.json.<pid>.tmp`（`0600`）、`sync_all`、一次原子 `rename`，随后对目录 `fsync`。

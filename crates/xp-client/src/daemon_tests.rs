@@ -636,3 +636,45 @@ fn prune_empty_groups_remaps_rules_and_keeps_duplicate_surviving_name() {
     next.validate_with(crate::profile::ResourceProfile::Soft)
         .expect("pruned config with remapped rule must validate");
 }
+
+#[test]
+fn projection_geoip_clear_repairs_fallback_filter_without_table() {
+    let empty_doc = serde_json::json!({
+        "schema_version": 1,
+        "generation": "g-empty",
+        "endpoints": [],
+        "policy": { "interval_secs": 3600, "names": {} },
+        "quota": { "read_only": true, "usage_included": false, "limits": [] }
+    })
+    .to_string();
+    let mut cfg: crate::config::ClientConfig = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "tun": {"name": "xp0", "mtu": 1420},
+        "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+        "dns": {"fallback": [], "fallback-filter": {"geoip": true}},
+        "routing": {"geoip": {"cn": ["203.0.113.0/24"]}},
+        "subscription": {
+            "url": "https://example.invalid/sub",
+            "updated_at": "2027-01-01T00:00:00Z",
+            "import_profile_network": true
+        }
+    }))
+    .expect("config");
+    cfg.projection = Some(crate::config::ProjectionState {
+        generation: "g-prev".to_owned(),
+        interval_secs: Some(3600),
+        preferred_selected: String::new(),
+        quota: None,
+        virtual_lans: None,
+    });
+    let report = crate::subscription::import_projection(&empty_doc, "client-key").expect("import");
+    let (endpoints, skipped) = crate::daemon_util::apply_imported_report(&mut cfg, report);
+    assert!(endpoints.is_empty());
+    assert!(!cfg.dns.fallback_filter.geoip);
+    assert!(
+        skipped
+            .iter()
+            .any(|line| line.contains("fallback-filter.geoip: disabled")),
+        "{skipped:?}"
+    );
+}

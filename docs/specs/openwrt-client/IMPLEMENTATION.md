@@ -651,7 +651,7 @@ S0 的 5.29 MiB 基线内。
   `fsync`。
 - `control.rs`：`Prepare` 接收完整客户端配置并构造 `RoutingSnapshot`（模式、规则与可选出站池）；
   `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；DNS 配置变化清空应答缓存
-  （`normal`/`fake-ip-range` 变化例外），端点切换清空 DNS 缓存与映射；`Drain` /
+  （切换 `normal` 清映射，`fake-ip-range` 变化重建 fake-ip 池），端点切换清空 DNS 缓存与映射；`Drain` /
   `Rollback` 在 v1 返回 not implemented。
 - `client-web/`：独立管理页前端工程（Vite + TypeScript）；产物由
   `scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，每 2 秒轮询

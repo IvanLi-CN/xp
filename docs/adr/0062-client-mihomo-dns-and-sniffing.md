@@ -76,8 +76,9 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      DNS 配置变化时清空应答缓存，
      代理端点切换清空缓存与映射。
    - `fake-ip` 池默认 `198.18.0.1/16`（gateway `.1`、first `.4`、last `.255.255`），按域名顺序分配、回绕并在冲突时
-     先删旧映射；`fake-ip-range` 必须为 IPv4 CIDR 且不与回环、链路本地及 RFC 1918 私有网段重叠；`host→ip` 与
-     `ip→host` 双 LRU（soft 1000 / hard 512），无 TTL，持久化存储不在本次范围。客户端应答 TTL 取 `fake-ip-ttl`
+     先删旧映射；`fake-ip-range` 必须为 IPv4 CIDR（最多 `/30`）且不与未指定、回环、链路本地、RFC 1918、CGNAT、
+     组播及保留网段重叠；`host→ip` LRU 与由淘汰同步清理的 `ip→host` 索引（soft 1000 / hard 512），
+     无 TTL，持久化存储不在本次范围。客户端应答 TTL 取 `fake-ip-ttl`
      （默认 1，最小 1）；`fake-ip-filter` 支持 `blacklist`（默认）、`whitelist` 与 `rule` 三种模式，条目支持 domain
      pattern；`rule-set:` 与 `geosite:` 不支持，校验期拒绝；无 IPv6 range 时 AAAA 返回空，SVCB/HTTPS 在 fake-ip 下返回空
      `NOERROR`，在 `redir-host`/`normal` 下按非 IP 查询转发主 `nameserver`。
