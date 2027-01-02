@@ -156,6 +156,8 @@ impl Resolver {
         let range_changed = previous.fake_ip_range != dns.fake_ip_range;
         let next = Arc::new(DnsPlan::from_config(dns, geoip));
         let mode_changed = previous.mode != next.mode;
+        let leaving_fake =
+            previous.mode == DnsEnhancedMode::FakeIp && next.mode != DnsEnhancedMode::FakeIp;
         self.plan.store(next);
         if range_changed {
             *self.fake.lock().expect("fake-ip pool") = build_fake_pool(&dns.fake_ip_range, profile);

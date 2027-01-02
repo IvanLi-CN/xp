@@ -58,11 +58,10 @@ impl DnsPlan {
                     .collect()
             })
             .unwrap_or_default();
-        let fallback_geoip = dns.fallback_filter.geoip && !geoip_table.is_empty();
-        if dns.fallback_filter.geoip && !fallback_geoip {
-            let message = format!(
-                "dns.fallback-filter.geoip disabled: routing.geoip table {geoip_code} missing"
-            );
+        let fallback_geoip = dns.fallback_filter.geoip;
+        if dns.fallback_filter.geoip && geoip_table.is_empty() {
+            let message =
+                format!("dns.fallback-filter.geoip table {geoip_code} missing; using fallback");
             crate::client_log::warn_throttled(
                 "dns-fallback-geoip-table-missing",
                 std::time::Duration::from_secs(60),
