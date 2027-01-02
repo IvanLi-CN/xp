@@ -8,10 +8,11 @@ use axum::{
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt as _;
+use openraft::async_runtime::Watch as _;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tempfile::TempDir;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tower::util::ServiceExt as _;
 
 use super::build_router;
@@ -48,7 +49,7 @@ struct BlockingCatchUpRaft {
 }
 
 impl RaftFacade for BlockingCatchUpRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         <LocalRaft as RaftFacade>::metrics(&self.inner)
     }
 
@@ -112,7 +113,7 @@ impl RaftFacade for BlockingCatchUpRaft {
 }
 
 impl RaftFacade for DeferredPromotionRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         <LocalRaft as RaftFacade>::metrics(&self.inner)
     }
 
@@ -393,9 +394,10 @@ fn app_with_deferred_promotion_variant(
         openraft::Membership::new(
             vec![std::collections::BTreeSet::from([raft_id])],
             membership_nodes,
-        ),
+        )
+        .unwrap(),
     ));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let membership_changes = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(DeferredPromotionRaft {
         inner: LocalRaft::new(store.clone(), rx),
@@ -506,9 +508,10 @@ fn app_with_blocking_catch_up_and_pending_xmux(
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let wait_calls = Arc::new(Mutex::new(0));
     let promotion_calls = Arc::new(Mutex::new(0));
     let raft: Arc<dyn RaftFacade> = Arc::new(BlockingCatchUpRaft {

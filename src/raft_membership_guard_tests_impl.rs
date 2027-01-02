@@ -7,7 +7,8 @@ use std::{
 };
 
 use clap::Parser as _;
-use tokio::sync::{Mutex, watch};
+use openraft::async_runtime::{Watch as _, WatchReceiver as _, WatchSender as _};
+use tokio::sync::Mutex;
 
 use super::*;
 use crate::{
@@ -33,15 +34,16 @@ mod unreachable_eviction;
 #[derive(Clone)]
 struct RepairingRaft {
     inner: LocalRaft,
-    metrics: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
-    metrics_tx: watch::Sender<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    metrics: openraft_rt_tokio::TokioWatchReceiver<crate::raft::types::RaftMetrics>,
+    receiver: crate::raft::types::RaftMetricsReceiver,
+    metrics_tx: openraft_rt_tokio::TokioWatchSender<crate::raft::types::RaftMetrics>,
     retain_values: Arc<Mutex<Vec<bool>>>,
     fail_next_membership_change: Arc<AtomicBool>,
 }
 
 impl RaftFacade for RepairingRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>> {
-        self.metrics.clone()
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
+        self.receiver.clone()
     }
 
     fn client_write(
@@ -68,7 +70,7 @@ impl RaftFacade for RepairingRaft {
         let metrics = self.metrics.clone();
         let metrics_tx = self.metrics_tx.clone();
         Box::pin(async move {
-            let mut next = metrics.borrow().clone();
+            let mut next = metrics.borrow_watched().clone();
             let previous = next.membership_config.clone();
             let mut voters = previous.membership().voter_ids().collect::<BTreeSet<_>>();
             voters.extend(node_ids);
@@ -78,9 +80,9 @@ impl RaftFacade for RepairingRaft {
                 .collect::<BTreeMap<_, _>>();
             next.membership_config = Arc::new(openraft::StoredMembership::new(
                 *previous.log_id(),
-                openraft::Membership::new(vec![voters], nodes),
+                openraft::Membership::new(vec![voters], nodes).unwrap(),
             ));
-            metrics_tx.send_replace(next);
+            let _ = metrics_tx.send(next);
             Ok(())
         })
     }
@@ -104,7 +106,7 @@ impl RaftFacade for RepairingRaft {
                 | openraft::ChangeMembers::RemoveNodes(removed) => removed,
                 _ => anyhow::bail!("unexpected membership change"),
             };
-            let mut next = metrics.borrow().clone();
+            let mut next = metrics.borrow_watched().clone();
             let previous = next.membership_config.clone();
             let voters = previous
                 .membership()
@@ -118,9 +120,9 @@ impl RaftFacade for RepairingRaft {
                 .collect::<BTreeMap<_, _>>();
             next.membership_config = Arc::new(openraft::StoredMembership::new(
                 *previous.log_id(),
-                openraft::Membership::new(vec![voters], nodes),
+                openraft::Membership::new(vec![voters], nodes).unwrap(),
             ));
-            metrics_tx.send_replace(next);
+            let _ = metrics_tx.send(next);
             Ok(())
         })
     }
@@ -195,12 +197,14 @@ async fn stale_learner_recovery_requires_an_exact_preview_and_completes_restore(
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
-    let (metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let recovery_metrics_tx = metrics_tx.clone();
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
+        receiver: metrics_rx.clone().into(),
         metrics: metrics_rx,
         metrics_tx,
         retain_values: Arc::new(Mutex::new(Vec::new())),
@@ -218,15 +222,15 @@ async fn stale_learner_recovery_requires_an_exact_preview_and_completes_restore(
     nodes.get_mut(&target_raft_node_id).unwrap().name = "wrong-target".to_string();
     mismatched_metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         *previous.log_id(),
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
-    recovery_metrics_tx.send_replace(mismatched_metrics);
+    let _ = recovery_metrics_tx.send(mismatched_metrics);
     let error = preview_stale_learner_recovery(raft.clone(), store.clone(), &target_node_id)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("metadata does not match"));
     assert!(store.lock().await.state().membership_operations.is_empty());
-    recovery_metrics_tx.send_replace(valid_metrics);
+    let _ = recovery_metrics_tx.send(valid_metrics);
 
     store
         .lock()
@@ -383,10 +387,11 @@ async fn remove_node_operation_blocks_when_its_target_becomes_leader() {
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     store.lock().await.state_mut().membership_operations.insert(
         "remove-node".to_string(),
@@ -512,13 +517,15 @@ async fn orphan_voter_repair_resumes_after_an_uncertain_remove_voters_request() 
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
-    let (metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let retain_values = Arc::new(Mutex::new(Vec::new()));
     let fail_next_membership_change = Arc::new(AtomicBool::new(false));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
+        receiver: metrics_rx.clone().into(),
         metrics: metrics_rx,
         metrics_tx,
         retain_values: retain_values.clone(),
@@ -627,10 +634,11 @@ async fn remove_node_cleanup_stays_recoverable_until_runtime_and_history_cleanup
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     store.lock().await.state_mut().membership_operations.insert(
         "remove-node".to_string(),
@@ -774,10 +782,11 @@ async fn remove_node_recovery_blocks_a_legacy_stale_endpoint_snapshot() {
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     store.lock().await.state_mut().membership_operations.insert(
         "remove-node".to_string(),

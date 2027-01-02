@@ -1,4 +1,5 @@
 use super::*;
+use openraft::async_runtime::{WatchReceiver as _, WatchSender as _};
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
@@ -167,11 +168,11 @@ async fn signed_preview_and_rejection_leave_unreachable_voter_state_unchanged() 
         .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
-    let (metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> =
-        Arc::new(LocalRaft::new(store.clone(), metrics_rx));
+        Arc::new(LocalRaft::new(store.clone(), metrics_rx.clone()));
     let app = build_app_with_cluster_store_and_raft(
         config,
         cluster.clone(),
@@ -266,7 +267,7 @@ async fn signed_preview_and_rejection_leave_unreachable_voter_state_unchanged() 
         .await
         .upsert_node(retained_node.clone())
         .unwrap();
-    let mut barrier_metrics = metrics_tx.borrow().clone();
+    let mut barrier_metrics = metrics_rx.clone().borrow_watched().clone();
     let membership = barrier_metrics.membership_config.membership();
     let mut voters = membership
         .voter_ids()
@@ -286,9 +287,9 @@ async fn signed_preview_and_rejection_leave_unreachable_voter_state_unchanged() 
     );
     barrier_metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         *barrier_metrics.membership_config.log_id(),
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
-    metrics_tx.send_replace(barrier_metrics);
+    let _ = metrics_tx.send(barrier_metrics);
 
     let barrier_rejected = app
         .oneshot(signed_request(
@@ -488,9 +489,9 @@ async fn confirmed_unreachable_voter_unblocks_eviction_of_the_other_gone_voter()
     metrics.current_leader = Some(local_raft_node_id);
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(
         None,
-        openraft::Membership::new(vec![voters], nodes),
+        openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> =
         Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     let app = build_app_with_cluster_store_and_raft(

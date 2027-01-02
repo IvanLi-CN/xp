@@ -8,11 +8,9 @@ use axum::{
     response::Response,
     routing::any,
 };
+use openraft::async_runtime::Watch as _;
 use serde_json::json;
-use tokio::{
-    sync::{Mutex, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::Mutex, task::JoinHandle};
 
 use super::*;
 use crate::{
@@ -123,7 +121,8 @@ async fn replace_user_access_clears_usage_for_removed_memberships_local_raft() {
     assert!(store.get_membership_usage(&membership).is_some());
 
     let store = Arc::new(Mutex::new(store));
-    let (_tx, metrics) = watch::channel(openraft::RaftMetrics::new_initial(0));
+    let (_tx, metrics) =
+        openraft_rt_tokio::TokioWatch::channel(openraft::RaftMetrics::new_initial(0));
     let raft = LocalRaft::new(store.clone(), metrics);
 
     raft.client_write(DesiredStateCommand::ReplaceUserAccess {
@@ -166,7 +165,8 @@ async fn conditional_endpoint_upsert_returns_conflict_for_stale_snapshot() {
     .unwrap();
 
     let store = Arc::new(Mutex::new(store));
-    let (_tx, metrics) = watch::channel(openraft::RaftMetrics::new_initial(0));
+    let (_tx, metrics) =
+        openraft_rt_tokio::TokioWatch::channel(openraft::RaftMetrics::new_initial(0));
     let raft = LocalRaft::new(store, metrics);
     let response = raft
         .client_write(DesiredStateCommand::UpsertEndpoint {

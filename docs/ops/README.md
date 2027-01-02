@@ -1193,20 +1193,48 @@ Optional Raft election knob:
 - `XP_RAFT_ENABLE_ELECT` (default: `true`, CLI `--raft-enable-elect <BOOL>`)
   - Strictly validated boolean input on startup (`true`/`false`, `yes`/`no`, `y`/`n`, `1`/`0`,
     `on`/`off`, case-insensitive; empty, whitespace-padded, or invalid values fail startup).
-  - Node-local OpenRaft `enable_elect` setting with no Raft protocol, schema, membership, or WAN
-    timeout changes.
+  - Node-local OpenRaft `enable_elect` setting; the switch itself adds no Raft protocol, schema,
+    membership, or WAN timeout changes.
   - Setting `XP_RAFT_ENABLE_ELECT=false` keeps the node a full Raft voter for quorum, log
     replication, and traffic forwarding, while disabling timeout-driven automatic elections.
+  - XP runs OpenRaft 0.10.2 with Pre-Vote enabled (`enable_pre_vote = Some(true)`) for
+    timeout-driven automatic elections. A voter first asks peers over the signed internal
+    `POST /raft/pre-vote` RPC whether they would grant a vote; peers evaluate leader lease,
+    quorum-ack lease, and last-log-id without persisting a vote or changing term. A lagging or
+    one-way-partitioned voter therefore cannot inflate its term and disrupt a healthy leader.
   - Host-managed `/etc/xp/xp.env` preserves the value across `xp-ops deploy`, `xp-ops upgrade`,
     and token updates; Docker/Compose forwards it from the host environment.
   - Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a multi-node cluster, and do
     not set `false` on a single-node bootstrap cluster.
-  - Emergency manual `xp-ops xp transfer-leader` (`Trigger::elect()`) still works when
-    `XP_RAFT_ENABLE_ELECT=false`.
-  - `XP_RAFT_ENABLE_ELECT=false` does not force a current leader to step down on restart because
-    OpenRaft restores a persisted self-committed vote as leader; when disabling automatic elections
-    on the current leader, hand leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter so the
-    old leader transitions to follower at a higher term.
+  - Emergency manual `xp-ops xp transfer-leader` (`Trigger::elect(false)`, skip Pre-Vote) still
+    works when `XP_RAFT_ENABLE_ELECT=false` and campaigns immediately even while the local leader
+    lease is valid.
+  - `XP_RAFT_ENABLE_ELECT=false` does not force a current leader to step down on restart. OpenRaft
+    0.10 has `enable_leader_restore = Some(true)`: a restarted former leader starts a higher-term
+    election independent of `enable_elect` (leadership still requires quorum approval). When
+    disabling automatic elections on the current leader, hand leadership to a stable
+    `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader's persisted vote becomes a
+    follower vote at a higher term and restart does not trigger leader restore.
+  - Rolling upgrade from a 0.9 node: 0.10 peers send signed `/raft/pre-vote` and
+    `/raft/transfer-leader` RPCs. A 0.9 peer without `/raft/pre-vote` answers an unsigned HTTP
+    404 from its outer SPA fallback, which XP treats as granting so the mixed cluster stays live;
+    signed 404 responses and transport failures are never grants.
+    Full Pre-Vote protection and prompt removed-leader transfer require every voter upgraded to
+    0.10. Named-field JSON Vote, AppendEntries, and ForwardToLeader messages remain
+    cross-version compatible (new fields are optional); serialized error bodies do not. XP keeps
+    the chunked v1 snapshot and append wire via `openraft-legacy`, persists local snapshot metadata
+    with the derived `snapshot_id` slot, and keeps named-field JSON Vote/Entry/membership/snapshot
+    payloads 0.9-readable; binary rollback can read 0.10-written Raft data without a data-dir
+    restore.
+  - `GET /api/cluster/info` additionally exposes `state`, `last_applied`, `last_log_index`, and
+    `leaderless_for_secs` (null only for a leader; non-leaders report time since last accepted
+    leader contact or process start, including stale committed leader votes). `xp-infra audit`
+    fails `cluster_leader` when a follower's `leaderless_for_secs` reaches 300 seconds even if
+    `leader_api_base_url` still names the stale leader (shorter empty-URL startup transients
+    report `INFO cluster_leader_startup_transient`; an older server without the additive
+    `leaderless_for_secs` field also fails when its follower has an empty
+    `leader_api_base_url`), and fails `cluster_applied` when local
+    `last_log_index - (last_applied or 0)` exceeds 1000 entries.
 
 Optional inbound IP geo knobs:
 
@@ -2043,6 +2071,9 @@ Rollback notes:
   asset SHA-256 values, phase, exit code, and a bounded error summary). A later successful upgrade
   deletes that diagnostic file.
 - On `xp` restart failures, `xp-ops upgrade` automatically rolls back to the previous `xp` binary.
+- OpenRaft 0.10 local snapshot metadata keeps the derived `snapshot_id` slot and named-field JSON
+  Vote/Entry/membership/snapshot payloads remain 0.9-readable, so automatic binary rollback can
+  read 0.10-written Raft data without restoring the data directory.
 - On managed-runtime or restart failures, `xp-ops upgrade` restores the previous Xray/cloudflared binaries, Xray config, and `xp` before returning failure.
 - If that failure happened after a self-upgrade re-exec, `xp-ops upgrade` also restores the previous `xp-ops` binary instead of leaving the node on the newer operator binary.
 
@@ -2375,9 +2406,8 @@ fingerprint, endpoint set, role, or leader blocks the operation; do not edit Raf
 
 ### Leader election handoff
 
-OpenRaft 0.9 has no target-directed leadership transfer. To hand leadership to a chosen voter,
-upgrade that target to a build with the signed `/_internal/raft/elect` route, then run the local
-signed CLI **on the target**:
+To hand leadership to a chosen voter, upgrade that target to a build with the signed
+`/_internal/raft/elect` route, then run the local signed CLI **on the target**:
 
 ```bash
 sudo xp-ops xp transfer-leader --api-base-url http://127.0.0.1:62416
@@ -2386,20 +2416,18 @@ sudo xp-ops xp transfer-leader --api-base-url http://127.0.0.1:62416
 The command uses the target's local cluster CA identity; it does not require an administrator
 Bearer token. It accepts only a current voter with no joint consensus, no active membership
 operation, and no unapplied local log. It triggers one local election and waits up to 30 seconds
-for `/api/cluster/info` to report that node as leader. A timeout or an older target without the
+on the node's local Raft metrics for the leader state. A timeout or an older target without the
 route fails closed; do not stop the current leader, force a different election, or edit Raft files
 to manufacture success. The command changes no membership, endpoint, user, or snapshot data.
 
 `xp-ops xp transfer-leader` is a one-shot handoff and does not prevent another voter from winning
 a later election. To keep a specific voter from campaigning automatically on timeouts without
 giving up its voting quorum or traffic forwarding, set `XP_RAFT_ENABLE_ELECT=false` in that node's
-`/etc/xp/xp.env` (or container environment) and restart `xp`. Do not rely on restart alone to step
-down the current leader: OpenRaft restores a persisted self-committed vote as leader, so move
-leadership to a stable `XP_RAFT_ENABLE_ELECT=true` voter first so the former leader transitions to
-follower at a higher term. Keep at least two stable `XP_RAFT_ENABLE_ELECT=true` voters in a
-multi-node cluster, keep single-node bootstrap clusters enabled, and see the `XP_RAFT_ENABLE_ELECT`
-reference under Optional Raft election knob above. Emergency manual `xp-ops xp transfer-leader`
-remains usable on a node with `XP_RAFT_ENABLE_ELECT=false`.
+`/etc/xp/xp.env` (or container environment) and restart `xp`. See the `XP_RAFT_ENABLE_ELECT`
+reference under Optional Raft election knob above for Pre-Vote, leader-restore, and
+two-stable-voter requirements; do not rely on restart alone to step down the current leader.
+Emergency manual `xp-ops xp transfer-leader` remains usable on a node with
+`XP_RAFT_ENABLE_ELECT=false`.
 
 If quorum is permanently lost, the surviving healthy node cannot elect a leader by itself. In this
 case you can force a single-node Raft membership on the chosen surviving node to restore write
@@ -2434,6 +2462,8 @@ Notes:
 - By default, `xp-ops` creates a backup copy at `${XP_DATA_DIR}/raft.bak-<timestamp>`. You can skip
   it with `--no-backup` (not recommended).
 - The backup covers `raft/`, so a wrong membership rewrite can be restored from it.
+- The rewrite preserves the derived snapshot `snapshot_id` slot, so a later 0.9 binary rollback can
+  still validate the existing snapshot payload.
 - After restart, leader election may take up to ~6-12 seconds (WAN-tuned defaults).
 - Do not manually edit Raft membership files and do not try to preserve offline nodes as learners.
 

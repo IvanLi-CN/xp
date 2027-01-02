@@ -48,7 +48,9 @@ rustls = { version = "0.23.35", default-features = false, features = [
   "std",
   "tls12",
 ] }
-openraft = { version = "0.9.21", features = ["serde", "storage-v2"] }
+openraft = { version = "0.10.2", default-features = false, features = ["serde"] }
+openraft-legacy = { version = "0.10.2", features = ["serde"] }
+openraft-rt-tokio = "0.10.2"
 prost = "0.14.4"
 rand = "0.8"
 regex = "1.11"

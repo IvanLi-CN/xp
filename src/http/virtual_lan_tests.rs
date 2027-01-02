@@ -72,6 +72,7 @@ fn make_state(directory: &std::path::Path) -> AppState {
         false,
     );
     AppState {
+        started_at: std::time::Instant::now(),
         node_runtime: NodeRuntimeHandle::from_config(&config, cluster.node_id.clone()),
         node_history: NodeHistoryHandle::from_config(&config),
         node_egress_probe: NodeEgressProbeHandle::new_noop(cluster.node_id.clone(), store.clone()),

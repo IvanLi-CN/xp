@@ -409,6 +409,8 @@ describe("VER-FOUNDATION-XP-05 audit decisions and bootstrap selection", () => {
       "cloudflare_ddns",
       "ip_geo_enrichment",
       "cluster_sync",
+      "cluster_leader",
+      "cluster_applied",
       "local_health",
       "ingress_runtime",
       "public_health",
@@ -417,6 +419,224 @@ describe("VER-FOUNDATION-XP-05 audit decisions and bootstrap selection", () => {
     ])
       expect(auditDecisions(p, { ...observed, [key]: false }).ok).toBe(false);
     expect(auditDecisions(p, { ...observed, cluster_role: "unknown" }).ok).toBe(false);
+  });
+  test("cluster follower leaderless and applied lag checks", () => {
+    const p = policy(validPolicy, hosts, hosts[0]);
+    const withCluster = (cluster: unknown) => ({
+      ...normalizeBasic(basic({ cluster_json: JSON.stringify(cluster) }), now),
+      public_health: true,
+      local_canary: true,
+      vless_ingress: true,
+    });
+    const cases: Array<[string, unknown, boolean]> = [
+      [
+        "startup transient",
+        {
+          role: "follower",
+          leader_api_base_url: "",
+          leaderless_for_secs: 30,
+          last_applied: 10,
+          last_log_index: 10,
+        },
+        true,
+      ],
+      [
+        "old server without additive fields and leader URL",
+        { role: "follower", leader_api_base_url: "https://leader.example.test" },
+        true,
+      ],
+      ["old server without additive fields and empty URL", { role: "follower" }, false],
+      [
+        "follower null leaderless",
+        { role: "follower", leader_api_base_url: "", leaderless_for_secs: null },
+        false,
+      ],
+      [
+        "empty URL below threshold",
+        {
+          role: "follower",
+          leader_api_base_url: "",
+          leaderless_for_secs: 299,
+          last_applied: 10,
+          last_log_index: 10,
+        },
+        true,
+      ],
+      [
+        "empty URL at threshold",
+        {
+          role: "follower",
+          leader_api_base_url: "",
+          leaderless_for_secs: 300,
+          last_applied: 10,
+          last_log_index: 10,
+        },
+        false,
+      ],
+      [
+        "stale URL without leaderless field",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          last_applied: 10,
+          last_log_index: 10,
+        },
+        true,
+      ],
+      [
+        "fresh contact",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: 10,
+          last_log_index: 10,
+        },
+        true,
+      ],
+      [
+        "stale URL over threshold",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 301,
+          last_applied: 10,
+          last_log_index: 10,
+        },
+        false,
+      ],
+      [
+        "null applied small log",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: null,
+          last_log_index: 10,
+        },
+        true,
+      ],
+      [
+        "null applied large log",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: null,
+          last_log_index: 2000,
+        },
+        false,
+      ],
+      [
+        "missing applied small log",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: undefined,
+          last_log_index: 10,
+        },
+        true,
+      ],
+      [
+        "missing applied large log",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: undefined,
+          last_log_index: 2000,
+        },
+        false,
+      ],
+      [
+        "numeric applied with null log",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: 10,
+          last_log_index: null,
+        },
+        false,
+      ],
+      [
+        "null applied and log",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: null,
+          last_log_index: null,
+        },
+        true,
+      ],
+      [
+        "lag below threshold",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: 10,
+          last_log_index: 1009,
+        },
+        true,
+      ],
+      [
+        "lag at threshold",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: 10,
+          last_log_index: 1010,
+        },
+        true,
+      ],
+      [
+        "lag above threshold",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: 10,
+          last_log_index: 1011,
+        },
+        false,
+      ],
+      [
+        "applied beyond log",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: 20,
+          last_log_index: 10,
+        },
+        false,
+      ],
+      [
+        "stale URL applied lag",
+        {
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          last_applied: 10,
+          last_log_index: 2000,
+        },
+        false,
+      ],
+    ];
+    for (const [name, cluster, expected] of cases) {
+      expect(auditDecisions(p, withCluster(cluster)).ok, name).toBe(expected);
+    }
+    const transient = auditDecisions(p, withCluster(cases[0][1]));
+    expect(transient.lines).toContain("INFO cluster_leader_startup_transient=present");
+    expect(() =>
+      normalizeBasic(
+        basic({ cluster_json: '{"role":"follower","last_log_index":"bad"}' }),
+        now,
+      ),
+    ).toThrow();
   });
   test("private exception requires container and explicit feature disable", () => {
     const p = policy(privatePolicy, hosts, hosts[0]);

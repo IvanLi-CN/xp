@@ -563,8 +563,8 @@ mod tests {
         },
         state::StoreInit,
     };
+    use openraft::async_runtime::Watch as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::watch;
     #[derive(Clone)]
     struct RecoveringRaft {
         inner: LocalRaft,
@@ -574,7 +574,7 @@ mod tests {
 
     async fn insert_join_operation(
         store: &Arc<Mutex<JsonSnapshotStore>>,
-        metrics: &openraft::RaftMetrics<u64, RaftNodeMeta>,
+        metrics: &crate::raft::types::RaftMetrics,
     ) {
         let raft_node_id = raft_node_id_from_ulid(xp_test_fixtures::identifier_ulid_b()).unwrap();
         store.lock().await.state_mut().membership_operations.insert(
@@ -600,7 +600,7 @@ mod tests {
         );
     }
     impl RaftFacade for RecoveringRaft {
-        fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+        fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
             self.inner.metrics()
         }
         fn client_write(
@@ -703,10 +703,11 @@ mod tests {
                         raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                     },
                 )]),
-            ),
+            )
+            .unwrap(),
         ));
         insert_join_operation(&store, &metrics).await;
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let calls = Arc::new(AtomicUsize::new(0));
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
@@ -791,7 +792,7 @@ mod tests {
         let mut metrics = openraft::RaftMetrics::new_initial(leader_id);
         metrics.state = openraft::ServerState::Leader;
         metrics.current_leader = Some(leader_id);
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let calls = Arc::new(AtomicUsize::new(0));
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
@@ -875,10 +876,11 @@ mod tests {
                         },
                     ),
                 ]),
-            ),
+            )
+            .unwrap(),
         ));
         insert_join_operation(&store, &metrics).await;
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let observed = Arc::new(AtomicUsize::new(0));
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
@@ -950,7 +952,7 @@ mod tests {
         metrics.state = openraft::ServerState::Leader;
         metrics.current_leader = Some(raft_id);
         insert_join_operation(&store, &metrics).await;
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
             add_learner_calls: Arc::new(AtomicUsize::new(0)),

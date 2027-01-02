@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 use crate::{
     raft::{
         app::RaftFacade,
-        types::{NodeId, NodeMeta, raft_node_id_from_ulid},
+        types::{NodeId, raft_node_id_from_ulid},
     },
     state::{
         DesiredStateCommand, MembershipOperation, MembershipOperationKind, MembershipOperationPhase,
@@ -234,7 +234,7 @@ fn confirmed_conflicts(target: NodeId, confirmed_unreachable: &[NodeId]) -> bool
 }
 
 async fn validate_unreachable_voter_eviction(
-    metrics: &openraft::RaftMetrics<NodeId, NodeMeta>,
+    metrics: &crate::raft::types::RaftMetrics,
     store: &Arc<Mutex<crate::state::JsonSnapshotStore>>,
     node_id: &str,
     raft_node_id: NodeId,

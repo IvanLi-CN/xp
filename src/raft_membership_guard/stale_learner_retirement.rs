@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 use crate::{
     raft::{
         app::RaftFacade,
-        types::{NodeId, NodeMeta, raft_node_id_from_ulid},
+        types::{NodeId, raft_node_id_from_ulid},
     },
     state::{
         DesiredStateCommand, MembershipOperation, MembershipOperationKind, MembershipOperationPhase,
@@ -132,7 +132,7 @@ async fn endpoint_snapshot_for_node(
 
 async fn validate_stale_learner_retirement(
     raft: &Arc<dyn RaftFacade>,
-    metrics: &openraft::RaftMetrics<NodeId, NodeMeta>,
+    metrics: &crate::raft::types::RaftMetrics,
     store: &Arc<Mutex<crate::state::JsonSnapshotStore>>,
     node_id: &str,
     raft_node_id: NodeId,

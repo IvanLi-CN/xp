@@ -494,8 +494,12 @@ mod tests {
                 cluster_id: xp_test_fixtures::primary_cluster_id().to_owned(),
                 node_id: xp_test_fixtures::primary_node_id().to_owned(),
                 role: "leader",
+                state: "leader",
                 leader_api_base_url: xp_test_fixtures::primary_api_url().to_owned(),
                 term: 1,
+                last_applied: None,
+                last_log_index: None,
+                leaderless_for_secs: None,
                 xp_version: "test".to_string(),
             },
             nodes_runtime: super::super::AdminNodesRuntimeResponse {

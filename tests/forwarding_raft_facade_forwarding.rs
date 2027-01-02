@@ -3,7 +3,7 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 use anyhow::Context as _;
 use tokio::{
     net::TcpListener,
-    sync::{Mutex, oneshot, watch},
+    sync::{Mutex, oneshot},
     task::JoinHandle,
     time::{Duration, Instant},
 };
@@ -23,7 +23,7 @@ use xp::{
         http_rpc::{RaftRpcState, build_raft_rpc_router},
         network_http::HttpNetworkFactory,
         runtime::start_raft,
-        types::{ClientResponse, TypeConfig},
+        types::ClientResponse,
     },
     reconcile::ReconcileHandle,
     state::{DesiredStateCommand, JsonSnapshotStore, StoreInit},
@@ -81,7 +81,7 @@ async fn spawn_server(listener: TcpListener, router: axum::Router) -> anyhow::Re
     })
 }
 
-async fn spawn_raft_rpc_server(raft: openraft::Raft<TypeConfig>) -> anyhow::Result<ServerHandle> {
+async fn spawn_raft_rpc_server(raft: xp::raft::types::Raft) -> anyhow::Result<ServerHandle> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .context("bind raft rpc listener")?;
@@ -108,7 +108,7 @@ fn store_init(
 }
 
 async fn wait_for_leader(
-    mut rx: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    mut rx: xp::raft::types::RaftMetricsReceiver,
     expected_leader: NodeId,
     timeout: Duration,
 ) -> anyhow::Result<()> {
@@ -136,7 +136,7 @@ async fn wait_for_leader(
 }
 
 async fn wait_for_leader_base_url(
-    mut rx: watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    mut rx: xp::raft::types::RaftMetricsReceiver,
     expected_leader: NodeId,
     timeout: Duration,
 ) -> anyhow::Result<String> {
@@ -412,6 +412,7 @@ async fn forwarding_raft_facade_client_write_forwards_to_leader() -> anyhow::Res
     let mesh_client = xp::control_plane_mesh::MeshAwareHttpClient::new(reqwest::Client::new());
     let forwarding = ForwardingRaftFacade::try_new(
         follower.raft(),
+        follower.metrics(),
         mesh_client,
         cluster_ca_key_pem
             .clone()
@@ -441,7 +442,7 @@ async fn forwarding_raft_facade_client_write_forwards_to_leader() -> anyhow::Res
         .client_write(cmd.clone())
         .await
         .expect_err("expected follower client_write to forward");
-    let Some(openraft::error::ClientWriteError::ForwardToLeader(_)) = err.api_error() else {
+    let Some(openraft::errors::ClientWriteError::ForwardToLeader(_)) = err.api_error() else {
         anyhow::bail!("expected ForwardToLeader error from follower, got {err}");
     };
 

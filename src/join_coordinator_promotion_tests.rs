@@ -8,7 +8,8 @@ use std::{
 };
 
 use chrono::Utc;
-use tokio::sync::{Mutex, watch};
+use openraft::async_runtime::Watch as _;
+use tokio::sync::Mutex;
 
 use super::reconcile_once;
 use crate::{
@@ -31,7 +32,7 @@ struct PromotionRevalidationRaft {
 }
 
 impl RaftFacade for PromotionRevalidationRaft {
-    fn metrics(&self) -> watch::Receiver<openraft::RaftMetrics<u64, RaftNodeMeta>> {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         self.inner.metrics()
     }
 
@@ -90,7 +91,7 @@ impl RaftFacade for PromotionRevalidationRaft {
 
 async fn insert_join_operation(
     store: &Arc<Mutex<JsonSnapshotStore>>,
-    metrics: &openraft::RaftMetrics<u64, RaftNodeMeta>,
+    metrics: &crate::raft::types::RaftMetrics,
 ) {
     let raft_node_id = raft_node_id_from_ulid(xp_test_fixtures::identifier_ulid_b()).unwrap();
     store.lock().await.state_mut().membership_operations.insert(
@@ -184,10 +185,11 @@ async fn promotion_revalidates_membership_after_learner_catch_up() {
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
     insert_join_operation(&store, &metrics).await;
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let revalidation_required = Arc::new(AtomicBool::new(false));
     let raft: Arc<dyn RaftFacade> = Arc::new(PromotionRevalidationRaft {
         inner: LocalRaft::new(store.clone(), rx),

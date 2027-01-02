@@ -2,9 +2,9 @@ use super::*;
 
 pub(super) async fn install(
     state_machine: &mut FileStateMachine,
-    meta: &SnapshotMeta<NodeId, NodeMeta>,
-    mut snapshot: Box<<TypeConfig as openraft::RaftTypeConfig>::SnapshotData>,
-) -> Result<(), openraft::StorageError<NodeId>> {
+    meta: &SnapshotMeta,
+    mut snapshot: std::io::Cursor<Vec<u8>>,
+) -> Result<(), std::io::Error> {
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
     let _ = snapshot.seek(std::io::SeekFrom::Start(0)).await;
     let mut buf = Vec::new();
@@ -123,7 +123,7 @@ pub(super) async fn install(
     write_bytes(&state_machine.paths.snapshot_data_json, &persisted_buf)
         .await
         .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-    write_json(&state_machine.paths.snapshot_meta_json, meta)
+    write_snapshot_meta(&state_machine.paths.snapshot_meta_json, meta)
         .await
         .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
     state_machine.inner.lock().await.snapshot_install_pending = false;

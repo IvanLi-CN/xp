@@ -168,7 +168,7 @@ async fn begin_restore_operation(
     state: &AppState,
     node: &crate::domain::Node,
     raft_node_id: RaftNodeId,
-    metrics: &openraft::RaftMetrics<RaftNodeId, crate::raft::types::NodeMeta>,
+    metrics: &crate::raft::types::RaftMetrics,
     custom_xmux: bool,
     extra_evidence: Option<&str>,
 ) -> Result<crate::state::MembershipOperation, ApiError> {

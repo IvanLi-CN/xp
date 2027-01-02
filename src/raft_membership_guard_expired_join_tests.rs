@@ -30,7 +30,8 @@ async fn expired_join_operation_is_terminalized_after_cleanup() {
                     raft_endpoint: xp_test_fixtures::primary_api_url().to_owned(),
                 },
             )]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
     {
@@ -71,7 +72,7 @@ async fn expired_join_operation_is_terminalized_after_cleanup() {
         );
     }
 
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     resume_membership_operations_once(raft, store.clone())
         .await
@@ -141,7 +142,8 @@ async fn expired_join_operation_blocks_when_learner_remains() {
                     },
                 ),
             ]),
-        ),
+        )
+        .unwrap(),
     ));
     let expected_membership = membership_revision(&metrics).unwrap();
     {
@@ -183,7 +185,7 @@ async fn expired_join_operation_blocks_when_learner_remains() {
         );
     }
 
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     resume_membership_operations_once(raft, store.clone())
         .await

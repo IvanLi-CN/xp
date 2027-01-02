@@ -8,9 +8,10 @@ use std::{
 };
 
 use anyhow::Context;
+use openraft::async_runtime::WatchReceiver as _;
 use serde::Deserialize;
 
-use super::{TypeConfig, storage::StorePaths};
+use super::storage::StorePaths;
 
 const VIRTUAL_LAN_COMMAND_TYPES: &[&str] = &[
     "create_virtual_lan",
@@ -146,7 +147,7 @@ pub(crate) async fn inspect_async(data_dir: &Path) -> anyhow::Result<VirtualLanR
 
 /// Compacts only Raft entries covered by a durable newer snapshot without rewriting state.
 pub(crate) async fn prepare(
-    raft: &openraft::Raft<TypeConfig>,
+    raft: &crate::raft::types::Raft,
     data_dir: &Path,
     residue: VirtualLanResidue,
 ) -> anyhow::Result<()> {
@@ -159,7 +160,7 @@ pub(crate) async fn prepare(
     }
     let applied = raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .last_applied
         .context("Raft state is not applied")?;
     let index = applied

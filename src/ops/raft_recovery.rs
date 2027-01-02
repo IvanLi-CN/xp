@@ -8,13 +8,23 @@ use std::path::Path;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedStateMachineMeta {
-    last_applied: Option<openraft::LogId<crate::raft::types::NodeId>>,
-    last_membership:
-        openraft::StoredMembership<crate::raft::types::NodeId, crate::raft::types::NodeMeta>,
+    last_applied: Option<crate::raft::types::LogId>,
+    last_membership: crate::raft::types::StoredMembership,
     #[serde(default)]
     mesh_state_applied: Option<bool>,
     #[serde(default)]
     snapshot_install_pending: bool,
+}
+
+pub(crate) fn rewrite_snapshot_meta(
+    raw: &[u8],
+    last_membership: &crate::raft::types::StoredMembership,
+) -> Result<Vec<u8>, String> {
+    let mut snap: crate::raft::types::SnapshotMeta =
+        serde_json::from_slice(raw).map_err(|e| format!("parse current_meta.json: {e}"))?;
+    snap.last_membership = last_membership.clone();
+    crate::raft::storage::file::snapshot_meta_json_bytes(&snap)
+        .map_err(|e| format!("serialize current_meta.json: {e}"))
 }
 
 pub(crate) fn read_persisted_state(
@@ -78,13 +88,10 @@ pub(crate) fn plan_retired_desired_state(
 }
 
 fn recover_single_node_membership(
-    old: &openraft::StoredMembership<crate::raft::types::NodeId, crate::raft::types::NodeMeta>,
+    old: &crate::raft::types::StoredMembership,
     raft_node_id: crate::raft::types::NodeId,
     desired_self_meta: crate::raft::types::NodeMeta,
-) -> Result<
-    openraft::StoredMembership<crate::raft::types::NodeId, crate::raft::types::NodeMeta>,
-    ExitError,
-> {
+) -> Result<crate::raft::types::StoredMembership, ExitError> {
     let had_self = old.nodes().any(|(id, _node)| *id == raft_node_id);
     if !had_self {
         return Err(ExitError::new(
@@ -100,8 +107,16 @@ fn recover_single_node_membership(
     let mut voters = BTreeSet::new();
     voters.insert(raft_node_id);
 
-    let membership = openraft::Membership::new(vec![voters], nodes);
-    Ok(openraft::StoredMembership::new(*old.log_id(), membership))
+    let membership = openraft::Membership::new(vec![voters], nodes).map_err(|error| {
+        ExitError::new(
+            5,
+            format!("raft_recovery_error: build recovered membership: {error}"),
+        )
+    })?;
+    Ok(crate::raft::types::StoredMembership::new(
+        *old.log_id(),
+        membership,
+    ))
 }
 
 pub async fn run(paths: Paths, args: XpRecoverSingleNodeArgs) -> Result<(), ExitError> {
@@ -298,26 +313,9 @@ pub async fn run(paths: Paths, args: XpRecoverSingleNodeArgs) -> Result<(), Exit
                 ),
             )
         })?;
-        let mut snap: openraft::SnapshotMeta<
-            crate::raft::types::NodeId,
-            crate::raft::types::NodeMeta,
-        > = serde_json::from_slice(&raw_snap).map_err(|e| {
-            ExitError::new(
-                5,
-                format!("raft_recovery_error: parse current_meta.json: {e}"),
-            )
-        })?;
-        snap.last_membership = sm.last_membership.clone();
-        fs::write(
-            &store_paths.snapshot_meta_json,
-            serde_json::to_vec_pretty(&snap).map_err(|e| {
-                ExitError::new(
-                    5,
-                    format!("raft_recovery_error: serialize current_meta.json: {e}"),
-                )
-            })?,
-        )
-        .map_err(|e| {
+        let snapshot_meta_bytes = rewrite_snapshot_meta(&raw_snap, &sm.last_membership)
+            .map_err(|e| ExitError::new(5, format!("raft_recovery_error: {e}")))?;
+        fs::write(&store_paths.snapshot_meta_json, snapshot_meta_bytes).map_err(|e| {
             ExitError::new(
                 5,
                 format!(
@@ -353,6 +351,7 @@ pub async fn run(paths: Paths, args: XpRecoverSingleNodeArgs) -> Result<(), Exit
 #[cfg(test)]
 mod recover_single_node_tests {
     use super::*;
+    use openraft::vote::RaftLeaderId as _;
 
     #[test]
     fn recover_single_node_membership_shrinks_voters_and_updates_self_meta() {
@@ -379,9 +378,10 @@ mod recover_single_node_tests {
             ),
         ]);
 
-        let membership = openraft::Membership::new(vec![voters], nodes);
-        let log_id = openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 10);
-        let stored = openraft::StoredMembership::new(Some(log_id), membership);
+        let membership = openraft::Membership::new(vec![voters], nodes).unwrap();
+        let log_id =
+            crate::raft::types::LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 10);
+        let stored = crate::raft::types::StoredMembership::new(Some(log_id), membership);
 
         let desired = crate::raft::types::NodeMeta {
             name: "node-2-new".to_string(),

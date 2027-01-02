@@ -8,7 +8,7 @@ use crate::{
     join_session::{JoinSession, JoinSessionStatus},
     raft::{
         app::RaftFacade,
-        types::{NodeId, NodeMeta, raft_node_id_from_ulid},
+        types::{NodeId, raft_node_id_from_ulid},
     },
     state::{
         DesiredStateCommand, MembershipOperation, MembershipOperationKind, MembershipOperationPhase,
@@ -118,7 +118,7 @@ pub async fn begin_stale_learner_recovery(
 
 async fn validate_stale_learner_recovery(
     raft: &Arc<dyn RaftFacade>,
-    metrics: &openraft::RaftMetrics<NodeId, NodeMeta>,
+    metrics: &crate::raft::types::RaftMetrics,
     store: &Arc<Mutex<crate::state::JsonSnapshotStore>>,
     node_id: &str,
     raft_node_id: NodeId,

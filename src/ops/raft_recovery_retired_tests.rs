@@ -1,6 +1,9 @@
-use super::raft_recovery::{plan_retired_desired_state, read_persisted_state};
+use super::raft_recovery::{
+    plan_retired_desired_state, read_persisted_state, rewrite_snapshot_meta,
+};
 use crate::domain::{Endpoint, Node};
 use crate::state::PersistedState;
+use openraft::vote::RaftLeaderId as _;
 
 fn empty_state() -> PersistedState {
     serde_json::from_value(serde_json::json!({
@@ -154,4 +157,35 @@ fn missing_persisted_state_fails_closed() {
     let storage = crate::state::history_storage::HistoryStorage::open(temp.path());
 
     assert!(read_persisted_state(&storage).is_err());
+}
+
+#[test]
+fn single_node_recovery_preserves_derived_snapshot_id() {
+    let last_log_id =
+        crate::raft::types::LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 7);
+    let membership = crate::raft::types::StoredMembership::new(
+        Some(last_log_id),
+        openraft::Membership::new(
+            vec![std::collections::BTreeSet::from([1u64])],
+            std::collections::BTreeMap::from([(1u64, crate::raft::types::NodeMeta::default())]),
+        )
+        .unwrap(),
+    );
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "last_log_id": last_log_id,
+        "last_membership": crate::raft::types::StoredMembership::default(),
+        "snapshot_id": "snapshot-7",
+    }))
+    .unwrap();
+
+    let rewritten = rewrite_snapshot_meta(&raw, &membership).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+    assert_eq!(value["snapshot_id"], "snapshot-7");
+    assert_eq!(
+        value["last_membership"],
+        serde_json::to_value(&membership).unwrap()
+    );
+    let parsed: crate::raft::types::SnapshotMeta = serde_json::from_slice(&rewritten).unwrap();
+    assert_eq!(parsed.last_log_id, Some(last_log_id));
+    assert_eq!(parsed.last_membership, membership);
 }

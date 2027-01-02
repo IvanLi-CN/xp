@@ -1,18 +1,18 @@
 use std::{path::Path, sync::Arc};
 
 use openraft::RaftSnapshotBuilder;
+use openraft::vote::RaftLeaderId as _;
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc};
 
 use super::*;
 use crate::{
-    domain::{
-        Endpoint, EndpointKind, Node, NodeQuotaReset, QuotaResetSource, User, UserQuotaReset,
-    },
+    domain::EndpointKind,
     reconcile::ReconcileRequest,
-    state::{JsonSnapshotStore, StoreInit, UserNodeQuotaConfig},
+    state::{JsonSnapshotStore, StoreInit},
 };
 
+mod snapshot_migration;
 mod wal_memory;
 mod xmux;
 
@@ -26,8 +26,8 @@ fn test_store_init(tmp_dir: &Path) -> StoreInit {
     }
 }
 
-fn build_entry(cmd: DesiredStateCommand, index: u64) -> openraft::impls::Entry<TypeConfig> {
-    let log_id = LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
+fn build_entry(cmd: DesiredStateCommand, index: u64) -> crate::raft::types::Entry {
+    let log_id = LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), index);
     openraft::impls::Entry {
         log_id,
         payload: EntryPayload::Normal(cmd),
@@ -35,8 +35,8 @@ fn build_entry(cmd: DesiredStateCommand, index: u64) -> openraft::impls::Entry<T
 }
 
 fn build_retired_grant_group_raw_entry(index: u64, cmd_type: &str) -> serde_json::Value {
-    let log_id = LogId::new(openraft::CommittedLeaderId::new(1, 1), index);
-    let mut raw_entry = serde_json::to_value(openraft::impls::Entry::<TypeConfig> {
+    let log_id = LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), index);
+    let mut raw_entry = serde_json::to_value(crate::raft::types::Entry {
         log_id,
         payload: EntryPayload::Blank,
     })
@@ -89,7 +89,9 @@ async fn upsert_endpoint_change_requests_rebuild_inbound() {
         },
         1,
     );
-    state_machine.apply(vec![entry]).await.unwrap();
+    apply_entries(&mut state_machine, vec![entry])
+        .await
+        .unwrap();
 
     let mut requests = Vec::new();
     while let Ok(req) = rx.try_recv() {
@@ -115,13 +117,15 @@ async fn apply_mesh_switch_publishes_gate_before_reconcile_runs() {
         .unwrap();
 
     assert!(gate.load(std::sync::atomic::Ordering::Acquire));
-    state_machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::SetMeshEnabled { enabled: false },
             1,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
 
     assert!(!gate.load(std::sync::atomic::Ordering::Acquire));
     assert!(!store.lock().await.state().mesh_enabled);
@@ -141,12 +145,14 @@ async fn authoritative_normal_apply_does_not_queue_mesh_gate_writer() {
     let state_machine_inner = state_machine.inner.clone();
 
     let mut apply = tokio::spawn(async move {
-        state_machine
-            .apply(vec![build_entry(
+        apply_entries(
+            &mut state_machine,
+            vec![build_entry(
                 DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
                 1,
-            )])
-            .await
+            )],
+        )
+        .await
     });
     tokio::task::yield_now().await;
 
@@ -187,23 +193,27 @@ async fn ordinary_command_releases_fresh_join_mesh_gate_once_authenticated() {
         .await
         .unwrap();
 
-    state_machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
             1,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
 
     assert!(gate.load(std::sync::atomic::Ordering::Acquire));
 
-    state_machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::SetMeshEnabled { enabled: false },
             2,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
     assert!(!gate.load(std::sync::atomic::Ordering::Acquire));
 }
 
@@ -226,27 +236,27 @@ async fn rejected_normal_command_still_releases_fresh_join_mesh_gate() {
             json!({"reality": xp_test_fixtures::endpoint_reality()}),
         )
         .unwrap();
-    let mut state_machine = FileStateMachine::open(tmp.path(), store, reconcile.clone())
+    let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
 
-    let responses = state_machine
-        .apply(vec![build_entry(
+    let node_id_for_command = node_id.clone();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::DeleteNode {
-                node_id,
+                node_id: node_id_for_command,
                 delete_endpoints: false,
                 expected_endpoint_ids: Vec::new(),
                 join_session: None,
             },
             1,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
 
-    assert!(matches!(
-        responses.as_slice(),
-        [ClientResponse::Err { status: 409, .. }]
-    ));
+    assert!(store.lock().await.state().nodes.contains_key(&node_id));
     assert!(gate.load(std::sync::atomic::Ordering::Acquire));
 }
 
@@ -259,13 +269,15 @@ async fn applied_state_releases_mesh_gate_after_a_caught_up_restart() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
             1,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
     reconcile.hold_mesh_gate_until_raft_state().await;
     drop(state_machine);
 
@@ -284,10 +296,13 @@ async fn applied_state_releases_mesh_gate_after_a_caught_up_restart() {
 async fn membership_and_blank_entries_keep_a_fresh_join_mesh_gate_closed() {
     for payload in [
         EntryPayload::Blank,
-        EntryPayload::Membership(openraft::Membership::new(
-            vec![std::collections::BTreeSet::from([1])],
-            std::collections::BTreeMap::new(),
-        )),
+        EntryPayload::Membership(
+            openraft::Membership::new(
+                vec![std::collections::BTreeSet::from([1])],
+                std::collections::BTreeMap::from([(1u64, crate::raft::types::NodeMeta::default())]),
+            )
+            .unwrap(),
+        ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let reconcile = ReconcileHandle::noop();
@@ -297,13 +312,15 @@ async fn membership_and_blank_entries_keep_a_fresh_join_mesh_gate_closed() {
         let mut state_machine = FileStateMachine::open(tmp.path(), store, reconcile.clone())
             .await
             .unwrap();
-        state_machine
-            .apply(vec![openraft::impls::Entry {
-                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+        apply_entries(
+            &mut state_machine,
+            vec![openraft::impls::Entry {
+                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
                 payload,
-            }])
-            .await
-            .unwrap();
+            }],
+        )
+        .await
+        .unwrap();
         assert!(
             !reconcile
                 .mesh_gate()
@@ -322,28 +339,38 @@ async fn membership_then_state_entry_releases_a_fresh_join_mesh_gate() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store, reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(vec![openraft::impls::Entry {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
-            payload: EntryPayload::Membership(openraft::Membership::new(
-                vec![std::collections::BTreeSet::from([1])],
-                std::collections::BTreeMap::new(),
-            )),
-        }])
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+            payload: EntryPayload::Membership(
+                openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([1])],
+                    std::collections::BTreeMap::from([(
+                        1u64,
+                        crate::raft::types::NodeMeta::default(),
+                    )]),
+                )
+                .unwrap(),
+            ),
+        }],
+    )
+    .await
+    .unwrap();
     assert!(
         !reconcile
             .mesh_gate()
             .load(std::sync::atomic::Ordering::Acquire)
     );
-    state_machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
             2,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
     assert!(
         reconcile
             .mesh_gate()
@@ -361,16 +388,24 @@ async fn legacy_state_machine_meta_keeps_membership_only_restart_closed() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(vec![openraft::impls::Entry {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
-            payload: EntryPayload::Membership(openraft::Membership::new(
-                vec![std::collections::BTreeSet::from([1])],
-                std::collections::BTreeMap::new(),
-            )),
-        }])
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+            payload: EntryPayload::Membership(
+                openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([1])],
+                    std::collections::BTreeMap::from([(
+                        1u64,
+                        crate::raft::types::NodeMeta::default(),
+                    )]),
+                )
+                .unwrap(),
+            ),
+        }],
+    )
+    .await
+    .unwrap();
     let paths = StorePaths::new(tmp.path());
     let mut meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&paths.sm_meta_json).unwrap()).unwrap();
@@ -403,24 +438,34 @@ async fn legacy_state_machine_meta_keeps_blank_only_restart_closed() {
                 .await
                 .unwrap();
         if with_membership {
-            state_machine
-                .apply(vec![openraft::impls::Entry {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
-                    payload: EntryPayload::Membership(openraft::Membership::new(
-                        vec![std::collections::BTreeSet::from([1])],
-                        std::collections::BTreeMap::new(),
-                    )),
-                }])
-                .await
-                .unwrap();
-        }
-        state_machine
-            .apply(vec![openraft::impls::Entry {
-                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 2),
-                payload: EntryPayload::Blank,
-            }])
+            apply_entries(
+                &mut state_machine,
+                vec![openraft::impls::Entry {
+                    log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+                    payload: EntryPayload::Membership(
+                        openraft::Membership::new(
+                            vec![std::collections::BTreeSet::from([1])],
+                            std::collections::BTreeMap::from([(
+                                1u64,
+                                crate::raft::types::NodeMeta::default(),
+                            )]),
+                        )
+                        .unwrap(),
+                    ),
+                }],
+            )
             .await
             .unwrap();
+        }
+        apply_entries(
+            &mut state_machine,
+            vec![openraft::impls::Entry {
+                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 2),
+                payload: EntryPayload::Blank,
+            }],
+        )
+        .await
+        .unwrap();
         let paths = StorePaths::new(tmp.path());
         let mut meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&paths.sm_meta_json).unwrap()).unwrap();
@@ -428,10 +473,12 @@ async fn legacy_state_machine_meta_keeps_blank_only_restart_closed() {
         std::fs::write(&paths.sm_meta_json, serde_json::to_vec(&meta).unwrap()).unwrap();
         std::fs::write(
             &paths.snapshot_meta_json,
-            serde_json::to_vec(&SnapshotMeta::<NodeId, NodeMeta> {
-                last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 2)),
+            serde_json::to_vec(&SnapshotMeta {
+                last_log_id: Some(LogId::new(
+                    openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+                    2,
+                )),
                 last_membership: StoredMembership::default(),
-                snapshot_id: "local-build-only".to_string(),
             })
             .unwrap(),
         )
@@ -460,23 +507,33 @@ async fn legacy_state_machine_meta_keeps_wal_only_restart_closed() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(vec![openraft::impls::Entry {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
-            payload: EntryPayload::Membership(openraft::Membership::new(
-                vec![std::collections::BTreeSet::from([1])],
-                std::collections::BTreeMap::new(),
-            )),
-        }])
-        .await
-        .unwrap();
-    state_machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+            payload: EntryPayload::Membership(
+                openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([1])],
+                    std::collections::BTreeMap::from([(
+                        1u64,
+                        crate::raft::types::NodeMeta::default(),
+                    )]),
+                )
+                .unwrap(),
+            ),
+        }],
+    )
+    .await
+    .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
             2,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
     let paths = StorePaths::new(tmp.path());
     std::fs::write(
         &paths.wal_json,
@@ -518,13 +575,15 @@ async fn legacy_state_machine_meta_reopens_from_authenticated_snapshot_after_wal
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
             DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
             2,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
 
     let mut builder = state_machine.get_snapshot_builder().await;
     builder.build_snapshot().await.unwrap();
@@ -532,7 +591,10 @@ async fn legacy_state_machine_meta_reopens_from_authenticated_snapshot_after_wal
     std::fs::write(
         &paths.wal_json,
         serde_json::to_vec(&PersistedWal {
-            last_purged_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 2)),
+            last_purged_log_id: Some(LogId::new(
+                openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+                2,
+            )),
             entries: Vec::new(),
         })
         .unwrap(),
@@ -565,20 +627,25 @@ async fn legacy_state_machine_meta_keeps_blank_snapshot_closed() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(vec![openraft::impls::Entry {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 2),
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 2),
             payload: EntryPayload::Blank,
-        }])
-        .await
-        .unwrap();
+        }],
+    )
+    .await
+    .unwrap();
     let mut builder = state_machine.get_snapshot_builder().await;
     builder.build_snapshot().await.unwrap();
     let paths = StorePaths::new(tmp.path());
     std::fs::write(
         &paths.wal_json,
         serde_json::to_vec(&PersistedWal {
-            last_purged_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 2)),
+            last_purged_log_id: Some(LogId::new(
+                openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+                2,
+            )),
             entries: Vec::new(),
         })
         .unwrap(),
@@ -603,10 +670,12 @@ async fn legacy_state_machine_meta_keeps_blank_snapshot_closed() {
 
 #[test]
 fn snapshot_payload_metadata_mismatch_is_rejected() {
-    let meta = SnapshotMeta::<NodeId, NodeMeta> {
-        last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(2, 7), 11)),
+    let meta = SnapshotMeta {
+        last_log_id: Some(LogId::new(
+            openraft::impls::leader_id_adv::LeaderId::new(2, 7),
+            11,
+        )),
         last_membership: StoredMembership::default(),
-        snapshot_id: "snapshot-11".to_string(),
     };
     let payload = serde_json::json!({
         "state": {},
@@ -620,10 +689,9 @@ fn snapshot_payload_metadata_mismatch_is_rejected() {
 
 #[test]
 fn authenticated_snapshot_requires_identity_fields() {
-    let meta = SnapshotMeta::<NodeId, NodeMeta> {
+    let meta = SnapshotMeta {
         last_log_id: None,
         last_membership: StoredMembership::default(),
-        snapshot_id: "snapshot-authenticated".to_string(),
     };
     let bytes = serde_json::to_vec(&json!({
         "state": {},
@@ -645,12 +713,11 @@ async fn install_snapshot_with_false_marker_keeps_mesh_gate_closed() {
     let meta = SnapshotMeta {
         last_log_id: None,
         last_membership: StoredMembership::default(),
-        snapshot_id: "snapshot-false-marker".to_string(),
     };
     let bytes = serde_json::to_vec(&json!({
         "state": snapshot_state,
         "mesh_state_applied": false,
-        "snapshot_id": meta.snapshot_id,
+        "snapshot_id": super::legacy_mesh::snapshot_identity(&meta),
         "last_log_id": meta.last_log_id,
     }))
     .unwrap();
@@ -659,7 +726,7 @@ async fn install_snapshot_with_false_marker_keeps_mesh_gate_closed() {
         .unwrap();
 
     state_machine
-        .install_snapshot(&meta, Box::new(std::io::Cursor::new(bytes)))
+        .install_snapshot(&meta, std::io::Cursor::new(bytes))
         .await
         .unwrap();
 
@@ -727,13 +794,15 @@ async fn normal_apply_clears_pending_snapshot_marker_for_later_restart() {
     let mut restarted = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    restarted
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut restarted,
+        vec![build_entry(
             DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
             1,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
     drop(restarted);
 
     let mut reopened = FileStateMachine::open(tmp.path(), store, reconcile.clone())
@@ -766,139 +835,16 @@ async fn install_snapshot_publishes_mesh_gate_before_reconcile_runs() {
     let meta = SnapshotMeta {
         last_log_id: None,
         last_membership: StoredMembership::default(),
-        snapshot_id: "snapshot-mesh-gate".to_string(),
     };
 
     assert!(gate.load(std::sync::atomic::Ordering::Acquire));
     state_machine
-        .install_snapshot(&meta, Box::new(std::io::Cursor::new(bytes)))
+        .install_snapshot(&meta, std::io::Cursor::new(bytes))
         .await
         .unwrap();
 
     assert!(!gate.load(std::sync::atomic::Ordering::Acquire));
     assert!(!store.lock().await.state().mesh_enabled);
-}
-
-#[tokio::test]
-async fn install_snapshot_migrates_legacy_grants_state_to_v10() {
-    let tmp = tempfile::tempdir().unwrap();
-    let reconcile = ReconcileHandle::noop();
-    let store = JsonSnapshotStore::load_or_init(test_store_init(tmp.path())).unwrap();
-    let store = Arc::new(Mutex::new(store));
-    let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile)
-        .await
-        .unwrap();
-
-    let node = Node {
-        node_id: xp_test_fixtures::label_node1().to_owned(),
-        node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
-        access_host: xp_test_fixtures::host_fixture465().to_owned(),
-        api_base_url: xp_test_fixtures::url_loopback62416().to_owned(),
-        quota_limit_bytes: 0,
-        quota_reset: NodeQuotaReset::default(),
-    };
-    let endpoint = Endpoint {
-        endpoint_id: xp_test_fixtures::label_endpoint1().to_owned(),
-        node_id: xp_test_fixtures::label_node1().to_owned(),
-        tag: xp_test_fixtures::endpoint_tag_fixture480().to_owned(),
-        kind: EndpointKind::Ss2022_2022Blake3Aes128Gcm,
-        port: 8388,
-        meta: json!({}),
-    };
-    let user = User {
-        user_id: "user_1".to_string(),
-        display_name: "alice".to_string(),
-        subscription_token: xp_test_fixtures::label_sub1().to_owned(),
-        credential_epoch: 0,
-        priority_tier: Default::default(),
-        quota_reset: UserQuotaReset::default(),
-    };
-
-    let legacy_snapshot = json!({
-        "state": {
-            "schema_version": 9,
-            "nodes": {
-                node.node_id.clone(): node,
-            },
-            "endpoints": {
-                endpoint.endpoint_id.clone(): endpoint,
-            },
-            "users": {
-                user.user_id.clone(): user,
-            },
-            "grants": {
-                "grant_1": {
-                    "grant_id": "grant_1",
-                    "user_id": "user_1",
-                    "endpoint_id": "endpoint_1",
-                    "enabled": true,
-                },
-            },
-            "user_node_quotas": {
-                "user_1": {
-                    "node_1": UserNodeQuotaConfig {
-                        quota_limit_bytes: Some(100 * 1024 * 1024 * 1024),
-                        quota_reset_source: QuotaResetSource::User,
-                    }
-                }
-            }
-        }
-    });
-
-    let bytes = serde_json::to_vec_pretty(&legacy_snapshot).unwrap();
-    let meta = SnapshotMeta {
-        last_log_id: None,
-        last_membership: StoredMembership::default(),
-        snapshot_id: "snapshot-test".to_string(),
-    };
-
-    state_machine
-        .install_snapshot(&meta, Box::new(std::io::Cursor::new(bytes)))
-        .await
-        .unwrap();
-
-    let store = store.lock().await;
-    assert_eq!(store.state().schema_version, crate::state::SCHEMA_VERSION);
-    assert!(store.state().user_node_quotas.is_empty());
-    assert!(
-        store
-            .state()
-            .node_user_endpoint_memberships
-            .iter()
-            .any(|m| m.user_id == "user_1"
-                && m.endpoint_id == "endpoint_1"
-                && m.node_id == "node_1")
-    );
-}
-
-#[tokio::test]
-async fn install_snapshot_blocks_reverse_mesh_schema_rollback() {
-    let tmp = tempfile::tempdir().unwrap();
-    let reconcile = ReconcileHandle::noop();
-    let store = JsonSnapshotStore::load_or_init(test_store_init(tmp.path())).unwrap();
-    let store = Arc::new(Mutex::new(store));
-    {
-        let mut guard = store.lock().await;
-        guard.state_mut().reverse_mesh_epoch = 7;
-    }
-    let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile)
-        .await
-        .unwrap();
-    let mut old_state = store.lock().await.state().clone();
-    old_state.schema_version = crate::state::SCHEMA_VERSION - 1;
-    old_state.reverse_mesh_epoch = 0;
-    let bytes = serde_json::to_vec(&json!({ "state": old_state })).unwrap();
-    let meta = SnapshotMeta {
-        last_log_id: None,
-        last_membership: StoredMembership::default(),
-        snapshot_id: "snapshot-reverse-rollback".to_string(),
-    };
-
-    let error = state_machine
-        .install_snapshot(&meta, Box::new(std::io::Cursor::new(bytes)))
-        .await
-        .expect_err("old schema must not replace an active reverse epoch");
-    assert!(error.to_string().contains("schema rollback is blocked"));
 }
 
 #[tokio::test]
@@ -924,8 +870,11 @@ async fn read_wal_with_compat_rejects_unapplied_retired_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let wal_path = tmp.path().join("wal.json");
     let raw_entry = build_retired_grant_group_raw_entry(5, "create_grant_group");
-    let last_purged_log_id =
-        serde_json::to_value(LogId::new(openraft::CommittedLeaderId::new(1, 1), 5)).unwrap();
+    let last_purged_log_id = serde_json::to_value(LogId::new(
+        openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+        5,
+    ))
+    .unwrap();
     let raw = serde_json::to_vec(&json!({
         "last_purged_log_id": last_purged_log_id,
         "entries": [raw_entry]
@@ -942,8 +891,11 @@ async fn read_wal_with_compat_rejects_unpurged_retired_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let wal_path = tmp.path().join("wal.json");
     let raw_entry = build_retired_grant_group_raw_entry(5, "replace_grant_group");
-    let last_purged_log_id =
-        serde_json::to_value(LogId::new(openraft::CommittedLeaderId::new(1, 1), 4)).unwrap();
+    let last_purged_log_id = serde_json::to_value(LogId::new(
+        openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+        4,
+    ))
+    .unwrap();
     let raw = serde_json::to_vec(&json!({
         "last_purged_log_id": last_purged_log_id,
         "entries": [raw_entry]
@@ -960,8 +912,11 @@ async fn read_wal_with_compat_rewrites_purged_retired_entry_to_blank() {
     let tmp = tempfile::tempdir().unwrap();
     let wal_path = tmp.path().join("wal.json");
     let raw_entry = build_retired_grant_group_raw_entry(5, "delete_grant_group");
-    let last_purged_log_id =
-        serde_json::to_value(LogId::new(openraft::CommittedLeaderId::new(1, 1), 5)).unwrap();
+    let last_purged_log_id = serde_json::to_value(LogId::new(
+        openraft::impls::leader_id_adv::LeaderId::new(1, 1),
+        5,
+    ))
+    .unwrap();
     let raw = serde_json::to_vec(&json!({
         "last_purged_log_id": last_purged_log_id,
         "entries": [raw_entry]

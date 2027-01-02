@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use anyhow::Context as _;
+use openraft::async_runtime::WatchReceiver as _;
 use tokio::{
     net::TcpListener,
     sync::{Mutex, oneshot},
@@ -51,9 +52,7 @@ impl RpcServerHandle {
     }
 }
 
-async fn spawn_raft_rpc_server(
-    raft: openraft::Raft<TypeConfig>,
-) -> anyhow::Result<RpcServerHandle> {
+async fn spawn_raft_rpc_server(raft: xp::raft::types::Raft) -> anyhow::Result<RpcServerHandle> {
     spawn_raft_rpc_router(build_raft_rpc_router(RaftRpcState {
         raft,
         reconcile: ReconcileHandle::noop(),
@@ -150,7 +149,7 @@ fn store_init(data_dir: &Path, bootstrap_node_id: String, node_name: String) -> 
 }
 
 async fn wait_for_leader(
-    mut rx: tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    mut rx: xp::raft::types::RaftMetricsReceiver,
     expected_leader: NodeId,
     timeout: Duration,
 ) -> anyhow::Result<()> {
@@ -178,7 +177,7 @@ async fn wait_for_leader(
 }
 
 async fn wait_for_voter(
-    mut rx: tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, NodeMeta>>,
+    mut rx: xp::raft::types::RaftMetricsReceiver,
     voter_id: NodeId,
     timeout: Duration,
 ) -> anyhow::Result<()> {
@@ -220,10 +219,7 @@ async fn wait_for_user(
     }
 }
 
-async fn wait_for_snapshot(
-    raft: &openraft::Raft<TypeConfig>,
-    timeout: Duration,
-) -> anyhow::Result<()> {
+async fn wait_for_snapshot(raft: &xp::raft::types::Raft, timeout: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         match raft.get_snapshot().await {
@@ -247,13 +243,13 @@ async fn wait_for_snapshot(
 }
 
 async fn wait_for_snapshot_completion(
-    raft: &openraft::Raft<TypeConfig>,
-    expected: &Option<openraft::LogId<NodeId>>,
+    raft: &xp::raft::types::Raft,
+    expected: &Option<xp::raft::types::LogId>,
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let metrics = raft.metrics().borrow().clone();
+        let metrics = raft.metrics().borrow_watched().clone();
         if metrics.snapshot.as_ref() == expected.as_ref() {
             return Ok(());
         }
@@ -270,13 +266,13 @@ async fn wait_for_snapshot_completion(
 }
 
 async fn wait_for_applied_after(
-    raft: &openraft::Raft<TypeConfig>,
-    previous: &Option<openraft::LogId<NodeId>>,
+    raft: &xp::raft::types::Raft,
+    previous: &Option<xp::raft::types::LogId>,
     timeout: Duration,
-) -> anyhow::Result<Option<openraft::LogId<NodeId>>> {
+) -> anyhow::Result<Option<xp::raft::types::LogId>> {
     let deadline = Instant::now() + timeout;
     loop {
-        let last_applied = raft.metrics().borrow().last_applied;
+        let last_applied = raft.metrics().borrow_watched().last_applied;
         if last_applied.as_ref() > previous.as_ref() {
             return Ok(last_applied);
         }
@@ -467,11 +463,14 @@ async fn signed_snapshot_admission_rejects_before_openraft_and_retries_successfu
         .context("source snapshot missing")?;
     let snapshot_log_id = snapshot.meta.last_log_id;
     wait_for_snapshot_completion(&source.raft(), &snapshot_log_id, Duration::from_secs(10)).await?;
-    let snapshot_request = openraft::raft::InstallSnapshotRequest::<TypeConfig> {
+    let snapshot_request = openraft_legacy::network_v1::InstallSnapshotRequest::<TypeConfig> {
         vote: openraft::Vote::new_committed(1, 1),
-        meta: snapshot.meta,
+        meta: openraft_legacy::network_v1::SnapshotMeta::new(
+            snapshot.meta,
+            "snapshot-test".to_string(),
+        ),
         offset: 0,
-        data: (*snapshot.snapshot).into_inner(),
+        data: snapshot.snapshot.into_inner(),
         done: true,
     };
     let body = serde_json::to_vec(&snapshot_request).context("encode snapshot request")?;
@@ -590,11 +589,14 @@ async fn signed_snapshot_admission_rejects_before_openraft_and_retries_successfu
         .await
         .context("read cancellation snapshot")?
         .context("cancellation snapshot missing")?;
-    let cancellation_request = openraft::raft::InstallSnapshotRequest::<TypeConfig> {
+    let cancellation_request = openraft_legacy::network_v1::InstallSnapshotRequest::<TypeConfig> {
         vote: openraft::Vote::new_committed(1, 1),
-        meta: cancellation_snapshot.meta,
+        meta: openraft_legacy::network_v1::SnapshotMeta::new(
+            cancellation_snapshot.meta,
+            "snapshot-cancellation".to_string(),
+        ),
         offset: 0,
-        data: (*cancellation_snapshot.snapshot).into_inner(),
+        data: cancellation_snapshot.snapshot.into_inner(),
         done: true,
     };
     let cancellation_rpc = spawn_raft_rpc_router(build_raft_rpc_router(RaftRpcState {
@@ -784,7 +786,7 @@ async fn run_raft_cluster_replication_smoke(node_count: usize) -> anyhow::Result
             assert!(
                 !m.membership_config
                     .membership()
-                    .learner_ids()
+                    .non_write_voter_ids()
                     .any(|id| id == node_id)
             );
         }

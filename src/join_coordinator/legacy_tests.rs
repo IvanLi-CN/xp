@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, watch};
+use openraft::async_runtime::Watch as _;
+use tokio::sync::Mutex;
 
 use crate::{
     join_coordinator::migrate_one_legacy_join_session,
@@ -44,7 +45,7 @@ async fn non_replayable_legacy_session_is_tombstoned_after_blocking() {
     let mut metrics = openraft::RaftMetrics::new_initial(leader_id);
     metrics.state = openraft::ServerState::Leader;
     metrics.current_leader = Some(leader_id);
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), rx));
 
     migrate_one_legacy_join_session(&raft, &store)

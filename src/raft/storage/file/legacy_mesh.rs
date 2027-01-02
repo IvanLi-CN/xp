@@ -11,11 +11,10 @@ pub(super) async fn infer_state_applied(
     // so its log id alone is not evidence that authenticated state was applied. Trust only the
     // explicit payload marker emitted by newer builders, and require both files to describe the
     // same applied log. Missing/legacy markers stay fail-closed.
-    let Some(snapshot_meta) =
-        read_json::<SnapshotMeta<NodeId, NodeMeta>>(&paths.snapshot_meta_json)
-            .await
-            .ok()
-            .flatten()
+    let Some(snapshot_meta) = read_json::<SnapshotMeta>(&paths.snapshot_meta_json)
+        .await
+        .ok()
+        .flatten()
     else {
         return false;
     };
@@ -38,11 +37,10 @@ pub(super) async fn infer_state_applied(
 }
 
 pub(super) async fn validate_persisted_snapshot(paths: &StorePaths) -> bool {
-    let Some(snapshot_meta) =
-        read_json::<SnapshotMeta<NodeId, NodeMeta>>(&paths.snapshot_meta_json)
-            .await
-            .ok()
-            .flatten()
+    let Some(snapshot_meta) = read_json::<SnapshotMeta>(&paths.snapshot_meta_json)
+        .await
+        .ok()
+        .flatten()
     else {
         return false;
     };
@@ -63,7 +61,7 @@ pub(super) async fn validate_persisted_snapshot(paths: &StorePaths) -> bool {
 }
 
 pub(super) fn validate_snapshot_payload(
-    meta: &SnapshotMeta<NodeId, NodeMeta>,
+    meta: &SnapshotMeta,
     bytes: &[u8],
 ) -> Result<(), std::io::Error> {
     let payload: serde_json::Value = serde_json::from_slice(bytes)
@@ -80,14 +78,13 @@ pub(super) fn validate_snapshot_payload(
         ));
     }
     if let Some(snapshot_id) = payload.get("snapshot_id")
-        && snapshot_id.as_str() != Some(meta.snapshot_id.as_str())
+        && snapshot_id.as_str() != Some(snapshot_identity(meta).as_str())
     {
         return Err(std::io::Error::other("snapshot payload metadata mismatch"));
     }
     if let Some(last_log_id) = payload.get("last_log_id") {
-        let payload_last_log_id =
-            serde_json::from_value::<Option<LogId<NodeId>>>(last_log_id.clone())
-                .map_err(|e| std::io::Error::other(format!("invalid snapshot payload log: {e}")))?;
+        let payload_last_log_id = serde_json::from_value::<Option<LogId>>(last_log_id.clone())
+            .map_err(|e| std::io::Error::other(format!("invalid snapshot payload log: {e}")))?;
         if payload_last_log_id != meta.last_log_id {
             return Err(std::io::Error::other("snapshot payload log mismatch"));
         }
@@ -105,7 +102,7 @@ pub(super) fn snapshot_mesh_state_applied(bytes: &[u8]) -> Result<bool, std::io:
 }
 
 pub(super) fn normalize_snapshot_payload(
-    meta: &SnapshotMeta<NodeId, NodeMeta>,
+    meta: &SnapshotMeta,
     mut payload: serde_json::Value,
 ) -> Result<Vec<u8>, std::io::Error> {
     let object = payload
@@ -121,11 +118,15 @@ pub(super) fn normalize_snapshot_payload(
     );
     object.insert(
         "snapshot_id".to_string(),
-        serde_json::Value::String(meta.snapshot_id.clone()),
+        serde_json::Value::String(snapshot_identity(meta)),
     );
     object.insert(
         "last_log_id".to_string(),
         serde_json::to_value(meta.last_log_id).map_err(std::io::Error::other)?,
     );
     serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)
+}
+
+pub(super) fn snapshot_identity(meta: &SnapshotMeta) -> String {
+    crate::raft::types::snapshot_id_for_log_id(meta.last_log_id.as_ref())
 }

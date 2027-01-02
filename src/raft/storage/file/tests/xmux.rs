@@ -26,31 +26,35 @@ async fn xmux_only_apply_does_not_request_inbound_rebuild() {
     let original = endpoint.clone();
     endpoint.meta["mihomo_xmux"] =
         serde_json::to_value(crate::protocol::MihomoXmuxConfig::default()).unwrap();
-    machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut machine,
+        vec![build_entry(
             DesiredStateCommand::UpsertEndpoint {
                 endpoint: endpoint.clone(),
                 expected: Some(original),
             },
             1,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
     while let Ok(request) = rx.try_recv() {
         assert!(!matches!(request, ReconcileRequest::RebuildInbound { .. }));
     }
     let previous = endpoint.clone();
     endpoint.port = 8443;
-    machine
-        .apply(vec![build_entry(
+    apply_entries(
+        &mut machine,
+        vec![build_entry(
             DesiredStateCommand::UpsertEndpoint {
                 endpoint,
                 expected: Some(previous),
             },
             2,
-        )])
-        .await
-        .unwrap();
+        )],
+    )
+    .await
+    .unwrap();
     assert!(
         std::iter::from_fn(|| rx.try_recv().ok())
             .any(|request| matches!(request, ReconcileRequest::RebuildInbound { .. }))

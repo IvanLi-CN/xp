@@ -4,6 +4,7 @@ use std::{net::SocketAddr, path::PathBuf};
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::{body::Body, http::Request};
+use openraft::async_runtime::Watch as _;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use tokio::{
@@ -310,10 +311,11 @@ async fn xray_e2e_apply_endpoints_and_grants_via_reconcile() {
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
+            .unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = tokio::sync::watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: std::sync::Arc<dyn xp::raft::app::RaftFacade> =
         std::sync::Arc::new(LocalRaft::new(store.clone(), rx));
 
@@ -515,10 +517,11 @@ async fn xray_e2e_quota_enforcement_ss2022() {
         },
     );
     let membership =
-        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes);
+        openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
+            .unwrap();
     metrics.membership_config =
         std::sync::Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = tokio::sync::watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: std::sync::Arc<dyn xp::raft::app::RaftFacade> =
         std::sync::Arc::new(LocalRaft::new(store.clone(), rx));
 

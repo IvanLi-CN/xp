@@ -66,10 +66,7 @@ async fn local_quota_does_not_generate_noop_raft_usage_writes() {
 
 struct RejectWrites(std::sync::Arc<dyn crate::raft::app::RaftFacade>);
 impl crate::raft::app::RaftFacade for RejectWrites {
-    fn metrics(
-        &self,
-    ) -> tokio::sync::watch::Receiver<openraft::RaftMetrics<u64, crate::raft::types::NodeMeta>>
-    {
+    fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
         self.0.metrics()
     }
     fn client_write(

@@ -22,7 +22,8 @@ pub(crate) enum CapabilityProbeResponse {
     PredecessorNotFound,
 }
 
-pub(super) enum PeerRequestResponse {
+#[derive(Debug)]
+pub(crate) enum PeerRequestResponse {
     Verified(reqwest::Response),
     PredecessorNotFound,
 }
@@ -119,5 +120,40 @@ impl MeshAwareHttpClient {
                 "unexpected predecessor capability response".to_string(),
             )),
         }
+    }
+
+    /// Allows a predecessor's unsigned 404 only for Raft RPCs that gained new routes in 0.10.
+    /// A 0.9 peer cannot implement `/raft/pre-vote` or `/raft/transfer-leader`; its outer SPA
+    /// fallback returns an unsigned 404 before the Raft auth middleware runs.
+    pub(crate) async fn send_raft_rpc_request_allowing_legacy_not_found(
+        &self,
+        peer: &MeshPeerTarget,
+        request: MeshRequest,
+        cluster_ca_key_pem: &str,
+        cluster_ca_cert_pem: &str,
+    ) -> Result<PeerRequestResponse, MeshRequestError> {
+        if request.method != reqwest::Method::POST
+            || !matches!(
+                request.path_and_query.as_str(),
+                "/raft/pre-vote" | "/raft/transfer-leader"
+            )
+            || request.content_type.as_deref() != Some("application/json")
+            || request.route != InternalRoute::MeshV2
+        {
+            return Err(MeshRequestError::Protocol(
+                "legacy raft response policy is only valid for raft pre-vote or transfer-leader"
+                    .to_string(),
+            ));
+        }
+        self.send_peer_request_with_legacy_not_found(
+            peer,
+            request,
+            cluster_ca_key_pem,
+            cluster_ca_cert_pem,
+            true,
+            gate::PublicFallbackPolicy::Always,
+            None,
+        )
+        .await
     }
 }
