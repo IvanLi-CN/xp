@@ -306,7 +306,7 @@ async fn switching_to_normal_mode_drops_stale_mappings() {
 
 #[tokio::test]
 async fn geoip_fallback_lookup_is_case_insensitive() {
-    let main = spawn_dns(|_name, qtype| {
+    let main = spawn_dns(|name, qtype| {
         if qtype == crate::dns_codec::TYPE_AAAA {
             Some(MockReply::Addresses(Vec::new(), 60))
         } else {
@@ -348,6 +348,14 @@ async fn geoip_fallback_lookup_is_case_insensitive() {
     assert_eq!(
         first_ip(&response, TYPE_A),
         Some("198.51.100.9".parse().unwrap())
+    );
+    let response = resolver
+        .answer(&a_query("private.example"), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("exempt private answer");
+    assert_eq!(
+        first_ip(&response, TYPE_A),
+        Some("10.1.2.3".parse().unwrap())
     );
     let fallback_queries = fallback.queries.load(Ordering::SeqCst);
 

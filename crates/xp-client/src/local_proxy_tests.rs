@@ -1,10 +1,10 @@
 use super::*;
-use crate::config::{ClientConfig, DnsConfig, build_routing_snapshot};
+use crate::config::{ClientConfig, DnsConfig, DnsEnhancedMode, build_routing_snapshot};
 use crate::profile::ResourceProfile;
 use crate::routing::{PolicyTarget, RoutingMode};
 use crate::test_support::{
-    NoopProtector, answer_server, config_with_mode, echo_origin as echo_server, http_origin,
-    spawn_dns, spawn_local_proxy_for_config,
+    MockReply, NoopProtector, answer_server, config_with_mode, echo_origin as echo_server,
+    http_origin, spawn_dns, spawn_local_proxy_for_config,
 };
 use std::sync::atomic::AtomicUsize;
 
