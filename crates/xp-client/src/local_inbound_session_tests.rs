@@ -110,8 +110,14 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
     );
 
     let mixed_port = free_port("127.0.0.1", &[port, landing_port]);
-    session.set_mixed_listen_port(mixed_port).await.unwrap();
-    session.set_allow_lan(true).await.unwrap();
+    session
+        .apply_mixed_listen_config(mixed_port, false)
+        .await
+        .unwrap();
+    session
+        .apply_mixed_listen_config(mixed_port, true)
+        .await
+        .unwrap();
     let view = session.snapshot_view(false);
     assert!(view.allow_lan);
     let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
@@ -249,7 +255,10 @@ async fn system_proxy_inbound_port_and_lan_lifecycle() {
     assert!(!view.allow_lan);
 
     let new_port = free_port("127.0.0.1", &[initial_port]);
-    session.set_mixed_listen_port(new_port).await.unwrap();
+    session
+        .apply_mixed_listen_config(new_port, false)
+        .await
+        .unwrap();
     assert_eq!(session.mixed_listen().port(), new_port);
     let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
     assert_eq!(reloaded.mixed_listen().port(), new_port);
@@ -268,7 +277,7 @@ async fn system_proxy_inbound_port_and_lan_lifecycle() {
         .parse()
         .expect("local port");
     let err = session
-        .set_mixed_listen_port(local_port)
+        .apply_mixed_listen_config(local_port, false)
         .await
         .expect_err("local inbound port conflict must fail");
     assert!(err.to_string().contains("conflicts"), "{err}");
@@ -276,25 +285,35 @@ async fn system_proxy_inbound_port_and_lan_lifecycle() {
 
     let (occupied_listener, occupied_port) = occupy_port("127.0.0.1", &[new_port, local_port]);
     let err = session
-        .set_mixed_listen_port(occupied_port)
+        .apply_mixed_listen_config(occupied_port, false)
         .await
         .expect_err("occupied port must fail");
     assert!(format!("{err:#}").contains("unavailable"), "{err:#}");
     assert_eq!(session.mixed_listen().port(), new_port);
 
-    let random_port = session.randomize_mixed_listen_port().await.unwrap();
+    let random_port = session.pick_mixed_listen_port().unwrap();
+    session
+        .apply_mixed_listen_config(random_port, false)
+        .await
+        .unwrap();
     assert_ne!(random_port, new_port);
     assert_ne!(random_port, local_port);
     assert_eq!(session.mixed_listen().port(), random_port);
 
-    session.set_allow_lan(true).await.unwrap();
+    session
+        .apply_mixed_listen_config(random_port, true)
+        .await
+        .unwrap();
     assert!(session.allow_lan());
     assert!(session.mixed_bind_addr().ip().is_unspecified());
     let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
     assert!(reloaded.allow_lan());
     assert_eq!(reloaded.mixed_listen().port(), random_port);
 
-    session.set_allow_lan(false).await.unwrap();
+    session
+        .apply_mixed_listen_config(random_port, false)
+        .await
+        .unwrap();
     assert!(!session.allow_lan());
     assert!(session.mixed_bind_addr().ip().is_loopback());
     drop(occupied_listener);
@@ -316,12 +335,15 @@ async fn system_proxy_ipv6_loopback_survives_port_change_until_lan_enabled() {
         format!("[::1]:{initial}").parse::<SocketAddr>().unwrap()
     );
     let next = free_port("127.0.0.1", &[initial]);
-    session.set_mixed_listen_port(next).await.unwrap();
+    session
+        .apply_mixed_listen_config(next, false)
+        .await
+        .unwrap();
     assert_eq!(
         session.mixed_bind_addr(),
         format!("[::1]:{next}").parse::<SocketAddr>().unwrap()
     );
-    session.set_allow_lan(true).await.unwrap();
+    session.apply_mixed_listen_config(next, true).await.unwrap();
     assert_eq!(
         session.mixed_bind_addr().ip(),
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)

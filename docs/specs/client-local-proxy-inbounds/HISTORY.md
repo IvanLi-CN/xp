@@ -27,6 +27,8 @@
 - 2027-01-02：按净室复审修复运行时网络变化后重算本地入站、Android VpnService 按配置端口与
   LAN 地址绑定、TUN 本地代理复用监听、本地入站编辑会话代次、同端口无操作保存、LAN E2E 缺失
   接口默认失败及 CI UI/Android 测试覆盖。
+- 2027-01-02：按最终净室评审修复 Android host-reload 端口回滚校验与失败后不重发 reload、
+  结构化本地入站错误分类、共享 Slint PortControl、移除测试专用混合监听 API 与重载探测兜底。
 
 ## Replacements / Background
 

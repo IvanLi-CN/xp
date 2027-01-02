@@ -278,9 +278,8 @@ pub(crate) fn dispatch_view(
     tray: OptionalTray,
     filters: Arc<Mutex<UiFilterState>>,
     mut view: SessionView,
-) -> bool {
+) {
     overlay_connecting(&mut view, &filters.lock().expect("filters"));
-    let connecting = view.connecting;
     #[cfg(not(target_os = "android"))]
     schedule_apply(window, tray, filters, view);
     #[cfg(target_os = "android")]
@@ -288,7 +287,6 @@ pub(crate) fn dispatch_view(
         let _ = tray;
         schedule_apply_android(window, filters, view);
     }
-    connecting
 }
 
 pub(crate) fn overlay_connecting(view: &mut SessionView, filters: &UiFilterState) {

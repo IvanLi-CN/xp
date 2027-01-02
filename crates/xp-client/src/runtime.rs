@@ -57,7 +57,19 @@ pub struct RuntimeStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalInboundRuntimeStatus {
     Listening { addr: SocketAddr },
-    Error(String),
+    Error(LocalInboundError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInboundErrorKind {
+    TargetUnavailable,
+    PortUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInboundError {
+    pub kind: LocalInboundErrorKind,
+    pub message: String,
 }
 
 struct InboundSlot {
@@ -68,7 +80,7 @@ struct InboundSlot {
 
 enum InboundState {
     Running(LocalProxyHandle),
-    Failed(String),
+    Failed(LocalInboundError),
 }
 
 struct PendingSnapshot {
@@ -372,7 +384,10 @@ impl ClientRuntime {
                 continue;
             }
             let state = if let Some(reason) = snapshot.pinned_target_error(&want.target) {
-                InboundState::Failed(reason)
+                InboundState::Failed(LocalInboundError {
+                    kind: LocalInboundErrorKind::TargetUnavailable,
+                    message: reason,
+                })
             } else {
                 spawn_local_inbound(
                     want.listen,
@@ -547,7 +562,10 @@ async fn spawn_local_inbound(
 ) -> InboundState {
     match local_proxy::spawn_local_inbound(listen, allow_lan, target, context).await {
         Ok(handle) => InboundState::Running(handle),
-        Err(error) => InboundState::Failed(format!("{error:#}")),
+        Err(error) => InboundState::Failed(LocalInboundError {
+            kind: LocalInboundErrorKind::PortUnavailable,
+            message: format!("{error:#}"),
+        }),
     }
 }
 

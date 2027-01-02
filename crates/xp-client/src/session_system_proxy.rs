@@ -1,53 +1,6 @@
 use super::*;
 
 impl ClientSession {
-    /// Changes the system proxy inbound port; requires a disconnected session.
-    pub async fn set_mixed_listen_port(&mut self, port: u16) -> Result<()> {
-        ensure!(
-            self.runtime.is_none(),
-            "disconnect before changing system proxy port"
-        );
-        if self.mixed_listen().port() == port {
-            return Ok(());
-        }
-        self.apply_mixed_listen_config(port, self.allow_lan())
-            .await?;
-        crate::client_log::info(format!("system proxy port updated to {port}"));
-        Ok(())
-    }
-
-    /// Picks and applies a free system proxy inbound port; requires a disconnected session.
-    pub async fn randomize_mixed_listen_port(&mut self) -> Result<u16> {
-        ensure!(
-            self.runtime.is_none(),
-            "disconnect before changing system proxy port"
-        );
-        let port = self.pick_mixed_listen_port()?;
-        self.set_mixed_listen_port(port).await?;
-        crate::client_log::info(format!("system proxy randomized port to {port}"));
-        Ok(port)
-    }
-
-    /// Enables or disables LAN sharing for all client inbound listeners.
-    ///
-    /// Requires a disconnected session.
-    pub async fn set_allow_lan(&mut self, allow_lan: bool) -> Result<()> {
-        ensure!(
-            self.runtime.is_none(),
-            "disconnect before changing LAN sharing"
-        );
-        if self.allow_lan() == allow_lan {
-            return Ok(());
-        }
-        self.apply_mixed_listen_config(self.mixed_listen().port(), allow_lan)
-            .await?;
-        crate::client_log::info(format!(
-            "LAN sharing {}",
-            if allow_lan { "enabled" } else { "disabled" }
-        ));
-        Ok(())
-    }
-
     /// Picks a free system proxy port without mutating the configuration.
     pub fn pick_mixed_listen_port(&self) -> Result<u16> {
         local_inbounds::allocate_mixed_listen_port(&self.config)
@@ -85,7 +38,11 @@ impl ClientSession {
         };
         ingress.mixed_listen = std::net::SocketAddr::new(loopback_ip, port);
         ingress.allow_lan = allow_lan;
-        let check_bind = !(self.runtime.is_some() && port == self.mixed_listen().port());
+        let runtime_owns_port = self.runtime.is_some()
+            && self
+                .active_local_proxy_addr()
+                .is_some_and(|addr| addr.port() == port);
+        let check_bind = !runtime_owns_port;
         local_inbounds::validate_mixed_listen_port(&candidate, port, check_bind)?;
         candidate.validate_with(self.profile)?;
         Ok(candidate)

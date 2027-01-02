@@ -505,7 +505,10 @@ rules:
     let base_port = free_port("127.0.0.1", &[]);
     rt.block_on(async {
         let mut guard = session.lock().await;
-        guard.set_mixed_listen_port(base_port).await.expect("port");
+        guard
+            .apply_mixed_listen_config(base_port, false)
+            .await
+            .expect("port");
         guard.connect(None).await.expect("connect");
     });
     let hooks: Arc<dyn crate::PlatformHooks> = Arc::new(crate::NoopPlatformHooks);
@@ -530,7 +533,7 @@ rules:
         .block_on(crate::actions_prefs::apply_mixed_listen_change(
             &session,
             &hooks,
-            Some(&filters),
+            &filters,
             crate::actions_prefs::MixedListenChange::SetPort(occupied_port),
         ))
         .expect_err("occupied port must be rejected");
@@ -544,7 +547,7 @@ rules:
     rt.block_on(crate::actions_prefs::apply_mixed_listen_change(
         &session,
         &hooks,
-        Some(&filters),
+        &filters,
         crate::actions_prefs::MixedListenChange::SetPort(base_port),
     ))
     .expect("unchanged port must be a no-op");
@@ -578,7 +581,7 @@ rules:
     rt.block_on(crate::actions_prefs::apply_mixed_listen_change(
         &session,
         &reload_dyn,
-        Some(&filters),
+        &filters,
         crate::actions_prefs::MixedListenChange::ToggleAllowLan,
     ))
     .expect("host-owned reload must not disconnect");
@@ -602,14 +605,9 @@ rules:
 
     let mut stale_view = rt.block_on(async { session.lock().await.snapshot_view(false) });
     stale_view.connecting = false;
-    let dispatched_connecting = crate::actions::dispatch_view(
-        win.as_weak(),
-        crate::actions::empty_tray_slot(),
-        Arc::clone(&filters),
-        stale_view,
-    );
+    crate::actions::overlay_connecting(&mut stale_view, &filters.lock().expect("filters"));
     assert!(
-        dispatched_connecting,
+        stale_view.connecting,
         "unrelated snapshots must not clear host connecting state"
     );
 

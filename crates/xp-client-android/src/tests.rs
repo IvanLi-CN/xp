@@ -353,7 +353,11 @@ fn reserve_local_proxy_port_attaches_loopback_listener_to_vpn_session() {
         let session = engine.session();
         let mut guard = session.lock().await;
         let port = guard.pick_mixed_listen_port().expect("free port");
-        guard.set_mixed_listen_port(port).await.expect("set port");
+        let allow_lan = guard.allow_lan();
+        guard
+            .apply_mixed_listen_config(port, allow_lan)
+            .await
+            .expect("set port");
         port
     });
     let port = engine.reserve_local_proxy_port().expect("reserve port");
@@ -391,8 +395,16 @@ fn reserve_local_proxy_port_honors_lan_bind_address() {
             .await
             .expect("import");
         let port = guard.pick_mixed_listen_port().expect("free port");
-        guard.set_mixed_listen_port(port).await.expect("set port");
-        guard.set_allow_lan(true).await.expect("enable LAN");
+        let allow_lan = guard.allow_lan();
+        guard
+            .apply_mixed_listen_config(port, allow_lan)
+            .await
+            .expect("set port");
+        let port = guard.mixed_listen().port();
+        guard
+            .apply_mixed_listen_config(port, true)
+            .await
+            .expect("enable LAN");
     });
 
     let port = engine.reserve_local_proxy_port().expect("reserve port");

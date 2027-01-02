@@ -391,7 +391,9 @@ async fn occupied_local_inbound_port_reports_error_without_blocking_others() {
     let statuses = runtime.local_inbound_statuses();
     assert!(matches!(
         statuses.get("ap:ep-1"),
-        Some(LocalInboundRuntimeStatus::Error(error)) if !error.is_empty()
+        Some(LocalInboundRuntimeStatus::Error(error))
+            if error.kind == LocalInboundErrorKind::PortUnavailable
+                && !error.message.is_empty()
     ));
     assert!(matches!(
         statuses.get("ap:ep-2"),
@@ -438,7 +440,8 @@ async fn unavailable_local_inbound_target_reports_error_without_blocking_others(
     assert!(matches!(
         statuses.get("landing:🛬 reject"),
         Some(LocalInboundRuntimeStatus::Error(error))
-            if error.contains("target unavailable")
+            if error.kind == LocalInboundErrorKind::TargetUnavailable
+                && error.message.contains("target unavailable")
     ));
     assert!(matches!(
         statuses.get("ap:ep-good"),
@@ -488,7 +491,8 @@ async fn network_change_downgrades_running_local_inbound_when_target_pool_disapp
     assert!(matches!(
         runtime.local_inbound_statuses().get("landing:🛬 test"),
         Some(LocalInboundRuntimeStatus::Error(error))
-            if error.contains("target unavailable")
+            if error.kind == LocalInboundErrorKind::TargetUnavailable
+                && error.message.contains("target unavailable")
     ));
     runtime.shutdown().await;
 }

@@ -6,7 +6,7 @@ use crate::metrics::MetricsSnapshot;
 use crate::policy_groups::{HealthRegistry, PolicyContext, PolicyEndpoint};
 use crate::profile::ResourceProfile;
 use crate::routing::{RoutingConfig, RoutingMode, RuleDiagnostic, RuleProviderBehavior};
-use crate::runtime::LocalInboundRuntimeStatus;
+use crate::runtime::{LocalInboundErrorKind, LocalInboundRuntimeStatus};
 use crate::vlan::VlanRuntimeStatus;
 use crate::vlan_view::{VirtualLanView, build_virtual_lan_views, summarize_virtual_lans};
 use std::collections::{BTreeMap, BTreeSet};
@@ -366,7 +366,14 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
                     Some(LocalInboundRuntimeStatus::Error(error)) => (
                         "启动失败".to_owned(),
                         "danger".to_owned(),
-                        local_inbound_error_text(error),
+                        match error.kind {
+                            LocalInboundErrorKind::TargetUnavailable => {
+                                "目标不可用，已停止服务".to_owned()
+                            }
+                            LocalInboundErrorKind::PortUnavailable => {
+                                "端口不可用，可能已被占用".to_owned()
+                            }
+                        },
                         String::new(),
                     ),
                     None => (
@@ -446,19 +453,6 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         vlan_peer_public_key: inputs.vlan_peer_public_key.map(str::to_owned),
         last_sync_error: inputs.last_sync_error.map(str::to_owned),
         metrics: inputs.metrics,
-    }
-}
-
-fn local_inbound_error_text(error: &str) -> String {
-    if error.contains("target unavailable") {
-        "目标不可用，已停止服务".to_owned()
-    } else if error.contains("unavailable")
-        || error.contains("Address already in use")
-        || error.contains("bind local inbound")
-    {
-        "端口不可用，可能已被占用".to_owned()
-    } else {
-        "监听启动失败".to_owned()
     }
 }
 

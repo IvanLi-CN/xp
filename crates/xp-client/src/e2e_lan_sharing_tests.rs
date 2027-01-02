@@ -263,8 +263,9 @@ async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
 
     // 2. One switch turns both listener families into wildcard listeners and persists.
     session.disconnect().await;
+    let mixed_port = session.mixed_listen().port();
     session
-        .set_allow_lan(true)
+        .apply_mixed_listen_config(mixed_port, true)
         .await
         .expect("enable LAN sharing");
     assert!(session.allow_lan());
@@ -311,8 +312,9 @@ async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
 
     // 3. Turning the same switch off returns every listener to loopback-only.
     session.disconnect().await;
+    let mixed_port = session.mixed_listen().port();
     session
-        .set_allow_lan(false)
+        .apply_mixed_listen_config(mixed_port, false)
         .await
         .expect("disable LAN sharing");
     assert!(!session.allow_lan());

@@ -76,7 +76,10 @@ fn mixed_listen_host_reload_failure_rolls_back_and_keeps_connection() {
     let base_port = free_port("127.0.0.1", &[]);
     rt.block_on(async {
         let mut guard = session.lock().await;
-        guard.set_mixed_listen_port(base_port).await.expect("port");
+        guard
+            .apply_mixed_listen_config(base_port, false)
+            .await
+            .expect("port");
         guard.connect(None).await.expect("connect");
     });
     let hooks = Arc::new(ReloadHooks::default());
@@ -89,7 +92,7 @@ fn mixed_listen_host_reload_failure_rolls_back_and_keeps_connection() {
         .block_on(crate::actions_prefs::apply_mixed_listen_change(
             &session,
             &hooks_dyn,
-            Some(&filters),
+            &filters,
             crate::actions_prefs::MixedListenChange::ToggleAllowLan,
         ))
         .expect_err("first host reload must fail");
@@ -106,7 +109,7 @@ fn mixed_listen_host_reload_failure_rolls_back_and_keeps_connection() {
     rt.block_on(crate::actions_prefs::apply_mixed_listen_change(
         &session,
         &hooks_dyn,
-        Some(&filters),
+        &filters,
         crate::actions_prefs::MixedListenChange::ToggleAllowLan,
     ))
     .expect("retry host reload");
@@ -139,7 +142,10 @@ fn desktop_reconnect_failure_rolls_back_to_previous_port() {
     let base_port = free_port("127.0.0.1", &[]);
     rt.block_on(async {
         let mut guard = session.lock().await;
-        guard.set_mixed_listen_port(base_port).await.expect("port");
+        guard
+            .apply_mixed_listen_config(base_port, false)
+            .await
+            .expect("port");
         guard.connect(None).await.expect("connect");
     });
     let hooks = Arc::new(FailOnceConnectHooks::default());
@@ -150,7 +156,7 @@ fn desktop_reconnect_failure_rolls_back_to_previous_port() {
         .block_on(crate::actions_prefs::apply_mixed_listen_change(
             &session,
             &hooks_dyn,
-            Some(&filters),
+            &filters,
             crate::actions_prefs::MixedListenChange::SetPort(new_port),
         ))
         .expect_err("first reconnect hook must fail");
@@ -167,6 +173,68 @@ fn desktop_reconnect_failure_rolls_back_to_previous_port() {
         let guard = session.lock().await;
         guard.is_connected() && guard.mixed_listen().port() == base_port
     }));
+    rt.block_on(async { session.lock().await.disconnect().await });
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn mixed_listen_host_reload_set_port_failure_rolls_back() {
+    let _sw = init_headless_platform();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let cfg_path = scratch_config();
+    let session = Arc::new(Mutex::new(
+        ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).expect("session"),
+    ));
+    rt.block_on(async {
+        session
+            .lock()
+            .await
+            .import_text_or_url(SAMPLE_CONFIG)
+            .await
+            .expect("import");
+    });
+    let base_port = free_port("127.0.0.1", &[]);
+    rt.block_on(async {
+        let mut guard = session.lock().await;
+        guard
+            .apply_mixed_listen_config(base_port, false)
+            .await
+            .expect("port");
+        guard.connect(None).await.expect("connect");
+    });
+    let hooks = Arc::new(ReloadHooks::default());
+    hooks
+        .fail_first
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let hooks_dyn: Arc<dyn crate::PlatformHooks> = hooks.clone();
+    let filters = Arc::new(std::sync::Mutex::new(crate::UiFilterState::default()));
+    let new_port = free_port("127.0.0.1", &[base_port]);
+    let err = rt
+        .block_on(crate::actions_prefs::apply_mixed_listen_change(
+            &session,
+            &hooks_dyn,
+            &filters,
+            crate::actions_prefs::MixedListenChange::SetPort(new_port),
+        ))
+        .expect_err("first host reload must fail");
+    assert!(err.to_string().contains("reload failed"), "{err:#}");
+    assert_eq!(hooks.reloads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        hooks.disconnects.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(rt.block_on(async {
+        let guard = session.lock().await;
+        guard.is_connected() && guard.mixed_listen().port() == base_port
+    }));
+    let persisted = ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft)
+        .expect("reload persisted config");
+    assert_eq!(persisted.mixed_listen().port(), base_port);
     rt.block_on(async { session.lock().await.disconnect().await });
     if let Some(dir) = cfg_path.parent() {
         let _ = std::fs::remove_dir_all(dir);

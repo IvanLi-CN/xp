@@ -55,7 +55,8 @@
     连接；Android 通过 host reload 保留 `VpnService`。系统代理与本地入站端口编辑均使用编辑会话
     代次，迟到的保存成功回调不会关闭重新打开的编辑器；`PortEditor` 打开时自动聚焦输入框。
     Android host reload 为异步投递，实际 `VpnService` 重载失败由 host 错误状态呈现，不自动回滚
-    已保存配置。
+    已保存配置；同步 reload 派发失败时按运行时实际监听端口校验并回滚配置，仅在回滚成功后
+    重发 reload。
     系统代理配置仍写入回环地址；设置页系统代理卡片只含端口编辑/随机与状态，局域网共享仅由
     本地入站配置区域顶部的全局卡片控制。
 - Verification commands:
@@ -69,9 +70,8 @@
   - LAN E2E 默认要求本机存在活跃的非回环私有/CGNAT IPv4 接口，缺失时失败；可用
     `XP_E2E_LAN_IP` 指定本机接口地址，或仅在本机无 LAN 环境设置 `XP_E2E_ALLOW_NO_LAN=1` 跳过
   - Linux Agent VM（Rust 1.96 + `pkg-config libfontconfig1-dev`）：LAN E2E（LAN peer
-    `10.20.0.100`）与 `cargo test --locked -p xp-client-ui -p xp-client-android`
-    （10 + 14 passed）通过
-  - `cargo test -p xp-client-ui`（10 passed）
+    `10.20.0.100`）与 `cargo test --locked -p xp-client-ui`（11 passed）通过
+  - `cargo test -p xp-client-ui`（11 passed）
   - `cargo test -p xp-client-android`（14 passed）
   - 稳定性：LAN E2E 与 connected UI 用例各连续重复运行 10 次通过
   - CI `xp-proxy` job 安装 `pkg-config libfontconfig1-dev`，执行 `xp-client-ui` /
@@ -93,9 +93,9 @@
   - 本地入站端口与系统代理 `ingress.mixed_listen` 端口独立；两者同时监听，端口分配与校验
     互相避让。
   - `bind_listener` 先以关闭地址复用方式绑定以原子拒绝占用；Unix 下成功后在监听前开启复用，
-    使后续重启可复用 `TIME_WAIT` 端口；仅对旧版本遗留的无复用 `TIME_WAIT` 端口在连接探测确认
-    无监听者时回退到带复用绑定。桌面 TUN 模式下的兼容本地代理同样使用 `bind_listener`，并在
-    挂载 packet I/O 前完成绑定。
+    使后续重启可复用 `TIME_WAIT` 端口；首绑失败时连接探测排除活跃监听者后回退到带复用绑定，
+    探测不确定时仍由带复用绑定失败兜底。桌面 TUN 模式下的兼容本地代理同样使用 `bind_listener`，
+    并在挂载 packet I/O 前完成绑定。
   - 全局 LAN Sharing 开启时系统代理与全部本地入站绑定 IPv4 通配地址，由接受阶段的对端地址
     过滤保证不向公网提供代理服务；系统代理设置与终端代理命令使用配置的回环地址（默认
     `127.0.0.1`，允许 IPv6 `[::1]`）；桌面 TUN 模式下的兼容本地代理监听同样遵循该开关；Android

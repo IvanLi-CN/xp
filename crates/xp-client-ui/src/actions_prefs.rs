@@ -208,7 +208,7 @@ pub(crate) enum MixedListenChange {
 pub(crate) async fn apply_mixed_listen_change(
     session: &Arc<AsyncMutex<ClientSession>>,
     hooks: &Arc<dyn PlatformHooks>,
-    filters: Option<&Arc<Mutex<UiFilterState>>>,
+    filters: &Arc<Mutex<UiFilterState>>,
     change: MixedListenChange,
 ) -> anyhow::Result<u16> {
     let mut guard = session.lock().await;
@@ -238,10 +238,12 @@ pub(crate) async fn apply_mixed_listen_change(
         // Host-owned reloads (Android VpnService) are asynchronous; a dispatch failure rolls
         // back synchronously, while a later tunnel failure is surfaced by host error state.
         result = hooks.on_ingress_config_changed();
-        if result.is_err() {
-            let _ = guard
+        if result.is_err()
+            && guard
                 .apply_mixed_listen_config(prev_port, prev_allow_lan)
-                .await;
+                .await
+                .is_ok()
+        {
             let _ = hooks.on_ingress_config_changed();
         }
     } else if result.is_ok() && was_connected {
@@ -269,11 +271,9 @@ pub(crate) async fn apply_mixed_listen_change(
             }
         }
     }
-    if let Some(filters) = filters {
-        let observed = hooks.is_connecting();
-        let mut guard = filters.lock().expect("filters");
-        guard.connecting = observed.unwrap_or(guard.connecting);
-    }
+    let observed = hooks.is_connecting();
+    let mut filters_guard = filters.lock().expect("filters");
+    filters_guard.connecting = observed.unwrap_or(filters_guard.connecting);
     match result {
         Ok(()) => Ok(guard.mixed_listen().port()),
         Err(err) => Err(err),
@@ -321,18 +321,12 @@ fn bind_system_proxy_inbound_callbacks(
                     .ok_or_else(|| anyhow::anyhow!("端口必须是 1-65535 的数字"));
                 let res = match parsed {
                     Ok(port) => {
-                        apply_mixed_listen_change(
-                            &s,
-                            &h,
-                            Some(&f),
-                            MixedListenChange::SetPort(port),
-                        )
-                        .await
+                        apply_mixed_listen_change(&s, &h, &f, MixedListenChange::SetPort(port))
+                            .await
                     }
                     Err(err) => Err(err),
                 };
                 let connecting = current_connecting(&h, &f);
-                f.lock().expect("filters").connecting = connecting;
                 let view = s.lock().await.snapshot_view(connecting);
                 let f_clear = Arc::clone(&f);
                 dispatch_view(w.clone(), t, f, view);
@@ -371,10 +365,8 @@ fn bind_system_proxy_inbound_callbacks(
             let w = w.clone();
             let t = t.clone();
             r.spawn(async move {
-                let res =
-                    apply_mixed_listen_change(&s, &h, Some(&f), MixedListenChange::Randomize).await;
+                let res = apply_mixed_listen_change(&s, &h, &f, MixedListenChange::Randomize).await;
                 let connecting = current_connecting(&h, &f);
-                f.lock().expect("filters").connecting = connecting;
                 let view = s.lock().await.snapshot_view(connecting);
                 dispatch_view(w.clone(), t, f, view);
                 match res {
@@ -401,10 +393,8 @@ fn bind_system_proxy_inbound_callbacks(
             let t = t.clone();
             r.spawn(async move {
                 let res =
-                    apply_mixed_listen_change(&s, &h, Some(&f), MixedListenChange::ToggleAllowLan)
-                        .await;
+                    apply_mixed_listen_change(&s, &h, &f, MixedListenChange::ToggleAllowLan).await;
                 let connecting = current_connecting(&h, &f);
-                f.lock().expect("filters").connecting = connecting;
                 let view = s.lock().await.snapshot_view(connecting);
                 let allow_lan = view.allow_lan;
                 dispatch_view(w.clone(), t, f, view);

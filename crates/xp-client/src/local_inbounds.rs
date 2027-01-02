@@ -226,15 +226,16 @@ pub fn validate_mixed_listen_port(
 ///
 /// The first bind attempts without address reuse so an active listener always fails closed;
 /// after a conflict-free bind, Unix listeners enable reuse before listening so future restarts
-/// can reuse `TIME_WAIT` sockets. If an older listener left a non-reusable `TIME_WAIT` socket
-/// and a probe confirms no live listener, a second bind with `SO_REUSEADDR` is attempted.
+/// can reuse `TIME_WAIT` sockets. If the first bind fails on Unix, a probe rejects a live
+/// listener, then a second bind with `SO_REUSEADDR` is attempted. Ambiguous probe failures are
+/// resolved by that bind attempt, which still fails against a live listener.
 pub fn bind_listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
     match bind_with_reuse(addr, false) {
         Ok(listener) => Ok(listener),
         Err(first) if first.kind() == io::ErrorKind::AddrInUse && addr.port() != 0 => {
             #[cfg(unix)]
             {
-                if port_has_listener(addr) {
+                if port_has_listener(addr) == ListenerProbe::Present {
                     anyhow::bail!("bind local inbound {addr}: address already in use");
                 }
                 if let Ok(listener) = bind_with_reuse(addr, true) {
@@ -267,7 +268,15 @@ fn bind_with_reuse(addr: SocketAddr, reuse: bool) -> io::Result<std::net::TcpLis
 }
 
 #[cfg(unix)]
-fn port_has_listener(addr: SocketAddr) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListenerProbe {
+    Present,
+    Absent,
+    Inconclusive,
+}
+
+#[cfg(unix)]
+fn port_has_listener(addr: SocketAddr) -> ListenerProbe {
     let mut addresses = Vec::new();
     if addr.ip().is_unspecified() {
         if addr.is_ipv4() {
@@ -284,18 +293,18 @@ fn port_has_listener(addr: SocketAddr) -> bool {
     for ip in addresses {
         let probe = SocketAddr::new(ip, addr.port());
         match std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)) {
-            Ok(_) => return true,
+            Ok(_) => return ListenerProbe::Present,
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable
                 ) => {}
-            // Ambiguous probe failures stay fail-closed; this fallback only runs after a
-            // conflict-free bind failed, so a false positive rejects a legacy TIME_WAIT port.
-            Err(_) => return true,
+            // Ambiguous probe failures still fall through to the reuse bind, which fails if a
+            // live listener actually owns the port.
+            Err(_) => return ListenerProbe::Inconclusive,
         }
     }
-    false
+    ListenerProbe::Absent
 }
 
 #[cfg(unix)]
