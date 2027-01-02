@@ -159,8 +159,11 @@ impl Resolver {
         self.plan.store(next);
         if range_changed {
             *self.fake.lock().expect("fake-ip pool") = build_fake_pool(&dns.fake_ip_range, profile);
+        } else if leaving_fake {
+            self.fake.lock().expect("fake-ip pool").clear();
         }
         if range_changed
+            || leaving_fake
             || (mode_changed
                 && (previous.mode == DnsEnhancedMode::Normal
                     || self.plan.load().mode == DnsEnhancedMode::Normal))
@@ -298,6 +301,9 @@ impl Resolver {
 
     /// The domain owning a fake address, if the pool still maps it.
     pub fn fake_domain(&self, address: IpAddr) -> Option<String> {
+        if self.plan.load().mode != DnsEnhancedMode::FakeIp {
+            return None;
+        }
         match address {
             IpAddr::V4(v4) => self.fake.lock().expect("fake-ip pool").lookup(v4),
             IpAddr::V6(_) => None,

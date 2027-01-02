@@ -34,8 +34,8 @@
   `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；终端 `DnsConfig` 使用 Mihomo 字段：
   `nameserver` 默认 `223.5.5.5:53`，终端默认配置显式设置 `fallback: 1.1.1.1:53`，
   `proxy-server-nameserver`/`direct-nameserver` 默认 `223.5.5.5:53`；旧 `upstream`/
-  `bootstrap_upstream` 仅作迁移输入；解除 `config.rs`/`daemon_util.rs` 中 `Hysteria2` 与
-  `wan_iface` 互斥；`health.rs` 代理成员探测直接经候选隧道传主机名、仅 `DIRECT` 探测走受保护
+  `bootstrap_upstream` 仅作迁移输入；`Hysteria2` QUIC UDP 经 `SocketProtector`/WAN 接口绑定，
+  保留 `dialer_proxy` TCP 链式排除；`health.rs` 代理成员探测直接经候选隧道传主机名、仅 `DIRECT` 探测走受保护
   直连解析；macOS `net_route` `IfIndexSocketProtector`（含 3 秒物理上联变化监听与连接池刷新）
   与 Android `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待
   真实 Wi-Fi/Android 设备联调）。
@@ -105,7 +105,7 @@
 1. **核心底座准备**：隔离 `xp-transport` 的服务端 `reality_tls::accept`（`rustls/aws_lc_rs`
    与 `rcgen`），抽象并接入 `SocketProtector`（覆盖 TCP、QUIC UDP、引导 DNS、健康探测与
    `fetch.rs` `no_proxy` 拉取），调整 `health.rs` 使代理成员探测直接经候选隧道传主机名
-   （仅 `DIRECT` 探测走受保护直连解析），解除 `config.rs` 中 `Hysteria2` 绑定互斥；补齐
+   （仅 `DIRECT` 探测走受保护直连解析），Hysteria2 QUIC UDP 经 `SocketProtector` 绑定；补齐
    `ProjectionDocument`/`ProjectionState` 的 `quota{}` 持久化；从 `xp-client` 提取同进程
    `ClientRuntime`；新增回环 `HTTP/SOCKS5` 混合代理入口并补齐 `no-resolve` 保留、惰性受控
    解析、`direct_connect` 域名拨号及共享 `Metrics` 记账。
@@ -139,8 +139,8 @@
 - **物理网络切换与睡眠唤醒**：`utun` 与 `IP_BOUND_IF` 在 Wi-Fi 切换、VPN 重连或合盖唤醒后
   必须重建绑定并重置失效连接池。
 - **降级到不支持 ADR 0062 的旧客户端**：恢复旧 `dns.upstream`/`dns.bootstrap_upstream`/
-  `dns.cache_entries` 字段（`dns.bootstrap_upstream` 可选），并移除 `sniffer`/`diagnostics.flow_decisions`/
-  `subscription.import_profile_network`。
+  `dns.cache_entries` 字段（`dns.bootstrap_upstream` 可选）即可；旧 core 忽略新增字段，无需删除
+  `sniffer`/`diagnostics.flow_decisions`/`subscription.import_profile_network`。
 
 ## Remaining Gaps
 

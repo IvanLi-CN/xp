@@ -859,6 +859,16 @@ async fn open_routed(
         target.host_string()
     };
     let dial_target = Target::new(dial_host, target.port());
+    let fallback_ip = match decision.target {
+        ResolvedTarget::Direct => {
+            if override_dest {
+                resolved_dest
+            } else {
+                resolved_dest.or(dest)
+            }
+        }
+        _ => None,
+    };
     match &decision.target {
         ResolvedTarget::Reject => {
             metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
@@ -867,7 +877,7 @@ async fn open_routed(
         ResolvedTarget::Direct => {
             metrics.direct_flows.fetch_add(1, Ordering::Relaxed);
             match dispatcher
-                .connect_routed_flow(&snapshot, &dial_target, &decision, resolved_dest)
+                .connect_routed_flow(&snapshot, &dial_target, &decision, fallback_ip)
                 .await
             {
                 Ok(flow) => Some(flow),

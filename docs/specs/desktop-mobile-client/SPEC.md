@@ -153,7 +153,7 @@
   `direct-nameserver`、`proxy-server-nameserver` 等），`sniffer` 块采用 Mihomo 字段与默认值，缺少
   `sniffer` 字段的旧文档默认启用；旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 仅作为加载迁移输入
   （`bootstrap_upstream` 同时映射到 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`，
-  `upstream` 迁移为 `fallback`），新文档只写新字段，旧二进制降级前需恢复旧字段。桌面与移动端新增的本地参数
+  `upstream` 迁移为 `fallback`），新文档只写新字段，旧二进制降级前需恢复旧字段；旧 core 忽略新增字段。桌面与移动端新增的本地参数
   （**Client Ingress Mode**、本地混合代理回环端口、Android 分应用排除列表）必须作为带安全缺省值的可选字段或独立宿主偏好文件存储，不得破坏既有配置加载。
 - 客户端必须兼容 [托管客户端规范](../managed-client/SPEC.md) 的
   `GET /api/sub/{subscription_token}/xp-client` 投影契约：每次拉取携带
@@ -164,7 +164,8 @@
   只读展示，并在切换为 Mihomo 订阅时随 `projection` 一并清空。
 - 客户端必须同时复用既有 Mihomo 订阅与分享链接导入逻辑，不得新增第三套订阅格式。
 - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在显式配置开关 `subscription.import_profile_network: true` 时导入；导入保
-  持宽松诊断语义，开关关闭时本地配置权威；仅在开关开启且 profile 启用 `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表。
+  持宽松诊断语义，开关关闭时本地配置权威；仅在开关开启且 profile 含 GEOIP 规则/子规则/rule-provider，或启用
+  `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表。
 - 界面必须以只读方式展示投影携带的节点周期预算（`quota.limits[]`）以及本机上下行流量、
   连接数与 DNS 统计，不得根据配额预算在客户端侧拦截或封禁流量。
 - Inputs：订阅 URL / 分享链接、用户本地覆盖配置与运行期投影响应。
@@ -178,8 +179,9 @@
 - 旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 仅作迁移输入（`bootstrap_upstream` 同时映射到
   `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`，`upstream` 迁移为 `fallback`）；
   缺少 `sniffer`
-  字段的旧文档默认启用。`subscription.import_profile_network` 默认关闭，开启时宽松导入并补充拉取
-  `fallback-filter.geoip` 国家表；`diagnostics.flow_decisions` 默认关闭，日志路径重建与限流见 ADR 0062。
+  字段的旧文档默认启用。`subscription.import_profile_network` 默认关闭，开启时宽松导入，并在 profile 含 GEOIP
+  规则/子规则/rule-provider 或启用 `fallback-filter.geoip` 时补充拉取国家表；`diagnostics.flow_decisions` 默认关闭，
+  日志路径重建与限流见 ADR 0062。
 - TUN 与本地混合代理共用 `preHandle → sniff → GEOIP → rules → dial` 顺序；`normal` 不做映射/`preHandle`，
   `redir-host` 映射使用固定 10 分钟宽限且只记录全局单播，`fake-ip` 按域名分配并支持过滤；嗅探仅 TCP
   （TLS/HTTP1/HTTP2），不实现 QUIC 嗅探/UDP 中继；`override-destination: false` 时保留目的 IP 供 GEOIP 匹配。
@@ -217,13 +219,13 @@
 - Method：复用 `docs/specs/managed-client/fixtures/projection-v1.json` 共享夹具与本地 HTTP
   测试桩验证配置原子落盘、设备请求头、失败保留旧集合、空集合权威停流、`quota.limits[]`
   持久化与冷启动只读展示、切换 Mihomo 清理旧配额、旧配置兼容、旧 `dns.upstream`/`dns.bootstrap_upstream` 迁移、profile `dns`/
-  `sniffer` 导入开关（含开启 `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表）以及分享链接导入。
+  `sniffer` 导入开关（含 profile 含 GEOIP 规则或开启 `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表）以及分享链接导入。
 - covers: `REQ-DMC-CONFIG-SUB`
 - Pass condition：请求包含有效 `X-XP-Client-Device` 与 `X-XP-Client-Version`；拉取失败后
   旧端点集合与选择保持不变；空集合触发停流且无错误状态；`quota.limits[]` 冷启动可读且切换
   Mihomo 后清空；不含终端扩展字段的既有 `schema_version: 1` 配置可直接加载；旧 DNS 字段迁移为 Mihomo 字段且 `bootstrap_upstream` 同时映
-  射 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`；profile 导入仅在开关开启时覆盖本地配置并触发
-  对应国家 GeoIP 表补充拉取，开关关闭时
+  射 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`；profile 导入仅在开关开启时覆盖本地配置，并在 profile
+  含 GEOIP 规则或启用 `fallback-filter.geoip` 时触发对应国家 GeoIP 表补充拉取，开关关闭时
   本地配置与 GeoIP 表不变；本地不执行流量配额封禁。
 
 ### VER-DMC-DNS
@@ -240,7 +242,8 @@
   HTTP/2 HPACK、skip/force/`parse-pure-ip`/`override-destination`、失败缓存、`Reject` 时机、
   `local_proxy` IP 目标）、
   `RuleHost` 与 GEOIP 语义、`fallback-filter.geoip` 缺国家表且无 `fallback` 时校验失败、
-  DNS 热重载（清应答缓存，保留映射/fake 池，`normal`/`fake-ip-range` 例外）、
+  有 `fallback` 时降级为仅用 fallback、
+  DNS 热重载（清应答缓存，保留映射/fake 池，`normal`/离开 `fake-ip`/`fake-ip-range` 例外）、
   `diagnostics.flow_decisions` 限流与 `client_log` 路径重建，以及 rule 模式下海外代理节点的国内 GeoDNS 与短 TTL/共享
   CDN/DoH 端到端场景。
 - covers: `REQ-DMC-DNS`
@@ -250,7 +253,7 @@
   `SERVFAIL`；短 TTL、应用缓存 IP、共享 CDN IP 与 DoH 场景下白名单域名经 fake-ip 或 redir-host + 嗅探仍命中域名规则
   直连；代理上游仅走 DNS-over-TCP；bootstrap 字段非法 fragment 被拒绝且 `proxy-server-nameserver` 非空要求生效；
   `normal` 不记录映射且不执行 `preHandle`；`preHandle` 对 `fake-ip-range` 内缺映射报错、范围外真实 IP 放行并可按序嗅探；
-  缺对应 GeoIP 表且未配置 `fallback` 时校验失败，配置 `fallback` 时仅停用 geoip 过滤；
+  缺对应 GeoIP 表且未配置 `fallback` 时校验失败，配置 `fallback` 时将未豁免公网答案视为未分类并仅使用 `fallback`；
   `proxy-server-nameserver-policy` 按匹配与回退规则生效且非空时要求
   `proxy-server-nameserver` 非空；DNS 与嗅探热重载不中断映射；日志开关可验证单条流的命中规则与出口，日志文件或目录被
   外部删除后仍写入重建路径。

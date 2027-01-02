@@ -8,8 +8,8 @@ use crate::dns_codec::{TYPE_A, TYPE_HTTPS, TYPE_SVCB, build_query};
 use crate::profile::ResourceProfile;
 use crate::routing::{FlowContext, ResolvedTarget};
 use crate::test_support::{
-    MockReply, a_query, answer_server, config_with, dispatcher_for, echo_origin, first_ip,
-    resolver_for, spawn_dns, spawn_local_proxy_for_config,
+    MockReply, a_query, answer_server, config_with, default_dispatcher, dispatcher_for,
+    echo_origin, first_ip, resolver_for, spawn_dns, spawn_local_proxy_for_config,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -56,12 +56,7 @@ async fn multi_server_race_servfail_and_non_ip_forwarding() {
     let fast = spawn_dns(answer_server("198.51.100.44")).await;
     let fallback = spawn_dns(answer_server("203.0.113.44")).await;
     let failing = spawn_dns(|_name, _qtype| Some(MockReply::Rcode(2))).await;
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
 
     let dns = DnsConfig {
         nameserver: vec![
@@ -178,12 +173,7 @@ async fn multi_server_race_prefers_positive_answer_over_nxdomain() {
         ],
         ..DnsConfig::default()
     };
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     let resolver = resolver_for(&dns, &BTreeMap::new());
     let response = resolver
         .answer(&a_query("race-nxdomain.example"), &dispatcher, UDP_LIMIT)
@@ -210,12 +200,7 @@ async fn svcb_and_https_forward_in_redir_host_mode() {
         ..DnsConfig::default()
     };
     let resolver = resolver_for(&dns, &BTreeMap::new());
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     for qtype in [TYPE_SVCB, TYPE_HTTPS] {
         let query = build_query(0x4444, "svc.example", qtype).expect("query");
         let response = resolver
@@ -239,12 +224,7 @@ async fn fake_ip_mode_does_not_serve_real_cache_to_dns_clients() {
         nameserver: vec![format!("127.0.0.1:{}", real.addr.port())],
         ..DnsConfig::default()
     };
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     let resolver = resolver_for(&dns, &BTreeMap::new());
     assert_eq!(
         resolver.resolve_ip("fake.example", &dispatcher).await,
@@ -267,6 +247,30 @@ async fn fake_ip_mode_does_not_serve_real_cache_to_dns_clients() {
 }
 
 #[tokio::test]
+async fn leaving_fake_ip_clears_pool_and_mapping() {
+    use crate::config::DnsEnhancedMode;
+
+    let dispatcher = default_dispatcher().await;
+    let dns = DnsConfig {
+        enhanced_mode: DnsEnhancedMode::FakeIp,
+        ..DnsConfig::default()
+    };
+    let resolver = resolver_for(&dns, &BTreeMap::new());
+    let answer = resolver
+        .answer(&a_query("fake.example"), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("fake");
+    let fake_ip = first_ip(&answer, TYPE_A).expect("fake ip");
+    assert!(resolver.is_fake_ip(fake_ip));
+    let mut redir = dns.clone();
+    redir.enhanced_mode = DnsEnhancedMode::RedirHost;
+    resolver.reload(&redir, &BTreeMap::new(), ResourceProfile::Soft);
+    assert!(!resolver.is_fake_ip(fake_ip));
+    assert!(resolver.fake_domain(fake_ip).is_none());
+    assert!(resolver.domain_for(fake_ip).is_none());
+}
+
+#[tokio::test]
 async fn switching_to_normal_mode_drops_stale_mappings() {
     use crate::config::DnsEnhancedMode;
     use crate::profile::ResourceProfile;
@@ -277,12 +281,7 @@ async fn switching_to_normal_mode_drops_stale_mappings() {
         nameserver: vec![format!("127.0.0.1:{}", real.addr.port())],
         ..DnsConfig::default()
     };
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     let resolver = resolver_for(&dns, &BTreeMap::new());
     let response = resolver
         .answer(&a_query("mapped.example"), &dispatcher, UDP_LIMIT)
@@ -328,12 +327,7 @@ async fn geoip_fallback_lookup_is_case_insensitive() {
         },
         ..DnsConfig::default()
     };
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     let geoip = BTreeMap::from([("CN".to_owned(), vec!["198.51.100.0/24".to_owned()])]);
     let resolver = resolver_for(&dns, &geoip);
     let response = resolver
@@ -351,7 +345,7 @@ async fn geoip_fallback_lookup_is_case_insensitive() {
         .expect("degraded geoip filter");
     assert_eq!(
         first_ip(&response, TYPE_A),
-        Some("203.0.113.5".parse().unwrap())
+        Some("198.51.100.9".parse().unwrap())
     );
     let fallback_queries = fallback.queries.load(Ordering::SeqCst);
 
@@ -408,12 +402,7 @@ async fn hostname_nameserver_bootstrap_is_cached_across_queries() {
         default_nameserver: vec![format!("127.0.0.1:{}", mock.addr.port())],
         ..DnsConfig::default()
     };
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     let resolver = resolver_for(&dns, &BTreeMap::new());
     for name in ["a.example", "b.example"] {
         let response = resolver

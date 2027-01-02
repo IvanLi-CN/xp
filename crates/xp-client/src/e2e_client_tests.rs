@@ -538,6 +538,8 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
     cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.fallback.clear();
+    cfg.dns.fallback_filter.geoip = false;
     cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
     cfg.dns.respect_rules = true;
     cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];

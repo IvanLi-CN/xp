@@ -181,6 +181,15 @@ pub(crate) async fn dispatcher_for(config: &ClientConfig) -> Arc<Dispatcher> {
     Arc::new(Dispatcher::new(snapshot))
 }
 
+pub(crate) async fn default_dispatcher() -> Arc<Dispatcher> {
+    dispatcher_for(&config_with(
+        DnsConfig::default(),
+        SnifferConfig::default(),
+        Vec::new(),
+    ))
+    .await
+}
+
 pub(crate) fn resolver_for(dns: &DnsConfig, geoip: &BTreeMap<String, Vec<String>>) -> Resolver {
     Resolver::with_config(
         dns,

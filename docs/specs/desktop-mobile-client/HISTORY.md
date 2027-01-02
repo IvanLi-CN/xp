@@ -11,7 +11,7 @@
   `VER-DMC-DNS`；`dns` 字段改为 Mihomo 语义（旧 `upstream`/`bootstrap_upstream`/`cache_entries` 仅迁移读取），
   `sniffer`、`diagnostics.flow_decisions` 与 `subscription.import_profile_network` 为新合同。实现已交付并通过客户端测试；
   降级到旧版客户端前需恢复旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 字段，
-  旧二进制同时要求 `dns.upstream` 与 `dns.cache_entries`。
+  旧二进制同时要求 `dns.upstream` 与 `dns.cache_entries`；旧 core 忽略新增字段，无需删除它们。
 - 保持 OpenWrt `--role daemon|core` 双进程、控制协议与自升级模型不变，不破坏既有路由器交付。
 - 保持 `GET /api/sub/{subscription_token}/xp-client` 投影契约不变，终端客户端直接作为既有
   `Managed Client` 消费者接入。

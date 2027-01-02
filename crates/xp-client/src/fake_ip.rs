@@ -161,6 +161,7 @@ mod tests {
         let b = pool.allocate("b.example").expect("b");
         assert_eq!(pool.lookup(a).as_deref(), Some("a.example"));
         let c = pool.allocate("c.example").expect("c");
+        // Public lookup() lazily drops stale reverse entries; length checks catch leaks.
         {
             let inner = pool.inner.lock().expect("fake-ip pool");
             assert_eq!(inner.host_to_ip.len(), 2);

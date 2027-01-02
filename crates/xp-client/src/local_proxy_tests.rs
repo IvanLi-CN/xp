@@ -701,9 +701,15 @@ async fn sniff_timeout_does_not_close_acknowledged_tunnel() {
         .await
         .expect("sniff timeout dials origin")
         .expect("origin accepted");
-    http.write_all(b"slow-http").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), http.write_all(b"slow-http"))
+        .await
+        .expect("write http")
+        .unwrap();
     let mut back = [0u8; 9];
-    http.read_exact(&mut back).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), http.read_exact(&mut back))
+        .await
+        .expect("read http")
+        .unwrap();
     assert_eq!(&back, b"slow-http");
 
     let mut socks = TcpStream::connect(proxy.local_addr()).await.unwrap();
@@ -721,9 +727,15 @@ async fn sniff_timeout_does_not_close_acknowledged_tunnel() {
         .await
         .expect("sniff timeout dials origin")
         .expect("origin accepted");
-    socks.write_all(b"slow-socks").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), socks.write_all(b"slow-socks"))
+        .await
+        .expect("write socks")
+        .unwrap();
     let mut back = [0u8; 10];
-    socks.read_exact(&mut back).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), socks.read_exact(&mut back))
+        .await
+        .expect("read socks")
+        .unwrap();
     assert_eq!(&back, b"slow-socks");
     proxy.shutdown().await;
 }

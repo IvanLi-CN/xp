@@ -12,7 +12,7 @@ use crate::local_proxy;
 use crate::metrics::Metrics;
 use crate::profile::ResourceProfile;
 use crate::test_support::{
-    MockReply, NoopProtector, a_query, answer_ip, answer_server, config_with, dispatcher_for,
+    MockReply, NoopProtector, a_query, answer_ip, answer_server, config_with, default_dispatcher,
     echo_origin, first_ip, http_origin, resolver_for, socks5_connect, spawn_dns,
     spawn_local_proxy_for_config,
 };
@@ -48,12 +48,7 @@ async fn default_resolver_applies_geoip_ipcidr_domain_and_policy_filters() {
     .await;
     let fallback = spawn_dns(answer_server("203.0.113.9")).await;
     let policy = spawn_dns(answer_server("203.0.113.30")).await;
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     let geoip = BTreeMap::from([("cn".to_owned(), vec!["198.51.100.0/24".to_owned()])]);
 
     let mut dns = DnsConfig {
@@ -171,12 +166,7 @@ async fn direct_and_proxy_resolver_roles_select_their_servers() {
     let proxy = spawn_dns(answer_server("10.0.0.2")).await;
     let special = spawn_dns(answer_server("10.0.0.4")).await;
     let corp = spawn_dns(answer_server("10.0.0.5")).await;
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
     let dns = DnsConfig {
         nameserver: vec![format!("127.0.0.1:{}", default.addr.port())],
         direct_nameserver: vec![format!("127.0.0.1:{}", direct.addr.port())],
@@ -234,12 +224,7 @@ async fn enhanced_modes_mapping_and_hot_reload() {
         }
     })
     .await;
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
 
     // normal: answer cache only, no IP-to-domain mapping.
     let dns = DnsConfig {
@@ -351,12 +336,7 @@ async fn fake_ip_filter_modes() {
         }
     })
     .await;
-    let dispatcher = dispatcher_for(&config_with(
-        DnsConfig::default(),
-        SnifferConfig::default(),
-        Vec::new(),
-    ))
-    .await;
+    let dispatcher = default_dispatcher().await;
 
     // rule mode evaluates DOMAIN-SUFFIX-style rule entries instead of literal matching.
     let dns = DnsConfig {

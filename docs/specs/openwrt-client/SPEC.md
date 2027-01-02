@@ -177,10 +177,11 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   DNS-over-TCP”与“无明文回退”已被取代。
 - `dns`/`sniffer` 字段、默认值、旧字段迁移、解析器角色、上游拨号与校验、增强模式、映射/fake-ip 池、嗅探与热重载契约以
   ADR 0062 和 `GLOSSARY.md` 为准；OpenWrt 默认配置显式启用 `fake-ip`、`nameserver=223.5.5.5:53`、
-  `fallback=1.1.1.1:53` 与 `sniffer.enable=true`；因未随包携带 GeoIP 表，默认不启用 `fallback-filter.geoip`。
+  `fallback=1.1.1.1:53` 与 `sniffer.enable=true`；默认启用 `fallback-filter.geoip`，未随包携带 GeoIP 表时缺表降级为
+  仅使用 `fallback` 并记录限流告警，导入或提供国家表后启用 CN 分流。
 - 解析器必须实现：`nameserver-policy` 优先；`fallback-filter` 按 Mihomo 语义筛选；主/备并发（或 `fallback-lazy-query`）；
-  多服务器并发首胜；`fallback-filter.geoip` 在本地缺国家表且无 `fallback` 时校验失败、有 `fallback` 时降级，
-  仅在 `subscription.import_profile_network: true` 时，导入含 GEOIP 规则或启用
+  多服务器并发首胜；`fallback-filter.geoip` 在本地缺国家表且无 `fallback` 时校验失败、有 `fallback` 时仅使用
+  `fallback`，仅在 `subscription.import_profile_network: true` 时，导入含 GEOIP 规则/子规则/rule-provider 或启用
   `fallback-filter.geoip` 的 profile 才拉取国家表，手动本地规则须先提供表；
   服务器主机名经 `default-nameserver` 解析；上游应答必须校验 ID 与 question，失败时回落 fallback 或返回 `SERVFAIL`。
 - TTL 0 不缓存；命中公布剩余 TTL 并夹在 1..3600；缓存键小写；同名并发合并；非 IN 返回 `NOTIMP`；UDP 超过 1232 字节置 TC；
@@ -257,8 +258,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
 - 旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 仅作为加载迁移输入（`bootstrap_upstream` 同时映射到
   `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`，`upstream` 迁移为 `fallback`），
   新文档只写 Mihomo 字段；
-  旧版二进制无法读取缺少 `upstream` 的新文档，降级前需恢
-  复旧字段。
+  旧版二进制无法读取缺少 `upstream` 的新文档，降级前需恢复旧字段；旧 core 忽略新增字段。
 - 缺少 `routing` 等价于 `mode: "global"` 且规则为空；`routing.mode` 只取 `global` / `rule` /
   `direct`。`rules` 是本地严格校验的规则行；`subscription_rules` 来自订阅 profile 的 `rules:`，
   不支持或非法的行跳过并进入诊断，不拒绝整份文档。规则数量上限按档位为 soft 4096 / hard 1024、单行上限 512 字节，
@@ -284,7 +284,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `proxy-server-nameserver-policy`、`direct-nameserver`）
   必须为直连条目，拒绝 `#RULES` 与 `#<proxy|group>`（`default-nameserver` 无 fragment），允许无 fragment 或 `#DIRECT`；
   `proxy-server-nameserver-policy` 非空时要求 `proxy-server-nameserver` 非空；`udp://#<proxy>` 拒绝；
-  `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应国家表；配置了 `fallback` 时缺表仅停用 geoip 过滤。
+  `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应国家表；配置了 `fallback` 时缺表将未豁免公网答案
+  视为未分类并仅使用 `fallback`。
 - `sniffer` 端口非零，域名/CIDR matcher 复用规则语法，`sniff.QUIC` 拒绝；`fake-ip-range` 为 IPv4 CIDR 且不与回环、
   链路本地及 RFC 1918 私有网段重叠；`fake-ip-ttl >= 1`；`fake-ip-filter-mode` 取 `blacklist`/`whitelist`/`rule`。
 - 非空的 `selected` 必须解析到端点；解析不到是错误，不得静默回退。
@@ -381,7 +382,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   模式，未知取值进入导入 `skipped` 列表而不改变现有模式。
 - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在 `subscription.import_profile_network: true` 时导入；导入保持宽松诊断语
   义，不支持字段（`geosite:`、DoH/DoT/DoQ、`prefer-h3`、`fake-ip-range6`、旧 `sniffing`）进入诊断而不使订阅失败；开关关闭时本地配置权威。
-  仅在开关开启且 profile 启用 `fallback-filter.geoip` 时，才在导入/刷新阶段补充拉取对应国家 GeoIP 表。
+  仅在开关开启且 profile 含 GEOIP 规则/子规则/rule-provider，或启用 `fallback-filter.geoip` 时，
+  才在导入/刷新阶段补充拉取对应国家 GeoIP 表。
 
 ### REQ-ROUTING：三模式与 Mihomo 风格规则
 
@@ -533,9 +535,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
     超过档位上限的配置在启动与 `Prepare` 被拒绝而不是静默裁剪；hard 档在随包默认配置下可启动。
 12. `rule` 模式配置 `nameserver` + `fallback` + `fallback-filter` 后，未列入域名白名单但国内解析为 CN IP 的站点/CDN 在 TUN 下
     命中 `GEOIP,CN,DIRECT`，境外域名采用 fallback 且不采用国内污染答案；短 TTL、应用缓存 IP、共享 CDN IP 与 DoH 场景下白名单域名经
-    `fake-ip` 或 `redir-host` + 嗅探仍命中域名规则直连；profile 导入开关开启时导入 `dns`/`sniffer` 并在启用
-    `fallback-filter.geoip` 时补充拉取对应国家表，关闭时本地配置与表不变；
-    DNS/嗅探热重载保留映射（`normal`/`fake-ip-range` 例外），流级决策日志可开关并限流，
+    `fake-ip` 或 `redir-host` + 嗅探仍命中域名规则直连；profile 导入开关开启时导入 `dns`/`sniffer`，并在 profile
+    含 GEOIP 规则或启用 `fallback-filter.geoip` 时补充拉取对应国家表，关闭时本地配置与表不变；
+    DNS/嗅探热重载保留映射（`normal`/离开 `fake-ip`/`fake-ip-range` 例外），流级决策日志可开关并限流，
     日志路径被外部删除后可重建。
 
 ## 风险（Risks）

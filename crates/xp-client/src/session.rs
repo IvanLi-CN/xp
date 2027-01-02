@@ -846,6 +846,10 @@ fn default_terminal_config(profile: ResourceProfile) -> ClientConfig {
             fallback: vec!["1.1.1.1:53".to_owned()],
             proxy_server_nameserver: vec!["223.5.5.5:53".to_owned()],
             direct_nameserver: vec!["223.5.5.5:53".to_owned()],
+            fallback_filter: crate::config::FallbackFilter {
+                geoip: true,
+                ..Default::default()
+            },
             cache_max_size: match profile {
                 ResourceProfile::Soft => 4096,
                 ResourceProfile::Hard => 512,
