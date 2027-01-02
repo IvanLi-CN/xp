@@ -75,7 +75,8 @@
   - `cargo test -p xp-client-android`（14 passed）
   - 稳定性：LAN E2E 与 connected UI 用例各连续重复运行 10 次通过
   - CI `xp-proxy` job 安装 `pkg-config libfontconfig1-dev`，执行 `xp-client-ui` /
-    `xp-client-android` 测试，并重复上述两个时序用例 10 次
+    `xp-client-android` 测试，并重复上述两个时序用例 10 次；performance matrix 的
+    `performance_subset` 跳过这些新增 UI/Android 步骤，保持基准 cache 体量
   - `bun run check:style-budget`
   - `bunx --no-install dprint check`
 - Visual evidence:
