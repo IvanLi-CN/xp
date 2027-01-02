@@ -774,6 +774,11 @@ impl ResourceMonitorHandle {
             .await
             .unwrap_or_default();
         merge_pending_gap(&mut gaps, self.inner.read().await.pending_gap.clone());
+        if let (Some(from), Some(to)) = (from, to) {
+            gaps.retain(|gap| {
+                gap.to_bucket_start_unix_seconds >= from && gap.from_bucket_start_unix_seconds <= to
+            });
+        }
         let now = Utc::now().timestamp();
         ResourceHistoryResponse {
             metric,

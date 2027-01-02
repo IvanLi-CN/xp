@@ -24,7 +24,7 @@ impl ResourceStore {
     pub(super) fn open(data_dir: &Path) -> rusqlite::Result<Self> {
         fs::create_dir_all(data_dir)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let connection = Connection::open(data_dir.join("resource_metrics.sqlite3"))?;
+        let mut connection = Connection::open(data_dir.join("resource_metrics.sqlite3"))?;
         crate::sqlite_maintenance::configure_local_sqlite(&connection)?;
         connection.pragma_update(None, "cache_size", -512_i64)?;
         connection.execute_batch(
@@ -56,12 +56,26 @@ impl ResourceStore {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let buffer_stats = history_buffer::load_stats(&connection)?;
+        let mut buffer_entries = u64::try_from(buffer_entries).unwrap_or(u64::MAX);
+        let mut buffer_bytes = u64::try_from(buffer_bytes).unwrap_or(u64::MAX);
+        let mut buffer_stats = history_buffer::load_stats(&connection)?;
+        let retention_cutoff = Utc::now()
+            .timestamp()
+            .saturating_sub(RESOURCE_RETENTION_SECONDS as i64);
+        let tx = connection.transaction()?;
+        enforce_buffer_cap(
+            &tx,
+            &mut buffer_entries,
+            &mut buffer_bytes,
+            &mut buffer_stats,
+            retention_cutoff,
+        )?;
+        tx.commit()?;
         Ok(Self {
             connection: Some(connection),
             data_dir: Some(data_dir.to_path_buf()),
-            buffer_entries: u64::try_from(buffer_entries).unwrap_or(u64::MAX),
-            buffer_bytes: u64::try_from(buffer_bytes).unwrap_or(u64::MAX),
+            buffer_entries,
+            buffer_bytes,
             buffer_stats,
         })
     }
@@ -121,11 +135,15 @@ impl ResourceStore {
             buffer_entries = buffer_entries.saturating_add(1);
             buffer_bytes = buffer_bytes.saturating_add(payload_bytes);
         }
+        let retention_cutoff = rollup
+            .bucket_start_unix_seconds
+            .saturating_sub(RESOURCE_RETENTION_SECONDS as i64);
         enforce_buffer_cap(
             &tx,
             &mut buffer_entries,
             &mut buffer_bytes,
             &mut buffer_stats,
+            retention_cutoff,
         )?;
         tx.commit()?;
         self.buffer_entries = buffer_entries;
@@ -387,9 +405,29 @@ fn enforce_buffer_cap(
     entries: &mut u64,
     bytes: &mut u64,
     stats: &mut history_buffer::BufferDropStats,
+    retention_cutoff: i64,
 ) -> rusqlite::Result<()> {
     let mut dropped_entries = 0_u64;
     let mut dropped_bytes = 0_u64;
+    let expired = {
+        let mut statement = tx.prepare(
+            "SELECT bucket, length(payload) FROM resource_rollups
+             WHERE bucket < ?1 ORDER BY bucket ASC",
+        )?;
+        statement
+            .query_map([retention_cutoff], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for (bucket, victim_bytes) in expired {
+        tx.execute("DELETE FROM resource_rollups WHERE bucket = ?1", [bucket])?;
+        let removed_bytes = u64::try_from(victim_bytes).unwrap_or(0);
+        *entries = entries.saturating_sub(1);
+        *bytes = bytes.saturating_sub(removed_bytes);
+        dropped_entries = dropped_entries.saturating_add(1);
+        dropped_bytes = dropped_bytes.saturating_add(removed_bytes);
+    }
     loop {
         if *entries <= RESOURCE_MAX_ENTRIES && *bytes <= RESOURCE_MAX_BYTES {
             break;
@@ -632,6 +670,78 @@ mod tests {
     }
 
     #[test]
+    fn rollups_older_than_retention_window_are_pruned_on_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = ResourceStore::open(directory.path()).unwrap();
+        let make_rollup = |bucket: i64| ResourceRollup {
+            node_id: xp_test_fixtures::primary_node_id().to_owned(),
+            bucket_start_unix_seconds: bucket,
+            expected_samples: 4,
+            captured_samples: 4,
+            capability: Capability::Supported,
+            values: [(
+                "domain.cpu_busy_percent".to_string(),
+                RollupValue {
+                    min: Some(1.0),
+                    mean: Some(2.0),
+                    max: Some(3.0),
+                    last: Some(2.0),
+                    counter_delta: None,
+                    capability: Capability::Supported,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let base = 1_000_000_i64;
+        for bucket in [base, base + 60, base + 86_400] {
+            store.save_rollup(&make_rollup(bucket)).unwrap();
+        }
+        assert_eq!(store.buffer_status().unwrap().entries, 3);
+        store.save_rollup(&make_rollup(base + 86_460)).unwrap();
+        let status = store.buffer_status().unwrap();
+        assert_eq!(status.entries, 3);
+        assert_eq!(status.dropped_oldest_total, 1);
+        let oldest: i64 = store
+            .connection
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT MIN(bucket) FROM resource_rollups", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(oldest, base + 60);
+    }
+
+    #[test]
+    fn stale_rollups_are_pruned_on_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resource_metrics.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE resource_rollups (
+                    bucket INTEGER PRIMARY KEY,
+                    payload TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        let stale = Utc::now().timestamp() - 2 * RESOURCE_RETENTION_SECONDS as i64;
+        connection
+            .execute(
+                "INSERT INTO resource_rollups (bucket, payload) VALUES (?1, '{}')",
+                [stale],
+            )
+            .unwrap();
+        drop(connection);
+
+        let store = ResourceStore::open(directory.path()).unwrap();
+        let status = store.buffer_status().unwrap();
+        assert_eq!(status.entries, 0);
+        assert_eq!(status.dropped_oldest_total, 1);
+    }
+
+    #[test]
     fn resource_store_uses_incremental_vacuum_and_converts_legacy() {
         let fresh = tempfile::tempdir().unwrap();
         let store = ResourceStore::open(fresh.path()).unwrap();
@@ -650,13 +760,18 @@ mod tests {
 
         let legacy = tempfile::tempdir().unwrap();
         let path = legacy.path().join("resource_metrics.sqlite3");
+        let base = Utc::now().timestamp().div_euclid(60) * 60 - 3_600;
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE resource_rollups (
                 bucket INTEGER PRIMARY KEY,
                 payload TEXT NOT NULL
-            );
-            INSERT INTO resource_rollups (bucket, payload) VALUES (60, '{\"keep\":true}');",
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resource_rollups (bucket, payload) VALUES (?1, '{\"keep\":true}')",
+            [base],
         )
         .unwrap();
         drop(conn);
@@ -671,8 +786,8 @@ mod tests {
                 .unwrap(),
             0
         );
-        // Generate freelist pages and convert on the first rollup write, preserving bucket 60.
-        let buckets: Vec<i64> = (2..=41).map(|i| i * 60).collect();
+        // Generate freelist pages and convert on the first rollup write, preserving the base.
+        let buckets: Vec<i64> = (1..=40).map(|i| base + i * 60).collect();
         for &bucket in &buckets {
             let mut values = std::collections::BTreeMap::new();
             values.insert(
@@ -706,8 +821,8 @@ mod tests {
         );
         let preserved: String = reopened_conn
             .query_row(
-                "SELECT payload FROM resource_rollups WHERE bucket = 60",
-                [],
+                "SELECT payload FROM resource_rollups WHERE bucket = ?1",
+                [base],
                 |r| r.get(0),
             )
             .unwrap();

@@ -22,8 +22,9 @@ mod transaction_lock;
 mod xray_cleanup;
 mod xray_readiness;
 use failure::{
-    cleanup_after_upgrade_failure, clear_upgrade_diagnostics, preflight_upgrade,
-    record_early_upgrade_failure, restore_after_failed_install,
+    cleanup_after_upgrade_failure, clear_upgrade_diagnostics,
+    local_state_migration_blocks_rollback, local_state_migration_rollback_blocked_error,
+    preflight_upgrade, record_early_upgrade_failure, restore_after_failed_install,
     restore_after_failed_xp_ops_verification, rollback_xp_ops_after_resumed_failure,
     unrestored_transaction_backup_error, write_upgrade_diagnostics,
 };
@@ -442,6 +443,7 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
             &checksums,
             platform,
             &xp_backup,
+            &args.data_dir,
             rollback_xp_on_runtime_failure,
         )
         .await?;
@@ -475,7 +477,13 @@ pub async fn cmd_upgrade(paths: Paths, args: UpgradeArgs) -> Result<(), ExitErro
                     service_backups: &service_backups,
                 },
             ) {
-                let error = match rollback_complete_phase_binaries(&paths, &service_backups).await {
+                let error = match rollback_complete_phase_binaries(
+                    &paths,
+                    &service_backups,
+                    &args.data_dir,
+                )
+                .await
+                {
                     Ok(()) => error,
                     Err(rollback) => ExitError::new(
                         rollback.code,
@@ -637,6 +645,9 @@ async fn upgrade_xp(
 
     if (!is_test_root(paths.root()) || test_enable_service_restart()) && !restart_xp_service(paths)
     {
+        if local_state_migration_blocks_rollback(data_dir) {
+            return Err(local_state_migration_rollback_blocked_error());
+        }
         match crate::internal_auth_epoch::is_v2_epoch(data_dir) {
             Ok(true) => {
                 return Err(ExitError::new(

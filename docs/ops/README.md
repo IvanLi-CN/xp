@@ -1541,7 +1541,9 @@ expect old repository APIs to answer 404, and then run the per-node local signed
 `xp-ops xp cleanup-history-repository --apply --yes` to delete `history.sqlite3*` after verifying
 the `local_state.sqlite3` migration. On Docker/Compose nodes run it inside the container:
 `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data --apply --yes`.
-Downgrade and mixed-version operation are unsupported.
+Downgrade and mixed-version operation are unsupported. Once `local_state.sqlite3` migration has
+completed, `xp-ops upgrade` blocks restoring a pre-ADR-0062 binary and preserves the transaction
+backup for manual recovery.
 
 UI notes:
 
@@ -2125,9 +2127,11 @@ mix versions. The safe recovery path for a failed upgrade is:
 
 1. Stop `xp`.
 2. Restore the `XP_DATA_DIR` backup you took before the upgrade.
-3. Only if the backup predates the History Repository removal and you are returning to a compatible
-   pre-ADR-0062 release, restore the previous binary; otherwise keep the target binary.
+3. Keep the target binary; per-node downgrade and mixed-version operation are unsupported.
 4. Start `xp` again and verify `local_state.sqlite3` migration completed before cleanup.
+
+If you must restore a pre-ADR-0062 cluster backup, restore every node and its data backup
+together as a whole-cluster restore; never mix the old binary with a migrated node.
 
 ### `xp init` compatibility check (high-level)
 

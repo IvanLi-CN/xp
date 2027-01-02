@@ -290,7 +290,11 @@ fn marker_write_failure_keeps_sqlite_and_returns_error() {
     let storage = LocalStateStorage::open(directory.path());
     storage.write(STATE_KEY, b"sqlite-state").unwrap();
     let marker = json_fallback_path(directory.path());
-    fs::create_dir(&marker).unwrap();
+    let temporary_marker = marker.with_file_name(format!(
+        "{}.tmp",
+        marker.file_name().unwrap().to_string_lossy()
+    ));
+    fs::create_dir(&temporary_marker).unwrap();
     {
         let mut backend = storage.lock_backend();
         let Backend::Sqlite(connection) = &mut *backend else {
@@ -300,5 +304,5 @@ fn marker_write_failure_keeps_sqlite_and_returns_error() {
     }
     assert!(storage.write(STATE_KEY, b"json-state").is_err());
     assert_eq!(storage.mode(), LocalStateMode::Sqlite);
-    assert!(marker.is_dir());
+    assert!(!marker.exists());
 }

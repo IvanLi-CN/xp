@@ -205,6 +205,51 @@ async fn sample_ring_is_bounded() {
     assert_eq!(handle.inner.read().await.samples.len(), MAX_SAMPLES);
 }
 
+#[tokio::test]
+async fn history_filters_gaps_to_requested_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ResourceStore::open(directory.path()).unwrap();
+    for (from, to) in [(0_i64, 60_i64), (1_000, 1_060)] {
+        store
+            .save_gap(&ResourceGap {
+                from_bucket_start_unix_seconds: from,
+                to_bucket_start_unix_seconds: to,
+                reason_code: "repository_unavailable".to_string(),
+            })
+            .unwrap();
+    }
+    let handle = ResourceMonitorHandle {
+        inner: Arc::new(RwLock::new(ResourceState {
+            node_id: xp_test_fixtures::primary_node_id().to_owned(),
+            reader: LinuxResourceReader::with_runtime_targets(
+                directory.path().to_path_buf(),
+                ManagedRuntimeTargets::default(),
+            ),
+            collector: CollectorState::default(),
+            samples: VecDeque::with_capacity(MAX_SAMPLES),
+            current: None,
+            rollup: RollupAccumulator::new(),
+            alert_progress: HashMap::new(),
+            pending_gap: None,
+        })),
+        persistent: false,
+        store: Arc::new(Mutex::new(store)),
+        state_store: None,
+    };
+    let response = handle
+        .history(
+            "cpu_busy_percent".to_string(),
+            None,
+            100,
+            Some(900),
+            Some(1_100),
+            Some("1m".to_string()),
+        )
+        .await;
+    assert_eq!(response.gaps.len(), 1);
+    assert_eq!(response.gaps[0].from_bucket_start_unix_seconds, 1_000);
+}
+
 #[test]
 fn alert_policy_emits_one_open_and_one_recovery_transition() {
     let directory = tempfile::tempdir().unwrap();

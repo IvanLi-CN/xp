@@ -282,6 +282,8 @@ pub(super) async fn admin_get_node_resources_history(
             "resource history from must be before to",
         ));
     }
+    let start_i64 = i64::try_from(start).unwrap_or(i64::MAX);
+    let end_i64 = i64::try_from(end).unwrap_or(i64::MAX);
     if node.node_id == state.cluster.node_id {
         return Ok(Json(
             state
@@ -290,8 +292,8 @@ pub(super) async fn admin_get_node_resources_history(
                     query.metric,
                     query.role,
                     limit,
-                    query.from,
-                    query.to,
+                    Some(start_i64),
+                    Some(end_i64),
                     query.resolution,
                 )
                 .await,
@@ -305,12 +307,7 @@ pub(super) async fn admin_get_node_resources_history(
         path.push_str("&role=");
         path.push_str(role.as_str());
     }
-    if let Some(from) = query.from {
-        path.push_str(&format!("&from={from}"));
-    }
-    if let Some(to) = query.to {
-        path.push_str(&format!("&to={to}"));
-    }
+    path.push_str(&format!("&from={start_i64}&to={end_i64}"));
     if let Some(resolution) = query.resolution {
         path.push_str("&resolution=");
         path.push_str(&resolution);

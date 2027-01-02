@@ -33,7 +33,7 @@ pub(super) async fn admin_list_history_buffers(
     let mut unreachable_node_ids = Vec::new();
     let local_node_id = state.cluster.node_id.clone();
     if nodes.iter().any(|node| node.node_id == local_node_id) {
-        items.push(local_history_buffers(&state).await?);
+        items.push(local_history_buffers(&state).await);
     }
     let remote_nodes = nodes
         .into_iter()
@@ -87,49 +87,21 @@ pub(super) async fn admin_internal_local_history_buffers(
     if internal.is_none() {
         return Err(ApiError::unauthorized("internal auth required"));
     }
-    local_history_buffers(&state).await.map(Json)
+    Ok(Json(local_history_buffers(&state).await))
 }
 
-pub(super) async fn local_history_buffers(
-    state: &AppState,
-) -> Result<LocalHistoryBuffersResponse, ApiError> {
-    let uptime = state
-        .uptime
-        .buffer_status()
-        .await
-        .map_err(|error| ApiError::internal(format!("read uptime buffer status: {error}")))?;
-    let resource = state
-        .resource_monitoring
-        .buffer_status()
-        .await
-        .map_err(ApiError::internal)?;
-    let data_dir = state.config.data_dir.clone();
-    let tcp = tokio::task::spawn_blocking(move || {
-        crate::tcp_connection_history::local_buffer_status(&data_dir)
-    })
-    .await
-    .map_err(|error| ApiError::internal(format!("tcp buffer task failed: {error}")))?
-    .map_err(|error| ApiError::internal(format!("read tcp buffer status: {error}")))?;
-    Ok(LocalHistoryBuffersResponse {
-        node_id: state.cluster.node_id.clone(),
-        buffers: vec![uptime, resource, tcp],
-    })
-}
-
-pub(super) async fn local_history_buffers_for_metrics(
-    state: &AppState,
-) -> Vec<HistoryBufferStatus> {
+pub(super) async fn local_history_buffers(state: &AppState) -> LocalHistoryBuffersResponse {
     let mut buffers = Vec::with_capacity(3);
     match state.uptime.buffer_status().await {
         Ok(status) => buffers.push(status),
         Err(error) => {
-            tracing::warn!(%error, "uptime history buffer metrics unavailable");
+            tracing::warn!(%error, "uptime history buffer status unavailable");
         }
     }
     match state.resource_monitoring.buffer_status().await {
         Ok(status) => buffers.push(status),
         Err(error) => {
-            tracing::warn!(%error, "resource history buffer metrics unavailable");
+            tracing::warn!(%error, "resource history buffer status unavailable");
         }
     }
     let data_dir = state.config.data_dir.clone();
@@ -140,13 +112,22 @@ pub(super) async fn local_history_buffers_for_metrics(
     {
         Ok(Ok(status)) => buffers.push(status),
         Ok(Err(error)) => {
-            tracing::warn!(%error, "tcp history buffer metrics unavailable");
+            tracing::warn!(%error, "tcp history buffer status unavailable");
         }
         Err(error) => {
-            tracing::warn!(%error, "tcp history buffer metrics task failed");
+            tracing::warn!(%error, "tcp history buffer status task failed");
         }
     }
-    buffers
+    LocalHistoryBuffersResponse {
+        node_id: state.cluster.node_id.clone(),
+        buffers,
+    }
+}
+
+pub(super) async fn local_history_buffers_for_metrics(
+    state: &AppState,
+) -> Vec<HistoryBufferStatus> {
+    local_history_buffers(state).await.buffers
 }
 
 #[derive(Debug, Deserialize)]

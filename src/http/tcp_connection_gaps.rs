@@ -37,7 +37,7 @@ pub(super) fn trailing_incomplete(
         return true;
     };
     let last_complete = match resolution {
-        None => now - Duration::minutes(1),
+        None => floor_minute(now) - Duration::minutes(1),
         Some(resolution) => {
             let bucket = floor_bucket(now, resolution);
             if bucket + Duration::minutes(resolution.minutes()) <= now {
@@ -90,7 +90,10 @@ pub(super) fn local_gaps(series: &PointSeries, resolution: Option<Resolution>) -
     let existing: BTreeSet<i64> = series
         .total
         .iter()
-        .map(|point| point.bucket_start.timestamp())
+        .map(|point| match resolution {
+            None => floor_minute(point.bucket_start).timestamp(),
+            Some(resolution) => floor_bucket(point.bucket_start, resolution).timestamp(),
+        })
         .collect();
     let mut gaps = Vec::new();
     let mut gap_start: Option<DateTime<Utc>> = None;
@@ -171,6 +174,30 @@ mod tests {
         points
     }
 
+    fn quality_for(
+        series: &PointSeries,
+        resolution: Option<Resolution>,
+        gaps: Vec<GapView>,
+        now: DateTime<Utc>,
+    ) -> String {
+        let deleted = crate::state::DeletedEndpointRegistry::default();
+        crate::http::tcp_connections::build_history_snapshot(
+            crate::http::tcp_connections::HistoryRequest {
+                series,
+                window: crate::http::tcp_connections::HistoryWindow::Hours24,
+                resolution,
+                deleted: &deleted,
+                node_id: xp_test_fixtures::identifier_ulid_d(),
+                endpoint_filter: &[],
+                subjects_limit: 20,
+                reasons: Vec::new(),
+                gaps,
+                now,
+            },
+        )
+        .quality
+    }
+
     #[test]
     fn raw_series_reports_missing_minutes_between_observed_points() {
         let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
@@ -239,22 +266,10 @@ mod tests {
             total: points,
             ..PointSeries::default()
         };
-        let deleted = crate::state::DeletedEndpointRegistry::default();
-        let snapshot = crate::http::tcp_connections::build_history_snapshot(
-            crate::http::tcp_connections::HistoryRequest {
-                series: &series,
-                window: crate::http::tcp_connections::HistoryWindow::Hours24,
-                resolution: Some(Resolution::FiveMinute),
-                deleted: &deleted,
-                node_id: xp_test_fixtures::identifier_ulid_d(),
-                endpoint_filter: &[],
-                subjects_limit: 20,
-                reasons: Vec::new(),
-                gaps: Vec::new(),
-                now,
-            },
+        assert_eq!(
+            quality_for(&series, Some(Resolution::FiveMinute), Vec::new(), now),
+            "partial"
         );
-        assert_eq!(snapshot.quality, "partial");
     }
 
     #[test]
@@ -265,22 +280,10 @@ mod tests {
             total: window_points(now, Resolution::FiveMinute, 2),
             ..PointSeries::default()
         };
-        let deleted = crate::state::DeletedEndpointRegistry::default();
-        let snapshot = crate::http::tcp_connections::build_history_snapshot(
-            crate::http::tcp_connections::HistoryRequest {
-                series: &series,
-                window: crate::http::tcp_connections::HistoryWindow::Hours24,
-                resolution: Some(Resolution::FiveMinute),
-                deleted: &deleted,
-                node_id: xp_test_fixtures::identifier_ulid_d(),
-                endpoint_filter: &[],
-                subjects_limit: 20,
-                reasons: Vec::new(),
-                gaps: Vec::new(),
-                now,
-            },
+        assert_eq!(
+            quality_for(&series, Some(Resolution::FiveMinute), Vec::new(), now),
+            "complete"
         );
-        assert_eq!(snapshot.quality, "complete");
     }
 
     #[test]
@@ -291,26 +294,19 @@ mod tests {
             total: raw_window_points(now),
             ..PointSeries::default()
         };
-        let deleted = crate::state::DeletedEndpointRegistry::default();
-        let snapshot = crate::http::tcp_connections::build_history_snapshot(
-            crate::http::tcp_connections::HistoryRequest {
-                series: &series,
-                window: crate::http::tcp_connections::HistoryWindow::Hours24,
-                resolution: None,
-                deleted: &deleted,
-                node_id: xp_test_fixtures::identifier_ulid_d(),
-                endpoint_filter: &[],
-                subjects_limit: 20,
-                reasons: Vec::new(),
-                gaps: vec![GapView {
+        assert_eq!(
+            quality_for(
+                &series,
+                None,
+                vec![GapView {
                     start: "2026-01-01T00:01:00Z".to_string(),
                     end: "2026-01-01T00:01:00Z".to_string(),
                     reason: "capture_failed".to_string(),
                 }],
-                now,
-            },
+                now
+            ),
+            "partial"
         );
-        assert_eq!(snapshot.quality, "partial");
     }
 
     #[test]
@@ -323,22 +319,10 @@ mod tests {
             total: points,
             ..PointSeries::default()
         };
-        let deleted = crate::state::DeletedEndpointRegistry::default();
-        let snapshot = crate::http::tcp_connections::build_history_snapshot(
-            crate::http::tcp_connections::HistoryRequest {
-                series: &series,
-                window: crate::http::tcp_connections::HistoryWindow::Hours24,
-                resolution: Some(Resolution::FiveMinute),
-                deleted: &deleted,
-                node_id: xp_test_fixtures::identifier_ulid_d(),
-                endpoint_filter: &[],
-                subjects_limit: 20,
-                reasons: Vec::new(),
-                gaps: Vec::new(),
-                now,
-            },
+        assert_eq!(
+            quality_for(&series, Some(Resolution::FiveMinute), Vec::new(), now),
+            "partial"
         );
-        assert_eq!(snapshot.quality, "partial");
     }
 
     #[test]
@@ -349,22 +333,7 @@ mod tests {
             total: vec![point(now - Duration::minutes(1), 1, 1)],
             ..PointSeries::default()
         };
-        let deleted = crate::state::DeletedEndpointRegistry::default();
-        let snapshot = crate::http::tcp_connections::build_history_snapshot(
-            crate::http::tcp_connections::HistoryRequest {
-                series: &series,
-                window: crate::http::tcp_connections::HistoryWindow::Hours24,
-                resolution: None,
-                deleted: &deleted,
-                node_id: xp_test_fixtures::identifier_ulid_d(),
-                endpoint_filter: &[],
-                subjects_limit: 20,
-                reasons: Vec::new(),
-                gaps: Vec::new(),
-                now,
-            },
-        );
-        assert_eq!(snapshot.quality, "partial");
+        assert_eq!(quality_for(&series, None, Vec::new(), now), "partial");
     }
 
     #[test]
@@ -377,21 +346,17 @@ mod tests {
             total: points,
             ..PointSeries::default()
         };
-        let deleted = crate::state::DeletedEndpointRegistry::default();
-        let snapshot = crate::http::tcp_connections::build_history_snapshot(
-            crate::http::tcp_connections::HistoryRequest {
-                series: &series,
-                window: crate::http::tcp_connections::HistoryWindow::Hours24,
-                resolution: None,
-                deleted: &deleted,
-                node_id: xp_test_fixtures::identifier_ulid_d(),
-                endpoint_filter: &[],
-                subjects_limit: 20,
-                reasons: Vec::new(),
-                gaps: Vec::new(),
-                now,
-            },
-        );
-        assert_eq!(snapshot.quality, "partial");
+        assert_eq!(quality_for(&series, None, Vec::new(), now), "partial");
+    }
+
+    #[test]
+    fn raw_series_with_last_complete_minute_stays_complete_off_minute_boundary() {
+        let base = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let now = base + Duration::minutes(5) + chrono::Duration::seconds(30);
+        let series = PointSeries {
+            total: raw_window_points(base + Duration::minutes(5)),
+            ..PointSeries::default()
+        };
+        assert_eq!(quality_for(&series, None, Vec::new(), now), "complete");
     }
 }

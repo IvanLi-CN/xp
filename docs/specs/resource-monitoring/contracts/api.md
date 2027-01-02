@@ -103,14 +103,16 @@
 - `GET /api/admin/_internal/nodes/resources/local/history`
   - 从本节点 24 小时 Resource Store 返回一个语义 Rollup series；query 与 external history 相同。
 - `GET /api/admin/_internal/history-buffers/local`
-  - 返回本节点 `uptime`、`resource`、`tcp` 缓冲状态；仅接受签名内部请求。
+  - 返回本节点可读的 `uptime`、`resource`、`tcp` 缓冲状态；单个 store 状态不可读时省略
+    该项，其余 store 继续返回；仅接受签名内部请求。
 
 外部聚合只能调用这些 internal route；它不能读取另一个节点的 Resource Store 文件。
 
 ## Local buffer status
 
 - `GET /api/admin/history-buffers` 与签名 internal local endpoint 返回每个可达节点的
-  `uptime`、`resource`、`tcp` 缓冲状态；不可达节点通过 `partial` 与 `unreachable_node_ids` 报告。
+  `uptime`、`resource`、`tcp` 缓冲状态（单 store 不可读时省略）；不可达节点通过 `partial` 与
+  `unreachable_node_ids` 报告。
 - 状态包含 entries、bytes、capacity_entries、capacity_bytes、dropped_oldest_total、
   dropped_oldest_bytes_total、last_drop_timestamp_seconds 与 retention_seconds。
 - 服务端上报 `admin.history-buffers` 能力；Web 仅在能力可用时查询缓冲状态，旧版本不显示

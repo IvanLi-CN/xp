@@ -1,4 +1,7 @@
-use super::failure::rollback_xp_after_runtime_failure;
+use super::failure::{
+    local_state_migration_blocks_rollback, rollback_blocked_by_local_state_migration,
+    rollback_xp_after_runtime_failure,
+};
 use super::xray_readiness::restart_upgrade_xray;
 use super::*;
 use crate::ops::init::{backfill_low_memory_runtime_defaults, write_static_xray_config};
@@ -68,6 +71,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
     checksums: &HashMap<String, [u8; 32]>,
     platform: Platform,
     xp_backup: &Path,
+    data_dir: &Path,
     rollback_xp_on_failure: bool,
 ) -> Result<Vec<RuntimeBinaryBackup>, ExitError> {
     let target = upgrade_runtime_target(paths).map_err(|error| {
@@ -89,6 +93,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
                 paths,
                 xp_backup,
                 err,
+                data_dir,
                 rollback_xp_on_failure,
                 true,
             )
@@ -103,6 +108,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
                 paths,
                 xp_backup,
                 err,
+                data_dir,
                 rollback_xp_on_failure,
                 true,
             )
@@ -117,10 +123,15 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             ),
             rollback_runtime_binaries(&backups),
         );
-        return Err(
-            finish_runtime_failure(paths, xp_backup, err, rollback_xp_on_failure, true)
-                .expect_err("runtime failure helper must return an error"),
-        );
+        return Err(finish_runtime_failure(
+            paths,
+            xp_backup,
+            err,
+            data_dir,
+            rollback_xp_on_failure,
+            true,
+        )
+        .expect_err("runtime failure helper must return an error"));
     }
     if !stop_xp_proxy_service(paths) {
         let runtime_rollback = rollback_runtime_binaries(&backups);
@@ -136,6 +147,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             paths,
             xp_backup,
             err,
+            data_dir,
             rollback_xp_on_failure,
             restart_xp,
         )
@@ -166,6 +178,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             paths,
             xp_backup,
             err,
+            data_dir,
             rollback_xp_on_failure,
             restart_xp,
         )
@@ -181,6 +194,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             paths,
             xp_backup,
             err,
+            data_dir,
             rollback_xp_on_failure,
             restart_xp,
         )
@@ -209,6 +223,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             paths,
             xp_backup,
             err,
+            data_dir,
             rollback_xp_on_failure,
             restart_xp,
         )
@@ -254,10 +269,24 @@ fn finish_runtime_failure(
     paths: &Paths,
     xp_backup: &Path,
     error: ExitError,
+    data_dir: &Path,
     rollback_xp_on_failure: bool,
     restart_xp: bool,
 ) -> Result<(), ExitError> {
-    let outcome = if rollback_xp_on_failure {
+    let outcome = if rollback_xp_on_failure && local_state_migration_blocks_rollback(data_dir) {
+        let blocked = rollback_blocked_by_local_state_migration(error);
+        if restart_xp && !start_xp_service(paths) {
+            Err(retain_original_error(
+                blocked,
+                Err(ExitError::new(
+                    8,
+                    "rollback_failed: unable to restart current XP",
+                )),
+            ))
+        } else {
+            Err(blocked)
+        }
+    } else if rollback_xp_on_failure {
         rollback_xp_after_runtime_failure(paths, xp_backup, error, restart_xp)
     } else if restart_xp && !start_xp_service(paths) {
         Err(retain_original_error(
@@ -699,7 +728,13 @@ pub(super) fn rollback_runtime_binaries(backups: &[RuntimeBinaryBackup]) -> Resu
 pub(super) async fn rollback_complete_phase_binaries(
     paths: &Paths,
     backups: &[RuntimeBinaryBackup],
+    data_dir: &Path,
 ) -> Result<(), ExitError> {
+    if local_state_migration_blocks_rollback(data_dir) {
+        return Err(unrestored_transaction_backup_error(
+            "xp rollback blocked after local state migration",
+        ));
+    }
     let target = upgrade_runtime_target(paths).map_err(|error| {
         unrestored_transaction_backup_error(format!(
             "cannot confirm ingress runtime: {}",

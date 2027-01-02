@@ -162,6 +162,7 @@ async fn recover_after_complete_phase_failure(
     let error = match super::managed_runtimes::rollback_complete_phase_binaries(
         paths,
         &resume.service_backups,
+        data_dir,
     )
     .await
     {

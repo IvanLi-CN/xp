@@ -15,6 +15,30 @@ const UNRESTORED_TRANSACTION_BACKUP_PREFIX: &str =
 const ROLLBACK_FAILURE_EXIT_CODE: i32 = 8;
 const COMMITTED_CLEANUP_PREFIX: &str = "cleanup_incomplete: committed_upgrade:";
 
+pub(super) fn local_state_migration_blocks_rollback(data_dir: &Path) -> bool {
+    crate::local_state::local_state_migration_completed(data_dir)
+}
+
+pub(super) fn rollback_blocked_by_local_state_migration(original: ExitError) -> ExitError {
+    ExitError::new(
+        original.code,
+        format!(
+            "{}; rollback blocked after local state migration",
+            original.message
+        ),
+    )
+}
+
+pub(super) fn local_state_migration_rollback_blocked_error() -> ExitError {
+    ExitError::new(
+        7,
+        concat!(
+            "service_error: restart failed after local state migration; ",
+            "rollback is blocked"
+        ),
+    )
+}
+
 pub(super) fn committed_cleanup_error(detail: impl Display) -> ExitError {
     ExitError::new(7, format!("{COMMITTED_CLEANUP_PREFIX} {detail}"))
 }

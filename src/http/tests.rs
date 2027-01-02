@@ -29,6 +29,8 @@ mod admin_auth_tests;
 mod browser_cors_routes;
 #[path = "tests/follower_draft.rs"]
 mod follower_draft;
+#[path = "tests/history_buffers.rs"]
+mod history_buffers;
 #[path = "tests/ingress_runtime.rs"]
 mod ingress_runtime;
 mod managed_vless_create;

@@ -44,3 +44,52 @@ fn rollback_snapshot_error_reports_the_last_status() {
             .contains("managed_tls_fallback_ready=Some(false)")
     );
 }
+
+#[test]
+fn runtime_failure_blocks_xp_rollback_after_local_state_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    let data_dir = tmp.path().join("data");
+    drop(crate::local_state::LocalStateStorage::open(&data_dir));
+    let backup = paths.usr_local_bin_xp().with_extension("bak.123");
+    let dest = paths.usr_local_bin_xp();
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&backup, b"previous binary").unwrap();
+    fs::write(&dest, b"new binary").unwrap();
+
+    let error = finish_runtime_failure(
+        &paths,
+        &backup,
+        ExitError::new(7, "service_error: runtime activation failed"),
+        &data_dir,
+        true,
+        false,
+    )
+    .unwrap_err();
+    assert!(error.message.contains("rollback blocked"));
+    assert_eq!(fs::read(&dest).unwrap(), b"new binary");
+    assert_eq!(fs::read(&backup).unwrap(), b"previous binary");
+}
+
+#[test]
+fn complete_phase_rollback_is_blocked_after_local_state_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    let data_dir = tmp.path().join("data");
+    drop(crate::local_state::LocalStateStorage::open(&data_dir));
+    let backup = paths.usr_local_bin_xp().with_extension("bak.123");
+    let backups = [RuntimeBinaryBackup {
+        dest: paths.usr_local_bin_xp(),
+        backup: Some(backup),
+    }];
+
+    let error = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(rollback_complete_phase_binaries(
+            &paths, &backups, &data_dir,
+        ))
+        .unwrap_err();
+    assert!(error.message.contains("rollback blocked"));
+}
