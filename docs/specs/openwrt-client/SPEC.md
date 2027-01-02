@@ -191,8 +191,9 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `fake-ip` 池与过滤见 ADR 0062。
 - 规则匹配前按 `preHandle` → 嗅探 → GEOIP 懒解析 → 规则匹配 → 拨号；嗅探仅 TCP（TLS/HTTP1/HTTP2），不做 QUIC 嗅探与
   UDP 中继；`override-destination: false` 时保留目的 IP 供 GEOIP 匹配，`RuleHost = sniff_host.or(host)`。
-- DNS 与嗅探配置随 `Prepare`/`Activate` 热切换；DNS 重载保留映射与 fake-ip 池
-  （`normal`/`fake-ip-range` 变化例外），代理端点切换清空缓存与映射；
+- DNS 与嗅探配置随 `Prepare`/`Activate` 热切换；DNS 重载清空应答缓存，映射与 fake-ip 池跨重载保留
+  （切换 `normal`、离开 `fake-ip` 或 `fake-ip-range` 变化清空映射；离开 `fake-ip` 清空池，`fake-ip-range` 变化重建池），
+  代理端点切换清空缓存与映射；
   `diagnostics.flow_decisions` 默认关闭，开启时按流记录决策并限流，`client_log` 在路径被外部删除后重建父目录与日志文件。
 - 服务器地址是域名时，引导解析由 **Proxy Server Resolver** 执行，socket 绑定 `wan_iface`（Linux `SO_BINDTODEVICE`）；
   A 与 AAAA 并行发出，各用独立 socket，每次最多两次尝试、5 秒超时，两条都有地址时优先 A；只查询该主机名，不使用系统

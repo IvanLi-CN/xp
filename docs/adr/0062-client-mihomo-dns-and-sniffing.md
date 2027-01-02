@@ -72,7 +72,8 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
    - `redir-host` 使用 `IP → 域名` 映射 LRU（soft 4096 / hard 1024），不按 DNS TTL 过期，
      使用固定 10 分钟宽限窗口，只记录全局单播 A/AAAA 应答；
      `fake-ip` 模式同样记录映射，除非 `fake-ip-disable-mapping: true`。映射与 fake-ip 池跨 DNS 配置重载保留，
-     但离开 `fake-ip` 模式会清空 fake-ip 池与映射，切换到 `normal` 会清空映射，`fake-ip-range` 变化会重建 fake-ip 池；
+     但离开 `fake-ip` 模式会清空 fake-ip 池与映射，切换到 `normal` 或 `fake-ip-range` 变化会清空映射，
+     `fake-ip-range` 变化会重建 fake-ip 池；
      DNS 配置变化时清空应答缓存，
      代理端点切换清空缓存与映射。
    - `fake-ip` 池默认 `198.18.0.1/16`（gateway `.1`、first `.4`、last `.255.255`），按域名顺序分配、回绕并在冲突时

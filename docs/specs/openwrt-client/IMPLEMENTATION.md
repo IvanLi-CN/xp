@@ -56,8 +56,9 @@ README 均已明示。
   探测 URL 仅接受 `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、CGNAT 或保留地址
   时跳过并记为不健康；健康按 `(endpoint, url)` 隔离，上一轮完成时间起算 interval；
   `load-balance` 仅接受 `round-robin`，其他策略在编译期报错。
-  上游 DNS 路由或快照切换时调用 `Resolver::clear()` 同时清空应答缓存与映射；DNS 配置变化只清
-  应答缓存（切换 `normal` 清映射，`fake-ip-range` 变化重建 fake-ip 池），代理端点切换清缓存与映射。
+  上游 DNS 路由或快照切换时调用 `Resolver::clear()` 同时清空应答缓存与映射；DNS 配置变化清空应答缓存，
+  映射与 fake-ip 池跨重载保留（切换 `normal`、离开 `fake-ip` 或 `fake-ip-range` 变化清空映射；
+  离开 `fake-ip` 清空池，`fake-ip-range` 变化重建池），代理端点切换清缓存与映射。
   已知域名命中 `Direct` 时优先经受保护引导 DNS 解析直连，避免误拨隧道解析返回的海外 GeoDNS 地址。
   `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 也按
   任一成员可能被回退选择来建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中；组无可用成员时
@@ -650,8 +651,9 @@ S0 的 5.29 MiB 基线内。
 - `store.rs`：进程级保存锁、每进程 staging 文件、`0600`、`sync_all`、原子 `rename` 与目录
   `fsync`。
 - `control.rs`：`Prepare` 接收完整客户端配置并构造 `RoutingSnapshot`（模式、规则与可选出站池）；
-  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；DNS 配置变化清空应答缓存
-  （切换 `normal` 清映射，`fake-ip-range` 变化重建 fake-ip 池），端点切换清空 DNS 缓存与映射；`Drain` /
+  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；DNS 配置变化清空应答缓存，
+  映射与 fake-ip 池跨重载保留（切换 `normal`、离开 `fake-ip` 或 `fake-ip-range` 变化清空映射；
+  离开 `fake-ip` 清空池，`fake-ip-range` 变化重建池），端点切换清空 DNS 缓存与映射；`Drain` /
   `Rollback` 在 v1 返回 not implemented。
 - `client-web/`：独立管理页前端工程（Vite + TypeScript）；产物由
   `scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，每 2 秒轮询
