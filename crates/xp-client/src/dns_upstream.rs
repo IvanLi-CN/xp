@@ -4,7 +4,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::{
     BOOTSTRAP_UDP_TIMEOUT, UPSTREAM_TIMEOUT, bootstrap_socket, resolve_host_protected,
 };
-use crate::dns_codec::{answers_the_question, parse_query};
+use crate::dns_codec::{TYPE_A, TYPE_AAAA, answers_the_question, parse_answers, parse_query};
 use crate::dns_plan::{DnsEgress, DnsPlan, DnsServer};
 use crate::fake_ip::FakeIpPool;
 use crate::profile::ResourceProfile;
@@ -166,19 +166,36 @@ pub(crate) async fn query_servers(
         let server = server.clone();
         set.spawn(query_one(plan, server, query, dispatcher));
     }
+    let parsed = parse_query(query);
+    let address_query = parsed
+        .as_ref()
+        .is_some_and(|parsed| matches!(parsed.qtype, TYPE_A | TYPE_AAAA));
+    let mut negative = None;
     let mut last = None;
     while let Some(result) = set.join_next().await {
         match result {
             Ok(Ok(response)) => match validate_response(query, &response) {
                 Ok(response) => {
-                    set.abort_all();
-                    return Ok(response);
+                    let positive = !address_query
+                        || (response.get(3).map_or(0, |byte| byte & 0x0f) == 0
+                            && parsed.as_ref().is_some_and(|parsed| {
+                                parse_answers(&response, parsed.qtype)
+                                    .is_some_and(|(addresses, _)| !addresses.is_empty())
+                            }));
+                    if positive {
+                        set.abort_all();
+                        return Ok(response);
+                    }
+                    negative = Some(response);
                 }
                 Err(error) => last = Some(error),
             },
             Ok(Err(error)) => last = Some(error),
             Err(error) => last = Some(io::Error::other(error)),
         }
+    }
+    if let Some(response) = negative {
+        return Ok(response);
     }
     Err(last.unwrap_or_else(|| io::Error::other("all DNS servers failed")))
 }

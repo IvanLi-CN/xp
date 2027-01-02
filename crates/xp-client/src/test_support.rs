@@ -6,8 +6,9 @@ use crate::config::{
 use crate::dispatch::Dispatcher;
 use crate::dns::{Resolver, UDP_LIMIT};
 use crate::dns_codec::{
-    TYPE_A, TYPE_AAAA, build_error, build_query, build_response, parse_answers, parse_query,
+    TYPE_A, build_error, build_query, build_response, parse_answers, parse_query,
 };
+use crate::metrics::Metrics;
 use crate::profile::ResourceProfile;
 use crate::routing::{RoutingConfig, RoutingMode};
 use std::collections::BTreeMap;
@@ -121,12 +122,9 @@ pub(crate) fn answer_ip(ip: &str) -> MockReply {
 }
 
 pub(crate) fn answer_server(ip: &'static str) -> impl Fn(&str, u16) -> Option<MockReply> {
-    move |_name, qtype| {
-        if qtype == TYPE_AAAA {
-            Some(MockReply::Addresses(Vec::new(), 60))
-        } else {
-            Some(answer_ip(ip))
-        }
+    move |_name, qtype| match qtype {
+        TYPE_A => Some(answer_ip(ip)),
+        _ => Some(MockReply::Addresses(Vec::new(), 60)),
     }
 }
 
@@ -191,6 +189,36 @@ pub(crate) fn resolver_for(dns: &DnsConfig, geoip: &BTreeMap<String, Vec<String>
         &DiagnosticsConfig::default(),
         ResourceProfile::Soft,
     )
+}
+
+pub(crate) async fn spawn_local_proxy_for_config(
+    config: &ClientConfig,
+    resolver: Arc<Resolver>,
+    protector: Option<Arc<dyn xp_transport::SocketProtector>>,
+) -> (
+    crate::local_proxy::LocalProxyHandle,
+    Arc<Dispatcher>,
+    Arc<Metrics>,
+) {
+    let snapshot = crate::config::build_routing_snapshot_with_protector(
+        config,
+        ResourceProfile::Soft,
+        None,
+        protector,
+    )
+    .await
+    .expect("snapshot");
+    let dispatcher = Arc::new(Dispatcher::new(snapshot));
+    let metrics = Arc::new(Metrics::new());
+    let proxy = crate::local_proxy::spawn(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&dispatcher),
+        resolver,
+        Arc::clone(&metrics),
+    )
+    .await
+    .expect("spawn proxy");
+    (proxy, dispatcher, metrics)
 }
 
 pub(crate) fn a_query(name: &str) -> Vec<u8> {

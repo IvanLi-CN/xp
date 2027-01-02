@@ -37,7 +37,7 @@ fn legacy_dns_fields_migrate_to_mihomo_fields() {
 }
 
 #[test]
-fn new_dns_fields_override_legacy_migration() {
+fn new_dns_fields_override_legacy_targets() {
     let cfg = config_from_dns(serde_json::json!({
         "upstream": "1.1.1.1:53",
         "bootstrap_upstream": "223.5.5.5:53",
@@ -51,6 +51,9 @@ fn new_dns_fields_override_legacy_migration() {
     assert_eq!(cfg.dns.proxy_server_nameserver, vec!["8.8.8.8:53"]);
     assert_eq!(cfg.dns.direct_nameserver, vec!["8.8.4.4:53"]);
     assert_eq!(cfg.dns.cache_max_size, 1024);
+    // Unspecified fallback/geoip still migrate from the legacy upstream fields.
+    assert_eq!(cfg.dns.fallback, vec!["1.1.1.1:53"]);
+    assert!(cfg.dns.fallback_filter.geoip);
 }
 
 #[test]
@@ -225,6 +228,11 @@ fn sniffer_validation_rejects_zero_port_and_bad_cidr() {
         .validate_with(ResourceProfile::Soft)
         .expect_err("bad cidr");
     assert!(error.to_string().contains("not a CIDR"), "{error}");
+
+    let mut cfg = config_from_dns(serde_json::json!({}));
+    cfg.sniffer.skip_src_address = vec!["192.0.2.1".into()];
+    cfg.validate_with(ResourceProfile::Soft)
+        .expect("bare IP matcher is accepted");
 }
 
 #[test]

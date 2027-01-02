@@ -396,17 +396,12 @@ async fn tun_utun_fake_ip_prehandle_routes_via_ss2022() {
     let session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
-    cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
-    cfg.dns.respect_rules = true;
-    cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];
-    cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
     cfg.routing.mode = RoutingMode::Rule;
     // MATCH,REJECT guarantees TCP only succeeds if fake-ip preHandle recovered the host.
     cfg.routing.rules = vec![
-        "IP-CIDR,198.51.100.53/32,PROXY".to_owned(),
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
         "MATCH,REJECT".to_owned(),
     ];

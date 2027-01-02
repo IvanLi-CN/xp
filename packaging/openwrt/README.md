@@ -74,6 +74,12 @@ Both classes keep the same upgrade/rollback rules and reserve enough free space
 for the upgrade transaction. Before copying a `config.json` between routers,
 check it against the target profile's ceilings.
 
+Before downgrading to a core that predates ADR 0062, restore `dns.upstream`
+(for example `1.1.1.1:53`) and `dns.cache_entries` (for example `512`) in
+`/etc/xp-client/config.json`; the old core requires both fields. Optionally
+restore `dns.bootstrap_upstream` as well. The new Mihomo `dns`/`sniffer` fields
+are ignored by the old core.
+
 `stop_service` delegates to `xp-client-uninstall --stop-only`, so stopping the
 service and removing the package share one process-cleanup sequence instead of
 two copies that can drift apart.
@@ -127,9 +133,9 @@ new tab keeps the page and LuCI under separate origins.
   not need to clear the binding.
 - The shipped `fallback-filter.geoip` flag becomes effective once a GeoIP table
   is present; with `fallback` configured and no table, validation accepts the
-  configuration but geoip filtering stays disabled. Manual local rules must
-  provide the table first; without `fallback`, validation rejects the missing
-  table. Profile imports fetch the country table only when
+  configuration but geoip filtering stays disabled and logs a throttled warning.
+  Manual local rules must provide the table first; without `fallback`, validation
+  rejects the missing table. Profile imports fetch the country table only when
   `subscription.import_profile_network` is enabled.
 
 ## LAN steering

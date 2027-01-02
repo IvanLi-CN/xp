@@ -691,7 +691,11 @@ pub(crate) async fn sniff_stream_prefix<S: SniffIo>(
             return SniffReadOutcome::Ready(prefix, Some((host, override_dest, outcome.source)));
         }
         if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
-            match tokio::time::timeout(SNIFF_READ_TIMEOUT, stream.sniff_read(&mut buffer)).await {
+            let remaining = resolver.sniff_buffer_bytes() - prefix.len();
+            let limit = remaining.min(buffer.len());
+            match tokio::time::timeout(SNIFF_READ_TIMEOUT, stream.sniff_read(&mut buffer[..limit]))
+                .await
+            {
                 Ok(Ok(0)) => return SniffReadOutcome::Closed,
                 Ok(Ok(read)) => {
                     prefix.extend_from_slice(&buffer[..read]);
@@ -719,6 +723,52 @@ mod tests {
             sniff_http(absolute).domain.as_deref(),
             Some("cdn.example.net")
         );
+    }
+
+    struct Flood {
+        remaining: usize,
+    }
+
+    impl SniffIo for Flood {
+        async fn sniff_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = buf.len().min(self.remaining);
+            buf[..read].fill(0);
+            self.remaining -= read;
+            Ok(read)
+        }
+    }
+
+    #[tokio::test]
+    async fn sniff_prefix_never_exceeds_profile_buffer() {
+        use crate::config::{DiagnosticsConfig, DnsConfig, SnifferConfig, SnifferProtocol};
+        use crate::dns::Resolver;
+        use crate::profile::ResourceProfile;
+
+        let mut sniffer = SnifferConfig {
+            enable: true,
+            ..Default::default()
+        };
+        sniffer.sniff.tls = SnifferProtocol {
+            ports: Some(vec![443]),
+            ..Default::default()
+        };
+        let resolver = Resolver::with_config(
+            &DnsConfig::default(),
+            &std::collections::BTreeMap::new(),
+            &sniffer,
+            &DiagnosticsConfig::default(),
+            ResourceProfile::Hard,
+        );
+        let budget = resolver.sniff_buffer_bytes();
+        let mut prefix = vec![0u8; 4095];
+        prefix[..5].copy_from_slice(&[0x16, 0x03, 0x03, 0xff, 0xff]);
+        let mut stream = Flood { remaining: 1 << 20 };
+        let outcome =
+            sniff_stream_prefix(&mut stream, &resolver, 443, None, None, "", prefix).await;
+        let SniffReadOutcome::Ready(prefix, None) = outcome else {
+            panic!("expected budget stop");
+        };
+        assert_eq!(prefix.len(), budget);
     }
 
     fn tls_handshake(sni: &str) -> Vec<u8> {

@@ -705,13 +705,12 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 仍未进 CI 的只有 `s1-bench.sh`（吞吐与 RSS 在共享 runner 上不可重复），继续只在 agent VM 与
 真机上执行。
 
-### 测试覆盖（本轮实测）
+### 测试覆盖
 
-- `cargo test -p xp-client --lib`：384 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+- `cargo test -p xp-client --lib` 覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰、Redir-Host Mapping/Fake-IP 与嗅探）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
-- `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。
-- `cargo test -p xp-proxy`：60 passed。
+- `cargo test -p xp-transport` 与 `cargo test -p xp-proxy` 覆盖传输与代理回归。
 
 ### 与 SPEC 的已知差距
 

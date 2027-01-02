@@ -75,7 +75,9 @@ impl FakeIpPool {
             if let Some(previous) = inner.ip_to_host.remove(&ip) {
                 inner.host_to_ip.pop(&previous);
             }
-            inner.host_to_ip.put(host.clone(), ip);
+            if let Some((_, evicted_ip)) = inner.host_to_ip.push(host.clone(), ip) {
+                inner.ip_to_host.remove(&evicted_ip);
+            }
             inner.ip_to_host.insert(ip, host.clone());
             return Some(ip);
         }
@@ -159,6 +161,15 @@ mod tests {
         let b = pool.allocate("b.example").expect("b");
         assert_eq!(pool.lookup(a).as_deref(), Some("a.example"));
         let c = pool.allocate("c.example").expect("c");
+        {
+            let inner = pool.inner.lock().expect("fake-ip pool");
+            assert_eq!(inner.host_to_ip.len(), 2);
+            assert_eq!(
+                inner.ip_to_host.len(),
+                2,
+                "eviction must drop reverse index"
+            );
+        }
         assert_eq!(pool.lookup(b), None, "b must be evicted from ip_to_host");
         assert_eq!(pool.lookup(a).as_deref(), Some("a.example"));
         assert_eq!(pool.lookup(c).as_deref(), Some("c.example"));

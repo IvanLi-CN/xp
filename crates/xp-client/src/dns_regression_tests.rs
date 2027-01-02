@@ -4,18 +4,17 @@ use crate::config::{DnsConfig, DnsEnhancedMode, FallbackFilter, SnifferConfig};
 use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::dns::UDP_LIMIT;
-use crate::dns_codec::{TYPE_A, build_query};
-use crate::local_proxy;
-use crate::metrics::Metrics;
+use crate::dns_codec::{TYPE_A, TYPE_HTTPS, TYPE_SVCB, build_query};
 use crate::profile::ResourceProfile;
 use crate::routing::{FlowContext, ResolvedTarget};
 use crate::test_support::{
     MockReply, a_query, answer_server, config_with, dispatcher_for, echo_origin, first_ip,
-    resolver_for, spawn_dns,
+    resolver_for, spawn_dns, spawn_local_proxy_for_config,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -164,7 +163,70 @@ async fn multi_server_race_servfail_and_non_ip_forwarding() {
         .await
         .expect("txt");
     assert_eq!(response[3] & 0x0f, 0);
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
     assert_eq!(fallback.queries.load(Ordering::SeqCst), fallback_before);
+}
+
+#[tokio::test]
+async fn multi_server_race_prefers_positive_answer_over_nxdomain() {
+    let nxdomain = spawn_dns(|_name, _qtype| Some(MockReply::Rcode(3))).await;
+    let positive = spawn_dns(answer_server("198.51.100.55")).await;
+    let dns = DnsConfig {
+        nameserver: vec![
+            format!("127.0.0.1:{}", nxdomain.addr.port()),
+            format!("127.0.0.1:{}", positive.addr.port()),
+        ],
+        ..DnsConfig::default()
+    };
+    let dispatcher = dispatcher_for(&config_with(
+        DnsConfig::default(),
+        SnifferConfig::default(),
+        Vec::new(),
+    ))
+    .await;
+    let resolver = resolver_for(&dns, &BTreeMap::new());
+    let response = resolver
+        .answer(&a_query("race-nxdomain.example"), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("race");
+    assert_eq!(
+        first_ip(&response, TYPE_A),
+        Some("198.51.100.55".parse().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn svcb_and_https_forward_in_redir_host_mode() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let upstream = spawn_dns(move |_name, qtype| {
+        recorded.lock().expect("qtypes").push(qtype);
+        Some(MockReply::Addresses(Vec::new(), 60))
+    })
+    .await;
+    let dns = DnsConfig {
+        enhanced_mode: DnsEnhancedMode::RedirHost,
+        nameserver: vec![format!("127.0.0.1:{}", upstream.addr.port())],
+        ..DnsConfig::default()
+    };
+    let resolver = resolver_for(&dns, &BTreeMap::new());
+    let dispatcher = dispatcher_for(&config_with(
+        DnsConfig::default(),
+        SnifferConfig::default(),
+        Vec::new(),
+    ))
+    .await;
+    for qtype in [TYPE_SVCB, TYPE_HTTPS] {
+        let query = build_query(0x4444, "svc.example", qtype).expect("query");
+        let response = resolver
+            .answer(&query, &dispatcher, UDP_LIMIT)
+            .await
+            .expect("forwarded");
+        assert_eq!(response[3] & 0x0f, 0);
+    }
+    let mut seen = seen.lock().expect("qtypes").clone();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![TYPE_SVCB, TYPE_HTTPS]);
 }
 
 #[tokio::test]
@@ -500,10 +562,6 @@ async fn local_proxy_geoip_cn_direct_uses_lazy_domestic_resolution() {
         vec!["GEOIP,CN,DIRECT".into(), "MATCH,REJECT".into()],
     );
     config.routing.geoip = BTreeMap::from([("cn".to_owned(), vec!["127.0.0.0/8".to_owned()])]);
-    let snapshot = crate::config::build_routing_snapshot(&config, ResourceProfile::Soft)
-        .await
-        .expect("snapshot");
-    let dispatcher = Arc::new(Dispatcher::new(snapshot));
     let resolver = Arc::new(Resolver::with_config(
         &dns,
         &config.routing.geoip,
@@ -511,15 +569,8 @@ async fn local_proxy_geoip_cn_direct_uses_lazy_domestic_resolution() {
         &config.diagnostics,
         ResourceProfile::Soft,
     ));
-    let metrics = Arc::new(Metrics::new());
-    let proxy = local_proxy::spawn(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::clone(&dispatcher),
-        Arc::clone(&resolver),
-        Arc::clone(&metrics),
-    )
-    .await
-    .expect("spawn proxy");
+    let (proxy, _dispatcher, metrics) =
+        spawn_local_proxy_for_config(&config, Arc::clone(&resolver), None).await;
     let mut stream = TcpStream::connect(proxy.local_addr()).await.unwrap();
     let request = format!(
         "CONNECT cn.example:{} HTTP/1.1\r\nHost: cn.example:{}\r\n\r\n",

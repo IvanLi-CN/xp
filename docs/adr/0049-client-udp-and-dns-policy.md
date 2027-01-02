@@ -58,8 +58,8 @@ Accepted（2026-12-13）。约束 S1 的 flow 派发与 DNS 子系统。第 3、
 - 客户端自身出站依赖 `SO_BINDTODEVICE`，要求 `CAP_NET_RAW`（core 只保留这一个 capability，
   ADR 0052）；WAN 接口名必须可配，且变更后需要重建出站池。
 - S4 打包不再需要为服务器 IP 安装绕过路由，因为绑定接口已经绕开 TUN；但 TUN 的默认路由仍由
-  打包侧负责（ADR 0046）。Hysteria2 没有绑定，改用该传输的部署必须为它的服务器地址保留一条
-  不经 `xp0` 的路径。
+  打包侧负责（ADR 0046）。Hysteria2 的 QUIC UDP socket 同样经 `SocketProtector` / WAN 接口绑定，
+  无需为其服务器地址保留一条不经 `xp0` 的路径。
 - 服务器地址为域名时，引导解析是唯一一处明文 DNS，必须限制为单个主机名、每次准备快照最多一次，
   并计入日志。
 

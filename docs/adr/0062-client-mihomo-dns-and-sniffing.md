@@ -56,8 +56,9 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      TTL 0 不进入缓存，命中只公布实际剩余 TTL 并夹在 1..3600，过期记录不续长；不采用 Mihomo 的
      stale-while-revalidate 与 5 秒 `SERVFAIL` 缓存。
    - `fallback-filter.geoip: true` 要求 `routing.geoip` 含对应 `geoip-code`（默认 `cn`）表；本地配置缺表且未配置
-     `fallback` 时校验失败，配置了 `fallback` 时缺表仅停用 geoip 过滤；Mihomo profile 导入/刷新时会按 profile 规则或
-     `fallback-filter.geoip` 补充拉取对应国家表，手动本地规则须先提供该表后才启用过滤。
+     `fallback` 时校验失败，配置了 `fallback` 时缺表仅停用 geoip 过滤并记录限流告警；Mihomo profile 导入/刷新时仅在
+     `subscription.import_profile_network: true` 开启后，按 profile 规则或 `fallback-filter.geoip`
+     补充拉取对应国家表，手动本地规则须先提供该表后才启用过滤。
      上游失败返回 `SERVFAIL`。
    - 解析器角色拆分为 `DefaultResolver`（`nameserver`+`fallback`+`nameserver-policy`，用于规则 GEOIP 懒解析、fake-ip 真
      实解析与未配置 direct 解析器时的 DIRECT 拨号）、`DirectHostResolver`（`direct-nameserver` 优先，否则
@@ -110,7 +111,8 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      `upstream` 的新文档，降级前必须恢复 `dns.upstream` 与 `dns.cache_entries` 等旧字段（在主题 `HISTORY.md` 与
      `IMPLEMENTATION.md` 记录）。
    - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在配置开关 `subscription.import_profile_network: true` 时导入；导入
-     保持宽松语义，不支持字段进入诊断而不使订阅失败；开关关闭时本地配置始终权威。profile 启用 `fallback-filter.geoip` 时在导入/刷新阶段补充拉取对应国家表。
+     保持宽松语义，不支持字段进入诊断而不使订阅失败；开关关闭时本地配置始终权威。仅在开关开启且 profile 启用
+     `fallback-filter.geoip` 时，才在导入/刷新阶段补充拉取对应国家表。
    - DNS 与嗅探配置随 `Prepare` / `Activate` 热切换：候选 DNS 计划与路由快照同代校验并原子激活；DNS 配置变化清空应答缓存，映射与 fake-ip 池按第 2
      条保留（`normal` 与 `fake-ip-range` 变化例外）；端点切换清空缓存与映射；`restart_required` 不再因 `dns`/`sniffer` 变化要求重启。
 5. **可观测性与日志**：

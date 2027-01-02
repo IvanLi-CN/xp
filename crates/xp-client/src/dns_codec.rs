@@ -343,6 +343,9 @@ pub(crate) fn rewrite_answer_ttls(message: &mut [u8], ttl: u32) -> bool {
 
 /// Extracts A/AAAA records for `qtype` and minimum TTL; rejects empty answers.
 pub(crate) fn parse_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u32)> {
+    if message.get(3).map_or(0, |byte| byte & 0x0f) != 0 {
+        return None;
+    }
     scan_answers(message, qtype).filter(|(addresses, _)| !addresses.is_empty())
 }
 

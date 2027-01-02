@@ -673,6 +673,16 @@ fn parse_cidr(field: &str, raw: &str) -> Result<IpNet> {
         .with_context(|| format!("{field} {raw} is not a CIDR"))
 }
 
+fn validate_address_matcher(field: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "{field} is empty");
+    anyhow::ensure!(
+        trimmed.parse::<IpNet>().is_ok() || trimmed.parse::<IpAddr>().is_ok(),
+        "{field} {raw} is not a CIDR or IP address"
+    );
+    Ok(())
+}
+
 fn parse_ipv4_cidr(field: &str, raw: &str) -> Result<Ipv4Net> {
     let trimmed = raw.trim();
     let (addr, prefix) = trimmed
@@ -833,7 +843,7 @@ impl ClientConfig {
             .iter()
             .chain(sniffer.skip_dst_address.iter())
         {
-            parse_cidr("sniffer address matcher", cidr)?;
+            validate_address_matcher("sniffer address matcher", cidr)?;
         }
         Ok(())
     }

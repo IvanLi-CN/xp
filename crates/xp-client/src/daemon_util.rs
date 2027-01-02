@@ -561,7 +561,7 @@ pub(crate) fn replace_subscription_rules(config: &mut ClientConfig, rules: Optio
     }
 }
 
-/// Builds protected `FetchOptions` matching the node's `wan_iface` and bootstrap DNS.
+/// Whether profile DNS, sniffer and GeoIP data may be imported.
 pub(crate) fn imports_profile_network(config: &ClientConfig) -> bool {
     config
         .subscription
@@ -569,6 +569,7 @@ pub(crate) fn imports_profile_network(config: &ClientConfig) -> bool {
         .is_some_and(|subscription| subscription.import_profile_network)
 }
 
+/// Builds protected `FetchOptions` matching the node's `wan_iface` and bootstrap DNS.
 pub(crate) fn fetch_options_for_config(config: &ClientConfig) -> crate::fetch::FetchOptions {
     let protector = config.wan_iface.as_deref().and_then(|iface| {
         xp_transport::InterfaceSocketProtector::new(iface)
@@ -739,10 +740,7 @@ pub(crate) fn apply_imported_report(
         dns,
         sniffer,
     } = report;
-    let import_network = config
-        .subscription
-        .as_ref()
-        .is_some_and(|subscription| subscription.import_profile_network);
+    let import_network = imports_profile_network(config);
     if import_network {
         if let Some(dns) = dns {
             config.dns = dns;

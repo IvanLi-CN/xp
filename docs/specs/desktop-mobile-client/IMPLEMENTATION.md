@@ -138,15 +138,12 @@
   Homebrew Cask 或系统提示确认，打包文档需如实写明该行为。
 - **物理网络切换与睡眠唤醒**：`utun` 与 `IP_BOUND_IF` 在 Wi-Fi 切换、VPN 重连或合盖唤醒后
   必须重建绑定并重置失效连接池。
+- **降级到不支持 ADR 0062 的旧客户端**：恢复旧 `dns.upstream`/`dns.bootstrap_upstream`/
+  `dns.cache_entries` 字段，并移除 `sniffer`/`diagnostics.flow_decisions`/
+  `subscription.import_profile_network`。
 
 ## Remaining Gaps
 
-- `VER-DMC-DNS`（ADR 0062）：已实现并通过 `cargo test -p xp-client --lib`（384 passed）、
-  `cargo clippy --all-targets -D warnings` 与 style budget；覆盖 fallback-filter、三角色解析器、
-  fake-ip/redir-host、TUN/本地代理嗅探、profile 导入、热重载与流级日志/路径重建。
-  降级到不支持 ADR 0062 的旧客户端前需恢复 `dns.upstream`/`dns.bootstrap_upstream`/
-  `dns.cache_entries` 并移除 `sniffer`/`diagnostics.flow_decisions`/
-  `subscription.import_profile_network`。
 - 已在 macOS `x86_64` 宿主通过的验证：
   - `VER-DMC-BUILD-DEPS`：`cargo tree -p <crate> -i aws-lc-sys` 与 `rcgen` 在 `xp-client`、
     `xp-client-ui`、`xp-client-macos` 与 `xp-client-android` 均返回无匹配包；

@@ -8,7 +8,8 @@ use crate::config::ensure_client_key;
 use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, SubscriptionConfig};
 use crate::daemon::{DaemonState, apply_endpoints};
 use crate::daemon_util::{
-    apply_imported_report, fetch_options_for_config, selected_endpoint_survives, usable_endpoints,
+    apply_imported_report, fetch_options_for_config, imports_profile_network,
+    selected_endpoint_survives, usable_endpoints,
 };
 use crate::store;
 use crate::subscription;
@@ -118,10 +119,7 @@ pub(crate) async fn install(
             store::save(&state.config_path, &config)?;
         }
         let options = fetch_options_for_config(&config);
-        let import_profile_network = config
-            .subscription
-            .as_ref()
-            .is_some_and(|subscription| subscription.import_profile_network);
+        let import_profile_network = imports_profile_network(&config);
         (key, options, import_profile_network)
     };
     let report = subscription::import_text_resolved_with_options(
@@ -144,10 +142,7 @@ pub(crate) async fn install(
         .subscription
         .as_ref()
         .and_then(|feed| feed.interval_secs);
-    let import_profile_network = config
-        .subscription
-        .as_ref()
-        .is_some_and(|feed| feed.import_profile_network);
+    let import_profile_network = imports_profile_network(&config);
     // Switching to another feed replaces the exit set. A pin that belonged to the previous
     // feed must not make the new subscription fail; keep it only when the new set still
     // contains that endpoint.

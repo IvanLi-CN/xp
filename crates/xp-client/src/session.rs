@@ -5,8 +5,8 @@ use crate::config::{
     DnsEnhancedMode, LimitsConfig, SnifferConfig, SubscriptionConfig, TunConfig, ensure_client_key,
 };
 use crate::daemon_util::{
-    apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
-    remap_endpoint_references, usable_endpoints,
+    apply_imported_report, imports_profile_network, prune_empty_groups,
+    prune_invalid_group_selections, remap_endpoint_references, usable_endpoints,
 };
 use crate::local_proxy::{
     SharedVlanDialer, VlanDialerSlot, VlanPriorityCidrs, empty_vlan_dialer_slot,
@@ -680,10 +680,7 @@ impl ClientSession {
                 (None, trimmed.to_owned())
             };
 
-        let import_profile_network = candidate
-            .subscription
-            .as_ref()
-            .is_some_and(|subscription| subscription.import_profile_network);
+        let import_profile_network = imports_profile_network(&candidate);
         let report = subscription::import_text_resolved_with_options(
             &body,
             &client_key,
@@ -732,10 +729,7 @@ impl ClientSession {
                 .subscription
                 .as_ref()
                 .and_then(|s| s.interval_secs);
-            let import_profile_network = candidate
-                .subscription
-                .as_ref()
-                .is_some_and(|s| s.import_profile_network);
+            let import_profile_network = imports_profile_network(&candidate);
             candidate.subscription = Some(SubscriptionConfig {
                 url,
                 updated_at: crate::refresh::now_stamp(),

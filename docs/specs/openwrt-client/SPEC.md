@@ -180,7 +180,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   `fallback=1.1.1.1:53` 与 `fallback-filter.geoip=true`，`sniffer.enable=true`。
 - 解析器必须实现：`nameserver-policy` 优先；`fallback-filter` 按 Mihomo 语义筛选；主/备并发（或 `fallback-lazy-query`）；
   多服务器并发首胜；`fallback-filter.geoip` 在本地缺国家表且无 `fallback` 时校验失败、有 `fallback` 时降级，
-  导入含 GEOIP 规则的 profile 后拉取国家表并启用过滤，手动本地规则须先提供表；
+  仅在 `subscription.import_profile_network: true` 时，导入含 GEOIP 规则或启用
+  `fallback-filter.geoip` 的 profile 才拉取国家表，手动本地规则须先提供表；
   服务器主机名经 `default-nameserver` 解析；上游应答必须校验 ID 与 question，失败时回落 fallback 或返回 `SERVFAIL`。
 - TTL 0 不缓存；命中公布剩余 TTL 并夹在 1..3600；缓存键小写；同名并发合并；非 IN 返回 `NOTIMP`；UDP 超过 1232 字节置 TC；
   EDNS0 `OPT` 应答公布 1232 且有效上限不低于 512；并发上限 soft 64 / hard 16；DNS 应答缓存与 Redir-Host Mapping 均为 LRU。
@@ -380,7 +381,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   模式，未知取值进入导入 `skipped` 列表而不改变现有模式。
 - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在 `subscription.import_profile_network: true` 时导入；导入保持宽松诊断语
   义，不支持字段（`geosite:`、DoH/DoT/DoQ、`prefer-h3`、`fake-ip-range6`、旧 `sniffing`）进入诊断而不使订阅失败；开关关闭时本地配置权威。
-  profile 启用 `fallback-filter.geoip` 时在导入/刷新阶段补充拉取对应国家 GeoIP 表。
+  仅在开关开启且 profile 启用 `fallback-filter.geoip` 时，才在导入/刷新阶段补充拉取对应国家 GeoIP 表。
 
 ### REQ-ROUTING：三模式与 Mihomo 风格规则
 
@@ -552,7 +553,8 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   降级到不识别路由的构建前必须恢复默认配置，否则会静默退回全局代理。
 - **DNS 明文直连与配置降级**：ADR 0062 默认将 `nameserver`/`fallback` 上游连接直接发往配置解析器（受 `SocketProtector` 保护，首期仅
   UDP/TCP 明文）；需要更强隐私的部署应经代理上游或等待 DoH/DoT 支持。新配置只写 Mihomo 字段，旧 core 无法读取缺少 `dns.upstream` 的文档，降级前必须恢复
-  旧字段。
+  `dns.upstream`（例如 `1.1.1.1:53`）与 `dns.cache_entries`（例如 `512`），可选恢复
+  `dns.bootstrap_upstream`；旧 core 同时要求前两者。
 
 ## 参考资料（References）
 

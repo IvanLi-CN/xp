@@ -164,7 +164,7 @@
   只读展示，并在切换为 Mihomo 订阅时随 `projection` 一并清空。
 - 客户端必须同时复用既有 Mihomo 订阅与分享链接导入逻辑，不得新增第三套订阅格式。
 - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在显式配置开关 `subscription.import_profile_network: true` 时导入；导入保
-  持宽松诊断语义，开关关闭时本地配置权威；profile 启用 `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表。
+  持宽松诊断语义，开关关闭时本地配置权威；仅在开关开启且 profile 启用 `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表。
 - 界面必须以只读方式展示投影携带的节点周期预算（`quota.limits[]`）以及本机上下行流量、
   连接数与 DNS 统计，不得根据配额预算在客户端侧拦截或封禁流量。
 - Inputs：订阅 URL / 分享链接、用户本地覆盖配置与运行期投影响应。

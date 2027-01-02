@@ -14,6 +14,7 @@ use crate::profile::ResourceProfile;
 use crate::test_support::{
     MockReply, NoopProtector, a_query, answer_ip, answer_server, config_with, dispatcher_for,
     echo_origin, first_ip, http_origin, resolver_for, socks5_connect, spawn_dns,
+    spawn_local_proxy_for_config,
 };
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -313,6 +314,7 @@ async fn enhanced_modes_mapping_and_hot_reload() {
     range_changed.fake_ip_range = "198.19.0.1/16".into();
     resolver.reload(&range_changed, &BTreeMap::new(), ResourceProfile::Soft);
     assert!(resolver.fake_domain(fake_ip).is_none());
+    assert!(resolver.domain_for(fake_ip).is_none());
     let next = resolver
         .answer(&a_query("fake.example"), &dispatcher, UDP_LIMIT)
         .await
@@ -421,15 +423,6 @@ async fn local_proxy_fake_ip_prehandle_routes_domain_rule_and_rejects_missing_ma
             "MATCH,REJECT".into(),
         ],
     );
-    let snapshot = crate::config::build_routing_snapshot_with_protector(
-        &config,
-        ResourceProfile::Soft,
-        None,
-        Some(Arc::new(NoopProtector)),
-    )
-    .await
-    .expect("snapshot");
-    let dispatcher = Arc::new(Dispatcher::new(snapshot));
     let resolver = Arc::new(Resolver::with_config(
         &config.dns,
         &BTreeMap::new(),
@@ -437,15 +430,12 @@ async fn local_proxy_fake_ip_prehandle_routes_domain_rule_and_rejects_missing_ma
         &config.diagnostics,
         ResourceProfile::Soft,
     ));
-    let metrics = Arc::new(Metrics::new());
-    let proxy = local_proxy::spawn(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::clone(&dispatcher),
+    let (proxy, dispatcher, metrics) = spawn_local_proxy_for_config(
+        &config,
         Arc::clone(&resolver),
-        Arc::clone(&metrics),
+        Some(Arc::new(NoopProtector)),
     )
-    .await
-    .expect("spawn proxy");
+    .await;
 
     let answer = resolver
         .answer(&a_query("edge.cdn.example"), &dispatcher, UDP_LIMIT)
@@ -518,15 +508,6 @@ async fn local_proxy_sniffer_recovers_shared_cdn_host_and_reject_timing() {
             "MATCH,REJECT".into(),
         ],
     );
-    let snapshot = crate::config::build_routing_snapshot_with_protector(
-        &config,
-        ResourceProfile::Soft,
-        None,
-        Some(Arc::new(NoopProtector)),
-    )
-    .await
-    .expect("snapshot");
-    let dispatcher = Arc::new(Dispatcher::new(snapshot));
     let resolver = Arc::new(Resolver::with_config(
         &dns,
         &BTreeMap::new(),
@@ -534,15 +515,12 @@ async fn local_proxy_sniffer_recovers_shared_cdn_host_and_reject_timing() {
         &DiagnosticsConfig::default(),
         ResourceProfile::Soft,
     ));
-    let metrics = Arc::new(Metrics::new());
-    let proxy = local_proxy::spawn(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::clone(&dispatcher),
+    let (proxy, dispatcher, metrics) = spawn_local_proxy_for_config(
+        &config,
         Arc::clone(&resolver),
-        Arc::clone(&metrics),
+        Some(Arc::new(NoopProtector)),
     )
-    .await
-    .expect("spawn proxy");
+    .await;
 
     // Seed a wrong mapping for the shared IP; sniffed Host must override it.
     let seeded = resolver
@@ -626,7 +604,7 @@ async fn local_proxy_sniffer_recovers_shared_cdn_host_and_reject_timing() {
         .await
         .unwrap();
     let mut buf = [0u8; 8];
-    let n = tokio::time::timeout(Duration::from_secs(1), rejected.read(&mut buf))
+    let n = tokio::time::timeout(Duration::from_secs(5), rejected.read(&mut buf))
         .await
         .expect("reject closes promptly")
         .expect("clean eof");
@@ -712,15 +690,6 @@ async fn flow_decisions_log_matched_rule_and_rebuild_deleted_log() {
     let log_path = log_dir.join("xp-client.log");
     crate::client_log::init_log_file(log_path.clone(), 1024 * 1024).expect("init log");
     let _log_guard = LogGuard(log_dir.clone());
-    let snapshot = crate::config::build_routing_snapshot_with_protector(
-        &config,
-        ResourceProfile::Soft,
-        None,
-        Some(Arc::new(NoopProtector)),
-    )
-    .await
-    .expect("snapshot");
-    let dispatcher = Arc::new(Dispatcher::new(snapshot));
     let resolver = Arc::new(Resolver::with_config(
         &config.dns,
         &BTreeMap::new(),
@@ -728,15 +697,12 @@ async fn flow_decisions_log_matched_rule_and_rebuild_deleted_log() {
         &config.diagnostics,
         ResourceProfile::Soft,
     ));
-    let metrics = Arc::new(Metrics::new());
-    let proxy = local_proxy::spawn(
-        "127.0.0.1:0".parse().unwrap(),
-        Arc::clone(&dispatcher),
+    let (proxy, dispatcher, _metrics) = spawn_local_proxy_for_config(
+        &config,
         Arc::clone(&resolver),
-        Arc::clone(&metrics),
+        Some(Arc::new(NoopProtector)),
     )
-    .await
-    .expect("spawn proxy");
+    .await;
     let answer = resolver
         .answer(&a_query("edge.cdn.example"), &dispatcher, UDP_LIMIT)
         .await

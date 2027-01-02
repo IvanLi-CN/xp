@@ -68,7 +68,7 @@ fn ttl_zero_answer_records_domain_association_without_caching() {
 }
 
 #[test]
-fn clear_cache_preserves_domain_association_until_ttl() {
+fn clear_cache_preserves_domain_mapping() {
     let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
     let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
     resolver.store("cn.example", TYPE_A, vec![ip], 120);
@@ -78,6 +78,21 @@ fn clear_cache_preserves_domain_association_until_ttl() {
     assert_eq!(resolver.domain_for(ip).as_deref(), Some("cn.example"));
     resolver.clear();
     assert!(resolver.domain_for(ip).is_none());
+}
+
+#[test]
+fn parse_answers_ignores_non_noerror_responses() {
+    let message = query("example.com", TYPE_A);
+    let parsed = parse_query(&message).expect("query");
+    let mut response = build_response(
+        &message,
+        &parsed,
+        &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))],
+        60,
+        UDP_LIMIT,
+    );
+    response[3] = (response[3] & 0xf0) | 3;
+    assert!(parse_answers(&response, TYPE_A).is_none());
 }
 
 #[test]

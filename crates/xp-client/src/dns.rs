@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
-use xp_transport::{InterfaceSocketProtector, SocketProtector};
+use xp_transport::SocketProtector;
 
 pub(crate) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BOOTSTRAP_UDP_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -160,9 +160,10 @@ impl Resolver {
         if range_changed {
             *self.fake.lock().expect("fake-ip pool") = build_fake_pool(&dns.fake_ip_range, profile);
         }
-        if mode_changed
-            && (previous.mode == DnsEnhancedMode::Normal
-                || self.plan.load().mode == DnsEnhancedMode::Normal)
+        if range_changed
+            || (mode_changed
+                && (previous.mode == DnsEnhancedMode::Normal
+                    || self.plan.load().mode == DnsEnhancedMode::Normal))
         {
             self.domains.clear();
         }
@@ -179,12 +180,12 @@ impl Resolver {
     }
 
     /// Replaces the sniffer configuration atomically (hot reload).
-    pub fn reload_sniffer(&self, sniffer: &SnifferConfig, profile: ResourceProfile) {
+    pub(crate) fn reload_sniffer(&self, sniffer: &SnifferConfig, profile: ResourceProfile) {
         self.sniffer
             .store(Arc::new(Sniffer::new(sniffer.clone(), profile)));
     }
 
-    pub fn reload_diagnostics(&self, diagnostics: &DiagnosticsConfig) {
+    pub(crate) fn reload_diagnostics(&self, diagnostics: &DiagnosticsConfig) {
         self.flow_decisions
             .store(diagnostics.flow_decisions, Ordering::Relaxed);
     }
@@ -760,24 +761,6 @@ impl Resolver {
             Err(error) => main_result.and(Err(error)),
         }
     }
-}
-
-/// Resolves `name` without the system resolver.
-///
-/// The router's own resolver points back at this client, so a bootstrapping lookup
-/// through `getaddrinfo` would close a loop on itself. Queries go straight to
-/// `upstream` in plaintext and leave through `bind_iface` when configured.
-pub async fn resolve_host(
-    name: &str,
-    upstream: SocketAddr,
-    bind_iface: Option<&str>,
-) -> io::Result<Vec<IpAddr>> {
-    let protector = match bind_iface {
-        Some(iface) => Some(InterfaceSocketProtector::new(iface)?),
-        None => None,
-    };
-    let protector = protector.as_ref().map(|item| item as &dyn SocketProtector);
-    resolve_host_protected(name, upstream, protector).await
 }
 
 /// Resolves `name` over plaintext UDP protected by `protector` before sending.
