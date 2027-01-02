@@ -562,6 +562,13 @@ pub(crate) fn replace_subscription_rules(config: &mut ClientConfig, rules: Optio
 }
 
 /// Builds protected `FetchOptions` matching the node's `wan_iface` and bootstrap DNS.
+pub(crate) fn imports_profile_network(config: &ClientConfig) -> bool {
+    config
+        .subscription
+        .as_ref()
+        .is_some_and(|subscription| subscription.import_profile_network)
+}
+
 pub(crate) fn fetch_options_for_config(config: &ClientConfig) -> crate::fetch::FetchOptions {
     let protector = config.wan_iface.as_deref().and_then(|iface| {
         xp_transport::InterfaceSocketProtector::new(iface)
@@ -571,6 +578,7 @@ pub(crate) fn fetch_options_for_config(config: &ClientConfig) -> crate::fetch::F
     crate::fetch::FetchOptions {
         protector,
         dns_upstream: config.dns.effective_bootstrap_addr().ok(),
+        proxy_server_nameserver: config.dns.proxy_server_nameserver.clone(),
         dns_policy: config.dns.proxy_server_nameserver_policy.clone(),
         default_nameserver: config.dns.default_nameserver.clone(),
         skip_builtin_external_fetch: false,
@@ -858,10 +866,29 @@ pub(crate) fn apply_imported_report(
     } else if was_projection {
         config.routing.rule_providers.clear();
     }
-    if let Some(geoip) = geoip {
-        config.routing.geoip = geoip;
-    } else if was_projection {
-        config.routing.geoip.clear();
+    if import_network {
+        if let Some(geoip) = geoip {
+            config.routing.geoip = geoip;
+        } else if was_projection {
+            config.routing.geoip.clear();
+        }
+    } else if geoip.is_some() {
+        skipped
+            .push("profile geoip ignored: subscription.import_profile_network is disabled".into());
+    }
+    if import_network && config.dns.fallback_filter.geoip {
+        let code = config.dns.fallback_filter.geoip_code.trim();
+        let has_table = config
+            .routing
+            .geoip
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(code));
+        if !has_table && config.dns.fallback.is_empty() {
+            config.dns.fallback_filter.geoip = false;
+            skipped.push(format!(
+                "dns.fallback-filter.geoip: disabled; routing.geoip table {code} is unavailable"
+            ));
+        }
     }
     if let Some(sub_rules) = sub_rules {
         config.routing.sub_rules = sub_rules;

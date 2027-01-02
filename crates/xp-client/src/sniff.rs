@@ -14,6 +14,7 @@ use tokio::net::TcpStream;
 
 const FAILURE_TTL: Duration = Duration::from_secs(600);
 const FAILURE_THRESHOLD: u32 = 5;
+pub(crate) const SNIFF_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SniffOutcome {
@@ -297,7 +298,7 @@ fn sniff_tls(prefix: &[u8]) -> SniffOutcome {
     }
     let body_len = body_len.unwrap_or_default();
     let body = &handshake[4..4 + body_len];
-    if body.len() < 34 {
+    if body.len() <= 34 {
         return SniffOutcome::none();
     }
     let mut offset = 34;
@@ -647,9 +648,9 @@ pub(crate) async fn sniff_local_prefix(
     domain: Option<&str>,
     mut prefix: Vec<u8>,
 ) -> Option<(Vec<u8>, Option<(String, bool, Option<&'static str>)>)> {
-    let key = dest_ip
-        .map(|ip| ip.to_string())
-        .or_else(|| domain.map(str::to_owned))
+    let key = domain
+        .map(str::to_owned)
+        .or_else(|| dest_ip.map(|ip| ip.to_string()))
         .unwrap_or_default();
     let mut buffer = [0u8; 4096];
     loop {
@@ -669,9 +670,7 @@ pub(crate) async fn sniff_local_prefix(
         }
         if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
             let read =
-                match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buffer))
-                    .await
-                {
+                match tokio::time::timeout(SNIFF_READ_TIMEOUT, stream.read(&mut buffer)).await {
                     Ok(Ok(read)) => read,
                     Ok(Err(_)) => return None,
                     Err(_) => return Some((prefix, None)),
@@ -752,6 +751,15 @@ mod tests {
         let outcome = sniff_tls(&hello);
         assert_eq!(outcome.domain.as_deref(), Some("split.example.com"));
         assert_eq!(outcome.source, Some("tls"));
+    }
+
+    #[test]
+    fn rejects_truncated_tls_client_hello_without_panicking() {
+        let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x26, 0x01, 0x00, 0x00, 0x22];
+        hello.extend_from_slice(&[0u8; 34]);
+        let outcome = sniff_tls(&hello);
+        assert!(outcome.domain.is_none());
+        assert!(!outcome.need_more);
     }
 
     fn http2_request(header_block: &[u8]) -> Vec<u8> {

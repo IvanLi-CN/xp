@@ -497,14 +497,6 @@ fn expand_dialer_dependencies(
     }
 }
 
-async fn resolve_configured_server(
-    config: &ClientConfig,
-    entries: &[String],
-    protector: Option<&dyn SocketProtector>,
-) -> Option<SocketAddr> {
-    resolve_server_entries(config, entries, protector).await
-}
-
 async fn resolve_server_entries(
     config: &ClientConfig,
     entries: &[String],
@@ -537,13 +529,11 @@ async fn resolve_bootstrap_addr(
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
     if let Some(address) =
-        resolve_configured_server(config, &config.dns.proxy_server_nameserver, protector).await
+        resolve_server_entries(config, &config.dns.proxy_server_nameserver, protector).await
     {
         return Ok(address);
     }
-    if let Some(address) =
-        resolve_configured_server(config, &config.dns.nameserver, protector).await
-    {
+    if let Some(address) = resolve_server_entries(config, &config.dns.nameserver, protector).await {
         return Ok(address);
     }
     config
@@ -566,7 +556,7 @@ async fn direct_dns_upstream(
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
     if let Some(address) =
-        resolve_configured_server(config, &config.dns.direct_nameserver, protector).await
+        resolve_server_entries(config, &config.dns.direct_nameserver, protector).await
     {
         return Ok(address);
     }

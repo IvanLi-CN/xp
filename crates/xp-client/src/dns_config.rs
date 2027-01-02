@@ -359,7 +359,7 @@ impl DnsConfig {
 }
 
 fn parse_plain_socket_addr(raw: &str) -> Result<SocketAddr> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().to_ascii_lowercase();
     let base = trimmed.split('#').next().unwrap_or("").trim();
     let base = base
         .strip_prefix("udp://")

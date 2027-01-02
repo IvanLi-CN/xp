@@ -70,8 +70,8 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
      `normal` 只保留解析器与应答缓存，不记录 `IP → 域名` 映射、不分配 fake-ip，也不做 `preHandle` 恢复。
    - `redir-host` 使用 `IP → 域名` 映射 LRU（soft 4096 / hard 1024），不按 DNS TTL 过期，
      使用固定 10 分钟宽限窗口，只记录全局单播 A/AAAA 应答；
-     `fake-ip` 模式同样记录映射，除非 `fake-ip-disable-mapping: true`。映射与 fake-ip 池跨 DNS 配置重载保留；
-     DNS 配置变化时清空应答缓存，
+     `fake-ip` 模式同样记录映射，除非 `fake-ip-disable-mapping: true`。映射与 fake-ip 池跨 DNS 配置重载保留，
+     但切换到 `normal` 会清空映射，`fake-ip-range` 变化会重建 fake-ip 池；DNS 配置变化时清空应答缓存，
      代理端点切换清空缓存与映射。
    - `fake-ip` 池默认 `198.18.0.1/16`（gateway `.1`、first `.4`、last `.255.255`），按域名顺序分配、回绕并在冲突时
      先删旧映射；`fake-ip-range` 必须为 IPv4 CIDR 且不与回环、链路本地及 RFC 1918 私有网段重叠；`host→ip` 与
@@ -112,7 +112,7 @@ LRU 且不按 TTL 过期；`fake-ip` 池按域名分配唯一地址且无 TTL；
    - Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在配置开关 `subscription.import_profile_network: true` 时导入；导入
      保持宽松语义，不支持字段进入诊断而不使订阅失败；开关关闭时本地配置始终权威。profile 启用 `fallback-filter.geoip` 时在导入/刷新阶段补充拉取对应国家表。
    - DNS 与嗅探配置随 `Prepare` / `Activate` 热切换：候选 DNS 计划与路由快照同代校验并原子激活；DNS 配置变化清空应答缓存，映射与 fake-ip 池按第 2
-     条保留；端点切换清空缓存与映射；`restart_required` 不再因 `dns`/`sniffer` 变化要求重启。
+     条保留（`normal` 与 `fake-ip-range` 变化例外）；端点切换清空缓存与映射；`restart_required` 不再因 `dns`/`sniffer` 变化要求重启。
 5. **可观测性与日志**：
    - 新增可开关的 `diagnostics.flow_decisions`（默认 false）；开启时按流记录入站、源、目的、`Host`、嗅探来源与结果、解析目的 IP、命中规则（来源/行号/
      原文）、目标与策略组链路以及 DIRECT/GEOIP 使用的解析器角色，并以令牌桶限流与抑制计数避免日志轮转抖动。不实现 Mihomo `/connections` 管理 API。

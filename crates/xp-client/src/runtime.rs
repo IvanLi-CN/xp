@@ -374,6 +374,7 @@ impl ClientRuntime {
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
             dns_upstream: Some(self.dispatcher.snapshot().dns_upstream),
+            proxy_server_nameserver: Vec::new(),
             dns_policy,
             default_nameserver,
             skip_builtin_external_fetch: false,

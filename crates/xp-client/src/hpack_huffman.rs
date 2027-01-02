@@ -266,12 +266,12 @@ const ENCODE_TABLE: [(usize, u64); 257] = [
     (30, 0x3fff_ffff),
 ];
 
-fn decode_map() -> &'static HashMap<(u8, u32), u8> {
-    static MAP: OnceLock<HashMap<(u8, u32), u8>> = OnceLock::new();
+fn decode_map() -> &'static HashMap<(u8, u32), u16> {
+    static MAP: OnceLock<HashMap<(u8, u32), u16>> = OnceLock::new();
     MAP.get_or_init(|| {
         let mut map = HashMap::with_capacity(257);
         for (symbol, (bits, code)) in ENCODE_TABLE.iter().enumerate() {
-            map.insert((*bits as u8, *code as u32), symbol as u8);
+            map.insert((*bits as u8, *code as u32), symbol as u16);
         }
         map
     })
@@ -292,10 +292,10 @@ pub(crate) fn decode(input: &[u8]) -> Option<Vec<u8>> {
                 let shift = bits - len;
                 let candidate = ((pending >> shift) & ((1u64 << len) - 1)) as u32;
                 if let Some(symbol) = map.get(&(len as u8, candidate)) {
-                    if *symbol == 255 {
+                    if *symbol == 256 {
                         return None;
                     }
-                    out.push(*symbol);
+                    out.push(*symbol as u8);
                     bits -= len;
                     pending &= if bits == 0 { 0 } else { (1u64 << bits) - 1 };
                     matched = true;
@@ -336,5 +336,25 @@ mod tests {
             decode(&encoded).as_deref(),
             Some(b"www.example.com".as_slice())
         );
+    }
+
+    #[test]
+    fn rejects_eos_and_decodes_ff() {
+        assert_eq!(decode(&[0xff, 0xff, 0xff, 0xff]), None);
+        let (bits, code) = ENCODE_TABLE[255];
+        let mut bytes = Vec::new();
+        let value = code;
+        let mut remaining = bits;
+        while remaining >= 8 {
+            remaining -= 8;
+            bytes.push(((value >> remaining) & 0xff) as u8);
+        }
+        if remaining > 0 {
+            let padding = 8 - remaining;
+            bytes.push(
+                (((value & ((1u64 << remaining) - 1)) << padding) | ((1u64 << padding) - 1)) as u8,
+            );
+        }
+        assert_eq!(decode(&bytes).as_deref(), Some(&[0xff][..]));
     }
 }

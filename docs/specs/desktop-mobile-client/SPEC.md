@@ -239,7 +239,8 @@
   `fake-ip-disable-mapping`）、`preHandle`（`fake-ip-range` 内缺映射报错与范围外真实 IP 放行）、嗅探（分片 TLS、HTTP/1、
   HTTP/2 HPACK、skip/force/`parse-pure-ip`/`override-destination`、失败缓存、`Reject` 时机、
   `local_proxy` IP 目标）、
-  `RuleHost` 与 GEOIP 语义、`fallback-filter.geoip` 缺国家表且无 `fallback` 时校验失败、DNS 热重载（清应答缓存、保留映射/fake 池）、
+  `RuleHost` 与 GEOIP 语义、`fallback-filter.geoip` 缺国家表且无 `fallback` 时校验失败、
+  DNS 热重载（清应答缓存，保留映射/fake 池，`normal`/`fake-ip-range` 例外）、
   `diagnostics.flow_decisions` 限流与 `client_log` 路径重建，以及 rule 模式下海外代理节点的国内 GeoDNS 与短 TTL/共享
   CDN/DoH 端到端场景。
 - covers: `REQ-DMC-DNS`

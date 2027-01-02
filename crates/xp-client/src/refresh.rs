@@ -103,7 +103,7 @@ pub(crate) async fn install(
     // Provider and GeoIP resolution performs network I/O. Hold the config lock only while
     // reading the document and re-check the feed after the fetch; otherwise every admin write
     // waits behind a slow provider for up to the resolution deadline.
-    let (client_key, fetch_options) = {
+    let (client_key, fetch_options, import_profile_network) = {
         let _write = state.config.lock().await;
         let mut config = ClientConfig::load(&state.config_path)?;
         if expect_unchanged {
@@ -118,13 +118,18 @@ pub(crate) async fn install(
             store::save(&state.config_path, &config)?;
         }
         let options = fetch_options_for_config(&config);
-        (key, options)
+        let import_profile_network = config
+            .subscription
+            .as_ref()
+            .is_some_and(|subscription| subscription.import_profile_network);
+        (key, options, import_profile_network)
     };
     let report = subscription::import_text_resolved_with_options(
         body,
         &client_key,
         &state.pull_headers(),
         &fetch_options,
+        import_profile_network,
     )
     .await?;
     let _write = state.config.lock().await;
@@ -474,6 +479,12 @@ mod tests {
         assert!(current.routing.geoip.contains_key("cn"));
         assert!(current.routing.sub_rules.contains_key("direct"));
 
+        current.subscription = Some(crate::config::SubscriptionConfig {
+            url: "https://example.test/sub".into(),
+            updated_at: String::new(),
+            interval_secs: None,
+            import_profile_network: true,
+        });
         apply_imported_report(
             &mut current,
             empty_report(

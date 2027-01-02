@@ -17,12 +17,22 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 
 #[derive(Debug)]
 struct NoopProtector;
+
+struct LogGuard(std::path::PathBuf);
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        crate::client_log::clear_log_file_for_tests();
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 impl xp_transport::SocketProtector for NoopProtector {
     #[cfg(unix)]
@@ -351,6 +361,17 @@ async fn direct_and_proxy_resolver_roles_select_their_servers() {
         .expect("proxy bootstrap address");
     assert_eq!(address.ip(), "10.0.0.2".parse::<IpAddr>().unwrap());
     assert!(proxy.queries.load(Ordering::SeqCst) >= 1);
+    let default_only = DnsConfig {
+        nameserver: vec![format!("127.0.0.1:{}", default.addr.port())],
+        ..DnsConfig::default()
+    };
+    let resolver = resolver_for(&default_only, &BTreeMap::new());
+    assert_eq!(
+        resolver
+            .resolve_direct_hosts("fallback.example", &dispatcher)
+            .await,
+        vec!["10.0.0.3".parse::<IpAddr>().unwrap()]
+    );
 }
 
 #[tokio::test]
@@ -813,7 +834,10 @@ async fn local_proxy_sniffer_recovers_shared_cdn_host_and_reject_timing() {
         .await
         .unwrap();
     let mut buf = [0u8; 8];
-    let n = rejected.read(&mut buf).await.unwrap_or(0);
+    let n = tokio::time::timeout(Duration::from_secs(1), rejected.read(&mut buf))
+        .await
+        .expect("reject closes promptly")
+        .expect("clean eof");
     assert_eq!(n, 0);
     assert_eq!(reject_metrics.snapshot().rejected_flows, 1);
     proxy.shutdown().await;
@@ -892,6 +916,7 @@ async fn flow_decisions_log_matched_rule_and_rebuild_deleted_log() {
     ));
     let log_path = log_dir.join("xp-client.log");
     crate::client_log::init_log_file(log_path.clone(), 1024 * 1024).expect("init log");
+    let _log_guard = LogGuard(log_dir.clone());
     let snapshot = crate::config::build_routing_snapshot_with_protector(
         &config,
         ResourceProfile::Soft,
@@ -948,6 +973,4 @@ async fn flow_decisions_log_matched_rule_and_rebuild_deleted_log() {
     let rebuilt = std::fs::read_to_string(&log_path).expect("rebuilt log");
     assert!(rebuilt.contains("flow inbound=SOCKS5"), "{rebuilt}");
     proxy.shutdown().await;
-    crate::client_log::clear_log_file_for_tests();
-    let _ = std::fs::remove_dir_all(&log_dir);
 }

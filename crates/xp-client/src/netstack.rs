@@ -686,12 +686,9 @@ async fn pump_flow(
         inbound: "TUN",
         process: None,
     };
-    let sniff_planned = resolver.should_sniff(src, dest_ip, target.port) && {
-        let key = domain
-            .clone()
-            .unwrap_or_else(|| dest_ip.map(|ip| ip.to_string()).unwrap_or_default());
-        !resolver.sniff_failure_skipped(&key)
-    };
+    let sniff_key = domain.clone().unwrap_or_else(|| target.host.clone());
+    let sniff_planned = resolver.should_sniff(src, dest_ip, target.port)
+        && !resolver.sniff_failure_skipped(&sniff_key);
     let initial_decision = snapshot.decide_routed(&context);
     if initial_decision.target == ResolvedTarget::Reject && !sniff_planned {
         metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
@@ -709,9 +706,6 @@ async fn pump_flow(
     let mut sniff_override = false;
     let mut sniff_source: Option<&'static str> = None;
     if sniff_planned {
-        let key = domain
-            .clone()
-            .unwrap_or_else(|| dest_ip.map(|ip| ip.to_string()).unwrap_or_default());
         let mut failed = false;
         loop {
             let outcome = resolver.sniff_prefix(target.port, &prefix);
@@ -731,23 +725,24 @@ async fn pump_flow(
             }
             if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
                 let mut more = [0u8; COPY_CHUNK];
-                let n = tokio::time::timeout(Duration::from_millis(500), stream.read(&mut more))
+                match tokio::time::timeout(crate::sniff::SNIFF_READ_TIMEOUT, stream.read(&mut more))
                     .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(0);
-                if n == 0 {
-                    failed = true;
-                    break;
+                {
+                    Ok(Ok(0)) => return Ok(()),
+                    Ok(Ok(n)) => {
+                        prefix.extend_from_slice(&more[..n]);
+                        continue;
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    // A slow client must not count as a sniff failure or lose its connection.
+                    Err(_) => break,
                 }
-                prefix.extend_from_slice(&more[..n]);
-                continue;
             }
             failed = !outcome.need_more || prefix.len() >= resolver.sniff_buffer_bytes();
             break;
         }
         if sniff_host.is_none() && failed {
-            resolver.record_sniff_failure(&key);
+            resolver.record_sniff_failure(&sniff_key);
         }
     }
     if fake && domain.is_none() && sniff_host.is_none() {

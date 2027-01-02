@@ -384,6 +384,23 @@ mod tests {
             .expect_err("second CIDR must exceed the limit");
         assert!(format!("{error}").contains("CIDR entry limit"), "{error}");
     }
+
+    #[tokio::test]
+    async fn geoip_fetch_is_gated_by_profile_network_switch() {
+        let document: Value = serde_yaml_ng::from_str(concat!(
+            "dns:\n",
+            "  fallback-filter:\n",
+            "    geoip: true\n",
+            "geox-url:\n",
+            "  mmdb: http://127.0.0.1:9/geoip.mmdb\n",
+        ))
+        .expect("yaml");
+        let options = crate::fetch::FetchOptions::default();
+        let tables = fetch_geoip_tables(&document, &BTreeMap::new(), &[], &options, false)
+            .await
+            .expect("gated geoip fetch");
+        assert!(tables.is_empty());
+    }
 }
 
 pub(crate) fn parse_rule_provider_payload(body: &str) -> Result<Vec<String>> {
@@ -659,7 +676,11 @@ pub(super) async fn fetch_geoip_tables(
     rule_providers: &BTreeMap<String, RuleProvider>,
     headers: &[(String, String)],
     fetch_options: &crate::fetch::FetchOptions,
+    import_profile_network: bool,
 ) -> Result<BTreeMap<String, Vec<String>>> {
+    if !import_profile_network {
+        return Ok(BTreeMap::new());
+    }
     let mut lines = Vec::new();
     if let Some(rules) = document.get("rules").and_then(Value::as_sequence) {
         lines.extend(rules.iter().filter_map(Value::as_str).map(str::to_owned));

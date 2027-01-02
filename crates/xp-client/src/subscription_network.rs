@@ -5,23 +5,49 @@ use crate::config::{
     SnifferProtocol, SnifferProtocols, validate_dns_entry, validate_domain_matcher,
     validate_fake_ip_range,
 };
+use crate::routing::RoutingMode;
 use ipnet::IpNet;
 use serde_yaml_ng::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 type Mapping<'a> = BTreeMap<String, &'a Value>;
+
+pub(super) fn is_mihomo_document(document: &Value) -> bool {
+    document.get("proxies").is_some()
+        || document.get("proxy-providers").is_some()
+        || document.get("proxy-groups").is_some()
+}
+
+pub(super) fn profile_mode(document: &Value, skipped: &mut Vec<String>) -> Option<RoutingMode> {
+    let value = document.get("mode")?;
+    let Some(mode) = value.as_str() else {
+        skipped.push("mode: not a string".into());
+        return None;
+    };
+    match mode.to_ascii_lowercase().as_str() {
+        "rule" => Some(RoutingMode::Rule),
+        "global" => Some(RoutingMode::Global),
+        "direct" => Some(RoutingMode::Direct),
+        other => {
+            skipped.push(format!("mode: unsupported mode '{other}'"));
+            None
+        }
+    }
+}
 
 pub(crate) fn profile_dns(document: &Value, skipped: &mut Vec<String>) -> Option<DnsConfig> {
     let value = document.get("dns")?;
     let Some(map) = mapping(value) else {
         skipped.push("dns: not a mapping".into());
-        return Some(DnsConfig::default());
+        return Some(DnsConfig {
+            cache_max_size: crate::profile::HARD_MAX_DNS_CACHE_ENTRIES,
+            ..DnsConfig::default()
+        });
     };
-    let mut dns = DnsConfig::default();
-    let mut seen = BTreeSet::new();
-    for key in map.keys() {
-        seen.insert(key.as_str());
-    }
+    let mut dns = DnsConfig {
+        cache_max_size: crate::profile::HARD_MAX_DNS_CACHE_ENTRIES,
+        ..DnsConfig::default()
+    };
     if let Some(value) = map.get("enable").and_then(|v| v.as_bool()) {
         dns.enable = value;
     }
@@ -34,12 +60,17 @@ pub(crate) fn profile_dns(document: &Value, skipped: &mut Vec<String>) -> Option
         }
     }
     if let Some(values) = map.get("nameserver") {
-        dns.nameserver = filter_servers(
+        let filtered = filter_servers(
             string_list(values),
             "nameserver",
             DnsEntryMode::Normal,
             skipped,
         );
+        if filtered.is_empty() {
+            skipped.push("dns.nameserver: no supported entries; keeping default".into());
+        } else {
+            dns.nameserver = filtered;
+        }
     }
     if let Some(values) = map.get("fallback") {
         dns.fallback = filter_servers(
@@ -56,12 +87,7 @@ pub(crate) fn profile_dns(document: &Value, skipped: &mut Vec<String>) -> Option
     if let Some(values) = map.get("default-nameserver") {
         let mut kept = Vec::new();
         for raw in string_list(values) {
-            let trimmed = raw.trim();
-            let candidate = if trimmed.contains(':') {
-                trimmed.to_owned()
-            } else {
-                format!("{trimmed}:53")
-            };
+            let candidate = normalize_dns_entry(raw.trim());
             if validate_dns_entry("dns.default-nameserver", &candidate, DnsEntryMode::PureIp)
                 .is_ok()
             {
@@ -125,7 +151,12 @@ pub(crate) fn profile_dns(document: &Value, skipped: &mut Vec<String>) -> Option
         dns.fake_ip_disable_mapping = value;
     }
     if let Some(value) = map.get("cache-max-size").and_then(|v| v.as_u64()) {
-        dns.cache_max_size = usize::try_from(value).unwrap_or(4096);
+        let upper = crate::profile::HARD_MAX_DNS_CACHE_ENTRIES as u64;
+        let clamped = value.clamp(16, upper);
+        if clamped != value {
+            skipped.push(format!("dns.cache-max-size: clamped {value} to {clamped}"));
+        }
+        dns.cache_max_size = clamped as usize;
     }
     if let Some(value) = map.get("fake-ip-filter") {
         dns.fake_ip_filter =
@@ -165,22 +196,6 @@ pub(crate) fn profile_dns(document: &Value, skipped: &mut Vec<String>) -> Option
         dns.proxy_server_nameserver_policy.clear();
         skipped.push("dns.proxy-server-nameserver-policy: requires proxy-server-nameserver".into());
     }
-    const UNSUPPORTED: &[&str] = &[
-        "prefer-h3",
-        "listen",
-        "ipv6",
-        "fake-ip-range6",
-        "use-hosts",
-        "use-system-hosts",
-        "search",
-        "hosts",
-        "cache-algorithm",
-    ];
-    for key in UNSUPPORTED {
-        if seen.contains(key) {
-            skipped.push(format!("dns.{key}: unsupported profile field"));
-        }
-    }
     for key in map.keys() {
         let known = matches!(
             key.as_str(),
@@ -203,7 +218,7 @@ pub(crate) fn profile_dns(document: &Value, skipped: &mut Vec<String>) -> Option
                 | "fake-ip-filter-mode"
                 | "fake-ip-disable-mapping"
                 | "cache-max-size"
-        ) || UNSUPPORTED.contains(&key.as_str());
+        );
         if !known {
             skipped.push(format!("dns.{key}: unsupported profile field"));
         }
@@ -281,6 +296,7 @@ fn filter_servers(
     for entry in entries {
         let trimmed = entry.trim();
         let lower = trimmed.to_ascii_lowercase();
+        let normalized = normalize_dns_entry(trimmed);
         if lower.starts_with("https://")
             || lower.starts_with("tls://")
             || lower.starts_with("quic://")
@@ -288,14 +304,30 @@ fn filter_servers(
             || lower.starts_with("rcode://")
             || lower == "system"
             || lower.starts_with("system://")
-            || validate_dns_entry(&format!("dns.{label}"), trimmed, mode).is_err()
+            || validate_dns_entry(&format!("dns.{label}"), &normalized, mode).is_err()
         {
             skipped.push(format!("dns.{label}: unsupported upstream {trimmed}"));
         } else {
-            kept.push(trimmed.to_owned());
+            kept.push(normalized);
         }
     }
     kept
+}
+
+fn normalize_dns_entry(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.parse::<std::net::SocketAddr>().is_ok() {
+        return trimmed.to_owned();
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    match unbracketed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => format!("{ip}:53"),
+        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]:53"),
+        Err(_) => trimmed.to_owned(),
+    }
 }
 
 fn filter_domain_matchers(
@@ -582,5 +614,45 @@ mod tests {
         config
             .validate_with(crate::profile::ResourceProfile::Soft)
             .expect("lenient profile must remain valid");
+    }
+
+    #[test]
+    fn normalizes_bare_servers_and_keeps_default_when_nameserver_is_unusable() {
+        let document: Value = serde_yaml_ng::from_str(concat!(
+            "dns:\n",
+            "  nameserver:\n",
+            "    - 223.5.5.5\n",
+            "    - https://doh.example/dns-query\n",
+            "  default-nameserver:\n",
+            "    - 2400:3200::1\n",
+            "  cache-max-size: 99999\n",
+        ))
+        .expect("yaml");
+        let mut skipped = Vec::new();
+        let dns = profile_dns(&document, &mut skipped).expect("dns");
+        assert_eq!(dns.nameserver, vec!["223.5.5.5:53"]);
+        assert_eq!(dns.default_nameserver, vec!["[2400:3200::1]:53"]);
+        assert_eq!(dns.cache_max_size, 512);
+        assert!(skipped.iter().any(|item| item.contains("cache-max-size")));
+        let config = crate::dns_integration_tests::config_with(
+            dns,
+            crate::config::SnifferConfig::default(),
+            Vec::new(),
+        );
+        config
+            .validate_with(crate::profile::ResourceProfile::Hard)
+            .expect("hard-safe imported dns");
+
+        let only_doh: Value =
+            serde_yaml_ng::from_str("dns:\n  nameserver: [https://doh.example/dns-query]\n")
+                .expect("yaml");
+        let mut skipped = Vec::new();
+        let dns = profile_dns(&only_doh, &mut skipped).expect("dns");
+        assert_eq!(dns.nameserver, vec!["223.5.5.5:53"]);
+        assert!(
+            skipped
+                .iter()
+                .any(|item| item.contains("no supported entries"))
+        );
     }
 }

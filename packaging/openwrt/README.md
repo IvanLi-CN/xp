@@ -34,13 +34,16 @@ router class:
 
 - `auto`: reads `/proc/meminfo` `MemTotal`; below 256 MiB selects `hard`,
   otherwise `soft`; an unreadable value falls back to `hard`.
-- `soft`: soft routers with ample RAM/disk. Allows the full configuration
-  ceilings: 10000 connections, 1024 KiB TCP buffers, 65536 DNS cache entries,
-  4096 rules, default tokio workers.
+- `soft`: soft routers with ample RAM/disk. Ceilings are 10000 connections,
+  1024 KiB TCP buffers, 65536 DNS cache entries, 4096 rules, 4096 Redir-Host
+  mappings, 1000 Fake-IP entries per direction, 128 sniffer failure entries,
+  64 KiB sniff buffers, 64 in-flight DNS queries, 64 management connections and
+  default tokio workers.
 - `hard`: memory-constrained routers around 128 MiB. Ceilings are 256
   connections, 16 KiB TCP buffers, 512 DNS cache entries, 1024 rules, 1024
-  domain associations, 16 in-flight DNS queries, 16 management connections and
-  one tokio worker per process.
+  Redir-Host mappings, 512 Fake-IP entries per direction, 128 sniffer failure
+  entries, 16 KiB sniff buffers, 16 in-flight DNS queries, 16 management
+  connections and one tokio worker per process.
 
 The profile is a ceiling, not a silent clamp for local configuration: a
 `config.json` value above the selected profile is rejected at startup, `Prepare`,
@@ -123,10 +126,11 @@ new tab keeps the page and LuCI under separate origins.
   binding, so hysteria2 endpoints can coexist with `wan_iface`; operators do
   not need to clear the binding.
 - The shipped `fallback-filter.geoip` flag becomes effective once a GeoIP table
-  is present; importing a Mihomo profile with `GEOIP` rules or
-  `fallback-filter.geoip` fetches the country table. Manual local rules must
-  provide the table first; without it the resolver runs with geoip filtering
-  disabled rather than rejecting the configuration.
+  is present; with `fallback` configured and no table, validation accepts the
+  configuration but geoip filtering stays disabled. Manual local rules must
+  provide the table first; without `fallback`, validation rejects the missing
+  table. Profile imports fetch the country table only when
+  `subscription.import_profile_network` is enabled.
 
 ## LAN steering
 

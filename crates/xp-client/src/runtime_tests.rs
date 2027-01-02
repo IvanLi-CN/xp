@@ -175,6 +175,7 @@ async fn failing_protector_blocks_dns_direct_and_fetch() {
         &FetchOptions {
             protector: Some(deny),
             dns_upstream: Some("1.1.1.1:53".parse().unwrap()),
+            proxy_server_nameserver: Vec::new(),
             dns_policy: Default::default(),
             default_nameserver: Vec::new(),
             skip_builtin_external_fetch: false,

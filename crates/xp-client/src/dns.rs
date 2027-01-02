@@ -276,7 +276,7 @@ impl Resolver {
             let query = build_query(next_query_id(), &folded, qtype)?;
             let parsed = parse_query(&query)?;
             let response = self
-                .resolve_upstream_timed(&query, &parsed, dispatcher, Arc::clone(&plan))
+                .resolve_upstream(&query, &parsed, dispatcher, Arc::clone(&plan))
                 .await
                 .ok();
             let Some(response) = response else {
@@ -306,18 +306,16 @@ impl Resolver {
         dispatcher: &Arc<Dispatcher>,
     ) -> Vec<IpAddr> {
         let plan = self.plan.load_full();
-        let servers = if plan.direct_follow_policy {
+        let mut servers = if plan.direct_follow_policy {
             plan.policy_for(name).cloned().unwrap_or_default()
         } else {
             Vec::new()
         };
-        let servers = if servers.is_empty() {
-            plan.direct_nameserver.clone()
-        } else {
-            servers
-        };
-        let fallback = plan.nameserver.clone();
-        self.resolve_with_servers(name, &servers, &fallback, dispatcher, plan)
+        if servers.is_empty() {
+            servers = plan.direct_nameserver.clone();
+        }
+        let use_default = servers.is_empty();
+        self.resolve_with_servers(name, &servers, dispatcher, plan, use_default)
             .await
     }
 
@@ -325,9 +323,9 @@ impl Resolver {
         &self,
         name: &str,
         servers: &[DnsServer],
-        fallback: &[DnsServer],
         dispatcher: &Arc<Dispatcher>,
         plan: Arc<DnsPlan>,
+        use_default: bool,
     ) -> Vec<IpAddr> {
         let folded = name.trim_end_matches('.').to_ascii_lowercase();
         if folded.is_empty() {
@@ -340,15 +338,15 @@ impl Resolver {
             let Some(parsed) = parse_query(&query) else {
                 continue;
             };
-            let mut response = if servers.is_empty() {
-                Err(io::Error::other("no DNS server"))
-            } else {
-                self.query_servers_timed(servers, &query, dispatcher, Arc::clone(&plan))
+            let mut response = if use_default {
+                self.resolve_upstream(&query, &parsed, dispatcher, Arc::clone(&plan))
                     .await
+            } else {
+                query_servers(servers, &query, dispatcher, Arc::clone(&plan)).await
             };
-            if response.is_err() && !fallback.is_empty() {
+            if response.is_err() && !use_default {
                 response = self
-                    .query_servers_timed(fallback, &query, dispatcher, Arc::clone(&plan))
+                    .resolve_upstream(&query, &parsed, dispatcher, Arc::clone(&plan))
                     .await;
             }
             if let Ok(response) = response
@@ -380,6 +378,9 @@ impl Resolver {
         }
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
             return None;
+        }
+        if plan.mode == DnsEnhancedMode::FakeIp && parsed.qtype == TYPE_AAAA {
+            return Some(build_response(query, &parsed, &[], 60, limit));
         }
         if plan.mode == DnsEnhancedMode::FakeIp && plan.should_use_fake(&parsed.name) {
             return None;
@@ -551,36 +552,6 @@ impl Resolver {
         cache.put((name.to_owned(), qtype), CacheEntry { addresses, expires });
     }
 
-    async fn query_servers_timed(
-        &self,
-        servers: &[DnsServer],
-        query: &[u8],
-        dispatcher: &Arc<Dispatcher>,
-        plan: Arc<DnsPlan>,
-    ) -> io::Result<Vec<u8>> {
-        tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            query_servers(servers, query, dispatcher, plan),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?
-    }
-
-    async fn resolve_upstream_timed(
-        &self,
-        query: &[u8],
-        parsed: &Query,
-        dispatcher: &Arc<Dispatcher>,
-        plan: Arc<DnsPlan>,
-    ) -> io::Result<Vec<u8>> {
-        tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            self.resolve_upstream(query, parsed, dispatcher, plan),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?
-    }
-
     async fn fetch(
         &self,
         query: &[u8],
@@ -605,13 +576,10 @@ impl Resolver {
             }
             return build_response(query, parsed, &[address], plan.fake_ip_ttl, limit);
         }
-        let upstream = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            self.resolve_upstream(query, parsed, dispatcher, Arc::clone(&plan)),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok);
+        let upstream = self
+            .resolve_upstream(query, parsed, dispatcher, Arc::clone(&plan))
+            .await
+            .ok();
         let Some(mut response) = upstream else {
             return build_error(query, parsed, 2);
         };
@@ -644,13 +612,10 @@ impl Resolver {
         limit: usize,
     ) -> Vec<u8> {
         let plan = self.plan.load_full();
-        let upstream = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            self.resolve_upstream(query, parsed, dispatcher, plan),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok);
+        let upstream = self
+            .resolve_upstream(query, parsed, dispatcher, plan)
+            .await
+            .ok();
         match upstream {
             Some(response) if answers_the_question(query, parsed, &response) => {
                 if response.len() <= limit {

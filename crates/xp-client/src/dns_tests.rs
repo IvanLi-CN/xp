@@ -122,7 +122,7 @@ fn cached_ttl_never_rounds_down_to_zero() {
         let entry = cache
             .get_mut(&("soon.example".to_owned(), TYPE_A))
             .expect("cached");
-        entry.expires = Instant::now() + Duration::from_millis(500);
+        entry.expires = Instant::now() + Duration::from_millis(900);
     }
     let (_, ttl) = resolver.lookup("soon.example", TYPE_A).expect("hit");
     assert_eq!(ttl, MIN_TTL);
@@ -569,6 +569,11 @@ async fn fake_ip_mode_answers_fake_ttl_and_empty_aaaa_svcb() {
         .await
         .expect("aaaa answer");
     assert!(parse_answers(&aaaa, TYPE_AAAA).is_none_or(|(addrs, _)| addrs.is_empty()));
+    resolver.seed_test_record("cached.example", "2001:db8::1".parse().unwrap());
+    let cached_aaaa = resolver
+        .cached(&query("cached.example", TYPE_AAAA), UDP_LIMIT)
+        .expect("cached aaaa nodata");
+    assert!(parse_answers(&cached_aaaa, TYPE_AAAA).is_none_or(|(addrs, _)| addrs.is_empty()));
     let https = resolver
         .answer(&query("fake.example", TYPE_HTTPS), &dispatcher, UDP_LIMIT)
         .await

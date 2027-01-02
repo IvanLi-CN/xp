@@ -261,11 +261,11 @@ async fn run_with_prober_detailed<F, Fut>(
                 let dns_after = snapshot.dns_route();
                 if dns_after != dns_before {
                     client_log::info(format!(
-                        "dns route changed: {} -> {} (cleared dns cache)",
+                        "dns route changed: {} -> {} (cleared dns cache and mapping)",
                         snapshot.format_dns_route(&dns_before),
                         snapshot.format_dns_route(&dns_after),
                     ));
-                    resolver.clear_cache();
+                    resolver.clear();
                 }
                 continue;
             }
@@ -283,11 +283,11 @@ async fn run_with_prober_detailed<F, Fut>(
             let dns_after = snapshot.dns_route();
             if dns_after != dns_before {
                 client_log::info(format!(
-                    "dns route changed: {} -> {} (cleared dns cache)",
+                    "dns route changed: {} -> {} (cleared dns cache and mapping)",
                     snapshot.format_dns_route(&dns_before),
                     snapshot.format_dns_route(&dns_after),
                 ));
-                resolver.clear_cache();
+                resolver.clear();
             }
         } else {
             for key in &batch.periodic_keys {

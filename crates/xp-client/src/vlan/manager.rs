@@ -84,6 +84,7 @@ struct SharedState {
     protector: Option<Arc<dyn SocketProtector>>,
     dns_upstream: Option<SocketAddr>,
     proxy_dns_policy: BTreeMap<String, Vec<String>>,
+    proxy_server_nameserver: Vec<String>,
     default_nameserver: Vec<String>,
     allow_system_fallback: bool,
     desired: BTreeMap<String, DesiredVlan>,
@@ -164,6 +165,13 @@ impl VlanManager {
         let mut st = self.state.lock().expect("vlan state");
         st.proxy_dns_policy = policy;
         st.default_nameserver = default_nameserver;
+    }
+
+    pub fn set_proxy_server_nameserver(&self, servers: Vec<String>) {
+        self.state
+            .lock()
+            .expect("vlan state")
+            .proxy_server_nameserver = servers;
     }
 
     pub fn notify_network_changed(&self, protector: Option<Arc<dyn SocketProtector>>) {
@@ -508,34 +516,34 @@ async fn resolve_vlan_upstream(
     if host.parse::<std::net::IpAddr>().is_ok() {
         return fallback;
     }
-    let (raw, defaults) = {
+    let (mut candidates, defaults) = {
         let st = state.lock().expect("vlan state");
-        let raw = st
+        let mut candidates = st
             .proxy_dns_policy
             .iter()
             .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, &host))
-            .and_then(|(_, servers)| servers.first())
-            .cloned();
-        (raw, st.default_nameserver.clone())
+            .map(|(_, servers)| servers.clone())
+            .unwrap_or_default();
+        candidates.extend(st.proxy_server_nameserver.iter().cloned());
+        (candidates, st.default_nameserver.clone())
     };
-    let Some(raw) = raw else {
-        return fallback;
-    };
-    let Some(server) = crate::dns_plan::parse_server(&raw) else {
-        return fallback;
-    };
-    if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
-        return SocketAddr::new(ip, server.port);
-    }
-    for bootstrap in defaults {
-        let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
+    for raw in candidates.drain(..) {
+        let Some(server) = crate::dns_plan::parse_server(&raw) else {
             continue;
         };
-        if let Ok(addresses) =
-            crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
-            && let Some(ip) = addresses.first()
-        {
-            return SocketAddr::new(*ip, server.port);
+        if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
+            return SocketAddr::new(ip, server.port);
+        }
+        for bootstrap in &defaults {
+            let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
+                continue;
+            };
+            if let Ok(addresses) =
+                crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
+                && let Some(ip) = addresses.first()
+            {
+                return SocketAddr::new(*ip, server.port);
+            }
         }
     }
     fallback

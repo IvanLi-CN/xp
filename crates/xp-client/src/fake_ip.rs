@@ -75,9 +75,7 @@ impl FakeIpPool {
             if let Some(previous) = inner.ip_to_host.remove(&ip) {
                 inner.host_to_ip.pop(&previous);
             }
-            if let Some(old_ip) = inner.host_to_ip.put(host.clone(), ip) {
-                inner.ip_to_host.remove(&old_ip);
-            }
+            inner.host_to_ip.put(host.clone(), ip);
             inner.ip_to_host.insert(ip, host.clone());
             return Some(ip);
         }

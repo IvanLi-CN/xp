@@ -353,6 +353,9 @@ pub(crate) fn scan_answers(message: &[u8], qtype: u16) -> Option<(Vec<IpAddr>, u
     }
     let ancount = u16::from_be_bytes([message[6], message[7]]);
     let (_, mut pos) = read_name(message, 12)?;
+    if pos + 4 > message.len() {
+        return None;
+    }
     pos += 4;
     let mut addresses = Vec::new();
     let mut min_ttl = u32::MAX;

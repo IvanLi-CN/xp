@@ -838,7 +838,7 @@ async fn sniff_timeout_does_not_close_acknowledged_tunnel() {
     let mut hdr = [0u8; 64];
     let n = http.read(&mut hdr).await.unwrap();
     assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(crate::sniff::SNIFF_READ_TIMEOUT + Duration::from_millis(200)).await;
     http.write_all(b"slow-http").await.unwrap();
     let mut back = [0u8; 9];
     http.read_exact(&mut back).await.unwrap();
@@ -855,7 +855,7 @@ async fn sniff_timeout_does_not_close_acknowledged_tunnel() {
     let mut reply = [0u8; 10];
     socks.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[1], 0x00);
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(crate::sniff::SNIFF_READ_TIMEOUT + Duration::from_millis(200)).await;
     socks.write_all(b"slow-socks").await.unwrap();
     let mut back = [0u8; 10];
     socks.read_exact(&mut back).await.unwrap();

@@ -56,9 +56,9 @@ README 均已明示。
   探测 URL 仅接受 `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、CGNAT 或保留地址
   时跳过并记为不健康；健康按 `(endpoint, url)` 隔离，上一轮完成时间起算 interval；
   `load-balance` 仅接受 `round-robin`，其他策略在编译期报错。
-  上游 DNS 路由或快照切换时调用 `Resolver::clear_cache()` 仅刷新应答缓存，保留未过期的
-  `IP → 域名` 关联表；已知域名命中 `Direct` 时优先经受保护引导 DNS 解析直连，避免误拨
-  隧道解析返回的海外 GeoDNS 地址。
+  上游 DNS 路由或快照切换时调用 `Resolver::clear()` 同时清空应答缓存与映射；DNS 配置变化只清
+  应答缓存（切换 `normal` 清映射，`fake-ip-range` 变化重建 fake-ip 池），代理端点切换清缓存与映射。
+  已知域名命中 `Direct` 时优先经受保护引导 DNS 解析直连，避免误拨隧道解析返回的海外 GeoDNS 地址。
   `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 也按
   任一成员可能被回退选择来建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中；组无可用成员时
   按 `REJECT` fail-closed，不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。
@@ -650,8 +650,8 @@ S0 的 5.29 MiB 基线内。
 - `store.rs`：进程级保存锁、每进程 staging 文件、`0600`、`sync_all`、原子 `rename` 与目录
   `fsync`。
 - `control.rs`：`Prepare` 接收完整客户端配置并构造 `RoutingSnapshot`（模式、规则与可选出站池）；
-  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；DNS 配置变化清空应答缓存，
-  端点切换清空 DNS 缓存与映射；`Drain` /
+  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；DNS 配置变化清空应答缓存
+  （`normal`/`fake-ip-range` 变化例外），端点切换清空 DNS 缓存与映射；`Drain` /
   `Rollback` 在 v1 返回 not implemented。
 - `client-web/`：独立管理页前端工程（Vite + TypeScript）；产物由
   `scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，每 2 秒轮询
@@ -707,7 +707,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client --lib`：377 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+- `cargo test -p xp-client --lib`：381 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰、Redir-Host Mapping/Fake-IP 与嗅探）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。

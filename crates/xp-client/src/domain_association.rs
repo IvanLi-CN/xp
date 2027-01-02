@@ -58,14 +58,18 @@ impl DomainAssociation {
     pub(crate) fn lookup(&self, address: IpAddr) -> Option<String> {
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("domains");
-        let expired = entries.get(&address).is_some_and(|mapping| {
-            now.saturating_duration_since(mapping.recorded) >= MAPPING_GRACE_TTL
-        });
+        let (expired, domain) = match entries.get(&address) {
+            Some(mapping) => (
+                now.saturating_duration_since(mapping.recorded) >= MAPPING_GRACE_TTL,
+                Some(mapping.domain.clone()),
+            ),
+            None => return None,
+        };
         if expired {
             entries.pop(&address);
             return None;
         }
-        entries.get(&address).map(|mapping| mapping.domain.clone())
+        domain
     }
 }
 

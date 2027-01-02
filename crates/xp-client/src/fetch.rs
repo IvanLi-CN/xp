@@ -19,6 +19,8 @@ pub(crate) mod fetch_protected;
 pub struct FetchOptions {
     pub protector: Option<Arc<dyn SocketProtector>>,
     pub dns_upstream: Option<SocketAddr>,
+    /// `proxy-server-nameserver` used for proxy endpoint and control-plane lookups.
+    pub proxy_server_nameserver: Vec<String>,
     /// `proxy-server-nameserver-policy` used to select a per-host resolver.
     pub dns_policy: BTreeMap<String, Vec<String>>,
     /// Bootstrap resolvers for hostname entries inside `dns_policy`.
@@ -161,6 +163,7 @@ async fn fetch_bytes(
                     max_bytes,
                     protector,
                     options.dns_upstream,
+                    &options.proxy_server_nameserver,
                     &options.dns_policy,
                     &options.default_nameserver,
                     allow_internal_initial && hops == 0,
