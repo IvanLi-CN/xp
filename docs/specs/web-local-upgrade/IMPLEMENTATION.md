@@ -87,6 +87,8 @@
   - rollback case 故意让 `xp.service` restart 失败，验证 durable status 进入
     `failed`、旧版本 `xp` 继续提供服务、受管 `.bak.*`/`.failed.*` 均被清理，并只保留
     不超过 `8 KiB` 的失败诊断 JSON。
+    该自动回滚适用于本地状态迁移未完成或备份版本不早于 `min_rollback_version` 的场景；迁移
+    完成后的旧备份由 local-state rollback gate 保留目标二进制与事务备份并要求人工恢复。
   - migration smoke 覆盖 legacy state JSON、state/usage version skew recovery 与 legacy grants
     snapshot install migration。
 - Web:

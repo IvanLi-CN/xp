@@ -47,7 +47,8 @@
 - Host-managed upgrades replace `xp` and managed runtime assets before the optional
   `xp-ops` self-update, so a self-update cannot terminate the locked release phase early.
 - Upgrade activation waits for systemd/OpenRC service readiness after each restart and rolls back
-  rather than treating an asynchronous transition as success.
+  rather than treating an asynchronous transition as success, unless the ADR 0062 local-state
+  rollback gate blocks restoring an older `xp`.
 - PSS sampler, shared-testbox load profile, release rollout and production soak.
 - Build-time compression and HTTP negotiation for embedded Web assets.
 - Pinned low-memory Go runtime assets shared by host upgrades and the official

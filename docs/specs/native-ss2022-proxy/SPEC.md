@@ -214,6 +214,9 @@
 
 - `xp` 与 `xp-proxy` MUST 作为同版本对替换与回滚；协议 v3 只允许与同版本对成对存在，
   持久化快照与状态响应跨版本 MUST 被拒绝并报错。
+- 本地状态迁移完成后，若升级前 `xp` 早于 `local_storage_meta_text.min_rollback_version`，
+  local-state rollback gate MUST 阻止恢复旧 `xp` 与旧 `xp-proxy`，保留目标二进制与事务 backup
+  并停止 `xp` 供人工恢复。
 - Inputs：升级、回滚、崩溃重启。
 - Outputs：混合版本对不激活新快照；但旧 proxy 可能继续以旧 generation 服务，而新 `xp` 读其
   状态会被拒，per-membership 采样随之中断。升级与回滚不存在跨两个二进制的原子事务；运维

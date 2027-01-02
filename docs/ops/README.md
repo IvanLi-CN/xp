@@ -1517,6 +1517,12 @@ Current rollout semantics:
   Snapshot activation is a separate condition: when the restored runtime pair is ready but the
   native snapshot never becomes active, both services stay running and the upgrade reports
   `rollback_failed` with the last observed control status.
+  Exception: once `local_state.sqlite3` migration has completed and the previous `xp` backup is
+  older than `local_storage_meta_text.min_rollback_version`, rollback is blocked. `xp-ops upgrade`
+  then skips managed-runtime rollback, leaves the installed target binaries in place, stops `xp`
+  when the service phase fails, preserves the transaction backup, and reports
+  `rollback_failed: transaction_backup_unrestored: local_state_rollback_blocked`; see
+  [Local-state rollback gate recovery](#local-state-rollback-gate-recovery).
 
 Useful flags:
 
@@ -1532,8 +1538,11 @@ expect old repository APIs to answer 404, and clean up `history.sqlite3*` per no
 ### History Repository cleanup (ADR 0062)
 
 History Repository removal is a one-way breaking upgrade: downgrade and mixed-version operation
-are unsupported. Once `local_state.sqlite3` migration has completed, `xp-ops upgrade` blocks
-restoring a pre-ADR-0062 binary and preserves the transaction backup for manual recovery.
+are unsupported. The migration records the completing binary version as
+`local_storage_meta_text.min_rollback_version`. Once `local_state.sqlite3` migration has completed,
+`xp-ops upgrade` blocks restoring any `xp` binary older than that version (including pre-ADR-0062
+binaries), skips managed-runtime rollback, leaves target binaries in place (stopping `xp` when the
+service phase fails), and preserves the transaction backup for manual recovery.
 
 After upgrading, preview and then delete the obsolete database per node:
 
@@ -1555,6 +1564,38 @@ and `xp-ops` is packaged in the image:
 docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data
 docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data --apply --yes
 ```
+
+#### Local-state rollback gate recovery
+
+The gate is active when `${XP_DATA_DIR}/upgrade/diagnostics.json` has an `error_summary`
+containing `rollback_failed: transaction_backup_unrestored:` (or
+`cleanup_incomplete: committed_upgrade:`) and a managed `.bak.*` backup remains. A later
+`xp-ops upgrade` then fails preflight with
+`rollback_failed: transaction_backup_unrestored: manual recovery is required before another upgrade`.
+
+Verify migration state before choosing a path. With the `sqlite3` CLI (or any SQLite reader):
+
+```text
+sqlite3 "$XP_DATA_DIR/local_state.sqlite3" \
+  "SELECT key, value FROM local_storage_meta WHERE key = 'migration_completed_at';
+   SELECT key, value FROM local_storage_meta_text WHERE key = 'min_rollback_version';"
+```
+
+A non-null `migration_completed_at` proves migration completed. The
+`xp-ops xp cleanup-history-repository` preview also reports `migration_complete` from the same
+check, but it requires the local `xp` API to be running.
+
+Choose one recovery path:
+
+1. **Manual upgrade with a pre-upgrade `XP_DATA_DIR` backup:** stop `xp`, restore that data backup,
+   keep the target binary, start `xp`, and verify `migration_completed_at` again. `xp-ops upgrade`
+   never copies `XP_DATA_DIR`; do not assume this backup exists after an `xp-ops upgrade` run.
+2. **No data backup, or the target binaries are the intended version:** do not restore an older
+   `xp` or an older managed runtime. Repair the target runtime pair if its activation failed,
+   confirm the target `xp` starts and the selected ingress runtime is healthy, then remove the
+   preserved managed `*.bak.*`/`*.failed.*` transaction artifacts and
+   `${XP_DATA_DIR}/upgrade/diagnostics.json` as the exact manual cleanup. Rerun `xp-ops upgrade`
+   only after that cleanup.
 
 UI notes:
 
@@ -1648,7 +1689,10 @@ Rollback notes:
   清理校验原文件身份，不把二进制内容读入 RAM。此后的删除失败返回
   `cleanup_incomplete: committed_upgrade`，保留就绪的新程序、未删除的备份和诊断，不尝试通过
   已删除的备份回滚。下一次升级拒绝开始，直到 root 核验正式程序、服务就绪并精确清理剩余备份。
-  提交前的安装、激活和就绪失败仍按既有契约回滚；完整清理成功才报告成功。
+  提交前的安装、激活和就绪失败仍按既有契约回滚；但本地状态迁移完成后若
+  `min_rollback_version` 阻止回滚，则改为保留目标二进制与事务备份、停止 `xp`，按
+  [Local-state rollback gate recovery](#local-state-rollback-gate-recovery) 人工恢复。
+  完整清理成功才报告成功。
   详见 [ADR 0033](../adr/0033-committed-upgrade-backup-cleanup.md)。
 - All host-managed nodes use the same retention contract, regardless of disk size. A backup exists
   only for the active replacement transaction. After a successful upgrade or a successful rollback,
@@ -1657,15 +1701,18 @@ Rollback notes:
   preserves that affected `.bak.*` file for manual recovery. It never deletes the only known old
   binary merely to reach the normal zero-artifact terminal state. A later upgrade is rejected while
   that preserved backup remains; recover it first, then rerun the upgrade.
+  The same preserved-backup gate applies when local-state migration blocks rollback; see
+  [Local-state rollback gate recovery](#local-state-rollback-gate-recovery).
 - Upgrades require at least `128 MiB` available on both the installation and download-workspace
   filesystems after that managed cleanup. The Web status endpoint reports the current available and
   reclaimable bytes; the root runner performs the authoritative check before downloading anything.
 - A failed upgrade records only the latest `${XP_DATA_DIR}/upgrade/diagnostics.json` (release tag,
   asset SHA-256 values, phase, exit code, and a bounded error summary). A later successful upgrade
   deletes that diagnostic file.
-- On `xp` restart failures, `xp-ops upgrade` automatically rolls back to the previous `xp` binary.
-- On managed-runtime or restart failures, `xp-ops upgrade` restores the previous Xray/cloudflared binaries, Xray config, and `xp` before returning failure.
-- If that failure happened after a self-upgrade re-exec, `xp-ops upgrade` also restores the previous `xp-ops` binary instead of leaving the node on the newer operator binary.
+- On `xp` restart failures, `xp-ops upgrade` automatically rolls back to the previous `xp` binary,
+  unless local-state migration blocks rollback to a binary older than `min_rollback_version`.
+- On managed-runtime or restart failures, `xp-ops upgrade` restores the previous Xray/cloudflared binaries, Xray config, and `xp` before returning failure, except that a blocked local-state rollback skips runtime rollback, stops `xp`, and preserves the transaction backup for manual recovery.
+- If that failure happened after a self-upgrade re-exec, `xp-ops upgrade` also restores the previous `xp-ops` binary instead of leaving the node on the newer operator binary, unless local-state rollback is blocked; the preserved-backup recovery then keeps the new `xp-ops`.
 
 ### Deployment-specific upgrade paths
 
@@ -2132,13 +2179,21 @@ If `xp` starts cleanly, the upgrade is complete.
 
 If you see startup failures mentioning schema/version mismatch, do not edit these files manually.
 History Repository removal (ADR 0062) is a one-way breaking upgrade: do not downgrade binaries or
-mix versions. The safe recovery path for a failed upgrade is:
+mix versions.
+
+On the manual upgrade path above (which takes an `XP_DATA_DIR` backup):
 
 1. Stop `xp`.
 2. Restore the `XP_DATA_DIR` backup you took before the upgrade.
 3. Keep the target binary; per-node downgrade and mixed-version operation are unsupported.
-4. Start `xp` again, verify `local_state.sqlite3` migration completed, and follow
-   [History Repository cleanup](#history-repository-cleanup-adr-0062) for per-node cleanup.
+4. Start `xp` again, verify `local_state.sqlite3` migration completed (for example with the
+   `sqlite3` query in [Local-state rollback gate recovery](#local-state-rollback-gate-recovery)),
+   and follow [History Repository cleanup](#history-repository-cleanup-adr-0062) for per-node
+   cleanup.
+
+`xp-ops upgrade` never copies `XP_DATA_DIR`; if it fails after local-state migration, do not
+restore an older `xp` or assume a data backup exists. Follow
+[Local-state rollback gate recovery](#local-state-rollback-gate-recovery) instead.
 
 If you must restore a pre-ADR-0062 cluster backup, restore every node and its data backup
 together as a whole-cluster restore; never mix the old binary with a migrated node.

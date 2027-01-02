@@ -47,7 +47,9 @@ None
 - `xp-ops upgrade` 必须先锁定 target release；若 `xp-ops` 需要升级，则先升级自身，再由新二进制继续完成后半段。
 - 后半段必须升级 `xp`、备份并重写 `/etc/xray/config.json`、重启 `xray`。
 - `xray` restart 失败时，必须恢复旧 config，并做一次 rollback restart 尝试，不能把节点留在半收敛状态。
-- 若静态 config rewrite 后 `xray` restart 失败，upgrade 还必须把 `xp` 二进制恢复到升级前版本，并重启 `xp` 回到旧运行面。
+- 若静态 config rewrite 后 `xray` restart 失败，upgrade 还必须把 `xp` 二进制恢复到升级前版本，
+  并重启 `xp` 回到旧运行面；例外是本地状态迁移完成后旧 `xp` 早于 `min_rollback_version` 时
+  local-state rollback gate 阻止回滚，升级保留目标二进制与事务备份并停止 `xp`。
 - 静态 config rewrite 不得重置节点已有的控制面 listener 绑定：若 `/etc/xp/xp.env` 已声明 `XP_XRAY_API_ADDR`，则重写后的 `api` inbound 必须继续匹配该地址，并清理已退休的旧控制面代理 inbound。
 - 共享测试机必须在同一次隔离 run 里顺序执行 `tests/xray_e2e` 与 `tests/shared_quota_xray_e2e` 的 ignored real-Xray 用例。
 
@@ -69,7 +71,9 @@ None
 
 - `api` 必须继续保持 loopback 控制面语义，不参与 stale WAN session 修复。
 - `xray` restart 失败且旧 config 能恢复时，upgrade 必须失败退出，但节点应回到旧 config。
-- `xray` restart 失败且旧 config 能恢复时，upgrade 也必须把 `xp` 回滚到旧二进制，不能留下“新 xp + 旧 xray config”的半升级状态。
+- `xray` restart 失败且旧 config 能恢复时，upgrade 也必须把 `xp` 回滚到旧二进制，不能留下
+  “新 xp + 旧 xray config”的半升级状态；本地状态迁移完成且旧 `xp` 早于 `min_rollback_version`
+  时改为保留目标二进制、停止 `xp` 并保留事务备份。
 - 若节点已经自定义 `XP_XRAY_API_ADDR`，静态 config rewrite 后该控制面 listener 必须保持兼容，不得被默认端口覆盖。
 - 若恢复旧 config 后 rollback restart 仍失败，也必须明确报失败，不得吞错。
 

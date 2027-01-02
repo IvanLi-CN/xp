@@ -530,16 +530,11 @@ pub(super) async fn admin_run_service_monitor(
             )
             .await;
         match uptime
-            .record_with_id(task_run_id.clone(), observation.clone())
+            .record_ad_hoc_with_id(task_run_id.clone(), observation.clone())
             .await
         {
-            Ok(true) => {
+            Ok(()) => {
                 let _ = uptime.complete_ad_hoc_run(&task_run_id, &observation).await;
-            }
-            Ok(false) => {
-                let _ = uptime
-                    .reject_ad_hoc_run(&task_run_id, now_unix_seconds(), "duplicate_observation")
-                    .await;
             }
             Err(error) => {
                 let _ = uptime
@@ -775,7 +770,7 @@ fn ad_hoc_token_fingerprint(headers: &HeaderMap) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
 
@@ -800,16 +795,9 @@ mod tests {
 
     #[test]
     fn local_history_counts_one_expected_observation_per_slot() {
-        let expected_by_slot = BTreeMap::from([(60, 3), (120, 3), (180, 1)]);
-        assert_eq!(
-            history::expected_observations_in_bucket(
-                &expected_by_slot,
-                &Default::default(),
-                60,
-                180,
-            ),
-            3
-        );
+        let slots = BTreeSet::from([60, 120, 180]);
+        let expected = history::expected_observations_in_bucket(&slots, &BTreeSet::new(), 60, 180);
+        assert_eq!(expected, 3);
     }
 
     #[test]

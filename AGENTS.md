@@ -318,6 +318,10 @@
   `cleanup_incomplete: committed_upgrade`, keeps the ready installed binaries and remaining
   backups, and blocks another upgrade until exact manual cleanup; it never attempts rollback
   through already-unlinked backups. Earlier activation failures retain the rollback contract.
+  Once `local_state.sqlite3` migration has completed, rollback to an `xp` binary older than
+  `local_storage_meta_text.min_rollback_version` is blocked: the upgrade leaves target binaries in
+  place (stopping `xp` when the service phase fails), preserves the transaction backup, and
+  rejects later upgrades until manual recovery as documented in `docs/ops/README.md`.
 - The Web client must treat an unstructured start 5xx or a restart-boundary network interruption as
   an unknown result, not a terminal failure: maintain a same-tab 60-second status observation with
   2.5-second polling, preserve only the remaining window through refresh, and end only on a
@@ -428,6 +432,11 @@
   cloudflared, then start `xp` only after both runtime services are ready. A rollback follows the
   same order; if the prior runtime pair cannot be confirmed ready, it restores the XP binary but
   leaves XP stopped rather than starting it into an unknown runtime state.
+  When local-state migration blocks rollback to the previous `xp`, the upgrade skips managed-runtime
+  rollback, leaves target binaries in place (stopping `xp` when the service phase fails), preserves
+  the transaction backup, and reports
+  `rollback_failed: transaction_backup_unrestored: local_state_rollback_blocked` for manual
+  recovery.
   Native readiness is the active generation, not the optional managed TLS fallback. An
   unavailable fallback is only reported as degraded; if a restored snapshot never becomes
   active, both services stay running and the upgrade reports `rollback_failed` with the last

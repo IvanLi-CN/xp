@@ -38,6 +38,8 @@ Alpine/OpenRC 节点可能运行在 `256MB` 且无 swap 的小容量服务器上
   cloudflared 都达到 ready 后恢复 `xp`，以防 XP 自愈器与升级器并发操作同一个 OpenRC service。
   回滚遵循同一顺序；若旧 runtime pair 无法重新确认 ready，则仅恢复 XP 二进制并保持 XP 停止，交由
   操作员显式恢复。
+  本地状态迁移完成后若旧 `xp` 早于 `min_rollback_version`，local-state rollback gate 跳过 runtime 回滚，
+  保留目标二进制与事务备份并停止 `xp`，同样交由操作员显式恢复。
 - cloudflared 新增 monitor-only 语义：`XP_CLOUDFLARED_MONITOR_MODE` 控制状态探测，`XP_CLOUDFLARED_RESTART_MODE` 仅控制是否主动 restart；旧部署只设置 restart mode 时继续按该 mode 监控，保持向后兼容；显式 `XP_CLOUDFLARED_MONITOR_MODE=none` 优先表示关闭监控。
 - host-managed env backfill 默认写入 cloudflared monitor mode 为当前 init system，restart mode 为 `none`。
 - Raft WAL 持久化在原有日志锁内借用 entries，并将序列化缓冲区直接转交阻塞写线程，避免深拷贝完整日志及重复复制 JSON。此行为同样覆盖 systemd 与 Docker/Compose，保持既有 JSON 格式、原子替换和失败传播。

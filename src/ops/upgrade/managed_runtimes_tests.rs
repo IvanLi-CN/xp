@@ -70,12 +70,35 @@ fn runtime_failure_blocks_xp_rollback_after_local_state_migration() {
         ExitError::new(7, "service_error: runtime activation failed"),
         &data_dir,
         true,
-        false,
+        true,
     )
     .unwrap_err();
     assert!(error.message.contains("rollback blocked"));
     assert_eq!(fs::read(&dest).unwrap(), b"new binary");
     assert_eq!(fs::read(&backup).unwrap(), expected_backup);
+}
+
+#[test]
+fn blocked_rollback_keeps_installed_runtime_binaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    let dest = paths.usr_local_bin_xp();
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let backup = dest.with_extension("bak.123");
+    fs::write(&dest, b"new runtime").unwrap();
+    fs::write(&backup, b"old runtime").unwrap();
+    let backups = [RuntimeBinaryBackup {
+        dest: paths.usr_local_bin_xp(),
+        backup: Some(backup.clone()),
+    }];
+
+    rollback_runtime_binaries_unless_blocked(&backups, true).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"new runtime");
+    assert!(backup.exists());
+
+    rollback_runtime_binaries_unless_blocked(&backups, false).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"old runtime");
+    assert!(!backup.exists());
 }
 
 #[test]

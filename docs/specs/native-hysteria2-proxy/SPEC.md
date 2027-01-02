@@ -323,6 +323,9 @@ Hysteria2 是 QUIC/UDP 代理协议，官方实现为 Go（`HyNetworks/hysteria`
 #### REQ-HY2-093
 
 - `xp` 与 `xp-proxy` MUST 作为同版本对替换与回滚；`xp-ops upgrade` 继续用目标 `xp-ops` 校验 control protocol，v3↔v4 不匹配时以 `pair_cutover_required` 失败。
+- 本地状态迁移完成后，若升级前 `xp` 早于 `local_storage_meta_text.min_rollback_version`，
+  local-state rollback gate MUST 阻止恢复旧 `xp` 与旧 `xp-proxy`，保留目标二进制与事务
+  backup 并停止 `xp` 供人工恢复。
 - Inputs：升级/回滚。
 - 回退到 v3 之前，当前状态、持久 Raft 快照和 WAL MUST 不再编码 Hysteria2 端点或自动分配类型。检测到残留或无法读取时，已安装的驱动 MUST 在变更服务前失败，不交给旧驱动。
 - 节点本地签名的回退准备操作默认只读；显式确认后，仅通过运行中的 Raft 生成快照并清理其覆盖的日志。集群须先删除所有 Hysteria2 端点，并冻结相关写入直至切换完成。

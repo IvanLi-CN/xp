@@ -252,6 +252,9 @@ rollback 使用同一谓词。回落未就绪不得单独使这些操作失败�
   并遵守既有 `rollback_failed`、事务 backup 和 `cleanup_incomplete` 保护。恢复的 proxy 服务
   ready 但 active generation 未建立时，进程保持运行并报告最后一次 Status，不得使节点停留为
   全部服务 inactive。
+  例外：本地状态迁移完成后，若升级前 `xp` 早于 `local_storage_meta_text.min_rollback_version`，
+  local-state rollback gate 阻止恢复旧 `xp` 与旧 runtime；升级保留目标二进制、停止 `xp` 并
+  保留事务 backup 供人工恢复，不激活混合版本对。
 - **REQ-CONTAINER-BOUNDARY:** Docker/Compose 在没有等价的独立 service、snapshot persistence、
   owner handoff、upgrade/rollback 和 readiness evidence 前不得宣称 native capability；容器
   继续运行当前受支持的 Xray data plane。

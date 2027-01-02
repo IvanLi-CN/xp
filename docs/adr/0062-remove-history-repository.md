@@ -50,7 +50,8 @@ payload），而 `runtime.v1`、`traffic.v1`、`path_health.v1`、`connections.v
    禁止混合版本与降级；旧仓库 API 返回 404，旧 Web/CLI 仓库命令移除。新版本启动时迁移或
    忽略旧仓库 Raft 状态；升级后逐节点执行本地签名 `xp-ops` 清理命令（默认预览，
    `--apply --yes` 执行），校验本地状态迁移已完成且无进行中的迁移后删除 `history.sqlite3*`，
-   不保留备份。
+   不保留备份。迁移记录完成版本为 `local_storage_meta_text.min_rollback_version`；迁移完成后
+   升级回滚不得恢复早于该版本的 `xp`，并保留事务备份直至人工恢复。
 
 ## 备选方案
 

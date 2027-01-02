@@ -39,7 +39,7 @@ pub(super) async fn admin_get_service_monitor_history(
     let (resolution, seconds) = select_resolution(query.resolution.as_deref(), start, end, limit)?;
     let mut quality = HistoryQuality::LocalOnly;
     let mut buckets = BTreeMap::<u64, ObservationRollup>::new();
-    let mut expected_observer_counts_by_slot = BTreeMap::<u64, u32>::new();
+    let mut expected_slots = BTreeSet::<u64>::new();
     let mut expected_slot_ranges = BTreeSet::<ExpectedSlotRange>::new();
     let mut missing_expected_snapshot = false;
     let observations = state
@@ -81,20 +81,7 @@ pub(super) async fn admin_get_service_monitor_history(
                 .as_deref()
                 .is_none_or(|observer_id| observer_id == observation.observer_node_id)
     }) {
-        let expected_observer_count = u32::try_from(
-            observation
-                .observer_set_node_ids
-                .iter()
-                .filter(|node_id| !node_id.trim().is_empty())
-                .count(),
-        )
-        .unwrap_or(u32::MAX)
-        .max(observation.expected_observer_count)
-        .max(1);
-        expected_observer_counts_by_slot
-            .entry(observation.slot_unix_seconds)
-            .and_modify(|current| *current = (*current).max(expected_observer_count))
-            .or_insert(expected_observer_count);
+        expected_slots.insert(observation.slot_unix_seconds);
         let bucket_start = observation.observed_at_unix_seconds / seconds * seconds;
         let rollup = buckets.entry(bucket_start).or_default();
         rollup.record(&observation);
@@ -126,7 +113,7 @@ pub(super) async fn admin_get_service_monitor_history(
                 .saturating_add(seconds.saturating_sub(1))
                 .min(end);
             let expected = expected_observations_in_bucket(
-                &expected_observer_counts_by_slot,
+                &expected_slots,
                 &expected_slot_ranges,
                 bucket_start.max(start),
                 bucket_end,
@@ -194,7 +181,7 @@ pub(super) async fn admin_get_service_monitor_history(
 /// History is served from this node's local observations only. Every scheduled slot therefore
 /// contributes one expected local observation regardless of the full Observer Set size.
 pub(super) fn expected_observations_in_bucket(
-    expected_observer_counts_by_slot: &BTreeMap<u64, u32>,
+    expected_slots: &BTreeSet<u64>,
     expected_slot_ranges: &BTreeSet<ExpectedSlotRange>,
     start: u64,
     end: u64,
@@ -203,9 +190,9 @@ pub(super) fn expected_observations_in_bucket(
         .iter()
         .map(|range| range.slot_count_in(start, end))
         .sum::<u64>();
-    let expected_from_slots = expected_observer_counts_by_slot
+    let expected_from_slots = expected_slots
         .range(start..=end)
-        .filter(|(slot, _)| {
+        .filter(|slot| {
             !expected_slot_ranges
                 .iter()
                 .any(|range| range.slot_count_in(**slot, **slot) > 0)

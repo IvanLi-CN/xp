@@ -134,6 +134,9 @@
 - `xp` 与 `xp-proxy` 严格维持同版本成对升级与回滚边界：`xp-ops upgrade` 触发
   `pair_cutover_required` 交由校验后的目标驱动成对切换；运行时切换与部署预检继续执行
   `runtime_protocol_mismatch` 拒绝。
+- 本地状态迁移完成后，若升级前 `xp` 早于 `local_storage_meta_text.min_rollback_version`，
+  local-state rollback gate 阻止恢复旧 `xp` 与旧 `xp-proxy`，升级保留目标二进制、停止 `xp`
+  并保留事务备份供人工恢复。
 - 降级回不含 Virtual LAN 的旧版 `xp` 前，必须先冻结变更、移除全部 **Virtual LAN** 配置并执行
   `xp-ops xp prepare-virtual-lan-downgrade --apply --yes`（基于 Raft snapshot 与 purge）；若仍存在
   不兼容状态、快照或 WAL，HTTP 返回 `409`（`error.code == "virtual_lan_downgrade_not_ready"`），

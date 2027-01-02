@@ -42,6 +42,13 @@ sudo xp-ops upgrade --version VERSION
 升级后重新运行完整审计，并校验实际版本、资产摘要、所选入口进程及真实代理通信。
 失败时保留原始证据，按项目正式回滚合同恢复，不随意改模式、端口或拓扑。
 
+本地状态迁移完成后，若 `xp-ops upgrade` 因回滚到早于
+`local_storage_meta_text.min_rollback_version` 的 `xp` 而被阻止，不再恢复旧 `xp` 或旧 runtime，
+节点保留目标二进制并停止 `xp`。不要降级或混配，按 `docs/ops/README.md` 的
+Local-state rollback gate recovery 核验 `local_state.sqlite3` 的 `migration_completed_at`、
+修复目标 runtime pair、确认目标 `xp` 可启动后清理保留的 `.bak.*`/`.failed.*` 与
+`upgrade/diagnostics.json` 再重试。`xp-ops upgrade` 不备份 `XP_DATA_DIR`。
+
 ### History Repository 移除（ADR 0062）
 
 该版本移除 History Repository，是单向破坏性升级：维护窗口内整集群升级，禁止混合版本与降级。

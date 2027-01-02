@@ -2,6 +2,9 @@ use super::failure::{
     local_state_migration_blocks_rollback, local_state_rollback_blocked_error,
     rollback_blocked_by_local_state_migration, rollback_xp_after_runtime_failure,
 };
+use super::runtime_defaults::{
+    RuntimeDefaultsBackup, restore_runtime_defaults, snapshot_runtime_defaults,
+};
 use super::xray_readiness::restart_upgrade_xray;
 use super::*;
 use crate::ops::init::{backfill_low_memory_runtime_defaults, write_static_xray_config};
@@ -19,19 +22,6 @@ use crate::ops::upgrade_artifacts::managed_cloudflared_dest;
 pub(super) struct RuntimeBinaryBackup {
     pub(super) dest: PathBuf,
     pub(super) backup: Option<PathBuf>,
-}
-
-#[derive(Debug)]
-struct RuntimeDefaultsBackup {
-    files: Vec<RuntimeDefaultFileBackup>,
-}
-
-#[derive(Debug)]
-struct RuntimeDefaultFileBackup {
-    path: PathBuf,
-    contents: Option<Vec<u8>>,
-    mode: Option<u32>,
-    parent_existed: bool,
 }
 
 fn xray_asset_name(platform: Platform) -> &'static str {
@@ -85,7 +75,15 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
     if target == RuntimeTarget::XpProxy {
         warn_if_managed_tls_fallback_degraded(paths);
     }
-    let backups = match upgrade_managed_runtime_binaries(paths, release, checksums, platform).await
+    let rollback_blocked = runtime_rollback_blocked(data_dir, xp_backup, rollback_xp_on_failure);
+    let backups = match upgrade_managed_runtime_binaries(
+        paths,
+        release,
+        checksums,
+        platform,
+        !rollback_blocked,
+    )
+    .await
     {
         Ok(backups) => backups,
         Err(err) => {
@@ -95,7 +93,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
                 err,
                 data_dir,
                 rollback_xp_on_failure,
-                true,
+                !rollback_blocked,
             )
             .expect_err("runtime failure helper must return an error"));
         }
@@ -103,14 +101,17 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
     let runtime_defaults = match snapshot_runtime_defaults(paths) {
         Ok(snapshot) => snapshot,
         Err(err) => {
-            let err = retain_original_error(err, rollback_runtime_binaries(&backups));
+            let err = retain_original_error(
+                err,
+                rollback_runtime_binaries_unless_blocked(&backups, rollback_blocked),
+            );
             return Err(finish_runtime_failure(
                 paths,
                 xp_backup,
                 err,
                 data_dir,
                 rollback_xp_on_failure,
-                true,
+                !rollback_blocked,
             )
             .expect_err("runtime failure helper must return an error"));
         }
@@ -121,7 +122,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
                 7,
                 "service_error: stop xp before managed runtime activation failed",
             ),
-            rollback_runtime_binaries(&backups),
+            rollback_runtime_binaries_unless_blocked(&backups, rollback_blocked),
         );
         return Err(finish_runtime_failure(
             paths,
@@ -129,13 +130,13 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             err,
             data_dir,
             rollback_xp_on_failure,
-            true,
+            !rollback_blocked,
         )
         .expect_err("runtime failure helper must return an error"));
     }
     if !stop_xp_proxy_service(paths) {
-        let runtime_rollback = rollback_runtime_binaries(&backups);
-        let restart_xp = runtime_rollback.is_ok();
+        let runtime_rollback = rollback_runtime_binaries_unless_blocked(&backups, rollback_blocked);
+        let restart_xp = !rollback_blocked && runtime_rollback.is_ok();
         let err = retain_original_error(
             ExitError::new(
                 7,
@@ -160,11 +161,17 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
     }
     // Boot enablement follows the persisted runtime; the selected runtime itself never changes.
     if let Err(err) = reconcile_runtime_boot(paths, target) {
-        let runtime_rollback =
-            rollback_runtime_binaries_and_services(paths, &backups, &runtime_defaults, target)
-                .await;
+        let runtime_rollback = rollback_runtime_services_unless_blocked(
+            paths,
+            &backups,
+            &runtime_defaults,
+            target,
+            rollback_blocked,
+        )
+        .await;
         // A failed enable step after a successful disable leaves neither runtime boot-enabled.
-        if runtime_rollback.is_ok()
+        if !rollback_blocked
+            && runtime_rollback.is_ok()
             && let Err(boot_error) = reconcile_runtime_boot(paths, target)
         {
             eprintln!(
@@ -172,7 +179,7 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
                 boot_error.message
             );
         }
-        let restart_xp = runtime_rollback.is_ok();
+        let restart_xp = !rollback_blocked && runtime_rollback.is_ok();
         let err = retain_original_error(err, runtime_rollback);
         return Err(finish_runtime_failure(
             paths,
@@ -185,10 +192,15 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
         .expect_err("runtime failure helper must return an error"));
     }
     if let Err(err) = reconcile_managed_runtime_defaults(paths, target).await {
-        let runtime_rollback =
-            rollback_runtime_binaries_and_services(paths, &backups, &runtime_defaults, target)
-                .await;
-        let restart_xp = runtime_rollback.is_ok();
+        let runtime_rollback = rollback_runtime_services_unless_blocked(
+            paths,
+            &backups,
+            &runtime_defaults,
+            target,
+            rollback_blocked,
+        )
+        .await;
+        let restart_xp = !rollback_blocked && runtime_rollback.is_ok();
         let err = retain_original_error(err, runtime_rollback);
         return Err(finish_runtime_failure(
             paths,
@@ -214,10 +226,15 @@ pub(super) async fn upgrade_and_reconcile_managed_runtimes(
             .map_err(|error| {
                 retain_original_error(ExitError::new(7, activation_error), Err(error))
             })?;
-        let runtime_rollback =
-            rollback_runtime_binaries_and_services(paths, &backups, &runtime_defaults, target)
-                .await;
-        let restart_xp = runtime_rollback.is_ok();
+        let runtime_rollback = rollback_runtime_services_unless_blocked(
+            paths,
+            &backups,
+            &runtime_defaults,
+            target,
+            rollback_blocked,
+        )
+        .await;
+        let restart_xp = !rollback_blocked && runtime_rollback.is_ok();
         let err = retain_original_error(ExitError::new(7, activation_error), runtime_rollback);
         return Err(finish_runtime_failure(
             paths,
@@ -273,33 +290,32 @@ fn finish_runtime_failure(
     rollback_xp_on_failure: bool,
     restart_xp: bool,
 ) -> Result<(), ExitError> {
-    let outcome =
-        if rollback_xp_on_failure && local_state_migration_blocks_rollback(data_dir, xp_backup) {
-            let blocked = rollback_blocked_by_local_state_migration(error);
-            if restart_xp && !start_xp_service(paths) {
-                Err(retain_original_error(
-                    blocked,
-                    Err(ExitError::new(
-                        8,
-                        "rollback_failed: unable to restart current XP",
-                    )),
-                ))
-            } else {
-                Err(blocked)
-            }
-        } else if rollback_xp_on_failure {
-            rollback_xp_after_runtime_failure(paths, xp_backup, error, restart_xp)
-        } else if restart_xp && !start_xp_service(paths) {
-            Err(retain_original_error(
-                error,
+    if runtime_rollback_blocked(data_dir, xp_backup, rollback_xp_on_failure) {
+        let blocked = rollback_blocked_by_local_state_migration(error);
+        if !stop_xp_service(paths) {
+            return Err(retain_original_error(
+                blocked,
                 Err(ExitError::new(
                     8,
-                    "rollback_failed: unable to restart current XP",
+                    "rollback_failed: unable to stop XP after local state migration",
                 )),
-            ))
-        } else {
-            Err(error)
-        };
+            ));
+        }
+        return Err(blocked);
+    }
+    let outcome = if rollback_xp_on_failure {
+        rollback_xp_after_runtime_failure(paths, xp_backup, error, restart_xp)
+    } else if restart_xp && !start_xp_service(paths) {
+        Err(retain_original_error(
+            error,
+            Err(ExitError::new(
+                8,
+                "rollback_failed: unable to restart current XP",
+            )),
+        ))
+    } else {
+        Err(error)
+    };
     if restart_xp && expects_native_snapshot(paths) && !wait_for_xp_proxy_snapshot(paths) {
         return Err(retain_original_error(
             outcome.expect_err("runtime failure helper must return an error"),
@@ -307,6 +323,37 @@ fn finish_runtime_failure(
         ));
     }
     outcome
+}
+
+fn runtime_rollback_blocked(
+    data_dir: &Path,
+    xp_backup: &Path,
+    rollback_xp_on_failure: bool,
+) -> bool {
+    rollback_xp_on_failure && local_state_migration_blocks_rollback(data_dir, xp_backup)
+}
+
+fn rollback_runtime_binaries_unless_blocked(
+    backups: &[RuntimeBinaryBackup],
+    rollback_blocked: bool,
+) -> Result<(), ExitError> {
+    if rollback_blocked {
+        return Ok(());
+    }
+    rollback_runtime_binaries(backups)
+}
+
+async fn rollback_runtime_services_unless_blocked(
+    paths: &Paths,
+    backups: &[RuntimeBinaryBackup],
+    runtime_defaults: &RuntimeDefaultsBackup,
+    target: RuntimeTarget,
+    rollback_blocked: bool,
+) -> Result<(), ExitError> {
+    if rollback_blocked {
+        return Ok(());
+    }
+    rollback_runtime_binaries_and_services(paths, backups, runtime_defaults, target).await
 }
 
 fn retain_original_error(original: ExitError, rollback: Result<(), ExitError>) -> ExitError {
@@ -349,134 +396,6 @@ async fn rollback_runtime_binaries_and_services(
             "rollback_failed: restored runtime binaries but service restart failed",
         ))
     }
-}
-
-fn snapshot_runtime_defaults(paths: &Paths) -> Result<RuntimeDefaultsBackup, ExitError> {
-    let provider_wrapper = paths.usr_local_libexec_dir().join("cloudflared-tunnel");
-    let paths = [
-        paths.etc_xp_ops_ingress_guard_config(),
-        paths.systemd_unit_dir().join("xray.service"),
-        paths
-            .systemd_unit_dir()
-            .join("xray.service.d/20-xp-memory.conf"),
-        paths
-            .systemd_unit_dir()
-            .join("cloudflared.service.d/20-xp-memory.conf"),
-        paths.systemd_unit_dir().join("cloudflared.service"),
-        paths.openrc_initd_dir().join("xray"),
-        paths.openrc_initd_dir().join("cloudflared"),
-        provider_wrapper.clone(),
-    ];
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        if path == provider_wrapper {
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if !metadata.file_type().is_file() => continue,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(ExitError::new(
-                        8,
-                        format!("rollback_failed: inspect provider wrapper: {error}"),
-                    ));
-                }
-            }
-        }
-        let parent_existed = path.parent().is_some_and(Path::exists);
-        let (contents, mode) = match fs::metadata(&path) {
-            Ok(metadata) => (
-                Some(fs::read(&path).map_err(|error| {
-                    ExitError::new(
-                        8,
-                        format!("rollback_failed: snapshot runtime defaults: {error}"),
-                    )
-                })?),
-                Some(std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777),
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
-            Err(error) => {
-                return Err(ExitError::new(
-                    8,
-                    format!("rollback_failed: snapshot runtime defaults: {error}"),
-                ));
-            }
-        };
-        files.push(RuntimeDefaultFileBackup {
-            path,
-            contents,
-            mode,
-            parent_existed,
-        });
-    }
-    Ok(RuntimeDefaultsBackup { files })
-}
-
-fn restore_runtime_defaults(snapshot: &RuntimeDefaultsBackup) -> Result<(), ExitError> {
-    for file in &snapshot.files {
-        match file.contents.as_deref() {
-            Some(contents) => {
-                let parent = file.path.parent().ok_or_else(|| {
-                    ExitError::new(
-                        8,
-                        "rollback_failed: runtime default has no parent directory",
-                    )
-                })?;
-                ensure_dir(parent).map_err(|error| {
-                    ExitError::new(
-                        8,
-                        format!("rollback_failed: restore runtime defaults directory: {error}"),
-                    )
-                })?;
-                fs::write(&file.path, contents).map_err(|error| {
-                    ExitError::new(
-                        8,
-                        format!("rollback_failed: restore runtime defaults: {error}"),
-                    )
-                })?;
-                if let Some(mode) = file.mode {
-                    fs::set_permissions(
-                        &file.path,
-                        std::os::unix::fs::PermissionsExt::from_mode(mode),
-                    )
-                    .map_err(|error| {
-                        ExitError::new(
-                            8,
-                            format!("rollback_failed: restore runtime default mode: {error}"),
-                        )
-                    })?;
-                }
-            }
-            None => match fs::remove_file(&file.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(ExitError::new(
-                        8,
-                        format!("rollback_failed: remove created runtime defaults: {error}"),
-                    ));
-                }
-            },
-        }
-        if !file.parent_existed
-            && let Some(parent) = file.path.parent()
-        {
-            match fs::remove_dir(parent) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                    ) => {}
-                Err(error) => {
-                    return Err(ExitError::new(
-                        8,
-                        format!("rollback_failed: remove runtime defaults directory: {error}"),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn start_selected_proxy(paths: &Paths) -> bool {
@@ -597,6 +516,7 @@ pub(super) async fn upgrade_managed_runtime_binaries(
     release: &GitHubRelease,
     checksums: &HashMap<String, [u8; 32]>,
     platform: Platform,
+    rollback_on_failure: bool,
 ) -> Result<Vec<RuntimeBinaryBackup>, ExitError> {
     let xray_asset = xray_asset_name(platform);
     let cloudflared_asset = cloudflared_asset_name(platform);
@@ -625,7 +545,9 @@ pub(super) async fn upgrade_managed_runtime_binaries(
         match install_release_binary(release, checksums, asset, &dest).await {
             Ok(backup) => installed.push(backup),
             Err(err) => {
-                rollback_runtime_binaries(&installed)?;
+                if rollback_on_failure {
+                    rollback_runtime_binaries(&installed)?;
+                }
                 return Err(err);
             }
         }

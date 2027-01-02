@@ -18,6 +18,7 @@ mod failure;
 mod inputs;
 mod managed_runtimes;
 mod reexec;
+mod runtime_defaults;
 mod transaction_lock;
 mod xray_cleanup;
 mod xray_readiness;

@@ -187,7 +187,9 @@ impl UptimeHandle {
     }
 
     pub async fn record(&self, observation: Observation) -> Result<(), rusqlite::Error> {
-        let _ = self.record_with_id(new_ulid_string(), observation).await?;
+        let _ = self
+            .insert_observation(new_ulid_string(), observation, true)
+            .await?;
         Ok(())
     }
 
@@ -196,15 +198,43 @@ impl UptimeHandle {
         id: String,
         observation: Observation,
     ) -> Result<bool, rusqlite::Error> {
+        self.insert_observation(id, observation, true).await
+    }
+
+    /// Ad-hoc runs use a fresh run ID as the observation primary key and are excluded from the
+    /// scheduled-slot unique index, so a conflict is an error rather than an ignorable duplicate.
+    pub async fn record_ad_hoc_with_id(
+        &self,
+        id: String,
+        observation: Observation,
+    ) -> Result<(), rusqlite::Error> {
+        self.insert_observation(id, observation, false).await?;
+        Ok(())
+    }
+
+    async fn insert_observation(
+        &self,
+        id: String,
+        observation: Observation,
+        ignore_conflicts: bool,
+    ) -> Result<bool, rusqlite::Error> {
         let mut runtime = self.inner.lock().await;
         let payload = serde_json::to_vec(&observation)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let payload_bytes = payload.len() as u64;
-        let changed = runtime.connection.execute(
+        let statement = if ignore_conflicts {
             "INSERT OR IGNORE INTO uptime_observations
              (id, monitor_id, revision, observer_node_id, slot_unix_seconds,
               observed_at_unix_seconds, ad_hoc, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        } else {
+            "INSERT INTO uptime_observations
+             (id, monitor_id, revision, observer_node_id, slot_unix_seconds,
+              observed_at_unix_seconds, ad_hoc, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        };
+        let changed = runtime.connection.execute(
+            statement,
             params![
                 id,
                 observation.monitor_id,

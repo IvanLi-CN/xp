@@ -140,6 +140,11 @@ Under `${XP_DATA_DIR}`:
 - 若文件系统阻止恢复事务备份，升级必须返回 `rollback_failed` 并保留受影响的 `.bak.*` 供人工
   恢复；不得为了常规零 artifact 终态删除唯一已知旧二进制。该备份仍存在时，后续升级必须拒绝
   启动，直至人工恢复完成。
+- 本地状态迁移完成后，若升级前 `xp` 早于 `local_storage_meta_text.min_rollback_version`，在
+  runtime activation 或 restart 失败时回滚必须被阻止：跳过 managed runtime 回滚、停止 `xp`、
+  保留事务备份并返回
+  `rollback_failed: transaction_backup_unrestored: local_state_rollback_blocked`；后续升级保持
+  拒绝直至按 `docs/ops/README.md` 的 Local-state rollback gate recovery 人工恢复。
 - 当安装或工作区文件系统在可回收 artifact 清理后仍低于 `128 MiB` 时，
   `POST /api/admin/upgrade/start` 返回 `503 insufficient_upgrade_space`，不得下载、替换或重启。
 - 如果委托 one-shot 在 `_upgrade-runner` 写入 terminal result 前失败，status API 必须把

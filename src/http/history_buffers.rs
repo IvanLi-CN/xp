@@ -1,13 +1,21 @@
 use axum::{Extension, Json};
 use futures_util::{StreamExt as _, stream};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 use crate::history_buffer::HistoryBufferStatus;
 
-use super::{
-    ApiError, AppState, CLUSTER_RUNTIME_FANOUT_TIMEOUT, InternalSignatureAuth,
-    send_mesh_internal_read,
-};
+use super::{ApiError, AppState, InternalSignatureAuth, send_mesh_internal_read};
+
+/// Total wall-clock budget for the remote history-buffer fan-out.
+///
+/// The Web client reads this endpoint with the default 8-second request timeout. Keeping the
+/// whole fan-out below that bound lets slow or unreachable peers surface as `partial` instead of
+/// aborting the browser request before the response arrives.
+#[cfg(not(test))]
+const HISTORY_BUFFERS_FANOUT_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(test)]
+const HISTORY_BUFFERS_FANOUT_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct LocalHistoryBuffersResponse {
@@ -25,6 +33,7 @@ pub(super) struct HistoryBuffersResponse {
 pub(super) async fn admin_list_history_buffers(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<HistoryBuffersResponse>, ApiError> {
+    let deadline = Instant::now() + HISTORY_BUFFERS_FANOUT_TIMEOUT;
     let nodes = {
         let store = state.store.lock().await;
         store.list_nodes()
@@ -42,22 +51,32 @@ pub(super) async fn admin_list_history_buffers(
         let state = &state;
         async move {
             let node_id = node.node_id.clone();
-            let response = send_mesh_internal_read(
-                state,
-                &state.mesh_client,
-                &node,
-                "/api/admin/_internal/history-buffers/local".to_string(),
-                CLUSTER_RUNTIME_FANOUT_TIMEOUT,
-            )
-            .await;
-            let item = match response {
-                Ok(response) if response.status().is_success() => response
-                    .json::<LocalHistoryBuffersResponse>()
-                    .await
-                    .ok()
-                    .filter(|item| item.node_id == node_id),
-                _ => None,
-            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return (node_id, None);
+            }
+            let expected_node_id = node_id.clone();
+            let item = tokio::time::timeout(remaining, async move {
+                let response = send_mesh_internal_read(
+                    state,
+                    &state.mesh_client,
+                    &node,
+                    "/api/admin/_internal/history-buffers/local".to_string(),
+                    remaining,
+                )
+                .await;
+                match response {
+                    Ok(response) if response.status().is_success() => response
+                        .json::<LocalHistoryBuffersResponse>()
+                        .await
+                        .ok()
+                        .filter(|item| item.node_id == expected_node_id),
+                    _ => None,
+                }
+            })
+            .await
+            .ok()
+            .flatten();
             (node_id, item)
         }
     }))
@@ -90,6 +109,9 @@ pub(super) async fn admin_internal_local_history_buffers(
     Ok(Json(local_history_buffers(&state).await))
 }
 
+/// Collects locally readable buffer statuses. A store whose status cannot be read is omitted so
+/// one local failure does not make the whole node look unreachable; `partial` stays reserved for
+/// unreachable peers.
 pub(super) async fn local_history_buffers(state: &AppState) -> LocalHistoryBuffersResponse {
     let mut buffers = Vec::with_capacity(3);
     match state.uptime.buffer_status().await {
@@ -221,9 +243,8 @@ fn cleanup_history_repository(
         });
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
-    let migration_complete =
-        files.is_empty() || crate::local_state::local_state_migration_completed(data_dir);
-    if !migration_complete {
+    let migration_complete = crate::local_state::local_state_migration_completed(data_dir);
+    if !files.is_empty() && !migration_complete {
         return Err(ApiError::conflict(
             "history_repository_migration_not_complete: local_state migration is not complete",
         ));
@@ -349,5 +370,18 @@ mod tests {
         let preview = cleanup_history_repository(dir.path(), false).unwrap();
         assert!(preview.migration_complete);
         assert_eq!(preview.files.len(), 1);
+    }
+
+    #[test]
+    fn cleanup_without_legacy_files_reports_actual_migration_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview = cleanup_history_repository(dir.path(), false).unwrap();
+        assert!(preview.files.is_empty());
+        assert!(!preview.migration_complete);
+
+        write_local_state_ready(dir.path());
+        let preview = cleanup_history_repository(dir.path(), false).unwrap();
+        assert!(preview.files.is_empty());
+        assert!(preview.migration_complete);
     }
 }
